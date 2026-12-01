@@ -418,7 +418,10 @@ is byte for byte the main checkout's), and mlx-cc's `__DATE__` and
 ### Jobs
 
 Jobs run side by side, as many as there are processors unless `-j` says
-otherwise, the step whose last build took longest first, and only as many
+otherwise (`std.os.processorCount`: on brixOS the kernel's own count,
+system_info, every processor the firmware lists; on Linux the processors
+the affinity allows, sched_getaffinity), the step whose last build took
+longest first, and only as many
 as the memory has room for (`std/src/build/memory.mlx`): a step is
 expected to take its peak resident memory of the last time it ran (the
 child's `ru_maxrss` from `wait4`, kept in its manifest and its result

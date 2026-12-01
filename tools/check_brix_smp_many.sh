@@ -9,8 +9,12 @@
 # (system_info's words after its record) say every processor ran
 # programs for most of the time, and the shell answers a pipeline while
 # every processor is busy (the kernel lock taken by all of them, nobody
-# left out for good). The kernel's waits for its lock are said as sysinfo
-# says them. No fault on the way, no processor that did not come up.
+# left out for good). Then N busy programs in the foreground, ended by
+# Ctrl-C: the interrupt reaches each of them on its processor (a time
+# slice ends without the kernel while nothing waits, but not while a
+# running program has a signal to take), and the processors' times stop
+# growing. The kernel's waits for its lock are said as sysinfo says them.
+# No fault on the way, no processor that did not come up.
 #
 #   tools/check_brix_smp_many.sh [compiler] [counts...]   (8 16 64)
 set -euo pipefail
@@ -78,11 +82,23 @@ type_line() {
     wait_for '^root@brix:[^#]*# $' "$prompts" "${2:-60}"
     printf '%s\r' "$1" >&3
 }
+# sysinfo, and its lines there (the `sysinfos`-th time).
+sysinfos=0
+sysinfo_now() {
+    sysinfos=$((sysinfos + 1))
+    type_line 'sysinfo' 120
+    wait_for '^processor times:' "$sysinfos" 120
+}
+# The processors' times summed (ms), as the last sysinfo said them.
+times_sum() {
+    output | grep -a '^processor times:' | tail -n 1 | tr ' ' '\n' | sed -n 's/^[0-9]*:\([0-9]*\)\.\([0-9]*\)$/\1\2/p' | awk '{ s += $1 } END { print s + 0 }'
+}
 
 for n in "${counts[@]}"; do
     spin=$(( n > 16 ? 20 : 10 ))
     began=$SECONDS
     boot "$n"
+    sysinfos=0
     wait_for "^brixOS: smp: $n processors listed, $n running\$" 1 120
     booted=$((SECONDS - began))
     wait_for '^brixOS: processor [0-9]* runs$' $((n - 1)) 120
@@ -99,16 +115,32 @@ for n in "${counts[@]}"; do
     output | grep -aq '^2000$' || fail "the pipeline under load did not give 2000"
     type_line 'wait; echo spun' 120
     wait_for '^spun$' 1 $((spin + 120))
-    type_line 'sysinfo' 120
-    wait_for '^processor times:' 1 120
+    sysinfo_now
     output | grep -aq "^processors: $n\$" || fail "sysinfo does not say $n processors"
     line=$(output | grep -a '^processors that ran programs: ' | tail -n 1)
     [[ $line =~ ^processors\ that\ ran\ programs:\ ([0-9]+)\ of\ ([0-9]+)\;\ the\ least\ ([0-9]+)\.[0-9]{3}\ s,\ the\ most\ ([0-9]+)\.[0-9]{3}\ s$ ]] || fail "sysinfo does not say where the programs ran: $line"
     (( BASH_REMATCH[1] == n && BASH_REMATCH[2] == n )) || fail "not every processor ran programs: $line"
     (( BASH_REMATCH[3] * 2 >= spin )) || fail "a processor ran programs for less than half of the ${spin} s every one was busy: $line"
     output | grep -a '^waits for the kernel: ' | tail -n 1 | sed "s/^/     ($n processors) /"
+    echo "ok   $n processors: $n busy programs spread over all of them (${line#processors that ran programs: }), the shell answered meanwhile"
+
+    # N busy programs in the foreground that make no system call, Ctrl-C,
+    # and the times of two sysinfos three seconds apart: no busy program
+    # left (each one's signal was given on its own processor's tick).
+    type_line "smp-spin $n 0" 120
+    sleep 5
+    printf '\003' >&3
+    type_line 'echo interrupted' 120
+    wait_for '^interrupted$' 1 120
+    sleep 2
+    sysinfo_now
+    before=$(times_sum)
+    sleep 3
+    sysinfo_now
+    after=$(times_sum)
+    (( after - before < 1500 )) || fail "busy programs ran on after Ctrl-C: the processors' times grew by $((after - before)) ms in 3 s"
     output | grep -aq 'brixOS: page fault\|crashed\|kernel stopped\|every process waits' && fail "a fault on the way"
     stop
-    echo "ok   $n processors: $n busy programs spread over all of them (${line#processors that ran programs: }), the shell answered meanwhile"
+    echo "ok   $n processors: Ctrl-C ends $n busy programs across them (the processors' times grew by $((after - before)) ms in the 3 s after)"
 done
 echo PASS
