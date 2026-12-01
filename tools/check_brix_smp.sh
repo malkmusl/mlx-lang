@@ -7,7 +7,7 @@
 # kernel itself on one processor at a time, by its lock): a pipeline's
 # programs, background jobs, a shell restart while others run; sysinfo
 # says how many processors ran programs. (tools/check_brix_smp_many.sh:
-# 8, 16 and 64 processors, each one busy.)
+# 8, 16 and 65 processors, each one busy, and the scheduler's cases.)
 #
 #   tools/check_brix_smp.sh [compiler]
 set -euo pipefail
