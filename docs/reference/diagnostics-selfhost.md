@@ -332,6 +332,31 @@ silence, taken for something else or not said where it is
 | `wide_length.mlx` | `~A >> 64` of a u128 as a length | `MLX-E5001`, help "`C` is wider than the compiler works out at compile time" (a length of 0) |
 | `generic_alignment.mlx` | `*align(A) u64` with A 3, a comptime parameter | `MLX-E7002` (a planted bug passed the suite) |
 
+### The third round of checks
+
+What the third round found refused though valid, taken for something else
+in silence, or said with words that did not fit
+(`tests/532_comptime_pruning_runtime.mlx`,
+`tests/533_generic_body_members_runtime.mlx` and
+`tests/534_wide_global_initializers_runtime.mlx` run the valid forms). A
+condition known at compile time decides what is generated, so what it
+removes is checked no more: an arm of a `match` over a known subject, a
+branch of an `if` over a function's constant, the right side of `&&` and
+`||` that the left side decides, a loop never entered (MLX-E4002,
+MLX-E5003 and "has no field" refused them). What it keeps is checked:
+
+| Program | What | Message |
+| --- | --- | --- |
+| `pruned_arm_taken.mlx`, `pruned_local_taken.mlx`, `pruned_logical_reached.mlx`, `pruned_loop_entered.mlx`, `pruned_plain_selected.mlx` | the arm, the branch, the right side, the loop body a known condition selects; in a plain function the branch selected | `MLX-E5003` with the text, `MLX-E4002` for the cast (the branch not selected reaches no `@compileError`) |
+| `type_argument_enum.mlx`, `type_argument_type.mlx`, `type_argument_bool.mlx` | `Buf(Kind.large)` for `comptime N: usize`, a u16 constant for `comptime N: u8`, `Pick(1)` for `comptime B: bool` | `MLX-E4001`, "expected `usize`, found `Kind`", "expected `u8`, found `u16`", "expected `bool`, found `comptime_int`", at the argument (an array of 40; the value alone was checked) |
+| `generic_forwarded_type.mlx` | a generic body forwarding its u16 comptime parameter to a u8 one | `MLX-E4001`, "expected `u8`, found `u16`" |
+| `generic_field_integer.mlx`, `generic_field_slice.mlx`, `generic_field_through_pointer.mlx` | `v.x` of a u8, `v.size` of a slice, `p.nope` through a pointer, in a generic body | `MLX-E4001`, "`u8` has no field `x`", "`[]const u8` has no field `size`", "`P` has no field `nope`" (a register's leftover, the slice's length) |
+| `generic_member_unknown.mlx`, `generic_enum_member.mlx` | `T.NOPE` of a struct, `T.c` of an enum without c | `MLX-E3001`, "`P` has no member `NOPE`", "`E` has no member `c`" |
+| `generic_store_unknown.mlx`, `generic_module_member.mlx` | `nowhere = 3`, `generic.missing(3)` in a generic body | `MLX-E3001`, "unknown name `nowhere`", "unknown name `missing`" (the store was dropped; an unresolved backend symbol of no place) |
+| `comptime_string_argument.mlx` | a string literal given for `comptime name: []const u8` | `MLX-E9001`, "a string or another slice as a comptime parameter's argument is not supported by this compiler (...)" (it was said to be not known at compile time) |
+| `global_cast_range.mlx` | `var g: u8 = @intCast(u8, K)` with K 1000 | `MLX-E4002`, as in a function (it was `MLX-E9001`) |
+| `literal_range_hex.mlx`, `literal_range_binary.mlx` | a hexadecimal and a binary literal of 2^64 + 13 | `MLX-E4001`, "this integer is larger than the compiler holds (at most 18446744073709551615)" (planted bugs that wrapped them passed the suite) |
+
 ## `MLX-E4001` (`TypeMismatch`): failures that said nothing of their own
 
 A module-level declaration that did not resolve was said only as
@@ -347,8 +372,14 @@ tests/337_declaration_failures.mlx:6:15: error: MLX-E4001: an enum names its bac
 tests/337_declaration_failures.mlx:6:7: error: MLX-E4001: declaration type could not be resolved
 tests/337_declaration_failures.mlx:7:19: error: MLX-E3001: unknown name `missing_limit`
 tests/337_declaration_failures.mlx:7:7: error: MLX-E4001: declaration type could not be resolved
+tests/337_declaration_failures.mlx:9:17: error: MLX-E3001: unknown name `Colour`
+tests/337_declaration_failures.mlx:9:17: help: did you mean `Color`?
 tests/337_declaration_failures.mlx:9:17: error: MLX-E4001: this type could not be resolved
+tests/337_declaration_failures.mlx:1:1: error: MLX-E4001: declaration type could not be resolved
 ```
+
+(The parameter's unknown type is said by name since the array-length
+fix, with a help line that names the type it is like.)
 
 and a deferred expression that does not type, an `errdefer` in a function
 returning no error union, a name declared twice in one scope, `break` or

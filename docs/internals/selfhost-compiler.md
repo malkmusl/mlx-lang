@@ -762,6 +762,35 @@ its own):
   `@hasField(T, name)`, the value of whichever call was instantiated first
   (probes `gen/g14_comptime_string_param.mlx`, `gen/g06_hasfield_enum.mlx`
   of the third round).
+- (Found by the third round, not caused by the fix.) `fmt.print` of an
+  enum's value (`try fmt.print(io.stdout(), "v={}\n", .{ Kind.b })`)
+  is refused in std with "std/bootstrap/fmt/write.mlx:269:16: error:
+  MLX-E5005: this builtin takes a type, and its argument is none that
+  could be resolved": the `anytype` parameter given an element of the
+  argument tuple that is an enum's value has no type in the instance
+  (`@typeOf(value)` resolves to none). The compiler before the fix did
+  not finish within 60 s. `size(@tagOf(k))` with `fn size(v: anytype)`
+  is "condition type could not be resolved" with both compilers (probes
+  `std/f01_fmt_types.mlx`, `refl/r01_tagof_enum_anytype.mlx`). u1, i128,
+  u128, bool, an empty struct and u8 print right with both.
+- (Found by the third round, not caused by the fix.) Four of nebula's
+  tests fail the same way built by either compiler, run as
+  projects/nebula/test.sh runs them (each in an empty directory, timeout
+  300): 56_filedialog exits 139, 57_chrome 51, 63_tools_transform 235
+  (after printing "DEBUG marks after enter 60 / DEBUG marks far 0") and
+  67_docker_color 237. Exit and output are the same with both builds, so
+  the cause is in nebula or in what the tests find in their environment.
+- (Found by the third round, not caused by the fix.)
+  `tests/73_prefix_operators_runtime.mlx` has no expect line and traps
+  (SIGILL, exit 132) built by either compiler: `return 0 - changed`, with
+  changed = ~5 = 250 as a u8, overflows, which the overflow check traps.
+  The test itself is wrong (or wants `0 -% changed`).
+- (Found by the third round, not caused by the fix.) `mlx-codemap callers
+  std/src/wayland/transport/backend.brixos.mlx:handlePointer` lists no
+  caller, though std/src/dbus.mlx:782, std/src/ipc.mlx:1327,
+  std/src/wayland/client.mlx:942 and std/src/wayland/server.mlx:1053 call
+  `transport.handlePointer(...)`: an import chosen per target is probably
+  not resolved by the graph.
 - (The code map's, tools/codemap, met while listing the places a
   function's constant is a length.) `mlx-codemap refs NAME` lists no use
   of a name written as an array literal's length (`[COUNT]u8{ 1, 2, 3 }`)
