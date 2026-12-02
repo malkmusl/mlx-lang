@@ -318,6 +318,16 @@ fn main() u8 {
 
 (`tests/112_comptime_if_pruning_runtime.mlx` → 13)
 
+The same holds for every condition known at compile time, whatever makes
+it known and whether it is marked `comptime` or not: a function's own
+constant (`const bits = @bitSizeOf(T)` and `if bits >= 64 { ... }`), a
+`match` over a known subject (only the arm it selects is generated), the
+right side of `&&` and `||` that a known left side decides, and a loop
+whose condition is known to be false or whose range is known to be empty
+(no body). A cast known out of range, a field the type lacks or a
+`@compileError` in what such a condition removes is not reached
+(`tests/532_comptime_pruning_runtime.mlx` → 13).
+
 ## Reflection builtins
 
 The core reflection surface used throughout the suite:

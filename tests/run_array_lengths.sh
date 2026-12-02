@@ -25,6 +25,16 @@
 # written with @fieldType and @Vector, sizes of types named by paths,
 # lengths of arrays and strings, @offsetOf and @field by a constant's
 # name).
+# tests/532_comptime_pruning_runtime.mlx runs what a condition known at
+# compile time removes and the checks of generated code refused (an arm of
+# a match not taken, a branch of an `if` over a function's constant, the
+# right side of `&&` and `||`, a loop never entered, a @compileError in a
+# plain function's branch not selected).
+# tests/533_generic_body_members_runtime.mlx runs the members a generic
+# body reads that exist, now that one nothing declares is refused there.
+# tests/534_wide_global_initializers_runtime.mlx runs globals of types
+# wider than 64 bits given a negative value or one outside what the
+# compiler holds at compile time.
 # tests/530_comptime_values_runtime.mlx runs what is worked out at compile
 # time where the code is generated as the program has it: integers at
 # their type's width, a defer's and a generic signature's own scope,
@@ -72,6 +82,9 @@ run 426_aggregate_constant_lengths_runtime "a struct's own constants as its fiel
 run 529_array_length_local_constant_runtime "a function's own constants as lengths, wherever a length is written"
 run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
 run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
+run 532_comptime_pruning_runtime "what a condition known at compile time removes is not generated: arms of a match, branches of an if over a function's constant, the right side of && and ||, loops never entered"
+run 533_generic_body_members_runtime "members a generic body reads: a type's constants and methods, an enum's values, a module's members, lengths, a field through a pointer"
+run 534_wide_global_initializers_runtime "globals of types wider than 64 bits: negative values, values outside what the compiler holds, computed at the start"
 
 expect() {
     local fixture=$1 message=$2
@@ -209,6 +222,43 @@ expect generic_dead_code '`n` is a parameter or a capture: its value is not know
 expect wide_length "$unknown"
 expect wide_length '`C` is wider than the compiler works out at compile time'
 expect generic_alignment 'MLX-E7002: the alignment of a pointer is a power of two'
+
+# The third round (tests/532 holds what is valid): a condition known at
+# compile time keeps what it selects, and that is generated and checked:
+# the arm a match takes, the branch a function's constant takes, the
+# right side of `&&` that the left does not decide, a loop entered, and in
+# a plain function the branch selected (sema reads both).
+expect pruned_arm_taken 'pruned_arm_taken.mlx:5:15: error: MLX-E5003: the arm taken'
+expect pruned_local_taken 'pruned_local_taken.mlx:5:39: error: MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
+expect pruned_logical_reached 'pruned_logical_reached.mlx:4:33: error: MLX-E4002'
+expect pruned_loop_entered 'pruned_loop_entered.mlx:4:29: error: MLX-E5003: an iteration'
+expect pruned_plain_selected 'pruned_plain_selected.mlx:5:53: error: MLX-E5003: large K'
+# A comptime parameter's argument has a kind and an integer type the
+# parameter takes, a generic type's too, and one a generic body forwards.
+expect type_argument_enum 'type_argument_enum.mlx:6:21: error: MLX-E4001: expected `usize`, found `Kind`'
+expect type_argument_type 'type_argument_type.mlx:6:16: error: MLX-E4001: expected `u8`, found `u16`'
+expect type_argument_bool 'MLX-E4001: expected `bool`, found `comptime_int`'
+expect generic_forwarded_type 'generic_forwarded_type.mlx:4:48: error: MLX-E4001: expected `u8`, found `u16`'
+# A member nothing declares, in a generic body (tests/533 holds what is
+# valid): a field of an integer or a slice, a type's member, an enum's
+# value, a store's target, a module's member.
+expect generic_field_integer 'MLX-E4001: `u8` has no field `x`'
+expect generic_field_slice 'MLX-E4001: `[]const u8` has no field `size`'
+expect generic_member_unknown 'MLX-E3001: `P` has no member `NOPE`'
+expect generic_enum_member 'MLX-E3001: `E` has no member `c`'
+expect generic_store_unknown 'generic_store_unknown.mlx:3:5: error: MLX-E3001: unknown name `nowhere`'
+expect generic_module_member 'MLX-E3001: unknown name `missing`'
+# A string for a comptime parameter is said to be unsupported, not unknown.
+expect comptime_string_argument 'MLX-E9001: a string or another slice as a comptime parameter'"'"'s argument is not supported by this compiler'
+# A global's initializer (tests/534 holds what is valid): a cast known out
+# of range is MLX-E4002 there too.
+expect global_cast_range 'global_cast_range.mlx:4:14: error: MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
+# What planted bugs passed: a hexadecimal or binary literal of 2^64 and
+# up, a field a struct lacks read through a pointer without `.*`
+# (tests/531 checks a saturating shift of a negative value).
+expect literal_range_hex 'MLX-E4001: this integer is larger than the compiler holds (at most 18446744073709551615)'
+expect literal_range_binary 'MLX-E4001: this integer is larger than the compiler holds (at most 18446744073709551615)'
+expect generic_field_through_pointer 'MLX-E4001: `P` has no field `nope`'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array

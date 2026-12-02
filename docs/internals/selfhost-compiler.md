@@ -523,13 +523,26 @@ branch).
 
 What has to be known uses all of that: an array's length, a builtin's
 type argument, a comptime parameter's argument, a generic type's
-argument, a condition marked `comptime`. The two places that only *may*
-decide something at compile time leave what is known through a plain
-local alone, as before it was known (`LirBuilder.plainLocalReads` is
-compared around the question): an unmarked `if` (`const bits =
-@bitSizeOf(T)` and `if bits >= 64` stays a test, sema reads both its
-branches), and the argument of a run-time parameter of a generic function
-(its value is no part of what tells two instances apart).
+argument, a condition marked `comptime`. A condition that is known
+decides what is generated, marked or not, whatever makes it known (spec
+`comptime.xml`, Pruning): an `if` generates the branch it takes
+(`const bits = @bitSizeOf(T)` and `if bits >= 64 { return ... }` leave
+nothing after it for a 64-bit T), a `match` the arm its subject selects
+(`knownMatchArm`: integers, ranges, an enum's or error set's members,
+bools; a pattern not known keeps the run-time test), `&&` and `||` whose
+left side decides do not reach their right side (`decidesLogical`, and
+the evaluators of both phases stop there too), and a `while` whose
+condition is false or a `for` over a range known to be empty has no body.
+What is not generated is not checked either, so the checks of generated
+code below never reach a branch, an arm or a body the condition removes.
+(Until the third round of checks an unmarked `if` over a plain local
+stayed a run-time test, and matches and loops were not decided at all: a
+cast known out of range, a field the type lacks or a @compileError there
+refused valid programs.) The one place that only *may* use what is known
+leaves what is known through a plain local alone (`LirBuilder.
+plainLocalReads` is compared around the question): the argument of a
+run-time parameter of a generic function (its value is no part of what
+tells two instances apart).
 
 Nothing that could not be worked out goes on as a default. An array
 length that is not an integer known at compile time, a local's written
@@ -557,10 +570,13 @@ bits are no value but a reason (`value.Reason`), which sema says
 `Failure.comptime_fault` where a value has to be known. A `const` local of
 the lowering whose value is such a fault keeps it (`Binding.constantTag`
 `CONSTANT_FAULT`): it is said where the constant has to be known, and
-elsewhere its initializer is generated as written (the code after `if bits
->= 64 { return ... }` of a generic body is generated for a 64-bit T too,
-and never run). A bool known through a plain local is read as one
-(`constantKnown`), so an unmarked `if` on it stays a test.
+elsewhere its initializer is generated as written. A `const` bool whose
+initializer is known (`const has = @hasField(T, "x")`, `const all = ~N ==
+254`) is a plain local's value (`constantKnown`) unless it is made of
+literals, the type predicates and comptime parameters alone, which sema
+knows too and the lowering holds as a comptime parameter's
+(`comptimeTag`); an error set's value held by a `const` is kept as an
+enum's is.
 
 Where each name is looked up: a `defer`'s body is lowered with the
 bindings in scope where it was written (`Cleanup.bindingCount`;
@@ -576,7 +592,18 @@ arguments after it), and a comptime parameter's argument that is not
 known is `Failure.comptime_argument_unknown` at the argument, and one
 its parameter's type does not hold is `Failure.comptime_fault` there
 (`ensureGenericInstance` coerces it to the resolved parameter type; sema's
-`instantiateType` does the same for a generic type's parameter). What
+`instantiateType` does the same for a generic type's parameter). Its kind
+and integer type are checked too, as sema checks a call it reads
+(`comptime.argumentFits`, `Reason.argument_type`, MLX-E4001 "expected
+`u8`, found `u16`"): for a generic type's parameter of a primitive type
+before an instance is looked up (`instanceArgumentsFit`, from
+`InstanceArgument.valueType`, the evaluator's type of the value, which is
+no part of the instance's identity; `Buf(Kind.large)` for `comptime N:
+usize` was an array of 40, a u16 constant for a u8 parameter and an
+integer for a bool one were taken), and for a generic function's
+parameter where the caller is a body sema did not read
+(`GenericArgument.comptimeType`; a generic body forwarding its u16
+comptime parameter to a u8 one). What
 follows the branch an `if` decided at compile time took, when that branch
 ends in a `return`, `break` or `continue`, is not generated
 (`lastIsTerminator`), so a comptime recursion ends at its base case; what
@@ -608,7 +635,16 @@ type so that an i128 holds it zero-extended. `castInteger` makes an
 `@intCast` out of range `Reason.cast_range` (MLX-E4002), which the
 lowering refuses wherever the cast is generated. The saturating,
 count-wrapping and shift-combine operators are worked out (`arithmetic`,
-`shift`, `combination`).
+`shift`, `combination`). A module's `var` of a type wider than 64 bits
+takes all its words from a value known at compile time, the ones above
+the first the sign's (`var a: i128 = -1` held 2^64 - 1, with every
+compiler before), and one outside the window, made of literals and
+constants alone (`var g: u128 = ALL` with ALL `~ZERO`), is computed when
+the program starts, at its width (`isConstantExpression`, a start-up
+initializer of `__mlx_init_globals` stored word by word; it was MLX-E9001,
+and before the fix a wrong value). A global's initializer whose value is
+wrong is said as that (an @intCast out of range is MLX-E4002 there too, not
+MLX-E9001).
 
 A body sema did not read (`isUncheckedBody`: a generic function's
 instance, a generic type instance's method) is checked where the lowering
@@ -617,7 +653,16 @@ generated for (`Failure.compile_error`, its text in `firstDetail`), a
 cast, an aggregate or array literal whose type does not resolve and a
 value name nothing declares (`Failure.name_unknown` for the name,
 `nameDeclared`), a field the struct or union does not have, read or
-written (`Failure.field_unknown`). Reflection builtins say why they have
+written (`Failure.field_unknown`). Since the third round also a field of a
+value of a type with no fields (an integer, a bool, a float, an enum's
+value, an optional) and a slice's or an array's field other than its
+`length` (`recordMissingField`; `v.x` of a u8 read a register's leftover,
+`v.size` of a slice its length), a member the type a name stands for does
+not declare (`Failure.member_unknown`, `typeNamedByBase`,
+`typeDeclaresMember`: `T.NOPE`, `T.c` of an enum without c), a module's
+member nothing declares (`generic.missing(3)` was an unresolved backend
+symbol of no place) and an assignment's target nothing declares (the
+store was dropped). Reflection builtins say why they have
 no value in every body (`recordReflectionFault`): a field name the type
 does not have, an index past its fields, a selector not known, a type
 with no fields (`reflection_field`, `reflection_index`,
@@ -650,15 +695,16 @@ its own):
   ... }` and `if comptime i == 1` in one are refused (`MLX-E5001`), while
   spec `comptime.xml`, InlineFor, has each iteration instantiated on its
   own.
-- An unmarked `if` over a constant known only through a plain local of
-  the function (`const M: usize = N; if M == 0 { return 0 }`) stays a
-  run-time test, which keeps the code of such functions what it was
-  (`plainLocalReads`). Spec `comptime.xml`, Pruning, has every
-  comptime-known condition decided; deciding these too would end a
-  comptime recursion written that way (`count(M - 1)` is instantiated for
-  M = 0 now, and refused: `0 - 1` is no usize) at the cost of changing the
-  code of many functions. Which of the two the language wants is the
-  owner's decision.
+- In a plain function sema reads every arm of a `match` and the body of
+  a `while` whatever their subject or condition: a `@compileError` arm of
+  a match over a constant is "return value does not match function type"
+  (MLX-E4001: a noreturn arm does not fit the match's type), and one in
+  the body of `while K > 5` with K 3 is MLX-E5003, while the lowering
+  decides both and a generic body accepts them (spec `comptime.xml`,
+  ComptimeCondition). Both compilers, before and after the fix. (An `if`
+  is settled: sema reads both branches of one whose condition it knows,
+  and a @compileError in the branch not selected is not reached,
+  `unselected_depth`.)
 - A comptime_int is held from -2^63 to 2^64 - 1: one outside (`(1 << K)
   >> 66` with K 64, valid with arbitrary precision) is refused with
   `MLX-E4001` "this integer is outside what the compiler holds at compile
@@ -705,6 +751,46 @@ its own):
   `%` is a count policy, the result policy of a left shift is checked or
   `|`), while at run time `0x81 <<% 1` of a u8 is 2 and does not trap,
   as `<<` does not (the point above).
+- A string literal (or another slice) given for a comptime parameter
+  (`fn get(comptime name: []const u8, ...)`, `get("x", p)`) is not carried
+  into an instance: its bytes would have to be part of what tells two
+  instances apart and be bound as a constant string in the body. It is
+  refused with MLX-E9001 "a string or another slice as a comptime
+  parameter's argument is not supported by this compiler"
+  (`Failure.comptime_slice_argument`); it was MLX-E5001 "not known at
+  compile time", and before the fix an unresolved backend symbol or, for
+  `@hasField(T, name)`, the value of whichever call was instantiated first
+  (probes `gen/g14_comptime_string_param.mlx`, `gen/g06_hasfield_enum.mlx`
+  of the third round).
+- (Found by the third round, not caused by the fix.) `fmt.print` of an
+  enum's value (`try fmt.print(io.stdout(), "v={}\n", .{ Kind.b })`)
+  is refused in std with "std/bootstrap/fmt/write.mlx:269:16: error:
+  MLX-E5005: this builtin takes a type, and its argument is none that
+  could be resolved": the `anytype` parameter given an element of the
+  argument tuple that is an enum's value has no type in the instance
+  (`@typeOf(value)` resolves to none). The compiler before the fix did
+  not finish within 60 s. `size(@tagOf(k))` with `fn size(v: anytype)`
+  is "condition type could not be resolved" with both compilers (probes
+  `std/f01_fmt_types.mlx`, `refl/r01_tagof_enum_anytype.mlx`). u1, i128,
+  u128, bool, an empty struct and u8 print right with both.
+- (Found by the third round, not caused by the fix.) Four of nebula's
+  tests fail the same way built by either compiler, run as
+  projects/nebula/test.sh runs them (each in an empty directory, timeout
+  300): 56_filedialog exits 139, 57_chrome 51, 63_tools_transform 235
+  (after printing "DEBUG marks after enter 60 / DEBUG marks far 0") and
+  67_docker_color 237. Exit and output are the same with both builds, so
+  the cause is in nebula or in what the tests find in their environment.
+- (Found by the third round, not caused by the fix.)
+  `tests/73_prefix_operators_runtime.mlx` has no expect line and traps
+  (SIGILL, exit 132) built by either compiler: `return 0 - changed`, with
+  changed = ~5 = 250 as a u8, overflows, which the overflow check traps.
+  The test itself is wrong (or wants `0 -% changed`).
+- (Found by the third round, not caused by the fix.) `mlx-codemap callers
+  std/src/wayland/transport/backend.brixos.mlx:handlePointer` lists no
+  caller, though std/src/dbus.mlx:782, std/src/ipc.mlx:1327,
+  std/src/wayland/client.mlx:942 and std/src/wayland/server.mlx:1053 call
+  `transport.handlePointer(...)`: an import chosen per target is probably
+  not resolved by the graph.
 - (The code map's, tools/codemap, met while listing the places a
   function's constant is a length.) `mlx-codemap refs NAME` lists no use
   of a name written as an array literal's length (`[COUNT]u8{ 1, 2, 3 }`)
