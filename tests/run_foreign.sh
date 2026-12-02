@@ -222,9 +222,12 @@ calls.value = 10
 assert library.mlx_free_count() == 11
 PY
     then
-        if command -v readelf > /dev/null && readelf -d "$work/libfree.so" | to_end grep -q "NEEDED"; then
+        # (readelf's output first, in a command of its own: that it could
+        # not read the plugin is not taken for "no NEEDED".)
+        if command -v readelf > /dev/null; then readelf -d "$work/libfree.so" > "$work/libfree.dynamic"; else : > "$work/libfree.dynamic"; fi
+        if grep -q "NEEDED" "$work/libfree.dynamic"; then
             echo "FAIL --no-libc: the plugin still needs a library"
-            readelf -d "$work/libfree.so"
+            cat "$work/libfree.dynamic"
             failures=$((failures + 1))
         elif command -v strace > /dev/null && strace -f -e trace=mmap,munmap -o "$work/strace" python3 -c "
 import ctypes, sys
@@ -260,10 +263,11 @@ if "$compiler" --quiet --plugin --stack-arena --no-libc --entry=mlx_entry_start 
     "$work/libentry.so" || status=$?
     status_two=0
     "$work/libentry.so" one two || status_two=$?
+    if command -v readelf > /dev/null; then readelf -l "$work/libentry.so" > "$work/libentry.program"; else : > "$work/libentry.program"; fi
     if [[ $status -ne 7 || $status_two -ne 9 ]]; then
         echo "FAIL --entry: the plugin run as a program exited $status and $status_two (7 and 9 expected)"
         failures=$((failures + 1))
-    elif command -v readelf > /dev/null && readelf -l "$work/libentry.so" | to_end grep -q "INTERP"; then
+    elif grep -q "INTERP" "$work/libentry.program"; then
         echo "FAIL --entry: the shared object still names an interpreter"
         failures=$((failures + 1))
     elif command -v python3 > /dev/null && ! python3 -c "

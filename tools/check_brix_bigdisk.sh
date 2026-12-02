@@ -104,7 +104,8 @@ wait_for() {
     while (( $(output | grep -c -- "$1" || true) < want )); do
         (( tries++ < 3000 )) || fail "no \"$1\" (x$want) on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
-        if output | to_end grep -q '^brixOS: the kernel stopped'; then fail "the kernel stopped"; fi
+        output > "$work/now"
+        if grep -q '^brixOS: the kernel stopped' "$work/now"; then fail "the kernel stopped"; fi
         sleep 0.1
     done
 }

@@ -225,7 +225,8 @@ echo "ok   ignition draws its picture 3840 wide for the screen's shape and bring
 # program is the display's (1920 across), not the wider one it drew.
 wait_for 'ignition: told to quit, the picture stays$'
 wait_for 'ignition: 1920x1080, [0-9]* frames in '
-output | to_end grep -aq 'ignition: the picture could not be left' && fail "ignition could not leave its picture for the next program"
+output > "$work/now"
+grep -aq 'ignition: the picture could not be left' "$work/now" && fail "ignition could not leave its picture for the next program"
 wait_for '^root@brix:[^#]*# '
 # (It says what its frames cost before it writes the picture: asked for
 # until it is there whole.)

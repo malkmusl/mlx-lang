@@ -259,7 +259,8 @@ echo "ok   wget fetches a small and a large file over TCP from the host, and rep
 type_line 'ping -c 2 10.0.2.255; echo to-everyone $?'
 wait_for '^PING 10.0.2.255: 56 bytes of data$'
 wait_for '^to-everyone 1$'
-if output | to_end grep -q '^no answer from 10.0.2.255 '; then fail "ping to the subnet's address for everyone: $(output | grep '^no answer from 10.0.2.255 ' | to_end head -n 1)"; fi
+output > "$work/now"
+if grep -q '^no answer from 10.0.2.255 ' "$work/now"; then fail "ping to the subnet's address for everyone: $(grep '^no answer from 10.0.2.255 ' "$work/now" | to_end head -n 1)"; fi
 asked=$(frames_of "$work/frames.pcap" | grep -c '^arp 10\.0\.2\.15>10\.0\.2\.255$' || true)
 (( asked == 0 )) || fail "the kernel asked $asked times for the hardware address of 10.0.2.255, the subnet's address for everyone"
 went=$(frames_of "$work/frames.pcap" everyone | grep -c '^ip 10\.0\.2\.15>10\.0\.2\.255$' || true)
@@ -340,7 +341,8 @@ done
 type_line 'wget http://10.10.36.1/x; echo unreachable $?'
 wait_within '^wget: cannot fetch http://10.10.36.1/x: cannot connect: this machine has no address$' 10 "wget to a host that cannot be reached, on a machine without an address"
 wait_for '^unreachable 1$'
-output | to_end grep -q '^brixOS: net0 is ' && fail "the kernel says an address without a DHCP server"
+output > "$work/now"
+grep -q '^brixOS: net0 is ' "$work/now" && fail "the kernel says an address without a DHCP server"
 asked=$(frames_of "$work/alone.pcap" | grep -c '^ip 0\.0\.0\.0>255\.255\.255\.255 udp 68>67$' || true)
 (( asked >= 2 )) || fail "DHCP does not go on asking on a wire without a DHCP server ($asked questions)"
 # (The capture has both ways: the network's calls aside, the machine's
@@ -359,7 +361,8 @@ type_line 'netcalls links'
 for expected in '^link net0: virtio 52:54:00:12:34:56 no cable$' '^not configured (DHCP is asking)$' '^gateway none name server none$' '^done$'; do
     wait_for "$expected"
 done
-output | to_end grep -q '^brixOS: net0 is ' && fail "the kernel says an address with the cable out"
+output > "$work/now"
+grep -q '^brixOS: net0 is ' "$work/now" && fail "the kernel says an address with the cable out"
 monitor "set_link n0 on"
 wait_for '^brixOS: net0 is 10.0.2.15, gateway 10.0.2.2, name server 10.0.2.3 (DHCP)$'
 type_line 'netcalls links'

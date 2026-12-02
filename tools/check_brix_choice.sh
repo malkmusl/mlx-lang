@@ -84,8 +84,14 @@ said() { output | to_end grep -aqF -- "$1"; }
 
 # One image, and nothing that makes or names a second.
 [[ ! -e tools/brix-native-efi.sh ]] || fail "tools/brix-native-efi.sh is still there: there is one image"
-if grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx 2> /dev/null | grep -v '^tools/check_brix_choice.sh$' | to_end grep -q .; then
-    fail "a file still names a second image or the script that made it: $(grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx | grep -v '^tools/check_brix_choice.sh$' | tr '\n' ' ')"
+# (grep says 1 when no file has them, 2 when it could not read the tree:
+# that is not taken for "none".)
+searched=0
+grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx > "$work/second-image" || searched=$?
+(( searched <= 1 )) || fail "grep could not read the tree for the names of a second image (status $searched)"
+awk '$0 != "tools/check_brix_choice.sh"' "$work/second-image" > "$work/second-image.others"
+if [[ -s $work/second-image.others ]]; then
+    fail "a file still names a second image or the script that made it: $(tr '\n' ' ' < "$work/second-image.others")"
 fi
 
 mkdir -p "$work/bin" "$work/esp/EFI/BOOT" "$work/shell"

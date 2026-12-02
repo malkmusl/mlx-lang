@@ -560,7 +560,8 @@ checked=$(host problems "$work") || fail "the requests' headers and bodies"
 # (The kernel notes in its log each call of the Linux layer a program
 # makes for the first time: logpush makes none, its network is the
 # system's own calls.)
-output | to_end grep -a -q '^linux call: logpush ' && fail "logpush reaches for the Linux layer: $(output | grep -a '^linux call: logpush ' | to_end head -3)"
+output > "$work/now"
+grep -a -q '^linux call: logpush ' "$work/now" && fail "logpush reaches for the Linux layer: $(grep -a '^linux call: logpush ' "$work/now" | to_end head -3)"
 echo "ok   the uploads decode to the kernel log of this boot: $said; all $checked requests (the question about the repository before each upload) carried the token as Bearer, the User-Agent, Accept, API version and a JSON body as GitHub's API asks; logpush made no call of the Linux layer"
 
 # With the service stopped nobody can be asked: said, with where to look.

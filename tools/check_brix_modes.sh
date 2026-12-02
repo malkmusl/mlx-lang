@@ -189,7 +189,8 @@ wait_for '^brixOS: display 1024x768 pitch 4096 format 1 at 0x[0-9a-f]* (Bochs VB
 wait_for '^root@brix:[^#]*# $'
 output | to_end grep -aq "^brixOS: display 0: [0-9]* modes, of which its driver (QEMU's adapter) can set [0-9]*, and any other size its 16 MiB hold; it runs 1024x768 at 60.00 Hz\$" || fail "the kernel does not say the display's modes and its driver (display 0: N modes, of which its driver (QEMU's adapter) can set M, ...; it runs 1024x768 at 60.00 Hz)"
 said_modes=$(output | grep -a "^brixOS: display 0: [0-9]* modes")
-output | to_end grep -aq 'the mode remembered' && fail "a mode is said to be remembered on a system that never asked for one"
+output > "$work/now"
+grep -aq 'the mode remembered' "$work/now" && fail "a mode is said to be remembered on a system that never asked for one"
 screen 1024 768
 echo "ok   an image nobody asks anything of: the kernel's picture is 1024x768 as ever, its console on it ($seen); the kernel says: ${said_modes#brixOS: }"
 
@@ -259,7 +260,8 @@ type_line 'cat /devices/klog; echo logged'
 wait_for '^logged$'
 stood=$(output | grep -ac '^brixOS: display 0: the other processors stood still for the change, [0-9]* us$' || true)
 (( stood == 4 )) || fail "the kernel's log has $stood lines that the other processors stood still for a change, not 4"
-output | to_end grep -aq 'did not say so' && fail "a processor did not say that it stood still for a change"
+output > "$work/now"
+grep -aq 'did not say so' "$work/now" && fail "a processor did not say that it stood still for a change"
 echo "ok   for each of the four changes the machine's other processor was held and let go again (the kernel's log says so; none failed to answer)"
 
 # ---- 6. the system on the disk; a mode confirmed ----
@@ -280,7 +282,8 @@ output | to_end grep -aq '^display: confirmed: 1280x720 stays$' || fail "the too
 type_line 'cat /system/settings/display-modes; sleep 20; display state; echo waited'
 wait_for '^waited$'
 output | to_end grep -aq '^mode 1234:1111 [0-9a-f]\{16\} 1280x720@0$' || fail "/system/settings/display-modes does not hold the mode (mode 1234:1111 MONITOR 1280x720@0)"
-output | to_end grep -aq 'nobody confirmed 1280x720' && fail "a confirmed mode was taken back"
+output > "$work/now"
+grep -aq 'nobody confirmed 1280x720' "$work/now" && fail "a confirmed mode was taken back"
 output | to_end grep -aq '^display 0: 1280x720, pitch 5120, change 1; nothing pending; a mode is remembered for the next boots$' || fail "the record of the confirmed mode is not as expected (1280x720, pitch 5120, change 1; nothing pending; a mode is remembered ...)"
 screen 1280 720
 type_line 'sync; echo synced'

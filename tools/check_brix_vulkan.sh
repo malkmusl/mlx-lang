@@ -116,7 +116,8 @@ PY
 boot "$work/brix.img"
 wait_for '^brixOS: probing gpu$'
 wait_for '^root@brix:[^#]*# $'
-output | to_end grep -aq 'devices/gpu' && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
+output > "$work/now"
+grep -aq 'devices/gpu' "$work/now" && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
 type_line 'ls /devices/gpu0; echo gpu0 $?; ls /devices/null; echo null $?'
 wait_for '^null [0-9]*$'
 output | to_end grep -aq '^gpu0 [1-9][0-9]*$' || fail "/devices/gpu0 is there on a machine without the card"
@@ -128,7 +129,8 @@ type_line 'vkinfo; echo vkinfo $?'
 wait_for '^vkinfo [0-9]*$'
 output | to_end grep -aq '^vkinfo: no Vulkan device: this machine has no graphics card our driver serves (no /devices/gpu0) and no other driver$' || fail "vkinfo does not say that there is no Vulkan device"
 output | to_end grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1 without a device"
-output | to_end grep -aq '^GPU0:' && fail "vkinfo lists a device"
+output > "$work/now"
+grep -aq '^GPU0:' "$work/now" && fail "vkinfo lists a device"
 echo "ok   vkinfo runs on brixOS without the card: \"no Vulkan device\", status 1"
 
 # ---- 3. the calls ----

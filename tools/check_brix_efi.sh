@@ -120,7 +120,8 @@ mode_with 3840x1080
 output | to_end grep -aq "^brixOS: the loader set this mode, the nearest the firmware has to the one the image names; the firmware's was $default\$" || fail "the kernel does not say that the loader set the nearest mode"
 mode_with 1234x567
 [[ $got == "$default" ]] || fail "an image built for a mode the firmware lacks came up in $got, not the firmware's $default"
-output | to_end grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode where the firmware's stayed"
+output > "$work/now"
+grep -aq '^brixOS: the loader set this mode' "$work/now" && fail "the kernel says the loader set a mode where the firmware's stayed"
 echo "ok   the loader sets the display mode the image names when the firmware has it (1920x1080 instead of $default), the nearest below one it lacks, and leaves the firmware's otherwise; the kernel says which and lists the firmware's modes"
 
 # The monitor's EDID. A card's firmware has its monitor's EDID (the EDID

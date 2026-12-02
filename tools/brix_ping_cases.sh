@@ -127,7 +127,8 @@ ping_cases() {
     wait_for '^no answer from 10.0.2.9 (its hardware address is not known: nobody answered for it)$' 2
     wait_for '^--- 2 sent, 0 received, 100% lost$'
     wait_for '^nobody 1$'
-    if output | to_end grep -q '^no answer for seq='; then fail "a request whose neighbour nobody answered for got a bare \"no answer\""; fi
+    output > "$work/now"
+    if grep -q '^no answer for seq=' "$work/now"; then fail "a request whose neighbour nobody answered for got a bare \"no answer\""; fi
     went=$(echo_destinations)
     [[ $went == "10.0.2.2 10.0.2.3" ]] || fail "after a ping to an address nobody has the echo requests on the wire went to: $went"
     echo "ok   ping to an address nobody has: for each request, that nobody answered for its hardware address; all lost"
@@ -172,7 +173,8 @@ ping_cases() {
     wait_for '^PING localhost (127.0.0.1): 56 bytes of data$'
     wait_for '^--- 1 sent, 1 received, 0% lost$' 6
     wait_for '^itself 0$'
-    if output | to_end grep -q '(again)$'; then fail "the machine's reply to itself came twice"; fi
+    output > "$work/now"
+    if grep -q '(again)$' "$work/now"; then fail "the machine's reply to itself came twice"; fi
     went=$(echo_destinations)
     [[ $went == "10.0.2.2 10.0.2.3" ]] || fail "echo requests to the machine itself went onto the wire: $went"
     # A name (the hosts file's).
@@ -194,10 +196,12 @@ ping_cases() {
     wait_for '^64 bytes from 10.0.2.3: seq=3 time=[0-9.]* ms$'
     wait_for '^--- 3 sent, 3 received, 0% lost$' 2
     wait_for '^together 0$'
-    if output | to_end grep -q '(again)$'; then fail "one ping got the other's replies"; fi
+    output > "$work/now"
+    if grep -q '(again)$' "$work/now"; then fail "one ping got the other's replies"; fi
     type_line 'n=0; while [ $n -lt 40 ]; do ping -c 1 10.0.2.2 > /temporary/one || echo failed-at $n; n=$((n+1)); done; echo in-a-row $n'
     wait_for '^in-a-row 40$'
-    if output | to_end grep -q '^failed-at '; then fail "one of forty pings in a row was not answered"; fi
+    output > "$work/now"
+    if grep -q '^failed-at ' "$work/now"; then fail "one of forty pings in a row was not answered"; fi
     echo "ok   two pings at once get each its own replies; forty in a row are all answered"
     # Left running and ended with Ctrl+C: the summary still comes, and
     # the shell goes on. (A request sent in the moment of the Ctrl+C

@@ -338,7 +338,8 @@ printf 'DBUS_SYSTEM_BUS_ADDRESS=unix:path=/temporary/bus powerask poweroff\r' >&
 wait_for '^ipc: powerask may use login.power$'
 wait_for '^login: power off refused: :1\.[0-9]* is user 0, the seat is user 1000.s$'
 wait_for '^powerask: refused$'
-output | to_end grep -a -q '^impulse: poweroff$' && fail "a power off asked by a user who does not hold the seat reached the init"
+output > "$work/now"
+grep -a -q '^impulse: poweroff$' "$work/now" && fail "a power off asked by a user who does not hold the seat reached the init"
 echo "ok   a program of another user (root on the serial console) asks for a power off: sentinel refuses it, the init never hears of it"
 
 # The session menu: five rows, the last two Restart and Shut Down.
@@ -363,7 +364,8 @@ time.sleep(0.5)
 PY
 wait_pixels "the question of Restart after a double click on its row" blue "${menu_confirm_button[@]}" 1500
 sleep 2
-output | to_end grep -a -q '^impulse: reboot$' && fail "a double click on Restart restarted the machine: its second click answered the question"
+output > "$work/now"
+grep -a -q '^impulse: reboot$' "$work/now" && fail "a double click on Restart restarted the machine: its second click answered the question"
 (( $(pixels blue "${menu_confirm_button[@]}") > 1500 )) || fail "the question of Restart is gone after a double click on its row"
 echo "ok   a double click on Restart only asks: the question stays, nothing restarts"
 
@@ -371,8 +373,9 @@ echo "ok   a double click on Restart only asks: the question stays, nothing rest
 click "${menu_cancel[@]}"
 wait_pixels "the session menu's list after Cancel" light "${row_settings[@]}" 40
 (( $(pixels blue "${menu_confirm_button[@]}") < 200 )) || fail "the question is still there after Cancel"
-output | to_end grep -a -q '^impulse: \(reboot\|poweroff\)$' && fail "Cancel did not cancel: the init was asked to end the system"
-output | to_end grep -a -q 'login: session ended' && fail "Cancel did not cancel: the session ended"
+output > "$work/now"
+grep -a -q '^impulse: \(reboot\|poweroff\)$' "$work/now" && fail "Cancel did not cancel: the init was asked to end the system"
+grep -a -q 'login: session ended' "$work/now" && fail "Cancel did not cancel: the session ended"
 echo "ok   Cancel takes the question away: the list is back, the session goes on"
 
 # Log Out: asked first, then the session ends and the greeter is back.

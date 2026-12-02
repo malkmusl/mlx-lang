@@ -441,7 +441,8 @@ output | to_end grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-
 output | to_end grep -aq '^brixOS: display 1: 1920x1080 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, its monitor says 3840x1080, /devices/framebuffer1$' || fail "the second VGA's display is not in the nearest mode it has to its monitor's own (1920x1080), with its monitor's word"
 output | to_end grep -aq "^brixOS: display 1: the loader set this mode, the nearest the firmware has to the monitor's own; the firmware's was 1280x800\$" || fail "the kernel does not say whose mode the loader set on the further display"
 output | to_end grep -aq "^brixOS: display 1: its monitor's own mode is 3840x1080, which was not set\$" || fail "the kernel does not say the further display's monitor's own mode"
-output | to_end grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode on the Cirrus, which has none nearer to its monitor's than the firmware's"
+output > "$work/now"
+grep -aq '^brixOS: the loader set this mode' "$work/now" && fail "the kernel says the loader set a mode on the Cirrus, which has none nearer to its monitor's than the firmware's"
 wait_for '^root@brix:[^#]*# $'
 printf 'echo first\r' >&3
 wait_for '^first$'
@@ -456,7 +457,8 @@ start "$work/plain" -vga none -device VGA,id=video0 -device virtio-gpu-pci,id=vi
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
 output | to_end grep -aq '^brixOS: display 0: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer, the main display (the only one)$' || fail "with one adapter that has a framebuffer the kernel does not say one display, the only one"
-output | to_end grep -aq '^brixOS: display 1: ' && fail "an output without a framebuffer became a display"
+output > "$work/now"
+grep -aq '^brixOS: display 1: ' "$work/now" && fail "an output without a framebuffer became a display"
 output | to_end grep -aq '^brixOS: the firmware offers 3 graphics outputs: 1 display, 2 without pixels the kernel can use (passed over)$' || fail "the kernel does not say the outputs passed over (the console's own and the virtio adapter's, which only take blocks)"
 wait_for '^root@brix:[^#]*# $'
 printf 'echo first\r' >&3

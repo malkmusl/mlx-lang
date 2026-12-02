@@ -57,7 +57,8 @@ leaves_brixos_by_process_exit() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && tr '\0' '\n' < "$probe/probe" | to_end grep -qx 'getpid' && ! tr '\0' '\n' < "$probe/probe" | to_end grep -qx 'exit'; then
+        && tr '\0' '\n' < "$probe/probe" > "$probe/words" \
+        && grep -qx 'getpid' "$probe/words" && ! grep -qx 'exit' "$probe/words"; then
         ok=0
     fi
     rm -rf -- "$probe"

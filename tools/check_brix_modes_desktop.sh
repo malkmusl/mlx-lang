@@ -339,7 +339,8 @@ wait_for '^confirmed 0$'
 expect other-kept-1280x800 1280 800 '(( keep < 200 && bar > 20 ))'
 type_line 'cat /temporary/wayland-mlx.display; echo told'
 wait_for '^told$'
-output | to_end grep -aq '^pending = ' && fail "the compositor's file still says a mode waits to be kept after another program kept it"
+output > "$work/now"
+grep -aq '^pending = ' "$work/now" && fail "the compositor's file still says a mode waits to be kept after another program kept it"
 stop
 echo "ok   a mode asked for and kept by another program (root's display tool): the question goes once the kernel has nothing pending, and the file says so ($seen)"
 

@@ -24,10 +24,6 @@
 #
 #   tools/check_brix_net_igb.sh [compiler]
 set -euo pipefail
-# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
-# it the pipe read to its end: the writer is not killed by SIGPIPE, which
-# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
-to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -172,8 +168,9 @@ echo "ok   the device's message-signalled interrupt brings its frames"
 # the status was only read when a program asked.)
 # (How often ping has said "no answer" so far, with the cable in: its
 # cases above pinged an address nobody has. What is asked below is asked
-# of the lines after these.)
-no_answers=$(output | grep -c '^no answer ' || true)
+# of the lines after these. awk counts them: it reads to the end, says 0
+# when there is none, and a writer that fails ends the check.)
+no_answers=$(output | awk '/^no answer / { n++ } END { print n + 0 }')
 monitor "set_link n0 off"
 wait_for '^net0: the link is down$'
 type_line 'netcalls links'
@@ -193,7 +190,8 @@ wait_for '^unplugged 1$'
 type_line 'ping -c 1 10.0.2.9; echo unplugged-stranger $?'
 wait_for '^seq=1 could not be sent: the network link is down$' 2
 wait_for '^unplugged-stranger 1$'
-(( $(output | grep -c '^no answer ' || true) == no_answers )) || fail "with the cable pulled a request counted as sent: $(output | grep '^no answer ' | tail -n 1)"
+no_answers_now=$(output | awk '/^no answer / { n++ } END { print n + 0 }')
+(( no_answers_now == no_answers )) || fail "with the cable pulled a request counted as sent: $(output | grep '^no answer ' | tail -n 1)"
 # A connection, a datagram and an echo are refused at once as
 # unreachable (status 27), and wget says why.
 type_line 'netcalls nowhere 10.0.2.2'
@@ -277,7 +275,8 @@ type_line 'netcalls links'
 for expected in '^link net0: igb 52:54:00:12:34:56 no cable$' '^not configured (DHCP is asking)$' '^gateway none name server none$' '^done$'; do
     wait_for "$expected"
 done
-output | to_end grep -q '^brixOS: net0 is ' && fail "the kernel says an address with the cable out"
+output > "$work/now"
+grep -q '^brixOS: net0 is ' "$work/now" && fail "the kernel says an address with the cable out"
 monitor "set_link n0 on"
 wait_for '^brixOS: net0 is 10.0.2.15, gateway 10.0.2.2, name server 10.0.2.3 (DHCP)$'
 type_line 'netcalls links'
@@ -315,7 +314,8 @@ order=$(output | awk '/^net0: the link is up, 1000 Mbit\/s full duplex$/ && !lin
 type_line 'ping -c 1 10.0.2.2; echo first $?'
 wait_for '^--- 1 sent, 1 received, 0% lost$'
 wait_for '^first 0$'
-if output | to_end grep -q '^ping: the network link is down'; then fail "at the first prompt ping says that the network link is down"; fi
+output > "$work/now"
+if grep -q '^ping: the network link is down' "$work/now"; then fail "at the first prompt ping says that the network link is down"; fi
 type_line 'netcalls links'
 wait_for '^link net0: igb 52:54:00:12:34:56 up$'
 echo "ok   with a fixed address the boot has waited for the link (its log says the link up, before the address, and never down): a ping at the first prompt is answered, and does not say that the link is down"

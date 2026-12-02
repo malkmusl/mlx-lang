@@ -645,7 +645,8 @@ if [[ -n "${have_git:-}" ]]; then
 fi
 # Escape in the editor keeps its file; the map reads the saved files
 # again when it is shown.
-sed -n '/^codemap: commit done/,$p' "$work/demo.log" | to_end grep -q "^codemap: editor open" && fail "editor: Escape opened another file" "$work/demo.log"
+sed -n '/^codemap: commit done/,$p' "$work/demo.log" > "$work/demo.after-commit"
+grep -q "^codemap: editor open" "$work/demo.after-commit" && fail "editor: Escape opened another file" "$work/demo.log"
 sed -n '/^codemap: demo view map$/,$p' "$work/demo.log" | to_end grep -q "^codemap: read again$" || fail "map: the saved files were not read again" "$work/demo.log"
 echo "ok   map and editor: Escape stays in the file, the map follows the saved files"
 

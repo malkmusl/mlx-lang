@@ -389,7 +389,8 @@ wait_for '^greeter-log-end$'
 output | sed -n '/^greeter-log-begin$/,/^greeter-log-end$/p' | to_end grep -q '^kepler: started freestanding$' || fail "the greeter compositor's log was not read"
 if grep -a -F -q -e "$right" -e "$wrong" "$work/serial.txt"; then fail "a password reached a log"; fi
 # Nor as key codes: a compositor's log names no key it passed on.
-if output | to_end grep -q '^key [0-9]* -> '; then fail "a compositor's log has the keys that were typed"; fi
+output > "$work/now"
+if grep -q '^key [0-9]* -> ' "$work/now"; then fail "a compositor's log has the keys that were typed"; fi
 echo "ok   neither password is in the kernel's, the bus's, sentinel's, the greeter compositor's or the session compositor's log, as text or as key codes"
 
 # A clean power off.
