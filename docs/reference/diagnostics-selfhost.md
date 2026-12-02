@@ -309,6 +309,29 @@ layout builtin given what is no type says so instead of lowering to no
 value: `size_of_value.mlx`, `MLX-E5005` "this builtin takes a type, and
 its argument is none that could be resolved".
 
+### The second round of checks
+
+What the second round of checks on the array-length fix found refused in
+silence, taken for something else or not said where it is
+(`tests/531_comptime_values_exact_runtime.mlx` runs the valid forms):
+
+| Program | What | Message |
+| --- | --- | --- |
+| `defer_scope.mlx`, `defer_unknown.mlx` | a constant declared in a defer's block, named after the block | `MLX-E4001` "expected `*[64]u8`, found `*[2]u8`" (the module's L); `MLX-E3001` "unknown name `L`" (sema took the block's L, the code generator the module's) |
+| `comptime_argument_range.mlx`, `type_argument_range.mlx` | 300 given for `comptime N: u8`, of a function and of a generic type | `MLX-E4001`, "the value of this expression does not fit in `u8` (0 to 255)", at the argument (a [44]u8 while N read 300) |
+| `enum_length.mlx`, `optional_length.mlx`, `generic_bool_length.mlx` | an enum's value in a length and in arithmetic, an optional constant, a bool in a generic body | `MLX-E4001`, "this is a value of `Kind`, which is no integer (`@intFromEnum` gives its number)", "the length of an array is an integer, and this is a value of `?usize`", "... a `bool`" |
+| `generic_compile_error.mlx` | a `@compileError` reached in a generic function's instance | `MLX-E5003` with its text (the build went on) |
+| `generic_cast_unknown.mlx`, `generic_literal_unknown.mlx`, `generic_name_unknown.mlx` | `@intCast(Missing, v)`, `[2]Missing{ 1, 2 }`, `value + UNKNOWN` in a generic body | `MLX-E3001`, "unknown name `Missing`" (a cast to no type, no array, an unresolved backend symbol of no place) |
+| `generic_field_unknown.mlx` | `value.*.nope = 99` in a generic body | `MLX-E4001`, "`P` has no field `nope`" (the store was dropped; a read gave a register's leftover) |
+| `offsetof_field.mlx`, `offsetof_name.mlx`, `fieldname_index.mlx`, `tagof_struct.mlx` | a missing field, a `var` as the name, an index past the fields, `@tagOf` of a struct | `MLX-E5005`, "`Header` has no field `fourth`"; `MLX-E5001` with the help line; `MLX-E5005`, "`Pair` has 2 fields, and none at index 5"; `MLX-E4001`, "@tagOf takes a tagged union or an enum, and this is `Pair`" (no value, or MLX-E5005 with words that did not fit) |
+| `literal_range.mlx` | `[18446744073709551629]u8` | `MLX-E4001`, "this integer is larger than the compiler holds (at most 18446744073709551615)", for any literal of 2^64 or more (it was taken modulo 2^64: an array of 13) |
+| `mixed_length.mlx` | `[A + B]u8` with a u8 and a u16 | `MLX-E4001`, "`u8` and `u16` do not mix", as at run time |
+| `cast_range.mlx` | `var b: u8 = @intCast(u8, K)` with K 300 | `MLX-E4002` (`IntegerOutOfRange`), "this @intCast's operand, known at compile time, does not fit in `u8` (0 to 255)" (b held 44); `tests/19_cast_out_of_range.mlx` gets the code it asks for |
+| `quota_variable.mlx` | `@setEvalBranchQuota(q)` of a `var` | `MLX-E5001`, "the quota @setEvalBranchQuota sets must be an integer known at compile time" |
+| `generic_dead_code.mlx` | a length of a run-time parameter after a `return` in a generic body | `MLX-E5001` with the help line (what follows a written return was not generated, and not checked) |
+| `wide_length.mlx` | `~A >> 64` of a u128 as a length | `MLX-E5001`, help "`C` is wider than the compiler works out at compile time" (a length of 0) |
+| `generic_alignment.mlx` | `*align(A) u64` with A 3, a comptime parameter | `MLX-E7002` (a planted bug passed the suite) |
+
 ## `MLX-E4001` (`TypeMismatch`): failures that said nothing of their own
 
 A module-level declaration that did not resolve was said only as

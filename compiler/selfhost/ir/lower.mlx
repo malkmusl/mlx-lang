@@ -72,6 +72,9 @@ const GenericArgument = struct {
     valueTypeId: usize
     comptimeTag: u8
     comptimeInteger: isize
+    // Whether comptimeInteger holds the bits of a comptime_int of 2^63 or
+    // more (value.WIDE), not a negative number.
+    comptimeWide: bool
 }
 
 const GenericInstance = struct {
@@ -183,6 +186,9 @@ pub const Failure = enum(u8) {
     array_length_unknown,
     // An array's length that is known and negative (MLX-E4001).
     array_length_negative,
+    // An array's length that is known and no integer: a bool, a type, an
+    // enum's value (MLX-E4001; firstFailureValue holds it).
+    array_length_not_integer,
     // A layout or reflection builtin (`@sizeOf`, `@offsetOf`, ...) whose
     // argument is no type that could be resolved (MLX-E5005).
     builtin_value_unknown,
@@ -221,7 +227,29 @@ pub const Failure = enum(u8) {
     alignment_unknown,
     alignment_power,
     sentinel_unknown,
-    array_sentinel
+    array_sentinel,
+    // A @compileError reached where the code is generated (in a generic
+    // function's body, which sema does not read): MLX-E5003 with its text
+    // (firstDetail).
+    compile_error,
+    // A name nothing declares (MLX-E3001, firstDetail is the name), in a
+    // body sema did not read: it ended as a backend symbol of no place.
+    name_unknown,
+    // A field the type does not have (MLX-E4001; firstDetail is the name,
+    // firstFailureValue.typeId the type): a read of it was no value, a
+    // store to it was dropped.
+    field_unknown,
+    // A reflection builtin's field name the type does not have, or an
+    // index past its fields (MLX-E5005; firstDetail, the type, and the
+    // index in firstFailureValue.integer for an index).
+    reflection_field,
+    reflection_index,
+    // A builtin given a value of a type it does not take (`@tagOf` of a
+    // struct; MLX-E4001; the type in firstFailureValue.typeId).
+    builtin_operand,
+    // `@setEvalBranchQuota(N)` with an N not known at compile time
+    // (MLX-E5001).
+    quota_unknown
 }
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
@@ -231,6 +259,9 @@ const CONSTANT_FAULT: u8 = 255
 pub const BINDING_RUNTIME: u8 = 0
 pub const BINDING_VAR: u8 = 1
 pub const BINDING_CONSTANT: u8 = 2
+// A constant whose value is of an integer type wider than 64 bits and
+// outside what the compiler holds (Reason.wide).
+pub const BINDING_WIDE: u8 = 3
 
 pub const LirBuilder = struct {
     lir: *lir.Lir
@@ -318,6 +349,11 @@ pub const LirBuilder = struct {
     firstHelpOffset: usize
     firstHelpLength: usize
     firstHelpKind: u8
+    // What the first failure's words name, in its module's source: a
+    // @compileError's text, an unknown name, a field's name (length 0:
+    // nothing).
+    firstDetailOffset: usize
+    firstDetailLength: usize
     // How often lowerComptimeValue took a value from a plain local of the
     // function so far: a `const` local's integer (Binding.constantKnown),
     // a member of a module a local is bound to. What has to be known at
@@ -454,6 +490,8 @@ pub fn init(
             .firstHelpOffset = 0,
             .firstHelpLength = 0,
             .firstHelpKind = 0,
+            .firstDetailOffset = 0,
+            .firstDetailLength = 0,
             .plainLocalReads = 0,
             .inlinedCallCount = 0,
             .membershipTestCount = 0,
@@ -1559,7 +1597,7 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
     const receiver = implicitMethodReceiver(builder, call.lhs, referencedSymbolIndex(builder, call.lhs))
     const implicit_count: usize = if receiver != ast.NONE { 1 } else { 0 }
     if receiver != ast.NONE {
-        var receiver_argument = GenericArgument.{ .typeId = expressionType(builder, receiver), .valueTypeId = 0, .comptimeTag = 0, .comptimeInteger = 0 }
+        var receiver_argument = GenericArgument.{ .typeId = expressionType(builder, receiver), .valueTypeId = 0, .comptimeTag = 0, .comptimeInteger = 0, .comptimeWide = false }
         appendGenericArgument(builder, &receiver_argument)
         argument_count = 1
         if target_parameter != ast.NONE {
@@ -1581,6 +1619,7 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
             .valueTypeId = resolveTypeNode(builder, argument_node),
             .comptimeTag = 0,
             .comptimeInteger = 0,
+            .comptimeWide = false,
         }
         if argument_ast.tag == ast.Tag.identifier || argument_ast.tag == ast.Tag.named_type {
             const binding = findBindingRecord(builder, tokenPointer(builder, argument_ast.mainToken), tokenLength(builder, argument_ast.mainToken))
@@ -1602,6 +1641,7 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
             if comptime_module.isValid(value) {
                 argument.comptimeTag = @intCast(u8, @intFromEnum(value.kind))
                 argument.comptimeInteger = value.integer
+                argument.comptimeWide = value.kind == comptime_value.Kind.integer && value.typeId == comptime_value.WIDE
                 if value.kind == comptime_value.Kind.type_value { argument.valueTypeId = value.typeId }
             }
             // A comptime parameter's argument must be known at compile
@@ -1687,12 +1727,26 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
     }
     var parameter = declaration.lhs
     var parameter_index: usize = 0
+    // (The first comptime argument whose value its parameter's type does
+    // not hold: `comptime N: u8` given 300 or -1 had a length of 44 or
+    // 255 in the body while N read 300 or -1.)
+    var misfit_index: usize = lir.NONE
+    var misfit_value = comptime_value.invalid()
     while parameter != ast.NONE && parameter_index < argument_count {
         const parameter_node = ast_store.Store.get(nodes, parameter)
         var parameter_type = genericArgumentAt(builder, arguments_start + parameter_index).*.typeId
         if parameter_node.lhs != ast.NONE {
             const resolved = resolveTypeNode(builder, parameter_node.lhs)
             if resolved != 0 { parameter_type = resolved }
+        }
+        const argument = genericArgumentAt(builder, arguments_start + parameter_index)
+        if parameter_node.extra & 1 != 0 && argument.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) && misfit_index == lir.NONE {
+            const given = comptime_module.typedInteger(argument.*.comptimeInteger, if argument.*.comptimeWide { comptime_value.WIDE } else { comptime_module.valueTypeOf(builder.*.typeStore, argument.*.typeId) })
+            const held = comptime_module.coerce(builder.*.typeStore, given, parameter_type)
+            if comptime_module.isError(held) {
+                misfit_index = parameter_index
+                misfit_value = held
+            }
         }
         types_store.Store.setExtra(builder.*.typeStore, parameter_start + parameter_index, parameter_type)
         parameter = parameter_node.next
@@ -1714,6 +1768,19 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
     builder.*.scopeOverride = saved_scope
     builder.*.currentMethodOwner = saved_owner
     const restored_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, saved_salt)
+    if misfit_index != lir.NONE {
+        // Said at the argument, in the caller's module: "the value of this
+        // expression does not fit in `u8` (0 to 255)".
+        switchToModule(builder, caller_module)
+        var at = call.rhs
+        var skipped = implicit_count
+        while at != ast.NONE && skipped < misfit_index {
+            at = ast_store.Store.get(caller_nodes, at).next
+            skipped += 1
+        }
+        recordFailureWith(builder, if at != ast.NONE { firstTokenOf(builder, at) } else { call.mainToken }, Failure.comptime_fault, misfit_value)
+        return lir.NONE
+    }
     const function_type = types_store.Store.function(builder.*.typeStore, return_type, parameter_start, argument_count)
     const instance_id = builder.*.genericInstances.*.length
     const symbol_id = lir.addGenericModuleSymbol(builder.*.lir, target_module, symbol.*.namePointer, symbol.*.nameLength, instance_id)
@@ -1838,6 +1905,7 @@ pub fn firstUnsupportedModuleId(builder: *LirBuilder) -> usize { return builder.
 pub fn firstFailure(builder: *LirBuilder) -> Failure { return builder.*.firstUnsupportedReason }
 pub fn firstFailureValue(builder: *LirBuilder) -> comptime_value.Value { return builder.*.firstFailureValue }
 pub fn firstHelp(builder: *LirBuilder) -> (usize, usize, u8) { return -> (builder.*.firstHelpOffset, builder.*.firstHelpLength, builder.*.firstHelpKind) }
+pub fn firstDetail(builder: *LirBuilder) -> (usize, usize) { return -> (builder.*.firstDetailOffset, builder.*.firstDetailLength) }
 
 pub fn inlinedCallCount(builder: *LirBuilder) -> usize { return builder.*.inlinedCallCount }
 pub fn membershipTestCount(builder: *LirBuilder) -> usize { return builder.*.membershipTestCount }
@@ -2306,8 +2374,21 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
             const container = resolveTypeNode(builder, node.lhs)
             if container == 0 { return 0 }
             const field_type = reflectionValue(builder, kind, container, ast_store.Store.get(getNodes(builder), node.lhs).next)
-            if field_type.kind != comptime_value.Kind.type_value { return 0 }
+            if field_type.kind != comptime_value.Kind.type_value {
+                // (A name or index it has no field of, or one not known:
+                // said here, not as a length or a type of no words.)
+                const said = recordReflectionFault(builder, kind, node.mainToken, container, ast_store.Store.get(getNodes(builder), node.lhs).next)
+                return 0
+            }
             return field_type.typeId
+        }
+        // `@Vector(N, T)`: N lanes of T, N known at compile time (a
+        // function's constant too).
+        if kind == builtins.Kind.Vector && node.rhs == 2 && node.lhs != ast.NONE {
+            const lanes = comptime_module.lengthOf(builder.*.typeStore, lowerComptimeValue(builder, node.lhs))
+            const lane_type = resolveTypeNode(builder, ast_store.Store.get(getNodes(builder), node.lhs).next)
+            if !lanes.0 || lane_type == 0 { return 0 }
+            return types_store.Store.vectorType(builder.*.typeStore, lane_type, lanes.1)
         }
     }
     // A type written over names bound here (`[*]T`, `?*T`, `[]const T`,
@@ -2376,9 +2457,19 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
             recordFailureWith(builder, at, Failure.comptime_fault, length)
             return 0
         }
-        if length.kind != comptime_value.Kind.integer {
+        if !comptime_module.isValid(length) {
+            // (One wider than the compiler works out is said as that.)
+            if length.reason == comptime_value.Reason.wide {
+                recordFailureWith(builder, at, Failure.comptime_fault, length)
+                return 0
+            }
             recordFailure(builder, at, Failure.array_length_unknown)
             recordUnknownName(builder, node.lhs)
+            return 0
+        }
+        // (A bool, a type, an enum's value: known, and no integer.)
+        if !comptime_module.isInteger(builder.*.typeStore, length) {
+            recordFailureWith(builder, at, Failure.array_length_not_integer, length)
             return 0
         }
         const counted = comptime_module.lengthOf(builder.*.typeStore, length)
@@ -2574,7 +2665,7 @@ fn instantiateTypeCall(builder: *LirBuilder, node_index: usize) -> usize {
         } else {
             const known = lowerComptimeValue(builder, argument)
             if known.kind == comptime_value.Kind.integer || known.kind == comptime_value.Kind.boolean {
-                arguments[count] = types_store.InstanceArgument.{ .kind = @intCast(u8, @intFromEnum(known.kind)), .typeId = 0, .integer = known.integer }
+                arguments[count] = types_store.InstanceArgument.{ .kind = @intCast(u8, @intFromEnum(known.kind)), .typeId = comptime_module.argumentTypeOf(builder.*.typeStore, known), .integer = known.integer }
             } else if known.kind == comptime_value.Kind.type_value && known.typeId != 0 {
                 arguments[count] = types_store.InstanceArgument.{ .kind = @intCast(u8, @intFromEnum(comptime_value.Kind.type_value)), .typeId = known.typeId, .integer = 0 }
             } else {
@@ -2862,7 +2953,7 @@ fn genericArgumentForParameter(builder: *LirBuilder, parameter_index: usize, typ
             return genericArgumentAt(builder, instance.*.argumentsStart + parameter_index).*
         }
     }
-    return GenericArgument.{ .typeId = type_id, .valueTypeId = 0, .comptimeTag = 0, .comptimeInteger = 0 }
+    return GenericArgument.{ .typeId = type_id, .valueTypeId = 0, .comptimeTag = 0, .comptimeInteger = 0, .comptimeWide = false }
 }
 
 fn emitParameterStorage(builder: *LirBuilder, parameter_node: usize, parameter: ast.Node, type_id: usize) -> void {
@@ -3165,6 +3256,9 @@ fn lowerIntLiteral(builder: *LirBuilder, main_token: usize) -> usize {
             getTokens(builder).*,
             main_token,
         )
+        // (A literal of 2^63 or more is no negative number: an i128 given
+        // 0xFFFFFFFFFFFFFFFF holds 2^64 - 1, its high word 0.)
+        if value >= 0x8000000000000000 { return lir.addInst(builder.*.lir, lir.constI(types_store.Store.integer(builder.*.typeStore, false, 64), value)) }
         return lir.addInst(builder.*.lir, lir.constI(lir.NONE, value))
     }
 }
@@ -3479,7 +3573,11 @@ fn lowerAggregateLiteral(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
     const type_id = aggregateTypeFromPrefix(builder, node.lhs)
-    if type_id == 0 { return lir.NONE }
+    if type_id == 0 {
+        // (`Missing.{ .a = 1 }` in a body sema did not read.)
+        if isUncheckedBody(builder) && node.lhs != ast.NONE { recordUnresolvedType(builder, node.lhs) }
+        return lir.NONE
+    }
     var allocation_size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
     if allocation_size < 8 { allocation_size = 8 }
     var allocation = lir.initInst(lir.Opcode.alloca, type_id)
@@ -3573,6 +3671,12 @@ fn lowerArrayLiteral(builder: *LirBuilder, node_index: usize) -> usize {
     const array_type = expressionType(builder, node_index)
     var element_type = resolveTypeNode(builder, node.endToken)
     if element_type == 0 && array_type != 0 { element_type = types_store.Store.get(builder.*.typeStore, array_type).*.lhs }
+    // (`[2]Missing{ 1, 2 }` in a body sema did not read: no array of no
+    // element type.)
+    if element_type == 0 && node.endToken != ast.NONE && isUncheckedBody(builder) {
+        recordUnresolvedType(builder, node.endToken)
+        return lir.NONE
+    }
     var stride = types_store.Store.sizeOf(builder.*.typeStore, element_type)
     if stride == 0 { stride = 1 }
     var allocation = lir.initInst(lir.Opcode.alloca, array_type)
@@ -3725,20 +3829,68 @@ fn reflectionValue(builder: *LirBuilder, kind: builtins.Kind, reflected_type: us
 fn fieldOffsetFor(builder: *LirBuilder, type_node: usize, aggregate_type: usize) -> usize {
     const first = ast_store.Store.get(getNodes(builder), type_node)
     if first.next == ast.NONE { return lir.NONE }
-    const name_node = ast_store.Store.get(getNodes(builder), first.next)
-    if name_node.tag != ast.Tag.string_literal { return lir.NONE }
-    const length = tokenLength(builder, name_node.mainToken)
-    if length < 2 { return lir.NONE }
-    var name: [*]const u8 = undefined
-    unsafe { name = @ptrFromInt([*]const u8, @intFromPtr(tokenPointer(builder, name_node.mainToken)) + 1) }
+    // (A string literal, or a `const` local that is one: `@offsetOf(T,
+    // which)` with `const which = "third"`, as sema evaluates it.)
+    const name = comptimeName(builder, first.next)
+    if !name.0 { return lir.NONE }
     const aggregate = types_store.Store.get(builder.*.typeStore, aggregate_type)
     var index: usize = 0
     while index < aggregate.*.extraLength {
         const field = types_store.Store.fieldAt(builder.*.typeStore, aggregate.*.extraStart + index)
-        if field.*.nameLength == length - 2 && mem.eql(field.*.namePointer, name, length - 2) { return field.*.offset }
+        if field.*.nameLength == name.2 && mem.eql(field.*.namePointer, name.1, name.2) { return field.*.offset }
         index += 1
     }
     return lir.NONE
+}
+
+// The token that holds the name a reflection builtin was given (the
+// string literal itself, or the one a `const` local holds), for words
+// that name it.
+fn nameToken(builder: *LirBuilder, node_index: usize) -> usize {
+    if node_index == ast.NONE { return ast.NONE }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag == ast.Tag.identifier {
+        const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
+        if @intFromPtr(binding) != 0 && binding.*.stringNode != ast.NONE { return ast_store.Store.get(getNodes(builder), binding.*.stringNode).mainToken }
+    }
+    return node.mainToken
+}
+
+// Why a reflection builtin over the type `reflected_type` with the
+// selector at `selector_node` (a field's name or index) has no value,
+// said there: a selector not known at compile time (MLX-E5001), a name
+// the type has no field of, an index past its fields (MLX-E5005), a type
+// that has no fields (MLX-E4001). Whether one was said.
+fn recordReflectionFault(builder: *LirBuilder, kind: builtins.Kind, at: usize, reflected_type: usize, selector_node: usize) -> bool {
+    if reflected_type == 0 || selector_node == ast.NONE { return false }
+    const reflected = types_store.Store.get(builder.*.typeStore, reflected_type)
+    const fielded = reflected.*.kind == types_store.Kind.struct_type || reflected.*.kind == types_store.Kind.union_type || reflected.*.kind == types_store.Kind.tuple || (reflected.*.kind == types_store.Kind.enum_type && kind == builtins.Kind.fieldName)
+    if !fielded {
+        recordFailureDetail(builder, at, Failure.builtin_operand, ast.NONE, reflected_type, @intCast(isize, @intFromEnum(kind)))
+        return true
+    }
+    const name = comptimeName(builder, selector_node)
+    if name.0 {
+        if fieldMetadataByName(builder, reflected_type, name.1, name.2).found { return false }
+        recordFailureDetail(builder, firstTokenOf(builder, selector_node), Failure.reflection_field, nameToken(builder, selector_node), reflected_type, 0)
+        return true
+    }
+    const index = lowerComptimeValue(builder, selector_node)
+    if comptime_module.isError(index) {
+        recordFailureWith(builder, firstTokenOf(builder, selector_node), Failure.comptime_fault, index)
+        return true
+    }
+    const counted = comptime_module.lengthOf(builder.*.typeStore, index)
+    if !counted.0 {
+        recordFailure(builder, firstTokenOf(builder, selector_node), Failure.reflection_name_unknown)
+        recordUnknownName(builder, selector_node)
+        return true
+    }
+    if counted.1 >= reflected.*.extraLength {
+        recordFailureDetail(builder, firstTokenOf(builder, selector_node), Failure.reflection_index, ast.NONE, reflected_type, @bitCast(isize, counted.1))
+        return true
+    }
+    return false
 }
 
 // What a name bound in the function is known to be at compile time: a
@@ -3748,7 +3900,8 @@ fn fieldOffsetFor(builder: *LirBuilder, type_node: usize, aggregate_type: usize)
 fn bindingComptimeValue(builder: *LirBuilder, binding: *Binding) -> comptime_value.Value {
     // (An integer has the binding's integer type: a comptime parameter's
     // `u8`, a constant's.)
-    if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_module.typedInteger(binding.*.comptimeInteger, comptime_module.integerTypeOf(builder.*.typeStore, binding.*.typeId)) }
+    // (An enum's comptime parameter has an enum's value, no integer.)
+    if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_module.typedInteger(binding.*.comptimeInteger, comptime_module.valueTypeOf(builder.*.typeStore, binding.*.typeId)) }
     if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)) { return comptime_value.boolean(binding.*.comptimeInteger != 0) }
     if binding.*.valueTypeId != 0 { return comptime_value.typeValue(binding.*.valueTypeId) }
     if binding.*.constantKnown {
@@ -3821,6 +3974,25 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
         const base_node = ast_store.Store.get(getNodes(builder), node.lhs)
         const field_pointer = tokenPointer(builder, node.mainToken)
         const field_length = tokenLength(builder, node.mainToken)
+        // An array's length is its type's (a function's `const T = [3]u8{
+        // ... }`: `T.length`), as sema evaluates it. (Through a name bound
+        // here it counts as a plain local's read: an unmarked `if` on it
+        // stays the test it was.)
+        var is_length = false
+        unsafe { is_length = field_length == 6 && mem.eql(field_pointer, @ptrCast([*]const u8, "length"), 6) }
+        if is_length && base_node.tag == ast.Tag.identifier {
+            const length_binding = findBindingRecord(builder, tokenPointer(builder, base_node.mainToken), tokenLength(builder, base_node.mainToken))
+            // (A `const` string: its literal's bytes.)
+            if @intFromPtr(length_binding) != 0 && length_binding.*.stringNode != ast.NONE {
+                builder.*.plainLocalReads += 1
+                const literal_token = ast_store.Store.get(getNodes(builder), length_binding.*.stringNode).mainToken
+                return comptime_module.typedInteger(@intCast(isize, comptime_module.stringLength(tokenPointer(builder, literal_token), tokenLength(builder, literal_token))), types_store.Store.sizeInteger(builder.*.typeStore, false))
+            }
+            if @intFromPtr(length_binding) != 0 && length_binding.*.typeId != 0 && length_binding.*.valueTypeId == 0 && types_store.Store.get(builder.*.typeStore, length_binding.*.typeId).*.kind == types_store.Kind.array {
+                builder.*.plainLocalReads += 1
+                return comptime_module.typedInteger(@intCast(isize, types_store.Store.get(builder.*.typeStore, length_binding.*.typeId).*.bits), types_store.Store.sizeInteger(builder.*.typeStore, false))
+            }
+        }
         if base_node.tag == ast.Tag.identifier || base_node.tag == ast.Tag.named_type {
             const base_pointer = tokenPointer(builder, base_node.mainToken)
             const base_length = tokenLength(builder, base_node.mainToken)
@@ -3867,14 +4039,14 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
         if kind == builtins.Kind.intFromEnum && node.rhs == 1 {
             const operand = lowerComptimeValue(builder, node.lhs)
             if operand.kind != comptime_value.Kind.integer { return operand }
-            return comptime_module.typedInteger(operand.integer, 0)
+            return comptime_module.numberOf(builder.*.typeStore, operand)
         }
         if kind == builtins.Kind.intCast && node.rhs == 2 {
             const target = resolveTypeNode(builder, node.lhs)
             if comptime_module.integerTypeOf(builder.*.typeStore, target) == 0 { return comptime_value.invalid() }
             const operand = lowerComptimeValue(builder, ast_store.Store.get(getNodes(builder), node.lhs).next)
             if operand.kind != comptime_value.Kind.integer { return operand }
-            return comptime_module.coerce(builder.*.typeStore, operand, target)
+            return comptime_module.castInteger(builder.*.typeStore, operand, target)
         }
         const reflected_type = if node.lhs != ast.NONE { resolveTypeNode(builder, node.lhs) } else { 0 }
         if reflected_type != 0 && (kind == builtins.Kind.hasField || kind == builtins.Kind.hasDecl || kind == builtins.Kind.fieldType) && node.rhs == 2 {
@@ -4199,6 +4371,74 @@ fn unknownName(builder: *LirBuilder, node_index: usize, depth: usize) -> usize {
     return ast.NONE
 }
 
+// The same with what its words name (`detail_token`: a name, a
+// @compileError's text) and a type they name.
+fn recordFailureDetail(builder: *LirBuilder, token_index: usize, reason: Failure, detail_token: usize, type_id: usize, integer: isize) -> void {
+    const first = builder.*.unsupportedLoweringCount == 0
+    var value = comptime_value.invalid()
+    value.typeId = type_id
+    value.integer = integer
+    recordFailureWith(builder, token_index, reason, value)
+    if first && detail_token != ast.NONE {
+        builder.*.firstDetailOffset = tokenStart(builder, detail_token)
+        builder.*.firstDetailLength = tokenLength(builder, detail_token)
+    }
+}
+
+// Whether the body being lowered is one sema did not read: a generic
+// function's instance, a method of a generic type's instance. What sema
+// refuses elsewhere is found here first.
+fn isUncheckedBody(builder: *LirBuilder) -> bool {
+    return builder.*.currentGenericInstance != lir.NONE || builder.*.scopeOverride != 0
+}
+
+// Whether a name is declared where it is used: bound in the function, a
+// member of the aggregate whose method this is, in the module's scope,
+// a primitive type, `Self` in a method.
+fn nameDeclared(builder: *LirBuilder, token_index: usize) -> bool {
+    const pointer = tokenPointer(builder, token_index)
+    const length = tokenLength(builder, token_index)
+    if @intFromPtr(findBindingRecord(builder, pointer, length)) != 0 { return true }
+    if ownerMemberIndex(builder, pointer, length) != lir.NONE { return true }
+    var is_self = false
+    unsafe { is_self = length == 4 && mem.eql(pointer, @ptrCast([*]const u8, "Self"), 4) }
+    if is_self { return true }
+    unsafe {
+        if type_resolve.resolveName(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, token_index, builder.*.typeStore) != 0 { return true }
+    }
+    if !hasScope(builder) { return true }
+    var found = false
+    unsafe { found = scope_module.Scope.lookup(currentScope(builder), pointer, length).0 }
+    return found
+}
+
+// The first name in the written type at `node_index` that nothing
+// declares (`Missing` in `[2]Missing`, `*Missing`), else ast.NONE.
+fn undeclaredTypeName(builder: *LirBuilder, node_index: usize, depth: usize) -> usize {
+    if node_index == ast.NONE || depth > 32 { return ast.NONE }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.named_type {
+        if nameDeclared(builder, node.mainToken) { return ast.NONE }
+        return node.mainToken
+    }
+    if node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type || node.tag == ast.Tag.slice_type || node.tag == ast.Tag.optional_type || node.tag == ast.Tag.nocopy_type { return undeclaredTypeName(builder, node.lhs, depth + 1) }
+    if node.tag == ast.Tag.array_type { return undeclaredTypeName(builder, node.rhs, depth + 1) }
+    if node.tag == ast.Tag.field_expression { return undeclaredTypeName(builder, node.lhs, depth + 1) }
+    return ast.NONE
+}
+
+// A written type that did not resolve, in a body sema did not read: said
+// as the name in it nothing declares (MLX-E3001), else as a type that
+// could not be resolved.
+fn recordUnresolvedType(builder: *LirBuilder, type_node: usize) -> void {
+    const undeclared = undeclaredTypeName(builder, type_node, 0)
+    if undeclared != ast.NONE {
+        recordFailureDetail(builder, undeclared, Failure.name_unknown, undeclared, 0, 0)
+        return
+    }
+    recordFailure(builder, firstTokenOf(builder, type_node), Failure.type_unresolved)
+}
+
 // The same with the failed value of a comptime_fault.
 fn recordFailureWith(builder: *LirBuilder, token_index: usize, reason: Failure, value: comptime_value.Value) -> void {
     if builder.*.unsupportedLoweringCount == 0 {
@@ -4214,6 +4454,53 @@ fn recordFailureWith(builder: *LirBuilder, token_index: usize, reason: Failure, 
 fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
     const node = ast_store.Store.get(getNodes(builder), node_index)
     const kind = builtins.lookup(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, node.mainToken)
+    // A @compileError the code is generated for is one analysis reaches
+    // (spec comptime.xml ComptimeCondition): it stops the build with its
+    // text. (Sema says it in the bodies it reads; a generic function's is
+    // first read here, and a branch a comptime condition did not take is
+    // not generated.)
+    if kind == builtins.Kind.compileError {
+        var detail = node.mainToken
+        if node.lhs != ast.NONE && ast_store.Store.get(getNodes(builder), node.lhs).tag == ast.Tag.string_literal { detail = ast_store.Store.get(getNodes(builder), node.lhs).mainToken }
+        recordFailureDetail(builder, node.mainToken, Failure.compile_error, detail, 0, 0)
+        return lir.NONE
+    }
+    // A cast to a type that does not resolve, in a body sema did not
+    // read, is no cast to "no type".
+    if isUncheckedBody(builder) && node.lhs != ast.NONE && (kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt || kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.enumFromInt || kind == builtins.Kind.floatCast || kind == builtins.Kind.floatFromInt || kind == builtins.Kind.intFromFloat || kind == builtins.Kind.alignCast) && node.rhs == 2 {
+        if resolveTypeNode(builder, node.lhs) == 0 {
+            recordUnresolvedType(builder, node.lhs)
+            return lir.NONE
+        }
+    }
+    // An `@intCast` whose operand is known at compile time and does not
+    // fit its type is a compile error (MLX-E4002, spec operators.xml
+    // ComptimeAndSafety: a statically known violation), in a `var`'s
+    // initializer and a return too: it kept the low bits. (In a generic
+    // body, one known only through a plain local is left to run time, as
+    // a constant's fault is: the code after `if bits >= 64 { return ... }`
+    // is generated for a 64-bit T too, and never run there. Sema reads
+    // every branch of the bodies it reads, and so does this.)
+    if kind == builtins.Kind.intCast && node.rhs == 2 {
+        const plain_reads = builder.*.plainLocalReads
+        const known = lowerComptimeValue(builder, node_index)
+        if known.kind == comptime_value.Kind.invalid && known.reason == comptime_value.Reason.cast_range && (!isUncheckedBody(builder) || builder.*.plainLocalReads == plain_reads) {
+            recordFailureWith(builder, firstTokenOf(builder, ast_store.Store.get(getNodes(builder), node.lhs).next), Failure.comptime_fault, known)
+            return lir.NONE
+        }
+    }
+    // A quota is known at compile time (sema says so in the bodies it
+    // reads, and raises the evaluator's; here there is no code for it).
+    if kind == builtins.Kind.setEvalBranchQuota && node.lhs != ast.NONE {
+        const quota = lowerComptimeValue(builder, node.lhs)
+        if comptime_module.isError(quota) {
+            recordFailureWith(builder, firstTokenOf(builder, node.lhs), Failure.comptime_fault, quota)
+        } else if !comptime_module.lengthOf(builder.*.typeStore, quota).0 {
+            recordFailure(builder, firstTokenOf(builder, node.lhs), Failure.quota_unknown)
+            recordUnknownName(builder, node.lhs)
+        }
+        return lir.NONE
+    }
     if isUnsupportedRuntimeBuiltin(kind) {
         recordUnsupportedBuiltin(builder, node.mainToken)
         return lir.NONE
@@ -4235,8 +4522,15 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         const value = lowerComptimeValue(builder, node_index)
         // (A size, an offset or a predicate nobody could work out is no
         // value: what would read it must not go on with whatever a
-        // register held.)
+        // register held. A type that resolves with a field it does not
+        // have, or a name not known, is said as that.)
         if !comptime_module.isValid(value) {
+            const reflected_type = if node.lhs != ast.NONE { resolveTypeNode(builder, node.lhs) } else { 0 }
+            if kind == builtins.Kind.offsetOf && reflected_type != 0 && recordReflectionFault(builder, kind, node.mainToken, reflected_type, ast_store.Store.get(getNodes(builder), node.lhs).next) { return lir.NONE }
+            if reflected_type == 0 && node.lhs != ast.NONE && undeclaredTypeName(builder, node.lhs, 0) != ast.NONE {
+                recordUnresolvedType(builder, node.lhs)
+                return lir.NONE
+            }
             recordFailure(builder, node.mainToken, Failure.builtin_value_unknown)
             return lir.NONE
         }
@@ -4262,10 +4556,22 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         const reflected_type = resolveTypeNode(builder, node.lhs)
         const selector_node = ast_store.Store.get(getNodes(builder), node.lhs).next
         const selector = lowerComptimeValue(builder, selector_node)
-        if reflected_type == 0 || !comptime_module.isValid(selector) || selector.integer < 0 { return lir.NONE }
+        // (Each way it has no value is said, never a string of nothing.)
+        if reflected_type == 0 {
+            recordUnresolvedType(builder, node.lhs)
+            return lir.NONE
+        }
         const reflected = types_store.Store.get(builder.*.typeStore, reflected_type)
-        const index = @intCast(usize, selector.integer)
-        if index >= reflected.*.extraLength || (reflected.*.kind != types_store.Kind.struct_type && reflected.*.kind != types_store.Kind.union_type && reflected.*.kind != types_store.Kind.enum_type) { return lir.NONE }
+        const counted = comptime_module.lengthOf(builder.*.typeStore, selector)
+        if !counted.0 || counted.1 >= reflected.*.extraLength || reflected.*.kind == types_store.Kind.tuple || (reflected.*.kind != types_store.Kind.struct_type && reflected.*.kind != types_store.Kind.union_type && reflected.*.kind != types_store.Kind.enum_type) {
+            if reflected.*.kind == types_store.Kind.tuple {
+                recordFailureDetail(builder, node.mainToken, Failure.builtin_operand, ast.NONE, reflected_type, @intCast(isize, @intFromEnum(kind)))
+            } else if !recordReflectionFault(builder, kind, node.mainToken, reflected_type, selector_node) {
+                recordFailure(builder, node.mainToken, Failure.builtin_value_unknown)
+            }
+            return lir.NONE
+        }
+        const index = counted.1
         const field = types_store.Store.fieldAt(builder.*.typeStore, reflected.*.extraStart + index)
         const literal = lir.addStringLiteral(builder.*.lir, field.*.namePointer, field.*.nameLength)
         var result = lir.initInst(lir.Opcode.string_literal, expressionType(builder, node_index))
@@ -4279,7 +4585,16 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         const base_type_id = expressionType(builder, base_node_index)
         if base_type_id == 0 { return lir.NONE }
         const base_type = types_store.Store.get(builder.*.typeStore, base_type_id)
+        // (A selector not known, a name or an index the type has no field
+        // of: said, never a value of nothing.)
+        const selected_name = comptimeName(builder, selector_node_index)
         const selector = lowerComptimeValue(builder, selector_node_index)
+        if selected_name.0 {
+            if !fieldMetadataByName(builder, base_type_id, selected_name.1, selected_name.2).found && recordReflectionFault(builder, kind, node.mainToken, base_type_id, selector_node_index) { return lir.NONE }
+        } else {
+            const counted = comptime_module.lengthOf(builder.*.typeStore, selector)
+            if (!counted.0 || counted.1 >= base_type.*.extraLength) && recordReflectionFault(builder, kind, node.mainToken, base_type_id, selector_node_index) { return lir.NONE }
+        }
         if comptime_module.isValid(selector) && selector.integer >= 0 {
             const index = @intCast(usize, selector.integer)
             if base_type.*.kind == types_store.Kind.tuple {
@@ -4299,13 +4614,10 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
             const field_address = lir.addInst(builder.*.lir, address)
             return lowerMemoryValue(builder, field_address, field.*.typeId)
         }
-        const name_node = ast_store.Store.get(getNodes(builder), selector_node_index)
-        const name_length = tokenLength(builder, name_node.mainToken)
-        if name_node.tag != ast.Tag.string_literal || name_length < 2 { return lir.NONE }
+        const field_name = comptimeName(builder, selector_node_index)
+        if !field_name.0 { return lir.NONE }
         unsafe {
-            const quoted = tokenPointer(builder, name_node.mainToken)
-            const name_pointer = @ptrFromInt([*]const u8, @intFromPtr(quoted) + 1)
-            const metadata = fieldMetadataByName(builder, base_type_id, name_pointer, name_length - 2)
+            const metadata = fieldMetadataByName(builder, base_type_id, field_name.1, field_name.2)
             if !metadata.found { return lir.NONE }
             const base = lowerNode(builder, base_node_index)
             const offset = lir.addInst(builder.*.lir, lir.constI(lir.NONE, metadata.offset))
@@ -4321,7 +4633,14 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         const value_type_id = expressionType(builder, node.lhs)
         if value_type_id == 0 { return lir.NONE }
         const value_type = types_store.Store.get(builder.*.typeStore, value_type_id)
-        if value_type.*.kind != types_store.Kind.union_type || value_type.*.backing == types_store.NONE { return lir.NONE }
+        // (An enum's value is its own tag: std's formatting writes an
+        // enum's number through @tagOf. Anything else has none, and is
+        // said: it was no value.)
+        if value_type.*.kind == types_store.Kind.enum_type { return lowerNode(builder, node.lhs) }
+        if value_type.*.kind != types_store.Kind.union_type || value_type.*.backing == types_store.NONE {
+            recordFailureDetail(builder, node.mainToken, Failure.builtin_operand, ast.NONE, value_type_id, @intCast(isize, @intFromEnum(kind)))
+            return lir.NONE
+        }
         const base = lowerNode(builder, node.lhs)
         var load = lir.initInst(lir.Opcode.load, value_type.*.backing)
         load.arg0 = base
@@ -4489,7 +4808,10 @@ fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
     const base_type = expressionType(builder, node.lhs)
     if base_type == 0 { return lir.NONE }
     const metadata = fieldMetadata(builder, base_type, node.mainToken)
-    if !metadata.found { return lir.NONE }
+    if !metadata.found {
+        recordMissingField(builder, base_type, node.mainToken)
+        return lir.NONE
+    }
     // (A packed struct's field is bits of a word: no address of its own.)
     if packedFieldIn(builder, base_type, node.mainToken).found { return lir.NONE }
     const base = lowerPlace(builder, node.lhs)
@@ -4500,6 +4822,23 @@ fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
     address.arg1 = offset
     address.arg2 = 1
     return lir.addInst(builder.*.lir, address)
+}
+
+// A field a struct or union (or a pointer to one) does not have, read or
+// written in a body sema did not read: said (a read was no value, a store
+// was dropped).
+fn recordMissingField(builder: *LirBuilder, type_id: usize, field_token: usize) -> void {
+    if !isUncheckedBody(builder) || type_id == 0 { return }
+    var aggregate_id = type_id
+    var aggregate = types_store.Store.get(builder.*.typeStore, aggregate_id)
+    if aggregate.*.kind == types_store.Kind.pointer {
+        aggregate_id = aggregate.*.lhs
+        aggregate = types_store.Store.get(builder.*.typeStore, aggregate_id)
+    }
+    if aggregate.*.kind != types_store.Kind.struct_type && aggregate.*.kind != types_store.Kind.union_type { return }
+    if packedFieldIn(builder, type_id, field_token).found { return }
+    if symbols_store.Store.aggregateMethod(builder.*.symbolStore, aggregate_id, tokenPointer(builder, field_token), tokenLength(builder, field_token)).0 { return }
+    recordFailureDetail(builder, field_token, Failure.field_unknown, field_token, aggregate_id, 0)
 }
 
 fn lowerIndexAddress(builder: *LirBuilder, node_index: usize) -> usize {
@@ -4553,7 +4892,13 @@ fn functionSymbolId(builder: *LirBuilder, symbol_index: usize, symbol: *symbol_m
 
 fn lowerSymbolValue(builder: *LirBuilder, symbol_index: usize, symbol: *symbol_module.Symbol, module_id: usize) -> usize {
     if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) || symbol.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)) {
-        return lir.addInst(builder.*.lir, lir.constI(lir.NONE, @bitCast(usize, symbol.*.comptimeInteger)))
+        // (A comptime_int of 2^63 or more is no negative number; a
+        // constant of a type wider than 64 bits is its value at that
+        // width: `~A` of a u128 A of 0 complemented 64 bits.)
+        const wide_integer = symbol.*.flags & symbol_module.FLAG_COMPTIME_WIDE != 0
+        const constant = lir.addInst(builder.*.lir, lir.constI(if wide_integer { types_store.Store.integer(builder.*.typeStore, false, 64) } else { lir.NONE }, @bitCast(usize, symbol.*.comptimeInteger)))
+        if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) && isWideType(builder, symbol.*.typeId) { return widenToType(builder, constant, symbol.*.typeId) }
+        return constant
     }
     if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
         var function_inst = lir.initInst(lir.Opcode.func_sym, lir.NONE)
@@ -4588,7 +4933,7 @@ fn lowerConstantInitializer(builder: *LirBuilder, symbol: *symbol_module.Symbol,
             const initializer = ast_store.Store.get(nodes, declaration.rhs)
             if initializer.tag == ast.Tag.string_literal {
                 result = lowerStringLiteral(builder, initializer.mainToken)
-            } else if initializer.tag == ast.Tag.float_literal || initializer.tag == ast.Tag.unary_expression || initializer.tag == ast.Tag.binary_expression || initializer.tag == ast.Tag.aggregate_literal || initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.tuple_literal || initializer.tag == ast.Tag.identifier || initializer.tag == ast.Tag.field_expression || initializer.tag == ast.Tag.index_expression {
+            } else if initializer.tag == ast.Tag.float_literal || initializer.tag == ast.Tag.integer_literal || initializer.tag == ast.Tag.character_literal || initializer.tag == ast.Tag.unary_expression || initializer.tag == ast.Tag.binary_expression || initializer.tag == ast.Tag.aggregate_literal || initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.tuple_literal || initializer.tag == ast.Tag.identifier || initializer.tag == ast.Tag.field_expression || initializer.tag == ast.Tag.index_expression {
                 // (A name, `NAME` or `module.NAME`, is another constant:
                 // its value, lowered as it lowers.)
                 var own_bindings: vector.Vector = undefined
@@ -5389,6 +5734,7 @@ fn lowerField(builder: *LirBuilder, node_index: usize) -> usize {
             return length_value
         }
     }
+    recordMissingField(builder, expressionType(builder, node.lhs), node.mainToken)
     return lir.NONE
 }
 
@@ -5455,6 +5801,12 @@ fn lowerIdentifier(builder: *LirBuilder, main_token: usize) -> usize {
         var inst = lir.initInst(lir.Opcode.func_sym, lir.NONE)
         inst.arg0 = found.1
         return lir.addInst(builder.*.lir, inst)
+    }
+    // (A name nothing declares, in a body sema did not read: said here,
+    // not as a backend symbol of no place.)
+    if isUncheckedBody(builder) && !nameDeclared(builder, main_token) {
+        recordFailureDetail(builder, main_token, Failure.name_unknown, main_token, 0, 0)
+        return lir.NONE
     }
     // Might be a forward-reference function; add as symbol
     const is_entry = builder.*.currentModuleId == 0 && isMainName(name_ptr, name_len)
@@ -6682,12 +7034,15 @@ fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
         const cn = ast_store.Store.get(nodes, child)
         last_val = lowerNode(builder, child)
         child = cn.next
-        // What follows a `return`, `break` or `continue` in the block
-        // (directly, or as the branch an `if` known at compile time took)
-        // is never run: it is not generated. (`if N == 0 { return 0 }`
-        // and then `count(N - 1)` instantiated count for N - 1 below 0
-        // without end.)
-        if child != ast.NONE && lastIsTerminator(builder) { break }
+        // What follows the branch an `if` known at compile time took, when
+        // that branch ends in a `return`, `break` or `continue`, is never
+        // run: it is not generated. (`if N == 0 { return 0 }` and then
+        // `count(N - 1)` instantiated count for N - 1 below 0 without
+        // end.) What follows a written `return` is generated as it was:
+        // in a generic function's body, which sema does not read, this is
+        // where it is checked (an array length not known at compile time
+        // there is refused, as sema refuses it in a plain function).
+        if child != ast.NONE && cn.tag != ast.Tag.return_statement && cn.tag != ast.Tag.break_statement && cn.tag != ast.Tag.continue_statement && lastIsTerminator(builder) { break }
     }
     emitDefersTo(builder, defer_depth)
     builder.*.deferredNodes.*.length = defer_depth
@@ -7481,6 +7836,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     // runs as written (code after `if bits >= 64 { return ... }` in a
     // generic body is generated for a T of 64 bits too, and never run).
     var constant_known = false
+    var constant_wide = false
     var constant_value = comptime_value.invalid()
     if n.tag == ast.Tag.constant_declaration {
         const local_kind = types_store.Store.get(builder.*.typeStore, local_type).*.kind
@@ -7490,6 +7846,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
                 constant_known = true
                 constant_value = known
             }
+            constant_wide = known.kind == comptime_value.Kind.invalid && known.reason == comptime_value.Reason.wide
         }
     }
     var init_val = widenToType(builder, narrowFloat(builder, lowerBindingInitializer(builder, n.rhs, local_type), local_type), local_type)
@@ -7525,7 +7882,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
         component += 1
     }
     pushBindingComponents(builder, name_ptr, name_len, components_start, component_count, local_type)
-    findBindingRecord(builder, name_ptr, name_len).*.declarationKind = if n.tag == ast.Tag.variable_declaration { BINDING_VAR } else { BINDING_CONSTANT }
+    findBindingRecord(builder, name_ptr, name_len).*.declarationKind = if n.tag == ast.Tag.variable_declaration { BINDING_VAR } else if constant_wide { BINDING_WIDE } else { BINDING_CONSTANT }
     if frame_storage {
         findBindingRecord(builder, name_ptr, name_len).*.frameStorage = true
         builder.*.frameStorageCount += 1

@@ -18,6 +18,13 @@
 # type says (MLX-E4001); and, by the same rule, a local's written type that
 # does not resolve at all and `@sizeOf` of what is no type. None of them
 # may compile to a binding of no size.
+# tests/531_comptime_values_exact_runtime.mlx runs the forms the second
+# round of checks found wrong or not worked out (a defer's own scope, the
+# saturating, wrapping-count and shift-combine operators, negative right
+# shifts and remainders, enum(u64) values, u128 and i128 constants, types
+# written with @fieldType and @Vector, sizes of types named by paths,
+# lengths of arrays and strings, @offsetOf and @field by a constant's
+# name).
 # tests/530_comptime_values_runtime.mlx runs what is worked out at compile
 # time where the code is generated as the program has it: integers at
 # their type's width, a defer's and a generic signature's own scope,
@@ -60,6 +67,7 @@ run 294_array_length_constant_runtime "a module's constant, another module's and
 run 426_aggregate_constant_lengths_runtime "a struct's own constants as its fields' lengths"
 run 529_array_length_local_constant_runtime "a function's own constants as lengths, wherever a length is written"
 run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
+run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
 
 expect() {
     local fixture=$1 message=$2
@@ -161,6 +169,42 @@ expect unknown_type 'MLX-E4001: this type could not be resolved'
 expect generic_unknown_type 'MLX-E4001: this type could not be resolved'
 expect generic_type_argument 'MLX-E5001: an argument of a generic type is a type, or an integer or bool known at compile time'
 expect generic_type_argument '`count` is a parameter or a capture: its value is not known at compile time'
+
+# The second round of checks (tests/531 holds what is valid): a defer's
+# block is a scope of its own; a comptime argument and a generic type's
+# argument are held by their parameter's type; an enum's value, an
+# optional and a bool are no lengths; a @compileError, a cast, a literal,
+# a field and a name of a generic body are checked where the code is
+# generated, code after a return there too; reflection builtins say which
+# field is missing; literals of 2^64 and up, mixed integer types, a known
+# cast out of range, a quota not known and a value wider than the
+# compiler holds are refused.
+expect defer_scope 'MLX-E4001: expected `*[64]u8`, found `*[2]u8`'
+expect defer_unknown 'MLX-E3001: unknown name `L`'
+expect comptime_argument_range 'comptime_argument_range.mlx:9:27: error: MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)'
+expect type_argument_range 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)'
+expect enum_length 'MLX-E4001: this is a value of `Kind`, which is no integer (`@intFromEnum` gives its number)'
+expect optional_length 'MLX-E4001: the length of an array is an integer, and this is a value of `?usize`'
+expect generic_bool_length 'MLX-E4001: the length of an array is an integer, and this is a `bool`'
+expect generic_compile_error 'generic_compile_error.mlx:4:17: error: MLX-E5003: too big'
+expect generic_cast_unknown 'MLX-E3001: unknown name `Missing`'
+expect generic_literal_unknown 'MLX-E3001: unknown name `Missing`'
+expect generic_field_unknown 'MLX-E4001: `P` has no field `nope`'
+expect generic_name_unknown 'MLX-E3001: unknown name `UNKNOWN`'
+expect offsetof_field 'MLX-E5005: `Header` has no field `fourth`'
+expect offsetof_name 'MLX-E5001: the name a reflection builtin takes must be known at compile time'
+expect offsetof_name '`which` is a `var`: its value is not known at compile time'
+expect fieldname_index 'MLX-E5005: `Pair` has 2 fields, and none at index 5'
+expect tagof_struct 'MLX-E4001: @tagOf takes a tagged union or an enum, and this is `Pair`'
+expect literal_range 'MLX-E4001: this integer is larger than the compiler holds (at most 18446744073709551615)'
+expect mixed_length 'MLX-E4001: `u8` and `u16` do not mix'
+expect cast_range 'MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
+expect quota_variable 'MLX-E5001: the quota @setEvalBranchQuota sets must be an integer known at compile time'
+expect generic_dead_code "$unknown"
+expect generic_dead_code '`n` is a parameter or a capture: its value is not known at compile time'
+expect wide_length "$unknown"
+expect wide_length '`C` is wider than the compiler works out at compile time'
+expect generic_alignment 'MLX-E7002: the alignment of a pointer is a power of two'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array

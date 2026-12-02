@@ -11,6 +11,9 @@ const symbols = @import("../symbols.mlx")
 const diagnostic = @import("../diagnostic.mlx")
 const array_lengths = @import("../sema/array_lengths.mlx")
 const comptime_faults = @import("../sema/comptime_faults.mlx")
+const type_names = @import("../sema/type_names.mlx")
+const builtins = @import("../builtins.mlx")
+const literal_fit = @import("../sema/literal_fit.mlx")
 const lir = @import("../ir/lir.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
@@ -185,6 +188,16 @@ pub const Pipeline = struct {
         }
     }
 
+    // `text` after `length.*` bytes of `into`, up to `limit` bytes in all.
+    fn putClipped(into: [*]u8, length: *usize, text: []const u8, limit: usize) -> void {
+        for byte in text {
+            if length.* < limit {
+                into[length.*] = byte
+                length.* += 1
+            }
+        }
+    }
+
     fn finishArena(reporter: *reporter_module.Reporter, arena: *arena_allocator.Arena) -> void {
         reporter_module.Reporter.metric(reporter, "compiler arena bytes", arena.*.offset)
         reporter_module.Reporter.metric(reporter, "compiler arena capacity", arena.*.capacity)
@@ -230,6 +243,12 @@ pub const Pipeline = struct {
         if unsafe_errors != 0 {
             reporter_module.Reporter.failureIn(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, "unsafe operation outside unsafe block", Self.pathForFirstError(loader))
             reporter_module.Reporter.failActiveStep(reporter, unsafe_errors)
+            return 5
+        }
+        const literal_errors = modules.literalRanges(loader)
+        if literal_errors != 0 {
+            reporter_module.Reporter.failureIn(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, "integer literal larger than the compiler holds", Self.pathForFirstError(loader))
+            reporter_module.Reporter.failActiveStep(reporter, literal_errors)
             return 5
         }
         reporter_module.Reporter.progress(reporter, 3, "analyze declaration types")
@@ -350,20 +369,87 @@ pub const Pipeline = struct {
                 failure_code = diagnostic.Code.type_mismatch
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = array_lengths.SENTINEL
+            } else if failure == lower.Failure.quota_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the quota @setEvalBranchQuota sets must be an integer known at compile time"
             } else if failure == lower.Failure.generic_depth {
                 failure_code = diagnostic.Code.comptime_branch_quota_exceeded
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = "instances of generic functions nest more than 1000 deep here (a comptime recursion that does not end?)"
             }
             // (A value that is wrong is said with sema's words for it.)
-            var fault_bytes: [192]u8 = undefined
+            var fault_bytes: [256]u8 = undefined
             if failure == lower.Failure.comptime_fault {
                 const fault = lower.firstFailureValue(&builder)
                 var fault_text: [*]u8 = undefined
                 unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
                 var fault_length: usize = 0
-                comptime_faults.describe(type_store, fault, fault_text, &fault_length)
+                comptime_faults.describe(type_store, symbol_store, fault, fault_text, &fault_length)
                 failure_code = comptime_faults.code(fault)
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = fault_bytes[0..fault_length]
+            }
+            // (What names a name, a field or a @compileError's text: said
+            // with it.)
+            const detail = lower.firstDetail(&builder)
+            const detail_source = modules.moduleSource(loader, unsupported_module)
+            var detail_text: []const u8 = ""
+            if detail.1 != 0 && detail.0 + detail.1 <= detail_source.length { detail_text = detail_source[detail.0..detail.0 + detail.1] }
+            if failure == lower.Failure.compile_error {
+                failure_code = diagnostic.Code.compile_error_builtin
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "@compileError"
+                if detail_text.length >= 2 && detail_text[0] == 34 { failure_message = detail_text[1..detail_text.length - 1] }
+            }
+            if failure == lower.Failure.name_unknown || failure == lower.Failure.field_unknown || failure == lower.Failure.reflection_field || failure == lower.Failure.reflection_index || failure == lower.Failure.builtin_operand {
+                var fault_text: [*]u8 = undefined
+                unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
+                var fault_length: usize = 0
+                const named = lower.firstFailureValue(&builder)
+                failure_phase = diagnostic.Phase.lowering
+                failure_code = diagnostic.Code.type_mismatch
+                if failure == lower.Failure.name_unknown {
+                    failure_code = diagnostic.Code.unknown_identifier
+                    literal_fit.put(fault_text, &fault_length, "unknown name `")
+                    Self.putClipped(fault_text, &fault_length, detail_text, 120)
+                    literal_fit.put(fault_text, &fault_length, "`")
+                } else if failure == lower.Failure.builtin_operand {
+                    var taken: []const u8 = "@tagOf takes a tagged union or an enum"
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.fieldName)) { taken = "@fieldName takes a struct, a union or an enum" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.offsetOf)) { taken = "@offsetOf takes a struct or a union" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.field)) { taken = "@field takes a struct, a union or a tuple" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.fieldType)) { taken = "@fieldType takes a struct, a union or a tuple" }
+                    literal_fit.put(fault_text, &fault_length, taken)
+                    literal_fit.put(fault_text, &fault_length, ", and this is `")
+                    type_names.write(type_store, symbol_store, named.typeId, fault_text, &fault_length, 200)
+                    literal_fit.put(fault_text, &fault_length, "`")
+                } else {
+                    if failure != lower.Failure.field_unknown { failure_code = diagnostic.Code.invalid_type_reflection }
+                    literal_fit.put(fault_text, &fault_length, "`")
+                    type_names.write(type_store, symbol_store, named.typeId, fault_text, &fault_length, 100)
+                    if failure == lower.Failure.reflection_index {
+                        literal_fit.put(fault_text, &fault_length, "` has ")
+                        literal_fit.putNumber(fault_text, &fault_length, types.get(type_store, named.typeId).*.extraLength)
+                        literal_fit.put(fault_text, &fault_length, " fields, and none at index ")
+                        literal_fit.putNumber(fault_text, &fault_length, @bitCast(usize, named.integer))
+                    } else {
+                        // (A name given as a string literal: its text.)
+                        var field_name = detail_text
+                        if field_name.length >= 2 && field_name[0] == 34 { field_name = field_name[1..field_name.length - 1] }
+                        literal_fit.put(fault_text, &fault_length, "` has no field `")
+                        Self.putClipped(fault_text, &fault_length, field_name, 220)
+                        literal_fit.put(fault_text, &fault_length, "`")
+                    }
+                }
+                failure_message = fault_bytes[0..fault_length]
+            }
+            if failure == lower.Failure.array_length_not_integer {
+                var fault_text: [*]u8 = undefined
+                unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
+                var fault_length: usize = 0
+                array_lengths.describeNotInteger(type_store, symbol_store, lower.firstFailureValue(&builder), fault_text, &fault_length)
+                failure_code = diagnostic.Code.type_mismatch
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = fault_bytes[0..fault_length]
             }
@@ -395,6 +481,7 @@ pub const Pipeline = struct {
                 var what: []const u8 = " is a parameter or a capture: its value is not known at compile time"
                 if help.2 == lower.BINDING_VAR { what = " is a `var`: its value is not known at compile time" }
                 if help.2 == lower.BINDING_CONSTANT { what = " is a constant whose initializer is not known at compile time" }
+                if help.2 == lower.BINDING_WIDE { what = " is wider than the compiler works out at compile time (-9223372036854775808 to 18446744073709551615)" }
                 for byte in what {
                     help_bytes[help_length] = byte
                     help_length += 1

@@ -573,13 +573,63 @@ function's bindings (`resolveBodyAggregate`), with an instance salt, so
 each instance has its own aggregate. A method called on a value gives
 its receiver for `self` (`ensureGenericInstance` pairs the call's
 arguments after it), and a comptime parameter's argument that is not
-known is `Failure.comptime_argument_unknown` at the argument. What
-follows a `return`, `break` or `continue` in a block is not generated
-(`lastIsTerminator`), so a comptime recursion ends at its base case, and
-instances nest at most `GENERIC_DEPTH_LIMIT` (1000) deep. A lowering
-failure that names a binding with no compile-time value gives the driver
-that name and what it is (`Binding.declarationKind`, `firstHelp`) for the
-help line sema would give.
+known is `Failure.comptime_argument_unknown` at the argument, and one
+its parameter's type does not hold is `Failure.comptime_fault` there
+(`ensureGenericInstance` coerces it to the resolved parameter type; sema's
+`instantiateType` does the same for a generic type's parameter). What
+follows the branch an `if` decided at compile time took, when that branch
+ends in a `return`, `break` or `continue`, is not generated
+(`lastIsTerminator`), so a comptime recursion ends at its base case; what
+follows a written `return` is generated (and so checked, in a generic
+body) as before. Instances nest at most `GENERIC_DEPTH_LIMIT` (1000)
+deep. A lowering failure that names a binding with no compile-time value
+gives the driver that name and what it is (`Binding.declarationKind`,
+`firstHelp`) for the help line sema would give.
+
+The second round of checks made the values' kinds exact as well. An
+enum's or error set's member is a `Kind.integer` value whose `typeId` is
+the enum (`typeMember`), its bits in the way of the backing type
+(`holderTypeOf`); `isInteger` is false for it, as for a constant of an
+optional or float type (`symbolValue` keeps the declared type through
+`valueTypeOf`), so it is no length and no operand of arithmetic
+(`Reason.not_integer`), equal or not to one of its type, and
+`@intFromEnum` (`numberOf`) gives its number typed by the backing type.
+Two integer types neither of which coerces to the other are
+`Reason.mixed`. A type wider than 64 bits is held in the window of
+-2^63 to 2^64 - 1; outside it a result is `Reason.wide`, which is no
+error (`isError` is false): the value is computed at run time
+(`lowerSymbolValue` widens a wide module constant's value to its type,
+`lowerConstantInitializer` lowers integer literals too), and where it must
+be known it is said as such (`comptime_faults.reportWide`,
+`BINDING_WIDE`). Literals of 2^64 or more are refused before analysis
+(`literal_fit.reportWide`, every module's tokens), so nothing past that
+reads a wrapped one; `lowerIntLiteral` gives one of 2^63 or more the u64
+type so that an i128 holds it zero-extended. `castInteger` makes an
+`@intCast` out of range `Reason.cast_range` (MLX-E4002), which the
+lowering refuses wherever the cast is generated. The saturating,
+count-wrapping and shift-combine operators are worked out (`arithmetic`,
+`shift`, `combination`).
+
+A body sema did not read (`isUncheckedBody`: a generic function's
+instance, a generic type instance's method) is checked where the lowering
+meets what sema would have refused: a `@compileError` the code is
+generated for (`Failure.compile_error`, its text in `firstDetail`), a
+cast, an aggregate or array literal whose type does not resolve and a
+value name nothing declares (`Failure.name_unknown` for the name,
+`nameDeclared`), a field the struct or union does not have, read or
+written (`Failure.field_unknown`). Reflection builtins say why they have
+no value in every body (`recordReflectionFault`): a field name the type
+does not have, an index past its fields, a selector not known, a type
+with no fields (`reflection_field`, `reflection_index`,
+`reflection_name_unknown`, `builtin_operand`); `@offsetOf` and `@field`
+take a constant's name as `@hasField` does. Sema resolves `@fieldType`
+and `@Vector` written as a local's type, `@Vector`'s lane count is any
+known integer, the evaluator gives the types of builtins and paths
+(`typeFromNode`), `.length` of an array or a constant string, and
+`aheadNames` analyzes a module's constant a length names before its turn.
+A defer's block is a child scope in sema (`control_flow.mlx`), as it is in
+the lowering. `@setEvalBranchQuota(N)` needs a known N and raises the
+evaluator's quota for the rest of the function (`raiseQuota`).
 
 Open points of this part (found while checking it; each is a change of
 its own):
@@ -612,8 +662,55 @@ its own):
 - A comptime_int is held from -2^63 to 2^64 - 1: one outside (`(1 << K)
   >> 66` with K 64, valid with arbitrary precision) is refused with
   `MLX-E4001` "this integer is outside what the compiler holds at compile
-  time" instead of being worked out; types wider than 64 bits are
-  checked against that range too.
+  time" instead of being worked out, and an integer literal of 2^64 or
+  more is refused wherever it is written (`var big: u128 =
+  18446744073709551629` too). A value of a type wider than 64 bits is
+  worked out inside that window only; outside it is computed at run time
+  and refused where it must be known (`~A >> 64` of a u128 as a length).
+  Exact arithmetic on two words would lift both limits.
+- An untyped constant coerced to a narrower integer type is not checked
+  against it: `const K = 300; var x: u8 = K` holds 44, as does `return K`
+  from a `-> u8` function (sema's `literal_fit` checks only an integer
+  written out; the comptime parameter's argument is checked since the
+  second round). Both compilers, before and after the fix.
+- An enum's explicit tag values are not checked against the tag type or
+  each other: `enum(u8) { a = 300, b }` makes b 301 (45 in a u8), and
+  `enum(u8) { a = 5, b = 5 }` is accepted, though spec `aggregates.xml`
+  Enum forbids duplicate values. A function's constant reaches such tags
+  since the fix. Refusing them may refuse enums the tree has; it is a
+  change of its own.
+- An `errdefer`'s body never runs when the function returns an error
+  (`return Failed.Bad` or `try`): spec `control-flow.xml` ErrDefer has it
+  run on error propagation. Both compilers.
+- `@bitCast` between types of different sizes (`@bitCast([4]u8, w)` of a
+  u64) is accepted.
+- A generic type that instantiates itself with a growing argument
+  (`next: ?*List(N + 1)` in List's body) runs the compiler out of stack
+  (a crash report, exit 139): `GENERIC_DEPTH_LIMIT` covers generic
+  functions only. A limit for type instances needs each level's stack use
+  to come down first: a limit of 60 still crashed, one of 20 worked but
+  repeats four errors per level as it unwinds.
+- A shift count known at compile time at a run-time site (`x << 8` of a
+  u8 x, a module's or a function's constant count) compiles and traps at
+  run time (spec operators.xml: a constant invalid count is MLX-E4012),
+  and a run-time left shift that loses bits does not trap. The evaluator
+  refuses both where it works a value out.
+- `@intFromEnum` of an enum(i8) value of -1 compared with 0 at run time is
+  false (`if @intFromEnum(s) < 0` with s a var); through an i8 local it is
+  right, and at compile time too.
+- The grammar's `[*]align(A) T` and `[*:S]align(A) T` do not parse
+  (`MLX-E2001`), and a many-item pointer's node holds one of sentinel and
+  alignment only.
+- `<<%` is checked for lost bits at compile time (spec operators.xml:
+  `%` is a count policy, the result policy of a left shift is checked or
+  `|`), while at run time `0x81 <<% 1` of a u8 is 2 and does not trap,
+  as `<<` does not (the point above).
+- (The code map's, tools/codemap, met while listing the places a
+  function's constant is a length.) `mlx-codemap refs NAME` lists no use
+  of a name written as an array literal's length (`[COUNT]u8{ 1, 2, 3 }`)
+  and none inside a method of a struct a generic function returns: `def`
+  there says "nothing named". A list of places made from the graph misses
+  them; a text pass found them.
 
 Generic *types* (`fn Box(comptime T: type) -> type { return struct {...}
 }`, [docs/guide/08-comptime-and-generics.md](../guide/08-comptime-and-generics.md))
