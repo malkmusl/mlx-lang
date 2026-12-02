@@ -2,7 +2,10 @@
 // system call that blocks), ends, yields, or its time slice is over (the
 // timer's interrupt in user mode); then the next one that can go on runs
 // (round robin). When none can, the processor halts until an interrupt
-// (the timer, the serial line).
+// (the timer, the serial line, a wake-up). The table has room for more
+// processes the more processors run the kernel (Scheduler.LEAST, and
+// PER_PROCESSOR for each further one), made in frames of its own when
+// the first process is.
 const counters = @import("./counters.mlx")
 const console = @import("./console.mlx")
 const cpu = @import("./cpu.mlx")
@@ -32,24 +35,41 @@ const WaitKind = wait.WaitKind
 const Event = events.Event
 
 pub const Scheduler = struct {
-    pub const MAX: usize = 16
+    // Room for this many processes with one processor, and this many
+    // more for each further one (16, 22 with four, 142 with 64).
+    pub const LEAST: usize = 16
+    pub const PER_PROCESSOR: usize = 2
     // The process brixOS starts (the shell); its end starts it again.
     pub const FIRST_PID: usize = 1
 
-    processes: [MAX]Process
+    processes: [*]Process
+    capacity: usize
     // Each processor's current process (the one it runs, or ran last),
     // and when it went on there (the monotonic clock; 0: it does not run).
     current: smp.PerProcessor(usize)
     startedAt: smp.PerProcessor(usize)
+    // Each processor's time running processes (and their calls), in the
+    // clock's nanoseconds, the turns that ended (busyOf adds the one on):
+    // system_info's figures of where the programs ran.
+    busy: smp.PerProcessor(usize)
     nextPid: usize
     // The clock when the processes were last looked through (scan,
     // runnable): what a wait's deadline is held against, read once for
     // all of them, not once for each that waits with one.
     moment: usize
 
+    // Every slot free (the table made the first time, for the processors
+    // that run the kernel).
     pub fn init(self: *Self) -> void {
+        if !tableMade {
+            const running = smp.processors().*.running
+            const wanted = LEAST + PER_PROCESSOR * (if running > 1 { running - 1 } else { 0 })
+            if !self.make(wanted) && !self.make(LEAST) { console.out.write("brixOS: no memory for the process table\n") }
+            tableMade = true
+            self.*.busy.fill(0)
+        }
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             self.*.processes[k].state = State.free
             self.*.processes[k].pid = 0
             k += 1
@@ -60,15 +80,32 @@ pub const Scheduler = struct {
         terminal.serialConsole().*.foreground = FIRST_PID
     }
 
+    // The bytes of the table each processor beyond the first adds (what
+    // smp.start leaves room for).
+    pub fn eachProcessor() -> usize { return PER_PROCESSOR * @sizeOf(Process) }
+
+    // The table, `count` processes, in contiguous frames (zeroed); false
+    // when memory is out.
+    fn make(self: *Self, count: usize) -> bool {
+        const bytes = count * @sizeOf(Process)
+        const first = memory.allFrames().allocateContiguous((bytes + memory.Page.SIZE - 1) / memory.Page.SIZE)
+        if first == 0 { return false }
+        self.*.processes = unsafe { @ptrFromInt([*]Process, layout.Memory.virtual(first)) }
+        self.*.capacity = count
+        return true
+    }
+
     pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.current.at(smp.currentCpu()).*] }
 
     // Every process let go (its descriptors, memory, nodes) but those
     // running on other processors, which go on (orphans; they end as
     // usual): how many of those there are.
     pub fn freeAllButRunning(self: *Self) -> usize {
+        // (No table yet: the first start.)
+        if !tableMade { return 0 }
         var survivors: usize = 0
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.running && k != self.*.current.at(smp.currentCpu()).* {
                 survivors += 1
@@ -86,7 +123,7 @@ pub const Scheduler = struct {
     // The shell (FIRST_PID) made again; null when the table is full.
     pub fn createShell(self: *Self) -> ?*Process {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.free {
                 p.init(FIRST_PID, 0)
@@ -102,7 +139,7 @@ pub const Scheduler = struct {
     // The process `pid`; null when there is none.
     pub fn find(self: *Self, pid: usize) -> ?*Process {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state != State.free && p.*.pid == pid { return p }
             k += 1
@@ -113,7 +150,7 @@ pub const Scheduler = struct {
     // A new process (a child of `parentPid`); null when the table is full.
     pub fn create(self: *Self, parentPid: usize) -> ?*Process {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.free {
                 p.init(self.*.nextPid, parentPid)
@@ -128,7 +165,7 @@ pub const Scheduler = struct {
     // The first process: `p` runs on this processor from now on.
     pub fn makeCurrent(self: *Self, p: *Process) -> void {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             if &self.*.processes[k] == p { self.*.current.at(smp.currentCpu()).* = k }
             k += 1
         }
@@ -165,7 +202,7 @@ pub const Scheduler = struct {
         p.*.ending = ending
         p.*.state = State.zombie
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const child = &self.*.processes[k]
             if child.*.state != State.free && child.*.parentPid == p.*.pid {
                 child.*.parentPid = 0
@@ -189,7 +226,7 @@ pub const Scheduler = struct {
     // did.
     pub fn child(self: *Self, p: *Process, pid: isize) -> ?*Process {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) && q.*.state == State.zombie { return q }
             k += 1
@@ -205,7 +242,7 @@ pub const Scheduler = struct {
     // went on (CONTINUED) since its parent last asked; null when none did.
     pub fn changed(self: *Self, p: *Process, pid: isize, options: usize) -> ?*Process {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if q.*.state != State.free && q.*.state != State.zombie && q.*.parentPid == p.*.pid && matches(q, pid) && q.*.change.what != events.Change.NONE {
                 const stop = q.*.change.what == events.Change.STOPPED
@@ -271,7 +308,7 @@ pub const Scheduler = struct {
     // Whether `p` has a child among those `pid` names.
     pub fn hasChild(self: *Self, p: *Process, pid: isize) -> bool {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) { return true }
             k += 1
@@ -291,7 +328,7 @@ pub const Scheduler = struct {
     pub fn sendTo(self: *Self, sender: *Process, pid: isize, kind: u32, detail: u32) -> bool {
         var found = false
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if alive(q) {
                 var hit = false
@@ -312,7 +349,7 @@ pub const Scheduler = struct {
     // Whether a process lives in the group `group`.
     pub fn groupLives(self: *Self, group: usize) -> bool {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if alive(q) && q.*.group == group { return true }
             k += 1
@@ -323,7 +360,7 @@ pub const Scheduler = struct {
     // The event `kind` from the kernel to the process group `group`.
     pub fn sendGroup(self: *Self, group: usize, kind: u32, detail: u32) -> void {
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const q = &self.*.processes[k]
             if alive(q) && q.*.group == group { self.send(q, kind, detail, 0) }
             k += 1
@@ -348,9 +385,9 @@ pub const Scheduler = struct {
     }
 
     // Whether what `p` waits for holds now (a deadline that passed is
-    // told by timedOut), or a signal can be delivered to it.
+    // told by timedOut), or an event or a signal can be given to it.
     fn canGo(self: *Self, p: *Process) -> bool {
-        if (p.*.events.native && p.*.events.pending()) || (!p.*.events.native && p.*.signals.deliverable() != 0) { return true }
+        if toTell(p) { return true }
         const w = p.*.waitingFor
         if w.deadline != 0 && self.*.moment >= w.deadline {
             p.*.timedOut = true
@@ -400,7 +437,19 @@ pub const Scheduler = struct {
 
     // The time slice of the running process is over (the timer, in user
     // mode): it is ready, and the next one runs (itself when no other can).
-    pub fn preempt(self: *Self, frame: *Frame) -> bool { return self.suspend(frame, wait.Wait.none(), 0) }
+    // While a processor idles, or one woken for a process is on its way,
+    // what waits is theirs: this one goes on with its process (an idle
+    // one is woken for what waits beyond those coming). Without that the
+    // busy processors took a process that waited at each slice's end and
+    // left their own waiting in its place, round and round, while the one
+    // woken for it found nothing when it came.
+    pub fn preempt(self: *Self, frame: *Frame) -> bool {
+        if smp.idleProcessor().0 || smp.wakingCount() != 0 {
+            self.kickIdle()
+            return true
+        }
+        return self.suspend(frame, wait.Wait.none(), 0)
+    }
 
     // The next process that can go on into `frame` (its registers, memory
     // and FS base in use): the one after this processor's current one
@@ -418,8 +467,8 @@ pub const Scheduler = struct {
         var anyAlone = false
         var elsewhere = false
         var step: usize = 1
-        while step <= MAX {
-            const k = (self.*.current.at(id).* + step) % MAX
+        while step <= self.*.capacity {
+            const k = (self.*.current.at(id).* + step) % self.*.capacity
             const p = &self.*.processes[k]
             if p.*.state == State.blocked {
                 if self.canGo(p) {
@@ -438,14 +487,20 @@ pub const Scheduler = struct {
         return -> (false, 0, anyAlone, elsewhere)
     }
 
-    // Whether a process could run now on a processor that has none
-    // (one is ready, or a blocked one's wait is over; nothing changed).
-    pub fn runnable(self: *Self) -> bool {
+    // Whether more than `coming` processes could run now on a processor
+    // that has none (one is ready, or a blocked one's wait is over;
+    // nothing changed): `coming`, the processors woken already, take
+    // that many.
+    pub fn runnableBeyond(self: *Self, coming: usize) -> bool {
         self.*.moment = clock.system().monotonic()
+        var count: usize = 0
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) { return true }
+            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
+                count += 1
+                if count > coming { return true }
+            }
             k += 1
         }
         return false
@@ -456,7 +511,7 @@ pub const Scheduler = struct {
     pub fn nearestDeadline(self: *Self) -> usize {
         var nearest: usize = 0
         var k: usize = 0
-        while k < MAX {
+        while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) { nearest = p.*.waitingFor.deadline }
             k += 1
@@ -465,13 +520,16 @@ pub const Scheduler = struct {
     }
 
     // An idle processor woken when a process could run on it (on the
-    // way out of the kernel).
+    // way out of the kernel): one for each such process beyond those a
+    // processor was woken for already and has not looked yet, so that 63
+    // idle processors are not woken one after the other, each way out of
+    // a busy one, for the one process that became ready.
     pub fn kickIdle(self: *Self) -> void {
-        // (First whether one idles: that is a glance, and where none
-        // does, with one processor always, every blocked process's wait
-        // is not looked at on every way out of the kernel.)
+        // (First whether one idles: that is a glance at a word or four,
+        // and where none does, with one processor always, every blocked
+        // process's wait is not looked at on every way out of the kernel.)
         const found = smp.idleProcessor()
-        if found.0 && self.runnable() { smp.wake(found.1) }
+        if found.0 && self.runnableBeyond(smp.wakingCount()) { smp.wake(found.1) }
     }
 
     // The time since processor `id` put its current process on goes to
@@ -480,8 +538,77 @@ pub const Scheduler = struct {
         const since = self.*.startedAt.at(id).*
         if since == 0 { return }
         const now = clock.system().monotonic()
-        if now > since { self.*.processes[self.*.current.at(id).*].cpuTime += now - since }
+        if now > since {
+            self.*.processes[self.*.current.at(id).*].cpuTime += now - since
+            self.*.busy.at(id).* += now - since
+        }
         self.*.startedAt.at(id).* = 0
+    }
+
+    // After a time slice's end (and after an entry while the hint said
+    // nothing waits): whether a process could run now that has no
+    // processor (one ready, or a blocked one whose wait is over) and none
+    // woken for it on its way (kickIdle wakes one first), or one
+    // that runs has an event to be given (a kill, an interrupt from the
+    // terminal: it is given on its way back from the kernel, which its
+    // processor's next tick then enters), and the soonest deadline of the
+    // others (smp.quietTick).
+    // (One pass over the table, after every entry while the hint says
+    // nothing waits.)
+    pub fn noteQuiet(self: *Self) -> void {
+        self.*.moment = clock.system().monotonic()
+        const coming = smp.wakingCount()
+        var count: usize = 0
+        var nearest: usize = 0
+        var k: usize = 0
+        while k < self.*.capacity {
+            const p = &self.*.processes[k]
+            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
+                count += 1
+                if count > coming {
+                    smp.noteChange()
+                    return
+                }
+            } else if p.*.state == State.running && toTell(p) {
+                smp.noteChange()
+                return
+            } else if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) {
+                nearest = p.*.waitingFor.deadline
+            }
+            k += 1
+        }
+        smp.noteNothing(nearest)
+    }
+
+    // Whether a running process has an event or a signal to be given.
+    fn anyToTell(self: *Self) -> bool {
+        var k: usize = 0
+        while k < self.*.capacity {
+            const p = &self.*.processes[k]
+            if p.*.state == State.running && toTell(p) { return true }
+            k += 1
+        }
+        return false
+    }
+
+    // Whether `p` has an event or a signal to be given on its way back
+    // from the kernel, as trap.mlx's deliver takes them: an event in its
+    // own queue when it takes its events itself, or when it claimed the
+    // fault alone (std.crash's report: an abort or a fault's signal sent
+    // to it waits there as a fault, `send`); else a signal of the Linux
+    // layer's view.
+    fn toTell(p: *Process) -> bool {
+        if (p.*.events.native || p.*.events.isClaimed(Event.FAULT)) && p.*.events.pending() { return true }
+        return !p.*.events.native && p.*.signals.deliverable() != 0
+    }
+
+    // Processor `id`'s time running processes, with the turn it runs now.
+    pub fn busyOf(self: *Self, id: usize) -> usize {
+        var total = self.*.busy.at(id).*
+        const since = self.*.startedAt.at(id).*
+        const now = clock.system().monotonic()
+        if since != 0 && now > since { total += now - since }
+        return total
     }
 
     // `p`'s processor time with the turn it runs now (when it runs).
@@ -489,7 +616,8 @@ pub const Scheduler = struct {
         var total = p.*.cpuTime
         if p.*.state != State.running { return total }
         var id: usize = 0
-        while id < layout.Memory.MAX_CPUS {
+        const running = smp.processors().*.running
+        while id < running {
             if self.*.startedAt.at(id).* != 0 && &self.*.processes[self.*.current.at(id).*] == p {
                 const now = clock.system().monotonic()
                 if now > self.*.startedAt.at(id).* { total += now - self.*.startedAt.at(id).* }
@@ -545,8 +673,11 @@ pub const Scheduler = struct {
             volume.trimAll()
             memory.Space.boot().activate()
             // (Woken when the next wait's deadline comes, not only on the
-            // tick: smp.arm.)
-            const armed = smp.arm(self.nearestDeadline())
+            // tick: smp.arm. Nothing could run: until then the processors
+            // that run processes need not look at their slices' ends.)
+            const deadline = self.nearestDeadline()
+            if self.anyToTell() { smp.noteChange() } else { smp.noteNothing(deadline) }
+            const armed = smp.arm(deadline)
             smp.rest(id, true)
             smp.halts(id, true)
             smp.unlock()
@@ -562,6 +693,10 @@ pub const Scheduler = struct {
 }
 
 var table: Scheduler = undefined // (per run)
+
+// Whether the table's slots are made (once: the shell's start again keeps
+// them).
+var tableMade = false
 
 pub fn processes() -> *Scheduler { return &table }
 

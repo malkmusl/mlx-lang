@@ -1,0 +1,422 @@
+// smp-spin: COUNT processes that each keep a processor busy for SECONDS,
+// for tools/check_brix_smp_many.sh (whether every processor runs
+// programs: sysinfo's processor times say where they ran, and whether
+// the system answers while every processor is busy). brixOS's own calls
+// only. The processes are made as a tree (each one branches off a child
+// that makes half of what is left: a process holds a handle or eight,
+// not COUNT of them, and brixOS's descriptors are 64 a process), nobody
+// waits for another (an orphan ends as any process does), and the clock
+// is read once every few million turns (a busy process, not one that
+// keeps the kernel busy). The first one ends last but one turn of the
+// clock: the shell's wait for it is the wait for all of them, near
+// enough. SECONDS 0: busy for good, without a system call (what ends
+// them is an event the kernel gives them on its own: Ctrl-C).
+//
+//   smp-spin 64 10
+//   smp-spin 64 0
+//   smp-spin 64 0 said     each one says "smp-spin: busy" once it has
+//                          made its children (64 lines: every one is
+//                          there), and is busy from then on
+//
+// What the check asks of the scheduler besides:
+//
+//   smp-spin 16 10 shares
+//       The same, and what each process had: each one waits for those it
+//       made and ends with the least processor time it or one of them
+//       had (tenths of a second); the first says it. More busy processes
+//       than processors: every one gets its share only where a processor
+//       whose time slice ends takes a process that waits.
+//   smp-spin 3 event 8
+//       This process and 3 children are busy (the children without a
+//       system call), it sends each child the event (8: the fault, which
+//       std.crash's report takes; 1: the interrupt, which ends it) and
+//       stays busy: how long until every child took it. The sender is on
+//       the first processor (this process when it is there, else a child
+//       it makes for it and waits for), the children on the others: with
+//       as many as there are processors none idles and nothing waits to
+//       run, so the event is given by each child's own processor at its
+//       slice's end, because the sender's way out of the kernel said
+//       that a running program has something to take.
+//   smp-spin 3 event 8 waiting
+//       The same to children that wait (for a minute): the event ends
+//       their wait.
+//   smp-spin naps 100 15000
+//       100 waits of 15000 microseconds, one after the other: the
+//       shortest, the median and the longest, as the clock measured
+//       them. A wait ends at its deadline, not at a timer tick after it.
+//   smp-spin naps 100 15000 busy
+//       The same while the first processor runs a busy program (its time
+//       slices are the PIT's: it looks at the waits at its slice's end
+//       only) and the waits are another processor's, which idles through
+//       them: the busy program is this process when it is on the first
+//       processor (found out by which processor's time grows while it
+//       alone is busy), else a child it makes, which the first processor
+//       takes; the waits are a child's of that one.
+const std = @import("std")
+const brix = std.os.brix
+const crash = @import("std.crash")
+
+// Turns between two looks at the clock (some 20 ms on a real machine; a
+// look is a system call, which takes the kernel).
+const TURNS: usize = 0x1FFFFFF
+// And while a parent watches its children take an event (a look more
+// often: what it measures is milliseconds).
+const SHORT_TURNS: usize = 0xFFFFF
+
+const SECOND: usize = 1000000000
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn number(text: std.string.String) -> usize {
+    const parsed = std.parse.unsigned(text)
+    return if parsed.valid { parsed.value } else { 0 }
+}
+
+fn same(text: std.string.String, word: []const u8) -> bool { return std.string.eql(text, std.string.fromSlice(word)) }
+
+// Busy until the monotonic clock reaches `until` (0: for good, the clock
+// never asked).
+fn spin(until: usize) -> void {
+    var turns: usize = 0
+    while true {
+        turns +%= 1
+        if until != 0 && turns & TURNS == 0 && brix.clock(brix.Clock.MONOTONIC) >= until { return }
+    }
+}
+
+// This process's processor time so far, in tenths of a second (250 at
+// most: what an exit code holds).
+fn ownTenths() -> usize {
+    var record: brix.ProcessRecord = undefined
+    var none: [1]u8 = undefined
+    if brix.processSelf(&record, none[0..0]) < 0 { return 0 }
+    const tenths = @intCast(usize, record.cpuTime) / (SECOND / 10)
+    return if tenths > 250 { 250 } else { tenths }
+}
+
+// The exit code of the child behind `handle`, waited for (0 when it
+// ended otherwise).
+fn codeOf(handle: u32) -> usize {
+    var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+    while true {
+        _ = brix.wait(items[0..1], brix.FOREVER)
+        const how = ending(handle)
+        if how.0 { return if how.1 { how.2 } else { 0 } }
+    }
+    return 0
+}
+
+// What became of the child behind `handle`: (whether it ended, whether
+// by an exit, its code or the event's kind).
+fn ending(handle: u32) -> (bool, bool, usize) {
+    var change = brix.Change.{ .what = 0, .value = 0, .detail = 0, .reserved = 0 }
+    while brix.change(handle, &change) == 0 {
+        if change.what == brix.Change.EXITED || change.what == brix.Change.ENDED { return -> (true, change.what == brix.Change.EXITED, @intCast(usize, change.value)) }
+    }
+    return -> (false, false, 0)
+}
+
+// The most children one process makes: a tree's (two to the eighth
+// spinners and more), or those sent an event.
+const CHILDREN: usize = 16
+
+// COUNT busy processes for SECONDS; with `shares`, each waits for its
+// children and the first says the least processor time one had; with
+// `said`, each says a line before it is busy.
+fn busy(count: usize, seconds: usize, shares: bool, said: bool) -> u8 {
+    var left = count
+    const until = if seconds == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + seconds * SECOND }
+    var children: [CHILDREN]u32 = undefined
+    var made: usize = 0
+    var first = true
+    // This process makes `left` spinners, itself one of them: a child
+    // makes half of the others, this one the rest.
+    while left > 1 {
+        const half = left / 2
+        const child = brix.branch()
+        if child == 0 {
+            left = half
+            made = 0
+            first = false
+        } else if child < 0 {
+            _ = std.io.writeAll(std.io.stderr(), "smp-spin: no more processes\n")
+            break
+        } else {
+            if shares && made < CHILDREN {
+                children[made] = @intCast(u32, child)
+                made += 1
+            } else {
+                _ = brix.close(@intCast(u32, child))
+            }
+            left -= half
+        }
+    }
+    if said { say("smp-spin: busy\n") }
+    spin(until)
+    if !shares { return 0 }
+    var least = ownTenths()
+    var k: usize = 0
+    while k < made {
+        const theirs = codeOf(children[k])
+        if theirs < least { least = theirs }
+        k += 1
+    }
+    if !first { return @intCast(u8, least) }
+    say("smp-spin: ")
+    sayNumber(count)
+    say(" busy processes, the least processor time one had: ")
+    sayNumber(least / 10)
+    say(".")
+    sayNumber(least % 10)
+    say(" s\n")
+    return 0
+}
+
+// How long a child may take an event in (the clock's nanoseconds).
+const TAKEN_WITHIN: usize = 3 * SECOND
+
+// COUNT busy children (`waiting`: ones that wait) sent the event `kind`
+// by this process, busy too: when the last one took it.
+fn events(count: usize, kind: usize, waiting: bool) -> u8 {
+    if count == 0 || count > CHILDREN || kind == 0 {
+        _ = std.io.writeAll(std.io.stderr(), "smp-spin: 1 to 16 children, and an event's kind\n")
+        return 2
+    }
+    const here = onFirst()
+    if !here.0 { return @intCast(u8, here.1) }
+    var children: [CHILDREN]u32 = undefined
+    var gone: [CHILDREN]bool = undefined
+    var k: usize = 0
+    while k < count {
+        const child = brix.branch()
+        if child == 0 {
+            if waiting {
+                var none: [1]brix.WaitItem = undefined
+                _ = brix.wait(none[0..0], brix.clock(brix.Clock.MONOTONIC) + 60 * SECOND)
+                return 0
+            }
+            spin(0)
+        }
+        if child < 0 {
+            _ = std.io.writeAll(std.io.stderr(), "smp-spin: no more processes\n")
+            return 1
+        }
+        children[k] = @intCast(u32, child)
+        gone[k] = false
+        k += 1
+    }
+    // (Half a second: each child is on a processor by then, and this
+    // one too.)
+    spin(brix.clock(brix.Clock.MONOTONIC) + SECOND / 2)
+    const sent = brix.clock(brix.Clock.MONOTONIC)
+    k = 0
+    while k < count {
+        _ = brix.sendEvent(children[k], @intCast(u32, kind))
+        k += 1
+    }
+    var left = count
+    var last: usize = 0
+    var turns: usize = 0
+    while left > 0 {
+        turns +%= 1
+        if turns & SHORT_TURNS != 0 { continue }
+        const now = brix.clock(brix.Clock.MONOTONIC)
+        k = 0
+        while k < count {
+            if !gone[k] && ending(children[k]).0 {
+                gone[k] = true
+                left -= 1
+                last = now - sent
+            }
+            k += 1
+        }
+        if now - sent > TAKEN_WITHIN { break }
+    }
+    say("smp-spin: event ")
+    sayNumber(kind)
+    say(" to ")
+    sayNumber(count)
+    say(if waiting { " waiting programs: " } else { " busy programs: " })
+    if left == 0 {
+        say("every one took it, the last after ")
+        sayNumber(last / 1000000)
+        say(" ms\n")
+        return 0
+    }
+    sayNumber(left)
+    say(" did not take it within ")
+    sayNumber(TAKEN_WITHIN / 1000000)
+    say(" ms\n")
+    // (Those are ended by the kill, when the kernel gives them that.)
+    k = 0
+    while k < count {
+        if !gone[k] { _ = brix.sendEvent(children[k], brix.Event.KILL) }
+        k += 1
+    }
+    return 1
+}
+
+const MOST_NAPS: usize = 1024
+
+// The processor this process is on, found by being busy for a while
+// (the others idle): the one whose time running programs grew most
+// (system_info's words after its record: room for those and 256
+// processors' times).
+const ROOM: usize = brix.SystemInfo.WORDS + 256
+
+fn ownProcessor() -> usize {
+    var before: [ROOM]usize = undefined
+    var after: [ROOM]usize = undefined
+    const had = brix.systemInfoWords(&before, ROOM)
+    const until = brix.clock(brix.Clock.MONOTONIC) + SECOND / 10
+    var turns: usize = 0
+    while true {
+        turns +%= 1
+        if turns & SHORT_TURNS == 0 && brix.clock(brix.Clock.MONOTONIC) >= until { break }
+    }
+    const have = brix.systemInfoWords(&after, ROOM)
+    if had != have || have <= @intCast(isize, brix.SystemInfo.WORDS) { return 0 }
+    const count = (if @bitCast(usize, have) < ROOM { @bitCast(usize, have) } else { ROOM }) - brix.SystemInfo.WORDS
+    var own: usize = 0
+    var most: usize = 0
+    var k: usize = 0
+    while k < count {
+        const grew = after[brix.SystemInfo.WORDS + k] - before[brix.SystemInfo.WORDS + k]
+        if grew > most {
+            most = grew
+            own = k
+        }
+        k += 1
+    }
+    return own
+}
+
+// The rest of this program on the first processor: by this process when
+// it is there; else by a child, which the first processor takes (the
+// lowest that idles: the shell that started this waits), while this one
+// waits for it, out of the way. (Whether this process goes on; the code
+// to end with when not.)
+fn onFirst() -> (bool, usize) {
+    if ownProcessor() == 0 { return -> (true, 0) }
+    const child = brix.branch()
+    if child == 0 { return -> (true, 0) }
+    if child < 0 {
+        _ = std.io.writeAll(std.io.stderr(), "smp-spin: no more processes\n")
+        return -> (false, 1)
+    }
+    // (Busy a moment longer: the child is taken by the first processor,
+    // not by this one when it waits.)
+    const until = brix.clock(brix.Clock.MONOTONIC) + SECOND / 20
+    var turns: usize = 0
+    while true {
+        turns +%= 1
+        if turns & SHORT_TURNS == 0 && brix.clock(brix.Clock.MONOTONIC) >= until { break }
+    }
+    return -> (false, codeOf(@intCast(u32, child)))
+}
+
+// COUNT waits of MICROSECONDS each, measured and said (`beside`: what
+// ran meanwhile).
+fn measure(count: usize, microseconds: usize, beside: []const u8) -> void {
+    var took: [MOST_NAPS]usize = undefined
+    var none: [1]brix.WaitItem = undefined
+    var k: usize = 0
+    while k < count {
+        const before = brix.clock(brix.Clock.MONOTONIC)
+        _ = brix.wait(none[0..0], before + microseconds * 1000)
+        const value = (brix.clock(brix.Clock.MONOTONIC) - before) / 1000
+        // (Kept in order: the median is the middle one.)
+        var at = k
+        while at > 0 && took[at - 1] > value {
+            took[at] = took[at - 1]
+            at -= 1
+        }
+        took[at] = value
+        k += 1
+    }
+    say("smp-spin: ")
+    sayNumber(count)
+    say(" waits of ")
+    sayNumber(microseconds)
+    say(" us")
+    say(beside)
+    say(": the shortest ")
+    sayNumber(took[0])
+    say(" us, the median ")
+    sayNumber(took[count / 2])
+    say(" us, the longest ")
+    sayNumber(took[count - 1])
+    say(" us; ")
+    // (Late: by more than two milliseconds.)
+    var late: usize = 0
+    k = 0
+    while k < count {
+        if took[k] > microseconds + 2000 { late += 1 }
+        k += 1
+    }
+    sayNumber(late)
+    say(" late\n")
+}
+
+// COUNT waits of MICROSECONDS each; `busy`: on another processor than
+// the first, which runs a busy program meanwhile.
+fn naps(count: usize, microseconds: usize, busy: bool) -> u8 {
+    if count == 0 || count > MOST_NAPS || microseconds == 0 {
+        _ = std.io.writeAll(std.io.stderr(), "smp-spin: 1 to 1024 waits of some microseconds\n")
+        return 2
+    }
+    if !busy {
+        measure(count, microseconds, "")
+        return 0
+    }
+    // On the first processor from here on (this process or a child of
+    // it); the child it makes is taken by the next one.
+    const here = onFirst()
+    if !here.0 { return @intCast(u8, here.1) }
+    const measurer = brix.branch()
+    if measurer == 0 {
+        var none: [1]brix.WaitItem = undefined
+        _ = brix.wait(none[0..0], brix.clock(brix.Clock.MONOTONIC) + SECOND / 10)
+        measure(count, microseconds, " beside a busy program on the first processor")
+        return 0
+    }
+    if measurer < 0 {
+        _ = std.io.writeAll(std.io.stderr(), "smp-spin: no more processes\n")
+        return 1
+    }
+    // Busy, without a call but a look at the measuring child now and
+    // then.
+    var turns: usize = 0
+    while true {
+        turns +%= 1
+        if turns & TURNS == 0 && ending(@intCast(u32, measurer)).0 { break }
+    }
+    return 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    const given = std.process.count(arguments)
+    if given < 3 {
+        _ = std.io.writeAll(std.io.stderr(), "usage: smp-spin COUNT SECONDS [shares | said] | smp-spin COUNT event KIND [waiting] | smp-spin naps COUNT MICROSECONDS [busy]\n")
+        return 2
+    }
+    const first = std.process.argument(arguments, 1)
+    const second = std.process.argument(arguments, 2)
+    if same(first, "naps") && given >= 4 { return naps(number(second), number(std.process.argument(arguments, 3)), given >= 5 && same(std.process.argument(arguments, 4), "busy")) }
+    if same(second, "event") && given >= 4 { return events(number(first), number(std.process.argument(arguments, 3)), given >= 5 && same(std.process.argument(arguments, 4), "waiting")) }
+    return busy(number(first), number(second), given >= 4 && same(std.process.argument(arguments, 3), "shares"), given >= 4 && same(std.process.argument(arguments, 3), "said"))
+}
