@@ -482,6 +482,236 @@ while an instance's signature is resolved the comptime parameters are
 bound as comptime bindings, so `[*]T`, `?T` and `Box(T)` resolve in it
 (`resolveTypeNode` builds compound types over bindings itself).
 
+### Compile-time values and types where the code is generated
+
+The lowering works types and compile-time values out again for every
+function: sema's scopes of a function are gone when it runs, and a generic
+function's body is not read by sema at all. `resolveTypeNode` is its type
+resolver and `lowerComptimeValue` its evaluator, and both resolve names as
+`referencedSymbolIndex` does for values, in this order:
+
+1. a name bound in the function (the `Binding` records: parameters,
+   locals, comptime parameters, captures) is that binding and nothing
+   else. What it is known to be: a comptime parameter's argument, a type a
+   local stands for, a `const` bool decided at its declaration
+   (`comptimeTag`), and a `const` local of an integer type whose
+   initializer is known at compile time (`constantKnown`,
+   `constantInteger`, set by `lowerLocalBinding` as sema's `bindLocal`
+   sets the local's symbol). A `var`, a parameter and a constant whose
+   initializer runs are not known. A local bound to a module (`const room
+   = @import(...)`) gives that module's members, a local that stands for a
+   type its constants and enum members;
+2. a member of the aggregate whose method is lowered, or of one it is
+   declared in (`ownerMemberIndex`), and `Self.NAME`;
+3. the module's declaration, through sema's evaluator and `resolveType`
+   in the module's scope.
+
+The module's scope is asked only about an expression that names nothing
+bound in the function (`namesLocalBinding`). Before, a local without a
+compile-time tag fell through to it: `const ROOM: usize = 273` in a body
+was not found there, so `[ROOM]usize` came back as no type, the binding
+declared with it was one word, a store to an element and `.length`
+generated nothing, and what was written through `&block` went over the
+frame; and a local that hid a module's constant, import or type was read
+as that declaration (a condition on it decided with the module's value, a
+field read through it taken from the module). The operators are sema's
+(`comptime.unary`, `comptime.binary`), so both phases compute the same
+value; the lowering evaluates the operands itself, which is why a comptime
+parameter is now known under every operator (`[N / 2]u8`, `if comptime
+quick >= QUICK_HARD_LIGHT`, of which every instance used to carry every
+branch).
+
+What has to be known uses all of that: an array's length, a builtin's
+type argument, a comptime parameter's argument, a generic type's
+argument, a condition marked `comptime`. The two places that only *may*
+decide something at compile time leave what is known through a plain
+local alone, as before it was known (`LirBuilder.plainLocalReads` is
+compared around the question): an unmarked `if` (`const bits =
+@bitSizeOf(T)` and `if bits >= 64` stays a test, sema reads both its
+branches), and the argument of a run-time parameter of a generic function
+(its value is no part of what tells two instances apart).
+
+Nothing that could not be worked out goes on as a default. An array
+length that is not an integer known at compile time, a local's written
+type that does not resolve and a layout builtin whose argument is no type
+are recorded with `recordFailure` (`Failure`), and the driver says the
+first at its place with the code that belongs to it (`MLX-E5001`,
+`MLX-E4001`, `MLX-E5005`; `MLX-E9001` stays what a construct without a
+lowering is). Sema refuses the same in the functions it reads
+(`sema/array_lengths.mlx`, `sema/control_flow.mlx` `bindLocal`), so the
+lowering's failures are met in generic functions' bodies.
+`tests/529_array_length_local_constant_runtime.mlx` and
+`tests/support/array_lengths_invalid` (`tests/run_array_lengths.sh`) hold
+both sides.
+
+The values themselves are exact and typed (`sema/comptime/evaluate.mlx`):
+a `comptime.Value` integer carries its integer type in `typeId` (0 for a
+comptime_int, `value.WIDE` for a comptime_int of 2^63 or more, which
+`integer` holds as its bits, as a symbol does with
+`FLAG_COMPTIME_WIDE`), so `~N`, the shifts and `+% -% *%` work at the
+type's width and the comparisons by value. The arithmetic is done on a
+sign and a 64-bit magnitude; a result outside its type's range, a
+division by zero, a shift count out of range and a left shift that loses
+bits are no value but a reason (`value.Reason`), which sema says
+(`sema/comptime_faults.mlx`) and the lowering records as
+`Failure.comptime_fault` where a value has to be known. A `const` local of
+the lowering whose value is such a fault keeps it (`Binding.constantTag`
+`CONSTANT_FAULT`): it is said where the constant has to be known, and
+elsewhere its initializer is generated as written (the code after `if bits
+>= 64 { return ... }` of a generic body is generated for a 64-bit T too,
+and never run). A bool known through a plain local is read as one
+(`constantKnown`), so an unmarked `if` on it stays a test.
+
+Where each name is looked up: a `defer`'s body is lowered with the
+bindings in scope where it was written (`Cleanup.bindingCount`;
+`emitDefersTo` lowers it over a copy of those), a generic function's
+signature with the caller's bindings out of sight (`bindingFloor`, as an
+inline expansion has it), a global's initializer with no bindings, no
+instance scope and no owner. A struct, union or enum declared in a generic
+function's body is resolved by sema's resolver in a scope made of the
+function's bindings (`resolveBodyAggregate`), with an instance salt, so
+each instance has its own aggregate. A method called on a value gives
+its receiver for `self` (`ensureGenericInstance` pairs the call's
+arguments after it), and a comptime parameter's argument that is not
+known is `Failure.comptime_argument_unknown` at the argument, and one
+its parameter's type does not hold is `Failure.comptime_fault` there
+(`ensureGenericInstance` coerces it to the resolved parameter type; sema's
+`instantiateType` does the same for a generic type's parameter). What
+follows the branch an `if` decided at compile time took, when that branch
+ends in a `return`, `break` or `continue`, is not generated
+(`lastIsTerminator`), so a comptime recursion ends at its base case; what
+follows a written `return` is generated (and so checked, in a generic
+body) as before. Instances nest at most `GENERIC_DEPTH_LIMIT` (1000)
+deep. A lowering failure that names a binding with no compile-time value
+gives the driver that name and what it is (`Binding.declarationKind`,
+`firstHelp`) for the help line sema would give.
+
+The second round of checks made the values' kinds exact as well. An
+enum's or error set's member is a `Kind.integer` value whose `typeId` is
+the enum (`typeMember`), its bits in the way of the backing type
+(`holderTypeOf`); `isInteger` is false for it, as for a constant of an
+optional or float type (`symbolValue` keeps the declared type through
+`valueTypeOf`), so it is no length and no operand of arithmetic
+(`Reason.not_integer`), equal or not to one of its type, and
+`@intFromEnum` (`numberOf`) gives its number typed by the backing type.
+Two integer types neither of which coerces to the other are
+`Reason.mixed`. A type wider than 64 bits is held in the window of
+-2^63 to 2^64 - 1; outside it a result is `Reason.wide`, which is no
+error (`isError` is false): the value is computed at run time
+(`lowerSymbolValue` widens a wide module constant's value to its type,
+`lowerConstantInitializer` lowers integer literals too), and where it must
+be known it is said as such (`comptime_faults.reportWide`,
+`BINDING_WIDE`). Literals of 2^64 or more are refused before analysis
+(`literal_fit.reportWide`, every module's tokens), so nothing past that
+reads a wrapped one; `lowerIntLiteral` gives one of 2^63 or more the u64
+type so that an i128 holds it zero-extended. `castInteger` makes an
+`@intCast` out of range `Reason.cast_range` (MLX-E4002), which the
+lowering refuses wherever the cast is generated. The saturating,
+count-wrapping and shift-combine operators are worked out (`arithmetic`,
+`shift`, `combination`).
+
+A body sema did not read (`isUncheckedBody`: a generic function's
+instance, a generic type instance's method) is checked where the lowering
+meets what sema would have refused: a `@compileError` the code is
+generated for (`Failure.compile_error`, its text in `firstDetail`), a
+cast, an aggregate or array literal whose type does not resolve and a
+value name nothing declares (`Failure.name_unknown` for the name,
+`nameDeclared`), a field the struct or union does not have, read or
+written (`Failure.field_unknown`). Reflection builtins say why they have
+no value in every body (`recordReflectionFault`): a field name the type
+does not have, an index past its fields, a selector not known, a type
+with no fields (`reflection_field`, `reflection_index`,
+`reflection_name_unknown`, `builtin_operand`); `@offsetOf` and `@field`
+take a constant's name as `@hasField` does. Sema resolves `@fieldType`
+and `@Vector` written as a local's type, `@Vector`'s lane count is any
+known integer, the evaluator gives the types of builtins and paths
+(`typeFromNode`), `.length` of an array or a constant string, and
+`aheadNames` analyzes a module's constant a length names before its turn.
+A defer's block is a child scope in sema (`control_flow.mlx`), as it is in
+the lowering. `@setEvalBranchQuota(N)` needs a known N and raises the
+evaluator's quota for the rest of the function (`raiseQuota`).
+
+Open points of this part (found while checking it; each is a change of
+its own):
+
+- The methods of a struct declared in a function are not generated:
+  calling one at `-O0` and `-O1` ends as `unresolved backend symbol:
+  .m0.t7.size` (`MLX-E3004`); at `-O2` and `-O3` a call that is inlined
+  works, and there its body reads the module's names, not the enclosing
+  function's (a `[ROOM]u8` of the module's ROOM). Sema does not check such
+  a method's body either (`const x: bool = 3` in one is not reported).
+  The same with both compilers before and after the array-length fix.
+- A frame larger than the stack can hold compiles: `var a: [1 << 40]u8`
+  in a function (a module's constant or a local one) ends with SIGILL and
+  no crash report when the function is entered. A compile-time limit on a
+  frame, or a stack probe that reports, is needed.
+- `inline for` is lowered and checked like a run-time `for`: its capture
+  is no compile-time value, so `inline for i in 0..3 { var a: [i + 1]u8
+  ... }` and `if comptime i == 1` in one are refused (`MLX-E5001`), while
+  spec `comptime.xml`, InlineFor, has each iteration instantiated on its
+  own.
+- An unmarked `if` over a constant known only through a plain local of
+  the function (`const M: usize = N; if M == 0 { return 0 }`) stays a
+  run-time test, which keeps the code of such functions what it was
+  (`plainLocalReads`). Spec `comptime.xml`, Pruning, has every
+  comptime-known condition decided; deciding these too would end a
+  comptime recursion written that way (`count(M - 1)` is instantiated for
+  M = 0 now, and refused: `0 - 1` is no usize) at the cost of changing the
+  code of many functions. Which of the two the language wants is the
+  owner's decision.
+- A comptime_int is held from -2^63 to 2^64 - 1: one outside (`(1 << K)
+  >> 66` with K 64, valid with arbitrary precision) is refused with
+  `MLX-E4001` "this integer is outside what the compiler holds at compile
+  time" instead of being worked out, and an integer literal of 2^64 or
+  more is refused wherever it is written (`var big: u128 =
+  18446744073709551629` too). A value of a type wider than 64 bits is
+  worked out inside that window only; outside it is computed at run time
+  and refused where it must be known (`~A >> 64` of a u128 as a length).
+  Exact arithmetic on two words would lift both limits.
+- An untyped constant coerced to a narrower integer type is not checked
+  against it: `const K = 300; var x: u8 = K` holds 44, as does `return K`
+  from a `-> u8` function (sema's `literal_fit` checks only an integer
+  written out; the comptime parameter's argument is checked since the
+  second round). Both compilers, before and after the fix.
+- An enum's explicit tag values are not checked against the tag type or
+  each other: `enum(u8) { a = 300, b }` makes b 301 (45 in a u8), and
+  `enum(u8) { a = 5, b = 5 }` is accepted, though spec `aggregates.xml`
+  Enum forbids duplicate values. A function's constant reaches such tags
+  since the fix. Refusing them may refuse enums the tree has; it is a
+  change of its own.
+- An `errdefer`'s body never runs when the function returns an error
+  (`return Failed.Bad` or `try`): spec `control-flow.xml` ErrDefer has it
+  run on error propagation. Both compilers.
+- `@bitCast` between types of different sizes (`@bitCast([4]u8, w)` of a
+  u64) is accepted.
+- A generic type that instantiates itself with a growing argument
+  (`next: ?*List(N + 1)` in List's body) runs the compiler out of stack
+  (a crash report, exit 139): `GENERIC_DEPTH_LIMIT` covers generic
+  functions only. A limit for type instances needs each level's stack use
+  to come down first: a limit of 60 still crashed, one of 20 worked but
+  repeats four errors per level as it unwinds.
+- A shift count known at compile time at a run-time site (`x << 8` of a
+  u8 x, a module's or a function's constant count) compiles and traps at
+  run time (spec operators.xml: a constant invalid count is MLX-E4012),
+  and a run-time left shift that loses bits does not trap. The evaluator
+  refuses both where it works a value out.
+- `@intFromEnum` of an enum(i8) value of -1 compared with 0 at run time is
+  false (`if @intFromEnum(s) < 0` with s a var); through an i8 local it is
+  right, and at compile time too.
+- The grammar's `[*]align(A) T` and `[*:S]align(A) T` do not parse
+  (`MLX-E2001`), and a many-item pointer's node holds one of sentinel and
+  alignment only.
+- `<<%` is checked for lost bits at compile time (spec operators.xml:
+  `%` is a count policy, the result policy of a left shift is checked or
+  `|`), while at run time `0x81 <<% 1` of a u8 is 2 and does not trap,
+  as `<<` does not (the point above).
+- (The code map's, tools/codemap, met while listing the places a
+  function's constant is a length.) `mlx-codemap refs NAME` lists no use
+  of a name written as an array literal's length (`[COUNT]u8{ 1, 2, 3 }`)
+  and none inside a method of a struct a generic function returns: `def`
+  there says "nothing named". A list of places made from the graph misses
+  them; a text pass found them.
+
 Generic *types* (`fn Box(comptime T: type) -> type { return struct {...}
 }`, [docs/guide/08-comptime-and-generics.md](../guide/08-comptime-and-generics.md))
 are sema's: `declarations.instantiateType` makes one `types.Instance` per

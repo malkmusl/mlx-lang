@@ -9,6 +9,8 @@ const diagnostic = @import("../diagnostic.mlx")
 const unknown_names = @import("./unknown_names.mlx")
 const call_errors = @import("./call_errors.mlx")
 const mismatch = @import("./mismatch.mlx")
+const array_lengths = @import("./array_lengths.mlx")
+const comptime_faults = @import("./comptime_faults.mlx")
 const builtins = @import("../builtins.mlx")
 
 pub const Buffer = lexer.Buffer
@@ -42,6 +44,7 @@ fn reportAt(source: []const u8, path: []const u8, tokens: Buffer, node: Node, me
 fn reportPart(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: usize, message: []const u8) -> void {
     const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node_index)
     const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+    const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node_index)
     reportAt(source, path, tokens, ast_store.Store.get(nodes, node_index), message)
 }
 
@@ -71,7 +74,21 @@ fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
     }
     var declared_type: usize = 0
     if node.lhs != ast.NONE { declared_type = declarations.resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs) }
+    // A written-out type that does not resolve fails the declaration, as
+    // it does at module level (declarations.mlx bindingErrors): an array
+    // whose length is not known at compile time (a `var`, a parameter, a
+    // constant whose initializer runs), a name nothing declares. Taking
+    // the initializer's type instead gave `var a: [n]u8 = undefined` the
+    // type of `undefined` and `var x: Mising = 5` that of 5, and the
+    // declaration passed. Only `[_]T` asks for the initializer's type.
+    // The statement says what is wrong with the type (analyzeStatement).
+    if node.lhs != ast.NONE && declared_type == 0 && !declarations.isInferredArray(source, tokens, nodes, node.lhs) { return 1 }
     const inferred = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+    // (`[_]T`: an array of T's length, from an initializer that is one.)
+    if declared_type == 0 && node.lhs != ast.NONE {
+        declared_type = declarations.inferredArrayType(source, path, tokens, nodes, types, symbols, scope, node.lhs, node.rhs, inferred.0)
+        if declared_type == 0 { return 1 }
+    }
     if declared_type == 0 { declared_type = inferred.0 }
     if declared_type == 0 { return 1 }
     var errors: usize = 0
@@ -94,11 +111,16 @@ fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
     var flags: usize = 0
     if node.tag == ast.Tag.constant_declaration { flags = symbols_module.FLAG_CONSTANT }
     var value = symbols_module.create(pointer, token.length, declaration, declared_type, inferred.1, flags, symbols_module.State.initialized)
-    if node.tag == ast.Tag.constant_declaration {
-        const comptime_value = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+    if node.tag == ast.Tag.constant_declaration && errors == 0 {
+        // The initializer's value as the declared type holds it: one that
+        // does not fit, or is wrong itself (a division by zero), is said
+        // here and not carried on (`const L: u8 = K + 100` with K a u8
+        // 200 had a value of 300 for lengths and 44 at run time).
+        const checked = comptime_faults.checkedConstant(source, path, tokens, nodes, types, symbols, node.rhs, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000), declared_type)
+        if !checked.0 { errors += 1 }
+        const comptime_value = checked.1
         if comptime_module.isValid(comptime_value) {
-            value.comptimeTag = @intCast(u8, @intFromEnum(comptime_value.kind))
-            value.comptimeInteger = comptime_value.integer
+            comptime_module.storeIn(&value, comptime_value)
             if comptime_value.kind == comptime_module.Kind.type_value && value.valueTypeId == 0 { value.valueTypeId = comptime_value.typeId }
         }
     }
@@ -264,6 +286,14 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         if errors > 0 {
             const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node.rhs)
             const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+            // (A written type that does not resolve: the array lengths
+            // at fault in it, MLX-E5001 for one not known at compile time,
+            // or the names nothing declares. And the initializer's
+            // lengths.)
+            if node.lhs != ast.NONE && !declarations.isInferredArray(source, tokens, nodes, node.lhs) && declarations.resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs) == 0 {
+                declarations.reportUnresolvedType(source, path, tokens, nodes, types, symbols, scope, node.lhs, "this type could not be resolved")
+            }
+            const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node.rhs)
             reportAt(source, path, tokens, node, "invalid local declaration")
         }
         return -> (errors, false)
@@ -273,6 +303,7 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         if errors > 0 {
             const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node.rhs)
             const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+            const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node.rhs)
             reportAt(source, path, tokens, node, "return value does not match function type")
         }
         return -> (errors, true)
@@ -441,12 +472,38 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             return -> (1, false)
         }
         const child = ast_store.Store.get(nodes, node.lhs)
-        if child.tag == ast.Tag.block { return -> (block(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type, loop_depth).0, false) }
+        // (A deferred block is a scope of its own too: a constant declared
+        // in it is gone after it, and a length written after the defer
+        // names the module's constant, as the lowering has it.)
+        if child.tag == ast.Tag.block {
+            var defer_scope = symbols_module.initChildScopeFromParent(scope, 8)
+            const deferred = block(source, path, tokens, nodes, types, symbols, &defer_scope, node.lhs, return_type, loop_depth)
+            symbols_module.deinitScope(&defer_scope)
+            return -> (deferred.0, false)
+        }
         if declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type).0 != 0 { return -> (0, false) }
         const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node.lhs)
         const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+        const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node.lhs)
         reportAt(source, path, tokens, node, "deferred expression could not be resolved")
         return -> (1, false)
+    }
+    // `@setEvalBranchQuota(N)`: N is known at compile time (a `var` is no
+    // quota, and was taken in silence), and raises the quota of what is
+    // evaluated after it in the function (spec comptime.xml
+    // EvaluationQuota).
+    if node.tag == ast.Tag.builtin_call && builtins.lookup(source, tokens, node.mainToken) == builtins.Kind.setEvalBranchQuota && node.lhs != ast.NONE {
+        const quota = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000)
+        const counted = comptime_module.lengthOf(types, quota)
+        if !counted.0 {
+            if comptime_faults.report(source, path, tokens, nodes, types, symbols, node.lhs, quota) { return -> (1, false) }
+            const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node.lhs)
+            reportCodeAt(source, path, tokens, ast_store.Store.get(nodes, node.lhs), diagnostic.Code.comptime_runtime_dependency, "the quota @setEvalBranchQuota sets must be an integer known at compile time")
+            array_lengths.helpNames(source, path, tokens, nodes, types, symbols, scope, node.lhs)
+            return -> (1, false)
+        }
+        comptime_module.raiseQuota(counted.1)
+        return -> (0, false)
     }
     // @compileError("...") where analysis reaches it (a branch a comptime
     // condition took, or no condition at all): its text is the error.
@@ -464,6 +521,7 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     if result.0 == 0 {
         const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node_index)
         const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+        const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node_index)
         reportAt(source, path, tokens, node, "expression type could not be resolved")
         return -> (1, false)
     }

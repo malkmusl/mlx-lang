@@ -1142,6 +1142,65 @@ keeps_zero_data_out_of_files() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 gives an array whose length names a constant declared inside
+# the function that many elements (tests/529_array_length_local_constant_runtime.mlx
+# exits 13) and refuses a length that is not known at compile time
+# (tests/support/array_lengths_invalid/variable.mlx, MLX-E5001). Earlier
+# compilers knew such a constant only while they checked the function:
+# where the code was generated the array had no type, its binding was one
+# word, and what was written through its address went over the frame; a
+# local that hides a module's constant was read as that constant.
+resolves_local_constant_lengths() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/529_array_length_local_constant_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/variable.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q "MLX-E5001: the length of an array must be a compile-time-known integer" <<< "$output"
+}
+
+# Whether $1 works out compile-time values where it generates the code as
+# the program has them (tests/530_comptime_values_runtime.mlx exits 13:
+# integers at their type's width, a defer's and a generic signature's own
+# scope, structs of generic bodies, generic methods called on a value) and
+# refuses one that is wrong (tests/support/array_lengths_invalid/
+# typed_constant.mlx: a u8 constant of 300, MLX-E4001). Earlier compilers
+# decided `~N == 254` for a u8 N the other way, wrapped overflows to 0 and
+# could crash on a shift count of 64.
+works_out_typed_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/530_comptime_values_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/typed_constant.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)' <<< "$output"
+}
+
+# tests/531 runs (a defer's block as a scope, every operator, enums of
+# 2^63 and up, integers wider than 64 bits, types written with builtins)
+# and a literal of 2^64 or more is refused. Earlier compilers took such a
+# literal modulo 2^64 and the operators of 531 as no value.
+works_out_exact_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/531_comptime_values_exact_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/literal_range.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: this integer is larger than the compiler holds' <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1219,6 +1278,9 @@ probes=(
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
+    "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
+    "works_out_typed_values|compile-time values at their type's width where the code is generated, a wrong one refused (MLX-E4001)"
+    "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

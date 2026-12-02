@@ -13,6 +13,7 @@ pub const NodeStore = ast_store.Store
 pub const TypeStore = types_module.Store
 pub const SymbolStore = symbols_module.Store
 pub const Scope = symbols_module.Scope
+pub const Symbol = symbols_module.Symbol
 pub const Value = value_module.Value
 pub const Kind = value_module.Kind
 
@@ -39,35 +40,117 @@ fn sameName(left: [*]const u8, left_length: usize, right: [*]const u8, right_len
     return true
 }
 
-fn symbolValue(symbol: *symbols_module.Symbol) -> Value {
-    if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(Kind.integer)) { return value_module.integer(symbol.*.comptimeInteger) }
+// What a declaration is known to be at compile time: its integer (of its
+// integer type, a constant's `u8`, or a comptime_int), its bool, or the
+// type it names; invalid for one that has no such value (a `var`, a
+// parameter, a constant whose initializer runs).
+pub fn symbolValue(types: *TypeStore, symbol: *symbols_module.Symbol) -> Value {
+    if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(Kind.integer)) {
+        if symbol.*.flags & symbols_module.FLAG_COMPTIME_WIDE != 0 { return value_module.typedInteger(symbol.*.comptimeInteger, value_module.WIDE) }
+        return value_module.typedInteger(symbol.*.comptimeInteger, valueTypeOf(types, symbol.*.typeId))
+    }
     if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(Kind.boolean)) { return value_module.boolean(symbol.*.comptimeInteger != 0) }
     if symbol.*.valueTypeId != 0 { return value_module.typeValue(symbol.*.valueTypeId) }
     return value_module.invalid()
 }
 
+// Gives `symbol` the compile-time value `value` (an integer, a bool or a
+// type): its tag, its integer, and whether that is a comptime_int of 2^63
+// or more held as its bits (symbolValue reads them back so).
+pub fn storeIn(symbol: *symbols_module.Symbol, value: Value) -> void {
+    symbol.*.comptimeTag = @intCast(u8, @intFromEnum(value.kind))
+    symbol.*.comptimeInteger = value.integer
+    if value.kind == Kind.integer && value.typeId == value_module.WIDE {
+        symbol.*.flags = symbol.*.flags | symbols_module.FLAG_COMPTIME_WIDE
+    } else {
+        symbol.*.flags = symbol.*.flags & ~symbols_module.FLAG_COMPTIME_WIDE
+    }
+}
+
 // A member of the type `type_id` as a value: an enum's or error set's
 // value, or a constant of a struct, union or enum (`Table.MAX`,
 // `Self.MAX`) once it is known.
-fn typeMember(types: *TypeStore, symbols: *SymbolStore, type_id: usize, pointer: [*]const u8, length: usize) -> Value {
+pub fn typeMember(types: *TypeStore, symbols: *SymbolStore, type_id: usize, pointer: [*]const u8, length: usize) -> Value {
     const reflected = types_module.get(types, type_id)
     if reflected.*.kind == types_module.Kind.enum_type || reflected.*.kind == types_module.Kind.error_set {
         var field_index: usize = 0
         while field_index < reflected.*.extraLength {
             const field = types_module.fieldAt(types, reflected.*.extraStart + field_index)
-            if sameName(field.*.namePointer, field.*.nameLength, pointer, length) { return value_module.integer(@intCast(isize, field.*.offset)) }
+            // (A value of the enum, not an integer: `@intFromEnum` gives
+            // its number, of the enum's backing type.)
+            if sameName(field.*.namePointer, field.*.nameLength, pointer, length) { return value_module.typedInteger(@bitCast(isize, field.*.offset), type_id) }
             field_index += 1
         }
     }
     const constant = symbols_module.aggregateMethod(symbols, type_id, pointer, length)
-    if constant.0 && symbols_module.symbolAt(symbols, constant.1).*.flags & symbols_module.FLAG_CONSTANT != 0 { return symbolValue(symbols_module.symbolAt(symbols, constant.1)) }
+    if constant.0 && symbols_module.symbolAt(symbols, constant.1).*.flags & symbols_module.FLAG_CONSTANT != 0 { return symbolValue(types, symbols_module.symbolAt(symbols, constant.1)) }
     return value_module.invalid()
 }
 
-fn typeFromNode(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+// The type a node names, where the evaluator can tell: what the type
+// resolver takes by itself (the primitives, an array of them with a
+// written-out length), a name bound to a type, a pointer to, a slice of
+// or an optional of such a type, an array whose length is any value
+// known here (`@sizeOf([ROOM]u8)`, `@sizeOf([ROOM * 2]Entry)`), and a
+// tuple of such types (`@sizeOf((u8, usize))`). 0 for anything else: the
+// caller's value is then not known; it is never a size of 0.
+fn typeFromNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    if node_index == ast.NONE { return 0 }
     const direct = types_module.resolve(source, tokens, nodes, types, node_index)
     if direct != 0 { return direct }
     const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type {
+        const child = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
+        if child == 0 { return 0 }
+        return types_module.pointer(types, child, node.extra & 1 != 0, node.extra & 2 != 0, node.tag == ast.Tag.many_pointer_type)
+    }
+    if node.tag == ast.Tag.slice_type {
+        const child = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
+        if child == 0 { return 0 }
+        return types_module.slice(types, child, node.extra & 1 != 0)
+    }
+    if node.tag == ast.Tag.optional_type {
+        const child = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
+        if child == 0 { return 0 }
+        return types_module.optional(types, child)
+    }
+    if node.tag == ast.Tag.array_type && node.lhs != ast.NONE {
+        const child = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.rhs)
+        if child == 0 { return 0 }
+        const length = lengthOf(types, evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs))
+        if !length.0 || !types_module.arrayFits(types, child, length.1) { return 0 }
+        return types_module.array(types, child, length.1)
+    }
+    if node.tag == ast.Tag.tuple_type || node.tag == ast.Tag.tuple_literal {
+        // (A builtin's argument `(u8, usize)` is read as a tuple literal of
+        // types. The places are taken before the parts are resolved, as
+        // declarations.mlx resolveType takes them.)
+        const extra_start = types.*.extraIds.*.length
+        var reserved: usize = 0
+        while reserved < node.rhs {
+            types_module.appendExtra(types, 0)
+            reserved += 1
+        }
+        var part = node.lhs
+        var count: usize = 0
+        while part != ast.NONE && count < node.rhs {
+            const part_type = typeFromNode(state, source, tokens, nodes, types, symbols, scope, part)
+            if part_type == 0 { return 0 }
+            types_module.setExtra(types, extra_start + count, part_type)
+            part = ast_store.Store.get(nodes, part).next
+            count += 1
+        }
+        if count != node.rhs || count == 0 { return 0 }
+        return types_module.tuple(types, extra_start, count)
+    }
+    // A type a builtin gives (`@fieldType(S, "items")`, `@Vector(4, u8)`,
+    // `@typeOf(seed)`) and one named by a path (`other.Layout`,
+    // `Table.Inner`): what the evaluator makes of them, when a type.
+    if node.tag == ast.Tag.builtin_call || node.tag == ast.Tag.field_expression {
+        const named = if node.tag == ast.Tag.builtin_call { evaluateBuiltin(state, source, tokens, nodes, types, symbols, scope, node) } else { evaluateNode(state, source, tokens, nodes, types, symbols, scope, node_index) }
+        if named.kind == Kind.type_value { return named.typeId }
+        return 0
+    }
     if node.tag != ast.Tag.identifier && node.tag != ast.Tag.named_type { return 0 }
     const builtin_type = types_module.resolveName(source, tokens, node.mainToken, types)
     if builtin_type != 0 { return builtin_type }
@@ -77,13 +160,71 @@ fn typeFromNode(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *T
     return symbols_module.symbolAt(symbols, found.1).*.valueTypeId
 }
 
+// The number of bytes a string literal's text between its quotes stands
+// for, its escapes decoded (spec lexical.xml: `\n`, `\xHH` one byte each,
+// `\u{H...H}` the scalar's UTF-8 bytes).
+pub fn stringLength(pointer: [*]const u8, length: usize) -> usize {
+    if length < 2 { return 0 }
+    var count: usize = 0
+    var at: usize = 1
+    while at + 1 < length {
+        if pointer[at] == 92 && at + 2 < length {
+            const kind = pointer[at + 1]
+            if kind == 120 {
+                at += 4
+                count += 1
+            } else if kind == 117 {
+                var scalar: usize = 0
+                at += 3
+                while at + 1 < length && pointer[at] != 125 {
+                    scalar = scalar * 16 + hexDigit(pointer[at])
+                    at += 1
+                }
+                at += 1
+                if scalar < 0x80 { count += 1 } else if scalar < 0x800 { count += 2 } else if scalar < 0x10000 { count += 3 } else { count += 4 }
+            } else {
+                at += 2
+                count += 1
+            }
+        } else {
+            at += 1
+            count += 1
+        }
+    }
+    return count
+}
+
+// The string literal a reflection builtin's name is: the literal itself,
+// or the initializer of the constant it names (`const name = "x"`), else
+// ast.NONE.
+pub fn nameLiteral(source: []const u8, tokens: Buffer, nodes: *NodeStore, symbols: *SymbolStore, scope: *Scope, name_node_index: usize) -> usize {
+    if name_node_index == ast.NONE { return ast.NONE }
+    const name_node = ast_store.Store.get(nodes, name_node_index)
+    if name_node.tag == ast.Tag.string_literal { return name_node_index }
+    if name_node.tag != ast.Tag.identifier { return ast.NONE }
+    const token = lexer.tokenAt(tokens, name_node.mainToken)
+    const found = symbols_module.lookup(scope, tokenPointer(source, tokens, name_node.mainToken), token.length)
+    if !found.0 { return ast.NONE }
+    const symbol = symbols_module.symbolAt(symbols, found.1)
+    if symbol.*.flags & symbols_module.FLAG_CONSTANT == 0 || symbol.*.flags & symbols_module.FLAG_PARAMETER != 0 || symbol.*.declaration == ast.NONE || symbol.*.declaration >= nodes.*.length { return ast.NONE }
+    const declaration = ast_store.Store.get(nodes, symbol.*.declaration)
+    if declaration.tag != ast.Tag.constant_declaration || declaration.rhs == ast.NONE || ast_store.Store.get(nodes, declaration.rhs).tag != ast.Tag.string_literal { return ast.NONE }
+    // (The declaration's name is this one's: a symbol of another module
+    // has its node index in another store.)
+    const declared = lexer.tokenAt(tokens, declaration.mainToken)
+    if declared.length != token.length || !sameName(tokenPointer(source, tokens, declaration.mainToken), declared.length, tokenPointer(source, tokens, name_node.mainToken), token.length) { return ast.NONE }
+    return declaration.rhs
+}
+
 fn findField(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, type_id: usize, name_node_index: usize) -> usize {
+    if name_node_index == ast.NONE { return types_module.NONE }
     const name_node = ast_store.Store.get(nodes, name_node_index)
     if name_node.tag != ast.Tag.string_literal { return types_module.NONE }
     const name_token = lexer.tokenAt(tokens, name_node.mainToken)
     if name_token.length < 2 { return types_module.NONE }
     const expected_length = name_token.length - 2
     const aggregate = types_module.get(types, type_id)
+    if aggregate.*.kind != types_module.Kind.struct_type && aggregate.*.kind != types_module.Kind.union_type && aggregate.*.kind != types_module.Kind.enum_type { return types_module.NONE }
     var index: usize = 0
     while index < aggregate.*.extraLength {
         const field_index = aggregate.*.extraStart + index
@@ -107,14 +248,70 @@ fn evaluateBuiltin(state: *State, source: []const u8, tokens: Buffer, nodes: *No
     if !builtins.acceptsArity(builtin_kind, node.rhs) { return value_module.invalid() }
     if builtin_kind == builtins.Kind.languageVersion { return value_module.integer(10000) }
     if node.lhs == ast.NONE { return value_module.invalid() }
-    const argument_type = typeFromNode(source, tokens, nodes, types, symbols, scope, node.lhs)
+    // `@intFromEnum(Kind.d)`: the enum value's number; `@intCast(T, x)`: x
+    // as a T, an overflow when it does not fit.
+    if builtin_kind == builtins.Kind.intFromEnum && node.rhs == 1 {
+        const operand = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
+        if operand.kind != Kind.integer { return value_module.invalid() }
+        return numberOf(types, operand)
+    }
+    if builtin_kind == builtins.Kind.intCast && node.rhs == 2 {
+        const target = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
+        if integerTypeOf(types, target) == 0 { return value_module.invalid() }
+        const operand = evaluateNode(state, source, tokens, nodes, types, symbols, scope, ast_store.Store.get(nodes, node.lhs).next)
+        return castInteger(types, operand, target)
+    }
+    // `@Vector(N, T)`: N lanes of T, N known at compile time.
+    if builtin_kind == builtins.Kind.Vector && node.rhs == 2 {
+        const lanes = lengthOf(types, evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs))
+        const lane_type = typeFromNode(state, source, tokens, nodes, types, symbols, scope, ast_store.Store.get(nodes, node.lhs).next)
+        if !lanes.0 || lane_type == 0 { return value_module.invalid() }
+        const vector_type = types_module.vectorType(types, lane_type, lanes.1)
+        if vector_type == 0 { return value_module.invalid() }
+        return value_module.typeValue(vector_type)
+    }
+    // `@typeOf(name)`: the type of what a name declares.
+    if builtin_kind == builtins.Kind.typeOf && node.rhs == 1 {
+        const operand = ast_store.Store.get(nodes, node.lhs)
+        if operand.tag != ast.Tag.identifier { return value_module.invalid() }
+        const named = symbols_module.lookup(scope, tokenPointer(source, tokens, operand.mainToken), lexer.tokenAt(tokens, operand.mainToken).length)
+        if !named.0 { return value_module.invalid() }
+        const named_type = symbols_module.symbolAt(symbols, named.1).*.typeId
+        // (A comptime_int's or a comptime_float's: no type of a run-time
+        // value, and no size.)
+        if named_type == 0 || named_type == types_module.primitive(types, types_module.Kind.type_type) || named_type == types_module.primitive(types, types_module.Kind.module) || named_type == types_module.primitive(types, types_module.Kind.comptime_int_type) || named_type == types_module.primitive(types, types_module.Kind.comptime_float_type) { return value_module.invalid() }
+        return value_module.typeValue(named_type)
+    }
+    const argument_type = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
     if builtin_kind == builtins.Kind.sizeOf && argument_type != 0 { return value_module.integer(@intCast(isize, types_module.sizeOf(types, argument_type))) }
     if builtin_kind == builtins.Kind.alignOf && argument_type != 0 { return value_module.integer(@intCast(isize, types_module.alignOf(types, argument_type))) }
     if builtin_kind == builtins.Kind.bitSizeOf && argument_type != 0 { return value_module.integer(@intCast(isize, types_module.bitSizeOf(types, argument_type))) }
     if builtin_kind == builtins.Kind.fieldCount && argument_type != 0 { return value_module.integer(@intCast(isize, types_module.get(types, argument_type).*.extraLength)) }
-    if (builtin_kind == builtins.Kind.offsetOf || builtin_kind == builtins.Kind.fieldType || builtin_kind == builtins.Kind.hasField) && argument_type != 0 && node.rhs == 2 {
+    if (builtin_kind == builtins.Kind.offsetOf || builtin_kind == builtins.Kind.fieldType || builtin_kind == builtins.Kind.hasField || builtin_kind == builtins.Kind.hasDecl) && argument_type != 0 && node.rhs == 2 {
         const second_argument = ast_store.Store.get(nodes, node.lhs).next
-        const field_index = findField(source, tokens, nodes, types, argument_type, second_argument)
+        // (A name known at compile time: a string literal or a constant
+        // that is one; any other is no value, and the lowering refuses it.)
+        const name_literal = nameLiteral(source, tokens, nodes, symbols, scope, second_argument)
+        if builtin_kind == builtins.Kind.hasDecl {
+            if name_literal == ast.NONE { return value_module.invalid() }
+            const name_token = lexer.tokenAt(tokens, ast_store.Store.get(nodes, name_literal).mainToken)
+            if name_token.length < 2 { return value_module.invalid() }
+            var name_pointer: [*]const u8 = undefined
+            unsafe { name_pointer = @ptrFromInt([*]const u8, @intFromPtr(tokenPointer(source, tokens, ast_store.Store.get(nodes, name_literal).mainToken)) + 1) }
+            const reflected = types_module.get(types, argument_type)
+            if reflected.*.kind == types_module.Kind.module {
+                var declaration_index: usize = 0
+                while declaration_index < reflected.*.extraLength {
+                    const declaration = symbols_module.symbolAt(symbols, types_module.extraAt(types, reflected.*.extraStart + declaration_index))
+                    if sameName(declaration.*.namePointer, declaration.*.nameLength, name_pointer, name_token.length - 2) { return value_module.boolean(true) }
+                    declaration_index += 1
+                }
+                return value_module.boolean(false)
+            }
+            return value_module.boolean(symbols_module.aggregateMethod(symbols, argument_type, name_pointer, name_token.length - 2).0)
+        }
+        if builtin_kind == builtins.Kind.hasField && name_literal == ast.NONE { return value_module.invalid() }
+        const field_index = findField(source, tokens, nodes, types, argument_type, if name_literal != ast.NONE { name_literal } else { second_argument })
         if builtin_kind == builtins.Kind.hasField { return value_module.boolean(field_index != types_module.NONE) }
         if field_index == types_module.NONE { return value_module.invalid() }
         const field = types_module.fieldAt(types, field_index)
@@ -143,38 +340,562 @@ fn evaluateBuiltin(state: *State, source: []const u8, tokens: Buffer, nodes: *No
     return value_module.invalid()
 }
 
-fn binary(operator: TokenKind, left: Value, right: Value) -> Value {
+// The integers worked out at compile time are exact (spec comptime.xml,
+// Values: comptime_int is arbitrary precision) and keep the integer type
+// they have (a constant's `u8`, a comptime parameter's): an operator over
+// a typed value works at that type's width (`~N` of a u8 1 is 254, not
+// -2), and a result outside its type's range is no value but a reason
+// (memory-model.xml, Overflow: an overflow at compile time is a compile
+// error; a division by zero too; operators.xml, Shifts: a count not below
+// the width, a left shift that loses bits). The compiler holds a
+// comptime_int from -2^63 to 2^64-1; one outside is an overflow too. A
+// value of a type wider than 64 bits (a u128) is held where it is in that
+// window and is not worked out where it is not (Reason.wide: it is
+// computed at run time, and refused where it must be known). None of
+// these wraps, and none crashes the compiler.
+
+const MOST: usize = 0xFFFFFFFFFFFFFFFF
+const SIGN_BIT: usize = 0x8000000000000000
+
+// A value with its sign apart: -2^64 < value < 2^64.
+const Exact = struct {
+    negative: bool
+    magnitude: usize
+}
+
+fn exact(negative: bool, magnitude: usize) -> Exact {
+    return Exact.{ .negative = negative && magnitude != 0, .magnitude = magnitude }
+}
+
+// `type_id` when it is an integer type, else 0 (a comptime_int, WIDE, an
+// enum's value, a float's type).
+pub fn integerTypeOf(types: *TypeStore, type_id: usize) -> usize {
+    if type_id == 0 || type_id == value_module.WIDE || type_id >= types.*.types.*.length { return 0 }
+    if types_module.get(types, type_id).*.kind == types_module.Kind.integer { return type_id }
+    return 0
+}
+
+// The type the integer value of a declaration of the type `type_id` has
+// (Value.typeId): its integer type, 0 for a comptime_int, or the type
+// itself when that is no integer type (an enum's or an error set's value,
+// an optional's payload): such a value is no integer to an operator or a
+// length.
+pub fn valueTypeOf(types: *TypeStore, type_id: usize) -> usize {
+    if type_id == 0 || type_id == value_module.WIDE || type_id >= types.*.types.*.length { return 0 }
+    if types_module.get(types, type_id).*.kind == types_module.Kind.comptime_int_type { return 0 }
+    return type_id
+}
+
+// Whether the value is an integer: a comptime_int, or one of an integer
+// type (not an enum's value, not an optional's).
+pub fn isInteger(types: *TypeStore, value: Value) -> bool {
+    if value.kind != Kind.integer { return false }
+    return value.typeId == 0 || value.typeId == value_module.WIDE || integerTypeOf(types, value.typeId) != 0
+}
+
+// The integer type in whose way `integer` holds the bits of a value of
+// the type `type_id`: the type itself, an enum's or error set's backing
+// type; 0 for a comptime_int's (the integer itself).
+fn holderTypeOf(types: *TypeStore, type_id: usize) -> usize {
+    const integer_type = integerTypeOf(types, type_id)
+    if integer_type != 0 || type_id == 0 || type_id == value_module.WIDE || type_id >= types.*.types.*.length { return integer_type }
+    const reflected = types_module.get(types, type_id)
+    if (reflected.*.kind == types_module.Kind.enum_type || reflected.*.kind == types_module.Kind.error_set) && reflected.*.backing != types_module.NONE { return integerTypeOf(types, reflected.*.backing) }
+    return 0
+}
+
+// What `@intFromEnum` makes of an enum's value: its number, an integer of
+// the enum's backing type (an enum(u64) value of 2^63 or more is no
+// negative number); an integer is itself.
+pub fn numberOf(types: *TypeStore, operand: Value) -> Value {
+    if !value_module.isValid(operand) || operand.kind != Kind.integer { return operand }
+    if isInteger(types, operand) { return operand }
+    const holder = holderTypeOf(types, operand.typeId)
+    if holder == 0 { return notInteger(operand.typeId) }
+    return value_module.typedInteger(operand.integer, holder)
+}
+
+fn isSignedType(types: *TypeStore, integer_type: usize) -> bool { return types_module.get(types, integer_type).*.flags & types_module.FLAG_SIGNED != 0 }
+
+// Whether `integer_type` is an integer type wider than 64 bits.
+fn isWideType(types: *TypeStore, integer_type: usize) -> bool { return integer_type != 0 && types_module.get(types, integer_type).*.bits > 64 }
+
+fn widthMask(width: usize) -> usize {
+    if width >= 64 { return MOST }
+    return (@intCast(usize, 1) << width) - 1
+}
+
+fn exactOf(types: *TypeStore, value: Value) -> Exact {
+    const bits = @bitCast(usize, value.integer)
+    if value.typeId == value_module.WIDE { return exact(false, bits) }
+    const holder = holderTypeOf(types, value.typeId)
+    // (An unsigned type's value is its bits; a signed type's and a
+    // comptime_int's is the integer itself.)
+    if holder != 0 && !isSignedType(types, holder) { return exact(false, bits & widthMask(types_module.get(types, holder).*.bits)) }
+    if value.integer < 0 { return exact(true, 0 -% bits) }
+    return exact(false, bits)
+}
+
+// `value` as an integer of the type `type_id` (0: a comptime_int), or an
+// overflow when it is outside that type's range (the failed value names
+// the type); for a type wider than 64 bits, a value in its range that the
+// compiler does not hold is Reason.wide.
+fn valueOf(types: *TypeStore, value: Exact, type_id: usize) -> Value {
+    const integer_type = integerTypeOf(types, type_id)
+    // The largest magnitude a negative value and a value of 0 or more may
+    // have.
+    var negative_limit = SIGN_BIT
+    var positive_limit = MOST
+    var signed = true
+    if integer_type != 0 {
+        const width = types_module.get(types, integer_type).*.bits
+        signed = isSignedType(types, integer_type)
+        if signed {
+            if width == 0 {
+                negative_limit = 0
+                positive_limit = 0
+            } else if width < 64 {
+                negative_limit = @intCast(usize, 1) << (width - 1)
+                positive_limit = negative_limit - 1
+            } else {
+                positive_limit = SIGN_BIT - 1
+            }
+        } else {
+            negative_limit = 0
+            positive_limit = widthMask(width)
+        }
+    }
+    // (An i128 holds -2^64 and 2^63, a u128 never a negative value.)
+    const held_wide = isWideType(types, integer_type) && signed
+    if value.negative {
+        if value.magnitude > negative_limit {
+            if held_wide { return wideOf(integer_type) }
+            return overflowOf(integer_type)
+        }
+        return value_module.typedInteger(@bitCast(isize, 0 -% value.magnitude), integer_type)
+    }
+    if value.magnitude > positive_limit {
+        if held_wide { return wideOf(integer_type) }
+        return overflowOf(integer_type)
+    }
+    if integer_type == 0 && value.magnitude >= SIGN_BIT { return value_module.typedInteger(@bitCast(isize, value.magnitude), value_module.WIDE) }
+    return value_module.typedInteger(@bitCast(isize, value.magnitude), integer_type)
+}
+
+// An overflow of the type `integer_type` (0: of what the compiler holds
+// of a comptime_int).
+fn overflowOf(integer_type: usize) -> Value {
+    var failed = value_module.failed(value_module.Reason.overflow)
+    failed.typeId = integer_type
+    return failed
+}
+
+// A value of the type `integer_type`, wider than 64 bits, that the
+// compiler does not work out.
+fn wideOf(integer_type: usize) -> Value {
+    var failed = value_module.failed(value_module.Reason.wide)
+    failed.typeId = integer_type
+    return failed
+}
+
+// A value of the type `type_id` given where an integer is taken.
+fn notInteger(type_id: usize) -> Value {
+    var failed = value_module.failed(value_module.Reason.not_integer)
+    failed.typeId = type_id
+    return failed
+}
+
+// What an exact result of 2^64 or more in magnitude is in the type
+// `integer_type`: an overflow, or for a type wider than 64 bits a value
+// the compiler does not work out.
+fn beyond(types: *TypeStore, integer_type: usize) -> Value {
+    if isWideType(types, integer_type) { return wideOf(integer_type) }
+    return overflowOf(integer_type)
+}
+
+// The value whose low 64 bits are `bits`, all bits above them being
+// `high`, as an integer of the type `type_id`: a typed result keeps its
+// type's width of the bits (bitwise operators never overflow, spec
+// operators.xml, Bitwise); above 64 bits it is held where it is in the
+// window the compiler holds.
+fn fromPattern(types: *TypeStore, bits: usize, high: bool, type_id: usize) -> Value {
+    const integer_type = integerTypeOf(types, type_id)
+    if integer_type != 0 {
+        const width = types_module.get(types, integer_type).*.bits
+        if width == 64 { return value_module.typedInteger(@bitCast(isize, bits), integer_type) }
+        if width > 64 {
+            if isSignedType(types, integer_type) {
+                if high == (bits >= SIGN_BIT) { return value_module.typedInteger(@bitCast(isize, bits), integer_type) }
+                return wideOf(integer_type)
+            }
+            if !high { return value_module.typedInteger(@bitCast(isize, bits), integer_type) }
+            return wideOf(integer_type)
+        }
+        const kept = bits & widthMask(width)
+        if isSignedType(types, integer_type) && width > 0 && kept & (@intCast(usize, 1) << (width - 1)) != 0 { return value_module.typedInteger(@bitCast(isize, kept | ~widthMask(width)), integer_type) }
+        return value_module.typedInteger(@bitCast(isize, kept), integer_type)
+    }
+    if !high { return valueOf(types, exact(false, bits), 0) }
+    // A negative comptime_int: the bits less 2^64.
+    if bits == 0 { return overflowOf(0) }
+    return valueOf(types, exact(true, 0 -% bits), 0)
+}
+
+fn patternOf(value: Exact) -> usize {
+    if value.negative { return 0 -% value.magnitude }
+    return value.magnitude
+}
+
+// The bound of the type `integer_type` on the side of a result that is
+// outside it (a saturating operator's result).
+fn bound(types: *TypeStore, negative: bool, integer_type: usize) -> Value {
+    if isWideType(types, integer_type) { return wideOf(integer_type) }
+    const width = types_module.get(types, integer_type).*.bits
+    if isSignedType(types, integer_type) {
+        if width == 0 { return valueOf(types, exact(false, 0), integer_type) }
+        const half = @intCast(usize, 1) << (width - 1)
+        if negative { return valueOf(types, exact(true, half), integer_type) }
+        return valueOf(types, exact(false, half - 1), integer_type)
+    }
+    if negative { return valueOf(types, exact(false, 0), integer_type) }
+    return valueOf(types, exact(false, widthMask(width)), integer_type)
+}
+
+fn bitLength(value: usize) -> usize {
+    var length: usize = 0
+    var rest = value
+    while rest != 0 {
+        rest = rest >> 1
+        length += 1
+    }
+    return length
+}
+
+fn exactAdd(left: Exact, right: Exact) -> (bool, Exact) {
+    if left.negative == right.negative {
+        const sum = left.magnitude +% right.magnitude
+        if sum < left.magnitude { return -> (false, exact(left.negative, 0)) }
+        return -> (true, exact(left.negative, sum))
+    }
+    if left.magnitude >= right.magnitude { return -> (true, exact(left.negative, left.magnitude - right.magnitude)) }
+    return -> (true, exact(right.negative, right.magnitude - left.magnitude))
+}
+
+// -1, 0 or 1 as `left` is less than, equal to or greater than `right`.
+fn exactCompare(left: Exact, right: Exact) -> isize {
+    if left.negative != right.negative {
+        if left.negative { return -1 }
+        return 1
+    }
+    if left.magnitude == right.magnitude { return 0 }
+    const smaller = left.magnitude < right.magnitude
+    if smaller != left.negative { return -1 }
+    return 1
+}
+
+// The type an operator over `left` and `right` works in: the typed
+// operands' (one that the other takes, as at run time: spec types.xml,
+// Conversions), else a comptime_int's; MOST for two integer types that do
+// not mix.
+fn operationType(types: *TypeStore, left: Value, right: Value) -> usize {
+    const left_type = integerTypeOf(types, left.typeId)
+    const right_type = integerTypeOf(types, right.typeId)
+    if left_type == 0 { return right_type }
+    if right_type == 0 || left_type == right_type { return left_type }
+    if types_module.isCoercible(types, left_type, right_type) { return right_type }
+    if types_module.isCoercible(types, right_type, left_type) { return left_type }
+    return MOST
+}
+
+// What `operator` makes of one value known at compile time: `comptime X`
+// is X, `-` and `~` take an integer, `!` a bool; invalid for anything
+// else, and an overflow for a negated unsigned value. (The lowering works
+// its operands out with the function's own names and asks here what the
+// operator makes of them, so that both phases agree: ir/lower.mlx
+// lowerComptimeValue.)
+pub fn unary(types: *TypeStore, operator: TokenKind, operand: Value) -> Value {
+    if !value_module.isValid(operand) { return operand }
+    // `comptime X` is X, which must be known now.
+    if operator == lexer.Kind.keyword_comptime { return operand }
+    if (operator == lexer.Kind.minus || operator == lexer.Kind.tilde) && operand.kind == Kind.integer && !isInteger(types, operand) { return notInteger(operand.typeId) }
+    if operator == lexer.Kind.minus && operand.kind == Kind.integer {
+        const value = exactOf(types, operand)
+        return valueOf(types, exact(!value.negative, value.magnitude), integerTypeOf(types, operand.typeId))
+    }
+    if operator == lexer.Kind.tilde && operand.kind == Kind.integer {
+        const value = exactOf(types, operand)
+        return fromPattern(types, ~patternOf(value), !value.negative, integerTypeOf(types, operand.typeId))
+    }
+    if operator == lexer.Kind.bang && operand.kind == Kind.boolean { return value_module.boolean(!value_module.asBool(operand)) }
+    return value_module.invalid()
+}
+
+fn isShift(operator: TokenKind) -> bool {
+    return operator == lexer.Kind.shift_left || operator == lexer.Kind.shift_right || operator == lexer.Kind.shift_left_percent || operator == lexer.Kind.shift_right_percent || operator == lexer.Kind.shift_left_pipe || operator == lexer.Kind.shift_left_percent_pipe
+}
+
+// A shift of `left` by `right`, in the left operand's type (spec
+// operators.xml, Shifts): `<<` and `>>` take a count below the width,
+// `<<%` and `>>%` the count modulo the width; a left shift is checked for
+// lost bits (MLX-E4013), `<<|` and `<<%|` saturate at the type's bound.
+// A right shift rounds toward negative infinity (an unsigned one is
+// logical, a signed one arithmetic).
+fn shift(types: *TypeStore, operator: TokenKind, left: Value, right: Value) -> Value {
+    const left_shift = operator == lexer.Kind.shift_left || operator == lexer.Kind.shift_left_percent || operator == lexer.Kind.shift_left_pipe || operator == lexer.Kind.shift_left_percent_pipe
+    const wrap_count = operator == lexer.Kind.shift_left_percent || operator == lexer.Kind.shift_right_percent || operator == lexer.Kind.shift_left_percent_pipe
+    const saturate = operator == lexer.Kind.shift_left_pipe || operator == lexer.Kind.shift_left_percent_pipe
+    var count = exactOf(types, right)
+    if count.negative { return value_module.failed(value_module.Reason.shift_count) }
+    const integer_type = integerTypeOf(types, left.typeId)
+    const width = if integer_type != 0 { types_module.get(types, integer_type).*.bits } else { 0 }
+    if wrap_count {
+        // (A comptime_int has no width to take the count modulo.)
+        if integer_type == 0 || width == 0 { return value_module.invalid() }
+        count = exact(false, count.magnitude % width)
+    }
+    if integer_type != 0 && count.magnitude >= width { return value_module.failed(value_module.Reason.shift_count) }
+    const value = exactOf(types, left)
+    if left_shift {
+        if value.magnitude == 0 { return valueOf(types, exact(false, 0), integer_type) }
+        if count.magnitude < 64 && value.magnitude <= (MOST >> count.magnitude) {
+            const shifted = valueOf(types, exact(value.negative, value.magnitude << count.magnitude), integer_type)
+            if value_module.isValid(shifted) || shifted.reason == value_module.Reason.wide { return shifted }
+            if integer_type == 0 { return shifted }
+        } else if integer_type == 0 {
+            return overflowOf(0)
+        } else if isWideType(types, integer_type) {
+            // (Beyond 64 bits: the bits are lost only past the width.)
+            const limit = if isSignedType(types, integer_type) && !value.negative { width - 1 } else { width }
+            if bitLength(value.magnitude) + count.magnitude <= limit { return wideOf(integer_type) }
+        }
+        if saturate { return bound(types, value.negative, integer_type) }
+        return value_module.failed(value_module.Reason.shift_overflow)
+    }
+    if !value.negative {
+        if count.magnitude >= 64 { return valueOf(types, exact(false, 0), integer_type) }
+        return valueOf(types, exact(false, value.magnitude >> count.magnitude), integer_type)
+    }
+    if count.magnitude >= 64 { return valueOf(types, exact(true, 1), integer_type) }
+    return valueOf(types, exact(true, ((value.magnitude - 1) >> count.magnitude) + 1), integer_type)
+}
+
+// A shift-combine operator (spec operators.xml, ShiftCombine): whether
+// `operator` is one, its combiner, its shift, and whether the shifted
+// value is the combiner's left operand (the suffix form `a <<^ b`).
+fn combination(operator: TokenKind) -> (bool, TokenKind, TokenKind, bool) {
+    const left = lexer.Kind.shift_left
+    const right = lexer.Kind.shift_right
+    if operator == lexer.Kind.ampersand_shift_left { return -> (true, lexer.Kind.ampersand, left, false) }
+    if operator == lexer.Kind.pipe_shift_left { return -> (true, lexer.Kind.pipe, left, false) }
+    if operator == lexer.Kind.caret_shift_left { return -> (true, lexer.Kind.caret, left, false) }
+    if operator == lexer.Kind.ampersand_shift_right { return -> (true, lexer.Kind.ampersand, right, false) }
+    if operator == lexer.Kind.pipe_shift_right { return -> (true, lexer.Kind.pipe, right, false) }
+    if operator == lexer.Kind.caret_shift_right { return -> (true, lexer.Kind.caret, right, false) }
+    if operator == lexer.Kind.plus_shift_left { return -> (true, lexer.Kind.plus, left, false) }
+    if operator == lexer.Kind.minus_shift_left { return -> (true, lexer.Kind.minus, left, false) }
+    if operator == lexer.Kind.asterisk_shift_left { return -> (true, lexer.Kind.asterisk, left, false) }
+    if operator == lexer.Kind.plus_percent_shift_left { return -> (true, lexer.Kind.plus_percent, left, false) }
+    if operator == lexer.Kind.minus_percent_shift_left { return -> (true, lexer.Kind.minus_percent, left, false) }
+    if operator == lexer.Kind.asterisk_percent_shift_left { return -> (true, lexer.Kind.asterisk_percent, left, false) }
+    if operator == lexer.Kind.plus_pipe_shift_left { return -> (true, lexer.Kind.plus_pipe, left, false) }
+    if operator == lexer.Kind.minus_pipe_shift_left { return -> (true, lexer.Kind.minus_pipe, left, false) }
+    if operator == lexer.Kind.asterisk_pipe_shift_left { return -> (true, lexer.Kind.asterisk_pipe, left, false) }
+    if operator == lexer.Kind.plus_shift_right { return -> (true, lexer.Kind.plus, right, false) }
+    if operator == lexer.Kind.minus_shift_right { return -> (true, lexer.Kind.minus, right, false) }
+    if operator == lexer.Kind.asterisk_shift_right { return -> (true, lexer.Kind.asterisk, right, false) }
+    if operator == lexer.Kind.plus_percent_shift_right { return -> (true, lexer.Kind.plus_percent, right, false) }
+    if operator == lexer.Kind.minus_percent_shift_right { return -> (true, lexer.Kind.minus_percent, right, false) }
+    if operator == lexer.Kind.asterisk_percent_shift_right { return -> (true, lexer.Kind.asterisk_percent, right, false) }
+    if operator == lexer.Kind.plus_pipe_shift_right { return -> (true, lexer.Kind.plus_pipe, right, false) }
+    if operator == lexer.Kind.minus_pipe_shift_right { return -> (true, lexer.Kind.minus_pipe, right, false) }
+    if operator == lexer.Kind.asterisk_pipe_shift_right { return -> (true, lexer.Kind.asterisk_pipe, right, false) }
+    if operator == lexer.Kind.shift_left_ampersand { return -> (true, lexer.Kind.ampersand, left, true) }
+    if operator == lexer.Kind.shift_left_caret { return -> (true, lexer.Kind.caret, left, true) }
+    if operator == lexer.Kind.shift_right_ampersand { return -> (true, lexer.Kind.ampersand, right, true) }
+    if operator == lexer.Kind.shift_right_pipe { return -> (true, lexer.Kind.pipe, right, true) }
+    if operator == lexer.Kind.shift_right_caret { return -> (true, lexer.Kind.caret, right, true) }
+    return -> (false, operator, operator, false)
+}
+
+// `+ - *` and their wrapping and saturating forms over the exact values
+// `a` and `b`, in the type `integer_type` (0: a comptime_int).
+fn arithmetic(types: *TypeStore, operator: TokenKind, a: Exact, b: Exact, integer_type: usize) -> Value {
+    const wrapping = operator == lexer.Kind.plus_percent || operator == lexer.Kind.minus_percent || operator == lexer.Kind.asterisk_percent
+    const saturating = operator == lexer.Kind.plus_pipe || operator == lexer.Kind.minus_pipe || operator == lexer.Kind.asterisk_pipe
+    const product = operator == lexer.Kind.asterisk || operator == lexer.Kind.asterisk_percent || operator == lexer.Kind.asterisk_pipe
+    const difference = operator == lexer.Kind.minus || operator == lexer.Kind.minus_percent || operator == lexer.Kind.minus_pipe
+    // (A comptime_int has no width to wrap at, and no bound.)
+    if wrapping && integer_type == 0 { return value_module.invalid() }
+    // The wrapping forms keep the low bits of the exact result, at the
+    // type's width (up to 64 bits; above, the exact result where the
+    // compiler holds it).
+    if wrapping && !isWideType(types, integer_type) {
+        const left_bits = patternOf(a)
+        const right_bits = patternOf(b)
+        if operator == lexer.Kind.plus_percent { return fromPattern(types, left_bits +% right_bits, false, integer_type) }
+        if operator == lexer.Kind.minus_percent { return fromPattern(types, left_bits -% right_bits, false, integer_type) }
+        return fromPattern(types, left_bits *% right_bits, false, integer_type)
+    }
+    var fits = true
+    var result = exact(false, 0)
+    if product {
+        const negative = a.negative != b.negative
+        if a.magnitude != 0 && b.magnitude > MOST / a.magnitude {
+            fits = false
+            result = exact(negative, 1)
+        } else {
+            result = exact(negative, a.magnitude * b.magnitude)
+        }
+    } else {
+        const sum = exactAdd(a, if difference { exact(!b.negative, b.magnitude) } else { b })
+        fits = sum.0
+        result = sum.1
+        if !fits { result = exact(sum.1.negative, 1) }
+    }
+    if !fits {
+        if saturating && integer_type != 0 { return bound(types, result.negative, integer_type) }
+        if integer_type == 0 { return overflowOf(0) }
+        return beyond(types, integer_type)
+    }
+    const value = valueOf(types, result, integer_type)
+    if value_module.isValid(value) || value.reason == value_module.Reason.wide { return value }
+    if saturating && integer_type != 0 { return bound(types, result.negative, integer_type) }
+    // (A wrapping result of a type wider than 64 bits outside it: a u128
+    // below 0 is 2^128 less, which the compiler does not hold.)
+    if wrapping { return wideOf(integer_type) }
+    return value
+}
+
+// What `operator` makes of two values known at compile time; invalid for
+// operands it does not take, and a reason for a result that is wrong (an
+// overflow, a division by zero, a shift count out of range, an operand
+// that is no integer, two integer types that do not mix).
+pub fn binary(types: *TypeStore, operator: TokenKind, left: Value, right: Value) -> Value {
     if left.kind == Kind.boolean && right.kind == Kind.boolean {
         if operator == lexer.Kind.ampersand_ampersand { return value_module.boolean(value_module.asBool(left) && value_module.asBool(right)) }
         if operator == lexer.Kind.pipe_pipe { return value_module.boolean(value_module.asBool(left) || value_module.asBool(right)) }
         if operator == lexer.Kind.equal_equal { return value_module.boolean(left.integer == right.integer) }
         if operator == lexer.Kind.bang_equal { return value_module.boolean(left.integer != right.integer) }
     }
+    // Two types are the same type or not (the store makes each type once).
+    if left.kind == Kind.type_value && right.kind == Kind.type_value && left.typeId != 0 && right.typeId != 0 {
+        if operator == lexer.Kind.equal_equal { return value_module.boolean(left.typeId == right.typeId) }
+        if operator == lexer.Kind.bang_equal { return value_module.boolean(left.typeId != right.typeId) }
+    }
     if left.kind != Kind.integer || right.kind != Kind.integer { return value_module.invalid() }
-    if operator == lexer.Kind.plus { return value_module.integer(left.integer + right.integer) }
-    if operator == lexer.Kind.minus { return value_module.integer(left.integer - right.integer) }
-    if operator == lexer.Kind.asterisk { return value_module.integer(left.integer * right.integer) }
-    if operator == lexer.Kind.slash {
-        if right.integer == 0 { return value_module.invalid() }
-        return value_module.integer(left.integer / right.integer)
+    // `a ^<< b` is `a ^ (a << b)`, `a <<^ b` is `(a << b) ^ a`.
+    const combined = combination(operator)
+    if combined.0 {
+        const shifted = binary(types, combined.2, left, right)
+        if !value_module.isValid(shifted) { return shifted }
+        if combined.3 { return binary(types, combined.1, shifted, left) }
+        return binary(types, combined.1, left, shifted)
     }
-    if operator == lexer.Kind.percent {
-        if right.integer == 0 { return value_module.invalid() }
-        return value_module.integer(left.integer % right.integer)
+    // An enum's or an error set's value, an optional's (a value that is no
+    // integer) is equal to one of its type or not, and nothing else.
+    const left_integer = isInteger(types, left)
+    const right_integer = isInteger(types, right)
+    if !left_integer || !right_integer {
+        if left.typeId == right.typeId && (operator == lexer.Kind.equal_equal || operator == lexer.Kind.bang_equal) { return value_module.boolean((left.integer == right.integer) == (operator == lexer.Kind.equal_equal)) }
+        return notInteger(if left_integer { right.typeId } else { left.typeId })
     }
-    if operator == lexer.Kind.ampersand { return value_module.integer(left.integer & right.integer) }
-    if operator == lexer.Kind.pipe { return value_module.integer(left.integer | right.integer) }
-    if operator == lexer.Kind.caret { return value_module.integer(left.integer ^ right.integer) }
-    if operator == lexer.Kind.shift_left { return value_module.integer(left.integer << @intCast(usize, right.integer)) }
-    if operator == lexer.Kind.shift_right { return value_module.integer(left.integer >> @intCast(usize, right.integer)) }
-    if operator == lexer.Kind.equal_equal { return value_module.boolean(left.integer == right.integer) }
-    if operator == lexer.Kind.bang_equal { return value_module.boolean(left.integer != right.integer) }
-    if operator == lexer.Kind.less { return value_module.boolean(left.integer < right.integer) }
-    if operator == lexer.Kind.less_equal { return value_module.boolean(left.integer <= right.integer) }
-    if operator == lexer.Kind.greater { return value_module.boolean(left.integer > right.integer) }
-    if operator == lexer.Kind.greater_equal { return value_module.boolean(left.integer >= right.integer) }
+    if isShift(operator) { return shift(types, operator, left, right) }
+    const integer_type = operationType(types, left, right)
+    if integer_type == MOST {
+        var failed = value_module.failed(value_module.Reason.mixed)
+        failed.typeId = integerTypeOf(types, left.typeId)
+        failed.integer = @bitCast(isize, integerTypeOf(types, right.typeId))
+        return failed
+    }
+    const a = exactOf(types, left)
+    const b = exactOf(types, right)
+    if operator == lexer.Kind.equal_equal { return value_module.boolean(exactCompare(a, b) == 0) }
+    if operator == lexer.Kind.bang_equal { return value_module.boolean(exactCompare(a, b) != 0) }
+    if operator == lexer.Kind.less { return value_module.boolean(exactCompare(a, b) < 0) }
+    if operator == lexer.Kind.less_equal { return value_module.boolean(exactCompare(a, b) <= 0) }
+    if operator == lexer.Kind.greater { return value_module.boolean(exactCompare(a, b) > 0) }
+    if operator == lexer.Kind.greater_equal { return value_module.boolean(exactCompare(a, b) >= 0) }
+    // A comptime_int operand of a typed operation is a value of that type
+    // (`N + 300` for a u8 N does not fit).
+    if integer_type != 0 {
+        const left_fits = valueOf(types, a, integer_type)
+        if !value_module.isValid(left_fits) { return left_fits }
+        const right_fits = valueOf(types, b, integer_type)
+        if !value_module.isValid(right_fits) { return right_fits }
+    }
+    if operator == lexer.Kind.plus || operator == lexer.Kind.minus || operator == lexer.Kind.asterisk || operator == lexer.Kind.plus_percent || operator == lexer.Kind.minus_percent || operator == lexer.Kind.asterisk_percent || operator == lexer.Kind.plus_pipe || operator == lexer.Kind.minus_pipe || operator == lexer.Kind.asterisk_pipe {
+        return arithmetic(types, operator, a, b, integer_type)
+    }
+    if operator == lexer.Kind.slash || operator == lexer.Kind.percent {
+        if b.magnitude == 0 { return value_module.failed(value_module.Reason.division_by_zero) }
+        // (Toward zero; a remainder has the dividend's sign.)
+        if operator == lexer.Kind.slash { return valueOf(types, exact(a.negative != b.negative, a.magnitude / b.magnitude), integer_type) }
+        return valueOf(types, exact(a.negative, a.magnitude % b.magnitude), integer_type)
+    }
+    if operator == lexer.Kind.ampersand || operator == lexer.Kind.pipe || operator == lexer.Kind.caret {
+        const left_bits = patternOf(a)
+        const right_bits = patternOf(b)
+        if operator == lexer.Kind.ampersand { return fromPattern(types, left_bits & right_bits, a.negative && b.negative, integer_type) }
+        if operator == lexer.Kind.pipe { return fromPattern(types, left_bits | right_bits, a.negative || b.negative, integer_type) }
+        return fromPattern(types, left_bits ^ right_bits, a.negative != b.negative, integer_type)
+    }
     return value_module.invalid()
 }
+
+// The value as a declaration of the type `type_id` holds it: an integer
+// checked against that type's range when it is an integer type (an
+// overflow when it does not fit), anything else as it is.
+pub fn coerce(types: *TypeStore, value: Value, type_id: usize) -> Value {
+    if value.kind != Kind.integer { return value }
+    const integer_type = integerTypeOf(types, type_id)
+    if integer_type == 0 { return value }
+    // (An enum's value is no integer of any type.)
+    if !isInteger(types, value) { return notInteger(value.typeId) }
+    return valueOf(types, exactOf(types, value), integer_type)
+}
+
+// What `@intCast(T, x)` makes of a value known at compile time: x as a
+// T, or a cast out of range (MLX-E4002) where T does not hold it.
+pub fn castInteger(types: *TypeStore, operand: Value, target: usize) -> Value {
+    if operand.kind != Kind.integer { return operand }
+    const held = coerce(types, operand, target)
+    if held.kind == Kind.invalid && held.reason == value_module.Reason.overflow {
+        var failed = value_module.failed(value_module.Reason.cast_range)
+        failed.typeId = integerTypeOf(types, target)
+        return failed
+    }
+    return held
+}
+
+// A value known at compile time as an array's length or a count: an
+// integer of 0 or more (any integer type's, a comptime_int's), and its
+// magnitude.
+pub fn lengthOf(types: *TypeStore, value: Value) -> (bool, usize) {
+    if !isInteger(types, value) { return -> (false, 0) }
+    const length = exactOf(types, value)
+    if length.negative { return -> (false, 0) }
+    return -> (true, length.magnitude)
+}
+
+// A comptime_int of the magnitude `value` (an integer literal's, a
+// character's): WIDE from 2^63 on.
+pub fn unsignedValue(types: *TypeStore, value: usize) -> Value { return valueOf(types, exact(false, value), 0) }
+
+// An integer literal of 2^64 or more: more than the compiler holds.
+pub fn literalOverflow() -> Value { return overflowOf(0) }
+
+// The type a generic type's integer argument is kept with
+// (types.InstanceArgument): WIDE for one of 2^63 or more, whose bits its
+// integer is, else 0 (a comptime_int, the integer itself).
+pub fn argumentTypeOf(types: *TypeStore, value: Value) -> usize {
+    if !isInteger(types, value) { return 0 }
+    const magnitude = exactOf(types, value)
+    if !magnitude.negative && magnitude.magnitude >= SIGN_BIT { return value_module.WIDE }
+    return 0
+}
+
+// Whether the value is an integer below 0.
+pub fn isNegative(types: *TypeStore, value: Value) -> bool { return isInteger(types, value) && exactOf(types, value).negative }
 
 fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> Value {
     if node_index == ast.NONE { return value_module.invalid() }
@@ -182,8 +903,18 @@ fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeS
     state.*.branches += 1
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.integer_literal {
-        const value = types_module.parseUnsigned(source, tokens, node.mainToken)
-        return value_module.integer(@intCast(isize, value))
+        // (One of 2^64 or more is more than the compiler holds; it does
+        // not wrap around.)
+        const literal = types_module.parseUnsignedChecked(source, tokens, node.mainToken)
+        if !literal.0 { return overflowOf(0) }
+        return valueOf(types, exact(false, literal.1), 0)
+    }
+    // A character literal is the number of its character (spec
+    // lexical.xml, CharacterLiterals), a comptime_int as an integer
+    // literal is.
+    if node.tag == ast.Tag.character_literal {
+        const token = lexer.tokenAt(tokens, node.mainToken)
+        return valueOf(types, exact(false, characterValue(tokenPointer(source, tokens, node.mainToken), token.length)), 0)
     }
     if node.tag == ast.Tag.boolean_literal {
         return value_module.boolean(lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.keyword_true)
@@ -192,12 +923,43 @@ fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeS
     if node.tag == ast.Tag.identifier {
         const token = lexer.tokenAt(tokens, node.mainToken)
         const found = symbols_module.lookup(scope, tokenPointer(source, tokens, node.mainToken), token.length)
-        if !found.0 { return value_module.invalid() }
+        if !found.0 {
+            // A primitive type's name (`T == u8`) is no declaration.
+            const builtin_type = types_module.resolveName(source, tokens, node.mainToken, types)
+            if builtin_type != 0 { return value_module.typeValue(builtin_type) }
+            return value_module.invalid()
+        }
         const symbol = symbols_module.symbolAt(symbols, found.1)
-        return symbolValue(symbol)
+        return symbolValue(types, symbol)
     }
     if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
         const base_node = ast_store.Store.get(nodes, node.lhs)
+        // An array's length is its type's (`TABLE.length`, a `var`'s too),
+        // a string literal's the bytes it stands for: a usize known at
+        // compile time.
+        const length_token = lexer.tokenAt(tokens, node.mainToken)
+        var is_length = false
+        unsafe { is_length = length_token.length == 6 && sameName(tokenPointer(source, tokens, node.mainToken), 6, @ptrCast([*]const u8, "length"), 6) }
+        if is_length {
+            if base_node.tag == ast.Tag.string_literal {
+                const literal = lexer.tokenAt(tokens, base_node.mainToken)
+                return value_module.typedInteger(@intCast(isize, stringLength(tokenPointer(source, tokens, base_node.mainToken), literal.length)), types_module.sizeInteger(types, false))
+            }
+            // (A `const` whose initializer is a string literal: that
+            // literal's length.)
+            const literal_node = nameLiteral(source, tokens, nodes, symbols, scope, node.lhs)
+            if base_node.tag == ast.Tag.identifier && literal_node != ast.NONE {
+                const literal = lexer.tokenAt(tokens, ast_store.Store.get(nodes, literal_node).mainToken)
+                return value_module.typedInteger(@intCast(isize, stringLength(tokenPointer(source, tokens, ast_store.Store.get(nodes, literal_node).mainToken), literal.length)), types_module.sizeInteger(types, false))
+            }
+            if base_node.tag == ast.Tag.identifier {
+                const named = symbols_module.lookup(scope, tokenPointer(source, tokens, base_node.mainToken), lexer.tokenAt(tokens, base_node.mainToken).length)
+                if named.0 {
+                    const named_type = symbols_module.symbolAt(symbols, named.1).*.typeId
+                    if named_type != 0 && named_type < types.*.types.*.length && types_module.get(types, named_type).*.kind == types_module.Kind.array { return value_module.typedInteger(@intCast(isize, types_module.get(types, named_type).*.bits), types_module.sizeInteger(types, false)) }
+                }
+            }
+        }
         if base_node.tag != ast.Tag.identifier && base_node.tag != ast.Tag.named_type {
             // A member of a type named by a longer path (`layout.Op.COUNT`).
             const base_value = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
@@ -216,7 +978,7 @@ fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeS
             while declaration_index < base_type.*.extraLength {
                 const symbol_index = types_module.extraAt(types, base_type.*.extraStart + declaration_index)
                 const declaration = symbols_module.symbolAt(symbols, symbol_index)
-                if sameName(declaration.*.namePointer, declaration.*.nameLength, field_pointer, field_token.length) { return symbolValue(declaration) }
+                if sameName(declaration.*.namePointer, declaration.*.nameLength, field_pointer, field_token.length) { return symbolValue(types, declaration) }
                 declaration_index += 1
             }
         }
@@ -226,21 +988,14 @@ fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeS
     if node.tag == ast.Tag.builtin_call { return evaluateBuiltin(state, source, tokens, nodes, types, symbols, scope, node) }
     if node.tag == ast.Tag.unary_expression {
         const operand = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
-        if !value_module.isValid(operand) { return operand }
-        const operator = lexer.tokenAt(tokens, node.mainToken).kind
-        // `comptime X` is X, which must be known now.
-        if operator == lexer.Kind.keyword_comptime { return operand }
-        if operator == lexer.Kind.minus && operand.kind == Kind.integer { return value_module.integer(0 - operand.integer) }
-        if operator == lexer.Kind.tilde && operand.kind == Kind.integer { return value_module.integer(~operand.integer) }
-        if operator == lexer.Kind.bang && operand.kind == Kind.boolean { return value_module.boolean(!value_module.asBool(operand)) }
-        return value_module.invalid()
+        return unary(types, lexer.tokenAt(tokens, node.mainToken).kind, operand)
     }
     if node.tag == ast.Tag.binary_expression {
         const left = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
         if !value_module.isValid(left) { return left }
         const right = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.rhs)
         if !value_module.isValid(right) { return right }
-        return binary(lexer.tokenAt(tokens, node.mainToken).kind, left, right)
+        return binary(types, lexer.tokenAt(tokens, node.mainToken).kind, left, right)
     }
     if node.tag == ast.Tag.if_statement {
         const condition = evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.lhs)
@@ -249,12 +1004,83 @@ fn evaluateNode(state: *State, source: []const u8, tokens: Buffer, nodes: *NodeS
         if value_module.asBool(condition) { return evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.rhs) }
         return evaluateNode(state, source, tokens, nodes, types, symbols, scope, node.extra)
     }
-    const type_value = typeFromNode(source, tokens, nodes, types, symbols, scope, node_index)
+    const type_value = typeFromNode(state, source, tokens, nodes, types, symbols, scope, node_index)
     if type_value != 0 { return value_module.typeValue(type_value) }
     return value_module.invalid()
 }
 
+fn hexDigit(byte: u8) -> usize {
+    if byte >= 48 && byte <= 57 { return @intCast(usize, byte - 48) }
+    if byte >= 97 && byte <= 102 { return @intCast(usize, byte - 87) }
+    if byte >= 65 && byte <= 70 { return @intCast(usize, byte - 55) }
+    return 0
+}
+
+// The number a character literal names (spec lexical.xml,
+// CharacterLiterals): the one character between its quotes, an escape
+// decoded as in a string literal (`'\x1b'` is 27, `'\u{20AC}'` 8364),
+// else the character's Unicode scalar read from its UTF-8 bytes. The
+// lexer rejected unknown escapes already.
+pub fn characterValue(pointer: [*]const u8, length: usize) -> usize {
+    if length < 3 { return 0 }
+    const first = pointer[1]
+    if first == 92 {
+        if length < 4 { return 0 }
+        const kind = pointer[2]
+        if kind == 110 { return 10 }
+        if kind == 114 { return 13 }
+        if kind == 116 { return 9 }
+        if kind == 48 { return 0 }
+        if kind == 120 {
+            if length < 6 { return 0 }
+            return hexDigit(pointer[3]) * 16 + hexDigit(pointer[4])
+        }
+        if kind == 117 {
+            var scalar: usize = 0
+            var index: usize = 4
+            while index + 1 < length && pointer[index] != 125 {
+                scalar = scalar * 16 + hexDigit(pointer[index])
+                index += 1
+            }
+            return scalar
+        }
+        return @intCast(usize, kind)
+    }
+    if first < 128 { return @intCast(usize, first) }
+    var scalar: usize = 0
+    var continuation: usize = 0
+    if first >= 240 {
+        scalar = @intCast(usize, first & 7)
+        continuation = 3
+    } else if first >= 224 {
+        scalar = @intCast(usize, first & 15)
+        continuation = 2
+    } else if first >= 192 {
+        scalar = @intCast(usize, first & 31)
+        continuation = 1
+    }
+    var index: usize = 2
+    while continuation > 0 && index + 1 < length {
+        scalar = (scalar << 6) | @intCast(usize, pointer[index] & 63)
+        index += 1
+        continuation -= 1
+    }
+    return scalar
+}
+
+// The quota a `@setEvalBranchQuota(N)` raised it to in the function
+// being analyzed (spec comptime.xml EvaluationQuota: the default is
+// 1000000; the builtin raises it, never lowers it), 0 for none.
+var raisedQuota: usize = 0
+
+// A function's analysis starts with the default quota; @setEvalBranchQuota
+// raises it for what follows in that function.
+pub fn resetQuota() -> void { raisedQuota = 0 }
+pub fn raiseQuota(quota: usize) -> void {
+    if quota > raisedQuota { raisedQuota = quota }
+}
+
 pub fn evaluate(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, quota: usize) -> Value {
-    var state = State.{ .branches = 0, .quota = quota }
+    var state = State.{ .branches = 0, .quota = if raisedQuota > quota { raisedQuota } else { quota } }
     return evaluateNode(&state, source, tokens, nodes, types, symbols, scope, node_index)
 }
