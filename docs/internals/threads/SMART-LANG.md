@@ -1417,7 +1417,7 @@ address-bearing.
 
 Why the tag check is gated and not unconditional: it adds a compare to
 programs that exist, and "single-threaded programs do not change" is
-the owner's condition. Outside the regime there is no second thread to
+the rule the design works under (the plan's decision 5.1). Outside the regime there is no second thread to
 harm; inside it, an inactive member's read traps instead of forging.
 
 **Functions and types that std's `unsafe` code trusts.** R8 makes
