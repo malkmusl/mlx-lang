@@ -592,7 +592,18 @@ arguments after it), and a comptime parameter's argument that is not
 known is `Failure.comptime_argument_unknown` at the argument, and one
 its parameter's type does not hold is `Failure.comptime_fault` there
 (`ensureGenericInstance` coerces it to the resolved parameter type; sema's
-`instantiateType` does the same for a generic type's parameter). What
+`instantiateType` does the same for a generic type's parameter). Its kind
+and integer type are checked too, as sema checks a call it reads
+(`comptime.argumentFits`, `Reason.argument_type`, MLX-E4001 "expected
+`u8`, found `u16`"): for a generic type's parameter of a primitive type
+before an instance is looked up (`instanceArgumentsFit`, from
+`InstanceArgument.valueType`, the evaluator's type of the value, which is
+no part of the instance's identity; `Buf(Kind.large)` for `comptime N:
+usize` was an array of 40, a u16 constant for a u8 parameter and an
+integer for a bool one were taken), and for a generic function's
+parameter where the caller is a body sema did not read
+(`GenericArgument.comptimeType`; a generic body forwarding its u16
+comptime parameter to a u8 one). What
 follows the branch an `if` decided at compile time took, when that branch
 ends in a `return`, `break` or `continue`, is not generated
 (`lastIsTerminator`), so a comptime recursion ends at its base case; what

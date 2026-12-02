@@ -226,6 +226,12 @@ expect pruned_local_taken 'pruned_local_taken.mlx:5:39: error: MLX-E4002: this @
 expect pruned_logical_reached 'pruned_logical_reached.mlx:4:33: error: MLX-E4002'
 expect pruned_loop_entered 'pruned_loop_entered.mlx:4:29: error: MLX-E5003: an iteration'
 expect pruned_plain_selected 'pruned_plain_selected.mlx:5:53: error: MLX-E5003: large K'
+# A comptime parameter's argument has a kind and an integer type the
+# parameter takes, a generic type's too, and one a generic body forwards.
+expect type_argument_enum 'type_argument_enum.mlx:6:21: error: MLX-E4001: expected `usize`, found `Kind`'
+expect type_argument_type 'type_argument_type.mlx:6:16: error: MLX-E4001: expected `u8`, found `u16`'
+expect type_argument_bool 'MLX-E4001: expected `bool`, found `comptime_int`'
+expect generic_forwarded_type 'generic_forwarded_type.mlx:4:48: error: MLX-E4001: expected `u8`, found `u16`'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array
