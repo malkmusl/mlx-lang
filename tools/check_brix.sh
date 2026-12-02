@@ -38,6 +38,10 @@
 #
 #   tools/check_brix.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -257,7 +261,7 @@ host_shell=$(realpath "$work/linux-tools/flux")
 (cd "$work/host" && env -i T="$work/host" PATH="$work/linux-tools/bin" HOME=/users/root "$host_shell" "$repo_root/tools/brix_programs.sh" < /dev/null > "$work/programs.host" 2>&1) || true
 type_line 'flux /system/programs/every-program < /devices/null'
 tries=0
-until output | grep -q '^@@ done$'; do
+until output | to_end grep -q '^@@ done$'; do
     (( tries++ < 1200 )) || fail "tools/brix_programs.sh did not end in brixOS"
     sleep 0.1
 done
@@ -541,8 +545,9 @@ type_line 'echo again'
 wait_for '^again$'
 echo "ok   exit ends the shell and the kernel starts it again"
 
-if output | grep -q '^\[brixOS: system call'; then
-    fail "system calls the programs made are missing: $(output | grep '^\[brixOS: system call' | tr '\n' ' ')"
+output > "$work/now"
+if grep -q '^\[brixOS: system call' "$work/now"; then
+    fail "system calls the programs made are missing: $(grep '^\[brixOS: system call' "$work/now" | tr '\n' ' ')"
 fi
 echo "ok   no system call the programs made was missing"
 

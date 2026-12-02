@@ -12,6 +12,10 @@
 #
 #   tools/check_build_memory.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -71,7 +75,7 @@ build() {
 # The seconds between the first and the last step's end.
 spread() {
     local first last
-    first=$(cat "$tree"/mlx-out/"$1"? | sort -n | head -1)
+    first=$(cat "$tree"/mlx-out/"$1"? | sort -n | to_end head -1)
     last=$(cat "$tree"/mlx-out/"$1"? | sort -n | tail -1)
     echo $(( (last - first) / 1000000000 ))
 }

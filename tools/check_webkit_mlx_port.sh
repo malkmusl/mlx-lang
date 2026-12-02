@@ -20,6 +20,10 @@
 #   tools/check_webkit_mlx_port.sh [--no-build] [-j N]
 #     (--no-build: the program as it is; -j: the build's jobs, 2 by default)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -40,7 +44,7 @@ done
 
 targets="libc webkit-mlx-port webkit-mlx-pal webkit-mlx-webcore webkit-mlx-webcore-test"
 if [[ $build -eq 1 ]]; then
-    ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { grep -E "^(FAILED|mlx build)" "$work/build.log" | head -20; tail -20 "$work/build.log"; fail "./mlx build $targets"; }
+    ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { grep -E "^(FAILED|mlx build)" "$work/build.log" | to_end head -20; tail -20 "$work/build.log"; fail "./mlx build $targets"; }
     echo "ok   ./mlx build $targets"
 fi
 for library in mlx-out/webkit/mlx/lib/libPAL.a mlx-out/webkit/mlx/lib/libWebCore.a mlx-out/lib/libmlxwebport.so; do
@@ -73,7 +77,7 @@ nm -D --undefined-only "$program" | awk '$1 == "U" { sub(/@.*/, "", $2); print $
 comm -23 "$work/imported" "$work/defined" > "$work/unresolved"
 if [[ -s "$work/unresolved" ]]; then
     echo "$(wc -l < "$work/unresolved") names undefined anywhere:" >&2
-    c++filt < "$work/unresolved" | head -60 >&2
+    c++filt < "$work/unresolved" | to_end head -60 >&2
     fail "webcore-test leaves names unresolved"
 fi
 echo "ok   the $(wc -l < "$work/imported") names webcore-test imports are all defined by its libraries"

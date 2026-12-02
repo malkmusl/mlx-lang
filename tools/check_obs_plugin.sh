@@ -16,6 +16,10 @@
 # Needs obs (OBS Studio 30 or later) and xkbcli; without obs it says so and
 # passes.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -102,7 +106,7 @@ for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-obs" ]] && break; sleep 0.
 WAYLAND_DISPLAY=host-obs XDG_CONFIG_HOME="$work/config" timeout 90 "$work/kepler" --verbose --renderer cpu --socket nested-obs --no-fps --launcher none --dock none --topbar none --xwayland none --size 1600x1000 --run "$work/control" --run "$work/obs.sh" --run "$work/switch.sh" > "$work/compositor.log" 2>&1 || true
 wait "$host_pid" || { echo "test host failed:" >&2; cat "$work/host.log" >&2; exit 1; }
 
-log=$(ls "$config"/obs-studio/logs/*.txt 2> /dev/null | head -1)
+log=$(ls "$config"/obs-studio/logs/*.txt 2> /dev/null | to_end head -1)
 [[ -n "$log" ]] || { echo "OBS wrote no log" >&2; cat "$work/obs.log" "$work/compositor.log" >&2; exit 1; }
 for line in "\[mlx-capture\] loaded" "\[mlx-capture\] connected to the compositor" "\[mlx-capture\] first frame handed to OBS" "Recording Start"; do
     grep -q "$line" "$log" || { echo "OBS's log lacks \"$line\"" >&2; cat "$log" >&2; exit 1; }
@@ -111,7 +115,7 @@ done
 [[ $(grep -c "\[mlx-capture\] capturing the window org.mlx.settings" "$log") -eq 2 && $(grep -c "\[mlx-capture\] capturing the screen" "$log") -eq 3 ]] || { echo "the plugin did not start over on each target" >&2; cat "$log" >&2; exit 1; }
 [[ $(grep -c "\[mlx-capture\] first frame handed to OBS" "$log") -eq 5 ]] || { echo "not every target handed OBS frames" >&2; cat "$log" >&2; exit 1; }
 ! grep -q "Allocating 0 bytes" "$log" || { echo "the plugin handed OBS an empty frame" >&2; cat "$log" >&2; exit 1; }
-recording=$(ls "$work"/obs/recordings/*.mkv 2> /dev/null | head -1)
+recording=$(ls "$work"/obs/recordings/*.mkv 2> /dev/null | to_end head -1)
 [[ -n "$recording" && $(stat -c %s "$recording") -gt 100000 ]] || { echo "OBS recorded nothing" >&2; ls -la "$work/obs/recordings" >&2; exit 1; }
 python3 - "$work/obs.ppm" <<'PY'
 import sys

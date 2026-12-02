@@ -12,6 +12,10 @@
 #
 #   tools/observatory_screenshots.sh [compiler] [output directory]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -77,7 +81,7 @@ after_line=$((use_line + 1))
 after_text=$(sed -n "${after_line}p" "$scan_file")
 after_end=$((${#after_text} + 1))
 dropped_file=std/src/xml.mlx
-dropped_line=$(grep -n "const ignored = " "$dropped_file" | head -1 | cut -d: -f1)
+dropped_line=$(grep -n "const ignored = " "$dropped_file" | to_end head -1 | cut -d: -f1)
 
 # The tour (a GIF), then a picture per feature. Each is its own run (they
 # start from the same view).

@@ -179,6 +179,10 @@
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -404,7 +408,7 @@ if grep -q 'MLX-E4001: a packed struct holds at most 64 bits' <<< "$too_wide"; t
     echo "ok   packed_too_wide: a packed struct of 80 bits refused"
 else
     echo "FAIL packed_too_wide: expected the 64-bit message, got:"
-    echo "$too_wide" | head -3
+    echo "$too_wide" | to_end head -3
     failures=$((failures + 1))
 fi
 

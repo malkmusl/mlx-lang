@@ -69,6 +69,17 @@ Commands:
 - Running jsc on scripts, WebKit's build steps and code generators in Mlx,
   the WPE configuration, libpas back as WebKit's allocator.
 - Convert the repository to std's containers, std.heap and `@noncopy`.
+- mlx0 (the Zig bootstrap compiler) no longer parses
+  compiler/selfhost/main.mlx's closure: `MLX0=zig-out/bin/mlx0
+  tools/check_bootstrap.sh` fails at its step 3 (19 errors, the first
+  std/bootstrap/os/brix.mlx:612:5 MLX-E2001 "Expected top-level
+  declaration"; "[mlx0 3/7]" is never reached). The Zig sources are of
+  2026-10-11, the module of 2026-12-01. Without mlx0 the step says skip
+  and the check passes, so a run without mlx0 says nothing of it (seen
+  2026-12-02).
+- tools/check_crash_report.sh fails before its own questions about
+  mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
+  install the crash report (std.crash install() first in main).
 
 ## brixOS kernel
 

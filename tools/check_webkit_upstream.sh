@@ -18,6 +18,10 @@
 #
 #   tools/check_webkit_upstream.sh [--no-tarball]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -30,7 +34,7 @@ use_tarball=1
 
 [ -d "$tree_dir/Source" ] || fail "$tree_dir: no WebKit tree"
 [ -f "$record" ] || fail "$record: missing"
-field() { sed -n "s/^    $1: //p" "$record" | head -1; }
+field() { sed -n "s/^    $1: //p" "$record" | to_end head -1; }
 recorded_tree=$(field tree)
 version=$(field version)
 tarball_name=$(field tarball)
@@ -57,7 +61,7 @@ else
 fi
 
 # The working tree.
-changes=$(git status --porcelain --ignored --untracked-files=all -- "$tree_dir" | head -20)
+changes=$(git status --porcelain --ignored --untracked-files=all -- "$tree_dir" | to_end head -20)
 [ -z "$changes" ] || fail "$tree_dir has changes that are not WebKit's (git status):
 $changes"
 echo "ok   the working tree has no change, untracked or ignored file in it"
@@ -110,7 +114,7 @@ PY
 git ls-tree -r "$tree" | sed 's/ blob / /' | LC_ALL=C sort -t "$(printf '\t')" -k2 > "$work/tree"
 LC_ALL=C sort -t "$(printf '\t')" -k2 "$work/tarball" > "$work/tarball.sorted"
 if ! cmp -s "$work/tarball.sorted" "$work/tree"; then
-    diff "$work/tarball.sorted" "$work/tree" | head -20 >&2
+    diff "$work/tarball.sorted" "$work/tree" | to_end head -20 >&2
     fail "the committed tree differs from $tarball (< the tarball, > the tree)"
 fi
 echo "ok   the tree matches $tarball file by file ($(wc -l < "$work/tree") files)"

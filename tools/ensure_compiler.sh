@@ -21,6 +21,10 @@
 #
 #   compiler=$(tools/ensure_compiler.sh)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -53,7 +57,8 @@ leaves_brixos_by_process_exit() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && tr '\0' '\n' < "$probe/probe" | grep -qx 'getpid' && ! tr '\0' '\n' < "$probe/probe" | grep -qx 'exit'; then
+        && tr '\0' '\n' < "$probe/probe" > "$probe/words" \
+        && grep -qx 'getpid' "$probe/words" && ! grep -qx 'exit' "$probe/words"; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -69,7 +74,7 @@ maps_brixos_arena_natively() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | grep -q 'b810400000'; then
+        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | to_end grep -q 'b810400000'; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -927,7 +932,7 @@ runs_build() {
 # Whether $1 says its version (mlx4 --version: "mlx4 MAJOR.MINOR.BUILD",
 # from mlx-out/version.mlx).
 says_its_version() {
-    "$1" --version 2> /dev/null | grep -q '^mlx4 [0-9]'
+    "$1" --version 2> /dev/null | to_end grep -q '^mlx4 [0-9]'
 }
 
 # Whether $1's inliner keeps an inlined function's names its own: a

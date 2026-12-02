@@ -9,6 +9,10 @@
 #
 #   tools/check_login.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -126,7 +130,7 @@ login_pid=$!
 owned=""
 for _ in $(seq 1 50); do
     if gdbus call --address "$address" --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.NameHasOwner org.mlx.Login 2> /dev/null | grep -q true; then
+        --method org.freedesktop.DBus.NameHasOwner org.mlx.Login 2> /dev/null | to_end grep -q true; then
         owned=yes
         break
     fi
@@ -140,7 +144,7 @@ for _ in $(seq 1 50); do [[ -s "$greeter_log" ]] && break; sleep 0.1; done
 [[ -s "$greeter_log" ]] || { echo "FAIL sentinel did not start its greeter" >&2; cat "$work/login.log" >&2; exit 1; }
 grep -q "^start pid=[0-9]* uid=65534 gid=65534 args=--greeter $work/aurora$" "$greeter_log" || { echo "FAIL greeter did not have the dropped identity and expected arguments:" >&2; cat "$greeter_log" >&2; exit 1; }
 [[ $(stat -c '%u:%g:%a' "$work/runtime/greeter") == 65534:65534:700 ]] || { echo "FAIL greeter runtime directory has wrong ownership or mode" >&2; stat -c '%u:%g:%a' "$work/runtime/greeter" >&2; exit 1; }
-greeter_pid=$(sed -n 's/^start pid=\([0-9]*\).*/\1/p' "$greeter_log" | head -1)
+greeter_pid=$(sed -n 's/^start pid=\([0-9]*\).*/\1/p' "$greeter_log" | to_end head -1)
 greeter_session=$(gdbus call --address "$address" --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 \
     --method org.freedesktop.login1.Manager.GetSessionByPID "uint32 $greeter_pid" 2>&1 || true)
 grep -q '/org/freedesktop/login1/session/seat0' <<< "$greeter_session" || { echo "FAIL login1 did not expose the greeter compositor as the seat" >&2; echo "$greeter_session" >&2; exit 1; }

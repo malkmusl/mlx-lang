@@ -88,7 +88,10 @@ if [[ -x "$mlx0" ]]; then
         pass "$mlx0 builds compiler/selfhost/main.mlx"
     else
         errors=$(grep -c 'error:' "$work/mlx0.log" || true)
-        if grep -q '^\[mlx0 3/7\]' "$work/mlx0.log" && ! sed -n '/^\[mlx0 3\/7\]/q;p' "$work/mlx0.log" | grep -q 'error\|cannot\|cycle'; then
+        # (What mlx0 said before its third step, in a file of its own: that
+        # sed could not read the log is not taken for "no error".)
+        sed -n '/^\[mlx0 3\/7\]/q;p' "$work/mlx0.log" > "$work/mlx0.before-3"
+        if grep -q '^\[mlx0 3/7\]' "$work/mlx0.log" && ! grep -q 'error\|cannot\|cycle' "$work/mlx0.before-3"; then
             pass "$mlx0 parses the closure and analyzes its module graph"
             first=$(grep -m1 'error:' "$work/mlx0.log" | sed "s|$repo_root/||")
             if [[ ${MLX0_STRICT:-0} == 1 ]]; then

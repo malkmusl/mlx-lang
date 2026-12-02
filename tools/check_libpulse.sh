@@ -19,6 +19,10 @@
 #
 #   tools/check_libpulse.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -54,7 +58,7 @@ deb=()
 command -v dpkg-deb > /dev/null && deb=(--deb)
 tools/build_libpulse.sh --compiler "$compiler" --out "$work/lib" "${deb[@]}" > /dev/null
 lib="$work/lib"
-system=$(dirname "$(ldconfig -p 2> /dev/null | awk '/libpulse.so.0 \(/ {print $NF; exit}')" 2> /dev/null || true)
+system=$(dirname "$(ldconfig -p 2> /dev/null | to_end awk '/libpulse.so.0 \(/ {print $NF; exit}')" 2> /dev/null || true)
 
 # Exports, sonames, versions.
 for name in libpulse.so.0 libpulse-simple.so.0 libpulse-mainloop-glib.so.0; do
@@ -68,7 +72,7 @@ for name in libpulse.so.0 libpulse-simple.so.0 libpulse-mainloop-glib.so.0; do
     if [[ -n "$system" && -f "$system/$name" ]]; then
         ours=$(nm -D --defined-only "$lib/$name" | awk '{print $3}' | grep '^pa_' | sed 's/@.*//' | sort)
         theirs=$(nm -D --defined-only "$system/$name" | awk '{print $3}' | grep '^pa_' | sed 's/@.*//' | sort)
-        [[ "$ours" == "$theirs" ]] || fail "$name exports otherwise than PulseAudio's: $(diff <(echo "$ours") <(echo "$theirs") | head -5)"
+        [[ "$ours" == "$theirs" ]] || fail "$name exports otherwise than PulseAudio's: $(diff <(echo "$ours") <(echo "$theirs") | to_end head -5)"
         echo "ok   $name: PulseAudio's $(echo "$theirs" | wc -l) functions, soname, version PULSE_0"
     else
         echo "ok   $name: soname, version PULSE_0 (no PulseAudio library here to compare its exports with)"
