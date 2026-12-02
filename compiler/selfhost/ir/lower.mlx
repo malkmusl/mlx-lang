@@ -38,6 +38,13 @@ pub const Binding = struct {
     valueTypeId: usize
     comptimeTag: u8
     comptimeInteger: isize
+    // A `const` local of an integer type whose initializer is known at
+    // compile time: `constantKnown` and its value, for what is worked out
+    // at compile time (an array's length, a builtin's argument, a
+    // condition; lowerComptimeValue), as sema has it for the local's
+    // symbol. The local still has its slot, and reading it loads it.
+    constantKnown: bool
+    constantInteger: isize
     componentsStart: usize
     componentCount: usize
     directValue: bool
@@ -141,6 +148,29 @@ const PendingAddress = struct {
     addend: usize
 }
 
+// Why the lowering stopped at a place (recordFailure): the driver says it
+// there with the code and the words that belong to it. The lowering works
+// types and compile-time values out again for every function (a generic
+// function's body is first read here), so what sema refuses can be met
+// here too; none of these may pass as a type of no size or a value of 0.
+pub const Failure = enum(u8) {
+    // A construct with no specified lowering (MLX-E9001).
+    unsupported,
+    // An array's length that is not known at compile time: a `var`, a
+    // parameter, a constant whose initializer runs (MLX-E5001).
+    array_length_unknown,
+    // An array's length that is known and negative (MLX-E4001).
+    array_length_negative,
+    // A layout or reflection builtin (`@sizeOf`, `@offsetOf`, ...) whose
+    // argument is no type that could be resolved (MLX-E5005).
+    builtin_value_unknown,
+    // A local's written type that could not be resolved (MLX-E4001).
+    type_unresolved,
+    // An array literal with another number of elements than the length
+    // written for it (MLX-E4001).
+    array_literal_length
+}
+
 pub const LirBuilder = struct {
     lir: *lir.Lir
     loader: *loader_module.Loader
@@ -216,6 +246,20 @@ pub const LirBuilder = struct {
     firstUnsupportedOffset: usize
     firstUnsupportedLength: usize
     firstUnsupportedModule: usize
+    // Why the first one failed (Failure): a form with no lowering, or a
+    // value that had to be known at compile time and is not.
+    firstUnsupportedReason: Failure
+    // How often lowerComptimeValue took a value from a plain local of the
+    // function so far: a `const` local's integer (Binding.constantKnown),
+    // a member of a module a local is bound to. What has to be known at
+    // compile time uses that knowledge (an array's length, a builtin's
+    // argument, a comptime parameter's argument, a condition marked
+    // `comptime`); the two places that only may decide something at
+    // compile time (an unmarked `if`, the argument of a run-time
+    // parameter of a generic function) compare the count around their
+    // question and leave what is known through such a local alone, as
+    // before it was known.
+    plainLocalReads: usize
     inlinedCallCount: usize
     // `x == A || x == B || ...` chains tested as one bit mask.
     membershipTestCount: usize
@@ -336,6 +380,8 @@ pub fn init(
             .firstUnsupportedOffset = 0,
             .firstUnsupportedLength = 0,
             .firstUnsupportedModule = 0,
+            .firstUnsupportedReason = Failure.unsupported,
+            .plainLocalReads = 0,
             .inlinedCallCount = 0,
             .membershipTestCount = 0,
             .automaticallyInlinedCallCount = 0,
@@ -666,7 +712,16 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                     recordUnsupportedBuiltin(builder, initializer.mainToken)
                 }
             } else if isScalarInitializer(initializer.tag) {
+                // (Read as its module has it, like the aggregate above: a
+                // global is made where it is first named, and a local of
+                // that function is not what its initializer names.)
+                var own_bindings: vector.Vector = undefined
+                vector.Vector.initAt(&own_bindings, builder.*.allocator, @sizeOf(Binding), @alignOf(Binding), 4)
+                const saved_bindings = builder.*.bindings
+                builder.*.bindings = &own_bindings
                 const initial = lowerComptimeValue(builder, declaration.rhs)
+                builder.*.bindings = saved_bindings
+                vector.Vector.deinit(own_bindings)
                 if initial.kind == comptime_value.Kind.integer || initial.kind == comptime_value.Kind.boolean {
                     value = @bitCast(u64, @intCast(i64, initial.integer))
                 } else {
@@ -1401,8 +1456,19 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
     const arguments_start = builder.*.genericArguments.*.length
     var argument_node = call.rhs
     var argument_count: usize = 0
+    // (The parameter each argument is given for, in the function's module.)
+    var target_parameter: usize = ast.NONE
+    unsafe { target_parameter = ast_store.Store.get(@ptrFromInt(*ast_store.Store, target.*.nodesAddress), symbol.*.declaration).lhs }
     while argument_node != ast.NONE && argument_count < call.extra {
         const argument_ast = ast_store.Store.get(caller_nodes, argument_node)
+        var comptime_parameter = false
+        if target_parameter != ast.NONE {
+            unsafe {
+                const target_node = ast_store.Store.get(@ptrFromInt(*ast_store.Store, target.*.nodesAddress), target_parameter)
+                comptime_parameter = target_node.extra & 1 != 0
+                target_parameter = target_node.next
+            }
+        }
         var argument = GenericArgument.{
             .typeId = expressionType(builder, argument_node),
             .valueTypeId = resolveTypeNode(builder, argument_node),
@@ -1418,7 +1484,14 @@ fn ensureGenericInstance(builder: *LirBuilder, call_index: usize, symbol_index: 
             }
         }
         if argument.comptimeTag == 0 {
-            const value = lowerComptimeValue(builder, argument_node)
+            const plain_reads = builder.*.plainLocalReads
+            var value = lowerComptimeValue(builder, argument_node)
+            // What is known through a plain local of the caller (a `const`
+            // local's integer) is the argument's value where the parameter
+            // is `comptime` (`room(COUNT)` for `comptime N: usize`). For a
+            // run-time parameter it is no part of what tells two instances
+            // apart, as it never was.
+            if !comptime_parameter && builder.*.plainLocalReads != plain_reads { value = comptime_value.invalid() }
             if comptime_module.isValid(value) {
                 argument.comptimeTag = @intCast(u8, @intFromEnum(value.kind))
                 argument.comptimeInteger = value.integer
@@ -1629,6 +1702,8 @@ pub fn firstUnsupportedInstructionLength(builder: *LirBuilder) -> usize { return
 // its source).
 pub fn firstUnsupportedModuleId(builder: *LirBuilder) -> usize { return builder.*.firstUnsupportedModule }
 
+pub fn firstFailure(builder: *LirBuilder) -> Failure { return builder.*.firstUnsupportedReason }
+
 pub fn inlinedCallCount(builder: *LirBuilder) -> usize { return builder.*.inlinedCallCount }
 pub fn membershipTestCount(builder: *LirBuilder) -> usize { return builder.*.membershipTestCount }
 
@@ -1678,6 +1753,8 @@ fn pushBinding(builder: *LirBuilder, name_ptr: [*]const u8, name_len: usize, add
         .valueTypeId = 0,
         .comptimeTag = 0,
         .comptimeInteger = 0,
+        .constantKnown = false,
+        .constantInteger = 0,
         .componentsStart = components_start,
         .componentCount = component_count,
         .directValue = false,
@@ -1703,6 +1780,8 @@ fn pushBindingComponents(builder: *LirBuilder, name_ptr: [*]const u8, name_len: 
         .valueTypeId = 0,
         .comptimeTag = 0,
         .comptimeInteger = 0,
+        .constantKnown = false,
+        .constantInteger = 0,
         .componentsStart = components_start,
         .componentCount = component_count,
         .directValue = false,
@@ -1989,6 +2068,13 @@ fn resolveCurrentMethodType(builder: *LirBuilder, node_index: usize) -> usize {
     return 0
 }
 
+// Whether an array type's length is written `_`: `[_]T`, which is no
+// type by itself (the binding it is written for takes its initializer's).
+fn isInferredLength(builder: *LirBuilder, length_node: usize) -> bool {
+    const node = ast_store.Store.get(getNodes(builder), length_node)
+    return node.tag == ast.Tag.identifier && tokenLength(builder, node.mainToken) == 1 && tokenPointer(builder, node.mainToken)[0] == 95
+}
+
 fn resolveTypeNode(builder: *LirBuilder, node_index: usize) -> usize {
     if node_index == ast.NONE { return 0 }
     builder.*.resolvedTypeQueries += 1
@@ -2001,8 +2087,20 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     if method_type != 0 { return method_type }
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag == ast.Tag.identifier || node.tag == ast.Tag.named_type {
+        // A name bound in the function is the type its binding stands for
+        // (a comptime type parameter, a local alias) or no type at all: it
+        // is never the module's declaration of the same name, which the
+        // local hides (as sema's scopes have it, and referencedSymbolIndex).
         const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-        if @intFromPtr(binding) != 0 && binding.*.valueTypeId != 0 { return binding.*.valueTypeId }
+        if @intFromPtr(binding) != 0 { return binding.*.valueTypeId }
+        // A type declared in the aggregate whose method this is, or in one
+        // enclosing it (`pub const Entry = struct { ... }` among the
+        // members), which the module's scope does not name.
+        const member_index = ownerMemberIndex(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
+        if member_index != lir.NONE {
+            const member = symbols_store.Store.get(builder.*.symbolStore, member_index)
+            if member.*.typeId == types_store.Store.primitive(builder.*.typeStore, types_store.Kind.type_type) && member.*.valueTypeId != 0 { return member.*.valueTypeId }
+        }
     }
     if node.tag == ast.Tag.builtin_call {
         const kind = builtins.lookup(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, node.mainToken)
@@ -2042,8 +2140,23 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     if node.tag == ast.Tag.array_type && node.lhs != ast.NONE {
         const child = resolveTypeNode(builder, node.rhs)
         if child == 0 { return 0 }
+        // The length is a value known at compile time, worked out with the
+        // function's own names (a `const` of the body, a comptime
+        // parameter) before the module's. One that is not known, or is
+        // negative, stops the build at the length: the type must never
+        // come back as no type, for a binding of that "type" is one word
+        // whatever was meant, and what is written into it goes over the
+        // frame (tests/529).
+        if isInferredLength(builder, node.lhs) { return 0 }
         const length = lowerComptimeValue(builder, node.lhs)
-        if length.kind != comptime_value.Kind.integer || length.integer < 0 { return 0 }
+        if length.kind != comptime_value.Kind.integer {
+            recordFailure(builder, ast_store.Store.get(getNodes(builder), node.lhs).mainToken, Failure.array_length_unknown)
+            return 0
+        }
+        if length.integer < 0 {
+            recordFailure(builder, ast_store.Store.get(getNodes(builder), node.lhs).mainToken, Failure.array_length_negative)
+            return 0
+        }
         return types_store.Store.array(builder.*.typeStore, child, @intCast(usize, length.integer))
     }
     if node.tag == ast.Tag.error_union_type && node.lhs != ast.NONE {
@@ -2051,6 +2164,41 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         const errors = resolveTypeNode(builder, node.lhs)
         if payload == 0 || errors == 0 { return 0 }
         return types_store.Store.errorUnion(builder.*.typeStore, errors, payload)
+    }
+    // A tuple, a function type or an error union with an inferred set
+    // that names something bound in the function (`([ROOM]u8, usize)`
+    // with ROOM a local constant, `fn(*T) -> void` with T a comptime
+    // parameter): built from its parts here, as the types above are. One
+    // that names only the module's declarations is the module's to
+    // resolve, below.
+    if (node.tag == ast.Tag.tuple_type || node.tag == ast.Tag.function_type) && namesLocalBinding(builder, node_index, 0) {
+        const extra_start = builder.*.typeStore.*.extraIds.*.length
+        var reserved: usize = 0
+        while reserved < node.rhs {
+            types_store.Store.appendExtra(builder.*.typeStore, 0)
+            reserved += 1
+        }
+        var child = node.lhs
+        var count: usize = 0
+        while child != ast.NONE && count < node.rhs {
+            const child_type = resolveTypeNode(builder, child)
+            if child_type == 0 { return 0 }
+            types_store.Store.setExtra(builder.*.typeStore, extra_start + count, child_type)
+            child = ast_store.Store.get(getNodes(builder), child).next
+            count += 1
+        }
+        if count != node.rhs { return 0 }
+        if node.tag == ast.Tag.tuple_type { return types_store.Store.tuple(builder.*.typeStore, extra_start, count) }
+        const return_type = resolveTypeNode(builder, node.extra)
+        if return_type == 0 { return 0 }
+        return types_store.Store.function(builder.*.typeStore, return_type, extra_start, count)
+    }
+    if node.tag == ast.Tag.error_union_type && node.lhs == ast.NONE && namesLocalBinding(builder, node.rhs, 0) {
+        const payload = resolveTypeNode(builder, node.rhs)
+        if payload == 0 { return 0 }
+        // (The set sema gives an error union written without one, where
+        // its payload is no type the plain resolver takes.)
+        return types_store.Store.errorUnion(builder.*.typeStore, types_store.Store.aggregate(builder.*.typeStore, types_store.Kind.error_set, node_index, types_store.Copyability.copyable), payload)
     }
     if node.tag == ast.Tag.call_expression { return instantiateTypeCall(builder, node_index) }
     // `fs.Stat` with `fs` a local bound to a module (`const fs = std.fs`
@@ -2196,6 +2344,50 @@ fn findBindingRecord(builder: *LirBuilder, name_ptr: [*]const u8, name_len: usiz
         }
     }
     unsafe { return @ptrFromInt(*Binding, 0) }
+}
+
+// Whether the expression or type at `node_index` names anything bound in
+// the function being lowered (a parameter, a local, a comptime parameter,
+// a loop's or a match's capture) anywhere in it. Such a name is the
+// function's: what it stands for is worked out with the bindings
+// (lowerComptimeValue, resolveTypeNode), and the module's scope is not
+// asked about it, where the same name may be another declaration.
+fn namesLocalBinding(builder: *LirBuilder, node_index: usize, depth: usize) -> bool {
+    const nodes = getNodes(builder)
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 64 { return false }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.named_type {
+        return @intFromPtr(findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))) != 0
+    }
+    if node.tag == ast.Tag.unary_expression || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.unsafe_expression || node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type || node.tag == ast.Tag.slice_type || node.tag == ast.Tag.optional_type || node.tag == ast.Tag.nocopy_type {
+        return namesLocalBinding(builder, node.lhs, depth + 1)
+    }
+    if node.tag == ast.Tag.binary_expression || node.tag == ast.Tag.index_expression || node.tag == ast.Tag.array_type || node.tag == ast.Tag.error_union_type {
+        return namesLocalBinding(builder, node.lhs, depth + 1) || namesLocalBinding(builder, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.if_statement {
+        return namesLocalBinding(builder, node.lhs, depth + 1) || namesLocalBinding(builder, node.rhs, depth + 1) || namesLocalBinding(builder, node.extra, depth + 1)
+    }
+    // The chains: a builtin's arguments, a tuple's or a function type's
+    // parts (and that one's result), a call's callee and arguments.
+    var first = node.lhs
+    var count = node.rhs
+    if node.tag == ast.Tag.call_expression {
+        if namesLocalBinding(builder, node.lhs, depth + 1) { return true }
+        first = node.rhs
+        count = node.extra
+    } else if node.tag == ast.Tag.function_type {
+        if namesLocalBinding(builder, node.extra, depth + 1) { return true }
+    } else if node.tag != ast.Tag.builtin_call && node.tag != ast.Tag.tuple_type && node.tag != ast.Tag.tuple_literal {
+        return false
+    }
+    var seen: usize = 0
+    while first != ast.NONE && first < nodes.*.length && seen < count {
+        if namesLocalBinding(builder, first, depth + 1) { return true }
+        first = ast_store.Store.get(nodes, first).next
+        seen += 1
+    }
+    return false
 }
 
 // Exported functions and foreign (non-syscall extern) functions keep their
@@ -3096,6 +3288,17 @@ fn lowerAggregateLiteral(builder: *LirBuilder, node_index: usize) -> usize {
 fn lowerArrayLiteral(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
+    // The length written for it (`[N]T{ ... }`; `[_]T{ ... }` writes none)
+    // is the number of its elements: sema refuses any other, and a
+    // generic function's body is first read here. (The literal's type is
+    // its elements' count either way, never an array of no size; a length
+    // sema knew and this place does not is sema's to have checked.)
+    if node.extra != ast.NONE {
+        const written = lowerComptimeValue(builder, node.extra)
+        if written.kind == comptime_value.Kind.integer && (written.integer < 0 || @bitCast(usize, written.integer) != node.rhs) {
+            recordFailure(builder, ast_store.Store.get(nodes, node.extra).mainToken, Failure.array_literal_length)
+        }
+    }
     const array_type = expressionType(builder, node_index)
     var element_type = resolveTypeNode(builder, node.endToken)
     if element_type == 0 && array_type != 0 { element_type = types_store.Store.get(builder.*.typeStore, array_type).*.lhs }
@@ -3214,6 +3417,50 @@ fn fieldOffsetFor(builder: *LirBuilder, type_node: usize, aggregate_type: usize)
     return lir.NONE
 }
 
+// What a name bound in the function is known to be at compile time: a
+// comptime parameter's argument, a type a local stands for, a `const`
+// local whose initializer was known (lowerLocalBinding); invalid for a
+// `var`, a parameter and a constant whose initializer runs.
+fn bindingComptimeValue(builder: *LirBuilder, binding: *Binding) -> comptime_value.Value {
+    if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_value.integer(binding.*.comptimeInteger) }
+    if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)) { return comptime_value.boolean(binding.*.comptimeInteger != 0) }
+    if binding.*.valueTypeId != 0 { return comptime_value.typeValue(binding.*.valueTypeId) }
+    if binding.*.constantKnown {
+        builder.*.plainLocalReads += 1
+        return comptime_value.integer(binding.*.constantInteger)
+    }
+    return comptime_value.invalid()
+}
+
+// A module's declaration `name` as a value known at compile time (the
+// module being the type `module_type`); invalid when it declares none or
+// that one has no such value.
+fn moduleMemberValue(builder: *LirBuilder, module_type: *types_store.Type, name: [*]const u8, length: usize) -> comptime_value.Value {
+    var declaration_index: usize = 0
+    while declaration_index < module_type.*.extraLength {
+        const symbol_index = types_store.Store.extraAt(builder.*.typeStore, module_type.*.extraStart + declaration_index)
+        const declaration = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+        if declaration.*.nameLength == length && mem.eql(declaration.*.namePointer, name, length) { return comptime_module.symbolValue(declaration) }
+        declaration_index += 1
+    }
+    return comptime_value.invalid()
+}
+
+// The value of an expression where it is known at compile time (an
+// array's length, a builtin's argument, a condition, a comptime
+// parameter's argument), invalid where it is not.
+//
+// The names in it are resolved as everywhere in the lowering
+// (referencedSymbolIndex): a name bound in the function is that binding
+// and nothing else, then a member of the aggregate whose method this is,
+// then the module's declaration. A local never falls back to the module's
+// scope: `const ROOM: usize = 273` in a body was not found there and an
+// array of that length came out with no size at all, and a local that
+// hides a module's constant was read as that constant (a condition on it
+// was decided at compile time, with the wrong value). What the operators
+// make of the operands is the sema evaluator's (comptime.unary and
+// comptime.binary), so that both phases agree; it is asked about a whole
+// expression only where that names nothing bound here.
 fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value.Value {
     if node_index == ast.NONE { return comptime_value.invalid() }
     const node = ast_store.Store.get(getNodes(builder), node_index)
@@ -3226,20 +3473,56 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
     if node.tag == ast.Tag.boolean_literal { return comptime_value.boolean(tokenKind(builder, node.mainToken) == lexer.Kind.keyword_true) }
     if node.tag == ast.Tag.identifier || node.tag == ast.Tag.named_type {
         const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-        if @intFromPtr(binding) != 0 {
-            if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_value.integer(binding.*.comptimeInteger) }
-            if binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)) { return comptime_value.boolean(binding.*.comptimeInteger != 0) }
-            if binding.*.valueTypeId != 0 { return comptime_value.typeValue(binding.*.valueTypeId) }
+        if @intFromPtr(binding) != 0 { return bindingComptimeValue(builder, binding) }
+        // A constant of the aggregate whose function this is, or of one
+        // enclosing it (`[N]u8` in a method, N declared in the struct),
+        // which the module's scope does not name.
+        const member_index = ownerMemberIndex(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
+        if member_index != lir.NONE {
+            const constant = symbols_store.Store.get(builder.*.symbolStore, member_index)
+            if constant.*.flags & symbol_module.FLAG_CONSTANT != 0 && constant.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_value.integer(constant.*.comptimeInteger) }
         }
-        // A constant of the aggregate whose function this is (`[N]u8` in
-        // a method, N declared in the struct), which the module's scope
-        // does not name.
-        if @intFromPtr(binding) == 0 && builder.*.currentMethodOwner != lir.NONE {
-            const found = symbols_store.Store.aggregateMethod(builder.*.symbolStore, builder.*.currentMethodOwner, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-            if found.0 {
-                const constant = symbols_store.Store.get(builder.*.symbolStore, found.1)
-                if constant.*.flags & symbol_module.FLAG_CONSTANT != 0 && constant.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) { return comptime_value.integer(constant.*.comptimeInteger) }
+    }
+    if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
+        const base_node = ast_store.Store.get(getNodes(builder), node.lhs)
+        const field_pointer = tokenPointer(builder, node.mainToken)
+        const field_length = tokenLength(builder, node.mainToken)
+        if base_node.tag == ast.Tag.identifier || base_node.tag == ast.Tag.named_type {
+            const base_pointer = tokenPointer(builder, base_node.mainToken)
+            const base_length = tokenLength(builder, base_node.mainToken)
+            const base_binding = findBindingRecord(builder, base_pointer, base_length)
+            if @intFromPtr(base_binding) != 0 {
+                // A member reached through a name bound here: of the type
+                // it stands for (`T.MAX`, T a comptime parameter or a
+                // local alias) or of the module it is bound to (`const
+                // room = @import(...)` in a body: `room.ROOM`). A field of
+                // a local value is not known at compile time.
+                if base_binding.*.valueTypeId != 0 { return comptime_module.typeMember(builder.*.typeStore, builder.*.symbolStore, base_binding.*.valueTypeId, field_pointer, field_length) }
+                if base_binding.*.typeId != 0 {
+                    const base_type = types_store.Store.get(builder.*.typeStore, base_binding.*.typeId)
+                    if base_type.*.kind == types_store.Kind.module {
+                        const member = moduleMemberValue(builder, base_type, field_pointer, field_length)
+                        if comptime_module.isValid(member) { builder.*.plainLocalReads += 1 }
+                        return member
+                    }
+                }
+                return comptime_value.invalid()
             }
+            // `Self.MAX` in a method: an integer constant of the
+            // aggregate (the module's scope does not name `Self`).
+            var is_self = false
+            unsafe { is_self = base_length == 4 && mem.eql(base_pointer, @ptrCast([*]const u8, "Self"), 4) }
+            if is_self && builder.*.currentMethodOwner != lir.NONE {
+                const member = comptime_module.typeMember(builder.*.typeStore, builder.*.symbolStore, builder.*.currentMethodOwner, field_pointer, field_length)
+                if member.kind == comptime_value.Kind.integer { return member }
+            }
+        } else if namesLocalBinding(builder, node.lhs, 0) {
+            // A longer path that starts at a name bound here
+            // (`room.Layout.COUNT`, `T.Inner.SIZE`): a member of the type
+            // the path before it is.
+            const base_value = lowerComptimeValue(builder, node.lhs)
+            if base_value.kind != comptime_value.Kind.type_value || base_value.typeId == 0 { return comptime_value.invalid() }
+            return comptime_module.typeMember(builder.*.typeStore, builder.*.symbolStore, base_value.typeId, field_pointer, field_length)
         }
     }
     if node.tag == ast.Tag.builtin_call {
@@ -3272,30 +3555,33 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
             if kind == builtins.Kind.isCopyable { return comptime_value.boolean(value.*.copyability == types_store.Copyability.copyable) }
         }
     }
+    // An operator over operands worked out here, each with the function's
+    // names: every operator the sema evaluator knows (`/`, `%`, the shifts
+    // and the bit operators, `~`, `comptime X` as well as `+`, `-`, `*`
+    // and the comparisons), and an `if` expression by the branch its
+    // condition chooses.
     if node.tag == ast.Tag.unary_expression {
         const operand = lowerComptimeValue(builder, node.lhs)
         if !comptime_module.isValid(operand) { return operand }
-        const kind = tokenKind(builder, node.mainToken)
-        if kind == lexer.Kind.bang { return comptime_value.boolean(operand.integer == 0) }
-        if kind == lexer.Kind.minus { return comptime_value.integer(-operand.integer) }
+        return comptime_module.unary(tokenKind(builder, node.mainToken), operand)
     }
     if node.tag == ast.Tag.binary_expression {
         const left = lowerComptimeValue(builder, node.lhs)
         const right = lowerComptimeValue(builder, node.rhs)
         if !comptime_module.isValid(left) || !comptime_module.isValid(right) { return comptime_value.invalid() }
-        const kind = tokenKind(builder, node.mainToken)
-        if kind == lexer.Kind.plus { return comptime_value.integer(left.integer + right.integer) }
-        if kind == lexer.Kind.minus { return comptime_value.integer(left.integer - right.integer) }
-        if kind == lexer.Kind.asterisk { return comptime_value.integer(left.integer * right.integer) }
-        if kind == lexer.Kind.equal_equal { return comptime_value.boolean(left.integer == right.integer) }
-        if kind == lexer.Kind.bang_equal { return comptime_value.boolean(left.integer != right.integer) }
-        if kind == lexer.Kind.less { return comptime_value.boolean(left.integer < right.integer) }
-        if kind == lexer.Kind.less_equal { return comptime_value.boolean(left.integer <= right.integer) }
-        if kind == lexer.Kind.greater { return comptime_value.boolean(left.integer > right.integer) }
-        if kind == lexer.Kind.greater_equal { return comptime_value.boolean(left.integer >= right.integer) }
-        if kind == lexer.Kind.ampersand_ampersand { return comptime_value.boolean(left.integer != 0 && right.integer != 0) }
-        if kind == lexer.Kind.pipe_pipe { return comptime_value.boolean(left.integer != 0 || right.integer != 0) }
+        return comptime_module.binary(tokenKind(builder, node.mainToken), left, right)
     }
+    if node.tag == ast.Tag.if_statement {
+        const condition = lowerComptimeValue(builder, node.lhs)
+        if condition.kind != comptime_value.Kind.boolean { return comptime_value.invalid() }
+        return lowerComptimeValue(builder, if condition.integer != 0 { node.rhs } else { node.extra })
+    }
+    // What is left is the module's to say (its constants, `module.NAME`,
+    // `Type.MEMBER`, a builtin over them): the sema evaluator in the
+    // module's scope. Not about an expression that names something bound
+    // here: that scope does not know the function's names, and may
+    // declare another thing by the same name.
+    if namesLocalBinding(builder, node_index, 0) { return comptime_value.invalid() }
     return comptime_module.evaluate(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, getNodes(builder), builder.*.typeStore, builder.*.symbolStore, currentScope(builder), node_index, 1000000)
 }
 
@@ -3511,10 +3797,17 @@ fn wideOperand(builder: *LirBuilder, value: usize, source_type: usize, type_id: 
 }
 
 fn recordUnsupportedBuiltin(builder: *LirBuilder, token_index: usize) -> void {
+    recordFailure(builder, token_index, Failure.unsupported)
+}
+
+// The lowering fails at a token for `reason`: the build stops after this
+// step, and the first failure's place and reason are what the driver says.
+fn recordFailure(builder: *LirBuilder, token_index: usize, reason: Failure) -> void {
     if builder.*.unsupportedLoweringCount == 0 {
         builder.*.firstUnsupportedOffset = tokenStart(builder, token_index)
         builder.*.firstUnsupportedLength = tokenLength(builder, token_index)
         builder.*.firstUnsupportedModule = builder.*.currentModuleId
+        builder.*.firstUnsupportedReason = reason
     }
     builder.*.unsupportedLoweringCount += 1
 }
@@ -3541,7 +3834,13 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
     if kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.offsetOf ||
        kind == builtins.Kind.isArray || kind == builtins.Kind.isBool || kind == builtins.Kind.isCopyable || kind == builtins.Kind.isEnum || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isFloat || kind == builtins.Kind.isInteger || kind == builtins.Kind.isOptional || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSigned || kind == builtins.Kind.isSlice || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isUnion {
         const value = lowerComptimeValue(builder, node_index)
-        if !comptime_module.isValid(value) { return lir.NONE }
+        // (A size, an offset or a predicate nobody could work out is no
+        // value: what would read it must not go on with whatever a
+        // register held.)
+        if !comptime_module.isValid(value) {
+            recordFailure(builder, node.mainToken, Failure.builtin_value_unknown)
+            return lir.NONE
+        }
         return lir.addInst(builder.*.lir, lir.constI(lir.NONE, @bitCast(usize, value.integer)))
     }
     if kind == builtins.Kind.languageVersion { return lir.addInst(builder.*.lir, lir.constI(lir.NONE, 10000)) }
@@ -4578,7 +4877,31 @@ fn lowerField(builder: *LirBuilder, node_index: usize) -> usize {
     if base_node.tag == ast.Tag.identifier || base_node.tag == ast.Tag.named_type {
         const name_pointer = tokenPointer(builder, base_node.mainToken)
         const name_length = tokenLength(builder, base_node.mainToken)
-        if hasScope(builder) {
+        // A base bound in the function is that binding: a local that
+        // stands for an enum or an error set (`const K = Kind`, a comptime
+        // type parameter) gives the member's value; any other local is a
+        // value whose field is read below. The module's declaration of the
+        // same name is hidden by it and not asked (a parameter `room`
+        // beside `const room = @import(...)` read the module's constant
+        // for `room.ROOM`).
+        const base_binding = findBindingRecord(builder, name_pointer, name_length)
+        if @intFromPtr(base_binding) != 0 {
+            if base_binding.*.valueTypeId != 0 {
+                const reflected = types_store.Store.get(builder.*.typeStore, base_binding.*.valueTypeId)
+                if reflected.*.kind == types_store.Kind.enum_type || reflected.*.kind == types_store.Kind.error_set {
+                    const field_pointer = tokenPointer(builder, node.mainToken)
+                    const field_length = tokenLength(builder, node.mainToken)
+                    var field_index: usize = 0
+                    while field_index < reflected.*.extraLength {
+                        const field = types_store.Store.fieldAt(builder.*.typeStore, reflected.*.extraStart + field_index)
+                        if field.*.nameLength == field_length && mem.eql(field.*.namePointer, field_pointer, field_length) {
+                            return lir.addInst(builder.*.lir, lir.constI(lir.NONE, field.*.offset))
+                        }
+                        field_index += 1
+                    }
+                }
+            }
+        } else if hasScope(builder) {
             unsafe {
                 const scope = currentScope(builder)
                 const base_found = scope_module.Scope.lookup(scope, name_pointer, name_length)
@@ -5954,11 +6277,34 @@ fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
     return last_val
 }
 
+// Whether the condition starts with `comptime` (`comptime X`, or
+// `comptime a == b`, where the prefix binds to the left operand): as sema
+// has it (control_flow.mlx isComptimeMarked).
+fn isComptimeMarked(builder: *LirBuilder, node_index: usize) -> bool {
+    var at = node_index
+    while at != ast.NONE {
+        const node = ast_store.Store.get(getNodes(builder), at)
+        if node.tag == ast.Tag.unary_expression { return tokenKind(builder, node.mainToken) == lexer.Kind.keyword_comptime }
+        if node.tag != ast.Tag.binary_expression { return false }
+        at = node.lhs
+    }
+    return false
+}
+
 fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const n = ast_store.Store.get(nodes, node_index)
 
-    const condition_value = lowerComptimeValue(builder, n.lhs)
+    const plain_reads = builder.*.plainLocalReads
+    var condition_value = lowerComptimeValue(builder, n.lhs)
+    // A condition that is known through a plain local (a `const` local's
+    // integer: `const bits = @bitSizeOf(T)` and `if bits >= 64`; a member
+    // of a module a local is bound to) is decided here where it is marked
+    // `comptime`, as sema decides it and reads one branch. Unmarked it
+    // stays the test it always was: sema reads both branches of an
+    // integer comparison, and the code of every function with such a
+    // test is what it was.
+    if condition_value.kind == comptime_value.Kind.boolean && builder.*.plainLocalReads != plain_reads && !isComptimeMarked(builder, n.lhs) { condition_value = comptime_value.invalid() }
     if condition_value.kind == comptime_value.Kind.boolean {
         return lowerNode(builder, if condition_value.integer != 0 { n.rhs } else { n.extra })
     }
@@ -6657,6 +7003,38 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     }
 
     var local_type = if n.lhs != ast.NONE { resolveTypeNode(builder, n.lhs) } else { expressionType(builder, n.rhs) }
+    // A written type that does not resolve: `[_]T` takes the
+    // initializer's (as sema gives it); any other stops the build at the
+    // type. A binding must never go on with no type: it is then one word
+    // whatever was written, a store to its parts generates nothing, and
+    // what is written through its address goes over the frame. (Sema
+    // refuses such a declaration; a generic function's body is first read
+    // here.)
+    if n.lhs != ast.NONE && local_type == 0 {
+        const written = ast_store.Store.get(nodes, n.lhs)
+        if written.tag == ast.Tag.array_type && written.lhs != ast.NONE && isInferredLength(builder, written.lhs) {
+            local_type = expressionType(builder, n.rhs)
+        } else {
+            recordFailure(builder, written.mainToken, Failure.type_unresolved)
+        }
+    }
+    // A `const` of an integer type whose initializer is known at compile
+    // time is known here as sema knows it (control_flow.mlx bindLocal gives
+    // the local's symbol the value): an array's length, a builtin's
+    // argument and a condition may name it. Worked out before the name is
+    // bound, as sema does: the initializer may name what the local hides.
+    var constant_known = false
+    var constant_integer: isize = 0
+    if n.tag == ast.Tag.constant_declaration {
+        const local_kind = types_store.Store.get(builder.*.typeStore, local_type).*.kind
+        if local_kind == types_store.Kind.integer || local_kind == types_store.Kind.comptime_int_type {
+            const known = lowerComptimeValue(builder, n.rhs)
+            if known.kind == comptime_value.Kind.integer {
+                constant_known = true
+                constant_integer = known.integer
+            }
+        }
+    }
     var init_val = widenToType(builder, narrowFloat(builder, lowerBindingInitializer(builder, n.rhs, local_type), local_type), local_type)
     // A `const` of aggregate type is a value too: a copy in the frame, so
     // that a later store to what it was made from (an array element or a
@@ -6694,6 +7072,11 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
         findBindingRecord(builder, name_ptr, name_len).*.frameStorage = true
         builder.*.frameStorageCount += 1
     }
+    if constant_known {
+        const record = findBindingRecord(builder, name_ptr, name_len)
+        record.*.constantKnown = true
+        record.*.constantInteger = constant_integer
+    }
     // A `const` bool made of literals, of such constants and of the type
     // predicates (`const boxed = @isInteger(T)`) is known at compile time
     // here as sema knows it: an `if` on it takes one branch in both.
@@ -6719,7 +7102,7 @@ fn isLocalComptimeExpression(builder: *LirBuilder, node_index: usize) -> bool {
     if node.tag == ast.Tag.integer_literal || node.tag == ast.Tag.boolean_literal || node.tag == ast.Tag.character_literal { return true }
     if node.tag == ast.Tag.identifier {
         const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-        return @intFromPtr(binding) != 0 && (binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) || binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)))
+        return @intFromPtr(binding) != 0 && (binding.*.constantKnown || binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) || binding.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.boolean)))
     }
     if node.tag == ast.Tag.unary_expression { return isLocalComptimeExpression(builder, node.lhs) }
     if node.tag == ast.Tag.binary_expression { return isLocalComptimeExpression(builder, node.lhs) && isLocalComptimeExpression(builder, node.rhs) }

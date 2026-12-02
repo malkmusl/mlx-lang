@@ -71,11 +71,11 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 
 | Code | Name | Example fixture |
 | --- | --- | --- |
-| `MLX-E5001` | `ComptimeRuntimeDependency` | `tests/74_comptime_runtime_dependency.mlx`, `tests/109_comptime_argument_runtime_dependency.mlx` — see [Comptime and generics](08-comptime-and-generics.md) |
+| `MLX-E5001` | `ComptimeRuntimeDependency` | `tests/74_comptime_runtime_dependency.mlx`, `tests/109_comptime_argument_runtime_dependency.mlx` — see [Comptime and generics](08-comptime-and-generics.md); an array length that is not known at compile time, `tests/support/array_lengths_invalid/variable.mlx` and its neighbours (`tests/run_array_lengths.sh`) — see [the diagnostics reference](../reference/diagnostics-selfhost.md) |
 | `MLX-E5002` | `ComptimeBranchQuotaExceeded` | `tests/233_selfhost_comptime_diagnostic_runtime.mlx` |
 | `MLX-E5003` | `CompileErrorBuiltin` | `tests/13_compile_error_builtin.mlx` — see [Comptime and generics](08-comptime-and-generics.md) |
 | `MLX-E5004` | `ComptimeCycle` | — |
-| `MLX-E5005` | `InvalidTypeReflection` | `tests/24_reflection_schema_gap.mlx` (`@languageVersion`) — see [Comptime and generics](08-comptime-and-generics.md) |
+| `MLX-E5005` | `InvalidTypeReflection` | `tests/24_reflection_schema_gap.mlx` (`@languageVersion`) — see [Comptime and generics](08-comptime-and-generics.md); a layout builtin given what is no type, `tests/support/array_lengths_invalid/size_of_value.mlx` |
 
 ## Copyability, `@move`, initialization state (`MLX-E6xxx`)
 

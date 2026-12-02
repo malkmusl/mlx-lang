@@ -19,3 +19,5 @@ This rebuild incorporates the latest normative decisions:
 - Added the complete shift-combine algebra, including `^<<`, `|<<`, `&<<`, `>>|`, `|>>`, `<<^`, arithmetic shift-combine forms, and all valid compound assignments.
 - Compound assignments evaluate their destination exactly once.
 - Added normative LIR and diagnostics for shift/count/overflow/operator failures.
+
+- An array's length is any integer known at compile time, a function's own constants and comptime parameters included, wherever a length is written (`types.xml`, Arrays; `comptime.xml`, LocalConstants). A length that is not known at compile time is `MLX-E5001`, a negative one `MLX-E4001`; no array type and no binding is given a size by default, and a binding's written type that does not resolve does not compile. A name declared in a function hides the module's declaration of that name in compile-time evaluation too.

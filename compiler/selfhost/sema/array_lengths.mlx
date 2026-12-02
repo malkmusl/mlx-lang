@@ -1,0 +1,216 @@
+// The array lengths in a written type or in an expression that keep it
+// from resolving.
+//
+// `[N]T` takes for N a value known at compile time (spec types.xml,
+// Arrays): a number, a constant of the module, of an aggregate or of the
+// function (a `const` whose initializer is known at compile time), an
+// expression over those. Resolving a type and typing an expression stay
+// quiet about a length they cannot work out (they answer "no type", and
+// callers probe types that need not be any), so a declaration or a
+// statement that fails asks here which of its lengths are at fault and
+// each is said at its place: MLX-E5001 for a length that is not known at
+// compile time, with what each name in it is (a `var`, a parameter, a
+// constant whose initializer runs), MLX-E4001 for one that is known and
+// negative and for an array literal that has another number of elements
+// than its type says. A type with such a length is never given a size by
+// guessing: not that of the initializer, and not none (a binding of no
+// size is one word, and what is written into it goes over the frame;
+// tests/529_array_length_local_constant_runtime.mlx).
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const comptime_module = @import("../comptime.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+
+const Buffer = lexer.Buffer
+const NodeStore = ast_store.Store
+const TypeStore = types_module.Store
+const SymbolStore = symbols_module.Store
+const Scope = symbols_module.Scope
+
+// The messages, the lowering's too (driver/pipeline.mlx says them for a
+// length met in a generic function's body, which sema does not read).
+pub const UNKNOWN: []const u8 = "the length of an array must be a compile-time-known integer"
+pub const NEGATIVE: []const u8 = "the length of an array cannot be negative"
+pub const LITERAL: []const u8 = "an array literal has as many elements as its type says"
+
+// How many faulty array lengths there are under the type or expression at
+// `node_index`, each one said at its place (0: it fails for another
+// reason, which is the caller's to say).
+pub fn report(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    return walk(source, path, tokens, nodes, types, symbols, scope, node_index, 0)
+}
+
+fn walk(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, depth: usize) -> usize {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 64 { return 0 }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type || node.tag == ast.Tag.slice_type || node.tag == ast.Tag.optional_type || node.tag == ast.Tag.nocopy_type || node.tag == ast.Tag.unary_expression || node.tag == ast.Tag.unsafe_expression || node.tag == ast.Tag.field_expression {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+    }
+    if node.tag == ast.Tag.array_type {
+        // (`[_]T` has no length written.)
+        var found: usize = 0
+        if node.lhs != ast.NONE { found = lengthFault(source, path, tokens, nodes, types, symbols, scope, node.lhs) }
+        return found + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.error_union_type || node.tag == ast.Tag.binary_expression || node.tag == ast.Tag.index_expression {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.if_statement {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.extra, depth + 1)
+    }
+    // The chains: a tuple's and a function type's parts (and that one's
+    // result), a call's callee and arguments (a generic type's among
+    // them: `Box([N]u8)`), a builtin's arguments (`@sizeOf([N]u8)`), an
+    // array literal's elements (and its own length and element type).
+    var first = node.lhs
+    var count = node.rhs
+    var found: usize = 0
+    if node.tag == ast.Tag.call_expression {
+        found = walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+        first = node.rhs
+        count = node.extra
+    } else if node.tag == ast.Tag.function_type {
+        found = walk(source, path, tokens, nodes, types, symbols, scope, node.extra, depth + 1)
+    } else if node.tag == ast.Tag.array_literal {
+        found = literalFault(source, path, tokens, nodes, types, symbols, scope, node) + walk(source, path, tokens, nodes, types, symbols, scope, node.endToken, depth + 1)
+    } else if node.tag != ast.Tag.tuple_type && node.tag != ast.Tag.tuple_literal && node.tag != ast.Tag.builtin_call {
+        return 0
+    }
+    var seen: usize = 0
+    while first != ast.NONE && first < nodes.*.length && seen < count {
+        found += walk(source, path, tokens, nodes, types, symbols, scope, first, depth + 1)
+        first = ast_store.Store.get(nodes, first).next
+        seen += 1
+    }
+    return found
+}
+
+// 1 when the length at `node_index` is none an array takes (and says so),
+// 0 when it is an integer known at compile time and not negative.
+fn lengthFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.integer_literal { return 0 }
+    // (`[_]T`: no length written, the initializer's is taken.)
+    if node.tag == ast.Tag.identifier {
+        const token = lexer.tokenAt(tokens, node.mainToken)
+        if token.length == 1 && source[token.start] == 95 { return 0 }
+    }
+    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node_index, 1000000)
+    if known.kind == comptime_module.Kind.integer && known.integer >= 0 { return 0 }
+    const start = firstByte(tokens, nodes, node_index, 0)
+    const end = lastByte(tokens, nodes, node_index, 0)
+    if known.kind == comptime_module.Kind.integer {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, NEGATIVE), path, source)
+        return 1
+    }
+    if known.reason == comptime_module.Reason.quota_exceeded {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_branch_quota_exceeded, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, "comptime evaluation of this array length exceeded the branch quota"), path, source)
+        return 1
+    }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_runtime_dependency, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, UNKNOWN), path, source)
+    names(source, path, tokens, nodes, symbols, scope, node_index, 0)
+    return 1
+}
+
+// An array literal's own length (`[N]T{ ... }`; `[_]T{ ... }` writes
+// none): 1 when it is none an array takes, or the literal has another
+// number of elements.
+fn literalFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: ast.Node) -> usize {
+    if node.extra == ast.NONE || node.extra >= nodes.*.length { return 0 }
+    if lengthFault(source, path, tokens, nodes, types, symbols, scope, node.extra) != 0 { return 1 }
+    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.extra, 1000000)
+    if known.kind == comptime_module.Kind.integer && @bitCast(usize, known.integer) == node.rhs { return 0 }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, firstByte(tokens, nodes, node.extra, 0), lastByte(tokens, nodes, node.extra, 0), LITERAL), path, source)
+    return 1
+}
+
+// Where the expression at `node_index` starts and ends in the source (a
+// binary expression's main token is its operator).
+fn firstByte(tokens: Buffer, nodes: *NodeStore, node_index: usize, depth: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    if (node.tag == ast.Tag.binary_expression || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression || node.tag == ast.Tag.call_expression) && node.lhs != ast.NONE && node.lhs < nodes.*.length && depth < 64 {
+        return firstByte(tokens, nodes, node.lhs, depth + 1)
+    }
+    return lexer.tokenAt(tokens, node.mainToken).start
+}
+
+fn lastByte(tokens: Buffer, nodes: *NodeStore, node_index: usize, depth: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.binary_expression && node.rhs != ast.NONE && node.rhs < nodes.*.length && depth < 64 {
+        return lastByte(tokens, nodes, node.rhs, depth + 1)
+    }
+    const token = lexer.tokenAt(tokens, node.mainToken)
+    return token.start + token.length
+}
+
+// A help line for every name in the length that has no value at compile
+// time, saying what the name is. (A name nothing declares is said by
+// sema/unknown_names.mlx.)
+fn names(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, depth: usize) -> void {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 64 { return }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.identifier {
+        const token = lexer.tokenAt(tokens, node.mainToken)
+        if token.length == 0 || token.start + token.length > source.length { return }
+        const found = symbols_module.lookup(scope, namePointer(source, token.start), token.length)
+        if !found.0 { return }
+        const symbol = symbols_module.symbolAt(symbols, found.1)
+        if symbol.*.flags & symbols_module.FLAG_FUNCTION != 0 { return }
+        if symbol.*.comptimeTag != 0 || symbol.*.valueTypeId != 0 { return }
+        if symbol.*.flags & symbols_module.FLAG_PARAMETER != 0 {
+            say(source, path, token.start, token.length, " is a parameter or a capture: its value is not known at compile time")
+        } else if symbol.*.flags & symbols_module.FLAG_CONSTANT == 0 {
+            say(source, path, token.start, token.length, " is a `var`: its value is not known at compile time")
+        } else {
+            say(source, path, token.start, token.length, " is a constant whose initializer is not known at compile time")
+        }
+        return
+    }
+    if node.tag == ast.Tag.binary_expression {
+        names(source, path, tokens, nodes, symbols, scope, node.lhs, depth + 1)
+        names(source, path, tokens, nodes, symbols, scope, node.rhs, depth + 1)
+        return
+    }
+    if node.tag == ast.Tag.unary_expression || node.tag == ast.Tag.unsafe_expression {
+        names(source, path, tokens, nodes, symbols, scope, node.lhs, depth + 1)
+        return
+    }
+    if node.tag == ast.Tag.if_statement {
+        names(source, path, tokens, nodes, symbols, scope, node.lhs, depth + 1)
+        names(source, path, tokens, nodes, symbols, scope, node.rhs, depth + 1)
+        names(source, path, tokens, nodes, symbols, scope, node.extra, depth + 1)
+    }
+}
+
+fn namePointer(source: []const u8, start: usize) -> [*]const u8 {
+    unsafe {
+        const source_pointer = @ptrCast([*]const u8, source)
+        return @ptrFromInt([*]const u8, @intFromPtr(source_pointer) + start)
+    }
+}
+
+// "help: `<the name>`<what>" at the name.
+fn say(source: []const u8, path: []const u8, start: usize, name_length: usize, what: []const u8) -> void {
+    var text: [200]u8 = undefined
+    var text_length: usize = 0
+    text[text_length] = 96
+    text_length += 1
+    var at = start
+    while at < start + name_length && at < source.length && text_length < 100 {
+        text[text_length] = source[at]
+        text_length += 1
+        at += 1
+    }
+    text[text_length] = 96
+    text_length += 1
+    for byte in what {
+        if text_length < 200 {
+            text[text_length] = byte
+            text_length += 1
+        }
+    }
+    const rendered = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, start, start + name_length, text[0..text_length]), path, source)
+}

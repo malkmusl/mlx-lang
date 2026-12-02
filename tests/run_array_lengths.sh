@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# An array's length is a value known at compile time (spec types.xml,
+# Arrays), with the self-hosted compiler:
+# tests/294_array_length_constant_runtime.mlx runs (a module's constant,
+# another module's, an expression over them),
+# tests/426_aggregate_constant_lengths_runtime.mlx runs (a struct's own
+# constants as its fields' lengths), and
+# tests/529_array_length_local_constant_runtime.mlx runs: a constant
+# declared inside the function, in every place a length is written (a
+# declaration, a nested array, a pointer to an array, a field of a struct
+# declared in the function, an array literal, `@sizeOf`, an alias declared
+# in the function), a local constant that hides a module's, constants of
+# nested blocks, a comptime parameter and a constant made of it. The
+# programs in tests/support/array_lengths_invalid are rejected, each with
+# the message that names its mistake: a length that is not known at compile
+# time (a `var`, a parameter, a constant whose initializer runs; MLX-E5001),
+# a negative one, an array literal with another number of elements than its
+# type says (MLX-E4001); and, by the same rule, a local's written type that
+# does not resolve at all and `@sizeOf` of what is no type. None of them
+# may compile to a binding of no size.
+#
+#   tests/run_array_lengths.sh [compiler]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+failures=0
+
+run() {
+    local name=$1 what=$2
+    local status=0
+    if ! "$compiler" --quiet "tests/$name.mlx" -o "$work/$name"; then
+        echo "FAIL $name did not compile"
+        failures=$((failures + 1))
+        return
+    fi
+    (cd tests && "$work/$name") || status=$?
+    if [[ $status -eq 13 ]]; then
+        echo "ok   $name: $what"
+    else
+        echo "FAIL $name exited $status"
+        failures=$((failures + 1))
+    fi
+}
+run 294_array_length_constant_runtime "a module's constant, another module's and an expression over them as lengths"
+run 426_aggregate_constant_lengths_runtime "a struct's own constants as its fields' lengths"
+run 529_array_length_local_constant_runtime "a function's own constants as lengths, wherever a length is written"
+
+expect() {
+    local fixture=$1 message=$2
+    local output=""
+    if output=$("$compiler" --quiet "tests/support/array_lengths_invalid/$fixture.mlx" -o "$work/$fixture" 2>&1); then
+        echo "FAIL $fixture compiled"
+        failures=$((failures + 1))
+        return
+    fi
+    if [[ -e "$work/$fixture" ]]; then
+        echo "FAIL $fixture: refused, and a program was written all the same"
+        failures=$((failures + 1))
+        return
+    fi
+    if [[ "$output" == *"$message"* ]]; then
+        echo "ok   $fixture: $message"
+    else
+        echo "FAIL $fixture: expected '$message', got:"
+        echo "$output" | head -3
+        failures=$((failures + 1))
+    fi
+}
+unknown='MLX-E5001: the length of an array must be a compile-time-known integer'
+expect variable "$unknown"
+expect variable '`count` is a `var`: its value is not known at compile time'
+expect parameter "$unknown"
+expect parameter '`count` is a parameter or a capture: its value is not known at compile time'
+expect runtime_constant "$unknown"
+expect runtime_constant '`count` is a constant whose initializer is not known at compile time'
+expect module_variable "$unknown"
+expect module_runtime_constant "$unknown"
+expect module_declaration "$unknown"
+expect expression "$unknown"
+expect expression '`extra` is a `var`: its value is not known at compile time'
+expect nested "$unknown"
+expect pointer "$unknown"
+expect struct_field "$unknown"
+expect alias "$unknown"
+expect size_of "$unknown"
+expect literal "$unknown"
+expect return_type "$unknown"
+expect hidden_constant "$unknown"
+expect hidden_constant '`COUNT` is a `var`: its value is not known at compile time'
+# (A generic function's body is first read where its code is generated.)
+expect generic_body "$unknown"
+expect generic_local "$unknown"
+expect negative 'MLX-E4001: the length of an array cannot be negative'
+expect literal_count 'MLX-E4001: an array literal has as many elements as its type says'
+# What else was taken for a type of no size, or for a value, in silence: a
+# local's written type that does not resolve (the initializer's type was
+# taken instead), and a layout builtin given no type.
+expect unknown_type 'MLX-E3001: unknown name `Mising`'
+expect unknown_type 'MLX-E4001: this type could not be resolved'
+expect generic_unknown_type 'MLX-E4001: this type could not be resolved'
+expect generic_type_argument 'MLX-E4001: this type could not be resolved'
+expect size_of_value 'MLX-E5005: this builtin takes a type, and its argument is none that could be resolved'
+
+if [[ $failures -ne 0 ]]; then
+    echo "$failures array length checks failed"
+    exit 1
+fi
+echo "all array length checks passed"

@@ -202,6 +202,73 @@ tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:39: error: MLX-
 tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:38: error: MLX-E4001: expression type could not be resolved
 ```
 
+## `MLX-E5001` (`ComptimeRuntimeDependency`): array lengths that are not known at compile time
+
+An array's length is an integer known at compile time
+(`spec/00-language/types.xml`, Arrays). One that is not stops the build at
+the length, with what each name in it is (`sema/array_lengths.mlx`: a
+declaration or a statement that fails asks it which of its lengths are at
+fault, as it asks `sema/unknown_names.mlx` for its unknown names):
+
+```mlx
+pub fn main() -> u8 {
+    var count: usize = 4
+    var block: [count]u8 = undefined
+    block[0] = 1
+    return @intCast(u8, block.length)
+}
+```
+
+```text
+tests/support/array_lengths_invalid/variable.mlx:5:17: error: MLX-E5001: the length of an array must be a compile-time-known integer
+tests/support/array_lengths_invalid/variable.mlx:5:17: help: `count` is a `var`: its value is not known at compile time
+tests/support/array_lengths_invalid/variable.mlx:5:9: error: MLX-E4001: invalid local declaration
+```
+
+The compiler used to answer such a declaration with no error at all. A
+length it could not work out left the array with no type: the checker took
+the initializer's type in its place (for `undefined`, none to speak of),
+and where the code is generated a binding of no type is one word, a store
+to one of its elements generates nothing, `block.length` is whatever the
+register held and `&block` is the address of that one word, so that what a
+callee writes through it goes over the frame. That happened for every
+length naming a constant declared inside the function
+(`const ROOM: usize = 273` and `var block: [ROOM]usize`): the checker knew
+the constant, the code generator looked the name up in the module's scope
+and found nothing, or the module's constant of that name.
+`tests/529_array_length_local_constant_runtime.mlx` holds the lengths that
+are known and must be taken (a function's own constants in every place a
+length is written, comptime parameters, the constants of a struct and of
+the struct around it); `tests/support/array_lengths_invalid` holds what is
+refused, and `tests/run_array_lengths.sh` expects each program's message:
+
+| Program | The length | Message |
+| --- | --- | --- |
+| `variable.mlx` | a `var` of the function | `MLX-E5001`, "`count` is a `var`" |
+| `parameter.mlx` | a parameter | `MLX-E5001`, "`count` is a parameter or a capture" |
+| `runtime_constant.mlx` | a constant whose initializer is a call | `MLX-E5001`, "`count` is a constant whose initializer is not known at compile time" |
+| `module_variable.mlx`, `module_runtime_constant.mlx` | the module's `var`, the module's constant made by a call | `MLX-E5001` |
+| `module_declaration.mlx`, `return_type.mlx` | a module-level array and a function's result whose length is the module's `var` | `MLX-E5001` |
+| `expression.mlx` | `BASE * 2 + extra`, `extra` a `var` | `MLX-E5001`, "`extra` is a `var`" |
+| `nested.mlx`, `pointer.mlx`, `struct_field.mlx`, `alias.mlx`, `size_of.mlx`, `literal.mlx` | the inner length of `[3][count]u8`, `*[count]u8`, a field of a struct declared in the function, `const Row = [count]u8`, `@sizeOf([count]u8)`, `[count]u8{ 1, 2 }` | `MLX-E5001` |
+| `hidden_constant.mlx` | a `var` of the function that hides the module's constant of that name | `MLX-E5001`, "`COUNT` is a `var`" (the code generator used to take the module's 4) |
+| `generic_body.mlx`, `generic_local.mlx` | a run-time parameter, and a constant made of it, in a generic function's body | `MLX-E5001`, said where the code is generated: sema does not read a generic function's body |
+| `negative.mlx` | `SMALL - LARGE` | `MLX-E4001`, "the length of an array cannot be negative" |
+| `literal_count.mlx` | `[COUNT]u8{ 1, 2 }` with `COUNT` 3 | `MLX-E4001`, "an array literal has as many elements as its type says" |
+
+The same rule holds for any written type of a local that does not resolve,
+whatever the reason: the initializer's type is not taken in its place
+(`sema/control_flow.mlx`, `bindLocal`, as module-level bindings have had
+it), and where sema does not read (a generic function's body) the code
+generator stops at the type (`ir/lower.mlx`, `Failure`). `unknown_type.mlx`
+(`var copy: Mising = 13`: `MLX-E3001` for the name, `MLX-E4001` "this type
+could not be resolved"), `generic_unknown_type.mlx` and
+`generic_type_argument.mlx` (`Ring(T, count)` with a run-time `count`, in
+a generic function) are the fixtures; all three used to compile. And a
+layout builtin given what is no type says so instead of lowering to no
+value: `size_of_value.mlx`, `MLX-E5005` "this builtin takes a type, and
+its argument is none that could be resolved".
+
 ## `MLX-E4001` (`TypeMismatch`): failures that said nothing of their own
 
 A module-level declaration that did not resolve was said only as

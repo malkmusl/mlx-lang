@@ -1137,6 +1137,27 @@ keeps_zero_data_out_of_files() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 gives an array whose length names a constant declared inside
+# the function that many elements (tests/529_array_length_local_constant_runtime.mlx
+# exits 13) and refuses a length that is not known at compile time
+# (tests/support/array_lengths_invalid/variable.mlx, MLX-E5001). Earlier
+# compilers knew such a constant only while they checked the function:
+# where the code was generated the array had no type, its binding was one
+# word, and what was written through its address went over the frame; a
+# local that hides a module's constant was read as that constant.
+resolves_local_constant_lengths() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/529_array_length_local_constant_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/variable.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q "MLX-E5001: the length of an array must be a compile-time-known integer" <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1214,6 +1235,7 @@ probes=(
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
+    "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

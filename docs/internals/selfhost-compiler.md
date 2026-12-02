@@ -482,6 +482,68 @@ while an instance's signature is resolved the comptime parameters are
 bound as comptime bindings, so `[*]T`, `?T` and `Box(T)` resolve in it
 (`resolveTypeNode` builds compound types over bindings itself).
 
+### Compile-time values and types where the code is generated
+
+The lowering works types and compile-time values out again for every
+function: sema's scopes of a function are gone when it runs, and a generic
+function's body is not read by sema at all. `resolveTypeNode` is its type
+resolver and `lowerComptimeValue` its evaluator, and both resolve names as
+`referencedSymbolIndex` does for values, in this order:
+
+1. a name bound in the function (the `Binding` records: parameters,
+   locals, comptime parameters, captures) is that binding and nothing
+   else. What it is known to be: a comptime parameter's argument, a type a
+   local stands for, a `const` bool decided at its declaration
+   (`comptimeTag`), and a `const` local of an integer type whose
+   initializer is known at compile time (`constantKnown`,
+   `constantInteger`, set by `lowerLocalBinding` as sema's `bindLocal`
+   sets the local's symbol). A `var`, a parameter and a constant whose
+   initializer runs are not known. A local bound to a module (`const room
+   = @import(...)`) gives that module's members, a local that stands for a
+   type its constants and enum members;
+2. a member of the aggregate whose method is lowered, or of one it is
+   declared in (`ownerMemberIndex`), and `Self.NAME`;
+3. the module's declaration, through sema's evaluator and `resolveType`
+   in the module's scope.
+
+The module's scope is asked only about an expression that names nothing
+bound in the function (`namesLocalBinding`). Before, a local without a
+compile-time tag fell through to it: `const ROOM: usize = 273` in a body
+was not found there, so `[ROOM]usize` came back as no type, the binding
+declared with it was one word, a store to an element and `.length`
+generated nothing, and what was written through `&block` went over the
+frame; and a local that hid a module's constant, import or type was read
+as that declaration (a condition on it decided with the module's value, a
+field read through it taken from the module). The operators are sema's
+(`comptime.unary`, `comptime.binary`), so both phases compute the same
+value; the lowering evaluates the operands itself, which is why a comptime
+parameter is now known under every operator (`[N / 2]u8`, `if comptime
+quick >= QUICK_HARD_LIGHT`, of which every instance used to carry every
+branch).
+
+What has to be known uses all of that: an array's length, a builtin's
+type argument, a comptime parameter's argument, a generic type's
+argument, a condition marked `comptime`. The two places that only *may*
+decide something at compile time leave what is known through a plain
+local alone, as before it was known (`LirBuilder.plainLocalReads` is
+compared around the question): an unmarked `if` (`const bits =
+@bitSizeOf(T)` and `if bits >= 64` stays a test, sema reads both its
+branches), and the argument of a run-time parameter of a generic function
+(its value is no part of what tells two instances apart).
+
+Nothing that could not be worked out goes on as a default. An array
+length that is not an integer known at compile time, a local's written
+type that does not resolve and a layout builtin whose argument is no type
+are recorded with `recordFailure` (`Failure`), and the driver says the
+first at its place with the code that belongs to it (`MLX-E5001`,
+`MLX-E4001`, `MLX-E5005`; `MLX-E9001` stays what a construct without a
+lowering is). Sema refuses the same in the functions it reads
+(`sema/array_lengths.mlx`, `sema/control_flow.mlx` `bindLocal`), so the
+lowering's failures are met in generic functions' bodies.
+`tests/529_array_length_local_constant_runtime.mlx` and
+`tests/support/array_lengths_invalid` (`tests/run_array_lengths.sh`) hold
+both sides.
+
 Generic *types* (`fn Box(comptime T: type) -> type { return struct {...}
 }`, [docs/guide/08-comptime-and-generics.md](../guide/08-comptime-and-generics.md))
 are sema's: `declarations.instantiateType` makes one `types.Instance` per
