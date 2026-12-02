@@ -19,6 +19,10 @@
 #
 #   tools/check_brix_vulkan.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 . "$(dirname "$0")/brix_classic_look.sh"
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -112,19 +116,19 @@ PY
 boot "$work/brix.img"
 wait_for '^brixOS: probing gpu$'
 wait_for '^root@brix:[^#]*# $'
-output | grep -aq 'devices/gpu' && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
+output | to_end grep -aq 'devices/gpu' && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
 type_line 'ls /devices/gpu0; echo gpu0 $?; ls /devices/null; echo null $?'
 wait_for '^null [0-9]*$'
-output | grep -aq '^gpu0 [1-9][0-9]*$' || fail "/devices/gpu0 is there on a machine without the card"
-output | grep -aq '^null 0$' || fail "ls does not find /devices/null"
+output | to_end grep -aq '^gpu0 [1-9][0-9]*$' || fail "/devices/gpu0 is there on a machine without the card"
+output | to_end grep -aq '^null 0$' || fail "ls does not find /devices/null"
 echo "ok   the kernel offers programs no graphics card: no line of /devices/gpu0, no node"
 
 # ---- 2. vkinfo ----
 type_line 'vkinfo; echo vkinfo $?'
 wait_for '^vkinfo [0-9]*$'
-output | grep -aq '^vkinfo: no Vulkan device: this machine has no graphics card our driver serves (no /devices/gpu0) and no other driver$' || fail "vkinfo does not say that there is no Vulkan device"
-output | grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1 without a device"
-output | grep -aq '^GPU0:' && fail "vkinfo lists a device"
+output | to_end grep -aq '^vkinfo: no Vulkan device: this machine has no graphics card our driver serves (no /devices/gpu0) and no other driver$' || fail "vkinfo does not say that there is no Vulkan device"
+output | to_end grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1 without a device"
+output | to_end grep -aq '^GPU0:' && fail "vkinfo lists a device"
 echo "ok   vkinfo runs on brixOS without the card: \"no Vulkan device\", status 1"
 
 # ---- 3. the calls ----
@@ -133,7 +137,7 @@ wait_for '^probed 0$'
 for want in 'gpucalls: cards 0' 'gpucalls: describe gpu0 -6' 'gpucalls: open gpu0 -6' \
     'gpucalls: no handle: -1 -1 -1 -1 -1 -1' 'gpucalls: made-up handle: -1 -1 -1 -1 -1 -1' \
     "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: call 86 -18'; do
-    output | grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
+    output | to_end grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
 done
 stop
 echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 86 unsupported"

@@ -24,6 +24,10 @@
 #     default; --keep: the render trees printed, kept in DIR; TEST: paths
 #     of tests.txt, all by default)
 set -uo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -49,16 +53,16 @@ done
 
 targets="libc webkit-mlx-port webkit-mlx-webcore-dump"
 if [[ $build -eq 1 ]]; then
-    ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { grep -E "^(FAILED|mlx build)" "$work/build.log" | head -20; tail -20 "$work/build.log"; fail "./mlx build $targets"; }
+    ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { grep -E "^(FAILED|mlx build)" "$work/build.log" | to_end head -20; tail -20 "$work/build.log"; fail "./mlx build $targets"; }
     echo "ok   ./mlx build $targets"
 fi
 program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 [[ -x "$program" ]] || fail "$program is missing"
 
 # The fonts: Liberation's directory, WebKitTestRunner's families, Ahem.
-serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | head -1)
+serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | to_end head -1)
 [[ -n "$serif" ]] || fail "no Liberation fonts (LiberationSerif-Regular.ttf) in /usr/share/fonts"
-dejavu=$(find /usr/share/fonts /usr/local/share/fonts -name DejaVuSans.ttf 2> /dev/null | head -1)
+dejavu=$(find /usr/share/fonts /usr/local/share/fonts -name DejaVuSans.ttf 2> /dev/null | to_end head -1)
 [[ -n "$dejavu" ]] || fail "no DejaVu fonts (DejaVuSans.ttf) in /usr/share/fonts: the test runner's fallback"
 cat > "$work/fonts.conf" << EOF
 <?xml version="1.0"?>

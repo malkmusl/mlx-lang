@@ -20,6 +20,10 @@
 #
 #   tools/check_cc_projects.sh [--sources DIR] [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -67,7 +71,7 @@ zfiles=()
 for name in adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil; do
     zfiles+=("$zlib/$name.c")
 done
-"$cc" -o "$work/example" -I"$zlib" "${zfiles[@]}" "$zlib/test/example.c" 2> "$work/zlib.cc" || fail "zlib does not compile: $(grep -v warning "$work/zlib.cc" | head -5)"
+"$cc" -o "$work/example" -I"$zlib" "${zfiles[@]}" "$zlib/test/example.c" 2> "$work/zlib.cc" || fail "zlib does not compile: $(grep -v warning "$work/zlib.cc" | to_end head -5)"
 mkdir -p "$work/zrun"
 (cd "$work/zrun" && timeout 60 "$work/example" > "$work/zlib.out" 2>&1) || fail "zlib's example failed: $(tail -5 "$work/zlib.out")"
 grep -q '^inflate with dictionary: hello, hello!$' "$work/zlib.out" || fail "zlib's example did not finish: $(tail -3 "$work/zlib.out")"
@@ -124,7 +128,7 @@ for build in sqlite3 sqlite3-threads; do
     status=0
     (cd "$work/zrun" && timeout 120 "$work/$build" -batch :memory: < "$script" > "$work/$build.out" 2>&1) || status=$?
     echo "exit $status" >> "$work/$build.out"
-    cmp -s "$expected" "$work/$build.out" || fail "$build prints otherwise than gcc's build (expected < > got): $(diff "$expected" "$work/$build.out" | head -12)"
+    cmp -s "$expected" "$work/$build.out" || fail "$build prints otherwise than gcc's build (expected < > got): $(diff "$expected" "$work/$build.out" | to_end head -12)"
 done
 answer=$(echo 'select round(sqrt(2), 6), round(pow(2, 10)), ceil(2.1), floor(-2.1);' | "$work/sqlite3-threads" -batch :memory:)
 [[ "$answer" == "1.414214|1024.0|3.0|-3.0" ]] || fail "SQLite's math functions answered: $answer"
@@ -132,6 +136,6 @@ status=0
 # On mlxlibc, -lm is the libm.so.6 built next to libmlxc.so.1.
 (cd "$work/zrun" && env -i LD_LIBRARY_PATH="$work/lib" timeout 120 "$lib" "$work/sqlite3" -batch :memory: < "$script" > "$work/sqlite3.mlxlibc" 2>&1) || status=$?
 echo "exit $status" >> "$work/sqlite3.mlxlibc"
-cmp -s "$expected" "$work/sqlite3.mlxlibc" || fail "SQLite on mlxlibc prints otherwise (expected < > got): $(diff "$expected" "$work/sqlite3.mlxlibc" | head -12)"
+cmp -s "$expected" "$work/sqlite3.mlxlibc" || fail "SQLite on mlxlibc prints otherwise (expected < > got): $(diff "$expected" "$work/sqlite3.mlxlibc" | to_end head -12)"
 echo "ok   SQLite 3.46.1: the library and its shell, single-threaded and thread-safe, run $(grep -c ';' "$script") statements as gcc's build does, on glibc and on mlxlibc"
 echo "check_cc_projects.sh: all checks passed"

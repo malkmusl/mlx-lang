@@ -21,6 +21,10 @@
 #
 #   tools/check_bootstrap.sh [previous-compiler] [mlx0]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -88,7 +92,7 @@ if [[ -x "$mlx0" ]]; then
         pass "$mlx0 builds compiler/selfhost/main.mlx"
     else
         errors=$(grep -c 'error:' "$work/mlx0.log" || true)
-        if grep -q '^\[mlx0 3/7\]' "$work/mlx0.log" && ! sed -n '/^\[mlx0 3\/7\]/q;p' "$work/mlx0.log" | grep -q 'error\|cannot\|cycle'; then
+        if grep -q '^\[mlx0 3/7\]' "$work/mlx0.log" && ! sed -n '/^\[mlx0 3\/7\]/q;p' "$work/mlx0.log" | to_end grep -q 'error\|cannot\|cycle'; then
             pass "$mlx0 parses the closure and analyzes its module graph"
             first=$(grep -m1 'error:' "$work/mlx0.log" | sed "s|$repo_root/||")
             if [[ ${MLX0_STRICT:-0} == 1 ]]; then

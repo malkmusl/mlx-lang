@@ -31,6 +31,10 @@
 #
 #   tools/check_brix_bigdisk.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -100,7 +104,7 @@ wait_for() {
     while (( $(output | grep -c -- "$1" || true) < want )); do
         (( tries++ < 3000 )) || fail "no \"$1\" (x$want) on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
-        if output | grep -q '^brixOS: the kernel stopped'; then fail "the kernel stopped"; fi
+        if output | to_end grep -q '^brixOS: the kernel stopped'; then fail "the kernel stopped"; fi
         sleep 0.1
     done
 }
@@ -195,7 +199,7 @@ same_as_host F4 "$work/big.img" $BLOCKS "the snapshot taken out"
 (( $(figure F4 free) > $(figure F3 free) + 300 )) || fail "taking the snapshot out freed fewer than 300 blocks"
 type_line 'volume --check /volumes/disk0'
 wait_for '^checked: \|^volume: '
-output | grep -q "^checked: 0 blocks held that no root reaches, 0 reached and not held; $(figure F4 free) of $BLOCKS free\$" || fail "the kernel's check of its map against a walk: $(output | grep '^checked: \|^volume: ' | tail -n 1)"
+output | to_end grep -q "^checked: 0 blocks held that no root reaches, 0 reached and not held; $(figure F4 free) of $BLOCKS free\$" || fail "the kernel's check of its map against a walk: $(output | grep '^checked: \|^volume: ' | tail -n 1)"
 echo "ok   a snapshot keeps the blocks of a file removed after it ($(figure F3 free) free), taken out they are free ($(figure F4 free)); the kernel's map is what a walk over every root marks"
 
 # The small disk filled until a commit fails; a file removed; what is
@@ -223,7 +227,7 @@ again=$(comm -12 "$work/b.blocks" "$work/e.blocks" | wc -l)
 (( again >= 100 )) || fail "the new file took $again of the 144 blocks the removed one had"
 type_line 'volume --check /volumes/disk1'
 wait_for '^checked: ' 2
-output | grep -q "^checked: 0 blocks held that no root reaches, 0 reached and not held; $(figure S3 free) of 512 free\$" || fail "the kernel's check of the small disk's map: $(output | grep '^checked: ' | tail -n 1)"
+output | to_end grep -q "^checked: 0 blocks held that no root reaches, 0 reached and not held; $(figure S3 free) of 512 free\$" || fail "the kernel's check of the small disk's map: $(output | grep '^checked: ' | tail -n 1)"
 echo "ok   a disk of 512 blocks filled until a commit fails ($(figure S1 free) free), a file removed ($(figure S2 free) free), another written: it took $again of the removed one's 144 blocks"
 
 # What is on the disk: many files in one commit, a snapshot of them, a

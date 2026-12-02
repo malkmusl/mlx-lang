@@ -71,6 +71,10 @@
 #
 #   tools/check_brix_logpush.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -483,14 +487,14 @@ service_log() {
 }
 # The path of the upload a line of $work/said.txt names (the first such
 # line).
-named() { sed -n 's/^logpush: uploaded the kernel log ([0-9]* bytes) as \(brix[^ ]*\) at .*/\1/p' "$work/said.txt" | head -n 1; }
+named() { sed -n 's/^logpush: uploaded the kernel log ([0-9]* bytes) as \(brix[^ ]*\) at .*/\1/p' "$work/said.txt" | to_end head -n 1; }
 # $work/said.txt is the lines given (each a pattern for one whole line),
 # in their order, and no line more.
 said_is() {
     local count=$# line=1 pattern
     [[ $(wc -l < "$work/said.txt") == "$count" ]] || fail "$(wc -l < "$work/said.txt") lines were said, not $count: $(cat "$work/said.txt")"
     for pattern in "$@"; do
-        sed -n "${line}p" "$work/said.txt" | grep -q -- "$pattern" || fail "line $line said is not \"$pattern\": $(sed -n "${line}p" "$work/said.txt")"
+        sed -n "${line}p" "$work/said.txt" | to_end grep -q -- "$pattern" || fail "line $line said is not \"$pattern\": $(sed -n "${line}p" "$work/said.txt")"
         line=$((line + 1))
     done
 }
@@ -539,7 +543,7 @@ host wait "$work" 'brix/*/klog-*s.txt' 4 60 > /dev/null || fail "the service's s
 # (Its log: its first upload, the one it was asked for, the asker told to
 # wait, its second.)
 service_log "$uploaded" 4
-fourth=$(sed -n 's/^logpush: uploaded the kernel log ([0-9]* bytes) as \(brix[^ ]*\) at .*/\1/p' "$work/said.txt" | grep -v -x -e "$first" -e "$asked" | head -n 1)
+fourth=$(sed -n 's/^logpush: uploaded the kernel log ([0-9]* bytes) as \(brix[^ ]*\) at .*/\1/p' "$work/said.txt" | grep -v -x -e "$first" -e "$asked" | to_end head -n 1)
 [[ -n "$fourth" && $(grep -c '^logpush: uploaded the kernel log ' "$work/said.txt") == 3 ]] || fail "the service's log does not have its two uploads and the one it was asked for: $(cat "$work/said.txt")"
 host grown "$work" "$first" "$fourth" 'brixOS: disk1: a brixfs volume of ' > /dev/null || fail "the service's second upload against its first"
 typed 'impulsectl status'
@@ -556,7 +560,7 @@ checked=$(host problems "$work") || fail "the requests' headers and bodies"
 # (The kernel notes in its log each call of the Linux layer a program
 # makes for the first time: logpush makes none, its network is the
 # system's own calls.)
-output | grep -a -q '^linux call: logpush ' && fail "logpush reaches for the Linux layer: $(output | grep -a '^linux call: logpush ' | head -3)"
+output | to_end grep -a -q '^linux call: logpush ' && fail "logpush reaches for the Linux layer: $(output | grep -a '^linux call: logpush ' | to_end head -3)"
 echo "ok   the uploads decode to the kernel log of this boot: $said; all $checked requests (the question about the repository before each upload) carried the token as Bearer, the User-Agent, Accept, API version and a JSON body as GitHub's API asks; logpush made no call of the Linux layer"
 
 # With the service stopped nobody can be asked: said, with where to look.

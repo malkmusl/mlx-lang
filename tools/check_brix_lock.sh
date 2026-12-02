@@ -35,6 +35,10 @@
 #
 #   tools/check_brix_lock.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -354,8 +358,8 @@ echo "ok   sentinel unlocks only for the person who holds the seat: the right pa
 # on the session's display (the session's log names it). The session
 # stays locked and no key opens it; the lock hotkey starts umbra again,
 # and the right password brings the desktop back.
-display=$(sed -n 's/^listening on \(.*\)$/\1/p' "$work/session.log" | head -n 1)
-runtime=$(sed -n "s|^display: told in \(.*\)/$display\.display\$|\1|p" "$work/session.log" | head -n 1)
+display=$(sed -n 's/^listening on \(.*\)$/\1/p' "$work/session.log" | to_end head -n 1)
+runtime=$(sed -n "s|^display: told in \(.*\)/$display\.display\$|\1|p" "$work/session.log" | to_end head -n 1)
 [[ -n "$display" && -n "$runtime" ]] || fail "the session compositor's log does not name its display"
 printf 'XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s /system/check/lock-test --die\r' "$runtime" "$display" >&3
 wait_for 'lock-test: locked$'
@@ -382,10 +386,10 @@ echo "ok   a locker that dies without unlocking leaves the session locked; the l
 session_log
 printf 'echo greeter-log-begin; cat /temporary/users/greeter/.config/mlx/compositor.log; echo greeter-log-end\r' >&3
 wait_for '^greeter-log-end$'
-output | sed -n '/^greeter-log-begin$/,/^greeter-log-end$/p' | grep -q '^kepler: started freestanding$' || fail "the greeter compositor's log was not read"
+output | sed -n '/^greeter-log-begin$/,/^greeter-log-end$/p' | to_end grep -q '^kepler: started freestanding$' || fail "the greeter compositor's log was not read"
 if grep -a -F -q -e "$right" -e "$wrong" "$work/serial.txt"; then fail "a password reached a log"; fi
 # Nor as key codes: a compositor's log names no key it passed on.
-if output | grep -q '^key [0-9]* -> '; then fail "a compositor's log has the keys that were typed"; fi
+if output | to_end grep -q '^key [0-9]* -> '; then fail "a compositor's log has the keys that were typed"; fi
 echo "ok   neither password is in the kernel's, the bus's, sentinel's, the greeter compositor's or the session compositor's log, as text or as key codes"
 
 # A clean power off.

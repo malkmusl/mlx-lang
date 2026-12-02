@@ -45,6 +45,10 @@
 #
 #   tools/check_brix_displays.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 . "$(dirname "$0")/brix_classic_look.sh"
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
@@ -66,7 +70,7 @@ if [[ ! -f $fonts/DejaVuSansMono.ttf || ! -f $fonts/DejaVuSans.ttf ]]; then
     exit 0
 fi
 for device in cirrus-vga secondary-vga virtio-gpu-pci; do
-    if ! qemu-system-x86_64 -device help 2> /dev/null | grep -q "name \"$device\""; then
+    if ! qemu-system-x86_64 -device help 2> /dev/null | to_end grep -q "name \"$device\""; then
         echo "skip: this QEMU has no $device"
         exit 0
     fi
@@ -128,7 +132,7 @@ output() { sed 's/\x1b\[K//g' "$serial" | tr '\r' '\n'; }
 # (The firmware takes its time where the processor is emulated.)
 wait_for() {
     local tries=0
-    while ! output | grep -aq -- "$1"; do
+    while ! output | to_end grep -aq -- "$1"; do
         (( tries++ < 2400 )) || fail "no \"$1\" on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
@@ -277,10 +281,10 @@ mkdir -p "$work/plain/EFI/BOOT"
 start "$work/plain" "${two[@]}"
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
-output | grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7] 1013:00b8, /devices/framebuffer1$' || fail "the kernel's log does not name the Cirrus's display (display 0: 800x600, PCI 1013:00b8, /devices/framebuffer1)"
-output | grep -aq '^brixOS: display 1: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7] 1234:1111, /devices/framebuffer, the main display (the largest picture)$' || fail "the kernel's log does not name the second VGA's display as the main one (display 1: 1280x800, PCI 1234:1111, /devices/framebuffer, the largest picture)"
-output | grep -aq '^brixOS: display 1280x800 pitch 5120 format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "the main display's line is not the 1280x800 one's"
-output | grep -aq '^brixOS: the firmware offers 3 graphics outputs: 2 displays, 1 without pixels the kernel can use (passed over)$' || fail "the kernel does not say what the firmware offered (3 graphics outputs: 2 displays, the console's own without pixels)"
+output | to_end grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7] 1013:00b8, /devices/framebuffer1$' || fail "the kernel's log does not name the Cirrus's display (display 0: 800x600, PCI 1013:00b8, /devices/framebuffer1)"
+output | to_end grep -aq '^brixOS: display 1: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7] 1234:1111, /devices/framebuffer, the main display (the largest picture)$' || fail "the kernel's log does not name the second VGA's display as the main one (display 1: 1280x800, PCI 1234:1111, /devices/framebuffer, the largest picture)"
+output | to_end grep -aq '^brixOS: display 1280x800 pitch 5120 format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "the main display's line is not the 1280x800 one's"
+output | to_end grep -aq '^brixOS: the firmware offers 3 graphics outputs: 2 displays, 1 without pixels the kernel can use (passed over)$' || fail "the kernel does not say what the firmware offered (3 graphics outputs: 2 displays, the console's own without pixels)"
 echo "ok   the kernel's log names both displays, a line each: 800x600 on the Cirrus (PCI 1013:00b8, /devices/framebuffer1) and 1280x800 on the second VGA (PCI 1234:1111, /devices/framebuffer, the main one: the largest picture); of the firmware's 3 graphics outputs the console's own has no pixels and is passed over"
 wait_for '^root@brix:[^#]*# $'
 # (The kernel says no more: its log is on both screens as it stays.)
@@ -381,9 +385,9 @@ mkdir -p "$work/named/EFI/BOOT"
 start "$work/named" "${two[@]}"
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
-output | grep -aq '^brixOS: display 800x600 pitch [0-9]* format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "with \"main 1013:00b8\" in settings/display the main display's line is not the Cirrus's 800x600"
-output | grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1013:00b8, /devices/framebuffer, the main display (named in settings/display)$' || fail "the kernel does not say the Cirrus's display is the main one, named in settings/display"
-output | grep -aq '^brixOS: display 1: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer1$' || fail "the second VGA's display is not /devices/framebuffer1 where the other is named the main one"
+output | to_end grep -aq '^brixOS: display 800x600 pitch [0-9]* format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "with \"main 1013:00b8\" in settings/display the main display's line is not the Cirrus's 800x600"
+output | to_end grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1013:00b8, /devices/framebuffer, the main display (named in settings/display)$' || fail "the kernel does not say the Cirrus's display is the main one, named in settings/display"
+output | to_end grep -aq '^brixOS: display 1: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer1$' || fail "the second VGA's display is not /devices/framebuffer1 where the other is named the main one"
 wait_for '^mlx-console: 800x600, '
 sleep 2
 # (Something to see: the start of the kernel's log, typed for on the
@@ -433,11 +437,11 @@ mkdir -p "$work/monitors/EFI/BOOT"
 start "$work/monitors" "${two[@]}"
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
-output | grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1013:00b8, its monitor says 3840x1080, /devices/framebuffer, the main display (named in settings/display)$' || fail "the kernel does not say the Cirrus's display with its monitor's word, the main one by \"main 0\""
-output | grep -aq '^brixOS: display 1: 1920x1080 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, its monitor says 3840x1080, /devices/framebuffer1$' || fail "the second VGA's display is not in the nearest mode it has to its monitor's own (1920x1080), with its monitor's word"
-output | grep -aq "^brixOS: display 1: the loader set this mode, the nearest the firmware has to the monitor's own; the firmware's was 1280x800\$" || fail "the kernel does not say whose mode the loader set on the further display"
-output | grep -aq "^brixOS: display 1: its monitor's own mode is 3840x1080, which was not set\$" || fail "the kernel does not say the further display's monitor's own mode"
-output | grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode on the Cirrus, which has none nearer to its monitor's than the firmware's"
+output | to_end grep -aq '^brixOS: display 0: 800x600 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1013:00b8, its monitor says 3840x1080, /devices/framebuffer, the main display (named in settings/display)$' || fail "the kernel does not say the Cirrus's display with its monitor's word, the main one by \"main 0\""
+output | to_end grep -aq '^brixOS: display 1: 1920x1080 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, its monitor says 3840x1080, /devices/framebuffer1$' || fail "the second VGA's display is not in the nearest mode it has to its monitor's own (1920x1080), with its monitor's word"
+output | to_end grep -aq "^brixOS: display 1: the loader set this mode, the nearest the firmware has to the monitor's own; the firmware's was 1280x800\$" || fail "the kernel does not say whose mode the loader set on the further display"
+output | to_end grep -aq "^brixOS: display 1: its monitor's own mode is 3840x1080, which was not set\$" || fail "the kernel does not say the further display's monitor's own mode"
+output | to_end grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode on the Cirrus, which has none nearer to its monitor's than the firmware's"
 wait_for '^root@brix:[^#]*# $'
 printf 'echo first\r' >&3
 wait_for '^first$'
@@ -451,9 +455,9 @@ echo "ok   with an EDID from the firmware for each output: every display has its
 start "$work/plain" -vga none -device VGA,id=video0 -device virtio-gpu-pci,id=video1
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
-output | grep -aq '^brixOS: display 0: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer, the main display (the only one)$' || fail "with one adapter that has a framebuffer the kernel does not say one display, the only one"
-output | grep -aq '^brixOS: display 1: ' && fail "an output without a framebuffer became a display"
-output | grep -aq '^brixOS: the firmware offers 3 graphics outputs: 1 display, 2 without pixels the kernel can use (passed over)$' || fail "the kernel does not say the outputs passed over (the console's own and the virtio adapter's, which only take blocks)"
+output | to_end grep -aq '^brixOS: display 0: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer, the main display (the only one)$' || fail "with one adapter that has a framebuffer the kernel does not say one display, the only one"
+output | to_end grep -aq '^brixOS: display 1: ' && fail "an output without a framebuffer became a display"
+output | to_end grep -aq '^brixOS: the firmware offers 3 graphics outputs: 1 display, 2 without pixels the kernel can use (passed over)$' || fail "the kernel does not say the outputs passed over (the console's own and the virtio adapter's, which only take blocks)"
 wait_for '^root@brix:[^#]*# $'
 printf 'echo first\r' >&3
 wait_for '^first$'
@@ -474,9 +478,9 @@ echo "ok   one adapter with a framebuffer beside one without: one display as bef
 start "$work/plain" -vga none -device virtio-gpu-pci,id=video0 -device VGA,id=video1
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
-output | grep -aq '^brixOS: display 1280x800 pitch 5120 format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "with the firmware's first output without pixels the display is not the VGA's in the firmware's mode (1280x800)"
-output | grep -aq '^brixOS: display 0: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer, the main display (the only one)$' || fail "with the firmware's first output without pixels the kernel does not say the VGA's display, the only one"
-output | grep -aq '^brixOS: the firmware offers 3 graphics outputs: 1 display, 2 without pixels the kernel can use (passed over)$' || fail "the kernel's line does not account for all three outputs where the firmware's first has no pixels (1 display, 2 passed over): $(output | grep -a 'graphics outputs' | head -n 1)"
+output | to_end grep -aq '^brixOS: display 1280x800 pitch 5120 format 1 at 0x[0-9a-f]* (the firmware.s)$' || fail "with the firmware's first output without pixels the display is not the VGA's in the firmware's mode (1280x800)"
+output | to_end grep -aq '^brixOS: display 0: 1280x800 at 0x[0-9a-f]*, PCI [0-9a-f:.]* 1234:1111, /devices/framebuffer, the main display (the only one)$' || fail "with the firmware's first output without pixels the kernel does not say the VGA's display, the only one"
+output | to_end grep -aq '^brixOS: the firmware offers 3 graphics outputs: 1 display, 2 without pixels the kernel can use (passed over)$' || fail "the kernel's line does not account for all three outputs where the firmware's first has no pixels (1 display, 2 passed over): $(output | grep -a 'graphics outputs' | to_end head -n 1)"
 wait_for '^root@brix:[^#]*# $'
 sleep 1
 dump "$work/g0.ppm" "$work/g1.ppm"

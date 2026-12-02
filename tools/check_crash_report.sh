@@ -20,6 +20,10 @@
 #
 #   tools/check_crash_report.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -181,7 +185,7 @@ if command -v readelf > /dev/null; then
         grep -qE "$symbol" "$work/symtab" || fail "no symbol like '$symbol' in mlx-cc's program" "$work/symtab"
     done
     awk '/^Symbol table .\.symtab/ { on = 1; next } on && $4 == "FUNC" && $3 == 0 { bad = 1 } END { exit bad }' "$work/symtab" || fail "a function of mlx-cc's program has no size" "$work/symtab"
-    readelf -SW "$work/cc/crash_cpp_stripped" | grep -q ' \.symtab ' && fail "-s left the symbol table in"
+    readelf -SW "$work/cc/crash_cpp_stripped" | to_end grep -q ' \.symtab ' && fail "-s left the symbol table in"
     echo "ok   mlx-cc's linker writes the symbol table (locals first, types, bindings, sizes) and the line table; -s leaves them out"
 fi
 run_cc() { # PROGRAM OUTPUT

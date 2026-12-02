@@ -52,6 +52,10 @@
 # at 1, where the kernel says nothing of the display's modes. MODES_SHOW=1
 # prints the kernel's and the tool's lists of the modes at 2.)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 kernel_main=${BRIX_KERNEL_MAIN:-projects/brix/kernel/main.mlx}
@@ -183,20 +187,20 @@ PY
 boot "$work/brix.img"
 wait_for '^brixOS: display 1024x768 pitch 4096 format 1 at 0x[0-9a-f]* (Bochs VBE)$'
 wait_for '^root@brix:[^#]*# $'
-output | grep -aq "^brixOS: display 0: [0-9]* modes, of which its driver (QEMU's adapter) can set [0-9]*, and any other size its 16 MiB hold; it runs 1024x768 at 60.00 Hz\$" || fail "the kernel does not say the display's modes and its driver (display 0: N modes, of which its driver (QEMU's adapter) can set M, ...; it runs 1024x768 at 60.00 Hz)"
+output | to_end grep -aq "^brixOS: display 0: [0-9]* modes, of which its driver (QEMU's adapter) can set [0-9]*, and any other size its 16 MiB hold; it runs 1024x768 at 60.00 Hz\$" || fail "the kernel does not say the display's modes and its driver (display 0: N modes, of which its driver (QEMU's adapter) can set M, ...; it runs 1024x768 at 60.00 Hz)"
 said_modes=$(output | grep -a "^brixOS: display 0: [0-9]* modes")
-output | grep -aq 'the mode remembered' && fail "a mode is said to be remembered on a system that never asked for one"
+output | to_end grep -aq 'the mode remembered' && fail "a mode is said to be remembered on a system that never asked for one"
 screen 1024 768
 echo "ok   an image nobody asks anything of: the kernel's picture is 1024x768 as ever, its console on it ($seen); the kernel says: ${said_modes#brixOS: }"
 
 # ---- 2. the modes, through the interface ----
 type_line 'display; echo listed $?'
 wait_for '^listed 0$'
-output | grep -aq "^display 0 (the main one): 1024x768 at 60.00 Hz, QEMU's adapter (it makes any other size its memory holds too)\$" || fail "display does not say the main display, what it runs and its driver"
-output | grep -aq '^  1024x768 at 60.00 Hz  runs now$' || fail "the mode that runs is not marked (1024x768 at 60.00 Hz  runs now)"
-output | grep -aq "^  1280x800 at [0-9.]* Hz  the monitor's own\$" || fail "the monitor's own mode is not marked (QEMU's EDID: 1280x800)"
-output | grep -aq '^  800x600 at 60.31 Hz$' || fail "800x600 at 60.31 Hz (an established timing of the EDID) is not listed"
-output | grep -aq "^  [0-9]*x[0-9]* at [0-9.]* Hz  cannot be set: more than the adapter's memory holds\$" || fail "no mode is said to be more than the adapter's memory holds"
+output | to_end grep -aq "^display 0 (the main one): 1024x768 at 60.00 Hz, QEMU's adapter (it makes any other size its memory holds too)\$" || fail "display does not say the main display, what it runs and its driver"
+output | to_end grep -aq '^  1024x768 at 60.00 Hz  runs now$' || fail "the mode that runs is not marked (1024x768 at 60.00 Hz  runs now)"
+output | to_end grep -aq "^  1280x800 at [0-9.]* Hz  the monitor's own\$" || fail "the monitor's own mode is not marked (QEMU's EDID: 1280x800)"
+output | to_end grep -aq '^  800x600 at 60.31 Hz$' || fail "800x600 at 60.31 Hz (an established timing of the EDID) is not listed"
+output | to_end grep -aq "^  [0-9]*x[0-9]* at [0-9.]* Hz  cannot be set: more than the adapter's memory holds\$" || fail "no mode is said to be more than the adapter's memory holds"
 count=$(output | grep -ac '^  [0-9]*x[0-9]*\( interlaced\)\? at [0-9.]* Hz')
 [[ -n ${MODES_SHOW:-} ]] && output | grep -a "^  \|^display\|^brixOS: display" >&2 || true
 echo "ok   the modes listed through the interface: $count of them, 1024x768 runs, 1280x800 is the monitor's own, the largest are more than the adapter's 16 MiB hold"
@@ -206,15 +210,15 @@ type_line 'display wait > /temporary/woken &'
 type_line 'display ask 800x600; echo asked $?'
 wait_for '^asked 0$'
 asked_at=$(date +%s)
-output | grep -aq '^brixOS: display 0: it runs 800x600 at 60.31 Hz now (before: 1024x768 at 60.00 Hz); unless that is confirmed within 15 seconds, the mode before comes back$' || fail "the kernel does not say the change (display 0: it runs 800x600 at 60.31 Hz now (before: 1024x768 at 60.00 Hz); unless that is confirmed within 15 seconds, ...)"
-output | grep -aq '^display: 800x600 at 60.31 Hz runs now; `display confirm` within 1[45] s keeps it, else the mode before comes back$' || fail "the tool does not say that the mode runs and waits to be confirmed"
+output | to_end grep -aq '^brixOS: display 0: it runs 800x600 at 60.31 Hz now (before: 1024x768 at 60.00 Hz); unless that is confirmed within 15 seconds, the mode before comes back$' || fail "the kernel does not say the change (display 0: it runs 800x600 at 60.31 Hz now (before: 1024x768 at 60.00 Hz); unless that is confirmed within 15 seconds, ...)"
+output | to_end grep -aq '^display: 800x600 at 60.31 Hz runs now; `display confirm` within 1[45] s keeps it, else the mode before comes back$' || fail "the tool does not say that the mode runs and waits to be confirmed"
 screen 800 600
 type_line 'display state; echo stated; cat /temporary/woken; display ask 640x480; echo second $?'
 wait_for '^second [0-9]*$'
-output | grep -aq '^display 0: 800x600 at 60.31 Hz, pitch 3200, change 1; pending, [0-9]* s left to confirm$' || fail "the display's record does not say the new picture and that it is pending (800x600, pitch 3200, change 1; pending, N s left to confirm)"
+output | to_end grep -aq '^display 0: 800x600 at 60.31 Hz, pitch 3200, change 1; pending, [0-9]* s left to confirm$' || fail "the display's record does not say the new picture and that it is pending (800x600, pitch 3200, change 1; pending, N s left to confirm)"
 (( $(output | grep -ac '^display 0: 800x600 at 60.31 Hz, pitch 3200, change 1; pending, [0-9]* s left to confirm$') >= 2 )) || fail "the program that waited for the display's change did not say the new state (it was not woken)"
-output | grep -aq '^display: a mode is pending: `display confirm` keeps it, `display back` takes it back$' || fail "a second request while one is pending is not refused as busy"
-output | grep -aq '^second 1$' || fail "a second request while one is pending did not fail"
+output | to_end grep -aq '^display: a mode is pending: `display confirm` keeps it, `display back` takes it back$' || fail "a second request while one is pending is not refused as busy"
+output | to_end grep -aq '^second 1$' || fail "a second request while one is pending did not fail"
 echo "ok   800x600 asked for: the screen is that size and the kernel's console is on it ($seen); the record says 800x600, pitch 3200, pending; a program waiting for the change was woken; a second request meanwhile is refused"
 
 # ---- 4. nobody confirms ----
@@ -224,29 +228,29 @@ took=$(( $(date +%s) - asked_at ))
 screen 1024 768
 type_line 'display state; echo stated again'
 wait_for '^stated again$'
-output | grep -aq '^display 0: 1024x768 at 60.00 Hz, pitch 4096, change 2; nothing pending$' || fail "the record after the kernel took the mode back is not the old picture's (1024x768, pitch 4096, change 2; nothing pending)"
+output | to_end grep -aq '^display 0: 1024x768 at 60.00 Hz, pitch 4096, change 2; nothing pending$' || fail "the record after the kernel took the mode back is not the old picture's (1024x768, pitch 4096, change 2; nothing pending)"
 echo "ok   nobody confirmed: after $took seconds the kernel put 1024x768 back and said so; the screen is that size again, the console on it ($seen)"
 
 # ---- 5. other sizes, and who may ask ----
 type_line 'display ask 1000x700; echo any $?'
 wait_for '^any 0$'
-output | grep -aq '^brixOS: display 0: it runs 1000x700 now (before: 1024x768 at 60.00 Hz)' || fail "a size the monitor does not name was not set (1000x700)"
+output | to_end grep -aq '^brixOS: display 0: it runs 1000x700 now (before: 1024x768 at 60.00 Hz)' || fail "a size the monitor does not name was not set (1000x700)"
 screen 1000 700
 type_line 'display back; echo back $?'
 wait_for '^back 0$'
-output | grep -aq '^brixOS: display 0: 1000x700 is taken back: the mode before is back, 1024x768 at 60.00 Hz$' || fail "the kernel does not say that the mode was taken back"
-output | grep -aq '^display: taken back: 1024x768 at 60.00 Hz runs again$' || fail "the tool does not say that the mode before runs again"
+output | to_end grep -aq '^brixOS: display 0: 1000x700 is taken back: the mode before is back, 1024x768 at 60.00 Hz$' || fail "the kernel does not say that the mode was taken back"
+output | to_end grep -aq '^display: taken back: 1024x768 at 60.00 Hz runs again$' || fail "the tool does not say that the mode before runs again"
 screen 1024 768
 type_line 'display ask 1001x700; echo odd $?; display ask 4096x2160; echo large $?; as 7 display ask 800x600; echo other $?; display confirm; echo none $?'
 wait_for '^none [0-9]*$'
-output | grep -aq '^display: that mode cannot be set: not a size this adapter makes$' || fail "a width that is no multiple of eight is not refused with its reason"
-output | grep -aq "^display: that mode cannot be set: more than the adapter's memory holds\$" || fail "a size beyond the adapter's memory is not refused with its reason"
-output | grep -aq '^display: not allowed: root may change a display.s mode, and the program that draws on it$' || fail "another user's program was not refused"
-output | grep -aq '^display: there is no such mode, or nothing is pending$' || fail "confirming with nothing pending is not said"
+output | to_end grep -aq '^display: that mode cannot be set: not a size this adapter makes$' || fail "a width that is no multiple of eight is not refused with its reason"
+output | to_end grep -aq "^display: that mode cannot be set: more than the adapter's memory holds\$" || fail "a size beyond the adapter's memory is not refused with its reason"
+output | to_end grep -aq '^display: not allowed: root may change a display.s mode, and the program that draws on it$' || fail "another user's program was not refused"
+output | to_end grep -aq '^display: there is no such mode, or nothing is pending$' || fail "confirming with nothing pending is not said"
 for word in 'odd 1' 'large 1' 'other 1' 'none 1'; do
-    output | grep -aq "^$word\$" || fail "expected \"$word\""
+    output | to_end grep -aq "^$word\$" || fail "expected \"$word\""
 done
-output | grep -aq '^brixOS: display 0: 1001x700 cannot be set: not a size this adapter makes$' || fail "the kernel's log does not say why 1001x700 was refused"
+output | to_end grep -aq '^brixOS: display 0: 1001x700 cannot be set: not a size this adapter makes$' || fail "the kernel's log does not say why 1001x700 was refused"
 screen 1024 768
 echo "ok   a size the monitor does not name (1000x700) set and taken back by hand; 1001x700 (not a size the adapter makes) and 4096x2160 (more than its memory holds) refused with the reason, nothing changed; another user's program may not ask; nothing to confirm is said"
 # The other processor stood still for each of the four changes so far
@@ -255,7 +259,7 @@ type_line 'cat /devices/klog; echo logged'
 wait_for '^logged$'
 stood=$(output | grep -ac '^brixOS: display 0: the other processors stood still for the change, [0-9]* us$' || true)
 (( stood == 4 )) || fail "the kernel's log has $stood lines that the other processors stood still for a change, not 4"
-output | grep -aq 'did not say so' && fail "a processor did not say that it stood still for a change"
+output | to_end grep -aq 'did not say so' && fail "a processor did not say that it stood still for a change"
 echo "ok   for each of the four changes the machine's other processor was held and let go again (the kernel's log says so; none failed to answer)"
 
 # ---- 6. the system on the disk; a mode confirmed ----
@@ -271,13 +275,13 @@ wait_for '^asked 0$'
 screen 1280 720
 type_line 'display confirm; echo confirmed $?'
 wait_for '^confirmed 0$'
-output | grep -aq '^brixOS: display 0: 1280x720 is confirmed and remembered for this monitor (/system/settings/display-modes): the next boots set it$' || fail "the kernel does not say that the confirmed mode is remembered"
-output | grep -aq '^display: confirmed: 1280x720 stays$' || fail "the tool does not say that the mode stays"
+output | to_end grep -aq '^brixOS: display 0: 1280x720 is confirmed and remembered for this monitor (/system/settings/display-modes): the next boots set it$' || fail "the kernel does not say that the confirmed mode is remembered"
+output | to_end grep -aq '^display: confirmed: 1280x720 stays$' || fail "the tool does not say that the mode stays"
 type_line 'cat /system/settings/display-modes; sleep 20; display state; echo waited'
 wait_for '^waited$'
-output | grep -aq '^mode 1234:1111 [0-9a-f]\{16\} 1280x720@0$' || fail "/system/settings/display-modes does not hold the mode (mode 1234:1111 MONITOR 1280x720@0)"
-output | grep -aq 'nobody confirmed 1280x720' && fail "a confirmed mode was taken back"
-output | grep -aq '^display 0: 1280x720, pitch 5120, change 1; nothing pending; a mode is remembered for the next boots$' || fail "the record of the confirmed mode is not as expected (1280x720, pitch 5120, change 1; nothing pending; a mode is remembered ...)"
+output | to_end grep -aq '^mode 1234:1111 [0-9a-f]\{16\} 1280x720@0$' || fail "/system/settings/display-modes does not hold the mode (mode 1234:1111 MONITOR 1280x720@0)"
+output | to_end grep -aq 'nobody confirmed 1280x720' && fail "a confirmed mode was taken back"
+output | to_end grep -aq '^display 0: 1280x720, pitch 5120, change 1; nothing pending; a mode is remembered for the next boots$' || fail "the record of the confirmed mode is not as expected (1280x720, pitch 5120, change 1; nothing pending; a mode is remembered ...)"
 screen 1280 720
 type_line 'sync; echo synced'
 wait_for '^synced$'
@@ -292,8 +296,8 @@ wait_for '^root@brix:[^#]*# $'
 screen 1280 720
 type_line 'display state; display; echo listed $?'
 wait_for '^listed 0$'
-output | grep -aq '^display 0: 1280x720, pitch 5120, change 1; nothing pending; a mode is remembered for the next boots$' || fail "the record after the restart is not the remembered mode's"
-output | grep -aq '^  1280x720  runs now  set at the next boots$' || fail "the list does not mark the remembered mode as the one that runs and that boots set"
+output | to_end grep -aq '^display 0: 1280x720, pitch 5120, change 1; nothing pending; a mode is remembered for the next boots$' || fail "the record after the restart is not the remembered mode's"
+output | to_end grep -aq '^  1280x720  runs now  set at the next boots$' || fail "the list does not mark the remembered mode as the one that runs and that boots set"
 stop
 echo "ok   after a restart the kernel sets the remembered mode at boot and says so: the screen is 1280x720, the console on it ($seen)"
 
@@ -304,7 +308,7 @@ wait_for '^root@brix:[^#]*# $'
 screen 1024 768
 type_line 'cat /system/settings/display-modes; echo kept $?'
 wait_for '^kept 0$'
-output | grep -aq '^mode 1234:1111 [0-9a-f]\{16\} 1280x720@0$' || fail "the remembered mode is gone after a boot that did not set it"
+output | to_end grep -aq '^mode 1234:1111 [0-9a-f]\{16\} 1280x720@0$' || fail "the remembered mode is gone after a boot that did not set it"
 echo "ok   an image whose boot keeps the firmware's picture (settings/gpu: firmware) sets no mode: the screen is 1024x768 ($seen), and the remembered mode stays remembered"
 
 # ---- 9. the question at the terminal ----
@@ -314,15 +318,15 @@ wait_for 'Can you read this? Press Enter within 1[45] seconds to keep it'
 screen 800 600
 printf '\r' >&3
 wait_for '^answered [0-9]*$'
-output | grep -aq '^display: kept; the next boots set it too$' || fail "Enter did not keep the mode"
-output | grep -aq '^answered 0$' || fail "the tool did not end with 0 after the mode was kept"
+output | to_end grep -aq '^display: kept; the next boots set it too$' || fail "Enter did not keep the mode"
+output | to_end grep -aq '^answered 0$' || fail "the tool did not end with 0 after the mode was kept"
 type_line 'display 1024x768; echo declined $?'
 wait_for 'Can you read this? Press Enter within 1[45] seconds to keep it' 2
 screen 1024 768
 printf 'n\r' >&3
 wait_for '^declined [0-9]*$'
-output | grep -aq '^display: not kept: 800x600 at 60.31 Hz runs again$' || fail "an answer that is not Enter did not bring the mode before back"
-output | grep -aq '^declined 1$' || fail "the tool did not end with 1 after the mode was not kept"
+output | to_end grep -aq '^display: not kept: 800x600 at 60.31 Hz runs again$' || fail "an answer that is not Enter did not bring the mode before back"
+output | to_end grep -aq '^declined 1$' || fail "the tool did not end with 1 after the mode was not kept"
 screen 800 600
 echo "ok   display 800x600 at the terminal asks whether the picture is seen: Enter keeps it; another answer to the next one brings the mode before back ($seen)"
 # Who may ask beside root: the program that draws on the display (it has
@@ -332,11 +336,11 @@ echo "ok   display 800x600 at the terminal asks whether the picture is seen: Ent
 type_line 'as 7 display -m ask 1024x768; echo drawing $?; chown 7 /devices/framebuffer; as 7 display ask 1024x768; echo owning $?; as 7 display -m ask 1024x768; echo both $?; as 7 display -m back; echo mine $?; as 8 display -m ask 1024x768; echo another $?'
 wait_for '^another [0-9]*$'
 for word in 'drawing 1' 'owning 1' 'both 0' 'mine 0' 'another 1'; do
-    output | grep -aq "^$word\$" || fail "who may ask: expected \"$word\""
+    output | to_end grep -aq "^$word\$" || fail "who may ask: expected \"$word\""
 done
 (( $(output | grep -ac '^display: not allowed: root may change a display.s mode, and the program that draws on it$') == 3 )) || fail "the three requests that are not allowed were not all refused as such"
-output | grep -aq '^brixOS: display 0: it runs 1024x768 at 60.00 Hz now (before: 800x600 at 60.31 Hz)' || fail "the request of the program that draws on its own display was not carried out"
-output | grep -aq '^brixOS: display 0: 1024x768 at 60.00 Hz is taken back: the mode before is back, 800x600 at 60.31 Hz$' || fail "the program that draws on its own display could not take the mode back"
+output | to_end grep -aq '^brixOS: display 0: it runs 1024x768 at 60.00 Hz now (before: 800x600 at 60.31 Hz)' || fail "the request of the program that draws on its own display was not carried out"
+output | to_end grep -aq '^brixOS: display 0: 1024x768 at 60.00 Hz is taken back: the mode before is back, 800x600 at 60.31 Hz$' || fail "the program that draws on its own display could not take the mode back"
 stop
 echo "ok   who may ask beside root: a program of user 7 that draws on the display (has mapped it) once the display's node is user 7's; not while the node is root's, not without drawing on it, and not user 8's program"
 
@@ -345,7 +349,7 @@ firmware=""
 for candidate in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
     [[ -f $candidate ]] && firmware=$candidate && break
 done
-if [[ -z $firmware ]] || ! qemu-system-x86_64 -device help 2> /dev/null | grep -q 'name "cirrus-vga"'; then
+if [[ -z $firmware ]] || ! qemu-system-x86_64 -device help 2> /dev/null | to_end grep -q 'name "cirrus-vga"'; then
     echo "skip: no OVMF or no cirrus-vga in this QEMU: a display that is as the firmware left it is not started"
     echo PASS
     exit 0
@@ -365,11 +369,11 @@ wait_for "^brixOS: display 0: 1 mode, none of which can be set while the system 
 said_modes=$(output | grep -a "^brixOS: display 0: 1 mode")
 type_line 'display; echo listed $?; display ask 640x480; echo asked $?'
 wait_for '^asked [0-9]*$'
-output | grep -aq '^display 0 (the main one): [0-9]*x[0-9]*, no driver: as the firmware left it$' || fail "display does not say that the display has no driver"
-output | grep -aq '^  [0-9]*x[0-9]*  runs now$' || fail "the mode that runs is not listed for a display without a driver"
-output | grep -aq '^  none of them can be set while the system runs: this display is as the firmware left it, and no driver of this system sets its mode$' || fail "the reason why no mode can be set is not said"
-output | grep -aq '^display: there is no such mode, or nothing is pending$' || fail "a request on a display without a driver is not refused"
-output | grep -aq '^asked 1$' || fail "a request on a display without a driver did not fail"
+output | to_end grep -aq '^display 0 (the main one): [0-9]*x[0-9]*, no driver: as the firmware left it$' || fail "display does not say that the display has no driver"
+output | to_end grep -aq '^  [0-9]*x[0-9]*  runs now$' || fail "the mode that runs is not listed for a display without a driver"
+output | to_end grep -aq '^  none of them can be set while the system runs: this display is as the firmware left it, and no driver of this system sets its mode$' || fail "the reason why no mode can be set is not said"
+output | to_end grep -aq '^display: there is no such mode, or nothing is pending$' || fail "a request on a display without a driver is not refused"
+output | to_end grep -aq '^asked 1$' || fail "a request on a display without a driver did not fail"
 stop
 echo "ok   a display that is as the firmware left it (a Cirrus VGA under OVMF): its mode is listed, none can be set and the reason is said (${said_modes#brixOS: display 0: }); a request is refused"
 echo PASS

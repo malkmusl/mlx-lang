@@ -11,6 +11,10 @@
 #
 #   tools/check_init.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -88,8 +92,8 @@ wait_state b 50 running || fail "b did not come to run (after a, ready by its fi
 [[ "$(state_of off)" == disabled ]] || fail "the disabled service is not disabled" "$work/init.err"
 [[ "$(grep -c . "$work/run/once.txt")" == 1 ]] || fail "the oneshot did not run exactly once"
 grep -q '^started$' "$work/log/a.log" || fail "a's output is not in its log" "$work/init.err"
-a_line=$(grep -n '^impulse: a: started' "$work/init.err" | head -1 | cut -d: -f1)
-b_line=$(grep -n '^impulse: b: started' "$work/init.err" | head -1 | cut -d: -f1)
+a_line=$(grep -n '^impulse: a: started' "$work/init.err" | to_end head -1 | cut -d: -f1)
+b_line=$(grep -n '^impulse: b: started' "$work/init.err" | to_end head -1 | cut -d: -f1)
 [[ -n "$a_line" && -n "$b_line" && "$a_line" -lt "$b_line" ]] || fail "b did not start after a" "$work/init.err"
 grep -q '^impulse: b: ready' "$work/init.err" || fail "b's ready path was not seen" "$work/init.err"
 echo "ok   services start in order (after, ready), a oneshot runs once, a disabled one stays off, output goes to the logs"

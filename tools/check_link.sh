@@ -11,6 +11,10 @@
 #
 #   tools/check_link.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -30,7 +34,7 @@ grep -q "^symbol puts bind 1 kind 0 section 18446744073709551615" "$work/roundtr
 grep -q "^reloc section 0 offset 1 kind 4 symbol 7 addend -4$" "$work/roundtrip.out" || fail "the call relocation was lost"
 grep -q "^member a_very_long_member_name.o 1200 bytes object true$" "$work/roundtrip.out" || fail "the long member name was lost"
 if command -v ar > /dev/null; then
-    (cd "$work" && ar t t.a) | grep -q "^a_very_long_member_name.o$" || fail "GNU ar does not list the archive's long name"
+    (cd "$work" && ar t t.a) | to_end grep -q "^a_very_long_member_name.o$" || fail "GNU ar does not list the archive's long name"
     (cd "$work" && ar p t.a first.o | cmp -s - t.o) || fail "GNU ar reads other bytes from the archive than were written"
 fi
 echo "ok   an object and an archive written are read back unchanged (GNU ar reads the archive too)"
@@ -66,7 +70,7 @@ EOF_C
     reference_status=0
     (cd "$work" && ./reference a b > reference.out 2>&1) || reference_status=$?
     [[ $status -eq 7 && $reference_status -eq 7 ]] || fail "the linked program exited $status (gcc's $reference_status)"
-    cmp -s "$work/prog.out" "$work/reference.out" || fail "the linked program prints otherwise than gcc's: $(diff "$work/prog.out" "$work/reference.out" | head -4)"
+    cmp -s "$work/prog.out" "$work/reference.out" || fail "the linked program prints otherwise than gcc's: $(diff "$work/prog.out" "$work/reference.out" | to_end head -4)"
     echo "ok   two gcc -fPIE objects, one from an archive, link into a program that runs as gcc's link of them"
 else
     echo "skip gcc objects: no gcc"

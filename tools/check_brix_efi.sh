@@ -8,6 +8,10 @@
 #
 #   tools/check_brix_efi.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 firmware=""
@@ -50,7 +54,7 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # to three minutes) until the output has a line matching $1.
 wait_for() {
     local tries=0
-    while ! output | grep -aq -- "$1"; do
+    while ! output | to_end grep -aq -- "$1"; do
         (( tries++ < 1800 )) || fail "no \"$1\" on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
@@ -63,7 +67,7 @@ mkdir -p "$work/bin" "$work/esp/EFI/BOOT"
 "$compiler" --quiet --target=x86_64-brixos projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet --target=x86_64-brixos projects/coreutils/uname/main.mlx -o "$work/bin/uname"
 "$work/brix-image" "$work/kernel" "$work/esp/EFI/BOOT/BOOTX64.EFI" "flux=$work/flux" "$work/bin/"
-head -c 2 "$work/esp/EFI/BOOT/BOOTX64.EFI" | grep -q MZ || fail "BOOTX64.EFI is no PE file"
+head -c 2 "$work/esp/EFI/BOOT/BOOTX64.EFI" | to_end grep -q MZ || fail "BOOTX64.EFI is no PE file"
 echo "ok   the kernel and BOOTX64.EFI build"
 
 # Enough RAM that it spans the memory hole below 4 GiB and reaches past
@@ -81,7 +85,7 @@ stop
 echo "ok   OVMF starts it; the kernel learns its memory from the EFI memory map and its display from GOP, the shell answers"
 # The 6 GiB are all counted: more than the ~2.75 GiB below the hole, so
 # the map's ranges above 4 GiB were passed through and mapped.
-seen=$(output | grep -a '^brixOS: [0-9]* MiB' | head -1 | grep -ao '[0-9]*' | head -1)
+seen=$(output | grep -a '^brixOS: [0-9]* MiB' | to_end head -1 | grep -ao '[0-9]*' | to_end head -1)
 [[ -n $seen && $seen -ge 5000 ]] || fail "the kernel saw only ${seen:-?} MiB of 6144 (RAM above the hole was lost)"
 echo "ok   with 6 GiB the kernel counts ${seen} MiB: the RAM above the memory hole, from the EFI map"
 
@@ -91,7 +95,7 @@ echo "ok   with 6 GiB the kernel counts ${seen} MiB: the RAM above the memory ho
 # 1280x800; an image built for 1920x1080 comes up in that, one that names
 # a mode the firmware does not have comes up in the nearest below it, or
 # stays in the firmware's when that is no larger picture.
-default=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | head -1)
+default=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | to_end head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | to_end head -1)
 # The image built for the display mode $1, started; `got`: the mode the
 # kernel says it has.
 got=
@@ -102,21 +106,21 @@ mode_with() {
     wait_for '^brixOS: display [0-9]*x[0-9]* '
     wait_for '^brixOS: [0-9]* MiB'
     stop
-    got=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | head -1)
+    got=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | to_end head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | to_end head -1)
 }
 mode_with 1920x1080
 [[ $got == 1920x1080 ]] || fail "an image built for 1920x1080 came up in $got (the firmware's own was $default)"
-output | grep -aq "^brixOS: the loader set this mode, the one the image names (settings/display); the firmware's was $default\$" || fail "the kernel does not say that the loader set the image's mode and what the firmware's was"
-output | grep -aq "^brixOS: the firmware's modes: .* 1920x1080 " || fail "the kernel does not say the firmware's modes"
+output | to_end grep -aq "^brixOS: the loader set this mode, the one the image names (settings/display); the firmware's was $default\$" || fail "the kernel does not say that the loader set the image's mode and what the firmware's was"
+output | to_end grep -aq "^brixOS: the firmware's modes: .* 1920x1080 " || fail "the kernel does not say the firmware's modes"
 # A mode the firmware lacks: the nearest below it when that is a larger
 # picture than the firmware's (3840x1080, a wide monitor's: 1920x1080), and
 # the firmware's own when it is not (1234x567: nothing larger fits).
 mode_with 3840x1080
 [[ $got == 1920x1080 ]] || fail "an image built for 3840x1080, which the firmware lacks, came up in $got, not in the nearest below it (1920x1080)"
-output | grep -aq "^brixOS: the loader set this mode, the nearest the firmware has to the one the image names; the firmware's was $default\$" || fail "the kernel does not say that the loader set the nearest mode"
+output | to_end grep -aq "^brixOS: the loader set this mode, the nearest the firmware has to the one the image names; the firmware's was $default\$" || fail "the kernel does not say that the loader set the nearest mode"
 mode_with 1234x567
 [[ $got == "$default" ]] || fail "an image built for a mode the firmware lacks came up in $got, not the firmware's $default"
-output | grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode where the firmware's stayed"
+output | to_end grep -aq '^brixOS: the loader set this mode' && fail "the kernel says the loader set a mode where the firmware's stayed"
 echo "ok   the loader sets the display mode the image names when the firmware has it (1920x1080 instead of $default), the nearest below one it lacks, and leaves the firmware's otherwise; the kernel says which and lists the firmware's modes"
 
 # The monitor's EDID. A card's firmware has its monitor's EDID (the EDID
@@ -167,10 +171,10 @@ start 1G
 wait_for '^brixOS: display [0-9]*x[0-9]* '
 wait_for '^brixOS: [0-9]* MiB'
 stop
-got=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | head -1)
+got=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | to_end head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | to_end head -1)
 [[ $got == 1920x1080 ]] || fail "with a monitor of 3840x1080, which the firmware lacks, the image came up in $got, not in the nearest below it (1920x1080)"
-output | grep -aq "^brixOS: the loader set this mode, the nearest the firmware has to the monitor's own; the firmware's was $default\$" || fail "the kernel does not say that the loader set the nearest mode to the monitor's own"
-output | grep -aq "^brixOS: the monitor's own mode is 3840x1080, which was not set" || fail "the kernel does not say the monitor's own mode (the loader's reading of the EDID)"
-output | grep -aq "^gpu: the monitor's own timing is 3840x1080 at 60.00 Hz: pixel clock 266640 kHz, h 3840 4000 (front 48 sync 32 +), v 1080 1111 (front 3 sync 10 -) (the least demanding of 2 of that size)\$" || fail "the kernel does not say the monitor's own timing from the EDID the loader passed on (both blocks of it)"
+output | to_end grep -aq "^brixOS: the loader set this mode, the nearest the firmware has to the monitor's own; the firmware's was $default\$" || fail "the kernel does not say that the loader set the nearest mode to the monitor's own"
+output | to_end grep -aq "^brixOS: the monitor's own mode is 3840x1080, which was not set" || fail "the kernel does not say the monitor's own mode (the loader's reading of the EDID)"
+output | to_end grep -aq "^gpu: the monitor's own timing is 3840x1080 at 60.00 Hz: pixel clock 266640 kHz, h 3840 4000 (front 48 sync 32 +), v 1080 1111 (front 3 sync 10 -) (the least demanding of 2 of that size)\$" || fail "the kernel does not say the monitor's own timing from the EDID the loader passed on (both blocks of it)"
 echo "ok   with an EDID from the firmware the loader takes the monitor's own mode from it and passes the EDID on: the kernel says the monitor's own timing, the least demanding of the two the base block and the extension hold"
 echo PASS
