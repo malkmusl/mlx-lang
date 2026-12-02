@@ -1,0 +1,352 @@
+// single_speed: the small fixed workload of (S), the single-thread speed
+// check (docs/internals/threads/SMART-THREADS.md 4.0, step 2; the budget
+// of SMART-RUNTIME.md 8.1). It does the operations of std that the steps
+// of the plan change, each a number of times, and says which it did:
+//
+//     single_speed                     every operation, its own passes
+//     single_speed list                the operations and their passes
+//     single_speed OPERATION PASSES    one operation, PASSES times
+//
+// Each operation is done once before its passes (a class's first slab, a
+// first open: what is made once is not counted with the passes). So the
+// instructions of one pass are the count of a run with PASSES passes less
+// the count of a run with none, divided by PASSES: tools/
+// check_single_thread_speed.sh counts both runs (mlx-profile --count on a
+// Linux host). It gives PASSES in six digits, 000000 and 000020, so that
+// reading them takes the same instructions in both runs; the line a run
+// prints is the same in both too.
+//
+// The passes of a whole run are the plan's (2,000 allocations a class,
+// 200 large blocks, 2,000 lock and once passes, 200 turns, file reads and
+// sql passes). The plan took them for about a million instructions; at
+// this commit they are about 3.3 x 10^8 by single steps (an allocation
+// and its free of 16 bytes is 903 instructions, one of 32 KiB 36,415:
+// zeroing it is 32,768 steps of rep movsb), hours by ptrace, so the Linux
+// check counts each operation with fewer passes (the count of a pass is
+// exact there), and a whole run is for a counter that counts in the
+// machine (brixOS under QEMU -icount).
+//
+// The operations, and what of std each is at this commit:
+//
+//   small-16 ... small-32768   an allocation of a size class of the heap
+//                (std.heap.allocator(): the general-purpose allocator's
+//                22 classes, its lock, the block zeroed) and its free
+//   large-65536  a block above 32 KiB: a mapping of its own, and its unmap
+//   lock         a lock word taken and let go: std.sql.os.lock and unlock,
+//                one of the four spin words outside the compiler's
+//                closure (fontconfig, sql, shaping, unicode) that S1 makes
+//                std.sync.Lock (RT 5.3). std has no lock type yet
+//   once         a once flag passed: std.heap.pointer(), the heap's
+//                `make` finding the heap made (`heap != 0`), which S1 makes
+//                an acquire load (RT 5.2). std has no Once yet
+//   turn         a turn of an event loop (std.turns): a value allocated in
+//                the arena, and the turn that gives it back
+//   file         a small file read: open, a read of 64 bytes, close; the
+//                file is this program's own (its first argument word, as
+//                it was started), which every system has and nothing
+//                changes while it runs
+//   sql-mutex    sql's recursive mutex entered and left (std.sql.os.enter,
+//                leave), which asks who the thread is: a gettid system call
+//                on Linux, 1 on brixOS; S1b makes it std.thread.id()
+//   loop         a pass that does nothing: the loop's own instructions,
+//                which every other count includes
+//
+// No pass depends on the environment, the time or where the loader put
+// the program: a pass counts the same in every run. Of the runs, the
+// turn's moves with the addresses (std.turns' begin finds the arena in
+// /proc/self/maps, a character at a time): the check runs at fixed
+// addresses (mlx-profile --count --fixed-addresses).
+const std = @import("std")
+const sql = @import("std.sql")
+const turns_module = @import("std.turns")
+
+const CLASSES: usize = 22
+const SMALL_PASSES: usize = 2000
+const LARGE: usize = 65536
+
+// The operations: the 22 classes, then these.
+const LARGE_OPERATION: usize = 22
+const LOCK_OPERATION: usize = 23
+const ONCE_OPERATION: usize = 24
+const TURN_OPERATION: usize = 25
+const FILE_OPERATION: usize = 26
+const SQL_MUTEX_OPERATION: usize = 27
+const LOOP_OPERATION: usize = 28
+const OPERATIONS: usize = 29
+
+var sink: usize = 0
+var buffer: [64]u8 = undefined
+var lockWord: u32 = 0
+var mutex: sql.os.Mutex = undefined
+var turns: turns_module.Turns = undefined
+var ownPath: [*]const u8 = undefined
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while rest > 0 || count == 0 {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        say(digits[count..count + 1])
+    }
+}
+
+// The heap's classes (std/bootstrap/general_purpose_allocator.mlx): 16,
+// 32, 48, then 64 to 32768 in steps of a half power of two.
+fn classSize(index: usize) -> usize {
+    if index == 0 { return 16 }
+    if index == 1 { return 32 }
+    if index == 2 { return 48 }
+    const step = index - 3
+    const base: usize = @intCast(usize, 64) << @intCast(u6, step / 2)
+    return if step % 2 == 0 { base } else { base + base / 2 }
+}
+
+fn sayName(operation: usize) -> void {
+    if operation < CLASSES {
+        say("small-")
+        sayNumber(classSize(operation))
+    } else if operation == LARGE_OPERATION {
+        say("large-")
+        sayNumber(LARGE)
+    } else if operation == LOCK_OPERATION {
+        say("lock")
+    } else if operation == ONCE_OPERATION {
+        say("once")
+    } else if operation == TURN_OPERATION {
+        say("turn")
+    } else if operation == FILE_OPERATION {
+        say("file")
+    } else if operation == SQL_MUTEX_OPERATION {
+        say("sql-mutex")
+    } else {
+        say("loop")
+    }
+}
+
+fn what(operation: usize) -> []const u8 {
+    if operation < CLASSES { return "an allocation of the heap's class and its free (std.heap.allocator())" }
+    if operation == LARGE_OPERATION { return "a block above 32 KiB allocated and freed: a mapping of its own" }
+    if operation == LOCK_OPERATION { return "a lock word taken and let go (std.sql.os.lock, unlock)" }
+    if operation == ONCE_OPERATION { return "a once flag passed (std.heap.pointer(): the heap is made)" }
+    if operation == TURN_OPERATION { return "a value in the arena and the turn that gives it back (std.turns)" }
+    if operation == FILE_OPERATION { return "a small file opened, 64 bytes read, closed" }
+    if operation == SQL_MUTEX_OPERATION { return "sql's recursive mutex entered and left (std.sql.os.enter, leave)" }
+    return "nothing: the loop's own instructions"
+}
+
+fn defaultPasses(operation: usize) -> usize {
+    if operation < CLASSES { return SMALL_PASSES }
+    if operation == LARGE_OPERATION { return 200 }
+    if operation == LOCK_OPERATION { return 2000 }
+    if operation == ONCE_OPERATION { return 2000 }
+    if operation == LOOP_OPERATION { return 2000 }
+    return 200
+}
+
+// What a turn keeps to give back: a value in the arena (a local whose
+// address is taken is placed there).
+fn valueInArena() -> void {
+    var probe: [16]u8 = undefined
+    sink = sink + @intFromPtr(&probe)
+}
+
+fn small(size: usize, passes: usize) -> bool {
+    const allocator = std.heap.allocator()
+    var done: usize = 0
+    while done < passes {
+        const block = allocator.alloc(size, 16)
+        if block == null { return false }
+        allocator.free(block.?, size, 16)
+        done += 1
+    }
+    return true
+}
+
+fn readOwnFile(passes: usize) -> bool {
+    var done: usize = 0
+    while done < passes {
+        const file = std.fs.open(ownPath, std.fs.READ_ONLY, 0)
+        if !std.fs.isValid(file) { return false }
+        const got = std.fs.read(file, &buffer, 64)
+        _ = std.fs.close(file)
+        if got != 64 { return false }
+        done += 1
+    }
+    return true
+}
+
+// `passes` passes of `operation`; false when one failed.
+fn run(operation: usize, passes: usize) -> bool {
+    var done: usize = 0
+    if operation < CLASSES { return small(classSize(operation), passes) }
+    if operation == LARGE_OPERATION { return small(LARGE, passes) }
+    if operation == FILE_OPERATION { return readOwnFile(passes) }
+    if operation == LOCK_OPERATION {
+        while done < passes {
+            sql.os.lock(&lockWord)
+            sql.os.unlock(&lockWord)
+            done += 1
+        }
+    } else if operation == ONCE_OPERATION {
+        while done < passes {
+            sink = sink + @intFromPtr(std.heap.pointer())
+            done += 1
+        }
+    } else if operation == TURN_OPERATION {
+        while done < passes {
+            valueInArena()
+            turns_module.turn(&turns)
+            done += 1
+        }
+    } else if operation == SQL_MUTEX_OPERATION {
+        while done < passes {
+            sql.os.enter(&mutex)
+            sql.os.leave(&mutex)
+            done += 1
+        }
+    } else {
+        while done < passes {
+            sink = sink + 1
+            done += 1
+        }
+    }
+    return true
+}
+
+// What an operation needs before its first pass.
+fn prepare(operation: usize) -> void {
+    if operation == SQL_MUTEX_OPERATION { sql.os.initMutex(&mutex) }
+    if operation == TURN_OPERATION { turns_module.begin(&turns, true, false) }
+}
+
+// The operation, once before its passes and then `passes` times; a line.
+fn operate(operation: usize, passes: usize, with_passes: bool) -> bool {
+    prepare(operation)
+    if !run(operation, 1) || !run(operation, passes) {
+        _ = std.io.writeAll(std.io.stderr(), "single_speed: an operation failed\n")
+        return false
+    }
+    sayName(operation)
+    if with_passes {
+        say(": ")
+        sayNumber(passes)
+        say(" passes")
+    }
+    say(": ")
+    say(what(operation))
+    say("\n")
+    return true
+}
+
+fn same(first: []const u8, second: []const u8) -> bool {
+    if first.length != second.length { return false }
+    var at: usize = 0
+    while at < first.length {
+        if first[at] != second[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+// The operation called `name`, or OPERATIONS.
+fn named(name: []const u8) -> usize {
+    var operation: usize = 0
+    while operation < OPERATIONS {
+        var text: [32]u8 = undefined
+        var length: usize = 0
+        if operation < CLASSES {
+            length = spell(&text, "small-", classSize(operation))
+        } else if operation == LARGE_OPERATION {
+            length = spell(&text, "large-", LARGE)
+        } else if operation == LOCK_OPERATION {
+            length = spell(&text, "lock", 0)
+        } else if operation == ONCE_OPERATION {
+            length = spell(&text, "once", 0)
+        } else if operation == TURN_OPERATION {
+            length = spell(&text, "turn", 0)
+        } else if operation == FILE_OPERATION {
+            length = spell(&text, "file", 0)
+        } else if operation == SQL_MUTEX_OPERATION {
+            length = spell(&text, "sql-mutex", 0)
+        } else {
+            length = spell(&text, "loop", 0)
+        }
+        if same(name, text[0..length]) { return operation }
+        operation += 1
+    }
+    return OPERATIONS
+}
+
+// `prefix` and `number` (none when 0) into `into`; the length.
+fn spell(into: *[32]u8, prefix: []const u8, number: usize) -> usize {
+    var length: usize = 0
+    for byte in prefix {
+        into.*[length] = byte
+        length += 1
+    }
+    if number == 0 { return length }
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = number
+    while rest > 0 {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        into.*[length] = digits[count]
+        length += 1
+    }
+    return length
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    ownPath = arguments[0]
+    if arguments.length == 1 {
+        var operation: usize = 0
+        while operation < OPERATIONS {
+            if !operate(operation, defaultPasses(operation), true) { return 1 }
+            operation += 1
+        }
+        return 0
+    }
+    const first = std.text.cString(arguments[1])
+    if arguments.length == 2 && same(first, "list") {
+        var operation: usize = 0
+        while operation < OPERATIONS {
+            sayName(operation)
+            say(" ")
+            sayNumber(defaultPasses(operation))
+            say("\n")
+            operation += 1
+        }
+        return 0
+    }
+    if arguments.length != 3 {
+        _ = std.io.writeAll(std.io.stderr(), "usage: single_speed [list | OPERATION PASSES]\n")
+        return 2
+    }
+    const operation = named(first)
+    if operation == OPERATIONS {
+        _ = std.io.writeAll(std.io.stderr(), "single_speed: no such operation (single_speed list names them)\n")
+        return 2
+    }
+    var passes: usize = 0
+    for byte in std.text.cString(arguments[2]) {
+        if byte < 48 || byte > 57 {
+            _ = std.io.writeAll(std.io.stderr(), "single_speed: PASSES is a number\n")
+            return 2
+        }
+        passes = passes * 10 + @intCast(usize, byte - 48)
+    }
+    return if operate(operation, passes, false) { 0 } else { 1 }
+}

@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# (I), identity (docs/internals/threads/SMART-THREADS.md 4.0): whether a
+# change left the programs of a fixed list as they were. Two modes,
+# because one comparison cannot serve both kinds of step:
+#
+#   Ic  one tree, two compilers, for the steps that change the compiler
+#       (C0, L0, L1, L2, L3, L4, L5, L6a, L6b, L12a): the list built from
+#       TREE by COMPILER_A and by COMPILER_B, the files compared whole,
+#       byte for byte. mlx4, mlx-cc and mlx-ld embed their version and
+#       commit (mlx-out/version.mlx: a fresh self-build of a commit
+#       differs from the installed mlx4 in those 75 bytes alone), so the
+#       copy of a tree the list is built from has this script's version
+#       module (VERSION "0.0.identity", no commit), the same in every
+#       copy.
+#   Is  two trees, one compiler, for the steps that edit sources and say
+#       which programs stay the same (S1a, S1b, S2, and the migrations of
+#       L0, L1, L6b and L7): the list built from TREE_A and from TREE_B
+#       by COMPILER, and only what a loader maps compared: the ELF header
+#       (without where the section headers are and how many), the
+#       program headers and the bytes of every PT_LOAD segment (.text and
+#       .data; a shared object's .dynsym, .dynstr, .hash, .rela.dyn and
+#       .dynamic lie in them too); of libmlxcpp.a's objects, their
+#       allocated sections, the relocations into them and their global
+#       symbols. Not compared: .symtab and .strtab, whose names are
+#       path:line:name, and .mlx_lines, the table of lines. A line added
+#       to a source changes those and nothing that runs.
+#
+#   tools/check_threads_identity.sh [OPTIONS] Ic COMPILER_A COMPILER_B [TREE]
+#   tools/check_threads_identity.sh [OPTIONS] Is TREE_A TREE_B [COMPILER]
+#   tools/check_threads_identity.sh [OPTIONS] self-test [COMPILER]
+#   tools/check_threads_identity.sh list
+#
+#   OPTIONS: -j JOBS (compiles at once, 2), --keep DIR (the copies and
+#   what was built from them kept in DIR), --verbose (a line an item),
+#   --except NAME (an item the change is meant to change, host/mlx-profile:
+#   said, not held to identity; as often as there are such items).
+#
+# A TREE is a directory (a checkout: its tracked files and the new ones
+# git does not ignore, as they are on disk) or a commit of this
+# repository (git archive); by default this checkout. projects/webkit is
+# not copied: nothing of the list is built from it. COMPILER is by
+# default the one tools/ensure_compiler.sh names. The copies and the
+# builds go to a directory of mktemp (TMPDIR): mlx-cc and mlx-ar are run
+# from there to build libmlxcpp.
+#
+# The list (`list` prints it, with each item's compiler arguments, which
+# are build.mlx's): mlx4, mlx-cc, mlx-ld, mlx-ar (it archives libmlxcpp),
+# libmlxc.so.1 and libmlxcpp.a; the programs of tests/01 to tests/120;
+# the desktop group's programs and plugin; the compositor (kepler and its
+# two modules); Nebula; Observatory (mlx-observatory, which mlx-codemap
+# is a link to). And, native first, what build.mlx builds of these for
+# brixOS: mlx4, libmlxc.so.1, the desktop, the compositor, Nebula and
+# Observatory with --target=x86_64-brixos.
+#
+# Left out, by name: the WebKit port (projects/webkit's own files and the
+# webkit-mlx-* programs): its C++ is compiled by mlx-cc and linked by
+# mlx-ld with libmlxc.so.1 and libmlxcpp, which are in the list, so a step
+# changes it only through those five; a build of it takes hours. And
+# Observatory's lavapipe: tools/check_observatory.sh draws Observatory on
+# Mesa's software Vulkan driver, which is not built from this tree (and
+# is not installed on every host); Observatory's binary is in the list.
+#
+# It says "same" or "DIFFERS" for each group and each item that differs,
+# the counts, and exits 0 when every item is the same, 1 when one
+# differs, 2 when it could not run. An item the compiler refuses in both
+# builds counts as the same (the numbered tests that check a refusal);
+# refused in one build only, it differs. self-test runs Ic with one
+# compiler twice; Is with the tree twice; Is with a blank line added at
+# the top of std/bootstrap/mem.mlx (which every program of std imports);
+# and Is with std/bootstrap/general_purpose_allocator.mlx's SLAB doubled.
+# It passes when the first three say "same" for the whole list (and the
+# blank line did change files, outside what is loaded) and the fourth
+# says a difference.
+set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# (A tree or a compiler named by a relative path is the caller's.)
+caller=$(pwd)
+cd "$repo_root"
+
+usage() {
+    sed -n '/^#   tools\/check_threads_identity.sh/p' "$0" | sed 's/^# *//' >&2
+    exit 2
+}
+
+jobs=2
+keep=""
+verbose=0
+excepted=" "
+while [[ $# -gt 0 ]]; do
+    case $1 in
+    -j) jobs=$2; shift 2 ;;
+    --keep) keep=$2; shift 2 ;;
+    --verbose) verbose=1; shift ;;
+    --except) excepted="$excepted$2 "; shift 2 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) break ;;
+    esac
+done
+mode=${1:-}
+[[ -n "$mode" ]] || usage
+shift
+
+# The list. A line: group, name (host/ or brixos/ and the file), the
+# compiler's arguments before -o (the source last), as build.mlx builds it.
+# libmlxcpp.a is made by mlx-cc and mlx-ar of the same build; the numbered
+# tests are added from the tree.
+fixed_list() {
+    cat <<'LIST'
+toolchain	host/mlx4	compiler/selfhost/main.mlx
+toolchain	host/mlx-cc	-O3 compiler/cc/main.mlx
+toolchain	host/mlx-ld	-O3 compiler/ld/main.mlx
+toolchain	host/mlx-ar	-O3 compiler/cc/ar.mlx
+toolchain	host/libmlxc.so.1	--plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init compiler/libc/libc.mlx
+desktop	host/vector	projects/desktop/terminal/main.mlx
+desktop	host/flux	projects/shell/main.mlx
+desktop	host/mlx-console	projects/console/main.mlx
+desktop	host/orbit	projects/desktop/dock/main.mlx
+desktop	host/horizon	projects/desktop/topbar/main.mlx
+desktop	host/launch	projects/desktop/launcher/main.mlx
+desktop	host/control	projects/desktop/settings/main.mlx
+desktop	host/polaris	projects/desktop/files/main.mlx
+desktop	host/pulsar	projects/desktop/pulsar/main.mlx
+desktop	host/comet	projects/desktop/comet/main.mlx
+desktop	host/mlx-profile	tools/profile/main.mlx
+desktop	host/mlx-capture	projects/desktop/capture/main.mlx
+desktop	host/mlx-capture.so	--plugin projects/desktop/capture/obs.mlx
+desktop	host/synapse	projects/desktop/ipc/main.mlx
+desktop	host/mlx-ipc	projects/desktop/ipc/tool.mlx
+desktop	host/resonance	projects/desktop/audio/main.mlx
+desktop	host/mlx-audio	projects/desktop/audio/tool.mlx
+desktop	host/scope	projects/desktop/permissions/main.mlx
+desktop	host/beacon	projects/desktop/notifications/main.mlx
+desktop	host/mlx-notify	projects/desktop/notifications/notify.mlx
+compositor	host/kepler	projects/desktop/compositor/main.mlx
+compositor	host/libmlx-shell.so	--shared projects/desktop/compositor/shell_module.mlx
+compositor	host/libmlx-render.so	--shared projects/desktop/compositor/render_module.mlx
+nebula	host/nebula	projects/nebula/main.mlx
+observatory	host/mlx-observatory	projects/observatory/main.mlx
+brixos	brixos/mlx4	--target=x86_64-brixos compiler/selfhost/main.mlx
+brixos	brixos/libmlxc.so.1	--plugin --target=x86_64-brixos --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init compiler/libc/libc.mlx
+brixos	brixos/flux	--target=x86_64-brixos projects/shell/main.mlx
+brixos	brixos/mlx-console	--target=x86_64-brixos projects/console/brixos.mlx
+brixos	brixos/kepler	--target=x86_64-brixos projects/desktop/compositor/main.mlx
+brixos	brixos/vector	--target=x86_64-brixos projects/desktop/terminal/main.mlx
+brixos	brixos/launch	--target=x86_64-brixos projects/desktop/launcher/main.mlx
+brixos	brixos/orbit	--target=x86_64-brixos projects/desktop/dock/main.mlx
+brixos	brixos/horizon	--target=x86_64-brixos projects/desktop/topbar/main.mlx
+brixos	brixos/polaris	--target=x86_64-brixos projects/desktop/files/main.mlx
+brixos	brixos/control	--target=x86_64-brixos projects/desktop/settings/main.mlx
+brixos	brixos/pulsar	--target=x86_64-brixos projects/desktop/pulsar/main.mlx
+brixos	brixos/comet	--target=x86_64-brixos projects/desktop/comet/main.mlx
+brixos	brixos/synapse	--target=x86_64-brixos projects/desktop/ipc/main.mlx
+brixos	brixos/nebula	--target=x86_64-brixos projects/nebula/main.mlx
+brixos	brixos/observatory	--target=x86_64-brixos projects/observatory/main.mlx
+LIST
+}
+
+# The whole list for the tree $1: the fixed part, libmlxcpp.a, and
+# tests/01 to tests/120.
+the_list() {
+    fixed_list
+    printf 'toolchain\thost/libmlxcpp.a\t(mlx-cc -c compiler/libcpp/*.cpp, mlx-ar rcs)\n'
+    local source base number
+    for source in "$1"/tests/[0-9]*_*.mlx; do
+        [[ -f "$source" ]] || continue
+        base=$(basename "$source" .mlx)
+        number=$((10#${base%%_*}))
+        if (( number >= 1 && number <= 120 )); then
+            printf 'tests\thost/tests/%s\ttests/%s.mlx\n' "$base" "$base"
+        fi
+    done
+}
+
+if [[ "$mode" == list ]]; then
+    the_list "$repo_root"
+    echo "# left out: the WebKit port (built through mlx-cc, mlx-ld, libmlxc.so.1 and libmlxcpp, which are in the list; hours to build), Observatory's lavapipe (Mesa's Vulkan driver, not built from this tree)"
+    exit 0
+fi
+
+command -v python3 > /dev/null || { echo "check_threads_identity.sh: python3 is needed to read the ELF files" >&2; exit 2; }
+if [[ -n "$keep" ]]; then
+    [[ $keep == /* ]] || keep=$caller/$keep
+    mkdir -p "$keep"
+    work=$(cd "$keep" && pwd)
+else
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+fi
+
+# What is compared: `whole A B` the files byte for byte, `loaded A B` what
+# a loader maps of them. Exit 0 the same, 1 not (what differs on stdout).
+cat > "$work/identity.py" <<'PY'
+import struct, sys
+
+SHF_ALLOC = 2
+PT_LOAD = 1
+
+def u16(b, o): return struct.unpack_from('<H', b, o)[0]
+def u32(b, o): return struct.unpack_from('<I', b, o)[0]
+def u64(b, o): return struct.unpack_from('<Q', b, o)[0]
+
+class Elf:
+    def __init__(self, b):
+        self.b = b
+        self.type = u16(b, 16)
+        self.phoff, self.shoff = u64(b, 0x20), u64(b, 0x28)
+        self.phentsize, self.phnum = u16(b, 0x36), u16(b, 0x38)
+        self.shentsize, self.shnum, self.shstrndx = u16(b, 0x3a), u16(b, 0x3c), u16(b, 0x3e)
+        self.sections = []
+        if self.shoff and self.shoff + self.shnum * self.shentsize <= len(b):
+            for i in range(self.shnum):
+                o = self.shoff + i * self.shentsize
+                self.sections.append(dict(name=u32(b, o), type=u32(b, o + 4), flags=u64(b, o + 8),
+                    addr=u64(b, o + 16), offset=u64(b, o + 24), size=u64(b, o + 32), link=u32(b, o + 40),
+                    info=u32(b, o + 44), align=u64(b, o + 48), entsize=u64(b, o + 56)))
+            if self.shstrndx < len(self.sections):
+                names = self.data(self.sections[self.shstrndx])
+                for s in self.sections:
+                    s['name'] = names[s['name']:names.find(b'\0', s['name'])].decode('latin-1')
+        self.segments = []
+        for i in range(self.phnum):
+            o = self.phoff + i * self.phentsize
+            self.segments.append(dict(type=u32(b, o), flags=u32(b, o + 4), offset=u64(b, o + 8),
+                vaddr=u64(b, o + 16), filesz=u64(b, o + 32), memsz=u64(b, o + 40), align=u64(b, o + 48)))
+
+    def data(self, s):
+        return b'' if s['type'] == 8 else self.b[s['offset']:s['offset'] + s['size']]
+
+    def header(self):
+        # Without e_shoff, e_shnum and e_shstrndx: where the section
+        # headers are, behind what is not loaded.
+        head = bytearray(self.b[:64])
+        for o, n in ((0x28, 8), (0x3c, 2), (0x3e, 2)):
+            head[o:o + n] = bytes(n)
+        return bytes(head)
+
+    def section_at(self, address):
+        for s in self.sections:
+            if s['flags'] & SHF_ALLOC and s['addr'] <= address < s['addr'] + max(s['size'], 1):
+                return s['name']
+        return 'no section'
+
+def flags(f):
+    return ''.join(c if f & bit else '' for c, bit in (('R', 4), ('W', 2), ('X', 1)))
+
+# A part: (label, bytes, elf, address of its first byte or None).
+def parts_of(b, prefix=''):
+    if b[:8] == b'!<arch>\n':
+        return archive_parts(b, prefix)
+    if b[:4] != b'\x7fELF' or len(b) < 64:
+        return [(prefix + 'the file', b, None, None)]
+    e = Elf(b)
+    parts = [(prefix + 'the ELF header', e.header(), None, None)]
+    if e.type == 1:
+        return parts + relocatable_parts(e, prefix)
+    parts.append((prefix + 'the program headers', b[e.phoff:e.phoff + e.phnum * e.phentsize], None, None))
+    for i, s in enumerate(e.segments):
+        if s['type'] != PT_LOAD:
+            continue
+        data = bytearray(b[s['offset']:s['offset'] + s['filesz']])
+        if s['offset'] == 0:
+            data[:64] = e.header()
+        label = '%ssegment %d (%s at 0x%x, %d bytes in memory)' % (prefix, i, flags(s['flags']), s['vaddr'], s['memsz'])
+        parts.append((label, bytes(data), e, s['vaddr']))
+    return parts
+
+def relocatable_parts(e, prefix):
+    parts = []
+    symbols = []
+    table = next((s for s in e.sections if s['type'] == 2), None)
+    if table:
+        strings = e.data(e.sections[table['link']])
+        raw = e.data(table)
+        for o in range(0, len(raw), 24):
+            name, info, other, shndx = u32(raw, o), raw[o + 4], raw[o + 5], u16(raw, o + 6)
+            text = strings[name:strings.find(b'\0', name)].decode('latin-1')
+            if info & 15 == 3 and shndx < len(e.sections):
+                text = e.sections[shndx]['name']
+            symbols.append((text, info, shndx, u64(raw, o + 8), u64(raw, o + 16)))
+    for s in e.sections:
+        if s['flags'] & SHF_ALLOC:
+            label = '%ssection %s (type %d, flags 0x%x, %d bytes, aligned %d)' % (prefix, s['name'], s['type'], s['flags'], s['size'], s['align'])
+            parts.append((label, e.data(s), None, None))
+    for s in e.sections:
+        if s['type'] in (4, 9) and s['info'] < len(e.sections) and e.sections[s['info']]['flags'] & SHF_ALLOC:
+            raw = e.data(s)
+            step = 24 if s['type'] == 4 else 16
+            lines = []
+            for o in range(0, len(raw) - step + 1, step):
+                info = u64(raw, o + 8)
+                symbol = symbols[info >> 32][0] if (info >> 32) < len(symbols) else '?'
+                addend = struct.unpack_from('<q', raw, o + 16)[0] if step == 24 else 0
+                lines.append('0x%x %d %s %+d' % (u64(raw, o), info & 0xffffffff, symbol, addend))
+            parts.append(('%srelocations of %s' % (prefix, e.sections[s['info']]['name']), '\n'.join(lines).encode(), None, None))
+    lines = sorted('%s %d %s 0x%x %d' % (name, info, e.sections[shndx]['name'] if 0 < shndx < len(e.sections) else str(shndx), value, size)
+                   for name, info, shndx, value, size in symbols if info >> 4 != 0)
+    parts.append((prefix + 'the global symbols', '\n'.join(lines).encode(), None, None))
+    return parts
+
+def archive_parts(b, prefix):
+    parts, names, longnames, at = [], [], b'', 8
+    while at + 60 <= len(b):
+        name = b[at:at + 16].decode('latin-1').rstrip()
+        size = int(b[at + 48:at + 58].decode('latin-1').strip() or '0')
+        body = b[at + 60:at + 60 + size]
+        at += 60 + size + (size & 1)
+        if name == '//':
+            longnames = body
+            continue
+        if name in ('/', '/SYM64/'):
+            continue
+        if name.startswith('/') and name[1:].isdigit():
+            start = int(name[1:])
+            name = longnames[start:longnames.find(b'\n', start)].decode('latin-1')
+        name = name.rstrip('/')
+        names.append(name)
+        parts += parts_of(body, '%s%s: ' % (prefix, name))
+    return [(prefix + 'the members', '\n'.join(names).encode(), None, None)] + parts
+
+def loaded(a, b):
+    pa, pb = parts_of(a), parts_of(b)
+    la, lb = [p[0] for p in pa], [p[0] for p in pb]
+    if la != lb:
+        for i in range(max(len(la), len(lb))):
+            x = la[i] if i < len(la) else 'nothing'
+            y = lb[i] if i < len(lb) else 'nothing'
+            if x != y:
+                return 'what is loaded is laid out otherwise: %s against %s' % (x, y)
+    found = []
+    for (label, da, e, address), (_, db, _, _) in zip(pa, pb):
+        if da == db:
+            continue
+        if len(da) != len(db):
+            found.append('%s: %d bytes against %d' % (label, len(da), len(db)))
+            continue
+        where = [i for i in range(len(da)) if da[i] != db[i]]
+        text = '%s: %d bytes, the first at %s' % (label, len(where), ('0x%x' % (address + where[0])) if address is not None else ('byte %d' % where[0]))
+        if e is not None:
+            text += ' (%s)' % e.section_at(address + where[0])
+        found.append(text)
+    if not found:
+        return None
+    return '; '.join(found[:3]) + ('; and %d parts more' % (len(found) - 3) if len(found) > 3 else '')
+
+def main():
+    how, first, second = sys.argv[1], sys.argv[2], sys.argv[3]
+    a, b = open(first, 'rb').read(), open(second, 'rb').read()
+    if how == 'whole':
+        if a == b:
+            return 0
+        if len(a) == len(b):
+            count = sum(1 for x, y in zip(a, b) if x != y)
+            text = '%d bytes of %d differ' % (count, len(a))
+        else:
+            text = 'the files have %d and %d bytes' % (len(a), len(b))
+        inside = loaded(a, b)
+        print(text + ('; what is loaded is the same' if inside is None else '; what is loaded too: ' + inside))
+        return 1
+    inside = loaded(a, b)
+    if inside is None:
+        return 0
+    print(inside)
+    return 1
+
+sys.exit(main())
+PY
+
+# Copies the tree $1 (a directory or a commit) to the new directory $2, with
+# the pinned version module.
+copy_tree() {
+    local source=$1 copy=$2
+    mkdir -p "$copy"
+    if [[ -d "$source" ]]; then
+        if [[ -e "$source/.git" ]]; then
+            (cd "$source" && git ls-files -z -co --exclude-standard) > "$copy.files"
+            # (Not WebKit's sources, nor build output or worktrees.)
+            grep -zv -e '^projects/webkit/' -e '^mlx-out/' -e '^zig-out/' -e '^\.claude/' "$copy.files" > "$copy.kept" || true
+            (cd "$source" && tar --null --ignore-failed-read -T "$copy.kept" -cf - 2> /dev/null) | tar -C "$copy" -xf -
+            rm -f "$copy.files" "$copy.kept"
+        else
+            tar -C "$source" --exclude=./.git --exclude=./mlx-out --exclude=./zig-out --exclude=./.claude --exclude=./projects/webkit -cf - . | tar -C "$copy" -xf -
+        fi
+    elif git rev-parse -q --verify "$source^{commit}" > /dev/null; then
+        git archive --format=tar "$source" -- . ':(exclude)projects/webkit' | tar -C "$copy" -xf -
+    else
+        echo "check_threads_identity.sh: $source is neither a directory nor a commit" >&2
+        exit 2
+    fi
+    mkdir -p "$copy/mlx-out"
+    printf '%s\n' "// The toolchain's version, pinned by tools/check_threads_identity.sh:" \
+        "// the same in every tree it builds, so that no binary differs by it." \
+        'pub const VERSION: []const u8 = "0.0.identity"' \
+        'pub const COMMIT: []const u8 = ""' > "$copy/mlx-out/version.mlx"
+}
+
+# Builds item $3 (its arguments $4) of the tree $1 into the directory $2 with
+# the compiler $5; its status ("built" or "refused") in $2/log/NAME.status.
+build_one() {
+    local tree=$1 out=$2 name=$3 arguments=$4 compiler=$5
+    mkdir -p "$out/$(dirname "$name")" "$out/log/$(dirname "$name")"
+    local -a words
+    read -r -a words <<< "$arguments"
+    if (cd "$tree" && "$compiler" --quiet "${words[@]}" -o "$out/$name") > "$out/log/$name.log" 2>&1 && [[ -f "$out/$name" ]]; then
+        echo built > "$out/log/$name.status"
+    else
+        rm -f -- "$out/$name"
+        echo refused > "$out/log/$name.status"
+    fi
+    return 0
+}
+
+# libmlxcpp.a of the tree $1, by the mlx-cc and mlx-ar built into $2.
+build_libmlxcpp() {
+    local tree=$1 out=$2 name=host/libmlxcpp.a
+    local log="$out/log/$name.log"
+    mkdir -p "$out/obj" "$out/log/host"
+    : > "$log"
+    local ok=1 source object
+    local -a objects=()
+    if [[ ! -x "$out/host/mlx-cc" || ! -x "$out/host/mlx-ar" ]]; then ok=0; fi
+    for source in "$tree"/compiler/libcpp/*.cpp; do
+        [[ $ok -eq 1 ]] || break
+        object=obj/$(basename "$source" .cpp).o
+        (cd "$tree" && MLX_CC_INCLUDE=compiler/cc/include "$out/host/mlx-cc" -c -o "$out/$object" "compiler/libcpp/$(basename "$source")") >> "$log" 2>&1 || ok=0
+        objects+=("$object")
+    done
+    if [[ $ok -eq 1 ]] && (cd "$out" && host/mlx-ar rcs "$name" "${objects[@]}") >> "$log" 2>&1 && [[ -f "$out/$name" ]]; then
+        echo built > "$out/log/$name.status"
+    else
+        rm -f -- "$out/$name"
+        echo refused > "$out/log/$name.status"
+    fi
+}
+
+# Builds the whole list of the tree $1 into $2 with the compiler $3.
+build_list() {
+    local tree=$1 out=$2 compiler=$3
+    local started=$SECONDS running=0 group name arguments
+    mkdir -p "$out"
+    the_list "$tree" > "$out/list"
+    # The toolchain first (libmlxcpp.a needs its mlx-cc and mlx-ar).
+    while IFS=$'\t' read -r group name arguments; do
+        [[ $group == toolchain && $name != host/libmlxcpp.a ]] || continue
+        build_one "$tree" "$out" "$name" "$arguments" "$compiler" &
+        running=$((running + 1))
+        if (( running >= jobs )); then wait -n || true; running=$((running - 1)); fi
+    done < "$out/list"
+    wait
+    running=0
+    build_libmlxcpp "$tree" "$out"
+    while IFS=$'\t' read -r group name arguments; do
+        [[ $group != toolchain ]] || continue
+        build_one "$tree" "$out" "$name" "$arguments" "$compiler" &
+        running=$((running + 1))
+        if (( running >= jobs )); then wait -n || true; running=$((running - 1)); fi
+    done < "$out/list"
+    wait
+    local built refused
+    built=$(find "$out/log" -name '*.status' -exec cat {} + | awk '$1 == "built" { n++ } END { print n + 0 }')
+    refused=$(find "$out/log" -name '*.status' -exec cat {} + | awk '$1 == "refused" { n++ } END { print n + 0 }')
+    echo "     built $tree with $compiler: $built built, $refused refused, in $((SECONDS - started)) s"
+}
+
+# Compares the builds $2 and $3 of the list ("whole" or "loaded": $1); a
+# line a group, one an item that differs; the counts in $work/counts
+# (items, the same, differ). Exit 0 when every item is the same.
+compare_lists() {
+    local how=$1 first=$2 second=$3
+    local group name arguments a b result detail
+    local items=0 same=0 differ=0 refused_both=0 changed_files=0 excepted_items=0
+    : > "$work/groups"
+    : > "$work/differences"
+    while IFS=$'\t' read -r group name arguments; do
+        items=$((items + 1))
+        a=$(cat "$first/log/$name.status" 2> /dev/null || echo missing)
+        b=$(cat "$second/log/$name.status" 2> /dev/null || echo missing)
+        detail=""
+        if [[ $a == refused && $b == refused ]]; then
+            result=same
+            refused_both=$((refused_both + 1))
+            detail=" (refused by both)"
+        elif [[ $a != built || $b != built ]]; then
+            result=DIFFERS
+            detail=": $a in the first build, $b in the second"
+        elif cmp -s "$first/$name" "$second/$name"; then
+            result=same
+        else
+            if detail=$(python3 -I "$work/identity.py" "$how" "$first/$name" "$second/$name"); then
+                result=same
+                changed_files=$((changed_files + 1))
+                detail=" (the files differ outside what is loaded)"
+            else
+                result=DIFFERS
+                detail=": $detail"
+            fi
+        fi
+        if [[ $excepted == *" $name "* ]]; then
+            # (Meant to change: said, and counted apart.)
+            echo "excepted: $name ${result/DIFFERS/differs}$detail" >> "$work/differences"
+            excepted_items=$((excepted_items + 1))
+            if [[ $verbose -eq 1 ]]; then echo "excepted $name ($result)"; fi
+            continue
+        fi
+        if [[ $result == same ]]; then same=$((same + 1)); else differ=$((differ + 1)); fi
+        printf '%s\t%s\t%s\n' "$group" "$result" "${name#*/}" >> "$work/groups"
+        if [[ $result == DIFFERS ]]; then echo "DIFFERS $name$detail" >> "$work/differences"; fi
+        if [[ $verbose -eq 1 ]]; then echo "$result $name$detail"; fi
+    done < "$first/list"
+    # (An item only the second tree has: a numbered test added.)
+    while IFS=$'\t' read -r group name arguments; do
+        if ! awk -F '\t' -v n="$name" '$2 == n { found = 1 } END { exit !found }' "$first/list"; then
+            items=$((items + 1))
+            differ=$((differ + 1))
+            printf '%s\t%s\t%s\n' "$group" DIFFERS "${name#*/}" >> "$work/groups"
+            echo "DIFFERS $name: only in the second tree" >> "$work/differences"
+        fi
+    done < "$second/list"
+    # A line a group: the same, or how many of it differ.
+    local g
+    for g in toolchain tests desktop compositor nebula observatory brixos; do
+        awk -F '\t' -v g="$g" '
+            $1 == g { n++; if ($2 == "same") s++; else d++; names = names " " $3 }
+            END {
+                if (n == 0) { print "  none  " g; exit }
+                if (g == "tests") names = " (" n " files of tests/01 to tests/120)"
+                if (d == 0) print "same    " g ":" names
+                else print "DIFFERS " g ": " d " of " n
+            }' "$work/groups"
+    done
+    cat "$work/differences"
+    echo "$items $same $differ $refused_both $changed_files" > "$work/counts"
+    echo "     $items items: $same the same ($refused_both refused by both; $changed_files files that differ outside what is loaded), $differ differ, $excepted_items excepted"
+    [[ $differ -eq 0 ]]
+}
+
+default_compiler() {
+    local found
+    found=$(tools/ensure_compiler.sh) || { echo "check_threads_identity.sh: no compiler (tools/ensure_compiler.sh)" >&2; exit 2; }
+    (cd "$(dirname "$found")" && echo "$(pwd)/$(basename "$found")")
+}
+
+# $1 as an absolute path when it names a file or directory from where the
+# script was started (else as it is: a commit).
+absolute() {
+    local path=$1
+    [[ $path == /* ]] || path=$caller/$path
+    if [[ -e $path ]]; then (cd "$(dirname "$path")" && echo "$(pwd)/$(basename "$path")"); else echo "$1"; fi
+}
+
+case $mode in
+Ic)
+    [[ $# -ge 2 ]] || usage
+    compiler_a=$(absolute "$1")
+    compiler_b=$(absolute "$2")
+    tree=$(absolute "${3:-$repo_root}")
+    [[ -x "$compiler_a" && -x "$compiler_b" ]] || { echo "check_threads_identity.sh: no compiler at $1 or $2" >&2; exit 2; }
+    echo "(Ic) the list of $tree, built by $compiler_a and by $compiler_b, the files compared whole"
+    copy_tree "$tree" "$work/tree"
+    build_list "$work/tree" "$work/a" "$compiler_a"
+    build_list "$work/tree" "$work/b" "$compiler_b"
+    if compare_lists whole "$work/a" "$work/b"; then echo "ok   (Ic): identity"; else echo "FAIL (Ic): the binaries differ"; exit 1; fi
+    ;;
+Is)
+    [[ $# -ge 2 ]] || usage
+    compiler=${3:-}
+    if [[ -z "$compiler" ]]; then compiler=$(default_compiler); else compiler=$(absolute "$compiler"); fi
+    [[ -x "$compiler" ]] || { echo "check_threads_identity.sh: no compiler at $compiler" >&2; exit 2; }
+    tree_a=$(absolute "$1")
+    tree_b=$(absolute "$2")
+    echo "(Is) the lists of $tree_a and of $tree_b, built by $compiler, what is loaded compared"
+    copy_tree "$tree_a" "$work/tree-a"
+    copy_tree "$tree_b" "$work/tree-b"
+    build_list "$work/tree-a" "$work/a" "$compiler"
+    build_list "$work/tree-b" "$work/b" "$compiler"
+    if compare_lists loaded "$work/a" "$work/b"; then echo "ok   (Is): identity"; else echo "FAIL (Is): what is loaded differs"; exit 1; fi
+    ;;
+self-test)
+    compiler=${1:-}
+    if [[ -z "$compiler" ]]; then compiler=$(default_compiler); else compiler=$(absolute "$compiler"); fi
+    status=0
+    echo "self-test: the tree $repo_root, the compiler $compiler"
+    copy_tree "$repo_root" "$work/tree"
+    copy_tree "$repo_root" "$work/tree-again"
+    copy_tree "$repo_root" "$work/tree-blank"
+    copy_tree "$repo_root" "$work/tree-constant"
+    { echo; cat "$work/tree-blank/std/bootstrap/mem.mlx"; } > "$work/mem.mlx"
+    mv "$work/mem.mlx" "$work/tree-blank/std/bootstrap/mem.mlx"
+    module=$work/tree-constant/std/bootstrap/general_purpose_allocator.mlx
+    grep -q '^pub const SLAB: usize = 262144$' "$module" || { echo "self-test: general_purpose_allocator.mlx has no SLAB of 262144 any more (choose another constant)" >&2; exit 2; }
+    sed -i 's/^pub const SLAB: usize = 262144$/pub const SLAB: usize = 524288/' "$module"
+    build_list "$work/tree" "$work/first" "$compiler"
+    build_list "$work/tree" "$work/second" "$compiler"
+    echo "(Ic) one tree, the same compiler twice:"
+    if compare_lists whole "$work/first" "$work/second"; then echo "ok   (Ic) the same compiler twice: identity"; else echo "FAIL (Ic) the same compiler twice: not identity"; status=1; fi
+    build_list "$work/tree-again" "$work/again" "$compiler"
+    echo "(Is) the same tree twice (two copies):"
+    if compare_lists loaded "$work/first" "$work/again"; then echo "ok   (Is) the same tree twice: identity"; else echo "FAIL (Is) the same tree twice: not identity"; status=1; fi
+    build_list "$work/tree-blank" "$work/blank" "$compiler"
+    echo "(Is) a blank line at the top of std/bootstrap/mem.mlx:"
+    if compare_lists loaded "$work/first" "$work/blank"; then
+        read -r _ _ _ _ changed < "$work/counts"
+        if [[ $changed -gt 0 ]]; then
+            echo "ok   (Is) a blank line: identity ($changed files changed, none in what is loaded)"
+        else
+            echo "FAIL (Is) a blank line: no file changed at all (the test shows nothing)"
+            status=1
+        fi
+    else
+        echo "FAIL (Is) a blank line: not identity"
+        status=1
+    fi
+    build_list "$work/tree-constant" "$work/constant" "$compiler"
+    echo "(Is) SLAB doubled in std/bootstrap/general_purpose_allocator.mlx:"
+    if compare_lists loaded "$work/first" "$work/constant"; then
+        echo "FAIL (Is) a changed constant: identity reported"
+        status=1
+    else
+        read -r _ _ differ _ _ < "$work/counts"
+        echo "ok   (Is) a changed constant: a difference ($differ items)"
+    fi
+    exit $status
+    ;;
+*)
+    usage
+    ;;
+esac

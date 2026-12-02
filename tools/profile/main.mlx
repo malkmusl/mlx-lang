@@ -25,6 +25,14 @@
 // The main thread is sampled, or with --thread the thread of that name
 // (its /proc comm, as pthread_setname_np gave it: a compositor's, a
 // worker's); the program's other threads run on.
+//
+//   mlx-profile --count [--fixed-addresses] PROGRAM [ARGUMENT...]
+//
+// counts instead the instructions the program runs in user mode, with its
+// threads and children: by the processor's counter where the host has one
+// (perf_event_open), else by single steps under ptrace (exact, and about
+// 45 us a step on a virtual machine). tools/check_single_thread_speed.sh
+// measures with it.
 const std = @import("std")
 const crash = @import("std.crash")
 const diagnostics = @import("std.diagnostics")
@@ -989,8 +997,222 @@ fn writeProfile(profiler: *Profiler, directory: []const u8, program: []const u8,
     }
 }
 
+// ---------------------------------------------------------------------------
+// --count: the instructions a program runs in user mode
+
+// perf_event_open's record: PERF_TYPE_HARDWARE (0) and
+// PERF_COUNT_HW_INSTRUCTIONS (1), 128 bytes; its flags word (byte 40):
+// disabled, inherit (the threads and children it starts from now on),
+// exclude_kernel, exclude_hv, enable_on_exec.
+const SYS_perf_event_open: usize = 298
+const PERF_FLAG_FD_CLOEXEC: usize = 8
+const PERF_FLAGS: usize = 1 | 2 | 32 | 64 | 4096
+const PTRACE_SINGLESTEP: usize = 9
+const PTRACE_O_TRACEFORK: usize = 2
+const PTRACE_O_TRACEVFORK: usize = 4
+const PTRACE_O_TRACECLONE: usize = 8
+const PTRACE_EVENT_FORK: usize = 1
+const PTRACE_EVENT_VFORK: usize = 2
+const PTRACE_EVENT_CLONE: usize = 3
+const ANY_CHILD: usize = 18446744073709551615
+// personality(2): ADDR_NO_RANDOMIZE, for --fixed-addresses (0xffffffff
+// asks for the persona as it is).
+const SYS_personality: usize = 135
+const ADDR_NO_RANDOMIZE: usize = 262144
+const PERSONA_QUERY: usize = 4294967295
+
+// What a count found.
+const Count = struct {
+    // The program's own process (its first thread), and every thread and
+    // process it started (by single steps: each counted on its own).
+    program: usize
+    others: usize
+    // Threads and processes it started, as seen.
+    started: usize
+    // How it ended: its exit status, or 128 and the signal that ended it.
+    status: usize
+}
+
+fn endedStatus(value: usize) -> usize {
+    if value & 127 == 0 { return (value >> 8) & 255 }
+    return 128 + (value & 127)
+}
+
+// The program, stopped before its exec: it stops itself, and goes on to
+// its exec once SIGCONT comes; with `fixed` at the addresses of every such
+// run (no randomized placement of its stack, mappings and heap). Its pid,
+// or 0.
+fn startStopped(arguments: [][*]const u8, first: usize, environment: [*][*]const u8, fixed: bool) -> usize {
+    const child = std.linux.process.fork()
+    if child == 0 {
+        if fixed {
+            const persona = std.linux.syscall1(SYS_personality, PERSONA_QUERY)
+            if persona >= 0 { _ = std.linux.syscall1(SYS_personality, @bitCast(usize, persona) | ADDR_NO_RANDOMIZE) }
+        }
+        const self = std.linux.getpid()
+        _ = std.linux.syscall2(std.linux.SYS_kill, @bitCast(usize, self), std.linux.SIGSTOP)
+        const program_arguments: [*]const [*]const u8 = unsafe { @ptrFromInt([*]const [*]const u8, @intFromPtr(@ptrCast([*]const [*]const u8, arguments)) + first * 8) }
+        _ = std.linux.syscall3(std.linux.SYS_execve, @intFromPtr(arguments[first]), @intFromPtr(program_arguments), @intFromPtr(environment))
+        sayError("mlx-profile: cannot run the program\n")
+        _ = std.linux.syscall1(std.linux.SYS_exit, 127)
+    }
+    if child <= 0 { return 0 }
+    var status: [1]u32 = [1]u32{ 0 }
+    if std.linux.syscall4(std.linux.SYS_wait4, @bitCast(usize, child), @intFromPtr(&status), std.linux.WUNTRACED, 0) < 0 { return 0 }
+    return @bitCast(usize, child)
+}
+
+// By the processor's counter: one counter on the program, set before its
+// exec, counting from the exec on in user mode, its threads' and children's
+// counts added as they end. False when the host has no such counter (a
+// virtual machine without one: perf_event_open says ENOENT or EOPNOTSUPP),
+// and the program is then still stopped.
+fn countByCounter(child: usize, count: *Count) -> bool {
+    var attr: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    attr[0] = 128 << 32
+    attr[1] = 1
+    attr[5] = PERF_FLAGS
+    const counter = std.linux.syscall5(SYS_perf_event_open, @intFromPtr(&attr), child, ANY_CHILD, ANY_CHILD, PERF_FLAG_FD_CLOEXEC)
+    if counter < 0 { return false }
+    _ = std.linux.syscall2(std.linux.SYS_kill, child, std.linux.SIGCONT)
+    var status: [1]u32 = [1]u32{ 0 }
+    while true {
+        const waited = std.linux.syscall4(std.linux.SYS_wait4, child, @intFromPtr(&status), 0, 0)
+        if waited < 0 { break }
+        const value = @intCast(usize, status[0])
+        if value & 127 != 127 {
+            count.*.status = endedStatus(value)
+            break
+        }
+    }
+    var value: [1]usize = [1]usize{ 0 }
+    _ = std.linux.syscall3(std.linux.SYS_read, @bitCast(usize, counter), @intFromPtr(&value), 8)
+    std.linux.close(counter)
+    count.*.program = value[0]
+    return true
+}
+
+// By single steps under ptrace, where the host has no counter: the program
+// is seized, and it and every thread and process it starts (PTRACE_O_
+// TRACECLONE, TRACEFORK, TRACEVFORK attach them) go one instruction a
+// step; a step's stop (SIGTRAP) is one instruction of that thread. Exact
+// for what runs in user mode, and slow (a step is two system calls and
+// two switches of the tracer's). An iteration of a repeated string
+// instruction (rep movsb: std's block moves) is a step of its own, as the
+// processor traps after each; the processor's counter counts the
+// instruction once. A signal delivered to the program is passed on, not
+// counted; a SIGTRAP the program raises itself is counted as a step. It
+// ends when every thread and process the program started has ended.
+fn countBySteps(child: usize, count: *Count) -> bool {
+    const options = PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC | PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK
+    if std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_SEIZE, child, 0, options) != 0 { return false }
+    _ = std.linux.syscall2(std.linux.SYS_kill, child, std.linux.SIGCONT)
+    // On to its exec, uncounted (the fork's child before it is ours).
+    while true {
+        var status: [1]u32 = [1]u32{ 0 }
+        if std.linux.syscall4(std.linux.SYS_wait4, child, @intFromPtr(&status), WALL, 0) < 0 { return false }
+        const value = @intCast(usize, status[0])
+        if value & 127 != 127 {
+            count.*.status = endedStatus(value)
+            return true
+        }
+        const signal = (value >> 8) & 255
+        const stop_event = (value >> 16) & 255
+        if stop_event == PTRACE_EVENT_EXEC { break }
+        const passed_signal = if stop_event != 0 { 0 } else { signal }
+        _ = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_CONT, child, 0, passed_signal)
+    }
+    if std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_SINGLESTEP, child, 0, 0) != 0 { return false }
+    // The first step's stop comes before the program's first instruction:
+    // it is the exec's system call returning (the fork's child's, not the
+    // program's), and is not counted.
+    var before_first = true
+    while true {
+        var status: [1]u32 = [1]u32{ 0 }
+        const waited = std.linux.syscall4(std.linux.SYS_wait4, ANY_CHILD, @intFromPtr(&status), WALL, 0)
+        // (ECHILD: nothing of the program is left.)
+        if waited < 0 { break }
+        const thread = @bitCast(usize, waited)
+        const value = @intCast(usize, status[0])
+        if value & 127 != 127 {
+            if thread == child { count.*.status = endedStatus(value) }
+            continue
+        }
+        const signal = (value >> 8) & 255
+        const stop_event = (value >> 16) & 255
+        var passed_signal: usize = 0
+        if stop_event == 0 && signal == std.linux.SIGTRAP {
+            if thread != child {
+                count.*.others += 1
+            } else if before_first {
+                before_first = false
+            } else {
+                count.*.program += 1
+            }
+        } else if stop_event == PTRACE_EVENT_CLONE || stop_event == PTRACE_EVENT_FORK || stop_event == PTRACE_EVENT_VFORK {
+            // (The new one is attached and stops by itself first: its stop
+            // is an event stop like this one, uncounted.)
+            count.*.started += 1
+        } else if stop_event == 0 {
+            passed_signal = signal
+        }
+        // An event stop (an exec, a new thread's first stop, a stop of the
+        // whole program) goes on uncounted.
+        _ = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_SINGLESTEP, thread, 0, passed_signal)
+    }
+    return true
+}
+
+// mlx-profile --count [--fixed-addresses] PROGRAM [ARGUMENT...]: runs the
+// program with the environment as it is and says how many instructions it
+// ran in user mode, by the processor's counter where the host has one,
+// else by single steps; exits with the program's status. A program whose
+// instructions depend on where its memory is (one that reads
+// /proc/self/maps a character at a time: std.turns' begin) counts alike in
+// every run with --fixed-addresses.
+fn countInstructions(arguments: [][*]const u8, first: usize, environment: [*][*]const u8, fixed: bool) -> u8 {
+    var count = Count.{ .program = 0, .others = 0, .started = 0, .status = 0 }
+    const child = startStopped(arguments, first, environment, fixed)
+    if child == 0 {
+        sayError("mlx-profile: the program did not start\n")
+        return 1
+    }
+    const by_counter = countByCounter(child, &count)
+    if !by_counter && !countBySteps(child, &count) {
+        sayError("mlx-profile: the program could not be traced\n")
+        _ = std.linux.syscall2(std.linux.SYS_kill, child, 9)
+        return 1
+    }
+    say("mlx-profile: ")
+    sayNumber(count.program + count.others)
+    say(" instructions in user mode, ")
+    if by_counter {
+        say("by the processor's counter (the program, and its threads and children that ended before it)\n")
+    } else {
+        say("by single steps (")
+        if count.started == 0 {
+            say("one thread")
+        } else {
+            sayNumber(count.program)
+            say(" in the program's first thread, ")
+            sayNumber(count.others)
+            say(" in the ")
+            sayNumber(count.started)
+            say(" threads and processes it started")
+        }
+        say(")\n")
+    }
+    if count.status != 0 {
+        say("mlx-profile: the program ended with status ")
+        sayNumber(count.status)
+        say("\n")
+    }
+    return @intCast(u8, count.status & 255)
+}
+
 fn usage() -> void {
     sayError("usage: mlx-profile [-o DIRECTORY] [--every MILLISECONDS] [--after MILLISECONDS] [--wall] [--thread NAME] PROGRAM [ARGUMENT...]\n")
+    sayError("       mlx-profile --count [--fixed-addresses] PROGRAM [ARGUMENT...]\n")
 }
 
 pub fn main(arguments: [][*]const u8) -> u8 {
@@ -1005,9 +1227,17 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     var thread_name: []const u8 = ""
     var directory: [*]const u8 = undefined
     var has_directory = false
+    var count_only = false
+    var fixed_addresses = false
     while first < arguments.length {
         const argument = std.text.cString(arguments[first])
-        if same(argument, "-o") && first + 1 < arguments.length {
+        if same(argument, "--count") {
+            count_only = true
+            first += 1
+        } else if same(argument, "--fixed-addresses") {
+            fixed_addresses = true
+            first += 1
+        } else if same(argument, "-o") && first + 1 < arguments.length {
             directory = arguments[first + 1]
             has_directory = true
             first += 2
@@ -1037,6 +1267,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         usage()
         return 2
     }
+    if count_only { return countInstructions(arguments, first, environment, fixed_addresses) }
     const profiler_memory = allocate(@sizeOf(Profiler))
     if profiler_memory == 0 { return 1 }
     const profiler: *Profiler = unsafe { @ptrFromInt(*Profiler, profiler_memory) }
