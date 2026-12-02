@@ -523,13 +523,26 @@ branch).
 
 What has to be known uses all of that: an array's length, a builtin's
 type argument, a comptime parameter's argument, a generic type's
-argument, a condition marked `comptime`. The two places that only *may*
-decide something at compile time leave what is known through a plain
-local alone, as before it was known (`LirBuilder.plainLocalReads` is
-compared around the question): an unmarked `if` (`const bits =
-@bitSizeOf(T)` and `if bits >= 64` stays a test, sema reads both its
-branches), and the argument of a run-time parameter of a generic function
-(its value is no part of what tells two instances apart).
+argument, a condition marked `comptime`. A condition that is known
+decides what is generated, marked or not, whatever makes it known (spec
+`comptime.xml`, Pruning): an `if` generates the branch it takes
+(`const bits = @bitSizeOf(T)` and `if bits >= 64 { return ... }` leave
+nothing after it for a 64-bit T), a `match` the arm its subject selects
+(`knownMatchArm`: integers, ranges, an enum's or error set's members,
+bools; a pattern not known keeps the run-time test), `&&` and `||` whose
+left side decides do not reach their right side (`decidesLogical`, and
+the evaluators of both phases stop there too), and a `while` whose
+condition is false or a `for` over a range known to be empty has no body.
+What is not generated is not checked either, so the checks of generated
+code below never reach a branch, an arm or a body the condition removes.
+(Until the third round of checks an unmarked `if` over a plain local
+stayed a run-time test, and matches and loops were not decided at all: a
+cast known out of range, a field the type lacks or a @compileError there
+refused valid programs.) The one place that only *may* use what is known
+leaves what is known through a plain local alone (`LirBuilder.
+plainLocalReads` is compared around the question): the argument of a
+run-time parameter of a generic function (its value is no part of what
+tells two instances apart).
 
 Nothing that could not be worked out goes on as a default. An array
 length that is not an integer known at compile time, a local's written
@@ -557,10 +570,13 @@ bits are no value but a reason (`value.Reason`), which sema says
 `Failure.comptime_fault` where a value has to be known. A `const` local of
 the lowering whose value is such a fault keeps it (`Binding.constantTag`
 `CONSTANT_FAULT`): it is said where the constant has to be known, and
-elsewhere its initializer is generated as written (the code after `if bits
->= 64 { return ... }` of a generic body is generated for a 64-bit T too,
-and never run). A bool known through a plain local is read as one
-(`constantKnown`), so an unmarked `if` on it stays a test.
+elsewhere its initializer is generated as written. A `const` bool whose
+initializer is known (`const has = @hasField(T, "x")`, `const all = ~N ==
+254`) is a plain local's value (`constantKnown`) unless it is made of
+literals, the type predicates and comptime parameters alone, which sema
+knows too and the lowering holds as a comptime parameter's
+(`comptimeTag`); an error set's value held by a `const` is kept as an
+enum's is.
 
 Where each name is looked up: a `defer`'s body is lowered with the
 bindings in scope where it was written (`Cleanup.bindingCount`;
@@ -650,15 +666,16 @@ its own):
   ... }` and `if comptime i == 1` in one are refused (`MLX-E5001`), while
   spec `comptime.xml`, InlineFor, has each iteration instantiated on its
   own.
-- An unmarked `if` over a constant known only through a plain local of
-  the function (`const M: usize = N; if M == 0 { return 0 }`) stays a
-  run-time test, which keeps the code of such functions what it was
-  (`plainLocalReads`). Spec `comptime.xml`, Pruning, has every
-  comptime-known condition decided; deciding these too would end a
-  comptime recursion written that way (`count(M - 1)` is instantiated for
-  M = 0 now, and refused: `0 - 1` is no usize) at the cost of changing the
-  code of many functions. Which of the two the language wants is the
-  owner's decision.
+- In a plain function sema reads every arm of a `match` and the body of
+  a `while` whatever their subject or condition: a `@compileError` arm of
+  a match over a constant is "return value does not match function type"
+  (MLX-E4001: a noreturn arm does not fit the match's type), and one in
+  the body of `while K > 5` with K 3 is MLX-E5003, while the lowering
+  decides both and a generic body accepts them (spec `comptime.xml`,
+  ComptimeCondition). Both compilers, before and after the fix. (An `if`
+  is settled: sema reads both branches of one whose condition it knows,
+  and a @compileError in the branch not selected is not reached,
+  `unselected_depth`.)
 - A comptime_int is held from -2^63 to 2^64 - 1: one outside (`(1 << K)
   >> 66` with K 64, valid with arbitrary precision) is refused with
   `MLX-E4001` "this integer is outside what the compiler holds at compile

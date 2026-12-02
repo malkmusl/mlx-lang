@@ -358,12 +358,12 @@ pub const LirBuilder = struct {
     // function so far: a `const` local's integer (Binding.constantKnown),
     // a member of a module a local is bound to. What has to be known at
     // compile time uses that knowledge (an array's length, a builtin's
-    // argument, a comptime parameter's argument, a condition marked
-    // `comptime`); the two places that only may decide something at
-    // compile time (an unmarked `if`, the argument of a run-time
-    // parameter of a generic function) compare the count around their
-    // question and leave what is known through such a local alone, as
-    // before it was known.
+    // argument, a comptime parameter's argument, a condition, marked or
+    // not, a match's subject); the argument of a run-time parameter of a
+    // generic function compares the count around its question and leaves
+    // what is known through such a local alone (it is no part of what
+    // tells two instances apart), and a `const` bool known through one is
+    // held as a plain local's value, not as a comptime parameter's.
     plainLocalReads: usize
     inlinedCallCount: usize
     // `x == A || x == B || ...` chains tested as one bit mask.
@@ -3311,8 +3311,11 @@ fn valueType(builder: *LirBuilder, value: usize) -> usize {
 }
 
 fn lowerBoolLiteral(builder: *LirBuilder, main_token: usize) -> usize {
-    const kind = tokenKind(builder, main_token)
-    const val: usize = if kind == lexer.Kind.keyword_true { 1 } else { 0 }
+    return lowerBoolConstant(builder, tokenKind(builder, main_token) == lexer.Kind.keyword_true)
+}
+
+fn lowerBoolConstant(builder: *LirBuilder, value: bool) -> usize {
+    const val: usize = if value { 1 } else { 0 }
     return lir.addInst(builder.*.lir, lir.constI(lir.NONE, val))
 }
 
@@ -4091,6 +4094,10 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
     if node.tag == ast.Tag.binary_expression {
         const left = lowerComptimeValue(builder, node.lhs)
         if !comptime_module.isValid(left) { return left }
+        // `&&` and `||` whose left side decides are that side: the right
+        // one is not evaluated (spec types.xml, ShortCircuit), so `N < 256
+        // && @intCast(u8, N) > 3` is false for an N of 300, no fault.
+        if decidesLogical(builder, node.mainToken, left) { return left }
         const right = lowerComptimeValue(builder, node.rhs)
         if !comptime_module.isValid(right) { return right }
         return comptime_module.binary(builder.*.typeStore, tokenKind(builder, node.mainToken), left, right)
@@ -4476,15 +4483,16 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
     // An `@intCast` whose operand is known at compile time and does not
     // fit its type is a compile error (MLX-E4002, spec operators.xml
     // ComptimeAndSafety: a statically known violation), in a `var`'s
-    // initializer and a return too: it kept the low bits. (In a generic
-    // body, one known only through a plain local is left to run time, as
-    // a constant's fault is: the code after `if bits >= 64 { return ... }`
-    // is generated for a 64-bit T too, and never run there. Sema reads
-    // every branch of the bodies it reads, and so does this.)
+    // initializer and a return too: it kept the low bits. It is said where
+    // the code is generated: a branch, an arm or a loop body a condition
+    // known at compile time removes is not (lowerIf, lowerMatch,
+    // lowerWhile, lowerFor; the code after `if bits >= 64 { return ... }`
+    // is not generated for a 64-bit T). (A generic body's cast known only
+    // through a plain local was left to run time while an unmarked `if`
+    // over one stayed a run-time test.)
     if kind == builtins.Kind.intCast && node.rhs == 2 {
-        const plain_reads = builder.*.plainLocalReads
         const known = lowerComptimeValue(builder, node_index)
-        if known.kind == comptime_value.Kind.invalid && known.reason == comptime_value.Reason.cast_range && (!isUncheckedBody(builder) || builder.*.plainLocalReads == plain_reads) {
+        if known.kind == comptime_value.Kind.invalid && known.reason == comptime_value.Reason.cast_range {
             recordFailureWith(builder, firstTokenOf(builder, ast_store.Store.get(getNodes(builder), node.lhs).next), Failure.comptime_fault, known)
             return lir.NONE
         }
@@ -6322,6 +6330,16 @@ fn lowerBranch(builder: *LirBuilder, node_index: usize, true_block: usize, false
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag == ast.Tag.binary_expression {
         const kind = tokenKind(builder, node.mainToken)
+        // A left side known at compile time that decides: the right side
+        // is never evaluated, so it is not generated (spec types.xml,
+        // ShortCircuit).
+        if kind == lexer.Kind.ampersand_ampersand || kind == lexer.Kind.pipe_pipe {
+            const known_left = lowerComptimeValue(builder, node.lhs)
+            if decidesLogical(builder, node.mainToken, known_left) {
+                lir.addInst(builder.*.lir, lir.branch(if known_left.integer != 0 { true_block } else { false_block }))
+                return
+            }
+        }
         if kind == lexer.Kind.ampersand_ampersand || kind == lexer.Kind.pipe_pipe {
             if kind == lexer.Kind.pipe_pipe {
                 const membership = lowerMembership(builder, node_index)
@@ -6348,6 +6366,16 @@ fn lowerBranch(builder: *LirBuilder, node_index: usize, true_block: usize, false
     }
     const value = lowerNode(builder, node_index)
     lir.addInst(builder.*.lir, lir.condBranch(value, true_block, false_block))
+}
+
+// Whether `left`, the value of the left side of the `&&` or `||` at
+// `operator_token`, decides the whole: false for `&&`, true for `||`.
+fn decidesLogical(builder: *LirBuilder, operator_token: usize, left: comptime_value.Value) -> bool {
+    if left.kind != comptime_value.Kind.boolean { return false }
+    const kind = tokenKind(builder, operator_token)
+    if kind == lexer.Kind.ampersand_ampersand { return left.integer == 0 }
+    if kind == lexer.Kind.pipe_pipe { return left.integer != 0 }
+    return false
 }
 
 fn lowerLogical(builder: *LirBuilder, lhs_node: usize, rhs_node: usize, is_and: bool) -> usize {
@@ -6633,6 +6661,12 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
         lir.addInst(builder.*.lir, store)
         if kind == lexer.Kind.equal { setBindingDropFlag(builder, n.lhs, 1) }
         return result
+    }
+    // (A left side known at compile time that decides is the value: the
+    // right side is never evaluated, and not generated.)
+    if kind == lexer.Kind.ampersand_ampersand || kind == lexer.Kind.pipe_pipe {
+        const known_left = lowerComptimeValue(builder, n.lhs)
+        if decidesLogical(builder, n.mainToken, known_left) { return lowerBoolConstant(builder, known_left.integer != 0) }
     }
     if kind == lexer.Kind.ampersand_ampersand { return lowerLogical(builder, n.lhs, n.rhs, true) }
     if kind == lexer.Kind.pipe_pipe {
@@ -7076,17 +7110,17 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const n = ast_store.Store.get(nodes, node_index)
 
-    const plain_reads = builder.*.plainLocalReads
-    var condition_value = lowerComptimeValue(builder, n.lhs)
-    // A condition that is known through a plain local (a `const` local's
-    // integer: `const bits = @bitSizeOf(T)` and `if bits >= 64`; a member
-    // of a module a local is bound to) is decided here where it is marked
-    // `comptime`, as sema decides it and reads one branch. Unmarked it
-    // stays the test it always was: sema reads both branches of an
-    // integer comparison, and the code of every function with such a
-    // test is what it was.
+    // A condition known at compile time is decided here, marked or not
+    // (spec comptime.xml, Pruning), whatever makes it known: a comptime
+    // parameter, a module's constant, and a `const` local of the function
+    // (`const bits = @bitSizeOf(T)` and `if bits >= 64`; a member of a
+    // module a local is bound to). Only the branch it takes is generated,
+    // and so only that one is checked in a body sema did not read: a cast,
+    // a field or a @compileError in the other is not reached. (An unmarked
+    // condition over a plain local stayed a run-time test before, and the
+    // checks of the generated code refused what that branch removes.)
+    const condition_value = lowerComptimeValue(builder, n.lhs)
     const marked = isComptimeMarked(builder, n.lhs)
-    if condition_value.kind == comptime_value.Kind.boolean && builder.*.plainLocalReads != plain_reads && !marked { condition_value = comptime_value.invalid() }
     // A marked condition must be known (spec comptime.xml,
     // ComptimeCondition): one that is not, or is wrong (an overflow), is
     // no run-time test. (An unmarked one that cannot be worked out here
@@ -7248,9 +7282,67 @@ fn lowerMatchCondition(builder: *LirBuilder, subject: usize, subject_type_id: us
     return lir.addInst(builder.*.lir, comparison)
 }
 
+// The arm a match whose subject is known at compile time takes, when the
+// patterns up to it are known too (an integer, a range, an enum's or
+// error set's member, a bool): (true, that arm's value node). (false, _)
+// when something in the way is not known; then the match is the test it
+// is written as.
+fn knownMatchArm(builder: *LirBuilder, node: ast.Node) -> (bool, usize) {
+    const nodes = getNodes(builder)
+    const subject = lowerComptimeValue(builder, node.lhs)
+    if subject.kind != comptime_value.Kind.integer && subject.kind != comptime_value.Kind.boolean { return -> (false, ast.NONE) }
+    var subject_type_id = expressionType(builder, node.lhs)
+    if subject_type_id == 0 { subject_type_id = subject.typeId }
+    var arm_index = node.rhs
+    var arm_count: usize = 0
+    while arm_index != ast.NONE && arm_count < node.extra {
+        const arm = ast_store.Store.get(nodes, arm_index)
+        if arm.lhs == ast.NONE { return -> (true, arm.rhs) }
+        const pattern = ast_store.Store.get(nodes, arm.lhs)
+        var taken = comptime_value.invalid()
+        if pattern.tag == ast.Tag.range_expression {
+            const low = lowerComptimeValue(builder, pattern.lhs)
+            const high = lowerComptimeValue(builder, pattern.rhs)
+            if !comptime_module.isValid(low) || !comptime_module.isValid(high) { return -> (false, ast.NONE) }
+            const above = comptime_module.binary(builder.*.typeStore, lexer.Kind.greater_equal, subject, low)
+            const below = comptime_module.binary(builder.*.typeStore, lexer.Kind.less, subject, high)
+            if above.kind != comptime_value.Kind.boolean || below.kind != comptime_value.Kind.boolean { return -> (false, ast.NONE) }
+            taken = comptime_value.boolean(above.integer != 0 && below.integer != 0)
+        } else if pattern.tag == ast.Tag.field_expression && pattern.lhs == ast.NONE {
+            // `.member` of the subject's enum or error set.
+            if subject_type_id == 0 || subject_type_id == comptime_value.WIDE { return -> (false, ast.NONE) }
+            const subject_kind = types_store.Store.get(builder.*.typeStore, subject_type_id).*.kind
+            if subject_kind != types_store.Kind.enum_type && subject_kind != types_store.Kind.error_set { return -> (false, ast.NONE) }
+            const member = comptime_module.typeMember(builder.*.typeStore, builder.*.symbolStore, subject_type_id, tokenPointer(builder, pattern.mainToken), tokenLength(builder, pattern.mainToken))
+            if !comptime_module.isValid(member) { return -> (false, ast.NONE) }
+            taken = comptime_module.binary(builder.*.typeStore, lexer.Kind.equal_equal, subject, member)
+        } else {
+            const value = lowerComptimeValue(builder, arm.lhs)
+            if !comptime_module.isValid(value) { return -> (false, ast.NONE) }
+            taken = comptime_module.binary(builder.*.typeStore, lexer.Kind.equal_equal, subject, value)
+        }
+        if taken.kind != comptime_value.Kind.boolean { return -> (false, ast.NONE) }
+        if taken.integer != 0 { return -> (true, arm.rhs) }
+        arm_index = arm.next
+        arm_count += 1
+    }
+    return -> (false, ast.NONE)
+}
+
 fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
+    // A subject known at compile time takes one arm, decided here as an
+    // `if` is (spec comptime.xml, Pruning): only that arm is generated,
+    // and checked, so a cast, a field or a @compileError of an arm not
+    // taken is not reached (`match @sizeOf(T) { 1 => ..., else => ... }`).
+    const decided = knownMatchArm(builder, node)
+    if decided.0 {
+        const chosen = lowerNode(builder, decided.1)
+        const chosen_type_id = expressionType(builder, node_index)
+        if isTaggedOptional(builder, chosen_type_id) || isOptionalSlice(builder, chosen_type_id) { return widenToType(builder, chosen, chosen_type_id) }
+        return chosen
+    }
     var subject = lowerNode(builder, node.lhs)
     if subject == lir.NONE { return lir.NONE }
     const subject_type_id = expressionType(builder, node.lhs)
@@ -7386,6 +7478,21 @@ fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
     const nodes = getNodes(builder)
     const n = ast_store.Store.get(nodes, node_index)
 
+    // A loop whose condition is false at compile time is never entered:
+    // its body is not generated, as a branch not taken is not (spec
+    // comptime.xml, Pruning, InlineWhile), and so not checked.
+    const known = lowerComptimeValue(builder, n.lhs)
+    if known.kind == comptime_value.Kind.boolean && known.integer == 0 {
+        const never_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
+        var never_store = lir.initInst(lir.Opcode.store, lir.NONE)
+        never_store.arg0 = never_address
+        never_store.arg1 = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
+        lir.addInst(builder.*.lir, never_store)
+        var never_load = lir.initInst(lir.Opcode.load, expressionType(builder, node_index))
+        never_load.arg0 = never_address
+        return lir.addInst(builder.*.lir, never_load)
+    }
+
     const header_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     const body_block = builder.*.blockCounter
@@ -7431,6 +7538,15 @@ fn lowerFor(builder: *LirBuilder, node_index: usize) -> usize {
     const n = ast_store.Store.get(nodes, node_index)
     const iterable = ast_store.Store.get(nodes, n.lhs)
     if iterable.tag != ast.Tag.range_expression { return lowerIterableFor(builder, node_index) }
+    // A range known at compile time to be empty (`0..N` with N 0) has no
+    // iteration: the body is not generated (spec comptime.xml, InlineFor:
+    // no iteration, no instance), and so not checked.
+    const known_start = lowerComptimeValue(builder, iterable.lhs)
+    const known_end = lowerComptimeValue(builder, iterable.rhs)
+    if comptime_module.isInteger(builder.*.typeStore, known_start) && comptime_module.isInteger(builder.*.typeStore, known_end) {
+        const enters = comptime_module.binary(builder.*.typeStore, lexer.Kind.less, known_start, known_end)
+        if enters.kind == comptime_value.Kind.boolean && enters.integer == 0 { return lir.NONE }
+    }
 
     const bindings_length = builder.*.bindings.*.length
     const binding_components_length = builder.*.bindingComponents.*.length
@@ -7828,8 +7944,10 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     // the local's symbol the value): an array's length, a builtin's
     // argument and a condition may name it. Worked out before the name is
     // bound, as sema does: the initializer may name what the local hides.
-    // (An enum's constant too: `const MODE = Mode.fast` and `if comptime
-    // MODE == Mode.fast` take one branch here as in sema.) Its value is
+    // (An enum's or an error set's constant too: `const MODE = Mode.fast`
+    // and `if comptime MODE == Mode.fast` take one branch here as in sema;
+    // an error set's value is no integer since the second round, and was
+    // no longer kept.) Its value is
     // the one its type holds. One that does not fit, or is wrong itself,
     // is kept as that fault: where the constant has to be known (a length,
     // a marked condition) the fault is said; elsewhere the initializer
@@ -7840,7 +7958,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     var constant_value = comptime_value.invalid()
     if n.tag == ast.Tag.constant_declaration {
         const local_kind = types_store.Store.get(builder.*.typeStore, local_type).*.kind
-        if local_kind == types_store.Kind.integer || local_kind == types_store.Kind.comptime_int_type || local_kind == types_store.Kind.enum_type {
+        if local_kind == types_store.Kind.integer || local_kind == types_store.Kind.comptime_int_type || local_kind == types_store.Kind.enum_type || local_kind == types_store.Kind.error_set {
             const known = comptime_module.coerce(builder.*.typeStore, lowerComptimeValue(builder, n.rhs), local_type)
             if known.kind == comptime_value.Kind.integer || comptime_module.isError(known) {
                 constant_known = true
@@ -7848,6 +7966,15 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
             }
             constant_wide = known.kind == comptime_value.Kind.invalid && known.reason == comptime_value.Reason.wide
         }
+    }
+    // A `const` bool whose initializer is known at compile time, worked
+    // out here before the name is bound, as an integer's is.
+    var bool_known = comptime_value.invalid()
+    var bool_plain = false
+    if n.tag == ast.Tag.constant_declaration && types_store.Store.get(builder.*.typeStore, local_type).*.kind == types_store.Kind.bool_type {
+        const plain_reads = builder.*.plainLocalReads
+        bool_known = lowerComptimeValue(builder, n.rhs)
+        bool_plain = builder.*.plainLocalReads != plain_reads || !isLocalComptimeExpression(builder, n.rhs)
     }
     var init_val = widenToType(builder, narrowFloat(builder, lowerBindingInitializer(builder, n.rhs, local_type), local_type), local_type)
     // A `const` of aggregate type is a value too: a copy in the frame, so
@@ -7901,23 +8028,21 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     }
     // A `const` bool made of literals, of such constants and of the type
     // predicates (`const boxed = @isInteger(T)`) is known at compile time
-    // here as sema knows it: an `if` on it takes one branch in both.
-    // One known through a plain local (`const all = ~N == 254` with N a
-    // `const` local) is read as that local is (plainLocalReads): an
-    // unmarked `if` on it stays the test it was.
-    if n.tag == ast.Tag.constant_declaration && component_count == 1 && types_store.Store.get(builder.*.typeStore, local_type).*.kind == types_store.Kind.bool_type && isLocalComptimeExpression(builder, n.rhs) {
-        const plain_reads = builder.*.plainLocalReads
-        const known = lowerComptimeValue(builder, n.rhs)
-        if known.kind == comptime_value.Kind.boolean {
-            const record = findBindingRecord(builder, name_ptr, name_len)
-            if builder.*.plainLocalReads != plain_reads {
-                record.*.constantKnown = true
-                record.*.constantTag = @intCast(u8, @intFromEnum(known.kind))
-                record.*.constantInteger = known.integer
-            } else {
-                record.*.comptimeTag = @intCast(u8, @intFromEnum(known.kind))
-                record.*.comptimeInteger = known.integer
-            }
+    // here as sema knows it, as a comptime parameter is. One known
+    // otherwise (through a plain local, `const all = ~N == 254` with N a
+    // `const` local; by a reflection builtin, `const has = @hasField(T,
+    // "x")`) is a plain local's value (constantKnown): it decides an `if`
+    // as well (spec comptime.xml, LocalConstants, Pruning), and is no part
+    // of what tells a generic function's instances apart.
+    if component_count == 1 && bool_known.kind == comptime_value.Kind.boolean {
+        const record = findBindingRecord(builder, name_ptr, name_len)
+        if bool_plain {
+            record.*.constantKnown = true
+            record.*.constantTag = @intCast(u8, @intFromEnum(bool_known.kind))
+            record.*.constantInteger = bool_known.integer
+        } else {
+            record.*.comptimeTag = @intCast(u8, @intFromEnum(bool_known.kind))
+            record.*.comptimeInteger = bool_known.integer
         }
     }
     if component_count > 0 { appendAutoDrop(builder, node_index, bindingComponentAt(builder, components_start), local_type) }

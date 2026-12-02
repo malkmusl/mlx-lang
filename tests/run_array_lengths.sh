@@ -25,6 +25,11 @@
 # written with @fieldType and @Vector, sizes of types named by paths,
 # lengths of arrays and strings, @offsetOf and @field by a constant's
 # name).
+# tests/532_comptime_pruning_runtime.mlx runs what a condition known at
+# compile time removes and the checks of generated code refused (an arm of
+# a match not taken, a branch of an `if` over a function's constant, the
+# right side of `&&` and `||`, a loop never entered, a @compileError in a
+# plain function's branch not selected).
 # tests/530_comptime_values_runtime.mlx runs what is worked out at compile
 # time where the code is generated as the program has it: integers at
 # their type's width, a defer's and a generic signature's own scope,
@@ -72,6 +77,7 @@ run 426_aggregate_constant_lengths_runtime "a struct's own constants as its fiel
 run 529_array_length_local_constant_runtime "a function's own constants as lengths, wherever a length is written"
 run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
 run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
+run 532_comptime_pruning_runtime "what a condition known at compile time removes is not generated: arms of a match, branches of an if over a function's constant, the right side of && and ||, loops never entered"
 
 expect() {
     local fixture=$1 message=$2
@@ -209,6 +215,17 @@ expect generic_dead_code '`n` is a parameter or a capture: its value is not know
 expect wide_length "$unknown"
 expect wide_length '`C` is wider than the compiler works out at compile time'
 expect generic_alignment 'MLX-E7002: the alignment of a pointer is a power of two'
+
+# The third round (tests/532 holds what is valid): a condition known at
+# compile time keeps what it selects, and that is generated and checked:
+# the arm a match takes, the branch a function's constant takes, the
+# right side of `&&` that the left does not decide, a loop entered, and in
+# a plain function the branch selected (sema reads both).
+expect pruned_arm_taken 'pruned_arm_taken.mlx:5:15: error: MLX-E5003: the arm taken'
+expect pruned_local_taken 'pruned_local_taken.mlx:5:39: error: MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
+expect pruned_logical_reached 'pruned_logical_reached.mlx:4:33: error: MLX-E4002'
+expect pruned_loop_entered 'pruned_loop_entered.mlx:4:29: error: MLX-E5003: an iteration'
+expect pruned_plain_selected 'pruned_plain_selected.mlx:5:53: error: MLX-E5003: large K'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array
