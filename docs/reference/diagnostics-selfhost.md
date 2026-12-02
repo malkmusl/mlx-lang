@@ -253,8 +253,48 @@ refused, and `tests/run_array_lengths.sh` expects each program's message:
 | `nested.mlx`, `pointer.mlx`, `struct_field.mlx`, `alias.mlx`, `size_of.mlx`, `literal.mlx` | the inner length of `[3][count]u8`, `*[count]u8`, a field of a struct declared in the function, `const Row = [count]u8`, `@sizeOf([count]u8)`, `[count]u8{ 1, 2 }` | `MLX-E5001` |
 | `hidden_constant.mlx` | a `var` of the function that hides the module's constant of that name | `MLX-E5001`, "`COUNT` is a `var`" (the code generator used to take the module's 4) |
 | `generic_body.mlx`, `generic_local.mlx` | a run-time parameter, and a constant made of it, in a generic function's body | `MLX-E5001`, said where the code is generated: sema does not read a generic function's body |
-| `negative.mlx` | `SMALL - LARGE` | `MLX-E4001`, "the length of an array cannot be negative" |
-| `literal_count.mlx` | `[COUNT]u8{ 1, 2 }` with `COUNT` 3 | `MLX-E4001`, "an array literal has as many elements as its type says" |
+| `negative.mlx` | `SMALL - LARGE` of two comptime_ints | `MLX-E4001`, "the length of an array cannot be negative" |
+| `literal_count.mlx` | `[COUNT]u8{ 1, 2 }` with `COUNT` 3 | `MLX-E4001`, "`[3]u8` takes 3 elements, 2 given" (as a literal given to a declared array is said, once) |
+| `unknown_name.mlx` | a name nothing declares | `MLX-E3001` "unknown name", not `MLX-E5001` |
+| `float_length.mlx` | `const HALF = 2.5` | `MLX-E5001`, "`HALF` is a float: the length of an array is an integer" |
+| `generic_expression.mlx`, `generic_literal_length.mlx`, `generic_local_struct.mlx` | a run-time parameter in a length, an array literal's length and a field of a struct declared in a generic body | `MLX-E5001` at the start of the length, with the help line sema gives (the code generator says it there too), and the file's name |
+| `generic_negative.mlx`, `generic_literal_count.mlx`, `generic_hidden_type.mlx` | what only the code generator reads in a generic body: a negative length, a literal's count, a `var` named like the module's type used as a type | `MLX-E4001` |
+| `generic_depth.mlx` | a comptime recursion that never ends | `MLX-E5002`, "instances of generic functions nest more than 1000 deep here" (the compiler ran on) |
+
+### Values worked out at compile time that are wrong
+
+An integer known at compile time keeps its integer type and is exact
+(`spec/00-language/comptime.xml`, Integers; `sema/comptime/evaluate.mlx`):
+`~N` of a u8 1 is 254, and a u64 of 2^64 - 1 is greater than 5. The
+evaluator used to work on isize alone: it decided such conditions the
+other way, wrapped a product of 2^64 to an array of length 0, called a
+usize 1 << 63 negative, and crashed the compiler on a shift count of 64
+and on the smallest isize divided by -1. A value that is wrong now has a
+reason (`value.Reason`), and `sema/comptime_faults.mlx` says it where the
+value has to be known (a length, a marked condition, a comptime argument)
+and at a constant whose initializer it is; the code generator says the
+same words for a generic body. Where a value need not be known (an
+unmarked `if`), the expression stays the run-time code it is written as.
+
+| Program | The value | Message |
+| --- | --- | --- |
+| `overflow.mlx`, `module_product.mlx` | `SMALL - LARGE` of usize constants; a module's `WIDE * WIDE` | `MLX-E4001`, "the value of this expression does not fit in `usize` (0 to 18446744073709551615)" |
+| `typed_constant.mlx` | `const COUNT: u8 = BASE + 100` with `BASE` a u8 200 | `MLX-E4001`, "... does not fit in `u8` (0 to 255)" (it was 300 as a length and 44 at run time) |
+| `division.mlx` | `13 / ZERO` | `MLX-E4001`, "this divides by zero at compile time" |
+| `generic_shift.mlx`, `generic_division.mlx` | `16 >> K` with `K` -1; the smallest isize divided by -1 | `MLX-E4012`, "the shift count is negative or not below the width of the shifted type"; `MLX-E4001` (both crashed the compiler) |
+| `too_large.mlx`, `too_large_literal.mlx` | 2^62 elements of u64 | `MLX-E4001`, "an array this long does not fit in memory (its size is 2^60 bytes or more)" (its size was 0) |
+
+### What else has to be known at compile time
+
+| Program | Message |
+| --- | --- |
+| `generic_comptime_argument.mlx` (a comptime parameter given a `var`) | `MLX-E5001`, "the argument of a comptime parameter must be known at compile time", at the argument, with "`count` is a `var`" (it was an unresolved backend symbol, or a length of the callee) |
+| `generic_marked_condition.mlx` (`if comptime n > 2` over a run-time parameter, in a generic body) | `MLX-E5001`, "the condition marked `comptime` is not known at compile time" (it was a run-time test) |
+| `reflection_name.mlx` (`@hasField(Point, name)`, `name` a parameter) | `MLX-E5001`, "the name a reflection builtin takes must be known at compile time" (it was false) |
+| `generic_type_argument.mlx`, `type_argument_variable.mlx` (`Ring(T, count)`) | `MLX-E5001`, "an argument of a generic type is a type, or an integer or bool known at compile time", said once |
+| `alignment_variable.mlx`, `alignment_odd.mlx` (`*align(a) u64`, `*align(3) u64`) | `MLX-E5001`, "the alignment of a pointer must be a compile-time-known integer"; `MLX-E7002`, "the alignment of a pointer is a power of two" (both were dropped by the parser) |
+| `array_sentinel.mlx` (`[4:9]u8`) | `MLX-E4001`, "an array type has no sentinel" (it was a `[4]u8`) |
+| `inferred_slice.mlx`, `inferred_element.mlx`, `inferred_module.mlx`, `generic_inferred.mlx` (`[_]u8` given a slice, a `[2]u16`, at module level; `[_]T = undefined` in a generic body) | `MLX-E4001`, "`[_]u8` takes the length of an array of `u8`, and this is `[]u8`" (the binding was the slice, or one word) |
 
 The same rule holds for any written type of a local that does not resolve,
 whatever the reason: the initializer's type is not taken in its place

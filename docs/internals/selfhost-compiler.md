@@ -544,6 +544,77 @@ lowering's failures are met in generic functions' bodies.
 `tests/support/array_lengths_invalid` (`tests/run_array_lengths.sh`) hold
 both sides.
 
+The values themselves are exact and typed (`sema/comptime/evaluate.mlx`):
+a `comptime.Value` integer carries its integer type in `typeId` (0 for a
+comptime_int, `value.WIDE` for a comptime_int of 2^63 or more, which
+`integer` holds as its bits, as a symbol does with
+`FLAG_COMPTIME_WIDE`), so `~N`, the shifts and `+% -% *%` work at the
+type's width and the comparisons by value. The arithmetic is done on a
+sign and a 64-bit magnitude; a result outside its type's range, a
+division by zero, a shift count out of range and a left shift that loses
+bits are no value but a reason (`value.Reason`), which sema says
+(`sema/comptime_faults.mlx`) and the lowering records as
+`Failure.comptime_fault` where a value has to be known. A `const` local of
+the lowering whose value is such a fault keeps it (`Binding.constantTag`
+`CONSTANT_FAULT`): it is said where the constant has to be known, and
+elsewhere its initializer is generated as written (the code after `if bits
+>= 64 { return ... }` of a generic body is generated for a 64-bit T too,
+and never run). A bool known through a plain local is read as one
+(`constantKnown`), so an unmarked `if` on it stays a test.
+
+Where each name is looked up: a `defer`'s body is lowered with the
+bindings in scope where it was written (`Cleanup.bindingCount`;
+`emitDefersTo` lowers it over a copy of those), a generic function's
+signature with the caller's bindings out of sight (`bindingFloor`, as an
+inline expansion has it), a global's initializer with no bindings, no
+instance scope and no owner. A struct, union or enum declared in a generic
+function's body is resolved by sema's resolver in a scope made of the
+function's bindings (`resolveBodyAggregate`), with an instance salt, so
+each instance has its own aggregate. A method called on a value gives
+its receiver for `self` (`ensureGenericInstance` pairs the call's
+arguments after it), and a comptime parameter's argument that is not
+known is `Failure.comptime_argument_unknown` at the argument. What
+follows a `return`, `break` or `continue` in a block is not generated
+(`lastIsTerminator`), so a comptime recursion ends at its base case, and
+instances nest at most `GENERIC_DEPTH_LIMIT` (1000) deep. A lowering
+failure that names a binding with no compile-time value gives the driver
+that name and what it is (`Binding.declarationKind`, `firstHelp`) for the
+help line sema would give.
+
+Open points of this part (found while checking it; each is a change of
+its own):
+
+- The methods of a struct declared in a function are not generated:
+  calling one at `-O0` and `-O1` ends as `unresolved backend symbol:
+  .m0.t7.size` (`MLX-E3004`); at `-O2` and `-O3` a call that is inlined
+  works, and there its body reads the module's names, not the enclosing
+  function's (a `[ROOM]u8` of the module's ROOM). Sema does not check such
+  a method's body either (`const x: bool = 3` in one is not reported).
+  The same with both compilers before and after the array-length fix.
+- A frame larger than the stack can hold compiles: `var a: [1 << 40]u8`
+  in a function (a module's constant or a local one) ends with SIGILL and
+  no crash report when the function is entered. A compile-time limit on a
+  frame, or a stack probe that reports, is needed.
+- `inline for` is lowered and checked like a run-time `for`: its capture
+  is no compile-time value, so `inline for i in 0..3 { var a: [i + 1]u8
+  ... }` and `if comptime i == 1` in one are refused (`MLX-E5001`), while
+  spec `comptime.xml`, InlineFor, has each iteration instantiated on its
+  own.
+- An unmarked `if` over a constant known only through a plain local of
+  the function (`const M: usize = N; if M == 0 { return 0 }`) stays a
+  run-time test, which keeps the code of such functions what it was
+  (`plainLocalReads`). Spec `comptime.xml`, Pruning, has every
+  comptime-known condition decided; deciding these too would end a
+  comptime recursion written that way (`count(M - 1)` is instantiated for
+  M = 0 now, and refused: `0 - 1` is no usize) at the cost of changing the
+  code of many functions. Which of the two the language wants is the
+  owner's decision.
+- A comptime_int is held from -2^63 to 2^64 - 1: one outside (`(1 << K)
+  >> 66` with K 64, valid with arbitrary precision) is refused with
+  `MLX-E4001` "this integer is outside what the compiler holds at compile
+  time" instead of being worked out; types wider than 64 bits are
+  checked against that range too.
+
 Generic *types* (`fn Box(comptime T: type) -> type { return struct {...}
 }`, [docs/guide/08-comptime-and-generics.md](../guide/08-comptime-and-generics.md))
 are sema's: `declarations.instantiateType` makes one `types.Instance` per

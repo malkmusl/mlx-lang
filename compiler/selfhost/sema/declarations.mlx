@@ -16,6 +16,8 @@ const literal_fit = @import("./literal_fit.mlx")
 const mismatch = @import("./mismatch.mlx")
 const unknown_names = @import("./unknown_names.mlx")
 const array_lengths = @import("./array_lengths.mlx")
+const type_names = @import("./type_names.mlx")
+const comptime_faults = @import("./comptime_faults.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const Node = ast.Node
@@ -66,6 +68,39 @@ pub fn isInferredArray(source: []const u8, tokens: Buffer, nodes: *NodeStore, ty
     if type_node == ast.NONE { return false }
     const node = ast_store.Store.get(nodes, type_node)
     return node.tag == ast.Tag.array_type && node.lhs != ast.NONE && isDiscard(source, tokens, nodes, node.lhs)
+}
+
+// The type `[_]T` written at `type_node` stands for, given the
+// initializer at `initializer_node` of the type `initializer_type`: `[N]T`
+// with N the initializer's length, when the initializer is an array of T
+// (spec types.xml, Arrays: `[_]T` takes the length of the binding's
+// initializer). Anything else (a slice, a string, `undefined`, a scalar,
+// an array of another element type) is said at the initializer ("`[_]u8`
+// takes the length of an array of `u8`, and this is `[2]u16`") and gives
+// 0. (`[_]T` took the initializer's whole type: `var a: [_]u8 = s` with s
+// a slice was that slice, and a store into `a` went into what s held.)
+pub fn inferredArrayType(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, type_node: usize, initializer_node: usize, initializer_type: TypeId) -> TypeId {
+    const written = ast_store.Store.get(nodes, type_node)
+    const element = resolveType(source, path, tokens, nodes, types, symbols, scope, written.rhs)
+    if element == 0 { return 0 }
+    if initializer_type != 0 {
+        const given = types_module.get(types, initializer_type)
+        if given.*.kind == types_module.Kind.array && given.*.lhs == element { return initializer_type }
+    }
+    if initializer_node == ast.NONE || initializer_type == 0 { return 0 }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`[_]")
+    type_names.write(types, symbols, element, text, &length, 80)
+    literal_fit.put(text, &length, "` takes the length of an array of `")
+    type_names.write(types, symbols, element, text, &length, 160)
+    literal_fit.put(text, &length, "`, and this is `")
+    type_names.write(types, symbols, initializer_type, text, &length, 240)
+    literal_fit.put(text, &length, "`")
+    reportOwnership(source, path, tokens, ast_store.Store.get(nodes, initializer_node), diagnostic.Code.type_mismatch, bytes[0..length])
+    return 0
 }
 
 // Rust/Zig-style suggestion: names an unresolved identifier and, if a
@@ -323,13 +358,14 @@ fn analyzeAggregateConstants(source: []const u8, path: []const u8, tokens: Buffe
             }
             if declared_type == 0 { declared_type = inferred.0 }
             if mismatch.say(source, path, tokens, nodes, types, symbols, member.rhs, inferred.0, declared_type) { return false }
-            const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, aggregate_scope, member.rhs, 1000000)
+            const checked = comptime_faults.checkedConstant(source, path, tokens, nodes, types, member.rhs, comptime_module.evaluate(source, tokens, nodes, types, symbols, aggregate_scope, member.rhs, 1000000), declared_type)
+            if !checked.0 { return false }
+            const known = checked.1
             const symbol = symbols_module.symbolAt(symbols, found.1)
             symbol.*.typeId = declared_type
             symbol.*.valueTypeId = inferred.1
             if comptime_module.isValid(known) {
-                symbol.*.comptimeTag = @intCast(u8, @intFromEnum(known.kind))
-                symbol.*.comptimeInteger = known.integer
+                comptime_module.storeIn(symbol, known)
                 if known.kind == comptime_module.Kind.type_value && symbol.*.valueTypeId == 0 { symbol.*.valueTypeId = known.typeId }
             }
             symbol.*.state = symbols_module.State.initialized
@@ -364,12 +400,14 @@ fn evaluateEarlyConstants(source: []const u8, path: []const u8, tokens: Buffer, 
                     continue
                 }
                 const inferred = expression(source, path, tokens, nodes, types, symbols, aggregate_scope, member.rhs)
-                if inferred.0 != 0 {
+                // (One that does not fit its type is said by
+                // analyzeAggregateConstants.)
+                const fitted = comptime_module.coerce(types, known, if declared_type != 0 { declared_type } else { inferred.0 })
+                if inferred.0 != 0 && comptime_module.isValid(fitted) {
                     const symbol = symbols_module.symbolAt(symbols, found.1)
                     symbol.*.typeId = if declared_type != 0 { declared_type } else { inferred.0 }
                     symbol.*.valueTypeId = inferred.1
-                    symbol.*.comptimeTag = @intCast(u8, @intFromEnum(known.kind))
-                    symbol.*.comptimeInteger = known.integer
+                    comptime_module.storeIn(symbol, fitted)
                     symbol.*.state = symbols_module.State.initialized
                 }
             }
@@ -666,6 +704,9 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         if child_tag == ast.Tag.enum_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.enum_type, types_module.Copyability.explicit_nocopy) }
         if child_tag == ast.Tag.union_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.union_type, types_module.Copyability.explicit_nocopy) }
     }
+    // (A pointer's alignment and sentinel before the resolver that takes
+    // a pointer to a primitive by itself.)
+    if (node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type) && !array_lengths.qualifiersKnown(source, tokens, nodes, types, symbols, scope, node_index) { return 0 }
     const direct = types_module.resolve(source, tokens, nodes, types, node_index)
     if direct != 0 { return direct }
     if node.tag == ast.Tag.field_expression {
@@ -701,6 +742,10 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     if node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type {
         const child = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs)
         if child == 0 { return 0 }
+        // An alignment (`*align(A) T`) and a sentinel (`[*:S]T`) are known
+        // at compile time, an alignment a power of two; a type with one
+        // that is not is no type (sema/array_lengths.mlx says why).
+        if !array_lengths.qualifiersKnown(source, tokens, nodes, types, symbols, scope, node_index) { return 0 }
         return types_module.pointer(types, child, node.extra & 1 != 0, node.extra & 2 != 0, node.tag == ast.Tag.many_pointer_type)
     }
     if node.tag == ast.Tag.slice_type {
@@ -710,16 +755,16 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     }
     if node.tag == ast.Tag.array_type {
         const child = resolveType(source, path, tokens, nodes, types, symbols, scope, node.rhs)
-        if child == 0 || node.lhs == ast.NONE { return 0 }
-        const length_node = ast_store.Store.get(nodes, node.lhs)
-        if length_node.tag == ast.Tag.integer_literal {
-            return types_module.array(types, child, types_module.parseUnsigned(source, tokens, length_node.mainToken))
-        }
-        // A length that is not written out as a number: a named constant,
-        // another module's constant, an expression over them.
-        const length = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000)
-        if length.kind != comptime_module.Kind.integer || length.integer < 0 { return 0 }
-        return types_module.array(types, child, @bitCast(usize, length.integer))
+        // (`[N:S]T`: an array has no sentinel, spec types.xml Arrays.)
+        if child == 0 || node.lhs == ast.NONE || node.extra != ast.NONE { return 0 }
+        // A length written out as a number, a named constant, another
+        // module's constant, an expression over them: any integer of 0 or
+        // more known at compile time, of an array whose size can be
+        // counted (sema/array_lengths.mlx says what is wrong with one
+        // that is none).
+        const length = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000))
+        if !length.0 || !types_module.arrayFits(types, child, length.1) { return 0 }
+        return types_module.array(types, child, length.1)
     }
     if node.tag == ast.Tag.optional_type {
         const child = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs)
@@ -948,8 +993,7 @@ fn derivedCallReturnType(source: []const u8, path: []const u8, tokens: Buffer, n
                     const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, argument, 1000000)
                     if known.kind == comptime_module.Kind.integer || known.kind == comptime_module.Kind.boolean {
                         var value_symbol = symbols_module.create(name_pointer, name_token.length, ast.NONE, if value.0 != 0 { value.0 } else { types_module.primitive(types, types_module.Kind.comptime_int_type) }, 0, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
-                        value_symbol.comptimeTag = @intCast(u8, @intFromEnum(known.kind))
-                        value_symbol.comptimeInteger = known.integer
+                        comptime_module.storeIn(&value_symbol, known)
                         const defined = symbols_module.define(&call_scope, name_pointer, name_token.length, symbols_module.append(symbols, &value_symbol))
                     } else {
                         bound = false
@@ -1263,10 +1307,11 @@ fn bindInstanceConstant(source: []const u8, path: []const u8, tokens: Buffer, no
     }
     if declared_type == 0 { declared_type = inferred.0 }
     var value = symbols_module.create(pointer, token.length, declaration, declared_type, inferred.1, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
-    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+    const checked = comptime_faults.checkedConstant(source, path, tokens, nodes, types, node.rhs, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000), declared_type)
+    if !checked.0 { return false }
+    const known = checked.1
     if comptime_module.isValid(known) {
-        value.comptimeTag = @intCast(u8, @intFromEnum(known.kind))
-        value.comptimeInteger = known.integer
+        comptime_module.storeIn(&value, known)
         if known.kind == comptime_module.Kind.type_value && value.valueTypeId == 0 { value.valueTypeId = known.typeId }
     }
     const symbol_index = symbols_module.append(symbols, &value)
@@ -1571,9 +1616,9 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         // by sema/array_lengths.mlx where the statement fails.)
         var declared_length = node.rhs
         if node.extra != ast.NONE {
-            const written = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.extra, 1000000)
-            if written.kind != comptime_module.Kind.integer || written.integer < 0 { return -> (0, 0) }
-            declared_length = @bitCast(usize, written.integer)
+            const written = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.extra, 1000000))
+            if !written.0 { return -> (0, 0) }
+            declared_length = written.1
         }
         if declared_length != node.rhs { return -> (0, 0) }
         var child = node.lhs
@@ -2027,6 +2072,10 @@ fn bindingErrors(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
         }
     }
     const inferred = expression(source, path, tokens, nodes, types, symbols, scope, node.rhs)
+    if declared_type == 0 && node.lhs != ast.NONE {
+        declared_type = inferredArrayType(source, path, tokens, nodes, types, symbols, scope, node.lhs, node.rhs, inferred.0)
+        if declared_type == 0 { return 1 }
+    }
     if declared_type == 0 { declared_type = inferred.0 }
     if declared_type == 0 { return 1 }
     var errors: usize = 0
@@ -2049,11 +2098,20 @@ fn bindingErrors(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
     resolved.*.typeId = declared_type
     resolved.*.valueTypeId = inferred.1
     if node.tag == ast.Tag.constant_declaration {
-        const comptime_value = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+        // (Checked against the declared type, as a local constant is:
+        // control_flow.mlx bindLocal; said only when nothing else is
+        // wrong with the declaration.)
+        var comptime_value = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+        if errors == 0 {
+            const checked = comptime_faults.checkedConstant(source, path, tokens, nodes, types, node.rhs, comptime_value, declared_type)
+            if !checked.0 { errors += 1 }
+            comptime_value = checked.1
+        } else {
+            comptime_value = comptime_module.coerce(types, comptime_value, declared_type)
+        }
         const evaluated = symbols_module.symbolAt(symbols, found.1)
         if comptime_module.isValid(comptime_value) {
-            evaluated.*.comptimeTag = @intCast(u8, @intFromEnum(comptime_value.kind))
-            evaluated.*.comptimeInteger = comptime_value.integer
+            comptime_module.storeIn(evaluated, comptime_value)
             if comptime_value.kind == comptime_module.Kind.type_value && evaluated.*.valueTypeId == 0 { evaluated.*.valueTypeId = comptime_value.typeId }
         }
         // `export const` is a data symbol for C code (lir.DataExport): a
@@ -2082,7 +2140,7 @@ fn isComptimeTypeParameterName(source: []const u8, path: []const u8, tokens: Buf
     if type_node.tag == ast.Tag.array_type || type_node.tag == ast.Tag.error_union_type {
         return isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.rhs) || isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.lhs)
     }
-    if type_node.tag == ast.Tag.function_type || type_node.tag == ast.Tag.tuple_type || type_node.tag == ast.Tag.call_expression {
+    if type_node.tag == ast.Tag.function_type || type_node.tag == ast.Tag.tuple_type || type_node.tag == ast.Tag.call_expression || type_node.tag == ast.Tag.builtin_call {
         var child = if type_node.tag == ast.Tag.call_expression { type_node.rhs } else { type_node.lhs }
         while child != ast.NONE {
             if isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, child) { return true }
@@ -2090,6 +2148,14 @@ fn isComptimeTypeParameterName(source: []const u8, path: []const u8, tokens: Buf
         }
         if type_node.tag == ast.Tag.function_type { return isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.extra) }
         return false
+    }
+    // A length over a comptime parameter (`[N * 2]u8`, `[N + 1]T`) is
+    // concrete per instance too, as `[N]u8` is.
+    if type_node.tag == ast.Tag.binary_expression {
+        return isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.lhs) || isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.rhs)
+    }
+    if type_node.tag == ast.Tag.unary_expression || type_node.tag == ast.Tag.field_expression {
+        return isComptimeTypeParameterName(source, path, tokens, nodes, function_node, stop_parameter, type_node.lhs)
     }
     if type_node.tag != ast.Tag.named_type && type_node.tag != ast.Tag.identifier { return false }
     const type_token = lexer.tokenAt(tokens, type_node.mainToken)

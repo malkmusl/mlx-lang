@@ -1158,6 +1158,27 @@ resolves_local_constant_lengths() {
     [[ $status -eq 13 ]] && grep -q "MLX-E5001: the length of an array must be a compile-time-known integer" <<< "$output"
 }
 
+# Whether $1 works out compile-time values where it generates the code as
+# the program has them (tests/530_comptime_values_runtime.mlx exits 13:
+# integers at their type's width, a defer's and a generic signature's own
+# scope, structs of generic bodies, generic methods called on a value) and
+# refuses one that is wrong (tests/support/array_lengths_invalid/
+# typed_constant.mlx: a u8 constant of 300, MLX-E4001). Earlier compilers
+# decided `~N == 254` for a u8 N the other way, wrapped overflows to 0 and
+# could crash on a shift count of 64.
+works_out_typed_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/530_comptime_values_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/typed_constant.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)' <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1236,6 +1257,7 @@ probes=(
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
     "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
+    "works_out_typed_values|compile-time values at their type's width where the code is generated, a wrong one refused (MLX-E4001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

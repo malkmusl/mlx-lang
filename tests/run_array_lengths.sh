@@ -18,6 +18,17 @@
 # type says (MLX-E4001); and, by the same rule, a local's written type that
 # does not resolve at all and `@sizeOf` of what is no type. None of them
 # may compile to a binding of no size.
+# tests/530_comptime_values_runtime.mlx runs what is worked out at compile
+# time where the code is generated as the program has it: integers at
+# their type's width, a defer's and a generic signature's own scope,
+# structs declared in generic bodies, generic methods called on a value,
+# an aggregate's bool and a global's module, reflection, casts and
+# characters as lengths. The fixtures also hold what is wrong at compile
+# time (an overflow, a division by zero, a shift count, an array too large
+# to have a size, `[_]T` given no array of T), what has to be known in a
+# generic body (a comptime argument, a marked condition, a literal's
+# length, a reflection builtin's name; with sema's help line), alignments
+# and sentinels, and errors that must be said once.
 #
 #   tests/run_array_lengths.sh [compiler]
 set -euo pipefail
@@ -48,6 +59,7 @@ run() {
 run 294_array_length_constant_runtime "a module's constant, another module's and an expression over them as lengths"
 run 426_aggregate_constant_lengths_runtime "a struct's own constants as its fields' lengths"
 run 529_array_length_local_constant_runtime "a function's own constants as lengths, wherever a length is written"
+run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
 
 expect() {
     local fixture=$1 message=$2
@@ -95,14 +107,79 @@ expect hidden_constant '`COUNT` is a `var`: its value is not known at compile ti
 expect generic_body "$unknown"
 expect generic_local "$unknown"
 expect negative 'MLX-E4001: the length of an array cannot be negative'
-expect literal_count 'MLX-E4001: an array literal has as many elements as its type says'
+expect literal_count 'MLX-E4001: `[3]u8` takes 3 elements, 2 given'
+# A value worked out at compile time that is wrong is a compile error
+# (spec memory-model.xml, Overflow and DivisionByZero; operators.xml,
+# Shifts), never a value that wrapped around, a 0 or a crash of the
+# compiler; one too large to have a size is no array.
+fits_usize='MLX-E4001: the value of this expression does not fit in `usize` (0 to 18446744073709551615)'
+expect overflow "$fits_usize"
+expect typed_constant 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)'
+expect module_product "$fits_usize"
+expect division 'MLX-E4001: this divides by zero at compile time'
+expect generic_shift 'MLX-E4012: the shift count is negative or not below the width of the shifted type'
+expect generic_division 'MLX-E4001: the value of this expression does not fit in `isize`'
+too_large='MLX-E4001: an array this long does not fit in memory (its size is 2^60 bytes or more)'
+expect too_large "$too_large"
+expect too_large_literal "$too_large"
+# `[_]T` takes the length of an array of T, and nothing else.
+expect inferred_slice 'MLX-E4001: `[_]u8` takes the length of an array of `u8`, and this is `[]u8`'
+expect inferred_element 'MLX-E4001: `[_]u8` takes the length of an array of `u8`, and this is `[2]u16`'
+expect inferred_module 'MLX-E4001: `[_]u8` takes the length of an array of `u8`, and this is `[2]u16`'
+expect generic_inferred 'MLX-E4001: `[_]T` takes the length of an array of T, and this initializer is none'
+# What has to be known at compile time in a generic body, where the
+# lowering is the first to read it, with sema's words and help line.
+expect generic_comptime_argument 'MLX-E5001: the argument of a comptime parameter must be known at compile time'
+expect generic_comptime_argument '`count` is a `var`: its value is not known at compile time'
+expect generic_marked_condition 'MLX-E5001: the condition marked `comptime` is not known at compile time'
+expect generic_marked_condition '`n` is a parameter or a capture: its value is not known at compile time'
+expect generic_literal_length "$unknown"
+expect generic_literal_length '`n` is a parameter or a capture: its value is not known at compile time'
+expect generic_literal_count 'MLX-E4001: an array literal has as many elements as its type says'
+expect generic_negative 'MLX-E4001: the length of an array cannot be negative'
+expect generic_hidden_type 'MLX-E4001: this type could not be resolved'
+expect generic_local_struct 'generic_local_struct.mlx:5:34: error: MLX-E5001: the length of an array must be a compile-time-known integer'
+expect generic_local_struct '`n` is a parameter or a capture: its value is not known at compile time'
+expect generic_expression 'generic_expression.mlx:4:17: error: MLX-E5001'
+expect generic_expression '`extra` is a parameter or a capture: its value is not known at compile time'
+expect generic_depth 'MLX-E5002: instances of generic functions nest more than 1000 deep here'
+expect reflection_name 'MLX-E5001: the name a reflection builtin takes must be known at compile time'
+expect reflection_name '`name` is a parameter or a capture: its value is not known at compile time'
+# Alignments and sentinels are values known at compile time too.
+expect alignment_variable 'MLX-E5001: the alignment of a pointer must be a compile-time-known integer'
+expect alignment_variable '`alignment` is a `var`: its value is not known at compile time'
+expect alignment_odd 'MLX-E7002: the alignment of a pointer is a power of two'
+expect array_sentinel 'MLX-E4001: an array type has no sentinel'
+# A name nothing declares is said as one; a float as a float.
+expect unknown_name 'MLX-E3001: unknown name `ROMO`'
+expect float_length '`HALF` is a float: the length of an array is an integer'
 # What else was taken for a type of no size, or for a value, in silence: a
 # local's written type that does not resolve (the initializer's type was
 # taken instead), and a layout builtin given no type.
 expect unknown_type 'MLX-E3001: unknown name `Mising`'
 expect unknown_type 'MLX-E4001: this type could not be resolved'
 expect generic_unknown_type 'MLX-E4001: this type could not be resolved'
-expect generic_type_argument 'MLX-E4001: this type could not be resolved'
+expect generic_type_argument 'MLX-E5001: an argument of a generic type is a type, or an integer or bool known at compile time'
+expect generic_type_argument '`count` is a parameter or a capture: its value is not known at compile time'
+
+# An error said once: resolving a type again to say why a declaration
+# failed reported its generic argument a second time, and an array
+# literal's count was said by both checks.
+once() {
+    local file=$1 message=$2
+    local output=""
+    output=$("$compiler" --quiet "$file" -o "$work/once" 2>&1) || true
+    local count
+    count=$(printf '%s\n' "$output" | grep -cF -- "$message" || true)
+    if [[ $count -eq 1 ]]; then
+        echo "ok   $(basename "$file" .mlx): said once: $message"
+    else
+        echo "FAIL $(basename "$file" .mlx): '$message' said $count times"
+        failures=$((failures + 1))
+    fi
+}
+once tests/support/array_lengths_invalid/type_argument_variable.mlx 'MLX-E5001: an argument of a generic type is a type, or an integer or bool known at compile time'
+once tests/335_type_mismatches.mlx '`[4]u8` takes 4 elements, 5 given'
 expect size_of_value 'MLX-E5005: this builtin takes a type, and its argument is none that could be resolved'
 
 if [[ $failures -ne 0 ]]; then
