@@ -253,7 +253,12 @@ pub const Failure = enum(u8) {
     builtin_operand,
     // `@setEvalBranchQuota(N)` with an N not known at compile time
     // (MLX-E5001).
-    quota_unknown
+    quota_unknown,
+    // A member a type does not declare, named through the type (`T.NOPE`
+    // of a struct, `T.c` of an enum without c), in a body sema did not read
+    // (MLX-E3001; firstDetail is the name, firstFailureValue.typeId the
+    // type): it was a register's leftover.
+    member_unknown
 }
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
@@ -4857,7 +4862,11 @@ fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
 
 // A field a struct or union (or a pointer to one) does not have, read or
 // written in a body sema did not read: said (a read was no value, a store
-// was dropped).
+// was dropped). The same for a value of a type with no fields (an
+// integer, a bool, a float, an enum's or error's value, an optional) and a
+// slice's or an array's field other than its `length` (a slice's
+// `pointer`): `v.x` of a u8 read a register's leftover, `v.size` of a
+// slice its length.
 fn recordMissingField(builder: *LirBuilder, type_id: usize, field_token: usize) -> void {
     if !isUncheckedBody(builder) || type_id == 0 { return }
     var aggregate_id = type_id
@@ -4866,10 +4875,68 @@ fn recordMissingField(builder: *LirBuilder, type_id: usize, field_token: usize) 
         aggregate_id = aggregate.*.lhs
         aggregate = types_store.Store.get(builder.*.typeStore, aggregate_id)
     }
-    if aggregate.*.kind != types_store.Kind.struct_type && aggregate.*.kind != types_store.Kind.union_type { return }
+    const kind = aggregate.*.kind
+    if kind == types_store.Kind.slice || kind == types_store.Kind.array {
+        if isLengthField(builder, field_token) || (kind == types_store.Kind.slice && isSlicePointerField(builder, field_token)) { return }
+        recordFailureDetail(builder, field_token, Failure.field_unknown, field_token, aggregate_id, 0)
+        return
+    }
+    const fieldless = kind == types_store.Kind.integer || kind == types_store.Kind.comptime_int_type || kind == types_store.Kind.bool_type || kind == types_store.Kind.float || kind == types_store.Kind.comptime_float_type || kind == types_store.Kind.enum_type || kind == types_store.Kind.error_set || kind == types_store.Kind.optional
+    if kind != types_store.Kind.struct_type && kind != types_store.Kind.union_type && !fieldless { return }
     if packedFieldIn(builder, type_id, field_token).found { return }
     if symbols_store.Store.aggregateMethod(builder.*.symbolStore, aggregate_id, tokenPointer(builder, field_token), tokenLength(builder, field_token)).0 { return }
     recordFailureDetail(builder, field_token, Failure.field_unknown, field_token, aggregate_id, 0)
+}
+
+// Whether the type `type_id` declares `member_token`'s name: a constant,
+// a method or a type declared in it, an enum's or error set's value, a
+// struct's or union's field. True for a type of another kind, which is not
+// looked into.
+fn typeDeclaresMember(builder: *LirBuilder, type_id: usize, member_token: usize) -> bool {
+    const pointer = tokenPointer(builder, member_token)
+    const length = tokenLength(builder, member_token)
+    if symbols_store.Store.aggregateMethod(builder.*.symbolStore, type_id, pointer, length).0 { return true }
+    const reflected = types_store.Store.get(builder.*.typeStore, type_id)
+    const kind = reflected.*.kind
+    if kind != types_store.Kind.struct_type && kind != types_store.Kind.union_type && kind != types_store.Kind.enum_type && kind != types_store.Kind.error_set { return true }
+    var field_index: usize = 0
+    while field_index < reflected.*.extraLength {
+        const field = types_store.Store.fieldAt(builder.*.typeStore, reflected.*.extraStart + field_index)
+        if field.*.nameLength == length && mem.eql(field.*.namePointer, pointer, length) { return true }
+        field_index += 1
+    }
+    return false
+}
+
+// The type the base of `base.member` names, when it names one: a name
+// bound in the function that stands for a type (a comptime type
+// parameter, a local alias), the module's type declaration, `Self` in a
+// method, a path the evaluator works out to a type; else 0.
+fn typeNamedByBase(builder: *LirBuilder, base_index: usize) -> usize {
+    const base_node = ast_store.Store.get(getNodes(builder), base_index)
+    if base_node.tag == ast.Tag.identifier || base_node.tag == ast.Tag.named_type {
+        const pointer = tokenPointer(builder, base_node.mainToken)
+        const length = tokenLength(builder, base_node.mainToken)
+        const binding = findBindingRecord(builder, pointer, length)
+        if @intFromPtr(binding) != 0 { return binding.*.valueTypeId }
+        var is_self = false
+        unsafe { is_self = length == 4 && mem.eql(pointer, @ptrCast([*]const u8, "Self"), 4) }
+        if is_self { return builder.*.currentMethodOwner }
+        if !hasScope(builder) { return 0 }
+        unsafe {
+            const found = scope_module.Scope.lookup(currentScope(builder), pointer, length)
+            if found.0 {
+                const symbol = symbols_store.Store.get(builder.*.symbolStore, found.1)
+                if symbol.*.typeId == types_store.Store.primitive(builder.*.typeStore, types_store.Kind.type_type) { return symbol.*.valueTypeId }
+            }
+        }
+        return 0
+    }
+    if base_node.tag == ast.Tag.field_expression {
+        const value = lowerComptimeValue(builder, base_index)
+        if value.kind == comptime_value.Kind.type_value { return value.typeId }
+    }
+    return 0
 }
 
 fn lowerIndexAddress(builder: *LirBuilder, node_index: usize) -> usize {
@@ -5558,6 +5625,11 @@ fn isSignedIntegerType(builder: *LirBuilder, type_id: usize) -> bool {
 
 // Whether the field named at `field_token` is a slice's `pointer` (any
 // other field of a slice is its `length`; sema allows those two).
+fn isLengthField(builder: *LirBuilder, field_token: usize) -> bool {
+    if tokenLength(builder, field_token) != 6 { return false }
+    unsafe { return mem.eql(tokenPointer(builder, field_token), @ptrCast([*]const u8, "length"), 6) }
+}
+
 fn isSlicePointerField(builder: *LirBuilder, field_token: usize) -> bool {
     if tokenLength(builder, field_token) != 7 { return false }
     unsafe { return mem.eql(tokenPointer(builder, field_token), @ptrCast([*]const u8, "pointer"), 7) }
@@ -5727,6 +5799,22 @@ fn lowerField(builder: *LirBuilder, node_index: usize) -> usize {
             }
         }
     }
+    // A member nothing declares, in a body sema did not read: of a module
+    // (`generic.missing`, which ended as a backend symbol of no place), or
+    // of the type the base names (`T.NOPE`, a register's leftover).
+    if isUncheckedBody(builder) {
+        var names_module = module_base != 0
+        if referenced_base.0 && types_store.Store.get(builder.*.typeStore, symbols_store.Store.get(builder.*.symbolStore, referenced_base.1).*.typeId).*.kind == types_store.Kind.module { names_module = true }
+        if names_module {
+            recordFailureDetail(builder, node.mainToken, Failure.name_unknown, node.mainToken, 0, 0)
+            return lir.NONE
+        }
+        const named_type = typeNamedByBase(builder, node.lhs)
+        if named_type != 0 && !typeDeclaresMember(builder, named_type, node.mainToken) {
+            recordFailureDetail(builder, node.mainToken, Failure.member_unknown, node.mainToken, named_type, 0)
+            return lir.NONE
+        }
+    }
     const packed_field = packedFieldOf(builder, node_index)
     if packed_field.found {
         const base = lowerNode(builder, node.lhs)
@@ -5747,6 +5835,12 @@ fn lowerField(builder: *LirBuilder, node_index: usize) -> usize {
             pointer.arg0 = lowerNode(builder, node.lhs)
             pointer.arg1 = 0
             return lir.addInst(builder.*.lir, pointer)
+        }
+        // (A slice's or an array's field is its `length`: another name, in
+        // a body sema did not read, is said, not read as the length.)
+        if (base_type.*.kind == types_store.Kind.slice || base_type.*.kind == types_store.Kind.array) && !isLengthField(builder, node.mainToken) && isUncheckedBody(builder) {
+            recordMissingField(builder, base_type_id, node.mainToken)
+            return lir.NONE
         }
         if base_type.*.kind == types_store.Kind.slice || base_type.*.kind == types_store.Kind.array {
             // (An array's length is its type's. A constant with an image
@@ -6615,7 +6709,15 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
             return value
         }
         const address = lowerAddress(builder, n.lhs)
-        if address == lir.NONE { return lir.NONE }
+        if address == lir.NONE {
+            // (A name nothing declares as the target, in a body sema did
+            // not read: said, not a store dropped.)
+            const target_node = ast_store.Store.get(nodes, n.lhs)
+            if isUncheckedBody(builder) && target_node.tag == ast.Tag.identifier && !nameDeclared(builder, target_node.mainToken) {
+                recordFailureDetail(builder, target_node.mainToken, Failure.name_unknown, target_node.mainToken, 0, 0)
+            }
+            return lir.NONE
+        }
         const target_type = expressionType(builder, n.lhs)
         const width = storageWidth(builder, target_type)
         var rhs_value = widenToType(builder, narrowFloat(builder, lowerNode(builder, n.rhs), target_type), target_type)

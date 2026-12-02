@@ -644,7 +644,16 @@ generated for (`Failure.compile_error`, its text in `firstDetail`), a
 cast, an aggregate or array literal whose type does not resolve and a
 value name nothing declares (`Failure.name_unknown` for the name,
 `nameDeclared`), a field the struct or union does not have, read or
-written (`Failure.field_unknown`). Reflection builtins say why they have
+written (`Failure.field_unknown`). Since the third round also a field of a
+value of a type with no fields (an integer, a bool, a float, an enum's
+value, an optional) and a slice's or an array's field other than its
+`length` (`recordMissingField`; `v.x` of a u8 read a register's leftover,
+`v.size` of a slice its length), a member the type a name stands for does
+not declare (`Failure.member_unknown`, `typeNamedByBase`,
+`typeDeclaresMember`: `T.NOPE`, `T.c` of an enum without c), a module's
+member nothing declares (`generic.missing(3)` was an unresolved backend
+symbol of no place) and an assignment's target nothing declares (the
+store was dropped). Reflection builtins say why they have
 no value in every body (`recordReflectionFault`): a field name the type
 does not have, an index past its fields, a selector not known, a type
 with no fields (`reflection_field`, `reflection_index`,

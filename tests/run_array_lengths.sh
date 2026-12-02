@@ -30,6 +30,8 @@
 # a match not taken, a branch of an `if` over a function's constant, the
 # right side of `&&` and `||`, a loop never entered, a @compileError in a
 # plain function's branch not selected).
+# tests/533_generic_body_members_runtime.mlx runs the members a generic
+# body reads that exist, now that one nothing declares is refused there.
 # tests/530_comptime_values_runtime.mlx runs what is worked out at compile
 # time where the code is generated as the program has it: integers at
 # their type's width, a defer's and a generic signature's own scope,
@@ -78,6 +80,7 @@ run 529_array_length_local_constant_runtime "a function's own constants as lengt
 run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
 run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
 run 532_comptime_pruning_runtime "what a condition known at compile time removes is not generated: arms of a match, branches of an if over a function's constant, the right side of && and ||, loops never entered"
+run 533_generic_body_members_runtime "members a generic body reads: a type's constants and methods, an enum's values, a module's members, lengths, a field through a pointer"
 
 expect() {
     local fixture=$1 message=$2
@@ -232,6 +235,15 @@ expect type_argument_enum 'type_argument_enum.mlx:6:21: error: MLX-E4001: expect
 expect type_argument_type 'type_argument_type.mlx:6:16: error: MLX-E4001: expected `u8`, found `u16`'
 expect type_argument_bool 'MLX-E4001: expected `bool`, found `comptime_int`'
 expect generic_forwarded_type 'generic_forwarded_type.mlx:4:48: error: MLX-E4001: expected `u8`, found `u16`'
+# A member nothing declares, in a generic body (tests/533 holds what is
+# valid): a field of an integer or a slice, a type's member, an enum's
+# value, a store's target, a module's member.
+expect generic_field_integer 'MLX-E4001: `u8` has no field `x`'
+expect generic_field_slice 'MLX-E4001: `[]const u8` has no field `size`'
+expect generic_member_unknown 'MLX-E3001: `P` has no member `NOPE`'
+expect generic_enum_member 'MLX-E3001: `E` has no member `c`'
+expect generic_store_unknown 'generic_store_unknown.mlx:3:5: error: MLX-E3001: unknown name `nowhere`'
+expect generic_module_member 'MLX-E3001: unknown name `missing`'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array
