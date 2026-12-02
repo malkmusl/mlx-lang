@@ -3,16 +3,17 @@
 #
 # Runs each tools/check_brix*.sh, one after another (their QEMU runs
 # measure times: two at once on a small machine fail each other), each
-# with a time limit, and says "pass", "FAIL" or "TIMEOUT" for it. A check
-# that fails is run a second time before it counts: QEMU under a busy
-# host misses a deadline now and then, and a second run that passes says
-# so ("on its second run").
+# with a time limit, and says "pass", "skip", "FAIL" or "TIMEOUT" for it.
+# A check that fails is run a second time before it counts: QEMU under a
+# busy host misses a deadline now and then, and a second run that passes
+# says so ("on its second run"). A check that says "skip" and nothing
+# else did not run (what it needs is not built): that is not a pass.
 #
 # tools/brix_checks.expected is the list a change is held against: the
 # checks that passed at the commit its first line names. Without
 # --record this script exits 0 when every check listed there as passing
-# passes; a check that passes and is listed as failing is said (record
-# again), one that is new is said too. With --record the file is
+# passes; a check that passes and is listed as failing or skipped is
+# said (record again), one that is new is said too. With --record the file is
 # written from this run.
 #
 #   tools/check_brix_all.sh [--record] [NAME...]
@@ -48,11 +49,14 @@ if [ ${#names[@]} -eq 0 ]; then
 fi
 mkdir -p "$logs"
 
-# One run of check $1 into log $2: "pass", "fail N" or "timeout".
+# One run of check $1 into log $2: "pass", "skip", "fail N" or "timeout".
+# A check that ends well having said "skip" and no "ok" did not run (what
+# it needs is not built, or not on this machine): that is not a pass.
 run_once() {
     timeout --kill-after=10 "$limit" bash "tools/$1.sh" > "$2" 2>&1
     local status=$?
-    if [ $status -eq 0 ]; then echo pass
+    if [ $status -eq 0 ]; then
+        if grep -a '^skip' "$2" > /dev/null && ! grep -a '^ok ' "$2" > /dev/null; then echo skip; else echo pass; fi
     elif [ $status -eq 124 ] || [ $status -eq 137 ]; then echo timeout
     else echo "fail $status"
     fi
@@ -69,6 +73,7 @@ declare -A outcome
 declare -A note
 passed=0
 failed=0
+skipped=0
 for name in "${names[@]}"; do
     if [ ! -f "tools/$name.sh" ]; then
         echo "check_brix_all.sh: no tools/$name.sh" >&2
@@ -77,7 +82,7 @@ for name in "${names[@]}"; do
     started=$(date +%s)
     result=$(run_once "$name" "$logs/$name.log")
     note[$name]=""
-    if [ "$result" != pass ]; then
+    if [ "$result" != pass ] && [ "$result" != skip ]; then
         first=$result
         result=$(run_once "$name" "$logs/$name.2.log")
         if [ "$result" = pass ]; then note[$name]=" (on its second run; the first: $first)"; fi
@@ -88,6 +93,11 @@ for name in "${names[@]}"; do
             outcome[$name]=pass
             passed=$((passed + 1))
             echo "pass     $name (${seconds} s)${note[$name]}"
+            ;;
+        skip)
+            outcome[$name]=skip
+            skipped=$((skipped + 1))
+            echo "skip     $name ($(grep -a -m 1 '^skip' "$logs/$name.log" | cut -c1-120))"
             ;;
         timeout)
             outcome[$name]=fail
@@ -119,7 +129,7 @@ if [ $record -eq 1 ]; then
         sort "$kept"
     } > "$expected"
     rm -f "$kept"
-    echo "recorded: $passed pass, $failed fail ($expected)"
+    echo "recorded: $passed pass, $failed fail, $skipped skipped ($expected)"
     exit 0
 fi
 
@@ -130,15 +140,15 @@ for name in "${names[@]}"; do
     now=${outcome[$name]}
     if [ -z "$was" ]; then
         echo "note: $name is not in $expected ($now now): record it"
-    elif [ "$was" = pass ] && [ "$now" = fail ]; then
-        echo "WORSE: $name passed at the recorded commit and fails now"
+    elif [ "$was" = pass ] && [ "$now" != pass ]; then
+        echo "WORSE: $name passed at the recorded commit and now: $now"
         worse=$((worse + 1))
-    elif [ "$was" = fail ] && [ "$now" = pass ]; then
-        echo "note: $name failed at the recorded commit and passes now: record it"
+    elif [ "$was" != pass ] && [ "$now" = pass ]; then
+        echo "note: $name did not pass at the recorded commit ($was) and passes now: record it"
     fi
 done
 if [ $worse -ne 0 ]; then
-    echo "check_brix_all.sh: $worse of the checks that passed fail now"
+    echo "check_brix_all.sh: $worse of the checks that passed do not pass now"
     exit 1
 fi
-echo "check_brix_all.sh: every check that passed at the recorded commit passes ($passed pass, $failed fail as recorded)"
+echo "check_brix_all.sh: every check that passed at the recorded commit passes ($passed pass, $failed fail, $skipped skipped)"
