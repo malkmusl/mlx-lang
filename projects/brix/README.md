@@ -283,12 +283,47 @@ in the kernel and delay nobody). Nothing is measured where the kernel is
 free when asked for; tools/check_brix_smp.sh runs `sysinfo` on four
 processors.
 
+After each running processor's time (in room for the most there can
+be, 256) come the kernel's counters (projects/brix/kernel/counters.mlx),
+its own work in cycles of the time-stamp counter: the cycles the
+processors spent in user mode, each stretch from a return there to the
+next entry of the kernel (the counter is read as an entry comes in and
+as the kernel is let go on the way back: two reads an entry); how long
+the kernel lock was held and how many times, by what the hold was for
+(the entry that took the kernel: a system call, a program's fault, an
+interrupt; the idle loop; the start), an entry inside a hold (a page the
+kernel writes for a call, an interrupt in a driver's wait) counted as
+the hold's and apart; the scheduler's passes over the process table, of
+each kind, and the entries they looked at; the other processors' time
+slices that ended taking the kernel, and those that ended without it. A
+program that asks for 273 words or fewer (the record and that room: all
+one asked for before there were counters) is answered as before them,
+17 and the processors' times, so that it takes no counter for a time.
+`sysinfo` prints them a line each, here on two processors after
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l`:
+
+    user mode: 11496163338 cycles (5.484 s)
+    kernel held by system calls: 12909692650 cycles, 299826 times
+    kernel held by faults: 109408156 cycles, 526 times
+    kernel held by interrupts: 238665580 cycles, 2007 times
+    kernel held by the idle loop: 128716004 cycles, 1221 times
+    kernel held by the start: 321804546 cycles, 2 times
+    kernel entries inside a hold: 7
+    pass scan: 2395 times, 42625 entries
+    pass runnableBeyond: 1483 times, 18622 entries
+    pass nearestDeadline: 2395 times, 43110 entries
+    pass anyToTell: 1222 times, 21996 entries
+    pass noteQuiet: 301858 times, 5433247 entries
+    slice ends taking the kernel: 6
+    slice ends without the kernel: 885
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
 brix -j 2` in brixOS runs two jobs where they fit and one where they do
 not. tools/check_brix.sh runs the native test program's system_info
-line; tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
+lines (the words for a buffer of the record, of the record and the
+processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
 
 ## Copy on write
