@@ -123,3 +123,7 @@ after it ended, and exits with its status.
 - `tests/threads/known_count.mlx` writes a program whose instructions are
   known one by one (a loop, a `rep movsb`, a child, a thread), and the
   speed check holds `--count` against it first.
+- On brixOS the speed check does not step a program: under QEMU's
+  `-icount shift=0` the kernel's clock counts the guest's instructions,
+  and the check reads the kernel's word of user cycles with `sysinfo`
+  before and after each workload (projects/brix/README.md, system_info).

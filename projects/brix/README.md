@@ -328,6 +328,18 @@ cycles of one `floats` (at one processor 950310247 in most runs, a few
 hundred more in some: where every processor idles, QEMU moves the
 guest's clock on by the host's time, and a tick can fall elsewhere).
 
+tools/check_single_thread_speed.sh reads the user cycles the same way at
+one processor, with `sysinfo` before and after each of its workloads:
+tests/threads/single_speed.mlx as a whole and operation by operation,
+mlx4 building itself (as tools/check_brix_selfhost.sh has it, from the
+sources unpacked into the tmpfs) and `nebula --script`. There the
+workload starts with the boot (the image's init runs it as a oneshot
+service on the serial console), QEMU's clock jumps to the next timer
+where the processor idles (`-icount shift=0,sleep=off`), and the
+processor's random numbers, the date and the devices are fixed (`-seed`,
+`-rtc clock=vm`, `-nodefaults`): nothing comes in the host's time, and
+two runs count the same, figure for figure.
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
