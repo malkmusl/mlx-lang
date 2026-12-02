@@ -244,6 +244,8 @@ expect generic_member_unknown 'MLX-E3001: `P` has no member `NOPE`'
 expect generic_enum_member 'MLX-E3001: `E` has no member `c`'
 expect generic_store_unknown 'generic_store_unknown.mlx:3:5: error: MLX-E3001: unknown name `nowhere`'
 expect generic_module_member 'MLX-E3001: unknown name `missing`'
+# A string for a comptime parameter is said to be unsupported, not unknown.
+expect comptime_string_argument 'MLX-E9001: a string or another slice as a comptime parameter'"'"'s argument is not supported by this compiler'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array

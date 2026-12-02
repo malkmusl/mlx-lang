@@ -742,6 +742,17 @@ its own):
   `%` is a count policy, the result policy of a left shift is checked or
   `|`), while at run time `0x81 <<% 1` of a u8 is 2 and does not trap,
   as `<<` does not (the point above).
+- A string literal (or another slice) given for a comptime parameter
+  (`fn get(comptime name: []const u8, ...)`, `get("x", p)`) is not carried
+  into an instance: its bytes would have to be part of what tells two
+  instances apart and be bound as a constant string in the body. It is
+  refused with MLX-E9001 "a string or another slice as a comptime
+  parameter's argument is not supported by this compiler"
+  (`Failure.comptime_slice_argument`); it was MLX-E5001 "not known at
+  compile time", and before the fix an unresolved backend symbol or, for
+  `@hasField(T, name)`, the value of whichever call was instantiated first
+  (probes `gen/g14_comptime_string_param.mlx`, `gen/g06_hasfield_enum.mlx`
+  of the third round).
 - (The code map's, tools/codemap, met while listing the places a
   function's constant is a length.) `mlx-codemap refs NAME` lists no use
   of a name written as an array literal's length (`[COUNT]u8{ 1, 2, 3 }`)
