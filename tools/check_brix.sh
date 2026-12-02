@@ -286,7 +286,9 @@ output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | grep -v '^$' > "$wo
 diff "$work/signals.host" "$work/signals.brix" > "$work/signals.diff" || fail "signals differ from the host's (< host, > brixOS): $(cat "$work/signals.diff")"
 # brixOS's own calls (std.os.brix): handles, the one wait, positioned
 # and streaming reads and writes, the clock, process_exit. (system_info
-# has 17 words and a time for each processor: 18 on this one.)
+# has 17 words and a time for each processor: 18 on this one, also for a
+# buffer that ends at the room for the most processors' times, 273; one
+# beyond it reaches the kernel's counters, and its words end at 298.)
 type_line 'echo @@ native; native; echo @@ end $?'
 wait_for '^@@ end 7$'
 cat > "$work/native.expected" <<'END'
@@ -295,6 +297,8 @@ output kind (session) 6
 output writable
 pipe kind (stream) 4
 system info words 18
+system info words, room for the processors' times 18
+system info words, with the counters 298
 memory, free and processors make sense
 wait now (timed out) 5
 wait 50 ms (timed out) 5

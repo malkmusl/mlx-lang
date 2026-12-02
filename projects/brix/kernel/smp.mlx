@@ -46,6 +46,8 @@ const console = @import("./console.mlx")
 const vfs = @import("./vfs.mlx")
 const processors_module = @import("./processors.mlx")
 const Mask = processors_module.Mask
+const counters = @import("./counters.mlx")
+const Hold = counters.Hold
 
 // The local APIC's registers: offsets in its page (mapped uncached at its
 // physical address in the kernel's view); in x2APIC mode register `offset`
@@ -158,8 +160,9 @@ pub fn processors() -> *Processors { return &found }
 // processors than it has a turn given to one that is not running holds
 // up every other: with 64 processors on QEMU's four threads the waits
 // came out twice as long, the longest no shorter. The waits are measured
-// (Waits: sysinfo says the longest and behind what), the lock is a big
-// one, and a lock for each part of the kernel is the later step.
+// (Waits: sysinfo says the longest and behind what), and so are the holds
+// (counters.mlx: how long, how many, for what), the lock is a big one,
+// and a lock for each part of the kernel is the later step.
 const Lock = struct {
     before: [8]usize
     owner: usize
@@ -182,6 +185,62 @@ pub fn currentCpu() -> usize { return current }
 // How often the processor that holds the kernel took it (1: the entry
 // itself; more: a fault or an interrupt inside it).
 pub fn depth() -> usize { return lockDepth }
+
+// The hold of the kernel that is on (counters.mlx): since when (the
+// time-stamp counter, read where the kernel was found free or taken after
+// a wait) and what for (Hold; the idle loop's until the entry that took
+// it says otherwise: holdFor). Only the holder reads and writes them.
+var heldSince: usize = 0
+var heldFor: usize = Hold.IDLE
+
+// What the hold that is on is for (the entry that took the kernel says
+// it, when it is the hold's first: an entry inside a hold changes
+// nothing).
+pub fn holdFor(what: usize) -> void { heldFor = what }
+
+// Each processor's time in user mode, in the time-stamp counter's cycles:
+// from each return to user mode (unlockToUser, backToUser) to the next
+// entry of the kernel from there (leaveUser), summed for the processor
+// (`userCycles`); the counter at its last return (`userSince`; 0: the
+// processor is in the kernel or idles). Each processor writes its own
+// words alone, with or without the kernel: a time slice's end that goes
+// on without the lock, and a hold for another's mode set, stop and start
+// the clock as the other entries do.
+var userSince: PerProcessor(usize) = undefined // (per run)
+var userCycles: PerProcessor(usize) = undefined // (per run)
+
+// Processor `id` came into the kernel from user mode at `now` (the
+// counter): the cycles since it went there, added to its sum and given
+// back (for the process that ran them).
+pub fn leaveUser(id: usize, now: usize) -> usize {
+    const at = userSince.at(id)
+    const since = at.*
+    at.* = 0
+    if since == 0 || now < since { return 0 }
+    const ran = now - since
+    const sum = userCycles.at(id)
+    sum.* += ran
+    return ran
+}
+
+// Processor `id` goes back to user mode from an entry that took no lock:
+// its user clock starts again.
+pub fn backToUser(id: usize) -> void { userSince.at(id).* = cpu.Cpu.timestamp() }
+
+// The cycles the processors that run the kernel spent in user mode, with
+// the stretch each one is in now (system_info).
+pub fn userCyclesAll() -> usize {
+    const now = cpu.Cpu.timestamp()
+    var total: usize = 0
+    var id: usize = 0
+    while id < found.running {
+        total += userCycles.at(id).*
+        const since = userSince.at(id).*
+        if since != 0 && now > since { total += now - since }
+        id += 1
+    }
+    return total
+}
 
 pub fn at(what: usize) -> void { @atomicStore(usize, &kernel.work, what, monotonic) }
 
@@ -294,22 +353,30 @@ pub fn noteNothing(until: usize) -> void {
     @atomicStore(bool, &mayRun, false, release)
 }
 
-// The kernel taken by processor `id` (waited for when another has it).
-pub fn lock(id: usize) -> void { _ = take(id, false) }
+// The kernel taken by processor `id` (waited for when another has it):
+// the idle loop's, the start's (the counter read here for the hold).
+pub fn lock(id: usize) -> void { _ = take(id, false, 0) }
+
+// The kernel taken by processor `id` for an entry of the kernel that read
+// the counter `entered` as it came in (trap.mlx): the hold starts there
+// when the kernel is free, where the wait for it ended when it is not.
+pub fn lockAt(id: usize, entered: usize) -> void { _ = take(id, false, entered) }
 
 // The kernel taken by processor `id` for the end of its time slice (from
-// user mode); false, without it, when while it waits the scheduler finds
-// that nothing waits to run (quietTick): the process goes on. One call
-// that might have made a process ready sends every busy processor's next
-// tick here; the first that has the kernel finds out, and the others
-// leave the queue instead of each taking the kernel to be told the same.
-pub fn lockForTick(id: usize) -> bool { return take(id, true) }
+// user mode; `entered` as for lockAt); false, without it, when while it
+// waits the scheduler finds that nothing waits to run (quietTick): the
+// process goes on. One call that might have made a process ready sends
+// every busy processor's next tick here; the first that has the kernel
+// finds out, and the others leave the queue instead of each taking the
+// kernel to be told the same.
+pub fn lockForTick(id: usize, entered: usize) -> bool { return take(id, true, entered) }
 
-fn take(id: usize, tick: bool) -> bool {
+fn take(id: usize, tick: bool, entered: usize) -> bool {
     // (Its own number is there only while it holds the lock: a second
-    // entry.)
+    // entry, inside the hold.)
     if @atomicLoad(usize, &kernel.owner, monotonic) == id + 1 {
         lockDepth += 1
+        counters.all().*.nested += 1
         return true
     }
     // While it waits: since when, and under which word of the holder's
@@ -350,11 +417,17 @@ fn take(id: usize, tick: bool) -> bool {
     }
     lockDepth = 1
     current = id
+    var start = entered
     if since != 0 {
         const counter = cpu.Cpu.timestamp()
         if counter - wordSince > stretch { holder = word }
         noteWait(id, counter - since, holder, counter)
+        start = counter
     }
+    if start == 0 { start = cpu.Cpu.timestamp() }
+    heldSince = start
+    heldFor = Hold.IDLE
+    if tick { counters.all().*.tickTakes += 1 }
     return true
 }
 
@@ -379,9 +452,23 @@ fn noteWait(id: usize, took: usize, holder: usize, counter: usize) -> void {
     }
 }
 
-pub fn unlock() -> void {
+// The kernel let go of (by its holder's last entry: the hold's cycles to
+// what it was for, the counter read once more for them).
+pub fn unlock() -> void { letGo(false) }
+
+// The same, on the way back to user mode: that read starts this
+// processor's user clock as well.
+pub fn unlockToUser() -> void { letGo(true) }
+
+fn letGo(user: bool) -> void {
     lockDepth -= 1
-    if lockDepth == 0 { @atomicStore(usize, &kernel.owner, 0, release) }
+    if lockDepth != 0 { return }
+    const now = cpu.Cpu.timestamp()
+    const all = counters.all()
+    all.*.heldCycles[heldFor] += now - heldSince
+    all.*.holds[heldFor] += 1
+    if user { userSince.at(current).* = now }
+    @atomicStore(usize, &kernel.owner, 0, release)
 }
 
 fn physical(address: usize) -> [*]u8 { return Bytes.pointer(layout.Memory.virtual(address)) }
@@ -648,9 +735,11 @@ pub fn disarm(armed: usize) -> void {
 // Processor `id`'s time slice ended while nothing waits to run (trap.mlx,
 // without the kernel's lock): its local APIC told the interrupt is over,
 // and a fire left over from a deadline's timer taken (it was this one or
-// came before: either way no slice's end is owed).
+// came before: either way no slice's end is owed). Counted
+// (counters.quietTick).
 pub fn tickAlone(id: usize) -> void {
     stale.at(id).* = false
+    counters.quietTick()
     endOfInterrupt()
 }
 
@@ -809,6 +898,8 @@ pub fn start(tableEach: usize) -> void {
     waking = 0
     halted.fill(false)
     stale.fill(false)
+    userSince.fill(0)
+    userCycles.fill(0)
     waits = Waits.{ .total = 0, .idle = 0, .longest = 0, .longestFor = 0, .now = 0, .nowFor = 0, .before = 0, .beforeFor = 0, .began = cpu.Cpu.timestamp() }
     apic.fill(0)
     blocks.fill(0)
