@@ -1418,7 +1418,7 @@ if [[ ! -x $canonical ]]; then
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
-        echo "rebuilding $canonical from the current compiler sources: it lacks $(paste -sd '|' <<< "$missing" | sed 's/|/, /g')" >&2
+        echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
             seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }
