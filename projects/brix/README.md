@@ -317,6 +317,17 @@ one asked for before there were counters) is answered as before them,
     slice ends taking the kernel: 6
     slice ends without the kernel: 885
 
+tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
+workload under `-icount shift=0` on single-threaded TCG, where the
+counter counts the guest's instructions and no load on the host changes
+a figure, at one processor and at four, and holds a run against what
+tools/brix_passes.expected recorded from five at each (`--record`): the
+entries a pass of each kind looks at, the cycles of a hold for a system
+call and for a fault, the slice ends that take the kernel, and the user
+cycles of one `floats` (at one processor 950310247 in most runs, a few
+hundred more in some: where every processor idles, QEMU moves the
+guest's clock on by the host's time, and a tick can fall elsewhere).
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
