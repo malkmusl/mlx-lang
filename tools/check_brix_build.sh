@@ -10,6 +10,15 @@
 # byte the one the host builds from the same files. QEMU without KVM:
 # minutes.
 #
+# What the boot image takes from the system that builds it, its fonts and
+# its keymaps (build.mlx: brixFont, brixKeymapEntry), the check gives the
+# system from the host's build: the host's fonts, and the keymaps the
+# host's build compiled from the host's XKB data. brixOS has no XKB data,
+# so brix-keymap and the keymap steps do not run there (118 steps against
+# the host's 128 today): the keymaps in the image built in brixOS are the
+# host's, copied, and that they are the same is not something brixOS
+# built.
+#
 #   tools/check_brix_build.sh [compiler]
 set -euo pipefail
 cd "$(dirname "$0")/.."
