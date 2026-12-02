@@ -253,6 +253,12 @@ expect comptime_string_argument 'MLX-E9001: a string or another slice as a compt
 # A global's initializer (tests/534 holds what is valid): a cast known out
 # of range is MLX-E4002 there too.
 expect global_cast_range 'global_cast_range.mlx:4:14: error: MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
+# What planted bugs passed: a hexadecimal or binary literal of 2^64 and
+# up, a field a struct lacks read through a pointer without `.*`
+# (tests/531 checks a saturating shift of a negative value).
+expect literal_range_hex 'MLX-E4001: this integer is larger than the compiler holds (at most 18446744073709551615)'
+expect literal_range_binary 'MLX-E4001: this integer is larger than the compiler holds (at most 18446744073709551615)'
+expect generic_field_through_pointer 'MLX-E4001: `P` has no field `nope`'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array
