@@ -40,6 +40,10 @@
 #   tests/run_array_lengths.sh [compiler]
 set -euo pipefail
 
+# Runs a reader that may stop early (head) and reads the rest of its pipe,
+# so the writer is not killed by SIGPIPE; returns the reader's status.
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
+
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
@@ -86,7 +90,7 @@ expect() {
         echo "ok   $fixture: $message"
     else
         echo "FAIL $fixture: expected '$message', got:"
-        echo "$output" | head -3
+        echo "$output" | to_end head -3
         failures=$((failures + 1))
     fi
 }
