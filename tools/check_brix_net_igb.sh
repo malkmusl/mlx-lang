@@ -170,6 +170,10 @@ echo "ok   the device's message-signalled interrupt brings its frames"
 # register says so; the kernel notices (it looks on every tick) and says
 # so in its log, and the link's record with it. (The kernel said nothing:
 # the status was only read when a program asked.)
+# (How often ping has said "no answer" so far, with the cable in: its
+# cases above pinged an address nobody has. What is asked below is asked
+# of the lines after these.)
+no_answers=$(output | grep -c '^no answer ' || true)
 monitor "set_link n0 off"
 wait_for '^net0: the link is down$'
 type_line 'netcalls links'
@@ -189,7 +193,7 @@ wait_for '^unplugged 1$'
 type_line 'ping -c 1 10.0.2.9; echo unplugged-stranger $?'
 wait_for '^seq=1 could not be sent: the network link is down$' 2
 wait_for '^unplugged-stranger 1$'
-if output | to_end grep -q '^no answer '; then fail "with the cable pulled a request counted as sent: $(output | grep '^no answer ' | to_end head -n 1)"; fi
+(( $(output | grep -c '^no answer ' || true) == no_answers )) || fail "with the cable pulled a request counted as sent: $(output | grep '^no answer ' | tail -n 1)"
 # A connection, a datagram and an echo are refused at once as
 # unreachable (status 27), and wget says why.
 type_line 'netcalls nowhere 10.0.2.2'
