@@ -1219,6 +1219,23 @@ prunes_known_conditions() {
     [[ $status -eq 13 ]]
 }
 
+# Whether programs $1 builds give a global of a type wider than 64 bits
+# its value at its width (tests/534_wide_global_initializers_runtime.mlx
+# exits 13: a negative one, one outside what the compiler holds at compile
+# time computed when the program starts). Earlier compilers kept the low
+# word or refused the initializer (MLX-E9001).
+initializes_wide_globals() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/534_wide_global_initializers_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1300,6 +1317,7 @@ probes=(
     "works_out_typed_values|compile-time values at their type's width where the code is generated, a wrong one refused (MLX-E4001)"
     "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
+    "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

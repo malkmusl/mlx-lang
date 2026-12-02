@@ -32,6 +32,9 @@
 # plain function's branch not selected).
 # tests/533_generic_body_members_runtime.mlx runs the members a generic
 # body reads that exist, now that one nothing declares is refused there.
+# tests/534_wide_global_initializers_runtime.mlx runs globals of types
+# wider than 64 bits given a negative value or one outside what the
+# compiler holds at compile time.
 # tests/530_comptime_values_runtime.mlx runs what is worked out at compile
 # time where the code is generated as the program has it: integers at
 # their type's width, a defer's and a generic signature's own scope,
@@ -81,6 +84,7 @@ run 530_comptime_values_runtime "compile-time values where the code is generated
 run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
 run 532_comptime_pruning_runtime "what a condition known at compile time removes is not generated: arms of a match, branches of an if over a function's constant, the right side of && and ||, loops never entered"
 run 533_generic_body_members_runtime "members a generic body reads: a type's constants and methods, an enum's values, a module's members, lengths, a field through a pointer"
+run 534_wide_global_initializers_runtime "globals of types wider than 64 bits: negative values, values outside what the compiler holds, computed at the start"
 
 expect() {
     local fixture=$1 message=$2
@@ -246,6 +250,9 @@ expect generic_store_unknown 'generic_store_unknown.mlx:3:5: error: MLX-E3001: u
 expect generic_module_member 'MLX-E3001: unknown name `missing`'
 # A string for a comptime parameter is said to be unsupported, not unknown.
 expect comptime_string_argument 'MLX-E9001: a string or another slice as a comptime parameter'"'"'s argument is not supported by this compiler'
+# A global's initializer (tests/534 holds what is valid): a cast known out
+# of range is MLX-E4002 there too.
+expect global_cast_range 'global_cast_range.mlx:4:14: error: MLX-E4002: this @intCast'"'"'s operand, known at compile time, does not fit in `u8` (0 to 255)'
 
 # An error said once: resolving a type again to say why a declaration
 # failed reported its generic argument a second time, and an array

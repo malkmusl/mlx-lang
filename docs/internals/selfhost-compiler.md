@@ -635,7 +635,16 @@ type so that an i128 holds it zero-extended. `castInteger` makes an
 `@intCast` out of range `Reason.cast_range` (MLX-E4002), which the
 lowering refuses wherever the cast is generated. The saturating,
 count-wrapping and shift-combine operators are worked out (`arithmetic`,
-`shift`, `combination`).
+`shift`, `combination`). A module's `var` of a type wider than 64 bits
+takes all its words from a value known at compile time, the ones above
+the first the sign's (`var a: i128 = -1` held 2^64 - 1, with every
+compiler before), and one outside the window, made of literals and
+constants alone (`var g: u128 = ALL` with ALL `~ZERO`), is computed when
+the program starts, at its width (`isConstantExpression`, a start-up
+initializer of `__mlx_init_globals` stored word by word; it was MLX-E9001,
+and before the fix a wrong value). A global's initializer whose value is
+wrong is said as that (an @intCast out of range is MLX-E4002 there too, not
+MLX-E9001).
 
 A body sema did not read (`isUncheckedBody`: a generic function's
 instance, a generic type instance's method) is checked where the lowering
