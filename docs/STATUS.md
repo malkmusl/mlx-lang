@@ -259,6 +259,70 @@ handler's per-frame fill moves can give back values other threads put
 in a shared arena meanwhile (as before); std.leaks reads only the first
 8 KiB of the environment (as before); MLX_HEAP_KEEP is not built.
 
+## Smart Threads, phase A: steps 3, 4 and 6 on one branch (branch threads/a346)
+
+docs/internals/threads/SMART-THREADS.md 4.2, the entry "Steps 3, 4 and
+6 on one branch" (after step 6). Step 3's branch (threads/c0), step 6's
+merged into it, then step 4's. Step 3 has no section of its own here,
+so first in short:
+
+- Step 3, C0 (SMART-THREADS.md 4.2, step 3, "As built"): the builtins
+  @arena(), @arenaSwitch(base, end), @pause() and @cycles() in sema, LIR,
+  the lowering and both backends (@arenaSwitch is a barrier: nothing
+  forwarded across it, never removed, never inlined; refused on aarch64
+  with MLX-E9001 until L11); the frame probe (frames above 32 KiB
+  entered a page at a time, only in programs whose surviving functions
+  switch arenas); `mlx4 --report=frames`; tools/ensure_compiler.sh's
+  probe switches_arenas; tests/run_threads.sh and five fixtures of
+  tests/threads; spec/00-language/atomics-tls.xml's <Arenas>, MLX-E9001
+  in the diagnostics, the arena builtins in memory-and-concurrency.md.
+  No program changes ((Ic): 704 the same), and the compiler builds
+  itself under brixOS 1.5% faster than the base (escape's answer kept
+  per opcode, dead instructions skipped by the emitters).
+- The merges: step 6 into step 3 without conflict, the compiler rebuilt
+  to its fixed point (std/bootstrap changed under it); step 4 with one
+  conflict, in this file (step 4's and step 6's sections, both kept). No
+  file of code is changed by two steps.
+- (P), tools/brix_passes.expected recorded again at 7d3f688a8: the
+  `-smp 1` system call 4,137 to 4,144 cycles and `floats`' user cycles
+  950,274,542 to 950,273,622, both step 6's (its larger std, which the
+  kernel copies inside the call that starts a program; the same +7 and
+  -920 on the base kernel); every other figure the same or within the
+  five phases' spread.
+- (S): the host as step 6 recorded it (795380a24); brixOS's half
+  recorded again at 7d3f688a8: on 795380a24's input step 3's compiler
+  builds in 1.49% fewer cycles, and the fixed input is now this
+  branch's sources (mlx4-build 4,899,687,174, +0.96% for them);
+  single-speed and nebula-script within the kernel's spread.
+- (I): (Ic) 704 items the same; (Is) 329 of 704 differ, exactly step
+  6's 328 (step 3's 20 among them: mlx4, mlx-cc and 17 compiler tests)
+  and step 4's kernel.
+- Run on the branch: tests/run_threads.sh, tools/check_std_threads.sh
+  (four fixtures, five runs each), tests/threads/thread_table.mlx (exit 13),
+  the 442 numbered runtime tests (as at f1f49e04d but 153, which exits
+  13 now), tests/run_std_modules.sh (139), tools/check_bootstrap.sh (its
+  mlx0 step fails as at f1f49e04d, the others pass),
+  tools/ensure_compiler.sh (nothing rebuilt), ./mlx build android,
+  tools/check_aarch64_encoder.py (139 of 139),
+  tools/check_script_pipes.sh on the four changed scripts,
+  tools/check_brix_all.sh (34 of 35 pass; check_brix_session fails,
+  below), mlx-codemap layers (0), cycles and unresolved (as at
+  f1f49e04d).
+
+A finding: tools/check_brix_session.sh fails on this branch in 6 of 8
+runs (in check_brix_all.sh's run and alone, at low load too), always
+where root's `powerask poweroff` is refused: sentinel's line, which the
+init relays to the console, comes after powerask's own line and the
+shell's prompt, and the check's `^login: power off refused` is not
+found. It passes 4 of 4 at f1f49e04d, 3 of 3 with step 6 alone and 2 of
+3 with step 4 alone: step 4's scheduler goes round thread slots, which
+can order the woken programs otherwise. Not fixed; whether the check
+should stop depending on that order or the kernel keep the old one is
+step 4's to decide (SMART-THREADS.md, the entry after step 6).
+
+Open: what each step left open (SMART-THREADS.md's entries); no script
+runs thread_table.mlx yet; the finding above.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
