@@ -1409,6 +1409,178 @@ needs only step 2, and can be built beside steps 4 and 5.
   (4.0), `single_speed`'s descriptor operations included; programs
   that link none of the changed modules are identical, (Is).
 - Medium.
+- **As built** (branch `threads/s1a`, on f1f49e04d; 2026-12-03):
+  1. The seam: `wait.mlx`'s `wait`, `wake` (`ALL`: every sleeper) and
+     `yield`, a private futex and `sched_yield`; `wait.brixos.mlx`'s
+     three empty until step 8. `pages.mlx`'s three delegate to it;
+     std.sql's and fontconfig's locks, the two video decoders' pools and
+     std.crash's gate call it; `codemap.layers` keeps it below every
+     allocator and `std/src`. The futex calls left, and why: the
+     decoders' joins (`destroyPool`) wait on a thread's id word, which
+     the kernel clears and wakes as a **shared** futex (a private wait
+     there never wakes); outside std, the boot splash's bands
+     (`projects/desktop/splash/bands.mlx`, a program's own pool, for
+     `std.sync` in step 8), the PulseAudio and PipeWire shims for
+     foreign programs (`compiler/libc/pulse/c.mlx`: Linux's
+     priority-inheritance futex and timed waits; `pipewire/loop.mlx`),
+     and the tests that test or measure the call (`tests/180`, the joins
+     of `298`, `315` and `tests/threads/raw_threads.mlx`,
+     `single_speed`'s `wait`).
+  2. The heap's lock: one compare-exchange; taken, 40 looks at the word
+     and then `pages.sleepOn` (the slow path a function of its own: the
+     fast path's frame got smaller, 14 instructions fewer a small
+     block). The tiny pages', the debug allocator's and diagnostics'
+     locks already slept through `pages.sleepOn`, now the seam. No
+     `@pause`. The large path takes no lock; `largeCount` and
+     `largeBytes` are words of their own, changed by atomic adds (H7:
+     `liveBytes` is the classes' alone; `liveBytes()` answers both).
+     **How the heap knows** that a process started a thread:
+     `std.heap.noteThreadStarted()`, which `std.thread` calls for each
+     thread it starts (step 8) and a program that starts its own calls
+     before (the fixtures do; the splash's bands do not yet). Its first
+     call makes the keep's record (a page of the child, under the heap's
+     lock, published with a release store); each call counts the thread
+     there and in the tiny pages' header (word 8, so every image of the
+     process sees it). A large free reads one word (`heap.keep`) and
+     branches. The keep: 32 page counts, 8 mappings each, at most
+     max(64 MiB, 2 MiB a thread), the oldest given back past it, none
+     of 256 MiB and more, none once std.leaks watches the heap
+     (`keepNothing`, from `heap.watch`), all given back by `deinit`.
+     **Unlike RT 3.5**, a kept mapping is handed out **zeroed**: every
+     large block of std.heap was a fresh mapping until now, and which
+     programs rely on that is not known. Not built: `MLX_HEAP_KEEP`,
+     the parked pool worker's unmap (with the pool). The tiny pages
+     keep up to 4,096 empty pages in such a process (64 otherwise).
+  3. The 86, each (base f1f49e04d, the code graph's outline):
+     **made safe (69)**: `heap.mlx`'s `own`, `ownState`, `ownWatch`,
+     `heap`, `words` (`make`'s state word as before, `heap` published
+     after `words` with a release store, the loser yields through the
+     seam); the tiny pages' `region` (0, 1, 2 and 3 "being looked for",
+     taken by compare-exchange; one thread maps, the others yield until
+     1 or 2); `watchAlloc`, `watchFree`, `pageWatcher` (words written
+     whole with release stores, the free hook before the alloc hook and
+     gone after it, each read once a block); `leaks.mlx`'s `state`,
+     `watching`, `arena`, `arenaMark`, `releasedMark`, `describer`,
+     `buffers`, `snapshotPath`, `snapshotLength`, `lastSnapshot`,
+     `events`, `mainFrame`, `nameUsed`, `gpuChanges` (`watching` a state
+     word: the thread whose compare-exchange takes it sets up the rest,
+     its output, the arena, the marks and the snapshots' tables, then
+     publishes the debug allocator to the pages and the heap and stores
+     2; `describer` given at install; the mark and the snapshots under a
+     lock word of their own, `writing`, a snapshot of `tick` or
+     `afterNote` that finds it held skipped; `events` an atomic add);
+     `crash.mlx`'s 37 (`arenaBase`, `arenaRoom`, `contextPointer`,
+     `contextLength`, `contextBuffer`, `entered`, `reportingThread`,
+     `reportMessage`, `reportMessageLength`, `reportRecord`,
+     `reportRecordLength`, `reportFrames`, `reportFrameCount`,
+     `reportFirstFrame`, `reportNext`, `reportStatus`, `reportRoom`,
+     `reportScratch`, `reportMapsLength`, `withoutNames`,
+     `faultWhileNaming`, `mappingsOfProgram`, `describeScratch`,
+     `cachedPath`, `cachedPathLength`, `cachedImage`, `cachedSize`,
+     `cachedIndex`, `cachedIndexBytes`, `cachedCount`, `cachedSymbols`,
+     `cachedSymbolsSize`, `cachedStrings`, `cachedStringsSize`,
+     `demangleTables`, `demangledText`, `installed`) and
+     `crash_os.brixos.mlx`'s 3 (`handler`, `faultInfo`,
+     `faultRegisters`): the report's state and the symbol caches behind
+     the `reportingThread` gate, which `describeReturn` now takes too (a
+     thread that finds it taken waits on its word through the seam:
+     `os.idle` is gone); `arenaBase`, `arenaRoom`, `installed` and
+     `handler` written once by `install`, before a thread; the context
+     the process's (read once, its pages checked: a thread that says its
+     own overwrites another's until step 8 gives each thread one);
+     `faultInfo` and `faultRegisters` the fault upcall's, one at a time;
+     `host.brixos.mlx`'s `remembered`, `cookies`, `primed`,
+     `infoScratch`, `selfUser` (item 4); `diagnostics.mlx`'s `gpuMemory`
+     (set by compare-exchange, the second mapping given back).
+     **Left (17)**, the main thread's: `turns.mlx`'s `located`,
+     `residency`, `releasedTurns` (`located` now published with a
+     release store, after the frame that found it); the frame
+     timeline's `framesState`, `framesMemory`, `frameCount`,
+     `frameStarted`, `frameFirst`, `framesWritten`, `framesStartup`,
+     `framesPath`, `framesPathLength`; `upcalls.mlx`'s `handlers`,
+     `handled`, `queued`, `installed`, `takenRecords`. **New** written
+     globals: `turns.locatedFrame` (with `located`, by the thread that
+     locates it: std.crash's install on the main thread, first thing in
+     main), `crash.reportArena` (behind the gate), `leaks.writing` (the
+     lock word). No `unsafe { }` was added.
+  4. `host.brixos.mlx` takes no lock: `primed` is a state word taken by
+     compare-exchange (a thread that finds it being set up goes on: the
+     tables start zeroed and are set to zeros), `handleFor` loads its
+     entry once and writes a new handle whole, `infoScratch` is a local
+     of `duplicateTo`, `selfUser` is read once. A `file` pass on brixOS
+     is 18 cycles fewer.
+  5. `std.turns.begin` answers a Turns that releases nothing when a word
+     placed by a call of its own is not in the arena located, or its
+     frame lies more than 64 MiB from the frame that located it (a clone
+     child sharing the main arena, on its own stack). Two compares and
+     a call, not one compare: a local whose address only feeds a
+     comparison is kept in the frame, not placed in the arena, so the
+     check places a word by a call (`allocateWord`). `begin` is not in
+     (S)'s operations; a turn is the same 87 instructions. std.crash
+     takes the faulting thread's arena from the fault's `r14` and `r15`
+     (a page-aligned start whose page is mapped, an arena's length to
+     the end, a fill past the start; else the arena found at install)
+     and its stack from `rsp`; its own values go there when a value it
+     places lies in that arena (or in the room its fill was moved to),
+     else to the main arena; the frames' naming gives its values back
+     to the arena they went to.
+- **Tests, as run.** `tools/check_std_threads.sh` builds the four
+  fixtures of `tests/threads` and runs each five times (ten: 140 s):
+  `crash_two_threads` (one report, of one thread, one line in
+  crashes.log, exit 132); `heap_large_threads` (16 threads, 10^5
+  rounds of 64 KiB to 4 MiB: kept mappings within the bounds; under
+  `MLX_LEAK_CHECK=1` exactly 100,000 allocations and 100,000 frees
+  noted, none out, nothing kept; on the main thread alone every free
+  unmaps, mincore says so after it); `tinypage_threads` (eight threads
+  from the region's first touch; 2,048 empty pages kept with threads
+  noted, 64 alone); `thread_turns_raw` (exits 20 at f1f49e04d's std).
+  The base set: the 448 runtime tests exit as they do at f1f49e04d;
+  `tools/check_bootstrap.sh`'s mlx0 step fails as there (the same 101
+  errors in the same order, diagnostics.mlx's 9 lines lower), its
+  other steps pass; `tests/run_std_modules.sh`; `./mlx build android`;
+  `tools/check_aarch64_encoder.py` (136 of 136); `mlx-codemap layers`
+  (0 against the rules), `cycles` (as at f1f49e04d), `unresolved` (the
+  atomic orders and operations only, as there);
+  `tools/check_brix_all.sh`, every one of its 35 checks passing, (P)'s
+  `check_brix_passes` among them (`check_brix_libc` once `./mlx build
+  cc` had built mlx-cc in the tree). Step 3's aarch64 fixture is not
+  in this tree (step 3 is built beside it).
+- **A single-threaded program sees, measured** ((S), op by op, f1f49e04d
+  against the branch): on the host the small classes 14 instructions
+  fewer a pass, a large block 77 fewer (no lock, and the page
+  allocator's watchers read as words), carve-32768 595 fewer (its
+  seven blocks' 14 each, and `deinit` empties the class lists through
+  many-pointers: no bound check a store), tiny-keep 4 fewer (the
+  watchers), every other operation the same; on brixOS the
+  same and `file` 18 cycles fewer, single_speed as a whole 760,032
+  fewer (-0.22%), `nebula --script` 12,871 fewer, mlx4 building
+  d20f05e10's compiler 6,911 fewer. That build is +0.14% against the
+  number recorded at d20f05e10 at f1f49e04d already (4,846,221,034: the
+  compiler's changes merged since). The numbers were recorded again at
+  795380a24 (`--record`: the host's single steps; brixOS's two runs
+  the same figure for figure, mlx4-build's fixed input now 795380a24's
+  sources, 4,926,662,238). **Programs that change** ((Is) of
+  f1f49e04d and 795380a24): 328 of 704, every one that links a changed
+  function (the allocators, pages and the seam, std.crash, std.leaks,
+  host.brixos.mlx) or the page allocator's watchers (two words of 8
+  bytes where two optional function pointers took 16 each: a program
+  that links the page allocator and nothing changed has 16 bytes less
+  data, the brix tools `as`, `events`, `gpucalls`, `native`,
+  `objects`, `signals` and 15 tests); the same: the kernel, libm,
+  libmlxunicode, libmlxz, libmlxxml2, libmlxfreetype, libmlxcpp, the
+  host's `floats` and `signals` and 367 tests (53 of them refused at
+  both).
+- **Open.** brixOS's `threadId()` stays 1 until step 8 (one thread a
+  process there until K2, so the gate is enough). A clone child has no
+  alternate signal stack (Linux clears it with `CLONE_VM`): its crash
+  is reported on its own stack, its stack overflow is not, until
+  std.thread gives each thread one. The handler gives the values of
+  each frame's naming back by moving the fill, which in an arena other
+  threads still fill can give theirs back too (as before this step;
+  the report is the process's end). std.leaks reads the first 8 KiB of
+  the environment for `MLX_LEAK_CHECK` (a longer environment hides it;
+  as before). The splash's bands start threads without
+  `noteThreadStarted`.
 
 #### Step 7. K2: one space on several processors, and the thread calls
 

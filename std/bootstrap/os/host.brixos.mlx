@@ -5,6 +5,13 @@
 // invalid (its generation), so it is asked for again and the call made
 // once more. The native statuses reach std's callers as the errno values
 // they check.
+//
+// Under threads (docs/internals/threads/SMART-THREADS.md 3.6 #18) the
+// tables take no lock: a descriptor's handle is one u32, read and written
+// whole, and an entry another thread made stale meanwhile (a close, a
+// dup2) is caught by its generation and asked for again, as one a close
+// made stale is. They are set up once, by the thread whose
+// compare-exchange takes `primed` from 0.
 const brix = @import("./brix.mlx")
 
 pub const REALTIME: usize = 0
@@ -16,27 +23,43 @@ var remembered: [DESCRIPTORS]u32 = undefined // (per run)
 // Where each descriptor's directory reading is: 0 before ".", 1 before
 // "..", then 2 + node_list's cookie.
 var cookies: [DESCRIPTORS]usize = undefined // (per run)
-var primed: bool = false // (per run)
+// 0: the tables not set up, 1: being set up (by the thread whose
+// compare-exchange took it from 0), 2: set up; a plain load where it is 2
+// (an aligned load is an acquire load on x86_64). Another thread, or this
+// one from an upcall, goes on meanwhile without waiting: the tables start
+// zeroed (the program's data), setting them up writes zeros, and an entry
+// that reads 0 is asked for.
+var primed: u32 = 0 // (per run)
+const PRIMED: u32 = 2
 
 fn prime() -> void {
-    if primed { return }
+    if primed == PRIMED { return }
+    primeOnce()
+}
+
+fn primeOnce() -> void {
+    const claimed = @cmpxchgStrong(u32, &primed, 0, 1, acquire, monotonic)
+    if !claimed.0 { return }
     var k: usize = 0
     while k < DESCRIPTORS {
         remembered[k] = 0
         cookies[k] = 0
         k += 1
     }
-    primed = true
+    @atomicStore(u32, &primed, PRIMED, release)
 }
 
 // The handle of a descriptor (0 when it is not open), asked for again
-// when `fresh`.
+// when `fresh`: its entry read once, and written whole.
 fn handleFor(descriptor: isize, fresh: bool) -> u32 {
     if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return brix.ofDescriptor(descriptor) }
     prime()
     const k = @bitCast(usize, descriptor)
-    if fresh || remembered[k] == 0 { remembered[k] = brix.ofDescriptor(descriptor) }
-    return remembered[k]
+    const known = remembered[k]
+    if !fresh && known != 0 { return known }
+    const handle = brix.ofDescriptor(descriptor)
+    remembered[k] = handle
+    return handle
 }
 
 fn forget(descriptor: isize) -> void {
@@ -235,14 +258,15 @@ pub fn changeDirectory(path: [*]const u8) -> isize {
 // first): `to`, or -errno.
 pub fn duplicateTo(from: isize, to: isize) -> isize {
     if to < 0 { return -9 }
-    if from == to { return if brix.info(handleFor(from, false), &infoScratch) < 0 { -9 } else { to } }
+    if from == to {
+        var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+        return if brix.info(handleFor(from, false), &info) < 0 { -9 } else { to }
+    }
     const copied = brix.duplicateAt(handleFor(from, false), @bitCast(usize, to))
     if copied < 0 { return asErrno(copied) }
     forget(to)
     return remember(@intCast(u32, copied))
 }
-
-var infoScratch = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 } // (per run)
 
 pub fn close(descriptor: isize) -> isize {
     const handle = handleFor(descriptor, false)
@@ -464,16 +488,19 @@ pub fn statx(directory: isize, path: [*]const u8, flags: usize, mask: usize, res
 
 // Whether the caller may: the node's bits for its owner when the caller
 // is it, else for everyone else (user 0 may read and write anything,
-// run what someone may run).
+// run what someone may run). The caller's user is asked once: a word
+// read once and written whole (two threads that ask at once write the
+// same answer).
 var selfUser: usize = 0xFFFFFFFF // (per run)
 
 fn callerUser() -> usize {
-    if selfUser == 0xFFFFFFFF {
-        var record: brix.ProcessRecord = undefined
-        var none: [1]u8 = undefined
-        selfUser = if brix.processSelf(&record, none[0..0]) >= 0 { @intCast(usize, record.user) } else { 0 }
-    }
-    return selfUser
+    const known = selfUser
+    if known != 0xFFFFFFFF { return known }
+    var record: brix.ProcessRecord = undefined
+    var none: [1]u8 = undefined
+    const user = if brix.processSelf(&record, none[0..0]) >= 0 { @intCast(usize, record.user) } else { @intCast(usize, 0) }
+    selfUser = user
+    return user
 }
 
 pub fn access(path: [*]const u8, mode: usize) -> isize {

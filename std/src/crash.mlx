@@ -52,8 +52,10 @@
 //
 //     crash <TAB> seconds since 1970 <TAB> program <TAB> reason <TAB> frame <TAB> frame ...
 //
-// The handler runs on a stack of its own, so a stack overflow is reported
-// too, and allocates nothing (it maps what it needs), so an exhausted
+// The handler runs on a stack of its own (the thread's that installed
+// it: a thread started by hand runs it on its own stack until std.thread
+// gives each thread one), so a stack overflow is reported too, and
+// allocates nothing (it maps what it needs), so an exhausted
 // arena is reported as well. Naming a frame takes nothing of the
 // compiler's value arena (the demangler's tables and text are in the
 // data here), and what describing it takes is given back after each frame
@@ -70,6 +72,7 @@
 // compiler build, tools/check_bootstrap.sh.)
 const io = @import("./io.mlx")
 const os = @import("./crash_os.mlx")
+const waits = @import("../bootstrap/os/wait.mlx")
 const text_module = @import("../bootstrap/text.mlx")
 const diagnostics = @import("./diagnostics.mlx")
 const leaks = @import("./leaks.mlx")
@@ -93,6 +96,9 @@ const GREGS_OFFSET: usize = 40
 // The general registers in gregs' order (r8 to r15, rdi, rsi, rbp, rbx,
 // rdx, rax, rcx, rsp; rip at 16).
 const REGISTER_NAMES = [16][]const u8{ "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rdi", "rsi", "rbp", "rbx", "rdx", "rax", "rcx", "rsp" }
+// The value arena's registers there: its start (the fill word) and its end.
+const R14_OFFSET: usize = 40 + 6 * 8
+const R15_OFFSET: usize = 40 + 7 * 8
 // siginfo_t's si_code of a fault the kernel raised without an address
 // (a general protection fault).
 const SI_KERNEL: usize = 128
@@ -107,10 +113,13 @@ const TRAP_PAGE_FAULT: usize = 14
 // The memory the handler maps when a crash comes: /proc/self/maps, the
 // message, the record and a path.
 const SCRATCH_SIZE: usize = 1048576
-// The compiler's value arena (std.turns), found at install. The handler's
-// own values come from it too: when a program crashed because it is full,
-// the handler moves its fill into this much of its own memory, and says
-// that the arena ran out.
+// The compiler's value arena (std.turns), found at install: the main
+// thread's, and every thread's that shares it. The faulting thread's is
+// read from the fault's registers (faultArena), where its values were
+// going; the handler's own come from it too (handlerArena): when a
+// program crashed because it is full, the handler moves its fill into
+// this much of its own memory, and says that the arena ran out. Written
+// once, by install, before a thread is started.
 var arenaBase: usize = 0
 const ARENA_ROOM: usize = 1048576
 // Values lie below the arena's end, so memory the handler maps holds them
@@ -122,6 +131,11 @@ var arenaRoom: usize = 0
 // What the program said it was doing (context): the text's address and
 // length, read when a crash comes, and the buffer contextAt() puts its
 // text together in. A context longer than this much is cut in the report.
+// The process's: a thread that says its own overwrites another's (the
+// handler reads both words once and checks the pages they point at, so a
+// mixed pair reads at most another text of the program's, cut at
+// CONTEXT_SHOWN); a context of each thread's comes with std.thread's
+// thread block (step 8).
 var contextPointer: usize = 0
 var contextLength: usize = 0
 const CONTEXT_SHOWN: usize = 600
@@ -150,12 +164,19 @@ const REST_HEAD: usize = 240
 // What a run of the handler that faults has done so far, for the run
 // that follows (failedWhileNaming): how many runs there are, the message
 // and record with every frame named until then, the frames, the next to
-// name, the exit status the crash has, the handler's room in the arena.
+// name, the exit status the crash has, the handler's arena and its room
+// in it. All of it, and the symbol caches below, is the thread's that
+// holds the gate.
 var entered: usize = 0
-// The thread whose crash is being reported (0: none yet). Another thread
-// that crashes meanwhile (a collector's markers each failing the same
-// check) waits for the report's end, which ends the process; only the
-// reporting thread's own fault is a fault while naming.
+// The gate: the thread whose crash is being reported, or that names a
+// return address (describeReturn; 0: none). Taken by compare-exchange;
+// another thread that crashes meanwhile (a collector's markers each
+// failing the same check) waits on the word (std's seam, os/wait.mlx:
+// no value of its own, so the report's values are left alone) and tries
+// again, for the report's end, which ends the process, or for
+// describeReturn to let go. Only the reporting thread's own fault is a
+// fault while naming. (A thread's id: gettid on Linux; 1 on brixOS until
+// its threads, step 8.)
 var reportingThread: u32 = 0
 var reportMessage: usize = 0
 var reportMessageLength: usize = 0
@@ -166,6 +187,7 @@ var reportFrameCount: usize = 0
 var reportFirstFrame: usize = 0
 var reportNext: usize = 0
 var reportStatus: usize = 0
+var reportArena: usize = 0
 var reportRoom: usize = 0
 // The scratch memory and /proc/self/maps read into it: the run that
 // follows says the frames as files and offsets, naming nothing
@@ -282,14 +304,17 @@ fn hexValue(byte: u8) -> usize { return @intCast(usize, text_module.hexValue(byt
 // ucontext_t, on the handler stack). It never returns.
 export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void {
     const thread = os.threadId()
-    const claimed = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
-    if !claimed.0 && claimed.1 != thread {
-        // Another thread is saying its crash: it ends the process.
-        while true { os.idle() }
+    while true {
+        const claimed = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
+        if claimed.0 || claimed.1 == thread { break }
+        // Another thread is saying its crash (it ends the process), or
+        // naming an address (it lets go, and wakes this one).
+        waits.wait(&reportingThread, claimed.1)
     }
     entered += 1
     if entered > 1 { failedWhileNaming(signal, wordsAt(context)[RIP_OFFSET / 8]) }
     reportStatus = 128 + @intCast(usize, signal)
+    // The faulting thread's stack and arena: its registers.
     const registers = wordsAt(context)
     const rip = registers[RIP_OFFSET / 8]
     const rsp = registers[RSP_OFFSET / 8]
@@ -301,14 +326,18 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         _ = io.writeAll(io.stderr(), "mlx: crashed (no memory to say where)\n")
         os.exit(128 + @intCast(usize, signal))
     }
-    // Before any value of the handler's own: a full arena is the crash.
+    // Before any value of the handler's own: a full arena is the crash
+    // (the faulting thread's).
+    const arena = faultArena(registers)
     var arena_full = false
-    const room = if arenaRoom != 0 { arenaRoom } else { mapped + SCRATCH_SIZE }
-    if arenaBase != 0 && turns.left(arenaBase) < ARENA_ROOM {
+    const room = if arenaRoom != 0 && arena == arenaBase { arenaRoom } else { mapped + SCRATCH_SIZE }
+    if arena != 0 && turns.left(arena) < ARENA_ROOM {
         arena_full = true
-        if room + ARENA_ROOM <= turns.end(arenaBase) { turns.moveFill(arenaBase, room) }
+        if room + ARENA_ROOM <= turns.end(arena) { turns.moveFill(arena, room) }
     }
-    reportRoom = room
+    const own = handlerArena(arena, room)
+    reportArena = own
+    reportRoom = if own == arena { room } else { 0 }
     var scratch: [*]u8 = undefined
     unsafe { scratch = @ptrFromInt([*]u8, mapped) }
     const maps = offsetPointer(scratch, MAPS_AT)
@@ -476,12 +505,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         reportMessageLength = message_length
         reportRecordLength = record_length
         // The values the naming makes are given back after it.
-        const fill = if arenaBase != 0 { turns.fillWord(arenaBase).* } else { 0 }
+        const fill = if own != 0 { turns.fillWord(own).* } else { 0 }
         put(message, &message_length, if index == first_frame { "  at " } else { "  from " })
         const shown_from = message_length
         if faultWhileNaming && index == first_frame { storeAt(8) }
         describe(frames[index], index == 0, maps, maps_length, scratch, message, &message_length)
-        if arenaBase != 0 { turns.moveFill(arenaBase, fill) }
+        if own != 0 { turns.moveFill(own, fill) }
         put(record, &record_length, "\t")
         putBytes(record, &record_length, offsetPointer(message, shown_from), message_length - shown_from)
         shortenFrame(message, &message_length, shown_from)
@@ -508,6 +537,38 @@ fn storeAt(address: usize) -> void {
     unsafe { @ptrFromInt(*usize, address).* = 1 }
 }
 
+// The arena the faulting thread's values were going to: the one its r14
+// and r15 held (the start, a page whose first word is the fill, past it;
+// the end, an arena's length further), else the one found at install (a
+// C thread's registers, a plugin's arena of its own call).
+fn faultArena(registers: [*]const usize) -> usize {
+    const start = registers[R14_OFFSET / 8]
+    if start == arenaBase || start < 4096 || start & 4095 != 0 { return arenaBase }
+    // (turns.end(0): an arena's length.)
+    if registers[R15_OFFSET / 8] -% start != turns.end(0) || !pageMapped(start) { return arenaBase }
+    if turns.fillWord(start).* < start + 8 { return arenaBase }
+    return start
+}
+
+// The arena the handler's own values go to: the faulting thread's (the
+// kernel keeps r14 and r15 for the handler, and a static program's export
+// keeps them: a value placed now lies in it, or in the room its fill was
+// moved to), or the one found at install (a linked program's export
+// reloads it).
+fn handlerArena(arena: usize, room: usize) -> usize {
+    if arena == 0 || arena == arenaBase { return arenaBase }
+    const here = placedNow()
+    if here -% arena < turns.end(0) || here -% room < ARENA_ROOM { return arena }
+    return arenaBase
+}
+
+// Where a value placed now lies (a call of its own: a local whose address
+// only feeds a comparison is kept in the frame, not placed in the arena).
+fn placedNow() -> usize {
+    var probe: [8]u8 = undefined
+    return @intFromPtr(&probe)
+}
+
 // The handler faulted (`signal`) while naming a frame, and runs again:
 // the report as it was before that frame, the frames from there as their
 // addresses, what went wrong, then the end the crash itself has. A fault
@@ -528,7 +589,7 @@ fn failedWhileNaming(signal: i32, rip: usize) -> void {
         os.exit(if reportStatus != 0 { reportStatus } else { 128 + @intCast(usize, signal) })
     }
     // The handler's own room again (values the failed run left).
-    if arenaBase != 0 && reportRoom != 0 { turns.moveFill(arenaBase, reportRoom) }
+    if reportArena != 0 && reportRoom != 0 { turns.moveFill(reportArena, reportRoom) }
     var message: [*]u8 = undefined
     unsafe { message = @ptrFromInt([*]u8, reportMessage) }
     var record: [*]u8 = undefined
@@ -932,10 +993,30 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
 // else the file and the offset in it), into `out`: std.leaks gives this to
 // the debug allocator for the places blocks were allocated and freed. It
 // keeps a scratch mapping for the next time and reads the mappings each
-// time (modules come and go).
+// time (modules come and go). The scratch and the symbol caches are the
+// report's: describeReturn holds the gate while it names (unless this
+// thread holds it already: a crash in a leak report), and a thread that
+// finds it taken waits on its word (std's seam) until it is let go (a
+// crash that holds it ends the process).
 var describeScratch: usize = 0
 
 pub fn describeReturn(address: usize, out: [*]u8, out_length: *usize) -> void {
+    const thread = os.threadId()
+    var claimed = false
+    while true {
+        const taken = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
+        if taken.0 { claimed = true }
+        if taken.0 || taken.1 == thread { break }
+        waits.wait(&reportingThread, taken.1)
+    }
+    describeGated(address, out, out_length)
+    if claimed {
+        @atomicStore(u32, &reportingThread, 0, release)
+        waits.wake(&reportingThread, waits.ALL)
+    }
+}
+
+fn describeGated(address: usize, out: [*]u8, out_length: *usize) -> void {
     if describeScratch == 0 {
         const mapped = os.mapMemory(SCRATCH_SIZE)
         if mapped == 0 {
