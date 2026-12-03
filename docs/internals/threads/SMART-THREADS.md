@@ -1359,6 +1359,9 @@ takes the lowest free slot; the scheduler keeps `top`.
   `running()`; (P). As built: 48 instructions more a system call at
   `-smp 1` (4,089 to 4,137 in (P), +1.2%) and 45 more a fault, 461 fewer
   a call at `-smp 4`; the user cycles of `floats` as before (below).
+  After the review's first round 31 more a call (4,120, under step 1's
+  bound) and 15 more a fault, on the branch of steps 3, 4 and 6 (the
+  settle, below).
 - **As built** (branch `threads/k1`, a commit an edit: 2fee81be9,
   3cf07dd9f, 8f71bcc00, 6df51bc04, 3d19120c9), as above, with these
   settled on the way:
@@ -1428,6 +1431,74 @@ takes the lowest free slot; the scheduler keeps `top`.
     `-smp 1` call is 4,144 and `floats` 950,273,622: step 6's larger
     std, which the kernel copies inside the call that starts a program
     (the entry after step 6).
+  - **The review's first round, settled** (on `threads/a346`):
+    - *The round's order.* One thread a process ran in another order
+      than the process slots gave before threads, for two reasons, both
+      shown by the reviewer's probe: a zombie holds its process slot and
+      no thread, so a new process's first thread took a lower thread
+      slot than its process's; and when the top came down below a
+      processor's current slot, `(from + step) % top` began the round
+      at an arbitrary slot. This is what failed `check_brix_session`
+      (on 274bf6c9d's tree it passed 2 of 5 and 0 of 4 runs alone in
+      the review's two tallies, 2 of 8 in the merged entry's). Now a
+      first thread takes its process's slot when it is free
+      (`Threads.take`), and a current slot at or past the top begins
+      the round at slot 0, as a pass over every slot did (`scan`). The
+      reviewer's probe (three children woken at once at `-smp 1`, after
+      two zombies and after the top slot's end) gives BAC and ABC now,
+      as f1f49e04d's kernel does (274bf6c9d's: ACB and BCA).
+      `check_brix_session`: 5 of 5 alone on this tree (load 0.22 to
+      0.35; the kernel then held the process index, not yet the
+      addresses below), and in `check_brix_all.sh` with them (the
+      entry after step 6). 274bf6c9d's
+      tree passed 3 of 3 alone in this round: the failure comes and
+      goes, so the order is what the probe shows. `thread_table.mlx`
+      says the rule (a first thread in its process's slot when free,
+      else the lowest free slot); with 274bf6c9d's `thread.mlx` it fails.
+    - *The switches.* `switchTo` counted a switch when the thread slot
+      changed, so a new process in the slot of the thread the processor
+      ran last was not counted (the reviewer's probe: 1 of 100 at -smp
+      2). A processor keeps the pid of the process it entered last
+      (`enteredPid`), and a switch is a change of it; counters.mlx says
+      so, a new process in the slot of one gone included. The probe
+      (100 short children at `-smp 2`, reaped after the next fork, then
+      before it; two rounds of each): 100, 100, 100, 100 (274bf6c9d's
+      kernel: 1, 0, 1, 0; f1f49e04d's, the reviewer's: 100 and 1, which
+      missed the second kind too).
+    - *The call.* The `-smp 1` system call was 4,144 cycles in (P),
+      above step 1's bound (4,130; step 1's 4,089), and passed only
+      against the record each edit had written again. `running()` took
+      the thread slot and then its brief's process, and each entry's
+      `runningPair` indexed two tables. A processor's entry
+      (`Scheduler.current`, a `Current`) holds the thread slot, the
+      process index and the two records' addresses now (`switchTo` and
+      `makeCurrent` set them; the tables do not move): `running()` and
+      `runningPair` read the entry and index nothing. (P), recorded
+      again, by figure against 274bf6c9d's record:
+      - `-smp 1` call_cycles 4,144 to 4,120 and fault_cycles 9,230 to
+        9,200, `-smp 4` call_cycles 12,311 to 12,281 and fault_cycles
+        14,534 to 14,519: the entry's addresses (with 274bf6c9d's std
+        the new kernel gives 4,117 and 9,199 in phase 0, and so it does
+        with this round's std but 274bf6c9d's host.brixos; with the
+        process index alone 4,139 and 9,221). The 3 more a call of
+        4,120 (in every phase) come with this round's host.brixos, with
+        15 more calls and 7 more faults a run, not traced call by call:
+        its retries make every program larger (the 75 coreutils
+        programs by 174,976 bytes in all, 2.3 KB each), and a program's
+        start copies its segments inside its system call (`elf.copy`).
+      - `-smp 1` scan_entries 9.24 to 9.76: the round's order (a first
+        thread in its process's slot can sit above free slots, which the
+        passes go over up to `top`; the order alone gave 9.73).
+      - `-smp 1` user_cycles of `floats` 950,273,622 to 950,273,646
+        (+24): this round's std (with 274bf6c9d's host.brixos
+        950,273,632 in phase 0; the retries' first version, which made
+        every call through one helper, 950,274,579).
+      - The others the same or within the five phases' spread
+        (interrupt 10,660 to 10,676, idle 5,455 to 5,456, `-smp 4`
+        tick_takes 0 in every phase).
+      Every bounded figure is within step 1's bounds again (d20f05e10's
+      record, figure by figure): the `-smp 1` call 31 cycles above step
+      1's (+0.8%), the fault 15 (+0.2%), the rest at or below.
 - Large.
 
 #### Step 5. K2a: the groundwork that needs no second thread

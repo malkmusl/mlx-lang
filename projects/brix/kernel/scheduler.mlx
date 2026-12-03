@@ -47,6 +47,17 @@ const WaitKind = wait.WaitKind
 
 const Event = events.Event
 
+// A processor's current thread (its slot) and its process (its index),
+// and the two records' addresses: running() and runningPair, which each
+// kernel entry asks, read them and index nothing (switchTo and
+// makeCurrent set all four; the tables do not move once made).
+pub const Current = struct {
+    thread: usize
+    process: usize
+    t: *Thread
+    p: *Process
+}
+
 pub const Scheduler = struct {
     // Room for this many processes with one processor, and this many
     // more for each further one (16, 22 with four, 142 with 64).
@@ -65,10 +76,14 @@ pub const Scheduler = struct {
     // without inlining).
     views: [*]LinuxThread
     // Each processor's current thread (its slot: the one it runs, or ran
-    // last), and when it went on there (the monotonic clock; 0: it does
-    // not run).
-    current: smp.PerProcessor(usize)
+    // last) and that thread's process (its index), with their records'
+    // addresses (Current), and when it went on there (the monotonic
+    // clock; 0: it does not run).
+    current: smp.PerProcessor(Current)
     startedAt: smp.PerProcessor(usize)
+    // The pid of the process each processor entered last: system_info's
+    // switches count a change of it (counters.mlx).
+    enteredPid: smp.PerProcessor(usize)
     // Each processor's time running processes (and their calls), in the
     // clock's nanoseconds, the turns that ended (busyOf adds the one on):
     // system_info's figures of where the programs ran.
@@ -99,8 +114,9 @@ pub const Scheduler = struct {
             k += 1
         }
         self.*.threads.clear()
-        self.*.current.fill(0)
+        self.*.current.fill(Current.{ .thread = 0, .process = 0, .t = &self.*.threads.records[0], .p = &self.*.processes[0] })
         self.*.startedAt.fill(0)
+        self.*.enteredPid.fill(0)
         // (The cycles before go to nobody: those of processes no table
         // has any more.)
         var id: usize = 0
@@ -147,13 +163,19 @@ pub const Scheduler = struct {
     // twice (trap.mlx's handle and deliver), in one call. (They index
     // `current` themselves, not through its `at`: a call more each in a
     // kernel built without inlining.)
-    pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.threads.briefs[self.*.current.items[smp.currentCpu()]].process] }
+    pub fn running(self: *Self) -> *Process {
+        const at = &self.*.current.items[smp.currentCpu()]
+        return at.*.p
+    }
 
-    pub fn runningThread(self: *Self) -> *Thread { return &self.*.threads.records[self.*.current.items[smp.currentCpu()]] }
+    pub fn runningThread(self: *Self) -> *Thread {
+        const at = &self.*.current.items[smp.currentCpu()]
+        return at.*.t
+    }
 
     pub fn runningPair(self: *Self) -> (*Process, *Thread) {
-        const slot = self.*.current.items[smp.currentCpu()]
-        return -> (&self.*.processes[self.*.threads.briefs[slot].process], &self.*.threads.records[slot])
+        const at = &self.*.current.items[smp.currentCpu()]
+        return -> (at.*.p, at.*.t)
     }
 
     // `p`'s first thread, and what it does (a zombie has none: not for
@@ -172,7 +194,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == ProcessState.alive && self.mainStateOf(p) == ThreadState.running && @intCast(usize, p.*.mainThread) != self.*.current.at(smp.currentCpu()).* {
+            if p.*.state == ProcessState.alive && self.mainStateOf(p) == ThreadState.running && @intCast(usize, p.*.mainThread) != self.*.current.at(smp.currentCpu()).*.thread {
                 survivors += 1
             } else if p.*.state != ProcessState.free {
                 p.*.files.closeAll()
@@ -283,7 +305,13 @@ pub const Scheduler = struct {
     // The first process: `p`'s thread runs on this processor from now on.
     pub fn makeCurrent(self: *Self, p: *Process) -> void {
         const slot = @intCast(usize, p.*.mainThread)
-        self.*.current.at(smp.currentCpu()).* = slot
+        const id = smp.currentCpu()
+        const at = self.*.current.at(id)
+        at.*.thread = slot
+        at.*.process = @intCast(usize, self.*.threads.briefs[slot].process)
+        at.*.t = &self.*.threads.records[slot]
+        at.*.p = &self.*.processes[at.*.process]
+        self.*.enteredPid.at(id).* = p.*.pid
         self.*.threads.briefs[slot].state = ThreadState.running
     }
 
@@ -324,7 +352,7 @@ pub const Scheduler = struct {
     // The thread processor `id` left, freed when it ended (endThreads):
     // its processor time goes to its process's (a zombie's is all there).
     fn leaveEnded(self: *Self, id: usize) -> void {
-        const slot = self.*.current.at(id).*
+        const slot = self.*.current.at(id).*.thread
         const b = &self.*.threads.briefs[slot]
         if b.*.state != thread.ThreadState.ended { return }
         self.*.processes[b.*.process].cpuTime += self.*.threads.records[slot].cpuTime
@@ -404,7 +432,7 @@ pub const Scheduler = struct {
     // The running process stops by the event `kind` (its registers in
     // `frame` kept): its parent hears of it; the next process runs.
     pub fn stop(self: *Self, frame: *Frame, kind: u32, detail: u32) -> bool {
-        const slot = self.*.current.items[smp.currentCpu()]
+        const slot = self.*.current.items[smp.currentCpu()].thread
         const b = &self.*.threads.briefs[slot]
         const p = &self.*.processes[b.*.process]
         const t = &self.*.threads.records[slot]
@@ -589,7 +617,7 @@ pub const Scheduler = struct {
     // has the wait's kind and deadline, what the passes read), or ready
     // (it yields). Then the next thread runs.
     pub fn suspend(self: *Self, frame: *Frame, w: wait.Wait, number: usize) -> bool {
-        const slot = self.*.current.items[smp.currentCpu()]
+        const slot = self.*.current.items[smp.currentCpu()].thread
         const t = &self.*.threads.records[slot]
         const b = &self.*.threads.briefs[slot]
         t.*.context = frame.*
@@ -646,8 +674,12 @@ pub const Scheduler = struct {
         self.*.moment = clock.system().monotonic()
         var anyAlone = false
         var elsewhere = false
-        const from = self.*.current.at(id).*
+        // A current slot at or past the top (its thread gone, the top come
+        // down below it) starts the round at slot 0, as a pass over every
+        // slot did before threads.
+        const was = self.*.current.at(id).*.thread
         const top = self.*.threads.top
+        const from = if top > 0 && was >= top { top - 1 } else { was }
         var step: usize = 1
         while step <= top {
             const k = (from + step) % top
@@ -737,7 +769,7 @@ pub const Scheduler = struct {
     fn charge(self: *Self, id: usize) -> void {
         const cycles = smp.userCyclesOf(id)
         const mark = self.*.userMark.at(id)
-        const t = &self.*.threads.records[self.*.current.at(id).*]
+        const t = &self.*.threads.records[self.*.current.at(id).*.thread]
         t.*.userCycles += cycles - mark.*
         mark.* = cycles
         const since = self.*.startedAt.at(id).*
@@ -838,7 +870,7 @@ pub const Scheduler = struct {
         var id: usize = 0
         const running = smp.processors().*.running
         while id < running {
-            if self.*.startedAt.at(id).* != 0 && self.*.current.at(id).* == @intCast(usize, p.*.mainThread) {
+            if self.*.startedAt.at(id).* != 0 && self.*.current.at(id).*.thread == @intCast(usize, p.*.mainThread) {
                 const now = clock.system().monotonic()
                 if now > self.*.startedAt.at(id).* { total += now - self.*.startedAt.at(id).* }
             }
@@ -866,8 +898,13 @@ pub const Scheduler = struct {
                 const b = &self.*.threads.briefs[slot]
                 const p = &self.*.processes[b.*.process]
                 const t = &self.*.threads.records[slot]
-                if self.*.current.at(id).* != slot { counters.all().*.switches += 1 }
-                self.*.current.at(id).* = slot
+                if self.*.enteredPid.at(id).* != p.*.pid { counters.all().*.switches += 1 }
+                const at = self.*.current.at(id)
+                at.*.thread = slot
+                at.*.process = @intCast(usize, b.*.process)
+                at.*.t = t
+                at.*.p = p
+                self.*.enteredPid.at(id).* = p.*.pid
                 self.*.startedAt.at(id).* = clock.system().monotonic()
                 b.*.state = ThreadState.running
                 frame.* = t.*.context
