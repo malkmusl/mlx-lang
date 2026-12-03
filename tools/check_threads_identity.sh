@@ -46,11 +46,16 @@
 # The list (`list` prints it, with each item's compiler arguments, which
 # are build.mlx's): mlx4, mlx-cc, mlx-ld, mlx-ar (it archives libmlxcpp),
 # libmlxc.so.1 and libmlxcpp.a; the programs of tests/01 to tests/120;
-# the desktop group's programs and plugin; the compositor (kepler and its
-# two modules); Nebula; Observatory (mlx-observatory, which mlx-codemap
-# is a link to). And, native first, what build.mlx builds of these for
-# brixOS: mlx4, libmlxc.so.1, the desktop, the compositor, Nebula and
-# Observatory with --target=x86_64-brixos.
+# the desktop group's programs and plugin, and the rest of the desktop
+# session build.mlx builds in groups of their own: the display manager
+# (login: sentinel, aurora, umbra, which the compositor's Super+L starts),
+# the boot splash (ignition, ignitionctl), the init that starts the
+# session (impulse, impulsectl) and the network service (nexus, mlx-net);
+# the compositor (kepler and its two modules); Nebula; Observatory
+# (mlx-observatory, which mlx-codemap is a link to). And, native first,
+# what build.mlx builds of these for brixOS: mlx4, libmlxc.so.1, the
+# desktop with its display manager, splash and init, the compositor,
+# Nebula and Observatory with --target=x86_64-brixos.
 #
 # Left out, by name: the WebKit port (projects/webkit's own files and the
 # webkit-mlx-* programs): its C++ is compiled by mlx-cc and linked by
@@ -64,13 +69,33 @@
 # the counts, and exits 0 when every item is the same, 1 when one
 # differs, 2 when it could not run. An item the compiler refuses in both
 # builds counts as the same (the numbered tests that check a refusal);
-# refused in one build only, it differs. self-test runs Ic with one
-# compiler twice; Is with the tree twice; Is with a blank line added at
-# the top of std/bootstrap/mem.mlx (which every program of std imports);
-# and Is with std/bootstrap/general_purpose_allocator.mlx's SLAB doubled.
+# refused in one build only, it differs. An item that differs is told
+# with where: the first address that differs and the function that holds
+# it (from .symtab, whose names are path:line:name), in both files when
+# they differ there; when the layout moved (a segment of another size), the
+# functions whose size changed or that only one build has, because the
+# first byte that differs is then most often a call in an earlier function
+# that now points further on.
+#
+# A limit, said: mlx4 leaves out a function no one calls but keeps its
+# string literals (the symbol __mlx_string_literals), so a function added
+# and never called changes what is loaded, the literals and the code that
+# refers past them (logserve and tests/461_logserve_runtime import
+# sysinfo/report.mlx and do not call all of it: step 1 changed their
+# literals and nothing they run). Such an item differs, and its report
+# says "the literals of a function that is not emitted". Until mlx4 emits
+# only the literals of the functions it emits (a compiler change, held
+# with Ic), a step that says "the same" reads that line as what it is.
+#
+# self-test runs Ic with one compiler twice; Is with the tree twice; Is
+# with a blank line added at the top of std/bootstrap/mem.mlx (which every
+# program of std imports); Is with
+# std/bootstrap/general_purpose_allocator.mlx's SLAB doubled; and Is with
+# a function no one calls, with a literal, added to the end of mem.mlx.
 # It passes when the first three say "same" for the whole list (and the
-# blank line did change files, outside what is loaded) and the fourth
-# says a difference.
+# blank line did change files, outside what is loaded), the fourth says a
+# difference, and the fifth says a difference only of the literals for
+# every item that differs (or identity, once mlx4 drops them).
 set -euo pipefail
 # to_end READER...: a pipe's reader that stops early (grep -q, head), and after
 # it the pipe read to its end: the writer is not killed by SIGPIPE, which
@@ -136,6 +161,15 @@ desktop	host/mlx-audio	projects/desktop/audio/tool.mlx
 desktop	host/scope	projects/desktop/permissions/main.mlx
 desktop	host/beacon	projects/desktop/notifications/main.mlx
 desktop	host/mlx-notify	projects/desktop/notifications/notify.mlx
+desktop	host/sentinel	projects/desktop/login/main.mlx
+desktop	host/aurora	projects/desktop/greeter/main.mlx
+desktop	host/umbra	projects/desktop/lock/main.mlx
+desktop	host/ignition	projects/desktop/splash/main.mlx
+desktop	host/ignitionctl	projects/desktop/splash/tool.mlx
+desktop	host/impulse	projects/init/main.mlx
+desktop	host/impulsectl	projects/init/tool.mlx
+desktop	host/nexus	projects/network/main.mlx
+desktop	host/mlx-net	projects/network/tool.mlx
 compositor	host/kepler	projects/desktop/compositor/main.mlx
 compositor	host/libmlx-shell.so	--shared projects/desktop/compositor/shell_module.mlx
 compositor	host/libmlx-render.so	--shared projects/desktop/compositor/render_module.mlx
@@ -155,6 +189,12 @@ brixos	brixos/control	--target=x86_64-brixos projects/desktop/settings/main.mlx
 brixos	brixos/pulsar	--target=x86_64-brixos projects/desktop/pulsar/main.mlx
 brixos	brixos/comet	--target=x86_64-brixos projects/desktop/comet/main.mlx
 brixos	brixos/synapse	--target=x86_64-brixos projects/desktop/ipc/main.mlx
+brixos	brixos/sentinel	--target=x86_64-brixos projects/desktop/login/main.mlx
+brixos	brixos/aurora	--target=x86_64-brixos projects/desktop/greeter/main.mlx
+brixos	brixos/umbra	--target=x86_64-brixos projects/desktop/lock/main.mlx
+brixos	brixos/ignition	--target=x86_64-brixos projects/desktop/splash/brixos.mlx
+brixos	brixos/impulse	--target=x86_64-brixos projects/init/brixos.mlx
+brixos	brixos/impulsectl	--target=x86_64-brixos projects/init/tool.mlx
 brixos	brixos/nebula	--target=x86_64-brixos projects/nebula/main.mlx
 brixos	brixos/observatory	--target=x86_64-brixos projects/observatory/main.mlx
 LIST
@@ -195,7 +235,7 @@ fi
 # What is compared: `whole A B` the files byte for byte, `loaded A B` what
 # a loader maps of them. Exit 0 the same, 1 not (what differs on stdout).
 cat > "$work/identity.py" <<'PY'
-import struct, sys
+import re, struct, sys
 
 SHF_ALLOC = 2
 PT_LOAD = 1
@@ -244,6 +284,56 @@ class Elf:
             if s['flags'] & SHF_ALLOC and s['addr'] <= address < s['addr'] + max(s['size'], 1):
                 return s['name']
         return 'no section'
+
+    # .symtab's functions and objects (mlx4 names them path:line:name;
+    # its string literals are the one symbol __mlx_string_literals), as
+    # (address, size, section index, name), in address order.
+    def symbols(self):
+        if not hasattr(self, 'table'):
+            self.table = []
+            table = next((s for s in self.sections if s['type'] == 2), None)
+            if table and table['link'] < len(self.sections):
+                strings = self.data(self.sections[table['link']])
+                raw = self.data(table)
+                for o in range(0, len(raw) - 23, 24):
+                    name, info, shndx, value, size = u32(raw, o), raw[o + 4], u16(raw, o + 6), u64(raw, o + 8), u64(raw, o + 16)
+                    if info & 15 in (1, 2) and value:
+                        self.table.append((value, size, shndx, strings[name:strings.find(b'\0', name)].decode('latin-1')))
+                self.table.sort()
+        return self.table
+
+    # The symbol that holds `address`, or the nearest one below it in its
+    # section ("name+0x..."), or None.
+    def symbol_at(self, address):
+        below = None
+        for value, size, shndx, name in self.symbols():
+            if value > address:
+                break
+            if address < value + max(size, 1):
+                return name
+            below = (value, shndx, name)
+        if below and shndx_of(self, address) == below[1]:
+            return '%s+0x%x' % (below[2], address - below[0])
+        return None
+
+    # The bytes of the symbol `name`, or None.
+    def symbol_bytes(self, name):
+        for value, size, shndx, n in self.symbols():
+            if n == name and shndx < len(self.sections):
+                s = self.sections[shndx]
+                return self.data(s)[value - s['addr']:value - s['addr'] + size]
+        return None
+
+    # Where `address` is: its section, and the symbol that holds it.
+    def where(self, address):
+        symbol = self.symbol_at(address)
+        return self.section_at(address) + ((', in ' + symbol) if symbol else '')
+
+def shndx_of(e, address):
+    for i, s in enumerate(e.sections):
+        if s['flags'] & SHF_ALLOC and s['addr'] <= address < s['addr'] + max(s['size'], 1):
+            return i
+    return None
 
 def flags(f):
     return ''.join(c if f & bit else '' for c, bit in (('R', 4), ('W', 2), ('X', 1)))
@@ -322,6 +412,99 @@ def archive_parts(b, prefix):
         parts += parts_of(body, '%s%s: ' % (prefix, name))
     return [(prefix + 'the members', '\n'.join(names).encode(), None, None)] + parts
 
+# The first byte two parts differ at, in their common length (None: the
+# same as far as the shorter goes).
+def first_difference(da, db):
+    n = min(len(da), len(db))
+    if da[:n] == db[:n]:
+        return None
+    low, high = 0, n
+    while high - low > 64:
+        middle = (low + high) // 2
+        if da[low:middle] != db[low:middle]:
+            high = middle
+        else:
+            low = middle
+    return next(i for i in range(low, high) if da[i] != db[i])
+
+# Where the first difference of two parts is ("at 0x... (.text, in
+# path:line:name)" in each file, or a byte offset), or what the longer has.
+def where_parts(pa, pb):
+    (label, da, ea, address_a), (_, db, eb, address_b) = pa, pb
+    # (From the first section on: the ELF and program headers at the start
+    # of the first segment are compared as parts of their own.)
+    skip = 0
+    if ea is not None and address_a is not None:
+        starts = [s['addr'] for s in ea.sections if s['flags'] & SHF_ALLOC and address_a <= s['addr'] < address_a + len(da)]
+        skip = min(starts) - address_a if starts else 0
+    i = first_difference(da[skip:], db[skip:])
+    if i is not None:
+        i += skip
+    if i is None:
+        if len(da) == len(db):
+            return None
+        return 'the same up to the shorter one\'s end (%d bytes), then %d bytes more' % (min(len(da), len(db)), abs(len(da) - len(db)))
+    if address_a is None or address_b is None:
+        return 'the first difference at byte %d' % i
+    text = 'the first difference at 0x%x (%s)' % (address_a + i, ea.where(address_a + i))
+    there = eb.where(address_b + i)
+    same_line_less = re.sub(r':[0-9]+:', ':', there) == re.sub(r':[0-9]+:', ':', ea.where(address_a + i))
+    if address_b != address_a or not same_line_less:
+        text += ', 0x%x (%s) in the second' % (address_b + i, there)
+    return text
+
+# mlx4 keeps the string literals of the functions it does not emit (a
+# function no one calls is left out, its literals are not), so a function
+# added and never called changes them, and the code that refers past them.
+# What this says when they differ: the report then names them.
+def literals(pa, pb):
+    ea = next((p[2] for p in pa if p[2] is not None), None)
+    eb = next((p[2] for p in pb if p[2] is not None), None)
+    if ea is None or eb is None:
+        return ''
+    la, lb = ea.symbol_bytes('__mlx_string_literals'), eb.symbol_bytes('__mlx_string_literals')
+    if la is None or lb is None or la == lb:
+        return ''
+    text = '; the string literals (__mlx_string_literals) differ: %d bytes against %d' % (len(la), len(lb))
+    if not resized(pa, pb):
+        text += ', and no function: the literals of a function that is not emitted (see the header)'
+    return text
+
+# When the layout moved, the first byte that differs is most often a call
+# or an address in some earlier function that now points further on: the
+# functions whose size changed (or that only one has) are what changed.
+def resized(pa, pb):
+    ea = next((p[2] for p in pa if p[2] is not None), None)
+    eb = next((p[2] for p in pb if p[2] is not None), None)
+    if ea is None or eb is None:
+        return ''
+    sa, sb = by_name(ea), by_name(eb)
+    changed = sorted((sa[n][0], '%s %d bytes against %d' % (n, sa[n][1], sb[n][1])) for n in sa if n in sb and sa[n][1] != sb[n][1] and n != '__mlx_string_literals')
+    only = sorted((sa[n][0], n) for n in sa if n not in sb)
+    other = sorted((sb[n][0], n) for n in sb if n not in sa)
+    text = ''
+    if changed:
+        text += '; of another size: ' + ', '.join(c[1] for c in changed[:3]) + (' and %d more' % (len(changed) - 3) if len(changed) > 3 else '')
+    if only:
+        text += '; only in the first: ' + ', '.join(c[1] for c in only[:3]) + (' and %d more' % (len(only) - 3) if len(only) > 3 else '')
+    if other:
+        text += '; only in the second: ' + ', '.join(c[1] for c in other[:3]) + (' and %d more' % (len(other) - 3) if len(other) > 3 else '')
+    return text
+
+# A symbol's name without its line (path:line:name: a line added above a
+# function moves it and changes nothing), numbered where a file has two
+# of one name; to (address, size).
+def by_name(e):
+    found = {}
+    for value, size, shndx, name in e.symbols():
+        key = re.sub(r':[0-9]+:([^:]*)$', r':\1', name)
+        n = 2
+        while key in found:
+            key = re.sub(r'#[0-9]+$', '', key) + '#%d' % n
+            n += 1
+        found[key] = (value, size)
+    return found
+
 def loaded(a, b):
     pa, pb = parts_of(a), parts_of(b)
     la, lb = [p[0] for p in pa], [p[0] for p in pb]
@@ -330,22 +513,32 @@ def loaded(a, b):
             x = la[i] if i < len(la) else 'nothing'
             y = lb[i] if i < len(lb) else 'nothing'
             if x != y:
-                return 'what is loaded is laid out otherwise: %s against %s' % (x, y)
+                text = 'what is loaded is laid out otherwise: %s against %s' % (x, y)
+                # Where the first loaded segment that differs starts to
+                # differ, as far as the shorter of the two goes, and in
+                # which function: the headers only say that sizes moved.
+                for k in range(min(len(pa), len(pb))):
+                    if pa[k][3] is not None and pb[k][3] is not None and pa[k][1] != pb[k][1]:
+                        where = where_parts(pa[k], pb[k])
+                        if where is not None:
+                            text += '; %s: %s' % (pa[k][0], where)
+                            break
+                return text + resized(pa, pb) + literals(pa, pb)
     found = []
-    for (label, da, e, address), (_, db, _, _) in zip(pa, pb):
+    for (label, da, e, address), (_, db, eb, address_b) in zip(pa, pb):
         if da == db:
             continue
         if len(da) != len(db):
-            found.append('%s: %d bytes against %d' % (label, len(da), len(db)))
+            found.append('%s: %d bytes against %d, %s%s' % (label, len(da), len(db), where_parts((label, da, e, address), (label, db, eb, address_b)) or 'the same as far as both go', resized(pa, pb)))
             continue
         where = [i for i in range(len(da)) if da[i] != db[i]]
         text = '%s: %d bytes, the first at %s' % (label, len(where), ('0x%x' % (address + where[0])) if address is not None else ('byte %d' % where[0]))
         if e is not None:
-            text += ' (%s)' % e.section_at(address + where[0])
+            text += ' (%s)' % e.where(address + where[0])
         found.append(text)
     if not found:
         return None
-    return '; '.join(found[:3]) + ('; and %d parts more' % (len(found) - 3) if len(found) > 3 else '')
+    return '; '.join(found[:3]) + ('; and %d parts more' % (len(found) - 3) if len(found) > 3 else '') + literals(pa, pb)
 
 def main():
     how, first, second = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -588,6 +781,9 @@ self-test)
     copy_tree "$repo_root" "$work/tree-again"
     copy_tree "$repo_root" "$work/tree-blank"
     copy_tree "$repo_root" "$work/tree-constant"
+    copy_tree "$repo_root" "$work/tree-literal"
+    printf '%s\n' '' '// (check_threads_identity.sh self-test: a function no one calls, with a literal.)' \
+        'pub fn identityProbeUnused() -> []const u8 {' '    return "an unused literal for the identity probe"' '}' >> "$work/tree-literal/std/bootstrap/mem.mlx"
     { echo; cat "$work/tree-blank/std/bootstrap/mem.mlx"; } > "$work/mem.mlx"
     mv "$work/mem.mlx" "$work/tree-blank/std/bootstrap/mem.mlx"
     module=$work/tree-constant/std/bootstrap/general_purpose_allocator.mlx
@@ -622,6 +818,25 @@ self-test)
     else
         read -r _ _ differ _ _ < "$work/counts"
         echo "ok   (Is) a changed constant: a difference ($differ items)"
+    fi
+    # (A limit of (Is), said rather than hidden: the literal of a function
+    # that is never called changes what is loaded, because mlx4 keeps it.
+    # Each item that differs must say so, so that the report is not read
+    # as a changed program.)
+    build_list "$work/tree-literal" "$work/literal" "$compiler"
+    echo "(Is) a function no one calls, with a string literal, at the end of std/bootstrap/mem.mlx:"
+    if compare_lists loaded "$work/first" "$work/literal"; then
+        echo "ok   (Is) an unused literal: identity (mlx4 now leaves out the literals of functions it does not emit; say so in the header)"
+    else
+        read -r _ _ differ _ _ < "$work/counts"
+        unexplained=$(grep '^DIFFERS ' "$work/differences" | grep -vc 'the literals of a function that is not emitted' || true)
+        if [[ $unexplained -eq 0 ]]; then
+            echo "ok   (Is) an unused literal: $differ items differ, and each says that only the literals of a function that is not emitted changed"
+        else
+            echo "FAIL (Is) an unused literal: $unexplained of the $differ items that differ do not say it is only the literals"
+            grep '^DIFFERS ' "$work/differences" | grep -v 'the literals of a function that is not emitted' | to_end head -n 5
+            status=1
+        fi
     fi
     exit $status
     ;;
