@@ -38,6 +38,8 @@ const frame_module = @import("./frame.mlx")
 const Frame = frame_module.Frame
 const Exception = frame_module.Exception
 const Process = @import("./process.mlx").Process
+const Thread = @import("./thread.mlx").Thread
+const Threads = @import("./thread.mlx").Threads
 const events = @import("./events.mlx")
 const Event = events.Event
 const Ending = events.Ending
@@ -51,6 +53,7 @@ const modes = @import("./modes.mlx")
 const stack = @import("./net/stack.mlx")
 const Irq = @import("./interrupts.mlx").Irq
 const signals = @import("./linux/signals.mlx")
+const linux_threads = @import("./linux/threads.mlx")
 const Signal = signals.Signal
 const Signals = signals.Signals
 
@@ -235,7 +238,9 @@ var nmiMet = false // (per run)
 
 fn handle(frame: *Frame) -> void {
     const table = scheduler.processes()
-    const p = table.running()
+    const now = table.runningPair()
+    const p: *Process = now.0
+    const t: *Thread = now.1
     // For a processor that waits for the kernel meanwhile (smp.Waits):
     // what this entry is, and whose. A fault or an interrupt inside an
     // entry leaves the entry's word; an idle processor's interrupt is
@@ -253,10 +258,10 @@ fn handle(frame: *Frame) -> void {
         const number = frame.*.rax
         // brixOS's own calls, or Linux's (the translation layer).
         if native.isNative(number) {
-            after(frame, p, number, native.calls().handle(frame, p))
+            after(frame, p, number, native.calls().handle(frame, p, t))
         } else {
             p.noteLinuxCall(number, frame.*.rip, frame.*.rbp)
-            after(frame, p, number, system.system().handle(frame, p))
+            after(frame, p, number, system.system().handle(frame, p, t))
         }
         return
     }
@@ -335,10 +340,10 @@ fn handle(frame: *Frame) -> void {
             // A fault in the upcall itself (the crash report failing as it
             // names frames) runs it again, from its stack's top, twice at
             // most: the report says the first crash without the names.
-            const again = p.*.events.inUpcall && p.*.events.faultsInUpcall < 2
-            if p.*.events.isClaimed(Event.FAULT) && p.*.events.upcallEntry != 0 && (!p.*.events.inUpcall || again) {
+            const again = p.*.events.inUpcall() && p.*.events.faultsInUpcall < 2
+            if p.*.events.isClaimed(Event.FAULT) && p.*.events.upcallEntry != 0 && (!p.*.events.inUpcall() || again) {
                 if again {
-                    p.*.events.inUpcall = false
+                    p.*.events.upcallThread = Threads.NONE
                     p.*.events.faultsInUpcall += 1
                 }
                 p.*.events.faultAddress = address
@@ -349,7 +354,7 @@ fn handle(frame: *Frame) -> void {
             end(frame, p, Ending.event(Event.FAULT, @intCast(u32, frame.*.vector)))
             return
         }
-        p.*.signals.force(number, address)
+        p.*.signals.force(linux_threads.of(t), number, address)
         if p.*.signals.caught(number) { sayFault(frame, p, address) } else { frame.report() }
         return
     }
@@ -412,39 +417,44 @@ fn after(frame: *Frame, p: *Process, number: usize, outcome: call.Outcome) -> vo
 fn deliver(frame: *Frame) -> void {
     const table = scheduler.processes()
     while frame.fromUser() {
-        const p = table.running()
+        const now = table.runningPair()
+        const p: *Process = now.0
+        const t: *Thread = now.1
         // (A fault that goes to a handler of the Linux layer's view is
         // delivered there, whatever view the process's other events have:
         // see handle.)
         // A fault the program claimed is queued for its upcall even where
         // its other events are the Linux layer's (std.crash's report).
         const faultQueued = !p.*.events.native && p.*.events.isClaimed(Event.FAULT) && p.*.events.pending()
-        const goOn = if (p.*.events.native || faultQueued) && p.*.signals.faulted() == 0 { deliverNative(frame, p) } else { deliverLinux(frame, p) }
+        // (The thread's Linux view is looked at only while a fault's
+        // signal waits: Signals.forced.)
+        const goOn = if (p.*.events.native || faultQueued) && (p.*.signals.forced == 0 || p.*.signals.faulted(linux_threads.of(t)) == 0) { deliverNative(frame, p, t) } else { deliverLinux(frame, p, t) }
         if !goOn {
-            p.*.inCall = false
+            t.*.inCall = false
             return
         }
     }
 }
 
-// A native process's events: a claimed one runs the upcall (it stays
-// queued for events_take), the others their default action. Whether to
-// look again (at this process or the one that runs now).
-fn deliverNative(frame: *Frame, p: *Process) -> bool {
+// A native process's events (`t`: its thread, which runs): a claimed one
+// runs the upcall (it stays queued for events_take), the others their
+// default action. Whether to look again (at this process or the one that
+// runs now).
+fn deliverNative(frame: *Frame, p: *Process, t: *Thread) -> bool {
     const table = scheduler.processes()
     const index = p.*.events.next()
     if index == p.*.events.count { return false }
     const record = p.*.events.queue[index]
     if p.*.events.isClaimed(record.kind) {
         // A call the upcall interrupts ends: interrupted.
-        if p.*.inCall {
+        if t.*.inCall {
             frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted))
             frame.*.rip += 2
-            p.*.inCall = false
+            t.*.inCall = false
         }
         const base = p.*.events.contextAt()
         if base != 0 && p.prepare(base, events.Events.CONTEXT_SIZE) {
-            p.*.events.enter(frame, base)
+            p.*.events.enter(frame, base, @intCast(u32, t.slot()))
             return false
         }
         // No stack for the upcall: the program ends as by a fault.
@@ -457,7 +467,7 @@ fn deliverNative(frame: *Frame, p: *Process) -> bool {
     } else if Event.ignoredByDefault(record.kind) || p.*.pid == scheduler.Scheduler.FIRST_PID {
         // Nothing.
     } else if Event.stops(record.kind) {
-        p.*.inCall = false
+        t.*.inCall = false
         next(frame, table.stop(frame, record.kind, record.detail))
     } else {
         end(frame, p, Ending.event(record.kind, record.detail))
@@ -465,23 +475,25 @@ fn deliverNative(frame: *Frame, p: *Process) -> bool {
     return true
 }
 
-// The Linux layer's view: the lowest signal the process can take now;
-// its handler runs (on an rt_sigframe), or its default action: nothing,
-// the process stops (job control) or ends.
-fn deliverLinux(frame: *Frame, p: *Process) -> bool {
-    const table = scheduler.processes()
-    const fault = p.*.signals.faulted()
-    const number = p.*.signals.take()
+// The Linux layer's view (`t`: the process's thread, which runs): the
+// lowest signal the thread can take now; its handler runs (on an
+// rt_sigframe), or its default action: nothing, the process stops (job
+// control) or ends.
+fn deliverLinux(frame: *Frame, p: *Process, t: *Thread) -> bool {
+    const view = linux_threads.of(t)
+    // (Signals.faulted asked only while a fault's signal waits.)
+    const fault = if p.*.signals.forced == 0 { 0 } else { p.*.signals.faulted(view) }
+    const number = p.*.signals.take(view)
     if number == 0 { return false }
     const event = signals.eventOf(number)
     if p.*.signals.caught(number) {
         const call = frame.*.rax
-        p.*.signals.endCall(frame, number, call == system.Number.PAUSE || call == system.Number.RT_SIGSUSPEND, &p.*.inCall)
+        p.*.signals.endCall(frame, number, call == system.Number.PAUSE || call == system.Number.RT_SIGSUSPEND, &t.*.inCall)
         // A native call says so in its own status.
         if native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
-        const base = p.*.signals.place(frame, number)
+        const base = p.*.signals.place(view, frame, number)
         if base != 0 && p.prepare(base, Signals.extent(base)) {
-            p.*.signals.enter(frame, number, base)
+            p.*.signals.enter(view, frame, number, base)
             return false
         }
         // No room for the frame (or no restorer): the program ends as by
@@ -494,8 +506,8 @@ fn deliverLinux(frame: *Frame, p: *Process) -> bool {
     } else if p.*.pid == scheduler.Scheduler.FIRST_PID || p.*.signals.ignoredNow(number) {
         // Nothing (the shell neither ends nor stops by a signal).
     } else if p.*.signals.stopsNow(number) {
-        p.*.inCall = false
-        next(frame, table.stop(frame, event.kind, event.detail))
+        t.*.inCall = false
+        next(frame, scheduler.processes().stop(frame, event.kind, event.detail))
     } else {
         end(frame, p, Ending.event(event.kind, event.detail))
     }

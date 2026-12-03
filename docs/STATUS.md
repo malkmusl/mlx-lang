@@ -148,6 +148,73 @@ kernel's code grew 4,320 bytes and its data 35,024 (32,768 of them the
 processors' user clocks, two cache lines each for 256 processors), the
 boot image 40,960.
 
+## Smart Threads, phase A: step 4, K1 (branch threads/k1)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 4 (its "As built"
+says what was settled on the way). A refactor of the kernel, one thread
+a process, with no change of behaviour meant: a `Process` keeps what a
+program has, a `Thread` what it does.
+
+- projects/brix/kernel/thread.mlx: `Thread` (its wait, its registers,
+  SSE registers and FS base while it does not run, the processor it ran
+  on last, its processor time, and step 1's user cycles, now a
+  thread's), `Brief` (16 bytes: whether it is ready, runs, waits or is
+  stopped, its wait's kind and deadline, its process: all the
+  scheduler's passes read of a thread) and `Threads`, the table with the
+  bounds of decision 5.2 (256 slots and 15 a further processor, a
+  process at most max(256, 2 x processors + 64) and half the table, as
+  many slots kept for first threads as the process table has entries),
+  the lowest free slot, `top`, and ids (slot + 1) | generation << 12.
+- process.mlx: `ProcessState` (free, alive, stopped, zombie; a zombie
+  holds its process slot and no thread), `threadCount`, `mainThread`,
+  `eventThread`; the upcall's thread is `Events.upcallThread`.
+- scheduler.mlx: the process records, thread records, briefs and Linux
+  views made once in contiguous frames; `current` holds a processor's
+  thread slot; the five passes go over the briefs up to `top`, round the
+  thread slots, and open a thread's process, record and view only for
+  the thread of their round.
+- linux/threads.mlx: `LinuxThread`, the Linux layer's view of a thread
+  (the mask, the pending set, the alternate stack), out of
+  linux/signals.mlx's `Signals`, which keeps what a process does with
+  each signal.
+- The bounds are shown by a host model, tests/threads/thread_table.mlx
+  (thread.mlx built for the host; exit 13, and five planted faults each
+  fail it): a kernel with one thread a process cannot reach them. No
+  script runs it yet.
+- (P), tools/brix_passes.expected recorded at edits 3, 4 and 5 (each
+  commit says what moved): the entries a pass reads about halved
+  (`-smp 1` scan 17.18 to 9.27, deadline and tell 16.00 to 4.61 and
+  3.93; `-smp 4` runnable and quiet 37.18 and 37.21 to 20.63 and
+  20.66); a system call's hold 4,089 to 4,137 cycles at `-smp 1` (+1.2%:
+  the thread's slot and record on the way in and out of the kernel, the
+  Linux view on the way out) and 12,749 to 12,288 at `-smp 4`; a fault's
+  9,185 to 9,230 and 15,214 to 14,544; `floats`' user cycles 950,274,668
+  to 950,274,542 (edit 4: within the bound, the timing the programs
+  between the two `sysinfo` runs see). The code-graph rule of
+  check_brix_passes.sh is over the briefs now.
+- Run on the step's last kernel (3d19120c9): tools/check_brix_all.sh,
+  34 of the 35 checks of tools/brix_checks.expected passed in one run
+  (check_brix_passes.sh among them, on the record above);
+  check_brix_libc failed there twice because that checkout's mlx-out
+  had no mlx-cc headers and no mlx-ld ("mlx-cc: cannot find stdio.h"),
+  and passed alone once the cc group's header link was there and mlx-ld
+  built (`./mlx build mlx-ld`). (A TMPDIR with a long path made the
+  QEMU monitor's socket path longer than 108 bytes, and check_brix_apps
+  failed on it; a short one fixed that.) (S)'s brixOS half within its
+  bounds, and the same as with the base kernel to the measure's spread
+  (single_speed 339,360,362 against 339,360,229, mlx4's build 217 fewer,
+  nebula's script 84 fewer; mlx4's build is 0.14% above d20f05e10's
+  record with either kernel: the compiler it runs changed since);
+  tests/run_std_modules.sh, tools/check_bootstrap.sh (mlx0 not built:
+  skipped), tools/ensure_compiler.sh (the installed compiler, nothing
+  rebuilt), mlx-codemap layers (0 against the rules), cycles (as at the
+  base) and unresolved (in the touched files only the generic
+  PerProcessor's members); `mlx-codemap diff f1f49e04d`: 140 added, 88
+  changed, 32 removed in 13 files. Not run: (I) (the step's entry names
+  (P); no compiler or std file changes), the host half of (S) (host
+  programs, no kernel), `./mlx build android` and the aarch64 checks
+  (step 3's, not on this branch).
+
 ## Smart Threads, phase A: step 6, S1a (branch threads/s1a)
 
 std made safe under threads before it has a thread API

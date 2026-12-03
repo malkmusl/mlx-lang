@@ -1,0 +1,236 @@
+// A thread: what a program *does* (its registers, its waits, where it
+// runs), beside the process, which keeps what a program *has* (its
+// space, regions, descriptors, roles, identity, events). Every process has
+// one thread for now (docs/internals/threads/SMART-THREADS.md, step 4: a
+// refactor that changes no behaviour; more threads a process come with
+// step 7). The scheduler's passes read a thread's brief alone: 16 bytes
+// in an array of their own, four to a cache line, where a pass touched a
+// whole process record before; a pass opens the record only for a
+// blocked thread whose wait it polls.
+//
+// The table is made once, in contiguous frames beside the process table
+// (Scheduler.make), and never grows: 256 slots with one processor and 15
+// more for each further one (4,081 at 256 processors: an id's slot field
+// holds 4,095). Its bounds (decision 5.2, SMART-THREADS.md 3.6 #22): a
+// process has at most max(256, 2 x processors + 64) threads and never
+// more than half the table; and as many slots as the process table has
+// entries are kept for the first thread of a process, so that a full
+// thread table never stops process_spawn. A new thread takes the lowest
+// free slot; the table keeps `top`, the highest slot in use plus one, and
+// the passes go over briefs[0 .. top).
+//
+// A thread's id is (slot + 1) | generation << 12: 12 bits of slot and 18
+// of generation, 30 in all, never 0, unique among the live threads of the
+// whole system; it repeats after 262,144 starts in one slot (3.6 #14).
+const wait = @import("./wait.mlx")
+const layout = @import("../layout.mlx")
+const frame_module = @import("./frame.mlx")
+const Frame = frame_module.Frame
+const Bytes = @import("./bytes.mlx").Bytes
+
+// ready: it can run; running: on a processor now (no other takes it);
+// blocked: it waits (its brief has the wait's kind and deadline);
+// stopped: its process was stopped by an event (it is ready again when
+// the process goes on); ended: it ended on the processor that runs the
+// kernel, which frees its slot when it leaves it (Scheduler.switchTo);
+// its process's processor time takes in its own then.
+pub const ThreadState = enum(u8) { free, ready, running, blocked, stopped, ended }
+
+// What the scheduler's passes (scan, runnableBeyond, nearestDeadline,
+// anyToTell, noteQuiet) read of a thread.
+pub const Brief = struct {
+    state: ThreadState
+    // What a blocked one waits for (its record's waitingFor.kind; none
+    // while it does not wait).
+    waiting: wait.WaitKind
+    // HELD 1: not to run before its flush wait is over (step 7).
+    flags: u8
+    reserved: u8
+    // Its process's index in Scheduler.processes.
+    process: u16
+    reserved2: u16
+    // Its wait's deadline (the record's waitingFor.deadline); 0: none.
+    deadline: u64
+}
+
+pub const Thread = struct {
+    // (slot + 1) | generation << 12: the native id. Kept when the slot is
+    // freed: the next thread there takes the generation after it.
+    id: u32
+    // What it waits for (its brief has the kind and the deadline too).
+    waitingFor: wait.Wait
+    // What a native wait watches (waitingFor.kind handles).
+    waitItems: [wait.HandleWait.MAX]wait.HandleWait
+    waitCount: usize
+    // The deadline of the wait passed (the call it makes again ends).
+    timedOut: bool
+    // It waits in a system call (its registers at the SYSCALL, to make it
+    // again): an upcall or a handler that runs first may end the call.
+    inCall: bool
+    // Its registers while it does not run, its SSE registers, and its FS
+    // base (its thread-local storage).
+    context: Frame
+    sse: [frame_module.Sse.SIZE]u8
+    fsBase: usize
+    // The processor it ran on last (MAX_CPUS: none yet): another one
+    // loads its page tables anew (memory.Space.activate skips the load
+    // for the one that has them, whose TLB saw every change).
+    lastCpu: usize
+    // The processor time it used (nanoseconds, the monotonic clock's;
+    // the scheduler adds each turn when it switches away, and its
+    // process's own cpuTime takes it in when it ends: process_list).
+    cpuTime: usize
+    // Its time in user mode alone, in the time-stamp counter's cycles:
+    // each stretch from a way back to user mode to the next entry of the
+    // kernel (trap.mlx, smp.leaveUser), summed by its processor and given
+    // to it when the processor switches away from it (scheduler.charge;
+    // the turn it runs now is not in it yet).
+    userCycles: usize
+
+    // Its slot in the table.
+    pub fn slot(self: *const Self) -> usize { return @intCast(usize, self.*.id & Threads.SLOT_MASK) - 1 }
+
+    // A new thread's state (its id is the table's: Threads.take; its
+    // registers come with its program: a start, or a fork's).
+    pub fn init(self: *Self) -> void {
+        self.*.waitingFor = wait.Wait.none()
+        self.*.waitCount = 0
+        self.*.timedOut = false
+        self.*.inCall = false
+        self.*.fsBase = 0
+        self.*.lastCpu = layout.Memory.MAX_CPUS
+        self.*.cpuTime = 0
+        self.*.userCycles = 0
+    }
+
+    // A new program in it (a spawn's, a replace's): no thread-local
+    // storage yet, its registers at the program's start.
+    pub fn start(self: *Self, entry: usize, stack: usize) -> void {
+        self.*.fsBase = 0
+        self.*.context.setStart(entry, stack)
+        frame_module.Sse.reset(&self.*.sse)
+    }
+
+    // The registers of `parent`, which made a fork in `frame` (the
+    // child's call returns 0).
+    pub fn forkFrom(self: *Self, parent: *const Self, frame: *const Frame) -> void {
+        self.*.fsBase = parent.*.fsBase
+        self.*.context = frame.*
+        self.*.context.rax = 0
+        Bytes.copy(&self.*.sse, frame.sse(), frame_module.Sse.SIZE)
+    }
+}
+
+// The table: a record and a brief a slot, and the counts its bounds are
+// held by.
+pub const Threads = struct {
+    // Slots with one processor, and this many more for each further one.
+    pub const LEAST: usize = 256
+    pub const PER_PROCESSOR: usize = 15
+    // A process's own bound: max(PROCESS_LEAST, 2 x processors +
+    // PROCESS_BEYOND), and half the table at most.
+    pub const PROCESS_LEAST: usize = 256
+    pub const PROCESS_BEYOND: usize = 64
+    // An id: the slot + 1 in its low 12 bits (4,095 slots at most), the
+    // generation in the 18 above.
+    pub const SLOT_MASK: u32 = 0xFFF
+    pub const MOST: usize = 4095
+    pub const GENERATION_SHIFT: u5 = 12
+    pub const GENERATIONS: u32 = 0x40000
+    // No thread (a process's thread slot when it has none: a zombie).
+    pub const NONE: u32 = 0xFFFFFFFF
+
+    briefs: [*]Brief
+    records: [*]Thread
+    capacity: usize
+    // The highest slot in use, plus one.
+    top: usize
+    // The slots kept for a process's first thread (the process table's
+    // entries), the most threads a process may have, and how many threads
+    // in use are not a process's first.
+    kept: usize
+    perProcess: usize
+    others: usize
+
+    // The slots of a table for `processors` running the kernel (one at
+    // least), within what an id's slot field holds.
+    pub fn slotsFor(processors: usize) -> usize {
+        const slots = LEAST + PER_PROCESSOR * (if processors > 1 { processors - 1 } else { 0 })
+        return if slots > MOST { MOST } else { slots }
+    }
+
+    // The most threads one process may have in a table of `slots` for
+    // `processors`.
+    pub fn perProcessFor(processors: usize, slots: usize) -> usize {
+        const wanted = 2 * processors + PROCESS_BEYOND
+        const most = if wanted > PROCESS_LEAST { wanted } else { PROCESS_LEAST }
+        return if most > slots / 2 { slots / 2 } else { most }
+    }
+
+    // The table over `briefs` and `records` (`capacity` slots, zeroed:
+    // every one free, no id given yet), `kept` of them for first threads,
+    // for `processors`.
+    pub fn init(self: *Self, briefs: [*]Brief, records: [*]Thread, capacity: usize, kept: usize, processors: usize) -> void {
+        self.*.briefs = briefs
+        self.*.records = records
+        self.*.capacity = capacity
+        self.*.kept = if kept > capacity { capacity } else { kept }
+        self.*.perProcess = perProcessFor(processors, capacity)
+        self.*.top = 0
+        self.*.others = 0
+    }
+
+    // Every slot free (the ids stay: the generations go on).
+    pub fn clear(self: *Self) -> void {
+        var k: usize = 0
+        while k < self.*.capacity {
+            self.*.briefs[k].state = ThreadState.free
+            k += 1
+        }
+        self.*.top = 0
+        self.*.others = 0
+    }
+
+    // A slot for a thread of the process at `process` (its index), which
+    // has `count` threads now; the process's first when `first`: the
+    // lowest free slot, ready, its id the slot's next; NONE when a bound
+    // refuses it (a first thread always finds one: the kept slots).
+    pub fn take(self: *Self, process: usize, first: bool, count: usize) -> u32 {
+        if !first && (self.*.others >= self.*.capacity - self.*.kept || count >= self.*.perProcess) { return NONE }
+        var k: usize = 0
+        while k < self.*.capacity {
+            const b = &self.*.briefs[k]
+            if b.*.state == ThreadState.free {
+                b.*.state = ThreadState.ready
+                b.*.waiting = wait.WaitKind.none
+                b.*.flags = 0
+                b.*.reserved = 0
+                b.*.process = @intCast(u16, process)
+                b.*.reserved2 = 0
+                b.*.deadline = 0
+                const t = &self.*.records[k]
+                t.*.id = nextId(k, t.*.id)
+                if k + 1 > self.*.top { self.*.top = k + 1 }
+                if !first { self.*.others += 1 }
+                return @intCast(u32, k)
+            }
+            k += 1
+        }
+        return NONE
+    }
+
+    // The thread in `slot` gone (`first`: it was its process's first);
+    // `top` comes down past the free slots below it.
+    pub fn release(self: *Self, slot: usize, first: bool) -> void {
+        self.*.briefs[slot].state = ThreadState.free
+        if !first && self.*.others > 0 { self.*.others -= 1 }
+        while self.*.top > 0 && self.*.briefs[self.*.top - 1].state == ThreadState.free { self.*.top -= 1 }
+    }
+
+    // The id the next thread in `slot` gets after `previous` (0: none
+    // before it).
+    pub fn nextId(slot: usize, previous: u32) -> u32 {
+        const generation = ((previous >> GENERATION_SHIFT) + 1) % GENERATIONS
+        return @intCast(u32, slot + 1) | (generation << GENERATION_SHIFT)
+    }
+}

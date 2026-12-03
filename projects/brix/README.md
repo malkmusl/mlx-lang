@@ -71,7 +71,8 @@ processors on 144 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
 (Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
 most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
-for). An idle
+for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
+for each further processor). An idle
 processor, which stays in the kernel, releases each round of its loop's
 arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
 the count from system_info (std.os.processorCount; `nproc`, and `nproc
@@ -293,10 +294,11 @@ the kernel lock was held and how many times, by what the hold was for
 (the entry that took the kernel: a system call, a program's fault, an
 interrupt; the idle loop; the start), an entry inside a hold (a page the
 kernel writes for a call, an interrupt in a driver's wait) counted as
-the hold's and apart; the scheduler's passes over the process table, of
-each kind, and the entries they looked at, those of the lookups a pass
-makes for a blocked process (`canGo`'s `find`, `child`, `changed`,
-`hasChild`, `groupLives`) counted as the pass's; the other processors' time
+the hold's and apart; the scheduler's passes over the threads (their
+briefs, projects/brix/kernel/thread.mlx), of each kind, and the entries
+they looked at, those of the lookups of the process table a pass makes
+for a blocked thread (`canGo`'s `find`, `child`, `changed`, `hasChild`,
+`groupLives`) counted as the pass's; the other processors' time
 slices that ended taking the kernel, and those that ended without it. A
 program that asks for 273 words or fewer (the record and that room: all
 one asked for before there were counters) is answered as before them,
@@ -333,15 +335,19 @@ tools/brix_passes.expected recorded (`--record`, with the QEMU it was
 recorded under), 1% above: the entries a pass of each kind reads, the
 cycles of a hold for a system call, a fault, an interrupt and an idle
 take, the slice ends that take the kernel, and the user cycles of one
-`floats` (950274668 at one processor, 42 more at one phase, 0.2% both
-ways). Each pass and lookup reads the process table at one place, in
-its loop, and counts the rounds its loop ran; the script holds that
-with the code graph (`mlx-codemap refs` of the table) before it runs.
-At four processors, while a processor idles, every kernel entry ends
-with two passes over the table (`runnableBeyond`, to give the idle one
-work, and `noteQuiet`): they are most of a call's hold there (a
-`clock_read` call held the kernel 7,691 cycles against 2,168 at one
-processor, and 1,959 without those two passes), so the holds of a
+`floats` (950274542 at one processor, 0.2% both ways). Each pass reads
+the threads' briefs, and each lookup the process table, at one place,
+in its loop, and counts the rounds its loop ran; a pass opens a
+thread's process, record and Linux view only for the thread of its
+round; the script holds that with the code graph (`mlx-codemap refs` of
+the tables) before it runs. At four processors, while a processor
+idles, every kernel entry ends with two passes over the threads
+(`runnableBeyond`, to give the idle one work, and `noteQuiet`): they
+were most of a call's hold there while they went over the process table
+(a `clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes; the workload's system
+calls held it 12,749 cycles on average then, and 12,288 since the
+passes read the briefs), so the holds of a
 system call and a fault, the entries of those two passes and their
 passes a kernel entry are held there too. QEMU also runs the four on
 one thread and one instruction clock, so a processor's hold or user
@@ -2598,8 +2604,20 @@ The pieces:
     envp, auxv), break, anonymous mappings and stack as `Region`s of
     pages made on first touch (page faults, or the kernel preparing a
     range it is handed), its `Descriptors`, its pid, parent and group,
-    what it waits for, and its registers while it does not run.
-  - scheduler.mlx: `Scheduler`, the table of processes: fork (the
+    its state (`ProcessState`: alive, stopped, a zombie), its threads
+    (one for now: `mainThread`, `eventThread`).
+  - thread.mlx: `Thread`, what a program does: what it waits for, its
+    registers, SSE registers and FS base while it does not run, the
+    processor it ran on last, its processor time and user cycles; its
+    `Brief` (16 bytes: whether it is ready, runs, waits or is stopped,
+    the kind and deadline of its wait, its process), all the scheduler's
+    passes read of it; `Threads`, the table of both (256 slots and 15 a
+    further processor, a process at most max(256, 2 x processors + 64)
+    and half the table, as many slots kept for first threads as the
+    process table has entries; the lowest free slot, ids (slot + 1) |
+    generation << 12; docs/internals/threads/SMART-THREADS.md step 4).
+  - scheduler.mlx: `Scheduler`, the table of processes and the thread
+    table beside it, made once in contiguous frames: fork (the
     pages shared copy-on-write, `Space.clone`), the end of a process (a zombie
     until its parent's wait4; SIGCHLD to it), signals sent (kill, Ctrl-C,
     Ctrl-\\ and Ctrl-Z to the terminal's foreground group: pending until
@@ -2631,9 +2649,12 @@ The pieces:
     (`Clock`: the TSC, its rate measured against the `Pit`, the `Cmos`
     clock), uname, getrandom, signals. A call it lacks is said once on the console (`[brixOS: system call N
     not there]`) and gets ENOSYS.
-  - signals.mlx: `Signals`, a process's actions (rt_sigaction), mask
-    (rt_sigprocmask, rt_sigsuspend), pending signals with their senders,
-    alternate stack (sigaltstack). Delivered on the way back to user
+  - signals.mlx: `Signals`, a process's actions (rt_sigaction) and who
+    sent each pending signal; threads.mlx: `LinuxThread`, a thread's
+    view (its mask: rt_sigprocmask, rt_sigsuspend; the signals pending
+    for it, a signal sent to the process waiting for the thread that
+    takes its events; its alternate stack: sigaltstack), indexed by the
+    thread's slot. Delivered on the way back to user
     mode: the default action (ignore, stop, or end the process; the shell
     is ended only by its faults and never stops), or the handler on a frame as Linux builds
     it (rt_sigframe: the return to the restorer, the ucontext with the
@@ -3040,10 +3061,10 @@ quit KILL. Its figures are the kernel's own, natively: process_list (call
 57: a 64-byte record a process, its pid, parent, user, state, processor
 time and resident memory, its program's name) and process_open (call 58:
 a handle to a process of the caller's user, or any for user 0), to which
-event_send ends it. The scheduler counts each process's processor time as
-it switches (Scheduler.charge); the memory is its space's present pages
-that are not a device's. On Linux the same app reads /proc
-(processes.mlx; processes.brixos.mlx is the native path).
+event_send ends it. The scheduler counts each process's processor time
+(its thread's) as it switches (Scheduler.charge); the memory is its
+space's present pages that are not a device's. On Linux the same app
+reads /proc (processes.mlx; processes.brixos.mlx is the native path).
 **Comet.app** (projects/desktop/comet) is the text editor, on MLX
 Observatory's editor model (projects/desktop/shared/editor.mlx, now
 shared: initSized gives an app with several documents smaller buffers):
@@ -3144,7 +3165,7 @@ starts umbra again) and finds neither password in a log.
    slice's end without the kernel's lock, one wake-up for each runnable
    process: the checks see the results, the waits and the shares, not
    the savings; that needs counts of them in system_info). The way out
-   of the kernel looks through the process table twice where a
+   of the kernel looks through the threads' briefs twice where a
    processor idles and the hint says nothing waits (kickIdle's pass and
    the hint's): one pass would do.
 5. Events and the processes' making: a process branched off (or forked)
