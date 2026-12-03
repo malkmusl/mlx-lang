@@ -584,6 +584,10 @@ for half in $halves; do
     "${half}_half"
 done
 if [[ -n "$failed" ]]; then
-    echo "FAIL (S): the figures of the$failed half failed (above)"
+    if [[ $failed == " host brix" ]]; then
+        echo "FAIL (S): the figures of the host and brix halves failed (above)"
+    else
+        echo "FAIL (S): the figures of the$failed half failed (above)"
+    fi
     exit 1
 fi
