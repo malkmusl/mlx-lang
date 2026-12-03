@@ -1128,7 +1128,73 @@ takes the lowest free slot; the scheduler keeps `top`.
   not above the recorded median and 1% (they should fall: a brief is 16
   bytes where a pass touched a whole `Process`).
 - **A single-threaded program sees** nothing: one more index in
-  `running()`; (P).
+  `running()`; (P). As built: 48 instructions more a system call at
+  `-smp 1` (4,089 to 4,137 in (P), +1.2%) and 45 more a fault, 461 fewer
+  a call at `-smp 4`; the user cycles of `floats` as before (below).
+- **As built** (branch `threads/k1`, a commit an edit: 2fee81be9,
+  3cf07dd9f, 8f71bcc00, 6df51bc04, 3d19120c9), as above, with these
+  settled on the way:
+  - `upcallThread` is the process's `Events.upcallThread`, beside the
+    upcall's own state, not a field of `Process`; `mainThread`,
+    `eventThread` and it are thread slots (`u32`, `Threads.NONE` for
+    none: a zombie). A zombie holds its process slot and no thread.
+  - The frames hold the process records, the thread records, the briefs
+    and the Linux views (`linux/threads.mlx`: `LinuxThread`, 48 bytes a
+    slot), each from a cache line; `eachProcessor()` counts 15 thread
+    records, briefs and views beside two process records.
+  - **The bounds** are `Threads.slotsFor`, `perProcessFor` and `kept`
+    (the process table's entries: 16 and 2 a further processor). A kernel
+    with one thread a process cannot reach them, so a **host model**
+    shows them: `tests/threads/thread_table.mlx` builds `thread.mlx` for
+    the host and checks the slots at ten counts of processors from 1 to
+    257 (4,095 at most: an id's slot field), a process's bound (max(256,
+    2 x processors + 64), half the table at most: 128, 150, 576 at 1, 4,
+    256 processors),
+    the reserve for first threads with the rest full, the lowest free
+    slot and `top`, and the ids ((slot + 1) | generation << 12, never 0,
+    a repeat in a slot only after 262,144 starts); five planted faults
+    each fail it (a reserve of one slot less, no cap at half the table,
+    `top` not coming down, a generation that does not move on, a search
+    that does not start at the lowest slot). No script runs it yet; its
+    first lines say how.
+  - From edit 2 `current` holds the thread slot; from edit 3 trap.mlx's
+    two lookups of an entry take the process and the thread in one call
+    (`runningPair`). From edit 4 `scan` goes round the thread slots from
+    the processor's current one and answers a thread slot, which
+    `switchTo` enters; the five passes go over `briefs[0 .. top)` and
+    open a thread's process, record and Linux view (`Scheduler.views`)
+    only for the thread of their round. `tools/check_brix_passes.sh`'s
+    code-graph rule holds that now (each pass reads the briefs at one
+    place, as `const b = &self.*.threads.briefs[k]`, and the process
+    table, the records and the views only as `processes[b.*.process]`,
+    `records[k]` and `views[k]`; the lookups read the process table at
+    one place and not the rest; outside `scheduler.mlx` only
+    `native/processes.mlx` reads the process table and only `thread.mlx`
+    the briefs and records).
+  - Edit 5: a signal sent to a process waits in its `eventThread`'s
+    view; a zombie has none and the signal is dropped, where it was set
+    before in a pending set nothing read again. `Signals` keeps the
+    actions, the senders and a fault's signal and address.
+  - (P), step 1's record (d20f05e10) and the step's (3d19120c9):
+
+    | | step 1 | step 4 |
+    |---|---|---|
+    | `-smp 1` scan_entries | 17.18 | 9.27 |
+    | `-smp 1` deadline_entries, tell_entries | 16.00, 16.00 | 4.61, 3.93 |
+    | `-smp 4` runnable_entries, quiet_entries | 37.18, 37.21 | 20.63, 20.66 |
+    | `-smp 1` call_cycles, fault_cycles | 4,089, 9,185 | 4,137, 9,230 |
+    | `-smp 1` interrupt_cycles, idle_cycles | 11,036, 6,370 | 10,674, 5,455 |
+    | `-smp 4` call_cycles, fault_cycles | 12,749, 15,214 | 12,288, 14,544 |
+    | `-smp 1` user_cycles of `floats` | 950,274,668 | 950,274,542 |
+
+    The entries fell where the passes read the briefs up to `top` (edit
+    4). The `-smp 1` call moved by edit: +18 (edit 2: the thread slot's
+    index in `running()`), +22 (edit 3: the thread handed through the
+    way out), -1, +9 (edit 5: the view's lookup on the way out of a
+    process whose events are the Linux layer's, less two calls saved
+    there); each commit says its moves. The user cycles moved by 126 at
+    edit 4, within (P)'s bound: the programs between the two `sysinfo`
+    runs see the kernel's timing.
 - Large.
 
 #### Step 5. K2a: the groundwork that needs no second thread
