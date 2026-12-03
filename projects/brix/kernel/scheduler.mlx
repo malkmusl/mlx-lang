@@ -52,8 +52,9 @@ pub const Scheduler = struct {
     capacity: usize
     // The threads, in the same frames (thread.mlx).
     threads: thread.Threads
-    // Each processor's current process (the one it runs, or ran last),
-    // and when it went on there (the monotonic clock; 0: it does not run).
+    // Each processor's current thread (its slot: the one it runs, or ran
+    // last), and when it went on there (the monotonic clock; 0: it does
+    // not run).
     current: smp.PerProcessor(usize)
     startedAt: smp.PerProcessor(usize)
     // Each processor's time running processes (and their calls), in the
@@ -125,11 +126,15 @@ pub const Scheduler = struct {
     // `bytes` up to a whole cache line.
     fn lineUp(bytes: usize) -> usize { return (bytes + 63) & ~@intCast(usize, 63) }
 
-    pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.current.at(smp.currentCpu()).*] }
+    // The process of the thread this processor runs (or ran last), and
+    // the thread.
+    pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.threads.briefs[self.*.current.at(smp.currentCpu()).*].process] }
 
-    // Every process let go (its descriptors, memory, nodes) but those
-    // running on other processors, which go on (orphans; they end as
-    // usual): how many of those there are.
+    pub fn runningThread(self: *Self) -> *Thread { return &self.*.threads.records[self.*.current.at(smp.currentCpu()).*] }
+
+    // Every process let go (its descriptors, memory, nodes, threads) but
+    // those with a thread running on another processor, which go on
+    // (orphans; they end as usual): how many of those there are.
     pub fn freeAllButRunning(self: *Self) -> usize {
         // (No table yet: the first start.)
         if !tableMade { return 0 }
@@ -137,17 +142,51 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.running && k != self.*.current.at(smp.currentCpu()).* {
+            if p.*.state == State.running && @intCast(usize, p.*.mainThread) != self.*.current.at(smp.currentCpu()).* {
                 survivors += 1
             } else if p.*.state != State.free {
                 p.*.files.closeAll()
                 p.releaseMemory()
                 p.releaseNodes()
+                self.dropThreads(p)
                 p.*.state = State.free
             }
             k += 1
         }
         return survivors
+    }
+
+    // The process `pid` (a child of `parentPid`) in the free slot `k`,
+    // with its first thread, ready; null when the thread table refuses
+    // it (it never does: as many slots as there are processes are kept
+    // for first threads).
+    fn admit(self: *Self, k: usize, pid: usize, parentPid: usize) -> ?*Process {
+        const slot = self.*.threads.take(k, true, 0)
+        if slot == thread.Threads.NONE { return null }
+        const p = &self.*.processes[k]
+        p.init(pid, parentPid)
+        p.*.threadCount = 1
+        p.*.mainThread = slot
+        p.*.eventThread = slot
+        return p
+    }
+
+    // `p`'s threads let go at once (it never ran, or every process goes).
+    fn dropThreads(self: *Self, p: *Process) -> void {
+        if p.*.mainThread != thread.Threads.NONE { self.*.threads.release(@intCast(usize, p.*.mainThread), true) }
+        p.*.threadCount = 0
+        p.*.mainThread = thread.Threads.NONE
+        p.*.eventThread = thread.Threads.NONE
+    }
+
+    // A process made that never ran given back (a branch or a spawn that
+    // found no memory): its descriptors, nodes and thread go, its slot is
+    // free.
+    pub fn discard(self: *Self, p: *Process) -> void {
+        p.*.files.closeAll()
+        p.releaseNodes()
+        self.dropThreads(p)
+        p.*.state = State.free
     }
 
     // The shell (FIRST_PID) made again; null when the table is full.
@@ -156,10 +195,11 @@ pub const Scheduler = struct {
         while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.free {
-                p.init(FIRST_PID, 0)
+                const made = self.admit(k, FIRST_PID, 0)
+                if made == null { return null }
                 if self.*.nextPid <= FIRST_PID { self.*.nextPid = FIRST_PID + 1 }
                 terminal.serialConsole().*.foreground = FIRST_PID
-                return p
+                return made
             }
             k += 1
         }
@@ -189,28 +229,26 @@ pub const Scheduler = struct {
         return null
     }
 
-    // A new process (a child of `parentPid`); null when the table is full.
+    // A new process (a child of `parentPid`) and its first thread; null
+    // when the table is full.
     pub fn create(self: *Self, parentPid: usize) -> ?*Process {
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
             if p.*.state == State.free {
-                p.init(self.*.nextPid, parentPid)
+                const made = self.admit(k, self.*.nextPid, parentPid)
+                if made == null { return null }
                 self.*.nextPid += 1
-                return p
+                return made
             }
             k += 1
         }
         return null
     }
 
-    // The first process: `p` runs on this processor from now on.
+    // The first process: `p`'s thread runs on this processor from now on.
     pub fn makeCurrent(self: *Self, p: *Process) -> void {
-        var k: usize = 0
-        while k < self.*.capacity {
-            if &self.*.processes[k] == p { self.*.current.at(smp.currentCpu()).* = k }
-            k += 1
-        }
+        self.*.current.at(smp.currentCpu()).* = @intCast(usize, p.*.mainThread)
         p.*.state = State.running
     }
 
@@ -226,23 +264,38 @@ pub const Scheduler = struct {
         // processor forgets the mappings it had.
         parent.*.space.activate()
         if !forked {
-            child.*.files.closeAll()
-            child.releaseNodes()
-            child.*.state = State.free
+            self.discard(child)
             return 0
         }
         return child.*.pid
     }
 
-    // `p` ends (`ending`): its memory and descriptors go, its children
-    // are nobody's, its parent hears of it (and takes its end), or it is
-    // gone at once when it has none.
+    // `p`'s threads end (a zombie has none): each is freed by the
+    // processor that leaves it (switchTo; one thread a process: the one
+    // this processor runs, which ends it).
+    fn endThreads(self: *Self, p: *Process) -> void {
+        if p.*.mainThread != thread.Threads.NONE { self.*.threads.briefs[@intCast(usize, p.*.mainThread)].state = thread.ThreadState.ended }
+        p.*.threadCount = 0
+        p.*.mainThread = thread.Threads.NONE
+        p.*.eventThread = thread.Threads.NONE
+    }
+
+    // The thread processor `id` left, freed when it ended (endThreads).
+    fn leaveEnded(self: *Self, id: usize) -> void {
+        const slot = self.*.current.at(id).*
+        if self.*.threads.briefs[slot].state == thread.ThreadState.ended { self.*.threads.release(slot, true) }
+    }
+
+    // `p` ends (`ending`): its memory and descriptors go, its threads
+    // end, its children are nobody's, its parent hears of it (and takes
+    // its end), or it is gone at once when it has none.
     pub fn terminate(self: *Self, p: *Process, ending: events.Ending) -> void {
         p.*.files.closeAll()
         p.releaseNodes()
         p.releaseMemory()
         p.*.ending = ending
         p.*.state = State.zombie
+        self.endThreads(p)
         var k: usize = 0
         while k < self.*.capacity {
             const child = &self.*.processes[k]
@@ -528,9 +581,11 @@ pub const Scheduler = struct {
         self.*.moment = clock.system().monotonic()
         var anyAlone = false
         var elsewhere = false
+        // (From the process of this processor's thread.)
+        const from = @intCast(usize, self.*.threads.briefs[self.*.current.at(id).*].process)
         var step: usize = 1
         while step <= self.*.capacity {
-            const k = (self.*.current.at(id).* + step) % self.*.capacity
+            const k = (from + step) % self.*.capacity
             const p = &self.*.processes[k]
             if p.*.state == State.blocked {
                 if self.canGo(p) {
@@ -612,13 +667,14 @@ pub const Scheduler = struct {
     fn charge(self: *Self, id: usize) -> void {
         const cycles = smp.userCyclesOf(id)
         const mark = self.*.userMark.at(id)
-        self.*.processes[self.*.current.at(id).*].userCycles += cycles - mark.*
+        const p = &self.*.processes[self.*.threads.briefs[self.*.current.at(id).*].process]
+        p.*.userCycles += cycles - mark.*
         mark.* = cycles
         const since = self.*.startedAt.at(id).*
         if since == 0 { return }
         const now = clock.system().monotonic()
         if now > since {
-            self.*.processes[self.*.current.at(id).*].cpuTime += now - since
+            p.*.cpuTime += now - since
             self.*.busy.at(id).* += now - since
         }
         self.*.startedAt.at(id).* = 0
@@ -706,7 +762,7 @@ pub const Scheduler = struct {
         var id: usize = 0
         const running = smp.processors().*.running
         while id < running {
-            if self.*.startedAt.at(id).* != 0 && &self.*.processes[self.*.current.at(id).*] == p {
+            if self.*.startedAt.at(id).* != 0 && self.*.current.at(id).* == @intCast(usize, p.*.mainThread) {
                 const now = clock.system().monotonic()
                 if now > self.*.startedAt.at(id).* { total += now - self.*.startedAt.at(id).* }
             }
@@ -723,14 +779,17 @@ pub const Scheduler = struct {
         while true {
             smp.arenaRelease(mark)
             const id = smp.currentCpu()
-            // The process this processor ran gets its turn's time.
+            // The thread this processor ran gets its turn's time, and is
+            // freed when it ended.
             self.charge(id)
+            self.leaveEnded(id)
             self.terminalSignals()
             const next = self.scan(id)
             if next.0 {
                 const p = &self.*.processes[next.1]
-                if self.*.current.at(id).* != next.1 { counters.all().*.switches += 1 }
-                self.*.current.at(id).* = next.1
+                const slot = @intCast(usize, p.*.mainThread)
+                if self.*.current.at(id).* != slot { counters.all().*.switches += 1 }
+                self.*.current.at(id).* = slot
                 self.*.startedAt.at(id).* = clock.system().monotonic()
                 p.*.state = State.running
                 frame.* = p.*.context
