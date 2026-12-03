@@ -124,7 +124,16 @@ single-threaded program sees:
 - tools/check_brix_all.sh: every tools/check_brix*.sh once, against
   tools/brix_checks.expected (35 checks). tools/check_brix_smp.sh types
   each line once the one before has answered (it failed under load with
-  fixed sleeps).
+  fixed sleeps). tools/check_brix_shape.sh failed once inside it
+  beside other agents' runs (on the screen the letters' spread 2465
+  thousandths against 3127 drawn for the mode's shape: not about half)
+  and passed its second run; run ten times more beside other QEMU runs
+  it failed once at the same figure another way ("no letters on the
+  screen to measure": twenty screen dumps held none) and passed nine.
+  The cause is not found (seven of the ten kept the screens of a
+  failing run, and none of them failed): the figure depends on when the
+  screen is dumped. It is the boot screen's check (ignition and the
+  display), not the counters'.
 
 What the counters cost, under `-icount` (instructions; not measured on a
 real processor; decision 5.1): at `-smp 1` 164 more a system call
