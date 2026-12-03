@@ -438,10 +438,13 @@ are not needed in the first place.
 (`spec/00-language/atomics-tls.xml`, `<Arenas>`). On x86_64 the arena is
 the pair r14 and r15, and the switch sets them. On aarch64 every thread
 still allocates from the one global arena (`__mlx_arena_alloc` and
-`__mlx_arena_base`), so there is nothing to switch to. The lowering
-refuses the builtin at its place until step L11 of
+`__mlx_arena_base`), so there is nothing to switch to. The compiler
+refuses the builtin at its place, the first one left in a function that
+survives the removal of unreachable functions, until step L11 of
 `docs/internals/threads/SMART-THREADS.md` gives each thread an arena
-there. `@arena`, `@pause` and `@cycles` have lowerings on both targets.
+there. A function that is never called may contain one
+(`tests/threads/arena_switch_aarch64_dead.mlx` builds for aarch64).
+`@arena`, `@pause` and `@cycles` have lowerings on both targets.
 `tests/threads/arena_switch_aarch64.mlx`, built with
 `--target=aarch64-linux` (`tests/run_threads.sh`):
 

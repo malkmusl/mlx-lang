@@ -1207,6 +1207,60 @@ and nothing about passes or the lock.
       touched files names three things, each also at the base or not
       code: `options.mlx`'s `brixos`, `declarations.mlx`'s `typeId`,
       and the ordering `acquire` in the fixture's `@atomicLoad`.
+  - **The review's first round, settled** (on `threads/a346`; each
+    reproduced first, against the compiler of 274bf6c9d):
+    - *An export inlined.* At -O2 and -O3 the AST inliner put an export
+      into its caller when the export's return expression called a
+      function that switches arenas (`expressionCost` sees only the
+      export's own body), so the caller lost the export's r14 and r15
+      restore: the probe exited 2. Now the parser notes a call of
+      `@arenaSwitch` in any module it reads (`Parser.arenaSwitch`, by
+      the builtin's name), and `inspect` inlines no export in a program
+      that has one (`Loader.parsedArenaSwitch`).
+      `arena_switch_export_runtime` (two exports, one switching through
+      a function it calls, one through its return expression) exits 13
+      at -O0, -O2 and -O3; with 274bf6c9d's compiler it exits 2 at -O2
+      and -O3.
+    - *A plugin's arena.* A `--plugin` export maps its arena on entry
+      and unmapped `r14` on the way out, the arena it had switched to,
+      so the one it mapped stayed (python3 called the fixture's export
+      and died, 139). In a program that switches arenas, an export of a
+      plugin without `--stack-arena` keeps the mapping's base in its
+      frame (32 bytes more of frame) and unmaps that
+      (`Labels.keepsPluginArena`); others are as before.
+      `plugin_arena_switch` loaded by python3's ctypes, 2,000 calls: the
+      address space grows by fewer than 64 pages.
+    - *A stack arena unprobed.* `--stack-arena` took 64 KiB off the stack
+      with one `sub` in a program that switches arenas. Now that frame
+      is probed like any frame above `FRAME_PROBE_LIMIT` (16 pages;
+      "frames probed on entry: 1"), and `--report=frames` counts the
+      arena in the export's frame (66,192 bytes for the fixture's).
+    - *E9001 for code that does not survive.* The aarch64 refusal was
+      made in the lowering, for an `@arenaSwitch` in a function never
+      called or under `if NEVER`. Now it is made after `function_dce`,
+      from `Lir.switchesArenas`, at the first switch that survived
+      (its module, line and the builtin's name: `lower.arenaSwitchSite`).
+      `arena_switch_aarch64_dead` builds for aarch64-linux and exits 13
+      in the emulator; `arena_switch_aarch64` is refused as before.
+    - *The probe of ensure_compiler.* `switches_arenas` said yes for a
+      compiler without the frame probe or the report. Now it builds and
+      runs `arena_switch_runtime`, `cycles_pause_runtime`,
+      `stack_hole_runtime` and `arena_switch_export_runtime` (each must
+      exit 13), builds `arena_switch_aarch64_dead` for aarch64 and needs
+      the E9001 refusal of `arena_switch_aarch64`: no for 274bf6c9d's
+      compiler and for f1f49e04d's, yes for this one.
+    - *Small.* An unknown `--report=` printed an "unresolved backend
+      symbol" line besides its error: gone. `@arenaSwitch` took signed
+      and narrow integers: its arguments are `usize` (or `u64`) or
+      integer literals now ("@arenaSwitch takes the arena's base and its
+      end as addresses: usize").
+    - *`@cycles`' join unseen.* No check saw `shl rdx, 31`.
+      `tests/run_threads.sh` now finds the bytes `0f 31 48 c1 e2 20 48 09
+      d0` in `cycles_pause_runtime`'s program; the fixture's comment
+      says its run sees a wrong join only when the low word carries.
+      With the reviewer's plant (`shl rdx, 31` in `emitCycles`, a
+      compiler built with it) the fixture still exits 13 at -O2, and
+      `run_threads.sh` fails on that line alone (20 pass, 1 fails).
 
 #### Step 4. K1: the thread record, one thread per process
 

@@ -292,12 +292,15 @@ const cell = allocate()
   r14 and r15. On aarch64 they are the one global arena's
   (`__mlx_arena_base`, mapped on first use: the base plus 1,073,741,832).
 - `@arenaSwitch(base, end)`: the calling thread allocates from the other
-  arena from here on (x86_64: r14 and r15 are set). It is an optimizer
-  barrier. No load is forwarded across it, it is never removed, and a
-  function that contains it is never inlined. An export saves and
-  restores r14 and r15, so a switch inside an export ends with the call.
-  On aarch64 it is refused with `MLX-E9001` until each thread there has
-  an arena (step L11).
+  arena from here on (x86_64: r14 and r15 are set). `base` and `end` are
+  `usize`. It is an optimizer barrier. No load is forwarded across it, it
+  is never removed, and a function that contains it is never inlined. An
+  export saves and restores r14 and r15, so a switch inside an export, or
+  in a function it calls, ends with the call; in a program any of whose
+  modules calls `@arenaSwitch` no export is inlined. A plugin's export
+  unmaps the arena it mapped for the call, wherever it switched. On
+  aarch64 it is refused with `MLX-E9001` where a function that survives
+  holds it, until each thread there has an arena (step L11).
 - `@pause()`: the spin-wait hint, `pause` on x86_64 and `yield` on
   aarch64.
 - `@cycles() -> u64`: the cycle counter. On x86_64 it is `rdtsc` with
@@ -310,10 +313,13 @@ the top down, each page touched as `rsp` reaches it. The whole pages are
 a loop on `r11` of four instructions a page: `sub rsp, 4096`,
 `or qword [rsp], 0`, `cmp rsp, r11` and `jne`. The rest of the frame is
 one more `sub` and touch. An overflowing stack then faults in the hole, at the
-frame's first page past the stack, and never in the memory beyond it.
+frame's first page past the stack, and never in the memory beyond it. A
+plugin export's stack arena (`--plugin --stack-arena`) above 32 KiB is
+entered the same way.
 `mlx4 --report=frames [NAME...]` (x86_64) lists the frames above 32 KiB,
-or the named functions' frames, as size and `path:line:name`, and says
-whether the program is probed. A program without `@arenaSwitch` is
+or the named functions' frames, as size and `path:line:name` (a plugin
+export's frame with its stack arena), and says whether the program is
+probed. The names come before the file. A program without `@arenaSwitch` is
 built byte for byte as before. `tests/run_threads.sh` runs the fixtures
 in `tests/threads/`.
 
