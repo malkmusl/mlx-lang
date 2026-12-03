@@ -116,6 +116,14 @@ after it ended, and exits with its status.
   string instruction is a step (the processor traps after each), so std's
   block moves (`rep movsb`) count a byte at a time; the counter counts the
   instruction once. Compare counts of one method only.
+- Stepped, each stop's `SIGTRAP` is told apart by its siginfo
+  (`PTRACE_GETSIGINFO`): a step (`TRAP_TRACE`; `TRAP_BRKPT` for the step
+  over a system call) is counted; the stop that reports a signal's
+  delivery to a handler (its code is `SIGTRAP` itself) is no instruction
+  and is not counted; a `SIGTRAP` the program raises (an `int3`,
+  `SI_KERNEL`: counted, as the instruction it is; a `kill`) is passed on
+  to the program, so std.crash's handler runs as it would without the
+  tool. Other signals are passed on and not counted.
 - `--fixed-addresses` starts the program without randomized addresses
   (`ADDR_NO_RANDOMIZE`): a program whose instructions depend on where its
   memory is (std.turns finds its arena by reading `/proc/self/maps` a
