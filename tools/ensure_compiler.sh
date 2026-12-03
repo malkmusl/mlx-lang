@@ -1236,6 +1236,27 @@ initializes_wide_globals() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 has the arena builtins of Smart Threads step C0
+# (tests/threads/arena_switch_runtime.mlx and cycles_pause_runtime.mlx exit
+# 13: @arena, @arenaSwitch as a barrier, @pause, @cycles) and refuses
+# @arenaSwitch on aarch64 (MLX-E9001). Earlier compilers refused the
+# builtins as unknown names (MLX-E3001).
+switches_arenas() {
+    local probe status=0 name output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in arena_switch_runtime cycles_pause_runtime; do
+        if "$1" --quiet "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || break
+    done
+    output=$("$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E9001: @arenaSwitch has no lowering on aarch64' <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1318,6 +1339,7 @@ probes=(
     "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
+    "switches_arenas|@arena, @arenaSwitch, @pause and @cycles (@arenaSwitch refused on aarch64, MLX-E9001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
