@@ -17,11 +17,13 @@
 #      tools/single_thread_speed.expected and SMART-RUNTIME.md 8.1's
 #      budget: an allocation and its free in a small class, a turn, a
 #      descriptor call (file) and the loop itself no instruction more; a
-#      large block, a lock or once pass at most two more; sql's mutex at
-#      most ten more (the identity lookup). Fewer is said, and passes;
-#   3. the large workloads (mlx4 building itself) only where the host has
-#      a processor's counter: by single steps they take days (4.4 x 10^9
-#      instructions at about 45 us a step).
+#      large block, a lock or once pass, a waiting system call and the
+#      tiny pages' block at most two more; sql's mutex at most ten more
+#      (the identity lookup). Fewer is said, and passes;
+#   3. the large workload (mlx4 building a compiler of fixed sources, as
+#      the brixOS half's 5) only where the host has a processor's counter:
+#      by single steps it takes days (4.4 x 10^9 instructions at about
+#      45 us a step).
 #
 #   Counted by single steps (no counter: /sys/bus/event_source/devices
 #   lists no processor), an iteration of a repeated string instruction is a
@@ -37,11 +39,19 @@
 # after each workload, the difference its figure:
 #
 #   4. single_speed as a whole (every operation, the plan's passes);
-#   5. mlx4 building itself, as tools/check_brix_selfhost.sh runs it: mlx4
-#      for brixOS compiles compiler/selfhost/main.mlx from the compiler's
-#      sources (compiler/selfhost, std/src, std/bootstrap and a version
-#      module), unpacked by our tar in brixOS; the compiler it makes must
-#      be byte for byte the host's build of the same sources for brixOS;
+#   5. mlx4 building a compiler, as tools/check_brix_selfhost.sh runs it:
+#      mlx4 for brixOS (built from this tree) compiles compiler/selfhost/
+#      main.mlx from a fixed input, the compiler's sources (compiler/
+#      selfhost, std/src, std/bootstrap and a version module) of the
+#      commit the "brix" lines were recorded at (git archive), unpacked by
+#      our tar in brixOS; what it makes must be byte for byte the host's
+#      build of the same sources for brixOS. The input is fixed so that
+#      the figure moves with the compiler that runs and nothing else: a
+#      build of this tree's own sources grows with them (300 lines of
+#      unused functions in std/bootstrap/mem.mlx, which change no program,
+#      made it 0.31% more). That build is made too, after the counted ones,
+#      and must be the host's build of this tree byte for byte (not
+#      counted);
 #   6. `nebula --script`, which runs there (check_nebula.sh's script: a new
 #      image, a stroke, undo and redo, the frame saved as a picture), with
 #      the DejaVu fonts build.mlx puts in the image (said, not held, when
@@ -52,6 +62,9 @@
 #
 #   4 to 6 are held to 0.2% above the numbers recorded, 7 to the budget of
 #   2 and half an instruction a pass more (the measure's own spread, below).
+#
+# Both halves run (by default) whatever the first found: the script exits 1
+# at the end when either failed.
 #
 #   What makes a brixOS run the same run after run: the workload starts with
 #   the boot, not when a line is typed (the image's init, impulse, runs
@@ -68,15 +81,19 @@
 #
 #   What the figures are: instructions in user mode, and of each kernel
 #   entry its instructions before the kernel's first clock read and after
-#   its last (284 for a tick from user mode; step 1's decision), so a
-#   change of the kernel's entry path moves them a little (record again on
-#   a K step once (P) passes); a tick every 10 ms of guest time adds 284
-#   cycles in 10^7 to a pass (one cycle a pass of 36,000 instructions).
-#   Where ticks fall moves the segments around a program's start and end
-#   (flux, sysinfo, the program's first and last calls) by a few system
-#   calls and faults: two runs whose ticks fell differently differed by up
-#   to 8,000 cycles in a segment, 0.14 a pass at 60,000 passes; hence the
-#   half instruction.
+#   its last (step 1's decision): 175 for a tick from user mode, measured
+#   at 7754c0bdb's kernel with a probe of 2,000 calls and a loop alone,
+#   where they were 284 before brix_trap read the clock first (a system
+#   call 109 fewer likewise: a pass of `file`, three calls, 327 fewer, of
+#   `large-65536`, two, 218). So a change of the kernel's entry path moves
+#   them (record again on a K step once (P) passes); a tick every 10 ms of
+#   guest time adds 175 cycles in 10^7 to a pass (one cycle a pass of
+#   57,000 instructions). Where ticks fall moves the segments around a
+#   program's start and end (flux, sysinfo, the program's first and last
+#   calls) by a few system calls and faults: two runs whose ticks fell
+#   differently differed by up to 8,000 cycles in a segment, 0.14 a pass
+#   at 60,000 passes (measured before step 1's counters); hence the half
+#   instruction.
 #
 #   tools/check_single_thread_speed.sh [--record] [--host | --brix] [compiler]
 #
@@ -123,6 +140,10 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && tail -n 40 "$2" >&2; exit 1; }
 # The commit a method's lines were recorded at.
 recorded_at() { awk -v m="$1" '$1 == "commit" && $2 == m { print $3 }' "$expected"; }
 
+# The halves whose figures failed (each half says why and returns; the
+# script exits 1 at the end).
+failed=
+
 # Writes the measured lines of method $1 (file $2) into the expected file,
 # with the commit line "commit $1 HASH [$3]", and keeps the other methods'.
 write_expected() {
@@ -135,7 +156,10 @@ write_expected() {
         echo "# steps or by the processor's counter). \"brix\": brixOS's user cycles under"
         echo "# QEMU -icount shift=0 at one processor (instructions in user mode, and"
         echo "# each kernel entry's before and after the kernel's clock reads), a pass"
-        echo "# with two decimals, or a whole workload. \"commit METHOD HASH\": where."
+        echo "# with two decimals, or a whole workload. \"commit METHOD HASH\": the commit"
+        echo "# a method's lines were recorded at (and the tree's changes on it, the"
+        echo "# commit that brought them); for brix and counter also the fixed input"
+        echo "# mlx4-build compiles, HASH's compiler sources."
         if [[ -f "$expected" ]]; then
             awk -v m="$method" '$1 != "#" && !($1 == "commit" && $2 == m) && $1 != m' "$expected"
         fi
@@ -146,10 +170,12 @@ write_expected() {
 }
 
 # SMART-RUNTIME.md 8.1: the instructions a pass may take above the
-# numbers recorded.
+# numbers recorded (a waiting system call: the hook in the seam's wait
+# wrappers, a load and a branch; the tiny pages: their keep rule's load
+# and branch when a page empties).
 budget_for() {
     case $1 in
-    large-*|lock|once) echo 2 ;;
+    large-*|lock|once|wait|tiny-keep|tiny-release) echo 2 ;;
     sql-mutex) echo 10 ;;
     *) echo 0 ;;
     esac
@@ -198,7 +224,7 @@ host_half() {
         small-16|small-32|small-48|small-64|small-96|small-128|small-192|small-256|small-384|small-512|small-768) echo 20 ;;
         small-1024|small-1536|small-2048|small-3072|small-4096) echo 5 ;;
         small-*) echo 2 ;;
-        large-*) echo 20 ;;
+        large-*|tiny-*) echo 20 ;;
         *) echo 200 ;;
         esac
     }
@@ -236,22 +262,29 @@ host_half() {
     done < "$w/operations"
     echo "     counted $(wc -l < "$w/measured") operations in $((SECONDS - started)) s"
 
-    # 3. The large workloads, where the host has a counter.
-    local self recorded
+    # 3. The large workloads, where the host has a counter: the compiler
+    # building the fixed input, the compiler's sources of the commit the
+    # method's lines were recorded at (as the brixOS half; not run on a
+    # host without a counter, and so not on the machine this was written
+    # on).
+    local self= recorded input_commit
     if [[ $method == counter ]]; then
-        "$w/mlx-profile" --count "$compiler" --quiet compiler/selfhost/main.mlx -o "$w/mlx4-self" > "$w/self.count" 2>&1 || fail "mlx4 did not build itself" "$w/self.count"
+        if [[ $record -eq 1 ]]; then input_commit=$(git rev-parse --short=9 HEAD); else input_commit=$(recorded_at counter); fi
+        pinned_sources "$w/input" "$input_commit"
+        (cd "$w/input" && "$w/mlx-profile" --count "$compiler" --quiet compiler/selfhost/main.mlx -o "$w/mlx4-input") > "$w/self.count" 2>&1 || fail "mlx4 did not build $input_commit's compiler" "$w/self.count"
         self=$(count_of "$w/self.count")
         if [[ $record -eq 1 ]]; then
-            echo "counter mlx4-self-build 1 $self" >> "$w/measured"
-            echo "ok   counted mlx4 building itself: $self instructions"
+            echo "counter mlx4-build 1 $self" >> "$w/measured"
+            echo "ok   counted mlx4 building $input_commit's compiler: $self instructions"
         else
-            recorded=$(awk '$1 == "counter" && $2 == "mlx4-self-build" { print $4 }' "$expected")
+            recorded=$(awk '$1 == "counter" && $2 == "mlx4-build" { print $4 }' "$expected")
             if [[ -z "$recorded" ]]; then
-                echo "     mlx4 building itself: $self instructions (nothing recorded for this host's counter)"
+                echo "     mlx4 building $input_commit's compiler: $self instructions (nothing recorded for this host's counter)"
             elif awk -v got="$self" -v want="$recorded" 'BEGIN { exit !(got * 1000 <= want * 1002) }'; then
-                echo "ok   mlx4 building itself: $self instructions, within 0.2% of $recorded"
+                echo "ok   mlx4 building $input_commit's compiler: $self instructions, within 0.2% of $recorded"
             else
-                fail "mlx4 building itself: $self instructions, more than 0.2% above $recorded"
+                echo "FAIL mlx4 building $input_commit's compiler: $self instructions, more than 0.2% above $recorded"
+                self=failed
             fi
         fi
     else
@@ -265,7 +298,7 @@ host_half() {
     fi
     local status=0 count budget
     while read -r _ name passes count; do
-        [[ $name == mlx4-self-build ]] && continue
+        [[ $name == mlx4-build ]] && continue
         recorded=$(awk -v m="$method" -v n="$name" '$1 == m && $2 == n { print $4 }' "$expected")
         budget=$(budget_for "$name")
         if [[ $count -eq $recorded ]]; then
@@ -279,7 +312,12 @@ host_half() {
             status=1
         fi
     done < "$w/measured"
-    [[ $status -eq 0 ]] || fail "single_speed takes more instructions than the budget allows"
+    [[ $self != failed ]] || status=1
+    if [[ $status -ne 0 ]]; then
+        echo "FAIL single_speed on this host takes more instructions than the budget allows"
+        failed="$failed host"
+        return
+    fi
     echo "ok   single_speed on this host: every operation within the budget of the numbers of $(recorded_at "$method")"
 }
 
@@ -290,10 +328,35 @@ host_half() {
 BRIX_PASSES=60000
 BRIX_SPREAD=0.5
 
-# Builds the brixOS half's image into $work/brix/brix.img.
+# The compiler's sources (compiler/selfhost, std/src, std/bootstrap) into the
+# directory $1, with a version module of this script's (mlx4 embeds its
+# version and commit, so that a figure does not move with the commit it is
+# taken at) and one time on every file (our tar keeps the members in name
+# order and their times: so the archive, the image and the run before the
+# workloads are the same from one build to the next): from this tree, or
+# with $2 from that commit (git archive).
+pinned_sources() {
+    local into=$1 commit=${2:-}
+    mkdir -p "$into/compiler" "$into/std" "$into/mlx-out"
+    if [[ -n "$commit" ]]; then
+        git archive --format=tar "$commit" -- compiler/selfhost std/src std/bootstrap | tar -C "$into" -xf -
+    else
+        cp -R compiler/selfhost "$into/compiler/"
+        cp -R std/src std/bootstrap "$into/std/"
+    fi
+    printf '%s\n' "// The toolchain's version, pinned by tools/check_single_thread_speed.sh:" \
+        "// the same in every tree measured." \
+        'pub const VERSION: []const u8 = "0.0.speed"' \
+        'pub const COMMIT: []const u8 = ""' > "$into/mlx-out/version.mlx"
+    find "$into" -exec touch -h -d '2026-01-01 00:00:00 UTC' {} +
+}
+
+# Builds the brixOS half's image into $work/brix/brix.img, with the fixed
+# input of the commit $1 (the compiler mlx4 for brixOS compiles in the
+# counted build).
 brix_build() {
-    local w=$work/brix brix=--target=x86_64-brixos
-    mkdir -p "$w/bin" "$w/tree/mlx-out"
+    local input_commit=$1 w=$work/brix brix=--target=x86_64-brixos
+    mkdir -p "$w/bin"
     "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$w/kernel"
     "$compiler" --quiet projects/brix/image/main.mlx -o "$w/brix-image"
     "$compiler" --quiet projects/tar/main.mlx -o "$w/tar-host"
@@ -306,22 +369,14 @@ brix_build() {
     for program in cat mkdir sha256sum; do
         "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$w/bin/$program"
     done
-    # The compiler's sources as check_brix_selfhost.sh archives them, with a
-    # version module of this script's: mlx4 embeds its version and commit,
-    # so a figure does not move with the commit it is taken at. mlx4 for
-    # brixOS is built from the same copy, and builds itself byte for byte.
-    mkdir -p "$w/tree/compiler" "$w/tree/std"
-    cp -R compiler/selfhost "$w/tree/compiler/"
-    cp -R std/src std/bootstrap "$w/tree/std/"
-    printf '%s\n' "// The toolchain's version, pinned by tools/check_single_thread_speed.sh:" \
-        "// the same in every tree measured." \
-        'pub const VERSION: []const u8 = "0.0.speed"' \
-        'pub const COMMIT: []const u8 = ""' > "$w/tree/mlx-out/version.mlx"
-    # (Our tar keeps the members in name order and their times: one time
-    # for all, so that the archive, the image and the run before the
-    # workloads are the same from one build to the next.)
-    find "$w/tree" -exec touch -h -d '2026-01-01 00:00:00 UTC' {} +
+    # The compiler's sources as check_brix_selfhost.sh archives them: this
+    # tree's (mlx4 for brixOS is built from them, and builds itself byte
+    # for byte, not counted), and the fixed input's (the counted build,
+    # whose result must be the host's build of it for brixOS).
+    pinned_sources "$w/tree"
+    pinned_sources "$w/input" "$input_commit"
     (cd "$w/tree" && "$compiler" --quiet $brix compiler/selfhost/main.mlx -o "$w/mlx4" && "$w/tar-host" -czf "$w/mlx.tar.gz" compiler/selfhost std/src std/bootstrap mlx-out/version.mlx)
+    (cd "$w/input" && "$compiler" --quiet $brix compiler/selfhost/main.mlx -o "$w/mlx4-input" && "$w/tar-host" -czf "$w/input.tar.gz" compiler/selfhost std/src std/bootstrap mlx-out/version.mlx)
     # check_nebula.sh's script, its picture in the tmpfs.
     printf '%s\n' "size 1000 700" "new 800 600 FFFFFF" "expect 400 300 FFFFFFFF" "color 2040C0" "drag 300 380 700 380 24" \
         "expect 400 300 FF2040C0" "key Ctrl+Z" "expect 400 300 FFFFFFFF" "expect-note Undone" "key Ctrl+Shift+Z" \
@@ -344,13 +399,17 @@ brix_build() {
     # and printed when everything has run.
     "$w/single_speed-host" list > "$w/operations"
     {
+        echo 'mkdir /temporary/input'
+        echo 'cd /temporary/input'
+        echo 'tar -xzf /system/sources/input.tar.gz; t=$?'
         echo 'cd /temporary'
-        echo 'tar -xzf /system/sources/mlx.tar.gz; t=$?'
         echo 'mkdir r'
         echo 'sysinfo > r/w0'
         echo '/system/programs/single_speed > r/whole 2>&1; a=$?'
         echo 'sysinfo > r/w1'
-        echo 'mlx4 --quiet -o mlx4-2 compiler/selfhost/main.mlx; b=$?'
+        echo 'cd /temporary/input'
+        echo 'mlx4 --quiet -o /temporary/mlx4-input compiler/selfhost/main.mlx; b=$?'
+        echo 'cd /temporary'
         echo 'sysinfo > r/w2'
         echo 'nebula --script /system/sources/nebula.script > r/nebula 2>&1; c=$?'
         echo 'sysinfo > r/w3'
@@ -364,8 +423,15 @@ brix_build() {
             echo "/system/programs/single_speed $operation $(printf '%06d' "$BRIX_PASSES") > r/o 2>&1 || echo \"@@ failed $operation\""
             echo "sysinfo > r/c$n"
         done < "$w/operations"
-        echo 'echo "@@ statuses $t $a $b $c"'
-        echo 'echo "@@ built $(sha256sum mlx4-2) $(sha256sum /system/programs/mlx4)"'
+        # This tree's mlx4 builds itself (not counted).
+        echo 'mkdir /temporary/tree'
+        echo 'cd /temporary/tree'
+        echo 'tar -xzf /system/sources/mlx.tar.gz; u=$?'
+        echo 'mlx4 --quiet -o /temporary/mlx4-2 compiler/selfhost/main.mlx; d=$?'
+        echo 'cd /temporary'
+        echo 'echo "@@ statuses $t $a $b $c $u $d"'
+        echo 'echo "@@ built $(sha256sum mlx4-input) $(sha256sum /system/sources/mlx4-input)"'
+        echo 'echo "@@ itself $(sha256sum mlx4-2) $(sha256sum /system/programs/mlx4)"'
         echo 'for f in r/w0 r/w1 r/w2 r/w3 r/a* r/b* r/c*; do echo "@@ $f"; cat $f; done'
         echo 'echo "@@ nebula"; cat r/nebula'
         echo 'echo @@ speed done'
@@ -375,6 +441,7 @@ brix_build() {
     "$w/brix-image" "$w/kernel" "$w/brix.img" "impulse=$w/impulse" "flux=$w/flux" "sysinfo=$w/sysinfo" "tar=$w/tar" \
         "mlx4=$w/mlx4" "single_speed=$w/single_speed" "nebula=$w/nebula" "speed=$w/speed" \
         "settings/init/services/speed.service=$w/speed.service" "sources/mlx.tar.gz=$w/mlx.tar.gz" \
+        "sources/input.tar.gz=$w/input.tar.gz" "sources/mlx4-input=$w/mlx4-input" \
         "sources/nebula.script=$w/nebula.script" "${fonts[@]}" "$w/bin/"
 }
 
@@ -398,9 +465,12 @@ brix_run() {
     sed 's/\x1b\[K//g' "$w/serial.txt" | tr '\r' '\n' > "$w/run.txt"
     local statuses built
     statuses=$(sed -n 's/^@@ statuses //p' "$w/run.txt")
-    [[ "$statuses" == "0 0 0 0" ]] || fail "brixOS: tar, single_speed, mlx4 or nebula failed (their statuses: $statuses)" "$w/run.txt"
+    [[ "$statuses" == "0 0 0 0 0 0" ]] || fail "brixOS: tar, single_speed, mlx4 (the input's build, its own), or nebula failed (their statuses: $statuses)" "$w/run.txt"
     ! grep -q '^@@ failed ' "$w/run.txt" || fail "brixOS: $(grep '^@@ failed ' "$w/run.txt" | to_end head -n 1 | cut -c4-)" "$w/run.txt"
     built=$(sed -n 's/^@@ built //p' "$w/run.txt")
+    [[ "$built" =~ ^([0-9a-f]{64})\ +mlx4-input\ ([0-9a-f]{64})\ +/system/sources/mlx4-input$ && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] \
+        || fail "brixOS: the compiler mlx4 built of the fixed input is not the host's build of it ($built)" "$w/run.txt"
+    built=$(sed -n 's/^@@ itself //p' "$w/run.txt")
     [[ "$built" =~ ^([0-9a-f]{64})\ +mlx4-2\ ([0-9a-f]{64})\ +/system/programs/mlx4$ && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] \
         || fail "brixOS: the compiler mlx4 built of itself is not the host's build ($built)" "$w/run.txt"
     awk -v passes="$BRIX_PASSES" -v operations="$w/operations" '
@@ -409,7 +479,7 @@ brix_run() {
         f != "" && /^user mode: / { u[f] = $3 }
         END {
             print "single-speed 1", u["w1"] - u["w0"]
-            print "mlx4-self-build 1", u["w2"] - u["w1"]
+            print "mlx4-build 1", u["w2"] - u["w1"]
             print "nebula-script 1", u["w3"] - u["w2"]
             k = 0
             while ((getline line < operations) > 0) {
@@ -428,16 +498,26 @@ brix_half() {
         echo "skip brixOS: no qemu-system-x86_64"
         return
     fi
-    brix_build
+    # The fixed input: the sources of the commit the lines were recorded at
+    # (with --record, HEAD's: the commit the new lines name).
+    local input_commit
+    if [[ $record -eq 1 ]]; then
+        input_commit=$(git rev-parse --short=9 HEAD)
+    else
+        input_commit=$(recorded_at brix)
+        [[ -n "$input_commit" ]] || fail "$expected has no \"commit brix\" line (record with --record)"
+    fi
+    git rev-parse -q --verify "$input_commit^{commit}" > /dev/null || fail "brixOS: the fixed input's commit $input_commit is not in this repository"
+    brix_build "$input_commit"
     local w=$work/brix qemu
     qemu=$(qemu-system-x86_64 --version | to_end head -n 1 | sed 's/^QEMU emulator version \([^ ]*\).*/\1/')
-    echo "ok   brixOS: the kernel, impulse, flux, sysinfo, tar, mlx4, single_speed and nebula for brixOS, the compiler's sources and a boot image build (QEMU $qemu; fonts $fonts_id)"
+    echo "ok   brixOS: the kernel, impulse, flux, sysinfo, tar, mlx4, single_speed and nebula for brixOS, this tree's and $input_commit's compiler sources and a boot image build (QEMU $qemu; fonts $fonts_id)"
     local runs=1 k started
     [[ $record -eq 1 ]] && runs=2
     for (( k = 1; k <= runs; k++ )); do
         started=$SECONDS
         brix_run "$w/figures.$k"
-        echo "ok   brixOS run $k ($((SECONDS - started)) s): $(head -n 3 "$w/figures.$k" | awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $3 }') user cycles; mlx4's own build is the host's"
+        echo "ok   brixOS run $k ($((SECONDS - started)) s): $(head -n 3 "$w/figures.$k" | awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $3 }') user cycles; mlx4's builds of $input_commit and of itself are the host's"
     done
     if [[ $record -eq 1 ]]; then
         cmp -s "$w/figures.1" "$w/figures.2" || { diff "$w/figures.1" "$w/figures.2" >&2 || true; fail "brixOS: two runs counted differently (a count that moves from run to run: a finding)"; }
@@ -466,10 +546,18 @@ brix_half() {
         fi
         [[ $verdict == FAIL ]] && status=1
     done < "$w/figures.1"
-    [[ $status -eq 0 ]] || fail "brixOS: a workload or an operation of single_speed takes more than the bound allows"
+    if [[ $status -ne 0 ]]; then
+        echo "FAIL brixOS: a workload or an operation of single_speed takes more than the bound allows"
+        failed="$failed brix"
+        return
+    fi
     echo "ok   brixOS: the workloads within 0.2% and every operation of single_speed within the budget of the numbers of $(recorded_at brix)"
 }
 
 for half in $halves; do
     "${half}_half"
 done
+if [[ -n "$failed" ]]; then
+    echo "FAIL (S): the figures of the$failed half failed (above)"
+    exit 1
+fi

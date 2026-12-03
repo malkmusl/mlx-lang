@@ -294,7 +294,9 @@ the kernel lock was held and how many times, by what the hold was for
 interrupt; the idle loop; the start), an entry inside a hold (a page the
 kernel writes for a call, an interrupt in a driver's wait) counted as
 the hold's and apart; the scheduler's passes over the process table, of
-each kind, and the entries they looked at; the other processors' time
+each kind, and the entries they looked at, those of the lookups a pass
+makes for a blocked process (`canGo`'s `find`, `child`, `changed`,
+`hasChild`, `groupLives`) counted as the pass's; the other processors' time
 slices that ended taking the kernel, and those that ended without it. A
 program that asks for 273 words or fewer (the record and that room: all
 one asked for before there were counters) is answered as before them,
@@ -318,21 +320,36 @@ one asked for before there were counters) is answered as before them,
     slice ends without the kernel: 885
 
 tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
-workload under `-icount shift=0` on single-threaded TCG, where the
-counter counts the guest's instructions and no load on the host changes
-a figure, at one processor and at four, and holds a run against what
-tools/brix_passes.expected recorded from five at each (`--record`): the
-entries a pass of each kind looks at, the cycles of a hold for a system
-call and for a fault, the slice ends that take the kernel, and the user
-cycles of one `floats` (at one processor 950310247 in most runs, a few
-hundred more in some: where every processor idles, QEMU moves the
-guest's clock on by the host's time, and a tick can fall elsewhere).
+workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
+the counter counts the guest's instructions, at one processor and at
+four. The workload starts with the boot (an init oneshot service), and
+nothing answers in the host's time (`-nodefaults`, no disk, `-seed`,
+`-rtc clock=vm`), so a run is the same, figure for figure, whatever the
+host's load. Where the workload falls among the ticks does move the
+figures, and any change of the kernel moves that, so a check is five
+runs at five phases (the workload started after 0 to 4 x 1013 lines of
+`seq`), and their median is held against the median
+tools/brix_passes.expected recorded (`--record`), 1% above: the entries
+a pass of each kind looks at, the cycles of a hold for a system call, a
+fault, an interrupt and an idle take, the slice ends that take the
+kernel, and the user cycles of one `floats` (950274668 at one processor,
+42 more at one phase, 0.2% both ways). At four processors only the
+entries of the two passes that run there alone (`runnableBeyond`'s,
+`noteQuiet`'s) and the slice ends are held; the cycles and the other
+passes' entries are said: QEMU runs the four on one thread and one
+instruction clock, so a processor's hold or user stretch counts what
+the other three ran meanwhile (4,000 calls held the kernel 7,601 cycles
+a call alone and 9,441 beside a child that spins; 2,078 and 2,081 at
+one processor).
 
 tools/check_single_thread_speed.sh reads the user cycles the same way at
 one processor, with `sysinfo` before and after each of its workloads:
 tests/threads/single_speed.mlx as a whole and operation by operation,
-mlx4 building itself (as tools/check_brix_selfhost.sh has it, from the
-sources unpacked into the tmpfs) and `nebula --script`. There the
+mlx4 building a compiler of fixed sources (those of the commit the
+numbers were recorded at, unpacked into the tmpfs, as
+tools/check_brix_selfhost.sh has it; a build of the tree's own sources,
+which grow with every step, is made too and not counted) and `nebula
+--script`. There the
 workload starts with the boot (the image's init runs it as a oneshot
 service on the serial console), QEMU's clock jumps to the next timer
 where the processor idles (`-icount shift=0,sleep=off`), and the

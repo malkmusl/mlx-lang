@@ -17,14 +17,14 @@
 // prints is the same in both too.
 //
 // The passes of a whole run are the plan's (2,000 allocations a class,
-// 200 large blocks, 2,000 lock and once passes, 200 turns, file reads and
-// sql passes). The plan took them for about a million instructions; at
-// this commit they are about 3.3 x 10^8 by single steps (an allocation
-// and its free of 16 bytes is 903 instructions, one of 32 KiB 36,415:
-// zeroing it is 32,768 steps of rep movsb), hours by ptrace, so the Linux
-// check counts each operation with fewer passes (the count of a pass is
-// exact there), and a whole run is for a counter that counts in the
-// machine (brixOS under QEMU -icount).
+// 200 large blocks, 2,000 lock, once and wait passes, 200 turns, file
+// reads, sql and tiny-page passes). The plan took them for about a
+// million instructions; they are 3.4 x 10^8 (brixOS's user cycles of a
+// whole run: 335,929,009 in tools/single_thread_speed.expected; a 16-byte
+// allocation and its free is 903 instructions, one of 32 KiB 36,415: its
+// zeroing is 32,768 steps of rep movsb), hours by ptrace, so the Linux
+// check counts each operation with fewer passes (a pass's count is exact
+// there), and a whole run is for a counter in the machine (brixOS, -icount).
 //
 // The operations, and what of std each is at this commit:
 //
@@ -48,6 +48,17 @@
 //   sql-mutex    sql's recursive mutex entered and left (std.sql.os.enter,
 //                leave), which asks who the thread is: a gettid system call
 //                on Linux, 1 on brixOS; S1b makes it std.thread.id()
+//   wait         a waiting system call that returns at once: brixOS's wait
+//                with no item and a deadline of 0 (timed_out), Linux's
+//                futex wait on a word that holds another value (EAGAIN);
+//                S1 puts its hook in the seam's wait wrappers (RT 8.1)
+//   tiny-keep    a block of std.tinypage_allocator (2048 bytes) on a page
+//                of its own taken and freed: the page empties and is kept
+//                (the tiny pages' keep rule, which S1 changes)
+//   tiny-release the same with KEEP_EMPTY pages kept already: the emptied
+//                page's memory goes back (pages.release: Linux's madvise,
+//                brixOS's unmap and map, one call from S1 on) and is
+//                touched again
 //   loop         a pass that does nothing: the loop's own instructions,
 //                which every other count includes
 //
@@ -57,8 +68,10 @@
 // /proc/self/maps, a character at a time): the check runs at fixed
 // addresses (mlx-profile --count --fixed-addresses).
 const std = @import("std")
+const builtin = @import("builtin")
 const sql = @import("std.sql")
 const turns_module = @import("std.turns")
+const tiny = std.tinypage_allocator
 
 const CLASSES: usize = 22
 const SMALL_PASSES: usize = 2000
@@ -71,8 +84,17 @@ const ONCE_OPERATION: usize = 24
 const TURN_OPERATION: usize = 25
 const FILE_OPERATION: usize = 26
 const SQL_MUTEX_OPERATION: usize = 27
-const LOOP_OPERATION: usize = 28
-const OPERATIONS: usize = 29
+const WAIT_OPERATION: usize = 28
+const TINY_KEEP_OPERATION: usize = 29
+const TINY_RELEASE_OPERATION: usize = 30
+const LOOP_OPERATION: usize = 31
+const OPERATIONS: usize = 32
+// A tiny-page block: half a page (two of them fill one), the largest the
+// tiny pages take; and the empty pages they keep before giving one back
+// (std/bootstrap/tinypage_allocator.mlx's KEEP_EMPTY), and one more.
+const TINY_BLOCK: usize = 2048
+const TINY_PAGE: usize = 4096
+const TINY_KEPT: usize = 64
 
 var sink: usize = 0
 var buffer: [64]u8 = undefined
@@ -80,6 +102,8 @@ var lockWord: u32 = 0
 var mutex: sql.os.Mutex = undefined
 var turns: turns_module.Turns = undefined
 var ownPath: [*]const u8 = undefined
+// The word the Linux wait waits on (it holds 0; the wait expects 1).
+var waitWord: u32 = 0
 
 fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
 
@@ -126,6 +150,12 @@ fn sayName(operation: usize) -> void {
         say("file")
     } else if operation == SQL_MUTEX_OPERATION {
         say("sql-mutex")
+    } else if operation == WAIT_OPERATION {
+        say("wait")
+    } else if operation == TINY_KEEP_OPERATION {
+        say("tiny-keep")
+    } else if operation == TINY_RELEASE_OPERATION {
+        say("tiny-release")
     } else {
         say("loop")
     }
@@ -139,6 +169,9 @@ fn what(operation: usize) -> []const u8 {
     if operation == TURN_OPERATION { return "a value in the arena and the turn that gives it back (std.turns)" }
     if operation == FILE_OPERATION { return "a small file opened, 64 bytes read, closed" }
     if operation == SQL_MUTEX_OPERATION { return "sql's recursive mutex entered and left (std.sql.os.enter, leave)" }
+    if operation == WAIT_OPERATION { return "a waiting system call that returns at once (brixOS's wait at a deadline of 0, Linux's futex wait on a changed word)" }
+    if operation == TINY_KEEP_OPERATION { return "a tiny-page block on a page of its own taken and freed: the page kept" }
+    if operation == TINY_RELEASE_OPERATION { return "a tiny-page block taken and freed past the pages kept: the page given back" }
     return "nothing: the loop's own instructions"
 }
 
@@ -148,7 +181,73 @@ fn defaultPasses(operation: usize) -> usize {
     if operation == LOCK_OPERATION { return 2000 }
     if operation == ONCE_OPERATION { return 2000 }
     if operation == LOOP_OPERATION { return 2000 }
+    if operation == WAIT_OPERATION { return 2000 }
     return 200
+}
+
+// A waiting system call that returns at once (true when it did as it
+// should): native first, brixOS's own wait; else Linux's futex.
+fn waitAtOnce() -> bool {
+    if comptime builtin.os == builtin.Os.brixos {
+        var none: [1]std.os.brix.WaitItem = undefined
+        return std.os.brix.wait(none[0..0], 0) == -std.os.brix.Status.timed_out
+    }
+    return std.os.linux.thread.futexWait(&waitWord, 1, 0, true) == std.os.linux.EAGAIN
+}
+
+// A tiny-page block taken and freed, `passes` times (it lands on the page
+// used last: tinyPage made it one that holds nothing else).
+fn tinyPasses(passes: usize) -> bool {
+    var done: usize = 0
+    while done < passes {
+        const block = tiny.alloc(TINY_BLOCK, 16)
+        if block == 0 { return false }
+        _ = tiny.free(block)
+        done += 1
+    }
+    return true
+}
+
+// Two blocks that fill a page of their own (taken until two land on the
+// same page; the others stay taken, on other pages); the page's address,
+// or 0.
+fn tinyFullPage(blocks: *[2]usize) -> usize {
+    var last: usize = 0
+    var tries: usize = 0
+    while tries < 256 {
+        const block = tiny.alloc(TINY_BLOCK, 16)
+        if block == 0 { return 0 }
+        if last != 0 && last / TINY_PAGE == block / TINY_PAGE {
+            blocks.*[0] = last
+            blocks.*[1] = block
+            return block / TINY_PAGE * TINY_PAGE
+        }
+        last = block
+        tries += 1
+    }
+    return 0
+}
+
+// The tiny pages as an operation's passes need them: for tiny-keep a page
+// of their own, emptied (the page used last: each pass's block lands
+// there, and its free empties it again, which keeps it); for tiny-release
+// TINY_KEPT + 1 such pages emptied in turn, so that the empty pages kept
+// are as many as are kept and the last, the page used last, was given
+// back (each pass's free gives it back again).
+fn tinyPrepare(pages: usize) -> bool {
+    var full: [65][2]usize = undefined
+    var k: usize = 0
+    while k < pages {
+        if tinyFullPage(&full[k]) == 0 { return false }
+        k += 1
+    }
+    k = 0
+    while k < pages {
+        _ = tiny.free(full[k][0])
+        _ = tiny.free(full[k][1])
+        k += 1
+    }
+    return true
 }
 
 // What a turn keeps to give back: a value in the arena (a local whose
@@ -212,6 +311,13 @@ fn run(operation: usize, passes: usize) -> bool {
             sql.os.leave(&mutex)
             done += 1
         }
+    } else if operation == WAIT_OPERATION {
+        while done < passes {
+            if !waitAtOnce() { return false }
+            done += 1
+        }
+    } else if operation == TINY_KEEP_OPERATION || operation == TINY_RELEASE_OPERATION {
+        return tinyPasses(passes)
     } else {
         while done < passes {
             sink = sink + 1
@@ -221,16 +327,19 @@ fn run(operation: usize, passes: usize) -> bool {
     return true
 }
 
-// What an operation needs before its first pass.
-fn prepare(operation: usize) -> void {
+// What an operation needs before its first pass; false when it could not
+// be made.
+fn prepare(operation: usize) -> bool {
     if operation == SQL_MUTEX_OPERATION { sql.os.initMutex(&mutex) }
     if operation == TURN_OPERATION { turns_module.begin(&turns, true, false) }
+    if operation == TINY_KEEP_OPERATION { return tinyPrepare(1) }
+    if operation == TINY_RELEASE_OPERATION { return tinyPrepare(TINY_KEPT + 1) }
+    return true
 }
 
 // The operation, once before its passes and then `passes` times; a line.
 fn operate(operation: usize, passes: usize, with_passes: bool) -> bool {
-    prepare(operation)
-    if !run(operation, 1) || !run(operation, passes) {
+    if !prepare(operation) || !run(operation, 1) || !run(operation, passes) {
         _ = std.io.writeAll(std.io.stderr(), "single_speed: an operation failed\n")
         return false
     }
@@ -276,6 +385,12 @@ fn named(name: []const u8) -> usize {
             length = spell(&text, "file", 0)
         } else if operation == SQL_MUTEX_OPERATION {
             length = spell(&text, "sql-mutex", 0)
+        } else if operation == WAIT_OPERATION {
+            length = spell(&text, "wait", 0)
+        } else if operation == TINY_KEEP_OPERATION {
+            length = spell(&text, "tiny-keep", 0)
+        } else if operation == TINY_RELEASE_OPERATION {
+            length = spell(&text, "tiny-release", 0)
         } else {
             length = spell(&text, "loop", 0)
         }
