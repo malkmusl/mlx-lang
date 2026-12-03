@@ -71,15 +71,51 @@ Commands:
 - Convert the repository to std's containers, std.heap and `@noncopy`.
 - mlx0 (the Zig bootstrap compiler) no longer parses
   compiler/selfhost/main.mlx's closure: `MLX0=zig-out/bin/mlx0
-  tools/check_bootstrap.sh` fails at its step 3 (19 errors, the first
-  std/bootstrap/os/brix.mlx:612:5 MLX-E2001 "Expected top-level
-  declaration"; "[mlx0 3/7]" is never reached). The Zig sources are of
-  2026-10-11, the module of 2026-12-01. Without mlx0 the step says skip
-  and the check passes, so a run without mlx0 says nothing of it (seen
-  2026-12-02).
+  tools/check_bootstrap.sh` fails at its step 3 ("[mlx0 3/7]" is never
+  reached). The Zig sources are of 2026-10-11. With the mlx0 built
+  2026-12-02, run on 2026-12-03 at f5a157fd3, at 3b8693b5a and at
+  threads/m0's 2cc0dd6be alike: 101 errors (it stops after 100), the
+  first in its log std/src/diagnostics.mlx:397:38 MLX-E2007
+  "Unexpected token in expression", then std/bootstrap/os/brix.mlx from
+  102:9 on (MLX-E2001 "Expected aggregate member name" at a `pub
+  const` inside a struct, Status's first; "Expected top-level
+  declaration" after them).
+  Without mlx0 the step says skip and the check passes, so a run
+  without mlx0 says nothing of it.
 - tools/check_crash_report.sh fails before its own questions about
   mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
   install the crash report (std.crash install() first in main).
+
+## Smart Threads, phase A: steps 1 and 2 (branch threads/m0)
+
+docs/internals/threads/SMART-THREADS.md 4.0 and 4.2. The kernel counts
+its own work (projects/brix/kernel/counters.mlx; system_info's words
+273 to 297, no word before them moved), and three checks say what a
+single-threaded program sees:
+
+- (P) tools/check_brix_passes.sh: the kernel's passes, its lock's holds
+  and the user cycles, five runs at five phases at `-smp 1` and `-smp 4`
+  under `-icount shift=0,sleep=off`, the medians against
+  tools/brix_passes.expected. Every run is the same run after run, under
+  any load.
+- (S) tools/check_single_thread_speed.sh: tests/threads/single_speed.mlx
+  operation by operation in user instructions on the host (mlx-profile
+  --count) and in user cycles on brixOS, and on brixOS single_speed as
+  a whole, mlx4 building a compiler of fixed sources and `nebula
+  --script`, against tools/single_thread_speed.expected.
+- (I) tools/check_threads_identity.sh: Ic (one tree, two compilers,
+  whole files) and Is (two trees, one compiler, what is loaded) over
+  182 items. Its limit, said in its report: mlx4 keeps the string
+  literals of functions it does not emit, so an unused function's
+  literal shows as a difference (a compiler change, not made).
+- tools/check_brix_all.sh: every tools/check_brix*.sh once, against
+  tools/brix_checks.expected (35 checks). tools/check_brix_smp.sh types
+  each line once the one before has answered (it failed under load with
+  fixed sleeps).
+
+What the counters cost: under `-icount`, 164 instructions more a system
+call (+7.4% of a `clock_read` call) and 208 more a fault; not measured
+on a real processor (decision 5.1).
 
 ## brixOS kernel
 
