@@ -318,7 +318,7 @@ program's status with today's `mlx4`).
 | A bare `{` cannot start an expression or an argument (E2001), so a block as a call argument is free syntax. | `lang3/p_bareblock`, `p_bareblock2` |
 | A literal wrapped in `unsafe { }` (the expression form) and a field store in an `unsafe` block give a byte-identical `.text` at `-O0` and `-O2`. | `lang3/p_lit_a`, `p_lit_b` |
 | Explicit `deinit` calls on the non-copyable std containers: about 55 on locals (44 of them in a `defer`) and about 58 on fields, in 37 files. `var t: turns.Turns = undefined` is declared 59 times (23 Nebula, 10 desktop, 8 std, 5 mlxlibc, 13 elsewhere). | a script over the sources; grep |
-| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. | `objdump -d`, `sub $imm,%rsp` |
+| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. Those were binaries of an older compiler. Step 3's `--report=frames` gives `nebula` 15, two above 64 KiB (the largest 119,200), and `mlx4` 10 (the largest 94,272) (SMART-THREADS step 3, As built). | `objdump -d`, `sub $imm,%rsp` |
 | std has 121 typed module constants of slice or pointer type and 67 untyped string constants; about 3,900 lines in 250 files of std write `[*]`. | grep |
 
 ---
@@ -2354,7 +2354,7 @@ Nebula thirty functions get the probe, up to 37 page touches a call.
 | runs | `threads/arena_switch_runtime.mlx`: map a second arena, switch, allocate, switch back; the first arena's fill is unchanged | exits 13 |
 | runs | `threads/cycles_pause_runtime.mlx`: `@cycles()` grows across `@pause()` | exits 13 |
 | runs (Linux; brixOS with S1) | `threads/stack_hole_runtime.mlx`: a thread on a stack with a 64 KiB hole below recurses until it faults; the mapping below the hole is unchanged (the fault's report names the thread). A second case enters one function with a 160 KiB frame at the stack's last page | the crash report, not a silent write |
-| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes |
+| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes. As built (SMART-THREADS step 3): 15, the largest 119,200; the 30 were a binary of an older compiler |
 | identity | programs that use none of them | byte-identical |
 
 **L0: ownership conformance** (§4.2).

@@ -1033,6 +1033,178 @@ and nothing about passes or the lock.
   The Android packages build (4.0's base set from here on).
 - **A single-threaded program sees** nothing: (Ic).
 - Medium (two backends, the option).
+- **As built.**
+  - **Opcodes.** `arena_read`, `arena_switch`, `pause` and `cycles` are
+    the LIR opcodes (`ir/lir.mlx`). x86_64 (`codegen/memory.mlx`) reads
+    and sets r14 and r15; `pause` is `F3 90`; `rdtsc` is followed by
+    `shl rdx, 32; or rax, rdx`. On aarch64, `@arena` calls
+    `__mlx_arena_alloc` with 0, so the arena is mapped on first use,
+    then reads `__mlx_arena_base`, and the end is the base plus
+    1,073,741,832 (`codegen/runtime.mlx`). `@pause` is `yield` and
+    `@cycles` is `mrs xN, cntvct_el0` (`encoder.mlx`).
+    `encoder_check.mlx` has three cases more, and
+    `tools/check_aarch64_encoder.py` gives 139 of 139. `@arenaSwitch`
+    for aarch64 is MLX-E9001 at the builtin: "@arenaSwitch has no
+    lowering on aarch64: every thread there allocates from the one
+    global arena" (`driver/pipeline.mlx`; documented in
+    `docs/reference/diagnostics-selfhost.md`).
+  - **Where they sit.** The new `Kind`s come after every other one.
+    `arena_switch` and `pause` are opcodes 58 and 59, after
+    `clone_thread`. The readers of the processor's state
+    (`thread_pointer`, `frame_address`, `arena_read`, `cycles`) come
+    after mlx-cc's four, at 65 to 68. The reason is the bit masks. A
+    chain `x == A || x == B ...` of three or more constants below 128
+    is one bit mask (`lower.mlx`, `lowerMembership`), and it needs a
+    second mask once one constant is 64 or more. The chains that run
+    for every instruction and name `arena_switch` or `pause` keep one
+    mask: `optimize.mlx`'s `isBarrier`, `operands.mlx`'s
+    `isBinaryValue` and the x86_64 state's `takesSlot`. The readers are
+    named only by `escape.mlx`'s two chains, whose answers are kept per
+    opcode: by `escape.mlx`, and now by `registers.mlx`'s `scoreSlots`
+    too (see (S) below). Each backend emits the four in
+    `emitArenaPauseCycles` (`codegen/memory.mlx`). It is the last
+    dispatcher `Emitter.emitInstruction` asks, so no other instruction
+    pays for its match. In `lowerBuiltin`, the three without arguments
+    are tried only for a builtin call without arguments, and
+    `@arenaSwitch` is tried last.
+  - **Barrier properties.** Each was taken out of a compiler built for
+    the purpose, and the fixtures were built with it at -O2 on Linux:
+    - *Never inlined*: `inline.mlx`'s `expressionCost` answers
+      `ast.NONE` (no cost it can count) for a call of the builtin, so a
+      body that contains one is never a candidate. A builtin name is
+      looked up only when it has the 11 letters of `arenaSwitch`, in the
+      source of the module `inspect` is asking about. That module is
+      kept in two module variables for the walk, so no node's call
+      carries another argument. Without the test, `arena_switch_runtime`
+      exits 16: the export `enterArena`, inlined into `main`, no longer
+      restores the caller's r14 and r15.
+    - *Never removed*: `arena_switch` is not in `isPure`. Without that,
+      it exits 3: the switch is dropped as unused, and `@arena()` reads
+      the first arena.
+    - *No load forwarded across it*: `isBarrier`. No program was found
+      whose result is wrong without it. Every arena allocation between
+      two loads stores to the new cell, and that store already ends
+      `forwardLoads`' epoch. A const aggregate whose address is kept is
+      moved into the frame. The metric "local loads forwarded" of
+      `arena_switch_runtime` is 9 without the barrier and 8 with it. So
+      the barrier is kept for what the optimizer cannot see (an
+      allocation without a store, which a later pass could make) and is
+      not shown by a wrong result.
+    - In `escape`, its arguments escape (`KIND_UNKNOWN`), and `arena_read`,
+      `pause` and `cycles` are inert.
+  - **Frame probe.**
+    - *Which programs*: the gate is `Lir.switchesArenas`. The lowering
+      sets it when it makes an `arena_switch`. After `function_dce.run`,
+      `optimize.mlx` keeps it only if a function that survived still
+      holds one (`function_dce.switchesArenas`), so only such a
+      program's functions are scanned. mlx4 always runs the
+      whole-program passes; mlx-cc's `runLocal` never sets the gate,
+      and C has no `@arenaSwitch`. No program of the repository
+      switches arenas today, only the fixtures: `stack_hole_runtime`
+      has one probed frame, `wide` (163,792 bytes), and
+      `arena_switch_runtime` has none above 32 KiB.
+    - *Which frames*: those above `FRAME_PROBE_LIMIT`, 32,768 bytes, so
+      eight whole pages at least.
+    - *Order*: top down, in the prologue after `push rbp; mov rbp, rsp`
+      and before the callee-saved registers are stored. The code is
+      `mov r11, rsp; sub r11, pages * 4096`, then
+      `sub rsp, 4096; or qword [rsp], 0; cmp rsp, r11; jne` for each
+      whole page, then `sub rsp, rest; or qword [rsp], 0`. r11 carries
+      no argument on entry. rsp is never more than a page below memory
+      already touched.
+    - *Cost*: 4 instructions a page, plus 2 and 2 for the rest, and 32
+      bytes of code more than the plain `sub` per probed function.
+      `wide` runs 160 instructions and 40 touches a call.
+    - *Without the probe*, `stack_hole_runtime` exits 11: the call
+      `wide` makes first runs at the frame's bottom, 96 KiB past the
+      hole, inside the pattern.
+    - `stack_hole_runtime` handles its fault in an `export fn`, on an
+      alternate stack it installs per thread. It records `si_addr` and
+      ends the thread; std.crash's report is not used, because it sets
+      the alternate stack for the installing thread only.
+  - **`--report=frames [NAME...]`.** The names come right after the
+    option. Each frame is printed as its size and `path:line:name`,
+    from `object/symbol_table.functionName`. The last line gives the
+    count and the probe's state. Without `-o` nothing is written. For
+    another target, or another `--report=`, the compiler exits 2 and
+    says why.
+    - On Nebula it lists **15** functions above 32 KiB, not 30. The
+      largest is 119,200 bytes (`std/src/flate/inflate.mlx:684:run`),
+      and two are above 64 KiB. The run takes 3.6 s, and
+      `--target=x86_64-brixos` gives the same 15. A Nebula built by the
+      base compiler agrees: objdump finds 15 `sub $imm, %rsp` above
+      32,768.
+    - The 30 (four above 64 KiB, the largest 148,816) are those of the
+      `mlx-out/bin/nebula` of 25 November, built by an older compiler:
+      objdump on that file gives 30 as well.
+    - At -O0 and -O1 the count is 14, at -O3 it is 23. mlx4 itself has
+      10, the largest 94,272 (`sema/declarations.mlx:expressionWithReturn`).
+  - **Bootstrapping.**
+    - The closure uses none of the new builtins: the base compiler
+      builds it (`tools/check_bootstrap.sh`). Planting `@pause()` in
+      `main.mlx`'s `main` in a copy makes the same check fail at step 1
+      with "MLX-E3001: unknown builtin `pause`".
+    - mlx0's parse of the closure fails with the same 101 errors at
+      f1f49e04d and here (fields without commas in
+      `std/bootstrap/os/brix.mlx`, and `std/src/diagnostics.mlx:397`).
+      It is left as found.
+    - `tools/ensure_compiler.sh` has the probe `switches_arenas`. With
+      the base compiler installed it rebuilt in three stages, and it
+      named the missing feature.
+  - **(Ic)**, the base compiler against this one, over the whole list:
+    704 items the same, 0 differ (53 refused by both).
+  - **(S)**, `tools/check_single_thread_speed.sh`, both halves, run with
+    a short TMPDIR because the QEMU socket path needs one:
+    - The host's operations are all the same as recorded.
+    - On brixOS, `single-speed` is 339,360,229 user cycles, the same.
+      `nebula-script` is 3,731,580,902, against the recorded
+      3,731,580,522.
+    - `mlx4-build` is 4,773,971,380, against the recorded
+      4,839,387,081: 1.35% fewer.
+    - The step's first build ran `mlx4-build` in 4,900,421,642, 1.26%
+      more, and the bound is 0.2%. The base f1f49e04d runs it in
+      4,846,221,034.
+    - Measured by putting groups of the changed files back to the
+      base:
+      - the new opcode enum alone cost 3,130,037 cycles (the new
+        `lir.mlx` field alone cost 24);
+      - `registers.mlx`'s `scoreSlots` asked `escape.opcodeShares` for
+        every instruction, without keeping the answer, and that chain
+        names `thread_pointer` and `frame_address`;
+      - with that answer kept, the backends cost 4.67M cycles more:
+        `Emitter.generateBinary` hands every instruction to
+        `emitInstruction`, dead ones too, and a dead instruction went
+        through every dispatcher, the new last one included.
+    - Now `scoreSlots` keeps its answers per opcode, and
+      `emitInstruction` returns at once for a dead instruction (the
+      kinds, the opcodes and the tests as above). The base with only
+      those two changes runs `mlx4-build` in 4,773,568,886. So the
+      builtins, the probe and the report cost 402,494 cycles (0.008%),
+      and this compiler is 72,249,654 cycles (1.49%) faster than the
+      base.
+    - The recorded figure was not recorded again.
+  - **Tests.** `./mlx build android` builds both packages.
+    `tests/run_threads.sh` runs the five fixtures: the runtime ones at
+    -O0 and -O2, the aarch64 one in the emulator, and the refused one.
+    It also runs the report. Test 153's list of builtins is the whole
+    of `Kind` now (it lacked `ceil`, `floor`, `sqrt` and `trunc`, and
+    failed with the base compiler). The four new names are last, as
+    in `Kind`.
+  - **Checks.**
+    - `tests/run_std_modules.sh`: all 139 pass.
+    - `tests/run_*.sh` with this compiler: all pass but
+      `run_wayland`, whose 3 failures are the same with the base
+      compiler.
+    - `tools/check_brix_all.sh`: every check that passed at the
+      recorded commit passes (35 pass, 0 fail, 0 skipped), (P)
+      (`check_brix_passes`) among them, each on its first run.
+    - `tools/check_script_pipes.sh` on `tests/run_threads.sh` and
+      `tools/ensure_compiler.sh`: PASS.
+    - `mlx-codemap`: `layers` 0 imports against the rules; `cycles` 39,
+      none through a file this step touches. `unresolved` on the
+      touched files names three things, each also at the base or not
+      code: `options.mlx`'s `brixos`, `declarations.mlx`'s `typeId`,
+      and the ordering `acquire` in the fixture's `@atomicLoad`.
 
 #### Step 4. K1: the thread record, one thread per process
 
