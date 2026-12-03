@@ -18,9 +18,10 @@
 //
 // The passes of a whole run are the plan's (2,000 allocations a class,
 // 200 large blocks, 2,000 lock, once and wait passes, 200 turns, file
-// reads, sql and tiny-page passes). The plan took them for about a
-// million instructions; they are 3.4 x 10^8 (brixOS's user cycles of a
-// whole run: 335,929,009 in tools/single_thread_speed.expected; a 16-byte
+// reads, sql and tiny-page passes), and 200 carves and 2,000 clock
+// reads. The plan took them for about a million instructions; they are
+// 3.4 x 10^8 (brixOS's user cycles of a whole run: 339,360,229 in
+// tools/single_thread_speed.expected; a 16-byte
 // allocation and its free is 903 instructions, one of 32 KiB 36,415: its
 // zeroing is 32,768 steps of rep movsb), hours by ptrace, so the Linux
 // check counts each operation with fewer passes (a pass's count is exact
@@ -59,6 +60,20 @@
 //                page's memory goes back (pages.release: Linux's madvise,
 //                brixOS's unmap and map, one call from S1 on) and is
 //                touched again
+//   carve-32768  the heap's path for a block no free list holds: a heap
+//                of its own made (std.general_purpose_allocator over the
+//                page allocator), a slab's worth of blocks of the 32 KiB
+//                class taken from it (seven: the first adds the slab, a
+//                mapping of its own, and every one is carved from it,
+//                takeBlock's cursor), and the heap given back (deinit:
+//                the slab unmapped). The small classes above take their
+//                block from the free list after the first pass, and
+//                neither large workload of (S) takes this path much: mlx4
+//                allocates from its own arena, nebula about 1,400 blocks
+//                of std.heap in all
+//   clock        a clock read of std.time (monotonicNanoseconds: a
+//                clock_gettime system call on Linux, brixOS's clock_read),
+//                which K2b and @cycles make a read without a system call
 //   loop         a pass that does nothing: the loop's own instructions,
 //                which every other count includes
 //
@@ -69,6 +84,7 @@
 // addresses (mlx-profile --count --fixed-addresses).
 const std = @import("std")
 const builtin = @import("builtin")
+const gpa = std.general_purpose_allocator
 const sql = @import("std.sql")
 const turns_module = @import("std.turns")
 const tiny = std.tinypage_allocator
@@ -87,8 +103,15 @@ const SQL_MUTEX_OPERATION: usize = 27
 const WAIT_OPERATION: usize = 28
 const TINY_KEEP_OPERATION: usize = 29
 const TINY_RELEASE_OPERATION: usize = 30
-const LOOP_OPERATION: usize = 31
-const OPERATIONS: usize = 32
+const CARVE_OPERATION: usize = 31
+const CLOCK_OPERATION: usize = 32
+const LOOP_OPERATION: usize = 33
+const OPERATIONS: usize = 34
+// The class carve takes its blocks of, and how many blocks a slab of it
+// holds (std/bootstrap/general_purpose_allocator.mlx: SLAB less the slab's
+// record, in blocks of the class).
+const CARVE_SIZE: usize = 32768
+const CARVE_BLOCKS: usize = (gpa.SLAB - 16) / CARVE_SIZE
 // A tiny-page block: half a page (two of them fill one), the largest the
 // tiny pages take; and the empty pages they keep before giving one back
 // (std/bootstrap/tinypage_allocator.mlx's KEEP_EMPTY), and one more.
@@ -156,6 +179,11 @@ fn sayName(operation: usize) -> void {
         say("tiny-keep")
     } else if operation == TINY_RELEASE_OPERATION {
         say("tiny-release")
+    } else if operation == CARVE_OPERATION {
+        say("carve-")
+        sayNumber(CARVE_SIZE)
+    } else if operation == CLOCK_OPERATION {
+        say("clock")
     } else {
         say("loop")
     }
@@ -172,6 +200,8 @@ fn what(operation: usize) -> []const u8 {
     if operation == WAIT_OPERATION { return "a waiting system call that returns at once (brixOS's wait at a deadline of 0, Linux's futex wait on a changed word)" }
     if operation == TINY_KEEP_OPERATION { return "a tiny-page block on a page of its own taken and freed: the page kept" }
     if operation == TINY_RELEASE_OPERATION { return "a tiny-page block taken and freed past the pages kept: the page given back" }
+    if operation == CARVE_OPERATION { return "a heap of its own, a slab's worth of blocks carved from it (the slab added), the heap given back" }
+    if operation == CLOCK_OPERATION { return "a clock read of std.time (monotonicNanoseconds)" }
     return "nothing: the loop's own instructions"
 }
 
@@ -182,7 +212,28 @@ fn defaultPasses(operation: usize) -> usize {
     if operation == ONCE_OPERATION { return 2000 }
     if operation == LOOP_OPERATION { return 2000 }
     if operation == WAIT_OPERATION { return 2000 }
+    if operation == CLOCK_OPERATION { return 2000 }
     return 200
+}
+
+// A heap of its own made, CARVE_BLOCKS blocks of the class CARVE_SIZE
+// taken from it (none on a free list: the first adds a slab, and each is
+// carved), and the heap given back, `passes` times.
+fn carvePasses(passes: usize) -> bool {
+    var done: usize = 0
+    while done < passes {
+        var heap = gpa.init(std.page_allocator.backing())
+        const allocator = gpa.interface(&heap)
+        var taken: usize = 0
+        while taken < CARVE_BLOCKS {
+            if allocator.alloc(CARVE_SIZE, 16) == null { return false }
+            taken += 1
+        }
+        if gpa.slabCount(&heap) != 1 { return false }
+        gpa.deinit(&heap)
+        done += 1
+    }
+    return true
 }
 
 // A waiting system call that returns at once (true when it did as it
@@ -318,6 +369,13 @@ fn run(operation: usize, passes: usize) -> bool {
         }
     } else if operation == TINY_KEEP_OPERATION || operation == TINY_RELEASE_OPERATION {
         return tinyPasses(passes)
+    } else if operation == CARVE_OPERATION {
+        return carvePasses(passes)
+    } else if operation == CLOCK_OPERATION {
+        while done < passes {
+            sink = sink + std.time.monotonicNanoseconds()
+            done += 1
+        }
     } else {
         while done < passes {
             sink = sink + 1
@@ -391,6 +449,10 @@ fn named(name: []const u8) -> usize {
             length = spell(&text, "tiny-keep", 0)
         } else if operation == TINY_RELEASE_OPERATION {
             length = spell(&text, "tiny-release", 0)
+        } else if operation == CARVE_OPERATION {
+            length = spell(&text, "carve-", CARVE_SIZE)
+        } else if operation == CLOCK_OPERATION {
+            length = spell(&text, "clock", 0)
         } else {
             length = spell(&text, "loop", 0)
         }

@@ -15,11 +15,13 @@
 #      the instructions of one pass the difference divided by PASSES (it
 #      must divide: every pass the same), held against
 #      tools/single_thread_speed.expected and SMART-RUNTIME.md 8.1's
-#      budget: an allocation and its free in a small class, a turn, a
-#      descriptor call (file) and the loop itself no instruction more; a
-#      large block, a lock or once pass, a waiting system call and the
-#      tiny pages' block at most two more; sql's mutex at most ten more
-#      (the identity lookup). Fewer is said, and passes;
+#      budget: an allocation and its free in a small class, the heap's
+#      carve and slab path (carve-32768: blocks no free list holds), a
+#      turn, a descriptor call (file), a clock read of std.time and the
+#      loop itself no instruction more; a large block, a lock or once
+#      pass, a waiting system call and the tiny pages' block at most two
+#      more; sql's mutex at most ten more (the identity lookup). Fewer is
+#      said, and passes;
 #   3. the large workload (mlx4 building a compiler of fixed sources, as
 #      the brixOS half's 5) only where the host has a processor's counter:
 #      by single steps it takes days (4.4 x 10^9 instructions at about
@@ -62,6 +64,16 @@
 #
 #   4 to 6 are held to 0.2% above the numbers recorded, 7 to the budget of
 #   2 and half an instruction a pass more (the measure's own spread, below).
+#   Neither large workload reaches std.heap much: mlx4 allocates from its
+#   own arena, and nebula --script takes about 1,400 blocks of it in all
+#   (6 instructions more on every heap allocation moved its figure by
+#   8,312 cycles, 0.0002%); the heap's paths are held by single_speed's
+#   operations, its carve and slab path by carve-32768.
+#
+#   The brix lines name the QEMU they were recorded under (-cpu max is
+#   that QEMU's processor, and the kernel takes its paths by what CPUID
+#   says): a check under another one says so, on each figure that fails
+#   too, and still holds the figures.
 #
 # Both halves run (by default) whatever the first found: the script exits 1
 # at the end when either failed.
@@ -100,8 +112,10 @@
 # --host or --brix runs one half (both by default). --record writes the
 # expected file's lines of the halves run (the host's passes from the
 # table below; brixOS run twice, and the two runs must agree in every
-# figure). The host's single-step counts take about two minutes, a brixOS
-# run one to three; no count depends on the load of the machine.
+# figure). The host's single-step counts take four to five minutes (the
+# 34 operations: 248 s and 274 s beside a (P) run), a brixOS run about
+# two (112 s) after its builds; no count depends on the load of the
+# machine.
 set -euo pipefail
 # to_end READER...: a pipe's reader that stops early (grep -q, head), and after
 # it the pipe read to its end: the writer is not killed by SIGPIPE, which
@@ -172,7 +186,8 @@ write_expected() {
 # SMART-RUNTIME.md 8.1: the instructions a pass may take above the
 # numbers recorded (a waiting system call: the hook in the seam's wait
 # wrappers, a load and a branch; the tiny pages: their keep rule's load
-# and branch when a page empties).
+# and branch when a page empties). None for the small classes, the carve
+# and slab path, a turn, file, clock and loop.
 budget_for() {
     case $1 in
     large-*|lock|once|wait|tiny-keep|tiny-release) echo 2 ;;
@@ -224,7 +239,7 @@ host_half() {
         small-16|small-32|small-48|small-64|small-96|small-128|small-192|small-256|small-384|small-512|small-768) echo 20 ;;
         small-1024|small-1536|small-2048|small-3072|small-4096) echo 5 ;;
         small-*) echo 2 ;;
-        large-*|tiny-*) echo 20 ;;
+        large-*|tiny-*|carve-*) echo 20 ;;
         *) echo 200 ;;
         esac
     }
@@ -477,20 +492,24 @@ brix_run() {
         /^@@ r\// { f = substr($2, 3); next }
         /^@@ / { f = ""; next }
         f != "" && /^user mode: / { u[f] = $3 }
+        # (A difference below 0: the counter went round, modulo 2^64.
+        # From the boot of a run under QEMU it comes nowhere near.)
+        function d(after, before) { if (u[after] - u[before] < 0) print "wrapped", after; return u[after] - u[before] }
         END {
-            print "single-speed 1", u["w1"] - u["w0"]
-            print "mlx4-build 1", u["w2"] - u["w1"]
-            print "nebula-script 1", u["w3"] - u["w2"]
+            print "single-speed 1", d("w1", "w0")
+            print "mlx4-build 1", d("w2", "w1")
+            print "nebula-script 1", d("w3", "w2")
             k = 0
             while ((getline line < operations) > 0) {
                 split(line, field, " ")
                 k++
                 n = sprintf("%02d", k)
                 if (!(("a" n) in u) || !(("c" n) in u)) { print "missing", n; continue }
-                printf "%s %d %.2f\n", field[1], passes, ((u["c" n] - u["b" n]) - (u["b" n] - u["a" n])) / passes
+                printf "%s %d %.2f\n", field[1], passes, (d("c" n, "b" n) - d("b" n, "a" n)) / passes
             }
         }' "$w/run.txt" > "$into"
     ! grep -q '^missing' "$into" || fail "brixOS: a sysinfo output is missing" "$w/run.txt"
+    ! grep -q '^wrapped' "$into" || fail "brixOS: the user cycles went round between two readings ($(grep '^wrapped' "$into" | tr '\n' ' ')): a difference modulo 2^64 is not taken here" "$w/run.txt"
 }
 
 brix_half() {
@@ -509,8 +528,15 @@ brix_half() {
     fi
     git rev-parse -q --verify "$input_commit^{commit}" > /dev/null || fail "brixOS: the fixed input's commit $input_commit is not in this repository"
     brix_build "$input_commit"
-    local w=$work/brix qemu
+    local w=$work/brix qemu recorded_qemu qemu_note=
     qemu=$(qemu-system-x86_64 --version | to_end head -n 1 | sed 's/^QEMU emulator version \([^ ]*\).*/\1/')
+    if [[ $record -eq 0 ]]; then
+        recorded_qemu=$(awk '$1 == "commit" && $2 == "brix" { sub(/^qemu-/, "", $4); print $4 }' "$expected")
+        if [[ "$recorded_qemu" != "$qemu" ]]; then
+            qemu_note=" (recorded under QEMU ${recorded_qemu:-none named}, run under $qemu: -cpu max is another processor there, which may be why)"
+            echo "note the brix lines were recorded under QEMU ${recorded_qemu:-(none named)} and this is $qemu (-cpu max): a figure may move with it"
+        fi
+    fi
     echo "ok   brixOS: the kernel, impulse, flux, sysinfo, tar, mlx4, single_speed and nebula for brixOS, this tree's and $input_commit's compiler sources and a boot image build (QEMU $qemu; fonts $fonts_id)"
     local runs=1 k started
     [[ $record -eq 1 ]] && runs=2
@@ -538,11 +564,11 @@ brix_half() {
                 continue
             fi
             verdict=$(awk -v v="$value" -v r="$recorded" 'BEGIN { if (v == r) print "same"; else if (v < r) print "less"; else if (v * 1000 <= r * 1002) print "ok"; else print "FAIL" }')
-            printf '%s %-15s %12d user cycles, recorded %d (%+.4f%%; the bound: 0.2%% more)\n' "$verdict" "$name" "$value" "$recorded" "$(awk -v v="$value" -v r="$recorded" 'BEGIN { print (v - r) * 100 / r }')"
+            printf '%s %-15s %12d user cycles, recorded %d (%+.4f%%; the bound: 0.2%% more)%s\n' "$verdict" "$name" "$value" "$recorded" "$(awk -v v="$value" -v r="$recorded" 'BEGIN { print (v - r) * 100 / r }')" "$([[ $verdict == FAIL ]] && echo "$qemu_note")"
         else
             budget=$(budget_for "$name")
             verdict=$(awk -v v="$value" -v r="$recorded" -v b="$budget" -v s="$BRIX_SPREAD" 'BEGIN { d = v - r; if (d > b + s) print "FAIL"; else if (d < -s) print "less"; else if (d <= s) print "same"; else print "ok" }')
-            printf '%s %-15s %10.2f user cycles a pass, recorded %.2f (%+.2f; the budget: %d, and %s for the measure)\n' "$verdict" "$name" "$value" "$recorded" "$(awk -v v="$value" -v r="$recorded" 'BEGIN { print v - r }')" "$budget" "$BRIX_SPREAD"
+            printf '%s %-15s %10.2f user cycles a pass, recorded %.2f (%+.2f; the budget: %d, and %s for the measure)%s\n' "$verdict" "$name" "$value" "$recorded" "$(awk -v v="$value" -v r="$recorded" 'BEGIN { print v - r }')" "$budget" "$BRIX_SPREAD" "$([[ $verdict == FAIL ]] && echo "$qemu_note")"
         fi
         [[ $verdict == FAIL ]] && status=1
     done < "$w/figures.1"
