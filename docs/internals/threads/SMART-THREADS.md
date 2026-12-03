@@ -232,9 +232,13 @@ calls a raw system call outside `unsafe`; about a dozen programs lose a
 second, redundant `deinit` call; on brixOS `memory_region` answers a
 whole mapping where it answered a piece, a mapping that would run into
 the start stack fails with `no_memory`, the limits of 256 regions and
-32 memory objects rise, and `system_info` has more words. Nothing
-else is intended; the three checks of 4.0 exist to catch what was
-not.
+32 memory objects rise, and `system_info` has more words; and on
+brixOS every kernel entry costs more for step 1's counters (two clock
+reads, the adds and the passes' counting: under `-icount`, 164
+instructions a system call at one processor and 385 at four, 207 a
+fault, 386 a tick, the boot 1.66% longer; step 1 has the figures).
+Nothing else is intended; the three checks of 4.0 exist to catch what
+was not.
 
 ### What is asked now
 
@@ -671,15 +675,28 @@ build them, on HEAD, before anything they measure changes.
     probe) and nothing that is loaded. For steps that edit sources and
     say which programs stay the same: S1a, S1b, S2, and the migrations
     of L0, L1, L6b and L7.
-  - The list: `mlx4`, `mlx-cc`, `mlx-ld`, `libmlxc.so.1`, `libmlxcpp`,
-    the `tests/01`-`120` runtime programs, the desktop (with the display
-    manager, the splash, the init and the network service build.mlx
-    builds in groups of their own), the compositor, Nebula, Observatory,
-    and what of these build.mlx builds for brixOS: 182 items. (WebKit's
-    C++ is compiled by mlx-cc; a step here can change it only through
-    those five.) mlx4 keeps the string literals of the functions it
-    leaves out, so an unused function's literal shows as a difference;
-    the report says when that is all that changed.
+  - The list: `mlx4`, `mlx-cc`, `mlx-ld`, `mlx-ar`, `libmlxc.so.1`,
+    `libmlxcpp`, every numbered runtime program of `tests/`, the
+    desktop (with the display manager, the splash, the init and the
+    network service build.mlx builds in groups of their own), the
+    compositor, Nebula, Observatory; the libraries in Mlx that C and
+    C++ load: mlxlibc's `libm.so.6`, `mlx-cheaders` (their headers'
+    maker) and the nine the WebKit port links (mlx-unicode, mlx-zlib,
+    mlx-xml2, mlx-sqlite3, mlx-freetype, mlx-harfbuzz, mlx-vulkan,
+    mlx-glib and the port's own `libmlxwebport.so`); what of these
+    build.mlx builds for brixOS; and brixOS itself: the kernel,
+    `brix-image`, the tools of `projects/brix/tools` that the image and
+    the brix checks build, `smp-spin`, wget, ping, tar and every
+    coreutils program for brixOS. 701 items (`list` prints them and
+    what is left out). WebKit's C++ is compiled by mlx-cc and linked by
+    mlx-ld with libmlxc.so.1, libmlxcpp and those libraries, so a step
+    here can change it only through items of the list. (Until steps 1
+    and 2 were settled the list had 182 items, without the libraries,
+    brixOS's own programs and the tests above 120; step 1's changed
+    programs were then found by a wider build, not by (Is).) mlx4 keeps
+    the string literals of the functions it leaves out, so an unused
+    function's literal shows as a difference; the report says when that
+    is all that changed.
 - **(P) passes**, `tools/check_brix_passes.sh` (step 1): `check_brix.sh`'s
   workload, started by the boot (an init oneshot service), under
   `-icount shift=0,sleep=off` on single-threaded TCG with no device that
@@ -689,17 +706,34 @@ build them, on HEAD, before anything they measure changes.
   after run and under any load; where it falls among the ticks is not,
   and any kernel change moves that, so a check is five runs at five
   phases (the workload started after 0 to 4 x 1013 lines of `seq`) and
-  their median is held against the numbers step 1 commits: entries
-  visited a pass, by kind of pass, the lookups a pass makes for a
-  blocked process included (not above); cycles in the kernel lock **a
-  system call**, **a fault**, an interrupt and an idle take, separately
-  (1% above the recorded median); lock takes by quiet ticks (0 while
-  nothing waits); the user cycles of one `floats` (0.2%). At `-smp 4`
-  the four processors share one instruction clock, so a hold's cycles
-  there take in what the others ran (4,000 calls: 7,601 cycles a call
-  alone, 9,441 beside a spinning child; 2,078 and 2,081 at `-smp 1`):
-  there only the entries of the two passes that run there alone and the
-  slices that end taking the kernel are held, the rest is said. Every K
+  their median is held against the numbers step 1 commits, each **not
+  above the recorded median and 1%**: entries visited a pass, by kind
+  of pass, the lookups a pass makes for a blocked process included;
+  cycles in the kernel lock **a system call**, **a fault**, an interrupt
+  and an idle take, separately; lock takes by quiet ticks (0 while
+  nothing waits); the user cycles of one `floats` (0.2% either way). An
+  entries figure is the rounds each pass's and lookup's loop ran,
+  counted by the loop, so a loop that runs a round more counts it; that
+  each of them reads the process table at one place, in its loop, and
+  that the passes reach no other reader, the script checks on the code
+  graph (`mlx-codemap refs` of the table) before it runs, so a second
+  read cannot go uncounted. At `-smp 4`, while a processor idles, every
+  kernel entry ends with two passes of the kernel's own over the table
+  (`runnableBeyond` through `kickIdle`, and `noteQuiet`): they are most
+  of a call's hold there (7,691 cycles a `clock_read` call against
+  2,168 at `-smp 1` and 1,959 with those two passes left out). So
+  `-smp 4`'s call and fault cycles (their five runs within 0.2%), the
+  entries of those two passes and their passes a kernel entry (1.00
+  each) are held too; a kernel that made the quiet pass twice an entry
+  shows as 2.00 and 17,255 cycles a call against the bound 12,877. The
+  four processors also share one instruction clock, so a hold's cycles
+  take in what the others ran when they run (4,000 calls: 7,601 cycles a call alone,
+  9,441 beside a spinning child, 1,840 more; 2,078 and 2,081 at
+  `-smp 1`); in this workload they mostly idle. The interrupt and idle
+  cycles, the user cycles and the passes that also run at one
+  processor follow where the ticks fall there and are said. The QEMU
+  version and `-cpu` are recorded with the numbers, and a check under
+  another QEMU says so beside each figure out of its bound. Every K
   step.
 - **(S) speed**, `tools/check_single_thread_speed.sh` (step 2), in
   user-mode instructions, never wall time:
@@ -712,11 +746,18 @@ build them, on HEAD, before anything they measure changes.
     unused lines in std made it 0.31% more), and `nebula --script` if
     it runs there. Within 0.2%, and
     `single_speed` operation by operation within the budget of RT 8.1
-    (an allocation and its free in a small class, a turn, a descriptor
-    call: no instruction more; a large block, a lock or once pass, a
-    waiting system call: at most two);
+    (an allocation and its free in a small class, the heap's carve and
+    slab path, a turn, a descriptor call, a clock read of `std.time`:
+    no instruction more; a large block, a lock or once pass, a waiting
+    system call: at most two). Neither large workload reaches `std.heap`
+    much (mlx4 allocates from its own arena, `nebula --script` takes
+    about 1,400 heap blocks in all), so the heap's paths are held by
+    `single_speed`'s operations, the path for a block no free list
+    holds by `carve-32768`. The QEMU version is recorded with the brix
+    lines, and a check under another one says so;
   - **on the Linux host**, `single_speed` alone, by single-step
-    (`mlx-profile --count`, about a minute). The large workloads are
+    (`mlx-profile --count`, four to five minutes for its 34
+    operations). The large workloads are
     not counted on this build machine: it has no hardware counter
     (`/sys/bus/event_source/devices` lists no processor), and
     single-stepping a self-build of 4.4 x 10^9 instructions takes days.
@@ -859,9 +900,13 @@ and nothing about passes or the lock.
 - **Files.** `projects/brix/kernel/counters.mlx`, `scheduler.mlx` (the
   five passes), `smp.mlx` (`take`, `unlock`, `quietTick`), `trap.mlx`
   (`brix_trap`: the two clock reads, the cause), `process.mlx` (the
-  per-process word), `native/system.mlx`; `std/bootstrap/os/brix.mlx`;
+  per-process word), `main.mlx` (the start's hold, the first process's
+  clock), `native/system.mlx`; `projects/brix/image/blob.mlx` (the
+  operation chain); `std/bootstrap/os/brix.mlx`;
   `spec/04-stdlib/os/brix.xml`; `projects/brix/tools/sysinfo/main.mlx`,
-  `report.mlx`; the two scripts and their two files.
+  `report.mlx`, `projects/brix/tools/native/main.mlx`,
+  `tools/smp-spin/main.mlx`; `tools/check_brix.sh`,
+  `tools/check_brix_smp.sh`; the two scripts and their two files.
 - **Tests.** Every existing brix check as before; the two new scripts
   pass on their own numbers; the user-cycle count of a fixed program
   is **the same number in five runs** under `-smp 1 -icount shift=0`
@@ -870,25 +915,47 @@ and nothing about passes or the lock.
   one phase, under any load, once the workload starts with the boot,
   `sleep=off` and no device answers in the host's time; across (P)'s
   five phases `floats`' 950,274,668 moves by 42.
-- **A single-threaded program sees**: two clock reads and a few adds a
-  kernel entry. The plan guessed about 50 cycles on a real processor;
-  measured under `-icount shift=0` (instructions, at `-smp 1`), a
-  `clock_read` call took 2,219 instructions at f5a157fd3 and 2,383 with
-  the counters (+164, +7.4%; the loop's 13 a call included), a fault
-  208 more. The first version took 2,623 (+404); less bookkeeping in
-  `brix_trap` and `smp`, and the boot blob's operation chain taking the
-  clock and processor-id operations first, brought it to 2,383 (the
-  reorder alone makes f5a157fd3's call 2,169: the counters themselves
-  are 214 a call). Not measured on a real processor. This is the cost
-  of measuring and of Observatory's "the lock limits this program"; it
-  is part of decision 5.1.
-- **Programs that change** (what (Is) of f5a157fd3 and the step finds):
-  the kernel, `sysinfo`, the native test tool, `smp-spin`, and
-  `logserve` and `tests/461_logserve_runtime`, which import
-  `sysinfo/report.mlx` and call only part of it: mlx4 keeps the string
-  literals of the functions it leaves out, so those two gain the new
-  literals (310 bytes) and nothing they run. With step 2: `mlx-profile`
-  and the new `tests/threads/` programs.
+- **A single-threaded program sees**: at every kernel entry two clock
+  reads, the counters' adds, and the counting of each pass's rounds; a
+  boot blob whose operation chain takes the clock and processor-id
+  operations first; a larger kernel. The plan guessed about 50 cycles
+  an entry on a real processor. Measured under `-icount shift=0`
+  (instructions, from f5a157fd3 to the branch, a probe of 100,000
+  calls, 256 faults of 16 pages and the ticks of 4 x 10^7 rounds in
+  user mode):
+
+  | | `-smp 1` | `-smp 4` |
+  |---|---|---|
+  | `clock_read` call | 2,219 to 2,383 (+164, +7.4%; the loop's 13 included) | 7,529 to 7,914 (+385, +5.1%) |
+  | Linux `getpid` | +192 | +413 |
+  | wait, deadline 0 | +188 | +409 |
+  | a fault | +207 | +372 |
+  | a tick | +386 | +514 |
+  | the boot to the first program | 27,643,993 to 28,102,077 (+1.66%) | 45,969,924 to 46,144,593 (+0.38%) |
+
+  At `-smp 4` every entry also ends with the two passes that run there
+  (4.0), and their counting is in the figure. The boot blob's reorder
+  makes a `clock_read` call 50 instructions cheaper (f5a157fd3's
+  kernel on the new blob: 2,169) and each blob operation that came
+  before those two 4 more (two tests more before it: the port output
+  and input operations, `inw` 2, those after the processor id's old
+  place none): alone it makes the boot 393,446 instructions longer
+  (+1.42%), the counters alone 72,248 (+0.26%). The first version took
+  2,623 a call (+404); less bookkeeping in `brix_trap` and `smp`, and
+  the reorder, brought it to 2,383. The kernel's code grew 4,320
+  bytes, its data 35,024 (32,768 of them the processors' user clocks,
+  two cache lines each for 256), the boot image 40,960. Not measured on
+  a real processor.
+  This is the cost of measuring and of Observatory's "the lock limits
+  this program"; it is part of decision 5.1.
+- **Programs that change** (what (Is) of f5a157fd3 and the branch finds,
+  with the list of 4.0): the kernel, `brix-image` (the blob's operation
+  chain), `sysinfo`, the native test tool, `smp-spin`, and `logserve`
+  and `tests/461_logserve_runtime`, which import `sysinfo/report.mlx`
+  and call only part of it: mlx4 keeps the string literals of the
+  functions it leaves out, so those two gain the new literals (310
+  bytes) and nothing they run. With step 2: `mlx-profile` and the new
+  `tests/threads/` programs (not in the list: they are its measures).
 - Medium.
 
 #### Step 2. M0: the measuring tools
@@ -899,9 +966,12 @@ and nothing about passes or the lock.
   each size class, 200 of a block above 32 KiB, 2,000 lock and once
   passes, 200 turns, 200 small file reads and their opens and closes,
   200 passes of sql's mutex, 2,000 waiting calls that return at once,
-  200 tiny-page blocks whose page is kept and 200 whose page goes back:
-  not the million instructions this plan first said but 3.4 x 10^8 user
-  cycles on brixOS, 335,929,009 in tools/single_thread_speed.expected,
+  200 tiny-page blocks whose page is kept and 200 whose page goes back,
+  200 heaps of their own each carved a slab's worth of fresh 32 KiB
+  blocks (the heap's path for a block no free list holds, which the
+  large workloads barely take), 2,000 clock reads of `std.time`: not
+  the million instructions this plan first said but 3.4 x 10^8 user
+  cycles on brixOS, 339,360,229 in tools/single_thread_speed.expected,
   printed operation by operation); `mlx-profile --count PROGRAM` (single-step
   under ptrace, or the processor's counter where the host has one).
   On brixOS the script reads step 1's system-wide word of user cycles
@@ -909,13 +979,18 @@ and nothing about passes or the lock.
   else running (`process_list`'s 64-byte record has no free word; a
   thread's own figure comes with step 11). Each is run on HEAD and its
   numbers committed.
-- **Files.** The two scripts; `tests/threads/single_speed.mlx`;
-  `tools/profile/main.mlx`.
+- **Files.** The two scripts; `tests/threads/single_speed.mlx`,
+  `known_count.mlx` (mlx-profile's own check); `tools/profile/main.mlx`,
+  `README.md`.
 - **Tests.** (Ic) with the same compiler twice and (Is) with the same
   tree twice report identity for the whole list; (Is) reports identity
   for a tree with one blank line added and a difference for one with a
-  changed constant; (S) run twice on HEAD gives the same counts.
-- Small. Changes no program.
+  changed constant; (S) run twice on HEAD gives the same counts. The
+  host half of (S) single-steps its 34 operations in four to five
+  minutes (248 s and 274 s beside a (P) run), a brixOS run takes about
+  two after its builds.
+- Small. Changes `mlx-profile` (its `--count`) and adds the
+  `tests/threads/` programs; no other program.
 
 #### Step 3. C0: the arena builtins and the frame probe
 
@@ -1050,8 +1125,8 @@ takes the lowest free slot; the scheduler keeps `top`.
   among them `check_brix.sh` (one processor), `check_brix_smp.sh` (4),
   `check_brix_smp_many.sh` (8, 16, 65 and more); (P) against step 1's
   numbers at `-smp 1` and `-smp 4`: entries visited a pass, by kind,
-  not above (they should fall: a brief is 16 bytes where a pass touched
-  a whole `Process`).
+  not above the recorded median and 1% (they should fall: a brief is 16
+  bytes where a pass touched a whole `Process`).
 - **A single-threaded program sees** nothing: one more index in
   `running()`; (P).
 - Large.
@@ -1815,7 +1890,7 @@ no step before phase D.
 
 | # | Decision | Options and what each costs | Recommendation | Needed by |
 |---|---|---|---|---|
-| 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters (measured in step 1 under `-icount`: 164 instructions more a system call, +7.4% of a `clock_read` call, and 208 more a fault; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
+| 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters and the counting of the passes (measured in step 1 under `-icount`: at one processor 164 instructions more a system call, +7.4% of a `clock_read` call, 207 a fault, 386 a tick; at four, where every entry also runs two counted passes, 385 a call, +5.1%; the boot 1.66% longer at one processor, 1.42% of it the boot blob's reordered operations; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
 | 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 30); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |

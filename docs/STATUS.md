@@ -96,26 +96,48 @@ single-threaded program sees:
 - (P) tools/check_brix_passes.sh: the kernel's passes, its lock's holds
   and the user cycles, five runs at five phases at `-smp 1` and `-smp 4`
   under `-icount shift=0,sleep=off`, the medians against
-  tools/brix_passes.expected. Every run is the same run after run, under
-  any load.
+  tools/brix_passes.expected (each at the recorded median and 1%; at
+  `-smp 4` a system call's and a fault's holds and the two passes each
+  kernel entry runs there too, with the QEMU they were recorded under).
+  Before it runs it checks on the code graph that each pass and lookup
+  reads the process table at one place, in its loop, which counts its
+  rounds. Every run is the same run after run, under any load.
 - (S) tools/check_single_thread_speed.sh: tests/threads/single_speed.mlx
   operation by operation in user instructions on the host (mlx-profile
-  --count) and in user cycles on brixOS, and on brixOS single_speed as
-  a whole, mlx4 building a compiler of fixed sources and `nebula
-  --script`, against tools/single_thread_speed.expected.
+  --count) and in user cycles on brixOS (34 operations, the heap's carve
+  and slab path and a clock read among them), and on brixOS
+  single_speed as a whole, mlx4 building a compiler of fixed sources and
+  `nebula --script`, against tools/single_thread_speed.expected.
 - (I) tools/check_threads_identity.sh: Ic (one tree, two compilers,
   whole files) and Is (two trees, one compiler, what is loaded) over
-  182 items. Its limit, said in its report: mlx4 keeps the string
-  literals of functions it does not emit, so an unused function's
-  literal shows as a difference (a compiler change, not made).
+  701 items: the toolchain, every numbered test, the desktop session,
+  Nebula, Observatory, the libraries in Mlx that the WebKit port and
+  mlxlibc's programs load, and brixOS's kernel, brix-image, tools and
+  coreutils. Is of f5a157fd3 and the branch finds the eight programs
+  steps 1 and 2 change: the kernel, brix-image, sysinfo, the native
+  test tool, smp-spin, mlx-profile, and logserve and
+  tests/461_logserve_runtime (only the literals of report.mlx's
+  functions they do not call). Its limit, said in its report: mlx4
+  keeps the string literals of functions it does not emit, so an unused
+  function's literal shows as a difference (a compiler change, not
+  made).
 - tools/check_brix_all.sh: every tools/check_brix*.sh once, against
   tools/brix_checks.expected (35 checks). tools/check_brix_smp.sh types
   each line once the one before has answered (it failed under load with
   fixed sleeps).
 
-What the counters cost: under `-icount`, 164 instructions more a system
-call (+7.4% of a `clock_read` call) and 208 more a fault; not measured
-on a real processor (decision 5.1).
+What the counters cost, under `-icount` (instructions; not measured on a
+real processor; decision 5.1): at `-smp 1` 164 more a system call
+(+7.4% of a `clock_read` call), 207 more a fault, 386 more a tick; at
+`-smp 4`, where every kernel entry also runs two counted passes, 385
+more a `clock_read` call (+5.1%), 413 a Linux `getpid`, 409 a wait, 372
+a fault, 514 a tick. The boot blob takes the clock and processor-id
+operations first, so each of its other operations tests two more (4
+instructions): the boot to the first program is 1.66% longer at `-smp 1`
+(27,643,993 to 28,102,077 instructions) and 0.38% at `-smp 4`. The
+kernel's code grew 4,320 bytes and its data 35,024 (32,768 of them the
+processors' user clocks, two cache lines each for 256 processors), the
+boot image 40,960.
 
 ## brixOS kernel
 

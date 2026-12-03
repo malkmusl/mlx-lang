@@ -811,11 +811,14 @@ reaches that index, slice or offset a `[*]T` outside `unsafe`**
 | W6002 and W7005 as errors | the safe-thread regime | warnings |
 | the export prologue | never changed in the first version | — |
 
-`tools/check_threads_identity.sh` compiles a fixed list (`mlx4`, the
-`tests/01`-`120` runtime programs, the desktop, the compositor, Nebula,
-Observatory, the WebKit port) with the previous and the new compiler
-and compares the binaries, at every L step. std's own source changes
-(S steps) are measured by the runtime's
+`tools/check_threads_identity.sh` compiles a fixed list (the
+toolchain, every numbered runtime program of `tests/`, the desktop, the
+compositor, Nebula, Observatory, the libraries in Mlx that C and C++
+load, those the WebKit port links among them, and brixOS's kernel and
+programs; SMART-THREADS.md 4.0) with the previous and the new compiler
+and compares the binaries, at every L step. The WebKit port's C++ is
+not in it: mlx-cc and mlx-ld, which are, build it. std's own source
+changes (S steps) are measured by the runtime's
 `tools/check_single_thread_speed.sh`.
 
 ## 10. The plan: one order for both sides
