@@ -13,6 +13,10 @@ const AbiLocation = struct {
 // The address space of a plugin export's arena (labels.makePluginArena).
 pub const PLUGIN_ARENA: i64 = 268435464
 
+// A page, what the frame probe reserves and touches at a time
+// (Labels.emitProbedFrame).
+const PAGE: usize = 4096
+
 pub const Labels = struct {
     pub fn emit(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> bool {
         if instruction.opcode == lir_module.Opcode.label {
@@ -52,7 +56,14 @@ pub const Labels = struct {
             if exported && state.*.linked { encoder.exportSymbol(state.*.enc, symbol.pointer, symbol.length, encoder.pos(state.*.enc)) }
             encoder.emitPushRbp(state.*.enc)
             encoder.emitMovRbpRsp(state.*.enc)
-            encoder.emitSubRspImm32(state.*.enc, @intCast(u32, state.*.frameSize))
+            if state.*.lir.*.switchesArenas && state.*.frameSize > lir_module.FRAME_PROBE_LIMIT {
+                Self.emitProbedFrame(state, state.*.frameSize)
+            } else {
+                encoder.emitSubRspImm32(state.*.enc, @intCast(u32, state.*.frameSize))
+            }
+            if state.*.frameSizes != 0 {
+                unsafe { @ptrFromInt([*]usize, state.*.frameSizes)[instruction.arg0] = state.*.frameSize }
+            }
             state.*.registerMask = registers
             state.*.registerSave = @intCast(i32, frame_size) - 48
             Self.saveRegisters(state)
@@ -87,6 +98,52 @@ pub const Labels = struct {
     }
 
     pub fn savedArenaSlot(state: *state_module.State) -> i32 { return @intCast(i32, state.*.frameSize) }
+
+    // A frame above lir.FRAME_PROBE_LIMIT in a program that switches
+    // arenas (lir.Lir.switchesArenas) is reserved a page at a time from
+    // the top down, each page touched as rsp reaches it: rsp is never more
+    // than a page below memory already touched, so a thread's stack runs
+    // into the hole below it (std's 64 KiB, SMART-INTERFACE 9.1) here, at
+    // the frame's first page past the stack, and never steps over the
+    // hole into the mapping beyond. Each page is sub rsp, 4096 and
+    // or qword [rsp], 0; more than four pages are a loop down to the last
+    // whole page (mov r11, rsp; sub r11, pages * 4096; then the two and
+    // cmp rsp, r11; jne back: r11 holds no argument on entry); the rest
+    // of the frame is one more sub and touch.
+    fn emitProbedFrame(state: *state_module.State, size: usize) -> void {
+        state.*.frameProbes += 1
+        const pages = size / PAGE
+        const rest = size - pages * PAGE
+        if pages <= 4 {
+            var page: usize = 0
+            while page < pages {
+                encoder.emitSubRspImm32(state.*.enc, @intCast(u32, PAGE))
+                Self.emitTouchRsp(state)
+                page += 1
+            }
+        } else {
+            encoder.emit3(state.*.enc, 0x49, 0x89, 0xE3)
+            encoder.emit3(state.*.enc, 0x49, 0x81, 0xEB)
+            encoder.emitImm32(state.*.enc, @intCast(i32, pages * PAGE))
+            const loop = encoder.pos(state.*.enc)
+            encoder.emitSubRspImm32(state.*.enc, @intCast(u32, PAGE))
+            Self.emitTouchRsp(state)
+            encoder.emit3(state.*.enc, 0x4C, 0x39, 0xDC)
+            const back = encoder.pos(state.*.enc) + 2 - loop
+            encoder.emit2(state.*.enc, 0x75, @intCast(u8, 256 - back))
+        }
+        if rest != 0 {
+            encoder.emitSubRspImm32(state.*.enc, @intCast(u32, rest))
+            Self.emitTouchRsp(state)
+        }
+    }
+
+    // or qword [rsp], 0: the page rsp is in is read and written (a page
+    // not mapped faults here).
+    fn emitTouchRsp(state: *state_module.State) -> void {
+        encoder.emit4(state.*.enc, 0x48, 0x83, 0x0C, 0x24)
+        encoder.emit1(state.*.enc, 0)
+    }
 
     fn saveRegisters(state: *state_module.State) -> void {
         var home: usize = 1
