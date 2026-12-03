@@ -78,58 +78,94 @@ const heap = @import("./heap.mlx")
 
 const debug = debug_allocator
 
+// Under threads: the debug allocator's records are under its own lock;
+// what this module writes is set up once, by the thread whose
+// compare-exchange takes `watching` from 0, before the debug allocator is
+// published to the heap and the pages (release stores); the rest (the
+// mark, the snapshot's tables and names) is under `writing`, one thread
+// at a time; `events` is counted with an atomic add.
 var state: debug.DebugAllocator = undefined
-var watching: bool = false
+// 0: not watching, 1: being set up, 2: watching (a plain load where it
+// is 2: an acquire load on x86_64).
+var watching: u32 = 0
+const WATCHING: u32 = 2
 // The value arena (0: not found) and its fill at the mark; the turns
-// std.turns had released then.
+// std.turns had released then (the mark's under `writing`).
 var arena: usize = 0
 var arenaMark: usize = 0
 var releasedMark: usize = 0
 // How a return address is named (std.crash's describeReturn, given by
 // crash.install: std.crash imports this module, so this one does not
-// import it back, an import cycle mlx0 cannot analyze).
+// import it back, an import cycle mlx0 cannot analyze). Given once, at
+// install, before a thread is started.
 var describer: ?debug.Describe = null
+// The lock word of the mark and the snapshots (0 free, 1 held, 2 held and
+// waited for): a snapshot from afterNote or tick that finds it held is
+// skipped, the one being written says the same.
+var writing: u32 = 0
 
 pub fn describeWith(describe: debug.Describe) -> void {
     describer = describe
-    if watching { state.describe = describe }
+    if watching == WATCHING { state.describe = describe }
 }
 
 // Watches the page allocator when MLX_LEAK_CHECK is set (and not 0); true
 // when it does.
 pub fn watch() -> bool {
-    if watching { return true }
+    if watching == WATCHING { return true }
     var path: [256]u8 = undefined
     const wanted_as = wanted(&path)
     if wanted_as == 0 { return false }
-    start()
+    var output: usize = 2
     if wanted_as == 2 {
         // O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC
         const file = host.open(&path, 525377, 420)
-        if file >= 0 { state.output = @bitCast(usize, file) }
+        if file >= 0 { output = @bitCast(usize, file) }
     }
+    if !start(output) && output != 2 { _ = host.close(@bitCast(isize, output)) }
     return true
 }
 
 // Watches it whatever the environment says (tests).
 pub fn watchAlways() -> void {
-    if !watching { start() }
+    if watching != WATCHING { _ = start(2) }
 }
 
-fn start() -> void {
+// Sets the watching up, writing to `output`; false when another thread
+// did (this one waits until it is done).
+fn start(output: usize) -> bool {
+    if !@cmpxchgStrong(u32, &watching, 0, 1, acquire, monotonic).0 {
+        while @atomicLoad(u32, &watching, acquire) != WATCHING { pages.yield() }
+        return false
+    }
     // The pages watched, and the heap's blocks through the debug
     // allocator over it (std.heap.allocator() hands it out from now on).
     debug.init(&state, heap.raw())
     state.describe = describer
+    state.output = output
     mainFrame = @frameAddress()
     prepareSnapshots()
     if buffers != 0 { state.after = afterNote }
-    debug.watchPages(&state)
-    heap.watch(&state)
-    watching = true
     arena = turns.locate()
     arenaMark = if arena != 0 { turns.fillWord(arena).* } else { 0 }
     releasedMark = turns.released()
+    debug.watchPages(&state)
+    heap.watch(&state)
+    @atomicStore(u32, &watching, WATCHING, release)
+    return true
+}
+
+fn hold() -> void {
+    if @cmpxchgStrong(u32, &writing, 0, 1, acquire, monotonic).0 { return }
+    while @atomicRmw(u32, &writing, xchg, 2, acquire) != 0 { pages.sleepOn(&writing, 2) }
+}
+
+fn tryHold() -> bool {
+    return @cmpxchgStrong(u32, &writing, 0, 1, acquire, monotonic).0
+}
+
+fn letGo() -> void {
+    if @atomicRmw(u32, &writing, xchg, 0, release) == 2 { pages.wakeOne(&writing) }
 }
 
 // Whether MLX_LEAK_CHECK is in the environment the program started with
@@ -187,26 +223,29 @@ fn wanted(path: [*]u8) -> usize {
 
 // From now on report() says only what is allocated after this.
 pub fn mark() -> void {
-    if !watching { return }
+    if watching != WATCHING { return }
+    hold()
     debug.mark(&state)
     arenaMark = if arena != 0 { turns.fillWord(arena).* } else { 0 }
     releasedMark = turns.released()
-    snapshot()
+    snapshotHeld()
+    letGo()
 }
 
 // A block meant to stay until the program ends (a cache's, state replaced
 // as it changes): reports leave it out. `memory` is what the allocator
 // gave.
 pub fn keep(memory: [*]u8) -> void {
-    if !watching { return }
+    if watching != WATCHING { return }
     debug.keep(&state, @intFromPtr(memory))
 }
 
 // Says the blocks still out (after the mark) and the arena's growth; the
 // number of blocks out (0 when not watching).
 pub fn report() -> usize {
-    if !watching { return 0 }
-    snapshot()
+    if watching != WATCHING { return 0 }
+    hold()
+    snapshotHeld()
     const blocks = debug.report(&state)
     // A loop on std.turns gives each turn's values back: the fill is then
     // only what its last turn made.
@@ -214,6 +253,7 @@ pub fn report() -> usize {
         const fill = turns.fillWord(arena).*
         if fill > arenaMark + 65536 { debug.sayLine(&state, "values (the compiler's arena) grew by ", (fill - arenaMark) / 1024, " KiB since the mark: a loop without std.turns keeps every turn's values") }
     }
+    letGo()
     return blocks
 }
 
@@ -224,13 +264,32 @@ pub fn finish() -> void {
 
 // The blocks out now (after the mark) and the bad frees seen, for checks.
 pub fn liveCount() -> usize {
-    if !watching { return 0 }
+    if watching != WATCHING { return 0 }
     return debug.liveCount(&state)
 }
 
 pub fn problemCount() -> usize {
-    if !watching { return 0 }
+    if watching != WATCHING { return 0 }
     return debug.problemCount(&state)
+}
+
+// The blocks noted allocated and freed since the watching began (checks
+// that count every block of their threads: tests/threads/
+// heap_large_threads.mlx).
+pub fn allocationCount() -> usize {
+    if watching != WATCHING { return 0 }
+    debug.lock(&state)
+    const count = state.allocations
+    debug.unlock(&state)
+    return count
+}
+
+pub fn freeCount() -> usize {
+    if watching != WATCHING { return 0 }
+    debug.lock(&state)
+    const count = state.frees
+    debug.unlock(&state)
+    return count
 }
 
 // ---------------------------------------------------------------------------
@@ -313,21 +372,31 @@ fn prepareSnapshots() -> void {
 // changed and a second went by (the processor's blocks have afterNote).
 // From the main thread.
 pub fn tick() -> void {
-    if !watching || buffers == 0 { return }
+    if watching != WATCHING || buffers == 0 { return }
     if diagnostics.gpuCount(5) + diagnostics.gpuCount(6) == gpuChanges { return }
     if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
-    snapshot()
+    snapshotUnlessHeld()
 }
 
 // After each block noted: a snapshot when a second went by, from the main
-// thread (the others share its value arena).
+// thread (the others share its value arena). (`lastSnapshot` and
+// `gpuChanges` are read whole outside the lock: a stale one only skips a
+// snapshot, or tries one the lock then decides.)
 fn afterNote(watched: usize) -> void {
-    events += 1
-    if events % CHECK_EVERY != 0 { return }
+    const noted = @atomicRmw(usize, &events, add, 1, monotonic) + 1
+    if noted % CHECK_EVERY != 0 { return }
     const frame = @frameAddress()
     if frame + 67108864 < mainFrame || frame > mainFrame + 67108864 { return }
     if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
-    snapshot()
+    snapshotUnlessHeld()
+}
+
+// A snapshot, unless one is being written (or the mark is being set) on
+// another thread.
+fn snapshotUnlessHeld() -> void {
+    if !tryHold() { return }
+    snapshotHeld()
+    letGo()
 }
 
 fn putHex(into: [*]u8, length: *usize, value: usize) -> void {
@@ -395,9 +464,10 @@ fn nameOf(address: usize, start: *usize) -> usize {
     return length
 }
 
-// Writes the program's memory as it is now (see the top).
-fn snapshot() -> void {
-    if !watching || buffers == 0 || snapshotLength == 0 { return }
+// Writes the program's memory as it is now (see the top), with `writing`
+// held.
+fn snapshotHeld() -> void {
+    if watching != WATCHING || buffers == 0 || snapshotLength == 0 { return }
     lastSnapshot = diagnostics.now()
     const out = bytes(buffers)
     const blocks_out = bytes(buffers + BLOCKS_AT)
@@ -749,4 +819,9 @@ fn writeSnapshot(out: [*]u8, length: usize, blocks_out: [*]u8, blocks_length: us
 }
 
 // Writes a snapshot now (tests; a program about to end).
-pub fn writeNow() -> void { snapshot() }
+pub fn writeNow() -> void {
+    if watching != WATCHING { return }
+    hold()
+    snapshotHeld()
+    letGo()
+}
