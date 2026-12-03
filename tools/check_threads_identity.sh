@@ -37,33 +37,47 @@
 #
 # A TREE is a directory (a checkout: its tracked files and the new ones
 # git does not ignore, as they are on disk) or a commit of this
-# repository (git archive); by default this checkout. projects/webkit is
-# not copied: nothing of the list is built from it. COMPILER is by
+# repository (git archive); by default this checkout. Of projects/webkit
+# only port/mlx is copied: nothing else of the list is built from it. COMPILER is by
 # default the one tools/ensure_compiler.sh names. The copies and the
 # builds go to a directory of mktemp (TMPDIR): mlx-cc and mlx-ar are run
 # from there to build libmlxcpp.
 #
 # The list (`list` prints it, with each item's compiler arguments, which
 # are build.mlx's): mlx4, mlx-cc, mlx-ld, mlx-ar (it archives libmlxcpp),
-# libmlxc.so.1 and libmlxcpp.a; the programs of tests/01 to tests/120;
-# the desktop group's programs and plugin, and the rest of the desktop
-# session build.mlx builds in groups of their own: the display manager
-# (login: sentinel, aurora, umbra, which the compositor's Super+L starts),
-# the boot splash (ignition, ignitionctl), the init that starts the
-# session (impulse, impulsectl) and the network service (nexus, mlx-net);
-# the compositor (kepler and its two modules); Nebula; Observatory
-# (mlx-observatory, which mlx-codemap is a link to). And, native first,
-# what build.mlx builds of these for brixOS: mlx4, libmlxc.so.1, the
-# desktop with its display manager, splash and init, the compositor,
-# Nebula and Observatory with --target=x86_64-brixos.
+# libmlxc.so.1 and libmlxcpp.a; every numbered test (tests/01 to the
+# last); the desktop group's programs and plugin, and the rest of the
+# desktop session build.mlx builds in groups of their own: the display
+# manager (login: sentinel, aurora, umbra, which the compositor's Super+L
+# starts), the boot splash (ignition, ignitionctl), the init that starts
+# the session (impulse, impulsectl) and the network service (nexus,
+# mlx-net); the compositor (kepler and its two modules); Nebula;
+# Observatory (mlx-observatory, which mlx-codemap is a link to). The
+# libraries in Mlx that C and C++ programs load (the libraries group):
+# mlxlibc's libm.so.6, mlx-cheaders (which makes their headers), and
+# the ones the WebKit port links (projects/webkit/build.mlx): mlx-unicode,
+# mlx-zlib, mlx-xml2, mlx-sqlite3, mlx-freetype, mlx-harfbuzz, mlx-vulkan,
+# mlx-glib and the port's own libmlxwebport.so (of
+# projects/webkit/port/mlx, the one part of projects/webkit copied). And,
+# native first, what build.mlx builds of these for brixOS: mlx4,
+# libmlxc.so.1, the desktop with its display manager, splash and init,
+# the compositor, Nebula and Observatory with --target=x86_64-brixos; and
+# brixOS itself (the brix group): the kernel, brix-image (the boot
+# image's maker, a host program), the tools of projects/brix/tools the
+# image and the tools/check_brix*.sh checks build (for brixOS, and those
+# the host runs for the host), tools/smp-spin, wget, ping, tar and every
+# coreutils program for brixOS.
 #
-# Left out, by name: the WebKit port (projects/webkit's own files and the
-# webkit-mlx-* programs): its C++ is compiled by mlx-cc and linked by
-# mlx-ld with libmlxc.so.1 and libmlxcpp, which are in the list, so a step
-# changes it only through those five; a build of it takes hours. And
-# Observatory's lavapipe: tools/check_observatory.sh draws Observatory on
-# Mesa's software Vulkan driver, which is not built from this tree (and
-# is not installed on every host); Observatory's binary is in the list.
+# Left out, by name: the WebKit port's C++ (projects/webkit's own files
+# but port/mlx, and the webkit-mlx-* programs): it is compiled by mlx-cc
+# and linked by mlx-ld with libmlxc.so.1, libmlxcpp and the libraries in
+# Mlx above, which are in the list, so a step changes it only through
+# those; a build of it takes hours. The coreutils programs for the host
+# and the host's copies of the remaining brixOS tools, the same sources
+# as their brixOS items. And Observatory's lavapipe:
+# tools/check_observatory.sh draws Observatory on Mesa's software Vulkan
+# driver, which is not built from this tree (and is not installed on
+# every host); Observatory's binary is in the list.
 #
 # It says "same" or "DIFFERS" for each group and each item that differs,
 # the counts, and exits 0 when every item is the same, 1 when one
@@ -197,28 +211,60 @@ brixos	brixos/impulse	--target=x86_64-brixos projects/init/brixos.mlx
 brixos	brixos/impulsectl	--target=x86_64-brixos projects/init/tool.mlx
 brixos	brixos/nebula	--target=x86_64-brixos projects/nebula/main.mlx
 brixos	brixos/observatory	--target=x86_64-brixos projects/observatory/main.mlx
+libraries	host/mlx-cheaders	-O3 compiler/cc/cheaders.mlx
+libraries	host/libm.so.6	--plugin --stack-arena --no-libc --soname=libm.so.6 compiler/libc/libm.mlx
+libraries	host/libmlxunicode.so.1	--plugin --stack-arena --soname=libmlxunicode.so.1 compiler/libc/icu/icu.mlx
+libraries	host/libmlxz.so.1	--plugin --stack-arena --soname=libmlxz.so.1 compiler/libc/zlib/zlib.mlx
+libraries	host/libmlxxml2.so.2	--plugin --stack-arena --soname=libmlxxml2.so.2 compiler/libc/xml2/xml2.mlx
+libraries	host/libmlxsqlite3.so.0	--plugin --stack-arena --soname=libmlxsqlite3.so.0 compiler/libc/sqlite3/sqlite3.mlx
+libraries	host/libmlxfreetype.so.6	--plugin --stack-arena --soname=libmlxfreetype.so.6 compiler/libc/freetype/freetype.mlx
+libraries	host/libmlxharfbuzz.so.0	--plugin --stack-arena --soname=libmlxharfbuzz.so.0 --library libmlxfreetype.so.6 compiler/libc/harfbuzz/harfbuzz.mlx
+libraries	host/libmlxvulkan.so.1	--plugin --stack-arena --soname=libmlxvulkan.so.1 compiler/libc/vulkan/vulkan.mlx
+libraries	host/libmlxglib.so.0	--plugin --stack-arena --soname=libmlxglib.so.0 compiler/libc/glib/glib.mlx
+libraries	host/libmlxwebport.so	--plugin --soname=libmlxwebport.so projects/webkit/port/mlx/webport.mlx
+brix	brixos/kernel	--target=x86_64-freestanding projects/brix/kernel/main.mlx
+brix	host/brix-image	projects/brix/image/main.mlx
+brix	brixos/smp-spin	--target=x86_64-brixos tools/smp-spin/main.mlx
+brix	brixos/wget	--target=x86_64-brixos projects/wget/main.mlx
+brix	brixos/ping	--target=x86_64-brixos projects/ping/main.mlx
+brix	brixos/tar	--target=x86_64-brixos projects/tar/main.mlx
+brix	host/brixfs	projects/brix/tools/brixfs/main.mlx
+brix	host/brixfs-fuse	projects/brix/tools/brixfs-fuse/main.mlx
+brix	host/ext2	projects/brix/tools/ext2/main.mlx
+brix	host/brix-keymap	projects/brix/tools/keymap/main.mlx
+brix	host/brix-screen	projects/brix/tools/screen/main.mlx
+brix	host/floats	projects/brix/tools/floats/main.mlx
+brix	host/signals	projects/brix/tools/signals/main.mlx
 LIST
+    # The brixOS tools of projects/brix/tools that the image and the
+    # tools/check_brix*.sh checks build for brixOS.
+    local tool
+    for tool in as brixfs display events floats gpucalls kinds klogsave logpush logserve native netcalls objects powerask signals snapshot sysinfo vkinfo volume; do
+        printf 'brix\tbrixos/%s\t--target=x86_64-brixos projects/brix/tools/%s/main.mlx\n' "$tool" "$tool"
+    done
 }
 
-# The whole list for the tree $1: the fixed part, libmlxcpp.a, and
-# tests/01 to tests/120.
+# The whole list for the tree $1: the fixed part, libmlxcpp.a, the
+# coreutils programs for brixOS (the image's /bin) and every numbered test.
 the_list() {
     fixed_list
     printf 'toolchain\thost/libmlxcpp.a\t(mlx-cc -c compiler/libcpp/*.cpp, mlx-ar rcs)\n'
-    local source base number
+    local source base
+    for source in "$1"/projects/coreutils/*/main.mlx; do
+        [[ -f "$source" ]] || continue
+        base=$(basename "$(dirname "$source")")
+        printf 'brix\tbrixos/coreutils/%s\t--target=x86_64-brixos projects/coreutils/%s/main.mlx\n' "$base" "$base"
+    done
     for source in "$1"/tests/[0-9]*_*.mlx; do
         [[ -f "$source" ]] || continue
         base=$(basename "$source" .mlx)
-        number=$((10#${base%%_*}))
-        if (( number >= 1 && number <= 120 )); then
-            printf 'tests\thost/tests/%s\ttests/%s.mlx\n' "$base" "$base"
-        fi
+        printf 'tests\thost/tests/%s\ttests/%s.mlx\n' "$base" "$base"
     done
 }
 
 if [[ "$mode" == list ]]; then
     the_list "$repo_root"
-    echo "# left out: the WebKit port (built through mlx-cc, mlx-ld, libmlxc.so.1 and libmlxcpp, which are in the list; hours to build), Observatory's lavapipe (Mesa's Vulkan driver, not built from this tree)"
+    echo "# left out: the WebKit port's C++ (built through mlx-cc, mlx-ld, libmlxc.so.1, libmlxcpp and the libraries in Mlx, which are in the list; hours to build), the host's coreutils and host copies of the other brixOS tools (the same sources as their brixOS items), Observatory's lavapipe (Mesa's Vulkan driver, not built from this tree)"
     exit 0
 fi
 
@@ -467,8 +513,26 @@ def literals(pa, pb):
         return ''
     text = '; the string literals (__mlx_string_literals) differ: %d bytes against %d' % (len(la), len(lb))
     if not resized(pa, pb):
-        text += ', and no function: the literals of a function that is not emitted (see the header)'
+        # (Literals of one size move nothing after them: then a byte that
+        # differs outside them is a change of its own.)
+        other = outside_literals(pa, pb) if len(la) == len(lb) else None
+        if other is None:
+            text += ', and no function: the literals of a function that is not emitted (see the header)'
+        else:
+            text += ', of one size, and a byte outside them differs too, at %s: not only the literals' % other
     return text
+
+# Where the first byte that differs outside the string literals is, in
+# the parts of one size (None when every such byte is in them).
+def outside_literals(pa, pb):
+    for (_, da, e, address), (_, db, _, _) in zip(pa, pb):
+        if da == db or len(da) != len(db) or e is None or address is None:
+            continue
+        for i in (i for i in range(len(da)) if da[i] != db[i]):
+            where = e.where(address + i)
+            if not where.endswith(', in __mlx_string_literals'):
+                return '0x%x (%s)' % (address + i, where)
+    return None
 
 # When the layout moved, the first byte that differs is most often a call
 # or an address in some earlier function that now points further on: the
@@ -571,15 +635,23 @@ copy_tree() {
     if [[ -d "$source" ]]; then
         if [[ -e "$source/.git" ]]; then
             (cd "$source" && git ls-files -z -co --exclude-standard) > "$copy.files"
-            # (Not WebKit's sources, nor build output or worktrees.)
-            grep -zv -e '^projects/webkit/' -e '^mlx-out/' -e '^zig-out/' -e '^\.claude/' "$copy.files" > "$copy.kept" || true
+            # (Not WebKit's sources but the port's Mlx side, nor build
+            # output or worktrees.)
+            { grep -zv -e '^projects/webkit/' -e '^mlx-out/' -e '^zig-out/' -e '^\.claude/' "$copy.files" || true
+              grep -z '^projects/webkit/port/mlx/' "$copy.files" || true; } > "$copy.kept"
             (cd "$source" && tar --null --ignore-failed-read -T "$copy.kept" -cf - 2> /dev/null) | tar -C "$copy" -xf -
             rm -f "$copy.files" "$copy.kept"
         else
             tar -C "$source" --exclude=./.git --exclude=./mlx-out --exclude=./zig-out --exclude=./.claude --exclude=./projects/webkit -cf - . | tar -C "$copy" -xf -
+            if [[ -d "$source/projects/webkit/port/mlx" ]]; then
+                tar -C "$source" -cf - ./projects/webkit/port/mlx | tar -C "$copy" -xf -
+            fi
         fi
     elif git rev-parse -q --verify "$source^{commit}" > /dev/null; then
         git archive --format=tar "$source" -- . ':(exclude)projects/webkit' | tar -C "$copy" -xf -
+        if git cat-file -e "$source:projects/webkit/port/mlx" 2> /dev/null; then
+            git archive --format=tar "$source" -- projects/webkit/port/mlx | tar -C "$copy" -xf -
+        fi
     else
         echo "check_threads_identity.sh: $source is neither a directory nor a commit" >&2
         exit 2
@@ -715,12 +787,13 @@ compare_lists() {
     done < "$second/list"
     # A line a group: the same, or how many of it differ.
     local g
-    for g in toolchain tests desktop compositor nebula observatory brixos; do
+    for g in toolchain tests desktop compositor nebula observatory brixos libraries brix; do
         awk -F '\t' -v g="$g" '
             $1 == g { n++; if ($2 == "same") s++; else d++; names = names " " $3 }
             END {
                 if (n == 0) { print "  none  " g; exit }
-                if (g == "tests") names = " (" n " files of tests/01 to tests/120)"
+                if (g == "tests") names = " (" n " numbered files of tests)"
+                if (g == "brix") names = " (" n " items: the kernel, brix-image, the tools, coreutils)"
                 if (d == 0) print "same    " g ":" names
                 else print "DIFFERS " g ": " d " of " n
             }' "$work/groups"
