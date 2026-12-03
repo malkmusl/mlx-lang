@@ -7,6 +7,7 @@
 // PER_PROCESSOR for each further one), made in frames of its own when
 // the first process is.
 const counters = @import("./counters.mlx")
+const Pass = counters.Pass
 const console = @import("./console.mlx")
 const cpu = @import("./cpu.mlx")
 const clock = @import("./clock.mlx")
@@ -52,6 +53,9 @@ pub const Scheduler = struct {
     // clock's nanoseconds, the turns that ended (busyOf adds the one on):
     // system_info's figures of where the programs ran.
     busy: smp.PerProcessor(usize)
+    // Each processor's cycles in user mode (smp.userCyclesOf) when it last
+    // gave them to its current process (charge).
+    userMark: smp.PerProcessor(usize)
     nextPid: usize
     // The clock when the processes were last looked through (scan,
     // runnable): what a wait's deadline is held against, read once for
@@ -76,6 +80,13 @@ pub const Scheduler = struct {
         }
         self.*.current.fill(0)
         self.*.startedAt.fill(0)
+        // (The cycles before go to nobody: those of processes no table
+        // has any more.)
+        var id: usize = 0
+        while id < smp.MAX_CPUS {
+            self.*.userMark.at(id).* = smp.userCyclesOf(id)
+            id += 1
+        }
         self.*.nextPid = FIRST_PID
         terminal.serialConsole().*.foreground = FIRST_PID
     }
@@ -137,13 +148,25 @@ pub const Scheduler = struct {
     }
 
     // The process `pid`; null when there is none.
+    // (The entries it read count for a pass under way, counters.looked:
+    // canGo finds a waited-for handle's process here. So do the other
+    // lookups below that canGo makes. Each of them and each pass reads
+    // the table at one place, in its loop, an entry a round, and counts
+    // the rounds its loop ran, k at its end and k + 1 where it stops at
+    // an entry: so a loop that runs a round more counts it, and
+    // tools/check_brix_passes.sh refuses one that reads the table at a
+    // second place, mlx-codemap's references of Scheduler.processes.)
     pub fn find(self: *Self, pid: usize) -> ?*Process {
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state != State.free && p.*.pid == pid { return p }
+            if p.*.state != State.free && p.*.pid == pid {
+                counters.looked(k + 1)
+                return p
+            }
             k += 1
         }
+        counters.looked(k)
         return null
     }
 
@@ -228,9 +251,13 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const q = &self.*.processes[k]
-            if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) && q.*.state == State.zombie { return q }
+            if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) && q.*.state == State.zombie {
+                counters.looked(k + 1)
+                return q
+            }
             k += 1
         }
+        counters.looked(k)
         return null
     }
 
@@ -246,10 +273,14 @@ pub const Scheduler = struct {
             const q = &self.*.processes[k]
             if q.*.state != State.free && q.*.state != State.zombie && q.*.parentPid == p.*.pid && matches(q, pid) && q.*.change.what != events.Change.NONE {
                 const stop = q.*.change.what == events.Change.STOPPED
-                if (stop && options & UNTRACED != 0) || (!stop && options & CONTINUED != 0) { return q }
+                if (stop && options & UNTRACED != 0) || (!stop && options & CONTINUED != 0) {
+                    counters.looked(k + 1)
+                    return q
+                }
             }
             k += 1
         }
+        counters.looked(k)
         return null
     }
 
@@ -310,9 +341,13 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const q = &self.*.processes[k]
-            if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) { return true }
+            if q.*.state != State.free && q.*.parentPid == p.*.pid && matches(q, pid) {
+                counters.looked(k + 1)
+                return true
+            }
             k += 1
         }
+        counters.looked(k)
         return false
     }
 
@@ -351,9 +386,13 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const q = &self.*.processes[k]
-            if alive(q) && q.*.group == group { return true }
+            if alive(q) && q.*.group == group {
+                counters.looked(k + 1)
+                return true
+            }
             k += 1
         }
+        counters.looked(k)
         return false
     }
 
@@ -462,7 +501,11 @@ pub const Scheduler = struct {
     // its current: the blocked ones whose wait is over made ready;
     // (whether one can run, which, whether one waits for the terminal
     // or the clock alone, whether one runs on another processor).
+    // (Each pass counts the rounds its loop ran, the entries it read, and,
+    // through canGo, those its lookups read: counters.begin, pass,
+    // looked. One read of the table, in the loop: find's note.)
     fn scan(self: *Self, id: usize) -> (bool, usize, bool, bool) {
+        const before = counters.begin(Pass.SCAN)
         self.*.moment = clock.system().monotonic()
         var anyAlone = false
         var elsewhere = false
@@ -481,9 +524,13 @@ pub const Scheduler = struct {
             // (This processor's own is ready, blocked or gone by now: a
             // running one is on another processor.)
             if p.*.state == State.running { elsewhere = true }
-            if p.*.state == State.ready { return -> (true, k, anyAlone, elsewhere) }
+            if p.*.state == State.ready {
+                counters.pass(Pass.SCAN, step, before)
+                return -> (true, k, anyAlone, elsewhere)
+            }
             step += 1
         }
+        counters.pass(Pass.SCAN, step - 1, before)
         return -> (false, 0, anyAlone, elsewhere)
     }
 
@@ -492,6 +539,7 @@ pub const Scheduler = struct {
     // nothing changed): `coming`, the processors woken already, take
     // that many.
     pub fn runnableBeyond(self: *Self, coming: usize) -> bool {
+        const before = counters.begin(Pass.RUNNABLE)
         self.*.moment = clock.system().monotonic()
         var count: usize = 0
         var k: usize = 0
@@ -499,16 +547,21 @@ pub const Scheduler = struct {
             const p = &self.*.processes[k]
             if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
                 count += 1
-                if count > coming { return true }
+                if count > coming {
+                    counters.pass(Pass.RUNNABLE, k + 1, before)
+                    return true
+                }
             }
             k += 1
         }
+        counters.pass(Pass.RUNNABLE, k, before)
         return false
     }
 
     // The soonest deadline a blocked process waits with (the clock's
     // nanoseconds); 0 when none has one.
     pub fn nearestDeadline(self: *Self) -> usize {
+        const before = counters.begin(Pass.DEADLINE)
         var nearest: usize = 0
         var k: usize = 0
         while k < self.*.capacity {
@@ -516,6 +569,7 @@ pub const Scheduler = struct {
             if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) { nearest = p.*.waitingFor.deadline }
             k += 1
         }
+        counters.pass(Pass.DEADLINE, k, before)
         return nearest
     }
 
@@ -533,8 +587,14 @@ pub const Scheduler = struct {
     }
 
     // The time since processor `id` put its current process on goes to
-    // that process's cpuTime.
+    // that process's cpuTime, and its cycles in user mode since then (the
+    // processor's sum, smp.leaveUser, less what it had then) to its
+    // userCycles: once a switch, not at each entry of the kernel.
     fn charge(self: *Self, id: usize) -> void {
+        const cycles = smp.userCyclesOf(id)
+        const mark = self.*.userMark.at(id)
+        self.*.processes[self.*.current.at(id).*].userCycles += cycles - mark.*
+        mark.* = cycles
         const since = self.*.startedAt.at(id).*
         if since == 0 { return }
         const now = clock.system().monotonic()
@@ -556,6 +616,7 @@ pub const Scheduler = struct {
     // (One pass over the table, after every entry while the hint says
     // nothing waits.)
     pub fn noteQuiet(self: *Self) -> void {
+        const before = counters.begin(Pass.QUIET)
         self.*.moment = clock.system().monotonic()
         const coming = smp.wakingCount()
         var count: usize = 0
@@ -566,10 +627,12 @@ pub const Scheduler = struct {
             if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
                 count += 1
                 if count > coming {
+                    counters.pass(Pass.QUIET, k + 1, before)
                     smp.noteChange()
                     return
                 }
             } else if p.*.state == State.running && toTell(p) {
+                counters.pass(Pass.QUIET, k + 1, before)
                 smp.noteChange()
                 return
             } else if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) {
@@ -577,17 +640,23 @@ pub const Scheduler = struct {
             }
             k += 1
         }
+        counters.pass(Pass.QUIET, k, before)
         smp.noteNothing(nearest)
     }
 
     // Whether a running process has an event or a signal to be given.
     fn anyToTell(self: *Self) -> bool {
+        const before = counters.begin(Pass.TELL)
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.running && toTell(p) { return true }
+            if p.*.state == State.running && toTell(p) {
+                counters.pass(Pass.TELL, k + 1, before)
+                return true
+            }
             k += 1
         }
+        counters.pass(Pass.TELL, k, before)
         return false
     }
 

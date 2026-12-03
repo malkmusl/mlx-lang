@@ -2465,7 +2465,7 @@ passes.
 | Step | What | Passes when |
 |---|---|---|
 | K0 | every processor the firmware lists runs the kernel | done at HEAD |
-| **K1** | the thread record, one thread a process; briefs and `top`, the passes over them (1.1); `LinuxThread` beside it; the process state split; `counters.passes`, `visited`, `lockHeld` | every `tools/check_brix*.sh` unchanged; on `check_brix.sh`'s script, entries visited a pass not above the build before it (7.2) |
+| **K1** | the thread record, one thread a process; briefs and `top`, the passes over them (1.1); `LinuxThread` beside it; the process state split; `counters.passes`, `visited`, `lockHeld` | every `tools/check_brix*.sh` unchanged; on `check_brix.sh`'s workload, entries visited a pass not above step 1's recorded median and 1% (7.2) |
 | **K2** | one space on several processors (1.7): loaded sets kept by the function that writes CR3, the epoch, `Vector.FLUSH` (sent after the lock is released), answers in `take`, held entries, items, flush waits, `prepare` with a write flag, completion in place; **the one rule for calls that drop pages in place** (an exact-address map over mapped pages, the break), with no region cut inside one anonymous mapping; **fetch once** for everything the kernel acts on (the audit of `prepare`'s 101 callers); the fault fix (1.1); calls 86-92 with native ids, ids of the caller's process only, and `thread_exit`'s range (1.2); **an event brought to its thread in a word wait, the event thread's succession, `outcome` handed out and reset** (1.3); regions and memory objects in single frames, object serials (1.8); the bound in `mmapAt`; the decided-once rule in `deliverNative`/`deliverLinux` (1.3) | `tools/check_brix_threads.sh` part 1 (7.2); every existing brix check unchanged; cycles in the lock a system call within 1% for the single-threaded script |
 | **K2b** | `clock_info` (100) | the user clock agrees with `clock_read` within 1 µs over 10 s at `-smp 4` |
 | **K2c** | the ready and to-tell counts, the list of polled waits walked only after the change count moved, and the deadline heap (1.6) | with 2,000 parked threads, entries visited a kernel entry are what they are with none; with 200 threads in a `read` and a program that only reads the clock, the same |
@@ -2646,28 +2646,42 @@ QEMU (`tools/check_brix_threads.sh`, built like `tools/check_brix_smp.sh`):
 run under QEMU, whose times mean little, and half a percent of a median
 of wall-clock runs is below a host's noise.
 
-- **K steps: what the kernel counts.** `counters` (shown by `system_info`)
-  gets passes, entries visited by passes, and cycles the lock was held
-  (the TSC at `take` and at the last `unlock`). `tools/check_brix_passes.sh`
-  runs `check_brix.sh`'s fixed script on the image before and after a K
-  step under `-smp 1 -icount shift=0`, where the counter the guest reads
-  advances with the instructions executed: entries visited a pass must not rise
-  (K1: they fall), and cycles in the lock a system call must stay within
-  1% for the single-threaded script.
-- **S steps: instructions retired in user mode**, not time.
-  `mlx-profile --count PROGRAM` (new) reads the processor's counter
-  through `perf_event_open` where the host has one, for the two large
-  workloads (`mlx4` building itself, `nebula --script`): within 0.2%
-  before and after. Where the host has none (a virtual machine: probe
-  `rt2/count.mlx` exits 3 on the one the probes ran on), it steps the
-  program under ptrace and counts, which is exact for a single-threaded
-  program but slow (about 90 µs a step there, probe `rt2/steps.mlx`). So
-  `tools/check_single_thread_speed.sh` also runs a **small fixed
-  workload**, `tests/threads/single_speed.mlx` (2,000 allocations and
-  frees in each size class, 200 of a block above 32 KiB, 2,000 lock and
+- **K steps: what the kernel counts.** `counters` (shown by
+  `system_info`, call 52, words 273 to 297) gets passes and entries
+  visited a pass, by kind of pass, and cycles the lock was held by
+  cause (the clock at the kernel's entry and at the last `unlock`), and
+  user cycles. `tools/check_brix_passes.sh` runs `check_brix.sh`'s
+  workload, started by the boot, under `-icount shift=0,sleep=off` on
+  single-threaded TCG at `-smp 1` and `-smp 4`, where the counter the
+  guest reads advances with the instructions executed: five runs at
+  five phases, their median held at the median step 1 recorded and 1%
+  (entries visited a pass, the lock's cycles a system call and a fault,
+  an interrupt and an idle take; at `-smp 4` the two passes each entry
+  runs there and their passes a kernel entry; K1: the entries fall), the
+  user cycles of a fixed program within 0.2% (SMART-THREADS.md 4.0).
+- **S steps: instructions retired in user mode**, not time. On brixOS
+  (`tools/check_single_thread_speed.sh`'s brixOS half) the kernel's
+  user cycles under `-smp 1 -icount shift=0`, read with `sysinfo`
+  before and after each workload: the two large ones (`mlx4` building a
+  compiler of fixed sources, `nebula --script`) within 0.2%. On the
+  Linux host `mlx-profile --count PROGRAM` (new) reads the processor's
+  counter where the host has one; where it has none (a virtual machine:
+  probe `rt2/count.mlx` exits 3 on the one the probes ran on, and the
+  build machine of steps 1 and 2 has none either) it steps the program
+  under ptrace and counts, which is exact for a single-threaded program
+  but slow (about 90 µs a step there, probe `rt2/steps.mlx`), so the
+  large workloads are counted on brixOS only there. Both halves run a
+  **small fixed workload**, `tests/threads/single_speed.mlx` (2,000
+  allocations and frees in each size class, 200 of a block above 32
+  KiB, 200 heaps carved a slab's worth of fresh blocks, 2,000 lock and
   once passes, 200 turns, 200 small file reads, 200 passes of sql's
-  mutex: about a million instructions), whose count is compared
-  operation by operation against 8.1's budget on every host.
+  mutex, 2,000 waiting calls, 2,000 clock reads of `std.time`, 400
+  tiny-page blocks: not the million instructions first guessed but
+  about 3.4 x 10^8 user cycles on brixOS), whose count is compared
+  operation by operation against 8.1's budget. Neither large workload
+  reaches `std.heap` much (mlx4 allocates from its own arena,
+  `nebula --script` about 1,400 heap blocks in all), so the heap's
+  paths are held by `single_speed`'s operations.
 - **Byte identity** for programs that link none of the modules a step
   changes (the language's `tools/check_threads_identity.sh` list, IF 9.9,
   compiled before and after; an S step changes every program that links
@@ -2900,13 +2914,19 @@ them, and its effect:
 So the S steps do change the code of every program that links std's
 allocator; what they must not change is its work. **The budget**, on the
 small fixed workload of 7.2, operation by operation: an allocation and its
-free in a small class, a turn: no instruction more; a large block's
-allocation and free: at most two more beside their system calls; a lock
-or once pass, a waiting system call: at most two more; a sql mutex
-`enter`: the identity lookup (ten). On the two large workloads: within 0.2% of the
-instructions before. For the kernel: entries visited a pass not above
-today's, cycles in the lock a system call within 1%. 7.2 says how each is
-counted and why wall time is not used.
+free in a small class, the heap's path for a block no free list holds
+(a slab added, blocks carved from it), a turn, a descriptor call, a
+clock read of `std.time` (the user clock: none, then fewer): no
+instruction more; a large block's allocation and free: at most two more
+beside their system calls; a lock or once pass, a waiting system call:
+at most two more; a sql mutex `enter`: the identity lookup (ten). On the
+two large workloads: within 0.2% of the instructions before (they barely
+reach `std.heap`: mlx4 allocates from its own arena, `nebula --script`
+about 1,400 heap blocks in all, so the heap is held by the operations
+above). For the kernel, each at `-smp 1` and `-smp 4`: entries visited a
+pass, cycles in the lock a system call and a fault, not above step 1's
+recorded median and 1%. 7.2 says how each is counted and why wall time
+is not used.
 
 A program that calls `parallel_for` from its UI thread changes only in
 latency, and only for the better or not at all: its UI thread helps with

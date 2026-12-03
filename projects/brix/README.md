@@ -283,12 +283,99 @@ in the kernel and delay nobody). Nothing is measured where the kernel is
 free when asked for; tools/check_brix_smp.sh runs `sysinfo` on four
 processors.
 
+After each running processor's time (in room for the most there can
+be, 256) come the kernel's counters (projects/brix/kernel/counters.mlx),
+its own work in cycles of the time-stamp counter: the cycles the
+processors spent in user mode, each stretch from a return there to the
+next entry of the kernel (the counter is read as an entry comes in and
+as the kernel is let go on the way back: two reads an entry); how long
+the kernel lock was held and how many times, by what the hold was for
+(the entry that took the kernel: a system call, a program's fault, an
+interrupt; the idle loop; the start), an entry inside a hold (a page the
+kernel writes for a call, an interrupt in a driver's wait) counted as
+the hold's and apart; the scheduler's passes over the process table, of
+each kind, and the entries they looked at, those of the lookups a pass
+makes for a blocked process (`canGo`'s `find`, `child`, `changed`,
+`hasChild`, `groupLives`) counted as the pass's; the other processors' time
+slices that ended taking the kernel, and those that ended without it. A
+program that asks for 273 words or fewer (the record and that room: all
+one asked for before there were counters) is answered as before them,
+17 and the processors' times, so that it takes no counter for a time.
+`sysinfo` prints them a line each, here on two processors after
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l`:
+
+    user mode: 11496163338 cycles (5.484 s)
+    kernel held by system calls: 12909692650 cycles, 299826 times
+    kernel held by faults: 109408156 cycles, 526 times
+    kernel held by interrupts: 238665580 cycles, 2007 times
+    kernel held by the idle loop: 128716004 cycles, 1221 times
+    kernel held by the start: 321804546 cycles, 2 times
+    kernel entries inside a hold: 7
+    pass scan: 2395 times, 42625 entries
+    pass runnableBeyond: 1483 times, 18622 entries
+    pass nearestDeadline: 2395 times, 43110 entries
+    pass anyToTell: 1222 times, 21996 entries
+    pass noteQuiet: 301858 times, 5433247 entries
+    slice ends taking the kernel: 6
+    slice ends without the kernel: 885
+
+tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
+workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
+the counter counts the guest's instructions, at one processor and at
+four. The workload starts with the boot (an init oneshot service), and
+nothing answers in the host's time (`-nodefaults`, no disk, `-seed`,
+`-rtc clock=vm`), so a run is the same, figure for figure, whatever the
+host's load. Where the workload falls among the ticks does move the
+figures, and any change of the kernel moves that, so a check is five
+runs at five phases (the workload started after 0 to 4 x 1013 lines of
+`seq`), and their median is held against the median
+tools/brix_passes.expected recorded (`--record`, with the QEMU it was
+recorded under), 1% above: the entries a pass of each kind reads, the
+cycles of a hold for a system call, a fault, an interrupt and an idle
+take, the slice ends that take the kernel, and the user cycles of one
+`floats` (950274668 at one processor, 42 more at one phase, 0.2% both
+ways). Each pass and lookup reads the process table at one place, in
+its loop, and counts the rounds its loop ran; the script holds that
+with the code graph (`mlx-codemap refs` of the table) before it runs.
+At four processors, while a processor idles, every kernel entry ends
+with two passes over the table (`runnableBeyond`, to give the idle one
+work, and `noteQuiet`): they are most of a call's hold there (a
+`clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes), so the holds of a
+system call and a fault, the entries of those two passes and their
+passes a kernel entry are held there too. QEMU also runs the four on
+one thread and one instruction clock, so a processor's hold or user
+stretch counts what the others ran meanwhile when they run (4,000
+calls held the kernel 7,601 cycles a call alone and 9,441 beside a
+child that spins, 1,840 more; 2,078 and 2,081 at one processor): the
+interrupts' and idle takes' cycles, the user cycles and the other
+passes' entries follow where the ticks fall there and are said. Every
+counter counts modulo 2^64 (the user cycles, a sum over the
+processors, come round after about 278 days of 256 processors busy at
+3 GHz); a figure is a difference of two readings of one run.
+
+tools/check_single_thread_speed.sh reads the user cycles the same way at
+one processor, with `sysinfo` before and after each of its workloads:
+tests/threads/single_speed.mlx as a whole and operation by operation,
+mlx4 building a compiler of fixed sources (those of the commit the
+numbers were recorded at, unpacked into the tmpfs, as
+tools/check_brix_selfhost.sh has it; a build of the tree's own sources,
+which grow with every step, is made too and not counted) and `nebula
+--script`. There the
+workload starts with the boot (the image's init runs it as a oneshot
+service on the serial console), QEMU's clock jumps to the next timer
+where the processor idles (`-icount shift=0,sleep=off`), and the
+processor's random numbers, the date and the devices are fixed (`-seed`,
+`-rtc clock=vm`, `-nodefaults`): nothing comes in the host's time, and
+two runs count the same, figure for figure.
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
 brix -j 2` in brixOS runs two jobs where they fit and one where they do
 not. tools/check_brix.sh runs the native test program's system_info
-line; tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
+lines (the words for a buffer of the record, of the record and the
+processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
 
 ## Copy on write

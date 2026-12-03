@@ -13,9 +13,14 @@
 // processor than the first while no process waits for one (the process
 // goes on, nothing of the kernel is touched: 63 busy processors do not
 // queue for the kernel a hundred times a second each to be told so).
+// Every entry reads the time-stamp counter as it comes in, and the
+// unlock reads it once more (counters.mlx): a process's time in user mode
+// ends and starts again there, and a hold of the kernel is charged to
+// what took it.
 // brix_ap is another processor's entry: it runs the kernel from then
 // on, its time slices by its local APIC's timer.
 const counters = @import("./counters.mlx")
+const Hold = counters.Hold
 const cpu = @import("./cpu.mlx")
 const smp = @import("./smp.mlx")
 const memory = @import("./memory.mlx")
@@ -70,24 +75,40 @@ fn stop(frame: *const Frame) -> void {
 }
 
 export fn brix_trap(address: usize) -> void {
+    // The counter as the entry comes in, before anything else of the
+    // kernel runs (what runs before the read counts as the user's time):
+    // from user mode, the end of the process's time there (its
+    // processor's, and its own: counted in cycles), and the start of the
+    // hold of the kernel this entry takes when the kernel is free
+    // (counters.mlx). Every way back to user mode starts the clock again:
+    // the unlock that lets the kernel go (unlockToUser), or the return of
+    // an entry that took no lock (backToUser). An entry from the kernel
+    // itself (an interrupt in the idle halt or in a driver's wait, a page
+    // the kernel writes for a call) has no user time to end.
+    const entered = cpu.Cpu.timestamp()
     const frame = Frame.at(address)
     // The system ends on another processor, which keeps the kernel
     // (smp.stopOthers): this one stops here, asking for nothing.
     if frame.*.vector == layout.Vector.STOP { smp.stopHere() }
+    const id = cpu.Cpu.id()
+    const user = frame.fromUser()
+    // (A system call: what a hold it takes is for, below.)
+    const call = user && frame.*.vector == layout.Vector.SYSCALL
+    if user { smp.leaveUser(id, entered) }
     // Another processor has everything stand still for a while (a
     // display's mode is being set: smp.holdOthers): this one stays here,
     // asking for nothing, until it is let go, and then goes on with what
     // it was at.
     if frame.*.vector == layout.Vector.HOLD {
         smp.holdHere()
+        if user { smp.backToUser(id) }
         return
     }
     // The kernel's own fault that is no page fault (those may be a
     // process's page, written by the kernel for a system call: handle
     // looks) and no interrupt: nothing of the kernel is to be trusted,
     // not even its lock.
-    if !frame.fromUser() && frame.*.vector < Exception.COUNT && frame.*.vector != Exception.PAGE_FAULT && frame.*.vector != Exception.NMI { stop(frame) }
-    const id = cpu.Cpu.id()
+    if !user && frame.*.vector < Exception.COUNT && frame.*.vector != Exception.PAGE_FAULT && frame.*.vector != Exception.NMI { stop(frame) }
     // From user mode: nothing of the kernel was under way on this
     // processor, so what its earlier entries made in its arena (a bump
     // that is never freed: the buffers and records of the calls it
@@ -96,7 +117,7 @@ export fn brix_trap(address: usize) -> void {
     // runtime check in the kernel. (A trap from the kernel itself, an
     // interrupt while it waits or a page it writes for a call, keeps
     // what is in use.)
-    if frame.fromUser() { smp.resetArena(id) }
+    if user { smp.resetArena(id) }
     // Another processor's time slice is over while no process waits to
     // run or has an event to take, nothing happened in the kernel since
     // that could change it (a call, an interrupt: the hint is worked out
@@ -105,9 +126,10 @@ export fn brix_trap(address: usize) -> void {
     // this processor waits for it.
     // (The first processor's tick, the PIT's, is always taken in full:
     // the devices are looked at and the waits' deadlines found there.)
-    const ownTick = frame.*.vector == layout.Vector.LAPIC_TIMER && id != 0 && frame.fromUser()
+    const ownTick = frame.*.vector == layout.Vector.LAPIC_TIMER && id != 0 && user
     if ownTick && smp.quietTick() {
         smp.tickAlone(id)
+        smp.backToUser(id)
         return
     }
     // A non-maskable interrupt that met the kernel itself is only taken
@@ -115,21 +137,28 @@ export fn brix_trap(address: usize) -> void {
     // between taking the lock and writing down that it has it, and to
     // take it "again" there and let it go would free the kernel under
     // its holder.
-    if !frame.fromUser() && frame.*.vector == Exception.NMI {
+    if !user && frame.*.vector == Exception.NMI {
         nmiMet = true
         return
     }
     if ownTick {
-        if !smp.lockForTick(id) {
+        if !smp.lockForTick(id, entered) {
             smp.tickAlone(id)
+            smp.backToUser(id)
             return
         }
     } else {
-        smp.lock(id)
+        smp.lockAt(id, entered)
     }
+    // What the hold is for, when this entry took the kernel (one inside a
+    // hold is counted as the hold's: a page the kernel writes for a call
+    // is the call's, an interrupt in a driver's wait the call's or the
+    // idle loop's that waits): a system call, a program's fault, or an
+    // interrupt (a device's, a tick, an IPI, a non-maskable one).
+    smp.holdFor(if call { Hold.CALL } else if frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI { Hold.FAULT } else { Hold.INTERRUPT })
     // (Whether this entry ends a time slice: what can run is looked at
     // again on the way out; any other may have made a process ready.)
-    const sliceEnd = frame.fromUser() && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
+    const sliceEnd = user && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
     handle(frame)
     // What the timer's tick found to be done to a display (a mode nobody
     // confirmed taken back, the GPU's picture brought to where its monitor
@@ -151,7 +180,9 @@ export fn brix_trap(address: usize) -> void {
     // it stays so until a slice's end looks. (Nobody reads it where one
     // processor runs the kernel: its ticks are always taken in full.)
     if smp.processors().*.running > 1 && (sliceEnd || !smp.mayRunHint()) { scheduler.processes().noteQuiet() }
-    smp.unlock()
+    // (Back to user mode, to the process that runs now: its clock starts
+    // with the counter the unlock reads.)
+    if user { smp.unlockToUser() } else { smp.unlock() }
 }
 
 // Another processor's entry (its number `id`; from the boot blob, on its
@@ -161,6 +192,8 @@ export fn brix_trap(address: usize) -> void {
 // until there is one.
 export fn brix_ap(id: usize) -> void {
     smp.lock(id)
+    // (Its start, until it first idles or runs a process.)
+    smp.holdFor(Hold.START)
     // (Its page-attribute table as the first processor's: the
     // framebuffer's write-combining mapping means the same on each.)
     memory.Device.attributes()
@@ -184,7 +217,8 @@ export fn brix_ap(id: usize) -> void {
             // This path's arena allocations go with it (nothing of them
             // is used from here on).
             smp.resetArena(id)
-            smp.unlock()
+            // (Its first way to user mode: the process's clock starts.)
+            smp.unlockToUser()
             cpu.Cpu.resume(@intFromPtr(frame) - frame_module.Sse.SIZE)
         }
         smp.rest(id, true)
