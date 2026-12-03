@@ -93,16 +93,18 @@
 # (tools/codemap): each of the five passes reads Threads.briefs at one
 # place, as const b = &self.*.threads.briefs[k], and opens no other
 # entry than its round's thread's: its process as
-# &self.*.processes[b.*.process] and its record as
-# &self.*.threads.records[k] (for a blocked thread whose wait it polls,
-# or a running one whose events it looks at); each of the five lookups
-# reads Scheduler.processes at one place, as &self.*.processes[k], and
-# not the thread table; no other function of scheduler.mlx that a pass
-# calls reads any of the three; outside scheduler.mlx only
-# native/processes.mlx's list and open read the process table
-# (process_list, process_open: system calls no pass reaches) and only
-# thread.mlx (the table's own take, release and clear) the briefs and the
-# records; a reader more is refused until it is looked at and added here.
+# &self.*.processes[b.*.process], its record as
+# &self.*.threads.records[k] and its Linux view as &self.*.views[k] (for
+# a blocked thread whose wait it polls, or a running one whose events it
+# looks at); each of the five lookups reads Scheduler.processes at one
+# place, as &self.*.processes[k], and not the thread table or the views;
+# no other function of scheduler.mlx that a pass calls reads any of the
+# four; outside scheduler.mlx only native/processes.mlx's list and open
+# read the process table (process_list, process_open: system calls no
+# pass reaches), only thread.mlx (the table's own take, release and
+# clear) the briefs and the records, and nothing Scheduler.views (the
+# Linux layer reads its views through linux/threads.mlx); a reader more
+# is refused until it is looked at and added here.
 # So a loop that runs a round more counts it, and a pass that reads an
 # entry or the table a second time is refused. (Measured while the passes
 # read the process table, before step 4: nearestDeadline over capacity +
@@ -265,8 +267,9 @@ image() {
 image 0
 echo "ok   the kernel and check_brix.sh's system with sysinfo and the workload build"
 
-# The passes' reads of the threads' briefs and the lookups' reads of the
-# process table, by the code graph (the header: what an entries figure
+# The passes' reads of the threads' briefs (and of their processes,
+# records and Linux views) and the lookups' reads of the process table,
+# by the code graph (the header: what an entries figure
 # is). A function's lines are from its line in the outline to the next
 # one's; a read is the field's name at the line and column the graph
 # gives.
@@ -280,8 +283,9 @@ codemap outline "$scheduler_file" | awk '$2 == "function" { print $1, $3 }' > "$
 codemap refs "$scheduler_file:Scheduler.processes" > "$work/table-refs"
 codemap refs "$thread_file:Threads.briefs" > "$work/brief-refs"
 codemap refs "$thread_file:Threads.records" > "$work/record-refs"
-[[ -s "$work/functions" ]] && grep -q '^projects/' "$work/table-refs" && grep -q '^projects/' "$work/brief-refs" && grep -q '^projects/' "$work/record-refs" \
-    || fail "mlx-codemap found no functions of $scheduler_file, or no reads of Scheduler.processes, Threads.briefs or Threads.records"
+codemap refs "$scheduler_file:Scheduler.views" > "$work/view-refs"
+[[ -s "$work/functions" ]] && grep -q '^projects/' "$work/table-refs" && grep -q '^projects/' "$work/brief-refs" && grep -q '^projects/' "$work/record-refs" && grep -q '^projects/' "$work/view-refs" \
+    || fail "mlx-codemap found no functions of $scheduler_file, or no reads of Scheduler.processes, Threads.briefs, Threads.records or Scheduler.views"
 # Each read in scheduler.mlx of a field ($1, its references): "function
 # <TAB> the line from the field's name on <TAB> the line", into $2.
 reads() {
@@ -299,6 +303,7 @@ reads() {
 reads "$work/table-refs" "$work/table-reads"
 reads "$work/brief-refs" "$work/brief-reads"
 reads "$work/record-refs" "$work/record-reads"
+reads "$work/view-refs" "$work/view-reads"
 # How many reads function $2 makes in $1; with $3, those whose field is
 # not followed by $3. said: the line of its first such read.
 count() { awk -F '\t' -v n="$2" -v at="${3:-}" '$1 == n && (at == "" || index($2, at) != 1)' "$1" | wc -l; }
@@ -311,17 +316,19 @@ for name in $passes; do
         || fail "Scheduler.$name reads the process table other than as its round's thread's process (processes[b.*.process]): \"$(said "$work/table-reads" "$name" 'processes[b.*.process]')\""
     [[ $(count "$work/record-reads" "$name" 'records[k]') -eq 0 ]] \
         || fail "Scheduler.$name reads the thread records other than as its round's thread's (records[k]): \"$(said "$work/record-reads" "$name" 'records[k]')\""
+    [[ $(count "$work/view-reads" "$name" 'views[k]') -eq 0 ]] \
+        || fail "Scheduler.$name reads the Linux views other than as its round's thread's (views[k]): \"$(said "$work/view-reads" "$name" 'views[k]')\""
 done
 for name in $lookups; do
     reads=$(count "$work/table-reads" "$name")
     [[ $reads -eq 1 ]] || fail "Scheduler.$name reads the process table at $reads places (mlx-codemap refs of Scheduler.processes): a lookup reads it at one, in its loop, so that the rounds it counts are the entries it read"
     awk -F '\t' -v n="$name" '$1 == n' "$work/table-reads" | to_end grep -q 'const [pq] = &self\.\*\.processes\[k\]' \
         || fail "Scheduler.$name reads the process table as \"$(said "$work/table-reads" "$name")\", not as one entry a round (&self.*.processes[k])"
-    [[ $(count "$work/brief-reads" "$name") -eq 0 && $(count "$work/record-reads" "$name") -eq 0 ]] \
-        || fail "Scheduler.$name, a lookup of the process table, reads the thread table too: those entries count for no pass"
+    [[ $(count "$work/brief-reads" "$name") -eq 0 && $(count "$work/record-reads" "$name") -eq 0 && $(count "$work/view-reads" "$name") -eq 0 ]] \
+        || fail "Scheduler.$name, a lookup of the process table, reads the thread table or the Linux views too: those entries count for no pass"
 done
 # What the passes call in scheduler.mlx, and what that calls (callees).
-readers=" $(cat "$work/table-reads" "$work/brief-reads" "$work/record-reads" | awk -F '\t' '{ print $1 }' | sort -u | tr '\n' ' ')"
+readers=" $(cat "$work/table-reads" "$work/brief-reads" "$work/record-reads" "$work/view-reads" | awk -F '\t' '{ print $1 }' | sort -u | tr '\n' ' ')"
 reached=" $passes "
 todo=$passes
 while [[ -n "${todo// /}" ]]; do
@@ -332,20 +339,22 @@ while [[ -n "${todo// /}" ]]; do
             reached="$reached$callee "
             next="$next $callee"
             if [[ "$readers" == *" $callee "* && " $lookups " != *" $callee "* ]]; then
-                fail "a pass calls Scheduler.$callee (through Scheduler.$name), which reads the process or the thread table itself: its entries count for no pass"
+                fail "a pass calls Scheduler.$callee (through Scheduler.$name), which reads the process or the thread table, or the Linux views, itself: its entries count for no pass"
             fi
         done
     done
     todo=$next
 done
 # Outside scheduler.mlx: native/processes.mlx's two of the process table
-# (list, open), and the thread table's own (thread.mlx's Threads) of the
-# briefs and the records.
+# (list, open), the thread table's own (thread.mlx's Threads) of the
+# briefs and the records, and none of Scheduler.views.
 outside=$(grep '^projects/' "$work/table-refs" | grep -v "^$scheduler_file:" | sed 's/:.*//' | sort | uniq -c | awk '{ print $2 " " $1 }' | tr '\n' ' ')
 [[ "$outside" == "projects/brix/kernel/native/processes.mlx 2 " ]] || fail "the process table is read outside scheduler.mlx at other places than native/processes.mlx's list and open ($outside): whether a pass reaches them is to be looked at, and this check told"
 others=$(cat "$work/brief-refs" "$work/record-refs" | awk -v s="$scheduler_file:" -v t="$thread_file:" '/^projects\// && / read: / && index($0, s) != 1 && index($0, t) != 1 { sub(/:.*/, ""); print }' | sort -u | tr '\n' ' ')
 [[ -z "$others" ]] || fail "the thread table's briefs or records are read outside scheduler.mlx and thread.mlx ($others): whether a pass reaches them is to be looked at, and this check told"
-echo "ok   the code graph: the five passes each read the briefs at one place, a brief a round, and open only that thread's process and record; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
+views=$(awk -v s="$scheduler_file:" '/^projects\// && / read: / && index($0, s) != 1 { sub(/:.*/, ""); print }' "$work/view-refs" | sort -u | tr '\n' ' ')
+[[ -z "$views" ]] || fail "Scheduler.views is read outside scheduler.mlx ($views): the Linux layer reads its views through linux/threads.mlx"
+echo "ok   the code graph: the five passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # Waits (up to $2 s, 600 by default) until the output has a line matching $1.
 wait_for() {

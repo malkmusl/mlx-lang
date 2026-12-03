@@ -27,6 +27,8 @@ const wait = @import("./wait.mlx")
 const objects = @import("./native/objects.mlx")
 const events = @import("./events.mlx")
 const linux_signals = @import("./linux/signals.mlx")
+const linux_threads = @import("./linux/threads.mlx")
+const LinuxThread = linux_threads.LinuxThread
 const volume = @import("./volume.mlx")
 const smp = @import("./smp.mlx")
 const layout = @import("../layout.mlx")
@@ -57,6 +59,11 @@ pub const Scheduler = struct {
     capacity: usize
     // The threads, in the same frames (thread.mlx).
     threads: thread.Threads
+    // The Linux layer's view of each thread (linux/threads.mlx), in the
+    // same frames, by the thread's slot: the passes index it themselves
+    // (a call more each round through linux_threads, in a kernel built
+    // without inlining).
+    views: [*]LinuxThread
     // Each processor's current thread (its slot: the one it runs, or ran
     // last), and when it went on there (the monotonic clock; 0: it does
     // not run).
@@ -107,24 +114,28 @@ pub const Scheduler = struct {
 
     // The bytes of the tables each processor beyond the first adds (what
     // smp.start leaves room for): its process records, and its thread
-    // records and briefs.
-    pub fn eachProcessor() -> usize { return PER_PROCESSOR * @sizeOf(Process) + thread.Threads.PER_PROCESSOR * (@sizeOf(Thread) + @sizeOf(Brief)) }
+    // records, briefs and Linux views.
+    pub fn eachProcessor() -> usize { return PER_PROCESSOR * @sizeOf(Process) + thread.Threads.PER_PROCESSOR * (@sizeOf(Thread) + @sizeOf(Brief) + @sizeOf(LinuxThread)) }
 
     // The tables, `count` processes and `slots` threads, in contiguous
     // frames (zeroed: every slot free): the process records, then the
-    // thread records, then the briefs, each from a cache line's start;
-    // false when memory is out.
+    // thread records, then the briefs, then the Linux layer's views of the
+    // threads (linux/threads.mlx), each from a cache line's start; false
+    // when memory is out.
     fn make(self: *Self, count: usize, slots: usize) -> bool {
         if comptime @sizeOf(Brief) != 16 { @compileError("thread.Brief is 16 bytes: four to a cache line, all a pass reads of a thread") }
         const records = lineUp(count * @sizeOf(Process))
         const briefs = records + lineUp(slots * @sizeOf(Thread))
-        const bytes = briefs + slots * @sizeOf(Brief)
+        const views = briefs + lineUp(slots * @sizeOf(Brief))
+        const bytes = views + slots * @sizeOf(LinuxThread)
         const first = memory.allFrames().allocateContiguous((bytes + memory.Page.SIZE - 1) / memory.Page.SIZE)
         if first == 0 { return false }
         const base = layout.Memory.virtual(first)
         self.*.processes = unsafe { @ptrFromInt([*]Process, base) }
         self.*.capacity = count
         self.*.threads.init(unsafe { @ptrFromInt([*]Brief, base + briefs) }, unsafe { @ptrFromInt([*]Thread, base + records) }, slots, count, smp.processors().*.running)
+        self.*.views = unsafe { @ptrFromInt([*]LinuxThread, base + views) }
+        linux_threads.place(base + views)
         return true
     }
 
@@ -185,6 +196,7 @@ pub const Scheduler = struct {
         const p = &self.*.processes[k]
         p.init(pid, parentPid)
         self.*.threads.records[@intCast(usize, slot)].init()
+        self.*.views[@intCast(usize, slot)].init()
         p.*.threadCount = 1
         p.*.mainThread = slot
         p.*.eventThread = slot
@@ -290,8 +302,12 @@ pub const Scheduler = struct {
             self.discard(child)
             return 0
         }
-        // (The calling thread copied: the child's first.)
-        self.mainThreadOf(child).forkFrom(self.runningThread(), frame)
+        // (The calling thread copied: the child's first, its Linux view
+        // too.)
+        const caller = self.runningThread()
+        const first = self.mainThreadOf(child)
+        first.forkFrom(caller, frame)
+        linux_threads.of(first).inherit(linux_threads.of(caller))
         return child.*.pid
     }
 
@@ -438,8 +454,9 @@ pub const Scheduler = struct {
         }
         if q.*.events.native {
             q.*.events.add(events.Record.{ .kind = kind, .detail = detail, .sender = @intCast(u32, sender), .reserved = 0 })
-        } else {
-            q.*.signals.post(linux_signals.numberOf(kind, detail), sender)
+        } else if q.*.eventThread != thread.Threads.NONE {
+            // (For the thread that takes its events; a zombie has none.)
+            q.*.signals.post(&self.*.views[@intCast(usize, q.*.eventThread)], linux_signals.numberOf(kind, detail), sender)
         }
         if kind == Event.RESUME { self.resume(q) }
         if kind == Event.KILL && q.*.state == ProcessState.stopped { self.goOn(q) }
@@ -534,11 +551,11 @@ pub const Scheduler = struct {
         }
     }
 
-    // Whether what `p`'s thread `t` waits for holds now (a deadline that
-    // passed is told by timedOut), or an event or a signal can be given
-    // to it.
-    fn canGo(self: *Self, p: *Process, t: *Thread) -> bool {
-        if toTell(p) { return true }
+    // Whether what `p`'s thread `t` (its Linux view: `view`) waits for
+    // holds now (a deadline that passed is told by timedOut), or an event
+    // or a signal can be given to it.
+    fn canGo(self: *Self, p: *Process, t: *Thread, view: *const LinuxThread) -> bool {
+        if toTell(p, view) { return true }
         const w = t.*.waitingFor
         if w.deadline != 0 && self.*.moment >= w.deadline {
             t.*.timedOut = true
@@ -546,7 +563,7 @@ pub const Scheduler = struct {
         }
         if w.kind == WaitKind.none { return true }
         if w.kind == WaitKind.child { return self.child(p, w.target) != null || self.changed(p, w.target, w.options) != null || !self.hasChild(p, w.target) }
-        if w.kind == WaitKind.signal { return p.*.signals.pending & @bitCast(usize, w.target) != 0 }
+        if w.kind == WaitKind.signal { return view.*.pending & @bitCast(usize, w.target) != 0 }
         if w.kind == WaitKind.pause { return false }
         if w.kind == WaitKind.handles { return objects.anyReady(p, t) }
         if w.kind == WaitKind.terminal { return terminal.at(@bitCast(usize, w.target)).pending() }
@@ -637,7 +654,7 @@ pub const Scheduler = struct {
             const b = &self.*.threads.briefs[k]
             if b.*.state == ThreadState.blocked {
                 const t = &self.*.threads.records[k]
-                if self.canGo(&self.*.processes[b.*.process], t) {
+                if self.canGo(&self.*.processes[b.*.process], t, &self.*.views[k]) {
                     b.*.state = ThreadState.ready
                     b.*.waiting = WaitKind.none
                     b.*.deadline = 0
@@ -671,7 +688,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k])) {
+            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.RUNNABLE, k + 1, before)
@@ -753,14 +770,14 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k])) {
+            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.QUIET, k + 1, before)
                     smp.noteChange()
                     return
                 }
-            } else if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process]) {
+            } else if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k]) {
                 counters.pass(Pass.QUIET, k + 1, before)
                 smp.noteChange()
                 return
@@ -781,7 +798,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process]) {
+            if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k]) {
                 counters.pass(Pass.TELL, k + 1, before)
                 return true
             }
@@ -796,10 +813,10 @@ pub const Scheduler = struct {
     // own queue when it takes its events itself, or when it claimed the
     // fault alone (std.crash's report: an abort or a fault's signal sent
     // to it waits there as a fault, `send`); else a signal of the Linux
-    // layer's view.
-    fn toTell(p: *Process) -> bool {
+    // layer's view of the thread (`view`).
+    fn toTell(p: *Process, view: *const LinuxThread) -> bool {
         if (p.*.events.native || p.*.events.isClaimed(Event.FAULT)) && p.*.events.pending() { return true }
-        return !p.*.events.native && p.*.signals.deliverable() != 0
+        return !p.*.events.native && p.*.signals.deliverable(view) != 0
     }
 
     // Processor `id`'s time running processes, with the turn it runs now.
