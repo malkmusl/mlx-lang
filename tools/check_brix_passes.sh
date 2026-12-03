@@ -51,34 +51,76 @@
 # stayed within its bound, though at times past the range recorded
 # (scan_entries 17.25, fault_cycles 9,191).
 #
-# At -smp 4 the four processors are one round-robin thread of QEMU's on
-# one instruction clock: a processor's cycles in a hold of the kernel, or
-# in user mode, take in what the other three ran meanwhile. 4,000 setUmask
-# calls held the kernel 7,601 cycles a call alone and 9,441 beside a child
-# that spins in user mode (2,078 and 2,081 at -smp 1); two processes that
-# spin 1.2 x 10^8 instructions each counted 479,733,535 user cycles
-# together (240,007,087 at -smp 1). So at -smp 4 only what does not ride
-# on that clock is held: the entries the two passes that run there alone
-# look at (runnableBeyond's, noteQuiet's) and the slices that ended taking
-# the kernel; the cycles, and the passes that also run at one processor,
-# are said. They are held at -smp 1.
+# At -smp 4, while a processor idles (as in most of this workload), every
+# kernel entry ends with two passes over the process table, one of
+# runnableBeyond (kickIdle: whether a process waits for the idle one) and
+# one of noteQuiet (what waits, for the others' slice ends), 22 to 27
+# entries each: with the other processors idle a clock_read call held the
+# kernel 7,691 cycles at -smp 4 against 2,168 at -smp 1, and 1,959 in a
+# kernel without those two passes after a call (a probe of 100,000 calls).
+# Those passes are the kernel's own work and are held: -smp 4's
+# call_cycles and fault_cycles, as at -smp 1, and runnable_per_entry and
+# quiet_per_entry, the passes of the two kinds a kernel entry (calls,
+# faults and interrupts; 1.00 each when recorded). A kernel that made the
+# quiet pass twice an entry passed this check before they were held (its
+# call_cycles 17,278 against 12,737 recorded, said only); now it fails
+# (call_cycles 17,255 against the bound 12,877, fault_cycles 18,353
+# against 15,367, quiet_per_entry 2.00 against 1.01). A second loop over
+# the table in each quiet pass, its count unchanged, made call_cycles
+# 13,123 (+3.0%); the code graph below refuses it before that. The four processors are one round-robin
+# thread of QEMU's on one instruction clock, and that comes on top: a
+# processor's cycles in a hold, or in user mode, take in what the others
+# ran meanwhile when they run (4,000 setUmask calls held the kernel 9,441
+# cycles a call beside a child that spins in user mode, 1,840 more than
+# alone; two processes that spin 1.2 x 10^8 instructions each counted
+# 479,733,535 user cycles together, 240,007,087 at -smp 1). In this
+# workload the other processors mostly idle, so the calls' and faults'
+# holds are as steady as at -smp 1 (the five phases of a kernel within
+# 0.3%, and within 0.15% of each other's median); the interrupts' and the
+# idle takes' are not (9,524 to 13,127, 14,028 to 18,024): those, the
+# user cycles and the passes that also run at one processor are said
+# there. They are held at -smp 1.
+#
+# What an entries figure is: each pass and each lookup reads the table at
+# one place, in its loop, an entry a round, and counts the rounds its loop
+# ran (projects/brix/kernel/scheduler.mlx's find says how). Before the
+# figures are taken, this script holds that with the code graph
+# (tools/codemap): each of the five passes and the five lookups reads
+# Scheduler.processes at one place, as &self.*.processes[k]; no other
+# function of scheduler.mlx that a pass calls reads it; and outside
+# scheduler.mlx only native/processes.mlx's list and open read it
+# (process_list, process_open: system calls no pass reaches; a reader
+# more there is refused until it is looked at and added here). So a loop
+# that runs a round more counts it (nearestDeadline over capacity + 1
+# entries: deadline_entries 17.00 against the bound 16.16), and a pass that
+# reads an entry or the table a second time is refused (one more read of
+# processes[0] after nearestDeadline's loop and anyToTell's, its count
+# unchanged, passed every figure before: idle_cycles 6,391 against the
+# bound 6,436). Counting at each read instead, through a function a pass
+# calls for each entry, was built and measured: the kernel is built
+# without inlining, so it made a clock_read call 1,291 instructions more
+# at -smp 4 (the two passes) and a tick at -smp 1 884 more.
 #
 # The figures of a run, the counters' differences over the workload
 # (sysinfo before and after it):
-#   <kind>_entries   entries of the process table a pass looked at, for
-#                    each kind of pass (scan, runnable: runnableBeyond,
+#   <kind>_entries   entries of the process table a pass read, for each
+#                    kind of pass (scan, runnable: runnableBeyond,
 #                    deadline: nearestDeadline, tell: anyToTell, quiet:
-#                    noteQuiet): its own loop's rounds and the entries of
-#                    the lookups it made for a blocked process (canGo's
-#                    find, child, changed, hasChild, groupLives). Bounded,
-#                    not above (at -smp 4 runnable and quiet only);
+#                    noteQuiet): its own loop's rounds and those of the
+#                    lookups it made for a blocked process (canGo's find,
+#                    child, changed, hasChild, groupLives). Bounded at the
+#                    recorded median and 1% (at -smp 4 runnable and quiet
+#                    only);
+#   <kind>_per_entry the passes of runnableBeyond (runnable) and noteQuiet
+#                    (quiet) a kernel entry (a call, a fault, an
+#                    interrupt): bounded at -smp 4;
 #   call_cycles      cycles the kernel lock was held a system call,
-#   fault_cycles     a program's fault,
+#   fault_cycles     a program's fault: bounded at both counts;
 #   interrupt_cycles an interrupt (ticks, devices, IPIs: what a tick finds
 #                    to do is fixed under icount once a run is),
-#   idle_cycles      and a take of the idle loop's: bounded, not above, at
-#                    -smp 1 (work a pass does that its count does not see,
-#                    a second loop over the table, shows here);
+#   idle_cycles      and a take of the idle loop's: bounded at -smp 1 (an
+#                    unseen piece of work in a pass shows here when it is
+#                    over 1% of a take);
 #   tick_takes       other processors' time slices that ended taking the
 #                    kernel (0 while nothing waits to run): bounded at
 #                    -smp 4;
@@ -95,11 +137,18 @@
 # and 1% of it (rounded up, and one in the last place at least) above;
 # for user_cycles twice the spread and 0.2% of the median on both sides;
 # 0 for what cannot happen at one processor (runnable_entries,
-# quiet_entries and tick_takes at -smp 1). With --record this script
-# writes the file; without, it fails when a bounded median is out of its
-# bound. A median that is lower than the least recorded is said (record
-# again when that is the change's point). --runs N runs the phases 0 to
-# N - 1 (5; a run takes about 22 s at -smp 1 and 35 s at -smp 4).
+# quiet_entries, the passes a kernel entry and tick_takes at -smp 1). It
+# names the QEMU it was recorded under (-cpu max is that QEMU's processor,
+# and the kernel takes its paths by what CPUID says): a check under
+# another QEMU says so, and with each figure out of its bound that the
+# QEMU may be why. Every counter counts modulo 2^64; a figure is a
+# difference of two readings of one run from the boot, and a difference
+# that comes out below 0 (a counter that went round) fails the run. With
+# --record this script writes the file; without, it fails when a bounded
+# median is out of its bound. A median that is lower than the least
+# recorded is said (record again when that is the change's point).
+# --runs N runs the phases 0 to N - 1 (5; a run takes about 22 s at -smp 1
+# and 35 s at -smp 4).
 #
 #   tools/check_brix_passes.sh [--record] [--runs N] [compiler]
 set -euo pipefail
@@ -202,6 +251,55 @@ image() {
 }
 image 0
 echo "ok   the kernel and check_brix.sh's system with sysinfo and the workload build"
+
+# The passes' and the lookups' reads of the process table, by the code
+# graph (the header: what an entries figure is). A function's lines are
+# from its line in the outline to the next one's.
+"$compiler" --quiet tools/codemap/main.mlx -o "$work/mlx-codemap"
+codemap() { "$work/mlx-codemap" -C "$repo_root" "$@"; }
+scheduler_file=projects/brix/kernel/scheduler.mlx
+counted="scan runnableBeyond nearestDeadline noteQuiet anyToTell find child changed hasChild groupLives"
+codemap outline "$scheduler_file" | awk '$2 == "function" { print $1, $3 }' > "$work/functions"
+codemap refs "$scheduler_file:Scheduler.processes" > "$work/table-refs"
+[[ -s "$work/functions" ]] && grep -q '^projects/' "$work/table-refs" || fail "mlx-codemap found no functions of $scheduler_file or no reads of Scheduler.processes"
+# Each read in scheduler.mlx: "function text" (the function that holds it).
+awk -v file="$scheduler_file" '
+    FILENAME == ARGV[1] { start[++n] = $1; name[n] = $2; next }
+    index($0, file ":") == 1 && / read: / {
+        split($0, at, ":"); line = at[2] + 0
+        holder = ""
+        for (k = 1; k <= n; k++) if (start[k] <= line) holder = name[k]
+        text = $0; sub(/^[^ ]* read: /, "", text); gsub(/^ +| +$/, "", text)
+        print holder "\t" text
+    }' "$work/functions" "$work/table-refs" > "$work/table-reads"
+for name in $counted; do
+    reads=$(awk -F '\t' -v n="$name" '$1 == n' "$work/table-reads" | wc -l)
+    [[ $reads -eq 1 ]] || fail "Scheduler.$name reads the process table at $reads places (mlx-codemap refs of Scheduler.processes): a pass or lookup reads it at one, in its loop, so that the rounds it counts are the entries it read"
+    awk -F '\t' -v n="$name" '$1 == n' "$work/table-reads" | to_end grep -q 'const [pq] = &self\.\*\.processes\[k\]' \
+        || fail "Scheduler.$name reads the process table as \"$(awk -F '\t' -v n="$name" '$1 == n { print $2 }' "$work/table-reads")\", not as one entry a round (&self.*.processes[k])"
+done
+# What the passes call in scheduler.mlx, and what that calls (callees).
+readers=" $(awk -F '\t' '{ print $1 }' "$work/table-reads" | sort -u | tr '\n' ' ')"
+reached=" scan runnableBeyond nearestDeadline noteQuiet anyToTell "
+todo="scan runnableBeyond nearestDeadline noteQuiet anyToTell"
+while [[ -n "${todo// /}" ]]; do
+    next=
+    for name in $todo; do
+        for callee in $(codemap callees "$scheduler_file:Scheduler.$name" | awk -v file="$scheduler_file" '$2 == file ":" || index($2, file ":") == 1 { sub(/^Scheduler\./, "", $NF); print $NF }' | sort -u); do
+            [[ "$reached" == *" $callee "* ]] && continue
+            reached="$reached$callee "
+            next="$next $callee"
+            if [[ "$readers" == *" $callee "* && " $counted " != *" $callee "* ]]; then
+                fail "a pass calls Scheduler.$callee (through Scheduler.$name), which reads the process table itself: its entries count for no pass"
+            fi
+        done
+    done
+    todo=$next
+done
+# Outside scheduler.mlx: native/processes.mlx's two (list, open).
+outside=$(grep '^projects/' "$work/table-refs" | grep -v "^$scheduler_file:" | sed 's/:.*//' | sort | uniq -c | awk '{ print $2 " " $1 }' | tr '\n' ' ')
+[[ "$outside" == "projects/brix/kernel/native/processes.mlx 2 " ]] || fail "the process table is read outside scheduler.mlx at other places than native/processes.mlx's list and open ($outside): whether a pass reaches them is to be looked at, and this check told"
+echo "ok   the code graph: the five passes and the five lookups each read the process table at one place, an entry a round; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # Waits (up to $2 s, 600 by default) until the output has a line matching $1.
 wait_for() {
@@ -264,7 +362,10 @@ run() {
         FILENAME == ARGV[1] { a[$1] = $2; next }
         FILENAME == ARGV[2] { b[$1] = $2; next }
         { c[$1] = $2 }
-        function d(name) { return b[name] - a[name] }
+        # (A counter that went round between the readings: below 0. The
+        # counters count modulo 2^64; from the boot of a run under QEMU
+        # none comes near it.)
+        function d(name) { if (b[name] - a[name] < 0) print "wrapped " name; return b[name] - a[name] }
         function per(cycles, count) { return d(count) == 0 ? 0 : int(d(cycles) / d(count) + 0.5) }
         function each(entries, passes) { return d(passes) == 0 ? "0.00" : sprintf("%.2f", d(entries) / d(passes)) }
         END {
@@ -277,7 +378,11 @@ run() {
             print "deadline_entries", each("nearestDeadline_e", "nearestDeadline_p")
             print "tell_entries", each("anyToTell_e", "anyToTell_p")
             print "quiet_entries", each("noteQuiet_e", "noteQuiet_p")
+            entries = d("call_n") + d("fault_n") + d("interrupt_n")
+            print "runnable_per_entry", entries == 0 ? "0.00" : sprintf("%.2f", d("runnableBeyond_p") / entries)
+            print "quiet_per_entry", entries == 0 ? "0.00" : sprintf("%.2f", d("noteQuiet_p") / entries)
             print "tick_takes", d("tick_takes")
+            if (c["user"] - b["user"] < 0) print "wrapped user"
             print "user_cycles", c["user"] - b["user"]
             print "calls", d("call_n")
             print "faults", d("fault_n")
@@ -292,24 +397,37 @@ run() {
             print "workload_user_cycles", d("user")
         }
     ' "$work/c0" "$work/c1" "$work/c2" > "$into"
+    ! grep -q '^wrapped ' "$into" || fail "a counter went round between two readings of one run ($(grep '^wrapped ' "$into" | tr '\n' ' ')): a difference modulo 2^64 is not taken here"
 }
 
 # The figures that are bounded, and how (a check's median of five phases
 # against the recorded one): "up" not above the median and 1% of it;
-# "both" within twice the spread and 0.2% of the median on either side; "none" 0 (what cannot happen at one
-# processor: the passes for the other processors, their slice ends). At
-# -smp 4 only the two passes that run there alone and the slice ends that
-# take the kernel (the rest rides on the one clock of four processors:
-# the header). The others are said.
+# "both" within twice the spread and 0.2% of the median on either side;
+# "none" 0 (what cannot happen at one processor: the passes for the other
+# processors, their slice ends). At -smp 4 the calls' and faults' holds,
+# the entries of the two passes that run there alone, those passes a
+# kernel entry and the slice ends that take the kernel (the interrupts'
+# and idle takes' holds and the user cycles ride on the one clock of four
+# processors: the header). The others are said.
 bounded() {
     case "$1 $2" in
-        "1 runnable_entries"|"1 quiet_entries"|"1 tick_takes") echo none ;;
+        "1 runnable_entries"|"1 quiet_entries"|"1 "*_per_entry|"1 tick_takes") echo none ;;
         "1 call_cycles"|"1 fault_cycles"|"1 interrupt_cycles"|"1 idle_cycles"|"1 "*_entries) echo up ;;
         "1 user_cycles") echo both ;;
-        "4 runnable_entries"|"4 quiet_entries"|"4 tick_takes") echo up ;;
+        "4 call_cycles"|"4 fault_cycles"|"4 runnable_entries"|"4 quiet_entries"|"4 "*_per_entry|"4 tick_takes") echo up ;;
         *) echo said ;;
     esac
 }
+
+# The QEMU of this run, and the one the file was recorded under.
+qemu=$(qemu-system-x86_64 --version | to_end head -n 1 | sed 's/^QEMU emulator version \([^ ]*\).*/\1/')
+recorded_qemu=
+[[ $record -eq 1 ]] || recorded_qemu=$(awk '$1 == "qemu" { print $2 }' "$expected")
+qemu_note=
+if [[ $record -eq 0 && "$recorded_qemu" != "$qemu" ]]; then
+    qemu_note="; recorded under QEMU ${recorded_qemu:-(none named)}, run under $qemu: -cpu max is another processor there, which may be why"
+    echo "note $expected was recorded under QEMU ${recorded_qemu:-(none named)} and this is $qemu (-cpu max): a figure may move with it"
+fi
 
 # Run k at phase k - 1, in a check as in the record.
 for smp in 1 4; do
@@ -335,6 +453,7 @@ if [ $record -eq 1 ]; then
     {
         echo "# (P), tools/check_brix_passes.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools || echo ' and the changes on it'): $runs runs at each processor count, at the phases 0 to $(( runs - 1 )), under -icount shift=0,sleep=off on single-threaded TCG, the workload started with the boot."
         echo "# processors, figure, the runs' median, least and most, and the bound a check's median is held to (up: not above it; none: 0, what cannot happen at one processor; both: the two ends; said: no bound)."
+        echo "qemu $qemu -cpu max"
         for smp in 1 4; do
             names=$(awk '{ print $1 }' "$work/figures.$smp.1")
             for name in $names; do
@@ -374,6 +493,7 @@ for smp in 1 4; do
     while read -r name _; do
         read -r value low high <<< "$(summary "$smp" "$name")"
         line=$(awk -v smp="$smp" -v n="$name" '$1 == smp && $2 == n' "$expected")
+        [[ "$name" == qemu ]] && continue
         [ -n "$line" ] || { echo "new  -smp $smp $name $value (not in $expected)"; continue; }
         read -r _ _ median least most how bound <<< "$line"
         verdict=$(awk -v v="$value" -v least="$least" -v how="$how" -v bound="$bound" '
@@ -383,7 +503,7 @@ for smp in 1 4; do
                 print "said"
             }')
         case "$verdict" in
-            above|under) echo "FAIL -smp $smp $name $value ($low to $high), bound $bound (recorded $median, $least to $most)"; out=1 ;;
+            above|under) echo "FAIL -smp $smp $name $value ($low to $high), bound $bound (recorded $median, $least to $most$qemu_note)"; out=1 ;;
             below) echo "ok   -smp $smp $name $value ($low to $high), below the least recorded ($least; bound $bound): record again if that is the point" ;;
             within) echo "ok   -smp $smp $name $value ($low to $high; bound $bound; recorded $median, $least to $most)" ;;
             *) echo "said -smp $smp $name $value ($low to $high; recorded $median, $least to $most)" ;;

@@ -329,18 +329,30 @@ host's load. Where the workload falls among the ticks does move the
 figures, and any change of the kernel moves that, so a check is five
 runs at five phases (the workload started after 0 to 4 x 1013 lines of
 `seq`), and their median is held against the median
-tools/brix_passes.expected recorded (`--record`), 1% above: the entries
-a pass of each kind looks at, the cycles of a hold for a system call, a
-fault, an interrupt and an idle take, the slice ends that take the
-kernel, and the user cycles of one `floats` (950274668 at one processor,
-42 more at one phase, 0.2% both ways). At four processors only the
-entries of the two passes that run there alone (`runnableBeyond`'s,
-`noteQuiet`'s) and the slice ends are held; the cycles and the other
-passes' entries are said: QEMU runs the four on one thread and one
-instruction clock, so a processor's hold or user stretch counts what
-the other three ran meanwhile (4,000 calls held the kernel 7,601 cycles
-a call alone and 9,441 beside a child that spins; 2,078 and 2,081 at
-one processor).
+tools/brix_passes.expected recorded (`--record`, with the QEMU it was
+recorded under), 1% above: the entries a pass of each kind reads, the
+cycles of a hold for a system call, a fault, an interrupt and an idle
+take, the slice ends that take the kernel, and the user cycles of one
+`floats` (950274668 at one processor, 42 more at one phase, 0.2% both
+ways). Each pass and lookup reads the process table at one place, in
+its loop, and counts the rounds its loop ran; the script holds that
+with the code graph (`mlx-codemap refs` of the table) before it runs.
+At four processors, while a processor idles, every kernel entry ends
+with two passes over the table (`runnableBeyond`, to give the idle one
+work, and `noteQuiet`): they are most of a call's hold there (a
+`clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes), so the holds of a
+system call and a fault, the entries of those two passes and their
+passes a kernel entry are held there too. QEMU also runs the four on
+one thread and one instruction clock, so a processor's hold or user
+stretch counts what the others ran meanwhile when they run (4,000
+calls held the kernel 7,601 cycles a call alone and 9,441 beside a
+child that spins, 1,840 more; 2,078 and 2,081 at one processor): the
+interrupts' and idle takes' cycles, the user cycles and the other
+passes' entries follow where the ticks fall there and are said. Every
+counter counts modulo 2^64 (the user cycles, a sum over the
+processors, come round after about 278 days of 256 processors busy at
+3 GHz); a figure is a difference of two readings of one run.
 
 tools/check_single_thread_speed.sh reads the user cycles the same way at
 one processor, with `sysinfo` before and after each of its workloads:
