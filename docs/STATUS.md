@@ -148,6 +148,50 @@ kernel's code grew 4,320 bytes and its data 35,024 (32,768 of them the
 processors' user clocks, two cache lines each for 256 processors), the
 boot image 40,960.
 
+## Smart Threads, phase A: step 6, S1a (branch threads/s1a)
+
+std made safe under threads before it has a thread API
+(docs/internals/threads/SMART-THREADS.md 4.2, step 6, "As built"):
+
+- The seam std/bootstrap/os/wait.mlx (Linux: a private futex;
+  wait.brixos.mlx empty until step 8): pages.mlx's sleepOn, wakeOne and
+  yield, std.sql's and fontconfig's locks, the video decoders' pools and
+  std.crash's gate wait through it. Left on Linux's futex: the decoders'
+  joins (a thread's id word, a shared futex), the splash's bands, the
+  PulseAudio and PipeWire shims, and the tests that test the call.
+- The heap's lock spins 40 looks, then sleeps through the seam; its
+  large path takes no lock (its count and bytes words of their own). A
+  process that calls std.heap.noteThreadStarted() (std.thread will; a
+  program that clones by hand does) keeps freed large mappings (32 page
+  counts of 8, max(64 MiB, 2 MiB a thread), handed out zeroed, none
+  under MLX_LEAK_CHECK) and up to 4,096 empty tiny pages; one that never
+  calls it maps and unmaps as before.
+- Of SMART-RUNTIME.md 5.2's 86 written globals of the closure, 69 made
+  safe in their code (no unsafe { } yet: steps 22 and 23) and 17 left to
+  the main thread (std.turns' 3, the frame timeline's 9, upcalls.mlx's
+  5), each named in the plan. host.brixos.mlx takes no lock (3.6 #18).
+  std.turns.begin releases nothing on a thread other than the one that
+  located the arena; std.crash reads the faulting thread's arena and
+  stack from its registers, and a second thread's crash waits at the
+  gate.
+- tools/check_std_threads.sh: four fixtures of tests/threads on threads
+  started by hand (crash_two_threads, heap_large_threads,
+  tinypage_threads, thread_turns_raw), each run five times.
+- (S): no operation costs more, on the host or on brixOS; the small
+  classes are 14 instructions fewer, a large block 77, carve-32768 595,
+  a brixOS file call 18 cycles. Recorded again at 795380a24. (Is): 328
+  of 704 items change, each through a changed function or the page
+  allocator's watcher words; the kernel and 8 libraries and tools and
+  367 tests stay. The runtime tests, check_bootstrap.sh (mlx0 as at
+  f1f49e04d) and the 35 brixOS checks (tools/check_brix_all.sh, (P)
+  among them) pass.
+
+Open: brixOS's threadId() is 1 until step 8; a clone child has no
+alternate signal stack (its stack overflow is not reported); the crash
+handler's per-frame fill moves can give back values other threads put
+in a shared arena meanwhile (as before); std.leaks reads only the first
+8 KiB of the environment (as before); MLX_HEAP_KEEP is not built.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
