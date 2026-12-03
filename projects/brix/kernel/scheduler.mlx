@@ -126,11 +126,22 @@ pub const Scheduler = struct {
     // `bytes` up to a whole cache line.
     fn lineUp(bytes: usize) -> usize { return (bytes + 63) & ~@intCast(usize, 63) }
 
-    // The process of the thread this processor runs (or ran last), and
-    // the thread.
-    pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.threads.briefs[self.*.current.at(smp.currentCpu()).*].process] }
+    // The process of the thread this processor runs (or ran last), the
+    // thread, and both at once: what each entry of the kernel asks for,
+    // twice (trap.mlx's handle and deliver), in one call. (They index
+    // `current` themselves, not through its `at`: a call more each in a
+    // kernel built without inlining.)
+    pub fn running(self: *Self) -> *Process { return &self.*.processes[self.*.threads.briefs[self.*.current.items[smp.currentCpu()]].process] }
 
-    pub fn runningThread(self: *Self) -> *Thread { return &self.*.threads.records[self.*.current.at(smp.currentCpu()).*] }
+    pub fn runningThread(self: *Self) -> *Thread { return &self.*.threads.records[self.*.current.items[smp.currentCpu()]] }
+
+    pub fn runningPair(self: *Self) -> (*Process, *Thread) {
+        const slot = self.*.current.items[smp.currentCpu()]
+        return -> (&self.*.processes[self.*.threads.briefs[slot].process], &self.*.threads.records[slot])
+    }
+
+    // `p`'s first thread (a zombie has none: not for one).
+    pub fn mainThreadOf(self: *Self, p: *const Process) -> *Thread { return &self.*.threads.records[@intCast(usize, p.*.mainThread)] }
 
     // Every process let go (its descriptors, memory, nodes, threads) but
     // those with a thread running on another processor, which go on
@@ -165,6 +176,7 @@ pub const Scheduler = struct {
         if slot == thread.Threads.NONE { return null }
         const p = &self.*.processes[k]
         p.init(pid, parentPid)
+        self.*.threads.records[@intCast(usize, slot)].init()
         p.*.threadCount = 1
         p.*.mainThread = slot
         p.*.eventThread = slot
@@ -259,7 +271,7 @@ pub const Scheduler = struct {
         const created = self.create(parent.*.pid)
         if created == null { return 0 }
         const child = created.?
-        const forked = child.forkFrom(parent, frame)
+        const forked = child.forkFrom(parent)
         // The parent's pages are read-only now (copy-on-write): the
         // processor forgets the mappings it had.
         parent.*.space.activate()
@@ -267,6 +279,8 @@ pub const Scheduler = struct {
             self.discard(child)
             return 0
         }
+        // (The calling thread copied: the child's first.)
+        self.mainThreadOf(child).forkFrom(self.runningThread(), frame)
         return child.*.pid
     }
 
@@ -280,10 +294,14 @@ pub const Scheduler = struct {
         p.*.eventThread = thread.Threads.NONE
     }
 
-    // The thread processor `id` left, freed when it ended (endThreads).
+    // The thread processor `id` left, freed when it ended (endThreads):
+    // its processor time goes to its process's (a zombie's is all there).
     fn leaveEnded(self: *Self, id: usize) -> void {
         const slot = self.*.current.at(id).*
-        if self.*.threads.briefs[slot].state == thread.ThreadState.ended { self.*.threads.release(slot, true) }
+        const b = &self.*.threads.briefs[slot]
+        if b.*.state != thread.ThreadState.ended { return }
+        self.*.processes[b.*.process].cpuTime += self.*.threads.records[slot].cpuTime
+        self.*.threads.release(slot, true)
     }
 
     // `p` ends (`ending`): its memory and descriptors go, its threads
@@ -360,8 +378,9 @@ pub const Scheduler = struct {
     // `frame` kept): its parent hears of it; the next process runs.
     pub fn stop(self: *Self, frame: *Frame, kind: u32, detail: u32) -> bool {
         const p = self.running()
-        p.*.context = frame.*
-        Bytes.copy(&p.*.sse, frame.sse(), Sse.SIZE)
+        const t = self.runningThread()
+        t.*.context = frame.*
+        Bytes.copy(&t.*.sse, frame.sse(), Sse.SIZE)
         p.*.state = State.stopped
         p.*.change = events.Change.{ .what = events.Change.STOPPED, .kind = kind, .detail = detail }
         self.tellParent(p)
@@ -495,20 +514,21 @@ pub const Scheduler = struct {
         }
     }
 
-    // Whether what `p` waits for holds now (a deadline that passed is
-    // told by timedOut), or an event or a signal can be given to it.
-    fn canGo(self: *Self, p: *Process) -> bool {
+    // Whether what `p`'s thread `t` waits for holds now (a deadline that
+    // passed is told by timedOut), or an event or a signal can be given
+    // to it.
+    fn canGo(self: *Self, p: *Process, t: *Thread) -> bool {
         if toTell(p) { return true }
-        const w = p.*.waitingFor
+        const w = t.*.waitingFor
         if w.deadline != 0 && self.*.moment >= w.deadline {
-            p.*.timedOut = true
+            t.*.timedOut = true
             return true
         }
         if w.kind == WaitKind.none { return true }
         if w.kind == WaitKind.child { return self.child(p, w.target) != null || self.changed(p, w.target, w.options) != null || !self.hasChild(p, w.target) }
         if w.kind == WaitKind.signal { return p.*.signals.pending & @bitCast(usize, w.target) != 0 }
         if w.kind == WaitKind.pause { return false }
-        if w.kind == WaitKind.handles { return objects.anyReady(p) }
+        if w.kind == WaitKind.handles { return objects.anyReady(p, t) }
         if w.kind == WaitKind.terminal { return terminal.at(@bitCast(usize, w.target)).pending() }
         if w.kind == WaitKind.session_control { return terminal.at(@bitCast(usize, w.target)).controlPending() }
         if w.kind == WaitKind.keyboard { return keyboard.ps2().pending() }
@@ -520,11 +540,11 @@ pub const Scheduler = struct {
         return false
     }
 
-    // Whether `p`'s wait can end without another process (the terminal,
-    // the clock; a signal from the terminal).
-    fn wakesAlone(p: *const Process) -> bool {
-        const kind = p.*.waitingFor.kind
-        return p.*.waitingFor.deadline != 0 || kind == WaitKind.terminal || kind == WaitKind.session_control || kind == WaitKind.keyboard || kind == WaitKind.mouse || kind == WaitKind.poll || kind == WaitKind.pause || kind == WaitKind.handles || kind == WaitKind.socket
+    // Whether thread `t`'s wait can end without another process (the
+    // terminal, the clock; a signal from the terminal).
+    fn wakesAlone(t: *const Thread) -> bool {
+        const kind = t.*.waitingFor.kind
+        return t.*.waitingFor.deadline != 0 || kind == WaitKind.terminal || kind == WaitKind.session_control || kind == WaitKind.keyboard || kind == WaitKind.mouse || kind == WaitKind.poll || kind == WaitKind.pause || kind == WaitKind.handles || kind == WaitKind.socket
     }
 
     // The running process stops here (its registers are in `frame`):
@@ -532,16 +552,17 @@ pub const Scheduler = struct {
     // (it yields). Then the next process runs.
     pub fn suspend(self: *Self, frame: *Frame, w: wait.Wait, number: usize) -> bool {
         const p = self.running()
-        p.*.context = frame.*
-        Bytes.copy(&p.*.sse, frame.sse(), Sse.SIZE)
+        const t = self.runningThread()
+        t.*.context = frame.*
+        Bytes.copy(&t.*.sse, frame.sse(), Sse.SIZE)
         if w.kind == WaitKind.none {
             p.*.state = State.ready
         } else {
-            p.*.context.rip -= 2
-            p.*.context.rax = number
-            p.*.waitingFor = w
+            t.*.context.rip -= 2
+            t.*.context.rax = number
+            t.*.waitingFor = w
             p.*.state = State.blocked
-            p.*.inCall = true
+            t.*.inCall = true
         }
         return self.switchTo(frame)
     }
@@ -588,10 +609,11 @@ pub const Scheduler = struct {
             const k = (from + step) % self.*.capacity
             const p = &self.*.processes[k]
             if p.*.state == State.blocked {
-                if self.canGo(p) {
+                const t = &self.*.threads.records[@intCast(usize, p.*.mainThread)]
+                if self.canGo(p, t) {
                     p.*.state = State.ready
-                    p.*.waitingFor = wait.Wait.none()
-                } else if wakesAlone(p) {
+                    t.*.waitingFor = wait.Wait.none()
+                } else if wakesAlone(t) {
                     anyAlone = true
                 }
             }
@@ -616,10 +638,12 @@ pub const Scheduler = struct {
         const before = counters.begin(Pass.RUNNABLE)
         self.*.moment = clock.system().monotonic()
         var count: usize = 0
+        // (A blocked process's thread: its record, where its wait is.)
+        const records = self.*.threads.records
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
+            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p, &records[@intCast(usize, p.*.mainThread)])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.RUNNABLE, k + 1, before)
@@ -637,10 +661,14 @@ pub const Scheduler = struct {
     pub fn nearestDeadline(self: *Self) -> usize {
         const before = counters.begin(Pass.DEADLINE)
         var nearest: usize = 0
+        const records = self.*.threads.records
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) { nearest = p.*.waitingFor.deadline }
+            if p.*.state == State.blocked {
+                const deadline = records[@intCast(usize, p.*.mainThread)].waitingFor.deadline
+                if deadline != 0 && (nearest == 0 || deadline < nearest) { nearest = deadline }
+            }
             k += 1
         }
         counters.pass(Pass.DEADLINE, k, before)
@@ -660,21 +688,21 @@ pub const Scheduler = struct {
         if found.0 && self.runnableBeyond(smp.wakingCount()) { smp.wake(found.1) }
     }
 
-    // The time since processor `id` put its current process on goes to
-    // that process's cpuTime, and its cycles in user mode since then (the
+    // The time since processor `id` put its current thread on goes to
+    // that thread's cpuTime, and its cycles in user mode since then (the
     // processor's sum, smp.leaveUser, less what it had then) to its
     // userCycles: once a switch, not at each entry of the kernel.
     fn charge(self: *Self, id: usize) -> void {
         const cycles = smp.userCyclesOf(id)
         const mark = self.*.userMark.at(id)
-        const p = &self.*.processes[self.*.threads.briefs[self.*.current.at(id).*].process]
-        p.*.userCycles += cycles - mark.*
+        const t = &self.*.threads.records[self.*.current.at(id).*]
+        t.*.userCycles += cycles - mark.*
         mark.* = cycles
         const since = self.*.startedAt.at(id).*
         if since == 0 { return }
         const now = clock.system().monotonic()
         if now > since {
-            p.*.cpuTime += now - since
+            t.*.cpuTime += now - since
             self.*.busy.at(id).* += now - since
         }
         self.*.startedAt.at(id).* = 0
@@ -696,10 +724,11 @@ pub const Scheduler = struct {
         const coming = smp.wakingCount()
         var count: usize = 0
         var nearest: usize = 0
+        const records = self.*.threads.records
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p)) {
+            if p.*.state == State.ready || (p.*.state == State.blocked && self.canGo(p, &records[@intCast(usize, p.*.mainThread)])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.QUIET, k + 1, before)
@@ -710,8 +739,9 @@ pub const Scheduler = struct {
                 counters.pass(Pass.QUIET, k + 1, before)
                 smp.noteChange()
                 return
-            } else if p.*.state == State.blocked && p.*.waitingFor.deadline != 0 && (nearest == 0 || p.*.waitingFor.deadline < nearest) {
-                nearest = p.*.waitingFor.deadline
+            } else if p.*.state == State.blocked {
+                const deadline = records[@intCast(usize, p.*.mainThread)].waitingFor.deadline
+                if deadline != 0 && (nearest == 0 || deadline < nearest) { nearest = deadline }
             }
             k += 1
         }
@@ -755,9 +785,12 @@ pub const Scheduler = struct {
         return total
     }
 
-    // `p`'s processor time with the turn it runs now (when it runs).
+    // `p`'s processor time: its ended threads', its thread's, and the
+    // turn it runs now (when it runs).
     pub fn cpuTimeOf(self: *Self, p: *const Process) -> usize {
         var total = p.*.cpuTime
+        if p.*.mainThread == thread.Threads.NONE { return total }
+        total += self.mainThreadOf(p).*.cpuTime
         if p.*.state != State.running { return total }
         var id: usize = 0
         const running = smp.processors().*.running
@@ -788,18 +821,19 @@ pub const Scheduler = struct {
             if next.0 {
                 const p = &self.*.processes[next.1]
                 const slot = @intCast(usize, p.*.mainThread)
+                const t = &self.*.threads.records[slot]
                 if self.*.current.at(id).* != slot { counters.all().*.switches += 1 }
                 self.*.current.at(id).* = slot
                 self.*.startedAt.at(id).* = clock.system().monotonic()
                 p.*.state = State.running
-                frame.* = p.*.context
-                Bytes.copy(frame.sse(), &p.*.sse, Sse.SIZE)
+                frame.* = t.*.context
+                Bytes.copy(frame.sse(), &t.*.sse, Sse.SIZE)
                 // (Its tables are loaded anew unless this processor ran
                 // it last: another's TLB may hold what it changed there.)
-                if p.*.lastCpu != id { memory.forgetActive(id) }
-                p.*.lastCpu = id
+                if t.*.lastCpu != id { memory.forgetActive(id) }
+                t.*.lastCpu = id
                 p.*.space.activate()
-                cpu.Msr.write(cpu.Msr.FS_BASE, p.*.fsBase)
+                cpu.Msr.write(cpu.Msr.FS_BASE, t.*.fsBase)
                 // (Another's wait that ends soon: an idle processor's
                 // timer is set for it, this one is busy now.)
                 smp.cover(self.nearestDeadline())
