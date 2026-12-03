@@ -8,6 +8,10 @@
 #
 # Every test exits 13 on success. Run from any directory.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -123,12 +127,12 @@ assert calls.value == 41, calls.value
 assert library.mlx_plugin_private_calls() == 2
 PY
     then
-        if command -v readelf > /dev/null && ! readelf --dyn-syms "$work/libplugin.so" | grep -q "OBJECT.*mlx_plugin_level"; then
+        if command -v readelf > /dev/null && ! readelf --dyn-syms "$work/libplugin.so" | to_end grep -q "OBJECT.*mlx_plugin_level"; then
             echo "FAIL --plugin: mlx_plugin_level is not an OBJECT symbol"
             readelf --dyn-syms "$work/libplugin.so"
             failures=$((failures + 1))
         fi
-        if command -v readelf > /dev/null && ! readelf --dyn-syms "$work/libplugin.so" | grep -q " 8 OBJECT.*mlx_plugin_calls"; then
+        if command -v readelf > /dev/null && ! readelf --dyn-syms "$work/libplugin.so" | to_end grep -q " 8 OBJECT.*mlx_plugin_calls"; then
             echo "FAIL --plugin: mlx_plugin_calls is not an 8-byte OBJECT symbol"
             readelf --dyn-syms "$work/libplugin.so"
             failures=$((failures + 1))
@@ -166,7 +170,7 @@ twice = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(address)
 assert twice(21) == 42
 PY
     then
-        if command -v readelf > /dev/null && ! readelf -d "$work/libmlxprobe.so.1" | grep -q "Library soname: \[libmlxprobe.so.1\]"; then
+        if command -v readelf > /dev/null && ! readelf -d "$work/libmlxprobe.so.1" | to_end grep -q "Library soname: \[libmlxprobe.so.1\]"; then
             echo "FAIL --soname: no DT_SONAME libmlxprobe.so.1"
             readelf -d "$work/libmlxprobe.so.1"
             failures=$((failures + 1))
@@ -218,9 +222,12 @@ calls.value = 10
 assert library.mlx_free_count() == 11
 PY
     then
-        if command -v readelf > /dev/null && readelf -d "$work/libfree.so" | grep -q "NEEDED"; then
+        # (readelf's output first, in a command of its own: that it could
+        # not read the plugin is not taken for "no NEEDED".)
+        if command -v readelf > /dev/null; then readelf -d "$work/libfree.so" > "$work/libfree.dynamic"; else : > "$work/libfree.dynamic"; fi
+        if grep -q "NEEDED" "$work/libfree.dynamic"; then
             echo "FAIL --no-libc: the plugin still needs a library"
-            readelf -d "$work/libfree.so"
+            cat "$work/libfree.dynamic"
             failures=$((failures + 1))
         elif command -v strace > /dev/null && strace -f -e trace=mmap,munmap -o "$work/strace" python3 -c "
 import ctypes, sys
@@ -230,7 +237,7 @@ library.mlx_free_sum.argtypes = [ctypes.c_int64]
 for _ in range(200): library.mlx_free_sum(100)
 " "$work/libfree.so" > "$work/output" 2>&1 && grep -q "268435464" "$work/strace"; then
             echo "FAIL --stack-arena: the exports still map an arena per call"
-            grep "268435464" "$work/strace" | head -3
+            grep "268435464" "$work/strace" | to_end head -3
             failures=$((failures + 1))
         else
             echo "ok   --stack-arena --no-libc: a plugin without libc, its exports on stack arenas (no system call per call)"
@@ -256,10 +263,11 @@ if "$compiler" --quiet --plugin --stack-arena --no-libc --entry=mlx_entry_start 
     "$work/libentry.so" || status=$?
     status_two=0
     "$work/libentry.so" one two || status_two=$?
+    if command -v readelf > /dev/null; then readelf -l "$work/libentry.so" > "$work/libentry.program"; else : > "$work/libentry.program"; fi
     if [[ $status -ne 7 || $status_two -ne 9 ]]; then
         echo "FAIL --entry: the plugin run as a program exited $status and $status_two (7 and 9 expected)"
         failures=$((failures + 1))
-    elif command -v readelf > /dev/null && readelf -l "$work/libentry.so" | grep -q "INTERP"; then
+    elif grep -q "INTERP" "$work/libentry.program"; then
         echo "FAIL --entry: the shared object still names an interpreter"
         failures=$((failures + 1))
     elif command -v python3 > /dev/null && ! python3 -c "
@@ -285,7 +293,7 @@ fi
 # exported ones (std.crash's signal handler): nothing loads glibc.
 "$compiler" --quiet tests/07_functions.mlx -o "$work/static"
 "$compiler" --quiet tests/support/crash_report.mlx -o "$work/static-exports"
-if [[ "$(head -c 20 "$work/static" | od -An -tx1 -j16 -N2 | tr -d ' ')" != "0200" ]] || grep -q "ld-linux" "$work/static"; then
+if [[ "$(head -c 20 "$work/static" | to_end od -An -tx1 -j16 -N2 | tr -d ' ')" != "0200" ]] || grep -q "ld-linux" "$work/static"; then
     echo "FAIL static output changed for programs without foreign functions"
     failures=$((failures + 1))
 elif [[ "$(od -An -tx1 -j16 -N2 "$work/static-exports" | tr -d ' ')" != "0200" ]] || grep -q "ld-linux" "$work/static-exports"; then

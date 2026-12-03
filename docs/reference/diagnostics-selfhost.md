@@ -202,6 +202,161 @@ tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:39: error: MLX-
 tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:38: error: MLX-E4001: expression type could not be resolved
 ```
 
+## `MLX-E5001` (`ComptimeRuntimeDependency`): array lengths that are not known at compile time
+
+An array's length is an integer known at compile time
+(`spec/00-language/types.xml`, Arrays). One that is not stops the build at
+the length, with what each name in it is (`sema/array_lengths.mlx`: a
+declaration or a statement that fails asks it which of its lengths are at
+fault, as it asks `sema/unknown_names.mlx` for its unknown names):
+
+```mlx
+pub fn main() -> u8 {
+    var count: usize = 4
+    var block: [count]u8 = undefined
+    block[0] = 1
+    return @intCast(u8, block.length)
+}
+```
+
+```text
+tests/support/array_lengths_invalid/variable.mlx:5:17: error: MLX-E5001: the length of an array must be a compile-time-known integer
+tests/support/array_lengths_invalid/variable.mlx:5:17: help: `count` is a `var`: its value is not known at compile time
+tests/support/array_lengths_invalid/variable.mlx:5:9: error: MLX-E4001: invalid local declaration
+```
+
+The compiler used to answer such a declaration with no error at all. A
+length it could not work out left the array with no type: the checker took
+the initializer's type in its place (for `undefined`, none to speak of),
+and where the code is generated a binding of no type is one word, a store
+to one of its elements generates nothing, `block.length` is whatever the
+register held and `&block` is the address of that one word, so that what a
+callee writes through it goes over the frame. That happened for every
+length naming a constant declared inside the function
+(`const ROOM: usize = 273` and `var block: [ROOM]usize`): the checker knew
+the constant, the code generator looked the name up in the module's scope
+and found nothing, or the module's constant of that name.
+`tests/529_array_length_local_constant_runtime.mlx` holds the lengths that
+are known and must be taken (a function's own constants in every place a
+length is written, comptime parameters, the constants of a struct and of
+the struct around it); `tests/support/array_lengths_invalid` holds what is
+refused, and `tests/run_array_lengths.sh` expects each program's message:
+
+| Program | The length | Message |
+| --- | --- | --- |
+| `variable.mlx` | a `var` of the function | `MLX-E5001`, "`count` is a `var`" |
+| `parameter.mlx` | a parameter | `MLX-E5001`, "`count` is a parameter or a capture" |
+| `runtime_constant.mlx` | a constant whose initializer is a call | `MLX-E5001`, "`count` is a constant whose initializer is not known at compile time" |
+| `module_variable.mlx`, `module_runtime_constant.mlx` | the module's `var`, the module's constant made by a call | `MLX-E5001` |
+| `module_declaration.mlx`, `return_type.mlx` | a module-level array and a function's result whose length is the module's `var` | `MLX-E5001` |
+| `expression.mlx` | `BASE * 2 + extra`, `extra` a `var` | `MLX-E5001`, "`extra` is a `var`" |
+| `nested.mlx`, `pointer.mlx`, `struct_field.mlx`, `alias.mlx`, `size_of.mlx`, `literal.mlx` | the inner length of `[3][count]u8`, `*[count]u8`, a field of a struct declared in the function, `const Row = [count]u8`, `@sizeOf([count]u8)`, `[count]u8{ 1, 2 }` | `MLX-E5001` |
+| `hidden_constant.mlx` | a `var` of the function that hides the module's constant of that name | `MLX-E5001`, "`COUNT` is a `var`" (the code generator used to take the module's 4) |
+| `generic_body.mlx`, `generic_local.mlx` | a run-time parameter, and a constant made of it, in a generic function's body | `MLX-E5001`, said where the code is generated: sema does not read a generic function's body |
+| `negative.mlx` | `SMALL - LARGE` of two comptime_ints | `MLX-E4001`, "the length of an array cannot be negative" |
+| `literal_count.mlx` | `[COUNT]u8{ 1, 2 }` with `COUNT` 3 | `MLX-E4001`, "`[3]u8` takes 3 elements, 2 given" (as a literal given to a declared array is said, once) |
+| `unknown_name.mlx` | a name nothing declares | `MLX-E3001` "unknown name", not `MLX-E5001` |
+| `float_length.mlx` | `const HALF = 2.5` | `MLX-E5001`, "`HALF` is a float: the length of an array is an integer" |
+| `generic_expression.mlx`, `generic_literal_length.mlx`, `generic_local_struct.mlx` | a run-time parameter in a length, an array literal's length and a field of a struct declared in a generic body | `MLX-E5001` at the start of the length, with the help line sema gives (the code generator says it there too), and the file's name |
+| `generic_negative.mlx`, `generic_literal_count.mlx`, `generic_hidden_type.mlx` | what only the code generator reads in a generic body: a negative length, a literal's count, a `var` named like the module's type used as a type | `MLX-E4001` |
+| `generic_depth.mlx` | a comptime recursion that never ends | `MLX-E5002`, "instances of generic functions nest more than 1000 deep here" (the compiler ran on) |
+
+### Values worked out at compile time that are wrong
+
+An integer known at compile time keeps its integer type and is exact
+(`spec/00-language/comptime.xml`, Integers; `sema/comptime/evaluate.mlx`):
+`~N` of a u8 1 is 254, and a u64 of 2^64 - 1 is greater than 5. The
+evaluator used to work on isize alone: it decided such conditions the
+other way, wrapped a product of 2^64 to an array of length 0, called a
+usize 1 << 63 negative, and crashed the compiler on a shift count of 64
+and on the smallest isize divided by -1. A value that is wrong now has a
+reason (`value.Reason`), and `sema/comptime_faults.mlx` says it where the
+value has to be known (a length, a marked condition, a comptime argument)
+and at a constant whose initializer it is; the code generator says the
+same words for a generic body. Where a value need not be known (an
+unmarked `if`), the expression stays the run-time code it is written as.
+
+| Program | The value | Message |
+| --- | --- | --- |
+| `overflow.mlx`, `module_product.mlx` | `SMALL - LARGE` of usize constants; a module's `WIDE * WIDE` | `MLX-E4001`, "the value of this expression does not fit in `usize` (0 to 18446744073709551615)" |
+| `typed_constant.mlx` | `const COUNT: u8 = BASE + 100` with `BASE` a u8 200 | `MLX-E4001`, "... does not fit in `u8` (0 to 255)" (it was 300 as a length and 44 at run time) |
+| `division.mlx` | `13 / ZERO` | `MLX-E4001`, "this divides by zero at compile time" |
+| `generic_shift.mlx`, `generic_division.mlx` | `16 >> K` with `K` -1; the smallest isize divided by -1 | `MLX-E4012`, "the shift count is negative or not below the width of the shifted type"; `MLX-E4001` (both crashed the compiler) |
+| `too_large.mlx`, `too_large_literal.mlx` | 2^62 elements of u64 | `MLX-E4001`, "an array this long does not fit in memory (its size is 2^60 bytes or more)" (its size was 0) |
+
+### What else has to be known at compile time
+
+| Program | Message |
+| --- | --- |
+| `generic_comptime_argument.mlx` (a comptime parameter given a `var`) | `MLX-E5001`, "the argument of a comptime parameter must be known at compile time", at the argument, with "`count` is a `var`" (it was an unresolved backend symbol, or a length of the callee) |
+| `generic_marked_condition.mlx` (`if comptime n > 2` over a run-time parameter, in a generic body) | `MLX-E5001`, "the condition marked `comptime` is not known at compile time" (it was a run-time test) |
+| `reflection_name.mlx` (`@hasField(Point, name)`, `name` a parameter) | `MLX-E5001`, "the name a reflection builtin takes must be known at compile time" (it was false) |
+| `generic_type_argument.mlx`, `type_argument_variable.mlx` (`Ring(T, count)`) | `MLX-E5001`, "an argument of a generic type is a type, or an integer or bool known at compile time", said once |
+| `alignment_variable.mlx`, `alignment_odd.mlx` (`*align(a) u64`, `*align(3) u64`) | `MLX-E5001`, "the alignment of a pointer must be a compile-time-known integer"; `MLX-E7002`, "the alignment of a pointer is a power of two" (both were dropped by the parser) |
+| `array_sentinel.mlx` (`[4:9]u8`) | `MLX-E4001`, "an array type has no sentinel" (it was a `[4]u8`) |
+| `inferred_slice.mlx`, `inferred_element.mlx`, `inferred_module.mlx`, `generic_inferred.mlx` (`[_]u8` given a slice, a `[2]u16`, at module level; `[_]T = undefined` in a generic body) | `MLX-E4001`, "`[_]u8` takes the length of an array of `u8`, and this is `[]u8`" (the binding was the slice, or one word) |
+
+The same rule holds for any written type of a local that does not resolve,
+whatever the reason: the initializer's type is not taken in its place
+(`sema/control_flow.mlx`, `bindLocal`, as module-level bindings have had
+it), and where sema does not read (a generic function's body) the code
+generator stops at the type (`ir/lower.mlx`, `Failure`). `unknown_type.mlx`
+(`var copy: Mising = 13`: `MLX-E3001` for the name, `MLX-E4001` "this type
+could not be resolved"), `generic_unknown_type.mlx` and
+`generic_type_argument.mlx` (`Ring(T, count)` with a run-time `count`, in
+a generic function) are the fixtures; all three used to compile. And a
+layout builtin given what is no type says so instead of lowering to no
+value: `size_of_value.mlx`, `MLX-E5005` "this builtin takes a type, and
+its argument is none that could be resolved".
+
+### The second round of checks
+
+What the second round of checks on the array-length fix found refused in
+silence, taken for something else or not said where it is
+(`tests/531_comptime_values_exact_runtime.mlx` runs the valid forms):
+
+| Program | What | Message |
+| --- | --- | --- |
+| `defer_scope.mlx`, `defer_unknown.mlx` | a constant declared in a defer's block, named after the block | `MLX-E4001` "expected `*[64]u8`, found `*[2]u8`" (the module's L); `MLX-E3001` "unknown name `L`" (sema took the block's L, the code generator the module's) |
+| `comptime_argument_range.mlx`, `type_argument_range.mlx` | 300 given for `comptime N: u8`, of a function and of a generic type | `MLX-E4001`, "the value of this expression does not fit in `u8` (0 to 255)", at the argument (a [44]u8 while N read 300) |
+| `enum_length.mlx`, `optional_length.mlx`, `generic_bool_length.mlx` | an enum's value in a length and in arithmetic, an optional constant, a bool in a generic body | `MLX-E4001`, "this is a value of `Kind`, which is no integer (`@intFromEnum` gives its number)", "the length of an array is an integer, and this is a value of `?usize`", "... a `bool`" |
+| `generic_compile_error.mlx` | a `@compileError` reached in a generic function's instance | `MLX-E5003` with its text (the build went on) |
+| `generic_cast_unknown.mlx`, `generic_literal_unknown.mlx`, `generic_name_unknown.mlx` | `@intCast(Missing, v)`, `[2]Missing{ 1, 2 }`, `value + UNKNOWN` in a generic body | `MLX-E3001`, "unknown name `Missing`" (a cast to no type, no array, an unresolved backend symbol of no place) |
+| `generic_field_unknown.mlx` | `value.*.nope = 99` in a generic body | `MLX-E4001`, "`P` has no field `nope`" (the store was dropped; a read gave a register's leftover) |
+| `offsetof_field.mlx`, `offsetof_name.mlx`, `fieldname_index.mlx`, `tagof_struct.mlx` | a missing field, a `var` as the name, an index past the fields, `@tagOf` of a struct | `MLX-E5005`, "`Header` has no field `fourth`"; `MLX-E5001` with the help line; `MLX-E5005`, "`Pair` has 2 fields, and none at index 5"; `MLX-E4001`, "@tagOf takes a tagged union or an enum, and this is `Pair`" (no value, or MLX-E5005 with words that did not fit) |
+| `literal_range.mlx` | `[18446744073709551629]u8` | `MLX-E4001`, "this integer is larger than the compiler holds (at most 18446744073709551615)", for any literal of 2^64 or more (it was taken modulo 2^64: an array of 13) |
+| `mixed_length.mlx` | `[A + B]u8` with a u8 and a u16 | `MLX-E4001`, "`u8` and `u16` do not mix", as at run time |
+| `cast_range.mlx` | `var b: u8 = @intCast(u8, K)` with K 300 | `MLX-E4002` (`IntegerOutOfRange`), "this @intCast's operand, known at compile time, does not fit in `u8` (0 to 255)" (b held 44); `tests/19_cast_out_of_range.mlx` gets the code it asks for |
+| `quota_variable.mlx` | `@setEvalBranchQuota(q)` of a `var` | `MLX-E5001`, "the quota @setEvalBranchQuota sets must be an integer known at compile time" |
+| `generic_dead_code.mlx` | a length of a run-time parameter after a `return` in a generic body | `MLX-E5001` with the help line (what follows a written return was not generated, and not checked) |
+| `wide_length.mlx` | `~A >> 64` of a u128 as a length | `MLX-E5001`, help "`C` is wider than the compiler works out at compile time" (a length of 0) |
+| `generic_alignment.mlx` | `*align(A) u64` with A 3, a comptime parameter | `MLX-E7002` (a planted bug passed the suite) |
+
+### The third round of checks
+
+What the third round found refused though valid, taken for something else
+in silence, or said with words that did not fit
+(`tests/532_comptime_pruning_runtime.mlx`,
+`tests/533_generic_body_members_runtime.mlx` and
+`tests/534_wide_global_initializers_runtime.mlx` run the valid forms). A
+condition known at compile time decides what is generated, so what it
+removes is checked no more: an arm of a `match` over a known subject, a
+branch of an `if` over a function's constant, the right side of `&&` and
+`||` that the left side decides, a loop never entered (MLX-E4002,
+MLX-E5003 and "has no field" refused them). What it keeps is checked:
+
+| Program | What | Message |
+| --- | --- | --- |
+| `pruned_arm_taken.mlx`, `pruned_local_taken.mlx`, `pruned_logical_reached.mlx`, `pruned_loop_entered.mlx`, `pruned_plain_selected.mlx` | the arm, the branch, the right side, the loop body a known condition selects; in a plain function the branch selected | `MLX-E5003` with the text, `MLX-E4002` for the cast (the branch not selected reaches no `@compileError`) |
+| `type_argument_enum.mlx`, `type_argument_type.mlx`, `type_argument_bool.mlx` | `Buf(Kind.large)` for `comptime N: usize`, a u16 constant for `comptime N: u8`, `Pick(1)` for `comptime B: bool` | `MLX-E4001`, "expected `usize`, found `Kind`", "expected `u8`, found `u16`", "expected `bool`, found `comptime_int`", at the argument (an array of 40; the value alone was checked) |
+| `generic_forwarded_type.mlx` | a generic body forwarding its u16 comptime parameter to a u8 one | `MLX-E4001`, "expected `u8`, found `u16`" |
+| `generic_field_integer.mlx`, `generic_field_slice.mlx`, `generic_field_through_pointer.mlx` | `v.x` of a u8, `v.size` of a slice, `p.nope` through a pointer, in a generic body | `MLX-E4001`, "`u8` has no field `x`", "`[]const u8` has no field `size`", "`P` has no field `nope`" (a register's leftover, the slice's length) |
+| `generic_member_unknown.mlx`, `generic_enum_member.mlx` | `T.NOPE` of a struct, `T.c` of an enum without c | `MLX-E3001`, "`P` has no member `NOPE`", "`E` has no member `c`" |
+| `generic_store_unknown.mlx`, `generic_module_member.mlx` | `nowhere = 3`, `generic.missing(3)` in a generic body | `MLX-E3001`, "unknown name `nowhere`", "unknown name `missing`" (the store was dropped; an unresolved backend symbol of no place) |
+| `comptime_string_argument.mlx` | a string literal given for `comptime name: []const u8` | `MLX-E9001`, "a string or another slice as a comptime parameter's argument is not supported by this compiler (...)" (it was said to be not known at compile time) |
+| `global_cast_range.mlx` | `var g: u8 = @intCast(u8, K)` with K 1000 | `MLX-E4002`, as in a function (it was `MLX-E9001`) |
+| `literal_range_hex.mlx`, `literal_range_binary.mlx` | a hexadecimal and a binary literal of 2^64 + 13 | `MLX-E4001`, "this integer is larger than the compiler holds (at most 18446744073709551615)" (planted bugs that wrapped them passed the suite) |
+
 ## `MLX-E4001` (`TypeMismatch`): failures that said nothing of their own
 
 A module-level declaration that did not resolve was said only as
@@ -217,8 +372,14 @@ tests/337_declaration_failures.mlx:6:15: error: MLX-E4001: an enum names its bac
 tests/337_declaration_failures.mlx:6:7: error: MLX-E4001: declaration type could not be resolved
 tests/337_declaration_failures.mlx:7:19: error: MLX-E3001: unknown name `missing_limit`
 tests/337_declaration_failures.mlx:7:7: error: MLX-E4001: declaration type could not be resolved
+tests/337_declaration_failures.mlx:9:17: error: MLX-E3001: unknown name `Colour`
+tests/337_declaration_failures.mlx:9:17: help: did you mean `Color`?
 tests/337_declaration_failures.mlx:9:17: error: MLX-E4001: this type could not be resolved
+tests/337_declaration_failures.mlx:1:1: error: MLX-E4001: declaration type could not be resolved
 ```
+
+(The parameter's unknown type is said by name since the array-length
+fix, with a help line that names the type it is like.)
 
 and a deferred expression that does not type, an `errdefer` in a function
 returning no error union, a name declared twice in one scope, `break` or

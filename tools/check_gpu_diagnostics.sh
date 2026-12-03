@@ -15,6 +15,10 @@
 #
 #   tools/check_gpu_diagnostics.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -43,9 +47,9 @@ export XDG_STATE_HOME=$work/state
 
 # The profile.
 MLX_GPU_PROFILE=1 "$work/program" profile || fail "the profile run ended with $?"
-profile=$(ls "$work"/state/mlx/profiles/program-gpu-*.profile 2>/dev/null | head -1)
+profile=$(ls "$work"/state/mlx/profiles/program-gpu-*.profile 2>/dev/null | to_end head -1)
 [[ -n "$profile" ]] || fail "no GPU profile written"
-head -1 "$profile" | grep -q "^profile	program	[0-9]*	[0-9]*	1	gpu$" || fail "the GPU profile's header is wrong" "$profile"
+head -1 "$profile" | to_end grep -q "^profile	program	[0-9]*	[0-9]*	1	gpu$" || fail "the GPU profile's header is wrong" "$profile"
 heavy=$(awk -F'\t' '$3 ~ /:heavy$/ { print $2 }' "$profile")
 light=$(awk -F'\t' '$3 ~ /:light$/ { print $2 }' "$profile")
 [[ -n "$heavy" && -n "$light" && "$heavy" -gt $((light * 5)) ]] || fail "heavy ($heavy µs) is not far above light ($light µs)" "$profile"
@@ -56,7 +60,7 @@ echo "ok   MLX_GPU_PROFILE: the GPU time is on the functions that recorded the w
 "$work/mlx-profile" -o "$work/both" "$work/program" profile > "$work/mlx-profile.txt" 2>&1 || fail "mlx-profile ended with $?" "$work/mlx-profile.txt"
 ls "$work"/both/program-[0-9]*.profile > /dev/null 2>&1 || fail "mlx-profile wrote no processor profile" "$work/mlx-profile.txt"
 ls "$work"/both/program-gpu-*.profile > /dev/null 2>&1 || fail "no GPU profile beside mlx-profile's" "$work/mlx-profile.txt"
-head -1 "$work"/both/program-[0-9]*.profile | grep -q "	processor$" || fail "the processor profile does not say so"
+head -1 "$work"/both/program-[0-9]*.profile | to_end grep -q "	processor$" || fail "the processor profile does not say so"
 echo "ok   mlx-profile: the processor's profile, and the GPU's beside it (MLX_GPU_PROFILE)"
 
 # A hang.
@@ -74,7 +78,7 @@ echo "ok   a GPU hang: said in the pass that hung, with the functions that recor
 runtime="$work/runtime"
 mkdir -p "$runtime"
 XDG_RUNTIME_DIR="$runtime" MLX_LEAK_CHECK="$work/leaks.txt" "$work/program" memory || fail "the memory run ended with $?"
-snapshot=$(ls "$runtime"/mlx/memory/program-*.memory 2>/dev/null | head -1)
+snapshot=$(ls "$runtime"/mlx/memory/program-*.memory 2>/dev/null | to_end head -1)
 [[ -n "$snapshot" ]] || fail "no memory snapshot written"
 grep -q "^gpu	.*	[0-9]*	[0-9]*	[0-9]*	1$" "$snapshot" || fail "the snapshot does not say the GPU (one free)" "$snapshot"
 grep -q "^gpu-heap	0	[0-9]*	[0-9]*$" "$snapshot" || fail "the snapshot has no GPU heap" "$snapshot"
@@ -91,7 +95,7 @@ echo "ok   GPU memory: each block of device memory in the snapshot with the func
 # mlx-codemap frames lists the three long ones as spikes (lavapipe's first
 # frames can be one too: it compiles the shader then).
 XDG_RUNTIME_DIR="$runtime" MLX_FRAMES=1 "$work/program" frames || fail "the frames run ended with $?"
-timeline=$(ls "$runtime"/mlx/frames/program-*.frames 2>/dev/null | head -1)
+timeline=$(ls "$runtime"/mlx/frames/program-*.frames 2>/dev/null | to_end head -1)
 [[ -n "$timeline" ]] || fail "no frame timeline written"
 grep -q "^frames	program	[0-9]*	[0-9]*	30	[1-9][0-9]*$" "$timeline" || fail "the timeline's header should say 30 frames and the time to the first" "$timeline"
 [[ $(grep -c "^frame	" "$timeline") -eq 30 ]] || fail "the timeline should hold 30 frames" "$timeline"

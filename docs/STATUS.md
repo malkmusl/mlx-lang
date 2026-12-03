@@ -69,6 +69,84 @@ Commands:
 - Running jsc on scripts, WebKit's build steps and code generators in Mlx,
   the WPE configuration, libpas back as WebKit's allocator.
 - Convert the repository to std's containers, std.heap and `@noncopy`.
+- mlx0 (the Zig bootstrap compiler) no longer parses
+  compiler/selfhost/main.mlx's closure: `MLX0=zig-out/bin/mlx0
+  tools/check_bootstrap.sh` fails at its step 3 ("[mlx0 3/7]" is never
+  reached). The Zig sources are of 2026-10-11. With the mlx0 built
+  2026-12-02, run on 2026-12-03 at f5a157fd3, at 3b8693b5a and at
+  threads/m0's 2cc0dd6be alike: 101 errors (it stops after 100), the
+  first in its log std/src/diagnostics.mlx:397:38 MLX-E2007
+  "Unexpected token in expression", then std/bootstrap/os/brix.mlx from
+  102:9 on (MLX-E2001 "Expected aggregate member name" at a `pub
+  const` inside a struct, Status's first; "Expected top-level
+  declaration" after them).
+  Without mlx0 the step says skip and the check passes, so a run
+  without mlx0 says nothing of it.
+- tools/check_crash_report.sh fails before its own questions about
+  mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
+  install the crash report (std.crash install() first in main).
+
+## Smart Threads, phase A: steps 1 and 2 (branch threads/m0)
+
+docs/internals/threads/SMART-THREADS.md 4.0 and 4.2. The kernel counts
+its own work (projects/brix/kernel/counters.mlx; system_info's words
+273 to 297, no word before them moved), and three checks say what a
+single-threaded program sees:
+
+- (P) tools/check_brix_passes.sh: the kernel's passes, its lock's holds
+  and the user cycles, five runs at five phases at `-smp 1` and `-smp 4`
+  under `-icount shift=0,sleep=off`, the medians against
+  tools/brix_passes.expected (each at the recorded median and 1%; at
+  `-smp 4` a system call's and a fault's holds and the two passes each
+  kernel entry runs there too, with the QEMU they were recorded under).
+  Before it runs it checks on the code graph that each pass and lookup
+  reads the process table at one place, in its loop, which counts its
+  rounds. Every run is the same run after run, under any load.
+- (S) tools/check_single_thread_speed.sh: tests/threads/single_speed.mlx
+  operation by operation in user instructions on the host (mlx-profile
+  --count) and in user cycles on brixOS (34 operations, the heap's carve
+  and slab path and a clock read among them), and on brixOS
+  single_speed as a whole, mlx4 building a compiler of fixed sources and
+  `nebula --script`, against tools/single_thread_speed.expected.
+- (I) tools/check_threads_identity.sh: Ic (one tree, two compilers,
+  whole files) and Is (two trees, one compiler, what is loaded) over
+  701 items: the toolchain, every numbered test, the desktop session,
+  Nebula, Observatory, the libraries in Mlx that the WebKit port and
+  mlxlibc's programs load, and brixOS's kernel, brix-image, tools and
+  coreutils. Is of f5a157fd3 and the branch finds the eight programs
+  steps 1 and 2 change: the kernel, brix-image, sysinfo, the native
+  test tool, smp-spin, mlx-profile, and logserve and
+  tests/461_logserve_runtime (only the literals of report.mlx's
+  functions they do not call). Its limit, said in its report: mlx4
+  keeps the string literals of functions it does not emit, so an unused
+  function's literal shows as a difference (a compiler change, not
+  made).
+- tools/check_brix_all.sh: every tools/check_brix*.sh once, against
+  tools/brix_checks.expected (35 checks). tools/check_brix_smp.sh types
+  each line once the one before has answered (it failed under load with
+  fixed sleeps). tools/check_brix_shape.sh failed once inside it
+  beside other agents' runs (on the screen the letters' spread 2465
+  thousandths against 3127 drawn for the mode's shape: not about half)
+  and passed its second run; run ten times more beside other QEMU runs
+  it failed once at the same figure another way ("no letters on the
+  screen to measure": twenty screen dumps held none) and passed nine.
+  The cause is not found (seven of the ten kept the screens of a
+  failing run, and none of them failed): the figure depends on when the
+  screen is dumped. It is the boot screen's check (ignition and the
+  display), not the counters'.
+
+What the counters cost, under `-icount` (instructions; not measured on a
+real processor; decision 5.1): at `-smp 1` 164 more a system call
+(+7.4% of a `clock_read` call), 207 more a fault, 386 more a tick; at
+`-smp 4`, where every kernel entry also runs two counted passes, 385
+more a `clock_read` call (+5.1%), 413 a Linux `getpid`, 409 a wait, 372
+a fault, 514 a tick. The boot blob takes the clock and processor-id
+operations first, so each of its other operations tests two more (4
+instructions): the boot to the first program is 1.66% longer at `-smp 1`
+(27,643,993 to 28,102,077 instructions) and 0.38% at `-smp 4`. The
+kernel's code grew 4,320 bytes and its data 35,024 (32,768 of them the
+processors' user clocks, two cache lines each for 256 processors), the
+boot image 40,960.
 
 ## brixOS kernel
 

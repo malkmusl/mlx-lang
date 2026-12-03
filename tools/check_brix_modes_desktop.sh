@@ -44,6 +44,10 @@
 #
 #   tools/check_brix_modes_desktop.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 . "$(dirname "$0")/brix_classic_look.sh"
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -288,7 +292,7 @@ echo "ok   the settings program's Display page, opened with the pointer, lists w
 click "${row_1920[@]}"
 wait_for 'control: display: asked for 1920x1080: Set: keep it or go back on the screen.$'
 asked_at=$(date +%s)
-output | grep -aq '^brixOS: display 0: it runs 1920x1080 at 60.00 Hz now (before: 1024x768 at 60.00 Hz)' || fail "the kernel did not set 1920x1080"
+output | to_end grep -aq '^brixOS: display 0: it runs 1920x1080 at 60.00 Hz now (before: 1024x768 at 60.00 Hz)' || fail "the kernel did not set 1920x1080"
 wait_for '^output: 1024x768 is 1920x1080 now; work area 1920x978 at 0,30$'
 wait_for '^layer: horizon configured 1920x30$'
 wait_for '^display: asks whether to keep 1920x1080 ([0-9]* s left)$'
@@ -317,7 +321,7 @@ monitor "sendkey ret"
 wait_for '^display: kept$'
 wait_for '^brixOS: display 0: 1920x1080 at 60.00 Hz is confirmed'
 sleep 20
-output | grep -aq 'nobody confirmed 1920x1080 at 60.00 Hz within 15 seconds' && (( $(output | grep -ac 'nobody confirmed 1920x1080') > 1 )) && fail "the kept mode was taken back"
+output | to_end grep -aq 'nobody confirmed 1920x1080 at 60.00 Hz within 15 seconds' && (( $(output | grep -ac 'nobody confirmed 1920x1080') > 1 )) && fail "the kept mode was taken back"
 expect kept-1920x1080 1920 1080 '(( bar > 20 && dock > 50 && keep < 200 ))'
 type_line 'cat /system/settings/display-modes; echo shown'
 wait_for '^shown$'
@@ -335,7 +339,8 @@ wait_for '^confirmed 0$'
 expect other-kept-1280x800 1280 800 '(( keep < 200 && bar > 20 ))'
 type_line 'cat /temporary/wayland-mlx.display; echo told'
 wait_for '^told$'
-output | grep -aq '^pending = ' && fail "the compositor's file still says a mode waits to be kept after another program kept it"
+output > "$work/now"
+grep -aq '^pending = ' "$work/now" && fail "the compositor's file still says a mode waits to be kept after another program kept it"
 stop
 echo "ok   a mode asked for and kept by another program (root's display tool): the question goes once the kernel has nothing pending, and the file says so ($seen)"
 
@@ -365,8 +370,8 @@ wait_for "control: display: 1024x768 at 60 Hz runs (QEMU's adapter); 20 modes to
 sleep 3
 click "${row_1920[@]}"
 wait_for 'control: display: asked for 1920x1080: '
-output | grep -aq 'control: display: asked for 1920x1080: Set: keep it or go back on the screen.$' || fail "the session's compositor (user brix) could not change the mode: $(output | grep -a 'control: display: asked for' | tail -n 1)"
-output | grep -aq '^brixOS: display 0: it runs 1920x1080 at 60.00 Hz now (before: 1024x768 at 60.00 Hz)' || fail "the kernel did not set 1920x1080 for the session"
+output | to_end grep -aq 'control: display: asked for 1920x1080: Set: keep it or go back on the screen.$' || fail "the session's compositor (user brix) could not change the mode: $(output | grep -a 'control: display: asked for' | tail -n 1)"
+output | to_end grep -aq '^brixOS: display 0: it runs 1920x1080 at 60.00 Hz now (before: 1024x768 at 60.00 Hz)' || fail "the kernel did not set 1920x1080 for the session"
 expect session-asked-1920x1080 1920 1080 '(( keep > 500 && bar > 20 && dock > 50 ))'
 monitor "sendkey esc"
 wait_for '^brixOS: display 0: 1920x1080 at 60.00 Hz is taken back: the mode before is back, 1024x768 at 60.00 Hz$'

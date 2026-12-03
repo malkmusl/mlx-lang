@@ -1,15 +1,35 @@
-// The other processors: found in ACPI's MADT (acpi.mlx finds the table;
-// its local APICs are read here), given a trap stack, a TSS and a block
-// each (layout.PerCpu), started through the local APIC (INIT, then two
-// startup IPIs naming the trampoline's page, layout.Ap) and counted as
-// they reach long mode; they go on into the kernel (brix_ap, trap.mlx)
-// and run processes of their own, their time slices by their local
-// APIC's timer. The kernel runs on one processor at a time (`lock`, the
-// kernel lock: taken at every entry, let go while a processor idles);
-// the processes run beside each other. An idle processor (halted) is
-// woken by an IPI (Vector.WAKE) when a process can run. At most
-// layout.Memory.MAX_CPUS run it; the rest stay in the trampoline,
-// halted.
+// The other processors: every one ACPI's MADT lists (acpi.mlx finds the
+// table, processors.mlx reads its local APICs and x2APICs: those the
+// firmware marks off are not started, nor the ones among them it may
+// bring on later, which are counted by the rule Linux has), however
+// many there are: a 64-core machine runs 64, a board with two large
+// processors up to layout.Memory.MAX_CPUS (256), a machine with little
+// memory as many as leave half of it to the programs. What each one needs is
+// made at boot for the processors found, not for the most there could
+// be: a trap stack (STACK_PAGES) with a page above it for its block
+// (layout.PerCpu) and TSS, a TSS descriptor in a GDT the kernel makes
+// for all of them (GDTR64 points at it), and its share of the aggregate
+// arena (layout.Memory.arenaShare: the region divided among them, from
+// the frames' memory where the region is too small). They are started
+// through the local APIC all at once (INIT to each, then two startup
+// IPIs naming the trampoline's page, layout.Ap), counted as they reach
+// long mode (each says its local APIC id there), and waited for a
+// second at most: one that does not answer does not hold the boot up;
+// the count is then closed, and one that comes later halts in the
+// trampoline. The boot log says "smp: N processors listed, M running"
+// and which did not come up. They go on into the kernel (brix_ap,
+// trap.mlx) and run processes of their own, their time slices by their
+// local APIC's timer, which is stopped while they idle (but for one of
+// them, whose timer is set for the next wait's deadline: arm).
+//
+// The kernel runs on one processor at a time (`lock`, the kernel lock:
+// taken at every entry, let go while a processor idles): system calls
+// are serialized, the processes run beside each other (a lock of its own
+// for each part of the kernel is a later step). An idle processor
+// (halted, its timer stopped) is woken by an IPI (Vector.WAKE) when a
+// process can run, one for each process that can, not all of them
+// (`kickIdle`, `waking`); which are idle is a set of 256 bits
+// (processors.Mask), looked through a word at a time.
 //
 // The local APICs are reached the way the firmware left them: their
 // registers in memory at 0xFEE00000 (xAPIC), or as model-specific
@@ -24,6 +44,10 @@ const acpi = @import("./acpi.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 const console = @import("./console.mlx")
 const vfs = @import("./vfs.mlx")
+const processors_module = @import("./processors.mlx")
+const Mask = processors_module.Mask
+const counters = @import("./counters.mlx")
+const Hold = counters.Hold
 
 // The local APIC's registers: offsets in its page (mapped uncached at its
 // physical address in the kernel's view); in x2APIC mode register `offset`
@@ -48,10 +72,18 @@ const VERSION: usize = 0x30
 const DELIVERY_PENDING: u32 = 0x1000
 const TIMER_PERIODIC: u32 = 0x20000
 const TIMER_MASKED: u32 = 0x10000
-// The processors the firmware may name (a board with two large ones).
-const MAX_LISTED: usize = 256
-// A trap stack: 64 pages (as the first processor's).
+// A trap stack: 64 pages (as the first processor's), and the page above
+// it for the processor's block and TSS.
 const STACK_PAGES: usize = 64
+// How long a processor is waited for after its startup IPIs (the
+// clock's nanoseconds): one that has not reached long mode by then is
+// left (its place in the count closed).
+const START_WAIT: usize = 1000000000
+// The processors that did not come up named in the log, at most.
+const MISSING_SAID: usize = 8
+// No local APIC's id (what an MADT's x2APIC entry names nobody by): a
+// processor that was counted and has not said its own yet.
+const NO_ID: usize = 0xFFFFFFFF
 
 pub const MAX_CPUS: usize = layout.Memory.MAX_CPUS
 
@@ -73,12 +105,15 @@ pub fn PerProcessor(comptime T: type) -> type {
 }
 
 pub const Processors = struct {
-    // Processors the MADT names (enabled), how many more started (into
-    // the trampoline), and how many run the kernel.
+    // What the MADT lists (the processors to start, by their local APIC
+    // ids; those off, those the firmware may bring on, those left), how
+    // many processors it lists to start (1 without a table), how many
+    // more reached long mode (counted), and how many run the kernel (the
+    // first and those).
+    listed: processors_module.Listed
     count: usize
     started: usize
     running: usize
-    apicIds: [MAX_LISTED]usize
     // The local APIC's timer ticks in 10 ms (a time slice).
     timerTicks: usize
     mapped: bool
@@ -91,10 +126,16 @@ pub const Processors = struct {
 }
 
 var found: Processors = undefined // (per run)
-// Of the processors running the kernel: whether each idles (halted,
-// the kernel let go of), and its local APIC's id (IPIs).
-var idle: PerProcessor(bool) = undefined // (per run)
+// Of the processors running the kernel: which idle (halted, the kernel
+// let go of), which were woken and have not looked for work since (and
+// how many), and each one's local APIC id (IPIs), block (its GS base:
+// layout.PerCpu) and arena (its base in the kernel's view).
+var idle: Mask = undefined // (per run)
+var woken: Mask = undefined // (per run)
+var waking: usize = 0 // (per run)
 var apic: PerProcessor(usize) = undefined // (per run)
+var blocks: PerProcessor(usize) = undefined // (per run)
+var arenas: PerProcessor(usize) = undefined // (per run)
 
 pub fn processors() -> *Processors { return &found }
 
@@ -104,14 +145,24 @@ pub fn processors() -> *Processors { return &found }
 //
 // A processor that waits only LOOKS at the word until it reads free, and
 // tries to take it then (a compare-and-swap asks for the word's cache
-// line for itself whether it succeeds or not: seven processors doing
-// that in a loop keep taking the line from the one that holds the lock,
+// line for itself whether it succeeds or not: the others doing that in
+// a loop keep taking the line from the one that holds the lock,
 // which then waits for memory at every step of its own work, and from
 // each other). Between two looks it pauses (the processor's hint that
 // this is a wait: Cpu.relax). The word has a cache line to itself, with
 // what the holder is at beside it (a waiting processor reads that too):
 // what lies around (the depth, the processor's number, which the holder
 // reads all the time) must not travel with it.
+//
+// Whoever looks first when the word is free takes it: no order among the
+// waiters. One handed the word in turn (a ticket, a queue) waits no
+// longer than those before it, but under a hypervisor that runs more
+// processors than it has a turn given to one that is not running holds
+// up every other: with 64 processors on QEMU's four threads the waits
+// came out twice as long, the longest no shorter. The waits are measured
+// (Waits: sysinfo says the longest and behind what), and so are the holds
+// (counters.mlx: how long, how many, for what), the lock is a big one,
+// and a lock for each part of the kernel is the later step.
 const Lock = struct {
     before: [8]usize
     owner: usize
@@ -134,6 +185,74 @@ pub fn currentCpu() -> usize { return current }
 // How often the processor that holds the kernel took it (1: the entry
 // itself; more: a fault or an interrupt inside it).
 pub fn depth() -> usize { return lockDepth }
+
+// The hold of the kernel that is on (counters.mlx): since when (the
+// time-stamp counter, read where the kernel was found free or taken after
+// a wait) and what for (Hold; the idle loop's until the entry that took
+// it says otherwise: holdFor). Only the holder reads and writes them.
+var heldSince: usize = 0
+var heldFor: usize = Hold.IDLE
+
+// What the hold that is on is for (the entry that took the kernel says
+// it, when it is the hold's first: an entry inside a hold changes
+// nothing).
+pub fn holdFor(what: usize) -> void {
+    if lockDepth == 1 { heldFor = what }
+}
+
+// Each processor's time in user mode, in the time-stamp counter's cycles:
+// from each return to user mode (unlockToUser, backToUser) to the next
+// entry of the kernel from there (leaveUser), summed for the processor
+// (`cycles`); the counter at its last return (`since`; 0: the processor
+// is in the kernel or idles). Each processor writes its own clock alone,
+// with or without the kernel, at every entry from user mode and every way
+// back (a time slice's end that goes on without the lock, and a hold for
+// another's mode set, stop and start it as the other entries do): so a
+// clock has two cache lines to itself (`rest`: 128 bytes, wherever the
+// array starts), and no processor's writes take another's line from it.
+const UserClock = struct {
+    since: usize
+    cycles: usize
+    rest: [14]usize
+}
+
+var userClock: PerProcessor(UserClock) = undefined // (per run)
+
+// Processor `id` came into the kernel from user mode at `now` (the
+// counter): the cycles since it went there, added to its sum (which the
+// scheduler gives the process that ran them when it switches away:
+// userCyclesOf).
+pub fn leaveUser(id: usize, now: usize) -> void {
+    // (The item itself, not by at(): this runs at every entry.)
+    const clock_of = &userClock.items[id]
+    const since = clock_of.*.since
+    clock_of.*.since = 0
+    if since != 0 && now > since { clock_of.*.cycles += now - since }
+}
+
+// Processor `id`'s cycles in user mode since the boot, but the stretch it
+// is in (read in the kernel, where it is in none).
+pub fn userCyclesOf(id: usize) -> usize { return userClock.at(id).*.cycles }
+
+// Processor `id` goes back to user mode from an entry that took no lock:
+// its user clock starts again.
+pub fn backToUser(id: usize) -> void { userClock.items[id].since = cpu.Cpu.timestamp() }
+
+// The cycles the processors that run the kernel spent in user mode, with
+// the stretch each one is in now (system_info).
+pub fn userCyclesAll() -> usize {
+    const now = cpu.Cpu.timestamp()
+    var total: usize = 0
+    var id: usize = 0
+    while id < found.running {
+        const clock_of = userClock.at(id)
+        total += clock_of.*.cycles
+        const since = clock_of.*.since
+        if since != 0 && now > since { total += now - since }
+        id += 1
+    }
+    return total
+}
 
 pub fn at(what: usize) -> void { @atomicStore(usize, &kernel.work, what, monotonic) }
 
@@ -209,13 +328,68 @@ var waits: Waits = undefined // (per run)
 
 pub fn waited() -> *Waits { return &waits }
 
-// The kernel taken by processor `id` (waited for when another has it).
-pub fn lock(id: usize) -> void {
+// Whether a process may be waiting for a processor (ready, or blocked on
+// something that may have come), and the soonest deadline a blocked one
+// waits with (0: none): what a processor whose time slice ended reads
+// without the kernel's lock (trap.mlx), so that it goes on with its
+// process when nothing else could run, and what one that waits for the
+// kernel for such a tick looks at to give up the wait (lockForTick).
+// Worked out by the scheduler (noteChange, noteNothing) where a time
+// slice ended, where a processor found nothing to run, and after every
+// other entry of the kernel while it says nothing waits (a call or an
+// interrupt is what makes a process ready, or sets a deadline): it is
+// never "nothing" while something waits. A deadline is no event: until
+// it comes the hint holds, then a tick looks. (Where one processor runs
+// the kernel nobody reads it, and it is not worked out: trap.mlx.)
+var mayRun: bool = true
+var quietUntil: usize = 0
+
+// Whether a time slice may end without the kernel: nothing waits to run
+// and no wait's deadline has come.
+pub fn quietTick() -> bool {
+    if @atomicLoad(bool, &mayRun, acquire) { return false }
+    const until = @atomicLoad(usize, &quietUntil, acquire)
+    return until == 0 || clock.system().monotonic() < until
+}
+
+// A process waits to run (until a time slice's end finds otherwise).
+pub fn noteChange() -> void { @atomicStore(bool, &mayRun, true, release) }
+
+// Whether the hint says a process may wait to run.
+pub fn mayRunHint() -> bool { return @atomicLoad(bool, &mayRun, acquire) }
+
+// What can run, as it is now: nothing more than runs until the soonest
+// deadline `until` (0: none).
+pub fn noteNothing(until: usize) -> void {
+    @atomicStore(usize, &quietUntil, until, release)
+    @atomicStore(bool, &mayRun, false, release)
+}
+
+// The kernel taken by processor `id` (waited for when another has it):
+// the idle loop's, the start's (the counter read here for the hold).
+pub fn lock(id: usize) -> void { _ = take(id, false, 0) }
+
+// The kernel taken by processor `id` for an entry of the kernel that read
+// the counter `entered` as it came in (trap.mlx): the hold starts there
+// when the kernel is free, where the wait for it ended when it is not.
+pub fn lockAt(id: usize, entered: usize) -> void { _ = take(id, false, entered) }
+
+// The kernel taken by processor `id` for the end of its time slice (from
+// user mode; `entered` as for lockAt); false, without it, when while it
+// waits the scheduler finds that nothing waits to run (quietTick): the
+// process goes on. One call that might have made a process ready sends
+// every busy processor's next tick here; the first that has the kernel
+// finds out, and the others leave the queue instead of each taking the
+// kernel to be told the same.
+pub fn lockForTick(id: usize, entered: usize) -> bool { return take(id, true, entered) }
+
+fn take(id: usize, tick: bool, entered: usize) -> bool {
     // (Its own number is there only while it holds the lock: a second
-    // entry.)
+    // entry, inside the hold.)
     if @atomicLoad(usize, &kernel.owner, monotonic) == id + 1 {
         lockDepth += 1
-        return
+        counters.all().*.nested += 1
+        return true
     }
     // While it waits: since when, and under which word of the holder's
     // work the longest stretch of the wait went by (the counter is read
@@ -236,6 +410,8 @@ pub fn lock(id: usize) -> void {
         // (The holder wants every other processor still: this one is,
         // while it waits here; it says so once for each such time.)
         if seen == Waits.HOLDING { heldWaiting(id) }
+        // (A time slice's end that need not be told after all.)
+        if tick && quietTick() { return false }
         if since == 0 {
             since = cpu.Cpu.timestamp()
             wordSince = since
@@ -253,11 +429,18 @@ pub fn lock(id: usize) -> void {
     }
     lockDepth = 1
     current = id
+    var start = entered
     if since != 0 {
         const counter = cpu.Cpu.timestamp()
         if counter - wordSince > stretch { holder = word }
         noteWait(id, counter - since, holder, counter)
+        start = counter
     }
+    if start == 0 { start = cpu.Cpu.timestamp() }
+    heldSince = start
+    heldFor = Hold.IDLE
+    if tick { counters.all().*.tickTakes += 1 }
+    return true
 }
 
 // A wait of processor `id` for the kernel that took `took`, mostly behind
@@ -281,9 +464,27 @@ fn noteWait(id: usize, took: usize, holder: usize, counter: usize) -> void {
     }
 }
 
-pub fn unlock() -> void {
+// The kernel let go of (by its holder's last entry: the hold's cycles to
+// what it was for, the counter read once more for them).
+pub fn unlock() -> void { letGo(false) }
+
+// The same, on the way back to user mode: that read starts this
+// processor's user clock as well.
+pub fn unlockToUser() -> void { letGo(true) }
+
+fn letGo(user: bool) -> void {
     lockDepth -= 1
-    if lockDepth == 0 { @atomicStore(usize, &kernel.owner, 0, release) }
+    if lockDepth != 0 { return }
+    const now = cpu.Cpu.timestamp()
+    const all = counters.all()
+    // (A hold begins and ends on this processor, whose counter the
+    // kernel never writes: now is not below heldSince. A sum and its
+    // differences are modulo 2^64, counters.mlx. A test here was 7
+    // instructions more every kernel entry.)
+    all.*.heldCycles[heldFor] += now - heldSince
+    all.*.holds[heldFor] += 1
+    if user { userClock.items[current].since = now }
+    @atomicStore(usize, &kernel.owner, 0, release)
 }
 
 fn physical(address: usize) -> [*]u8 { return Bytes.pointer(layout.Memory.virtual(address)) }
@@ -295,20 +496,6 @@ fn same(bytes: [*]const u8, text: []const u8) -> bool {
         k += 1
     }
     return true
-}
-
-// One more processor the firmware names (its local APIC's id), unless it
-// is listed already.
-fn list(id: usize) -> void {
-    var k: usize = 0
-    while k < found.count {
-        if found.apicIds[k] == id { return }
-        k += 1
-    }
-    if found.count < MAX_LISTED {
-        found.apicIds[found.count] = id
-        found.count += 1
-    }
 }
 
 // How many processors may run the kernel: /system/settings/processors
@@ -400,6 +587,9 @@ fn adopt() -> void {
     }
 }
 
+// Whether this processor has the x2APIC mode (CPUID leaf 1, ECX bit 21).
+fn hasX2() -> bool { return (cpu.Cpu.identify(1, 0) >> 32) & 0x200000 != 0 }
+
 fn wait(nanoseconds: usize) -> void {
     const until = clock.system().monotonic() + nanoseconds
     while clock.system().monotonic() < until {}
@@ -456,8 +646,11 @@ pub fn waiting(vector: usize) -> bool {
 
 // A time slice, in the clock's nanoseconds (what timerTicks counts).
 const SLICE: usize = 10000000
-// The shortest wait a timer is set for (what setting it takes).
+// The shortest wait a timer is set for (what setting it takes), and the
+// longest (the timer counts 32 bits: a processor whose wait is further
+// away wakes then, looks, and sets it again).
 const SHORTEST: usize = 20000
+const LONGEST: usize = 1000000000
 
 // The processor whose timer is set for a wait's deadline (+ 1; 0: none),
 // and that deadline: one processor wakes for it, not every idle one (seven
@@ -469,48 +662,61 @@ var waker: usize = 0 // (per run)
 var stale: PerProcessor(bool) = undefined // (per run)
 var wakerDeadline: usize = 0 // (per run)
 
+// How `arm` left this processor's timer: as it was, set to fire once for
+// a deadline, or stopped while it idles.
+pub const Armed = struct {
+    pub const NOT: usize = 0
+    pub const ONCE: usize = 1
+    pub const QUIET: usize = 2
+}
+
 // This processor, about to halt with nothing to run, woken at `deadline`
 // (the clock's nanoseconds; 0: none): its local APIC's timer set for the
-// time until then when that is sooner than its next tick, and no other
-// processor's is set for as soon. A process that waits with a deadline (a
-// frame's, a sleep's) is found by a processor looking for work, and an
-// idle one looks when an interrupt wakes it: the tick alone made every
-// such wait a hundredth of a second coarse (thirty frames a second came
-// out as 30, 30, 40 ms at best, with one processor as 25 a second).
-// Whether the timer was set: then `disarm` after the halt puts it back.
-// The first processor's time slices are the PIT's, its local APIC's timer
-// is free for this; another's counts its slices, and is set to fire once
-// for the deadline instead until disarm starts its slices again.
-pub fn arm(deadline: usize) -> bool {
-    if deadline == 0 || !found.usable || found.timerTicks == 0 { return false }
+// time until then (LONGEST at most), unless another processor's is set
+// for as soon. A process that waits with a deadline (a frame's, a
+// sleep's) is found by a processor looking for work, and an idle one
+// looks when an interrupt wakes it: the tick alone made every such wait
+// a hundredth of a second coarse (thirty frames a second came out as 30,
+// 30, 40 ms at best, with one processor as 25 a second). The first
+// processor's time slices are the PIT's, its local APIC's timer is free
+// for this; another's counts its slices, and is set to fire once for
+// the deadline instead, however far that is: nothing else wakes an idle
+// processor for it (the first processor's tick finds a deadline only
+// once it has passed, and while it runs a program does not look before
+// its slice ends). Another processor's timer is stopped while it idles
+// with no deadline of its own to wake for (Armed.QUIET: none, or one
+// another's timer is set for): an idle processor is woken by an IPI when
+// there is work, so 63 idle processors do not wake a hundred times a
+// second each to queue for the kernel and find nothing. How the timer
+// was left (Armed): `disarm` after the halt puts it back.
+pub fn arm(deadline: usize) -> usize {
+    if !found.usable || found.timerTicks == 0 { return Armed.NOT }
+    if deadline == 0 { return quiet() }
     const now = clock.system().monotonic()
-    if covered(deadline, now) { return false }
+    if covered(deadline, now) { return quiet() }
     var left: usize = if deadline > now { deadline - now } else { 0 }
-    if left >= SLICE { return false }
     if left < SHORTEST { left = SHORTEST }
-    const ticks = left * found.timerTicks / SLICE
-    if current != 0 {
-        // (Its tick is on its way and comes sooner: it looks then, and
-        // sets the timer for what is left. The deadline is this
-        // processor's all the same, or each switch of a busy one would
-        // wake it to ask again.)
-        const coming = @intCast(usize, get(TIMER_CURRENT))
-        if ticks >= coming {
-            waker = current + 1
-            wakerDeadline = now + coming * SLICE / found.timerTicks
-            return false
-        }
-    } else {
-        put(TIMER_DIVIDE, 0xB)
-    }
+    if left > LONGEST { left = LONGEST }
+    var ticks = left * found.timerTicks / SLICE
+    if ticks == 0 { ticks = 1 }
+    if ticks > 0xFFFFFFFF { ticks = 0xFFFFFFFF }
+    if current == 0 { put(TIMER_DIVIDE, 0xB) }
     // (Once, not again and again: a timer left periodic with this short
     // a period fired anew while its first interrupt still waited for the
     // kernel, trap after trap.)
     put(LVT_TIMER, @intCast(u32, layout.Vector.LAPIC_TIMER))
-    put(TIMER_INITIAL, @intCast(u32, if ticks == 0 { 1 } else { ticks }))
+    put(TIMER_INITIAL, @intCast(u32, ticks))
     waker = current + 1
     wakerDeadline = deadline
-    return true
+    return Armed.ONCE
+}
+
+// This processor's time slices stopped while it idles (not the first's:
+// its timer counts no slices).
+fn quiet() -> usize {
+    if current == 0 { return Armed.NOT }
+    put(TIMER_INITIAL, 0)
+    return Armed.QUIET
 }
 
 // Whether another processor's timer is set for a time no later than
@@ -522,11 +728,11 @@ fn covered(deadline: usize, now: usize) -> bool {
 }
 
 // After the halt: the deadline is this processor's no more (it looks now,
-// and arms again when it halts again), and where `arm` set the timer
-// (`armed`) the first processor's is off again, another's back to its
-// slices.
-pub fn disarm(armed: bool) -> void {
-    if armed {
+// and arms again when it halts again), and where `arm` set or stopped
+// the timer (`armed`) the first processor's is off again, another's back
+// to its slices.
+pub fn disarm(armed: usize) -> void {
+    if armed != Armed.NOT {
         if current != 0 {
             put(LVT_TIMER, TIMER_PERIODIC | @intCast(u32, layout.Vector.LAPIC_TIMER))
             put(TIMER_INITIAL, @intCast(u32, found.timerTicks))
@@ -537,9 +743,20 @@ pub fn disarm(armed: bool) -> void {
         // or while it waited for the kernel) is still to be taken: it is
         // no time slice's end (staleTick).
         const vector = layout.Vector.LAPIC_TIMER
-        if get(IRR + (vector / 32) * 0x10) & (@intCast(u32, 1) << @intCast(u5, vector % 32)) != 0 { stale.at(current).* = true }
+        if armed == Armed.ONCE && get(IRR + (vector / 32) * 0x10) & (@intCast(u32, 1) << @intCast(u5, vector % 32)) != 0 { stale.at(current).* = true }
     }
     if waker == current + 1 { waker = 0 }
+}
+
+// Processor `id`'s time slice ended while nothing waits to run (trap.mlx,
+// without the kernel's lock): its local APIC told the interrupt is over,
+// and a fire left over from a deadline's timer taken (it was this one or
+// came before: either way no slice's end is owed). Counted
+// (counters.quietTick).
+pub fn tickAlone(id: usize) -> void {
+    stale.at(id).* = false
+    counters.quietTick()
+    endOfInterrupt()
 }
 
 // Whether this processor's timer interrupt, taken now, is one left over
@@ -550,15 +767,15 @@ pub fn staleTick() -> bool {
     return was
 }
 
-// This processor goes on with a process while a wait's `deadline` (0:
-// none) is less than a time slice away and no processor's timer is set
-// for it (this one's was, or the wait is new): an idle one is woken, which
-// sets its own on its way back to the halt.
+// This processor goes on with a process while a wait has a `deadline`
+// (0: none) and no processor's timer is set for it (this one's was, or
+// the wait is new): an idle one is woken, which sets its own on its way
+// back to the halt.
 pub fn cover(deadline: usize) -> void {
     if deadline == 0 || !found.usable || found.timerTicks == 0 { return }
     if waker == current + 1 { waker = 0 }
     const now = clock.system().monotonic()
-    if covered(deadline, now) || deadline >= now + SLICE { return }
+    if covered(deadline, now) { return }
     const other = idleProcessor()
     if other.0 { wake(other.1) }
 }
@@ -591,35 +808,125 @@ pub fn localApic() -> (bool, usize) {
     return -> (true, id)
 }
 
-// Processor `k`'s block and TSS: a trap stack of its own, its share of
-// the arena, its number; false when memory is out.
-fn prepare(k: usize) -> bool {
-    const stack = memory.allFrames().allocateContiguous(STACK_PAGES)
+// The first processor's arena (from the region's start: the boot runs in
+// it before `start`), another's as `start` made it.
+fn arenaBase(k: usize) -> usize {
+    if k == 0 { return layout.Memory.KERNEL_VIRTUAL + layout.Memory.ARENA }
+    return arenas.at(k).*
+}
+
+// Processor `k`'s (1 to `others`) trap stack, block and TSS (a page above
+// the stack) and arena: its share of the region when it is among the
+// first `inRegion`, else of the frames' memory. False when memory is out.
+fn prepare(k: usize, others: usize, inRegion: usize) -> bool {
+    const stack = memory.allFrames().allocateContiguous(STACK_PAGES + 1)
     if stack == 0 { return false }
+    const share = layout.Memory.arenaShare(others)
+    var arena: usize = 0
+    if k <= inRegion {
+        arena = layout.Memory.virtual(layout.Memory.arenaOf(k, others))
+    } else {
+        const frames = memory.allFrames().allocateContiguous(share / memory.Page.SIZE)
+        if frames == 0 {
+            giveBack(stack, STACK_PAGES + 1)
+            return false
+        }
+        arena = layout.Memory.virtual(frames)
+    }
     const top = layout.Memory.virtual(stack + STACK_PAGES * memory.Page.SIZE)
-    const block = Bytes.pointer(layout.Blob.perCpuOf(k))
+    const block = Bytes.pointer(top)
     Bytes.write64(block, layout.PerCpu.TRAP_STACK, top)
     Bytes.write64(block, layout.PerCpu.USER_RSP, 0)
-    Bytes.write64(block, layout.PerCpu.ARENA_BASE, layout.Memory.KERNEL_VIRTUAL + layout.Memory.arenaOf(k))
-    Bytes.write64(block, layout.PerCpu.ARENA_END, layout.Memory.KERNEL_VIRTUAL + layout.Memory.arenaOf(k + 1))
+    Bytes.write64(block, layout.PerCpu.ARENA_BASE, arena)
+    Bytes.write64(block, layout.PerCpu.ARENA_END, arena + share)
     Bytes.write64(block, layout.PerCpu.INDEX, k)
+    // Its TSS: rsp0, the trap stack (interrupts from user mode); no I/O
+    // map.
+    Bytes.write64(block, layout.PerCpu.TSS_AT + 4, top)
+    Bytes.write16(block, layout.PerCpu.TSS_AT + 102, 104)
+    blocks.at(k).* = top
+    arenas.at(k).* = arena
     // Its arena's bump-pointer word (the arena's first, as _start sets
     // the first processor's).
     resetArena(k)
-    // Its TSS: rsp0, the trap stack (interrupts from user mode).
-    Bytes.write64(Bytes.pointer(layout.Blob.tssOf(k)), 4, top)
     return true
 }
 
-// The processors found, the others started (INIT, two startup IPIs),
-// waited for up to a second; the first MAX_CPUS - 1 of them come into
-// the kernel (brix_ap) once the first processor lets go of it.
-pub fn start() -> void {
-    idle.fill(false)
+// `count` frames from `first` on, taken in one piece, free again.
+fn giveBack(first: usize, count: usize) -> void {
+    var k: usize = 0
+    while k < count {
+        memory.allFrames().free(first + k * memory.Page.SIZE)
+        k += 1
+    }
+}
+
+// What `prepare` took for processor `k`, given back (it is not started).
+fn release(k: usize, others: usize, inRegion: usize) -> void {
+    giveBack(blocks.at(k).* - layout.Memory.KERNEL_VIRTUAL - STACK_PAGES * memory.Page.SIZE, STACK_PAGES + 1)
+    if k > inRegion { giveBack(arenas.at(k).* - layout.Memory.KERNEL_VIRTUAL, layout.Memory.arenaShare(others) / memory.Page.SIZE) }
+    blocks.at(k).* = 0
+    arenas.at(k).* = 0
+}
+
+// The GDT of the processors that run the kernel (`count`, the first among
+// them): the blob's segments and the first processor's TSS, then a TSS
+// descriptor for each other one (selector Selector.TSS + 16 * its
+// number), in pages of its own; the blob's GDTR64, which the others load
+// on their way in, points at it (the first processor keeps the blob's,
+// which it loaded). False when memory is out.
+fn makeGdt(count: usize) -> bool {
+    const bytes = layout.Selector.TSS + 16 * count
+    const table = memory.allFrames().allocateContiguous((bytes + memory.Page.SIZE - 1) / memory.Page.SIZE)
+    if table == 0 { return false }
+    const gdt = Bytes.pointer(layout.Memory.virtual(table))
+    Bytes.copy(gdt, Bytes.pointer(layout.Blob.virtual(layout.Blob.GDT)), layout.Selector.TSS + 16)
+    var k: usize = 1
+    while k < count {
+        const tss = blocks.at(k).* + layout.PerCpu.TSS_AT
+        const low = 103 | ((tss & 0xffff) << 16) | (((tss >> 16) & 0xff) << 32) | (0x89 << 40) | (((tss >> 24) & 0xff) << 56)
+        Bytes.write64(gdt, layout.Selector.TSS + 16 * k, low)
+        Bytes.write64(gdt, layout.Selector.TSS + 16 * k + 8, tss >> 32)
+        k += 1
+    }
+    const gdtr = Bytes.pointer(layout.Blob.virtual(layout.Blob.GDTR64))
+    Bytes.write16(gdtr, 0, bytes - 1)
+    Bytes.write64(gdtr, 2, layout.Memory.virtual(table))
+    return true
+}
+
+// The trampoline's words (layout.Ap) in the kernel's view.
+fn trampoline32(offset: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, layout.Memory.virtual(layout.Ap.START + offset)) } }
+
+fn trampoline64(offset: usize) -> *usize { return unsafe { @ptrFromInt(*usize, layout.Memory.virtual(layout.Ap.START + offset)) } }
+
+// The processors found, the others started (INIT, two startup IPIs) and
+// waited for; they come into the kernel (brix_ap) once the first
+// processor lets go of it. As many as the MADT lists to start, fewer
+// where /system/settings/processors says so or memory is short: what
+// the others take of the frames' memory (each one's trap stack and
+// block, `tableEach` bytes of the process table, which the scheduler
+// makes afterwards, and the arenas the region does not hold) is half of
+// what is free at most (layout.Memory.othersFor).
+pub fn start(tableEach: usize) -> void {
+    idle.clear()
+    woken.clear()
+    waking = 0
     halted.fill(false)
     stale.fill(false)
+    var each: usize = 0
+    while each < MAX_CPUS {
+        userClock.at(each).*.since = 0
+        userClock.at(each).*.cycles = 0
+        each += 1
+    }
     waits = Waits.{ .total = 0, .idle = 0, .longest = 0, .longestFor = 0, .now = 0, .nowFor = 0, .before = 0, .beforeFor = 0, .began = cpu.Cpu.timestamp() }
     apic.fill(0)
+    blocks.fill(0)
+    arenas.fill(0)
+    blocks.at(0).* = layout.Blob.firstPerCpu()
+    arenas.at(0).* = arenaBase(0)
+    found.listed.clear()
     found.count = 1
     found.started = 0
     found.running = 1
@@ -640,43 +947,38 @@ pub fn start() -> void {
         return
     }
     // How the local APICs are reached decides which processors can be
-    // (below), so it is looked at first.
+    // (an id of 255 or more in x2APIC mode only), so it is looked at
+    // first.
     const answering = ready()
-    // The MADT's entries (a type, a length): a processor's local APIC
-    // (type 0: an 8-bit id) or its x2APIC (type 9: a 32-bit id), each
-    // enabled. An id of 255 or more is reached in x2APIC mode only: when
-    // the firmware left the other, such a processor is counted and left.
     const table = Bytes.pointer(madt)
-    const madtLength = Bytes.read32(table, 4)
-    found.count = 0
-    var beyond: usize = 0
-    var at: usize = 44
-    while at + 2 <= madtLength {
-        const kind = table[at]
-        const size = @intCast(usize, table[at + 1])
-        if size < 2 || at + size > madtLength { break }
-        if kind == 0 && size >= 8 && Bytes.read32(table, at + 4) & 1 != 0 {
-            list(@intCast(usize, table[at + 3]))
-        } else if kind == 9 && size >= 16 && Bytes.read32(table, at + 8) & 1 != 0 {
-            const id = Bytes.read32(table, at + 4)
-            if id < 255 || found.x2 { list(id) } else { beyond += 1 }
-        }
-        at += size
+    // (Which of the processors that are off may still come: by the
+    // tables' version, the FADT's, and whether a hypervisor runs this:
+    // CPUID leaf 1, ECX bit 31.)
+    const fadt = acpi.table(root, "FACP", 0)
+    const off = processors_module.Off.of(Bytes.pointer(fadt), if fadt == 0 { 0 } else { acpi.lengthOf(fadt) }, (cpu.Cpu.identify(1, 0) >> 32) & 0x80000000 != 0)
+    processors_module.read(table, found.x2, off, &found.listed)
+    // Processors whose ids need x2APIC mode while the firmware left the
+    // local APICs in the other (as Linux does then): this one's put into
+    // it where the processor has it (the others take the mode as they
+    // come in: adopt), and the table read again.
+    if found.listed.beyond != 0 && !found.x2 && answering && hasX2() {
+        const apicBase = cpu.Msr.read(cpu.Msr.APIC_BASE)
+        cpu.Msr.write(cpu.Msr.APIC_BASE, apicBase | APIC_ON | APIC_X2)
+        found.x2 = true
+        console.out.write("brixOS: smp: the local APICs put into x2APIC mode (processors of ids from 255 on)\n")
+        processors_module.read(table, true, off, &found.listed)
     }
-    if beyond != 0 {
-        out.write("brixOS: ")
-        out.decimal(beyond)
-        out.write(" processors are reached by x2APIC only (left alone)\n")
-    }
+    sayListed()
+    found.count = found.listed.count
     if found.count < 2 {
         if found.count == 0 { found.count = 1 }
         return
     }
     const limit = allowed()
     if limit < 2 {
-        out.write("brixOS: ")
+        out.write("brixOS: smp: ")
         out.decimal(found.count)
-        out.write(" processors; /system/settings/processors lets one run\n")
+        out.write(" processors listed, 1 running (/system/settings/processors lets one run)\n")
         return
     }
     // The local APICs on, where the kernel looks for them (in memory, or
@@ -701,36 +1003,183 @@ pub fn start() -> void {
         out.write("brixOS: the local APIC's timer does not count (one processor runs)\n")
         return
     }
-    // The blocks of those that will run the kernel.
-    var k: usize = 1
-    while k < found.count && k < limit {
-        if !prepare(k) { return }
-        k += 1
-    }
-    // The trampoline where the startup IPI's vector names it.
-    Bytes.copy(physical(layout.Ap.START), physical(layout.Memory.BLOB + layout.Blob.AP), layout.Ap.SIZE)
-    const counter = unsafe { @ptrFromInt(*u32, layout.Memory.virtual(layout.Ap.START + layout.Ap.STARTED)) }
-    counter.* = 0
+    // The others: every listed one but this one, as many as the settings
+    // let run.
     const own = ownId()
     apic.at(0).* = own
-    k = 0
-    var others: usize = 0
-    while k < found.count && others < limit - 1 {
-        const apic = found.apicIds[k]
-        if apic != own {
-            others += 1
-            // INIT, then the startup IPI twice (vector: the page).
-            send(apic, 0x4500)
-            wait(10000000)
-            send(apic, 0x4600 | @intCast(u32, layout.Ap.START >> 12))
-            wait(200000)
-            send(apic, 0x4600 | @intCast(u32, layout.Ap.START >> 12))
+    var wanted = if found.listed.has(own) { found.count - 1 } else { found.count }
+    if wanted > limit - 1 { wanted = limit - 1 }
+    // Their trap stacks, blocks, TSSs and arenas, and the GDT; as many as
+    // memory holds beside the programs.
+    const others = layout.Memory.othersFor(wanted, (STACK_PAGES + 1) * memory.Page.SIZE + tableEach, memory.allFrames().freeBytes())
+    const inRegion = layout.Memory.arenasInRegion(others)
+    var made: usize = 0
+    while made < others && prepare(made + 1, others, inRegion) { made += 1 }
+    if made < wanted {
+        out.write("brixOS: smp: memory for ")
+        out.decimal(made)
+        out.write(" more processors only\n")
+    }
+    if made == 0 || !makeGdt(made + 1) {
+        while made > 0 {
+            release(made, others, inRegion)
+            made -= 1
+        }
+        out.write("brixOS: smp: ")
+        out.decimal(found.count)
+        out.write(" processors listed, 1 running (no memory for the others)\n")
+        return
+    }
+    // The trampoline where the startup IPI's vector names it: its code,
+    // the count (0, open), how many may come, and each one's block.
+    Bytes.copy(physical(layout.Ap.START), physical(layout.Memory.BLOB + layout.Blob.AP), layout.Ap.SIZE)
+    trampoline32(layout.Ap.ROOM).* = @intCast(u32, made)
+    var k: usize = 1
+    while k <= made {
+        trampoline64(layout.Ap.BLOCKS + 8 * k).* = blocks.at(k).*
+        trampoline32(layout.Ap.IDS + 4 * k).* = @intCast(u32, NO_ID)
+        k += 1
+    }
+    const counter = trampoline32(layout.Ap.STARTED)
+    @atomicStore(u32, counter, 0, seq_cst)
+    // INIT to each of them, then (after the 10 ms the processors take to
+    // be ready) the startup IPI twice (vector: the page).
+    sendEach(own, made, 0x4500)
+    wait(10000000)
+    sendEach(own, made, 0x4600 | @intCast(u32, layout.Ap.START >> 12))
+    wait(200000)
+    sendEach(own, made, 0x4600 | @intCast(u32, layout.Ap.START >> 12))
+    // Each one has START_WAIT from its startup IPIs to reach long mode
+    // (they were sent together: the last one's time is everyone's); then
+    // the count is closed, and one that comes later halts where it is.
+    const until = clock.system().monotonic() + START_WAIT
+    while @intCast(usize, @atomicLoad(u32, counter, acquire)) < made && clock.system().monotonic() < until { cpu.Cpu.relax() }
+    const closed = @intCast(usize, @atomicRmw(u32, counter, or, @intCast(u32, layout.Ap.CLOSED), seq_cst)) & ~layout.Ap.CLOSED
+    found.started = if closed < made { closed } else { made }
+    found.running = 1 + found.started
+    // Each counted one's id. It writes it right after it counted itself,
+    // and nothing stops a processor that is counted: only one held up
+    // just there (by a hypervisor that runs more processors than it has,
+    // by the firmware) is late with it, and is waited for as long as for
+    // the count. One that still has not said it runs all the same: it
+    // says its id when it comes into the kernel (`joined`) and is sent
+    // nothing until then (NO_ID).
+    const idsUntil = clock.system().monotonic() + START_WAIT
+    k = 1
+    while k <= found.started {
+        while @atomicLoad(u32, trampoline32(layout.Ap.IDS + 4 * k), acquire) == @intCast(u32, NO_ID) && clock.system().monotonic() < idsUntil { cpu.Cpu.relax() }
+        apic.at(k).* = @intCast(usize, @atomicLoad(u32, trampoline32(layout.Ap.IDS + 4 * k), acquire))
+        k += 1
+    }
+    out.write("brixOS: smp: ")
+    out.decimal(found.count)
+    out.write(" processors listed, ")
+    out.decimal(found.running)
+    out.write(" running\n")
+    sayMissing(own, made)
+}
+
+// A command to the first `count` listed processors that are not this one
+// (`own`: its local APIC id).
+fn sendEach(own: usize, count: usize, command: u32) -> void {
+    var sent: usize = 0
+    var k: usize = 0
+    while k < found.listed.count && sent < count {
+        const id = @intCast(usize, found.listed.ids[k])
+        if id != own {
+            send(id, command)
+            sent += 1
         }
         k += 1
     }
-    const until = clock.system().monotonic() + 1000000000
-    while @intCast(usize, counter.*) < others && clock.system().monotonic() < until {}
-    found.started = @intCast(usize, counter.*)
+}
+
+// Whether processor `id` (its local APIC id) reached long mode (said its
+// id in the trampoline).
+fn came(id: usize) -> bool {
+    var k: usize = 1
+    while k <= found.started {
+        if apic.at(k).* == id { return true }
+        k += 1
+    }
+    return false
+}
+
+// The processors that were started and did not come up, by their local
+// APIC ids (MISSING_SAID of them, then how many more). Where a counted
+// one has not said its id (it runs, `start`), which of the ids not heard
+// from are its and which a missing processor's is not known: how many of
+// each, no ids.
+fn sayMissing(own: usize, count: usize) -> void {
+    const out = console.out
+    var unsaid: usize = 0
+    var k: usize = 1
+    while k <= found.started {
+        if apic.at(k).* == NO_ID { unsaid += 1 }
+        k += 1
+    }
+    if unsaid != 0 {
+        out.write("brixOS: smp: ")
+        out.decimal(unsaid)
+        out.write(" of the running processors have not said their local APIC ids yet\n")
+    }
+    var sent: usize = 0
+    var missing: usize = 0
+    k = 0
+    while k < found.listed.count && sent < count {
+        const id = @intCast(usize, found.listed.ids[k])
+        if id != own {
+            sent += 1
+            if !came(id) {
+                if unsaid == 0 && missing < MISSING_SAID {
+                    out.write("brixOS: smp: the processor of local APIC id ")
+                    out.decimal(id)
+                    out.write(" did not come up (left)\n")
+                }
+                missing += 1
+            }
+        }
+        k += 1
+    }
+    if unsaid != 0 {
+        if missing > unsaid {
+            out.write("brixOS: smp: ")
+            out.decimal(missing - unsaid)
+            out.write(" processors did not come up (left)\n")
+        }
+    } else if missing > MISSING_SAID {
+        out.write("brixOS: smp: and ")
+        out.decimal(missing - MISSING_SAID)
+        out.write(" more did not come up\n")
+    }
+}
+
+// What the MADT lists besides the processors to start: those off (and of
+// them the ones the firmware may bring on while the system runs: brixOS
+// does not, as Linux leaves them possible), those reached in x2APIC mode
+// only, those past the most the kernel runs.
+fn sayListed() -> void {
+    const out = console.out
+    const listed = &found.listed
+    if listed.*.disabled != 0 {
+        out.write("brixOS: smp: ")
+        out.decimal(listed.*.disabled)
+        out.write(" more listed as off (not started; ")
+        out.decimal(listed.*.capable)
+        out.write(" of them the firmware may bring on later)\n")
+    }
+    if listed.*.beyond != 0 {
+        out.write("brixOS: smp: ")
+        out.decimal(listed.*.beyond)
+        out.write(" processors are reached by x2APIC only (left alone)\n")
+    }
+    if listed.*.over != 0 {
+        out.write("brixOS: smp: ")
+        out.decimal(listed.*.over)
+        out.write(" processors past the ")
+        out.decimal(MAX_CPUS)
+        out.write(" the kernel runs (left alone)\n")
+    }
 }
 
 // Processor `k`'s arena emptied: its bump-pointer word (the arena's
@@ -738,7 +1187,7 @@ pub fn start() -> void {
 // its callers (brix_ap entering user mode), whose allocations would
 // stay.
 pub fn resetArena(k: usize) -> void {
-    const base = layout.Memory.KERNEL_VIRTUAL + layout.Memory.arenaOf(k)
+    const base = arenaBase(k)
     Bytes.write64(Bytes.pointer(base), 0, base + 8)
 }
 
@@ -747,11 +1196,11 @@ pub fn resetArena(k: usize) -> void {
 // where it stands, and back to there (what was made since is let go).
 // The idle loop never leaves the kernel, so it releases each round's.
 pub fn arenaMark() -> usize {
-    return Bytes.read64(Bytes.pointer(layout.Memory.KERNEL_VIRTUAL + layout.Memory.arenaOf(currentCpu())), 0)
+    return Bytes.read64(Bytes.pointer(arenaBase(currentCpu())), 0)
 }
 
 pub fn arenaRelease(mark: usize) -> void {
-    Bytes.write64(Bytes.pointer(layout.Memory.KERNEL_VIRTUAL + layout.Memory.arenaOf(currentCpu())), 0, mark)
+    Bytes.write64(Bytes.pointer(arenaBase(currentCpu())), 0, mark)
 }
 
 // Processor `id` runs the kernel from now on (its first entry).
@@ -761,26 +1210,38 @@ pub fn joined(id: usize) -> void {
     apic.at(id).* = ownId()
 }
 
-// Processor `id` idles from now on (`resting`), or no more.
-pub fn rest(id: usize, resting: bool) -> void { idle.at(id).* = resting }
-
-// An idle processor other than this one: whether there is one, and
-// which.
-pub fn idleProcessor() -> (bool, usize) {
-    var k: usize = 0
-    while k < found.running {
-        if k != current && idle.at(k).* { return -> (true, k) }
-        k += 1
+// Processor `id` idles from now on (`resting`), or no more: one that was
+// woken has looked for work (`waking` counts one fewer).
+pub fn rest(id: usize, resting: bool) -> void {
+    if resting {
+        idle.set(id)
+        return
     }
-    return -> (false, 0)
+    idle.unset(id)
+    if woken.has(id) {
+        woken.unset(id)
+        waking -= 1
+    }
 }
 
+// An idle processor other than this one: whether there is one, and
+// which (the lowest; a word of the set at a time).
+pub fn idleProcessor() -> (bool, usize) { return idle.firstBut(current) }
+
+// How many processors were woken and have not looked for work yet: a
+// process that can run has one of them coming already.
+pub fn wakingCount() -> usize { return waking }
+
 // Processor `id` woken (an IPI to its local APIC; it looks for a
-// process to run). It counts as awake from now on: one wake-up at a
-// time.
+// process to run). It counts as awake from now on, and as coming for a
+// process until it has looked (`rest`).
 pub fn wake(id: usize) -> void {
     if !found.usable { return }
-    idle.at(id).* = false
+    idle.unset(id)
+    if !woken.has(id) {
+        woken.set(id)
+        waking += 1
+    }
     send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.WAKE))
 }
 
@@ -810,7 +1271,7 @@ pub fn stopOthers() -> usize {
     if found.usable {
         var k: usize = 0
         while k < found.running {
-            if k != current { send(apic.at(k).*, 0x4000 | @intCast(u32, layout.Vector.STOP)) }
+            if k != current && apic.at(k).* != NO_ID { send(apic.at(k).*, 0x4000 | @intCast(u32, layout.Vector.STOP)) }
             k += 1
         }
     }
@@ -878,7 +1339,7 @@ pub fn holdOthers() -> usize {
     if found.usable {
         var k: usize = 0
         while k < found.running {
-            if k != current { send(apic.at(k).*, 0x4000 | @intCast(u32, layout.Vector.HOLD)) }
+            if k != current && apic.at(k).* != NO_ID { send(apic.at(k).*, 0x4000 | @intCast(u32, layout.Vector.HOLD)) }
             k += 1
         }
     }

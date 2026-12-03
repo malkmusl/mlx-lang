@@ -26,19 +26,63 @@ layout and copy on write:
         -drive file=mlx-out/bin/brix/disk.img,format=raw,if=virtio
     tools/check_brix.sh        # the same, typed at, checked
 
-With `-smp N`, the kernel finds the processors in ACPI's MADT and starts
-the others through the local APIC (INIT and startup IPIs naming the
-trampoline's page, image/ap.mlx, kernel/smp.mlx): they reach long mode on
-the boot page tables, take a number each (the trampoline's counter), go
-on in the blob's code64 (the kernel's GDT and IDT, a TSS and a block of
-their own, layout.PerCpu, as the kernel's GS base: trap stack, arena,
-number) and come into the kernel at brix_ap ("brixOS: 4 processors, 3
-more started", "brixOS: processor 1 runs"; tools/check_brix_smp.sh). Up
-to Memory.MAX_CPUS (8) run the kernel; more stay halted. Each
-processor's arena (mlx4's aggregate arena, 4 MiB of the kernel's 32) is
-loaded into r14 and r15 at each entry to the kernel; an idle processor,
-which stays in the kernel, releases each round of its loop's
-(Scheduler.switchTo: smp.arenaMark, arenaRelease).
+With `-smp N`, the kernel finds the processors in ACPI's MADT
+(kernel/processors.mlx reads its local APIC and x2APIC entries) and
+starts every one the firmware lists as on, however many: a 64-core
+machine runs 64, a board with two large processors up to
+Memory.MAX_CPUS (256; x2APIC ids beyond 255 too, the local APICs put
+into x2APIC mode where the firmware left them in the other). Processors
+listed as off are not started; they are counted, each once, and of them
+those the firmware may bring on later by the rule Linux has (tables of
+ACPI 6.3 or later, by the FADT's version: the ones marked "online
+capable"; older tables: every one under a hypervisor, none on a machine
+itself, where "off" means unusable). /system/settings/processors (a
+number) lets fewer run, and so does a machine with little memory for its
+processors: what the others take of the frames' memory (their trap
+stacks, their arenas past the region, their entries of the process
+table) is half of what is free at most, the rest is the programs' (128
+processors on 144 MiB: 57 run, "smp: memory for 56 more processors
+only"). What each one
+needs is made at boot for the processors found (kernel/smp.mlx): a trap
+stack of 64 pages with a page above it for its block (layout.PerCpu:
+trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
+descriptor in a GDT the kernel makes for all of them (the blob's GDTR64
+points at it), and its share of the aggregate arena (mlx4's r14 and
+r15, the kernel's 32 MiB at 80 MiB: the first processor keeps the first
+4 MiB the boot runs in, the others divide the rest, 4 MiB each up to
+eight, 512 KiB at least, those past what the region holds at that from
+the frames: at 256 processors 56 shares in the region and 199 of the
+frames; a system call takes a few KiB of it). The others are started at
+once (INIT to each, then two startup IPIs naming the trampoline's page,
+image/ap.mlx): they reach long mode on the boot page tables, say their
+local APIC id and take a number each (the trampoline's counter, which
+the kernel closes after a second: one that never answers holds up
+nothing, is said in the log, and one that comes later halts there; one
+that was counted and is held up before it says its id is waited for as
+long again, runs all the same, and is sent no interrupt until it has
+said it in the kernel), go
+on in the blob's code64 with their block's address (the kernel's GDT
+and IDT, their TSS, their block) and come into the kernel at brix_ap
+("brixOS: smp: 4 processors listed, 4 running", "brixOS: processor 1
+runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
+16 and 65, each one busy, and its short boots: processors listed as off
+and a system told to run two, processors without CPUID's leaf 0xB, 128
+processors on 144 MiB). With 64: 63 trap stacks and blocks (16 MiB),
+seven arenas of the frames (3.5 MiB) and a process table of 142
+(Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
+most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
+for). An idle
+processor, which stays in the kernel, releases each round of its loop's
+arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
+the count from system_info (std.os.processorCount; `nproc`, and `nproc
+--all` the processors listed; the kernel's Linux layer answers
+sched_getaffinity with the same processors, mlxlibc's own answer for a C
+program is still one: Next), and system_info has each
+processor's time running programs after its record (sysinfo:
+"processors listed: 64; 0 more the firmware may bring on", "processors
+that ran programs: 64 of 64"). std.build runs as many jobs as there are
+processors, 48 at most on brixOS (a job is one of the runner's 64
+handles).
 
 The kernel runs on one processor at a time: every entry (brix_trap,
 brix_ap) takes the kernel lock (smp.mlx; an interrupt while the kernel
@@ -54,8 +98,29 @@ the clock at boot); the PIC's interrupts (the serial line, the disks)
 reach the first one only, so another processor polls a disk request.
 On the way out of the kernel a processor that leaves a process runnable
 (ready, or a blocked one whose wait is over) while another idles wakes
-that one with an IPI (Vector.WAKE); an idle processor also looks again
-at its timer's tick. A process ending or the shell restarting on one
+that one with an IPI (Vector.WAKE), one for each such process beyond
+those a processor was woken for already (smp.waking: 63 idle ones are
+not woken one after the other for one process); which idle is a set of
+256 bits (processors.Mask), looked through a word at a time. An idle
+processor other than the first stops its timer (it is woken by the IPI),
+but for one: the next wait's deadline, however far, is one idle
+processor's to wake for, its timer set to fire once then (a second away
+at most: it looks and sets it again); when that one is given work,
+another idle one is woken to take the deadline over. A wait so ends at
+its deadline also while the first processor runs a program (which looks
+at the waits at its slice's end only). A time
+slice's end on a processor while no process waits for one (smp's hint,
+worked out after every slice's end and after every entry while it says
+nothing waits, where more than one processor runs) is taken without the
+kernel's lock: the process goes on,
+and 63 busy processors do not queue for the kernel a hundred times a
+second each; a processor that waits for the lock for such a tick leaves
+the queue when the hint turns. The hint says "something" also while a
+running process has an event or a signal to take (as the way back from
+the kernel gives them: a fault sent to a program with std.crash's
+report waits in the program's own queue), so its processor's next tick
+gives it. While a processor idles, a slice's end
+does not take a waiting process from it (no musical chairs). A process ending or the shell restarting on one
 processor leaves the processes running on others alone (they end as
 usual).
 
@@ -218,12 +283,99 @@ in the kernel and delay nobody). Nothing is measured where the kernel is
 free when asked for; tools/check_brix_smp.sh runs `sysinfo` on four
 processors.
 
+After each running processor's time (in room for the most there can
+be, 256) come the kernel's counters (projects/brix/kernel/counters.mlx),
+its own work in cycles of the time-stamp counter: the cycles the
+processors spent in user mode, each stretch from a return there to the
+next entry of the kernel (the counter is read as an entry comes in and
+as the kernel is let go on the way back: two reads an entry); how long
+the kernel lock was held and how many times, by what the hold was for
+(the entry that took the kernel: a system call, a program's fault, an
+interrupt; the idle loop; the start), an entry inside a hold (a page the
+kernel writes for a call, an interrupt in a driver's wait) counted as
+the hold's and apart; the scheduler's passes over the process table, of
+each kind, and the entries they looked at, those of the lookups a pass
+makes for a blocked process (`canGo`'s `find`, `child`, `changed`,
+`hasChild`, `groupLives`) counted as the pass's; the other processors' time
+slices that ended taking the kernel, and those that ended without it. A
+program that asks for 273 words or fewer (the record and that room: all
+one asked for before there were counters) is answered as before them,
+17 and the processors' times, so that it takes no counter for a time.
+`sysinfo` prints them a line each, here on two processors after
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l`:
+
+    user mode: 11496163338 cycles (5.484 s)
+    kernel held by system calls: 12909692650 cycles, 299826 times
+    kernel held by faults: 109408156 cycles, 526 times
+    kernel held by interrupts: 238665580 cycles, 2007 times
+    kernel held by the idle loop: 128716004 cycles, 1221 times
+    kernel held by the start: 321804546 cycles, 2 times
+    kernel entries inside a hold: 7
+    pass scan: 2395 times, 42625 entries
+    pass runnableBeyond: 1483 times, 18622 entries
+    pass nearestDeadline: 2395 times, 43110 entries
+    pass anyToTell: 1222 times, 21996 entries
+    pass noteQuiet: 301858 times, 5433247 entries
+    slice ends taking the kernel: 6
+    slice ends without the kernel: 885
+
+tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
+workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
+the counter counts the guest's instructions, at one processor and at
+four. The workload starts with the boot (an init oneshot service), and
+nothing answers in the host's time (`-nodefaults`, no disk, `-seed`,
+`-rtc clock=vm`), so a run is the same, figure for figure, whatever the
+host's load. Where the workload falls among the ticks does move the
+figures, and any change of the kernel moves that, so a check is five
+runs at five phases (the workload started after 0 to 4 x 1013 lines of
+`seq`), and their median is held against the median
+tools/brix_passes.expected recorded (`--record`, with the QEMU it was
+recorded under), 1% above: the entries a pass of each kind reads, the
+cycles of a hold for a system call, a fault, an interrupt and an idle
+take, the slice ends that take the kernel, and the user cycles of one
+`floats` (950274668 at one processor, 42 more at one phase, 0.2% both
+ways). Each pass and lookup reads the process table at one place, in
+its loop, and counts the rounds its loop ran; the script holds that
+with the code graph (`mlx-codemap refs` of the table) before it runs.
+At four processors, while a processor idles, every kernel entry ends
+with two passes over the table (`runnableBeyond`, to give the idle one
+work, and `noteQuiet`): they are most of a call's hold there (a
+`clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes), so the holds of a
+system call and a fault, the entries of those two passes and their
+passes a kernel entry are held there too. QEMU also runs the four on
+one thread and one instruction clock, so a processor's hold or user
+stretch counts what the others ran meanwhile when they run (4,000
+calls held the kernel 7,601 cycles a call alone and 9,441 beside a
+child that spins, 1,840 more; 2,078 and 2,081 at one processor): the
+interrupts' and idle takes' cycles, the user cycles and the other
+passes' entries follow where the ticks fall there and are said. Every
+counter counts modulo 2^64 (the user cycles, a sum over the
+processors, come round after about 278 days of 256 processors busy at
+3 GHz); a figure is a difference of two readings of one run.
+
+tools/check_single_thread_speed.sh reads the user cycles the same way at
+one processor, with `sysinfo` before and after each of its workloads:
+tests/threads/single_speed.mlx as a whole and operation by operation,
+mlx4 building a compiler of fixed sources (those of the commit the
+numbers were recorded at, unpacked into the tmpfs, as
+tools/check_brix_selfhost.sh has it; a build of the tree's own sources,
+which grow with every step, is made too and not counted) and `nebula
+--script`. There the
+workload starts with the boot (the image's init runs it as a oneshot
+service on the serial console), QEMU's clock jumps to the next timer
+where the processor idles (`-icount shift=0,sleep=off`), and the
+processor's random numbers, the date and the devices are fixed (`-seed`,
+`-rtc clock=vm`, `-nodefaults`): nothing comes in the host's time, and
+two runs count the same, figure for figure.
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
 brix -j 2` in brixOS runs two jobs where they fit and one where they do
 not. tools/check_brix.sh runs the native test program's system_info
-line; tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
+lines (the words for a buffer of the record, of the record and the
+processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
 
 ## Copy on write
@@ -2983,6 +3135,27 @@ starts umbra again) and finds neither password in a log.
    APIC's timer, IPIs); ext2 written too.
 3. std.posix as the facade for what programs still ask the Linux layer
    (stat, fcntl, signals of their own), once the native ground holds.
+4. The processors, open after their start: mlxlibc's sched_getaffinity
+   (compiler/libc/sys_calls.brixos.mlx: sysconf, get_nprocs) still says
+   one processor, where the kernel's Linux layer and system_info say
+   them all; it waits for mlxlibc's threads (a C program that sizes a
+   pool of threads by it has none to make yet). What the scheduler
+   saves is asserted by no check (an idle processor's timer stopped, a
+   slice's end without the kernel's lock, one wake-up for each runnable
+   process: the checks see the results, the waits and the shares, not
+   the savings; that needs counts of them in system_info). The way out
+   of the kernel looks through the process table twice where a
+   processor idles and the hint says nothing waits (kickIdle's pass and
+   the hint's): one pass would do.
+5. Events and the processes' making: a process branched off (or forked)
+   while its maker has an event or a signal to take, and has not taken
+   it yet, starts with nothing pending and is not in what the group was
+   sent: Ctrl-C to a job that is still making its processes can leave
+   one running (seen with `smp-spin 64 0` interrupted at once; Linux
+   makes the fork again after the signal). flux's kill sends an abort
+   or a fault's signal as the user event (its number is lost on the
+   way: `kill -ABRT` does not make a program write its crash report;
+   the Linux layer's kill and event_send's fault do).
 
 ## The plan from the start
 

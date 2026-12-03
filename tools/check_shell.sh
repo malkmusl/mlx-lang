@@ -16,6 +16,10 @@
 #
 #   tools/check_shell.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -251,7 +255,7 @@ chmod +x "$work/script.sh"
 set +e
 "$work/script.sh" a > "$work/mlx.out" 2>&1
 set -e
-head -1 "$work/mlx.out" | grep -q '^other a$' || fail "the script by shebang" "$work/mlx.out"
+head -1 "$work/mlx.out" | to_end grep -q '^other a$' || fail "the script by shebang" "$work/mlx.out"
 printf 'echo from stdin\necho "$1"\n' | timeout 10 "$sh" -s argone > "$work/mlx.out" 2>&1
 [[ "$(cat "$work/mlx.out")" == $'from stdin\nargone' ]] || fail "a script from stdin with -s" "$work/mlx.out"
 printf 'echo plain stdin\n' | timeout 10 "$sh" > "$work/mlx.out" 2>&1

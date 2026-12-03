@@ -25,6 +25,10 @@
 #
 #   tools/check_brix_shape.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 fonts=/usr/share/fonts/truetype/dejavu
@@ -189,7 +193,7 @@ output() { sed 's/\x1b\[K//g' "$serial" | tr '\r' '\n'; }
 # (The firmware takes its time where the processor is emulated.)
 wait_for() {
     local tries=0
-    while ! output | grep -aq -- "$1"; do
+    while ! output | to_end grep -aq -- "$1"; do
         (( tries++ < 2400 )) || fail "no \"$1\" on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
@@ -200,14 +204,14 @@ wait_for() {
 # the whole wait.
 said_by() {
     wait_for "$2"
-    output | grep -aq -- "$1" || fail "no \"$1\" on the serial line"
+    output | to_end grep -aq -- "$1" || fail "no \"$1\" on the serial line"
 }
 for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor ]] && break; sleep 0.1; done
 
 # The kernel: the nearest mode the firmware has, and the screen's shape
 # from the mode the image names (OVMF's display says no mode of its own).
 wait_for '^brixOS: display [0-9]*x[0-9]* '
-mode=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | head -1)
+mode=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | to_end head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | to_end head -1)
 [[ $mode == 1920x1080 ]] || fail "the image that names 3840x1080 came up in $mode, not in the nearest the firmware has (1920x1080)"
 said_by '^brixOS: the picture is shown on a screen of the shape 3840:1080 (the mode the image names); /devices/framebuffer says so to the programs that draw for it$' "^impulse: brixOS's init\$"
 echo "ok   the loader sets the nearest mode the firmware has ($mode) and the kernel takes the screen's shape from the mode the image names (3840:1080)"
@@ -221,7 +225,8 @@ echo "ok   ignition draws its picture 3840 wide for the screen's shape and bring
 # program is the display's (1920 across), not the wider one it drew.
 wait_for 'ignition: told to quit, the picture stays$'
 wait_for 'ignition: 1920x1080, [0-9]* frames in '
-output | grep -aq 'ignition: the picture could not be left' && fail "ignition could not leave its picture for the next program"
+output > "$work/now"
+grep -aq 'ignition: the picture could not be left' "$work/now" && fail "ignition could not leave its picture for the next program"
 wait_for '^root@brix:[^#]*# '
 # (It says what its frames cost before it writes the picture: asked for
 # until it is there whole.)
@@ -275,7 +280,7 @@ echo "ok   on the screen the letters lie half as wide for their height ($squeeze
 # MONITOR_HEIGHT, layout.mlx; the image is found in the application by
 # its Multiboot header).
 exec 3>&-
-field() { sed -n "s/^ *pub const $1: usize = \(0x[0-9A-Fa-f]*\)\$/\1/p" projects/brix/layout.mlx | head -1; }
+field() { sed -n "s/^ *pub const $1: usize = \(0x[0-9A-Fa-f]*\)\$/\1/p" projects/brix/layout.mlx | to_end head -1; }
 # An image (what follows `$3` goes into it) started on a monitor that says
 # 3840x1080: it comes up in the mode `$1`, set as the kernel's line `$2`
 # says, and the kernel has the screen's shape from the monitor. Its files
@@ -306,11 +311,11 @@ PY
         -bios "$firmware" -drive "format=raw,file=fat:rw:$work/$name" < /dev/null > "$serial" 2>&1 &
     qemu_pid=$!
     wait_for '^brixOS: display [0-9]*x[0-9]* '
-    mode=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | head -1)
+    mode=$(output | grep -a '^brixOS: display [0-9]*x[0-9]* ' | to_end head -1 | grep -ao '[0-9][0-9]*x[0-9][0-9]*' | to_end head -1)
     [[ $mode == "$wanted" ]] || fail "on a monitor that says 3840x1080 the image came up in $mode, not in $wanted"
     # (The firmware's modes are said after the shape.)
     said_by "^brixOS: the loader set this mode, $by; " "^brixOS: the firmware's modes:"
-    output | grep -aq "^brixOS: the picture is shown on a screen of the shape 3840:1080 (the monitor's own mode); /devices/framebuffer says so to the programs that draw for it\$" || fail "the kernel does not take the screen's shape from the monitor's own mode (3840:1080, the picture $mode)"
+    output | to_end grep -aq "^brixOS: the picture is shown on a screen of the shape 3840:1080 (the monitor's own mode); /devices/framebuffer says so to the programs that draw for it\$" || fail "the kernel does not take the screen's shape from the monitor's own mode (3840:1080, the picture $mode)"
 }
 # An image that names no mode: the loader looks for the monitor's and
 # takes the nearest the firmware has.

@@ -23,6 +23,10 @@
 #     (--no-build: the program as it is; -j: the build's jobs, 2 by
 #     default; --keep: the paintings, kept in DIR)
 set -uo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -56,7 +60,7 @@ program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 
 # The fonts: Ahem as a test font; Liberation for the families a page
 # does not use but the settings name.
-serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | head -1)
+serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | to_end head -1)
 [[ -n "$serif" ]] || fail "no Liberation fonts (LiberationSerif-Regular.ttf) in /usr/share/fonts"
 cat > "$work/fonts.conf" << EOF2
 <?xml version="1.0"?>

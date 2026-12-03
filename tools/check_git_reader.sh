@@ -30,6 +30,10 @@
 #
 #   tools/check_git_reader.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -163,7 +167,7 @@ build_line() {
     else
         build=$(git -C "$directory" rev-list --count HEAD)
     fi
-    echo "build $directory $path $(git -C "$directory" show "HEAD:$path" | head -1) $build $(git -C "$directory" rev-parse HEAD)"
+    echo "build $directory $path $(git -C "$directory" show "HEAD:$path" | to_end head -1) $build $(git -C "$directory" rev-parse HEAD)"
 }
 versioned=$work/versioned
 git init -q -b main "$versioned"
@@ -179,7 +183,7 @@ for n in 5 6; do change "$versioned" "$n"; commit "$versioned" "0.1 $n"; done
     build_line "$versioned" project/VERSION
 } > "$work/checks"
 run_checks
-[[ $(tail -2 "$work/checks" | head -1 | cut -d' ' -f4,5) == "0.1 6" ]] || fail "the first build line is not 0.1, build 6"
+[[ $(tail -2 "$work/checks" | to_end head -1 | cut -d' ' -f4,5) == "0.1 6" ]] || fail "the first build line is not 0.1, build 6"
 git -C "$versioned" checkout -q -b side
 echo 0.2 > "$versioned/VERSION"
 change "$versioned" 7; commit "$versioned" "side: VERSION 0.2"

@@ -5,7 +5,9 @@
 # the kernel (brix_ap), each with a trap stack, TSS and block of its own
 # and its local APIC timer, and run processes beside the first one (the
 # kernel itself on one processor at a time, by its lock): a pipeline's
-# programs, background jobs, a shell restart while others run.
+# programs, background jobs, a shell restart while others run; sysinfo
+# says how many processors ran programs. (tools/check_brix_smp_many.sh:
+# 8, 16 and 65 processors, each one busy, and the scheduler's cases.)
 #
 #   tools/check_brix_smp.sh [compiler]
 set -euo pipefail
@@ -16,8 +18,16 @@ if ! command -v qemu-system-x86_64 > /dev/null; then
     exit 0
 fi
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-fail() { echo "FAIL $1" >&2; cat -v "$work/serial.txt" | tail -n 40 >&2 || true; exit 1; }
+qemu_pid=
+cleanup() {
+    exec 3>&- 2> /dev/null || true
+    [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+fail() { echo "FAIL $1" >&2; output | cat -v | tail -n 40 >&2 || true; exit 1; }
+# The serial output with the line editor's redraws taken out.
+output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 mkdir -p "$work/bin"
 "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
@@ -28,17 +38,46 @@ done
 "$compiler" --quiet --target=x86_64-brixos projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "sysinfo=$work/sysinfo" "$work/bin/"
 echo "ok   the kernel and the image (with the trampoline) build"
-{
-    sleep 5
-    printf 'seq 1 100000 | wc -l; echo done\r'
-    sleep 3
-    printf 'ls / | wc -l; seq 1 50000 | cat | cat | wc -l; (seq 1 20000 | wc -l) & (seq 1 30000 | wc -l) & wait; echo waited\r'
-    sleep 5
-    printf 'sysinfo\r'
-    sleep 2
-} | timeout 32 qemu-system-x86_64 -m 256M -smp 4 -cpu max -display none -serial stdio \
-    -kernel "$work/brix.img" 2>&1 | tr -d '\r' > "$work/serial.txt" || true
-grep -aq '^brixOS: 4 processors, 3 more started$' "$work/serial.txt" || fail "the other processors did not start"
+# Typed at through a FIFO, each line once the one before has answered
+# (not after a fixed time: multi-threaded TCG on a busy host runs the
+# lines at any speed, and a kernel that does more an entry takes longer).
+mkfifo "$work/input"
+: > "$work/serial.txt"
+qemu-system-x86_64 -m 256M -smp 4 -cpu max -display none -monitor none -no-reboot -serial stdio \
+    -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+qemu_pid=$!
+exec 3> "$work/input"
+# Waits (up to $3 s, 120 by default) until the output has $2 lines
+# matching $1.
+wait_for() {
+    local tries=0 want=${2:-1} most=$(( ${3:-120} * 10 ))
+    while (( $(output | grep -ac -- "$1" || true) < want )); do
+        (( tries++ < most )) || fail "no \"$1\" (x$want) on the serial line"
+        kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
+        sleep 0.1
+    done
+}
+prompts=0
+# Types $1 and Enter at the next prompt.
+type_line() {
+    prompts=$((prompts + 1))
+    wait_for '^root@brix:[^#]*# $' "$prompts" 300
+    printf '%s\r' "$1" >&3
+}
+type_line 'seq 1 100000 | wc -l; echo done'
+wait_for '^done$'
+type_line 'ls / | wc -l; seq 1 50000 | cat | cat | wc -l; (seq 1 20000 | wc -l) & (seq 1 30000 | wc -l) & wait; echo waited'
+wait_for '^waited$'
+type_line 'sysinfo'
+# (sysinfo's last line written: the prompt after it.)
+wait_for '^root@brix:[^#]*# $' 4 120
+exec 3>&-
+kill "$qemu_pid" 2> /dev/null || true
+wait "$qemu_pid" 2> /dev/null || true
+qemu_pid=
+output > "$work/serial.text"
+mv "$work/serial.text" "$work/serial.txt"
+grep -aq '^brixOS: smp: 4 processors listed, 4 running$' "$work/serial.txt" || fail "the other processors did not start"
 for cpu in 1 2 3; do
     grep -aq "^brixOS: processor $cpu runs$" "$work/serial.txt" || fail "processor $cpu does not run the kernel"
 done
@@ -55,4 +94,9 @@ grep -aq '^processors: 4$' "$work/serial.txt" || fail "sysinfo does not say 4 pr
 grep -aEq '^waits for the kernel: [0-9]+\.[0-9]{3} ms in all; the longest [0-9]+\.[0-9]{3} ms \(behind [^)]*\); in the last 10 to 20 s [0-9]+\.[0-9]{3} ms \(behind [^)]*\)$' "$work/serial.txt" || fail "sysinfo does not say the waits for the kernel and their holders"
 grep -aEq "^idle processors' waits for the kernel: [0-9]+\.[0-9]{3} ms\$" "$work/serial.txt" || fail "sysinfo does not say the idle processors' waits"
 echo "ok   sysinfo says how long processors waited for the kernel, and behind what"
+# Where the programs ran (system_info's words after the record's): every
+# processor's time, two of them at least ran some (the pipelines above).
+grep -aEq '^processors that ran programs: [2-4] of 4; the least [0-9]+\.[0-9]{3} s, the most [0-9]+\.[0-9]{3} s$' "$work/serial.txt" || fail "sysinfo does not say where the programs ran"
+grep -aEq '^processor times: 0:[0-9.]+ s 1:[0-9.]+ s 2:[0-9.]+ s 3:[0-9.]+ s$' "$work/serial.txt" || fail "sysinfo does not say each processor's time"
+echo "ok   sysinfo says each processor's time running programs"
 echo PASS

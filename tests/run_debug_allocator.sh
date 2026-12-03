@@ -13,6 +13,10 @@
 #
 #   tests/run_debug_allocator.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -47,7 +51,7 @@ else
 fi
 expect() {
     local file=$1 text=$2 what=$3
-    if grep -qF -- "$text" "$file"; then echo "ok   $what"; else fail "$what: no '$text' in"; sed 's/^/     /' "$file" | head -20; fi
+    if grep -qF -- "$text" "$file"; then echo "ok   $what"; else fail "$what: no '$text' in"; sed 's/^/     /' "$file" | to_end head -20; fi
 }
 expect "$work/debug.err" "double free: 64 bytes at" "a double free is said"
 expect "$work/debug.err" "first freed at tests/314_debug_allocator_runtime.mlx:26:freeTwice" "with where it was freed first, named"
@@ -76,8 +80,8 @@ fi
 
 # The memory as the runtime wrote it (at the mark and the report): the
 # totals, the places with their functions, the blocks, the mappings.
-snapshot=$(ls "$XDG_RUNTIME_DIR"/mlx/memory/program-*.memory 2>/dev/null | head -1)
-if [[ -n "$snapshot" ]] && head -1 "$snapshot" | grep -q "^memory	program	[0-9]*	[0-9]*	11	6	5	24576	24576	28672	[0-9]*	[0-9]*$"; then
+snapshot=$(ls "$XDG_RUNTIME_DIR"/mlx/memory/program-*.memory 2>/dev/null | to_end head -1)
+if [[ -n "$snapshot" ]] && head -1 "$snapshot" | to_end grep -q "^memory	program	[0-9]*	[0-9]*	11	6	5	24576	24576	28672	[0-9]*	[0-9]*$"; then
     echo "ok   the runtime writes the memory: allocations, frees, blocks, bytes, pages, peak"
     grep -q "^tiny	[0-9]*	[0-9]*	[0-9]*	[0-9]*$" "$snapshot" && echo "ok   and how full the tiny pages are" || fail "no tiny line in the snapshot"
 else

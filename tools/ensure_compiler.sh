@@ -21,6 +21,10 @@
 #
 #   compiler=$(tools/ensure_compiler.sh)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -53,7 +57,8 @@ leaves_brixos_by_process_exit() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && tr '\0' '\n' < "$probe/probe" | grep -qx 'getpid' && ! tr '\0' '\n' < "$probe/probe" | grep -qx 'exit'; then
+        && tr '\0' '\n' < "$probe/probe" > "$probe/words" \
+        && grep -qx 'getpid' "$probe/words" && ! grep -qx 'exit' "$probe/words"; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -69,7 +74,7 @@ maps_brixos_arena_natively() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | grep -q 'b810400000'; then
+        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | to_end grep -q 'b810400000'; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -927,7 +932,7 @@ runs_build() {
 # Whether $1 says its version (mlx4 --version: "mlx4 MAJOR.MINOR.BUILD",
 # from mlx-out/version.mlx).
 says_its_version() {
-    "$1" --version 2> /dev/null | grep -q '^mlx4 [0-9]'
+    "$1" --version 2> /dev/null | to_end grep -q '^mlx4 [0-9]'
 }
 
 # Whether $1's inliner keeps an inlined function's names its own: a
@@ -1137,6 +1142,100 @@ keeps_zero_data_out_of_files() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 gives an array whose length names a constant declared inside
+# the function that many elements (tests/529_array_length_local_constant_runtime.mlx
+# exits 13) and refuses a length that is not known at compile time
+# (tests/support/array_lengths_invalid/variable.mlx, MLX-E5001). Earlier
+# compilers knew such a constant only while they checked the function:
+# where the code was generated the array had no type, its binding was one
+# word, and what was written through its address went over the frame; a
+# local that hides a module's constant was read as that constant.
+resolves_local_constant_lengths() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/529_array_length_local_constant_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/variable.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q "MLX-E5001: the length of an array must be a compile-time-known integer" <<< "$output"
+}
+
+# Whether $1 works out compile-time values where it generates the code as
+# the program has them (tests/530_comptime_values_runtime.mlx exits 13:
+# integers at their type's width, a defer's and a generic signature's own
+# scope, structs of generic bodies, generic methods called on a value) and
+# refuses one that is wrong (tests/support/array_lengths_invalid/
+# typed_constant.mlx: a u8 constant of 300, MLX-E4001). Earlier compilers
+# decided `~N == 254` for a u8 N the other way, wrapped overflows to 0 and
+# could crash on a shift count of 64.
+works_out_typed_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/530_comptime_values_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/typed_constant.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)' <<< "$output"
+}
+
+# tests/531 runs (a defer's block as a scope, every operator, enums of
+# 2^63 and up, integers wider than 64 bits, types written with builtins)
+# and a literal of 2^64 or more is refused. Earlier compilers took such a
+# literal modulo 2^64 and the operators of 531 as no value.
+works_out_exact_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/531_comptime_values_exact_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/literal_range.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: this integer is larger than the compiler holds' <<< "$output"
+}
+
+# Whether $1 decides every condition known at compile time where the code
+# is generated (tests/532_comptime_pruning_runtime.mlx exits 13: a match
+# over a known subject, an `if` over a function's constant, `&&` and `||`
+# a known left side decides, a loop never entered; a plain function's
+# branch not selected reaches no @compileError). Earlier compilers
+# generated what such a condition removes and refused it there.
+prunes_known_conditions() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/532_comptime_pruning_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
+# Whether programs $1 builds give a global of a type wider than 64 bits
+# its value at its width (tests/534_wide_global_initializers_runtime.mlx
+# exits 13: a negative one, one outside what the compiler holds at compile
+# time computed when the program starts). Earlier compilers kept the low
+# word or refused the initializer (MLX-E9001).
+initializes_wide_globals() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/534_wide_global_initializers_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1214,6 +1313,11 @@ probes=(
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
+    "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
+    "works_out_typed_values|compile-time values at their type's width where the code is generated, a wrong one refused (MLX-E4001)"
+    "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
+    "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
+    "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
@@ -1314,7 +1418,7 @@ if [[ ! -x $canonical ]]; then
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
-        echo "rebuilding $canonical from the current compiler sources: it lacks $(paste -sd '|' <<< "$missing" | sed 's/|/, /g')" >&2
+        echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
             seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }

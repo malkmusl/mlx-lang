@@ -2,11 +2,22 @@
 # brixOS building brixOS: `mlx build` (std.build's runner, compiled and
 # run by mlx4 in brixOS) builds the brix group there, the kernel, the
 # tools, the coreutils and the boot image among them, from the part of the
-# repository the group needs (build.mlx, compiler/selfhost, the assembler,
-# std, projects/brix and the programs in the image; WebKit's steps are
-# left out without its tree), fetched as a gzip tar archive made by our
-# tar on the host. The boot image built in brixOS is byte for byte the
-# one the host builds from the same files. QEMU without KVM: minutes.
+# repository the group needs (build.mlx and the modules it imports,
+# compiler/selfhost, the assembler, std, projects/brix and the programs
+# in the image; WebKit's steps are left out without its tree, the
+# conformance suite's without its sources), fetched as a gzip tar archive
+# made by our tar on the host. The boot image built in brixOS is byte for
+# byte the one the host builds from the same files. QEMU without KVM:
+# minutes.
+#
+# What the boot image takes from the system that builds it, its fonts and
+# its keymaps (build.mlx: brixFont, brixKeymapEntry), the check gives the
+# system from the host's build: the host's fonts, and the keymaps the
+# host's build compiled from the host's XKB data. brixOS has no XKB data,
+# so brix-keymap and the keymap steps do not run there (118 steps against
+# the host's 128 today): the keymaps in the image built in brixOS are the
+# host's, copied, and that they are the same is not something brixOS
+# built.
 #
 #   tools/check_brix_build.sh [compiler]
 set -euo pipefail
@@ -46,28 +57,27 @@ mkdir -p "$work/bin" "$work/www"
 for program in cat wc ls sha256sum; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
-# (The font mlx-console draws with, so that brixOS builds the image the
-# host builds, with the font in it.)
-font=()
-for name in DejaVuSansMono.ttf DejaVuSans.ttf; do
-    if [[ -f /usr/share/fonts/truetype/dejavu/$name ]]; then font+=("fonts/$name=/usr/share/fonts/truetype/dejavu/$name"); fi
-done
-# (The keymap too, when the host has the XKB data: brixOS's build takes
-# the system's own, /system/settings/keyboard/us.xkb, where the host's
-# takes the one it compiles.)
-if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
-    "$compiler" --quiet projects/brix/tools/keymap/main.mlx -o "$work/brix-keymap"
-    "$work/brix-keymap" us "$work/us.xkb"
-    font+=("settings/keyboard/us.xkb=$work/us.xkb")
-fi
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "wget=$work/wget" "tar=$work/tar" "brixfs=$work/brixfs" "mlx4=$work/mlx4" "${font[@]}" "$work/bin/"
-echo "ok   the kernel, wget, tar, brixfs, mlx4 for brixOS and a boot image build"
+echo "ok   the kernel, wget, tar, brixfs and mlx4 for brixOS build"
 
 # What the brix group needs of the repository, as an archive (our tar),
 # and the same files built on the host for comparison.
-parts=(build.mlx VERSION mlx-out/version.mlx compiler/selfhost compiler/cc/asm.mlx compiler/cc/base.mlx std/src std/bootstrap
-    projects/brix projects/shell projects/coreutils projects/wget projects/ping projects/tar projects/console projects/init projects/desktop/splash projects/desktop/shared projects/desktop/compositor projects/desktop/terminal projects/desktop/launcher projects/desktop/dock projects/desktop/topbar projects/desktop/ipc projects/desktop/login projects/desktop/greeter projects/desktop/lock projects/desktop/files projects/desktop/settings projects/filemanager-shared projects/desktop/apps tools/build-number)
-for list in projects/webkit/*.mlx; do parts+=("$list"); done
+parts=(VERSION mlx-out/version.mlx compiler/selfhost compiler/cc/asm.mlx compiler/cc/base.mlx std/src std/bootstrap
+    projects/brix projects/shell projects/coreutils projects/wget projects/ping projects/tar projects/console projects/init projects/desktop/splash projects/desktop/shared projects/desktop/compositor projects/desktop/terminal projects/desktop/launcher projects/desktop/dock projects/desktop/topbar projects/desktop/ipc projects/desktop/login projects/desktop/greeter projects/desktop/lock projects/desktop/files projects/desktop/settings projects/filemanager-shared projects/desktop/apps tools/build-number/main.mlx)
+# build.mlx and the modules it imports by path, and those these import
+# (WebKit's and the conformance suite's build files, the build number's
+# module): build.mlx compiles with all of them or not at all, also where
+# their steps are left out. They are read from the files themselves, so
+# that a module build.mlx comes to import is in the archive, and nothing
+# beside them of the directories they lie in.
+modules=(build.mlx)
+for (( i = 0; i < ${#modules[@]}; i++ )); do
+    while IFS= read -r path; do
+        path=$(realpath -m --relative-to=. "$(dirname "${modules[i]}")/$path")
+        [[ -f $path ]] || fail "${modules[i]} imports $path, which is not there"
+        [[ " ${modules[*]} " == *" $path "* ]] || modules+=("$path")
+    done < <(sed -n 's/.*@import("\(\.\.\{0,1\}\/[^"]*\)").*/\1/p' "${modules[i]}")
+done
+parts+=("${modules[@]}")
 # The task manager, the text editor, the painting program and Observatory
 # (with the code map and the language server's checks it is built of),
 # mlxlibc for brixOS (its own files, not the C API shims' directories)
@@ -86,6 +96,25 @@ kernel_sum=$(sha256sum "$work/host/mlx-out/bin/brix/kernel" | cut -d' ' -f1)
 steps=$(grep -o '[0-9]* built' "$work/host-build.txt" | tail -n 1)
 "$work/brixfs-host" create "$work/disk0.img" 512 > /dev/null
 echo "ok   the archive ($members members, $size bytes) builds the brix group on the host ($steps); a 512 MiB brixfs disk"
+
+# The system that builds: a boot image with the programs above and with
+# what the host's build of the image took from the host itself. brixOS's
+# build takes the same from the system it runs on (build.mlx: brixFont,
+# brixKeymapEntry), so the system has them: the font mlx-console draws
+# with, and every keymap the host's build compiled from its XKB data (us
+# and the layouts beside it; none where the host has no XKB data).
+system=()
+for name in DejaVuSansMono.ttf DejaVuSans.ttf; do
+    if [[ -f /usr/share/fonts/truetype/dejavu/$name ]]; then system+=("fonts/$name=/usr/share/fonts/truetype/dejavu/$name"); fi
+done
+keymaps=0
+for keymap in "$work"/host/mlx-out/bin/brix/keymap/*.xkb; do
+    [[ -f $keymap ]] || continue
+    system+=("settings/keyboard/${keymap##*/}=$keymap")
+    keymaps=$((keymaps + 1))
+done
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "wget=$work/wget" "tar=$work/tar" "brixfs=$work/brixfs" "mlx4=$work/mlx4" "${system[@]}" "$work/bin/"
+echo "ok   a boot image to build in: those programs, and the font and the $keymaps keymaps the host's build took from the host"
 
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 (cd "$work/www" && python3 -m http.server --bind 127.0.0.1 "$port" > "$work/server.txt" 2>&1) &
@@ -134,9 +163,12 @@ wait_for '^build 0$' 1 36000
 wait_for "^mlx build: WebKit's steps are left out" 0 || true
 grep -q "WebKit's steps are left out" <(output) || fail "the build in brixOS did not say WebKit is left out"
 built=$(output | grep -o 'mlx build: [0-9]* built[^)]*)' | tail -n 1)
-type_line 'sha256sum mlx-out/bin/brix/kernel mlx-out/bin/brix/brix.img'
-wait_for "^$kernel_sum "
-wait_for "^$image_sum "
+type_line 'sha256sum mlx-out/bin/brix/kernel mlx-out/bin/brix/brix.img; echo summed'
+wait_for '^summed$'
+their_kernel=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/kernel$|\1|p' | tail -n 1)
+their_image=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/brix.img$|\1|p' | tail -n 1)
+[[ $their_kernel == "$kernel_sum" ]] || fail "the kernel brixOS builds is not the host's (sha256 ${their_kernel:-none} there, $kernel_sum here)"
+[[ $their_image == "$image_sum" ]] || fail "the boot image brixOS builds is not the host's, with the same kernel in it (sha256 ${their_image:-none} there, $image_sum here): what the image takes from the system it is built on (build.mlx: the fonts, the keymaps) is not what the host's build took from the host"
 type_line 'sync; echo synced'
 wait_for '^synced$'
 echo "ok   mlx build runs in brixOS ($built): the kernel and the boot image it makes are byte for byte the host's"
