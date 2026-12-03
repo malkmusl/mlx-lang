@@ -1711,6 +1711,78 @@ needs only step 2, and can be built beside steps 4 and 5.
   the environment for `MLX_LEAK_CHECK` (a longer environment hides it;
   as before). The splash's bands start threads without
   `noteThreadStarted`.
+- **The review's first round, settled** (on `threads/a346`; each
+  reproduced first with 274bf6c9d's std, in a copy, and run again here):
+  - *A thread that fills its own arena and fails* got no report at all
+    (exit 132, no line, nothing in crashes.log): the report's buffers
+    were locals whose address is taken, which the compiler places in
+    the arena, full by then. `failedWhileNaming`'s line, `crash_os.mlx`'s
+    mincore byte and `crash_os.brixos.mlx`'s region are the module's own
+    now (behind the gate). `crash_full_arena_thread` (a thread on an
+    arena of its own, filled to 200 KiB before its end, then a failed
+    check): one whole report that says the arena is full and names the
+    thread's frames, one line in crashes.log, 132.
+  - *std.turns when a thread locates first.* The frame `begin` compares
+    with was the frame of whichever thread located the arena first, so a
+    clone child that located first made the main thread's turns release
+    nothing and its own release. `locatedFrame` is set by the main
+    thread alone now (on Linux the thread whose id is the process's; one
+    `gettid` and one `getpid` a process, when it first locates), and
+    std.leaks reads it (`turns.mainFrame()`; its own `mainFrame` is
+    gone). `thread_turns_raw child-first` exits 13 (31 at 274bf6c9d).
+  - *framesOn from two threads* (std.gpu's open calls it): one of two
+    threads answered false with `MLX_FRAMES=1` (254 of 300 runs at
+    274bf6c9d). `framesState` is a state word now (3: being looked at),
+    taken from 0 by compare-exchange; the path and the mapping are
+    written before its release store; a thread that finds 3 yields. The
+    four setup globals move to "made safe" (RT 5.2: 73 and 13, not 69
+    and 17). `diagnostics_threads`: both answer true, 5 runs.
+  - *The GPU record outside gpuLock.* `gpuDevice`, `gpuHeap` and
+    `gpuType` wrote the record without the lock its readers take; a
+    reader saw a name of two devices (3 of 3 at 274bf6c9d). They take
+    `gpuLock` now; `diagnostics_threads gpu`: every read whole.
+  - *host.brixos's handles.* `handleFor` wrote a handle asked for with a
+    late plain store, over a newer one another thread had written, and
+    only five calls asked again, once. Now the write is a
+    compare-exchange from the entry read, and a call on a descriptor's
+    handle that answers invalid_handle is made again while the
+    descriptor has another handle each time, at every call that takes
+    one (30 sites through `renewed` and `renewedPair`; copyRange's and
+    readable's own loops). The first call stays the site's own, and
+    open's and close's failures are handled apart from them
+    (`openFailed`, `closeFailed`), so a call that works takes no
+    instruction more (RT 8.1): a first
+    version that made every call through one helper took 92.99 user
+    cycles more a pass of (S)'s `file` (an open, a read, a close); this
+    one takes 9.00 fewer than recorded, close no longer passing a
+    success through `asErrno`. brixOS has no second thread before step
+    7, so this is shown in the reviewer's host model (the table's logic
+    with a thread that replaces the descriptor twice a round), three
+    runs each: as at 274bf6c9d, 100 to 470 seeks and 17,886 to 23,473
+    writes of an open descriptor failed; with the compare-exchange
+    alone the seeks held and 20,431 to 20,911 writes still failed; with
+    both, none of either. RT 5.2's row said a lock word; 3.6 #18 decided
+    none, and the row says so now.
+  - *The gate's wake.* `describeReturn` woke the gate's word (a futex
+    call) at every release: 6 calls more than at f1f49e04d under
+    `MLX_LEAK_CHECK=1` in a single-threaded program. A sleeper sets
+    `GATE_WAITING` now and a release wakes only then (`takeGate`,
+    `releaseGate`): no futex call in that run; four threads naming 3,000
+    addresses each meet at the gate and all end. Its `gettid` a call
+    stays until step 8 gives a thread its id without one.
+  - *mlxlibc's sigaction* registers upcall handlers from any pthread on
+    brixOS (RT 5.2's `upcalls.mlx` row): stated there; step 10 takes a
+    lock word for it.
+  - *Android.* The text of the two packages' `libmain.so` (`./mlx
+    build android`, aarch64), which (I) does not list and (S) does not
+    measure, grew with step 6 by 7,784 bytes each: polaris 1,574,884 to
+    1,582,668, vulkan 1,423,036 to 1,430,820 (f1f49e04d's std against
+    274bf6c9d's, each built by f1f49e04d's compiler and by this one,
+    which give the same bytes). The reviewer's bisection puts 6,144 of
+    it in `general_purpose_allocator.mlx`'s Keep code (not run again:
+    the base's file does not build with this std). With this round's
+    std: 1,582,156 and 1,430,308, 7,272 more than at f1f49e04d and 512
+    fewer than at 274bf6c9d.
 
 #### Steps 3, 4 and 6 on one branch (`threads/a346`)
 
@@ -2070,7 +2142,11 @@ brixOS runs over the closure's os modules
   today.
 - `compiler/libc/sys_calls.brixos.mlx`: futex to
   `memory_wait`/`memory_wake`; `gettid` mlxlibc's own; `exit` against
-  `exit_group`.
+  `exit_group`. `sigaction` takes a lock word of its own around its
+  handler table and its `upcalls.handle`/`release` calls: it registers
+  upcall handlers from whichever pthread calls it, which RT 5.2's rule
+  for `upcalls.mlx` (the main thread registers them; E7008) cannot see
+  (step 6's review).
 - **What arrives later, and what C code gets until then.** A requeue
   is a wake of all, and a `PTHREAD_PRIO_INHERIT` mutex is a plain
   mutex, until K3 (step 18). `sched_getaffinity` answers every running

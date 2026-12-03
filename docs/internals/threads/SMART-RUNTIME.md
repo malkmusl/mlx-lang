@@ -2284,12 +2284,15 @@ every task body that allocates.
 
 So step S1 decides for each of the 86, and the table says which:
 
-- **made safe and wrapped (69):** the global is made safe under threads
+- **made safe and wrapped (73; 69 in the first count, before the frame
+  timeline's setup was found reachable from two threads, step 6's
+  review):** the global is made safe under threads
   (the column says how, in today's syntax), and its accesses go inside
   `unsafe { }`, R5's exception for the closure, a function at a time (the
   compiler carries the unsafe ranges into the LIR at block granularity
   from L1, SMART-LANG 8). A task or a Safe Thread may reach it.
-- **left unwrapped (17):** the global belongs to one thread, and nothing
+- **left unwrapped (13; 17 in the first count):** the global belongs to
+  one thread, and nothing
   is done to it. A thread entry that reaches it is refused (E7008; for
   `std.turns` E7015 first). Wrapping these would turn a refusal into a
   race.
@@ -2307,13 +2310,14 @@ S1's edits keep the names tables T2 and T3 list (IF 4: `fillWord`, `used`,
 | `general_purpose_allocator.mlx` (the heap's lock) | none (the lock word is in the heap) | — | its own lock, waiting through `pages.sleepOn`/`wakeOne` (native words on brixOS) instead of Linux's futex called directly (`:100-115`, a busy spin on brixOS today); the large path outside it (3.5) |
 | `tinypage_allocator.mlx` | `region` (8) | wrapped | set once by compare-exchange; its header's lock word already waits through `pages.sleepOn` |
 | `page_allocator.mlx`, `debug_allocator.mlx` | `watchAlloc`, `watchFree`, `pageWatcher` (16) | wrapped | kept as words: written with a release store by `watch`/`unwatch` (std.leaks' start), read with an acquire load at every block |
-| `leaks.mlx` | 14 globals (97) | wrapped | only with `MLX_LEAK_CHECK=1`: its recording under one lock word of its own, the snapshot writer one at a time |
-| `crash.mlx`, `crash_os.brixos.mlx` | 40 globals (131) | wrapped | the report's state under the existing `reportingThread` gate (`crash.mlx:159,285`), whose id becomes the native id (`threadId()` answers 1 on brixOS today, `crash_os.brixos.mlx:38`); `arenaBase`/`arenaRoom` and the context per thread, from the block through the hook (3.2); the symbol caches under the gate |
-| `host.brixos.mlx` | `remembered`, `cookies`, `primed`, `infoScratch`, `selfUser` (22) | wrapped | the descriptor tables under a lock word of the module's own; `primed` a state word with a compare-exchange; `infoScratch` a local |
-| `turns.mlx` | `located`, `releasedTurns`, `residency` (10) | **left** | nothing: the module is the main thread's (IF 4, T4). E7015 keeps every thread entry out of it; threads and tasks use `std.thread.Turns` (2.6) |
-| `diagnostics.mlx` | `gpuMemory` | wrapped | set once by compare-exchange; the record behind it under its own lock (`gpuLock`, `diagnostics.mlx:453-471`), which already waits through `pages.sleepOn` |
-| `diagnostics.mlx` | the 9 frame-timeline globals (62 sites with `gpuMemory`'s) | **left** | nothing: the timeline belongs to the thread that draws. A task or a Safe Thread that reaches `diagnostics`' frame functions is E7008; a renderer on a Safe Thread waits for a timeline a thread (not planned) |
-| `upcalls.mlx` | `handlers`, `handled`, `queued`, `installed`, `takenRecords` (15) | **left** | nothing: handlers are registered by the main thread, and the rest is used inside the upcall, which the kernel runs one at a time per process and which is no thread entry (SMART-LANG O3). A thread entry that registers a handler is E7008 |
+| `leaks.mlx` | 14 globals (97) | wrapped | only with `MLX_LEAK_CHECK=1`: its recording under one lock word of its own (`writing`, step 6), the snapshot writer one at a time; `mainFrame` is gone (step 6's review): the main thread's frame is `turns.mainFrame()` |
+| `crash.mlx`, `crash_os.mlx`, `crash_os.brixos.mlx` | 40 globals (131); 43 as built | wrapped | the report's state under the existing `reportingThread` gate (`crash.mlx`, `takeGate`; a thread that sleeps on it sets `GATE_WAITING`, and a release wakes only then), whose id becomes the native id (`threadId()` answers 1 on brixOS today, `crash_os.brixos.mlx`); `arenaBase`/`arenaRoom` and the context per thread, from the block through the hook (3.2); the symbol caches under the gate. Added as built: `reportArena`, and the buffers a report needs when the arena is full (`failureLine`, `crash_os.mlx`'s `residency`, `crash_os.brixos.mlx`'s `region`: a local whose address is taken is placed in the arena), all behind the gate |
+| `host.brixos.mlx` | `remembered`, `cookies`, `primed`, `infoScratch`, `selfUser` (22) | wrapped | no lock (SMART-THREADS 3.6 #18, which replaced the lock word first planned here): a handle is one `u32` read and written whole, one asked for is written by compare-exchange from the entry it replaces, and a call on a descriptor's handle that answers invalid_handle is made again while the descriptor has another handle each time (`renewed`; the first call is the site's own, so a call that works takes no instruction more, 8.1); `primed` a state word with a compare-exchange; `infoScratch` a local |
+| `turns.mlx` | `located`, `releasedTurns`, `residency` (10); `locatedFrame` as built | **left** | nothing: the module is the main thread's (IF 4, T4). E7015 keeps every thread entry out of it; threads and tasks use `std.thread.Turns` (2.6). As built (step 6) a thread that reaches `begin` gets a Turns that releases nothing; `locatedFrame` is written by the main thread alone (on Linux the thread whose id is the process's) and read by the others with an acquire load (`mainFrame`) |
+| `diagnostics.mlx` | `gpuMemory` | wrapped | set once by compare-exchange; the record behind it under its own lock (`gpuLock`), which already waits through `pages.sleepOn`: its writers (`gpuDevice`, `gpuHeap`, `gpuType`, the blocks) and its readers take it |
+| `diagnostics.mlx` | the frame timeline's setup: `framesState`, `framesMemory`, `framesPath`, `framesPathLength` | wrapped | any thread that opens a GPU context asks `framesOn` (std.gpu's open): `framesState` a state word (0, 1 on, 2 off, 3 being looked at), taken from 0 by compare-exchange; the others written before its release store of 1, and a thread that finds 3 yields until it is 1 or 2 |
+| `diagnostics.mlx` | the frame timeline's 5 others (`frameCount`, `frameStarted`, `frameFirst`, `framesWritten`, `framesStartup`; 62 sites with `gpuMemory`'s and the setup's) | **left** | nothing: the timeline belongs to the thread that draws. A task or a Safe Thread that reaches `diagnostics`' frame functions is E7008; a renderer on a Safe Thread waits for a timeline a thread (not planned) |
+| `upcalls.mlx` | `handlers`, `handled`, `queued`, `installed`, `takenRecords` (15) | **left** | nothing: handlers are registered by the main thread, and the rest is used inside the upcall, which the kernel runs one at a time per process and which is no thread entry (SMART-LANG O3). A thread entry that registers a handler is E7008. **Except mlxlibc**: on brixOS its `sigaction` (`compiler/libc/sys_calls.brixos.mlx`, `upcalls.handle` and `release`) registers and releases handlers for C code, from whichever pthread calls it; foreign C threads are no Mlx thread entries, so E7008 never sees them. Before X0 (SMART-THREADS step 10) runs pthreads on brixOS, `sigaction` takes a lock word of its own around its table and those two calls |
 
 Until strict R5 exists, `mlx-codemap reach` from each spawn site lists the
 globals a task can reach (a check in `tools/`).

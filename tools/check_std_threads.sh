@@ -6,6 +6,9 @@
 #   - crash_two_threads: two threads fail a runtime check at the same
 #     moment; one whole report (one crashed line, one thread's frames),
 #     one line kept in crashes.log, the exit status of the crash (132);
+#   - crash_full_arena_thread: a thread fills an arena of its own and
+#     then fails: one whole report that names the arena as full and the
+#     thread's frames, one line in crashes.log, 132;
 #   - heap_large_threads: 16 threads take and give back large blocks of
 #     std.heap, 10^5 rounds: with the heap told of the threads (it keeps
 #     freed mappings), under MLX_LEAK_CHECK=1 (every block noted, the
@@ -15,7 +18,13 @@
 #     from the first touch of the region on; the empty pages a process
 #     with threads keeps, and the 64 a process without keeps;
 #   - thread_turns_raw: std.turns on a thread that shares the main
-#     thread's arena releases nothing; the main thread's turns release.
+#     thread's arena releases nothing; the main thread's turns release;
+#     and so when the thread is the first to locate the arena
+#     (thread_turns_raw child-first);
+#   - diagnostics_threads: two threads ask framesOn at once with
+#     MLX_FRAMES=1, and both are answered true; two threads note GPU
+#     devices of two names while a third reads the record under gpuLock,
+#     and no read sees a name of both (diagnostics_threads gpu).
 #
 #   tools/check_std_threads.sh [--runs N] [compiler]
 set -euo pipefail
@@ -36,7 +45,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads heap_large_threads tinypage_threads thread_turns_raw; do
+for fixture in crash_two_threads crash_full_arena_thread heap_large_threads tinypage_threads thread_turns_raw diagnostics_threads; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -65,7 +74,12 @@ while [[ $run_index -lt $runs ]]; do
     second=$(count ':secondFails+0x' "$work/crash.out")
     [[ $((first + second)) -eq 1 ]] || fail "run $run_index: the report does not name one thread's function" "$work/crash.out"
     [[ $(count '^  from tests/threads/crash_two_threads.mlx:[0-9]*:worker+0x' "$work/crash.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the frames" "$work/crash.out"
-    [[ $(count . "$work/state/mlx/crashes.log") -eq $run_index ]] || fail "run $run_index: crashes.log does not have a line a run" "$work/state/mlx/crashes.log"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((2 * run_index - 1)) ]] || fail "run $run_index: crashes.log does not have a line a run" "$work/state/mlx/crashes.log"
+
+    run full 132 "$work/crash_full_arena_thread"
+    [[ $(count ": crashed: illegal instruction (the values' arena is full" "$work/full.out") -eq 1 ]] || fail "run $run_index: the full arena's report does not say so" "$work/full.out"
+    [[ $(count '^  from tests/threads/crash_full_arena_thread.mlx:[0-9]*:worker+0x' "$work/full.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the full arena's frames" "$work/full.out"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((2 * run_index)) ]] || fail "run $run_index: crashes.log does not have a line for the full arena" "$work/state/mlx/crashes.log"
 
     run heap 13 "$work/heap_large_threads"
     [[ $(count '^heap_large_threads: 16 threads, 100000 rounds, kept [1-9][0-9]* mappings' "$work/heap.out") -eq 1 ]] || fail "run $run_index: the threads' heap says otherwise" "$work/heap.out"
@@ -79,8 +93,14 @@ while [[ $run_index -lt $runs ]]; do
     [[ $(count '^tinypage_threads: the main thread alone, 2048 empty pages, 64 kept$' "$work/tiny-alone.out") -eq 1 ]] || fail "run $run_index: the tiny pages alone keep other than 64" "$work/tiny-alone.out"
 
     run turns 13 "$work/thread_turns_raw"
+    run turns-child 13 "$work/thread_turns_raw" child-first
+
+    run frames 13 MLX_FRAMES=1 "$work/diagnostics_threads"
+    run gpu 13 "$work/diagnostics_threads" gpu
 done
 echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
+echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
 echo "ok   16 threads on the heap's large blocks: kept, counted exactly under the leak check, and alone as before ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"
-echo "ok   std.turns on a thread sharing the main arena releases nothing ($runs runs)"
+echo "ok   std.turns on a thread sharing the main arena releases nothing, also when it locates first ($runs runs)"
+echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"

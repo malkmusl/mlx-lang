@@ -3,15 +3,18 @@
 // them out, and reads and writes them by their handles, which it
 // remembers; a remembered handle that a close or a dup2 made stale is
 // invalid (its generation), so it is asked for again and the call made
-// once more. The native statuses reach std's callers as the errno values
+// again. The native statuses reach std's callers as the errno values
 // they check.
 //
 // Under threads (docs/internals/threads/SMART-THREADS.md 3.6 #18) the
 // tables take no lock: a descriptor's handle is one u32, read and written
 // whole, and an entry another thread made stale meanwhile (a close, a
 // dup2) is caught by its generation and asked for again, as one a close
-// made stale is. They are set up once, by the thread whose
-// compare-exchange takes `primed` from 0.
+// made stale is: a call on a descriptor's handle that answers
+// invalid_handle is made again while the descriptor has another handle
+// each time (renewed), and a handle asked for is written by
+// compare-exchange from the entry it replaces. They are set up once, by
+// the thread whose compare-exchange takes `primed` from 0.
 const brix = @import("./brix.mlx")
 
 pub const REALTIME: usize = 0
@@ -50,7 +53,9 @@ fn primeOnce() -> void {
 }
 
 // The handle of a descriptor (0 when it is not open), asked for again
-// when `fresh`: its entry read once, and written whole.
+// when `fresh`: its entry read once; one asked for is written by
+// compare-exchange from what was read, so that it does not take the place
+// of a newer one another thread wrote meanwhile (a dup2's, an open's).
 fn handleFor(descriptor: isize, fresh: bool) -> u32 {
     if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return brix.ofDescriptor(descriptor) }
     prime()
@@ -58,8 +63,51 @@ fn handleFor(descriptor: isize, fresh: bool) -> u32 {
     const known = remembered[k]
     if !fresh && known != 0 { return known }
     const handle = brix.ofDescriptor(descriptor)
-    remembered[k] = handle
+    _ = @cmpxchgStrong(u32, &remembered[k], known, handle, acq_rel, monotonic)
     return handle
+}
+
+// A call on a descriptor's handle (a directory's, for a call on a path)
+// that answered invalid_handle: a close or a dup2 of the descriptor came
+// in between (the handle's generation). Made again with its handle asked
+// for anew, the call `number` with a2 to a6, while it answers
+// invalid_handle and the handle is another one each time; invalid_handle
+// when the descriptor is not open, or is the working directory's
+// (AT_FDCWD, handle 0, which a close does not reach). The first call is
+// the site's own: what it costs where the handle is the remembered one
+// does not change.
+fn renewed(number: usize, descriptor: isize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
+    if descriptor == AT_FDCWD { return -brix.Status.invalid_handle }
+    var last: u32 = 0
+    while true {
+        const handle = handleFor(descriptor, true)
+        if handle == 0 || handle == last { return -brix.Status.invalid_handle }
+        last = handle
+        const result = brix.call6(number, @intCast(usize, handle), a2, a3, a4, a5, a6)
+        if result != -brix.Status.invalid_handle { return result }
+    }
+    return -brix.Status.invalid_handle
+}
+
+// renewed for a call on two directories' paths (node_link, node_rename:
+// the first directory, its path, the second, its path): both handles
+// asked for anew, while one of them is another one each time.
+fn renewedPair(number: usize, first: isize, a2: usize, a3: usize, second: isize, a5: usize, a6: usize) -> isize {
+    var one: u32 = 0
+    var two: u32 = 0
+    var round: usize = 0
+    while true {
+        const one_now = if first == AT_FDCWD { @intCast(u32, 0) } else { handleFor(first, true) }
+        const two_now = if second == AT_FDCWD { @intCast(u32, 0) } else { handleFor(second, true) }
+        if (one_now == 0 && first != AT_FDCWD) || (two_now == 0 && second != AT_FDCWD) { return -brix.Status.invalid_handle }
+        if round > 0 && one_now == one && two_now == two { return -brix.Status.invalid_handle }
+        one = one_now
+        two = two_now
+        round += 1
+        const result = brix.call6(number, @intCast(usize, one), a2, a3, @intCast(usize, two), a5, a6)
+        if result != -brix.Status.invalid_handle { return result }
+    }
+    return -brix.Status.invalid_handle
 }
 
 fn forget(descriptor: isize) -> void {
@@ -69,13 +117,19 @@ fn forget(descriptor: isize) -> void {
     cookies[@bitCast(usize, descriptor)] = 0
 }
 
-// A streaming read or write of a descriptor through its handle.
+// A streaming read or write of a descriptor through its handle: made
+// again as renewed's, and when the upcall came in (std.events).
 fn transfer(descriptor: isize, address: usize, length: usize, writing: bool) -> isize {
     const number = if writing { brix.WRITE } else { brix.READ }
     var result = brix.call4(number, @intCast(usize, handleFor(descriptor, false)), address, length, brix.STREAM)
-    if result == -brix.Status.invalid_handle { result = brix.call4(number, @intCast(usize, handleFor(descriptor, true)), address, length, brix.STREAM) }
-    // One the upcall came in (std.events) is made again.
-    while result == -brix.Status.interrupted { result = brix.call4(number, @intCast(usize, handleFor(descriptor, false)), address, length, brix.STREAM) }
+    while result == -brix.Status.invalid_handle || result == -brix.Status.interrupted {
+        if result == -brix.Status.invalid_handle {
+            result = renewed(number, descriptor, address, length, brix.STREAM, 0, 0)
+            if result == -brix.Status.invalid_handle { break }
+        } else {
+            result = brix.call4(number, @intCast(usize, handleFor(descriptor, false)), address, length, brix.STREAM)
+        }
+    }
     return asErrno(result)
 }
 
@@ -116,7 +170,9 @@ pub fn openAt(directory: isize, path: [*]const u8, flags: usize, mode: usize) ->
     if directory != AT_FDCWD { base = handleFor(directory, false) }
     if flags & (O_DIRECTORY | O_NOFOLLOW) != 0 {
         var info: brix.NodeInfo = undefined
-        const got = brix.nodeInfoAt(base, path[0..length], &info, if flags & O_NOFOLLOW != 0 { brix.LINK_ITSELF } else { 0 })
+        const itself = if flags & O_NOFOLLOW != 0 { brix.LINK_ITSELF } else { @intCast(usize, 0) }
+        var got = brix.nodeInfoAt(base, path[0..length], &info, itself)
+        if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO_AT, directory, @intFromPtr(path), length, @intFromPtr(&info), itself, 0) }
         if got >= 0 {
             if flags & O_NOFOLLOW != 0 && info.kind == brix.NodeKind.LINK { return -40 }
             if flags & O_DIRECTORY != 0 && info.kind != brix.NodeKind.DIRECTORY { return -20 }
@@ -125,9 +181,20 @@ pub fn openAt(directory: isize, path: [*]const u8, flags: usize, mode: usize) ->
         }
     }
     const opened = brix.call5(brix.NODE_OPEN, @intCast(usize, base), @intFromPtr(path), length, native, mode)
-    if opened < 0 { return asErrno(opened) }
+    if opened < 0 { return openFailed(directory, path, length, native, mode, opened) }
     // The handle's slot is the Linux layer's descriptor.
     return remember(@intCast(u32, opened))
+}
+
+// node_open's failure: made again (renewed) when the directory's handle
+// was stale. Apart from openAt, so that an open that works takes the
+// instructions it took before (SMART-RUNTIME.md 8.1: none more on a
+// descriptor's call), as close's failure is.
+fn openFailed(directory: isize, path: [*]const u8, length: usize, native: usize, mode: usize, opened: isize) -> isize {
+    if opened != -brix.Status.invalid_handle { return asErrno(opened) }
+    const again = renewed(brix.NODE_OPEN, directory, @intFromPtr(path), length, native, mode, 0)
+    if again < 0 { return asErrno(again) }
+    return remember(@intCast(u32, again))
 }
 
 pub fn read(descriptor: isize, destination: usize, length: usize) -> isize { return transfer(descriptor, destination, length, false) }
@@ -150,7 +217,7 @@ pub fn readDirectory(descriptor: isize, destination: usize, capacity: usize) -> 
     var listed: [4096]u8 = undefined
     const room = if capacity < 4096 { capacity } else { 4096 }
     var got = brix.call4(brix.NODE_LIST, @intCast(usize, handleFor(descriptor, false)), @intFromPtr(&listed), room, cookies[k] - 2)
-    if got == -brix.Status.invalid_handle { got = brix.call4(brix.NODE_LIST, @intCast(usize, handleFor(descriptor, true)), @intFromPtr(&listed), room, cookies[k] - 2) }
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_LIST, descriptor, @intFromPtr(&listed), room, cookies[k] - 2, 0, 0) }
     if got < 0 { return if at > 0 { @intCast(isize, at) } else { asErrno(got) } }
     var offset: usize = 0
     while offset < @bitCast(usize, got) {
@@ -248,7 +315,8 @@ pub fn workingDirectory(destination: usize, length: usize) -> isize {
 pub fn changeDirectory(path: [*]const u8) -> isize {
     const opened = open(path, O_ACCESS & 0, 0)
     if opened < 0 { return opened }
-    const result = brix.setDirectory(handleFor(opened, false))
+    var result = brix.setDirectory(handleFor(opened, false))
+    if result == -brix.Status.invalid_handle { result = renewed(brix.DIRECTORY_SET, opened, 0, 0, 0, 0, 0) }
     _ = close(opened)
     return asErrno(result)
 }
@@ -260,9 +328,12 @@ pub fn duplicateTo(from: isize, to: isize) -> isize {
     if to < 0 { return -9 }
     if from == to {
         var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
-        return if brix.info(handleFor(from, false), &info) < 0 { -9 } else { to }
+        var known = brix.info(handleFor(from, false), &info)
+        if known == -brix.Status.invalid_handle { known = renewed(brix.HANDLE_INFO, from, @intFromPtr(&info), 0, 0, 0, 0) }
+        return if known < 0 { -9 } else { to }
     }
-    const copied = brix.duplicateAt(handleFor(from, false), @bitCast(usize, to))
+    var copied = brix.duplicateAt(handleFor(from, false), @bitCast(usize, to))
+    if copied == -brix.Status.invalid_handle { copied = renewed(brix.HANDLE_DUPLICATE_AT, from, @bitCast(usize, to), 0, 0, 0, 0) }
     if copied < 0 { return asErrno(copied) }
     forget(to)
     return remember(@intCast(u32, copied))
@@ -272,7 +343,20 @@ pub fn close(descriptor: isize) -> isize {
     const handle = handleFor(descriptor, false)
     forget(descriptor)
     if handle == 0 { return -9 }
-    return asErrno(brix.close(handle))
+    const result = brix.close(handle)
+    if result < 0 { return closeFailed(descriptor, result) }
+    return result
+}
+
+// handle_close's failure: a remembered handle that was stale (another
+// thread's dup2 or open of the descriptor came in between) is asked for
+// anew and closed (renewed), and the entry the retry wrote forgotten
+// again.
+fn closeFailed(descriptor: isize, result: isize) -> isize {
+    if result != -brix.Status.invalid_handle { return asErrno(result) }
+    const again = renewed(brix.HANDLE_CLOSE, descriptor, 0, 0, 0, 0, 0)
+    forget(descriptor)
+    return asErrno(again)
 }
 
 // The volume a path is on, by volume_info, as statfs's record (the 15
@@ -433,7 +517,10 @@ fn toStat(info: *const brix.NodeInfo, result: usize) -> void {
 
 pub fn statAt(directory: isize, path: [*]const u8, result: usize, flags: usize) -> isize {
     var info: brix.NodeInfo = undefined
-    const got = brix.nodeInfoAt(baseOf(directory), path[0..lengthOf(path)], &info, if flags & AT_SYMLINK_NOFOLLOW != 0 { brix.LINK_ITSELF } else { 0 })
+    const length = lengthOf(path)
+    const itself = if flags & AT_SYMLINK_NOFOLLOW != 0 { brix.LINK_ITSELF } else { @intCast(usize, 0) }
+    var got = brix.nodeInfoAt(baseOf(directory), path[0..length], &info, itself)
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO_AT, directory, @intFromPtr(path), length, @intFromPtr(&info), itself, 0) }
     if got < 0 { return asErrno(got) }
     toStat(&info, result)
     return 0
@@ -444,10 +531,12 @@ pub fn statAt(directory: isize, path: [*]const u8, result: usize, flags: usize) 
 pub fn fileStatus(descriptor: isize, result: usize) -> isize {
     var info: brix.NodeInfo = undefined
     var got = brix.nodeInfo(handleFor(descriptor, false), &info)
-    if got == -brix.Status.invalid_handle { got = brix.nodeInfo(handleFor(descriptor, true), &info) }
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO, descriptor, @intFromPtr(&info), 0, 0, 0, 0) }
     if got == -brix.Status.wrong_kind {
         var kind = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
-        if brix.info(handleFor(descriptor, false), &kind) < 0 { return -9 }
+        var known = brix.info(handleFor(descriptor, false), &kind)
+        if known == -brix.Status.invalid_handle { known = renewed(brix.HANDLE_INFO, descriptor, @intFromPtr(&kind), 0, 0, 0, 0) }
+        if known < 0 { return -9 }
         const into = unsafe { @ptrFromInt([*]u8, result) }
         zero(into, 144)
         put32(into, 24, @intCast(usize, (if kind.kind == brix.Kind.SESSION { S_IFCHR } else if kind.kind == brix.Kind.CHANNEL { S_IFSOCK } else { S_IFIFO }) | 0x1B6))
@@ -461,7 +550,10 @@ pub fn fileStatus(descriptor: isize, result: usize) -> isize {
 // statx's record (the basic fields; no birth time: its mask says so).
 pub fn statx(directory: isize, path: [*]const u8, flags: usize, mask: usize, result: usize) -> isize {
     var info: brix.NodeInfo = undefined
-    const got = brix.nodeInfoAt(baseOf(directory), path[0..lengthOf(path)], &info, if flags & AT_SYMLINK_NOFOLLOW != 0 { brix.LINK_ITSELF } else { 0 })
+    const length = lengthOf(path)
+    const itself = if flags & AT_SYMLINK_NOFOLLOW != 0 { brix.LINK_ITSELF } else { @intCast(usize, 0) }
+    var got = brix.nodeInfoAt(baseOf(directory), path[0..length], &info, itself)
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO_AT, directory, @intFromPtr(path), length, @intFromPtr(&info), itself, 0) }
     if got < 0 { return asErrno(got) }
     const into = unsafe { @ptrFromInt([*]u8, result) }
     zero(into, 256)
@@ -517,33 +609,44 @@ pub fn access(path: [*]const u8, mode: usize) -> isize {
 
 pub fn readAt(descriptor: isize, destination: usize, length: usize, offset: usize) -> isize {
     var result = brix.call4(brix.READ, @intCast(usize, handleFor(descriptor, false)), destination, length, offset)
-    if result == -brix.Status.invalid_handle { result = brix.call4(brix.READ, @intCast(usize, handleFor(descriptor, true)), destination, length, offset) }
+    if result == -brix.Status.invalid_handle { result = renewed(brix.READ, descriptor, destination, length, offset, 0, 0) }
     return asErrno(result)
 }
 
 pub fn writeAt(descriptor: isize, source: usize, length: usize, offset: usize) -> isize {
     var result = brix.call4(brix.WRITE, @intCast(usize, handleFor(descriptor, false)), source, length, offset)
-    if result == -brix.Status.invalid_handle { result = brix.call4(brix.WRITE, @intCast(usize, handleFor(descriptor, true)), source, length, offset) }
+    if result == -brix.Status.invalid_handle { result = renewed(brix.WRITE, descriptor, source, length, offset, 0, 0) }
     return asErrno(result)
 }
 
-pub fn seek(descriptor: isize, offset: isize, whence: usize) -> isize { return asErrno(brix.seek(handleFor(descriptor, false), offset, whence)) }
+pub fn seek(descriptor: isize, offset: isize, whence: usize) -> isize {
+    var result = brix.seek(handleFor(descriptor, false), offset, whence)
+    if result == -brix.Status.invalid_handle { result = renewed(brix.HANDLE_SEEK, descriptor, @bitCast(usize, offset), whence, 0, 0, 0) }
+    return asErrno(result)
+}
 
 pub fn removeAt(directory: isize, path: [*]const u8, flags: usize) -> isize {
     const bytes = path[0..lengthOf(path)]
     var info: brix.NodeInfo = undefined
-    const got = brix.nodeInfoAt(baseOf(directory), bytes, &info, brix.LINK_ITSELF)
+    var got = brix.nodeInfoAt(baseOf(directory), bytes, &info, brix.LINK_ITSELF)
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO_AT, directory, @intFromPtr(bytes.pointer), bytes.length, @intFromPtr(&info), brix.LINK_ITSELF, 0) }
     if got < 0 { return asErrno(got) }
     const is_directory = info.kind == brix.NodeKind.DIRECTORY
     if flags & AT_REMOVEDIR != 0 && !is_directory { return -20 }
     if flags & AT_REMOVEDIR == 0 && is_directory { return -21 }
-    return asErrno(brix.remove(baseOf(directory), bytes))
+    var removed = brix.remove(baseOf(directory), bytes)
+    if removed == -brix.Status.invalid_handle { removed = renewed(brix.NODE_REMOVE, directory, @intFromPtr(bytes.pointer), bytes.length, 0, 0, 0) }
+    return asErrno(removed)
 }
 
 // node_link (a link at the end is the node: AT_SYMLINK_FOLLOW's taking
 // where it leads is not done).
 pub fn linkAt(fromDirectory: isize, from: [*]const u8, toDirectory: isize, to: [*]const u8, flags: usize) -> isize {
-    return asErrno(brix.link(baseOf(fromDirectory), from[0..lengthOf(from)], baseOf(toDirectory), to[0..lengthOf(to)]))
+    const source = from[0..lengthOf(from)]
+    const target = to[0..lengthOf(to)]
+    var linked = brix.link(baseOf(fromDirectory), source, baseOf(toDirectory), target)
+    if linked == -brix.Status.invalid_handle { linked = renewedPair(brix.NODE_LINK, fromDirectory, @intFromPtr(source.pointer), source.length, toDirectory, @intFromPtr(target.pointer), target.length) }
+    return asErrno(linked)
 }
 
 pub fn symbolicLink(target: [*]const u8, path: [*]const u8) -> isize {
@@ -562,9 +665,14 @@ pub fn renameAt(fromDirectory: isize, from: [*]const u8, toDirectory: isize, to:
     const target = to[0..lengthOf(to)]
     if flags & RENAME_NOREPLACE != 0 {
         var info: brix.NodeInfo = undefined
-        if brix.nodeInfoAt(baseOf(toDirectory), target, &info, brix.LINK_ITSELF) >= 0 { return -17 }
+        var there = brix.nodeInfoAt(baseOf(toDirectory), target, &info, brix.LINK_ITSELF)
+        if there == -brix.Status.invalid_handle { there = renewed(brix.NODE_INFO_AT, toDirectory, @intFromPtr(target.pointer), target.length, @intFromPtr(&info), brix.LINK_ITSELF, 0) }
+        if there >= 0 { return -17 }
     }
-    return asErrno(brix.rename(baseOf(fromDirectory), from[0..lengthOf(from)], baseOf(toDirectory), target))
+    const source = from[0..lengthOf(from)]
+    var renamed = brix.rename(baseOf(fromDirectory), source, baseOf(toDirectory), target)
+    if renamed == -brix.Status.invalid_handle { renamed = renewedPair(brix.NODE_RENAME, fromDirectory, @intFromPtr(source.pointer), source.length, toDirectory, @intFromPtr(target.pointer), target.length) }
+    return asErrno(renamed)
 }
 
 pub fn makeDirectory(path: [*]const u8, mode: usize) -> isize {
@@ -588,14 +696,20 @@ pub fn removeDirectory(path: [*]const u8) -> isize { return removeAt(AT_FDCWD, p
 fn nodeOf(directory: isize, path: [*]const u8) -> isize {
     const bytes = path[0..lengthOf(path)]
     var info: brix.NodeInfo = undefined
-    const got = brix.nodeInfoAt(baseOf(directory), bytes, &info, 0)
+    var got = brix.nodeInfoAt(baseOf(directory), bytes, &info, 0)
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_INFO_AT, directory, @intFromPtr(bytes.pointer), bytes.length, @intFromPtr(&info), 0, 0) }
     if got < 0 { return got }
     if info.kind == brix.NodeKind.LISTENER || info.kind == brix.NodeKind.FIFO { return -brix.Status.unsupported }
-    return brix.open(baseOf(directory), bytes, 0, 0)
+    const opened = brix.open(baseOf(directory), bytes, 0, 0)
+    if opened != -brix.Status.invalid_handle { return opened }
+    return renewed(brix.NODE_OPEN, directory, @intFromPtr(bytes.pointer), bytes.length, 0, 0, 0)
 }
 
 pub fn changeModeAt(directory: isize, path: [*]const u8, mode: usize) -> isize {
-    return asErrno(brix.nodeSetAt(baseOf(directory), path[0..lengthOf(path)], brix.NodeSet.MODE, mode, 0))
+    const length = lengthOf(path)
+    var result = brix.nodeSetAt(baseOf(directory), path[0..length], brix.NodeSet.MODE, mode, 0)
+    if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET_AT, directory, @intFromPtr(path), length, brix.NodeSet.MODE, mode, 0) }
+    return asErrno(result)
 }
 
 pub fn changeOwnerAt(directory: isize, path: [*]const u8, user: usize, group: usize, flags: usize) -> isize {
@@ -626,20 +740,35 @@ pub fn setTimesAt(directory: isize, path: usize, times: usize, flags: usize) -> 
     var result: isize = 0
     if path == 0 {
         // The node `directory` is open on (futimens).
-        const handle = handleFor(directory, false)
-        if accessed != 0 { result = brix.nodeSet(handle, brix.NodeSet.ACCESSED, accessed) }
-        if result >= 0 && modified != 0 { result = brix.nodeSet(handle, brix.NodeSet.MODIFIED, modified) }
+        if accessed != 0 {
+            result = brix.nodeSet(handleFor(directory, false), brix.NodeSet.ACCESSED, accessed)
+            if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET, directory, brix.NodeSet.ACCESSED, accessed, 0, 0, 0) }
+        }
+        if result >= 0 && modified != 0 {
+            result = brix.nodeSet(handleFor(directory, false), brix.NodeSet.MODIFIED, modified)
+            if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET, directory, brix.NodeSet.MODIFIED, modified, 0, 0, 0) }
+        }
         return asErrno(result)
     }
     const bytes = unsafe { @ptrFromInt([*]const u8, path) }
     const named = bytes[0..lengthOf(bytes)]
     const itself = if flags & AT_SYMLINK_NOFOLLOW != 0 { brix.LINK_ITSELF } else { @intCast(usize, 0) }
-    if accessed != 0 { result = brix.nodeSetAt(baseOf(directory), named, brix.NodeSet.ACCESSED, accessed, itself) }
-    if result >= 0 && modified != 0 { result = brix.nodeSetAt(baseOf(directory), named, brix.NodeSet.MODIFIED, modified, itself) }
+    if accessed != 0 {
+        result = brix.nodeSetAt(baseOf(directory), named, brix.NodeSet.ACCESSED, accessed, itself)
+        if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET_AT, directory, @intFromPtr(named.pointer), named.length, brix.NodeSet.ACCESSED, accessed, itself) }
+    }
+    if result >= 0 && modified != 0 {
+        result = brix.nodeSetAt(baseOf(directory), named, brix.NodeSet.MODIFIED, modified, itself)
+        if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET_AT, directory, @intFromPtr(named.pointer), named.length, brix.NodeSet.MODIFIED, modified, itself) }
+    }
     return asErrno(result)
 }
 
-pub fn truncate(descriptor: isize, length: usize) -> isize { return asErrno(brix.nodeSet(handleFor(descriptor, false), brix.NodeSet.SIZE, length)) }
+pub fn truncate(descriptor: isize, length: usize) -> isize {
+    var result = brix.nodeSet(handleFor(descriptor, false), brix.NodeSet.SIZE, length)
+    if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_SET, descriptor, brix.NodeSet.SIZE, length, 0, 0, 0) }
+    return asErrno(result)
+}
 
 // What is written is on its volume (brixfs writes through).
 pub fn syncAll() -> isize {
@@ -647,7 +776,8 @@ pub fn syncAll() -> isize {
     return 0
 }
 pub fn syncFile(descriptor: isize, data_only: bool) -> isize {
-    const synced = brix.sync(handleFor(descriptor, false))
+    var synced = brix.sync(handleFor(descriptor, false))
+    if synced == -brix.Status.invalid_handle { synced = renewed(brix.NODE_SYNC, descriptor, 0, 0, 0, 0, 0) }
     return if synced < 0 { asErrno(synced) } else { 0 }
 }
 pub fn syncFileSystem(descriptor: isize) -> isize { return syncFile(descriptor, false) }
@@ -658,7 +788,18 @@ pub fn setPipeSize(descriptor: isize, length: usize) -> isize { return 0 }
 // Neither: std.fs copies through memory (ENOSYS).
 pub fn splice(source: isize, destination: isize, length: usize) -> isize { return -38 }
 pub fn copyRange(source: isize, destination: isize, length: usize) -> isize {
-    const copied = brix.copy(handleFor(source, false), handleFor(destination, false), length)
+    var copied = brix.copy(handleFor(source, false), handleFor(destination, false), length)
+    // Made again as renewed's, with both handles asked for anew.
+    var from: u32 = 0
+    var to: u32 = 0
+    while copied == -brix.Status.invalid_handle {
+        const from_now = handleFor(source, true)
+        const to_now = handleFor(destination, true)
+        if from_now == 0 || to_now == 0 || (from_now == from && to_now == to) { break }
+        from = from_now
+        to = to_now
+        copied = brix.copy(from, to, length)
+    }
     return if copied < 0 { asErrno(copied) } else { copied }
 }
 
@@ -735,7 +876,8 @@ pub fn pageMapped(address: usize) -> bool {
 
 // A file mapped as the process's own pages (node_map).
 pub fn mapFile(descriptor: isize, length: usize) -> usize {
-    const result = brix.mapNode(handleFor(descriptor, false), 0, length)
+    var result = brix.mapNode(handleFor(descriptor, false), 0, length)
+    if result == -brix.Status.invalid_handle { result = renewed(brix.NODE_MAP, descriptor, 0, length, 0, 0, 0) }
     return if result < 0 { 0 } else { @bitCast(usize, result) }
 }
 
@@ -745,5 +887,13 @@ pub fn unmapFile(address: usize, length: usize) -> void { _ = brix.unmap(address
 pub fn readable(descriptor: isize, wait_ns: usize) -> bool {
     var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handleFor(descriptor, false), .want = brix.State.READABLE | brix.State.PEER_GONE, .seen = 0, .reserved = 0 } }
     const deadline = if wait_ns == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + wait_ns }
-    return brix.wait(items[0..1], deadline) > 0
+    var got = brix.wait(items[0..1], deadline)
+    // Made again as renewed's (the item's handle asked for anew).
+    while got == -brix.Status.invalid_handle {
+        const now = handleFor(descriptor, true)
+        if now == 0 || now == items[0].handle { return false }
+        items[0].handle = now
+        got = brix.wait(items[0..1], deadline)
+    }
+    return got > 0
 }

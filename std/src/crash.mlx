@@ -169,15 +169,39 @@ const REST_HEAD: usize = 240
 // holds the gate.
 var entered: usize = 0
 // The gate: the thread whose crash is being reported, or that names a
-// return address (describeReturn; 0: none). Taken by compare-exchange;
-// another thread that crashes meanwhile (a collector's markers each
-// failing the same check) waits on the word (std's seam, os/wait.mlx:
-// no value of its own, so the report's values are left alone) and tries
-// again, for the report's end, which ends the process, or for
-// describeReturn to let go. Only the reporting thread's own fault is a
-// fault while naming. (A thread's id: gettid on Linux; 1 on brixOS until
-// its threads, step 8.)
+// return address (describeReturn; 0: none), with GATE_WAITING set once a
+// thread sleeps on it. Taken by compare-exchange (takeGate); another
+// thread that crashes meanwhile (a collector's markers each failing the
+// same check) sets GATE_WAITING and waits on the word (std's seam,
+// os/wait.mlx: no value of its own, so the report's values are left
+// alone) and tries again, for the report's end, which ends the process,
+// or for describeReturn to let go, which wakes the sleepers only when
+// GATE_WAITING was set. Only the reporting thread's own fault is a fault
+// while naming. (A thread's id: gettid on Linux, below 2^31; 1 on brixOS
+// until its threads, step 8.)
 var reportingThread: u32 = 0
+const GATE_WAITING: u32 = 0x80000000
+
+// Takes the gate for `thread`: true when this call took it, false when
+// `thread` held it already (a crash while it names an address, or a
+// fault while naming).
+fn takeGate(thread: u32) -> bool {
+    while true {
+        const taken = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
+        if taken.0 { return true }
+        if taken.1 & ~GATE_WAITING == thread { return false }
+        const marked = taken.1 | GATE_WAITING
+        if taken.1 == marked || @cmpxchgStrong(u32, &reportingThread, taken.1, marked, monotonic, monotonic).0 { waits.wait(&reportingThread, marked) }
+    }
+    return false
+}
+
+// Lets the gate go (describeReturn's): the sleepers are woken, all of
+// them, only when one set GATE_WAITING.
+fn releaseGate() -> void {
+    const was = @atomicRmw(u32, &reportingThread, xchg, 0, release)
+    if was & GATE_WAITING != 0 { waits.wake(&reportingThread, waits.ALL) }
+}
 var reportMessage: usize = 0
 var reportMessageLength: usize = 0
 var reportRecord: usize = 0
@@ -303,14 +327,9 @@ fn hexValue(byte: u8) -> usize { return @intCast(usize, text_module.hexValue(byt
 // The C-ABI handler (the kernel calls it with the signal, siginfo_t and
 // ucontext_t, on the handler stack). It never returns.
 export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void {
-    const thread = os.threadId()
-    while true {
-        const claimed = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
-        if claimed.0 || claimed.1 == thread { break }
-        // Another thread is saying its crash (it ends the process), or
-        // naming an address (it lets go, and wakes this one).
-        waits.wait(&reportingThread, claimed.1)
-    }
+    // Another thread that holds the gate is saying its crash (it ends the
+    // process), or naming an address (it lets go, and wakes this one).
+    _ = takeGate(os.threadId())
     entered += 1
     if entered > 1 { failedWhileNaming(signal, wordsAt(context)[RIP_OFFSET / 8]) }
     reportStatus = 128 + @intCast(usize, signal)
@@ -573,13 +592,17 @@ fn placedNow() -> usize {
 // the report as it was before that frame, the frames from there as their
 // addresses, what went wrong, then the end the crash itself has. A fault
 // here too ends the program at once.
+// failedWhileNaming's line when the report had not begun (behind the
+// reportingThread gate, as the report's state is).
+var failureLine: [96]u8 = undefined
+
 fn failedWhileNaming(signal: i32, rip: usize) -> void {
     if entered > 2 || reportMessage == 0 {
         if entered == 2 {
             // Before the report had begun (no memory, no values left):
-            // the signal alone.
-            var line: [96]u8 = undefined
-            const bytes: [*]u8 = &line
+            // the signal alone, from a line of the module's (a local
+            // would be placed in the arena, which may be full).
+            const bytes: [*]u8 = &failureLine
             var length: usize = 0
             put(bytes, &length, "mlx: crashed: signal ")
             putNumber(bytes, &length, if reportStatus > 128 { reportStatus - 128 } else { reportStatus })
@@ -1001,19 +1024,9 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
 var describeScratch: usize = 0
 
 pub fn describeReturn(address: usize, out: [*]u8, out_length: *usize) -> void {
-    const thread = os.threadId()
-    var claimed = false
-    while true {
-        const taken = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
-        if taken.0 { claimed = true }
-        if taken.0 || taken.1 == thread { break }
-        waits.wait(&reportingThread, taken.1)
-    }
+    const claimed = takeGate(os.threadId())
     describeGated(address, out, out_length)
-    if claimed {
-        @atomicStore(u32, &reportingThread, 0, release)
-        waits.wake(&reportingThread, waits.ALL)
-    }
+    if claimed { releaseGate() }
 }
 
 fn describeGated(address: usize, out: [*]u8, out_length: *usize) -> void {

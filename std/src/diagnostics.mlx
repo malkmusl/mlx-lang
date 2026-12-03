@@ -435,7 +435,8 @@ const GPU_HEAPS_AT: usize = 512
 const GPU_TYPES_AT: usize = 768
 
 // The mapping (0: no GPU context opened in this image), set once by
-// compare-exchange (gpuDevice); the record in it under gpuLock.
+// compare-exchange (gpuDevice); the record in it under gpuLock, its
+// writers' (gpuDevice, gpuHeap, gpuType, the blocks) and its readers'.
 var gpuMemory: usize = 0
 
 pub const GpuBlock = struct {
@@ -486,6 +487,7 @@ pub fn gpuDevice(name: [*]const u8, limit: usize, heaps: usize, types: usize) ->
         if !set.0 { pages.unmap(mapping, GPU_SIZE) }
     }
     const words = gpuWords()
+    gpuLock()
     words[1] = if heaps < GPU_HEAPS { heaps } else { GPU_HEAPS }
     words[2] = if types < GPU_TYPES { types } else { GPU_TYPES }
     words[3] = limit
@@ -496,20 +498,25 @@ pub fn gpuDevice(name: [*]const u8, limit: usize, heaps: usize, types: usize) ->
         at += 1
     }
     text[at] = 0
+    gpuUnlock()
 }
 
 pub fn gpuHeap(index: usize, size: usize, flags: usize) -> void {
     if gpuMemory == 0 || index >= GPU_HEAPS { return }
     const words = gpuWords()
+    gpuLock()
     words[GPU_HEAPS_AT / 8 + index * 2] = size
     words[GPU_HEAPS_AT / 8 + index * 2 + 1] = flags
+    gpuUnlock()
 }
 
 pub fn gpuType(index: usize, heap: usize, flags: usize) -> void {
     if gpuMemory == 0 || index >= GPU_TYPES { return }
     const words = gpuWords()
+    gpuLock()
     words[GPU_TYPES_AT / 8 + index * 2] = heap
     words[GPU_TYPES_AT / 8 + index * 2 + 1] = flags
+    gpuUnlock()
 }
 
 // A block of device memory allocated: `asked` bytes wanted, `size`
@@ -621,16 +628,24 @@ pub fn gpuBlock(slot: usize, block: *GpuBlock) -> bool {
 //     ...
 //
 // MLX Observatory (Hot) and `mlx-codemap frames` read it: the timeline, the
-// frames over budget, and how long the start took. From the main thread:
-// the timeline's words below are the drawing thread's own, not made safe
-// for other threads (docs/internals/threads/SMART-RUNTIME.md 5.2).
+// frames over budget, and how long the start took. Whether it is on, its
+// memory and its file are set up once, by the thread whose
+// compare-exchange takes framesState from 0 (any thread that opens a GPU
+// context asks, std.gpu); the timeline's words are the drawing thread's
+// own, not made safe for other threads (docs/internals/threads/
+// SMART-RUNTIME.md 5.2).
 
 pub const FRAMES: usize = 1024
 const FRAME_WORDS: usize = 4
 const FRAMES_TEXT: usize = 65536
 
-// 0: MLX_FRAMES not looked at yet, 1: on, 2: off.
+// 0: MLX_FRAMES not looked at yet, 1: on, 2: off, 3: being looked at
+// (by the thread whose compare-exchange took it from 0; framesMemory and
+// framesPath are written before it is 1, published with a release store).
 var framesState: usize = 0
+const FRAMES_ON: usize = 1
+const FRAMES_OFF: usize = 2
+const FRAMES_LOOKING: usize = 3
 var framesMemory: usize = 0
 var frameCount: usize = 0
 var frameStarted: usize = 0
@@ -651,30 +666,44 @@ fn frameWords() -> [*]usize {
     unsafe { return @ptrFromInt([*]usize, framesMemory) }
 }
 
-// Whether frames are recorded (MLX_FRAMES set, and not 0).
+// Whether frames are recorded (MLX_FRAMES set, and not 0). Asked by two
+// threads at once, one looks and the other yields until it has (a plain
+// load where it is 1 or 2: an acquire load on x86_64).
 pub fn framesOn() -> bool {
-    if framesState == 0 {
-        framesState = 2
-        var value: [8]u8 = undefined
-        const length = environmentValue("MLX_FRAMES", &value, 8)
-        if length == 0 || (length == 1 && value[0] == 48) { return false }
-        const path: [*]u8 = &framesPath
-        var at = runtimeDirectory(path, "frames")
-        if at == 0 || at > 400 { return false }
-        put(path, &at, "/")
-        var name: [128]u8 = undefined
-        const name_length = programName(&name, 128)
-        putBytes(path, &at, &name, name_length)
-        put(path, &at, "-")
-        putNumber(path, &at, host.processId())
-        put(path, &at, ".frames")
-        path[at] = 0
-        framesPathLength = at
-        framesMemory = pages.map(FRAMES * FRAME_WORDS * 8 + FRAMES_TEXT, false)
-        if framesMemory == 0 { return false }
-        framesState = 1
+    var state = framesState
+    if state == 0 || state == FRAMES_LOOKING {
+        if state == 0 && @cmpxchgStrong(usize, &framesState, 0, FRAMES_LOOKING, acquire, monotonic).0 {
+            @atomicStore(usize, &framesState, lookAtFrames(), release)
+        }
+        state = @atomicLoad(usize, &framesState, acquire)
+        while state == FRAMES_LOOKING {
+            pages.yield()
+            state = @atomicLoad(usize, &framesState, acquire)
+        }
     }
-    return framesState == 1
+    return state == FRAMES_ON
+}
+
+// framesOn's first look: the file's path and the timeline's memory when
+// MLX_FRAMES asks for them; FRAMES_ON or FRAMES_OFF.
+fn lookAtFrames() -> usize {
+    var value: [8]u8 = undefined
+    const length = environmentValue("MLX_FRAMES", &value, 8)
+    if length == 0 || (length == 1 && value[0] == 48) { return FRAMES_OFF }
+    const path: [*]u8 = &framesPath
+    var at = runtimeDirectory(path, "frames")
+    if at == 0 || at > 400 { return FRAMES_OFF }
+    put(path, &at, "/")
+    var name: [128]u8 = undefined
+    const name_length = programName(&name, 128)
+    putBytes(path, &at, &name, name_length)
+    put(path, &at, "-")
+    putNumber(path, &at, host.processId())
+    put(path, &at, ".frames")
+    path[at] = 0
+    framesPathLength = at
+    framesMemory = pages.map(FRAMES * FRAME_WORDS * 8 + FRAMES_TEXT, false)
+    return if framesMemory == 0 { FRAMES_OFF } else { FRAMES_ON }
 }
 
 // A frame begins: its serial (from 1).
