@@ -63,8 +63,12 @@
 #   - each refusal with its code, place and message: a threadlocal left in
 #     a plugin (also --stack-arena), a shared object, a freestanding
 #     program and an aarch64 one (MLX-E9001); one in a function, an
-#     exported one, threadlocals past the area's 65536 bytes (MLX-E9001);
-#     an initial value from a call and a variable's address (MLX-E5001);
+#     exported one, threadlocals past the area's 65536 bytes, one of an
+#     untyped number (MLX-E9001); an initial value from a call, a
+#     variable's address, a named constant aggregate and float arithmetic
+#     (MLX-E5001); `threadlocal const` and `threadlocal let` (MLX-E2001);
+#   - the image's symbol (readelf -sW) is as long as the image, and no
+#     constant-table symbol covers it;
 #   - tests/threads/threadlocal_dead.mlx, whose threadlocal is left in no
 #     code, builds as a plugin, a shared object, a freestanding program and
 #     for aarch64 (where it exits 13 in the emulator), and exits 13 on
@@ -296,6 +300,25 @@ if [[ "$bytes" == *"$tls_image"* && "$bytes" == *"$tls_size"* ]]; then
 else
     fail "threadlocal: __mlx_tls_image or __mlx_tls_size not named in threadlocal_main_runtime's program"
 fi
+# The image's symbol covers the image (its st_size the area's 4272
+# bytes), and the constant tables' one symbol does not take it in: the
+# symbol table leaves the two read-only globals whose names start with
+# `_` out of that entry (object/symbol_table.mlx). (A compiler without
+# that exception names an image of 0 bytes and a __mlx_constant_tables
+# of 4272 over it, and passes every other check here.)
+symbols=""
+if [[ -x "$work/threadlocal_main_runtime-O2" ]]; then symbols=$(readelf -sW "$work/threadlocal_main_runtime-O2" 2> /dev/null || true); fi
+image_symbol=$(awk '$8 == "__mlx_tls_image" { print $2, $3 }' <<< "$symbols")
+tables_symbol=$(awk '$8 == "__mlx_constant_tables" { print $2, $3 }' <<< "$symbols")
+read -r image_at image_size <<< "${image_symbol:-0 0}"
+read -r tables_at tables_size <<< "${tables_symbol:-0 0}"
+image_at=$((16#$image_at))
+tables_at=$((16#$tables_at))
+if [[ $image_size == 4272 ]] && { [[ -z $tables_symbol ]] || (( tables_at + tables_size <= image_at || tables_at >= image_at + image_size )); }; then
+    pass "threadlocal: __mlx_tls_image is the 4272 bytes of the image, and no constant-table symbol covers it"
+else
+    fail "threadlocal: __mlx_tls_image is $image_size bytes at $image_at, __mlx_constant_tables ${tables_symbol:-none} (readelf -sW of threadlocal_main_runtime's program)"
+fi
 bytes=""
 if [[ -x "$work/cycles_pause_runtime-O2" ]]; then bytes=$(bytes_of "$work/cycles_pause_runtime-O2"); fi
 if [[ "$bytes" == *" be 08 00 00 40 "* && "$bytes" != *"$tls_image"* && "$bytes" != *"$tls_size"* ]]; then
@@ -344,9 +367,16 @@ refused $t/threadlocal_export.mlx "" $t/threadlocal_export.mlx:5:24 \
     'MLX-E9001: a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image'
 refused $t/threadlocal_limit.mlx "" $t/threadlocal_limit.mlx:6:17 \
     "MLX-E9001: the program's threadlocals take more than 65536 bytes, the thread-local area's limit"
-initial="MLX-E5001: a threadlocal's initial value must be known at compile time, an address only of a function, a string or a constant table: every thread's area starts as a copy of the program's thread-local image"
+initial="MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, \`undefined\`, \`null\`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image"
 refused $t/threadlocal_runtime_init.mlx "" $t/threadlocal_runtime_init.mlx:8:34 "$initial"
 refused $t/threadlocal_variable_address.mlx "" $t/threadlocal_variable_address.mlx:9:31 "$initial"
+refused $t/threadlocal_named_table.mlx "" $t/threadlocal_named_table.mlx:9:31 "$initial"
+refused $t/threadlocal_float_arithmetic.mlx "" $t/threadlocal_float_arithmetic.mlx:5:30 "$initial"
+binding="MLX-E2001: threadlocal is followed by var: \`threadlocal var NAME: T = VALUE\` is the one form (a constant needs no thread-local storage)"
+refused $t/threadlocal_const.mlx "" $t/threadlocal_const.mlx:6:13 "$binding"
+refused $t/threadlocal_keyword.mlx "" $t/threadlocal_keyword.mlx:5:13 "$binding"
+refused $t/threadlocal_untyped.mlx "" $t/threadlocal_untyped.mlx:7:17 \
+    'MLX-E9001: a threadlocal of an untyped number needs its type written (threadlocal var NAME: T = VALUE): comptime_int and comptime_float have no size in the thread-local area'
 
 # A threadlocal left in no code is refused nowhere.
 for options in --plugin --shared --target=x86_64-freestanding; do

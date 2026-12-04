@@ -1341,8 +1341,10 @@ lowers_threadlocals() {
             "-O0|threadlocal_local|:5:21: error: MLX-E9001: threadlocal declares a module-level variable" \
             "-O0|threadlocal_export|:5:24: error: MLX-E9001: a threadlocal cannot be export or extern" \
             "-O0|threadlocal_limit|:6:17: error: MLX-E9001: the program's threadlocals take more than 65536 bytes" \
-            "-O0|threadlocal_runtime_init|:8:34: error: MLX-E5001: a threadlocal's initial value must be known at compile time" \
-            "-O0|threadlocal_variable_address|:9:31: error: MLX-E5001: a threadlocal's initial value must be known at compile time"; do
+            "-O0|threadlocal_runtime_init|:8:34: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_variable_address|:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_const|:6:13: error: MLX-E2001: threadlocal is followed by var" \
+            "-O0|threadlocal_untyped|:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written"; do
             IFS='|' read -r options file expected <<< "$refusal"
             output=$("$1" --quiet "$options" "tests/threads/$file.mlx" -o "$probe/refused" 2>&1) && works=0
             [[ "$output" == *"tests/threads/$file.mlx$expected"* ]] || works=0
@@ -1436,7 +1438,7 @@ probes=(
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
     "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
-    "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001) and for an initial value the image cannot hold (MLX-E5001)"
+    "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

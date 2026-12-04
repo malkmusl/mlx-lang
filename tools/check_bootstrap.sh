@@ -7,7 +7,14 @@
 #      canonical compiler itself) builds compiler/selfhost/main.mlx, and the
 #      compiler it builds compiles and runs a test (generic containers);
 #   2. the import closure of compiler/selfhost/main.mlx (the depfile of that
-#      build) never reaches the std root, std/src/std.mlx;
+#      build) never reaches the std root, std/src/std.mlx, and no module of
+#      it uses a construct newer than two compiler generations (the list
+#      below: a `threadlocal` declaration, the arena builtins; the closure
+#      takes none until two canonical compilers have it,
+#      docs/internals/threads/SMART-THREADS.md, risk 6). Step 1 refuses
+#      such a construct only while the previous compiler lacks it, and
+#      step 3 cannot tell it among mlx0's errors, which it has at the base
+#      already;
 #   3. mlx0 (zig-out/bin/mlx0, when there is one) parses that closure and
 #      analyzes its module graph (no syntax it lacks, no import cycle), and
 #      builds it; the build itself is reported, and required only with
@@ -80,6 +87,24 @@ if [[ -s "$work/closure.d" ]]; then
     fi
 else
     fail "no depfile from $previous (its --depfile)"
+fi
+# The constructs the closure takes no part of yet, each with the step that
+# added it (a name out of the list once two canonical compilers have it):
+# a `threadlocal` declaration (Smart Threads step 9) and @arena,
+# @arenaSwitch, @pause, @cycles, @tlsImage (steps 3 and 9). Comments are
+# left out; a declaration starts its line (a message's words do not).
+newer='^[[:space:]]*((pub|export|extern)[[:space:]]+)*threadlocal[[:space:]]|@(arena|arenaSwitch|pause|cycles|tlsImage)[[:space:]]*\('
+if [[ -s "$work/closure.d" ]]; then
+    : > "$work/newer"
+    while read -r module; do
+        [[ -f "$module" ]] || continue
+        sed 's|//.*||' "$module" | grep -nE "$newer" | sed "s|^|$module:|" >> "$work/newer" || true
+    done < "$work/closure.d"
+    if [[ -s "$work/newer" ]]; then
+        fail "a module of compiler/selfhost/main.mlx's import closure uses a construct newer than two compiler generations: $(head -n 3 "$work/newer" | paste -sd ';' -)"
+    else
+        pass "no module of the closure declares a threadlocal or uses the arena builtins (newer than two compiler generations)"
+    fi
 fi
 
 # 3. mlx0.

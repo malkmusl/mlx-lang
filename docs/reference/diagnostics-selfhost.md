@@ -486,16 +486,32 @@ tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal 
 tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal has no lowering on aarch64: every thread there allocates from the one global arena
 ```
 
-Three declarations are refused on every target, at the name: a
-threadlocal in a function, an `export` or `extern` one, and the one that
-takes the area past its limit of 65536 bytes
+Four declarations are refused on every target, at the name: a
+threadlocal in a function, an `export` or `extern` one, the one that
+takes the area past its limit of 65536 bytes, and one whose type is not
+written and whose value is an untyped number (a comptime_int or
+comptime_float has no size in the area: such a threadlocal was laid out
+as 0 bytes, read as 0 and written past the area)
 (`tests/threads/threadlocal_local.mlx`, `threadlocal_export.mlx`,
-`threadlocal_limit.mlx`):
+`threadlocal_limit.mlx`, `threadlocal_untyped.mlx`):
 
 ```text
 tests/threads/threadlocal_local.mlx:5:21: error: MLX-E9001: threadlocal declares a module-level variable: a function's local has no thread-local storage
 tests/threads/threadlocal_export.mlx:5:24: error: MLX-E9001: a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image
 tests/threads/threadlocal_limit.mlx:6:17: error: MLX-E9001: the program's threadlocals take more than 65536 bytes, the thread-local area's limit
+tests/threads/threadlocal_untyped.mlx:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written (threadlocal var NAME: T = VALUE): comptime_int and comptime_float have no size in the thread-local area
+```
+
+`threadlocal` is followed by `var` alone: any other word there is a
+syntax error at it, with its own message (`MLX-E2001`,
+`tests/threads/threadlocal_const.mlx`, `threadlocal_keyword.mlx`). The
+parser once took whatever keyword came for `var`, so `threadlocal const`
+declared a variable the program could write, and `threadlocal let` or
+`threadlocal 42` one too:
+
+```text
+tests/threads/threadlocal_const.mlx:6:13: error: MLX-E2001: threadlocal is followed by var: `threadlocal var NAME: T = VALUE` is the one form (a constant needs no thread-local storage)
+tests/threads/threadlocal_keyword.mlx:5:13: error: MLX-E2001: threadlocal is followed by var: `threadlocal var NAME: T = VALUE` is the one form (a constant needs no thread-local storage)
 ```
 
 A threadlocal aligned to more than 4096 bytes is refused the same way
@@ -506,17 +522,26 @@ the language has such an alignment yet, so no fixture shows it.
 
 Every thread's area starts as a copy of the program's thread-local image,
 which the compiler writes when it builds the program; nothing runs for a
-thread before its own code. So a threadlocal's initial value is what a
-constant table's image can hold: integers, floats, bools, enums,
-optionals, structs and arrays of them, `undefined`, and the addresses of
-functions, string literals and constant tables. A call's result and a
-variable's address are not, and are refused at the initializer
+thread before its own code. So a threadlocal's initial value is what the
+image writer takes (the one a global's image has): integer and bool
+constants (`K + 2`, an enum's value), float literals, `undefined`,
+`null`, optionals, struct and array literals of them, and the addresses
+of functions, string literals and constant tables (a slice of one,
+`TABLE[0..3]`, too). A call's result and a variable's address are not,
+and neither are some values known at compile time that the writer does
+not fold: a named constant aggregate (`= TABLE`) or an element of one
+(`= TABLE[2]`), float arithmetic (`= 2.5 * 2.0`) and a comptime call
+(`= comptime sq(3)`); a global refuses these with MLX-E9001. Each is
+refused at the initializer
 (`tests/threads/threadlocal_runtime_init.mlx`,
-`threadlocal_variable_address.mlx`):
+`threadlocal_variable_address.mlx`, `threadlocal_named_table.mlx`,
+`threadlocal_float_arithmetic.mlx`):
 
 ```text
-tests/threads/threadlocal_runtime_init.mlx:8:34: error: MLX-E5001: a threadlocal's initial value must be known at compile time, an address only of a function, a string or a constant table: every thread's area starts as a copy of the program's thread-local image
-tests/threads/threadlocal_variable_address.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be known at compile time, an address only of a function, a string or a constant table: every thread's area starts as a copy of the program's thread-local image
+tests/threads/threadlocal_runtime_init.mlx:8:34: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
+tests/threads/threadlocal_variable_address.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
+tests/threads/threadlocal_named_table.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
+tests/threads/threadlocal_float_arithmetic.mlx:5:30: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
 ```
 
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity

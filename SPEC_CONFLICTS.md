@@ -66,8 +66,12 @@ bytes; every area starts as a copy of the program's thread-local image
 (`__mlx_tls_image`, `@tlsImage()`), which `_start` copies for the main
 thread and whoever starts a thread copies for it. The canonical compiler
 implements it on x86_64 Linux, and for brixOS the same `_start` maps and
-starts the area through memory_map (checked in its bytes; no brixOS run
-yet) (`tests/186_threadlocal_runtime.mlx`,
+starts the area through memory_map (checked in its bytes by
+`tests/run_threads.sh`; run on brixOS only by a probe outside the tree,
+on the branch of steps 5 and 9: five programs with threadlocals, one at
+the 65536-byte limit, each exited 13 at `-smp 1` and `-smp 4`; no check
+in the tree runs it yet, step 8's threads are the first to need one)
+(`tests/186_threadlocal_runtime.mlx`,
 `tests/threads/threadlocal_main_runtime.mlx`) and refuses a threadlocal
 that is left in a plugin, a shared object, a freestanding program or an
 aarch64 one with MLX-E9001, since none of them has such an area (aarch64

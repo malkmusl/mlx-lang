@@ -2154,7 +2154,20 @@ compiler's part (step L2):
     beside `__mlx_tls_size`); a function's, a string literal's or a
     constant table's address in it is an address word the image writer
     fills in, as in a constant table's image; a call's result or a
-    variable's address as an initial value is E5001;
+    variable's address as an initial value is E5001, and so are values
+    known at compile time that the image writer does not fold (a named
+    constant aggregate or an element of one, float arithmetic, a
+    comptime call: a global refuses them with E9001);
+  - `threadlocal` is followed by `var` alone (E2001 at any other word:
+    the parser took `threadlocal const` and `threadlocal let` for
+    `var`); a threadlocal of an untyped number with no type written is
+    E9001 (it was laid out as 0 bytes);
+  - a threadlocal in any module of the program's import closure, named
+    in code or not, gives the program the area and the image (the
+    layout is made at the first declaration, not from the `tls_address`
+    left after optimizing, which only the gate scans): one std
+    threadlocal would change every std program's `_start` (step 8
+    weighs it before std has one);
   - `_start` copies the image up to its last byte that is not zero or
     the end of its last address word, whichever is later (`rep movsb`);
   - E9001 is given at the first `tls_address` left after optimizing, so
@@ -2464,7 +2477,10 @@ added: `threadlocal_address_tail_runtime.mlx` (an image that ends with
 an address word), `threadlocal_dead.mlx` (refused nowhere),
 `threadlocal_local.mlx`, `threadlocal_export.mlx`,
 `threadlocal_limit.mlx` (E9001), `threadlocal_variable_address.mlx`
-(E5001); `threadlocal_plugin.mlx` is refused with `--plugin`,
+(E5001); after round 1 of the merge's review `threadlocal_untyped.mlx`
+(E9001), `threadlocal_named_table.mlx` and
+`threadlocal_float_arithmetic.mlx` (E5001), `threadlocal_const.mlx` and
+`threadlocal_keyword.mlx` (E2001); `threadlocal_plugin.mlx` is refused with `--plugin`,
 `--plugin --stack-arena` and `--shared`, `threadlocal_freestanding.mlx`
 for x86_64-freestanding and aarch64-linux.
 
