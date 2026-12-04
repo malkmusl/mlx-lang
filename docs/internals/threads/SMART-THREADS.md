@@ -41,8 +41,9 @@ found twenty-two more problems, in the plan and not in the rules: "not
 slower" was measured where it cannot be seen, steps were too large,
 tools were used that no step builds, and limits were missing from the
 owner's page. This version takes them (4.7); what it could not close is
-in 6.1. The rules are attacked again before step 21 and the pool's
-models before step 26 (gates G2 and G3, section 5).
+in 6.1. The rules are attacked again before step 21, the pool's
+models before step 26 and the models of the kernel's split lock before
+step 27 (gates G2, G3 and G4, section 5).
 
 ---
 
@@ -66,7 +67,7 @@ are adapters for foreign software and are built last.
     C and C++, both directly on the kernel's calls, outside the
     guarantees. Thread-local storage and shared memory come with them
     (steps 8 to 10); affinity, names and per-thread times in step 11;
-    priority classes in step 30.
+    priority classes in step 31.
 - **Four memory classes, enforced by the compiler.** Every address has
   one: **LOCAL** (the default: this thread's frames, arena and plain
   heap pointers; it never crosses), **SHARED** (several threads, through
@@ -81,18 +82,23 @@ are adapters for foreign software and are built last.
   in the kernel.
 - **The smart scheduler.** Workers start on demand and retire when
   idle; a join helps instead of blocking. From step 26 work is spread
-  by load; by priority, energy and topology from phase D (steps 30 and
-  31), where the kernel places threads by cache, package and memory
-  domain and every choice can be overridden per scope or per thread.
+  by load, and from step 27 the kernel parks and wakes threads without
+  its one lock; by priority, energy and topology from phase D (steps
+  31 and 32), where the kernel places threads by cache, package and
+  memory domain and every choice can be overridden per scope or per
+  thread.
 - **An arena per thread.** Every thread allocates its values from its
-  own 1 GiB arena through the same eight instructions as today; a
-  worker releases a task's values with one store when the task ends.
+  own arena through the same eight instructions as today: 1 GiB, or
+  the size the thread asks for, from 64 KiB to 64 TiB
+  (`Options.arenaSize`, step 8; the main thread's stays 1 GiB until
+  L13); a worker releases a task's values with one store when the task
+  ends.
 - **Observatory**, in stages, each where its data exists: crash reports
   name the thread and `mlx-profile` samples every thread (step 8); any
   process's threads, raw and C threads included, as a list (step 11);
   the static view `mlx-codemap threads` (step 23); the Thread Inspector
-  for task programs run with `MLX_TASKS=1` (step 28); per-processor
-  lanes (O2, after step 30).
+  for task programs run with `MLX_TASKS=1` (step 29); per-processor
+  lanes (O2, after step 31).
 
 **The owner's two lines.** `task.scope { let a = task.spawn { ... } }`
 is accepted as written but for `let` (Mlx says `const`): in a scope
@@ -117,7 +123,11 @@ that a copy-on-write tile is written by one job only.
    change to emitted code (IF 9.1).
 2. **A kernel thread has no kernel stack.** brixOS makes a waiting call
    again when its thread runs, so a thread is registers and a wait
-   record (about 2 KiB). The one kernel lock stays.
+   record (about 2 KiB). The one kernel lock stays until step 27
+   (K5b), which takes the waits and wakes on words, a yield, the switch
+   they make and an idle processor's return to its halt off it;
+   starting and ending a thread, every change of a space, faults and
+   events stay under it.
 3. **One address space on several processors is the hard kernel part.**
    A change that removes or narrows a mapping reaches every processor
    that runs the process before the frame or the address is used again,
@@ -147,9 +157,10 @@ that a copy-on-write tile is written by one job only.
 
 ### The first version, and what it does not give
 
-**"The first version" is the system after step 28**: phases A to C.
-Phase D (steps 29 to 32) adds priorities, energy, topology and
-NUMA-local memory; phase E (step 33) the Linux adapter.
+**"The first version" is the system after step 29**: phases A to C,
+with the kernel's waits and wakes off its one lock (step 27). Phase D
+(steps 30 to 33) adds priorities, energy, topology and NUMA-local
+memory; phase E (step 34) the Linux adapter.
 
 - **Reviews are not finished** (the status above): every round so far
   found holes, the last one twenty; each has a fix and none of the
@@ -176,8 +187,8 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
 
 | You cannot | Instead | Comes back |
 |---|---|---|
-| read the parent's data through a slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read | the data as the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | step 27 for what an owner holds (`owned.List`, `Box`); a plain slice: later |
-| wait in a task for another task or thread: no channel `send`/`receive`, no condition, semaphore, latch or event, no start of a Safe Thread; only `trySend`/`tryReceive` of copyable items | a result; a Safe Thread for the waiting side; producer and consumer between tasks is `task.pipeline` | step 31 (the pipeline) |
+| read the parent's data through a slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read | the data as the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | step 28 for what an owner holds (`owned.List`, `Box`); a plain slice: later |
+| wait in a task for another task or thread: no channel `send`/`receive`, no condition, semaphore, latch or event, no start of a Safe Thread; only `trySend`/`tryReceive` of copyable items | a result; a Safe Thread for the waiting side; producer and consumer between tasks is `task.pipeline` | step 32 (the pipeline) |
 | store a `Handle`: the loop that spawns N tasks and keeps N handles is refused (V2) | `parallel_for_at` over result slots | later (L12b) |
 | write a function that takes a task block, like `fanOut(s, body)` (V1) | the caller writes the `parallel_for` | later |
 | start a Safe Thread outside a scope, or let it capture by reference (V3, V13) | a `Shared(T)` clone for what both sides use | later |
@@ -186,20 +197,20 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
 | write a shared allocator of your own (V16) | `std.shared.heap` | later |
 
 - **Held against the goal** ("an MLX developer should in most cases
-  not have to care about threads by hand"): after step 28 nobody starts,
+  not have to care about threads by hand"): after step 29 nobody starts,
   joins or pins a thread by hand, and no lock is needed for
   `parallel_*`. What is still done by hand is **shaping the data**: it
   must be the items, a copy, frozen or behind a lock, and a container
-  that crosses must be an `owned` one. Step 27 lets tasks read what
+  that crosses must be an `owned` one. Step 28 lets tasks read what
   an owner holds; a plain slice of the parent stays out.
 - **Cleanup is bounded for Safe Threads only**: one that does not stop
   within its deadline ends the process with a report. A cancelled
   task's cleanup that waits for ever keeps its scope.
-- **Before step 32 (K5a) no memory is placed by domain.** Threads are
-  placed by topology from step 30; every page of a thread's stack and
+- **Before step 33 (K5a) no memory is placed by domain.** Threads are
+  placed by topology from step 31; every page of a thread's stack and
   arena is first touched by that thread, which only prepares for K5a:
   the kernel has one frame list until then.
-- **Raw threads cannot set a priority class before step 30**; the
+- **Raw threads cannot set a priority class before step 31**; the
   priority, domain and energy fields of a thread's start record are
   stored and ignored until then.
 - **Memory leaks through fields** are possible as today (`deinit` does
@@ -208,10 +219,17 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
   with a Safe Thread does not compile): L11, decision 5.13. An export
   of a linked program entered from C on a std thread is outside the
   guarantee.
-- **The one kernel lock** serializes waits and wakes, a flush costs a
-  whole TLB, and task bodies that allocate from the plain heap
-  allocator share one lock; all three are stated costs (RT 8.2), later
-  steps.
+- **The one kernel lock** serializes waits and wakes until step 27
+  (K5b), and until then a flush costs a whole TLB and sends its
+  interrupts one by one. Step 27 takes the waits and wakes on words, a
+  yield and the switch they make off the lock, makes a thread that waits
+  on a pipe, a socket or a channel ready where the object changes, and
+  gives a flush PCID, ranges and one interrupt; starting and ending a
+  thread, every change of a space, faults and events stay under the
+  lock. After it one ready queue under one spin lock serves every
+  processor until K5c, which has no date, and PCID's tags stay off until
+  a run on a real processor (6.1). Task bodies that allocate from the
+  plain heap allocator share one lock, a stated cost (RT 8.2).
 
 ### What a program without threads will notice
 
@@ -244,11 +262,13 @@ was not.
 
 **Approve phase A (steps 1 to 13)** with decisions 5.1 (the tolerance),
 5.2 (the bounds) and 5.3 (C and C++ threads early). Nothing else is
-needed to start. The owner is asked again at three gates: **G1** before
+needed to start. The owner is asked again at four gates: **G1** before
 the source migrations of steps 14 and 15, with their counts in hand
 (decisions 5.9 and 5.12); **G2** before step 21, after the review of
 the three analyses (5.4 to 5.7 and 5.11); **G3** before step 26, after
-the pool's models (5.8 and the speedup threshold, 5.14).
+the pool's models (5.8 and the speedup threshold, 5.14); **G4** before
+step 27, after the models of the kernel's split lock, with step 26's
+figures of the lock in hand (no decision is asked).
 
 ---
 
@@ -511,12 +531,19 @@ that asked for it (flag 16), and std's own waits never do.
 stack mapping:   [ 64 KiB hole | stack: 1 MiB (8 MiB for a pool worker) ]
 arena mapping:   r14 + 0     the fill word, alone on its cache line
                  r14 + 64    the thread block (std's per-thread state), in a 4 KiB header
-                 ...         values, up to r15  (1 GiB + 8 from r14)
+                 ...         values, up to r15  (Options.arenaSize from r14; 1 GiB + 8 by default)
                  r15 + 0     the thread-local area: a copy of @tlsImage()
 ```
 
 - The emitted allocation is unchanged: `lock xadd [r14]`, a compare
   against r15. A `threadlocal` is `[r15 + offset]`, one instruction.
+- r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least
+  `Options.arenaSize` (the 8 is the fill word): 64 KiB + 8 at least,
+  1 GiB + 8 when 0, 64 TiB + 8 at most; above it, and where the kernel
+  or Linux finds no room, the spawn answers `OutOfMemory` (step 8, 3.6
+  #25). Pool workers and task scopes take the default: a task runs on
+  the arena of the thread that takes it, so a thread of another size
+  that joins tasks gives some of them other room (IF 9.6).
 - A brixOS mapping has no protection, so the guard is a hole: std maps
   the stack 64 KiB larger and unmaps the low part; the compiler touches
   every page of a frame above 32 KiB on entry, in programs that reach
@@ -528,7 +555,8 @@ arena mapping:   r14 + 0     the fill word, alone on its cache line
   of its memory first.
 - std never unmaps a thread's pair of mappings; an ended thread's pair
   is reused (the kernel does not place a mapping twice before K2d).
-- The main thread keeps `_start`'s arena, byte for byte.
+- The main thread keeps `_start`'s arena, byte for byte: 1 GiB + 8 (a
+  size of its own is L13, later).
 
 ### 3.3 What each side relies on
 
@@ -577,7 +605,7 @@ task.parallel_for(T, items, |x| { }), parallel_for_at, parallel_try, parallel_ra
 task.parallel_chunks(T, items: []T, size, |at, chunk| { })            // chunk: a distinct []T a run
 task.parallel_map(S, T, source: []const S, target: []T, size, |at, source, chunk| { })
                                            // every run reads the whole source; chunk: a distinct part of target
-task.checkpoint() -> Error!void            task.pipeline (step 31)
+task.checkpoint() -> Error!void            task.pipeline (step 32)
 std.sync: Mutex(T, level) / Guard, RwLock, Atomic, AtomicOwner, Once, Lazy, Condition, Channel(T), Shared(T), Frozen(T)
 std.owned: Box(T), List(T);  std.Region;  std.shared.heap : std.shared.SharedAllocator
 std.thread: spawnRaw(start) (unsafe), RawThread, Turns, Options, current(), id(), topology()
@@ -632,10 +660,12 @@ contains an `@arenaSwitch`.
 | 18 | `host.brixos.mlx`'s descriptor tables (RT 5.2: "under a lock word of the module's own") | **no lock**: a `u32` a descriptor, read and written whole; a stale entry is caught by the handle's generation, as today | `handleFor` is on every read, write and close of every brixOS program; a lock pass there is outside decision 5.1's budget | RT 5.2, RT 8.1 |
 | 19 | A program whose threads all wait for each other (H7) | a thread in a word wait counts as able to go on alone in `wakesAlone`, as `pause` does today: the system idles, and Ctrl-C or kill ends the program | counted as waiting for another, one deadlocked program under a waiting shell would make the kernel restart the first process and free all others (`switchTo`, `trap.end`) | RT 1.3 |
 | 20 | Errors a parent can handle | step 20 makes `return Set.Member` compile in a function or block typed `!T`, and `match` on an open error union against set members. IF 5.1's sentence "Mlx cannot inspect an error union without propagating it" is true of the open union only, and only until then; V5 is narrowed (2.5) | probes `owner4/`: `open3`, `open4`, `open6` refused today; `catch4`, `catch6` (typed unions) exit 13 | IF 0, IF 5.1, LANG V5 |
-| 21 | Step names | **K0b**, **M0** new; S1 is **S1a** and **S1b**; L6 is **L6a** and **L6b** (+ S2b); K4 is **K4a** (calls 94, 95, 97 without classes) and **K4b**; K5 is **K5a** (frames by domain) and **K5b**; L12's first item is **L12a** (step 27); K2b moves before S4, and **the user clock is S4's**, in `std/src/thread/clock.mlx` (`std.time` is a closure module and takes no `@cycles`); the `unsafe` around the closure's 69 globals moves from S1 to L6b and L7 | 4.7 | IF 10, RT 7.1, LANG 8 |
+| 21 | Step names | **K0b**, **M0** new; S1 is **S1a** and **S1b**; L6 is **L6a** and **L6b** (+ S2b); K4 is **K4a** (calls 94, 95, 97 without classes) and **K4b**; K5 is **K5a** (frames by domain) and **K5b**; L12's first item is **L12a** (step 28); K2b moves before S4, and **the user clock is S4's**, in `std/src/thread/clock.mlx` (`std.time` is a closure module and takes no `@cycles`); the `unsafe` around the closure's 69 globals moves from S1 to L6b and L7 | 4.7 | IF 10, RT 7.1, LANG 8 |
 | 22 | The thread table's reserve | "128 slots kept for user 0" is dropped; in its place: a process takes at most half the table, and as many slots as the process table has entries are kept for first threads | decision 5.2 | IF 8, RT 1.1 |
 | 23 | The three checks | (I) has the modes (Ic) and (Is) and a list without WebKit's C++; (P) is by pass kind and by cause, at `-smp 1` and `4`, against committed numbers; (S) counts on brixOS under `-icount` and on the host for the small workload only (4.0) | each was defined in a way that could not see what it was used for | IF 9.9, RT 7.2, RT 8.1 |
 | 24 | K2c | brings the ready queue (one FIFO); K4b splits it by class | with every slot parked, a `scan` over the briefs still visited them all at each switch | RT 1.6 |
+| 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least the ask (the 8 is the fill word); so 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size, and a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size, and its handler's values leave a thread's arena | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only, and a task cannot have an arena of its own, since r14 names the thread's block and r15 its thread-local area | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
+| 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit`, `thread_alert`, waits with the flag `owner` or `alertable` and calls with `shared` stay under the big lock; `thread_exit` for good, which replaces RT 1.6 on that point: it frees a slot and changes the space, and a pool retires a worker only after a second parked. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
 
 Everything else stands as SMART-INTERFACE.md states it.
 
@@ -768,7 +798,7 @@ build them, on HEAD, before anything they measure changes.
 
 **QEMU set**: `tools/check_brix_threads.sh` (new in step 7, built like
 `tools/check_brix_smp.sh`) boots at `-smp 1`, `4`, `16` and `64`
-(`-accel tcg,thread=multi`, longer timeouts at 64) and from step 30 on
+(`-accel tcg,thread=multi`, longer timeouts at 64) and from step 31 on
 a two-node NUMA machine; tests check results and counts, never times.
 **Host**: the same std fixtures built for Linux run on the build
 machine; step 26's speedup is measured there, where wall time is real.
@@ -792,7 +822,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 5 | K2a | kernel groundwork that needs no second thread | K1 | large | yes |
 | 6 | S1a | std made safe under threads, with no thread API: the wait seam, the closure's locks, the heap's large path, its globals | M0 | medium | yes |
 | 7 | K2 | one space on several processors; calls 86-92; word waits | K2a | large | yes, with H5's rule (3.6 #11) |
-| 8 | S1b | untyped `std.sync`, `std.thread`: raw threads, an arena per thread; the profiler samples every thread | C0, S1a, K2 (for brixOS) | large | yes, with H2's rule (3.6 #5) |
+| 8 | S1b | untyped `std.sync`, `std.thread`: raw threads, an arena per thread of the size it asks for (`Options.arenaSize`); the profiler samples every thread | C0, S1a, K2 (for brixOS) | large | yes, with H2's rule (3.6 #5) and 3.6 #25 |
 | 9 | L2 | `threadlocal` | C0 | medium | yes |
 | 10 | X0 | C and C++ threads: mlxlibc's pthreads on the native calls | K2, S1a | medium | yes |
 | 11 | K4a | thread control: affinity, names, times, the thread list (calls 94, 95, 97) | K2 | medium | yes |
@@ -813,25 +843,27 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
-| 27 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
-| 28 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
+| 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
+| 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
+| 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
-| 29 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
-| 30 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c | large | yes |
-| 31 | S4 | priorities, energy, domain-aware stealing, the budget, the user clock, `task.pipeline` | S3, K4b, K2b | large | yes |
-| 32 | K5a | frames by memory domain: NUMA-local memory | K4b | medium | yes (decision 5.10) |
+| 30 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
+| 31 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c, K5b | large | yes |
+| 32 | S4 | priorities, energy, domain-aware stealing, the budget, the user clock, `task.pipeline` | S3, K4b, K2b | large | yes |
+| 33 | K5a | frames by memory domain: NUMA-local memory | K4b | medium | yes (decision 5.10) |
 | **E** | | **Linux compatibility** | | | |
-| 33 | X1 | the kernel's Linux layer as an adapter: clone, futex, tids, signals | K3, K4b | large | yes |
+| 34 | X1 | the kernel's Linux layer as an adapter: clone, futex, tids, signals | K3, K4b | large | yes |
 
 **Later**, each independent of the others; none is needed by a
 numbered step:
 
 | Step | What | Needs | Size | May start after |
 |---|---|---|---|---|
-| L11 | aarch64: an arena per thread (x28, x27), std threads there; tested by the L2, L6 and L8 runtime fixtures under `tools/aarch64_linux_emulator.py` | C0, L2, S1b | large | step 9; decision 5.13 |
-| L12b | the other relaxations, one at a time: V5 (moves out of payloads), V2 (handles in arrays), V1, V13, V3 | L12a | medium each | step 27 |
-| O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 30 |
-| K5b | wake lists on the objects, the word calls off the big lock, PCID, one IPI for a wide flush | K4b | large | step 30 |
+| L11 | aarch64: an arena per thread (x28, x27) of `Options.arenaSize`, std threads there; tested by the L2, L6 and L8 runtime fixtures under `tools/aarch64_linux_emulator.py` | C0, L2, S1b | large | step 9; decision 5.13 |
+| L12b | the other relaxations, one at a time: V5 (moves out of payloads), V2 (handles in arrays), V1, V13, V3 | L12a | medium each | step 28 |
+| L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
+| O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
+| K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
 | K6 | the descriptor table in frames (more than 64 handles) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
 
@@ -839,7 +871,8 @@ numbered step:
 that do not wait for each other: the kernel (4, 5, 7, 11 to 13), std
 (6 beside 4 and 5; 8 once 3 and 7 are in), the compiler (3, 9, and 14
 to 17: L0 needs only the tools). K3 beside L0 to L4. K2c and K2d block
-nothing before pools are measured at many processors.
+nothing before pools are measured at many processors. After step 26,
+K5b (27), L12a (28) and O1 (29) do not wait for each other.
 
 **What exists after which step.**
 
@@ -853,9 +886,10 @@ nothing before pools are measured at many processors.
 | 22 | Safe Threads | the guarantee of section 2 for Safe Threads (R5 is an error for them from this step) |
 | 25 | R5 strict for tasks, the deadlock rules; Nebula's loops written | every rule in force, tasks still serial |
 | 26 | Smart Tasks in parallel, spread by load. **Passes only if** Nebula's 4096 x 4096 blur on the Linux host is at least 3 times the serial run with 4 workers and at most 5% slower with one (decision 5.14) | the same guarantee, concurrent |
-| 28 | **the first version**: tasks may read their parent's owned data; the Thread Inspector | the same |
-| 32 | priorities, energy, topology, the pools' budget, NUMA-local memory | the same |
-| 33 | foreign Linux binaries with threads | nothing (adapters) |
+| 27 | waits and wakes on words, yields and the switches they make off the one kernel lock; a wait on a pipe, a socket or a channel made ready by its object; with PCID a flush keeps other spaces' translations and drops a range, and a wide one is one interrupt | the same |
+| 29 | **the first version**: tasks may read their parent's owned data; the Thread Inspector | the same |
+| 33 | priorities, energy, topology, the pools' budget, NUMA-local memory | the same |
+| 34 | foreign Linux binaries with threads | nothing (adapters) |
 
 Nothing safe runs concurrently before the rule that forbids its races:
 Safe Threads exist from step 22 under strict R5, and the pool waits for
@@ -2597,19 +2631,105 @@ and nobody gets a new or wider translation of that page. No timeout.
      every thread** of the program (`PTRACE_O_TRACECLONE`; today it
      samples the main thread, so `mlx-codemap hot` would show a
      threaded program's main thread in a join).
+  5. **`Options.arenaSize`: an arena as large as the thread asks** (IF
+     5.2, 9.1; 3.6 #25). r15 - r14 is the least 2^k + 8, k from 16 to
+     46, that is at least the size asked in bytes; the 8 is the fill
+     word. So 1 GiB and 1 GiB + 8 both give the default 1 GiB + 8, which
+     0 asks for, and 1 GiB + 9 gives 2 GiB + 8. The least is 64 KiB + 8:
+     the 4 KiB header and 60 KiB of values, the first 64 KiB of a
+     mapping, which an ending thread keeps (RT 3.1). The most is
+     64 TiB + 8, since 64 TiB is the largest power of two the 112 TiB of
+     placed addresses hold (step 5's `Process.roomFor`, below the start
+     stack); above it `spawnRaw` answers `SpawnError.OutOfMemory` with
+     no call. A mapping the kernel refuses (`no_memory`) or Linux
+     refuses (ENOMEM) is `OutOfMemory` too, and the stack mapped for
+     that spawn is unmapped again (nothing ran on it), so the process's
+     mappings are what they were. The arena mapping is the arena's size
+     (r15 - r14) and `@tlsImage().length` more, rounded up to a page;
+     its base is r14 and page-aligned, so r15 - 8 is page-aligned in
+     every arena. **Every 1 GiB + 8 that this entry or step 9's gives a
+     std thread's arena (its mapping, its r15, the room step 5's bound
+     leaves) is this default**: a thread's own is its r15 - r14, and
+     step 5's bound holds one arena of the most, 64 TiB + 8, with its
+     area. The cache keeps pairs by stack size and arena size, and a
+     spawn takes only a pair of its own two (RT 3.1). The thread block
+     holds the arena's end beside the registry key (IF 9.3). With
+     `Start.arenaBase` set the caller's `arenaEnd` is the end and
+     `arenaSize` is not read. Pool workers (step 26) and task scopes
+     take no size: a task runs on the arena of the thread that takes it,
+     so a thread of another size that joins tasks or runs `parallel_*`
+     bodies gives some runs other room (IF 9.6). The main thread keeps
+     `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw` before
+     L11 (IF 9.4), and L11 takes the field as it is.
+  6. **`std.crash` and an arena's own size.** It takes the faulting
+     thread's arena from r14 and r15 when r15 - r14 has item 5's shape
+     (`faultArena` and `handlerArena` took exactly 1 GiB + 8,
+     `turns.end(0)`), and the arena's end from r15 where it called
+     `turns.left` and `turns.end` (`std.turns` gets
+     `leftUntil(base, end)`; `left` and `end` stay the main arena's). An
+     arena is full when less than 1 MiB or an eighth of it is left,
+     whichever is less: with 1 MiB alone every failed check on a 64 KiB
+     arena would read as a full arena. That is read from the fault's r14
+     and r15 before the handler places a value. **Off the main arena the
+     handler's own values never go into the faulting arena**: one of
+     less than 1 MiB cannot hold the handler's `ARENA_ROOM`, and a full
+     one has none left. Before its first value the handler moves that
+     arena's fill into the first room that lies wholly below the arena's
+     end: the room `install` keeps in the main arena (on brixOS, where
+     every later mapping lies above the main arena, every thread's arena
+     included), else its scratch's `ARENA_ROOM` (on Linux, where the
+     kernel places the scratch below). Today it moves the fill only for
+     a full arena and only into its scratch, so on brixOS a thread's
+     handler would have had only what its arena had left. When neither
+     room lies below (Linux reused a hole above the thread's arena), the
+     report is `failedWhileNaming`'s line, with the crash's status. This
+     takes no `@arenaSwitch`: std.crash is in the compiler's closure,
+     which takes no new builtin for two compiler generations (6.2,
+     risk 6). The report names the arena's size and, off the main arena,
+     `std.thread.Turns`: "the values' arena is full: 64 MiB of values
+     never given back, a loop that does not release its turns with
+     std.thread.Turns". On the main arena the handler does what it does
+     today, and its line is today's, byte for byte.
 - **Files.** `std/bootstrap/os/wait.brixos.mlx` (new),
   `pages.brixos.mlx`; `std/src/thread.mlx`, `sync.mlx` and their
-  directories (new), `std/src/std.mlx`; `std/src/crash.mlx`;
+  directories (new), `std/src/std.mlx`; `std/src/crash.mlx`,
+  `turns.mlx`;
   `std/src/sql/os.mlx`, `os.brixos.mlx`, `fontconfig/mem.mlx`,
   `shaping/memory.mlx`, `unicode/collation.mlx`; `tools/profile/main.mlx`,
-  `tools/codemap/profiles.mlx`; `codemap.layers`.
+  `tools/codemap/profiles.mlx`; `codemap.layers`;
+  `tools/check_crash_report.sh`, `check_brix_crash.sh`,
+  `check_std_threads.sh`.
 - **Tests**, host and brixOS (QEMU set): `sync_lock_stress`,
   `sync_once`, `thread_arena_isolation` (each thread fills and turns
   its own arena, poison on; the others' values intact),
   `thread_identity_foreign`, `thread_churn` (200,000 threads one after
   the other: the process's mappings stay what they were after the
-  first), `thread_join_reused_pair` (a join that comes after another
+  first; then 200,000 that alternate arenas of 64 KiB and 4 GiB: they
+  stay what they were after the first two), `thread_join_reused_pair`
+  (a join that comes after another
   spawn took the ended thread's pair; and a detach after the end),
+  **`thread_arena_size`** (threads that ask 0, 1 GiB, 1 GiB + 8,
+  1 GiB + 9, 1, 100 KiB and 4 GiB find r15 - r14 to be 1 GiB + 8,
+  1 GiB + 8, 1 GiB + 8, 2 GiB + 8, 64 KiB + 8, 128 KiB + 8 and
+  4 GiB + 8 and their mappings that long. Each places a value at its
+  arena's start, moves its fill to 4 KiB below r15 (`turns.moveFill`),
+  places values up to r15, finds `turns.leftUntil` 0, and touches one
+  page every 64 MiB in between, so the run makes a few MiB resident,
+  not the arenas' 9 GiB; the 64 KiB and 128 KiB threads fill theirs
+  whole. Each finds the others' values intact. A 0 and a 1 GiB thread
+  one after the other run on one pair, a 4 GiB thread's pair goes to
+  no default spawn; 64 TiB + 8 is asked of the system and 64 TiB + 9
+  is `OutOfMemory` with no call; on brixOS one arena of 64 TiB fits
+  and a second is `OutOfMemory`, the process's mappings after it what
+  they were before it), **`crash_full_arena_size`** (a thread on a
+  64 MiB arena fills it to its last byte: one report that says
+  "64 MiB of values" and `std.thread.Turns`, exit 132, on brixOS too,
+  where the handler's values go into the main arena's room; a thread
+  on a 64 KiB arena that fails a bounds check with most of it free is
+  reported as a failed check), `crash_full_arena_thread` (its report
+  now names `std.thread.Turns`: its arena is not the main one; on
+  brixOS too), `tools/check_crash_report.sh` and `check_brix_crash.sh`
+  with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,
   **`files_threads`** (8 threads each create, write, read back and
   close their own 100 files on brixOS: exact contents, no descriptor
@@ -2621,7 +2741,9 @@ and nobody gets a new or wider translation of that page. No timeout.
   lock can only be its own, taken again from an upcall: it spun for
   ever before and waits for ever now);
   the four converted locks change by at most two instructions a pass:
-  (S); the rest identical, (Is).
+  (S); std.crash's handler reads an arena's length from the fault's
+  r15 where it assumed 1 GiB + 8, and a full main arena's report is
+  the same line, byte for byte; the rest identical, (Is).
 - **`spawnRaw` is a plain `fn` here** and an `unsafe fn` from L1;
   before L1 nothing is checked anyway, so this step waits for no rule.
 - **Before the first `@arenaSwitch` in std: the export guard.** C0's
@@ -2700,7 +2822,7 @@ brixOS runs over the closure's os modules
 
 What a raw thread and Observatory need from the kernel before the
 smart scheduler exists; no priority classes, no placement by topology,
-no pool budget (those are step 30).
+no pool budget (those are step 31).
 
 - **Delivers.** `thread_set` (94): affinity (honoured by `scan`: a
   processor takes only threads whose set holds it), name, event
@@ -2708,8 +2830,8 @@ no pool budget (those are step 30).
   the times (run time, and step 1's user cycles a thread);
   `thread_list` (97): a 128-byte record a thread of any process the
   caller may see, its accounting fields beyond the times zero until
-  step 30. Priority, energy, domain and "counted" answer `unsupported`
-  until step 30. `sysinfo threads [PID]` prints the list; mlxlibc's
+  step 31. Priority, energy, domain and "counted" answer `unsupported`
+  until step 31. `sysinfo threads [PID]` prints the list; mlxlibc's
   affinity, names and thread clocks go onto the calls.
 - **Files.** `projects/brix/kernel/native/threads.mlx`, `thread.mlx`,
   `scheduler.mlx`, `native/calls.mlx`; the spec and
@@ -2729,8 +2851,9 @@ no pool budget (those are step 30).
   FIFO, linked through the thread records) whose head `scan` takes;
   ready and to-tell counts; a list of the polled waits that is walked
   only after something pollable changed; a deadline heap. A pass
-  becomes O(polled waits) and a switch O(1). Step 30 splits the queue
-  by class. Test, in the table's terms (H7): with every free thread
+  becomes O(polled waits) and a switch O(1). Step 27 gives the queue a
+  lock of its own and step 31 splits it by class. Test, in the table's
+  terms (H7): with every free thread
   slot parked on a word, entries visited **a kernel entry, switches
   included**, are what they are with none. Medium. (P): fewer.
 - **K2d** (`process.mlx`): a whole placed mapping, unmapped and with
@@ -2860,7 +2983,7 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap.
 *Single-threaded*: (S), (Is). Large.
 
-### 4.4 Phase C: structured concurrency (steps 20 to 28)
+### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
 **20. L5: sequential blocks; errors in `!T`** (LANG 5.1-5.3). The
 literal `|x| { ... }`, a bare block as an argument, the trailing block;
@@ -2998,11 +3121,17 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). *Tests*, host and QEMU set: step 21's and
-25's fixtures run concurrently; `task_one_processor` (the park
-protocol from outside, at `-smp 1`), `task_join_recursion`,
-`task_cancel_nested`, `task_cancel_cleanup_io`,
-`task_parallel_arena_inline`, `task_pool_retires`, `heap_shared_cache`.
+chunk cache of its own). std.crash's report of a full arena on a task
+names the arena's size and, when the task's scope belongs to a thread
+whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
+*Tests*, host and QEMU set: step 21's and 25's fixtures run
+concurrently; `task_one_processor` (the park protocol from outside, at
+`-smp 1`), `task_join_recursion`, `task_cancel_nested`,
+`task_cancel_cleanup_io`, `task_parallel_arena_inline`,
+`task_pool_retires`, `heap_shared_cache`, `crash_task_arena_size` (a
+thread of a 64 KiB arena runs a `parallel_for` of one item whose body
+needs 100 KiB; under the grain the body runs on the calling thread, RT
+2.7, and fills its arena: the report names both sizes).
 **The pass criterion for what tasks are for**, on the Linux host,
 where wall time is real (the build machine has 4 processors; the
 median of 9 runs with nothing else running): Nebula's 4096 x 4096
@@ -3011,10 +3140,207 @@ with 4 workers as step 24's serial run, and at most 5% slower with a
 pool of one worker**. Missed: the step stays open, and the owner
 decides whether to lower the number with the measurements in hand
 (decision 5.14). On brixOS the same run at `-smp 1/4/16` is checked
-for results, not time. *Single-threaded*: (S); the thread cache is not
-on the plain allocator's path. Large.
+for results, not time. **The lock's figures, for G4**: `counters` gets
+the `Hold` kind `WORD`, a hold taken by calls 88, 89, 91, 93 and 99
+(`brix_trap` picks the kind by the call's number at the take), and the
+QEMU set records the pool's fixtures above with `counters.holds` by kind
+at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.
+*Single-threaded*: (S); the thread cache is not on the plain
+allocator's path; of the kernel only the hold's kind changes, (P).
+Large.
 
-**27. L12a: a task reads its parent's owned data** (V12 lifted for
+**Gate G4** stands before step 27. It asks for host models, as G3 does,
+of what the split lock can race on: (1) a wait's outcome decided by one
+compare-exchange against a wake, a hand-over, a deadline, an event, an
+alert and the thread's end, the waiter on another processor between its
+compare and its enqueue (RT 1.3's promise with no common lock); a stop,
+a suspend and a resume, made under the big lock, against a wake made
+without it, both sides keeping the thread's mark and its place in the
+ready queue under the queue's lock; and a kept alert against the start
+of an alertable call; (2) `memory_move` between two buckets against a
+wake on each; (3) a processor that spins for a bucket's or the ready
+queue's lock with interrupts off while the holder waits for that
+processor's flush answer, and the window between a word call's walk of
+the tables and its last access of the word, in which it spins for no
+lock and answers no flush; (4) with PCID, a load made without the one
+lock against a change made under it, in the order of part (3): the
+change marks every holder of the space's tag and only then reads the
+loaded set, for every change, one whose T is empty too; the loading
+processor enters the set, then reads its marks, then loads, and answers
+no flush in between; a space's end, and a new space on the same root
+frame. No translation under a tag is used after its frame is freed (the
+order of `probes/rt2/epoch.mlx`, with tags and both sides); (5) the
+idle loop's return to its halt without the lock against a thread made
+ready meanwhile. It also asks for an adversarial review of the lock
+order (the big lock, a bucket, two buckets by address, the deadline
+heap, the ready queue) against every path that takes two, and of every
+reader of a brief, a count, a mark or a loaded set that the word path
+now writes. The owner sees the models and step 26's figures of the lock
+(`counters.holds` by kind at `-smp 16` and `64`, the word calls' kind
+`WORD` apart; `heldCycles` at `-smp 16`); no decision is asked.
+
+**27. K5b: the kernel's waits off its one lock** (RT 1.6, step 5 of its
+list; RT 1.7). Step 26's workers park and wake through `memory_wait` and
+`memory_wake`, and a contended `Mutex` waits and wakes through them.
+Before this step each is a kernel entry under the one lock, every flush
+drops a whole TLB, and a flush's interrupts are sent one processor at a
+time. Four parts, in this order, each with its tests:
+
+*(1) Wake lists on the objects.* A pipe, a socket, and the objects a
+`wait` on handles names (a channel, a timer at its expiry, a process at
+its end) keep a list of the threads that wait for them, and a process
+keeps one of its threads in a `child` wait. A waiting thread is linked
+into the list and made ready where the object changes (for a `child`
+wait, where one of the process's children ends, stops or goes on), and,
+as a thread in a word wait is (RT 1.3), where an event it can take is
+sent. The waits `pipe_read`, `pipe_write`, `socket`, `handles` and
+`child` leave step 12's polled list. These stay on it: the terminal and
+the control side of its session pair (`terminal`, `session_control`),
+the keyboard, the mouse, `poll`, and a `wait` that names a device's
+handle (the terminal, a framebuffer, a GPU fence). This part is still
+under the one lock.
+
+*(2) The word calls off the big lock.* `memory_wait`, `memory_wake`,
+`memory_move` and `thread_yield`, and the switch a wait or a yield
+makes, take the one lock no more. Step 7's 256 buckets get a spin lock
+each, and step 12's ready queue and deadline heap one each. `brix_trap`
+answers its own flush request and sends these calls to their path
+before it asks for the lock. A wait's `outcome` is a word of the thread
+record decided by one compare-exchange (a wake, a hand-over, a move's
+wake, the deadline, an event, an alert, an end); whoever wins takes the
+thread out of its bucket and makes it ready. The order: the big lock, a
+bucket (two by address), the deadline heap, the ready queue. Every new
+spin loop answers flush requests, as `take`'s does. **Between its walk
+of the tables and its last access of the program's word through it, a
+call spins for no lock and answers no flush**: an answer lets a change
+complete its item and free the frame. These go the old way, under the
+big lock: a call that finds the page not present or with an incomplete
+flush item; a call that writes the word (a hand-over, or the 0 of a
+hand-over that finds no waiter) and finds the page's entry without the
+write bit, copy-on-write or a mapping the program may only read (there
+`prepare(.., true)` makes the page the process's own, or the call is
+refused); a wait with the flag `owner`, and every call on a bucket that
+holds one (priority inheritance follows chains through other threads);
+a wait with the flag `alertable`; and a call with the flag `shared`
+(from step 34: its key is read from the region record). **`thread_alert`
+stays under the big lock**: the waits it ends are alertable calls, and
+every one of them runs under that lock (part (1) keeps the object waits
+under it, and an `alertable` word wait goes the old way), while a kept
+alert stored without the lock could be missed by an alertable call that
+starts under it; an alert is a cancel's, and rare. **A stop, a
+suspend and a resume meet a wake under the ready queue's lock**: a stop
+or a suspend (under the big lock) marks the thread, or for a stop its
+process, under the queue's lock and takes the thread out of the queue
+when it is there; a wake makes the thread ready under that lock and
+queues it only when neither it nor its process is marked; a resume, or
+the process's going on, queues it under that lock. The loaded set is
+changed with locked instructions (step 5's `processors.Mask.move`
+writes plainly, under the lock). These stay under the big lock:
+`thread_create`, `thread_exit` (it frees a slot and changes the space;
+no step takes it off, 3.6 #26), every change of a space, faults,
+events, the passes and an idle processor's work (the disk, the polled
+list). From here `counters`' kind `WORD` (step 26) counts the word calls
+that went the old way.
+
+*(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
+17), a processor gives each space it loads a tag (a few slots; a slot
+given to another space is loaded with a flush), and `Space.activate`
+loads CR3 with the tag and without a flush, so a processor keeps the
+translations of a space it left. **A slot, and `active`, name a space
+by a serial number that is never used twice**, as a memory object's is
+(RT 1.3), not by its root frame, which a new space can get: a slot of a
+dead space never matches a new one, so `Space.destroy` (from
+`Process.releaseMemory`, `Process.load` and a failed `Space.clone`)
+writes no other processor's `active`, and a space's end sends nothing
+for the tags. The loaded set
+then no longer says who may hold a space's translations: the space's
+holders do, a set kept beside it. **Both sides keep one order.** A
+change marks the space's tag stale on every processor that holds it, in
+the loaded set or not, and only then reads the loaded set, with a
+locked instruction between; it does so for every change, one whose T is
+empty too (a process with one thread that ran on another processor
+before), so RT 1.7's "nothing below happens" no longer covers the marks.
+A loading processor enters the loaded set, then reads its marks, then
+loads, and answers no flush in between; it drops a stale tag's
+translations at that load. So a change either finds the processor in
+the set and waits for its answer, or the processor finds the mark. The
+processors a flush waits for stay those that have the space loaded (RT
+1.7). An answer drops its current space's pending pages, one INVLPG a
+page up to 32 pages and the tag's translations above that, and marks
+every other tag it holds stale. Without PCID a load writes CR3 as
+today, and an answer drops pages the same way. **The tags are switched
+on (a constant in `cpu.mlx`) only once this part's tests have passed on
+a processor that keeps tagged translations** (KVM or bare metal): QEMU's
+TCG empties its whole TLB at every CR3 write, whatever the tag, so in
+the QEMU set a missed mark never shows old bytes. Until then a load
+flushes where CPUID has PCID too, and the QEMU set runs a kernel built
+with the tags on for their bookkeeping.
+
+*(4) One interrupt for a wide flush.* A change whose processors are more
+than half of those running sends `Vector.FLUSH` in one write, the APIC's
+all-but-self shorthand (RT 1.7). An idle processor that it or a wake
+brings out of its halt first answers the flush. Then it takes from the
+ready queue, under the queue's lock, the first thread whose affinity
+set holds it, as `scan` does (step 11), and otherwise goes back to its
+halt without the big lock, unless step 12's change count moved or a
+deadline came. So (2)'s wakes reach an idle processor without the big
+lock.
+
+*Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
+200 threads in reads of 200 pipes, and a writer to each in turn: each
+write readies its reader and no other, and the entries a pass visits do
+not grow with the readers; the same with sockets, a `wait` on channels
+and 200 `child` waits; a signal sent to a thread in a read ends it. 64
+threads lock and unlock 16 `Lock`s 10^6 times each, the counts exact.
+K3's part 2 runs again. A wake, a deadline, an alert and a kill that
+meet one wait give one outcome, and the lock is held exactly when the
+outcome says so. An alert sent while its target enters a pipe read ends
+that read. A thread suspended by `thread_set` while another wakes its
+word does not run until it is resumed, and a process stopped while a
+sibling wakes one of its threads runs none of them until it goes on. A
+hand-over on a word in a page shared copy-on-write with a branched
+child leaves the child's word as it was, and one on a mapping of a
+memory object made without `Map.WRITE` is refused (`bad_address`). The
+big lock is held by the word calls only on the old way. A page two
+threads read on two processors, unmapped and mapped again to another
+frame while one of them is parked on the boot tables, never shows the
+old bytes, with a kernel with the tags and one without. **The tags'
+bookkeeping**, which TCG does not hide: each slot keeps the space's
+change count as of its last drop or answer, a load without a flush
+checks that it is the space's count, and where it is not the kernel
+says "brixOS: a stale tag ..." once (console and log), a line the QEMU
+set fails on, as on step 5's loaded set; `counters` counts the marks
+set, the tags dropped and the loads without a flush, and the tests
+compare them with what their changes imply; a process that ends, and
+one started after it on a processor that ran the first and given its
+root frame, loads with a flush. At `-smp 64` an unmap in a process with
+threads on 40 of the processors writes one interrupt command, and the
+24 idle processors it wakes answer and halt again with 0 takes of the
+lock. Step 26's fixtures and `task_one_processor` run again, and the
+figures of the lock that step 26 recorded are recorded again, the same
+way, beside them. No 64-processor machine is at hand, so the step's
+speed is not timed.
+*Single-threaded*: a process with one thread makes no word call (an
+uncontended lock does not enter the kernel), and every change of its
+space still frees at once. It meets (1): a read of a pipe is made ready
+by the write instead of by a pass. Once the tags are on it also meets
+(3): its translations are kept when it comes back to a processor. (P):
+no figure above its bound, and the passes visit fewer entries where the
+workload waits on a pipe. (S): the same counts, since no std code
+changes and under `-icount` a translation kept or dropped is no
+instruction. (Is): of the list, only the kernel's bytes change.
+*Files*: `projects/brix/kernel/thread.mlx`, `wait.mlx`, `scheduler.mlx`
+(`switchTo` and its idle part, `scan`, `canGo`, `kickIdle`), `smp.mlx`
+(`take`, `unlock`, `wake`), `trap.mlx` (`brix_trap`),
+`native/threads.mlx`, `memory.mlx` (`Space.activate`, `Space.destroy`,
+`forgetActive`, the tags and the spaces' serial numbers), `process.mlx`
+(`Process.releaseMemory`, `Process.load`; `prepare` for the old way),
+`processors.mlx`, `cpu.mlx` (CPUID leaves 1 and 7, CR4), `counters.mlx`,
+`pipe.mlx`, `channel.mlx`, `timer.mlx`, `net/sockets.mlx`,
+`native/objects.mlx`; `projects/brix/tools/threadtest/main.mlx`. No call
+changes. Large.
+
+**28. L12a: a task reads its parent's owned data** (V12 lifted for
 what an owner holds; a plain LOCAL slice still does not cross; LANG
 L12's first item). A `const` borrow of an owner (`box.get()`,
 `list.items()`) is captured into an extent as an immutable borrow
@@ -3025,7 +3351,7 @@ table; reviewed like G2's before it is built. *Tests*: runs
 after the scope); refused: the parent appends inside the scope
 (E6008). *Single-threaded*: (Ic). Medium.
 
-**28. O1 + L9: the Thread Inspector, run-time part.** Its data exists
+**29. O1 + L9: the Thread Inspector, run-time part.** Its data exists
 from step 26: workers, the task tree by scope, waits and locks, lost
 ownership, the pool. Under `MLX_TASKS=1` std.task shares a memory
 object (brixOS: a listener node `/temporary/mlx/tasks/PROGRAM-PID`;
@@ -3034,30 +3360,38 @@ tasks`; `projects/observatory/threads_view.mlx`, which also shows step
 11's thread list for any process (raw and C threads); the compiler's
 `.mlx_tasks` section. The other stages are where their data is: crash
 reports and the profiler in step 8, the list in step 11, the static
-view in step 23, the kernel's full accounting in step 30, the lanes in
+view in step 23, the kernel's full accounting in step 31, the lanes in
 O2. Medium.
 
-### 4.5 Phases D and E (steps 29 to 33)
+### 4.5 Phases D and E (steps 30 to 34)
 
-**29. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100
-hands out the clock's scale once. Its user is step 31. Test: computed
+**30. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100
+hands out the clock's scale once. Its user is step 32. Test: computed
 with `@cycles()` it agrees with `clock_read` within 1 µs over 10 s at
 `-smp 4`. Small.
 
-**30. K4b: the smart scheduler's kernel half** (RT 1.4-1.6). Priority
+**31. K4b: the smart scheduler's kernel half** (RT 1.4-1.6). Priority
 classes (real-time, interactive, normal, background, idle): step 12's
-ready queue split by class; placement of a ready thread (its last
-processor, then the same cache group, package, domain; else it
-preempts a lower one through `Vector.RESCHEDULE = 0xF5`); topology read
-from CPUID by vendor, SRAT and SLIT (`system_topology`, 96); the rest
-of calls 94 and 95 (priority, energy, domain, counted) and of 97's
-record; `pool_watch` (101) with the budget of 8 x processors counted
-threads for all pools. *Tests*: `threadtest` part 3 on the NUMA
-machine; two programs with pools share the budget. *Single-threaded*:
-a program that sets nothing runs in one class, round robin as today;
-(P). **A raw thread's priority class arrives here.** Large.
+ready queue split by class, under the lock step 27 gave it; placement
+of a ready thread (its last processor, then the same cache group,
+package, domain; else it preempts a lower one through
+`Vector.RESCHEDULE = 0xF5`); topology read from CPUID by vendor, SRAT
+and SLIT (`system_topology`, 96); the rest of calls 94 and 95
+(priority, energy, domain, counted) and of 97's record; `pool_watch`
+(101) with the budget of 8 x processors counted threads for all pools.
+**On step 27's locks**: placement is made where a word call makes a
+thread ready, without the one lock. It reads the processors' idle and
+running words without a lock, and sends its interrupt after the queue's
+lock is let go. A priority lent by `owner` moves a queued thread under
+the queue's lock. A counted thread's blocked count changes by an atomic
+add where it blocks and where it is made ready, in the word path too.
+*Tests*: `threadtest` part 3 on the NUMA machine; two programs with
+pools share the budget; step 27's part 4 again with classes.
+*Single-threaded*: a program that sets nothing runs in one class,
+round robin as today; (P). **A raw thread's priority class arrives
+here.** Large.
 
-**31. S4: the smart parts of std.task** (RT 2.5). Priorities and the
+**32. S4: the smart parts of std.task** (RT 2.5). Priorities and the
 background pool, energy modes, stealing by distance, per-scope kind
 and affinity, the grant, **the user clock** (`std/src/thread/clock.mlx`,
 outside the closure: `@cycles()` scaled by call 100's record;
@@ -3066,9 +3400,9 @@ adaptive grain in cycles, `task.pipeline`, `MLX_TASK_CHECK=1` (the
 wait-for graph that reports the deadlocks the rules do not prevent).
 Large.
 
-**32. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
+**33. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
 `Process.fault` takes a frame from the faulting processor's domain
-(step 30's topology), the frame allocator split by domain under the
+(step 31's topology), the frame allocator split by domain under the
 one kernel lock; the heap's thread cache then keeps a thread's blocks
 on its domain. *Test*, on QEMU's two-node machine: a thread pinned to
 a domain touches 64 MiB, and every frame it got lies in that domain's
@@ -3077,7 +3411,7 @@ falls back to the nearest. Placement is tested; its speed cannot be in
 QEMU. *Single-threaded*: on a machine with one domain nothing; (P).
 Medium.
 
-**33. X1: Linux compatibility** (RT 4.3, THREADS 5). The kernel's Linux
+**34. X1: Linux compatibility** (RT 4.3, THREADS 5). The kernel's Linux
 layer maps clone with `CLONE_THREAD`, clone3, futex (the PI operations
 onto `owner` and hand-over), tids, `tgkill`, per-thread signal state,
 affinity and the robust list onto the native objects; `shared` word
@@ -3126,15 +3460,15 @@ change).
 | B6 | no warning channel; reachability unknown where sema reports | step 14 part 1; step 21 |
 | B7 | K1 is large; files missing; `current` between edits 2 and 4 | step 4 |
 | B8 | X0 needs std's closure made safe; C stacks without a guard on brixOS | step 10 |
-| B9 | K2c and K4 both rewrite how the next thread is found | steps 12, 30; 3.6 #24 |
-| B10 | `std.mem` is taken; "three homes"; the user clock in no step; L2's std file; `layout.mlx`'s path | 3.3, 3.6 #16, #21; steps 9, 31 |
+| B9 | K2c and K4 both rewrite how the next thread is found | steps 12, 31; 3.6 #24 |
+| B10 | `std.mem` is taken; "three homes"; the user clock in no step; L2's std file; `layout.mlx`'s path | 3.3, 3.6 #16, #21; steps 9, 32 |
 | B11 | N1, the old step 18 and L2 sized against section 6 | 4.1: N1, L6a and L6b, L2 |
 | O1 | "programs do not change" overstated | section 1; decision 5.1 |
 | O2 | what the owner's `parallel_for` line takes; Nebula's `unsafe` | section 1; 3.4; step 21; 3.6 #17 |
 | O3 | restrictions missing from page one | section 1's table |
 | O4 | raw threads' control only in phase D | steps 10, 11 |
-| O5 | Observatory absent from page one, late, in pieces | section 1; steps 8, 11, 28 |
-| O6 | "first version" tied to no step; "later" without rows; NUMA overstated | section 1; 4.1; steps 27, 32 |
+| O5 | Observatory absent from page one, late, in pieces | section 1; steps 8, 11, 29 |
+| O6 | "first version" tied to no step; "later" without rows; NUMA overstated | section 1; 4.1; steps 28, 33 |
 | O7 | no approval in stages; choices without options | section 5: the gates, 5.11 to 5.13, 5.5; 3.6 #19 |
 | O8 | the sentence on soundness | the status (header, section 1) |
 | O9 | no pass criterion for speed | step 26; decision 5.14 |
@@ -3149,21 +3483,23 @@ change).
 5.2 and 5.3. *G1* (before the migrations of steps 14 and 15, counts in
 hand): 5.9, and 5.12 (step 19 builds on it). *G2* (before step 21,
 after the review of the analyses): 5.4 to 5.7 and 5.11. *G3* (before
-step 26, after the pool's models): 5.8 and 5.14. 5.10 and 5.13 block
-no step before phase D.
+step 26, after the pool's models): 5.8 and 5.14. *G4* (before step
+27, after the models of the kernel's split lock): no decision; the
+owner sees the models and step 26's figures of the lock at `-smp 16`
+and `64`. 5.10 and 5.13 block no step before phase D.
 
 | # | Decision | Options and what each costs | Recommendation | Needed by |
 |---|---|---|---|---|
 | 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters and the counting of the passes (measured in step 1 under `-icount`: at one processor 164 instructions more a system call, +7.4% of a `clock_read` call, 207 a fault, 386 a tick; at four, where every entry also runs two counted passes, 385 a call, +5.1%; the boot 1.66% longer at one processor, 1.42% of it the boot blob's reordered operations; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
-| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 30); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
+| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |
-| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 27 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
-| 5.6 | **What a task may read** | (a) Ship step 21 with V12 (a task reads nothing LOCAL of its parent) and the two primitives `parallel_chunks` and `parallel_map`, which cover buffers cut in pieces and filters that read neighbours without a new rule; lift V12 for owners' contents in step 27, after the pool runs. (b) Without the two primitives: the owner's line works for tiles by value only, a flat buffer goes one element a call. (c) Hold step 21 until V12 is lifted: one more rule in the least reviewed part of the compiler before anything runs | **(a)**, the primitives being part of G2's review; if the review breaks one it is left out and listed on page one | G2 |
+| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
+| 5.6 | **What a task may read** | (a) Ship step 21 with V12 (a task reads nothing LOCAL of its parent) and the two primitives `parallel_chunks` and `parallel_map`, which cover buffers cut in pieces and filters that read neighbours without a new rule; lift V12 for owners' contents in step 28, after the pool runs. (b) Without the two primitives: the owner's line works for tiles by value only, a flat buffer goes one element a call. (c) Hold step 21 until V12 is lifted: one more rule in the least reviewed part of the compiler before anything runs | **(a)**, the primitives being part of G2's review; if the review breaks one it is left out and listed on page one | G2 |
 | 5.7 | **A Safe Thread that does not stop** when its scope ends | (a) After `Options.stopMs` (5 s by default) a report names the thread and the process ends with status 70: bounded, never a hang. (b) Wait for ever: a hang nobody reports. (c) Let the scope return and leave the thread: breaks "nothing outlives its scope" | **(a)** | G2 (step 22) |
 | 5.8 | **Single-threaded speed against task bodies that allocate** | (a) The plain heap allocator keeps one lock and not one instruction more; code written for threads takes `std.shared.heap` (a cache a thread, no lock). Task bodies on the plain allocator slow each other down. (b) The cache on the plain path: a load and a branch on every allocation of every program. (c) The cache on the plain path only in programs that run tasks (the regime gate); it is also what 5.5 (a) needs | **(a)**: it keeps the working rule of 5.1; measure Nebula's bodies in step 26 and decide (c) then | G3 |
 | 5.9 | **L0 and L1 touch existing sources** | L0 turns an explicit `deinit` into a move (about a dozen programs lose a second, redundant drop) and puts W6002 across the tree (`std.ArrayList` is non-copyable, with 322 uses). L1 asks for `unsafe` around about 1,200 raw system call lines and a few hundred other sites (same bytes). **Neither size is known**: steps 14 and 15 deliver the counts first, and the owner approves the migration with them. An existing program that adopts its first task must be free of W6002, W7005 and W7006 in everything it reaches, `std.ui` included: that is its adoption cost. Alternative: keep all three as warnings for ever outside programs that run tasks | **the counts first, then decide**; expected: do the migration, std first | G1 |
-| 5.10 | **NUMA-local memory** | (a) Step 32, K5a: frames by domain under the one lock, right after the topology exists. (b) Fold it into step 30. (c) Leave it with K5b (off the big lock), unscheduled: the owner's property then has no date | **(a)**: a medium step of its own with a test of placement; its speed needs a real NUMA machine | step 30 |
+| 5.10 | **NUMA-local memory** | (a) Step 33, K5a: frames by domain under the one lock, right after the topology exists. (b) Fold it into step 31. (c) Leave it with K5c (per-processor queues, after K4b), unscheduled: the owner's property then has no date | **(a)**: a medium step of its own with a test of placement; its speed needs a real NUMA machine | step 31 |
 | 5.11 | **Tasks are not coroutines** | (a) As designed: a task runs to its end on its worker's stack. Price: no wait for a sibling in a task (page one's table), a worker held in every kernel wait of its task (a spare thread is started), deep joins on the joiner's stack. (b) A stack a task, switched in user space: tasks could wait on channels; but the arena and `threadlocal` are per thread (r14, r15), so a task that moves between workers breaks both, and the one-store reset; a stack a task in memory. (c) A compiler transformation to state machines: a second kind of function through the whole language | **(a)** | G2 |
 | 5.12 | **Lock levels in the type** | (a) `Mutex(T, level)`: every mutex names a number or `LEAF`, nested locks rise, checked at compile time across functions (E7017). Price: a number on every declaration, and libraries must publish theirs. (b) No levels: lock-order cycles are found at run time, on request (`MLX_TASK_CHECK`). (c) Named ranks with a declared order: more language | **(a)**, with `LEAF` for the common lock under which nothing else is taken | G1 (step 19) |
 | 5.13 | **Where aarch64 goes (L11)** | (a) Later, unscheduled: no aarch64 program in the tree is known to need a thread (the Android packages are the aarch64 programs); tasks are correct and serial there, a Safe Thread does not compile. (b) After step 26: a large backend step before the smart scheduler | **(a)** until an aarch64 program needs a thread | none |
@@ -3177,24 +3513,27 @@ no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 27. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |
 | **The raw-wrapper baseline** (unsealed std types whose integer fields become addresses) has unknown length until L1's report exists | hole (b) stays open type by type; the types std.task, std.sync and the allocation path use must be off it before step 21 |
 | **A cancelled task's cleanup is unbounded** | a rollback over a dead socket keeps its scope for ever; reported under `MLX_TASK_CHECK` only |
 | **A pool at its bound whose workers all wait in the kernel** runs nothing new until one returns | queued tasks wait (they are not lost); a larger bound costs threads |
-| **Kernel waits on objects are polled** until K2c, and after it once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press, until K5b's wake lists |
-| **A flush is a whole TLB** on every processor that runs the process; IPIs are sent one by one | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); K5b |
+| **Kernel waits on devices are polled** (the terminal and its session pair's control side, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects, `child` waits included, are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
+| **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
+| **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
+| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
 | **Thread handles share 64 descriptors** until K6 | programs that want many threads among the items of one `wait`; std's threads take none |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
+| **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |
 | **An export of a linked program entered from C on a std thread** runs on the main arena (IF 9.5) | outside the guarantee, behind the `unsafe` of the foreign call; the route back (a stack-range lookup in the export prologue) is not planned |
 | **The W6002, W7006 and raw-wrapper counts** are unknown until steps 14 and 15 deliver them | the size of two migrations, and of step 24 (everything Nebula reaches, `std.ui` included), is not known today; G1 exists for this |
 | **No number of (P) or (S) exists yet.** That user cycles under `-icount` are the same in every run is expected, not measured; the 1% and 0.2% bounds have never been run | step 1 finds out on HEAD, before anything changes; if the counts spread, the bounds widen to the spread and decision 5.1 is put again |
 | **The large workloads are not counted on a Linux host** here (no hardware counter) | a slowdown of a Linux-only path of std that `single_speed` does not exercise is seen on brixOS only if brixOS shares the path; a host with a counter closes it |
 | **Step 26's threshold** (3 x at 4 workers) is a proposal, on a build machine with 4 processors that other jobs share | a noisy or missed measurement holds the step; decision 5.14 lets the owner reset it |
 | **How many threads the desktop and the WebKit port need** is not measured | decision 5.2's bounds may be small or generous; step 11's list shows it, and they are constants |
-| **The three designs still use the old names** (`std.mem.shared`, S1, L6, K4, the old step order) | a reader of them must apply 3.6 #16 to #24 until they are revised |
+| **The three designs still use the old names** (`std.mem.shared`, S1, L6, K4, K5, the old step order) | a reader of them must apply 3.6 #16 to #24 and #26 until they are revised (#25 is written into them) |
 
 ### 6.2 Risks
 
@@ -3213,7 +3552,8 @@ no step before phase D.
    models before code; `task_one_processor` and the QEMU set at 64.
 4. **The kernel lock under park and unpark storms**: workers spin
    before they park and wake at most one searcher; measured per thread
-   and as cycles held; K2c before pools are measured wide.
+   and as cycles held; K2c before pools are measured wide; step 27
+   takes parks and wakes off the lock (K5b).
 5. **Migration volume**: W6002 across the tree, R5 against 657 module
    variables of std and 260 of Nebula, about 1,200 system call lines.
    Staged as warnings; none blocks phase A.
@@ -3222,7 +3562,7 @@ no step before phase D.
    lock code and the tables carry it; `tools/check_bootstrap.sh` is
    the gate of steps 6 and 8.
 7. **Ergonomics**: V12 is the restriction every user meets first;
-   step 27 lifts it right after the pool runs.
+   step 28 lifts it right after the pool runs.
 8. **The serial std.task of step 21 hides concurrency bugs** until S3
    runs the same fixtures in parallel; Safe Threads are concurrent from
    step 22.
@@ -3232,6 +3572,16 @@ no step before phase D.
    after each.
 10. **QEMU at `-smp 64`** is slow and timing-sensitive: tests check
     results and counts; benchmarks only at 1, 4 and 16.
+11. **Races in the split kernel lock** (step 27): a lost wake, an
+    outcome decided twice, a translation kept under a stale tag, a
+    processor that spins for a bucket while its holder waits for that
+    processor's flush answer. Mitigation: G4's models before code; one
+    lock order; no spin and no flush answer between a word call's walk
+    of the tables and its last access of the word; the old way, under
+    the big lock, for a page that is not plainly mapped (or not
+    writable, for a write), for priority inheritance, alerts and shared
+    words; PCID's tags off until a run on a real processor;
+    `threadtest` part 4 and the QEMU set at 64.
 
 ---
 

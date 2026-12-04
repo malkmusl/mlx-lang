@@ -1796,7 +1796,11 @@ What std does for either:
   above r15. std's part of the guard: it maps the stack 64 KiB larger and
   unmaps the low 64 KiB (nothing was touched there, so nothing is held and
   nobody is interrupted). The stack is `Options.stackSize` rounded up to a
-  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). On Linux the
+  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). The arena,
+  r15 - r14, is the least 2^k + 8 (k from 16 to 46; the 8 is the fill
+  word's) that is at least `Options.arenaSize`: 64 KiB + 8 to
+  64 TiB + 8, 1 GiB + 8 when 0 (IF 9.1); pool workers take the default
+  (IF 9.6). On Linux the
   hole is 64 KiB of `PROT_NONE`.
 - **Mappings are kept, not unmapped.** The kernel never places a mapping
   where one was (1.8), so a thread whose mappings went at its end took
@@ -1804,11 +1808,20 @@ What std does for either:
   life, 19 minutes at 100 a second (the critic's `rc1/churn.mlx`). std
   keeps a **pair record** for every pair it mapped (in the shared heap:
   the stack's and the arena's bounds, the id word, the exit word) and a
-  cache of the pairs whose thread has ended, by stack size. A spawn takes
-  a pair from the cache before it maps one. An ending thread gives back
-  what it touched beyond 64 KiB of each mapping with a waiting discard
-  (1.7; at most two calls, and for a retiring worker few processors still
-  run the process), **marks its node ended under its scope's word when it
+  cache of the pairs whose thread has ended, by stack size and arena
+  size. A spawn takes a pair of its own two sizes from the cache before
+  it maps one, never a pair of another: a large pair given to a small
+  ask is not there for the next large one, which must map one more (two
+  arenas of 64 TiB do not fit), and a small one does not hold the ask.
+  Both sizes are powers of two, so a process has few classes (31 arena
+  sizes at most). A spawn whose arena mapping fails unmaps the stack it
+  mapped for it (nothing ran there) and answers `OutOfMemory`. An ending
+  thread gives back what it touched beyond 64 KiB of each mapping with a
+  waiting discard (1.7; at most two calls, and for a retiring worker few
+  processors still run the process; on brixOS the kernel gives a range
+  back by the page tables that are there, K2's `Process.giveBack`, so
+  the discard of a large arena costs what was touched, not its length),
+  **marks its node ended under its scope's word when it
   is a Safe Thread** (2.6: from then on no canceller touches its block),
   takes its arena out of the registry, puts its pair into the cache, and
   calls `thread_exit(value, 0, 0)`; the pair is taken again only once its
@@ -1816,8 +1829,11 @@ What std does for either:
   arena are stale bytes, as after any `turn`; the new thread writes the
   header. **What remains**: the pairs a process holds are as many as its
   threads were at once in each size class (at most the process's bound,
-  1.1: about 0.6 TiB of addresses and 1,152 regions at 256 processors),
-  never more by coming and going. Threads on memory their caller gives
+  1.1: about 0.6 TiB of addresses at the default sizes, a larger arena
+  its own size more, and 1,152 regions at 256 processors), never more by
+  coming and going. Larger arenas meet the 112 TiB of placed addresses
+  first (K2): past them a spawn that finds no pair of its sizes answers
+  `OutOfMemory`. Threads on memory their caller gives
   (`Start.stack`, `Start.arenaBase`) are the caller's to keep.
 - **The new thread writes its own block.** The spawner hands over a start
   block in the shared heap (the entry, the copied context of IF 2.3, the
@@ -1856,7 +1872,7 @@ line with nothing:
 | Line | From r14 | Contents | Written by |
 |---|---|---|---|
 | 0 | +0 | the fill word, alone | the owner, every allocation |
-| 1-2 | +64 | registry key (r14), stack bounds, native id (asked of the kernel once, at the thread's start: `std.thread.id()` is a load); held lock levels and count; `taskDepth`, `liveTasks`; `currentScope`, the current job and the **told** byte (2.6), saved and restored together where tasks nest; outside slot; the mark of `std.thread.Turns`; crash context; the debug heap's freed list | the owner only |
+| 1-2 | +64 | registry key (r14) and the arena's end (r15: an arena's size is the thread's own, IF 9.1), stack bounds, native id (asked of the kernel once, at the thread's start: `std.thread.id()` is a load); held lock levels and count; `taskDepth`, `liveTasks`; `currentScope`, the current job and the **told** byte (2.6), saved and restored together where tasks nest; outside slot; the mark of `std.thread.Turns`; crash context; the debug heap's freed list | the owner only |
 | 3 | +192 | park word and park record (state, object, links); `waitWord` (the ticket of a kernel wait) and its link in a scope's waiter list | the owner; wakers and cancellers |
 | 4 | +256 | exit state; the current job's id for Observatory's sampler | the owner; read by others |
 | 5-10 | +320 | the heap cache (3.5, S3): a list head and a count for each of the heap's 22 classes | the owner only |
@@ -2725,9 +2741,12 @@ of wall-clock runs is below a host's noise.
 4. **Values escaping a reset task arena.** No task block exists before L6,
    whose rules check every crossing (SMART-LANG 2.4); poison in debug
    runs.
-5. **Address space and regions**: 1 GiB + 8 of arena (plus the
+5. **Address space and regions**: an arena of `Options.arenaSize`
+   (1 GiB + 8 by default and for every pool worker; plus the
    thread-local area) and 1 or 8 MiB of stack reserved a thread, kept in
-   the pair cache: at most the process's thread bound in pairs (3.1).
+   the pair cache: at most the process's thread bound in pairs of each
+   size (3.1). A program of large arenas meets the 112 TiB of placed
+   addresses first, and its spawn answers `OutOfMemory`.
    Addresses used up by a program's own mapping and unmapping: the
    heap's kept mappings (3.5) and, for a threaded process, K2d (1.8); a
    single-threaded one keeps today's limit.

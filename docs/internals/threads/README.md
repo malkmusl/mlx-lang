@@ -10,7 +10,7 @@ table of 4.1 and sections 5 and 6 are written for the owner: about half
 an hour.
 
 - `SMART-THREADS.md`: the model, the rules of safe code, the interfaces
-  between the layers, the plan (33 steps in five phases, in the owner's
+  between the layers, the plan (34 steps in five phases, in the owner's
   order) and the decisions that are the owner's, each with the step that
   needs it. Written against HEAD 2da0a1d4e.
 - `SMART-INTERFACE.md`: everything the language side and the runtime
@@ -37,21 +37,23 @@ twenty-two problems in it; the plan's 4.7 says where each went, its 6.1
 what could not be closed.
 
 The three designs still use older names and an older step order where
-the plan decided otherwise: the plan's 3.6 (#16 to #24) lists what
-changes in them.
+the plan decided otherwise: the plan's 3.6 (#16 to #24 and #26) lists
+what changes in them.
 
 The early steps do not wait for the open parts. Phase A (native kernel
 threads, raw threads, an arena per thread: steps 1 to 13) needs no rule
-of the language. The rules are attacked again before step 21 and the
-worker pool's models before step 26 (the plan's gates G2 and G3).
+of the language. The rules are attacked again before step 21, the
+worker pool's models before step 26 and the kernel's split lock before
+step 27 (the plan's gates G2, G3 and G4).
 
 ## The order
 
 Native kernel threads, then safe arena and ownership semantics, then
 structured concurrency, then the smart scheduler, then Linux
-compatibility. The one kernel lock stays at first. A program without
-threads keeps its behaviour, and its speed within the tolerance the
-owner decides (the plan's decision 5.1).
+compatibility. The one kernel lock stays until the worker pool runs;
+step 27 then takes the waits and wakes on words of memory off it. A
+program without threads keeps its behaviour, and its speed within the
+tolerance the owner decides (the plan's decision 5.1).
 
 ## `probes/`
 
