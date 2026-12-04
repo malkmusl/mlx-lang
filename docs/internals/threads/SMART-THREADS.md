@@ -533,11 +533,13 @@ arena mapping:   r14 + 0     the fill word, alone on its cache line
 
 - The emitted allocation is unchanged: `lock xadd [r14]`, a compare
   against r15. A `threadlocal` is `[r15 + offset]`, one instruction.
-- r15 - r14 is `Options.arenaSize` rounded up to a power of two plus 8,
-  the fill word: 64 KiB + 8 at least, 1 GiB + 8 when 0, 64 TiB + 8 at
-  most; above it, and where the kernel or Linux finds no room, the spawn
-  answers `OutOfMemory` (step 8, 3.6 #25). Pool workers and task scopes
-  take the default: a task runs on the arena of the thread that takes it.
+- r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least
+  `Options.arenaSize` (the 8 is the fill word): 64 KiB + 8 at least,
+  1 GiB + 8 when 0, 64 TiB + 8 at most; above it, and where the kernel
+  or Linux finds no room, the spawn answers `OutOfMemory` (step 8, 3.6
+  #25). Pool workers and task scopes take the default: a task runs on
+  the arena of the thread that takes it, so a thread of another size
+  that joins tasks gives some of them other room (IF 9.6).
 - A brixOS mapping has no protection, so the guard is a hole: std maps
   the stack 64 KiB larger and unmaps the low part; the compiler touches
   every page of a frame above 32 KiB on entry, in programs that reach
@@ -658,7 +660,7 @@ contains an `@arenaSwitch`.
 | 22 | The thread table's reserve | "128 slots kept for user 0" is dropped; in its place: a process takes at most half the table, and as many slots as the process table has entries are kept for first threads | decision 5.2 | IF 8, RT 1.1 |
 | 23 | The three checks | (I) has the modes (Ic) and (Is) and a list without WebKit's C++; (P) is by pass kind and by cause, at `-smp 1` and `4`, against committed numbers; (S) counts on brixOS under `-icount` and on the host for the small workload only (4.0) | each was defined in a way that could not see what it was used for | IF 9.9, RT 7.2, RT 8.1 |
 | 24 | K2c | brings the ready queue (one FIFO); K4b splits it by class | with every slot parked, a `scan` over the briefs still visited them all at each switch | RT 1.6 |
-| 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 in bytes, rounded up to a power of two plus 8 (the fill word); 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size; the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
+| 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least the ask (the 8 is the fill word); so 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size, and a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size, and its handler's values leave a thread's arena | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only, and a task cannot have an arena of its own, since r14 names the thread's block and r15 its thread-local area | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
 | 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit` and waits with the flag `owner` stay under the big lock. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
 
 Everything else stands as SMART-INTERFACE.md states it.
@@ -854,8 +856,8 @@ numbered step:
 | Step | What | Needs | Size | May start after |
 |---|---|---|---|---|
 | L11 | aarch64: an arena per thread (x28, x27) of `Options.arenaSize`, std threads there; tested by the L2, L6 and L8 runtime fixtures under `tools/aarch64_linux_emulator.py` | C0, L2, S1b | large | step 9; decision 5.13 |
-| L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | L12b | the other relaxations, one at a time: V5 (moves out of payloads), V2 (handles in arrays), V1, V13, V3 | L12a | medium each | step 28 |
+| L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
 | K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
 | K6 | the descriptor table in frames (more than 64 handles) | K2 | medium | step 7 |
@@ -2626,28 +2628,35 @@ and nobody gets a new or wider translation of that page. No timeout.
      samples the main thread, so `mlx-codemap hot` would show a
      threaded program's main thread in a join).
   5. **`Options.arenaSize`: an arena as large as the thread asks** (IF
-     5.2, 9.1; 3.6 #25). r15 - r14 is the size in bytes rounded up to a
-     power of two plus 8, the fill word, so 1 GiB and 1 GiB + 8 both
-     give the default 1 GiB + 8, which 0 asks for. The least is
-     64 KiB + 8: the 4 KiB header and 60 KiB of values, the first 64 KiB
-     of a mapping, which an ending thread keeps (RT 3.1). The most is
-     64 TiB + 8, the largest power of two the 112 TiB of placed
-     addresses hold (step 5's `Process.roomFor`, below the start stack);
-     above it `spawnRaw` answers `SpawnError.OutOfMemory` with no call.
-     A mapping the kernel refuses (`no_memory`) or Linux refuses
-     (ENOMEM) is `OutOfMemory` too, and the stack mapped for that spawn
-     is unmapped again (nothing ran on it), so the process's mappings
-     are what they were. The arena mapping is r15 - r14 bytes and
-     `@tlsImage().length` more, rounded up to a page, from a page-aligned
-     base, so r15 - 8 is page-aligned in every arena. The cache keeps
-     pairs by stack size and arena size, and a spawn takes only a pair
-     of its own two (RT 3.1). The thread block holds the arena's end
-     beside the registry key (IF 9.3). With `Start.arenaBase` set the
-     caller's `arenaEnd` is the end and `arenaSize` is not read. Pool
-     workers (step 26) and task scopes take no size: a task runs on the
-     arena of the thread that takes it (IF 9.6). The main thread keeps
-     `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw`
-     before L11 (IF 9.4), and L11 takes the field as it is.
+     5.2, 9.1; 3.6 #25). r15 - r14 is the least 2^k + 8, k from 16 to
+     46, that is at least the size asked in bytes; the 8 is the fill
+     word. So 1 GiB and 1 GiB + 8 both give the default 1 GiB + 8, which
+     0 asks for, and 1 GiB + 9 gives 2 GiB + 8. The least is 64 KiB + 8:
+     the 4 KiB header and 60 KiB of values, the first 64 KiB of a
+     mapping, which an ending thread keeps (RT 3.1). The most is
+     64 TiB + 8, since 64 TiB is the largest power of two the 112 TiB of
+     placed addresses hold (step 5's `Process.roomFor`, below the start
+     stack); above it `spawnRaw` answers `SpawnError.OutOfMemory` with
+     no call. A mapping the kernel refuses (`no_memory`) or Linux
+     refuses (ENOMEM) is `OutOfMemory` too, and the stack mapped for
+     that spawn is unmapped again (nothing ran on it), so the process's
+     mappings are what they were. The arena mapping is the arena's size
+     (r15 - r14) and `@tlsImage().length` more, rounded up to a page;
+     its base is r14 and page-aligned, so r15 - 8 is page-aligned in
+     every arena. **Every 1 GiB + 8 that this entry or step 9's gives a
+     std thread's arena (its mapping, its r15, the room step 5's bound
+     leaves) is this default**: a thread's own is its r15 - r14, and
+     step 5's bound holds one arena of the most, 64 TiB + 8, with its
+     area. The cache keeps pairs by stack size and arena size, and a
+     spawn takes only a pair of its own two (RT 3.1). The thread block
+     holds the arena's end beside the registry key (IF 9.3). With
+     `Start.arenaBase` set the caller's `arenaEnd` is the end and
+     `arenaSize` is not read. Pool workers (step 26) and task scopes
+     take no size: a task runs on the arena of the thread that takes it,
+     so a thread of another size that joins tasks or runs `parallel_*`
+     bodies gives some runs other room (IF 9.6). The main thread keeps
+     `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw` before
+     L11 (IF 9.4), and L11 takes the field as it is.
   6. **`std.crash` and an arena's own size.** It takes the faulting
      thread's arena from r14 and r15 when r15 - r14 has item 5's shape
      (`faultArena` and `handlerArena` took exactly 1 GiB + 8,
@@ -2656,11 +2665,27 @@ and nobody gets a new or wider translation of that page. No timeout.
      `leftUntil(base, end)`; `left` and `end` stay the main arena's). An
      arena is full when less than 1 MiB or an eighth of it is left,
      whichever is less: with 1 MiB alone every failed check on a 64 KiB
-     arena would read as a full arena. The report names the arena's
-     size and, off the main arena, `std.thread.Turns`: "the values'
-     arena is full: 64 MiB of values never given back, a loop that does
-     not release its turns with std.thread.Turns". The main arena's line
-     is today's, byte for byte.
+     arena would read as a full arena. That is read from the fault's r14
+     and r15 before the handler places a value. **Off the main arena the
+     handler's own values never go into the faulting arena**: one of
+     less than 1 MiB cannot hold the handler's `ARENA_ROOM`, and a full
+     one has none left. Before its first value the handler moves that
+     arena's fill into the first room that lies wholly below the arena's
+     end: the room `install` keeps in the main arena (on brixOS, where
+     every later mapping lies above the main arena, every thread's arena
+     included), else its scratch's `ARENA_ROOM` (on Linux, where the
+     kernel places the scratch below). Today it moves the fill only for
+     a full arena and only into its scratch, so on brixOS a thread's
+     handler would have had only what its arena had left. When neither
+     room lies below (Linux reused a hole above the thread's arena), the
+     report is `failedWhileNaming`'s line, with the crash's status. This
+     takes no `@arenaSwitch`: std.crash is in the compiler's closure,
+     which takes no new builtin for two compiler generations (6.2,
+     risk 6). The report names the arena's size and, off the main arena,
+     `std.thread.Turns`: "the values' arena is full: 64 MiB of values
+     never given back, a loop that does not release its turns with
+     std.thread.Turns". On the main arena the handler does what it does
+     today, and its line is today's, byte for byte.
 - **Files.** `std/bootstrap/os/wait.brixos.mlx` (new),
   `pages.brixos.mlx`; `std/src/thread.mlx`, `sync.mlx` and their
   directories (new), `std/src/std.mlx`; `std/src/crash.mlx`,
@@ -2679,21 +2704,28 @@ and nobody gets a new or wider translation of that page. No timeout.
   stay what they were after the first two), `thread_join_reused_pair`
   (a join that comes after another
   spawn took the ended thread's pair; and a detach after the end),
-  **`thread_arena_size`** (threads that ask 0, 1 GiB, 1, 100 KiB and
-  4 GiB find r15 - r14 to be 1 GiB + 8, 1 GiB + 8, 64 KiB + 8,
-  128 KiB + 8 and 4 GiB + 8 and their mappings that long, fill their
-  arenas up to the last 4 KiB, and find the others' values intact; a
-  0 and a 1 GiB thread one after the other run on one pair, a 4 GiB
-  thread's pair goes to no default spawn; 64 TiB + 9 is `OutOfMemory`
-  with no call; on brixOS one arena of 64 TiB fits and a second is
-  `OutOfMemory`, the process's mappings after it what they were before
-  it), **`crash_full_arena_size`** (a thread on a 64 MiB arena fills it:
-  one report that says "64 MiB of values" and `std.thread.Turns`, exit
-  132; a thread on a 64 KiB arena that fails a bounds check with most
-  of it free is reported as a failed check), `crash_full_arena_thread`
-  (its report now names `std.thread.Turns`: its arena is not the main
-  one), `tools/check_crash_report.sh` and `check_brix_crash.sh` with
-  a full main arena's whole line, today's,
+  **`thread_arena_size`** (threads that ask 0, 1 GiB, 1 GiB + 8,
+  1 GiB + 9, 1, 100 KiB and 4 GiB find r15 - r14 to be 1 GiB + 8,
+  1 GiB + 8, 1 GiB + 8, 2 GiB + 8, 64 KiB + 8, 128 KiB + 8 and
+  4 GiB + 8 and their mappings that long. Each places a value at its
+  arena's start, moves its fill to 4 KiB below r15 (`turns.moveFill`),
+  places values up to r15, finds `turns.leftUntil` 0, and touches one
+  page every 64 MiB in between, so the run makes a few MiB resident,
+  not the arenas' 9 GiB; the 64 KiB and 128 KiB threads fill theirs
+  whole. Each finds the others' values intact. A 0 and a 1 GiB thread
+  one after the other run on one pair, a 4 GiB thread's pair goes to
+  no default spawn; 64 TiB + 8 is asked of the system and 64 TiB + 9
+  is `OutOfMemory` with no call; on brixOS one arena of 64 TiB fits
+  and a second is `OutOfMemory`, the process's mappings after it what
+  they were before it), **`crash_full_arena_size`** (a thread on a
+  64 MiB arena fills it to its last byte: one report that says
+  "64 MiB of values" and `std.thread.Turns`, exit 132, on brixOS too,
+  where the handler's values go into the main arena's room; a thread
+  on a 64 KiB arena that fails a bounds check with most of it free is
+  reported as a failed check), `crash_full_arena_thread` (its report
+  now names `std.thread.Turns`: its arena is not the main one; on
+  brixOS too), `tools/check_crash_report.sh` and `check_brix_crash.sh`
+  with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,
   **`files_threads`** (8 threads each create, write, read back and
   close their own 100 files on brixOS: exact contents, no descriptor
@@ -3085,11 +3117,18 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). *Tests*, host and QEMU set: step 21's and
+chunk cache of its own). std.crash's report of a full arena on a
+task names the arena's size and, when the task's scope belongs to a
+thread whose `Options.arenaSize` is not the workers', both sizes (IF
+9.6). *Tests*, host and QEMU set: step 21's and
 25's fixtures run concurrently; `task_one_processor` (the park
 protocol from outside, at `-smp 1`), `task_join_recursion`,
 `task_cancel_nested`, `task_cancel_cleanup_io`,
-`task_parallel_arena_inline`, `task_pool_retires`, `heap_shared_cache`.
+`task_parallel_arena_inline`, `task_pool_retires`, `heap_shared_cache`,
+`crash_task_arena_size` (a thread of a 64 KiB arena runs a
+`parallel_for` of one item whose body needs 100 KiB; lazy splitting
+runs it on the calling thread, which fills its arena: the report names
+both sizes).
 **The pass criterion for what tasks are for**, on the Linux host,
 where wall time is real (the build machine has 4 processors; the
 median of 9 runs with nothing else running): Nebula's 4096 x 4096

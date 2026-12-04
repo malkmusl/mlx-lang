@@ -398,7 +398,7 @@ pub const Options = struct {                    // plain
     domain: u16                                 // 0xFFFF: none
     affinity: CpuSet
     stackSize: usize                            // 0: 1 MiB
-    arenaSize: usize                            // r14 to r15, rounded up to a power of two plus 8 (the fill word), 64 KiB + 8 to 64 TiB + 8; 0: 1 GiB + 8 (IF 9.1)
+    arenaSize: usize                            // r15 - r14 is the least 2^k + 8 (k 16 to 46; the 8 the fill word) at least this; 0: 1 GiB + 8 (IF 9.1)
     stopMs: u32                                 // a Safe Thread's join deadline at its scope's end; 0: 5,000
     pub fn default() -> Options
     pub fn named(name: []const u8) -> Options
@@ -636,16 +636,18 @@ handle.
   r15 + 0      the thread-local area: TLS_SIZE bytes, a copy of @tlsImage()
   ```
 
-  **Its size** (S1b): r15 - r14 is `Options.arenaSize` (IF 5.2) rounded
-  up to a power of two plus 8, the fill word: 64 KiB + 8 at least (the
+  **Its size** (S1): r15 - r14 is the least 2^k + 8, k from 16 to 46,
+  that is at least `Options.arenaSize` (IF 5.2); the 8 is the fill
+  word. So 1 GiB and 1 GiB + 8 both give 1 GiB + 8, the size 0 asks
+  for, and 1 GiB + 9 gives 2 GiB + 8. The least is 64 KiB + 8 (the
   header and 60 KiB of values: the first 64 KiB of a mapping, which an
-  ending thread keeps), 1 GiB + 8 when 0, and 64 TiB + 8 at most, the
+  ending thread keeps); the most is 64 TiB + 8, since 64 TiB is the
   largest power of two that the 112 TiB of placed addresses hold
   (`Process.MMAP_BASE` to `Process.MMAP_END`, below the start stack;
-  K2a's `roomFor`). A larger ask, and a mapping the kernel or Linux
-  refuses, is `SpawnError.OutOfMemory`, with the process's mappings as
-  they were. So r15 - 8 is page-aligned in every arena std makes, and
-  a process has at most 31 arena sizes in its cache of pairs
+  K2's `Process.roomFor`). A larger ask, and a mapping the kernel or
+  Linux refuses, is `SpawnError.OutOfMemory`, with the process's
+  mappings as they were. So r15 - 8 is page-aligned in every arena std
+  makes, and a process has at most 31 arena sizes in its cache of pairs
   (SMART-RUNTIME 3.1). Pool workers take the default (IF 9.6).
 
   The main thread's arena is `_start`'s (1 GiB + 8, plus TLS_SIZE when
@@ -769,17 +771,27 @@ read-only); the runtime keeps a `parallel_reduce`'s partial result in a
 frame of its own across the store. So the arena a `parallel_*` takes is
 one run's, whatever the grain and however many workers the pool has: a
 program that runs with 64 workers runs with none (a grant of 0, aarch64
-before L11).
+before L11), as long as every thread that runs its bodies has an arena
+of one size (below).
 
 **A task's room is the arena it runs on**: a worker's, the joiner's
 when a join runs it, the spawning thread's when it runs inline (IF 5.1).
 So workers and task scopes take no `Options.arenaSize`: a worker's
 arena is the default, 1 GiB + 8, and a size of the pool's or a scope's
 would hold only on the workers, while the same task run by a join or
-inline got another. A thread with a small arena that joins tasks or
-calls `parallel_*` runs them on that arena. Work that needs more values
-in one task than a worker's arena holds runs on a Safe Thread of a
-larger size, or keeps them in the heap.
+inline got another. Nor can a task run on an arena of its own: r14
+names the thread's block (9.3) and r15 its thread-local area (9.1), so
+a task on another arena would run as a foreign thread, with the
+threadlocals of no thread. So a thread whose arena is not the default
+and that joins tasks or calls `parallel_*` runs some of them on its own
+arena, and which ones depends on timing and on the grant: a task or a
+run that needs more values than the smaller of the two arenas holds
+traps on one run and not on another. That is the program's to avoid:
+work that needs more values in one task than a worker's arena holds
+runs on a Safe Thread of a larger size and is not split into tasks, or
+keeps them in the heap. std.crash's report of a full arena on a task
+says it (S3): it names the arena's size and, when the task's scope
+belongs to a thread whose arena is not the workers' size, both sizes.
 
 Resident memory: the pages a task touched stay resident after the
 store, so a worker's footprint is the high-water mark of the largest

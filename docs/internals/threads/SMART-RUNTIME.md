@@ -1796,10 +1796,11 @@ What std does for either:
   above r15. std's part of the guard: it maps the stack 64 KiB larger and
   unmaps the low 64 KiB (nothing was touched there, so nothing is held and
   nobody is interrupted). The stack is `Options.stackSize` rounded up to a
-  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). The arena is
-  `Options.arenaSize` rounded up to a power of two plus the fill word's 8:
-  64 KiB + 8 to 64 TiB + 8, 1 GiB + 8 when 0 (IF 9.1); pool workers take
-  the default (IF 9.6). On Linux the
+  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). The arena,
+  r15 - r14, is the least 2^k + 8 (k from 16 to 46; the 8 is the fill
+  word's) that is at least `Options.arenaSize`: 64 KiB + 8 to
+  64 TiB + 8, 1 GiB + 8 when 0 (IF 9.1); pool workers take the default
+  (IF 9.6). On Linux the
   hole is 64 KiB of `PROT_NONE`.
 - **Mappings are kept, not unmapped.** The kernel never places a mapping
   where one was (1.8), so a thread whose mappings went at its end took
@@ -1818,7 +1819,7 @@ What std does for either:
   thread gives back what it touched beyond 64 KiB of each mapping with a
   waiting discard (1.7; at most two calls, and for a retiring worker few
   processors still run the process; on brixOS the kernel gives a range
-  back by the page tables that are there, K2a's `Process.giveBack`, so
+  back by the page tables that are there, K2's `Process.giveBack`, so
   the discard of a large arena costs what was touched, not its length),
   **marks its node ended under its scope's word when it
   is a Safe Thread** (2.6: from then on no canceller touches its block),
@@ -1831,7 +1832,7 @@ What std does for either:
   1.1: about 0.6 TiB of addresses at the default sizes, a larger arena
   its own size more, and 1,152 regions at 256 processors), never more by
   coming and going. Larger arenas meet the 112 TiB of placed addresses
-  first (K2a): past them a spawn that finds no pair of its sizes answers
+  first (K2): past them a spawn that finds no pair of its sizes answers
   `OutOfMemory`. Threads on memory their caller gives
   (`Start.stack`, `Start.arenaBase`) are the caller's to keep.
 - **The new thread writes its own block.** The spawner hands over a start
