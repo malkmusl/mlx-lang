@@ -171,13 +171,13 @@ the fixtures this page's sibling documents).
 - **Division by zero** follows the same safe-trap/comptime-compile-error
   split as checked overflow.
 
-## Atomics, and thread-local storage as a documented gap
+## Atomics, threads, arenas and thread-local storage
 
 `spec/00-language/atomics-tls.xml` names six atomic builtins and six memory
 orders, and since the `<CallShapes>` element it also fixes their call
 shapes, result types, the representation of a read-modify-write operation
-and the valid order combinations. The canonical compiler implements them;
-`threadlocal` is still the gap described further down.
+and the valid order combinations. The canonical compiler implements them,
+and `threadlocal` on x86_64 (further down).
 
 ### The atomic builtins
 
@@ -325,63 +325,82 @@ when it is, and how many are. The names come before the file. A program without 
 built byte for byte as before. `tests/run_threads.sh` runs the fixtures
 in `tests/threads/`.
 
-### What `atomics-tls.xml` fixes for `threadlocal`
+### Thread-local storage: `threadlocal`
+
+`atomics-tls.xml`'s `<TLS>` gives every thread a variable of its own for
+each module-level `threadlocal var` (step L2 of Smart Threads):
+
+```mlx
+threadlocal var depth: usize = 0   // each thread's own, 0 at its start
+
+fn enter() -> void {
+    depth += 1                     // on x86_64 at [r15 + offset]
+}
+```
+
+A thread's threadlocals lie in its *thread-local area*, right after its
+arena's end (r15), so a threadlocal is one per arena: after an
+`@arenaSwitch` to an arena with an area of its own the names are that
+area's. They are laid out in declaration order at each type's alignment,
+at most 65536 bytes in all. Every area starts as a copy of the program's
+*thread-local image* (`@tlsImage() -> []const u8`), which the compiler
+writes when it builds the program, so the initial value is one the image
+holds: integer and bool constants, float literals, enum values,
+`undefined`, `null`, optionals, struct and array literals of them, and
+the addresses of functions, string literals and constant tables (a slice
+of one too). Anything else is refused with `MLX-E5001` at the
+initializer, values known at compile time among them: a call's result, a
+variable's address, a named constant aggregate or an element of one,
+float arithmetic and a comptime call. A global cannot start as a
+threadlocal's address either (`var where: *usize = &counter`,
+`MLX-E5001`): written when the program starts, it would hold the main
+thread's instance for every thread; an address taken in code, or in a
+constant (made where it is used), is the running thread's. `_start` maps and starts the main thread's
+area; whoever gives a thread an arena of its own maps the area after it
+and copies `@tlsImage()` there before the thread's code runs (std's
+threads will, step 8). [The ABI chapter](abi.md#thread-local-storage)
+has the layout, the image and `_start`'s bytes.
+
+A threadlocal in a function and an `export` or `extern` one are refused
+with `MLX-E9001`, and so is a threadlocal left (once unreachable code is
+removed) where no thread-local area exists: in a plugin, a shared object,
+a freestanding program, and on aarch64 until each thread there has an
+arena (step L11). One left in no code is refused nowhere, whatever its
+initial value (`tests/threads/threadlocal_dead_address.mlx`); where the
+program is not loaded at the addresses it is linked for (a plugin, a
+shared object, a freestanding program) the image's address words stay
+zero, and an `@tlsImage()` left there is refused with `MLX-E9001` too
+(`threadlocal_image_plugin.mlx`). [The diagnostics reference](diagnostics-selfhost.md)
+has each message. A program without a threadlocal is built byte for byte
+as before.
+
+`tests/186_threadlocal_runtime.mlx` starts two threads by hand with
+`@spawnThread`, gives each an arena with its area and copies the image
+there, and has each count a million times in the same-named variable:
+each ends with its own count, and the main thread's own counter has
+only what the main thread added.
+`tests/threads/threadlocal_main_runtime.mlx` checks the main thread's
+area (each kind of initial value, the layout, `@tlsImage()`, a second
+arena with an area of its own) and
+`tests/threads/threadlocal_address_tail_runtime.mlx` an image that ends
+with an address; `tests/run_threads.sh` runs them with the refused
+fixtures.
+
+### Volatile and data races
 
 ```xml
-<TLS keyword="threadlocal" scope="module/global variable only" initializer="comptime evaluable" heapAllocation="false"/>
 <Volatile>Volatile controls observable memory access and is not inter-thread synchronization.</Volatile>
 <DataRace>Non-atomic concurrent conflicting access with at least one write is undefined behavior.</DataRace>
 ```
 
 (`spec/00-language/atomics-tls.xml`)
 
-The spec fixes the `threadlocal` keyword and that it is only legal on a
-module/global variable, with a comptime-evaluable initializer and no heap
-allocation involved; that `volatile` is about observable access, not
-synchronization; and the data-race definition backing the `data race`
-entry in the memory model's `UndefinedBehavior` list above.
-
-### What it does not fix, per `SPEC_CONFLICTS.md`
-
-"Thread-local storage ABI":
-
-> `spec/00-language/atomics-tls.xml` fixes the source spelling, declaration
-> scope, initializer requirement, and absence of heap allocation for
-> `threadlocal`, but does not define the executable TLS model, TLS
-> relocation model, per-thread initialization protocol, or how a
-> freestanding executable obtains its thread pointer. The compiler
-> preserves and validates the declaration marker, and the canonical
-> compiler reports MLX-E9001 before object emission rather than silently
-> treating TLS as ordinary global storage. It cannot emit a private TLS ABI
-> until that contract is normative.
-
-(`SPEC_CONFLICTS.md`)
-
-The shape of that gap: the spec fixes *surface* (keyword, allowed scope,
-initializer) but not the *codegen contract* (TLS model, relocations, thread
-pointer), and the compiler's response is to recognize the construct,
-validate what can be validated, then refuse to emit an invented lowering,
-reporting `MLX-E9001` (`UnsupportedInstructionLowering`) rather than
-treating `threadlocal` as an ordinary global.
+`volatile` is about observable access, not synchronization, and the
+data-race definition backs the `data race` entry in the memory model's
+`UndefinedBehavior` list above. A threadlocal is not shared, so it cannot
+race unless its address is handed to another thread.
 
 ### The fixtures
-
-`tests/186_threadlocal_abi_gap.mlx` documents the TLS gap: a `threadlocal`
-declaration using otherwise-ordinary syntax, which must be rejected because
-there is no ABI to lower it to:
-
-```mlx
-// The TLS ABI is not normatively specified yet. Compilation must reject this
-// declaration instead of silently treating it as ordinary global storage.
-threadlocal var counter: usize = 0
-
-pub fn main() u8 {
-    return @intCast(u8, counter)
-}
-```
-
-(`tests/186_threadlocal_abi_gap.mlx`) — checked against `MLX-E9001` via
-`tests/run_error.sh`.
 
 `tests/25_atomic_signature_gap.mlx` (`@fence()` with no arguments) is Stage
 0's fixture from before the call shapes were fixed: mlx0 still rejects every
@@ -398,14 +417,13 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | UB list (use-after-free, double-free, misaligned deref, undefined read, invalid bit pattern, data race, foreign ABI violation) | Specified; some are runtime-checked in safe builds (see `docs/guide/09-unsafe-and-safety.md`), the rest are unchecked by the language |
 | Checked/wrapping/saturating overflow, division by zero | Specified; enforced below 64 bits (`tests/524_narrow_overflow_runtime.mlx`), 64-bit checked arithmetic still wraps (`docs/guide/02-operators.md`) |
 | Two's-complement signed integers | Specified |
-| `threadlocal` keyword, scope, initializer rule | Specified at the source level; **no executable TLS ABI** — the compiler rejects any use with `MLX-E9001` |
+| `threadlocal`, `@tlsImage` | Specified (`<TLS>`: the area at the arena's end, the layout, the image) and implemented on x86_64 (`tests/186_threadlocal_runtime.mlx`, `tests/threads/threadlocal_main_runtime.mlx`); refused with `MLX-E9001` in plugins, shared objects, freestanding programs and on aarch64 |
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |
 
-Of these rows, `threadlocal` is the one still closed off: per
-`SPEC_CONFLICTS.md`'s framing, the compiler "cannot emit a private TLS ABI
-until that contract is normative." Shared mutable state across threads goes
-through the atomics (and the locks built on them) meanwhile.
+Shared mutable state across threads goes through the atomics (and the
+locks built on them); state each thread keeps for itself goes in a
+`threadlocal`.

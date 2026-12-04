@@ -1294,6 +1294,83 @@ switches_arenas() {
     [[ $works == 1 ]]
 }
 
+# Whether $1 lowers `threadlocal` (Smart Threads step L2; spec
+# atomics-tls.xml, <TLS>), each part of it: tests/186_threadlocal_runtime
+# (two threads count in their own areas), tests/threads/
+# threadlocal_main_runtime (each kind of initial value, the layout,
+# @tlsImage(), one area per arena) and threadlocal_address_tail_runtime
+# (an image that ends with an address word) exit 13 at -O2; in
+# threadlocal_main_runtime's program `_start` maps the area (mov esi,
+# 0x400010b8; memory_map's length the same for brixOS) and copies the
+# image to r15 (mov rdi, r15; mov ecx, 0x10ab; rep movsb), a threadlocal
+# is read at [r15 + 8], and the symbols __mlx_tls_image and __mlx_tls_size
+# are named, the image's (readelf -sW) as long as the image, 4272 bytes,
+# with no constant-table symbol over it (a compiler that leaves the image
+# out of the symbol table's exception names it with 0 bytes); each
+# refusal with its place and code (a threadlocal left in a plugin, a
+# shared object, a freestanding program or on aarch64; one in a function,
+# an exported one, the area's limit: MLX-E9001; an initial value from a
+# call or a variable's address, and a global whose initial value is a
+# threadlocal's address: MLX-E5001); and threadlocal_dead.mlx and
+# threadlocal_dead_address.mlx (an address as the initial value), whose
+# threadlocals are left in no code, built as a plugin. Earlier compilers
+# refused every threadlocal (MLX-E9001: construct has no specified
+# executable lowering).
+lowers_threadlocals() {
+    local probe status name output bytes symbols image_at image_size tables_at tables_size refusal options file expected works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in tests/186_threadlocal_runtime tests/threads/threadlocal_main_runtime tests/threads/threadlocal_address_tail_runtime; do
+        status=0
+        if "$1" --quiet -O2 "$name.mlx" -o "$probe/${name##*/}" > /dev/null 2>&1; then
+            "$probe/${name##*/}" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        bytes=$(od -An -v -tx1 "$probe/threadlocal_main_runtime" | tr -s ' \n' ' ')
+        [[ "$bytes" == *" be b8 10 00 40 "* && "$bytes" == *" 4c 89 ff b9 ab 10 00 00 f3 a4 "* ]] || works=0
+        [[ "$bytes" =~ \ 4[9d]\ 8b\ [4-7][7f]\ 08\  ]] || works=0
+        [[ "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 69 6d 61 67 65 00 "* && "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 73 69 7a 65 00 "* ]] || works=0
+        if command -v readelf > /dev/null; then
+            symbols=$(readelf -sW "$probe/threadlocal_main_runtime" 2> /dev/null || true)
+            read -r image_at image_size <<< "$(awk '$8 == "__mlx_tls_image" { print $2, $3 }' <<< "$symbols")"
+            read -r tables_at tables_size <<< "$(awk '$8 == "__mlx_constant_tables" { print $2, $3 }' <<< "$symbols")"
+            [[ $image_size == 4272 ]] || works=0
+            if [[ $works == 1 && -n $tables_at ]]; then
+                (( 16#$tables_at + tables_size <= 16#$image_at || 16#$tables_at >= 16#$image_at + image_size )) || works=0
+            fi
+        fi
+        if "$1" --quiet -O2 --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$probe/brixos" > /dev/null 2>&1; then
+            [[ "$(od -An -v -tx1 "$probe/brixos" | tr -s ' \n' ' ')" == *" b8 10 40 00 00 31 ff be b8 10 00 40 31 d2 0f 05 "* ]] || works=0
+        else
+            works=0
+        fi
+        for refusal in \
+            "--plugin|threadlocal_plugin|:10:5: error: MLX-E9001: threadlocal has no lowering in a plugin" \
+            "--shared|threadlocal_plugin|:10:5: error: MLX-E9001: threadlocal has no lowering in a shared object" \
+            "--target=x86_64-freestanding|threadlocal_freestanding|:10:12: error: MLX-E9001: threadlocal has no lowering in a freestanding program" \
+            "--target=aarch64-linux|threadlocal_freestanding|:10:12: error: MLX-E9001: threadlocal has no lowering on aarch64" \
+            "-O0|threadlocal_local|:5:21: error: MLX-E9001: threadlocal declares a module-level variable" \
+            "-O0|threadlocal_export|:5:24: error: MLX-E9001: a threadlocal cannot be export or extern" \
+            "-O0|threadlocal_limit|:6:17: error: MLX-E9001: the program's threadlocals take more than 65536 bytes" \
+            "-O0|threadlocal_runtime_init|:8:34: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_variable_address|:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_const|:6:13: error: MLX-E2001: threadlocal is followed by var" \
+            "-O0|threadlocal_untyped|:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written" \
+            "-O0|threadlocal_global_address|:12:21: error: MLX-E5001: a global's initial value cannot be a threadlocal's address"; do
+            IFS='|' read -r options file expected <<< "$refusal"
+            output=$("$1" --quiet "$options" "tests/threads/$file.mlx" -o "$probe/refused" 2>&1) && works=0
+            [[ "$output" == *"tests/threads/$file.mlx$expected"* ]] || works=0
+        done
+        "$1" --quiet --plugin tests/threads/threadlocal_dead.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
+        "$1" --quiet --plugin tests/threads/threadlocal_dead_address.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1377,6 +1454,7 @@ probes=(
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
     "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
+    "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

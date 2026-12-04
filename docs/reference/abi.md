@@ -13,7 +13,7 @@
 `61_error_union_memory_abi_runtime.mlx`, `62_error_union_multi_register_abi_runtime.mlx`,
 `323_error_union_payload_words_runtime.mlx`,
 `177_float_sse_runtime.mlx`, `178_float_cast_abi_runtime.mlx`,
-`186_threadlocal_abi_gap.mlx`, `198_direct_and_indirect_call_runtime.mlx`,
+`186_threadlocal_runtime.mlx`, `198_direct_and_indirect_call_runtime.mlx`,
 `130_function_pointer_runtime.mlx`, `229_aggregate_field_assignment_runtime.mlx`
 
 This chapter covers two distinct ABIs that Mlx defines:
@@ -787,28 +787,72 @@ A compare-exchange's two result words follow the two-word return convention
 (the flag first, then the value seen). Narrow results come back extended by
 the type's signedness.
 
-## Open ABI gap: thread-local storage
+## Thread-local storage
 
-Unlike every rule above, thread-local storage has no defined ABI yet.
-`SPEC_CONFLICTS.md`'s "Thread-local storage ABI" entry explains why:
-`spec/00-language/atomics-tls.xml` fixes the `threadlocal` declaration's
-source spelling, scope, and initializer requirement, but does not define
-"the executable TLS model, TLS relocation model, per-thread initialization
-protocol, or how a freestanding executable obtains its thread pointer." Per
-the project's normative rule (`SPEC_INDEX.md`: "the implementation must
-never silently invent behavior"), the compiler rejects a `threadlocal`
-declaration outright rather than lowering it as ordinary global storage:
+A module-level `threadlocal var` has one variable per thread
+(`spec/00-language/atomics-tls.xml`, `<TLS>`). Its storage is the
+thread's *thread-local area*, which starts at the end of the thread's
+arena, so on x86_64 its address is `[r15 + offset]`: no relocation, no
+thread pointer, no call. The LIR's `tls_address` carries the offset; a
+load or a store through it is one instruction (`mov rsi, [r15 + 8]` reads
+the threadlocal at offset 8). Because the address is read from r15 where
+it stands, a threadlocal is one per arena: after an `@arenaSwitch` to an
+arena with an area of its own, the names are that area's.
 
-```mlx
-// The TLS ABI is not normatively specified yet. Compilation must reject this
-// declaration instead of silently treating it as ordinary global storage.
-threadlocal var counter: usize = 0
+**Layout.** The program's threadlocals in the order its modules are
+loaded and, in each, as declared, each at its type's alignment counted
+from `r15 - 8`, which is page-aligned (the main thread's arena is
+1 GiB + 8 bytes from a page-aligned base). The area's size is rounded up
+to 8 bytes, at most 65536; an alignment above 4096 cannot be kept and is
+refused.
 
-pub fn main() u8 {
-    return @intCast(u8, counter)
-}
+**The image.** The compiler writes every threadlocal's initial value into
+the program's *thread-local image*: the read-only global
+`__mlx_tls_image`, as long as the area (zeros included), with its size in
+the 8-byte read-only global `__mlx_tls_size`. The addresses of functions,
+string literals and constant tables in it are address words, which the
+image writer fills in as it does for a constant table. `@tlsImage()`
+gives the image as a `[]const u8` (empty in a program without a
+threadlocal).
+
+**The main thread.** `_start` of a program that declares a threadlocal
+maps the arena 1 GiB + 8 + the area's size long (Linux `mmap`, brixOS
+`memory_map`), leaves r15 at base + 1 GiB + 8, and copies the image to
+r15 with `rep movsb`, up to its last byte that is not zero or the end of
+its last address word, whichever is later (a fresh mapping is zero). In
+`tests/threads/threadlocal_main_runtime.mlx`'s program, whose area is
+4272 bytes:
+
+```text
+be b8 10 00 40          mov esi, 0x400010b8     ; 1 GiB + 8 + 4272
+...
+48 8d 35 .. .. .. ..    lea rsi, [rip + __mlx_tls_image]
+4c 89 ff                mov rdi, r15
+b9 ab 10 00 00          mov ecx, 0x10ab         ; the image up to its last byte that is not zero
+f3 a4                   rep movsb
 ```
 
-(`tests/186_threadlocal_abi_gap.mlx` — a compile-error fixture, not a runtime
-one: it documents the gap by showing what must *not* compile until a TLS ABI
-becomes normative)
+A program without a threadlocal maps 1 GiB + 8 and has no image: its
+bytes are what they were before threadlocals had a lowering.
+
+**Other threads.** Whoever gives a thread an arena of its own maps the
+area after the arena's end (`@tlsImage().length` bytes, the end 8 bytes
+past a page boundary) and copies `@tlsImage()` to it after
+`@arenaSwitch`, before the thread's code runs.
+`tests/186_threadlocal_runtime.mlx` does this by hand for two threads
+started with `@spawnThread`, each of which counts a million times in its
+own variable; std's threads will do it for every thread (step 8 of
+`docs/internals/threads/SMART-THREADS.md`).
+
+**Where there is no area.** A plugin's exports run on arenas of their
+own, a shared object's on their caller's (whose area is laid out for the
+caller), a freestanding program's on the one its loader gives, and on
+aarch64 every thread allocates from one global arena; there a threadlocal
+left once unreachable code is removed is refused with `MLX-E9001`
+([the diagnostics reference](diagnostics-selfhost.md) has the messages).
+An `export` or `extern` threadlocal is refused on every target: each
+thread's is at an address of its own, which no data symbol can name.
+An export of a program linked with C code reloads the main thread's arena
+on entry (as `_start` left it), so its threadlocals are the main
+thread's, whichever thread calls it; a static program's exports (signal
+handlers) keep the interrupted thread's.

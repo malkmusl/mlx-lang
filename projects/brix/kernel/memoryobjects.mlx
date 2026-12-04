@@ -4,82 +4,182 @@
 // never copied on write). The object holds each frame once, each mapping
 // once more; the frames go when the last handle and the last mapping
 // let them go.
+//
+// MAX (4,096) objects (SMART-THREADS.md, step 5): their records in frames
+// of RECORDS (128), each made when the first record in it is, and the
+// numbers of an object's frames in frames of its own: one of LIST (512)
+// numbers, or for a larger object an index frame of up to PAGES / LIST
+// (8) such frames. Each object has a serial number of its own (a slot
+// used again is another object): what a mapping of it records
+// (Region.object), to name the object a shared word is in. At the limit
+// (MAX live, or memory for a frame out) memory_object answers no_memory.
 const memory = @import("./memory.mlx")
+const layout = @import("../layout.mlx")
 
 const Page = memory.Page
 
 pub const MemoryObject = struct {
     // The most pages an object has (16 MiB).
     pub const PAGES: usize = 4096
+    // Frame numbers in a frame (an index frame holds PAGES / LIST).
+    pub const LIST: usize = Page.SIZE / 8
 
     // Handles naming it (0: the slot is free).
     opens: usize
     pages: usize
-    frames: [PAGES]usize
+    serial: usize
+    // The frame with its frames' numbers (pages up to LIST), or the index
+    // frame of the frames with them.
+    list: usize
 
     pub fn size(self: *const Self) -> usize { return self.*.pages * Page.SIZE }
+
+    // The frame of page `k`.
+    pub fn frameOf(self: *const Self, k: usize) -> usize { return self.slot(k).* }
+
+    // Where the number of page `k`'s frame is kept.
+    fn slot(self: *const Self, k: usize) -> *usize {
+        if self.*.pages <= LIST { return &numbers(self.*.list)[k] }
+        return &numbers(numbers(self.*.list)[k / LIST])[k % LIST]
+    }
 }
 
+fn numbers(frame: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) } }
+
 pub const MemoryObjects = struct {
-    pub const MAX: usize = 32
+    pub const MAX: usize = 4096
+    pub const RECORDS: usize = Page.SIZE / 32
+    const FRAMES: usize = MAX / RECORDS
 
-    objects: [MAX]MemoryObject
+    // The record frames (0: not made yet), and the serial number the
+    // next object gets.
+    records: [FRAMES]usize
+    serial: usize
 
+    // The table empty: at the boot, and again when the shell starts once
+    // every process is gone (shell.start), every object with them: the
+    // record frames made stay then, each record free, and the serial
+    // numbers go on.
     pub fn init(self: *Self) -> void {
+        if tableMade { return }
         var k: usize = 0
-        while k < MAX {
-            self.*.objects[k].opens = 0
+        while k < FRAMES {
+            self.*.records[k] = 0
             k += 1
         }
+        self.*.serial = 1
+        tableMade = true
     }
 
     // A new object of `pages` pages (held once); MAX when no slot is
     // free or memory is out.
     pub fn create(self: *Self, pages: usize) -> usize {
-        var k: usize = 0
-        while k < MAX {
-            const m = &self.*.objects[k]
-            if m.*.opens == 0 {
-                var made: usize = 0
-                while made < pages {
-                    const frame = memory.allFrames().allocate()
-                    if frame == 0 {
-                        while made > 0 {
-                            made -= 1
-                            memory.allFrames().free(m.*.frames[made])
-                        }
-                        return MAX
-                    }
-                    m.*.frames[made] = frame
-                    made += 1
-                }
-                m.*.opens = 1
-                m.*.pages = pages
-                return k
+        var f: usize = 0
+        while f < FRAMES {
+            if self.*.records[f] == 0 {
+                const frame = memory.allFrames().allocate()
+                if frame == 0 { return MAX }
+                self.*.records[f] = frame
             }
-            k += 1
+            var k: usize = 0
+            while k < RECORDS {
+                const index = f * RECORDS + k
+                const m = self.at(index)
+                if m.*.opens == 0 {
+                    if !made(m, pages) { return MAX }
+                    m.*.opens = 1
+                    m.*.pages = pages
+                    m.*.serial = self.*.serial
+                    self.*.serial += 1
+                    return index
+                }
+                k += 1
+            }
+            f += 1
         }
         return MAX
     }
 
-    pub fn at(self: *Self, index: usize) -> *MemoryObject { return &self.*.objects[index] }
+    pub fn at(self: *Self, index: usize) -> *MemoryObject {
+        const records: [*]MemoryObject = unsafe { @ptrFromInt([*]MemoryObject, layout.Memory.virtual(self.*.records[index / RECORDS])) }
+        return &records[index % RECORDS]
+    }
 
-    pub fn retain(self: *Self, index: usize) -> void { self.*.objects[index].opens += 1 }
+    pub fn retain(self: *Self, index: usize) -> void { self.at(index).*.opens += 1 }
 
     // One handle less; the object's own hold on its frames goes with the
-    // last (mappings keep theirs).
+    // last (mappings keep theirs), and the frames with their numbers.
     pub fn release(self: *Self, index: usize) -> void {
-        const m = &self.*.objects[index]
+        const m = self.at(index)
         m.*.opens -= 1
         if m.*.opens > 0 { return }
         var k: usize = 0
         while k < m.*.pages {
-            memory.allFrames().free(m.*.frames[k])
+            memory.allFrames().free(m.frameOf(k))
             k += 1
         }
+        unmade(m)
     }
 }
 
+// `pages` zeroed frames for `m`, their numbers in its list; false when
+// memory is out (what was made is given back).
+fn made(m: *MemoryObject, pages: usize) -> bool {
+    m.*.list = memory.allFrames().allocate()
+    if m.*.list == 0 { return false }
+    const lists = listCount(pages)
+    var k: usize = 0
+    while k < lists {
+        const frame = memory.allFrames().allocate()
+        if frame == 0 {
+            dropLists(m.*.list, k)
+            return false
+        }
+        numbers(m.*.list)[k] = frame
+        k += 1
+    }
+    m.*.pages = pages
+    k = 0
+    while k < pages {
+        const frame = memory.allFrames().allocate()
+        if frame == 0 {
+            var back: usize = 0
+            while back < k {
+                memory.allFrames().free(m.frameOf(back))
+                back += 1
+            }
+            dropLists(m.*.list, lists)
+            return false
+        }
+        m.slot(k).* = frame
+        k += 1
+    }
+    return true
+}
+
+// The list frames an object of `pages` pages has under its index frame
+// (none: its list is the one frame).
+fn listCount(pages: usize) -> usize { return if pages <= MemoryObject.LIST { @intCast(usize, 0) } else { (pages + MemoryObject.LIST - 1) / MemoryObject.LIST } }
+
+// The frame `list` and the first `lists` frames it names given back.
+fn dropLists(list: usize, lists: usize) -> void {
+    var k: usize = 0
+    while k < lists {
+        memory.allFrames().free(numbers(list)[k])
+        k += 1
+    }
+    memory.allFrames().free(list)
+}
+
+// The frames that hold `m`'s numbers given back (its pages' own frames
+// are not touched).
+fn unmade(m: *MemoryObject) -> void {
+    dropLists(m.*.list, listCount(m.*.pages))
+    m.*.list = 0
+}
+
 var all: MemoryObjects = undefined // (per run)
+// Whether `all` was made this run (MemoryObjects.init).
+var tableMade = false // (per run)
 
 pub fn table() -> *MemoryObjects { return &all }

@@ -239,9 +239,11 @@ LIST
     # The brixOS tools of projects/brix/tools that the image and the
     # tools/check_brix*.sh checks build for brixOS.
     local tool
-    for tool in as brixfs display events floats gpucalls kinds klogsave logpush logserve native netcalls objects powerask signals snapshot sysinfo vkinfo volume; do
+    for tool in as brixfs costs display events floats gpucalls kinds klogsave logpush logserve native netcalls objects powerask regions signals snapshot sysinfo vkinfo volume; do
         printf 'brix\tbrixos/%s\t--target=x86_64-brixos projects/brix/tools/%s/main.mlx\n' "$tool" "$tool"
     done
+    # (The program the cost tool spawns, beside it.)
+    printf 'brix\tbrixos/costs-end\t--target=x86_64-brixos projects/brix/tools/costs/end.mlx\n'
 }
 
 # The whole list for the tree $1: the fixed part, libmlxcpp.a, the
@@ -776,10 +778,17 @@ compare_lists() {
         if [[ $result == DIFFERS ]]; then echo "DIFFERS $name$detail" >> "$work/differences"; fi
         if [[ $verbose -eq 1 ]]; then echo "$result $name$detail"; fi
     done < "$first/list"
-    # (An item only the second tree has: a numbered test added.)
+    # (An item only the second tree has: a numbered test added. Excepted
+    # like any other item the change is meant to change.)
     while IFS=$'\t' read -r group name arguments; do
         if ! awk -F '\t' -v n="$name" '$2 == n { found = 1 } END { exit !found }' "$first/list"; then
             items=$((items + 1))
+            if [[ $excepted == *" $name "* ]]; then
+                echo "excepted: $name only in the second tree" >> "$work/differences"
+                excepted_items=$((excepted_items + 1))
+                if [[ $verbose -eq 1 ]]; then echo "excepted $name (only in the second tree)"; fi
+                continue
+            fi
             differ=$((differ + 1))
             printf '%s\t%s\t%s\n' "$group" DIFFERS "${name#*/}" >> "$work/groups"
             echo "DIFFERS $name: only in the second tree" >> "$work/differences"

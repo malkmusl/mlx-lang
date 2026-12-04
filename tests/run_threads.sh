@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The compiler's part of Smart Threads step C0 (docs/internals/threads/
-# SMART-THREADS.md, step 3; spec/00-language/atomics-tls.xml, Arenas):
+# The compiler's part of Smart Threads steps C0 and L2 (docs/internals/
+# threads/SMART-THREADS.md, steps 3 and 9; spec/00-language/
+# atomics-tls.xml, Arenas and <TLS>). Step C0:
 #
 #   - tests/threads/arena_switch_runtime.mlx, cycles_pause_runtime.mlx and
 #     stack_hole_runtime.mlx exit 13 at -O0 and at -O2 (@arena and
@@ -43,6 +44,42 @@
 #     and marks it probed and, of a program without @arenaSwitch, says
 #     nothing is.
 #
+# Step L2 (threadlocal):
+#
+#   - tests/186_threadlocal_runtime.mlx exits 13 at -O0 and -O2 (two
+#     threads, started by hand with @spawnThread, count in their own
+#     area), tests/threads/threadlocal_main_runtime.mlx at -O0, -O2 and -O3
+#     (the main thread's area: each kind of initial value, the layout,
+#     @tlsImage(), one area per arena), threadlocal_address_tail_runtime.mlx
+#     at -O0 and -O2 (an image that ends with an address word);
+#   - the bytes on x86_64: in threadlocal_main_runtime's program `_start`
+#     maps 1 GiB + 8 and the 4272-byte area (mov esi, 0x400010b8) and
+#     copies the image up to its last byte that is not zero (mov rdi, r15;
+#     mov ecx, 0x10ab; rep movsb), a threadlocal is read at [r15 + 8], and
+#     the image's symbols __mlx_tls_image and __mlx_tls_size are named; a
+#     program without a threadlocal maps 1 GiB + 8 (mov esi, 0x40000008)
+#     and names neither; built for brixOS the area is in memory_map's
+#     length all the same;
+#   - each refusal with its code, place and message: a threadlocal left in
+#     a plugin (also --stack-arena), a shared object, a freestanding
+#     program and an aarch64 one (MLX-E9001); one in a function, an
+#     exported one, threadlocals past the area's 65536 bytes, one of an
+#     untyped number (MLX-E9001); an initial value from a call, a
+#     variable's address, a named constant aggregate and float arithmetic
+#     (MLX-E5001); `threadlocal const` and `threadlocal let` (MLX-E2001);
+#     a global whose initial value is a threadlocal's address (MLX-E5001:
+#     it would be the main thread's for every thread); an @tlsImage() left
+#     in a plugin or a shared object whose image holds an address word,
+#     which stays zero there (MLX-E9001);
+#   - the image's symbol (readelf -sW) is as long as the image, and no
+#     constant-table symbol covers it;
+#   - tests/threads/threadlocal_dead.mlx, whose threadlocal is left in no
+#     code, and threadlocal_dead_address.mlx, whose threadlocals are left
+#     in no code and hold a function's and a string's address, build as a
+#     plugin, a shared object, a freestanding program and for aarch64
+#     (where they exit 13 in the emulator), and exit 13 on x86_64 Linux at
+#     -O0 and -O2, as threadlocal_freestanding.mlx does.
+#
 #   tests/run_threads.sh [compiler]
 set -euo pipefail
 
@@ -56,10 +93,11 @@ failures=0
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
 
-# runs NAME LEVEL: tests/threads/NAME.mlx built at LEVEL exits 13.
+# runs NAME LEVEL [FILE]: tests/threads/NAME.mlx (or FILE) built at LEVEL
+# exits 13.
 runs() {
-    local name=$1 level=$2 status=0
-    if ! "$compiler" --quiet "$level" "tests/threads/$name.mlx" -o "$work/$name$level"; then
+    local name=$1 level=$2 file=${3:-tests/threads/$1.mlx} status=0
+    if ! "$compiler" --quiet "$level" "$file" -o "$work/$name$level"; then
         fail "$name $level did not compile"
         return
     fi
@@ -230,6 +268,154 @@ for name in cycles_pause_runtime arena_switch_aarch64_dead; do
         pass "--report=frames: $name, without an @arenaSwitch left, is not probed"
     else
         fail "--report=frames of $name: $output"
+    fi
+done
+
+# Step L2: threadlocal.
+for level in -O0 -O2; do runs 186_threadlocal_runtime "$level" tests/186_threadlocal_runtime.mlx; done
+for level in -O0 -O2 -O3; do runs threadlocal_main_runtime "$level"; done
+for level in -O0 -O2; do
+    runs threadlocal_address_tail_runtime "$level"
+    runs threadlocal_dead "$level"
+    runs threadlocal_dead_address "$level"
+    runs threadlocal_freestanding "$level"
+done
+
+# The area in `_start`, a threadlocal read from it, and the image's
+# symbols (their names in the symbol table, each between two zero bytes).
+tls_image=" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 69 6d 61 67 65 00 "
+tls_size=" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 73 69 7a 65 00 "
+bytes=""
+if [[ -x "$work/threadlocal_main_runtime-O2" ]]; then bytes=$(bytes_of "$work/threadlocal_main_runtime-O2"); fi
+if [[ "$bytes" == *" be b8 10 00 40 "* ]]; then
+    pass "threadlocal in _start: 1 GiB + 8 and the 4272-byte area mapped (mov esi, 0x400010b8)"
+else
+    fail "threadlocal in _start: no mov esi, 0x400010b8 in threadlocal_main_runtime's program"
+fi
+if [[ "$bytes" == *" 4c 89 ff b9 ab 10 00 00 f3 a4 "* ]]; then
+    pass "threadlocal in _start: the image copied to r15 (mov rdi, r15; mov ecx, 0x10ab; rep movsb)"
+else
+    fail "threadlocal in _start: no copy of the image's 0x10ab bytes to r15 in threadlocal_main_runtime's program"
+fi
+if [[ "$bytes" =~ \ 4[9d]\ 8b\ [4-7][7f]\ 08\  ]]; then
+    pass "threadlocal read at [r15 + 8]"
+else
+    fail "threadlocal: no load from [r15 + 8] in threadlocal_main_runtime's program"
+fi
+if [[ "$bytes" == *"$tls_image"* && "$bytes" == *"$tls_size"* ]]; then
+    pass "threadlocal: __mlx_tls_image and __mlx_tls_size named"
+else
+    fail "threadlocal: __mlx_tls_image or __mlx_tls_size not named in threadlocal_main_runtime's program"
+fi
+# The image's symbol covers the image (its st_size the area's 4272
+# bytes), and the constant tables' one symbol does not take it in: the
+# symbol table leaves the two read-only globals whose names start with
+# `_` out of that entry (object/symbol_table.mlx). (A compiler without
+# that exception names an image of 0 bytes and a __mlx_constant_tables
+# of 4272 over it, and passes every other check here.)
+symbols=""
+if [[ -x "$work/threadlocal_main_runtime-O2" ]]; then symbols=$(readelf -sW "$work/threadlocal_main_runtime-O2" 2> /dev/null || true); fi
+image_symbol=$(awk '$8 == "__mlx_tls_image" { print $2, $3 }' <<< "$symbols")
+tables_symbol=$(awk '$8 == "__mlx_constant_tables" { print $2, $3 }' <<< "$symbols")
+read -r image_at image_size <<< "${image_symbol:-0 0}"
+read -r tables_at tables_size <<< "${tables_symbol:-0 0}"
+image_at=$((16#$image_at))
+tables_at=$((16#$tables_at))
+if [[ $image_size == 4272 ]] && { [[ -z $tables_symbol ]] || (( tables_at + tables_size <= image_at || tables_at >= image_at + image_size )); }; then
+    pass "threadlocal: __mlx_tls_image is the 4272 bytes of the image, and no constant-table symbol covers it"
+else
+    fail "threadlocal: __mlx_tls_image is $image_size bytes at $image_at, __mlx_constant_tables ${tables_symbol:-none} (readelf -sW of threadlocal_main_runtime's program)"
+fi
+bytes=""
+if [[ -x "$work/cycles_pause_runtime-O2" ]]; then bytes=$(bytes_of "$work/cycles_pause_runtime-O2"); fi
+if [[ "$bytes" == *" be 08 00 00 40 "* && "$bytes" != *"$tls_image"* && "$bytes" != *"$tls_size"* ]]; then
+    pass "no threadlocal: 1 GiB + 8 mapped (mov esi, 0x40000008), no image"
+else
+    fail "no threadlocal: cycles_pause_runtime's program maps more than 1 GiB + 8 or names a thread-local image"
+fi
+if "$compiler" --quiet -O2 --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$work/threadlocal_brixos"; then
+    bytes=$(bytes_of "$work/threadlocal_brixos")
+    if [[ "$bytes" == *" b8 10 40 00 00 31 ff be b8 10 00 40 31 d2 0f 05 "* && "$bytes" == *" 4c 89 ff b9 ab 10 00 00 f3 a4 "* ]]; then
+        pass "threadlocal on brixOS: memory_map maps the area too, the image copied"
+    else
+        fail "threadlocal on brixOS: no memory_map of 0x400010b8 bytes or no copy of the image"
+    fi
+else
+    fail "threadlocal_main_runtime did not compile for brixOS"
+fi
+
+# refused FILE OPTIONS PLACE MESSAGE: FILE built with OPTIONS is refused,
+# PLACE (file:line:col) and MESSAGE in what the compiler says.
+refused() {
+    local file=$1 options=$2 place=$3 message=$4 output=""
+    # (OPTIONS are words, split by the shell.)
+    if output=$("$compiler" --quiet $options "$file" -o "$work/refused" 2>&1); then
+        fail "$file $options compiled"
+    elif [[ "$output" == *"$place: error: $message"* ]]; then
+        pass "refused${options:+ $options}: $place: $message"
+    else
+        fail "$file $options: expected '$place: error: $message', got: $output"
+    fi
+}
+t=tests/threads
+refused $t/threadlocal_plugin.mlx --plugin $t/threadlocal_plugin.mlx:10:5 \
+    'MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area'
+refused $t/threadlocal_plugin.mlx "--plugin --stack-arena" $t/threadlocal_plugin.mlx:10:5 \
+    'MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area'
+refused $t/threadlocal_plugin.mlx --shared $t/threadlocal_plugin.mlx:10:5 \
+    "MLX-E9001: threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller"
+refused $t/threadlocal_freestanding.mlx --target=x86_64-freestanding $t/threadlocal_freestanding.mlx:10:12 \
+    'MLX-E9001: threadlocal has no lowering in a freestanding program: the arena its loader gives has no thread-local area'
+refused $t/threadlocal_freestanding.mlx --target=aarch64-linux $t/threadlocal_freestanding.mlx:10:12 \
+    'MLX-E9001: threadlocal has no lowering on aarch64: every thread there allocates from the one global arena'
+refused $t/threadlocal_local.mlx "" $t/threadlocal_local.mlx:5:21 \
+    "MLX-E9001: threadlocal declares a module-level variable: a function's local has no thread-local storage"
+refused $t/threadlocal_export.mlx "" $t/threadlocal_export.mlx:5:24 \
+    'MLX-E9001: a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image'
+refused $t/threadlocal_limit.mlx "" $t/threadlocal_limit.mlx:6:17 \
+    "MLX-E9001: the program's threadlocals take more than 65536 bytes, the thread-local area's limit"
+initial="MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, \`undefined\`, \`null\`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image"
+refused $t/threadlocal_runtime_init.mlx "" $t/threadlocal_runtime_init.mlx:8:34 "$initial"
+refused $t/threadlocal_variable_address.mlx "" $t/threadlocal_variable_address.mlx:9:31 "$initial"
+refused $t/threadlocal_named_table.mlx "" $t/threadlocal_named_table.mlx:9:31 "$initial"
+refused $t/threadlocal_float_arithmetic.mlx "" $t/threadlocal_float_arithmetic.mlx:5:30 "$initial"
+binding="MLX-E2001: threadlocal is followed by var: \`threadlocal var NAME: T = VALUE\` is the one form (a constant needs no thread-local storage)"
+refused $t/threadlocal_const.mlx "" $t/threadlocal_const.mlx:6:13 "$binding"
+refused $t/threadlocal_keyword.mlx "" $t/threadlocal_keyword.mlx:5:13 "$binding"
+refused $t/threadlocal_untyped.mlx "" $t/threadlocal_untyped.mlx:7:17 \
+    'MLX-E9001: a threadlocal of an untyped number needs its type written (threadlocal var NAME: T = VALUE): comptime_int and comptime_float have no size in the thread-local area'
+refused $t/threadlocal_global_address.mlx "" $t/threadlocal_global_address.mlx:12:21 \
+    "MLX-E5001: a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)"
+refused $t/threadlocal_image_plugin.mlx --plugin $t/threadlocal_image_plugin.mlx:12:61 \
+    'MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area'
+refused $t/threadlocal_image_plugin.mlx --shared $t/threadlocal_image_plugin.mlx:12:61 \
+    "MLX-E9001: threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller"
+
+# A threadlocal left in no code is refused nowhere, whatever its initial
+# value (threadlocal_dead_address: a function's and a string's address,
+# words the image of a plugin, a shared object or a freestanding program
+# leaves zero).
+for name in threadlocal_dead threadlocal_dead_address; do
+    for options in --plugin --shared --target=x86_64-freestanding; do
+        if output=$("$compiler" --quiet $options $t/$name.mlx -o "$work/${name}_built" 2>&1); then
+            pass "$name builds $options: its threadlocal is left in no code"
+        else
+            fail "$name refused $options: $output"
+        fi
+    done
+    if output=$("$compiler" --quiet --target=aarch64-linux $t/$name.mlx -o "$work/${name}_aarch64" 2>&1); then
+        pass "$name builds for aarch64: its threadlocal is left in no code"
+        if python3 -c "import unicorn" 2> /dev/null; then
+            status=0
+            python3 tools/aarch64_linux_emulator.py "$work/${name}_aarch64" || status=$?
+            if [[ $status -eq 13 ]]; then
+                pass "$name on aarch64 (emulated)"
+            else
+                fail "$name on aarch64 exited $status"
+            fi
+        fi
+    else
+        fail "$name refused for aarch64: $output"
     fi
 done
 

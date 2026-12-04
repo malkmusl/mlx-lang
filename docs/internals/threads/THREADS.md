@@ -205,8 +205,12 @@ followed by ENOSYS (`:386-389`).
   `registry.mlx:92,113`, `analyze.mlx:44`, `atomic_arguments.mlx:49` and
   `sema/declarations.mlx:1310`. The probe is `lowers_thread_builtins`
   (`ensure_compiler.sh:297-307`).
-- `threadlocal` is parsed and rejected (`ir/lower.mlx:579`,
-  `tests/186_threadlocal_abi_gap.mlx`).
+- `threadlocal` was parsed and rejected (`ir/lower.mlx:579`, the
+  fixture `tests/186_threadlocal_abi_gap.mlx`). Since step L2 of
+  SMART-THREADS.md it is lowered on x86_64: a thread's threadlocals lie
+  in an area at its arena's end, `[r15 + offset]`, started from the
+  program's image (`@tlsImage()`); `tests/186_threadlocal_runtime.mlx`
+  runs two threads with an area each.
 
 ### 1.4 What already runs threads (all on Linux, all sharing the main arena)
 

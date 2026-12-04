@@ -29,10 +29,13 @@ const Signal = signals_module.Signal
 const Signals = signals_module.Signals
 const Action = signals_module.Action
 const Bytes = @import("../bytes.mlx").Bytes
+const User = @import("../bytes.mlx").User
 const Errno = @import("./errno.mlx").Errno
 const Process = process.Process
 const Thread = @import("../thread.mlx").Thread
 const NANOSECONDS = clock.Clock.NANOSECONDS
+// readv's and writev's most iovecs (Linux's UIO_MAXIOV).
+const IOV_MOST: usize = 1024
 
 // Linux x86-64's system call numbers (those brixOS answers).
 pub const Number = struct {
@@ -239,16 +242,18 @@ pub const System = struct {
         if SocketCalls.handles(number) { return SocketCalls.call(p, number, a.a1, a.a2, a.a3, a.a4, a.a5, &self.*.outcome.waiting) }
         const fd = a.fd()
         if number == Number.READ {
-            if !p.prepare(a.a2, a.a3) { return Errno.EFAULT }
+            // (Only the pages the read will write are made the process's
+            // own: Process.prepareRead.)
+            if !p.prepareRead(a.a2, a.a3, p.*.files.readBound(fd, a.a3)) { return Errno.EFAULT }
             if p.*.files.isTerminal(fd) {
                 const behind = self.readBehind(p, t, p.*.files.terminalOf(fd))
                 if behind != 0 { return behind }
             }
-            return p.*.files.read(fd, Bytes.pointer(a.a2), a.a3, &self.*.outcome.waiting)
+            return p.*.files.read(fd, User.payload(a.a2), a.a3, &self.*.outcome.waiting)
         }
         if number == Number.WRITE {
-            if !p.prepare(a.a2, a.a3) { return Errno.EFAULT }
-            return p.*.files.write(fd, Bytes.pointer(a.a2), a.a3, &self.*.outcome.waiting)
+            if !p.prepare(a.a2, a.a3, false) { return Errno.EFAULT }
+            return p.*.files.write(fd, User.payload(a.a2), a.a3, &self.*.outcome.waiting)
         }
         if number == Number.CLOSE { return p.*.files.close(fd) }
         if number == Number.POLL { return self.poll(p, a.a1, a.a2, if @bitCast(isize, a.a3) < 0 { -1 } else { @bitCast(isize, a.a3 * 1000000) }) }
@@ -256,7 +261,9 @@ pub const System = struct {
         if number == Number.LSEEK { return p.*.files.seek(fd, @bitCast(isize, a.a2), a.a3) }
         if number == Number.MMAP {
             if a.a4 & MAP_ANONYMOUS == 0 { return Errno.ENODEV }
-            return p.mmap(a.a1, a.a2, a.a4 & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0)
+            // (MAP_FIXED_NOREPLACE keeps what is mapped there: EEXIST, as
+            // the native memory_map's exists. It replaced it.)
+            return p.mmapAt(a.a1, a.a2, a.a4 & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0, a.a4 & MAP_FIXED_NOREPLACE != 0)
         }
         if number == Number.MPROTECT || number == Number.MADVISE { return 0 }
         if number == Number.MINCORE { return residency(p, a.a1, a.a2, a.a3) }
@@ -266,8 +273,8 @@ pub const System = struct {
         if number == Number.RT_SIGPROCMASK { return setMask(p, t, a.a1, a.a2, a.a3, a.a4) }
         if number == Number.RT_SIGRETURN { return self.signalReturn(p, t, frame) }
         if number == Number.RT_SIGPENDING {
-            if !p.prepare(a.a1, 8) { return Errno.EFAULT }
-            Bytes.write64(Bytes.pointer(a.a1), 0, linux_threads.of(t).*.pending)
+            if !p.prepare(a.a1, 8, true) { return Errno.EFAULT }
+            User.write64(a.a1, linux_threads.of(t).*.pending)
             return 0
         }
         if number == Number.PAUSE { return self.block(wait.Wait.on(wait.WaitKind.pause, 0, 0)) }
@@ -339,10 +346,10 @@ pub const System = struct {
         if number == Number.FCNTL { return fcntl(p, fd, a.a2, a.a3) }
         if number == Number.GETTIMEOFDAY {
             if a.a1 == 0 { return 0 }
-            if !p.prepare(a.a1, 16) { return Errno.EFAULT }
+            if !p.prepare(a.a1, 16, true) { return Errno.EFAULT }
             const now = clock.system().realtime()
-            Bytes.write64(Bytes.pointer(a.a1), 0, now / NANOSECONDS)
-            Bytes.write64(Bytes.pointer(a.a1), 8, now % NANOSECONDS / 1000)
+            User.write64(a.a1, now / NANOSECONDS)
+            User.write64(a.a1 + 8, now % NANOSECONDS / 1000)
             return 0
         }
         if number == Number.GETRLIMIT { return limits(p, a.a2) }
@@ -350,8 +357,8 @@ pub const System = struct {
         if number == Number.RT_SIGTIMEDWAIT { return self.takeSignal(p, t, a.a1, a.a2, a.a3) }
         if number == Number.RT_SIGSUSPEND {
             if a.a2 != 8 { return Errno.EINVAL }
-            if !p.prepare(a.a1, 8) { return Errno.EFAULT }
-            p.*.signals.suspend(linux_threads.of(t), Bytes.read64(Bytes.pointer(a.a1), 0))
+            if !p.prepare(a.a1, 8, false) { return Errno.EFAULT }
+            p.*.signals.suspend(linux_threads.of(t), User.read64(a.a1))
             return self.block(wait.Wait.on(wait.WaitKind.pause, 0, 0))
         }
         if number == Number.SIGALTSTACK { return alternateStack(p, t, frame, a.a1, a.a2) }
@@ -365,14 +372,14 @@ pub const System = struct {
         }
         if number == Number.TIME {
             const seconds = clock.system().realtime() / NANOSECONDS
-            if a.a1 != 0 && p.prepare(a.a1, 8) { Bytes.write64(Bytes.pointer(a.a1), 0, seconds) }
+            if a.a1 != 0 && p.prepare(a.a1, 8, true) { User.write64(a.a1, seconds) }
             return @bitCast(isize, seconds)
         }
         if number == Number.CLOCK_GETTIME { return clockTime(p, a.a1, a.a2) }
         if number == Number.CLOCK_GETRES {
-            if a.a2 != 0 && p.prepare(a.a2, 16) {
-                Bytes.write64(Bytes.pointer(a.a2), 0, 0)
-                Bytes.write64(Bytes.pointer(a.a2), 8, 1)
+            if a.a2 != 0 && p.prepare(a.a2, 16, true) {
+                User.write64(a.a2, 0)
+                User.write64(a.a2 + 8, 1)
             }
             return 0
         }
@@ -394,13 +401,13 @@ pub const System = struct {
         const running = smp.processors().*.running
         const size = (running + 63) / 64 * 8
         if length < size || length % 8 != 0 { return Errno.EINVAL }
-        if !p.prepare(address, size) { return Errno.EFAULT }
+        if !p.prepare(address, size, true) { return Errno.EFAULT }
         var k: usize = 0
         while k < size / 8 {
             const from = k * 64
             const bits = if running >= from + 64 { 64 } else { running - from }
             const word = if bits == 64 { 0xFFFFFFFFFFFFFFFF } else { (@intCast(usize, 1) << @intCast(u6, bits)) - 1 }
-            Bytes.write64(Bytes.pointer(address), k * 8, word)
+            User.write64(address + k * 8, word)
             k += 1
         }
         return @intCast(isize, size)
@@ -426,24 +433,24 @@ pub const System = struct {
     // A NULL-terminated array of string pointers in the process's memory
     // (argv, envp), checked; its count is MAX_STRINGS + 1 when it is not
     // the process's or too long.
-    fn strings(p: *Process, address: usize) -> process.Strings { return p.strings(address) }
+    fn strings(p: *Process, address: usize, slot: usize) -> process.Strings { return p.strings(address, slot) }
 
     // execve: the archive's program `path` replaces the process's (its
     // descriptors stay, but those marked close-on-exec).
     fn execute(self: *Self, p: *Process, t: *Thread, frame: *Frame, path: usize, argv: usize, envp: usize) -> isize {
         const E2BIG: isize = -7
-        const found = FileCalls.resolve(p, -100, path)
+        // The program, and the directory that names it (for
+        // /proc/self/exe), from one fetch of the path.
+        var directory: isize = 0
+        const found = FileCalls.programAt(p, path, &directory)
         if found < 0 { return found }
         const tree = vfs.fileSystem()
         const program = tree.node(@bitCast(usize, found))
         if program.isDirectory() { return Errno.EACCES }
         if !program.isRegular() { return Errno.EACCES }
         if !tree.permits(@bitCast(usize, found), vfs.Vfs.EXECUTE) { return Errno.EACCES }
-        // The directory that names it, for /proc/self/exe.
-        var name: []const u8 = undefined
-        const directory = if FileCalls.isSelfExePath(p, path) { @intCast(isize, p.*.programDirectory) } else { FileCalls.parentOf(p, path, &name) }
-        const arguments = strings(p, argv)
-        const environment = strings(p, envp)
+        const arguments = strings(p, argv, 0)
+        const environment = strings(p, envp, 1)
         if arguments.count > Process.MAX_STRINGS || environment.count > Process.MAX_STRINGS { return E2BIG }
         const loaded = p.load(@bitCast(usize, found), arguments, environment)
         if loaded == process.Loaded.missing { return Errno.ENOENT }
@@ -469,8 +476,8 @@ pub const System = struct {
         const changed = table.changed(p, pid, options)
         if changed != null {
             if statusAddress != 0 {
-                if !p.prepare(statusAddress, 4) { return Errno.EFAULT }
-                Bytes.write32(Bytes.pointer(statusAddress), 0, signals_module.WaitStatus.ofChange(changed.?.*.change))
+                if !p.prepare(statusAddress, 4, true) { return Errno.EFAULT }
+                User.write32(statusAddress, signals_module.WaitStatus.ofChange(changed.?.*.change))
             }
             changed.?.*.change = events.Change.none()
             return @intCast(isize, changed.?.*.pid)
@@ -478,8 +485,8 @@ pub const System = struct {
         const ended = table.child(p, pid)
         if ended != null {
             if statusAddress != 0 {
-                if !p.prepare(statusAddress, 4) { return Errno.EFAULT }
-                Bytes.write32(Bytes.pointer(statusAddress), 0, signals_module.WaitStatus.of(ended.?.*.ending))
+                if !p.prepare(statusAddress, 4, true) { return Errno.EFAULT }
+                User.write32(statusAddress, signals_module.WaitStatus.of(ended.?.*.ending))
             }
             const found = ended.?.*.pid
             ended.?.*.state = process.ProcessState.free
@@ -515,15 +522,15 @@ pub const System = struct {
     // rt_sigtimedwait: a pending signal of the set (taken), its siginfo
     // written; EAGAIN when the timeout passes first.
     fn takeSignal(self: *Self, p: *Process, t: *Thread, setAddress: usize, infoAddress: usize, timeoutAddress: usize) -> isize {
-        if !p.prepare(setAddress, 8) { return Errno.EFAULT }
-        const set = Bytes.read64(Bytes.pointer(setAddress), 0) & ~Signal.unblockable()
+        if !p.prepare(setAddress, 8, false) { return Errno.EFAULT }
+        const set = User.read64(setAddress) & ~Signal.unblockable()
         const number = p.*.signals.takeOf(linux_threads.of(t), set)
         if number != 0 {
             if infoAddress != 0 {
-                if !p.prepare(infoAddress, SIGINFO_SIZE) { return Errno.EFAULT }
-                Bytes.fill(Bytes.pointer(infoAddress), SIGINFO_SIZE, 0)
-                Bytes.write32(Bytes.pointer(infoAddress), 0, number)
-                Bytes.write32(Bytes.pointer(infoAddress), 16, @intCast(usize, p.*.signals.senders[number]))
+                if !p.prepare(infoAddress, SIGINFO_SIZE, true) { return Errno.EFAULT }
+                User.fill(infoAddress, SIGINFO_SIZE, 0)
+                User.write32(infoAddress, number)
+                User.write32(infoAddress + 16, @intCast(usize, p.*.signals.senders[number]))
             }
             return @intCast(isize, number)
         }
@@ -538,20 +545,22 @@ pub const System = struct {
     fn setAction(p: *Process, t: *Thread, number: usize, given: usize, old: usize, size: usize) -> isize {
         if size != 8 || !Signal.valid(number) { return Errno.EINVAL }
         if given != 0 && (number == Signal.KILL || number == Signal.STOP) { return Errno.EINVAL }
-        if old != 0 {
-            if !p.prepare(old, Action.SIZE) { return Errno.EFAULT }
-            const a = p.*.signals.actions[number]
-            const o = Bytes.pointer(old)
-            Bytes.write64(o, 0, a.handler)
-            Bytes.write64(o, 8, a.flags)
-            Bytes.write64(o, 16, a.restorer)
-            Bytes.write64(o, 24, a.mask)
-        }
+        // The new action read first, then the old one written: the two
+        // may be one record (as Linux, which reads the new one first).
+        var next: Action = undefined
         if given != 0 {
-            if !p.prepare(given, Action.SIZE) { return Errno.EFAULT }
-            const g = Bytes.pointer(given)
-            p.*.signals.setAction(linux_threads.of(t), number, Action.{ .handler = Bytes.read64(g, 0), .flags = Bytes.read64(g, 8), .restorer = Bytes.read64(g, 16), .mask = Bytes.read64(g, 24) & ~Signal.unblockable() })
+            if !p.prepare(given, Action.SIZE, false) { return Errno.EFAULT }
+            next = Action.{ .handler = User.read64(given), .flags = User.read64(given + 8), .restorer = User.read64(given + 16), .mask = User.read64(given + 24) & ~Signal.unblockable() }
         }
+        if old != 0 {
+            if !p.prepare(old, Action.SIZE, true) { return Errno.EFAULT }
+            const a = p.*.signals.actions[number]
+            User.write64(old, a.handler)
+            User.write64(old + 8, a.flags)
+            User.write64(old + 16, a.restorer)
+            User.write64(old + 24, a.mask)
+        }
+        if given != 0 { p.*.signals.setAction(linux_threads.of(t), number, next) }
         return 0
     }
 
@@ -561,13 +570,19 @@ pub const System = struct {
         if size != 8 { return Errno.EINVAL }
         const signals = &p.*.signals
         const view = linux_threads.of(t)
+        // The new set read first, then the old one written (they may be
+        // one word).
+        var set: usize = 0
+        if given != 0 {
+            if !p.prepare(given, 8, false) { return Errno.EFAULT }
+            set = User.read64(given)
+            if how != signals_module.BLOCK && how != signals_module.UNBLOCK && how != signals_module.SET_MASK { return Errno.EINVAL }
+        }
         if old != 0 {
-            if !p.prepare(old, 8) { return Errno.EFAULT }
-            Bytes.write64(Bytes.pointer(old), 0, view.*.blocked)
+            if !p.prepare(old, 8, true) { return Errno.EFAULT }
+            User.write64(old, view.*.blocked)
         }
         if given == 0 { return 0 }
-        if !p.prepare(given, 8) { return Errno.EFAULT }
-        const set = Bytes.read64(Bytes.pointer(given), 0)
         if how == signals_module.BLOCK {
             signals.setMask(view, view.*.blocked | set)
         } else if how == signals_module.UNBLOCK {
@@ -586,27 +601,33 @@ pub const System = struct {
     fn alternateStack(p: *Process, t: *Thread, frame: *const Frame, given: usize, old: usize) -> isize {
         const view = linux_threads.of(t)
         const on = view.onStack(frame.*.rsp)
+        // The new stack read first, then the old one written (they may
+        // be one record).
+        var base: usize = 0
+        var flags: usize = 0
+        var size: usize = 0
+        if given != 0 {
+            if !p.prepare(given, 24, false) { return Errno.EFAULT }
+            base = User.read64(given)
+            flags = User.read32(given + 8)
+            size = User.read64(given + 16)
+        }
         if old != 0 {
-            if !p.prepare(old, 24) { return Errno.EFAULT }
-            const o = Bytes.pointer(old)
-            Bytes.write64(o, 0, view.*.stackBase)
-            Bytes.write64(o, 8, if on { Signals.ON_STACK } else if view.*.stackSize == 0 { Signals.DISABLE } else { 0 })
-            Bytes.write64(o, 16, view.*.stackSize)
+            if !p.prepare(old, 24, true) { return Errno.EFAULT }
+            User.write64(old, view.*.stackBase)
+            User.write64(old + 8, if on { Signals.ON_STACK } else if view.*.stackSize == 0 { Signals.DISABLE } else { 0 })
+            User.write64(old + 16, view.*.stackSize)
         }
         if given == 0 { return 0 }
         if on { return Errno.EPERM }
-        if !p.prepare(given, 24) { return Errno.EFAULT }
-        const g = Bytes.pointer(given)
-        const flags = Bytes.read32(g, 8)
         if flags & Signals.DISABLE != 0 {
             view.*.stackBase = 0
             view.*.stackSize = 0
             return 0
         }
         if flags & ~Signals.ON_STACK != 0 { return Errno.EINVAL }
-        const size = Bytes.read64(g, 16)
         if size < Signals.MIN_STACK { return Errno.ENOMEM }
-        view.*.stackBase = Bytes.read64(g, 0)
+        view.*.stackBase = base
         view.*.stackSize = size
         return 0
     }
@@ -616,12 +637,12 @@ pub const System = struct {
     fn signalReturn(self: *Self, p: *Process, t: *Thread, frame: *Frame) -> isize {
         const view = linux_threads.of(t)
         const uc = Signals.frameOf(frame)
-        if !p.prepare(uc, Signals.FRAME_SIZE - 8) {
+        if !p.prepare(uc, Signals.FRAME_SIZE - 8, false) {
             p.*.signals.force(view, Signal.SEGV, uc)
             return 0
         }
         const sse = Signals.savedSse(uc)
-        p.*.signals.leave(view, frame, uc, sse != 0 && p.prepare(sse, Sse.SIZE))
+        p.*.signals.leave(view, frame, uc, sse, sse != 0 && p.prepare(sse, Sse.SIZE, false))
         self.*.outcome.kind = OutcomeKind.replaced
         return 0
     }
@@ -645,12 +666,12 @@ pub const System = struct {
     }
 
     fn makePipe(p: *Process, address: usize, flags: usize) -> isize {
-        if !p.prepare(address, 8) { return Errno.EFAULT }
+        if !p.prepare(address, 8, true) { return Errno.EFAULT }
         var ends = [2]isize{ 0, 0 }
         const result = p.*.files.pipe(&ends, flags)
         if result < 0 { return result }
-        Bytes.write32(Bytes.pointer(address), 0, @bitCast(usize, ends[0]))
-        Bytes.write32(Bytes.pointer(address), 4, @bitCast(usize, ends[1]))
+        User.write32(address, @bitCast(usize, ends[0]))
+        User.write32(address + 4, @bitCast(usize, ends[1]))
         return 0
     }
 
@@ -661,34 +682,37 @@ pub const System = struct {
         if slot == null { return Errno.EBADF }
         if slot.?.*.kind != files.Kind.node || vfs.fileSystem().node(slot.?.*.index).*.kind == vfs.NodeKind.terminal { return Errno.ESPIPE }
         if @bitCast(isize, offset) < 0 { return Errno.EINVAL }
-        if !p.prepare(address, length) { return Errno.EFAULT }
-        return p.*.files.transferAt(fd, Bytes.pointer(address), length, offset, writing, &self.*.outcome.waiting)
+        if writing {
+            if !p.prepare(address, length, false) { return Errno.EFAULT }
+        } else if !p.prepareRead(address, length, p.*.files.readBoundAt(fd, offset, length)) {
+            return Errno.EFAULT
+        }
+        return p.*.files.transferAt(fd, User.payload(address), length, offset, writing, &self.*.outcome.waiting)
     }
 
     fn randomBytes(self: *Self, p: *Process, address: usize, length: usize) -> isize {
-        if !p.prepare(address, length) { return Errno.EFAULT }
-        self.*.random.fill(Bytes.pointer(address), length, cpu.Cpu.timestamp())
+        if !p.prepare(address, length, true) { return Errno.EFAULT }
+        self.*.random.fill(User.payload(address), length, cpu.Cpu.timestamp())
         return @bitCast(isize, length)
     }
 
     // A struct timespec as nanoseconds; -1 for none (wait forever).
     fn timespec(p: *Process, address: usize) -> isize {
         if address == 0 { return -1 }
-        if !p.prepare(address, 16) { return 0 }
-        const at = Bytes.pointer(address)
-        return @bitCast(isize, Bytes.read64(at, 0) * NANOSECONDS + Bytes.read64(at, 8))
+        if !p.prepare(address, 16, false) { return 0 }
+        return @bitCast(isize, User.read64(address) * NANOSECONDS + User.read64(address + 8))
     }
 
     // poll's struct pollfd array: readiness now, else it waits for the
     // terminal, a pipe or the timeout.
     fn poll(self: *Self, p: *Process, address: usize, count: usize, nanoseconds: isize) -> isize {
-        if !p.prepare(address, count * 8) { return Errno.EFAULT }
+        if !Process.fits(address, count, 8) || !p.prepare(address, count * 8, true) { return Errno.EFAULT }
         var ready: isize = 0
         var k: usize = 0
         while k < count {
-            const entry = Bytes.pointer(address + k * 8)
-            const fd = @intCast(isize, @bitCast(i32, @intCast(u32, Bytes.read32(entry, 0))))
-            const events = Bytes.read16(entry, 4)
+            const entry = address + k * 8
+            const fd = @intCast(isize, @bitCast(i32, @intCast(u32, User.read32(entry))))
+            const events = User.read16(entry + 4)
             var revents: usize = 0
             if fd >= 0 {
                 if p.*.files.kindOf(fd) == files.Kind.none {
@@ -698,7 +722,7 @@ pub const System = struct {
                     if events & POLLOUT != 0 && p.*.files.writable(fd) { revents |= POLLOUT }
                 }
             }
-            Bytes.write16(entry, 6, revents)
+            User.write16(entry + 6, revents)
             if revents != 0 { ready += 1 }
             k += 1
         }
@@ -716,13 +740,12 @@ pub const System = struct {
         if address & (PAGE - 1) != 0 { return Errno.EINVAL }
         const pages = (length + PAGE - 1) / PAGE
         if pages == 0 { return 0 }
-        if pages > 65536 || !p.prepare(vector, pages) { return Errno.EFAULT }
-        const into = Bytes.pointer(vector)
+        if pages > 65536 || !p.prepare(vector, pages, true) { return Errno.EFAULT }
         var k: usize = 0
         while k < pages {
             const state = p.pageState(address + k * PAGE)
             if state == Process.PAGE_NONE { return ENOMEM }
-            into[k] = if state == Process.PAGE_PRESENT { 1 } else { 0 }
+            User.write8(vector + k, if state == Process.PAGE_PRESENT { 1 } else { 0 })
             k += 1
         }
         return 0
@@ -730,8 +753,8 @@ pub const System = struct {
 
     fn uname(p: *Process, address: usize) -> isize {
         const FIELD: usize = 65
-        if !p.prepare(address, FIELD * 6) { return Errno.EFAULT }
-        Bytes.fill(Bytes.pointer(address), FIELD * 6, 0)
+        if !p.prepare(address, FIELD * 6, true) { return Errno.EFAULT }
+        User.fill(address, FIELD * 6, 0)
         copyText(address, "brixOS")
         copyText(address + FIELD, "brix")
         copyText(address + FIELD * 2, "0.1")
@@ -740,7 +763,7 @@ pub const System = struct {
         return 0
     }
 
-    fn copyText(address: usize, text: []const u8) -> void { Bytes.copy(Bytes.pointer(address), text.pointer, text.length) }
+    fn copyText(address: usize, text: []const u8) -> void { User.store(address, text.pointer, text.length) }
 
     fn ioctl(p: *Process, fd: isize, request: usize, argument: usize) -> isize {
         if p.*.files.kindOf(fd) == files.Kind.none { return Errno.EBADF }
@@ -749,23 +772,24 @@ pub const System = struct {
         if node == vfs.Vfs.NONE || vfs.fileSystem().node(node).*.kind != vfs.NodeKind.terminal { return Errno.ENOTTY }
         const tty = terminal.at(vfs.fileSystem().node(node).*.archiveIndex)
         if request == TCGETS {
-            if !p.prepare(argument, terminal.Terminal.TERMIOS_SIZE) { return Errno.EFAULT }
-            tty.getAttributes(Bytes.pointer(argument))
+            if !p.prepare(argument, terminal.Terminal.TERMIOS_SIZE, true) { return Errno.EFAULT }
+            tty.getAttributes(User.room(argument))
             return 0
         }
         if request == TCSETS || request == TCSETSW || request == TCSETSF {
-            if !p.prepare(argument, terminal.Terminal.TERMIOS_SIZE) { return Errno.EFAULT }
-            tty.setAttributes(Bytes.pointer(argument))
+            if !p.prepare(argument, terminal.Terminal.TERMIOS_SIZE, false) { return Errno.EFAULT }
+            // (Copied into the terminal's record once.)
+            tty.setAttributes(User.once(argument))
             return 0
         }
         if request == TIOCGWINSZ {
-            if !p.prepare(argument, 8) { return Errno.EFAULT }
-            Bytes.write64(Bytes.pointer(argument), 0, tty.*.rows | (tty.*.columns << 16))
+            if !p.prepare(argument, 8, true) { return Errno.EFAULT }
+            User.write64(argument, tty.*.rows | (tty.*.columns << 16))
             return 0
         }
         if request == TIOCSWINSZ {
-            if !p.prepare(argument, 8) { return Errno.EFAULT }
-            const size = Bytes.read64(Bytes.pointer(argument), 0)
+            if !p.prepare(argument, 8, false) { return Errno.EFAULT }
+            const size = User.read64(argument)
             if size & 0xFFFF != 0 && (size >> 16) & 0xFFFF != 0 {
                 tty.*.rows = size & 0xFFFF
                 tty.*.columns = (size >> 16) & 0xFFFF
@@ -773,13 +797,13 @@ pub const System = struct {
             return 0
         }
         if request == TIOCGPGRP || request == TIOCGSID {
-            if !p.prepare(argument, 4) { return Errno.EFAULT }
-            Bytes.write32(Bytes.pointer(argument), 0, if request == TIOCGPGRP { tty.*.foreground } else { scheduler.Scheduler.FIRST_PID })
+            if !p.prepare(argument, 4, true) { return Errno.EFAULT }
+            User.write32(argument, if request == TIOCGPGRP { tty.*.foreground } else { scheduler.Scheduler.FIRST_PID })
             return 0
         }
         if request == TIOCSPGRP {
-            if !p.prepare(argument, 4) { return Errno.EFAULT }
-            tty.*.foreground = Bytes.read32(Bytes.pointer(argument), 0)
+            if !p.prepare(argument, 4, false) { return Errno.EFAULT }
+            tty.*.foreground = User.read32(argument)
             return 0
         }
         if request == TIOCSCTTY || request == FIONBIO { return 0 }
@@ -788,15 +812,23 @@ pub const System = struct {
 
     // readv and writev.
     fn vector(self: *Self, p: *Process, fd: isize, address: usize, count: usize, reading: bool) -> isize {
-        if !p.prepare(address, count * 16) { return Errno.EFAULT }
+        // (Linux's UIO_MAXIOV: more iovecs are EINVAL there too. The
+        // count is bounded before it is multiplied: at most 1024 records
+        // of 16 bytes, so count * 16 cannot wrap.)
+        if count > IOV_MOST { return Errno.EINVAL }
+        if !p.prepare(address, count * 16, false) { return Errno.EFAULT }
         var total: isize = 0
         var k: usize = 0
         while k < count {
-            const base = Bytes.read64(Bytes.pointer(address), k * 16)
-            const length = Bytes.read64(Bytes.pointer(address), k * 16 + 8)
+            const base = User.read64(address + k * 16)
+            const length = User.read64(address + k * 16 + 8)
             if length > 0 {
-                if !p.prepare(base, length) { return Errno.EFAULT }
-                const done = if reading { p.*.files.read(fd, Bytes.pointer(base), length, &self.*.outcome.waiting) } else { p.*.files.write(fd, Bytes.pointer(base), length, &self.*.outcome.waiting) }
+                if reading {
+                    if !p.prepareRead(base, length, p.*.files.readBound(fd, length)) { return Errno.EFAULT }
+                } else if !p.prepare(base, length, false) {
+                    return Errno.EFAULT
+                }
+                const done = if reading { p.*.files.read(fd, User.payload(base), length, &self.*.outcome.waiting) } else { p.*.files.write(fd, User.payload(base), length, &self.*.outcome.waiting) }
                 if done == wait.BLOCKED && total > 0 { return total }
                 if done < 0 { return if total > 0 { total } else { done } }
                 total += done
@@ -827,8 +859,8 @@ pub const System = struct {
 
     fn limits(p: *Process, old: usize) -> isize {
         if old == 0 { return 0 }
-        if !p.prepare(old, 16) { return Errno.EFAULT }
-        Bytes.fill(Bytes.pointer(old), 16, 0xFF)
+        if !p.prepare(old, 16, true) { return Errno.EFAULT }
+        User.fill(old, 16, 0xFF)
         return 0
     }
 
@@ -836,11 +868,11 @@ pub const System = struct {
         const CLOCK_REALTIME: usize = 0
         const CLOCK_REALTIME_COARSE: usize = 5
         const CLOCK_REALTIME_ALARM: usize = 8
-        if !p.prepare(address, 16) { return Errno.EFAULT }
+        if !p.prepare(address, 16, true) { return Errno.EFAULT }
         const time = clock.system()
         const now = if which == CLOCK_REALTIME || which == CLOCK_REALTIME_COARSE || which == CLOCK_REALTIME_ALARM { time.realtime() } else { time.monotonic() }
-        Bytes.write64(Bytes.pointer(address), 0, now / NANOSECONDS)
-        Bytes.write64(Bytes.pointer(address), 8, now % NANOSECONDS)
+        User.write64(address, now / NANOSECONDS)
+        User.write64(address + 8, now % NANOSECONDS)
         return 0
     }
 }

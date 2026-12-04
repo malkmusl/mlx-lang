@@ -542,7 +542,7 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E7016` | BlockingUnderGuard | "`parallel_for` waits for tasks (join) while guard `g` is live" · "block `body` is called while guard `g` is live" | check | L8 |
 | `MLX-E7017` | LockOrder | "locking level 2 while guard `g` of level 3 is live (through `a -> b`)" | check | L8 |
 | `MLX-E7018` | SiblingWaitInTask | "task `path:line:task` reaches `Channel.receive`, a wait for another task or thread, along `a -> b`; pass the value through a result, `task.pipeline`, or a Safe Thread" · "`f` calls a raw wait and declares no blocking kind" · "`f` is declared `blocking(bounded)` and reaches a sibling wait" | check | L8 |
-| `MLX-E9001` | (exists) | "construct has no specified executable lowering": `threadlocal` in a plugin, a shared object, a freestanding program, on aarch64 before L11; `@arenaSwitch` on aarch64 before L11 | lowering | L2, C0 |
+| `MLX-E9001` | (exists) | "threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area" (likewise in a shared object, a freestanding program, on aarch64 before L11, each with its reason; as built in L2, at the first threadlocal left once unreachable code is removed); "threadlocal declares a module-level variable: ...", "a threadlocal cannot be export or extern: ...", "the program's threadlocals take more than 65536 bytes, ..."; "@arenaSwitch has no lowering on aarch64: ..." | lowering | L2, C0 |
 | `MLX-W6002` | CopiedNonCopyable | the new texts of E6002 and E6001, as a warning, for types that exist today (`@noncopy` without a class qualifier: `std.ArrayList` is one), until the tree is clean. **An error in a program in the safe-thread regime** | sema | L0 |
 | `MLX-W7001` | LargeTaskCapture | "`table` (N bytes) is copied into the task's context" (over 4 KiB) | sema | L6 |
 | `MLX-W7002` | ThreadReachesGlobal | E7008's text, as a warning, for task and each entries from L6 until L7. For `@Thread` entries it is E7008 from L6 | check | L6 |
@@ -652,7 +652,11 @@ handle.
 
   The main thread's arena is `_start`'s (1 GiB + 8, plus TLS_SIZE when
   the program declares a `threadlocal`); it has no header, and the main
-  thread's block is a static.
+  thread's block is a static. r15 - 8 is page-aligned in every arena
+  with a thread-local area, since the area's alignments count from it
+  (as built in L2: TLS_SIZE is `@tlsImage().length`, a multiple of 8 and
+  at most 65536; the area's mapping is rounded up to a page; a reused
+  arena gets the whole image copied again, zeros included).
 - **The stack mapping** (a second region), made just before the arena
   mapping: `Options.stackSize` rounded up to a power of two, 1 MiB by
   default; std's pool workers get 8 MiB, the start stack's size, because
