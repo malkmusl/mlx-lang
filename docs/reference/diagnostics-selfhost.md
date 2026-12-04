@@ -475,15 +475,23 @@ name, and says why:
   L11 of `docs/internals/threads/SMART-THREADS.md`.
 
 A threadlocal used only in functions that are never called refuses
-nothing (`tests/threads/threadlocal_dead.mlx` builds in each of these
-ways). `tests/threads/threadlocal_plugin.mlx` and
-`tests/threads/threadlocal_freestanding.mlx` (`tests/run_threads.sh`):
+nothing, whatever its initial value (`tests/threads/threadlocal_dead.mlx`
+and `threadlocal_dead_address.mlx`, whose threadlocals hold a function's
+and a string's address, build in each of these ways). In a plugin, a
+shared object and a freestanding program, which are not loaded at the
+addresses they are linked for, the image's address words stay zero; an
+`@tlsImage()` left there in a program whose image holds one is refused
+the same way, at the builtin's name (`threadlocal_image_plugin.mlx`; an
+image of integers alone is given out). `tests/threads/threadlocal_plugin.mlx`,
+`tests/threads/threadlocal_freestanding.mlx` and
+`threadlocal_image_plugin.mlx` (`tests/run_threads.sh`):
 
 ```text
 tests/threads/threadlocal_plugin.mlx:10:5: error: MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area
 tests/threads/threadlocal_plugin.mlx:10:5: error: MLX-E9001: threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller
 tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal has no lowering in a freestanding program: the arena its loader gives has no thread-local area
 tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal has no lowering on aarch64: every thread there allocates from the one global arena
+tests/threads/threadlocal_image_plugin.mlx:12:61: error: MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area
 ```
 
 Four declarations are refused on every target, at the name: a
@@ -542,6 +550,19 @@ tests/threads/threadlocal_runtime_init.mlx:8:34: error: MLX-E5001: a threadlocal
 tests/threads/threadlocal_variable_address.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
 tests/threads/threadlocal_named_table.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
 tests/threads/threadlocal_float_arithmetic.mlx:5:30: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image
+```
+
+A global cannot start as a threadlocal's address (`var where: *usize =
+&counter`, or such a member of an aggregate or an optional): a global's
+address words are written when the program starts, on the main thread,
+so it would hold the main thread's instance for every thread, as C
+refuses the address of a `_Thread_local` in a static initializer. An
+address taken in code is the running thread's, and so is one in a
+constant (`const TABLE = [1]*usize{ &counter }`, made where it is used)
+(`tests/threads/threadlocal_global_address.mlx`):
+
+```text
+tests/threads/threadlocal_global_address.mlx:12:21: error: MLX-E5001: a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)
 ```
 
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity

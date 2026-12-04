@@ -1304,15 +1304,20 @@ switches_arenas() {
 # 0x400010b8; memory_map's length the same for brixOS) and copies the
 # image to r15 (mov rdi, r15; mov ecx, 0x10ab; rep movsb), a threadlocal
 # is read at [r15 + 8], and the symbols __mlx_tls_image and __mlx_tls_size
-# are named; each refusal with its place and code (a threadlocal left in a
-# plugin, a shared object, a freestanding program or on aarch64; one in a
-# function, an exported one, the area's limit: MLX-E9001; an initial value
-# from a call or a variable's address: MLX-E5001); and
-# threadlocal_dead.mlx, whose threadlocal is left in no code, built as a
-# plugin. Earlier compilers refused every threadlocal (MLX-E9001: construct
-# has no specified executable lowering).
+# are named, the image's (readelf -sW) as long as the image, 4272 bytes,
+# with no constant-table symbol over it (a compiler that leaves the image
+# out of the symbol table's exception names it with 0 bytes); each
+# refusal with its place and code (a threadlocal left in a plugin, a
+# shared object, a freestanding program or on aarch64; one in a function,
+# an exported one, the area's limit: MLX-E9001; an initial value from a
+# call or a variable's address, and a global whose initial value is a
+# threadlocal's address: MLX-E5001); and threadlocal_dead.mlx and
+# threadlocal_dead_address.mlx (an address as the initial value), whose
+# threadlocals are left in no code, built as a plugin. Earlier compilers
+# refused every threadlocal (MLX-E9001: construct has no specified
+# executable lowering).
 lowers_threadlocals() {
-    local probe status name output bytes refusal options file expected works=1
+    local probe status name output bytes symbols image_at image_size tables_at tables_size refusal options file expected works=1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for name in tests/186_threadlocal_runtime tests/threads/threadlocal_main_runtime tests/threads/threadlocal_address_tail_runtime; do
         status=0
@@ -1328,6 +1333,15 @@ lowers_threadlocals() {
         [[ "$bytes" == *" be b8 10 00 40 "* && "$bytes" == *" 4c 89 ff b9 ab 10 00 00 f3 a4 "* ]] || works=0
         [[ "$bytes" =~ \ 4[9d]\ 8b\ [4-7][7f]\ 08\  ]] || works=0
         [[ "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 69 6d 61 67 65 00 "* && "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 73 69 7a 65 00 "* ]] || works=0
+        if command -v readelf > /dev/null; then
+            symbols=$(readelf -sW "$probe/threadlocal_main_runtime" 2> /dev/null || true)
+            read -r image_at image_size <<< "$(awk '$8 == "__mlx_tls_image" { print $2, $3 }' <<< "$symbols")"
+            read -r tables_at tables_size <<< "$(awk '$8 == "__mlx_constant_tables" { print $2, $3 }' <<< "$symbols")"
+            [[ $image_size == 4272 ]] || works=0
+            if [[ $works == 1 && -n $tables_at ]]; then
+                (( 16#$tables_at + tables_size <= 16#$image_at || 16#$tables_at >= 16#$image_at + image_size )) || works=0
+            fi
+        fi
         if "$1" --quiet -O2 --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$probe/brixos" > /dev/null 2>&1; then
             [[ "$(od -An -v -tx1 "$probe/brixos" | tr -s ' \n' ' ')" == *" b8 10 40 00 00 31 ff be b8 10 00 40 31 d2 0f 05 "* ]] || works=0
         else
@@ -1344,12 +1358,14 @@ lowers_threadlocals() {
             "-O0|threadlocal_runtime_init|:8:34: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
             "-O0|threadlocal_variable_address|:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
             "-O0|threadlocal_const|:6:13: error: MLX-E2001: threadlocal is followed by var" \
-            "-O0|threadlocal_untyped|:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written"; do
+            "-O0|threadlocal_untyped|:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written" \
+            "-O0|threadlocal_global_address|:12:21: error: MLX-E5001: a global's initial value cannot be a threadlocal's address"; do
             IFS='|' read -r options file expected <<< "$refusal"
             output=$("$1" --quiet "$options" "tests/threads/$file.mlx" -o "$probe/refused" 2>&1) && works=0
             [[ "$output" == *"tests/threads/$file.mlx$expected"* ]] || works=0
         done
         "$1" --quiet --plugin tests/threads/threadlocal_dead.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
+        "$1" --quiet --plugin tests/threads/threadlocal_dead_address.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
     fi
     rm -rf -- "$probe"
     [[ $works == 1 ]]

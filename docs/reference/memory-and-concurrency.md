@@ -344,11 +344,18 @@ arena's end (r15), so a threadlocal is one per arena: after an
 area's. They are laid out in declaration order at each type's alignment,
 at most 65536 bytes in all. Every area starts as a copy of the program's
 *thread-local image* (`@tlsImage() -> []const u8`), which the compiler
-writes when it builds the program, so the initial value is known at
-compile time: an integer, float, bool, enum or optional, a struct or
-array of them, `undefined`, or the address of a function, a string
-literal or a constant table (a call's result or a variable's address is
-refused with `MLX-E5001`). `_start` maps and starts the main thread's
+writes when it builds the program, so the initial value is one the image
+holds: integer and bool constants, float literals, enum values,
+`undefined`, `null`, optionals, struct and array literals of them, and
+the addresses of functions, string literals and constant tables (a slice
+of one too). Anything else is refused with `MLX-E5001` at the
+initializer, values known at compile time among them: a call's result, a
+variable's address, a named constant aggregate or an element of one,
+float arithmetic and a comptime call. A global cannot start as a
+threadlocal's address either (`var where: *usize = &counter`,
+`MLX-E5001`): written when the program starts, it would hold the main
+thread's instance for every thread; an address taken in code, or in a
+constant (made where it is used), is the running thread's. `_start` maps and starts the main thread's
 area; whoever gives a thread an arena of its own maps the area after it
 and copies `@tlsImage()` there before the thread's code runs (std's
 threads will, step 8). [The ABI chapter](abi.md#thread-local-storage)
@@ -358,7 +365,12 @@ A threadlocal in a function and an `export` or `extern` one are refused
 with `MLX-E9001`, and so is a threadlocal left (once unreachable code is
 removed) where no thread-local area exists: in a plugin, a shared object,
 a freestanding program, and on aarch64 until each thread there has an
-arena (step L11). [The diagnostics reference](diagnostics-selfhost.md)
+arena (step L11). One left in no code is refused nowhere, whatever its
+initial value (`tests/threads/threadlocal_dead_address.mlx`); where the
+program is not loaded at the addresses it is linked for (a plugin, a
+shared object, a freestanding program) the image's address words stay
+zero, and an `@tlsImage()` left there is refused with `MLX-E9001` too
+(`threadlocal_image_plugin.mlx`). [The diagnostics reference](diagnostics-selfhost.md)
 has each message. A program without a threadlocal is built byte for byte
 as before.
 

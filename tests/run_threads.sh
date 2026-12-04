@@ -67,12 +67,18 @@
 #     untyped number (MLX-E9001); an initial value from a call, a
 #     variable's address, a named constant aggregate and float arithmetic
 #     (MLX-E5001); `threadlocal const` and `threadlocal let` (MLX-E2001);
+#     a global whose initial value is a threadlocal's address (MLX-E5001:
+#     it would be the main thread's for every thread); an @tlsImage() left
+#     in a plugin or a shared object whose image holds an address word,
+#     which stays zero there (MLX-E9001);
 #   - the image's symbol (readelf -sW) is as long as the image, and no
 #     constant-table symbol covers it;
 #   - tests/threads/threadlocal_dead.mlx, whose threadlocal is left in no
-#     code, builds as a plugin, a shared object, a freestanding program and
-#     for aarch64 (where it exits 13 in the emulator), and exits 13 on
-#     x86_64 Linux at -O0 and -O2, as threadlocal_freestanding.mlx does.
+#     code, and threadlocal_dead_address.mlx, whose threadlocals are left
+#     in no code and hold a function's and a string's address, build as a
+#     plugin, a shared object, a freestanding program and for aarch64
+#     (where they exit 13 in the emulator), and exit 13 on x86_64 Linux at
+#     -O0 and -O2, as threadlocal_freestanding.mlx does.
 #
 #   tests/run_threads.sh [compiler]
 set -euo pipefail
@@ -271,6 +277,7 @@ for level in -O0 -O2 -O3; do runs threadlocal_main_runtime "$level"; done
 for level in -O0 -O2; do
     runs threadlocal_address_tail_runtime "$level"
     runs threadlocal_dead "$level"
+    runs threadlocal_dead_address "$level"
     runs threadlocal_freestanding "$level"
 done
 
@@ -377,29 +384,40 @@ refused $t/threadlocal_const.mlx "" $t/threadlocal_const.mlx:6:13 "$binding"
 refused $t/threadlocal_keyword.mlx "" $t/threadlocal_keyword.mlx:5:13 "$binding"
 refused $t/threadlocal_untyped.mlx "" $t/threadlocal_untyped.mlx:7:17 \
     'MLX-E9001: a threadlocal of an untyped number needs its type written (threadlocal var NAME: T = VALUE): comptime_int and comptime_float have no size in the thread-local area'
+refused $t/threadlocal_global_address.mlx "" $t/threadlocal_global_address.mlx:12:21 \
+    "MLX-E5001: a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)"
+refused $t/threadlocal_image_plugin.mlx --plugin $t/threadlocal_image_plugin.mlx:12:61 \
+    'MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area'
+refused $t/threadlocal_image_plugin.mlx --shared $t/threadlocal_image_plugin.mlx:12:61 \
+    "MLX-E9001: threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller"
 
-# A threadlocal left in no code is refused nowhere.
-for options in --plugin --shared --target=x86_64-freestanding; do
-    if output=$("$compiler" --quiet $options $t/threadlocal_dead.mlx -o "$work/threadlocal_dead_built" 2>&1); then
-        pass "threadlocal_dead builds $options: its threadlocal is left in no code"
+# A threadlocal left in no code is refused nowhere, whatever its initial
+# value (threadlocal_dead_address: a function's and a string's address,
+# words the image of a plugin, a shared object or a freestanding program
+# leaves zero).
+for name in threadlocal_dead threadlocal_dead_address; do
+    for options in --plugin --shared --target=x86_64-freestanding; do
+        if output=$("$compiler" --quiet $options $t/$name.mlx -o "$work/${name}_built" 2>&1); then
+            pass "$name builds $options: its threadlocal is left in no code"
+        else
+            fail "$name refused $options: $output"
+        fi
+    done
+    if output=$("$compiler" --quiet --target=aarch64-linux $t/$name.mlx -o "$work/${name}_aarch64" 2>&1); then
+        pass "$name builds for aarch64: its threadlocal is left in no code"
+        if python3 -c "import unicorn" 2> /dev/null; then
+            status=0
+            python3 tools/aarch64_linux_emulator.py "$work/${name}_aarch64" || status=$?
+            if [[ $status -eq 13 ]]; then
+                pass "$name on aarch64 (emulated)"
+            else
+                fail "$name on aarch64 exited $status"
+            fi
+        fi
     else
-        fail "threadlocal_dead refused $options: $output"
+        fail "$name refused for aarch64: $output"
     fi
 done
-if output=$("$compiler" --quiet --target=aarch64-linux $t/threadlocal_dead.mlx -o "$work/threadlocal_dead_aarch64" 2>&1); then
-    pass "threadlocal_dead builds for aarch64: its threadlocal is left in no code"
-    if python3 -c "import unicorn" 2> /dev/null; then
-        status=0
-        python3 tools/aarch64_linux_emulator.py "$work/threadlocal_dead_aarch64" || status=$?
-        if [[ $status -eq 13 ]]; then
-            pass "threadlocal_dead on aarch64 (emulated)"
-        else
-            fail "threadlocal_dead on aarch64 exited $status"
-        fi
-    fi
-else
-    fail "threadlocal_dead refused for aarch64: $output"
-fi
 
 if [[ $failures -ne 0 ]]; then
     echo "run_threads.sh: $failures failure(s)"

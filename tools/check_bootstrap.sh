@@ -90,20 +90,28 @@ else
 fi
 # The constructs the closure takes no part of yet, each with the step that
 # added it (a name out of the list once two canonical compilers have it):
-# a `threadlocal` declaration (Smart Threads step 9) and @arena,
-# @arenaSwitch, @pause, @cycles, @tlsImage (steps 3 and 9). Comments are
-# left out; a declaration starts its line (a message's words do not).
-newer='^[[:space:]]*((pub|export|extern)[[:space:]]+)*threadlocal[[:space:]]|@(arena|arenaSwitch|pause|cycles|tlsImage)[[:space:]]*\('
+# a `threadlocal var` declaration (Smart Threads step 9) and @arena,
+# @arenaSwitch, @pause, @cycles, @tlsImage (steps 3 and 9). Strings and
+# comments are left out; a declaration is matched anywhere on its line
+# (after `pub`, `inline`, `noinline`, or another declaration). And the
+# compiler of stage 1 has no symbol __mlx_tls_image (readelf -sW, where
+# there is one): the image is in every program whose closure declares a
+# threadlocal, used or not.
+newer='(^|[^[:alnum:]_])threadlocal[[:space:]]+var([^[:alnum:]_]|$)|@(arena|arenaSwitch|pause|cycles|tlsImage)[[:space:]]*\('
 if [[ -s "$work/closure.d" ]]; then
     : > "$work/newer"
     while read -r module; do
         [[ -f "$module" ]] || continue
-        sed 's|//.*||' "$module" | grep -nE "$newer" | sed "s|^|$module:|" >> "$work/newer" || true
+        sed -E 's/"([^"\\]|\\.)*"/""/g; s|//.*||' "$module" | grep -nE "$newer" | sed "s|^|$module:|" >> "$work/newer" || true
     done < "$work/closure.d"
+    if [[ -x "$work/mlx-stage1" ]] && command -v readelf > /dev/null \
+        && readelf -sW "$work/mlx-stage1" 2> /dev/null | awk '$8 == "__mlx_tls_image" { found = 1 } END { exit found ? 0 : 1 }'; then
+        echo "the compiler of stage 1 has the symbol __mlx_tls_image (a threadlocal of the closure)" >> "$work/newer"
+    fi
     if [[ -s "$work/newer" ]]; then
         fail "a module of compiler/selfhost/main.mlx's import closure uses a construct newer than two compiler generations: $(head -n 3 "$work/newer" | paste -sd ';' -)"
     else
-        pass "no module of the closure declares a threadlocal or uses the arena builtins (newer than two compiler generations)"
+        pass "no module of the closure declares a threadlocal or uses the arena builtins (newer than two compiler generations), and the compiler it builds has no thread-local image"
     fi
 fi
 
