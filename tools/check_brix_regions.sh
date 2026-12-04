@@ -10,7 +10,8 @@
 # maps at an exact address inside one mapping (it stays one region); and
 # holds 40 memory objects at once (one of 16 MiB, one of 600 pages), each
 # written and read back through a second mapping, and still mapped after
-# its handle closed.
+# its handle closed; maps 64 TiB twice (from 16 TiB on: the second would
+# run into the start stack, at 128 TiB) and 2^64 - 1 bytes: no_memory.
 #
 #   tools/check_brix_regions.sh [compiler]
 set -euo pipefail
@@ -92,4 +93,6 @@ echo "ok   the table full at $full one-page regions (32,768 a process, less its 
 echo "ok   an exact-address map inside one mapping: the mapping stays one region, its pages there new"
 [[ $(said 'memory objects at once') == 40 && $(said 'read back through a second mapping') == 40 && $(said 'still mapped after their handles closed') == 40 ]] || fail "not 40 memory objects at once, each read back"
 echo "ok   40 memory objects at once ($(said 'their pages') pages, one of 16 MiB): each read back through a second mapping, and still mapped after its handle closed"
+[[ $(said 'a map of 64 TiB') == 1 && $(said 'a second map of 64 TiB (no_memory 8)') == 8 && $(said 'a map of 2^64 - 1 bytes (no_memory 8)') == 8 ]] || fail "the maps below the start stack are not bound"
+echo "ok   the mappings end below the start stack: a map of 64 TiB fits, a second answers no_memory, and so does one of 2^64 - 1 bytes"
 echo PASS
