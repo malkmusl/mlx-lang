@@ -9,8 +9,8 @@
 # tools/check_brix_passes.sh builds it):
 #
 #  (a) every place the kernel prepares the program's memory (mlx-codemap
-#      refs of Process.prepare, Process.prepareString and
-#      Process.fetchString: its file, its function and the call) is in
+#      refs of Process.prepare, Process.prepareRead, Process.prepareString
+#      and Process.fetchString: its file, its function and the call) is in
 #      tools/brix_fetch.audit with its verdict (once: each value read
 #      once; payload; room: written, not read back; safe: why), as many
 #      times as the tree has it, and the audit has no place the tree has
@@ -77,7 +77,7 @@ calls() {
 
 # (a) The audit and the tree's places.
 : > "$work/sites"
-for symbol in Process.prepare Process.prepareString Process.fetchString; do
+for symbol in Process.prepare Process.prepareRead Process.prepareString Process.fetchString; do
     codemap refs "$kernel/process.mlx:$symbol" > "$work/refs"
     grep -q ': call:' "$work/refs" || fail "mlx-codemap found no call of $symbol"
     calls "$work/refs" >> "$work/sites"
@@ -90,7 +90,7 @@ missing=$(comm -23 "$work/sites.sorted" "$work/audited" | to_end head -n 1)
 [[ -z $missing ]] || fail "a place the kernel prepares the program's memory that $audit does not judge: $missing"
 stale=$(comm -13 "$work/sites.sorted" "$work/audited" | to_end head -n 1)
 [[ -z $stale ]] || fail "$audit judges a place the tree does not have (any more): $stale"
-ok "the $(wc -l < "$work/sites.sorted") places the kernel prepares the program's memory (Process.prepare, prepareString, fetchString) each have their verdict in $audit"
+ok "the $(wc -l < "$work/sites.sorted") places the kernel prepares the program's memory (Process.prepare, prepareRead, prepareString, fetchString) each have their verdict in $audit"
 
 # (b) Raw pointers in the call layers.
 codemap refs "$kernel/bytes.mlx:Bytes.pointer" > "$work/refs"
