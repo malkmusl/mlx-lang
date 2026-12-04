@@ -2,12 +2,16 @@
 // memory object's mappings, a device's reserve): sorted, disjoint
 // [start, end) records in leaf frames of LEAF (128) under one directory
 // frame of LEAVES (256) leaves (SMART-THREADS.md, step 5), found by two
-// binary searches. At most MOST (32,768): where a leaf that must split
-// finds the directory full, every leaf is packed first (full, in order),
-// so a table refuses a region only when the leaves are full or memory for
-// a frame is out (never below 16,384: a leaf splits in half at worst).
-// The frames come from memory's frames and go back when a leaf empties,
-// and all of them with release.
+// binary searches. At most MOST (32,768), and a table refuses a region
+// only when it holds MOST or memory for a frame is out: a full leaf
+// splits while the directory has room; when the directory is full, the
+// records between the leaf and the nearest leaf with room move one place
+// towards it, a leaf's last (or first) record into the next (or previous)
+// leaf (Regions.makeRoom: its cost grows with that distance, at most the
+// table's records once). A region after the last goes there at once (a
+// table that grows at its end, as mmap's places do). The frames come
+// from memory's frames, not zeroed (every record is written before it is
+// read), and go back when a leaf empties, and all of them with release.
 const memory = @import("./memory.mlx")
 const layout = @import("../layout.mlx")
 
@@ -57,9 +61,12 @@ pub const Regions = struct {
         self.*.count = 0
     }
 
-    fn table(self: *const Self) -> [*]Leaf { return unsafe { @ptrFromInt([*]Leaf, layout.Memory.virtual(self.*.directory)) } }
+    // (The kernel's view of a frame written out, layout.Memory.virtual's,
+    // with no call: the kernel is built without inlining, and these are
+    // at every map and unmap.)
+    fn table(self: *const Self) -> [*]Leaf { return unsafe { @ptrFromInt([*]Leaf, layout.Memory.KERNEL_VIRTUAL + self.*.directory) } }
 
-    fn records(self: *const Self, d: usize) -> [*]Region { return unsafe { @ptrFromInt([*]Region, layout.Memory.virtual(self.table()[d].frame & ~COUNT_BITS)) } }
+    fn records(self: *const Self, d: usize) -> [*]Region { return unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + (self.table()[d].frame & ~COUNT_BITS)) } }
 
     fn countOf(self: *const Self, d: usize) -> usize { return self.table()[d].frame & COUNT_BITS }
 
@@ -125,25 +132,45 @@ pub const Regions = struct {
 
     // The position of the first region that ends above `address` (it
     // holds `address`, or it is the next one); NONE when there is none.
+    // (At every unmap and fixed map: its searches written out, as find's.)
     pub fn firstFrom(self: *const Self, address: usize) -> usize {
-        if self.*.leaves == 0 { return NONE }
-        var d = self.leafFor(address)
-        var k = self.slotFor(d, address)
-        if k == LEAF {
-            k = 0
-        } else if self.records(d)[k].end <= address {
-            k += 1
+        const n = self.*.leaves
+        if n == 0 { return NONE }
+        const leaves: [*]Leaf = unsafe { @ptrFromInt([*]Leaf, layout.Memory.KERNEL_VIRTUAL + self.*.directory) }
+        var low: usize = 0
+        var high = n
+        while high - low > 1 {
+            const middle = (low + high) / 2
+            if leaves[middle].first <= address { low = middle } else { high = middle }
         }
-        if k == self.countOf(d) {
+        var d = low
+        const frame = leaves[d].frame
+        const r: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + (frame & ~COUNT_BITS)) }
+        const count = frame & COUNT_BITS
+        var k: usize = 0
+        if count != 0 && r[0].start <= address {
+            low = 0
+            high = count
+            while high - low > 1 {
+                const middle = (low + high) / 2
+                if r[middle].start <= address { low = middle } else { high = middle }
+            }
+            k = if r[low].end <= address { low + 1 } else { low }
+        }
+        if k == count {
             d += 1
             k = 0
-            if d == self.*.leaves { return NONE }
+            if d == n { return NONE }
         }
         return d * LEAF + k
     }
 
     // The region at a position (firstFrom's).
-    pub fn at(self: *const Self, position: usize) -> *Region { return &self.records(position / LEAF)[position % LEAF] }
+    pub fn at(self: *const Self, position: usize) -> *Region {
+        const leaves: [*]Leaf = unsafe { @ptrFromInt([*]Leaf, layout.Memory.KERNEL_VIRTUAL + self.*.directory) }
+        const r: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + (leaves[position / LEAF].frame & ~COUNT_BITS)) }
+        return &r[position % LEAF]
+    }
 
     // The position after `position`; NONE after the last.
     pub fn next(self: *const Self, position: usize) -> usize {
@@ -162,29 +189,49 @@ pub const Regions = struct {
     }
 
     // `region` among the others (it overlaps none); false when the table
-    // is full or memory for a frame is out.
+    // holds MOST or memory for a frame is out.
     pub fn insert(self: *Self, region: Region) -> bool {
+        // (After the last record, in a last leaf with room: written there,
+        // with no search. Every leaf holds a record but while insert runs.)
+        const n = self.*.leaves
+        if n != 0 {
+            const leaves: [*]Leaf = unsafe { @ptrFromInt([*]Leaf, layout.Memory.KERNEL_VIRTUAL + self.*.directory) }
+            const frame = leaves[n - 1].frame
+            const count = frame & COUNT_BITS
+            const last: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + (frame & ~COUNT_BITS)) }
+            if count != 0 && count < LEAF && last[count - 1].start < region.start {
+                last[count] = region
+                leaves[n - 1].frame = frame + 1
+                self.*.count += 1
+                return true
+            }
+        }
+        return self.insertAmong(region)
+    }
+
+    // insert's way for a region that does not go at the end, or for a
+    // full last leaf.
+    fn insertAmong(self: *Self, region: Region) -> bool {
+        if self.*.count == MOST { return false }
         if self.*.directory == 0 {
-            const frame = memory.allFrames().allocate()
+            const frame = memory.allFrames().allocateUnzeroed()
             if frame == 0 { return false }
             self.*.directory = frame
             self.*.leaves = 0
         }
         if self.*.leaves == 0 {
-            const leaf = memory.allFrames().allocate()
+            const leaf = memory.allFrames().allocateUnzeroed()
             if leaf == 0 { return false }
             self.table()[0] = Leaf.{ .first = region.start, .frame = leaf }
             self.*.leaves = 1
         }
         var d = self.leafFor(region.start)
         if self.countOf(d) == LEAF {
-            if self.*.leaves == LEAVES {
-                self.pack()
+            if self.*.leaves < LEAVES {
+                if !self.split(d, region.start) { return false }
                 d = self.leafFor(region.start)
-            }
-            if self.countOf(d) == LEAF {
-                if self.*.leaves == LEAVES || !self.split(d, region.start) { return false }
-                d = self.leafFor(region.start)
+            } else {
+                d = self.makeRoom(d, region.start)
             }
         }
         const r = self.records(d)
@@ -209,7 +256,7 @@ pub const Regions = struct {
     // grows at its end, as mmap's places do, fills its leaves). False
     // when memory for the frame is out.
     fn split(self: *Self, d: usize, start: usize) -> bool {
-        const frame = memory.allFrames().allocate()
+        const frame = memory.allFrames().allocateUnzeroed()
         if frame == 0 { return false }
         const leaves = self.table()
         var e = self.*.leaves
@@ -219,7 +266,7 @@ pub const Regions = struct {
         }
         self.*.leaves += 1
         const from = self.records(d)
-        const into: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.virtual(frame)) }
+        const into: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + frame) }
         const atEnd = d + 2 == self.*.leaves && from[LEAF - 1].start < start
         const keep = if atEnd { LEAF } else { LEAF / 2 }
         var k = keep
@@ -232,38 +279,62 @@ pub const Regions = struct {
         return true
     }
 
-    // Every record moved to the front, in order, each leaf full but the
-    // last; the leaves left empty go. (A record moves to a place at or
-    // before its own: leaf by leaf, slot by slot, nothing is overwritten
-    // before it is read.)
-    fn pack(self: *Self) -> void {
-        var written: usize = 0
-        var d: usize = 0
-        while d < self.*.leaves {
-            const r = self.records(d)
-            const n = self.countOf(d)
+    // Leaf `d` is full, and so is the directory (the table holds fewer
+    // than MOST): the records between it and the nearest leaf with room
+    // move one place towards that leaf, so that the leaf where `start`
+    // goes has room; that leaf. Towards a leaf after it: from that leaf
+    // back, each leaf's records move up one and the previous leaf's last
+    // comes first, the last such the leaf's own (or, when `start` goes
+    // after the leaf's last, the next leaf's first place is the room).
+    // Towards a leaf before it: each leaf's first goes last in the one
+    // before, up to the leaf's own first (which is below `start`: the
+    // leaf's first record starts at or below it, and none at it). Every
+    // leaf keeps a record. (pack, before: every leaf full in order, at
+    // each such insert, and then a refusal unless the leaf was the last.)
+    fn makeRoom(self: *Self, d: usize, start: usize) -> usize {
+        const leaves = self.table()
+        var right = d + 1
+        while right < self.*.leaves && leaves[right].frame & COUNT_BITS == LEAF { right += 1 }
+        // (The leaf before `left` has room, when `left` is above 0.)
+        var left = d
+        while left > 0 && leaves[left - 1].frame & COUNT_BITS == LEAF { left -= 1 }
+        if right < self.*.leaves && (left == 0 || right - d <= d + 1 - left) {
+            const into = if self.records(d)[LEAF - 1].start < start { d + 1 } else { d }
+            var e = right
+            while e > into {
+                const r = self.records(e)
+                const n = self.countOf(e)
+                var k = n
+                while k > 0 {
+                    r[k] = r[k - 1]
+                    k -= 1
+                }
+                const m = self.countOf(e - 1)
+                r[0] = self.records(e - 1)[m - 1]
+                self.setCount(e, n + 1)
+                self.setCount(e - 1, m - 1)
+                leaves[e].first = r[0].start
+                e -= 1
+            }
+            return into
+        }
+        var e = left - 1
+        while e < d {
+            const n = self.countOf(e)
+            const from = self.records(e + 1)
+            const m = self.countOf(e + 1)
+            self.records(e)[n] = from[0]
             var k: usize = 0
-            while k < n {
-                self.records(written / LEAF)[written % LEAF] = r[k]
-                written += 1
+            while k + 1 < m {
+                from[k] = from[k + 1]
                 k += 1
             }
-            d += 1
+            self.setCount(e, n + 1)
+            self.setCount(e + 1, m - 1)
+            leaves[e + 1].first = from[0].start
+            e += 1
         }
-        const used = (written + LEAF - 1) / LEAF
-        const leaves = self.table()
-        d = 0
-        while d < self.*.leaves {
-            if d < used {
-                const n = if written - d * LEAF < LEAF { written - d * LEAF } else { LEAF }
-                self.setCount(d, n)
-                leaves[d].first = self.records(d)[0].start
-            } else {
-                memory.allFrames().free(leaves[d].frame & ~COUNT_BITS)
-            }
-            d += 1
-        }
-        self.*.leaves = used
+        return d
     }
 
     // The region at `position` out of the table (its leaf goes when it
@@ -271,15 +342,16 @@ pub const Regions = struct {
     pub fn removeAt(self: *Self, position: usize) -> void {
         const d = position / LEAF
         const k = position % LEAF
-        const r = self.records(d)
-        const n = self.countOf(d)
+        const leaves: [*]Leaf = unsafe { @ptrFromInt([*]Leaf, layout.Memory.KERNEL_VIRTUAL + self.*.directory) }
+        const frame = leaves[d].frame
+        const r: [*]Region = unsafe { @ptrFromInt([*]Region, layout.Memory.KERNEL_VIRTUAL + (frame & ~COUNT_BITS)) }
+        const n = frame & COUNT_BITS
         var move = k
         while move + 1 < n {
             r[move] = r[move + 1]
             move += 1
         }
         self.*.count -= 1
-        const leaves = self.table()
         if n == 1 {
             memory.allFrames().free(leaves[d].frame & ~COUNT_BITS)
             var e = d
@@ -290,7 +362,7 @@ pub const Regions = struct {
             self.*.leaves -= 1
             return
         }
-        self.setCount(d, n - 1)
+        leaves[d].frame = frame - 1
         if k == 0 { leaves[d].first = r[0].start }
     }
 
@@ -299,14 +371,14 @@ pub const Regions = struct {
     pub fn copyFrom(self: *Self, other: *const Self) -> bool {
         self.init()
         if other.*.directory == 0 { return true }
-        const frame = memory.allFrames().allocate()
+        const frame = memory.allFrames().allocateUnzeroed()
         if frame == 0 { return false }
         self.*.directory = frame
         const leaves = self.table()
         const theirs = other.table()
         var d: usize = 0
         while d < other.*.leaves {
-            const leaf = memory.allFrames().allocate()
+            const leaf = memory.allFrames().allocateUnzeroed()
             if leaf == 0 {
                 self.release()
                 return false

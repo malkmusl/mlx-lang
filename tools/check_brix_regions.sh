@@ -7,6 +7,11 @@
 # as memory_region says and a page of some as written; maps one-page
 # regions until the table is full (32,768 a process, less the few it had:
 # the map's answer then is no_memory) and takes them out in one unmap;
+# fills it again with exact-address regions at every other page, takes
+# its last 100 out and maps 100 into gaps spread over its middle (every
+# leaf full, the directory full: the room at the end), then its first 100
+# and 100 more (the room at the start), each made and the table full
+# again, every region as memory_region says and the gaps' pages kept;
 # maps at an exact address inside one mapping (it stays one region); and
 # holds 40 memory objects at once (one of 16 MiB, one of 600 pages), each
 # written and read back through a second mapping, and still mapped after
@@ -89,6 +94,11 @@ full=$(said 'one-page regions mapped until the table was full')
 [[ $(said "the map's answer then (no_memory 8)") == 8 ]] || fail "the map at the limit did not answer no_memory"
 [[ $(said 'a map after (room again)') == 1 ]] || fail "no room after the regions were taken out"
 echo "ok   the table full at $full one-page regions (32,768 a process, less its own): the next map answers no_memory; one unmap takes them all out, and a map has room again"
+exact=$(said 'exact-address regions at every other page until the table was full')
+(( ${exact:-0} >= 32700 && ${exact:-0} <= 32768 )) || fail "the table was full at $exact exact-address regions, not at 32,768 less the process's few"
+[[ $(said 'maps into middle gaps, the room at the end, made') == 100 && $(said 'maps into middle gaps, the room at the start, made') == 100 ]] || fail "a map into the middle of a full table's leaves was refused below 32,768 regions"
+[[ $(said 'the table full again after each (1: yes)') == 1 && $(said 'regions after, wrong') == 0 ]] || fail "the table after the maps into its middle is not as mapped"
+echo "ok   the table full at $exact exact-address regions, its last 100 out: 100 maps into gaps over its middle made; its first 100 out: 100 more made; full again after each, every region as memory_region says"
 [[ $(said 'the mapping one region still') == 1 && $(said 'its pages there new (zero), the others kept') == 1 ]] || fail "an exact-address map inside one mapping cut it"
 echo "ok   an exact-address map inside one mapping: the mapping stays one region, its pages there new"
 [[ $(said 'memory objects at once') == 40 && $(said 'read back through a second mapping') == 40 && $(said 'still mapped after their handles closed') == 40 ]] || fail "not 40 memory objects at once, each read back"
