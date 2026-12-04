@@ -2953,6 +2953,173 @@ writers and the start code.
     pages at most), and step 8's threads will map as much; the bound
     must leave room for that.
 
+#### Steps 5 and 9 on one branch (`threads/a59`)
+
+Steps 5 and 9 were each built on 00960717d, beside one another.
+`threads/a59` is step 9's branch (`threads/l2`, 76348130b) with step
+5's (`threads/k2a`, 5fd0c69d9) merged into it (365ad1cb0). The entries
+of steps 5 and 9 say what each built and measured against the base;
+this one says what holds with both, and which step moves which figure.
+
+- **The merge.**
+  - No file of code is changed by both. Step 5 changes the kernel (25
+    files of `projects/brix/kernel`, `regions.mlx` new), the boot
+    blob, `layout.mlx`, the kinds tool and the new region tool, seven
+    files of Nebula (comments), the brixOS README, six brix checks, the
+    fetch audit and (P)'s and the checks' records; step 9 the compiler
+    (10 files of `compiler/selfhost`), the spec, the reference pages,
+    tests/186 (renamed), ten fixtures, `tests/run_threads.sh`,
+    `tools/ensure_compiler.sh` and SPEC_CONFLICTS.md. This document
+    (git merged step 5's "As built", step 9's and step 9's part of step
+    8's entry, each in its place) and docs/STATUS.md are the only files
+    both change.
+  - One conflict, in docs/STATUS.md, where each step had put its
+    section after the one of steps 3, 4 and 6. Both are kept whole,
+    step 5's first.
+  - The merge changes nothing under `compiler/`, `std/` or `spec/`
+    against step 9's branch, so the compiler is step 9's fixed point:
+    `tools/ensure_compiler.sh` rebuilt nothing, and the installed
+    compiler builds the merged sources into a compiler that builds
+    itself to the same bytes (1,941,456). The installed one differs from
+    that build only in the 73 bytes of its version module (its first
+    stage was built under 00960717d's).
+  - `mlx-codemap diff 00960717d`: 267 added, 340 changed, 15 removed in
+    58 files, the sum of the two steps' (step 5: 166, 142, 13 in 36
+    files; step 9: 101, 198, 2 in 22).
+- **Where the two steps meet.**
+  - Step 9's `_start` maps a threadlocal program's arena with its area,
+    1 GiB + 8 + the area (`memory_map` on brixOS), and step 5's bound
+    on the mappings whose place the kernel chooses (item 6) had to leave
+    room for it (step 9's last point). On the merged kernel a probe (in
+    scratch, not in the tree) built five brixOS programs and ran each in
+    brixOS at `-smp 4` and at `-smp 1` (512 MiB, booted as
+    `check_brix_regions.sh` boots): an area at the limit (65,536 bytes:
+    `_start` asks for 0x40010008 bytes and copies 65,530), the checks
+    of `threadlocal_main_runtime` without its second arena (0x400010b8,
+    4,267 bytes copied), `threadlocal_address_tail_runtime`,
+    `threadlocal_dead` (0x40000010, 1 byte) and
+    `threadlocal_main_runtime` itself, whose second arena is mapped by
+    Linux's mmap number. Each exits 13, at both counts, with no line of
+    the kernel's (no fault, no loaded set found wrong). So the brixOS
+    `_start`, which step 9 checked only in its bytes, runs, and
+    step 5's bound leaves room for the largest area.
+  - (S)'s `mlx4-build` is step 9's compiler, built for brixOS, run on
+    step 5's kernel: each step's part is told apart below.
+- **(P)**, `tools/check_brix_passes.sh`, against step 5's record
+  (9cfc207a9), as `tools/check_brix_all.sh` runs it: every figure is
+  the record's: each median, and the least and the most of the five
+  phases, at both counts (`-smp 1` a system call 3,981 cycles, a fault
+  9,155, an interrupt 10,597, an idle take 5,408, scan_entries 9.69,
+  `floats`' user cycles 950,258,488; `-smp 4` a system call 12,072, a
+  fault 14,427, runnable and quiet entries 20.63 and 20.66, 1.00 a
+  kernel entry each; nested 0). The kernel and the workload's programs
+  are the bytes of step 5's branch ((Ic) below: the same from either
+  compiler), and a phase's run is deterministic, so no step moves a
+  figure here. Not recorded again: tools/brix_passes.expected stays
+  step 5's (9cfc207a9). `-smp 4`'s fault_cycles at phase 3 is 14,579,
+  above the bound 14,572, as in step 5's record; the median holds.
+- **(S)**, `tools/check_single_thread_speed.sh`:
+  - The host: each of the 34 operations the same as recorded at
+    ba5ac68fe (neither step changes a host operation). Not recorded
+    again.
+  - brixOS, against ba5ac68fe's record (its fixed input ba5ac68fe's
+    compiler sources): single-speed 338,421,458 (-0.0462%),
+    nebula-script 3,731,524,596 (-0.0009%) and the six operations that
+    enter the kernel 22 cycles fewer an entry (large-65536 -44, file
+    -66.04, wait -21.99, tiny-release -65.95, carve-32768 -66.42, clock
+    -22.00): step 5's clock, the figures of step 5's own run
+    (single-speed exactly; nebula-script 153 cycles below it, where it
+    falls among the ticks after a longer `mlx4-build`). mlx4-build
+    4,934,800,237 (+0.0011%): step 5's kernel alone had 4,934,561,527
+    (-0.0037%), so step 9's compiler builds that input in 238,710 user
+    cycles more (0.0048%). Its gate after optimizing is skipped in a
+    program without a threadlocal; the rest is the lowering's and the
+    builtins' registry's added work, not counted part by part.
+  - The brixOS half recorded again at 90f805609 (`--record --brix`, the
+    two runs the same figure for figure): its fixed input is now this
+    branch's compiler sources, step 9's among them, and mlx4-build is
+    4,972,789,403 (+37,989,166, +0.77%, the input's growth);
+    single-speed 338,422,280 and nebula-script 3,731,524,443 (822 and
+    -153 cycles from the check run: what runs before them changed with
+    the input, so they fall otherwise among the ticks, 175 cycles a
+    tick); the six operations as above, the other 28 within 0.12 of
+    their old figures. The check again after the record, both halves:
+    every figure the same as recorded (71; single-speed, mlx4-build and
+    nebula-script the record's exactly).
+- **(I)**, `tools/check_threads_identity.sh` (TMPDIR on /dev/shm):
+  - (Ic), the base compiler (00960717d's, the main checkout's) against
+    this branch's, on this branch's tree: 705 items, 704 the same (52
+    refused by both), one differs: `host/tests/186_threadlocal_runtime`,
+    which the base compiler refuses (step 9's); with it excepted, "ok
+    (Ic): identity". The kernel and every brixOS program are the same
+    bytes from either compiler, so what (P) and (S) run on brixOS (but
+    for `mlx4-build`'s mlx4) is the bytes step 5's branch ran.
+  - (Is), 00960717d's tree against this branch's, with this branch's
+    compiler: 706 items (tests/186 under its old name and its new
+    one), 680 the same (52 refused by both, 4 whose files differ only
+    outside what is loaded, as many as in step 5's own (Is)), 26
+    differ, each a step's own:
+    - step 9's 22: `host/mlx4`, `brixos/mlx4` and `host/mlx-cc` (the
+      compiler's sources; mlx-cc links the LIR and the x86_64
+      backend); the selfhost tests that link the builtins' registry and
+      analysis (151 to 158 and 233) or `ir/lir.mlx` (179, 194, 199, 201,
+      202, 414, 415, 420); `186_threadlocal_abi_gap` (only in the base)
+      and `186_threadlocal_runtime` (only here);
+    - step 5's 4: `brixos/kernel`, `host/brix-image` (the blob's chain)
+      and `brixos/kinds` (item 2's read into a read-only mapping), as in
+      its own (Is), and `brixos/regions`, the new stress (refused in the
+      base tree, which has no such tool).
+
+    With the 26 excepted: "ok (Is): identity".
+  - Two things of the script were settled on the way (90f805609): the
+    list did not name `projects/brix/tools/regions`, a tool a brix check
+    builds for brixOS (its own definition of the list), so it has 705
+    items on this tree; and `--except` did not reach an item only the
+    second tree has (a numbered test added), which counted as differing
+    whatever was excepted: an (Is) of a step that adds a test could not
+    pass. Before the fix the same run, the same 26 excepted, failed on
+    `186_threadlocal_runtime` alone.
+- **The base set**, on this branch, with its compiler:
+  - The 443 numbered runtime tests, built by this compiler, each with
+    the exit status of step 9's run (the base's statuses, and 186's 13).
+  - `tests/run_threads.sh` all 69 checks; `tools/check_std_threads.sh`
+    its seven fixtures, five runs each; `tests/run_std_modules.sh` 139
+    ok (2 skipped, no conformance suite fetched, as before).
+  - `tools/check_bootstrap.sh` with 00960717d's compiler and mlx0: the
+    base compiler builds the closure (158 modules, not reaching
+    `std/src/std.mlx`) and its compiler runs test 397; mlx0 stops with
+    the same 101 errors, in the same order, as on 00960717d's closure;
+    the layers hold. `tools/ensure_compiler.sh`: nothing rebuilt.
+  - `./mlx build android --force` without the build cache: polaris.apk
+    (1,807,673 bytes) and vulkan.apk (1,660,157), the same bytes as on
+    step 9's branch. `tools/check_aarch64_encoder.py`: 139 of 139.
+  - `tools/check_script_pipes.sh` on the nine scripts the two steps and
+    this branch change: PASS. `tools/check_docs_coverage.py`: the 113
+    test-coverage failures of step 9's branch (fixtures no page cites),
+    the same list, none new.
+  - `tools/check_brix_all.sh` (with `check_brix_fetch` and
+    `check_brix_regions`, step 5's): 37 of 37 pass, each on its first
+    run: 36 in one run (52 minutes), and `check_brix_libc`, which said
+    "skip" there because this worktree had no mlx-cc (`./mlx build
+    cc`), alone after it was built.
+  - The code graph: `layers` 0 imports against the rules, `cycles` 39
+    (as at the base), `unresolved` on the 57 touched files of code: in
+    step 5's files only the names a copy of 00960717d gives for the
+    same files; in step 9's compiler files none; in tests/186 the
+    atomic ordering names, as in the base's tests 295 and 298 (a limit
+    of the graph).
+- **Open** (what each step left open stands, but for what this
+  branch closed):
+  - Closed here: step 9's runs of `check_brix_all.sh`, (P) and (S)'s
+    brixOS half (the disk has room now); its brixOS `_start`, run; step
+    5's bound against step 9's area.
+  - The brixOS threadlocal probe is not a check of the tree: step 8's
+    threads, whose `spawnRaw` maps an area after each arena (step 8's
+    entry), are the first to need one under QEMU.
+  - (S)'s fixed input is this branch's compiler sources, so a later
+    step's `mlx4-build` is held against step 9's compiler building
+    them.
+
 #### Step 10. X0: threads for C and C++
 
 mlxlibc's pthreads on the native calls, not through the kernel's Linux

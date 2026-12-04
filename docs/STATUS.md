@@ -519,6 +519,59 @@ covered and is for the step's merge; the brixOS `_start` is checked in
 its bytes, not run; step 5's bound in mmapAt must leave room for
 1 GiB + 68 KiB; stage 0 (mlx0) refuses `threadlocal var` (MLX-E2001).
 
+## Smart Threads, phase A: steps 5 and 9 on one branch (branch threads/a59)
+
+docs/internals/threads/SMART-THREADS.md 4.2, "Steps 5 and 9 on one
+branch". Step 9's branch (threads/l2) with step 5's (threads/k2a)
+merged into it (365ad1cb0): no file of code changed by both; the one
+conflict was this file, where each had added its section (both kept,
+step 5's first). The compiler is step 9's fixed point (the merge
+changes nothing of compiler/, std/ or spec/; 1,941,456 bytes), the
+kernel step 5's.
+
+- Where they meet: step 5's bound on the mappings the kernel places
+  leaves room for step 9's area. A probe (not in the tree) ran five
+  brixOS programs with threadlocals on the merged kernel at -smp 4 and
+  -smp 1, one with an area at the limit (65,536 bytes; `_start` maps
+  1 GiB + 8 + 65,536 by memory_map): each exits 13. Step 9's brixOS
+  `_start` had been checked only in its bytes.
+- (I): (Ic) 705 items, 704 the same, one differs (tests/186, refused by
+  the base compiler); (Is) 26 of 706 differ, each a step's own (step
+  9: mlx4 for the host and brixOS, mlx-cc, 17 selfhost tests, the two
+  186s; step 5: the kernel, brix-image, the kinds tool, the new region
+  tool); with them excepted both pass. tools/check_threads_identity.sh
+  now lists the region tool, and `--except` reaches an item only the
+  second tree has (a test added), which it did not.
+- (P): every figure the record's of step 5 (9cfc207a9), each median and
+  each phase's least and most at -smp 1 and -smp 4: the kernel and the
+  workload are step 5's bytes, and no step moves a figure. Not recorded
+  again.
+- (S): the host's 34 operations as recorded. brixOS against ba5ac68fe:
+  step 5's clock takes 22 cycles off a kernel entry (single-speed
+  -0.0462%, nebula-script -0.0009%, six operations that enter the
+  kernel), and step 9's compiler builds the fixed input in 238,710
+  cycles more (0.0048%; mlx4-build +0.0011% in all). Recorded again at
+  90f805609 with this branch's compiler sources as the fixed input:
+  mlx4-build 4,972,789,403 (+0.77% for the larger input), single-speed
+  338,422,280, nebula-script 3,731,524,443. The check again after it,
+  both halves: all 71 figures as recorded.
+- Run: the 443 numbered runtime tests (each as on step 9's branch),
+  tests/run_threads.sh (69), tools/check_std_threads.sh (seven
+  fixtures), tests/run_std_modules.sh (139), tools/check_bootstrap.sh
+  with 00960717d's compiler (the closure builds; mlx0's 101 errors as
+  at the base), tools/ensure_compiler.sh (nothing rebuilt), `./mlx
+  build android --force` (the same bytes as on step 9's branch),
+  tools/check_aarch64_encoder.py (139 of 139),
+  tools/check_script_pipes.sh on the nine changed scripts,
+  tools/check_brix_all.sh (37 of 37, check_brix_libc on its own once
+  mlx-cc was built here); mlx-codemap layers 0, cycles 39, unresolved
+  as at the base, `diff 00960717d` the sum of the two steps'.
+
+Open: what each step left open, but for what this branch ran (step
+9's check_brix_all, (P) and (S)'s brixOS half, its brixOS `_start`;
+step 5's bound against step 9's area). The brixOS threadlocal probe is
+not a check of the tree; step 8's threads are the first to need one.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
