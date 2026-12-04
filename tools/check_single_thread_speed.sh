@@ -177,7 +177,11 @@ write_expected() {
         if [[ -f "$expected" ]]; then
             awk -v m="$method" '$1 != "#" && !($1 == "commit" && $2 == m) && $1 != m' "$expected"
         fi
-        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note"
+        # (After the fields others read, as (P)'s record says it: the
+        # figures of a tree with tracked changes are not HEAD's alone.)
+        local changes=
+        git diff --quiet HEAD -- compiler projects std tests tools 2> /dev/null || changes=' and the changes on it'
+        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note$changes"
         cat "$measured"
     } > "$work/expected"
     mv "$work/expected" "$expected"
