@@ -344,6 +344,10 @@ pub const LirBuilder = struct {
     // (setStaticAddresses). The constant's image being written (0: none)
     // and the words of it noted to hold an address (PendingAddress).
     staticAddresses: bool
+    // Whether the target keeps the aggregate arena in registers a thread
+    // can set (x86_64's r14 and r15; setArenaRegisters): `@arenaSwitch`
+    // has a lowering only there.
+    arenaRegisters: bool
     staticImageBase: usize
     pendingAddresses: *vector.Vector
     // The operator or builtin being lowered (for an unsupported form).
@@ -490,6 +494,7 @@ pub fn init(
             .constantImages = constant_images,
             .constantImageCount = 0,
             .staticAddresses = false,
+            .arenaRegisters = true,
             .staticImageBase = 0,
             .pendingAddresses = pending_addresses,
             .initImageBase = 0,
@@ -536,6 +541,10 @@ pub fn init(
 // half): there such a table is built where it is used.
 pub fn setStaticAddresses(builder: *LirBuilder, enabled: bool) -> void {
     builder.*.staticAddresses = enabled
+}
+
+pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
+    builder.*.arenaRegisters = enabled
 }
 
 pub fn deinit(builder: *LirBuilder) -> void {
@@ -1998,6 +2007,9 @@ pub fn firstUnsupportedInstructionLength(builder: *LirBuilder) -> usize { return
 pub fn firstUnsupportedModuleId(builder: *LirBuilder) -> usize { return builder.*.firstUnsupportedModule }
 
 pub fn firstFailure(builder: *LirBuilder) -> Failure { return builder.*.firstUnsupportedReason }
+// Where an arena_switch made for a target without arena registers stands:
+// its module and the offset of the builtin's name (lowerArenaSwitch).
+pub fn arenaSwitchSite(instruction: lir.Inst) -> (usize, usize) { return -> (instruction.arg2 >> 32, instruction.arg2 & 4294967295) }
 pub fn firstFailureValue(builder: *LirBuilder) -> comptime_value.Value { return builder.*.firstFailureValue }
 pub fn firstHelp(builder: *LirBuilder) -> (usize, usize, u8) { return -> (builder.*.firstHelpOffset, builder.*.firstHelpLength, builder.*.firstHelpKind) }
 pub fn firstDetail(builder: *LirBuilder) -> (usize, usize) { return -> (builder.*.firstDetailOffset, builder.*.firstDetailLength) }
@@ -4390,6 +4402,40 @@ fn lowerSpawnThread(builder: *LirBuilder, node_index: usize) -> usize {
     return lir.addInst(builder.*.lir, spawn)
 }
 
+// @arena()'s type: (usize, usize), the base and the end.
+fn arenaPairType(builder: *LirBuilder) -> usize {
+    const usize_type = types_store.Store.sizeInteger(builder.*.typeStore, false)
+    const elements_start = types_store.Store.appendExtra(builder.*.typeStore, usize_type)
+    const appended = types_store.Store.appendExtra(builder.*.typeStore, usize_type)
+    return types_store.Store.tuple(builder.*.typeStore, elements_start, 2)
+}
+
+// @arenaSwitch(base, end): the two operands widened to usize. A target
+// whose threads share one arena has no lowering for it: there the switch
+// keeps where it stands (arg2: its module << 32 | the offset of its name,
+// arenaSwitchSite), and the driver refuses it with MLX-E9001 if a
+// function that survives the removal of unreachable functions holds it
+// (driver/pipeline.mlx), so a function that is never called may contain
+// one.
+fn lowerArenaSwitch(builder: *LirBuilder, node_index: usize) -> usize {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.lhs == ast.NONE { return lir.NONE }
+    const end_node = ast_store.Store.get(getNodes(builder), node.lhs).next
+    if end_node == ast.NONE { return lir.NONE }
+    const usize_type = types_store.Store.sizeInteger(builder.*.typeStore, false)
+    const base = atomicOperand(builder, node.lhs, usize_type)
+    const end = atomicOperand(builder, end_node, usize_type)
+    if base == lir.NONE || end == lir.NONE { return lir.NONE }
+    var switched = lir.initInst(lir.Opcode.arena_switch, lir.NONE)
+    switched.arg0 = base
+    switched.arg1 = end
+    if !builder.*.arenaRegisters { switched.arg2 = builder.*.currentModuleId << 32 | tokenStart(builder, node.mainToken) }
+    // (The frame probe's gate; optimize.mlx keeps it if a function that
+    // survives holds one.)
+    builder.*.lir.*.switchesArenas = true
+    return lir.addInst(builder.*.lir, switched)
+}
+
 fn atomicOperand(builder: *LirBuilder, node_index: usize, value_type: usize) -> usize {
     const value = lowerNode(builder, node_index)
     if value == lir.NONE { return lir.NONE }
@@ -4640,7 +4686,14 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         return lir.addInst(builder.*.lir, lir.constI(lir.NONE, @bitCast(usize, value.integer)))
     }
     if kind == builtins.Kind.languageVersion { return lir.addInst(builder.*.lir, lir.constI(lir.NONE, 10000)) }
-    if node.lhs == ast.NONE { return lir.NONE }
+    if node.lhs == ast.NONE {
+        // The arena builtins that take no argument (here, where no builtin
+        // with arguments pays their tests).
+        if kind == builtins.Kind.arena { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.arena_read, arenaPairType(builder))) }
+        if kind == builtins.Kind.pause { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.pause, lir.NONE)) }
+        if kind == builtins.Kind.cycles { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.cycles, types_store.Store.integer(builder.*.typeStore, false, 64))) }
+        return lir.NONE
+    }
     // `@hasField(T, name)` and `@hasDecl(T, name)` are known at compile
     // time or nothing: a name that is not (a parameter) stops the build at
     // the name (it was false, in silence).
@@ -4866,6 +4919,8 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast { return extendAsType(builder, converted, expressionType(builder, argument), result_type_id) }
         return converted
     }
+    // (Last: no other builtin pays the test.)
+    if kind == builtins.Kind.arenaSwitch { return lowerArenaSwitch(builder, node_index) }
     return lir.NONE
 }
 
@@ -5523,6 +5578,9 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.atomicStore || kind == builtins.Kind.fence { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type) }
         if kind == builtins.Kind.threadPointer || kind == builtins.Kind.frameAddress { return types_store.Store.sizeInteger(builder.*.typeStore, false) }
         if kind == builtins.Kind.spawnThread { return types_store.Store.sizeInteger(builder.*.typeStore, true) }
+        if kind == builtins.Kind.arena { return arenaPairType(builder) }
+        if kind == builtins.Kind.arenaSwitch || kind == builtins.Kind.pause { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type) }
+        if kind == builtins.Kind.cycles { return types_store.Store.integer(builder.*.typeStore, false, 64) }
         return 0
     }
     if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {

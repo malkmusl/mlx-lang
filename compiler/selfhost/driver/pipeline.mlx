@@ -45,7 +45,22 @@ pub const Pipeline = struct {
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
+            if options.invalidOptionLength != 0 && Self.isReportOption(options) {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.reportFrames && !Self.namesSource(options) {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--report=frames: the names come right after the option, before the .mlx file it reports on")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
             if !Self.androidOptionsValid(&reporter, options) {
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.reportFrames && options.target != options_module.Target.x86_64_linux && options.target != options_module.Target.x86_64_brixos && options.target != options_module.Target.x86_64_freestanding {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--report=frames reports the x86_64 backend's frames; build for an x86_64 target")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -109,7 +124,9 @@ pub const Pipeline = struct {
             var symbol_store = symbols.initStore(allocator, modules.moduleCount(loader) * 64 + 64)
             crash.contextAt("checking", input, 0)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
-            if status == 0 && options.hasOutput {
+            // (--report=frames without -o: the code is made, and nothing
+            // written.)
+            if status == 0 && (options.hasOutput || options.reportFrames) {
                 crash.contextAt("writing the program of", input, 0)
                 status = Self.emitExecutable(loader, allocator, &type_store, &symbol_store, options, &reporter)
             }
@@ -291,6 +308,9 @@ pub const Pipeline = struct {
         var ir = lir.initCapacity(allocator, node_count + node_count / 2 + 64, node_count / 2 + 64)
         var builder = lower.init(&ir, type_store, symbol_store, loader, allocator, options.optimizationLevel, options.runtimeSafety)
         lower.setStaticAddresses(&builder, Self.loadedAsLinked(options))
+        // (x86_64 keeps the aggregate arena in r14 and r15; aarch64 in one
+        // global its helper bumps.)
+        lower.setArenaRegisters(&builder, Self.hasArenaRegisters(options))
         reporter_module.Reporter.metric(reporter, "runtime safety checks", if options.runtimeSafety { 1 } else { 0 })
         Self.lowerModules(loader, &builder, !options.shared && !options.plugin)
         Self.traceLir(reporter, &builder, &ir)
@@ -532,6 +552,27 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
+        // An @arenaSwitch left once the optimizer removed unreachable code
+        // (lir.Lir.switchesArenas, kept by optimize) on a target whose
+        // threads share one arena: MLX-E9001 at the first one
+        // (lower.arenaSwitchSite). One in a function that is never called,
+        // or after a return, is gone by now and refuses nothing.
+        if !Self.hasArenaRegisters(options) && ir.switchesArenas && Self.firstArenaSwitch(&ir) < lir.instCount(&ir) {
+            const site = lower.arenaSwitchSite(lir.getInst(&ir, Self.firstArenaSwitch(&ir)))
+            reporter_module.Reporter.failureAt(
+                diagnostic.Code.unsupported_instruction_lowering,
+                diagnostic.Phase.lowering,
+                site.1,
+                11,
+                "@arenaSwitch has no lowering on aarch64: every thread there allocates from the one global arena",
+                modules.modulePath(loader, site.0),
+                modules.moduleSource(loader, site.0),
+            )
+            reporter_module.Reporter.failActiveStep(reporter, 1)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
         if options.target != options_module.Target.x86_64_linux && options.target != options_module.Target.x86_64_brixos && options.target != options_module.Target.x86_64_freestanding {
             const status = Self.emitAarch64(allocator, &ir, type_store, options, reporter)
             lower.deinit(&builder)
@@ -544,6 +585,7 @@ pub const Pipeline = struct {
         // stays in its file, which its loader copies as it is.
         if options.target != options_module.Target.x86_64_freestanding { encoder_module.placeZeroDataApart(&encoder) }
         var codegen = codegen_module.Codegen.init(allocator, &encoder, &ir, type_store)
+        if options.reportFrames { codegen_module.Codegen.recordFrames(&codegen, allocator) }
         if options.target == options_module.Target.x86_64_freestanding {
             codegen_module.Codegen.generateFreestanding(&codegen)
         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
@@ -572,6 +614,14 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "backend direct calls", codegen_module.Codegen.directCallCount(&codegen))
         reporter_module.Reporter.metric(reporter, "aggregate allocation sites", codegen_module.Codegen.aggregateAllocationCount(&codegen))
         reporter_module.Reporter.metric(reporter, "aggregate allocation bytes (static)", codegen_module.Codegen.aggregateAllocationBytes(&codegen))
+        reporter_module.Reporter.metric(reporter, "frames probed on entry", codegen_module.Codegen.frameProbeCount(&codegen))
+        if options.reportFrames {
+            Self.reportFrames(allocator, loader, &ir, &codegen, options)
+            if !options.hasOutput {
+                Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+                return 0
+            }
+        }
         reporter_module.Reporter.progress(reporter, 8, "resolve backend symbols")
         if !encoder_module.applyFixups(&encoder) {
             Self.reportUnresolved(reporter, &encoder)
@@ -643,6 +693,158 @@ pub const Pipeline = struct {
             return 9
         }
         return 0
+    }
+
+    // Whether the malformed option is a --report= one.
+    // Whether the target keeps the arena a thread allocates from in
+    // registers it can switch (x86_64: r14 and r15).
+    fn hasArenaRegisters(options: options_module.Options) -> bool {
+        return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
+    }
+
+    // The first arena_switch of the program's instructions; instCount
+    // when there is none (optimize keeps lir.Lir.switchesArenas only
+    // while one is left).
+    fn firstArenaSwitch(ir: *lir.Lir) -> usize {
+        var index: usize = 0
+        while index < lir.instCount(ir) && lir.getInst(ir, index).opcode != lir.Opcode.arena_switch { index += 1 }
+        return index
+    }
+
+    // Whether the file to build is a .mlx file (with --report=frames, a
+    // name after it is taken for the file).
+    fn namesSource(options: options_module.Options) -> bool {
+        const length = options.inputLength
+        if length < 4 { return false }
+        const name = options.inputPointer
+        return name[length - 4] == 46 && name[length - 3] == 109 && name[length - 2] == 108 && name[length - 1] == 120
+    }
+
+    fn isReportOption(options: options_module.Options) -> bool {
+        const prefix: []const u8 = "--report="
+        if options.invalidOptionLength < prefix.length { return false }
+        var at: usize = 0
+        while at < prefix.length {
+            if options.invalidOptionPointer[at] != prefix[at] { return false }
+            at += 1
+        }
+        return true
+    }
+
+    // `mlx4 --report=frames [NAME...]` on stdout: each function whose
+    // frame is above lir.FRAME_PROBE_LIMIT, or, with names, each function
+    // a NAME names (its name, Owner.name or path:line:name) whatever its
+    // frame; largest first, a line each: the bytes its prologue reserves
+    // below the saved frame pointer, its name as the program's symbol
+    // table has it (symbol_table.functionName), and "probed on entry" when
+    // the code generator probed it (Codegen.frameProbed). Then how many,
+    // how many of them are probed, and whether the program switches arenas
+    // (an @arenaSwitch is left in it: lir.Lir.switchesArenas), without
+    // which none is.
+    fn reportFrames(allocator: arena_allocator.Allocator, loader: *modules.Loader, ir: *lir.Lir, codegen: *codegen_module.Codegen, options: options_module.Options) -> void {
+        const symbol_count = lir.symbolCount(ir)
+        const capacity: usize = 4096
+        var chosen: [*]usize = undefined
+        var name: [*]u8 = undefined
+        unsafe {
+            chosen = @ptrCast([*]usize, allocator.alloc((symbol_count + 1) * @sizeOf(usize), @alignOf(usize)).?)
+            name = allocator.alloc(capacity, 1).?
+        }
+        var count: usize = 0
+        var symbol: usize = 0
+        while symbol < symbol_count {
+            const size = codegen_module.Codegen.frameSize(codegen, symbol)
+            var wanted = false
+            if size != 0 && options.reportNameCount == 0 { wanted = size > lir.FRAME_PROBE_LIMIT }
+            if size != 0 && options.reportNameCount != 0 {
+                const length = symbol_table.functionName(loader, ir, symbol, name, capacity)
+                var at: usize = 0
+                while at < options.reportNameCount && !wanted {
+                    wanted = Self.namesFunction(name, length, options_module.Options.reportName(options, at))
+                    at += 1
+                }
+            }
+            if wanted {
+                // Insertion by size, largest first (then by symbol).
+                var place = count
+                while place > 0 && codegen_module.Codegen.frameSize(codegen, chosen[place - 1]) < size {
+                    chosen[place] = chosen[place - 1]
+                    place -= 1
+                }
+                chosen[place] = symbol
+                count += 1
+            }
+            symbol += 1
+        }
+        const out = io.stdout()
+        var probedCount: usize = 0
+        var index: usize = 0
+        while index < count {
+            const size = codegen_module.Codegen.frameSize(codegen, chosen[index])
+            var digits: usize = 1
+            var rest = size / 10
+            while rest > 0 {
+                digits += 1
+                rest = rest / 10
+            }
+            while digits < 9 {
+                const space = io.writeAll(out, " ")
+                digits += 1
+            }
+            const number = io.writeUnsigned(out, size)
+            const gap = io.writeAll(out, "  ")
+            var length = symbol_table.functionName(loader, ir, chosen[index], name, capacity)
+            if length == 0 {
+                const raw = lir.getSymbol(ir, chosen[index])
+                const plain = io.writeAllBytes(out, raw.pointer, raw.length)
+            } else {
+                const named = io.writeAllBytes(out, name, length)
+            }
+            if codegen_module.Codegen.frameProbed(codegen, chosen[index]) {
+                const mark = io.writeAll(out, "  probed on entry")
+                probedCount += 1
+            }
+            const ended = io.writeAll(out, "\n")
+            index += 1
+        }
+        const total = io.writeUnsigned(out, count)
+        if options.reportNameCount == 0 {
+            const what = io.writeAll(out, if count == 1 { " function with a frame above " } else { " functions with a frame above " })
+            const limit = io.writeUnsigned(out, lir.FRAME_PROBE_LIMIT)
+            const bytes = io.writeAll(out, " bytes")
+        } else {
+            const what = io.writeAll(out, if count == 1 { " function named" } else { " functions named" })
+        }
+        if ir.*.switchesArenas {
+            const separator = io.writeAll(out, "; ")
+            const probed = io.writeUnsigned(out, probedCount)
+            const said = io.writeAll(out, " of them probed on entry: the program switches arenas\n")
+        } else {
+            const none = io.writeAll(out, "; not probed: no @arenaSwitch is left in the program\n")
+        }
+    }
+
+    // Whether `wanted` names the function called `name` (path:line:name):
+    // the whole, or what follows its last ':' or '.'.
+    fn namesFunction(name: [*]u8, length: usize, wanted: process.String) -> bool {
+        if length == 0 || wanted.length == 0 || wanted.length > length { return false }
+        var at: usize = 0
+        var whole = wanted.length == length
+        while whole && at < length {
+            if name[at] != wanted.pointer[at] { whole = false }
+            at += 1
+        }
+        if whole { return true }
+        if wanted.length == length { return false }
+        const start = length - wanted.length
+        const before = name[start - 1]
+        if before != 58 && before != 46 { return false }
+        at = 0
+        while at < wanted.length {
+            if name[start + at] != wanted.pointer[at] { return false }
+            at += 1
+        }
+        return true
     }
 
     // A program that calls C functions is loaded by the system dynamic

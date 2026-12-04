@@ -39,10 +39,12 @@ capable"; older tables: every one under a hypervisor, none on a machine
 itself, where "off" means unusable). /system/settings/processors (a
 number) lets fewer run, and so does a machine with little memory for its
 processors: what the others take of the frames' memory (their trap
-stacks, their arenas past the region, their entries of the process
-table) is half of what is free at most, the rest is the programs' (128
-processors on 144 MiB: 57 run, "smp: memory for 56 more processors
-only"). What each one
+stacks, their arenas past the region, their entries of the process and
+thread tables) is half of what is free at most, the rest is the
+programs' (128 processors on 144 MiB: 54 run, "smp: memory for 53 more
+processors only"; 57 before the thread table, step 4 of
+docs/internals/threads/SMART-THREADS.md, which budgets 15 thread slots
+a further processor). What each one
 needs is made at boot for the processors found (kernel/smp.mlx): a trap
 stack of 64 pages with a page above it for its block (layout.PerCpu:
 trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
@@ -71,7 +73,8 @@ processors on 144 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
 (Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
 most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
-for). An idle
+for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
+for each further processor). An idle
 processor, which stays in the kernel, releases each round of its loop's
 arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
 the count from system_info (std.os.processorCount; `nproc`, and `nproc
@@ -293,31 +296,35 @@ the kernel lock was held and how many times, by what the hold was for
 (the entry that took the kernel: a system call, a program's fault, an
 interrupt; the idle loop; the start), an entry inside a hold (a page the
 kernel writes for a call, an interrupt in a driver's wait) counted as
-the hold's and apart; the scheduler's passes over the process table, of
-each kind, and the entries they looked at, those of the lookups a pass
-makes for a blocked process (`canGo`'s `find`, `child`, `changed`,
-`hasChild`, `groupLives`) counted as the pass's; the other processors' time
+the hold's and apart; the scheduler's passes over the threads (their
+briefs, projects/brix/kernel/thread.mlx), of each kind, and the entries
+they looked at, those of the lookups of the process table a pass makes
+for a blocked thread (`canGo`'s `find`, `child`, `changed`, `hasChild`,
+`groupLives`) counted as the pass's; the other processors' time
 slices that ended taking the kernel, and those that ended without it. A
 program that asks for 273 words or fewer (the record and that room: all
 one asked for before there were counters) is answered as before them,
 17 and the processors' times, so that it takes no counter for a time.
 `sysinfo` prints them a line each, here on two processors after
-`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l`:
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l` (the
+passes look at about 15 briefs a scan and 5 a nearestDeadline, up to
+the threads' `top`, where they looked at the process table's 18
+entries each before the thread table):
 
-    user mode: 11496163338 cycles (5.484 s)
-    kernel held by system calls: 12909692650 cycles, 299826 times
-    kernel held by faults: 109408156 cycles, 526 times
-    kernel held by interrupts: 238665580 cycles, 2007 times
-    kernel held by the idle loop: 128716004 cycles, 1221 times
-    kernel held by the start: 321804546 cycles, 2 times
-    kernel entries inside a hold: 7
-    pass scan: 2395 times, 42625 entries
-    pass runnableBeyond: 1483 times, 18622 entries
-    pass nearestDeadline: 2395 times, 43110 entries
-    pass anyToTell: 1222 times, 21996 entries
-    pass noteQuiet: 301858 times, 5433247 entries
-    slice ends taking the kernel: 6
-    slice ends without the kernel: 885
+    user mode: 9970757780 cycles (4.729 s)
+    kernel held by system calls: 12092619224 cycles, 397271 times
+    kernel held by faults: 70280246 cycles, 563 times
+    kernel held by interrupts: 185626884 cycles, 2129 times
+    kernel held by the idle loop: 173558186 cycles, 1305 times
+    kernel held by the start: 268624584 cycles, 2 times
+    kernel entries inside a hold: 13
+    pass scan: 3047 times, 47153 entries
+    pass runnableBeyond: 2426 times, 21856 entries
+    pass nearestDeadline: 3047 times, 14933 entries
+    pass anyToTell: 1306 times, 6450 entries
+    pass noteQuiet: 399075 times, 6371689 entries
+    slice ends taking the kernel: 4
+    slice ends without the kernel: 183
 
 tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
 workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
@@ -330,18 +337,27 @@ figures, and any change of the kernel moves that, so a check is five
 runs at five phases (the workload started after 0 to 4 x 1013 lines of
 `seq`), and their median is held against the median
 tools/brix_passes.expected recorded (`--record`, with the QEMU it was
-recorded under), 1% above: the entries a pass of each kind reads, the
+recorded under), 1% above, or against an earlier record's bound where
+that is lower: a record lowers a bound and never raises it, so every
+step is held against the numbers of the first (SMART-THREADS.md 4.0).
+What is bounded: the entries a pass of each kind reads, the
 cycles of a hold for a system call, a fault, an interrupt and an idle
 take, the slice ends that take the kernel, and the user cycles of one
-`floats` (950274668 at one processor, 42 more at one phase, 0.2% both
-ways). Each pass and lookup reads the process table at one place, in
-its loop, and counts the rounds its loop ran; the script holds that
-with the code graph (`mlx-codemap refs` of the table) before it runs.
-At four processors, while a processor idles, every kernel entry ends
-with two passes over the table (`runnableBeyond`, to give the idle one
-work, and `noteQuiet`): they are most of a call's hold there (a
-`clock_read` call held the kernel 7,691 cycles against 2,168 at one
-processor, and 1,959 without those two passes), so the holds of a
+`floats` (950273646 at one processor, 0.2% both ways). Each pass reads
+the threads' briefs, and each lookup the process table, at one place,
+in its loop, and counts the rounds its loop ran; a pass opens a
+thread's process, record and Linux view only for the thread of its
+round; the script holds that with the code graph (`mlx-codemap refs` of
+the tables) before it runs. At four processors, while a processor
+idles, every kernel entry ends with two passes over the threads
+(`runnableBeyond`, to give the idle one work, and `noteQuiet`): they
+were most of a call's hold there while they went over the process table
+(a `clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes; the workload's system
+calls held it 12,749 cycles on average then, and 12,288 since the
+passes read the briefs, 12,311 in the record of 7d3f688a8 and
+12,281 in that of c8e34c1d3), so the
+holds of a
 system call and a fault, the entries of those two passes and their
 passes a kernel entry are held there too. QEMU also runs the four on
 one thread and one instruction clock, so a processor's hold or user
@@ -2598,8 +2614,23 @@ The pieces:
     envp, auxv), break, anonymous mappings and stack as `Region`s of
     pages made on first touch (page faults, or the kernel preparing a
     range it is handed), its `Descriptors`, its pid, parent and group,
-    what it waits for, and its registers while it does not run.
-  - scheduler.mlx: `Scheduler`, the table of processes: fork (the
+    its state (`ProcessState`: alive, stopped, a zombie), its threads
+    (one for now: `mainThread`, `eventThread`).
+  - thread.mlx: `Thread`, what a program does: what it waits for, its
+    registers, SSE registers and FS base while it does not run, the
+    processor it ran on last, its processor time and user cycles; its
+    `Brief` (16 bytes: whether it is ready, runs, waits or is stopped,
+    the kind and deadline of its wait, its process), all the scheduler's
+    passes read of it; `Threads`, the table of both (256 slots and 15 a
+    further processor, a process at most max(256, 2 x processors + 64)
+    and half the table, as many slots kept for first threads as the
+    process table has entries; a process's first thread in its
+    process's slot when that is free, else the lowest free slot, as any
+    other thread; ids (slot + 1) | generation << 12; a brief marks a
+    process's first thread, so a thread let go gives back what it
+    counted; docs/internals/threads/SMART-THREADS.md step 4).
+  - scheduler.mlx: `Scheduler`, the table of processes and the thread
+    table beside it, made once in contiguous frames: fork (the
     pages shared copy-on-write, `Space.clone`), the end of a process (a zombie
     until its parent's wait4; SIGCHLD to it), signals sent (kill, Ctrl-C,
     Ctrl-\\ and Ctrl-Z to the terminal's foreground group: pending until
@@ -2631,9 +2662,12 @@ The pieces:
     (`Clock`: the TSC, its rate measured against the `Pit`, the `Cmos`
     clock), uname, getrandom, signals. A call it lacks is said once on the console (`[brixOS: system call N
     not there]`) and gets ENOSYS.
-  - signals.mlx: `Signals`, a process's actions (rt_sigaction), mask
-    (rt_sigprocmask, rt_sigsuspend), pending signals with their senders,
-    alternate stack (sigaltstack). Delivered on the way back to user
+  - signals.mlx: `Signals`, a process's actions (rt_sigaction) and who
+    sent each pending signal; threads.mlx: `LinuxThread`, a thread's
+    view (its mask: rt_sigprocmask, rt_sigsuspend; the signals pending
+    for it, a signal sent to the process waiting for the thread that
+    takes its events; its alternate stack: sigaltstack), indexed by the
+    thread's slot. Delivered on the way back to user
     mode: the default action (ignore, stop, or end the process; the shell
     is ended only by its faults and never stops), or the handler on a frame as Linux builds
     it (rt_sigframe: the return to the restorer, the ucontext with the
@@ -3040,10 +3074,10 @@ quit KILL. Its figures are the kernel's own, natively: process_list (call
 57: a 64-byte record a process, its pid, parent, user, state, processor
 time and resident memory, its program's name) and process_open (call 58:
 a handle to a process of the caller's user, or any for user 0), to which
-event_send ends it. The scheduler counts each process's processor time as
-it switches (Scheduler.charge); the memory is its space's present pages
-that are not a device's. On Linux the same app reads /proc
-(processes.mlx; processes.brixos.mlx is the native path).
+event_send ends it. The scheduler counts each process's processor time
+(its thread's) as it switches (Scheduler.charge); the memory is its
+space's present pages that are not a device's. On Linux the same app
+reads /proc (processes.mlx; processes.brixos.mlx is the native path).
 **Comet.app** (projects/desktop/comet) is the text editor, on MLX
 Observatory's editor model (projects/desktop/shared/editor.mlx, now
 shared: initSized gives an app with several documents smaller buffers):
@@ -3144,7 +3178,7 @@ starts umbra again) and finds neither password in a log.
    slice's end without the kernel's lock, one wake-up for each runnable
    process: the checks see the results, the waits and the shares, not
    the savings; that needs counts of them in system_info). The way out
-   of the kernel looks through the process table twice where a
+   of the kernel looks through the threads' briefs twice where a
    processor idles and the hint says nothing waits (kickIdle's pass and
    the hint's): one pass would do.
 5. Events and the processes' making: a process branched off (or forked)

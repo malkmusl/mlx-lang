@@ -432,6 +432,29 @@ tests/14_unsafe_ptr_builtin.mlx:3:17: error: MLX-E7004: `@ptrFromInt` outside un
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
 are not needed in the first place.
 
+## `MLX-E9001` (`UnsupportedInstructionLowering`): `@arenaSwitch` on aarch64
+
+`@arenaSwitch(base, end)` moves the calling thread to another arena
+(`spec/00-language/atomics-tls.xml`, `<Arenas>`). On x86_64 the arena is
+the pair r14 and r15, and the switch sets them. On aarch64 every thread
+still allocates from the one global arena (`__mlx_arena_alloc` and
+`__mlx_arena_base`), so there is nothing to switch to. The compiler
+refuses the builtin at its place, the first one left once unreachable
+code is removed, until step L11 of
+`docs/internals/threads/SMART-THREADS.md` gives each thread an arena
+there. A function that is never called may contain one, and so may
+code after a return (`tests/threads/arena_switch_aarch64_dead.mlx`
+builds for aarch64).
+`@arena`, `@pause` and `@cycles` have lowerings on both targets.
+`tests/threads/arena_switch_aarch64.mlx`, built with
+`--target=aarch64-linux` (`tests/run_threads.sh`):
+
+```text
+tests/threads/arena_switch_aarch64.mlx:9:6: error: MLX-E9001: @arenaSwitch has no lowering on aarch64: every thread there allocates from the one global arena
+```
+
+Built for x86_64, the same file compiles and exits 13.
+
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 
 The guide's table cites `tests/09_type_errors.mlx` for `MLX-E4001`, but a

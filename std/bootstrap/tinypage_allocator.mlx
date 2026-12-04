@@ -18,7 +18,10 @@
 // A page left empty keeps its memory while few are (a block freed and taken
 // again costs no system call); past KEEP_EMPTY of them, an emptied page's
 // memory goes back to the kernel (MADV_DONTNEED) and comes back zeroed when
-// the page is used again.
+// the page is used again. In a process that has started a thread
+// (noteThreadStarted) up to KEEP_THREADED are kept: there a page given
+// back is a flush in every processor that runs the process, under the
+// tiny pages' lock.
 const pages = @import("./os/pages.mlx")
 const mem = @import("./mem.mlx")
 
@@ -35,7 +38,7 @@ const ALL: usize = 18446744073709551615
 // The region: a header page, the tables, then the pages.
 //   header words: magic, lock, frontier (pages handed out), committed
 //   (pages writable), empty pages kept, the page used last, live blocks,
-//   live bytes (in tiny pages)
+//   live bytes (in tiny pages), threads the process has started
 //   used, starts: a word per page; largest: the longest free run of each
 //   page; kept: per page 1 when it is an empty page kept, 2 when its memory
 //   went back; groups: the longest free run of each 64 pages.
@@ -51,6 +54,7 @@ pub const DATA: usize = BASE + TABLES
 pub const END: usize = DATA + PAGES * PAGE
 const COMMIT_STEP: usize = 256
 const KEEP_EMPTY: usize = 64
+const KEEP_THREADED: usize = 4096
 
 // The rest of the header page, from SHARED_AT on, is for other state of
 // std shared by every image of the process the same way (std.heap keeps
@@ -66,12 +70,15 @@ const EMPTY_KEPT: usize = 4
 const LAST: usize = 5
 const BLOCKS: usize = 6
 const BYTES: usize = 7
+const THREADS: usize = 8
 
 // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE
 const EEXIST: isize = -17
 
 // This image's view of the region: 0 not looked for yet, 1 there, 2 not
-// to be had.
+// to be had, 3 being looked for (by the thread whose compare-exchange
+// took it from 0; the others wait for 1 or 2). Read with a plain load
+// where it is 1 (an aligned load is an acquire load on x86_64).
 var region: usize = 0
 
 fn words(address: usize) -> [*]usize {
@@ -85,28 +92,38 @@ fn bytes(address: usize) -> [*]u8 {
 fn header() -> [*]usize { return words(BASE) }
 
 // Maps the region, or finds it mapped by another image of the process.
+// One thread of the image looks; another that comes meanwhile waits for
+// its answer.
 fn attach() -> bool {
     if region == 1 { return true }
     if region == 2 { return false }
+    const claimed = @cmpxchgStrong(usize, &region, 0, 3, acquire, acquire)
+    if !claimed.0 {
+        while @atomicLoad(usize, &region, acquire) == 3 { pages.yield() }
+        return @atomicLoad(usize, &region, acquire) == 1
+    }
+    const found = look()
+    @atomicStore(usize, &region, if found { 1 } else { 2 }, release)
+    return found
+}
+
+fn look() -> bool {
     const tables = pages.mapAt(BASE, TABLES, true)
     if tables == @bitCast(isize, BASE) {
         const data = pages.mapAt(DATA, PAGES * PAGE, false)
         if data != @bitCast(isize, DATA) {
             if data >= 0 { pages.unmap(@bitCast(usize, data), PAGES * PAGE) }
             pages.unmap(BASE, TABLES)
-            region = 2
             return false
         }
         var magic: *usize = undefined
         unsafe { magic = @ptrFromInt(*usize, BASE) }
         @atomicStore(usize, magic, MAGIC, release)
-        region = 1
         return true
     }
     if tables >= 0 {
         // The kernel took the address as a hint only: not the region.
         pages.unmap(@bitCast(usize, tables), TABLES)
-        region = 2
         return false
     }
     if tables == EEXIST {
@@ -115,15 +132,11 @@ fn attach() -> bool {
         unsafe { magic = @ptrFromInt(*usize, BASE) }
         var tries: usize = 0
         while tries < 100000 {
-            if @atomicLoad(usize, magic, acquire) == MAGIC {
-                region = 1
-                return true
-            }
+            if @atomicLoad(usize, magic, acquire) == MAGIC { return true }
             pages.yield()
             tries += 1
         }
     }
-    region = 2
     return false
 }
 
@@ -325,7 +338,7 @@ pub fn free(address: usize) -> bool {
     head[BLOCKS] -= 1
     head[BYTES] -= count * TINY
     if used()[page] == 0 {
-        if head[EMPTY_KEPT] < KEEP_EMPTY {
+        if head[EMPTY_KEPT] < KEEP_EMPTY || (head[THREADS] != 0 && head[EMPTY_KEPT] < KEEP_THREADED) {
             kept()[page] = 1
             head[EMPTY_KEPT] += 1
         } else {
@@ -337,6 +350,15 @@ pub fn free(address: usize) -> bool {
     refreshGroup(page / GROUP)
     release()
     return true
+}
+
+// Tells the tiny pages that the process has started a thread (std.heap's
+// noteThreadStarted): from then on up to KEEP_THREADED empty pages are
+// kept before one is given back. The count is the region's, so every
+// image of the process sees it.
+pub fn noteThreadStarted() -> void {
+    if !attach() { return }
+    _ = @atomicRmw(usize, &header()[THREADS], add, 1, monotonic)
 }
 
 // What a block of `length` bytes at `address` takes: tiny pages in the

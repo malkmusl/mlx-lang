@@ -272,6 +272,59 @@ and wakes it as a shared futex (so the waiter is a shared one too, as
 `tests/298_spawn_thread_runtime.mlx` does with `std.linux.thread.futexWait`).
 These are what mlxlibc builds `pthread_create` and `__errno_location` on.
 
+### The arena builtins
+
+`atomics-tls.xml`'s `<Arenas>` gives a thread its own arena, the first
+step of Smart Threads (C0, `docs/internals/threads/SMART-THREADS.md`).
+An arena is a pair of words. The base is the address of its fill word,
+and the fill word holds the address the next allocation starts at. The
+end is where the arena stops.
+
+```mlx
+const before = @arena()                            // (base, end)
+unsafe { @ptrFromInt(*usize, base).* = base + 8 }  // another arena's fill word
+@arenaSwitch(base, base + size)                    // allocations come from there now
+const cell = allocate()
+@arenaSwitch(before.0, before.1)                   // and from the first one again
+```
+
+- `@arena() -> (usize, usize)`: the base and the end. On x86_64 they are
+  r14 and r15. On aarch64 they are the one global arena's
+  (`__mlx_arena_base`, mapped on first use: the base plus 1,073,741,832).
+- `@arenaSwitch(base, end)`: the calling thread allocates from the other
+  arena from here on (x86_64: r14 and r15 are set). `base` and `end` are
+  `usize` (a literal must fit one: `-1` is refused with `MLX-E4001`). It
+  is an optimizer barrier. No load is forwarded across it, it
+  is never removed, and a function that contains it is never inlined. An
+  export saves and restores r14 and r15, so a switch inside an export, or
+  in a function it calls, ends with the call; in a program any of whose
+  modules calls `@arenaSwitch` no export is inlined. A plugin's export
+  unmaps the arena it mapped for the call, wherever it switched. On
+  aarch64 it is refused with `MLX-E9001` where one is left once
+  unreachable code is removed (functions never called, code after a
+  return), until each thread there has an arena (step L11).
+- `@pause()`: the spin-wait hint, `pause` on x86_64 and `yield` on
+  aarch64.
+- `@cycles() -> u64`: the cycle counter. On x86_64 it is `rdtsc` with
+  its halves joined, and on aarch64 `mrs cntvct_el0`. It orders nothing.
+
+A program with an `@arenaSwitch` left after unreachable code is removed
+(functions never called, code after a return) gets the **frame probe**. A thread's stack has an unmapped hole
+below it, so every frame above 32 KiB is reserved a page at a time from
+the top down, each page touched as `rsp` reaches it. The whole pages are
+a loop on `r11` of four instructions a page: `sub rsp, 4096`,
+`or qword [rsp], 0`, `cmp rsp, r11` and `jne`. The rest of the frame is
+one more `sub` and touch. An overflowing stack then faults in the hole, at the
+frame's first page past the stack, and never in the memory beyond it. A
+plugin export's stack arena (`--plugin --stack-arena`) above 32 KiB is
+entered the same way.
+`mlx4 --report=frames [NAME...]` (x86_64) lists the frames above 32 KiB,
+or the named functions' frames, as size and `path:line:name` (a plugin
+export's frame with its stack arena), each followed by `probed on entry`
+when it is, and how many are. The names come before the file. A program without `@arenaSwitch` is
+built byte for byte as before. `tests/run_threads.sh` runs the fixtures
+in `tests/threads/`.
+
 ### What `atomics-tls.xml` fixes for `threadlocal`
 
 ```xml
@@ -349,8 +402,10 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
+| `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
+| `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |
 
-Of the three rows, `threadlocal` is the one still closed off: per
+Of these rows, `threadlocal` is the one still closed off: per
 `SPEC_CONFLICTS.md`'s framing, the compiler "cannot emit a private TLS ABI
 until that contract is normative." Shared mutable state across threads goes
 through the atomics (and the locks built on them) meanwhile.

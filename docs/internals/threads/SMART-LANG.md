@@ -318,7 +318,7 @@ program's status with today's `mlx4`).
 | A bare `{` cannot start an expression or an argument (E2001), so a block as a call argument is free syntax. | `lang3/p_bareblock`, `p_bareblock2` |
 | A literal wrapped in `unsafe { }` (the expression form) and a field store in an `unsafe` block give a byte-identical `.text` at `-O0` and `-O2`. | `lang3/p_lit_a`, `p_lit_b` |
 | Explicit `deinit` calls on the non-copyable std containers: about 55 on locals (44 of them in a `defer`) and about 58 on fields, in 37 files. `var t: turns.Turns = undefined` is declared 59 times (23 Nebula, 10 desktop, 8 std, 5 mlxlibc, 13 elsewhere). | a script over the sources; grep |
-| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. | `objdump -d`, `sub $imm,%rsp` |
+| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. Those were binaries of an older compiler. Step 3's `--report=frames` gives `nebula` 15, two above 64 KiB (the largest 119,200), and `mlx4` 10 (the largest 94,272) (SMART-THREADS step 3, As built). | `objdump -d`, `sub $imm,%rsp` |
 | std has 121 typed module constants of slice or pointer type and 67 untyped string constants; about 3,900 lines in 250 files of std write `[*]`. | grep |
 
 ---
@@ -2174,7 +2174,9 @@ a global and a helper call with an LDXR/STXR loop.
   hole below it, not terabytes of nothing as the start stack has, and a
   frame is entered with a bare `sub rsp`. A frame is its slots, and
   they are not small: `mlx4` has five frames above 32 KiB, Nebula
-  thirty, four of those above 64 KiB, the largest 148,816 bytes (§1.4;
+  thirty, four of those above 64 KiB, the largest 148,816 bytes (§1.4,
+  an older compiler's binary; as built, SMART-THREADS step 3: Nebula 15,
+  the largest 119,200;
   round 2 expected none). IF 9.1 splits the work: std makes the hole
   64 KiB, and the compiler touches every page of a frame above 32 KiB
   on entry, top down, in programs that contain an `@arenaSwitch` only
@@ -2341,20 +2343,23 @@ the probe's code) are checked on both targets from the start.
 
 **C0: the builtins** (`@arena`, `@arenaSwitch`, `@pause`, `@cycles`; IF
 3). Two LIR opcodes (`pause`, `cycles`) and the arena pair; no rule.
-`@arenaSwitch` is E9001 on aarch64, is an optimizer barrier, and is
-never removed as redundant (§7.2). And the frame probe of IF 9.1: in a
+`@arenaSwitch` is E9001 on aarch64 (as built: where a function that
+survives holds one, SMART-THREADS step 3), is an optimizer barrier, and
+is never removed as redundant (§7.2). And the frame probe of IF 9.1: in a
 program that contains an `@arenaSwitch`, a function whose frame is
 above 32 KiB touches each of its pages on entry, top down.
 `mlx4 --report=frames [NAME...]` lists frame sizes: of the functions
 named, or of every function above 32 KiB. Such frames exist (§1.4): in
-Nebula thirty functions get the probe, up to 37 page touches a call.
+Nebula thirty functions get the probe, up to 37 page touches a call (an
+older compiler's binary; as built 15, up to 30 touches: SMART-THREADS
+step 3).
 
 | Kind | Fixture | Expected |
 |---|---|---|
 | runs | `threads/arena_switch_runtime.mlx`: map a second arena, switch, allocate, switch back; the first arena's fill is unchanged | exits 13 |
 | runs | `threads/cycles_pause_runtime.mlx`: `@cycles()` grows across `@pause()` | exits 13 |
 | runs (Linux; brixOS with S1) | `threads/stack_hole_runtime.mlx`: a thread on a stack with a 64 KiB hole below recurses until it faults; the mapping below the hole is unchanged (the fault's report names the thread). A second case enters one function with a 160 KiB frame at the stack's last page | the crash report, not a silent write |
-| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes |
+| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes. As built (SMART-THREADS step 3): 15, the largest 119,200; the 30 were a binary of an older compiler |
 | identity | programs that use none of them | byte-identical |
 
 **L0: ownership conformance** (§4.2).
@@ -2585,7 +2590,8 @@ trap inside a task names `path:line:task` and the worker.
   audited type.
 - The filter bodies' lookup tables move to `Lazy` or comptime (L7); the
   tile pool stays the calling thread's, and R5 reports a body that
-  reaches it. Nebula's 30 frames above 32 KiB get the probe (C0).
+  reaches it. Nebula's frames above 32 KiB (15 as built, SMART-THREADS
+  step 3; 30 in an older compiler's binary) get the probe (C0).
 
 Tests: Nebula's `projects/nebula/test.sh` with filters compared pixel
 for pixel against a serial run, and a scaling benchmark at
@@ -2795,7 +2801,7 @@ Probe names are in `critic2/` unless they start with `lang3/`.
 | per `threadlocal` access | one instruction, `[r15 + offset]` | — |
 | per task, debug | the poison loop: a byte store per byte the task allocated | — |
 | per guard binding | two marker instructions in the LIR, no code | none |
-| per call of a function whose frame is above 32 KiB, in programs with an `@arenaSwitch` | a touch a page of the frame on entry. Such frames exist: 5 in `mlx4`, 7 in `mlx-codemap`, 30 in Nebula, the largest 148,816 bytes: 37 touches a call of that function (§1.4). Above 64 KiB the probe is the only guard | none (no `@arenaSwitch`, no probe) |
+| per call of a function whose frame is above 32 KiB, in programs with an `@arenaSwitch` | a touch a page of the frame on entry. Such frames exist: 5 in `mlx4`, 7 in `mlx-codemap`, 30 in Nebula, the largest 148,816 bytes: 37 touches a call of that function (§1.4, binaries of an older compiler; as built, SMART-THREADS step 3: 10 in `mlx4`, 15 in Nebula, the largest 119,200 bytes, 30 touches; `mlx-codemap` not counted again). Above 64 KiB the probe is the only guard | none (no `@arenaSwitch`, no probe) |
 | per by-value read of a member of a tagged union that holds an address | a compare of the tag and a branch to a trap (§4.7) | none: the marker emits nothing |
 | compile time | `thread_check` runs only for programs that use a class-qualified type or a block literal, and its reach and write-set parts only in the safe-thread regime. Its passes have the shape of `escape.mlx`'s solve (one walk of the LIR, callees first), which runs for every whole program today inside an `optimize` phase of 110 ms out of 318 ms for `mlx-codemap` (1,981 functions, 186,840 LIR instructions, §1.3). Expected: well under that phase for a program of that size; measured with `mlx-profile` on a program with tasks before L6 lands. The raw-wrapper report is not part of a build | none: not run for WebKit, the desktop, or `mlx4` itself |
 | L0's analysis | a state per non-copyable binding and program point in sema, a loop body walked twice when its back-edge states differ. Non-copyable bindings are common (`std.ArrayList`), so this is paid by most programs; it is a walk of the AST sema already makes. To be measured on `mlx4` itself when L0 lands | the same |

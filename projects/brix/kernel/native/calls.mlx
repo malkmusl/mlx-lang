@@ -9,6 +9,8 @@ const clock = @import("../clock.mlx")
 const scheduler = @import("../scheduler.mlx")
 const Frame = @import("../frame.mlx").Frame
 const Process = @import("../process.mlx").Process
+const Thread = @import("../thread.mlx").Thread
+const linux_threads = @import("../linux/threads.mlx")
 const Bytes = @import("../bytes.mlx").Bytes
 const objects = @import("./objects.mlx")
 const events = @import("../events.mlx")
@@ -140,20 +142,20 @@ pub const Native = struct {
     // The wait this call made before ended by its deadline.
     timedOut: bool
 
-    // The call in `frame` for `p`: its result in rax, unless the process
-    // waits or ended (the outcome says).
-    pub fn handle(self: *Self, frame: *Frame, p: *Process) -> Outcome {
+    // The call in `frame` for `p` (its thread `t`): its result in rax,
+    // unless the process waits or ended (the outcome says).
+    pub fn handle(self: *Self, frame: *Frame, p: *Process, t: *Thread) -> Outcome {
         self.*.outcome = Outcome.{ .kind = OutcomeKind.done, .waiting = wait.Wait.none(), .status = 0 }
-        self.*.timedOut = p.*.timedOut
-        p.*.timedOut = false
+        self.*.timedOut = t.*.timedOut
+        t.*.timedOut = false
         vfs.fileSystem().setActor(p.*.user, p.*.group_id)
-        const result = self.dispatch(frame, p, frame.*.rax - NATIVE_BASE)
+        const result = self.dispatch(frame, p, t, frame.*.rax - NATIVE_BASE)
         // A Status goes out as its code, negated.
         if self.*.outcome.kind == OutcomeKind.done { frame.*.rax = @bitCast(usize, if Status.isStatus(result) { -Status.code(result) } else { result }) }
         return self.*.outcome
     }
 
-    fn dispatch(self: *Self, frame: *Frame, p: *Process, number: usize) -> isize {
+    fn dispatch(self: *Self, frame: *Frame, p: *Process, t: *Thread, number: usize) -> isize {
         const a1 = frame.*.rdi
         const a2 = frame.*.rsi
         const a3 = frame.*.rdx
@@ -188,7 +190,7 @@ pub const Native = struct {
             if p.*.files.get(fd) == null { return Status.invalid_handle }
             return @bitCast(isize, objects.handleOf(p, fd))
         }
-        if number == Call.WAIT { return self.waitFor(p, a1, a2, a3) }
+        if number == Call.WAIT { return self.waitFor(p, t, a1, a2, a3) }
         if number == Call.READ || number == Call.WRITE { return self.transfer(p, a1, a2, a3, a4, number == Call.WRITE) }
         if number == Call.PROCESS_EXIT {
             self.*.outcome.kind = OutcomeKind.exited
@@ -227,7 +229,7 @@ pub const Native = struct {
         if number == Call.SESSION_FRONT { return processes.sessionFront(p, a1, a2) }
         if number == Call.PROCESS_SPAWN { return processes.spawn(p, a1, a2, a3, a4) }
         if number == Call.PROCESS_BRANCH { return processes.branch(p, frame) }
-        if number == Call.PROCESS_REPLACE { return self.replace(p, frame, a1, a2) }
+        if number == Call.PROCESS_REPLACE { return self.replace(p, t, frame, a1, a2) }
         if number == Call.PROCESS_CHANGE { return processes.change(p, a1, a2) }
         if number == Call.PROCESS_START { return processes.start(p, a1, a2) }
         if number == Call.SESSION_PAIR { return processes.sessionPair(p, a1) }
@@ -263,7 +265,7 @@ pub const Native = struct {
         // thread_pointer_set: the processor's FS base for the program
         // (its thread-local storage), as it runs from now on.
         if number == Call.THREAD_POINTER_SET {
-            p.*.fsBase = a1
+            t.*.fsBase = a1
             cpu.Msr.write(cpu.Msr.FS_BASE, a1)
             return 0
         }
@@ -290,7 +292,7 @@ pub const Native = struct {
             return 0
         }
         if number == Call.UPCALL_RETURN {
-            if !p.*.events.inUpcall { return Status.invalid }
+            if !p.*.events.inUpcall() { return Status.invalid }
             if !p.prepare(a1, events.Events.CONTEXT_SIZE) { return Status.bad_address }
             p.*.events.leave(frame, a1)
             self.*.outcome.kind = OutcomeKind.replaced
@@ -307,7 +309,7 @@ pub const Native = struct {
     // process_replace: the program `program` runs in the process instead
     // (its handles stay; its events are its own again only once it
     // claims).
-    fn replace(self: *Self, p: *Process, frame: *Frame, program: usize, start: usize) -> isize {
+    fn replace(self: *Self, p: *Process, t: *Thread, frame: *Frame, program: usize, start: usize) -> isize {
         const node = processes.programOf(p, program)
         if node < 0 { return node }
         var arguments: process.Strings = undefined
@@ -330,9 +332,9 @@ pub const Native = struct {
         // What is marked close-on-exec goes (the Linux layer's mark, and
         // every process and group handle).
         p.*.files.closeOnExec()
-        p.*.fsBase = 0
+        t.*.fsBase = 0
         cpu.Msr.write(cpu.Msr.FS_BASE, 0)
-        p.*.signals.exec()
+        p.*.signals.exec(linux_threads.of(t))
         p.*.events.replace()
         frame.startAt(p.*.entry, p.*.stack)
         self.*.outcome.kind = OutcomeKind.replaced
@@ -349,7 +351,7 @@ pub const Native = struct {
         // the program.)
         var at: usize = 0
         while taken < count && at < p.*.events.count {
-            if p.*.events.inUpcall && !p.*.events.forUpcall(p.*.events.queue[at].kind) {
+            if p.*.events.inUpcall() && !p.*.events.forUpcall(p.*.events.queue[at].kind) {
                 at += 1
                 continue
             }
@@ -378,7 +380,7 @@ pub const Native = struct {
 
     // wait: the items' states written; the count of those ready, or
     // timed_out; else the process waits (it makes the call again).
-    fn waitFor(self: *Self, p: *Process, address: usize, count: usize, deadline: usize) -> isize {
+    fn waitFor(self: *Self, p: *Process, t: *Thread, address: usize, count: usize, deadline: usize) -> isize {
         // (No items: a sleep until the deadline, or until an upcall.)
         if count > wait.HandleWait.MAX { return Status.invalid }
         if count > 0 && !p.prepare(address, count * ITEM_SIZE) { return Status.bad_address }
@@ -398,10 +400,10 @@ pub const Native = struct {
         if deadline != FOREVER && clock.system().monotonic() >= deadline { return Status.timed_out }
         k = 0
         while k < count {
-            p.*.waitItems[k] = wait.HandleWait.{ .handle = @intCast(u32, Bytes.read32(items, k * ITEM_SIZE)), .want = @intCast(u32, Bytes.read32(items, k * ITEM_SIZE + 4)) }
+            t.*.waitItems[k] = wait.HandleWait.{ .handle = @intCast(u32, Bytes.read32(items, k * ITEM_SIZE)), .want = @intCast(u32, Bytes.read32(items, k * ITEM_SIZE + 4)) }
             k += 1
         }
-        p.*.waitCount = count
+        t.*.waitCount = count
         self.*.outcome.kind = OutcomeKind.blocked
         self.*.outcome.waiting = wait.Wait.on(wait.WaitKind.handles, 0, if deadline == FOREVER { 0 } else { deadline })
         return wait.BLOCKED
@@ -448,7 +450,7 @@ pub const Native = struct {
     fn readBehind(self: *Self, p: *Process, tty: *terminal.Terminal) -> isize {
         const table = scheduler.processes()
         if tty.*.foreground == 0 || p.*.group == tty.*.foreground || p.*.pid == scheduler.Scheduler.FIRST_PID { return 0 }
-        if !p.*.events.native && p.*.signals.refuses(events.Event.READ_BEHIND) { return Status.io_error }
+        if !p.*.events.native && p.*.signals.refuses(linux_threads.of(scheduler.processes().runningThread()), events.Event.READ_BEHIND) { return Status.io_error }
         table.sendGroup(p.*.group, events.Event.READ_BEHIND, 0)
         self.*.outcome.kind = OutcomeKind.blocked
         self.*.outcome.waiting = wait.Wait.on(wait.WaitKind.pause, 0, 0)

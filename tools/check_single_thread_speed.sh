@@ -177,7 +177,13 @@ write_expected() {
         if [[ -f "$expected" ]]; then
             awk -v m="$method" '$1 != "#" && !($1 == "commit" && $2 == m) && $1 != m' "$expected"
         fi
-        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note"
+        # (After the fields others read, as (P)'s record says it: the
+        # figures of a tree with tracked changes are not HEAD's alone.
+        # The records themselves are not what is measured: the host
+        # half's, written just before the brixOS half, and (P)'s.)
+        local changes=
+        git diff --quiet HEAD -- compiler projects std tests tools ':!tools/single_thread_speed.expected' ':!tools/brix_passes.expected' 2> /dev/null || changes=' and the changes on it'
+        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note$changes"
         cat "$measured"
     } > "$work/expected"
     mv "$work/expected" "$expected"
@@ -584,6 +590,10 @@ for half in $halves; do
     "${half}_half"
 done
 if [[ -n "$failed" ]]; then
-    echo "FAIL (S): the figures of the$failed half failed (above)"
+    if [[ $failed == " host brix" ]]; then
+        echo "FAIL (S): the figures of the host and brix halves failed (above)"
+    else
+        echo "FAIL (S): the figures of the$failed half failed (above)"
+    fi
     exit 1
 fi
