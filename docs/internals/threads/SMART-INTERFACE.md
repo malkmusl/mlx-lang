@@ -646,9 +646,9 @@ handle.
   (`Process.MMAP_BASE` to `Process.MMAP_END`, below the start stack;
   K2's `Process.roomFor`). A larger ask, and a mapping the kernel or
   Linux refuses, is `SpawnError.OutOfMemory`, with the process's
-  mappings as they were. So r15 - 8 is page-aligned in every arena std
-  makes, and a process has at most 31 arena sizes in its cache of pairs
-  (SMART-RUNTIME 3.1). Pool workers take the default (IF 9.6).
+  mappings as they were. A process has at most 31 arena sizes in its
+  cache of pairs (SMART-RUNTIME 3.1). Pool workers take the default
+  (IF 9.6).
 
   The main thread's arena is `_start`'s (1 GiB + 8, plus TLS_SIZE when
   the program declares a `threadlocal`); it has no header, and the main
