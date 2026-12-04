@@ -124,8 +124,10 @@ that a copy-on-write tile is written by one job only.
 2. **A kernel thread has no kernel stack.** brixOS makes a waiting call
    again when its thread runs, so a thread is registers and a wait
    record (about 2 KiB). The one kernel lock stays until step 27
-   (K5b), which takes the waits and wakes on words, a yield and the
-   switch they make off it; everything else stays under it.
+   (K5b), which takes the waits and wakes on words, a yield, the switch
+   they make and an idle processor's return to its halt off it;
+   starting and ending a thread, every change of a space, faults and
+   events stay under it.
 3. **One address space on several processors is the hard kernel part.**
    A change that removes or narrows a mapping reaches every processor
    that runs the process before the frame or the address is used again,
@@ -220,12 +222,14 @@ memory; phase E (step 34) the Linux adapter.
 - **The one kernel lock** serializes waits and wakes until step 27
   (K5b), and until then a flush costs a whole TLB and sends its
   interrupts one by one. Step 27 takes the waits and wakes on words, a
-  yield and the switch they make off the lock, makes a thread that
-  waits on a pipe, a socket or a channel ready where the object
-  changes, and gives a flush PCID, ranges and one interrupt; starting
-  and ending a thread, every change of a space, faults and events stay
-  under the lock. Task bodies that allocate from the plain heap
-  allocator share one lock, a stated cost (RT 8.2).
+  yield and the switch they make off the lock, makes a thread that waits
+  on a pipe, a socket or a channel ready where the object changes, and
+  gives a flush PCID, ranges and one interrupt; starting and ending a
+  thread, every change of a space, faults and events stay under the
+  lock. After it one ready queue under one spin lock serves every
+  processor until K5c, which has no date, and PCID's tags stay off until
+  a run on a real processor (6.1). Task bodies that allocate from the
+  plain heap allocator share one lock, a stated cost (RT 8.2).
 
 ### What a program without threads will notice
 
@@ -661,7 +665,7 @@ contains an `@arenaSwitch`.
 | 23 | The three checks | (I) has the modes (Ic) and (Is) and a list without WebKit's C++; (P) is by pass kind and by cause, at `-smp 1` and `4`, against committed numbers; (S) counts on brixOS under `-icount` and on the host for the small workload only (4.0) | each was defined in a way that could not see what it was used for | IF 9.9, RT 7.2, RT 8.1 |
 | 24 | K2c | brings the ready queue (one FIFO); K4b splits it by class | with every slot parked, a `scan` over the briefs still visited them all at each switch | RT 1.6 |
 | 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least the ask (the 8 is the fill word); so 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size, and a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size, and its handler's values leave a thread's arena | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only, and a task cannot have an arena of its own, since r14 names the thread's block and r15 its thread-local area | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
-| 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit` and waits with the flag `owner` stay under the big lock. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
+| 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit`, `thread_alert`, waits with the flag `owner` or `alertable` and calls with `shared` stay under the big lock; `thread_exit` for good, which replaces RT 1.6 on that point: it frees a slot and changes the space, and a pool retires a worker only after a second parked. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
 
 Everything else stands as SMART-INTERFACE.md states it.
 
@@ -3117,18 +3121,17 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). std.crash's report of a full arena on a
-task names the arena's size and, when the task's scope belongs to a
-thread whose `Options.arenaSize` is not the workers', both sizes (IF
-9.6). *Tests*, host and QEMU set: step 21's and
-25's fixtures run concurrently; `task_one_processor` (the park
-protocol from outside, at `-smp 1`), `task_join_recursion`,
-`task_cancel_nested`, `task_cancel_cleanup_io`,
-`task_parallel_arena_inline`, `task_pool_retires`, `heap_shared_cache`,
-`crash_task_arena_size` (a thread of a 64 KiB arena runs a
-`parallel_for` of one item whose body needs 100 KiB; lazy splitting
-runs it on the calling thread, which fills its arena: the report names
-both sizes).
+chunk cache of its own). std.crash's report of a full arena on a task
+names the arena's size and, when the task's scope belongs to a thread
+whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
+*Tests*, host and QEMU set: step 21's and 25's fixtures run
+concurrently; `task_one_processor` (the park protocol from outside, at
+`-smp 1`), `task_join_recursion`, `task_cancel_nested`,
+`task_cancel_cleanup_io`, `task_parallel_arena_inline`,
+`task_pool_retires`, `heap_shared_cache`, `crash_task_arena_size` (a
+thread of a 64 KiB arena runs a `parallel_for` of one item whose body
+needs 100 KiB; under the grain the body runs on the calling thread, RT
+2.7, and fills its arena: the report names both sizes).
 **The pass criterion for what tasks are for**, on the Linux host,
 where wall time is real (the build machine has 4 processors; the
 median of 9 runs with nothing else running): Nebula's 4096 x 4096
@@ -3137,29 +3140,44 @@ with 4 workers as step 24's serial run, and at most 5% slower with a
 pool of one worker**. Missed: the step stays open, and the owner
 decides whether to lower the number with the measurements in hand
 (decision 5.14). On brixOS the same run at `-smp 1/4/16` is checked
-for results, not time. *Single-threaded*: (S); the thread cache is not
-on the plain allocator's path. Large.
+for results, not time. **The lock's figures, for G4**: `counters` gets
+the `Hold` kind `WORD`, a hold taken by calls 88, 89, 91, 93 and 99
+(`brix_trap` picks the kind by the call's number at the take), and the
+QEMU set records the pool's fixtures above with `counters.holds` by kind
+at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.
+*Single-threaded*: (S); the thread cache is not on the plain
+allocator's path; of the kernel only the hold's kind changes, (P).
+Large.
 
 **Gate G4** stands before step 27. It asks for host models, as G3 does,
 of what the split lock can race on: (1) a wait's outcome decided by one
 compare-exchange against a wake, a hand-over, a deadline, an event, an
 alert and the thread's end, the waiter on another processor between its
-compare and its enqueue (RT 1.3's promise with no common lock); (2)
-`memory_move` between two buckets against a wake on each; (3) a
-processor that spins for a bucket's or the ready queue's lock with
-interrupts off while the holder waits for that processor's flush answer;
-(4) with PCID, a load made without the one lock against a change made
-under it: the processor enters the loaded set before it reads its stale
-marks, and no frame is used again while a translation of it can survive
-under a tag (the order of `probes/rt2/epoch.mlx`, with tags); (5) the
+compare and its enqueue (RT 1.3's promise with no common lock); a stop,
+a suspend and a resume, made under the big lock, against a wake made
+without it, both sides keeping the thread's mark and its place in the
+ready queue under the queue's lock; and a kept alert against the start
+of an alertable call; (2) `memory_move` between two buckets against a
+wake on each; (3) a processor that spins for a bucket's or the ready
+queue's lock with interrupts off while the holder waits for that
+processor's flush answer, and the window between a word call's walk of
+the tables and its last access of the word, in which it spins for no
+lock and answers no flush; (4) with PCID, a load made without the one
+lock against a change made under it, in the order of part (3): the
+change marks every holder of the space's tag and only then reads the
+loaded set, for every change, one whose T is empty too; the loading
+processor enters the set, then reads its marks, then loads, and answers
+no flush in between; a space's end, and a new space on the same root
+frame. No translation under a tag is used after its frame is freed (the
+order of `probes/rt2/epoch.mlx`, with tags and both sides); (5) the
 idle loop's return to its halt without the lock against a thread made
 ready meanwhile. It also asks for an adversarial review of the lock
 order (the big lock, a bucket, two buckets by address, the deadline
 heap, the ready queue) against every path that takes two, and of every
-reader of a brief, a count or a loaded set that the word path now
-writes. The owner sees the models and step 26's figures of the lock
-(`counters.holds` by kind at `-smp 16` and `64`, `heldCycles` at
-`-smp 16`); no decision is asked.
+reader of a brief, a count, a mark or a loaded set that the word path
+now writes. The owner sees the models and step 26's figures of the lock
+(`counters.holds` by kind at `-smp 16` and `64`, the word calls' kind
+`WORD` apart; `heldCycles` at `-smp 16`); no decision is asked.
 
 **27. K5b: the kernel's waits off its one lock** (RT 1.6, step 5 of its
 list; RT 1.7). Step 26's workers park and wake through `memory_wait` and
@@ -3170,90 +3188,150 @@ time. Four parts, in this order, each with its tests:
 
 *(1) Wake lists on the objects.* A pipe, a socket, and the objects a
 `wait` on handles names (a channel, a timer at its expiry, a process at
-its end) keep a list of the threads that wait for them. A waiting thread
-is linked into the list and made ready where the object changes, as a
-word wait is. The waits `pipe_read`, `pipe_write`, `socket` and
-`handles` leave step 12's polled list. These stay on it: the terminal,
+its end) keep a list of the threads that wait for them, and a process
+keeps one of its threads in a `child` wait. A waiting thread is linked
+into the list and made ready where the object changes (for a `child`
+wait, where one of the process's children ends, stops or goes on), and,
+as a thread in a word wait is (RT 1.3), where an event it can take is
+sent. The waits `pipe_read`, `pipe_write`, `socket`, `handles` and
+`child` leave step 12's polled list. These stay on it: the terminal and
+the control side of its session pair (`terminal`, `session_control`),
 the keyboard, the mouse, `poll`, and a `wait` that names a device's
 handle (the terminal, a framebuffer, a GPU fence). This part is still
 under the one lock.
 
 *(2) The word calls off the big lock.* `memory_wait`, `memory_wake`,
-`memory_move`, `thread_alert` and `thread_yield`, and the switch a wait
-or a yield makes, take the one lock no more. Step 7's 256 buckets get a
-spin lock each, and step 12's ready queue and deadline heap one each.
-`brix_trap` answers its own flush request and sends these calls to their
-path before it asks for the lock. A wait's `outcome` is a word of the
-thread record decided by one compare-exchange (a wake, a hand-over, a
-move's wake, the deadline, an event, an alert, an end); whoever wins
-takes the thread out of its bucket and makes it ready. The order: the
-big lock, a bucket (two by address), the deadline heap, the ready queue.
-Every new spin loop answers flush requests, as `take`'s does. The
-program's word is read and written after the call's last spin, through a
-walk of the tables made after it. These go the old way, under the big
-lock: a call that finds the page not present or with an incomplete flush
-item, a wait with the flag `owner`, and every call on a bucket that
-holds one (priority inheritance follows chains through other threads).
-The loaded set is changed with locked instructions (step 5's
-`processors.Mask.move` writes plainly, under the lock). These stay under
-the big lock: `thread_create`, `thread_exit` (it frees a slot and
-changes the space), every change of a space, faults, events, the passes
-and an idle processor's work (the disk, the polled list). `counters`
-gets a `Hold` kind for the word calls that went the old way.
+`memory_move` and `thread_yield`, and the switch a wait or a yield
+makes, take the one lock no more. Step 7's 256 buckets get a spin lock
+each, and step 12's ready queue and deadline heap one each. `brix_trap`
+answers its own flush request and sends these calls to their path
+before it asks for the lock. A wait's `outcome` is a word of the thread
+record decided by one compare-exchange (a wake, a hand-over, a move's
+wake, the deadline, an event, an alert, an end); whoever wins takes the
+thread out of its bucket and makes it ready. The order: the big lock, a
+bucket (two by address), the deadline heap, the ready queue. Every new
+spin loop answers flush requests, as `take`'s does. **Between its walk
+of the tables and its last access of the program's word through it, a
+call spins for no lock and answers no flush**: an answer lets a change
+complete its item and free the frame. These go the old way, under the
+big lock: a call that finds the page not present or with an incomplete
+flush item; a call that writes the word (a hand-over, or the 0 of a
+hand-over that finds no waiter) and finds the page's entry without the
+write bit, copy-on-write or a mapping the program may only read (there
+`prepare(.., true)` makes the page the process's own, or the call is
+refused); a wait with the flag `owner`, and every call on a bucket that
+holds one (priority inheritance follows chains through other threads);
+a wait with the flag `alertable`; and a call with the flag `shared`
+(from step 34: its key is read from the region record). **`thread_alert`
+stays under the big lock**: the waits it ends are alertable calls, and
+those are all there (part (1) keeps the object waits under it), while a
+kept alert stored without the lock could be missed by an alertable call
+that starts under it; an alert is a cancel's, and rare. **A stop, a
+suspend and a resume meet a wake under the ready queue's lock**: a stop
+or a suspend (under the big lock) marks the thread, or for a stop its
+process, under the queue's lock and takes the thread out of the queue
+when it is there; a wake makes the thread ready under that lock and
+queues it only when neither it nor its process is marked; a resume, or
+the process's going on, queues it under that lock. The loaded set is
+changed with locked instructions (step 5's `processors.Mask.move`
+writes plainly, under the lock). These stay under the big lock:
+`thread_create`, `thread_exit` (it frees a slot and changes the space;
+no step takes it off, 3.6 #26), every change of a space, faults,
+events, the passes and an idle processor's work (the disk, the polled
+list). From here `counters`' kind `WORD` (step 26) counts the word calls
+that went the old way.
 
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
 given to another space is loaded with a flush), and `Space.activate`
 loads CR3 with the tag and without a flush, so a processor keeps the
-translations of a space it left. The loaded set then no longer says who
-may hold them. A change marks the space's tag stale on every processor
-that holds it and is not in the set. A processor enters the set before
-it reads its marks, and it drops a stale tag's translations at that
-load. The processors a flush waits for stay those that have the space
-loaded (RT 1.7). An answer drops its current space's pending pages, one
-INVLPG a page up to 32 pages and the tag's translations above that, and
-marks every other tag it holds stale. Without PCID a load writes CR3 as
-today, and an answer drops pages the same way.
+translations of a space it left. **A slot, and `active`, name a space
+by a serial number that is never used twice**, as a memory object's is
+(RT 1.3), not by its root frame, which a new space can get: a slot of a
+dead space never matches a new one, so `Space.destroy` (from
+`Process.releaseMemory` and `Process.load`) writes no other processor's
+`active`, and a space's end sends nothing for the tags. The loaded set
+then no longer says who may hold a space's translations: the space's
+holders do, a set kept beside it. **Both sides keep one order.** A
+change marks the space's tag stale on every processor that holds it, in
+the loaded set or not, and only then reads the loaded set, with a
+locked instruction between; it does so for every change, one whose T is
+empty too (a process with one thread that ran on another processor
+before), so RT 1.7's "nothing below happens" no longer covers the marks.
+A loading processor enters the loaded set, then reads its marks, then
+loads, and answers no flush in between; it drops a stale tag's
+translations at that load. So a change either finds the processor in
+the set and waits for its answer, or the processor finds the mark. The
+processors a flush waits for stay those that have the space loaded (RT
+1.7). An answer drops its current space's pending pages, one INVLPG a
+page up to 32 pages and the tag's translations above that, and marks
+every other tag it holds stale. Without PCID a load writes CR3 as
+today, and an answer drops pages the same way. **The tags are switched
+on (a constant in `cpu.mlx`) only once this part's tests have passed on
+a processor that keeps tagged translations** (KVM or bare metal): QEMU's
+TCG empties its whole TLB at every CR3 write, whatever the tag, so in
+the QEMU set a missed mark never shows old bytes. Until then a load
+flushes where CPUID has PCID too, and the QEMU set runs a kernel built
+with the tags on for their bookkeeping.
 
 *(4) One interrupt for a wide flush.* A change whose processors are more
 than half of those running sends `Vector.FLUSH` in one write, the APIC's
 all-but-self shorthand (RT 1.7). An idle processor that it or a wake
-brings out of its halt first answers the flush. Then it takes a thread
-from the ready queue under the queue's lock when there is one, and
-otherwise goes back to its halt without the big lock, unless step 12's
-change count moved or a deadline came. So (2)'s wakes reach an idle
-processor without the big lock.
+brings out of its halt first answers the flush. Then it takes from the
+ready queue, under the queue's lock, the first thread whose affinity
+set holds it, as `scan` does (step 11), and otherwise goes back to its
+halt without the big lock, unless step 12's change count moved or a
+deadline came. So (2)'s wakes reach an idle processor without the big
+lock.
 
 *Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
 200 threads in reads of 200 pipes, and a writer to each in turn: each
 write readies its reader and no other, and the entries a pass visits do
-not grow with the readers; the same with sockets and a `wait` on
-channels. 64 threads lock and unlock 16 `Lock`s 10^6 times each, the
-counts exact. K3's part 2 runs again. A wake, a deadline, an alert and a
-kill that meet one wait give one outcome, and the lock is held exactly
-when the outcome says so. The big lock is held by the word calls only on
-the old way. Where CPUID has PCID, and again with a `-cpu` without it: a
-page two threads read on two processors, unmapped and mapped again to
-another frame while one of them is parked on the boot tables, never
-shows the old bytes. At `-smp 64` an unmap in a process with a thread on
-every processor writes one interrupt command, and the idle processors it
-wakes take the lock 0 times. Step 26's fixtures and `task_one_processor`
-run again. Its pool's holds of the lock by kind at `-smp 16` and `64`,
-and the cycles held at `-smp 16`, are recorded before and after as
-counts. No 64-processor machine is at hand, so the step's speed is not
-timed. *Single-threaded*: a process with one thread makes no word call
-(an uncontended lock does not enter the kernel), and every change of its
+not grow with the readers; the same with sockets, a `wait` on channels
+and 200 `child` waits; a signal sent to a thread in a read ends it. 64
+threads lock and unlock 16 `Lock`s 10^6 times each, the counts exact.
+K3's part 2 runs again. A wake, a deadline, an alert and a kill that
+meet one wait give one outcome, and the lock is held exactly when the
+outcome says so. An alert sent while its target enters a pipe read ends
+that read. A thread suspended by `thread_set` while another wakes its
+word does not run until it is resumed, and a process stopped while a
+sibling wakes one of its threads runs none of them until it goes on. A
+hand-over on a word in a page shared copy-on-write with a branched
+child leaves the child's word as it was, and one on a mapping of a
+memory object made without `Map.WRITE` is refused (`bad_address`). The
+big lock is held by the word calls only on the old way. A page two
+threads read on two processors, unmapped and mapped again to another
+frame while one of them is parked on the boot tables, never shows the
+old bytes, with a kernel with the tags and one without. **The tags'
+bookkeeping**, which TCG does not hide: each slot keeps the space's
+change count as of its last drop or answer, a load without a flush
+checks that it is the space's count, and where it is not the kernel
+says "brixOS: a stale tag ..." once (console and log), a line the QEMU
+set fails on, as on step 5's loaded set; `counters` counts the marks
+set, the tags dropped and the loads without a flush, and the tests
+compare them with what their changes imply; a process that ends, and
+one started after it on a processor that ran the first and given its
+root frame, loads with a flush. At `-smp 64` an unmap in a process with
+threads on 40 of the processors writes one interrupt command, and the
+24 idle processors it wakes answer and halt again with 0 takes of the
+lock. Step 26's fixtures and `task_one_processor` run again, and step
+26's figures of the lock are recorded again beside step 26's. No
+64-processor machine is at hand, so the step's speed is not timed.
+*Single-threaded*: a process with one thread makes no word call (an
+uncontended lock does not enter the kernel), and every change of its
 space still frees at once. It meets (1): a read of a pipe is made ready
-by the write instead of by a pass. It also meets (3): its translations
-are kept when it comes back to a processor. (P): no figure above its
-bound, and the passes visit fewer entries where the workload waits on a
-pipe. (S): the same counts, since no std code changes and under
-`-icount` a translation kept or dropped is no instruction. (Is): of the
-list, only the kernel's bytes change. *Files*:
-`projects/brix/kernel/thread.mlx`, `wait.mlx`, `scheduler.mlx`
+by the write instead of by a pass. Once the tags are on it also meets
+(3): its translations are kept when it comes back to a processor. (P):
+no figure above its bound, and the passes visit fewer entries where the
+workload waits on a pipe. (S): the same counts, since no std code
+changes and under `-icount` a translation kept or dropped is no
+instruction. (Is): of the list, only the kernel's bytes change.
+*Files*: `projects/brix/kernel/thread.mlx`, `wait.mlx`, `scheduler.mlx`
 (`switchTo` and its idle part, `scan`, `canGo`, `kickIdle`), `smp.mlx`
 (`take`, `unlock`, `wake`), `trap.mlx` (`brix_trap`),
-`native/threads.mlx`, `memory.mlx` (`Space.activate`, the tags),
+`native/threads.mlx`, `memory.mlx` (`Space.activate`, `Space.destroy`,
+`forgetActive`, the tags and the spaces' serial numbers), `process.mlx`
+(`Process.releaseMemory`, `Process.load`; `prepare` for the old way),
 `processors.mlx`, `cpu.mlx` (CPUID leaves 1 and 7, CR4), `counters.mlx`,
 `pipe.mlx`, `channel.mlx`, `timer.mlx`, `net/sockets.mlx`,
 `native/objects.mlx`; `projects/brix/tools/threadtest/main.mlx`. No call
@@ -3439,8 +3517,10 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **The raw-wrapper baseline** (unsealed std types whose integer fields become addresses) has unknown length until L1's report exists | hole (b) stays open type by type; the types std.task, std.sync and the allocation path use must be off it before step 21 |
 | **A cancelled task's cleanup is unbounded** | a rollback over a dead socket keeps its scope for ever; reported under `MLX_TASK_CHECK` only |
 | **A pool at its bound whose workers all wait in the kernel** runs nothing new until one returns | queued tasks wait (they are not lost); a larger bound costs threads |
-| **Kernel waits on devices are polled** (the terminal, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
-| **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space |
+| **Kernel waits on devices are polled** (the terminal and its session pair's control side, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects, `child` waits included, are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
+| **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
+| **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
+| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
 | **Thread handles share 64 descriptors** until K6 | programs that want many threads among the items of one `wait`; std's threads take none |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
 | **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |
@@ -3493,10 +3573,12 @@ and `64`. 5.10 and 5.13 block no step before phase D.
     outcome decided twice, a translation kept under a stale tag, a
     processor that spins for a bucket while its holder waits for that
     processor's flush answer. Mitigation: G4's models before code; one
-    lock order; the program's word read and written only after the
-    last spin; the old way, under the big lock, for a page that is not
-    plainly mapped and for priority inheritance; `threadtest` part 4
-    and the QEMU set at 64.
+    lock order; no spin and no flush answer between a word call's walk
+    of the tables and its last access of the word; the old way, under
+    the big lock, for a page that is not plainly mapped (or not
+    writable, for a write), for priority inheritance, alerts and shared
+    words; PCID's tags off until a run on a real processor;
+    `threadtest` part 4 and the QEMU set at 64.
 
 ---
 
