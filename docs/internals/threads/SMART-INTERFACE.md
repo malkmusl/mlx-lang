@@ -398,6 +398,7 @@ pub const Options = struct {                    // plain
     domain: u16                                 // 0xFFFF: none
     affinity: CpuSet
     stackSize: usize                            // 0: 1 MiB
+    arenaSize: usize                            // r14 to r15, rounded up to a power of two plus 8 (the fill word), 64 KiB + 8 to 64 TiB + 8; 0: 1 GiB + 8 (IF 9.1)
     stopMs: u32                                 // a Safe Thread's join deadline at its scope's end; 0: 5,000
     pub fn default() -> Options
     pub fn named(name: []const u8) -> Options
@@ -409,8 +410,8 @@ pub const Start = struct {
     argument: usize
     stack: usize                                // 0: std maps one (IF 9.1)
     tls: usize                                  // the FS base, for C code; 0: none
-    arenaBase: usize                            // 0: std maps an arena of the thread's own
-    arenaEnd: usize
+    arenaBase: usize                            // 0: std maps an arena of the thread's own, options.arenaSize long
+    arenaEnd: usize                             // with arenaBase: the end (r15); options.arenaSize is not read
     options: Options
     pub fn default(entry: fn(argument: usize) -> void, argument: usize) -> Start
 }
@@ -631,9 +632,21 @@ handle.
   r14 + 0      the fill word, alone on its cache line
   r14 + 64     the thread block, laid out by cache line (SMART-RUNTIME 3.2);
                the header is 4 KiB, and the fill word starts past it
-  ...          values, up to r15 (1 GiB + 8 from r14 by default)
+  ...          values, up to r15 (Options.arenaSize from r14; 1 GiB + 8 by default)
   r15 + 0      the thread-local area: TLS_SIZE bytes, a copy of @tlsImage()
   ```
+
+  **Its size** (S1b): r15 - r14 is `Options.arenaSize` (IF 5.2) rounded
+  up to a power of two plus 8, the fill word: 64 KiB + 8 at least (the
+  header and 60 KiB of values: the first 64 KiB of a mapping, which an
+  ending thread keeps), 1 GiB + 8 when 0, and 64 TiB + 8 at most, the
+  largest power of two that the 112 TiB of placed addresses hold
+  (`Process.MMAP_BASE` to `Process.MMAP_END`, below the start stack;
+  K2a's `roomFor`). A larger ask, and a mapping the kernel or Linux
+  refuses, is `SpawnError.OutOfMemory`, with the process's mappings as
+  they were. So r15 - 8 is page-aligned in every arena std makes, and
+  a process has at most 31 arena sizes in its cache of pairs
+  (SMART-RUNTIME 3.1). Pool workers take the default (IF 9.6).
 
   The main thread's arena is `_start`'s (1 GiB + 8, plus TLS_SIZE when
   the program declares a `threadlocal`); it has no header, and the main
@@ -670,8 +683,9 @@ handle.
 ### 9.2 Thread start
 
 - brixOS: std fills the 96-byte start record; the kernel sets rsp, rdi,
-  rsi, the FS base (0 for std threads) and r14/r15, so the thread is on
-  its own arena before its first instruction.
+  rsi, the FS base (0 for std threads) and r14/r15 (r15 = r14 + the
+  arena's size, IF 9.1), so the thread is on its own arena before its
+  first instruction.
 - On both systems the entry calls `@arenaSwitch(base, end)` first and
   allocates nothing before it. On brixOS that sets the values the
   registers already hold: one entry serves both systems, and a program
@@ -683,13 +697,16 @@ handle.
   new arena (what the thread needs is in a start block of the shared
   heap), so every page of a thread's stack and arena is first touched
   by that thread. A raw thread with
-  `Start.arenaBase != 0` runs on memory its caller gives: the caller's
+  `Start.arenaBase != 0` runs on memory its caller gives, up to
+  `Start.arenaEnd` (`Options.arenaSize` is not read): the caller's
   contract.
 
 ### 9.3 Who a thread is
 
 `std.thread.current() -> ?*Block` (SMART-RUNTIME 3.2): the block of the
-arena in r14, found in a registry of registered arena bases and accepted
+arena in r14, found in a registry of registered arena bases (the block
+holds its arena's end, so the registry has every arena's range whatever
+its size) and accepted
 only when its stack bounds hold `@frameAddress()`; otherwise the thread
 is **foreign** (a raw thread on another's arena, an export entered from
 C, an upcall handler, a plugin's per-call arena) and takes std's global,
@@ -753,6 +770,16 @@ frame of its own across the store. So the arena a `parallel_*` takes is
 one run's, whatever the grain and however many workers the pool has: a
 program that runs with 64 workers runs with none (a grant of 0, aarch64
 before L11).
+
+**A task's room is the arena it runs on**: a worker's, the joiner's
+when a join runs it, the spawning thread's when it runs inline (IF 5.1).
+So workers and task scopes take no `Options.arenaSize`: a worker's
+arena is the default, 1 GiB + 8, and a size of the pool's or a scope's
+would hold only on the workers, while the same task run by a join or
+inline got another. A thread with a small arena that joins tasks or
+calls `parallel_*` runs them on that arena. Work that needs more values
+in one task than a worker's arena holds runs on a Safe Thread of a
+larger size, or keeps them in the heap.
 
 Resident memory: the pages a task touched stay resident after the
 store, so a worker's footprint is the high-water mark of the largest
