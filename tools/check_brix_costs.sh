@@ -9,15 +9,26 @@
 # -smp 1, where the time-stamp counter the program reads counts the
 # guest's instructions, and says for each of umask, memory_region, a
 # one-page map, its first write (a fault), its unmap, a branch, a spawn
-# and a spawn's run to its end (of a program that ends at once), with about 1, 150, 4,000 and 30,000
-# regions, the least of 64 samples (no tick inside) and the median.
+# and a spawn's run to its end (of a program that ends at once), the
+# first write to a fresh 16-page map and to a page shared copy-on-write
+# with a branch, and reads of 16 bytes (a file's, a stream's) into a
+# present page, of nothing into 256 fresh pages and of a file's 16 bytes
+# into 256 pages shared copy-on-write, with about 1, 150, 4,000, 30,000
+# and 32,650 regions (at 32,650 every leaf of the table is there, so a
+# region among the others moves records between leaves), and from 150
+# regions on a fixed map among the regions and its unmap (records moved
+# in a leaf, a leaf split, between leaves), the least of 64 samples (no
+# tick inside) and the median.
 #
-# tools/brix_costs.expected holds each figure's least as recorded and
-# its bound, 1% above it (a run is the same run after run: the least
-# moves only with the kernel, the compiler or QEMU). A least above its
-# bound fails: a finding, or a change that says why and records again
-# (a bound is not raised without its reason). With --record the file is
-# written from this run.
+# tools/brix_costs.expected holds each figure's least and median as
+# recorded and their bounds, 1% above each (a run is the same run after
+# run, the median too: both move only with the kernel, the compiler or
+# QEMU). The least holds the path itself; the median holds what most of
+# the 64 pay, where the least is the cheapest place (the last record's
+# unmap, which moves none). A least or a median above its bound fails: a
+# finding, or a change that says why and records again (a bound is not
+# raised without its reason). With --record the file is written from this
+# run.
 #
 #   tools/check_brix_costs.sh [--record] [compiler]
 set -euo pipefail
@@ -87,15 +98,15 @@ found=$(grep -a -m 1 'brixOS: page fault\|crashed\|brixOS: the loaded set\|^cost
 grep -aq '^cost done$' "$work/serial.text" || fail "the cost tool did not end"
 # "NAME REGIONS LEAST MEDIAN" for each figure.
 awk '$1 == "cost" && $3 == "regions" && $5 == "least" { sub(/:$/, "", $4); print $2, $4, $6, $8 }' "$work/serial.text" > "$work/figures"
-(( $(wc -l < "$work/figures") == 32 )) || fail "not 32 figures (8 calls at 4 table sizes): $(wc -l < "$work/figures")"
+(( $(wc -l < "$work/figures") == 78 )) || fail "not 78 figures (14 at 1 region, 16 at each of 150, 4,000, 30,000 and 32,650): $(wc -l < "$work/figures")"
 qemu=$(qemu-system-x86_64 --version | to_end head -n 1 | sed 's/^QEMU emulator version \([^ ]*\).*/\1/')
 
 if [[ $record -eq 1 ]]; then
     {
         echo "# tools/check_brix_costs.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools ':!tools/brix_costs.expected' || echo ' and the changes on it'): one run at -smp 1 under -icount shift=0,sleep=off on single-threaded TCG, the tool started with the boot."
-        echo "# call, regions, the least of 64 samples (guest instructions), their median, and the bound the least is held to (1% above it)."
+        echo "# call, regions, the least of 64 samples (guest instructions), their median, and the bounds the least and the median are held to (1% above each)."
         echo "qemu $qemu -cpu max"
-        awk '{ printf "%s %s %s %s %d\n", $1, $2, $3, $4, int($3 * 1.01 + 0.999) }' "$work/figures"
+        awk '{ printf "%s %s %s %s %d %d\n", $1, $2, $3, $4, int($3 * 1.01 + 0.999), int($4 * 1.01 + 0.999) }' "$work/figures"
     } > "$expected"
     echo "ok   recorded $(wc -l < "$work/figures") figures in $expected"
     echo PASS
@@ -109,13 +120,21 @@ out=0
 while read -r name regions least median; do
     line=$(awk -v n="$name" -v r="$regions" '$1 == n && $2 == r' "$expected")
     [[ -n $line ]] || { echo "FAIL $name with $regions regions: not in $expected (record again)"; out=1; continue; }
-    read -r _ _ was _ bound <<< "$line"
+    read -r _ _ was wasMedian bound medianBound <<< "$line"
+    [[ -n $medianBound ]] || { echo "FAIL $name with $regions regions: $expected has no bound for the median (record again)"; out=1; continue; }
     if (( least > bound )); then
         echo "FAIL $name with $regions regions: least $least (median $median), above its bound $bound (recorded $was)$note"
         out=1
     fi
+    if (( median > medianBound )); then
+        echo "FAIL $name with $regions regions: median $median (least $least), above its bound $medianBound (recorded $wasMedian)$note"
+        out=1
+    fi
 done < "$work/figures"
+while read -r name regions _; do
+    grep -q "^$name $regions " "$work/figures" || { echo "FAIL $name with $regions regions: in $expected, not said by the tool"; out=1; }
+done < <(grep -v '^#\|^qemu ' "$expected")
 [[ $out -eq 0 ]] || exit 1
 summary=$(awk '$2 == 1 { printf "%s%s %s", sep, $1, $3; sep = ", " }' "$work/figures")
-echo "ok   each call's least at or below its bound, at 1, 150, 4,000 and 30,000 regions (with 1: $summary)"
+echo "ok   each call's least and median at or below their bounds, at 1, 150, 4,000, 30,000 and 32,650 regions (the least with 1: $summary)"
 echo PASS
