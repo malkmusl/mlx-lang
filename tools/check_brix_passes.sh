@@ -84,6 +84,12 @@
 # user cycles and the passes that also run at one processor are said
 # there. They are held at -smp 1.
 #
+# The kernel entries inside a hold (nested: a fault the kernel takes in a
+# call, on a page of the program's it did not prepare before it read or
+# wrote it) are held at 0 at both counts, as recorded: step 5's item 2
+# took them from 238 to 0, and a kernel whose reads prepared no page
+# took 28 and passed while they were only said.
+#
 # What an entries figure is: each pass reads the threads' briefs
 # (projects/brix/kernel/thread.mlx: 16 bytes a thread, all a pass reads
 # of one, up to the table's top) and each lookup the process table, at one
@@ -495,14 +501,15 @@ run() {
 # against the recorded one): "up" not above the median and 1% of it;
 # "both" within twice the spread and 0.2% of the median on either side;
 # "none" 0 (what cannot happen at one processor: the passes for the other
-# processors, their slice ends). At -smp 4 the calls' and faults' holds,
+# processors, their slice ends; and at both counts the kernel's entries
+# inside a hold, the header). At -smp 4 the calls' and faults' holds,
 # the entries of the two passes that run there alone, those passes a
 # kernel entry and the slice ends that take the kernel (the interrupts'
 # and idle takes' holds and the user cycles ride on the one clock of four
 # processors: the header). The others are said.
 bounded() {
     case "$1 $2" in
-        "1 runnable_entries"|"1 quiet_entries"|"1 "*_per_entry|"1 tick_takes") echo none ;;
+        "1 runnable_entries"|"1 quiet_entries"|"1 "*_per_entry|"1 tick_takes"|"1 nested"|"4 nested") echo none ;;
         "1 call_cycles"|"1 fault_cycles"|"1 interrupt_cycles"|"1 idle_cycles"|"1 "*_entries) echo up ;;
         "1 user_cycles") echo both ;;
         "4 call_cycles"|"4 fault_cycles"|"4 runnable_entries"|"4 quiet_entries"|"4 "*_per_entry|"4 tick_takes") echo up ;;
@@ -570,7 +577,7 @@ if [ $record -eq 1 ]; then
     : > "$work/kept"
     {
         echo "# (P), tools/check_brix_passes.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools ':!tools/brix_passes.expected' ':!tools/single_thread_speed.expected' || echo ' and the changes on it'): $runs runs at each processor count, at the phases 0 to $(( runs - 1 )), under -icount shift=0,sleep=off on single-threaded TCG, the workload started with the boot."
-        echo "# processors, figure, the runs' median, least and most, and the bound a check's median is held to (up: not above it; none: 0, what cannot happen at one processor; both: the two ends; said: no bound)."
+        echo "# processors, figure, the runs' median, least and most, and the bound a check's median is held to (up: not above it; none: 0, what cannot happen at one processor or inside a hold; both: the two ends; said: no bound)."
         echo "qemu $qemu -cpu max"
         for smp in 1 4; do
             names=$(awk '{ print $1 }' "$work/figures.$smp.1")
