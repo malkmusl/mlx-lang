@@ -164,7 +164,10 @@ program has, a `Thread` what it does.
   bounds of decision 5.2 (256 slots and 15 a further processor, a
   process at most max(256, 2 x processors + 64) and half the table, as
   many slots kept for first threads as the process table has entries),
-  the lowest free slot, `top`, and ids (slot + 1) | generation << 12.
+  a process's first thread in its process's slot when that is free,
+  else the lowest free slot (any other thread: the lowest free), `top`,
+  and ids (slot + 1) | generation << 12; a brief marks a first thread
+  (`Brief.FIRST`), so the count of the others comes down when one ends.
 - process.mlx: `ProcessState` (free, alive, stopped, zombie; a zombie
   holds its process slot and no thread), `threadCount`, `mainThread`,
   `eventThread`; the upcall's thread is `Events.upcallThread`.

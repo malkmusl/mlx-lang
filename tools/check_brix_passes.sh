@@ -116,6 +116,22 @@
 # without inlining, so it made a clock_read call 1,291 instructions more
 # at -smp 4 (the two passes) and a tick at -smp 1 884 more.
 #
+# Before the figures, two things the kernel with one thread a process
+# cannot show by itself. tests/threads/thread_table.mlx, the thread table
+# built for the host, exits 13: its bounds (decision 5.2), the process
+# slot of a first thread, the ids, and the counts given back when a
+# thread is let go. And a kernel whose numberings differ runs the
+# workload: in step 4 a process's first thread takes its process's slot,
+# so every thread slot is its process's slot, and a pass, a lookup or a
+# switch that indexed one table by the other numbering would pass every
+# check. Built from a copy of the kernel's sources (its depfile) with
+# thread.mlx's APART true, a first thread takes the highest free slot;
+# that kernel runs the workload at phase 0 at -smp 1 and -smp 4 and must
+# give check_brix.sh's statuses, as the kernel does (its figures are not
+# held). A kernel whose switchTo took the thread slot for the process's
+# fails there (a fault of the kernel's own); the kernel that is measured
+# is built with APART false, which leaves no code of it.
+#
 # The figures of a run, the counters' differences over the workload
 # (sysinfo before and after it):
 #   <kind>_entries   entries a pass read, for each kind of pass (scan,
@@ -219,7 +235,7 @@ brix=--target=x86_64-brixos
 mkdir -p "$work/bin" "$work/linux-tools/bin"
 "$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet $brix projects/init/brixos.mlx -o "$work/impulse"
-"$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
+"$compiler" --quiet --target=x86_64-freestanding --depfile="$work/kernel.d" projects/brix/kernel/main.mlx -o "$work/kernel"
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 programs=()
 for main in projects/coreutils/*/main.mlx; do
@@ -259,16 +275,16 @@ END
 # (Run by impulse from the boot: a oneshot service on the serial console.)
 printf '%s\n' "description = tools/check_brix_passes.sh's workload" "type = oneshot" \
     "exec = flux /system/programs/passes" "stdio = /devices/console" > "$work/passes.service"
-# The image of phase $1 (brix.$1.img).
+# The image of phase $1 (brix.$1.img), with the kernel $work/kernel$2.
 image() {
-    local phase=$1
-    [[ -f "$work/brix.$phase.img" ]] && return 0
+    local phase=$1 tag=${2:-}
+    [[ -f "$work/brix$tag.$phase.img" ]] && return 0
     if (( phase == 0 )); then
         sed '/^@@PHASE@@$/d' "$work/passes" > "$work/passes.$phase"
     else
         sed "s|^@@PHASE@@\$|seq 1 $(( phase * 1013 )) > /devices/null|" "$work/passes" > "$work/passes.$phase"
     fi
-    "$work/brix-image" "$work/kernel" "$work/brix.$phase.img" "impulse=$work/impulse" "settings/init/services/passes.service=$work/passes.service" "flux=$work/flux" "snapshot=$work/snapshot" "brixfs=$work/brixfs" "floats=$work/floats" "signals=$work/signals" "native=$work/native" "events=$work/events" "objects=$work/objects" "kinds=$work/kinds" "sysinfo=$work/sysinfo" "passes=$work/passes.$phase" "linux-cat=$work/linux-tools/bin/cat" "linux-ls=$work/linux-tools/bin/ls" "every-program=tools/brix_programs.sh" "$work/bin/" > "$work/image.$phase.txt" 2>&1 || { cat "$work/image.$phase.txt" >&2; fail "brix-image"; }
+    "$work/brix-image" "$work/kernel$tag" "$work/brix$tag.$phase.img" "impulse=$work/impulse" "settings/init/services/passes.service=$work/passes.service" "flux=$work/flux" "snapshot=$work/snapshot" "brixfs=$work/brixfs" "floats=$work/floats" "signals=$work/signals" "native=$work/native" "events=$work/events" "objects=$work/objects" "kinds=$work/kinds" "sysinfo=$work/sysinfo" "passes=$work/passes.$phase" "linux-cat=$work/linux-tools/bin/cat" "linux-ls=$work/linux-tools/bin/ls" "every-program=tools/brix_programs.sh" "$work/bin/" > "$work/image.$phase.txt" 2>&1 || { cat "$work/image.$phase.txt" >&2; fail "brix-image"; }
 }
 image 0
 echo "ok   the kernel and check_brix.sh's system with sysinfo and the workload build"
@@ -362,12 +378,16 @@ views=$(awk -v s="$scheduler_file:" '/^projects\// && / read: / && index($0, s) 
 [[ -z "$views" ]] || fail "Scheduler.views is read outside scheduler.mlx ($views): the Linux layer reads its views through linux/threads.mlx"
 echo "ok   the code graph: the five passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
-# Waits (up to $2 s, 600 by default) until the output has a line matching $1.
+# Waits (up to $2 s, 600 by default) until the output has a line matching
+# $1; fails at once when the kernel stopped by a fault of its own (it
+# halts, and QEMU goes on).
 wait_for() {
     local tries=0 most=$(( ${2:-600} * 10 ))
     until output | to_end grep -q -- "$1"; do
         (( tries++ < most )) || fail "no \"$1\" on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
+        output > "$work/serial.now"
+        if grep -q '^brixOS: the kernel stopped' "$work/serial.now"; then fail "the kernel stopped (a fault of its own)"; fi
         sleep 0.1
     done
 }
@@ -389,16 +409,16 @@ counters() {
 }
 
 # One run at $1 processors, of phase $3: the workload's figures into $2, a
-# line each ("name value").
+# line each ("name value"); with the kernel $work/kernel$4.
 run() {
-    local smp=$1 into=$2 phase=$3
-    image "$phase"
+    local smp=$1 into=$2 phase=$3 tag=${4:-}
+    image "$phase" "$tag"
     : > "$work/serial.txt"
     # (No disk: the workload does not use one, and a virtio disk's reads
     # and writes complete in the host's time.)
     qemu-system-x86_64 -accel tcg,thread=single -icount shift=0,sleep=off -smp "$smp" -m 256M -cpu max \
         -nodefaults -vga none -display none -monitor none -no-reboot -seed 1 -rtc base=2026-01-01T00:00:00,clock=vm \
-        -serial "file:$work/serial.txt" -kernel "$work/brix.$phase.img" < /dev/null > "$work/qemu.txt" 2>&1 &
+        -serial "file:$work/serial.txt" -kernel "$work/brix$tag.$phase.img" < /dev/null > "$work/qemu.txt" 2>&1 &
     qemu_pid=$!
     wait_for '^@@ passes done$' 1200
     kill "$qemu_pid" 2> /dev/null || true
@@ -479,6 +499,28 @@ bounded() {
         *) echo said ;;
     esac
 }
+
+# The thread table built for the host (the header).
+"$compiler" --quiet tests/threads/thread_table.mlx -o "$work/thread_table"
+table_status=0
+"$work/thread_table" > "$work/thread_table.txt" 2>&1 || table_status=$?
+[[ $table_status -eq 13 ]] || { cat "$work/thread_table.txt" >&2; fail "tests/threads/thread_table.mlx exited $table_status"; }
+echo "ok   the thread table's bounds, ids and counts (tests/threads/thread_table.mlx)"
+
+# A kernel whose thread slots are not its processes' runs the workload
+# (the header): thread.mlx's APART, in a copy of the kernel's sources.
+while read -r source; do
+    mkdir -p "$work/apart/$(dirname "$source")"
+    cp "$source" "$work/apart/$source"
+done < "$work/kernel.d"
+sed -i 's/^pub const APART: bool = false$/pub const APART: bool = true/' "$work/apart/projects/brix/kernel/thread.mlx"
+grep -q '^pub const APART: bool = true$' "$work/apart/projects/brix/kernel/thread.mlx" || fail "projects/brix/kernel/thread.mlx has no line 'pub const APART: bool = false'"
+"$compiler" --quiet --target=x86_64-freestanding "$work/apart/projects/brix/kernel/main.mlx" -o "$work/kernel-apart"
+for smp in 1 4; do
+    started=$(date +%s)
+    run "$smp" "$work/apart.$smp" 0 -apart
+    echo "ok   -smp $smp, the kernel with its thread slots apart from its processes' (APART): the workload's statuses as check_brix.sh's ($(( $(date +%s) - started )) s)"
+done
 
 # The QEMU of this run, and the one the file was recorded under.
 qemu=$(qemu-system-x86_64 --version | to_end head -n 1 | sed 's/^QEMU emulator version \([^ ]*\).*/\1/')

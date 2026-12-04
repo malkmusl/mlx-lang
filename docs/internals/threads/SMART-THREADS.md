@@ -624,7 +624,7 @@ contains an `@arenaSwitch`.
 | 11 | Copy-on-write breaks under threads (H5) | a break stores the new frame **without the write bit** until its flush item is complete | with the entry writable at once a third thread writes the new frame while a second still reads the old one | RT 1.7 |
 | 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
 | 13 | K2 is two steps | **K2a** (what needs no second thread) and **K2** | each passes the existing checks alone (H8) | IF 10 |
-| 14 | Thread ids | lowest free slot stays (K1's passes depend on it); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
+| 14 | Thread ids | a process's first thread in its process's slot when free, else the lowest free slot; any other thread the lowest free slot (K1's passes run in their processes' order as before, and a zombie keeps its process's slot); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
 | 15 | Nebula | its source lands on L6a's serial tasks (step N1) and is measured when the pool arrives (S3), with no source change between | the first user exercises the rules before the pool exists | IF 10 |
 
 | 16 | `std.mem` is taken: it is `std/bootstrap/mem.mlx`, a closure module with 4,424 uses in the tree | the shared allocator's module is **`std/src/shared.mlx`, `std.shared`**: the sealed `SharedAllocator`, `AllocError`, and the process heap as **`std.shared.heap`**. Where the designs write `std.mem.shared`, read `std.shared.heap`. `std.mem` is not touched | a module that re-exports `std.mem`'s functions and adds the type changes the code of every caller (probe `plan5/alias`: 467 against 435 bytes) | IF 5.3, LANG 3, RT 3.5 |
@@ -1390,8 +1390,12 @@ the process table. **The bounds** (decision 5.2): 256 threads and 15
 more a further processor; a process at most max(256, 2 x processors +
 64) and never more than half the table; and as many slots as the
 process table has entries are kept for the first thread of a process,
-so that a full thread table never stops `process_spawn`. A new thread
-takes the lowest free slot; the scheduler keeps `top`.
+so that a full thread table never stops `process_spawn`. A process's
+first thread takes its process's slot when that is free, else the
+lowest free slot; any other thread takes the lowest free slot (the
+review's first round); the scheduler keeps `top`. A brief marks a
+process's first thread (`Brief.FIRST`), so a thread let go gives back
+what it counted (second round).
 
 - **Order of the edits** (the kernel builds and boots after each; (P)
   after each):
@@ -1430,7 +1434,11 @@ takes the lowest free slot; the scheduler keeps `top`.
   `scheduler.mlx`, `trap.mlx`, `events.mlx`, `main.mlx`, `shell.mlx`,
   `counters.mlx`, `native/calls.mlx`, `native/objects.mlx`,
   `native/processes.mlx`, `native/system.mlx`, `linux/system.mlx`,
-  `linux/signals.mlx`, `linux/threads.mlx` (new); 15 files.
+  `linux/signals.mlx`, `linux/threads.mlx` (new); 15 files. As built:
+  13 files (`smp.mlx` for a comment); `main.mlx`, `shell.mlx` and
+  `native/system.mlx` are not edited, their code changes only through
+  the fields that moved (`filecalls.mlx`'s `open` reads its field at
+  0xaf0 where it read 0x1000).
 - **Tests.** The checks of `tools/brix_checks.expected` unchanged,
   among them `check_brix.sh` (one processor), `check_brix_smp.sh` (4),
   `check_brix_smp_many.sh` (8, 16, 65 and more); (P) against step 1's
@@ -1443,7 +1451,13 @@ takes the lowest free slot; the scheduler keeps `top`.
   a call at `-smp 4`; the user cycles of `floats` as before (below).
   After the review's first round 31 more a call (4,120, under step 1's
   bound) and 15 more a fault, on the branch of steps 3, 4 and 6 (the
-  settle, below).
+  settle, below). And a machine whose memory bounds its processors runs
+  fewer: `eachProcessor()` budgets 15 thread records, briefs and Linux
+  views beside two process records a further processor, so 128
+  processors listed on 144 MiB run 54, not 57 ("smp: memory for 53 more
+  processors only"; `check_brix_smp_many.sh` prints it). Whether a
+  further processor should be budgeted all 15 slots before step 7 uses
+  them is left to step 7.
 - **As built** (branch `threads/k1`, a commit an edit: 2fee81be9,
   3cf07dd9f, 8f71bcc00, 6df51bc04, 3d19120c9), as above, with these
   settled on the way:
@@ -1468,8 +1482,8 @@ takes the lowest free slot; the scheduler keeps `top`.
     a repeat in a slot only after 262,144 starts); five planted faults
     each fail it (a reserve of one slot less, no cap at half the table,
     `top` not coming down, a generation that does not move on, a search
-    that does not start at the lowest slot). No script runs it yet; its
-    first lines say how.
+    that does not start at the lowest slot). `tools/check_brix_passes.sh`
+    runs it first (the review's second round).
   - From edit 2 `current` holds the thread slot; from edit 3 trap.mlx's
     two lookups of an entry take the process and the thread in one call
     (`runningPair`). From edit 4 `scan` goes round the thread slots from
@@ -1590,7 +1604,55 @@ takes the lowest free slot; the scheduler keeps `top`.
       keeps an "up" bound where the file it replaces has a lower one,
       and says so; a raise is the plan's decision, written into the file
       by hand with it. The file has step 1's two bounds back, the rest
-      as recorded (2f57c30fd).
+      as recorded (2f57c30fd). That record (c8e34c1d3, before the rule)
+      raised four bounds against 274bf6c9d's file, and they stay raised:
+      `-smp 1` scan_entries 9.33 to 9.86 (the round's order, 9.24 to
+      9.76 above), interrupt_cycles 10,767 to 10,783 and idle_cycles
+      5,510 to 5,511 (within the five phases' spread), `-smp 4`
+      runnable_entries 20.84 to 20.85; each is within step 1's bound
+      (scan_entries 17.35).
+  - **The review's second round, settled:**
+    - *Two numberings that never differ.* With a first thread in its
+      process's slot, every thread slot was its process's, so a
+      `switchTo` that took `processes[slot]` for the process passed
+      every check (the reviewer's plant). `thread.mlx` has `APART`, a
+      constant false in every kernel that runs (the kernel is byte for
+      byte the one without its line): true, a process's first thread
+      takes the highest free slot. `check_brix_passes.sh` builds such a
+      kernel from a copy of the kernel's sources and runs its workload
+      at phase 0 at `-smp 1` and `-smp 4`, which must give check_brix's
+      statuses. The kernel passes (`-smp 1` in 24 s, `-smp 4` in 54 s,
+      with `--runs 1`); with the reviewer's `switchTo` plant (the
+      process taken as `processes[slot]`) the APART kernel stops at boot
+      ("brixOS: page fault (14) at 0xffff800000208c4c (kernel)", "the
+      kernel stopped (a fault of its own)") and the check fails there:
+      its wait for a line now stops at the kernel's own stop, where it
+      waited out its 1,200 s before.
+    - *A thread let go as a first.* `leaveEnded` released every ended
+      thread as its process's first, so the count of the others never
+      came down for one that was not (step 7's threads): the reviewer's
+      model took 240 of 300 threads started one after the other.
+      `take` marks a first thread in its brief (`Brief.FIRST`) and
+      `release(slot)` reads it; `dropThreads` and `leaveEnded` pass no
+      flag. `thread_table.mlx` takes and lets go 300 such threads (all
+      taken, the count back at 0) and a first thread with another live
+      (the count unchanged); with a `release` that never gives the
+      count back it fails ("240, not 300"). The reviewer's randomized
+      model against a reference: "300 of 300 taken in turn ... others
+      counted 0", exit 13.
+    - *The test no script ran.* `check_brix_passes.sh` builds
+      `thread_table.mlx` for the host first and needs exit 13.
+    - *The rule as written.* The file's head, 3.6 #14, the bounds above,
+      README.md, STATUS.md and RT 4 say the rule as built (a first
+      thread in its process's slot when free, else the lowest free).
+    - *144 MiB and 128 processors:* above ("A single-threaded program
+      sees"), and README.md's figures (54 run).
+    - *The README's sysinfo sample* was f1f49e04d's (18 entries a pass,
+      the process table at two processors): taken again on this kernel
+      with the same workload at `-smp 2` (a script in the scratch
+      directory, after check_brix_smp.sh): scan 47,153 entries in 3,047
+      passes (15.5 a pass), nearestDeadline 14,933 (4.9), anyToTell
+      6,450 in 1,306 (4.9); the two `floats` gave the host's bits.
 - Large.
 
 #### Step 5. K2a: the groundwork that needs no second thread

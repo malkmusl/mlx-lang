@@ -39,10 +39,12 @@ capable"; older tables: every one under a hypervisor, none on a machine
 itself, where "off" means unusable). /system/settings/processors (a
 number) lets fewer run, and so does a machine with little memory for its
 processors: what the others take of the frames' memory (their trap
-stacks, their arenas past the region, their entries of the process
-table) is half of what is free at most, the rest is the programs' (128
-processors on 144 MiB: 57 run, "smp: memory for 56 more processors
-only"). What each one
+stacks, their arenas past the region, their entries of the process and
+thread tables) is half of what is free at most, the rest is the
+programs' (128 processors on 144 MiB: 54 run, "smp: memory for 53 more
+processors only"; 57 before the thread table, step 4 of
+docs/internals/threads/SMART-THREADS.md, which budgets 15 thread slots
+a further processor). What each one
 needs is made at boot for the processors found (kernel/smp.mlx): a trap
 stack of 64 pages with a page above it for its block (layout.PerCpu:
 trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
@@ -304,22 +306,25 @@ program that asks for 273 words or fewer (the record and that room: all
 one asked for before there were counters) is answered as before them,
 17 and the processors' times, so that it takes no counter for a time.
 `sysinfo` prints them a line each, here on two processors after
-`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l`:
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l` (the
+passes look at about 15 briefs a scan and 5 a nearestDeadline, up to
+the threads' `top`, where they looked at the process table's 18
+entries each before the thread table):
 
-    user mode: 11496163338 cycles (5.484 s)
-    kernel held by system calls: 12909692650 cycles, 299826 times
-    kernel held by faults: 109408156 cycles, 526 times
-    kernel held by interrupts: 238665580 cycles, 2007 times
-    kernel held by the idle loop: 128716004 cycles, 1221 times
-    kernel held by the start: 321804546 cycles, 2 times
-    kernel entries inside a hold: 7
-    pass scan: 2395 times, 42625 entries
-    pass runnableBeyond: 1483 times, 18622 entries
-    pass nearestDeadline: 2395 times, 43110 entries
-    pass anyToTell: 1222 times, 21996 entries
-    pass noteQuiet: 301858 times, 5433247 entries
-    slice ends taking the kernel: 6
-    slice ends without the kernel: 885
+    user mode: 9970757780 cycles (4.729 s)
+    kernel held by system calls: 12092619224 cycles, 397271 times
+    kernel held by faults: 70280246 cycles, 563 times
+    kernel held by interrupts: 185626884 cycles, 2129 times
+    kernel held by the idle loop: 173558186 cycles, 1305 times
+    kernel held by the start: 268624584 cycles, 2 times
+    kernel entries inside a hold: 13
+    pass scan: 3047 times, 47153 entries
+    pass runnableBeyond: 2426 times, 21856 entries
+    pass nearestDeadline: 3047 times, 14933 entries
+    pass anyToTell: 1306 times, 6450 entries
+    pass noteQuiet: 399075 times, 6371689 entries
+    slice ends taking the kernel: 4
+    slice ends without the kernel: 183
 
 tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
 workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
@@ -2619,8 +2624,11 @@ The pieces:
     passes read of it; `Threads`, the table of both (256 slots and 15 a
     further processor, a process at most max(256, 2 x processors + 64)
     and half the table, as many slots kept for first threads as the
-    process table has entries; the lowest free slot, ids (slot + 1) |
-    generation << 12; docs/internals/threads/SMART-THREADS.md step 4).
+    process table has entries; a process's first thread in its
+    process's slot when that is free, else the lowest free slot, as any
+    other thread; ids (slot + 1) | generation << 12; a brief marks a
+    process's first thread, so a thread let go gives back what it
+    counted; docs/internals/threads/SMART-THREADS.md step 4).
   - scheduler.mlx: `Scheduler`, the table of processes and the thread
     table beside it, made once in contiguous frames: fork (the
     pages shared copy-on-write, `Space.clone`), the end of a process (a zombie

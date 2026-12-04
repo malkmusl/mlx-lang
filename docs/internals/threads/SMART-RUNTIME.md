@@ -328,8 +328,10 @@ grow). Bounds: **256 threads and 15 more a further processor** (4,081 at
 256 processors; an id's slot field holds 4,095, 1.2), a process at most
 max(256, 2 x processors + 64), 128 kept for user 0's processes. That is
 about 512 KiB of records on one processor and 8 MiB at 256. A new thread
-takes the **lowest free slot**, and the scheduler keeps `top`, the highest
-slot in use plus one.
+takes the **lowest free slot** (a process's first thread takes its
+process's slot when that is free, as built in step 4 of
+SMART-THREADS.md), and the scheduler keeps `top`, the highest slot in
+use plus one.
 
 **The passes read briefs, up to `top`.** Every pass that goes over the
 process table today (`scan`, `runnableBeyond`, `nearestDeadline`,
