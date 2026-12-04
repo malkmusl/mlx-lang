@@ -559,7 +559,7 @@ if [ $record -eq 1 ]; then
     [[ ! -f "$expected" ]] || cp "$expected" "$work/previous"
     : > "$work/kept"
     {
-        echo "# (P), tools/check_brix_passes.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools || echo ' and the changes on it'): $runs runs at each processor count, at the phases 0 to $(( runs - 1 )), under -icount shift=0,sleep=off on single-threaded TCG, the workload started with the boot."
+        echo "# (P), tools/check_brix_passes.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools ':!tools/brix_passes.expected' ':!tools/single_thread_speed.expected' || echo ' and the changes on it'): $runs runs at each processor count, at the phases 0 to $(( runs - 1 )), under -icount shift=0,sleep=off on single-threaded TCG, the workload started with the boot."
         echo "# processors, figure, the runs' median, least and most, and the bound a check's median is held to (up: not above it; none: 0, what cannot happen at one processor; both: the two ends; said: no bound)."
         echo "qemu $qemu -cpu max"
         for smp in 1 4; do
