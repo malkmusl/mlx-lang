@@ -389,6 +389,77 @@ runs thread_table.mlx yet; mlxlibc's sigaction on brixOS (step 10);
 check_bootstrap.sh's mlx0 step, red as at f1f49e04d (mlx0's own parse,
 outside the plan).
 
+## Smart Threads, phase A: step 5, K2a (branch threads/k2a)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 5 (its "As built"
+says what was settled on the way). The kernel's groundwork for a second
+thread a process, none of it observable with one thread but through
+(P) and the new checks; a commit an item, on 00960717d.
+
+- The loaded set (memory.mlx, process.mlx): `Space.activate` takes the
+  set of the space it loads and keeps `Process.loaded`; a process with
+  one thread found with other processors in its set is said once
+  ("brixOS: the loaded set ...", which check_brix_passes, smp,
+  smp_many and regions fail on), made right, and the kernel goes on.
+- `Process.prepare(address, length, write)`: one walk of the tables a
+  page; a call's write to a copy-on-write page copies it first, and a
+  page read-only to the program is the call's bad address (the kernel
+  stopped on a kernel-mode page fault before). No kernel entry inside a
+  hold is left in (P)'s workload (238 before).
+- Fetch once: bytes.mlx's `User` is the call layers' one way to a
+  program's memory; paths, argv and envp, and every record the kernel
+  acts on are read once into the kernel. tools/check_brix_fetch.sh
+  (new) holds it through the code graph against tools/brix_fetch.audit
+  (106 sites, a verdict each); it fails on a planted second read.
+- `Process.fault` answers true for a page that is present and allows
+  the access (another thread made it first): not observable before
+  step 7.
+- regions.mlx (new): a process's regions in leaf frames of 128 under a
+  directory frame, 32,768 a process (256 before), binary searches; an
+  exact-address map inside one anonymous mapping keeps it whole.
+  memoryobjects.mlx: 4,096 objects (32 before), their records and frame
+  lists in frames of their own, a serial number each. At either limit
+  the call answers no_memory. projects/brix/tools/regions and
+  tools/check_brix_regions.sh (new) are the stress.
+- The bound: mappings whose place the kernel chooses end a page below
+  the start stack (no_memory beyond); a length beyond the program's
+  half is no_memory. Found on the way and fixed: an unmap walked the
+  tables a page, so unmapping 64 TiB held the kernel without end
+  (`Space.dropRange` walks only the tables that are there).
+- The clock (the step's extra item): `Cpu.timestamp` is `@cycles()`;
+  it went through the boot blob's SYSCALL only because mlx4 could not
+  emit RDTSC before step 3. About 11 instructions fewer a read (counted
+  from the code; 22 user cycles fewer an entry of the kernel, measured).
+- (P), tools/brix_passes.expected recorded again at the step's last
+  kernel (9cfc207a9; every commit says what it moved): `-smp 1` a
+  system call 4,119 to 3,981 cycles, a fault 9,203 to 9,155, an
+  interrupt 10,671 to 10,597, an idle take 5,469 to 5,408; `-smp 4` a
+  system call 12,258 to 12,072, a fault 14,507 to 14,427; the kernel
+  entries inside a hold 238 to 0. The cycles' bounds fell to the new
+  medians and 1%; no bound rose.
+- Run on the step's last kernel (9cfc207a9, with these docs):
+  tools/check_brix_all.sh, all 37 checks passed in one run (the 35 of
+  tools/brix_checks.expected and the two new ones, recorded there now;
+  check_brix_nettile on its second run: in the first another program's
+  line ran into the one it waits for on the serial line, "canvas:
+  layer: horizon ..."), check_brix_passes.sh among them with every
+  figure the record's. (I) Is against 00960717d: 701 of the 704 items
+  the same; the three that differ are the step's (the kernel,
+  brix-image for the boot blob's chain, the kinds tool for item 2's
+  read into a read-only mapping), and with them excepted it passes.
+  (S): the host half's 34 operations as recorded; the brixOS half
+  within its bounds and below them (single_speed 338,421,458 user
+  cycles against 338,578,018, mlx4's build -0.0037%, nebula's script
+  -0.0009%; an operation that enters the kernel 22 cycles fewer an
+  entry, the clock's). tests/run_std_modules.sh, tests/run_threads.sh,
+  tools/check_std_threads.sh, tools/check_bootstrap.sh (mlx0 not
+  built: skipped), tools/ensure_compiler.sh (the installed compiler),
+  tools/check_script_pipes.sh on the six scripts the step changed;
+  mlx-codemap layers (0 against the rules), cycles (as at the base),
+  unresolved (in the touched files only names the base has too);
+  `mlx-codemap diff 00960717d`: 166 added, 142 changed, 13 removed in
+  36 files.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an

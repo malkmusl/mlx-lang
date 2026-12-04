@@ -257,9 +257,25 @@ processor loads a process's page tables only when they are not the ones
 it has (Space.activate: writing CR3 drops the whole TLB, and a process
 going on after a system call or a tick is in its space still; a space
 whose pages were just made copy-on-write is flushed, and a process that
-ran on another processor last is loaded anew there); a
+ran on another processor last is loaded anew there), and a process keeps
+the set of processors that have its tables loaded (`Process.loaded`,
+moved by Space.activate; a process with one thread has its processor
+alone in it, and a kernel that finds otherwise says "brixOS: the loaded
+set ..." once and makes it right); a
 program that asks for more than there is gets null from mmap, and the
 runtime says "out of memory" on stderr before the program's own report.
+A process's mappings (kernel/regions.mlx: anonymous, a memory object's,
+a device's reserve) are sorted records in frames of their own, 128 a
+leaf frame under one directory frame of 256, found by two binary
+searches: 32,768 a process (a map beyond answers no_memory), and an
+exact-address map inside one anonymous mapping gives back its pages and
+keeps it whole. The mappings whose place the kernel chooses take
+addresses from 16 TiB up and end a page below the start stack (at 128
+TiB less 8 MiB): a map, a reserve or a memory object's mapping that
+would run into it answers no_memory.
+projects/brix/tools/regions maps 20,000 regions and cuts them at random
+on a machine whose memory was filled and emptied once, fills the table,
+and holds 40 memory objects at once (tools/check_brix_regions.sh).
 
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
@@ -294,9 +310,10 @@ next entry of the kernel (the counter is read as an entry comes in and
 as the kernel is let go on the way back: two reads an entry); how long
 the kernel lock was held and how many times, by what the hold was for
 (the entry that took the kernel: a system call, a program's fault, an
-interrupt; the idle loop; the start), an entry inside a hold (a page the
-kernel writes for a call, an interrupt in a driver's wait) counted as
-the hold's and apart; the scheduler's passes over the threads (their
+interrupt; the idle loop; the start), an entry inside a hold (an
+interrupt in a driver's wait; a page the kernel writes for a call no
+longer faults, as the call prepares it for writing) counted as the
+hold's and apart; the scheduler's passes over the threads (their
 briefs, projects/brix/kernel/thread.mlx), of each kind, and the entries
 they looked at, those of the lookups of the process table a pass makes
 for a blocked thread (`canGo`'s `find`, `child`, `changed`, `hasChild`,
@@ -399,9 +416,14 @@ with two jobs.
 A physical page counts who holds it (`Frames.share`, `Frames.free`):
 
 - fork shares every page of the parent with the child, read-only and
-  marked copy-on-write in both; the first write (by the program, or by
-  the kernel for a system call: CR0.WP is on) copies the page, or takes
-  it back writable when it is the last holder (`Space.copyOnWrite`).
+  marked copy-on-write in both; the first write copies the page, or
+  takes it back writable when it is the last holder
+  (`Space.copyOnWrite`). The program's write faults; a system call that
+  writes into the program's memory prepares the range for writing first
+  (`Process.prepare(address, length, write)`: one walk of the page
+  tables a page), which copies such a page before the kernel writes, so
+  the kernel's write does not fault (CR0.WP is on), and a page the
+  program may not write is the call's bad address.
 - Files share pages: copy_file_range and the FICLONE ioctl share whole
   pages between files (`Vfs.copyRange`), and a write to a shared page
   copies it first (`writableBlock`). std.fs.copy (cp, and every copy of
@@ -2612,11 +2634,25 @@ The pieces:
     address space.
   - process.mlx: `Process`: a program from the archive (a static ELF, as
     mlx4 and mlx-ld write them) in its own `Space`, its stack (argv,
-    envp, auxv), break, anonymous mappings and stack as `Region`s of
-    pages made on first touch (page faults, or the kernel preparing a
-    range it is handed), its `Descriptors`, its pid, parent and group,
-    its state (`ProcessState`: alive, stopped, a zombie), its threads
-    (one for now: `mainThread`, `eventThread`).
+    envp, auxv) and break, its mappings as regions (regions.mlx:
+    `Regions`, sorted `Region`s in leaf frames under a directory frame;
+    pages made on first touch: page faults, or the kernel preparing a
+    range it is handed, for writing where it writes), its `Descriptors`,
+    its pid, parent and group, its state (`ProcessState`: alive,
+    stopped, a zombie), its threads (one for now: `mainThread`,
+    `eventThread`), the set of processors with its tables loaded. A
+    fault on a page that is there and allows the access (another
+    thread's processor made it first) is answered as made, and the
+    access made again.
+  - bytes.mlx: `User`, the one way the call layers reach a program's
+    memory (a load or store of 1 to 8 bytes, a copy into or out of the
+    kernel, a fill): a value the kernel acts on is read once, into a
+    local or a kernel copy (a path by `Process.fetchString`, argv and
+    envp by `Process.strings`), and only bytes moved as they are (a
+    read's, a write's) are copied straight. tools/check_brix_fetch.sh
+    holds the call layers to it through the code graph, against
+    tools/brix_fetch.audit (each site that prepares the program's
+    memory, with its verdict).
   - thread.mlx: `Thread`, what a program does: what it waits for, its
     registers, SSE registers and FS base while it does not run, the
     processor it ran on last, its processor time and user cycles; its
@@ -2760,7 +2796,10 @@ snapshots of a tree by its handle (kernel/names.mlx, the core's, which
 the Linux layer's rename and SNAPSHOT use too), timers (kernel/timer.mlx:
 readable when expired, a read takes the count; native/timers.mlx),
 memory objects (kernel/memoryobjects.mlx: pages mapped shared, an entry
-bit keeps them shared through a branch), files mapped (node_map: the
+bit keeps them shared through a branch; 4,096 in the system, 16 MiB
+each at most, their records and frame lists in frames of their own,
+each with a serial number never used again, which its mappings
+record), files mapped (node_map: the
 file's own pages, copy on write, so every view and the file share them
 until one writes), groups (group_join; a group
 handle in front of the session, an event to all of it). Native programs
