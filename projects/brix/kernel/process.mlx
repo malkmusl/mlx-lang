@@ -19,6 +19,7 @@ const vfs = @import("./vfs.mlx")
 const console = @import("./console.mlx")
 const archive = @import("./archive.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
+const User = @import("./bytes.mlx").User
 const Status = @import("./status.mlx").Status
 const Page = memory.Page
 const Space = memory.Space
@@ -31,11 +32,15 @@ pub const Region = struct {
     pub fn contains(self: Self, address: usize) -> bool { return address >= self.start && address < self.end }
 }
 
-// NUL-terminated strings for a program's argv or envp (in the kernel, or
-// in the memory of the process that is in use: execve's).
+// NUL-terminated strings for a program's argv or envp: their addresses,
+// in the kernel (`owner` none: the shell's) or in the memory of `owner`,
+// the process that is in use (execve's, a spawn's: Process.strings read
+// the addresses once into the kernel; Process.buildStack reads each
+// string once).
 pub const Strings = struct {
-    items: [*]const [*]const u8
+    items: [*]const usize
     count: usize
+    owner: ?*Process
 }
 
 // alive: it has its thread, which is ready, runs or waits (its brief in
@@ -329,11 +334,11 @@ pub const Process = struct {
         var frame = framePointer
         var depth: usize = 0
         while depth < 4 && frame != 0 && frame % 8 == 0 && self.prepare(frame, 16, false) {
-            const returnAddress = Bytes.read64(Bytes.pointer(frame), 8)
+            const returnAddress = User.read64(frame + 8)
             if returnAddress == 0 { break }
             console.out.write(if depth == 0 { " from " } else { " " })
             console.out.hex(returnAddress)
-            const next = Bytes.read64(Bytes.pointer(frame), 0)
+            const next = User.read64(frame)
             if next <= frame { break }
             frame = next
             depth += 1
@@ -565,13 +570,32 @@ pub const Process = struct {
         return true
     }
 
+    // The NUL-terminated string at `address` copied into `into` once
+    // (SMART-RUNTIME.md 1.7, fetch once), its NUL too, each byte read
+    // once and each page made before its first byte: its length; -1 when
+    // it is not the program's, -2 when it is longer than `capacity` - 1.
+    // What the kernel then reads of it is the copy.
+    pub fn fetchString(self: *Self, address: usize, into: [*]u8, capacity: usize) -> isize {
+        var n: usize = 0
+        while n < capacity {
+            const at = address + n
+            if (n == 0 || at & (Page.SIZE - 1) == 0) && !self.prepare(at, 1, false) { return -1 }
+            const c = User.read8(at)
+            into[n] = @intCast(u8, c)
+            if c == 0 { return @intCast(isize, n) }
+            n += 1
+        }
+        return -2
+    }
+
     // A NUL-terminated string at `address`, its pages made; false when
-    // it is not the program's (or longer than a page).
+    // it is not the program's (or longer than a page). (A check only:
+    // what the kernel acts on it fetches with fetchString.)
     pub fn prepareString(self: *Self, address: usize) -> bool {
         var at = address
         while at < address + Page.SIZE {
             if !self.prepare(at, 1, false) { return false }
-            if Bytes.pointer(at)[0] == 0 { return true }
+            if User.read8(at) == 0 { return true }
             at += 1
         }
         return false
@@ -709,14 +733,21 @@ pub const Process = struct {
     // pointer; 0 when memory is out.
     fn buildStack(self: *Self, target: Space, arguments: Strings, environment: Strings) -> usize {
         const total = arguments.count + environment.count
-        // The strings' room.
-        var bytes: usize = 0
-        var k: usize = 0
-        while k < total {
-            bytes += Bytes.length(string(arguments, environment, k)) + 1
-            k += 1
+        // The strings, from the top down (the last highest), each read
+        // once into the kernel (fetch once: a program's other threads may
+        // change them meanwhile) and from there onto the new stack; where
+        // each went in `placed`.
+        var text = STACK_TOP - 16
+        var k = total
+        while k > 0 {
+            k -= 1
+            const n = fetchItem(arguments, environment, k)
+            if n == 0 || n > text - (STACK_TOP - STACK_SIZE) { return 0 }
+            text -= n
+            if !target.write(text, &itemCopy, n) { return 0 }
+            placed[k] = text
         }
-        const strings = STACK_TOP - 16 - bytes
+        const strings = text
         var random = strings - strings % 16 - 16
         var seed = cpu.Cpu.timestamp() | 1
         var r: usize = 0
@@ -734,13 +765,9 @@ pub const Process = struct {
         var at = top
         if !target.writeWord(at, arguments.count) { return 0 }
         at += 8
-        var text = strings
         k = 0
         while k < total {
-            const item = string(arguments, environment, k)
-            const n = Bytes.length(item) + 1
-            if !target.write(text, item, n) || !target.writeWord(at, text) { return 0 }
-            text += n
+            if !target.writeWord(at, placed[k]) { return 0 }
             at += 8
             k += 1
             if k == arguments.count {
@@ -760,25 +787,40 @@ pub const Process = struct {
         return top
     }
 
-    fn string(arguments: Strings, environment: Strings, k: usize) -> [*]const u8 {
-        return if k < arguments.count { arguments.items[k] } else { environment.items[k - arguments.count] }
+    // The `k`th string (arguments first) copied into `itemCopy`: its
+    // length with its NUL, 0 when it is longer than a page or not there.
+    fn fetchItem(arguments: Strings, environment: Strings, k: usize) -> usize {
+        const list = if k < arguments.count { arguments } else { environment }
+        const item = list.items[if k < arguments.count { k } else { k - arguments.count }]
+        if list.owner == null {
+            const n = Bytes.length(Bytes.pointer(item)) + 1
+            if n > Page.SIZE { return 0 }
+            Bytes.copy(&itemCopy, Bytes.pointer(item), n)
+            return n
+        }
+        const got = list.owner.?.fetchString(item, &itemCopy, Page.SIZE)
+        return if got < 0 { 0 } else { @bitCast(usize, got) + 1 }
     }
 
     // The NULL-terminated array of strings at `address` in the process's
-    // memory (argv, envp); a count above MAX_STRINGS when it is not
-    // readable or too long.
-    pub fn strings(self: *Self, address: usize) -> Strings {
-        const bad = Strings.{ .items = unsafe { @ptrFromInt([*]const [*]const u8, 8) }, .count = MAX_STRINGS + 1 }
-        if address == 0 { return Strings.{ .items = unsafe { @ptrFromInt([*]const [*]const u8, 8) }, .count = 0 } }
+    // memory (argv for `slot` 0, envp for 1): each address read once into
+    // the kernel's array for the slot, each string checked (buildStack
+    // fetches it); a count above MAX_STRINGS when it is not readable or
+    // too long.
+    pub fn strings(self: *Self, address: usize, slot: usize) -> Strings {
+        const items: [*]usize = if slot == 0 { &argumentItems } else { &environmentItems }
+        const bad = Strings.{ .items = items, .count = MAX_STRINGS + 1, .owner = self }
+        if address == 0 { return Strings.{ .items = items, .count = 0, .owner = self } }
         var count: usize = 0
         while true {
             if count > MAX_STRINGS || !self.prepare(address + count * 8, 8, false) { return bad }
-            const item = Bytes.read64(Bytes.pointer(address + count * 8), 0)
+            const item = User.read64(address + count * 8)
             if item == 0 { break }
             if !self.prepareString(item) { return bad }
+            items[count] = item
             count += 1
         }
-        return Strings.{ .items = unsafe { @ptrFromInt([*]const [*]const u8, address) }, .count = count }
+        return Strings.{ .items = items, .count = count, .owner = self }
     }
 
     // The program in the file `node` loaded into a new address space,
@@ -843,6 +885,14 @@ pub const Process = struct {
         return Loaded.done
     }
 }
+
+// The addresses of a call's argv and envp, read once (Process.strings),
+// where buildStack put each string on the new stack, and the one string
+// it copies at a time (Process.fetchItem).
+var argumentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
+var environmentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
+var placed: [2 * Process.MAX_STRINGS]usize = undefined // (per run)
+var itemCopy: [Page.SIZE]u8 = undefined // (per run)
 
 // Whether a wrong loaded set was said (Process.checkLoaded: once a run).
 var loadedSaid = false // (per run)
