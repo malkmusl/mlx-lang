@@ -3224,9 +3224,10 @@ holds one (priority inheritance follows chains through other threads);
 a wait with the flag `alertable`; and a call with the flag `shared`
 (from step 34: its key is read from the region record). **`thread_alert`
 stays under the big lock**: the waits it ends are alertable calls, and
-those are all there (part (1) keeps the object waits under it), while a
-kept alert stored without the lock could be missed by an alertable call
-that starts under it; an alert is a cancel's, and rare. **A stop, a
+every one of them runs under that lock (part (1) keeps the object waits
+under it, and an `alertable` word wait goes the old way), while a kept
+alert stored without the lock could be missed by an alertable call that
+starts under it; an alert is a cancel's, and rare. **A stop, a
 suspend and a resume meet a wake under the ready queue's lock**: a stop
 or a suspend (under the big lock) marks the thread, or for a stop its
 process, under the queue's lock and takes the thread out of the queue
@@ -3249,8 +3250,9 @@ translations of a space it left. **A slot, and `active`, name a space
 by a serial number that is never used twice**, as a memory object's is
 (RT 1.3), not by its root frame, which a new space can get: a slot of a
 dead space never matches a new one, so `Space.destroy` (from
-`Process.releaseMemory` and `Process.load`) writes no other processor's
-`active`, and a space's end sends nothing for the tags. The loaded set
+`Process.releaseMemory`, `Process.load` and a failed `Space.clone`)
+writes no other processor's `active`, and a space's end sends nothing
+for the tags. The loaded set
 then no longer says who may hold a space's translations: the space's
 holders do, a set kept beside it. **Both sides keep one order.** A
 change marks the space's tag stale on every processor that holds it, in
@@ -3314,9 +3316,10 @@ one started after it on a processor that ran the first and given its
 root frame, loads with a flush. At `-smp 64` an unmap in a process with
 threads on 40 of the processors writes one interrupt command, and the
 24 idle processors it wakes answer and halt again with 0 takes of the
-lock. Step 26's fixtures and `task_one_processor` run again, and step
-26's figures of the lock are recorded again beside step 26's. No
-64-processor machine is at hand, so the step's speed is not timed.
+lock. Step 26's fixtures and `task_one_processor` run again, and the
+figures of the lock that step 26 recorded are recorded again, the same
+way, beside them. No 64-processor machine is at hand, so the step's
+speed is not timed.
 *Single-threaded*: a process with one thread makes no word call (an
 uncontended lock does not enter the kernel), and every change of its
 space still frees at once. It meets (1): a read of a pipe is made ready
