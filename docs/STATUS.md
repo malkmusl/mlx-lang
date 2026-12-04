@@ -547,8 +547,9 @@ branch". Step 9's branch (threads/l2) with step 5's (threads/k2a)
 merged into it (365ad1cb0): no file of code changed by both; the one
 conflict was this file, where each had added its section (both kept,
 step 5's first). The compiler is step 9's fixed point (the merge
-changes nothing of compiler/, std/ or spec/; 1,941,456 bytes), the
-kernel step 5's.
+changes nothing of compiler/, std/ or spec/; 1,941,456 bytes at the
+merge, 1,946,000 after review round 1 and 1,946,576 after round 2,
+which change it), the kernel step 5's.
 
 - Where they meet: step 5's bound on the mappings the kernel places
   leaves room for step 9's area. A probe (not in the tree) ran five
@@ -634,8 +635,73 @@ findings, 17 fixed and 2 left open.
   --force` (the main checkout's bytes), tools/check_aarch64_encoder.py
   (139 of 139), tools/check_script_pipes.sh (12 scripts),
   tools/check_brix_all.sh (38 of 38; check_brix_shape, which failed
-  twice at a load average of 28, alone); mlx-codemap layers 0, cycles
+  twice at a load average of 28, alone: it fails now and then at any
+  load and on 00960717d's tree too, as review round 2 found, not for
+  the load); mlx-codemap layers 0, cycles
   39, nothing unresolved in the files round 1 changes.
+
+Review round 2, settled (SMART-THREADS.md, the same entry): 25
+findings, 23 fixed and 2 left open.
+
+- Fixed in the compiler (dc8e5cdfb): a threadlocal no code uses, with
+  a function's or a string's address as its value, builds in a plugin,
+  a shared object and a freestanding program; a global that starts as
+  a threadlocal's address is MLX-E5001; check_bootstrap.sh's step 2
+  and ensure_compiler.sh's probe see the forms and the symbol they
+  missed; test 153 lists tlsImage; memory-and-concurrency.md says what
+  the image holds. The fixed point is 1,946,576 bytes.
+- Fixed in the kernel: a read's tail is looked at by what is mapped, a
+  page table at a time (0178746be, b83d3b8af: a native read of nothing
+  into 256 GiB 9.4 s under QEMU, now 25 us; a read into 256
+  copy-on-write pages 18,911 cycles), and seven calls that write less
+  than they are given make only what they write (0178746be). Outside
+  the two steps, older than both (366a13315): a branch or a spawn with
+  no descriptor free made a process its parent could not reach; a
+  Linux MAP_FIXED_NOREPLACE map replaced what was there; accept with
+  an address it cannot write kept the descriptor it opened.
+- Fixed in the checks: check_brix_fetch.sh (5e7c6b747) sees what the
+  review's ten plants and five more hid; (P) holds the entries inside a
+  hold at 0 at both counts (35b272db9); check_brix_costs.sh (a4a31ef07)
+  measures reads, the faults that make 16 pages or copy one, maps and
+  unmaps among the regions and a full directory, 78 figures, least and
+  median held; the objects tool's wait for a child that should not be
+  there is one call, not 129,000 clock reads (e446e93ae).
+- Fixed in the documents: step 5's item 2 (what the 238 entries, the 9
+  faults and the -84 were), item 5 (4,096 objects take 66 processes),
+  "A single-threaded program sees" (the image and the boot's hold as
+  they reproduce, the read figures), round 1's +19 split, this
+  section's compiler size.
+- Recorded again: (P) (61bd6bf02: the objects tool's new phase and
+  its 300 ms wait in the workload, 138 calls and 31 ticks more, a system
+  call and a fault the same; floats' user cycles +42, one digit more
+  printed by the sysinfo that opens its window; no bound raised), (S)'s
+  brixOS half (18a5774fa: mlx4-build 328 cycles more on the old input,
+  24 the compiler's and two faults; the fixed input now round 2's
+  compiler sources, 4,982,461,222; checked against the new record at
+  the end, the 71 figures the same).
+- Left open: a program's text is writable (Process.loadSegments; a
+  branch wrote a byte of its text and ran on, on 00960717d's kernel and
+  this one): step 7's, before threads share text, said in its entry;
+  check_brix_shape.sh's failures now and then, the boot screen's
+  (65034126f), no step's, whose cause is found: the splash's first
+  frame is black (its fade-in), the next comes about 0.9 s later at one
+  processor, and when it is told to quit before that the black frame
+  stays. Each failing run's screen was black and the splash had drawn
+  one frame, each passing run two; taken in turn, 7 of 10 runs passed
+  on each of 00960717d's tree, 7e42be17b's and this one.
+- Run: (I) ((Ic) 706 of 707 the same, tests/186 excepted; (Is) against
+  7e42be17b 6 differ, each round 2's: mlx4 twice, test 153, the kernel,
+  the objects and cost tools; both pass with those excepted); the 443
+  numbered runtime tests (round 1's statuses), tests/run_threads.sh
+  (85), tests/run_std_modules.sh (139), tools/check_std_threads.sh
+  (seven fixtures, five runs each), tools/check_bootstrap.sh (as in
+  round 1), tools/ensure_compiler.sh (nothing rebuilt), `./mlx build
+  android --force` (the main checkout's bytes),
+  tools/check_aarch64_encoder.py (139 of 139),
+  tools/check_script_pipes.sh (7 scripts), tools/check_brix_all.sh (37
+  of 38: check_brix_shape failed both tries, the race above);
+  mlx-codemap layers 0, cycles 39, nothing unresolved in the 19 files
+  round 2 changes.
 
 ## brixOS kernel
 
