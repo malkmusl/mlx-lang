@@ -21,16 +21,14 @@ const archive = @import("./archive.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 const User = @import("./bytes.mlx").User
 const Status = @import("./status.mlx").Status
+const regions_module = @import("./regions.mlx")
+const memoryObjects = @import("./memoryobjects.mlx")
 const Page = memory.Page
 const Space = memory.Space
 
-// [start, end) of the program's memory, made on first touch.
-pub const Region = struct {
-    start: usize
-    end: usize
-
-    pub fn contains(self: Self, address: usize) -> bool { return address >= self.start && address < self.end }
-}
+const Region = regions_module.Region
+const RegionKind = regions_module.Kind
+const Regions = regions_module.Regions
 
 // NUL-terminated strings for a program's argv or envp: their addresses,
 // in the kernel (`owner` none: the shell's) or in the memory of `owner`,
@@ -82,7 +80,6 @@ pub const Process = struct {
     pub const SHARED_BASE: usize = 0x40000000000
     pub const INTERPRETER_BASE: usize = 0x80000000000
     pub const USER_LIMIT: usize = 0x800000000000
-    pub const MAX_REGIONS: usize = 256
     // How many argv and envp strings a program gets at most.
     pub const MAX_STRINGS: usize = 256
     // The auxiliary vector's keys.
@@ -150,8 +147,9 @@ pub const Process = struct {
     // (AT_BASE; 0: none, `entry` is the program's).
     programEntry: usize
     interpreterBase: usize
-    regions: [MAX_REGIONS]Region
-    regionCount: usize
+    // Its mappings (regions.mlx: sorted, in frames of their own; at most
+    // regions.MOST).
+    regions: Regions
     files: files.Descriptors
     // The roles its handles play (the start block's: input, output,
     // errors, the session, ...), each a role and the descriptor that
@@ -186,7 +184,7 @@ pub const Process = struct {
         self.*.breakStart = 0
         self.*.breakEnd = 0
         self.*.mmapNext = MMAP_BASE
-        self.*.regionCount = 0
+        self.*.regions.init()
         self.*.files.init()
         self.defaultRoles()
     }
@@ -230,8 +228,12 @@ pub const Process = struct {
     // registers are its thread's: Thread.forkFrom); false when memory is
     // out.
     pub fn forkFrom(self: *Self, parent: *Self) -> bool {
+        if !self.*.regions.copyFrom(&parent.*.regions) { return false }
         const space = parent.*.space.clone()
-        if !space.isValid() { return false }
+        if !space.isValid() {
+            self.*.regions.release()
+            return false
+        }
         self.*.space = space
         self.*.group = parent.*.group
         self.*.umask = parent.*.umask
@@ -248,15 +250,8 @@ pub const Process = struct {
         self.*.programHeaderCount = parent.*.programHeaderCount
         self.*.programEntry = parent.*.programEntry
         self.*.interpreterBase = parent.*.interpreterBase
-        var k: usize = 0
-        while k < parent.*.regionCount {
-            self.*.regions[k].start = parent.*.regions[k].start
-            self.*.regions[k].end = parent.*.regions[k].end
-            k += 1
-        }
-        self.*.regionCount = parent.*.regionCount
         self.*.files.copyFrom(&parent.*.files)
-        k = 0
+        var k: usize = 0
         while k < parent.*.roleCount {
             self.*.roles[k] = parent.*.roles[k]
             k += 1
@@ -365,8 +360,10 @@ pub const Process = struct {
         self.setProgram(vfs.Vfs.NONE, vfs.Vfs.NONE)
     }
 
-    // Its memory freed (the boot tables in use when it was its own).
+    // Its memory freed (the boot tables in use when it was its own), its
+    // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
+        self.*.regions.release()
         if !self.*.space.isValid() { return }
         if cpu.Cpu.pageTables() == self.*.space.root { _ = Space.boot().activate(null) }
         self.*.space.destroy()
@@ -408,12 +405,7 @@ pub const Process = struct {
     fn inRegion(self: *const Self, address: usize) -> bool {
         if address >= self.*.breakStart && address < self.*.breakEnd { return true }
         if address >= STACK_TOP - STACK_SIZE && address < STACK_TOP { return true }
-        var k: usize = 0
-        while k < self.*.regionCount {
-            if self.*.regions[k].contains(address) { return true }
-            k += 1
-        }
-        return false
+        return self.*.regions.find(address) != null
     }
 
     // What the page at `address` is to the program: none of its memory,
@@ -432,23 +424,17 @@ pub const Process = struct {
     // The region holding `address` (its start and end), false when none
     // does (memory_region).
     pub fn regionOf(self: *const Self, address: usize, start: *usize, end: *usize) -> bool {
-        var k: usize = 0
-        while k < self.*.regionCount {
-            if self.*.regions[k].contains(address) {
-                start.* = self.*.regions[k].start
-                end.* = self.*.regions[k].end
-                return true
-            }
-            k += 1
-        }
-        return false
+        const found = self.*.regions.find(address)
+        if found == null { return false }
+        start.* = found.?.*.start
+        end.* = found.?.*.end
+        return true
     }
 
-    fn addRegion(self: *Self, start: usize, end: usize) -> bool {
-        if self.*.regionCount == MAX_REGIONS { return false }
-        self.*.regions[self.*.regionCount] = Region.{ .start = start, .end = end }
-        self.*.regionCount += 1
-        return true
+    // [start, end) a region of `kind` (a memory object's: `object`, its
+    // serial number); false when the table is full or memory is out.
+    fn addRegion(self: *Self, start: usize, end: usize, kind: usize, object: usize) -> bool {
+        return self.*.regions.insert(Region.{ .start = start, .end = end, .kind = kind, .object = object })
     }
 
     // The pages from `from` up to `to` unmapped and freed. More than a
@@ -473,33 +459,33 @@ pub const Process = struct {
     }
 
     // [start, end) out of the regions (cutting or splitting them), its
-    // touched pages freed.
-    fn removeRange(self: *Self, start: usize, end: usize) -> void {
-        var k: usize = 0
-        while k < self.*.regionCount {
-            const region = self.*.regions[k]
-            if end <= region.start || start >= region.end {
-                k += 1
-                continue
+    // touched pages freed; false, with nothing changed, when it would
+    // split a region and the table has no room for the second part.
+    fn removeRange(self: *Self, start: usize, end: usize) -> bool {
+        var position = self.*.regions.firstFrom(start)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position).*
+            if region.start >= end { return true }
+            if start > region.start && end < region.end {
+                // The middle of one: its part above first (it may not fit).
+                if !self.addRegion(end, region.end, region.kind, region.object) { return false }
+                self.*.regions.find(region.start).?.*.end = start
+                self.giveBack(start, end)
+                return true
             }
-            var page = if start > region.start { start } else { region.start }
-            const last = if end < region.end { end } else { region.end }
-            self.giveBack(page, last)
+            self.giveBack(if start > region.start { start } else { region.start }, if end < region.end { end } else { region.end })
             if start <= region.start && end >= region.end {
-                self.*.regionCount -= 1
-                self.*.regions[k] = self.*.regions[self.*.regionCount]
-                continue
-            }
-            if start <= region.start {
-                self.*.regions[k].start = end
-            } else if end >= region.end {
-                self.*.regions[k].end = start
+                self.*.regions.removeAt(position)
+                position = self.*.regions.firstFrom(region.end)
+            } else if start <= region.start {
+                self.*.regions.moveStart(position, end)
+                return true
             } else {
-                self.*.regions[k].end = start
-                _ = self.addRegion(end, region.end)
+                self.*.regions.at(position).*.end = start
+                position = self.*.regions.next(position)
             }
-            k += 1
         }
+        return true
     }
 
     // A page fault at `address` (a write when `write`): true when the
@@ -544,12 +530,8 @@ pub const Process = struct {
     fn regionEnd(self: *const Self, address: usize) -> usize {
         if address >= self.*.breakStart && address < self.*.breakEnd { return self.*.breakEnd }
         if address >= STACK_TOP - STACK_SIZE && address < STACK_TOP { return STACK_TOP }
-        var k: usize = 0
-        while k < self.*.regionCount {
-            if self.*.regions[k].contains(address) { return self.*.regions[k].end }
-            k += 1
-        }
-        return 0
+        const found = self.*.regions.find(address)
+        return if found == null { @intCast(usize, 0) } else { found.?.*.end }
     }
 
     // ---- the program's memory, for the kernel ----
@@ -625,19 +607,24 @@ pub const Process = struct {
         if fixed {
             if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || size > USER_LIMIT - address { return Status.invalid }
             start = address
-            if keep {
-                var k: usize = 0
-                while k < self.*.regionCount {
-                    if self.*.regions[k].start < start + size && self.*.regions[k].end > start { return Status.exists }
-                    k += 1
+            const position = self.*.regions.firstFrom(start)
+            if position != regions_module.NONE && self.*.regions.at(position).*.start < start + size {
+                if keep { return Status.exists }
+                // Inside one anonymous mapping: its pages there given back
+                // (fresh ones made when touched), the mapping one region
+                // still.
+                const r = self.*.regions.at(position)
+                if r.*.kind == RegionKind.ANONYMOUS && r.*.start <= start && r.*.end >= start + size {
+                    self.giveBack(start, start + size)
+                    return @bitCast(isize, start)
                 }
+                if !self.removeRange(start, start + size) { return Status.no_memory }
             }
-            self.removeRange(start, start + size)
         } else {
             start = self.*.mmapNext
             self.*.mmapNext += size + Page.SIZE
         }
-        if !self.addRegion(start, start + size) { return Status.no_memory }
+        if !self.addRegion(start, start + size, RegionKind.ANONYMOUS, 0) { return Status.no_memory }
         return @bitCast(isize, start)
     }
 
@@ -646,7 +633,7 @@ pub const Process = struct {
     pub fn reserve(self: *Self, size: usize) -> isize {
         if size == 0 { return Status.invalid }
         const start = self.*.mmapNext
-        if !self.addRegion(start, start + size) { return Status.no_memory }
+        if !self.addRegion(start, start + size, RegionKind.RESERVED, 0) { return Status.no_memory }
         self.*.mmapNext += size + Page.SIZE
         return @bitCast(isize, start)
     }
@@ -656,29 +643,29 @@ pub const Process = struct {
     pub fn mapPage(self: *Self, address: usize, frame: usize, flags: usize) -> bool { return self.*.space.map(address, frame, flags) }
 
     // [start, end) given up (what reserve gave, its pages let go).
-    pub fn unreserve(self: *Self, start: usize, end: usize) -> void { self.removeRange(start, end) }
+    pub fn unreserve(self: *Self, start: usize, end: usize) -> void { _ = self.removeRange(start, end) }
 
-    // Frames (a memory object's) mapped one after the other at a place
-    // of their own, shared (each held once more), writable when
-    // `writable`: the address, or a Status.
-    pub fn mapShared(self: *Self, frameList: []const usize, writable: bool) -> isize {
-        const count = frameList.length
+    // `count` pages of the memory object `m` from its page `first` mapped
+    // one after the other at a place of their own, shared (each frame
+    // held once more), writable when `writable`: the address, or a
+    // Status. The region records the object's serial number.
+    pub fn mapShared(self: *Self, m: *const memoryObjects.MemoryObject, first: usize, count: usize, writable: bool) -> isize {
         if count == 0 { return Status.invalid }
         const start = self.*.mmapNext
         const size = count * Page.SIZE
-        if !self.addRegion(start, start + size) { return Status.no_memory }
+        if !self.addRegion(start, start + size, RegionKind.SHARED, m.*.serial) { return Status.no_memory }
         self.*.mmapNext += size + Page.SIZE
         const flags = Page.PRESENT | Page.USER | Page.SHARED | (if writable { Page.WRITABLE } else { 0 })
         var k: usize = 0
         while k < count {
-            const frame = frameList[k]
+            const frame = m.frameOf(first + k)
             if !memory.allFrames().share(frame) {
-                self.removeRange(start, start + size)
+                _ = self.removeRange(start, start + size)
                 return Status.no_memory
             }
             if !self.*.space.map(start + k * Page.SIZE, frame, flags) {
                 memory.allFrames().free(frame)
-                self.removeRange(start, start + size)
+                _ = self.removeRange(start, start + size)
                 return Status.no_memory
             }
             k += 1
@@ -688,8 +675,7 @@ pub const Process = struct {
 
     pub fn munmap(self: *Self, address: usize, length: usize) -> isize {
         if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT { return Status.invalid }
-        self.removeRange(address, address + Page.up(length))
-        return 0
+        return if self.removeRange(address, address + Page.up(length)) { @intCast(isize, 0) } else { Status.no_memory }
     }
 
     pub fn brk(self: *Self, wanted: usize) -> usize {
@@ -888,7 +874,7 @@ pub const Process = struct {
         self.*.breakStart = Page.up(highest)
         self.*.breakEnd = self.*.breakStart
         self.*.mmapNext = MMAP_BASE
-        self.*.regionCount = 0
+        self.*.regions.release()
         const old = self.*.space
         self.*.space = target
         _ = target.activate(&self.*.loaded)

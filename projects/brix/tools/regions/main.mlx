@@ -1,0 +1,392 @@
+// regions: one process's stress of the kernel's region table and memory
+// objects (SMART-THREADS.md, step 5), for tools/check_brix_regions.sh.
+// The machine's memory is filled and emptied once first (the frames the
+// table then takes come from a free list in any order); then 20,000
+// regions of one to eight pages are mapped and cut at random (a whole one
+// unmapped, its first page, its last, or a page in its middle: one region
+// split in two), every live one checked with memory_region and a page of
+// some written and read back; then one-page regions until the table is
+// full (the map's answer then: no_memory), all of them out in one unmap;
+// an exact-address map inside one mapping (the region stays one); 40
+// memory objects at once, each written and read back through a second
+// mapping. A line each says what it found; the last, "regions: N
+// failures", what went wrong (each failure is said too, the first ten).
+// Native calls only (std.os.brix): no heap, the tables static.
+const std = @import("std")
+const brix = std.os.brix
+const crash = @import("std.crash")
+
+const PAGE: usize = 4096
+const MIB: usize = 1048576
+// The table the tool keeps of its own regions (the limit phase needs
+// none: its regions are one after the other).
+const MOST: usize = 24000
+const MAPS: usize = 20000
+const FIRST: usize = 17000
+const OBJECTS: usize = 40
+// memory_map's flag: at the address given (an exact-address map).
+const FIXED: usize = 1
+// Native statuses (spec/04-stdlib/os/brix.xml, <Status>).
+const NO_MEMORY: usize = 8
+const NOT_FOUND: usize = 6
+
+var starts: [MOST]usize = undefined // (per run)
+var ends: [MOST]usize = undefined // (per run)
+// A page of the region written with its own address (0: none).
+var marks: [MOST]usize = undefined // (per run)
+var live: usize = 0 // (per run)
+var failures: usize = 0 // (per run)
+var seed: usize = 0x9E3779B97F4A7C15 // (per run)
+var objects: [OBJECTS]u32 = undefined // (per run)
+var bases: [OBJECTS]usize = undefined // (per run)
+var pagesOf: [OBJECTS]usize = undefined // (per run)
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn line(text: []const u8, value: usize) -> void {
+    say(text)
+    say(": ")
+    number(value)
+    say("\n")
+}
+
+fn failed(what: []const u8, value: usize) -> void {
+    failures += 1
+    if failures > 10 { return }
+    say("failed: ")
+    say(what)
+    say(" ")
+    number(value)
+    say("\n")
+}
+
+fn status(result: isize) -> usize { return if result < 0 { @bitCast(usize, -result) } else { 0 } }
+
+fn random() -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return seed
+}
+
+fn freeBytes() -> usize {
+    var info: brix.SystemInfo = undefined
+    if brix.systemInfo(&info) < 0 { return 0 }
+    return info.free
+}
+
+fn word(address: usize) -> *usize { return unsafe { @ptrFromInt(*usize, address) } }
+
+// memory_region's answer for `address` is [start, end).
+fn holds(address: usize, start: usize, end: usize) -> bool {
+    var got = [2]usize{ 0, 0 }
+    return brix.memoryRegion(address, &got) == 0 && got[0] == start && got[1] == end
+}
+
+fn none(address: usize) -> bool {
+    var got = [2]usize{ 0, 0 }
+    return status(brix.memoryRegion(address, &got)) == NOT_FOUND
+}
+
+// ---- the machine's memory filled and emptied ----
+
+fn fillAndEmpty() -> void {
+    const before = freeBytes()
+    line("free before (MiB)", before / MIB)
+    // All but 48 MiB (the shell's, the kernel's), every page written.
+    const size = if before > 64 * MIB { (before - 48 * MIB) & ~(PAGE - 1) } else { @intCast(usize, 16) * MIB }
+    const mapped = brix.map(size)
+    if mapped < 0 {
+        failed("the filling map", status(mapped))
+        return
+    }
+    const base = @bitCast(usize, mapped)
+    var at: usize = 0
+    while at < size {
+        word(base + at).* = base + at
+        at += PAGE
+    }
+    line("filled (MiB)", size / MIB)
+    line("free while filled (MiB)", freeBytes() / MIB)
+    if brix.unmap(base, size) != 0 { failed("the filling unmap", base) }
+    const after = freeBytes()
+    line("free after (MiB)", after / MIB)
+    // (Page tables the mapping made stay: a few frames.)
+    if after + 4 * MIB < before { failed("memory given back (MiB short)", (before - after) / MIB) }
+}
+
+// ---- regions at random ----
+
+var mapsMade: usize = 0 // (per run)
+var cuts: [4]usize = [4]usize{ 0, 0, 0, 0 } // (per run)
+
+fn mapOne() -> void {
+    if live == MOST { return }
+    const pages = 1 + random() % 8
+    const mapped = brix.map(pages * PAGE)
+    mapsMade += 1
+    if mapped < 0 {
+        failed("map", status(mapped))
+        return
+    }
+    const start = @bitCast(usize, mapped)
+    starts[live] = start
+    ends[live] = start + pages * PAGE
+    marks[live] = 0
+    if random() % 8 == 0 {
+        const page = start + (random() % pages) * PAGE
+        word(page).* = page
+        marks[live] = page
+    }
+    live += 1
+}
+
+fn drop(k: usize) -> void {
+    live -= 1
+    starts[k] = starts[live]
+    ends[k] = ends[live]
+    marks[k] = marks[live]
+}
+
+fn unmapped(address: usize, size: usize) -> void {
+    const result = brix.unmap(address, size)
+    if result != 0 { failed("unmap", status(result)) }
+}
+
+fn cutOne() -> void {
+    if live == 0 {
+        mapOne()
+        return
+    }
+    const k = random() % live
+    const start = starts[k]
+    const end = ends[k]
+    const pages = (end - start) / PAGE
+    var how = random() % 4
+    if pages == 1 { how = 0 }
+    if how == 3 && pages < 3 { how = 1 }
+    cuts[how] += 1
+    if how == 0 {
+        unmapped(start, end - start)
+        if !none(start) { failed("an unmapped region still there", start) }
+        drop(k)
+    } else if how == 1 {
+        unmapped(start, PAGE)
+        starts[k] = start + PAGE
+        if marks[k] == start { marks[k] = 0 }
+    } else if how == 2 {
+        unmapped(end - PAGE, PAGE)
+        ends[k] = end - PAGE
+        if marks[k] == end - PAGE { marks[k] = 0 }
+    } else {
+        // A page in the middle: two regions.
+        const middle = start + (1 + random() % (pages - 2)) * PAGE
+        unmapped(middle, PAGE)
+        ends[k] = middle
+        starts[live] = middle + PAGE
+        ends[live] = end
+        marks[live] = 0
+        if marks[k] == middle { marks[k] = 0 }
+        if marks[k] > middle {
+            marks[live] = marks[k]
+            marks[k] = 0
+        }
+        live += 1
+    }
+}
+
+// Every live region as memory_region has it, its written page as written.
+fn checkAll(what: []const u8) -> void {
+    const before = failures
+    var k: usize = 0
+    while k < live {
+        if !holds(starts[k], starts[k], ends[k]) || !holds(ends[k] - PAGE, starts[k], ends[k]) { failed("memory_region", starts[k]) }
+        if marks[k] != 0 && word(marks[k]).* != marks[k] { failed("a written page", marks[k]) }
+        k += 1
+    }
+    say(what)
+    say(": ")
+    number(live)
+    say(" regions, ")
+    number(failures - before)
+    say(" wrong\n")
+}
+
+fn atRandom() -> void {
+    const before = freeBytes()
+    while mapsMade < FIRST { mapOne() }
+    checkAll("mapped")
+    while mapsMade < MAPS {
+        if random() % 3 == 0 { mapOne() } else { cutOne() }
+    }
+    line("maps", mapsMade)
+    line("whole unmaps", cuts[0])
+    line("first pages unmapped", cuts[1])
+    line("last pages unmapped", cuts[2])
+    line("middle pages unmapped (splits)", cuts[3])
+    checkAll("cut at random")
+    while live > 0 {
+        unmapped(starts[live - 1], ends[live - 1] - starts[live - 1])
+        live -= 1
+    }
+    const after = freeBytes()
+    line("free after all were unmapped, below before (KiB)", if after < before { (before - after) / 1024 } else { @intCast(usize, 0) })
+    if after + 4 * MIB < before { failed("memory given back (MiB short)", (before - after) / MIB) }
+}
+
+// ---- the table full ----
+
+fn untilFull() -> void {
+    var first: usize = 0
+    var last: usize = 0
+    var count: usize = 0
+    var answer: isize = 0
+    while count < 40000 {
+        answer = brix.map(PAGE)
+        if answer < 0 { break }
+        if count == 0 { first = @bitCast(usize, answer) }
+        last = @bitCast(usize, answer)
+        count += 1
+    }
+    line("one-page regions mapped until the table was full", count)
+    line("the map's answer then (no_memory 8)", status(answer))
+    if status(answer) != NO_MEMORY { failed("the answer at the limit", status(answer)) }
+    if count < 32000 { failed("regions at the limit", count) }
+    // All of them out at once.
+    if count > 0 {
+        unmapped(first, last + PAGE - first)
+        if !none(first) || !none(last) { failed("regions left after the one unmap", count) }
+    }
+    const again = brix.map(PAGE)
+    line("a map after (room again)", if again < 0 { @intCast(usize, 0) } else { @intCast(usize, 1) })
+    if again < 0 { failed("a map after the table was emptied", status(again)) } else { unmapped(@bitCast(usize, again), PAGE) }
+}
+
+// ---- an exact-address map inside one mapping ----
+
+fn exactInside() -> void {
+    const mapped = brix.map(8 * PAGE)
+    if mapped < 0 {
+        failed("map", status(mapped))
+        return
+    }
+    const base = @bitCast(usize, mapped)
+    word(base).* = 55
+    word(base + 3 * PAGE).* = 77
+    const again = brix.call3(brix.MEMORY_MAP, base + 2 * PAGE, 2 * PAGE, FIXED)
+    line("an exact-address map inside one mapping: at its place", if again == @bitCast(isize, base + 2 * PAGE) { @intCast(usize, 1) } else { @intCast(usize, 0) })
+    const whole = holds(base, base, base + 8 * PAGE) && holds(base + 7 * PAGE, base, base + 8 * PAGE)
+    line("the mapping one region still", if whole { @intCast(usize, 1) } else { @intCast(usize, 0) })
+    line("its pages there new (zero), the others kept", if word(base + 3 * PAGE).* == 0 && word(base).* == 55 { @intCast(usize, 1) } else { @intCast(usize, 0) })
+    if again != @bitCast(isize, base + 2 * PAGE) || !whole || word(base + 3 * PAGE).* != 0 || word(base).* != 55 { failed("the exact-address map", base) }
+    unmapped(base, 8 * PAGE)
+}
+
+// ---- memory objects ----
+
+fn manyObjects() -> void {
+    const before = freeBytes()
+    var total: usize = 0
+    var k: usize = 0
+    while k < OBJECTS {
+        // A 16 MiB one (the most: its frames' numbers under an index
+        // frame), one of 600 pages (two lists), the others small.
+        const pages = if k == 0 { @intCast(usize, 4096) } else if k == 1 { @intCast(usize, 600) } else { 1 + random() % 64 }
+        pagesOf[k] = pages
+        bases[k] = 0
+        objects[k] = 0
+        const made = brix.memoryObject(pages * PAGE)
+        if made < 0 {
+            failed("memory_object", status(made))
+            k += 1
+            continue
+        }
+        objects[k] = @intCast(u32, made)
+        const mapped = brix.mapObject(objects[k], 0, pages * PAGE, brix.Map.WRITE)
+        if mapped < 0 {
+            failed("memory_map_object", status(mapped))
+            k += 1
+            continue
+        }
+        bases[k] = @bitCast(usize, mapped)
+        var page: usize = 0
+        while page < pages {
+            word(bases[k] + page * PAGE).* = k * 65536 + page
+            page += 1
+        }
+        total += pages
+        k += 1
+    }
+    line("memory objects at once", OBJECTS)
+    line("their pages", total)
+    // Each read back through a second mapping of its second half, after
+    // all were written.
+    var right: usize = 0
+    k = 0
+    while k < OBJECTS {
+        if bases[k] != 0 {
+            const from = pagesOf[k] / 2
+            const mapped = brix.mapObject(objects[k], from * PAGE, (pagesOf[k] - from) * PAGE, 0)
+            if mapped < 0 {
+                failed("a second memory_map_object", status(mapped))
+            } else {
+                const second = @bitCast(usize, mapped)
+                var good = holds(second, second, second + (pagesOf[k] - from) * PAGE)
+                var page = from
+                while page < pagesOf[k] {
+                    if word(second + (page - from) * PAGE).* != k * 65536 + page { good = false }
+                    page += 1
+                }
+                if good { right += 1 } else { failed("an object read back", k) }
+                unmapped(second, (pagesOf[k] - from) * PAGE)
+            }
+        }
+        k += 1
+    }
+    line("read back through a second mapping", right)
+    // Handles closed first: the mappings keep the frames.
+    k = 0
+    while k < OBJECTS {
+        if objects[k] != 0 { _ = brix.close(objects[k]) }
+        k += 1
+    }
+    var kept: usize = 0
+    k = 0
+    while k < OBJECTS {
+        if bases[k] != 0 {
+            if word(bases[k] + (pagesOf[k] - 1) * PAGE).* == k * 65536 + pagesOf[k] - 1 { kept += 1 } else { failed("a mapping after its handle closed", k) }
+            unmapped(bases[k], pagesOf[k] * PAGE)
+        }
+        k += 1
+    }
+    line("still mapped after their handles closed", kept)
+    const after = freeBytes()
+    if after + 4 * MIB < before { failed("the objects' memory given back (MiB short)", (before - after) / MIB) }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    _ = arguments
+    fillAndEmpty()
+    atRandom()
+    untilFull()
+    exactInside()
+    manyObjects()
+    say("regions: ")
+    number(failures)
+    say(" failures\n")
+    return if failures == 0 { 0 } else { 1 }
+}
