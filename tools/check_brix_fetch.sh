@@ -22,10 +22,26 @@
 #      at a place the audit lists as "kernel"; @ptrFromInt only at a place
 #      the audit lists as "kernel" (a builtin, which the graph does not
 #      index: these are found in the files' text);
-#  (c) no function there reads one place twice: two User.read8/16/32/64
-#      (mlx-codemap refs) of the same argument in one function (the
-#      function the outline gives for the line) fail, unless the audit
-#      lists them as "twice", with why.
+#  (c) no function there reads one place twice: two reads of the same
+#      address text in one function (the function the outline gives for
+#      the line) fail, unless the audit lists them as "twice", with how
+#      many there are and why. A
+#      read is a User.read8/16/32/64 or a User.once of an address, a
+#      User.fetch of one (its second argument; mlx-codemap refs of each),
+#      or a call of a read helper: a function of the call layers that
+#      reads so itself, called with the same argument text twice (its
+#      name and arguments the text; mlx-codemap refs of the helper). And
+#      no Bytes.read8/16/32/64 there reads a User.payload or a User.room
+#      (payload is moved, room written: neither is a value to act on).
+#
+# What (c) does not see, held by the audit and by review: another text
+# for the same address (`given` and `given + 0`, or a local holding it);
+# one read in a loop that runs twice over the same place; a helper more
+# than one call deep; a User.once pointer kept in a local and read twice
+# through Bytes (the kernel's own copies are read so too); and a function
+# outside the call layers handed such a pointer, which reads the program's
+# memory where the graph does not look (tools/brix_fetch.audit lists each
+# as "handed", with what it does with it).
 #
 #   tools/check_brix_fetch.sh [COMPILER]
 set -euo pipefail
@@ -127,25 +143,77 @@ done < "$work/casts"
 ok "the call layers reach the program's memory through User only (Bytes.pointer and @ptrFromInt of the kernel's own memory: $(grep -c '^kernel' "$audit") places listed)"
 
 # (c) One read of a place in a function.
+# The Nth argument (1 on) of a call's text, its spaces gone.
+nth() {
+    awk -v n="$2" -v text="$1" 'BEGIN {
+        k = index(text, "("); depth = 0; at = 1; piece = ""
+        for (k = k + 1; k <= length(text); k++) {
+            c = substr(text, k, 1)
+            if (c == "(" || c == "[" || c == "{") depth++
+            if (c == ")" || c == "]" || c == "}") { if (depth == 0) break; depth-- }
+            if (c == "," && depth == 0) { if (at == n) break; at++; piece = ""; continue }
+            if (at == n && c != " ") piece = piece c
+        }
+        print piece
+    }'
+}
 : > "$work/reads"
-for width in 8 16 32 64; do
-    codemap refs "$kernel/bytes.mlx:User.read$width" > "$work/refs"
+for symbol in User.read8 User.read16 User.read32 User.read64 User.once User.fetch; do
+    codemap refs "$kernel/bytes.mlx:$symbol" > "$work/refs"
     to_layers < "$work/refs" > "$work/refs.layers" || true
     calls "$work/refs.layers" | while IFS=$'\t' read -r file holder text; do
         in_layers "$file" || continue
-        # The argument, its spaces gone.
-        argument=${text#read$width(}
-        argument=${argument%)}
-        echo "$file"$'\t'"$holder"$'\t'"${argument// /}"
+        if [[ $symbol == User.fetch ]]; then argument=$(nth "$text" 2); else argument=$(nth "$text" 1); fi
+        echo "$file"$'\t'"$holder"$'\t'"$argument"
     done >> "$work/reads"
 done
-[[ -s "$work/reads" ]] || fail "mlx-codemap found no User.read8/16/32/64 in the call layers"
-sort "$work/reads" | uniq -d > "$work/twice"
+[[ -s "$work/reads" ]] || fail "mlx-codemap found no User.read8/16/32/64, once or fetch in the call layers"
+direct=$(wc -l < "$work/reads")
+# The read helpers: the functions those reads are in (each once), and
+# their calls in the call layers, as reads of "name(arguments)" (the
+# graph's calls of them, from its dump: one look for all, not one each).
+cut -f 1,2 "$work/reads" | sort -u > "$work/helpers"
+codemap json > "$work/graph.json"
+python3 - "$work/graph.json" "$work/helpers" > "$work/refs" <<'EOF'
+import json, sys
+graph = json.load(open(sys.argv[1]))
+files = graph["files"]
+wanted = set(tuple(line.rstrip("\n").split("\t")) for line in open(sys.argv[2]) if line.strip())
+helpers = {}
+for k, symbol in enumerate(graph["symbols"]):
+    if symbol[0] == "function" and (files[symbol[2]], symbol[1]) in wanted:
+        helpers[k] = symbol[1]
+for use in graph["uses"]:
+    if use[4] == "call" and use[0] in helpers:
+        print("%s:%d:%d: call: %s" % (files[use[1]], use[2], use[3], helpers[use[0]]))
+EOF
+to_layers < "$work/refs" > "$work/refs.layers" || true
+: > "$work/helper.calls"
+calls "$work/refs.layers" | while IFS=$'\t' read -r caller holder text; do
+    in_layers "$caller" || continue
+    echo "$caller"$'\t'"$holder"$'\t'"${text// /}"
+done >> "$work/helper.calls"
+cat "$work/helper.calls" >> "$work/reads"
+# (As many reads of one address in a function as the audit's "twice"
+# says, each judged there: one more fails too.)
+sort "$work/reads" | uniq -c | awk '$1 > 1 { count = $1; sub(/^ *[0-9]+ /, ""); print $0 "\t" count }' > "$work/twice"
 : > "$work/twice.left"
-while IFS=$'\t' read -r file holder argument; do
-    awk -F '\t' -v f="$file" -v h="$holder" -v a="$argument" '$1 == "twice" && $2 == f && $3 == h && $4 == a { found = 1 } END { exit found ? 0 : 1 }' "$audit" \
-        || echo "$file ($holder): $argument" >> "$work/twice.left"
+while IFS=$'\t' read -r file holder argument count; do
+    awk -F '\t' -v f="$file" -v h="$holder" -v a="$argument" -v n="$count" '$1 == "twice" && $2 == f && $3 == h && $4 == a && $5 == n { found = 1 } END { exit found ? 0 : 1 }' "$audit" \
+        || echo "$file ($holder): $argument, $count reads" >> "$work/twice.left"
 done < "$work/twice"
-[[ ! -s "$work/twice.left" ]] || fail "a function of the call layers reads one place of the program's memory twice (User.read of the same argument; read it once into a local): $(head -n 20 "$work/twice.left" | paste -sd ";" -)"
-ok "no function of the call layers reads one place of the program's memory twice ($(wc -l < "$work/reads") reads through User, $(grep -c '^twice' "$audit") pairs listed with why)"
+[[ ! -s "$work/twice.left" ]] || fail "a function of the call layers reads one place of the program's memory twice (User.read, once or fetch of the same address, or a read helper called with the same arguments; read it once into a local): $(head -n 20 "$work/twice.left" | paste -sd ";" -)"
+: > "$work/viewed"
+for width in 8 16 32 64; do
+    codemap refs "$kernel/bytes.mlx:Bytes.read$width" > "$work/refs"
+    to_layers < "$work/refs" > "$work/refs.layers" || true
+    calls "$work/refs.layers" | while IFS=$'\t' read -r file holder text; do
+        in_layers "$file" || continue
+        case "${text// /}" in
+            "read$width(User.payload("*|"read$width(User.room("*) echo "$file ($holder): Bytes.$text" ;;
+        esac
+    done >> "$work/viewed"
+done
+[[ ! -s "$work/viewed" ]] || fail "the call layers read a value out of a User.payload or User.room (payload is moved and room written, not read as a value; read it once with User.read or User.once): $(head -n 1 "$work/viewed")"
+ok "no function of the call layers reads one place of the program's memory twice ($direct reads through User, $(wc -l < "$work/helper.calls") calls of $(wc -l < "$work/helpers") functions that read, $(grep -c '^twice' "$audit") addresses read more than once listed with why), and none reads a value out of a payload or a room"
 echo PASS
