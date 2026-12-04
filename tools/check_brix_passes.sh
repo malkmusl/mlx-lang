@@ -161,7 +161,13 @@
 # that comes out below 0 (a counter that went round) fails the run. With
 # --record this script writes the file; without, it fails when a bounded
 # median is out of its bound. A median that is lower than the least
-# recorded is said (record again when that is the change's point).
+# recorded is said (record again when that is the change's point). A
+# record keeps an "up" figure's bound where the file it replaces has a
+# lower one, and says so: SMART-THREADS.md 4.0 holds every step against
+# the numbers step 1 committed, each not above its median and 1%, so a
+# step that records again lowers a bound but never raises it (a step's
+# records had raised the -smp 1 call's from step 1's 4,130 to 4,186). A
+# raise is the plan's decision, written into the file by hand with it.
 # --runs N runs the phases 0 to N - 1 (5; a run takes about 22 s at -smp 1
 # and 35 s at -smp 4).
 #
@@ -505,6 +511,11 @@ summary() {
 }
 
 if [ $record -eq 1 ]; then
+    # The file this record replaces: its "up" bounds are the most a new
+    # one may be (the header).
+    : > "$work/previous"
+    [[ ! -f "$expected" ]] || cp "$expected" "$work/previous"
+    : > "$work/kept"
     {
         echo "# (P), tools/check_brix_passes.sh --record at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- projects std tools || echo ' and the changes on it'): $runs runs at each processor count, at the phases 0 to $(( runs - 1 )), under -icount shift=0,sleep=off on single-threaded TCG, the workload started with the boot."
         echo "# processors, figure, the runs' median, least and most, and the bound a check's median is held to (up: not above it; none: 0, what cannot happen at one processor; both: the two ends; said: no bound)."
@@ -513,7 +524,8 @@ if [ $record -eq 1 ]; then
             names=$(awk '{ print $1 }' "$work/figures.$smp.1")
             for name in $names; do
                 how=$(bounded "$smp" "$name")
-                summary "$smp" "$name" | awk -v smp="$smp" -v name="$name" -v how="$how" '
+                previous=$(awk -v s="$smp" -v n="$name" '$1 == s && $2 == n && $6 == "up" { print $7 }' "$work/previous")
+                summary "$smp" "$name" | awk -v smp="$smp" -v name="$name" -v how="$how" -v previous="$previous" -v kept="$work/kept" '
                     {
                         median = $1; least = $2; most = $3; spread = most - least
                         decimals = (index(median, ".") > 0) ? 2 : 0
@@ -526,6 +538,10 @@ if [ $record -eq 1 ]; then
                             if (decimals == 0 && margin != int(margin)) margin = int(margin) + 1
                             if (margin < (decimals == 0 ? 1 : 0.01)) margin = (decimals == 0 ? 1 : 0.01)
                             bound = sprintf("%." decimals "f", median + margin)
+                            if (previous != "" && previous + 0 < bound + 0) {
+                                printf "kept -smp %s %s bound %s, the file'"'"'s before this record (the median and 1%%: %s)\n", smp, name, previous, bound >> kept
+                                bound = previous
+                            }
                         } else if (how == "none") {
                             bound = sprintf("%." decimals "f", 0)
                         } else if (how == "both") {
@@ -538,6 +554,7 @@ if [ $record -eq 1 ]; then
         done
     } > "$expected"
     echo "recorded $expected"
+    cat "$work/kept"
     cat "$expected"
     exit 0
 fi

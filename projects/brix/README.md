@@ -332,10 +332,13 @@ figures, and any change of the kernel moves that, so a check is five
 runs at five phases (the workload started after 0 to 4 x 1013 lines of
 `seq`), and their median is held against the median
 tools/brix_passes.expected recorded (`--record`, with the QEMU it was
-recorded under), 1% above: the entries a pass of each kind reads, the
+recorded under), 1% above, or against an earlier record's bound where
+that is lower: a record lowers a bound and never raises it, so every
+step is held against the numbers of the first (SMART-THREADS.md 4.0).
+What is bounded: the entries a pass of each kind reads, the
 cycles of a hold for a system call, a fault, an interrupt and an idle
 take, the slice ends that take the kernel, and the user cycles of one
-`floats` (950273622 at one processor, 0.2% both ways). Each pass reads
+`floats` (950273646 at one processor, 0.2% both ways). Each pass reads
 the threads' briefs, and each lookup the process table, at one place,
 in its loop, and counts the rounds its loop ran; a pass opens a
 thread's process, record and Linux view only for the thread of its
@@ -347,7 +350,8 @@ were most of a call's hold there while they went over the process table
 (a `clock_read` call held the kernel 7,691 cycles against 2,168 at one
 processor, and 1,959 without those two passes; the workload's system
 calls held it 12,749 cycles on average then, and 12,288 since the
-passes read the briefs, 12,311 in the record of 7d3f688a8), so the
+passes read the briefs, 12,311 in the record of 7d3f688a8 and
+12,281 in that of c8e34c1d3), so the
 holds of a
 system call and a fault, the entries of those two passes and their
 passes a kernel entry are held there too. QEMU also runs the four on
