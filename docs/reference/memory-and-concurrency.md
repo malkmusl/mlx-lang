@@ -293,21 +293,23 @@ const cell = allocate()
   (`__mlx_arena_base`, mapped on first use: the base plus 1,073,741,832).
 - `@arenaSwitch(base, end)`: the calling thread allocates from the other
   arena from here on (x86_64: r14 and r15 are set). `base` and `end` are
-  `usize`. It is an optimizer barrier. No load is forwarded across it, it
+  `usize` (a literal must fit one: `-1` is refused with `MLX-E4001`). It
+  is an optimizer barrier. No load is forwarded across it, it
   is never removed, and a function that contains it is never inlined. An
   export saves and restores r14 and r15, so a switch inside an export, or
   in a function it calls, ends with the call; in a program any of whose
   modules calls `@arenaSwitch` no export is inlined. A plugin's export
   unmaps the arena it mapped for the call, wherever it switched. On
-  aarch64 it is refused with `MLX-E9001` where a function that survives
-  holds it, until each thread there has an arena (step L11).
+  aarch64 it is refused with `MLX-E9001` where one is left once
+  unreachable code is removed (functions never called, code after a
+  return), until each thread there has an arena (step L11).
 - `@pause()`: the spin-wait hint, `pause` on x86_64 and `yield` on
   aarch64.
 - `@cycles() -> u64`: the cycle counter. On x86_64 it is `rdtsc` with
   its halves joined, and on aarch64 `mrs cntvct_el0`. It orders nothing.
 
-A program with an `@arenaSwitch` left after unreachable functions are
-removed gets the **frame probe**. A thread's stack has an unmapped hole
+A program with an `@arenaSwitch` left after unreachable code is removed
+(functions never called, code after a return) gets the **frame probe**. A thread's stack has an unmapped hole
 below it, so every frame above 32 KiB is reserved a page at a time from
 the top down, each page touched as `rsp` reaches it. The whole pages are
 a loop on `r11` of four instructions a page: `sub rsp, 4096`,
@@ -318,8 +320,8 @@ plugin export's stack arena (`--plugin --stack-arena`) above 32 KiB is
 entered the same way.
 `mlx4 --report=frames [NAME...]` (x86_64) lists the frames above 32 KiB,
 or the named functions' frames, as size and `path:line:name` (a plugin
-export's frame with its stack arena), and says whether the program is
-probed. The names come before the file. A program without `@arenaSwitch` is
+export's frame with its stack arena), each followed by `probed on entry`
+when it is, and how many are. The names come before the file. A program without `@arenaSwitch` is
 built byte for byte as before. `tests/run_threads.sh` runs the fixtures
 in `tests/threads/`.
 

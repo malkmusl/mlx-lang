@@ -1002,9 +1002,9 @@ and nothing about passes or the lock.
   and a call is never removed as redundant; on aarch64 MLX-E9001 until
   L11); `@pause()` (x86 `pause`, aarch64 `yield`); `@cycles()` (rdtsc;
   aarch64 `mrs cntvct_el0`); the probe that touches every page of a
-  frame above 32 KiB on entry, top down, in programs in which a
-  function that survives unreachable-function removal contains an
-  `@arenaSwitch`; the option `mlx4 --report=frames [NAME...]` (mlx4 has
+  frame above 32 KiB on entry, top down, in programs in which an
+  `@arenaSwitch` is left once unreachable code is removed (functions
+  never called, code after a return); the option `mlx4 --report=frames [NAME...]` (mlx4 has
   no `--report` option today). No rule, no check.
 - **Files** (`compiler/selfhost/`; the first seven are where
   `@spawnThread` and `@threadPointer` are handled today):
@@ -1079,9 +1079,15 @@ and nothing about passes or the lock.
       looked up only when it has the 11 letters of `arenaSwitch`, in the
       source of the module `inspect` is asking about. That module is
       kept in two module variables for the walk, so no node's call
-      carries another argument. Without the test, `arena_switch_runtime`
-      exits 16: the export `enterArena`, inlined into `main`, no longer
-      restores the caller's r14 and r15.
+      carries another argument. Without the test no fixture's result
+      changes (an earlier draft of this entry said `arena_switch_runtime`
+      exits 16; the export guard, `Loader.parsedArenaSwitch`, keeps
+      exports out since the first round, and a function that is not an
+      export does the same switch inlined or not). What shows it is
+      `mlx4 -O3 --report=frames enter main
+      tests/threads/arena_switch_inline.mlx`: `enter` is named, a
+      function of its own, and inlined without the test (second round,
+      below).
     - *Never removed*: `arena_switch` is not in `isPure`. Without that,
       it exits 3: the switch is dropped as unused, and `@arena()` reads
       the first arena.
@@ -1098,9 +1104,11 @@ and nothing about passes or the lock.
       `pause` and `cycles` are inert.
   - **Frame probe.**
     - *Which programs*: the gate is `Lir.switchesArenas`. The lowering
-      sets it when it makes an `arena_switch`. After `function_dce.run`,
+      sets it when it makes an `arena_switch`. Once every pass that
+      drops instructions has run (`function_dce.run`, and
+      `eliminatePostTerminator`, which makes code after a return dead),
       `optimize.mlx` keeps it only if a function that survived still
-      holds one (`function_dce.switchesArenas`), so only such a
+      holds a live one (`function_dce.switchesArenas`), so only such a
       program's functions are scanned. mlx4 always runs the
       whole-program passes; mlx-cc's `runLocal` never sets the gate,
       and C has no `@arenaSwitch`. No program of the repository
@@ -1128,8 +1136,11 @@ and nothing about passes or the lock.
       the alternate stack for the installing thread only.
   - **`--report=frames [NAME...]`.** The names come right after the
     option. Each frame is printed as its size and `path:line:name`,
-    from `object/symbol_table.functionName`. The last line gives the
-    count and the probe's state. Without `-o` nothing is written. For
+    from `object/symbol_table.functionName`, and `probed on entry` after
+    it when its prologue probes it (a plugin export's frame counts its
+    stack arena, and is marked when the arena is probed). The last line
+    gives the count and how many of them are probed, or that none can
+    be (no `@arenaSwitch` left). Without `-o` nothing is written. For
     another target, or another `--report=`, the compiler exits 2 and
     says why.
     - On Nebula it lists **15** functions above 32 KiB, not 30. The
@@ -1265,6 +1276,73 @@ and nothing about passes or the lock.
       With the reviewer's plant (`shl rdx, 31` in `emitCycles`, a
       compiler built with it) the fixture still exits 13 at -O2, and
       `run_threads.sh` fails on that line alone (20 pass, 1 fails).
+  - **The review's second round, settled** (each reproduced first,
+    against the compiler of 60496418b):
+    - *A dead switch kept the gate.* `Lir.switchesArenas` was worked out
+      right after `function_dce`, before `eliminatePostTerminator` made
+      a switch after a return dead. `return 13` followed by an
+      `@arenaSwitch` gave "probed on entry" in the report and, for
+      aarch64, MLX-E9001 at `main.mlx:1:1` (no live switch to name);
+      the same in an imported module named the importer's 1:1. Now it
+      is worked out after the last pass that drops instructions, and
+      E9001 is said only when `firstArenaSwitch` finds a live one.
+      `arena_switch_aarch64_dead` has a called function with its switch
+      after its return: it builds for aarch64-linux (exits 13 in the
+      emulator), and its report says "not probed: no @arenaSwitch is
+      left". With the old order (a compiler built with it) the report
+      line fails.
+    - *"Never inlined" unseen.* See *Never inlined* above:
+      `arena_switch_inline.mlx` (a non-export `enter` whose body is one
+      `return @arenaSwitch(...)`) runs at -O0, -O2 and -O3, and the -O3
+      report names `enter`; a compiler without `expressionCost`'s test
+      inlines it and `run_threads.sh` fails on that line alone.
+    - *The probe of ensure_compiler, again.* `switches_arenas` carried
+      one fixture's status to the next (`status` set once), so a
+      fixture exiting 0 after one exiting 13 passed: a compiler whose
+      `cycles_pause_runtime` exits 0 was taken (shown with a wrapper
+      compiler). Each run is judged on its own now, and the probe also
+      needs `pause` (f3 90), the probe's loop and aarch64's `yield` in
+      the programs' bytes, the report's marks, `enter` not inlined, a
+      plugin's stack arena probed, the dead fixture unprobed, and the
+      refusals of `arena_switch_refused.mlx`. Eleven compilers built from
+      this branch's sources with one fault each (no `pause`, no
+      `yield`, no frame probe, a probe step of 16 KiB, no stack-arena
+      probe, no report mark, exports inlined, `enter` inlined, the dead
+      gate, the switch removable, `-1` taken) are each refused by the
+      probe, and each
+      fails `run_threads.sh` on its own lines. Not in the probe: the
+      barrier's forwarding (no program shows it) and the plugin's
+      unmapping (python3, in `run_threads.sh`).
+    - *`-1` as an address.* `@arenaSwitch(-1, end)` compiled (the
+      literal check took any integer literal). Now a literal argument
+      must fit a usize, as in `const x: usize = -1` (MLX-E4001, "`-1`
+      does not fit in `usize`"). `0 - 1` as an argument is not refused,
+      as it is not as any function's usize argument (`f(0 - 1)`
+      compiles with the base compiler too): that is the language's
+      rule for call arguments, not this step's.
+    - *The report and a stack arena at the limit.* A plugin export whose
+      frame and `--stack-arena` were each at most 32 KiB but above it
+      together (`--stack-arena=32768`, frame 33,424 bytes) was entered
+      with one `sub`, while the report said "probed on entry". Now the
+      arena is probed when the frame and the arena together are above
+      the limit and the frame is not probed already, each line of the
+      report says whether that frame is, and the last line counts them
+      ("1 of them probed on entry"). `run_threads.sh` builds the
+      fixture with `--stack-arena` and `--stack-arena=32768`.
+    - *Arity.* `@arenaSwitch(base)` said only "expression type could not
+      be resolved". Now each builtin with a wrong number of arguments
+      says "@arenaSwitch takes 2 arguments, not 1" (or "at least N",
+      "A to B"). `comptime @cycles()` compiles as `comptime` of any
+      run-time call does with the base compiler (`comptime f()`,
+      `comptime @threadPointer()`): the language's rule, not this
+      step's.
+    - *Bytes.* `run_threads.sh` now finds `pause` (f3 90) in
+      `cycles_pause_runtime`'s program, `yield` (d503203f) in the
+      aarch64 one, and the probe's loop in `stack_hole_runtime`'s, each
+      at a byte's start.
+    - *The export guard is parser-wide* (any module that names the
+      builtin, used or not): left to step 8, whose std modules are the
+      first to switch arenas (step 8's open points).
 
 #### Step 4. K1: the thread record, one thread per process
 
@@ -2297,6 +2375,18 @@ and nobody gets a new or wider translation of that page. No timeout.
   (S); the rest identical, (Is).
 - **`spawnRaw` is a plain `fn` here** and an `unsafe fn` from L1;
   before L1 nothing is checked anyway, so this step waits for no rule.
+- **Before the first `@arenaSwitch` in std: the export guard.** C0's
+  guard against inlining an export (`ir/inline.mlx`, keyed on
+  `Loader.parsedArenaSwitch`) is parser-wide: any module that names
+  the builtin, called or not, turns export inlining off for the whole
+  program. The entry above calls `@arenaSwitch` from a std module that
+  `std.mlx` imports, so every program that imports std would lose
+  export inlining. This step keys the guard on what is left, as the
+  frame probe is (a surviving function that holds a live
+  `arena_switch`, `function_dce.switchesArenas`), or on the modules
+  reachable from the program's functions, and adds a check that a
+  program importing std without switching keeps its exports inlined
+  ((Ic) of such a program). Second round of C0's review.
 - Large.
 
 #### Step 9. L2: `threadlocal`

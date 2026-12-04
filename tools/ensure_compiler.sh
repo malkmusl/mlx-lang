@@ -1237,31 +1237,61 @@ initializes_wide_globals() {
 }
 
 # Whether $1 has the arena builtins of Smart Threads step C0, each
-# fixture of tests/threads exiting 13: arena_switch_runtime (@arena,
-# @arenaSwitch as a barrier), cycles_pause_runtime (@pause, @cycles),
-# stack_hole_runtime (the frame probe: without it the thread steps over
-# its stack's hole and exits 11) and arena_switch_export_runtime (no export
-# inlined in a program that switches arenas: inlined, it exits 2); and
-# whether it refuses @arenaSwitch on aarch64 (MLX-E9001) only in a function
-# that survives (arena_switch_aarch64_dead builds there). Earlier compilers
-# refused the builtins as unknown names (MLX-E3001).
+# fixture of tests/threads exiting 13 (each run judged by its own status):
+# arena_switch_runtime (@arena, @arenaSwitch as a barrier),
+# cycles_pause_runtime (@pause, @cycles), stack_hole_runtime (the frame
+# probe: without it the thread steps over its stack's hole and exits 11)
+# and arena_switch_export_runtime (no export inlined in a program that
+# switches arenas: inlined, it exits 2); the instructions' bytes, @pause's
+# pause (f3 90) and the probe's loop (48 81 ec 00 10 00 00 48 83 0c 24 00
+# 4c 39 dc 75) on x86_64, yield (d503203f) on aarch64; --report=frames
+# marking the wide frame probed, and naming arena_switch_inline's `enter`
+# at -O3 (a function that switches arenas is not inlined); a plugin's
+# stack arena probed (plugin_arena_switch --plugin --stack-arena: "frames
+# probed on entry: 1"); and whether it refuses @arenaSwitch on aarch64
+# (MLX-E9001) only where one is left (arena_switch_aarch64_dead, whose
+# switches are in functions never called or after a return, builds
+# there, and none of its frames is probed); arena_switch_refused refused
+# with its messages (a negative address, a wrong number of arguments).
+# Not covered here: the barrier's forwarding (no program shows it)
+# and the plugin's unmapping (tests/run_threads.sh loads it in python3).
+# Earlier compilers refused the builtins as unknown names (MLX-E3001).
 switches_arenas() {
-    local probe status=0 name output
+    local probe status name output works=1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for name in arena_switch_runtime cycles_pause_runtime stack_hole_runtime arena_switch_export_runtime; do
+        status=0
         if "$1" --quiet "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
             "$probe/$name" > /dev/null 2>&1 || status=$?
         else
             status=1
         fi
-        [[ $status -eq 13 ]] || break
+        [[ $status -eq 13 ]] || { works=0; break; }
     done
-    output=$("$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64.mlx -o "$probe/refused" 2>&1) || true
-    if [[ $status -eq 13 ]] && ! "$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64_dead.mlx -o "$probe/dead" > /dev/null 2>&1; then
-        status=1
+    if [[ $works == 1 ]]; then
+        [[ "$(od -An -v -tx1 "$probe/cycles_pause_runtime" | tr -s ' \n' ' ')" == *" f3 90 "* ]] || works=0
+        [[ "$(od -An -v -tx1 "$probe/stack_hole_runtime" | tr -s ' \n' ' ')" == *" 48 81 ec 00 10 00 00 48 83 0c 24 00 4c 39 dc 75 "* ]] || works=0
+        output=$("$1" --quiet --report=frames tests/threads/stack_hole_runtime.mlx 2>&1) || works=0
+        [[ "$output" == *":wide  probed on entry"* && "$output" == *"1 of them probed on entry"* ]] || works=0
+        output=$("$1" --quiet -O3 --report=frames enter main tests/threads/arena_switch_inline.mlx 2>&1) || works=0
+        [[ "$output" == *":enter"* ]] || works=0
+        output=$("$1" --plugin --stack-arena tests/threads/plugin_arena_switch.mlx -o "$probe/plugin.so" 2>&1) || works=0
+        [[ "$output" == *"frames probed on entry: 1"* ]] || works=0
+        if "$1" --quiet --target=aarch64-linux tests/threads/builtins_aarch64_runtime.mlx -o "$probe/builtins_aarch64" > /dev/null 2>&1; then
+            [[ "$(od -An -v -tx1 "$probe/builtins_aarch64" | tr -s ' \n' ' ')" == *" 3f 20 03 d5 "* ]] || works=0
+        else
+            works=0
+        fi
+        "$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64_dead.mlx -o "$probe/dead" > /dev/null 2>&1 || works=0
+        output=$("$1" --quiet --report=frames tests/threads/arena_switch_aarch64_dead.mlx 2>&1) || works=0
+        [[ "$output" == *"not probed: no @arenaSwitch is left"* ]] || works=0
+        output=$("$1" --quiet tests/threads/arena_switch_refused.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *'`-1` does not fit in `usize`'* && "$output" == *"@arenaSwitch takes 2 arguments, not 1"* ]] || works=0
+        output=$("$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64.mlx -o "$probe/refused" 2>&1) || true
+        grep -q 'MLX-E9001: @arenaSwitch has no lowering on aarch64' <<< "$output" || works=0
     fi
     rm -rf -- "$probe"
-    [[ $status -eq 13 ]] && grep -q 'MLX-E9001: @arenaSwitch has no lowering on aarch64' <<< "$output"
+    [[ $works == 1 ]]
 }
 
 # The probes with what each one stands for.
@@ -1346,7 +1376,7 @@ probes=(
     "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
-    "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe, no export inlined beside a switch (@arenaSwitch refused on aarch64 where it survives, MLX-E9001)"
+    "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

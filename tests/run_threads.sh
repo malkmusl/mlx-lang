@@ -8,25 +8,40 @@
 #     stack over a hole, every frame above 32 KiB touched on entry), and
 #     arena_switch_export_runtime.mlx at -O0, -O2 and -O3 (no export is
 #     inlined in a program that switches arenas);
-#   - @cycles' bytes on x86_64 in cycles_pause_runtime's program: rdtsc,
-#     shl rdx, 32 and or rax, rdx (0f 31 48 c1 e2 20 48 09 d0); its run
-#     sees a wrong join only when the low word carries;
+#   - arena_switch_inline.mlx exits 13 at -O0, -O2 and -O3, and
+#     `mlx4 -O3 --report=frames enter main` still names its `enter` (a
+#     function that contains @arenaSwitch is never inlined; the program's
+#     result is the same either way, so the report is what shows it);
+#   - the instructions' bytes on x86_64 (od: no disassembler needed): in
+#     cycles_pause_runtime's program @cycles' rdtsc, shl rdx, 32 and
+#     or rax, rdx (0f 31 48 c1 e2 20 48 09 d0; its run sees a wrong join
+#     only when the low word carries) and @pause's pause (f3 90); in
+#     stack_hole_runtime's program the probe's loop (sub rsp, 4096;
+#     or qword [rsp], 0; cmp rsp, r11; jne: 48 81 ec 00 10 00 00
+#     48 83 0c 24 00 4c 39 dc 75);
+#   - arena_switch_refused.mlx is refused, with a message at each call: a
+#     negative literal as an address, and the builtins called with the
+#     wrong number of arguments;
 #   - tests/threads/plugin_arena_switch.mlx built --plugin, loaded with
 #     python3's ctypes and called 2,000 times: the export unmaps the arena
 #     it mapped although it switched away from it (the address space does
-#     not grow); built --plugin --stack-arena, its stack arena is probed
-#     and --report=frames counts it in the export's frame;
+#     not grow); built --plugin --stack-arena (64 KiB) and
+#     --stack-arena=32768 (the frame and its arena above the limit
+#     together, neither alone), its stack arena is probed and
+#     --report=frames counts it in the export's frame and marks it probed;
 #   - tests/threads/builtins_aarch64_runtime.mlx, built for aarch64-linux,
-#     exits 13 in tools/aarch64_linux_emulator.py when python3 has unicorn
-#     (@arena of the one global arena, @pause as yield, @cycles from
-#     cntvct_el0);
+#     holds yield (d503203f) and exits 13 in tools/aarch64_linux_emulator.py
+#     when python3 has unicorn (@arena of the one global arena, @pause as
+#     yield, @cycles from cntvct_el0);
 #   - tests/threads/arena_switch_aarch64.mlx is refused for aarch64-linux
 #     with MLX-E9001 and its message (`mlx4 --quiet FILE -o /dev/null`),
 #     and runs on x86_64; arena_switch_aarch64_dead.mlx, whose switches
-#     are in functions that do not survive, builds for aarch64-linux (and
-#     exits 13 in the emulator) and runs on x86_64;
+#     are in functions that do not survive or after a return, builds for
+#     aarch64-linux (and exits 13 in the emulator), runs on x86_64, and
+#     has no frame probed;
 #   - mlx4 --report=frames names the wide frame of stack_hole_runtime.mlx
-#     as probed and, of a program without @arenaSwitch, says nothing is.
+#     and marks it probed and, of a program without @arenaSwitch, says
+#     nothing is.
 #
 #   tests/run_threads.sh [compiler]
 set -euo pipefail
@@ -60,14 +75,54 @@ for name in arena_switch_runtime cycles_pause_runtime stack_hole_runtime arena_s
     runs "$name" -O2
 done
 runs arena_switch_export_runtime -O3
+for level in -O0 -O2 -O3; do runs arena_switch_inline "$level"; done
+output=$("$compiler" --quiet -O3 --report=frames enter main tests/threads/arena_switch_inline.mlx 2>&1 || true)
+if [[ "$output" == *"tests/threads/arena_switch_inline.mlx:"*":enter"* && "$output" == *"2 functions named"* ]]; then
+    pass "arena_switch_inline -O3: enter, which switches arenas, is not inlined"
+else
+    fail "arena_switch_inline -O3: enter is not a function of its own: $output"
+fi
 
-# The program's bytes as one hex string (od: no disassembler needed).
+# A program's bytes, one byte after another with a space around each
+# (od: no disassembler needed), so a pattern matches at a byte's start.
+bytes_of() { od -An -v -tx1 "$1" | tr -s ' \n' ' '; }
 bytes=""
-if [[ -x "$work/cycles_pause_runtime-O2" ]]; then bytes=$(od -An -v -tx1 "$work/cycles_pause_runtime-O2" | tr -d ' \n'); fi
-if [[ "$bytes" == *0f3148c1e2204809d0* ]]; then
+if [[ -x "$work/cycles_pause_runtime-O2" ]]; then bytes=$(bytes_of "$work/cycles_pause_runtime-O2"); fi
+if [[ "$bytes" == *" 0f 31 48 c1 e2 20 48 09 d0 "* ]]; then
     pass "@cycles on x86_64: rdtsc; shl rdx, 32; or rax, rdx"
 else
     fail "@cycles on x86_64: no rdtsc; shl rdx, 32; or rax, rdx in cycles_pause_runtime's program"
+fi
+if [[ "$bytes" == *" f3 90 "* ]]; then
+    pass "@pause on x86_64: pause"
+else
+    fail "@pause on x86_64: no pause (f3 90) in cycles_pause_runtime's program"
+fi
+bytes=""
+if [[ -x "$work/stack_hole_runtime-O2" ]]; then bytes=$(bytes_of "$work/stack_hole_runtime-O2"); fi
+if [[ "$bytes" == *" 48 81 ec 00 10 00 00 48 83 0c 24 00 4c 39 dc 75 "* ]]; then
+    pass "the frame probe on x86_64: sub rsp, 4096; or qword [rsp], 0; cmp rsp, r11; jne"
+else
+    fail "the frame probe on x86_64: no probe loop in stack_hole_runtime's program"
+fi
+
+# Refused calls, each with its message.
+output=""
+if output=$("$compiler" --quiet tests/threads/arena_switch_refused.mlx -o /dev/null 2>&1); then
+    fail "arena_switch_refused compiled"
+else
+    for message in \
+        'arena_switch_refused.mlx:7:18: error: MLX-E4001: `-1` does not fit in `usize`' \
+        'arena_switch_refused.mlx:11:6: error: MLX-E4001: @arenaSwitch takes 2 arguments, not 1' \
+        'arena_switch_refused.mlx:15:6: error: MLX-E4001: @arenaSwitch takes 2 arguments, not 3' \
+        'arena_switch_refused.mlx:19:6: error: MLX-E4001: @pause takes 0 arguments, not 1' \
+        'arena_switch_refused.mlx:23:13: error: MLX-E4001: @cycles takes 0 arguments, not 1'; do
+        if [[ "$output" == *"$message"* ]]; then
+            pass "refused: $message"
+        else
+            fail "arena_switch_refused: expected '$message', got: $output"
+        fi
+    done
 fi
 
 # A plugin's export that switches arenas unmaps the arena it mapped.
@@ -94,22 +149,35 @@ PY
 else
     fail "plugin_arena_switch: python3 exited $status: $output"
 fi
-# Its stack arena (64 KiB, above the probe's limit) is probed on entry.
-if output=$("$compiler" --plugin --stack-arena tests/threads/plugin_arena_switch.mlx -o "$work/plugin_stack.so" 2>&1) && [[ "$output" == *"frames probed on entry: 1"* ]]; then
-    pass "plugin_arena_switch --stack-arena: the stack arena probed"
-else
-    fail "plugin_arena_switch --stack-arena: not probed: $(grep 'probed' <<< "$output")"
-fi
-output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/threads/plugin_arena_switch.mlx)
-size=$(awk '/plugin_arena_switch.mlx:[0-9]*:mlx_switch_inside$/ { print $1 }' <<< "$output")
-if [[ -n "$size" && "$size" -gt 65536 ]]; then
-    pass "--report=frames: a stack-arena export's frame counts its arena ($size bytes)"
-else
-    fail "--report=frames of plugin_arena_switch --stack-arena: $output"
-fi
+# Its stack arena is probed on entry: of 64 KiB, above the probe's limit
+# alone, and of 32768 bytes, at the limit, above it with the export's frame.
+for arena in "" =32768; do
+    if output=$("$compiler" --plugin --stack-arena$arena tests/threads/plugin_arena_switch.mlx -o "$work/plugin_stack.so" 2>&1) && [[ "$output" == *"frames probed on entry: 1"* ]]; then
+        pass "plugin_arena_switch --stack-arena$arena: the stack arena probed"
+    else
+        fail "plugin_arena_switch --stack-arena$arena: not probed: $(grep 'probed' <<< "$output")"
+    fi
+    output=$("$compiler" --quiet --plugin --stack-arena$arena --report=frames tests/threads/plugin_arena_switch.mlx)
+    size=$(awk '/plugin_arena_switch.mlx:[0-9]*:mlx_switch_inside  probed on entry$/ { print $1 }' <<< "$output")
+    least=$([[ -z "$arena" ]] && echo 65536 || echo 32768)
+    if [[ -n "$size" && "$size" -gt $least && "$output" == *"1 of them probed on entry"* ]]; then
+        pass "--report=frames --stack-arena$arena: the export's frame counts its arena ($size bytes), probed"
+    else
+        fail "--report=frames of plugin_arena_switch --stack-arena$arena: $output"
+    fi
+done
 
+if "$compiler" --quiet --target=aarch64-linux tests/threads/builtins_aarch64_runtime.mlx -o "$work/builtins_aarch64"; then
+    if [[ "$(bytes_of "$work/builtins_aarch64")" == *" 3f 20 03 d5 "* ]]; then
+        pass "@pause on aarch64: yield (d503203f)"
+    else
+        fail "@pause on aarch64: no yield (d503203f) in builtins_aarch64_runtime's program"
+    fi
+else
+    fail "builtins_aarch64_runtime did not compile for aarch64"
+fi
 if python3 -c "import unicorn" 2> /dev/null; then
-    if "$compiler" --quiet --target=aarch64-linux tests/threads/builtins_aarch64_runtime.mlx -o "$work/builtins_aarch64"; then
+    if [[ -x "$work/builtins_aarch64" ]]; then
         status=0
         python3 tools/aarch64_linux_emulator.py "$work/builtins_aarch64" || status=$?
         if [[ $status -eq 13 ]]; then
@@ -117,8 +185,6 @@ if python3 -c "import unicorn" 2> /dev/null; then
         else
             fail "builtins_aarch64_runtime on aarch64 exited $status"
         fi
-    else
-        fail "builtins_aarch64_runtime did not compile for aarch64"
     fi
 else
     echo "skip builtins_aarch64_runtime: python3 has no unicorn"
@@ -150,19 +216,22 @@ else
     fail "arena_switch_aarch64_dead refused for aarch64: $output"
 fi
 runs arena_switch_aarch64_dead -O0
+runs arena_switch_aarch64_dead -O2
 
 output=$("$compiler" --quiet --report=frames tests/threads/stack_hole_runtime.mlx)
-if [[ "$output" == *"tests/threads/support/wide_frame.mlx:"*":wide"* && "$output" == *"; probed on entry: the program switches arenas"* ]]; then
+if [[ "$output" == *"tests/threads/support/wide_frame.mlx:"*":wide  probed on entry"* && "$output" == *"1 of them probed on entry: the program switches arenas"* ]]; then
     pass "--report=frames: the wide frame, probed"
 else
     fail "--report=frames of stack_hole_runtime: $output"
 fi
-output=$("$compiler" --quiet --report=frames tests/threads/cycles_pause_runtime.mlx)
-if [[ "$output" == *"; not probed: no @arenaSwitch is left in the program"* ]]; then
-    pass "--report=frames: a program without @arenaSwitch is not probed"
-else
-    fail "--report=frames of cycles_pause_runtime: $output"
-fi
+for name in cycles_pause_runtime arena_switch_aarch64_dead; do
+    output=$("$compiler" --quiet --report=frames "tests/threads/$name.mlx")
+    if [[ "$output" == *"; not probed: no @arenaSwitch is left in the program"* ]]; then
+        pass "--report=frames: $name, without an @arenaSwitch left, is not probed"
+    else
+        fail "--report=frames of $name: $output"
+    fi
+done
 
 if [[ $failures -ne 0 ]]; then
     echo "run_threads.sh: $failures failure(s)"

@@ -271,10 +271,11 @@ so first in short:
   the lowering and both backends (@arenaSwitch is a barrier: nothing
   forwarded across it, never removed, never inlined; refused on aarch64
   with MLX-E9001 until L11); the frame probe (frames above 32 KiB
-  entered a page at a time, only in programs whose surviving functions
-  switch arenas); `mlx4 --report=frames`; tools/ensure_compiler.sh's
-  probe switches_arenas; tests/run_threads.sh and five fixtures of
-  tests/threads; spec/00-language/atomics-tls.xml's <Arenas>, MLX-E9001
+  entered a page at a time, only in programs with an @arenaSwitch left
+  once unreachable code is removed); `mlx4 --report=frames`, which marks
+  each probed frame; tools/ensure_compiler.sh's probe switches_arenas;
+  tests/run_threads.sh and the fixtures of tests/threads (the review's
+  second round added arena_switch_inline and arena_switch_refused); spec/00-language/atomics-tls.xml's <Arenas>, MLX-E9001
   in the diagnostics, the arena builtins in memory-and-concurrency.md.
   No program changes ((Ic): 704 the same), and the compiler builds
   itself under brixOS 1.5% faster than the base (escape's answer kept
