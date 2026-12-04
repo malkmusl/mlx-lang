@@ -160,7 +160,7 @@ came_up() {
     return 0
 }
 no_fault() {
-    seen 'brixOS: page fault\|crashed\|kernel stopped\|every process waits' && fail "a fault on the way"
+    seen 'brixOS: page fault\|crashed\|kernel stopped\|every process waits\|brixOS: the loaded set' && fail "a fault on the way (or a loaded set the kernel found wrong)"
     return 0
 }
 
@@ -194,7 +194,7 @@ wait_for '^smp-spin: event 8 to 3 waiting programs: ' 1 60
 waiting=$(last_line '^smp-spin: event 8 to 3 waiting programs: ')
 [[ $waiting == *'every one took it'* ]] || fail "a fault event sent to waiting programs with std.crash's report does not end their wait: $waiting"
 (( $(output | grep -ac '^smp-spin: crashed: ') == 6 )) || fail "three waiting programs sent a fault do not each write their report"
-seen 'brixOS: page fault\|kernel stopped\|every process waits' && fail "a fault on the way"
+seen 'brixOS: page fault\|kernel stopped\|every process waits\|brixOS: the loaded set' && fail "a fault on the way (or a loaded set the kernel found wrong)"
 echo "ok   4 processors: an event is given to busy programs on their own processors (interrupt: ${line#*: }; fault: ${fault#*: }) and ends a wait (${waiting#*: })"
 # The count, by brixOS's own call and by the Linux layer's.
 type_line 'echo counts $(nproc) $(nproc --all) $(nproc-linux)'
