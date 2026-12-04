@@ -298,9 +298,10 @@ so first in short:
   6's 328 (step 3's 20 among them: mlx4, mlx-cc and 17 compiler tests)
   and step 4's kernel.
 - Run on the branch: tests/run_threads.sh, tools/check_std_threads.sh
-  (four fixtures, five runs each), tests/threads/thread_table.mlx (exit 13),
-  the 442 numbered runtime tests (as at f1f49e04d but 153, which exits
-  13 now), tests/run_std_modules.sh (139), tools/check_bootstrap.sh (its
+  (four fixtures, five runs each), tests/threads/thread_table.mlx (exit
+  13), the 442 runtime tests (`tests/*_runtime.mlx`; as at f1f49e04d
+  but 153, which exits 13 now), tests/run_std_modules.sh (139),
+  tools/check_bootstrap.sh (its
   mlx0 step fails as at f1f49e04d, the others pass),
   tools/ensure_compiler.sh (nothing rebuilt), ./mlx build android,
   tools/check_aarch64_encoder.py (139 of 139),
@@ -316,12 +317,69 @@ init relays to the console, comes after powerask's own line and the
 shell's prompt, and the check's `^login: power off refused` is not
 found. It passes 4 of 4 at f1f49e04d, 3 of 3 with step 6 alone and 2 of
 3 with step 4 alone: step 4's scheduler goes round thread slots, which
-can order the woken programs otherwise. Not fixed; whether the check
-should stop depending on that order or the kernel keep the old one is
-step 4's to decide (SMART-THREADS.md, the entry after step 6).
+can order the woken programs otherwise. Not fixed at the merge (step
+4's to decide); settled in the review's first round, below: the
+scheduler keeps the order of before.
+
+The review's first round, settled (77235fa06 the compiler, 0409646cb
+std, c8e34c1d3 the kernel, 2c5fd6bbd two checks, 2f57c30fd (P)'s
+bounds, and the docs commit;
+SMART-THREADS.md, each step's entry and the merged branch's entry,
+say what was wrong, how it was shown and what holds now):
+
+- Step 3: no export is inlined where arenas switch (at -O2 and -O3 one
+  was), a plugin's export unmaps its own arena (it unmapped the one
+  switched to), an export's `--stack-arena` frame is probed, MLX-E9001
+  only for switches that survive, ensure_compiler.sh's switches_arenas
+  probe asks for the frame probe too, an unknown `--report=` prints no
+  stray line and @arenaSwitch takes addresses (usize) alone;
+  tests/run_threads.sh finds @cycles' join in the program's bytes.
+  Fixed point 1,923,376 bytes.
+- Step 4: one thread a process runs in its process's order again (the
+  finding above: check_brix_session passes), system_info's switches
+  count a change of process (the probe's 100 short children at -smp 2:
+  100 switches, where 274bf6c9d's kernel counted 1 or 0), and an entry
+  reads its process and thread from the processor's record: (P)
+  recorded again, the `-smp 1` system call 4,120 cycles (4,144 at the
+  merge; step 1's bound 4,130). A record of (P) lowers a bound and
+  never raises it now (each record had written its own median and 1%,
+  the call's bound up to 4,186), and the file holds step 1's bounds of
+  the `-smp 1` call and fault again (2f57c30fd).
+- Step 6: a thread that fills its own arena and fails is reported;
+  std.turns' main frame is the main thread's; framesOn from two threads
+  answers both; the GPU record is written under gpuLock; host.brixos
+  writes a handle by compare-exchange and makes a call that answers
+  invalid_handle again with the descriptor's new handle (a brixOS file
+  call 9.00 cycles fewer); the gate wakes only a sleeper. mlxlibc's
+  sigaction on brixOS: RT 5.2 says it, step 10 takes a lock word.
+- Outside the steps: check_brix_lock.sh ends the compositor's line
+  before its end mark, (S)'s verdict names both halves; the doc
+  figures the tree does not give (448 runtime tests, Nebula's frames)
+  say which they are.
+- (S)'s brixOS half recorded again at 274bf6c9d: file 1,268.41 to
+  1,259.41 cycles a pass, mlx4-build +0.0117% (the settle's compiler
+  and std in the mlx4 that builds; not the descriptor calls),
+  single-speed and nebula-script -0.0005% and -0.0001%.
+- Run again after the settle: (Ic) 704 items the same; (Is) the same
+  329 items differ as before it; (P) every figure the record's, and
+  the same again when recorded with the bound rule, then checked; (S)
+  both halves as recorded, twice; tests/run_threads.sh,
+  tools/check_std_threads.sh (six fixtures, five runs each),
+  thread_table.mlx (exit 13), the 442 runtime tests (each as before the
+  settle), tests/run_std_modules.sh (139), tools/check_bootstrap.sh
+  (the mlx0 step as at f1f49e04d, the others pass),
+  tools/ensure_compiler.sh (nothing rebuilt), ./mlx build cc,
+  tools/check_brix_all.sh (35 of 35, each on its first run;
+  check_brix_session alone 3 of 3 more), ./mlx build android,
+  tools/check_aarch64_encoder.py (139 of 139),
+  tools/check_script_pipes.sh on the six changed scripts, mlx-codemap
+  layers (0), cycles (39, as before) and unresolved (nothing of a kind
+  not named at the merge).
 
 Open: what each step left open (SMART-THREADS.md's entries); no script
-runs thread_table.mlx yet; the finding above.
+runs thread_table.mlx yet; mlxlibc's sigaction on brixOS (step 10);
+check_bootstrap.sh's mlx0 step, red as at f1f49e04d (mlx0's own parse,
+outside the plan).
 
 ## brixOS kernel
 

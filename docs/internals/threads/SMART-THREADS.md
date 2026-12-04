@@ -520,7 +520,9 @@ arena mapping:   r14 + 0     the fill word, alone on its cache line
 - A brixOS mapping has no protection, so the guard is a hole: std maps
   the stack 64 KiB larger and unmaps the low part; the compiler touches
   every page of a frame above 32 KiB on entry, in programs that reach
-  an `@arenaSwitch` (frames up to 148,816 bytes exist in Nebula).
+  an `@arenaSwitch` (frames up to 119,200 bytes exist in Nebula: step
+  3's `--report=frames`; the 148,816 first counted were an older
+  compiler's binary).
 - The spawner writes nothing into the new arena; the thread writes its
   own fill word, block and thread-local image, so it touches every page
   of its memory first.
@@ -1029,7 +1031,9 @@ and nothing about passes or the lock.
   stack's last page; the mapping below is unchanged). On Linux a clone
   child has no alternate signal stack (`std/src/crash_os.mlx` sets one
   for the installing thread only), so the fixture installs its own.
-  Report: `--report=frames` on Nebula lists 30 functions above 32 KiB.
+  Report: `--report=frames` on Nebula lists the functions above 32 KiB
+  (15 as built, the largest 119,200 bytes; the 30 first counted were an
+  older compiler's binary).
   The Android packages build (4.0's base set from here on).
 - **A single-threaded program sees** nothing: (Ic).
 - Medium (two backends, the option).
@@ -1499,6 +1503,16 @@ takes the lowest free slot; the scheduler keeps `top`.
       Every bounded figure is within step 1's bounds again (d20f05e10's
       record, figure by figure): the `-smp 1` call 31 cycles above step
       1's (+0.8%), the fault 15 (+0.2%), the rest at or below.
+    - *The record's bounds.* That record, as each before it, still
+      wrote every bound as its own median and 1%: the call's 4,162 and
+      the fault's 9,292, above step 1's 4,130 and 9,277 (the call's had
+      gone to 4,171, 4,179 and 4,186 with the edits' and the merge's
+      records), so a later step would have been held against the moved
+      numbers, not step 1's (4.0). `check_brix_passes.sh --record` now
+      keeps an "up" bound where the file it replaces has a lower one,
+      and says so; a raise is the plan's decision, written into the file
+      by hand with it. The file has step 1's two bounds back, the rest
+      as recorded (2f57c30fd).
 - Large.
 
 #### Step 5. K2a: the groundwork that needs no second thread
@@ -1591,7 +1605,13 @@ needs only step 2, and can be built beside steps 4 and 5.
   `tinypage_allocator.mlx`, `page_allocator.mlx`, `debug_allocator.mlx`;
   `std/src/heap.mlx`, `turns.mlx`, `crash.mlx`, `crash_os.mlx`,
   `crash_os.brixos.mlx`, `leaks.mlx`, `diagnostics.mlx`; `codemap.layers`.
-- **Tests.** The base set; **`tools/check_bootstrap.sh` is the gate**.
+- **Tests.** The base set; **`tools/check_bootstrap.sh` is the gate**:
+  its steps 1, 2 and 4 (the previous compiler builds the closure, which
+  stays off the std root, and `layers` holds). Its mlx0 step is red at
+  f1f49e04d already when mlx0 is there (101 errors of mlx0's own parse,
+  in `std/bootstrap/os/brix.mlx` and `std/src/diagnostics.mlx`) and
+  green only when it is missing, so it gates nothing here; the same 101
+  errors are compared by hand (mlx0's, outside this plan).
   New fixtures, on Linux with `@spawnThread` by hand (as `tests/298`
   and `315` do): `crash_two_threads` (two threads fault at the same
   moment: one whole report, and it names one thread);
@@ -1732,7 +1752,9 @@ needs only step 2, and can be built beside steps 4 and 5.
   unmaps, mincore says so after it); `tinypage_threads` (eight threads
   from the region's first touch; 2,048 empty pages kept with threads
   noted, 64 alone); `thread_turns_raw` (exits 20 at f1f49e04d's std).
-  The base set: the 448 runtime tests exit as they do at f1f49e04d;
+  The base set: the 442 runtime tests (`tests/*_runtime.mlx`; 448 with
+  the six numbered names that hold "runtime" otherwise, 74, 109 and 225
+  to 228, which exit the same at both) exit as they do at f1f49e04d;
   `tools/check_bootstrap.sh`'s mlx0 step fails as there (the same 101
   errors in the same order, diagnostics.mlx's 9 lines lower), its
   other steps pass; `tests/run_std_modules.sh`; `./mlx build android`;
@@ -1963,11 +1985,11 @@ with all three, and which step moves which figure.
   - `tests/threads/thread_table.mlx` (step 4; no script runs it yet,
     its first lines say how): "ok   the thread table's bounds and ids",
     exit 13.
-  - The 442 numbered runtime tests of `tests/`, built by this branch's
-    compiler: each exits as at f1f49e04d with the base compiler, but
-    153, which exits 13 now (step 3 made its list the whole of `Kind`);
-    243 and 245 fail to build at both (the Wayland transport's module
-    graph).
+  - The 442 runtime tests of `tests/` (`*_runtime.mlx`), built by this
+    branch's compiler: each exits as at f1f49e04d with the base
+    compiler, but 153, which exits 13 now (step 3 made its list the
+    whole of `Kind`); 243 and 245 fail to build at both (the Wayland
+    transport's module graph).
   - `tests/run_std_modules.sh`: all 139 pass.
   - `tools/check_bootstrap.sh`: the base compiler builds the closure,
     the compiler it builds runs test 397, the closure does not reach
@@ -2022,20 +2044,120 @@ with all three, and which step moves which figure.
     stops depending on it (sentinel writing a line in one write, the
     pattern allowing the shell's prompt before it), or the scheduler
     keeps the order of before. That is step 4's to decide.
+  - Settled in the review's first round (below; step 4's entry): the
+    scheduler keeps the order of before, both causes shown by a probe
+    (the zombie's, and a round begun at an arbitrary slot when the top
+    came down).
+- **The review's first round, settled** (77235fa06 the compiler,
+  0409646cb std, c8e34c1d3 the kernel, 2c5fd6bbd two checks,
+  2f57c30fd (P)'s bounds, and the commit of these lines; each step's
+  entry says what was wrong, how it was shown and what holds now):
+  - Step 3, the compiler: an export inlined where arenas switch, a
+    plugin's arena, a stack arena unprobed, E9001 for code that does
+    not survive, the probe of `ensure_compiler.sh`, an unknown
+    `--report=`'s stray line and `@arenaSwitch`'s narrow arguments,
+    and `@cycles`' join, which `tests/run_threads.sh` now finds in the
+    program's bytes. The fixed point: 1,923,376 bytes (1,921,880 at
+    274bf6c9d), stage 2 and stage 3 the same.
+  - Step 4, the kernel: the round's order (the finding above), the
+    switches, and the call: (P) recorded again, every bounded figure
+    within step 1's bounds again (the `-smp 1` call 4,120, step 1's
+    bound 4,130). A record of (P) lowers a bound and never raises it
+    now, and the file holds step 1's bounds of the `-smp 1` call and
+    fault again (4,130 and 9,277; 2f57c30fd).
+  - Step 6, std: a full thread arena's crash, std.turns' main frame,
+    `framesOn`, the GPU record, host.brixos's handles, the gate's wake;
+    RT 5.2's count (73 made safe, 13 left) and step 10's `sigaction`;
+    the Android packages' text (+7,272 bytes against f1f49e04d).
+  - Outside the steps: `tools/check_brix_lock.sh` prints an empty line
+    before its log's end mark (the review saw the mark taken into the
+    compositor's unfinished line once); (S)'s verdict names both halves
+    when both fail. The figures that the tree does not give (448 and
+    442 runtime tests, Nebula's 148,816 bytes and 30 frames) say which
+    they are now. `check_bootstrap.sh`'s mlx0 step stays red as at
+    f1f49e04d (mlx0's own parse; step 6's gate is the script's other
+    three steps, its entry says so).
+  - (S)'s brixOS half recorded again at 274bf6c9d with the settle's
+    code (`--record --brix`; its two runs agree figure for figure),
+    since step 6's `file` is cheaper now: 1,268.41 to 1,259.41 user
+    cycles a pass (host.brixos's close, step 6's entry). `single-speed`
+    338,600,155 to 338,598,400 and `nebula-script` 3,731,566,793 to
+    3,731,563,719 (-0.0005% and -0.0001%); `mlx4-build` 4,899,687,174 to
+    4,900,258,878 (+0.0117%) on the same fixed input (7d3f688a8's and
+    274bf6c9d's compiler sources are the same), +0.0114% with
+    274bf6c9d's `host.brixos.mlx` put back, so not the descriptor calls
+    but the rest of the settle's compiler and std in the mlx4 that
+    builds (not split further). The other operations move by 0.10
+    cycles a pass or less either way (`once` 39.96 to 40.00, `sql-mutex`
+    104.96 to 105.06, `clock` 286.02 to 286.05; not traced one by one).
+    The host's half stays 795380a24's: no host operation changes.
+  - Run again on this branch after the settle, on the tree of the
+    commit of these lines, each with the compiler it installs
+    (1,923,376 bytes; built by itself from these sources, and that
+    build by itself, give the same file but for the version and commit
+    it embeds, 71 bytes) unless another is named:
+    - (Ic), the base compiler against it: 704 items the same, 0 differ.
+      (Is), f1f49e04d's tree against this one: 329 of 704 differ, the
+      same 329 items as before the settle (375 the same, 53 refused by
+      both, 79 with files that differ outside what is loaded).
+    - (P): every figure the record's of c8e34c1d3, median, least and
+      most (`-smp 1` call 4,120 in all five phases), run beside (S) at
+      a load average of about 3. Recorded again with the bound rule
+      (`--record`, beside (S)): every median, least and most the same
+      again, the two bounds kept ("kept -smp 1 call_cycles bound 4130
+      ... (the median and 1%: 4162)", and the fault's 9,277 for 9,292);
+      the check after it: every figure the same, `-smp 1` call 4,120
+      against the bound 4,130 and fault 9,200 against 9,277.
+    - (S), both halves, twice (beside (P) each time): 71 figures the
+      same as recorded (the host against 795380a24, brixOS against
+      274bf6c9d's record above), the two runs line for line the same.
+    - `tests/run_threads.sh`: all pass (the export at -O0, -O2 and
+      -O3, the `@cycles` bytes, the plugin's 2,000 calls and its stack
+      arena, the aarch64 switches that do not survive among them).
+      `tools/check_std_threads.sh`: the six fixtures, five runs each.
+      `thread_table.mlx`: exit 13. The 442 runtime tests: each exits as
+      before the settle. `tests/run_std_modules.sh`: 139.
+    - `tools/check_bootstrap.sh` with f1f49e04d's compiler and mlx0:
+      its steps 1, 2 and 4 pass; the mlx0 step fails with the same 101
+      errors in the same order as at f1f49e04d, four of them now 38
+      lines lower in `std/src/diagnostics.mlx`.
+      `tools/ensure_compiler.sh`: nothing rebuilt.
+    - `./mlx build cc` (mlx-cc 3,476,480 bytes, the settled backend
+      in it), then `tools/check_brix_all.sh`: 35 of 35
+      pass, each on its first run, `check_brix_session` and (P)'s
+      `check_brix_passes` among them (41 minutes, begun at a load
+      average of 0.67); `check_brix_session` alone after it:
+      3 of 3 runs pass, at load averages below 1 (a fourth, cut off by
+      a restart of the machine, is not counted).
+    - `./mlx build android`: both packages (text 1,582,156 and
+      1,430,308). `tools/check_aarch64_encoder.py`: 139 of 139.
+      `tools/check_script_pipes.sh` on the six scripts the steps and
+      the settle change: PASS.
+    - `mlx-codemap`: `layers` 0 against the rules; `cycles` 39, as
+      before; `unresolved` in the 81 files changed since f1f49e04d
+      names only what it named before the settle and more of the same
+      kinds (the atomic orders and operations; `Current`'s `thread`,
+      `process`, `t` and `p`, read through the generic
+      `PerProcessor`'s `at` and `items` as its `at` and `fill` were);
+      `diff f1f49e04d`: 500 added, 371 changed, 39 removed in 81
+      files (before the settle 426, 363 and 38 in 71; the one more
+      removed is std.leaks' own `mainFrame`).
 - **Open**, as each step left it: step 3's (the barrier's
   no-forwarding property has no program that fails without it; an
   `alloca` with a byte count writes the fill word unseen by
-  `forwardLoads`; mlx-cc's frames are never probed; SMART-LANG.md's
-  design-time 30 frames; `stack_hole_runtime` on Linux only until step
-  8); step 4's (no script runs `thread_table.mlx`; a process-directed
-  signal to a zombie is dropped and `setAction`'s discard acts on the
-  calling thread's view, to be decided with more threads;
-  `Scheduler.views` duplicates `linux_threads`' pointer); step 6's
-  (`threadId()` 1 on brixOS until step 8; a clone child has no
-  alternate signal stack; the crash handler's fill moves in a shared
-  arena; std.leaks' first 8 KiB; the splash's bands without
-  `noteThreadStarted`). The mlx0 step of `check_bootstrap.sh` fails as
-  at the base.
+  `forwardLoads`; mlx-cc's frames are never probed;
+  `stack_hole_runtime` on Linux only until step 8); step 4's (no script
+  runs `thread_table.mlx`; a process-directed signal to a zombie is
+  dropped and `setAction`'s discard acts on the calling thread's view,
+  to be decided with more threads; `Scheduler.views` duplicates
+  `linux_threads`' pointer); step 6's (`threadId()` 1 on brixOS until
+  step 8; a clone child has no alternate signal stack; the crash
+  handler's fill moves in a shared arena; std.leaks' first 8 KiB; the
+  splash's bands without `noteThreadStarted`); step 10's, from the
+  review: mlxlibc's `sigaction` on brixOS registers handlers from any
+  pthread, without the lock word RT 5.2's row asks for before X0 runs
+  pthreads there. The mlx0 step of `check_bootstrap.sh` fails as at the
+  base (mlx0's own parse, outside the plan).
 
 #### Step 7. K2: one space on several processors, and the thread calls
 

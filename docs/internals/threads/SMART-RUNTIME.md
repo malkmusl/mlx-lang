@@ -1259,10 +1259,12 @@ is.
    which is all a plain recursion takes. So 8 MiB hold 2,000 to 3,000
    levels of nested scope where they hold 7,000 plain calls; std watches
    its own frames on this path with `mlx4 --report=frames NAME...`. The
-   program's frames are its own: frames above 32 KiB exist, 30 in Nebula,
-   the largest 148,816 bytes (SMART-LANG 1.4), and a recursion of scopes
-   through such a function has 50 levels on a worker, not 2,000. It ends
-   in the fault on the hole, with the report, like any deep recursion.)
+   program's frames are its own: frames above 32 KiB exist, 15 in Nebula,
+   the largest 119,200 bytes (SMART-THREADS step 3's `--report=frames`;
+   SMART-LANG 1.4's 30 and 148,816 were an older compiler's binary), and
+   a recursion of scopes through such a function has some 70 levels on
+   a worker, not 2,000. It ends in the fault on the hole, with the
+   report, like any deep recursion.)
 3. **Running elsewhere: help, within limits.** A worker takes other work
    (its deque, then stealing); a thread that is not a worker takes only
    from its own outside deque, so one long stolen task cannot take the UI
@@ -2770,9 +2772,10 @@ of wall-clock runs is below a host's noise.
     against 1.1 for the plain recursion (2.3). A worker's stack is 8 MiB,
     std's frames on that path are watched (`mlx4 --report=frames`), and
     running out is a fault on the hole with a report, never a hang. The
-    program's own frames can be large (Nebula has thirty above 32 KiB,
-    up to 148,816 bytes): 8 MiB are 50 such levels, so recursion through
-    them belongs on a Safe Thread with a stack to match.
+    program's own frames can be large (Nebula has 15 above 32 KiB, up
+    to 119,200 bytes, step 3's report): 8 MiB are some 70 such levels,
+    so recursion through them belongs on a Safe Thread with a stack to
+    match.
 17. **Cleanup that does not end.** A told task's waits are plain waits
     (2.6): a rollback over a dead socket keeps its scope. A Safe Thread
     is bounded by `stopMs`; for tasks the report of `MLX_TASK_CHECK` is
