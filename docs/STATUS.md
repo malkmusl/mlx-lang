@@ -236,10 +236,14 @@ std made safe under threads before it has a thread API
   counts of 8, max(64 MiB, 2 MiB a thread), handed out zeroed, none
   under MLX_LEAK_CHECK) and up to 4,096 empty tiny pages; one that never
   calls it maps and unmaps as before.
-- Of SMART-RUNTIME.md 5.2's 86 written globals of the closure, 69 made
-  safe in their code (no unsafe { } yet: steps 22 and 23) and 17 left to
-  the main thread (std.turns' 3, the frame timeline's 9, upcalls.mlx's
-  5), each named in the plan. host.brixos.mlx takes no lock (3.6 #18).
+- Of SMART-RUNTIME.md 5.2's 86 written globals of the closure, 73 made
+  safe in their code (no unsafe { } yet: steps 22 and 23) and 13 left to
+  the main thread (std.turns' 3, the frame timeline's 5, upcalls.mlx's
+  5; the timeline's four setup globals were made safe in the review,
+  69 and 17 in the first count), each named in the plan. host.brixos.mlx
+  takes no lock (3.6 #18), and its tables need no setting up (their
+  initial values are zeros). The heap keeps freed mappings of at most
+  2 MiB once a thread started (a kept block is cleared whole).
   std.turns.begin releases nothing on a thread other than the one that
   located the arena; std.crash reads the faulting thread's arena and
   stack from its registers, and a second thread's crash waits at the

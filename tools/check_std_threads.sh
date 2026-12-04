@@ -14,6 +14,10 @@
 #     freed mappings), under MLX_LEAK_CHECK=1 (every block noted, the
 #     counts exact, nothing kept), and on the main thread alone (each
 #     free unmaps its block, as before there were threads);
+#   - heap_keep_sparse: the keep in a process told of a thread: a sparse
+#     48 MiB block given back and taken again stays as resident as a
+#     fresh one (no mapping above 2 MiB is kept, since a kept one is
+#     cleared whole), and a 2 MiB block is kept and handed out zeroed;
 #   - tinypage_threads: eight threads take and give back tiny-page blocks
 #     from the first touch of the region on; the empty pages a process
 #     with threads keeps, and the 64 a process without keeps;
@@ -45,7 +49,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread heap_large_threads tinypage_threads thread_turns_raw diagnostics_threads; do
+for fixture in crash_two_threads crash_full_arena_thread heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -88,6 +92,9 @@ while [[ $run_index -lt $runs ]]; do
     run heap-alone 13 "$work/heap_large_threads" single
     [[ $(count '^heap_large_threads: the main thread alone, 100000 rounds, kept 0 mappings (0 KiB)$' "$work/heap-alone.out") -eq 1 ]] || fail "run $run_index: the main thread's heap says otherwise" "$work/heap-alone.out"
 
+    run keep 13 "$work/heap_keep_sparse"
+    [[ $(count '^heap_keep_sparse: a 48 MiB block taken again, [0-9]* KiB more resident; a 2 MiB block kept and handed out again zeroed$' "$work/keep.out") -eq 1 ]] || fail "run $run_index: the keep says otherwise" "$work/keep.out"
+
     run tiny 13 "$work/tinypage_threads"
     run tiny-alone 13 "$work/tinypage_threads" alone
     [[ $(count '^tinypage_threads: the main thread alone, 2048 empty pages, 64 kept$' "$work/tiny-alone.out") -eq 1 ]] || fail "run $run_index: the tiny pages alone keep other than 64" "$work/tiny-alone.out"
@@ -101,6 +108,7 @@ done
 echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
 echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
 echo "ok   16 threads on the heap's large blocks: kept, counted exactly under the leak check, and alone as before ($runs runs)"
+echo "ok   the keep: a sparse 48 MiB block taken again as resident as a fresh one, a 2 MiB block kept and zeroed ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"
 echo "ok   std.turns on a thread sharing the main arena releases nothing, also when it locates first ($runs runs)"
 echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"

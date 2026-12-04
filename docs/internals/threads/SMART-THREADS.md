@@ -1579,8 +1579,9 @@ what it counted (second round).
         process index alone 4,139 and 9,221). The 3 more a call of
         4,120 (in every phase) come with this round's host.brixos, with
         15 more calls and 7 more faults a run, not traced call by call:
-        its retries make every program larger (the 75 coreutils
-        programs by 174,976 bytes in all, 2.3 KB each), and a program's
+        its retries make every program larger (the 73 coreutils
+        programs by 174,976 bytes in all, 2.4 KB each, from 840 bytes for
+        `nproc` to 5,344 for `cp`), and a program's
         start copies its segments inside its system call (`elf.copy`).
       - `-smp 1` scan_entries 9.24 to 9.76: the round's order (a first
         thread in its process's slot can sit above free slots, which the
@@ -1724,7 +1725,9 @@ needs only step 2, and can be built beside steps 4 and 5.
      started a thread.
   3. **The closure's 86 written globals** (RT 5.2 has the table): 69
      made safe in their code, 17 left to their thread (`std.turns`' 3,
-     the frame timeline's 9, `upcalls.mlx`'s 5). The `unsafe { }`
+     the frame timeline's 9, `upcalls.mlx`'s 5); 73 and 13 since the
+     review (the timeline's four setup globals made safe: the entry
+     after step 6). The `unsafe { }`
      around the 69's 379 use sites is **not** part of this step: R5
      checks nothing before step 22, so the wrapping lands with the
      checker that says which accesses need it (steps 22 and 23).
@@ -1733,8 +1736,8 @@ needs only step 2, and can be built beside steps 4 and 5.
      whole; a stale entry is caught by the handle's generation and
      asked for again, as `transfer` does today. `handleFor` (26 call
      sites: every read, write and close) keeps its one load. `primed`
-     becomes a state word set by compare-exchange, `infoScratch` a
-     local.
+     goes (the tables' initial values are zeros, so there is nothing
+     to set up), `infoScratch` becomes a local.
   5. `std.turns.begin` answers a `Turns` that releases nothing when its
      caller's frame is not on the arena it located (one compare a
      `begin`). `std.crash` takes the faulting thread's arena and stack
@@ -1795,14 +1798,17 @@ needs only step 2, and can be built beside steps 4 and 5.
      **How the heap knows** that a process started a thread:
      `std.heap.noteThreadStarted()`, which `std.thread` calls for each
      thread it starts (step 8) and a program that starts its own calls
-     before (the fixtures do; the splash's bands do not yet). Its first
+     before (the fixtures and the two video decoders' pools do, the
+     decoders since the review's second round; the splash's bands and
+     mlxlibc's `pthread_create` do not yet). Its first
      call makes the keep's record (a page of the child, under the heap's
      lock, published with a release store); each call counts the thread
      there and in the tiny pages' header (word 8, so every image of the
      process sees it). A large free reads one word (`heap.keep`) and
      branches. The keep: 32 page counts, 8 mappings each, at most
      max(64 MiB, 2 MiB a thread), the oldest given back past it, none
-     of 256 MiB and more, none once std.leaks watches the heap
+     of more than 2 MiB (`KEEP_MOST`, the review's second round: none
+     of 256 MiB and more before), none once std.leaks watches the heap
      (`keepNothing`, from `heap.watch`), all given back by `deinit`.
      **Unlike RT 3.5**, a kept mapping is handed out **zeroed**: every
      large block of std.heap was a fresh mapping until now, and which
@@ -1861,12 +1867,17 @@ needs only step 2, and can be built beside steps 4 and 5.
      locates it: std.crash's install on the main thread, first thing in
      main), `crash.reportArena` (behind the gate), `leaks.writing` (the
      lock word). No `unsafe { }` was added.
-  4. `host.brixos.mlx` takes no lock: `primed` is a state word taken by
-     compare-exchange (a thread that finds it being set up goes on: the
-     tables start zeroed and are set to zeros), `handleFor` loads its
-     entry once and writes a new handle whole, `infoScratch` is a local
-     of `duplicateTo`, `selfUser` is read once. A `file` pass on brixOS
-     is 18 cycles fewer.
+  4. `host.brixos.mlx` takes no lock: its tables' initial values are
+     zeros (the program's zero data), so they need no setting up and
+     `primed` is gone, `handleFor` loads its entry once and writes a new
+     handle whole, `infoScratch` is a local of `duplicateTo`, `selfUser`
+     is read once. A `file` pass on brixOS is 18 cycles fewer. (Until
+     the review's second round `primed` was a state word taken by
+     compare-exchange, the tables zeroed by the thread that took it
+     while another went on without waiting: that one could set a
+     directory's cookie, which the zeroing then put back to 0, and the
+     directory was read again from "."; a model of that order,
+     replayed step by step, ends with the cookie 0.)
   5. `std.turns.begin` answers a Turns that releases nothing when a word
      placed by a call of its own is not in the arena located, or its
      frame lies more than 64 MiB from the frame that located it (a clone
@@ -1943,7 +1954,10 @@ needs only step 2, and can be built beside steps 4 and 5.
   the report is the process's end). std.leaks reads the first 8 KiB of
   the environment for `MLX_LEAK_CHECK` (a longer environment hides it;
   as before). The splash's bands start threads without
-  `noteThreadStarted`.
+  `noteThreadStarted`, and so does mlxlibc's `pthread_create` (a C
+  program's threads: step 10's, with X0 on brixOS and its `sigaction`;
+  its frees until then are a single-threaded program's: each large
+  block given back, as at f1f49e04d).
 - **The review's first round, settled** (on `threads/a346`; each
   reproduced first with 274bf6c9d's std, in a copy, and run again here):
   - *A thread that fills its own arena and fails* got no report at all
@@ -2016,6 +2030,46 @@ needs only step 2, and can be built beside steps 4 and 5.
     the base's file does not build with this std). With this round's
     std: 1,582,156 and 1,430,308, 7,272 more than at f1f49e04d and 512
     fewer than at 274bf6c9d.
+- **The review's second round, settled** (on `threads/a346`; each
+  reproduced first, then run again with the change):
+  - *A kept mapping cleared whole.* A block taken from the keep is
+    handed out zeroed, and the clear touched every page of it: the
+    reviewer's probe (a 48 MiB block, one page written, given back and
+    taken again in a process told of a thread) found the second block
+    49,236 KiB resident and its take 20 to 27 ms (22.5 and 23.8 ms
+    here), where a fresh mapping is 88 KiB and 1 to 3 us. The keep
+    takes mappings of at most 2 MiB now (`KEEP_MOST`, which replaces
+    `KEEP_BELOW`'s 256 MiB), where the clear costs less than what it
+    saves: 200 rounds of a 2 MiB block with every page written take
+    89 to 97 us a round from the keep against 498 to 524 us fresh;
+    a sparse 2 MiB block taken again is 2,136 KiB resident (1 ms, once).
+    `tests/threads/heap_keep_sparse.mlx` (in `check_std_threads.sh`)
+    takes a 48 MiB block again and fails when that grows the resident
+    set by more than 4 MiB (the old keep: 49,148 KiB more, exit 4; now
+    4 KiB), and checks that a 2 MiB block is kept and handed out zeroed.
+    `heap.mlx`'s `zeroedAlloc` says what a kept block is.
+  - *std's own threads unnoted.* The two video decoders' pools
+    (`std/src/h264/decode.mlx`, `std/src/h265/decode.mlx`) call
+    `std.heap.noteThreadStarted()` before each worker they start
+    (tests 422 and 424 exit 13). mlxlibc's `pthread_create` does not
+    yet: step 10's, beside its `sigaction` (Open, above, and the open
+    points after the three steps).
+  - *(S)'s `wait` beside the seam.* single_speed's `wait` called the
+    futex directly, so the seam's wrapper (14 instructions more a wait,
+    the reviewer's count: 17,585 against 14,785 for 200 waits) was not
+    measured. The seam's `wait`, `wake` and `yield` are `pub inline`
+    now, one `return` each (on brixOS too, until step 8), and the
+    operation waits through `wait.mlx`: 200 waits 14,985 instructions
+    through the seam, 14,785 direct (one more a wait, the answer
+    passed back). (S)'s host half recorded again (the entry after the
+    three steps).
+  - *`primed`'s race* (`host.brixos.mlx`, read from the code: brixOS
+    runs one thread a process until step 7). Item 4 above; the tables'
+    initial values are zeros now, and nothing sets them up.
+  - *Counts in the notes:* 73 coreutils programs, 2.4 KB each (840 bytes
+    for `nproc` to 5,344 for `cp`), where the first round's note said
+    75 and 2.3 KB; RT 5.2's 73 made safe and 13 left in STATUS.md and
+    SMART-RUNTIME.md, as the plan says.
 
 #### Steps 3, 4 and 6 on one branch (`threads/a346`)
 
