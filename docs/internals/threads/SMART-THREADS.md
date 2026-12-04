@@ -1702,6 +1702,163 @@ one thread a process.
 - **A single-threaded program sees**: a kernel write to a copy-on-write
   page prepared instead of faulting; `memory_region` answers a whole
   mapping; one compare a mapping. Nothing else: (P).
+- **As built** (branch `threads/k2a`, on 00960717d; 2026-12-04): a
+  commit an item (d193856b0, fa12871af, 78708a67d, 9805e6059,
+  337c6727a, b9f8ffe6b) and the clock's (9cfc207a9), with these settled
+  on the way (decisions 5.1 to 5.3 unanswered: the plan's
+  recommendations taken):
+  1. **The loaded set.** `Space.activate`, the one writer of CR3, takes
+     the set of the space it loads (none for the boot tables) and moves
+     the processor from the set it was in into that one in one call
+     (`processors.Mask.move`, its four words written out); it answers
+     whether the processor is all the set holds. The assertion is
+     `Process.checkLoaded`, called by `Scheduler.switchTo` and by
+     `launch` (`native/processes.mlx`) when `activate` loaded the tables
+     and found other processors in the set: for a process with one
+     thread that is wrong, and the kernel says "brixOS: the loaded set
+     ..." once (console and log), makes the set its one processor and
+     goes on (nothing reads the set before step 7).
+     `check_brix_passes.sh`, `check_brix_smp.sh`,
+     `check_brix_smp_many.sh` and `check_brix_regions.sh` fail on the
+     line. A kernel planted to leave a processor in the set it left
+     failed `check_brix_smp.sh` with it; one planted never to enter a
+     set failed (P). A first form looked at every switch and took 176
+     cycles more an interrupt at one phase.
+  2. **`prepare`'s write flag.** `prepare(address, length, write)`, each
+     page one walk of the tables (`Space.pageEntry`, its four levels
+     written out: through `Space.entry` a level was three calls, and
+     that form came to a system call of 4,139 cycles, above the bound
+     of 4,130). A write to a copy-on-write page copies it first; a page
+     that stays read-only to the program is the call's `bad_address`
+     (the kinds tool reads into a read-only mapping and gets 9, a line
+     of `check_brix.sh`; before, the kernel stopped on a page fault in
+     kernel mode). The kernel entries inside a hold fell from 238 to
+     0, the workload's faults from 19,028 to 19,019.
+  3. **Fetch once.** `bytes.mlx`'s `User` is the call layers' one way
+     to the program's memory (`read8` to `read64`, `write8` to
+     `write64`, `fetch`, `store`, `fill`; `payload`, `once` and `room`
+     for bytes moved as they are). A path is copied once
+     (`Process.fetchString`) and translated in place
+     (`Compat.translate`); `Process.strings` reads argv's and envp's
+     addresses once and `buildStack` copies each string once. The
+     audit list is `tools/brix_fetch.audit`, beside
+     `tools/check_brix_fetch.sh`: 106 sites (the code graph's callers
+     of `prepare`, `prepareString` and `fetchString`) in 14 files, 56
+     in the Linux layer, each with its verdict (once 34, payload 17,
+     room 52, safe 3); the 4 places where the call layers make a
+     pointer to memory that is the kernel's own; the one pair of reads
+     of one place (ioctl's two requests, in branches that exclude each
+     other). The check fails on a planted second read
+     (`User.read64(times + 8)` once more in `setTimes`: "...
+     projects/brix/kernel/linux/filecalls.mlx (setTimes): times+8")
+     and passes on the tree. It matches the reads' argument text, so a
+     read through another name of the same address is not seen; the
+     trivial aliases were taken out, so the reads name the address as
+     the call has it.
+  4. **The fault fix.** `Process.fault(address, write)` reads the
+     page's entry once before it looks for the region: present, the
+     program's and (for a write) writable answers true, and the access
+     is made again; present and not allowed answers false, as before.
+     The kernel sets neither no-execute nor SMAP, so the access does
+     not fault again. No check sees it with one thread a process (step
+     7's tests do).
+  5. **Regions and memory objects.** `regions.mlx` (new): records
+     (start, end, kind, the object's serial number) in leaf frames of
+     128 under one directory frame of 256, two binary searches written
+     out; a full leaf splits in half (or a new leaf at the end), a full
+     directory packs every leaf first. So the bound is 32,768 regions
+     a process, never below 16,384; at it (or with memory for a frame
+     out) a map answers `no_memory`, and `removeRange` (an unmap's cut
+     in the middle of a region) answers false with nothing changed, so
+     `munmap` answers `no_memory`. The kinds are `ANONYMOUS`, `SHARED`
+     (with the serial number) and `RESERVED`. A fixed map wholly inside
+     one anonymous region gives back its pages and keeps the region.
+     `memoryobjects.mlx`: 4,096 objects, their records in frames of 128
+     made on demand, an object's frame numbers in a frame of 512 or
+     under an index frame of up to 8 (16 MiB at most, as before), a
+     serial number each, never used again (for X1's shared keys); at
+     the limit `memory_object` answers `no_memory`, which one process
+     cannot reach (64 descriptors). The static array of 32 objects of
+     4,096 frame numbers (about 1 MiB of the kernel's data) is gone.
+     **Nebula's tile pool** fits: its blocks take 240 regions at most,
+     two of the table's leaf frames. **The stress** is
+     `projects/brix/tools/regions`, run by `tools/check_brix_regions.sh`
+     (512 MiB, 4 processors): memory filled to 347 MiB and emptied (395
+     MiB free after); 20,000 maps cut at random (2,169 whole, 1,439
+     first and 1,237 last pages, 1,079 splits), each live region as
+     `memory_region` says at both ends and its written page kept,
+     18,910 live at the end; one-page maps until the table is full
+     (32,766, with the process's own two), then `no_memory`, one unmap,
+     room again; the exact-inside map; 40 memory objects at once (5,834
+     pages, one of 4,096), each read back through a second mapping and
+     still mapped after its handle closed. On the base kernel the same
+     stress gets `no_memory` after 254 regions, cuts the exact-inside
+     mapping, reads back 32 of the 40 objects and ends with "regions:
+     17816 failures".
+  6. **The bound.** `Process.MMAP_END`, a page below the start stack,
+     and `roomFor`: `mmapAt` without a fixed address, `reserve` and
+     `mapShared` answer `no_memory` where a mapping would reach it, and
+     `mmapAt` answers `no_memory` for a length beyond the program's
+     half (`Page.up` came round past zero). A fixed map stays bounded by
+     the program's half only. The stress ends with it: a map of 64 TiB
+     fits, a second answers 8, a map of 2^64 - 1 bytes answers 8; on
+     item 5's kernel the second gave an address (a mapping from 80 TiB
+     past 128 TiB) and the third a mapping of no pages. **Found on the
+     way, and there before the step:** an unmap walked the four levels
+     of the tables for every page of its range (`Space.drop` a page),
+     the kernel held, so the stress's unmap of 64 TiB of untouched pages
+     did not end (it was stopped after 8 minutes), and any program could
+     do the same. `giveBack` gives a range of more than 32 pages back
+     by `Space.dropRange`, which walks only the tables that are there
+     (a missing table's 512 GiB, 1 GiB or 2 MiB in one look, written out
+     like `pageEntry`) and stops at the program's half.
+  7. **The clock** (the extra item). `Cpu.timestamp` asked the boot
+     blob for the counter by a SYSCALL from ring 0 only because mlx4
+     could not emit RDTSC before step 3 (cpu.mlx: "privileged
+     instructions, which mlx4 does not emit"); RDTSC is not privileged
+     in ring 0 (CR4.TSD is not set, and refuses it only outside ring
+     0), and nothing else held it there. It is `@cycles()` now; the
+     blob's chain starts with `OP_CPU_ID`, and `layout.Op` 13 is gone.
+     Each read loses the SYSCALL, the entry test, the chain and `kret`
+     (about 14 instructions, less the join's 3); the user cycles fall
+     too (the workload's by 18.3 million, about 22 an entry; `floats`'
+     by 9,218), because the kernel's instructions between a change of
+     mode and the read nearest it were counted as the program's.
+  - (P), the base record (00960717d) and each item's check run; the
+    last column is the run that recorded `tools/brix_passes.expected`
+    again (9cfc207a9):
+
+    | | base | 1 | 2 | 3 | 4 | 5 | 6 | clock |
+    |---|---|---|---|---|---|---|---|---|
+    | `-smp 1` call_cycles | 4,119 | 4,119 | 4,000 | 4,012 | 4,012 | 4,019 | 4,016 | 3,981 |
+    | `-smp 1` fault_cycles | 9,203 | 9,204 | 9,203 | 9,202 | 9,187 | 9,182 | 9,181 | 9,155 |
+    | `-smp 1` interrupt_cycles | 10,671 | 10,734 | 10,717 | 10,726 | 10,728 | 10,714 | 10,732 | 10,597 |
+    | `-smp 1` idle_cycles | 5,469 | 5,478 | 5,465 | 5,478 | 5,465 | 5,478 | 5,465 | 5,408 |
+    | `-smp 4` call_cycles | 12,258 | 12,269 | 12,143 | 12,149 | 12,162 | 12,159 | 12,152 | 12,072 |
+    | `-smp 4` fault_cycles | 14,507 | 14,546 | 14,520 | 14,518 | 14,508 | 14,488 | 14,499 | 14,427 |
+
+    Item 1: the set moved at each load of the tables (the interrupt,
+    which switches, +63). Item 2: the walk written out where
+    `translate` made three calls a level (-119 a call). Item 3: the
+    copies into the kernel (+12). Item 4: the fault's one walk (-15).
+    Item 5: the binary search where a fault scanned the regions (-5),
+    and +7 a call (most likely the calls that map, unmap or make pages,
+    where a short loop became a directory step and two searches; not
+    counted call by call). Item 6: the unmaps of more than 32 pages walk
+    with no call (-3). The clock: -35 a call, -26 a fault, -135 an
+    interrupt, -57 an idle take. idle_cycles at `-smp 1` takes one of
+    two values in every run (5,465 and 5,478), with where the workload
+    falls among the ticks. The record's bounds fell to the new medians
+    and 1% (`-smp 1` call 4,021, fault 9,247, interrupt 10,703, idle
+    5,463; `-smp 4` call 12,193, fault 14,572); none rose. nested is 0
+    at both counts (238 before item 2).
+  - (I) Is against 00960717d: of the 704 items the kernel, `brix-image`
+    (the boot blob's chain) and the kinds tool (item 2's read into a
+    read-only mapping) differ, as the step means them to; the other 701
+    are the same in what is loaded. (S) within its bounds: the
+    workloads a little below the record, and each operation of
+    `single_speed` that enters the kernel 22 user cycles fewer an entry
+    (the clock). The runs are in docs/STATUS.md.
 
 #### Step 6. S1a: std made safe under threads, with no thread API
 

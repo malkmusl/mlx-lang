@@ -132,6 +132,13 @@
 # fails there (a fault of the kernel's own); the kernel that is measured
 # is built with APART false, which leaves no code of it.
 #
+# Every run, of either kernel, also fails on the kernel's line that a
+# process's loaded set was wrong (step 5 of the plan: process.mlx's
+# checkLoaded, where a processor loads the tables of a process with one
+# thread and finds another processor in its set; the kernel says it
+# once, makes it right and goes on). A kernel planted to leave a
+# processor in the set it left said it at -smp 4 (check_brix_smp.sh).
+#
 # The figures of a run, the counters' differences over the workload
 # (sysinfo before and after it):
 #   <kind>_entries   entries a pass read, for each kind of pass (scan,
@@ -425,6 +432,9 @@ run() {
     wait "$qemu_pid" 2> /dev/null || true
     qemu_pid=
     output > "$work/run.txt"
+    # (A process's loaded set the kernel found wrong: process.mlx's
+    # checkLoaded, which says it once and goes on.)
+    ! grep -q '^brixOS: the loaded set ' "$work/run.txt" || fail "the kernel found a loaded set wrong: $(grep '^brixOS: the loaded set ' "$work/run.txt")"
     # Each program as check_brix.sh has it: native 7, the others 0;
     # every coreutils program run to the end (its last line, and more
     # lines than there are programs); the three floats alike.

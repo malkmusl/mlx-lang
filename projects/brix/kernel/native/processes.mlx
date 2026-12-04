@@ -3,6 +3,7 @@
 // caller), a child's change taken, an event sent. A process handle names
 // the process by its pid.
 const scheduler = @import("../scheduler.mlx")
+const smp = @import("../smp.mlx")
 const events = @import("../events.mlx")
 const files = @import("../files.mlx")
 const vfs = @import("../vfs.mlx")
@@ -12,6 +13,7 @@ const NodeKind = vfs.NodeKind
 const process = @import("../process.mlx")
 const Frame = @import("../frame.mlx").Frame
 const Bytes = @import("../bytes.mlx").Bytes
+const User = @import("../bytes.mlx").User
 const Status = @import("../status.mlx").Status
 const objects = @import("./objects.mlx")
 
@@ -72,16 +74,16 @@ fn handleTo(p: *Process, pid: usize) -> isize {
 // read into `roles` (role, handle of the caller's, 8 bytes each; `count`
 // of them, at most process.MAX_ROLES).
 pub fn startOf(p: *Process, address: usize, arguments: *process.Strings, environment: *process.Strings, roles: *[process.MAX_ROLES]process.Role, count: *usize) -> bool {
-    if !p.prepare(address, 32) { return false }
-    arguments.* = p.strings(Bytes.read64(Bytes.pointer(address), 0))
-    environment.* = p.strings(Bytes.read64(Bytes.pointer(address), 8))
-    const records = Bytes.read64(Bytes.pointer(address), 16)
-    count.* = Bytes.read64(Bytes.pointer(address), 24)
+    if !p.prepare(address, 32, false) { return false }
+    arguments.* = p.strings(User.read64(address), 0)
+    environment.* = p.strings(User.read64(address + 8), 1)
+    const records = User.read64(address + 16)
+    count.* = User.read64(address + 24)
     if count.* > process.MAX_ROLES { return false }
-    if count.* > 0 && !p.prepare(records, count.* * 8) { return false }
+    if count.* > 0 && !p.prepare(records, count.* * 8, false) { return false }
     var k: usize = 0
     while k < count.* {
-        roles.*[k] = process.Role.{ .role = @intCast(u32, Bytes.read32(Bytes.pointer(records), k * 8)), .slot = @intCast(u32, Bytes.read32(Bytes.pointer(records), k * 8 + 4)) }
+        roles.*[k] = process.Role.{ .role = @intCast(u32, User.read32(records + k * 8)), .slot = @intCast(u32, User.read32(records + k * 8 + 4)) }
         k += 1
     }
     return arguments.*.count <= Process.MAX_STRINGS && environment.*.count <= Process.MAX_STRINGS
@@ -124,9 +126,9 @@ pub fn start(p: *Process, address: usize, capacity: usize) -> isize {
         const slot = p.*.files.get(fd)
         if slot != null && slot.?.*.kind != files.Kind.none {
             if written < capacity {
-                if !p.prepare(address + written * 8, 8) { return Status.bad_address }
-                Bytes.write32(Bytes.pointer(address), written * 8, @intCast(usize, p.*.roles[k].role))
-                Bytes.write32(Bytes.pointer(address), written * 8 + 4, objects.handleOf(p, fd))
+                if !p.prepare(address + written * 8, 8, true) { return Status.bad_address }
+                User.write32(address + written * 8, @intCast(usize, p.*.roles[k].role))
+                User.write32(address + written * 8 + 4, objects.handleOf(p, fd))
             }
             written += 1
         }
@@ -165,10 +167,13 @@ pub fn launch(p: *Process, program: usize, start: usize, list: usize, count: usi
     var roles: [process.MAX_ROLES]process.Role = undefined
     var roleCount: usize = 0
     if !startOf(p, start, &arguments, &environment, &roles, &roleCount) { return Status.bad_address }
-    if !p.prepare(list, count * 4) { return Status.bad_address }
+    if !p.prepare(list, count * 4, false) { return Status.bad_address }
+    // The handles read once into the kernel; what follows reads these.
+    var given: [SPAWN_HANDLES]usize = undefined
     var k: usize = 0
     while k < count {
-        if !objects.exists(p, Bytes.read32(Bytes.pointer(list), k * 4)) { return Status.invalid_handle }
+        given[k] = User.read32(list + k * 4)
+        if !objects.exists(p, given[k]) { return Status.invalid_handle }
         k += 1
     }
     // A role's handle must be among the handles given: its place there
@@ -179,7 +184,7 @@ pub fn launch(p: *Process, program: usize, start: usize, list: usize, count: usi
         roleSlots[k] = -1
         var place: usize = 0
         while place < count {
-            if Bytes.read32(Bytes.pointer(list), place * 4) == @intCast(usize, roles[k].slot) { roleSlots[k] = @intCast(isize, place) }
+            if given[place] == @intCast(usize, roles[k].slot) { roleSlots[k] = @intCast(isize, place) }
             place += 1
         }
         if roleSlots[k] < 0 { return Status.invalid_handle }
@@ -197,14 +202,16 @@ pub fn launch(p: *Process, program: usize, start: usize, list: usize, count: usi
     q.*.files.closeAll()
     k = 0
     while k < count {
-        const fd = objects.descriptorOf(p, Bytes.read32(Bytes.pointer(list), k * 4))
+        const fd = objects.descriptorOf(p, given[k])
         q.*.files.adoptAt(k, p.*.files.get(fd).?)
         k += 1
     }
     // The strings are read from `p`'s memory while the new space is
-    // filled; then `p`'s is the one in use again.
+    // filled; then `p`'s is the one in use again. (For that stretch the
+    // caller's processor is in the child's loaded set and not in its own
+    // process's: both loads drop its translations.)
     const loaded = q.load(@bitCast(usize, node), arguments, environment)
-    p.*.space.activate()
+    if !p.*.space.activate(&p.*.loaded) { p.checkLoaded(smp.currentCpu()) }
     if loaded != process.Loaded.done {
         table.discard(q)
         return if loaded == process.Loaded.no_memory { Status.no_memory } else { Status.wrong_kind }
@@ -246,23 +253,22 @@ pub fn change(p: *Process, handle: usize, address: usize) -> isize {
     if found == null { return Status.invalid_handle }
     const q = found.?
     if q.*.parentPid != p.*.pid { return Status.denied }
-    if !p.prepare(address, Changed.SIZE) { return Status.bad_address }
-    const into = Bytes.pointer(address)
+    if !p.prepare(address, Changed.SIZE, true) { return Status.bad_address }
     if q.*.state == ProcessState.zombie {
         const ending = q.*.ending
-        Bytes.write32(into, 0, if ending.exited { Changed.EXITED } else { Changed.ENDED })
-        Bytes.write32(into, 4, if ending.exited { ending.code } else { @intCast(usize, ending.kind) })
-        Bytes.write32(into, 8, if ending.exited { 0 } else { @intCast(usize, ending.detail) })
-        Bytes.write32(into, 12, 0)
+        User.write32(address, if ending.exited { Changed.EXITED } else { Changed.ENDED })
+        User.write32(address + 4, if ending.exited { ending.code } else { @intCast(usize, ending.kind) })
+        User.write32(address + 8, if ending.exited { 0 } else { @intCast(usize, ending.detail) })
+        User.write32(address + 12, 0)
         q.*.state = ProcessState.free
         return 0
     }
     if q.*.change.what == events.Change.NONE { return Status.would_block }
     const stopped = q.*.change.what == events.Change.STOPPED
-    Bytes.write32(into, 0, if stopped { Changed.STOPPED } else { Changed.WENT_ON })
-    Bytes.write32(into, 4, @intCast(usize, q.*.change.kind))
-    Bytes.write32(into, 8, @intCast(usize, q.*.change.detail))
-    Bytes.write32(into, 12, 0)
+    User.write32(address, if stopped { Changed.STOPPED } else { Changed.WENT_ON })
+    User.write32(address + 4, @intCast(usize, q.*.change.kind))
+    User.write32(address + 8, @intCast(usize, q.*.change.detail))
+    User.write32(address + 12, 0)
     q.*.change = events.Change.none()
     return 0
 }
@@ -316,27 +322,27 @@ fn describe(table: *scheduler.Scheduler, q: *Process, bytes: [*]u8) -> void {
 // and its program's path at `path` (NUL-terminated; `capacity` bytes,
 // 0: not wanted): the path's length (0 when it does not fit).
 pub fn self_(p: *Process, buffer: usize, path: usize, capacity: usize) -> isize {
-    if !p.prepare(buffer, Listed.SIZE) { return Status.bad_address }
+    if !p.prepare(buffer, Listed.SIZE, true) { return Status.bad_address }
     var record: [64]u8 = undefined
     const bytes: [*]u8 = &record
     describe(scheduler.processes(), p, bytes)
-    Bytes.copy(unsafe { @ptrFromInt([*]u8, buffer) }, bytes, Listed.SIZE)
+    User.store(buffer, bytes, Listed.SIZE)
     if capacity == 0 || p.*.program == vfs.Vfs.NONE { return 0 }
-    if !p.prepare(path, capacity) { return Status.bad_address }
-    const into = Bytes.pointer(path)
+    if !p.prepare(path, capacity, true) { return Status.bad_address }
     const tree = vfs.fileSystem()
-    var length = tree.pathOf(p.*.programDirectory, into, capacity)
+    var length = tree.pathOf(p.*.programDirectory, User.room(path), capacity)
     if length == 0 { return 0 }
-    // The directory's path, "/" (unless it is the root), the name.
-    if length > 1 || into[0] != 47 {
+    // The directory's path, "/" (unless it is the root: a path of one
+    // byte; what the kernel wrote there it does not read back), the name.
+    if length > 1 {
         if length + 1 >= capacity { return 0 }
-        into[length] = 47
+        User.write8(path + length, 47)
         length += 1
     }
-    const added = tree.nameIn(p.*.programDirectory, p.*.program, into + length, capacity - length - 1)
+    const added = tree.nameIn(p.*.programDirectory, p.*.program, User.room(path + length), capacity - length - 1)
     if added == 0 { return 0 }
     length += added
-    into[length] = 0
+    User.write8(path + length, 0)
     return @intCast(isize, length)
 }
 
@@ -350,11 +356,11 @@ pub fn list(p: *Process, buffer: usize, capacity: usize) -> isize {
         if q.*.state == ProcessState.free { continue }
         if count < capacity {
             const at = buffer + count * Listed.SIZE
-            if !p.prepare(at, Listed.SIZE) { return Status.bad_address }
+            if !p.prepare(at, Listed.SIZE, true) { return Status.bad_address }
             var record: [64]u8 = undefined
             const bytes: [*]u8 = &record
             describe(table, q, bytes)
-            Bytes.copy(unsafe { @ptrFromInt([*]u8, at) }, bytes, Listed.SIZE)
+            User.store(at, bytes, Listed.SIZE)
         }
         count += 1
     }
@@ -449,7 +455,7 @@ pub fn terminalOf(p: *Process, handle: usize) -> *terminal.Terminal {
 // session_pair: a terminal of its own, its control handle and its
 // session handle (two nodes without a name) at `address`.
 pub fn sessionPair(p: *Process, address: usize) -> isize {
-    if !p.prepare(address, 8) { return Status.bad_address }
+    if !p.prepare(address, 8, true) { return Status.bad_address }
     const index = terminal.open()
     if index == terminal.NONE { return Status.too_many }
     const tree = vfs.fileSystem()
@@ -468,8 +474,8 @@ pub fn sessionPair(p: *Process, address: usize) -> isize {
         _ = p.*.files.close(controlFd)
         return sessionFd
     }
-    Bytes.write32(Bytes.pointer(address), 0, objects.handleOf(p, controlFd))
-    Bytes.write32(Bytes.pointer(address), 4, objects.handleOf(p, sessionFd))
+    User.write32(address, objects.handleOf(p, controlFd))
+    User.write32(address + 4, objects.handleOf(p, sessionFd))
     return 0
 }
 

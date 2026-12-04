@@ -13,6 +13,7 @@ const block = @import("../block.mlx")
 const ext2 = @import("../ext2.mlx")
 const BrixfsFormat = @import("../../brixfs.mlx").Brixfs
 const Bytes = @import("../bytes.mlx").Bytes
+const User = @import("../bytes.mlx").User
 const Errno = @import("./errno.mlx").Errno
 const Status = @import("../status.mlx").Status
 const names = @import("../names.mlx")
@@ -99,32 +100,37 @@ pub const Compat = struct {
         return path[k] == 0 || path[k] == 47
     }
 
-    fn replace(path: [*]const u8, prefix: []const u8, with: []const u8, buffer: [*]u8) -> [*]const u8 {
-        var rest = prefix.length
-        var length = with.length
-        Bytes.copy(buffer, with.pointer, with.length)
-        while path[rest] != 0 && length < CAPACITY - 1 {
-            buffer[length] = path[rest]
-            length += 1
-            rest += 1
+    // The path in `buffer` (`length` bytes and its NUL) with `with` in
+    // the place of `prefix`, moved up in place (each `with` is the longer):
+    // false when that does not fit the buffer.
+    fn replace(buffer: [*]u8, length: usize, prefix: []const u8, with: []const u8) -> bool {
+        const rest = length - prefix.length
+        if with.length + rest > CAPACITY - 1 { return false }
+        var k = rest + 1
+        while k > 0 {
+            k -= 1
+            buffer[with.length + k] = buffer[prefix.length + k]
         }
-        buffer[length] = 0
-        return buffer
+        Bytes.copy(buffer, with.pointer, with.length)
+        return true
     }
 
-    // `path` as brixOS names it: itself, or its translation in `buffer`.
-    pub fn native(path: [*]const u8, buffer: [*]u8) -> [*]const u8 {
-        if startsWith(path, "/dev") { return replace(path, "/dev", "/devices", buffer) }
-        if startsWith(path, "/tmp") { return replace(path, "/tmp", "/temporary", buffer) }
-        if startsWith(path, "/etc/passwd") { return replace(path, "/etc/passwd", "/system/settings/users", buffer) }
-        if startsWith(path, "/etc/group") { return replace(path, "/etc/group", "/system/settings/groups", buffer) }
-        if startsWith(path, "/etc/resolv.conf") { return replace(path, "/etc/resolv.conf", "/system/settings/resolv.conf", buffer) }
-        if startsWith(path, "/etc/hosts") { return replace(path, "/etc/hosts", "/system/settings/hosts", buffer) }
-        return path
+    // The path in `buffer` (the kernel's copy, `length` bytes and its NUL)
+    // as brixOS names it, in place: false when that is longer than the
+    // buffer holds.
+    pub fn translate(buffer: [*]u8, length: usize) -> bool {
+        if startsWith(buffer, "/dev") { return replace(buffer, length, "/dev", "/devices") }
+        if startsWith(buffer, "/tmp") { return replace(buffer, length, "/tmp", "/temporary") }
+        if startsWith(buffer, "/etc/passwd") { return replace(buffer, length, "/etc/passwd", "/system/settings/users") }
+        if startsWith(buffer, "/etc/group") { return replace(buffer, length, "/etc/group", "/system/settings/groups") }
+        if startsWith(buffer, "/etc/resolv.conf") { return replace(buffer, length, "/etc/resolv.conf", "/system/settings/resolv.conf") }
+        if startsWith(buffer, "/etc/hosts") { return replace(buffer, length, "/etc/hosts", "/system/settings/hosts") }
+        return true
     }
 }
 
-// The translations of a call's paths (two at most: rename, link).
+// A call's paths (two at most: rename, link), each copied from the
+// program's memory once and translated here (FileCalls.fetchPath).
 var firstPath: [Compat.CAPACITY]u8 = undefined // (per run)
 var secondPath: [Compat.CAPACITY]u8 = undefined // (per run)
 
@@ -248,16 +254,18 @@ pub const FileCalls = struct {
         if number == FileNumber.REMOVE_SNAPSHOT { return removeSnapshot(p, a1) }
         if number == FileNumber.MOUNT {
             // (a1: the device's name, a2 its length: "disk0", "disk1p2".)
-            if a2 > block.NAME_CAPACITY || !p.prepare(a1, a2) { return Errno.EINVAL }
-            const which = block.named(Bytes.pointer(a1)[0..a2])
+            if a2 > block.NAME_CAPACITY || !p.prepare(a1, a2, false) { return Errno.EINVAL }
+            var name: [block.NAME_CAPACITY]u8 = undefined
+            User.fetch(&name, a1, a2)
+            const which = block.named(name[0..a2])
             if which == block.MAX_BLOCKS { return Errno.ENODEV }
             if volume.storeAt(which).*.mounted { return Errno.EBUSY }
             return if volume.storeAt(which).mount(which) { 0 } else { Errno.EINVAL }
         }
         if number == FileNumber.COPY_FILE_RANGE { return copyRange(p, fd, a2, descriptor(a3), a4, a5) }
         if number == FileNumber.GETDENTS64 {
-            if !p.prepare(a2, a3) { return Errno.EFAULT }
-            return p.*.files.entries(fd, Bytes.pointer(a2), a3)
+            if !p.prepare(a2, a3, true) { return Errno.EFAULT }
+            return p.*.files.entries(fd, User.room(a2), a3)
         }
         return Errno.ENOSYS
     }
@@ -291,9 +299,28 @@ pub const FileCalls = struct {
     fn resolveLink(p: *Process, dirfd: isize, path: usize) -> isize { return resolveWith(p, dirfd, path, false) }
 
     fn resolveWith(p: *Process, dirfd: isize, path: usize, follow: bool) -> isize {
-        if !p.prepareString(path) { return Errno.EFAULT }
-        if isSelfExe(Bytes.pointer(path)) { return if p.*.program == Vfs.NONE { Errno.ENOENT } else { @intCast(isize, p.*.program) } }
-        const text = Compat.native(Bytes.pointer(path), translationBuffer(0))
+        const fetched = fetchPath(p, path, 0)
+        if fetched < 0 { return fetched }
+        return resolveText(p, dirfd, translationBuffer(0), follow)
+    }
+
+    // The path a call gives, copied from the program's memory into the
+    // kernel once (SMART-RUNTIME.md 1.7: another thread may change it
+    // while the call runs), into the buffer of `slot`, as brixOS names it
+    // (Compat): 0, or -errno (EFAULT when it is not the program's,
+    // ENAMETOOLONG when it is longer than the buffer). What the call does
+    // with the path it does with that copy.
+    fn fetchPath(p: *Process, path: usize, slot: usize) -> isize {
+        const buffer = translationBuffer(slot)
+        const length = p.fetchString(path, buffer, Compat.CAPACITY)
+        if length == -1 { return Errno.EFAULT }
+        if length < 0 { return Errno.ENAMETOOLONG }
+        return if Compat.translate(buffer, @bitCast(usize, length)) { 0 } else { Errno.ENAMETOOLONG }
+    }
+
+    // The node a fetched path names (its links followed with `follow`).
+    fn resolveText(p: *Process, dirfd: isize, text: [*]const u8, follow: bool) -> isize {
+        if isSelfExe(text) { return if p.*.program == Vfs.NONE { Errno.ENOENT } else { @intCast(isize, p.*.program) } }
         if text[0] == 0 { return Errno.ENOENT }
         const from = if text[0] == 47 { @intCast(isize, Vfs.ROOT) } else { base(p, dirfd) }
         if from < 0 { return from }
@@ -304,19 +331,32 @@ pub const FileCalls = struct {
     // The directory that would hold a path's last component (its node, or
     // -errno), the component into `name`.
     fn resolveParent(p: *Process, dirfd: isize, path: usize, name: *[]const u8, slot: usize) -> isize {
-        if !p.prepareString(path) { return Errno.EFAULT }
-        const text = Compat.native(Bytes.pointer(path), translationBuffer(slot))
+        const fetched = fetchPath(p, path, slot)
+        if fetched < 0 { return fetched }
+        return parentText(p, dirfd, translationBuffer(slot), name)
+    }
+
+    // The same for a fetched path.
+    fn parentText(p: *Process, dirfd: isize, text: [*]const u8, name: *[]const u8) -> isize {
         if text[0] == 0 { return Errno.ENOENT }
         const from = if text[0] == 47 { @intCast(isize, Vfs.ROOT) } else { base(p, dirfd) }
         if from < 0 { return from }
         return vfs.fileSystem().resolveParent(@bitCast(usize, from), text, name)
     }
 
-    // For execve: whether the path is /proc/self/exe, and the directory
-    // that names a path's last component.
-    pub fn isSelfExePath(p: *Process, path: usize) -> bool { return p.prepareString(path) && isSelfExe(Bytes.pointer(path)) }
-
-    pub fn parentOf(p: *Process, path: usize, name: *[]const u8) -> isize { return resolveParent(p, AT_FDCWD, path, name, 0) }
+    // For execve: the program a path names (its node, or -errno), and in
+    // `directory` the directory that names it (the program's own for
+    // /proc/self/exe), the path fetched once for both.
+    pub fn programAt(p: *Process, path: usize, directory: *isize) -> isize {
+        const fetched = fetchPath(p, path, 0)
+        if fetched < 0 { return fetched }
+        const text = translationBuffer(0)
+        const found = resolveText(p, AT_FDCWD, text, true)
+        if found < 0 { return found }
+        var name: []const u8 = undefined
+        directory.* = if isSelfExe(text) { @intCast(isize, p.*.programDirectory) } else { parentText(p, AT_FDCWD, text, &name) }
+        return found
+    }
 
     // EROFS when the node is part of a read-only snapshot, else 0.
     fn changeable(node: usize) -> isize { return names.changeable(node) }
@@ -330,12 +370,15 @@ pub const FileCalls = struct {
         // O_CREAT|O_EXCL and O_NOFOLLOW: a link is not followed (it is
         // there; it is not opened).
         const follow = flags & Open.NO_FOLLOW == 0 && !(flags & Open.CREATE != 0 && flags & Open.EXCLUSIVE != 0)
-        var found = resolveWith(p, dirfd, path, follow)
+        const fetched = fetchPath(p, path, 0)
+        if fetched < 0 { return fetched }
+        const text = translationBuffer(0)
+        var found = resolveText(p, dirfd, text, follow)
         if found >= 0 && flags & Open.CREATE != 0 && flags & Open.EXCLUSIVE != 0 { return Errno.EEXIST }
         if found >= 0 && tree.node(@bitCast(usize, found)).isLink() { return Errno.ELOOP }
         if found == Status.not_found && flags & Open.CREATE != 0 {
             var name: []const u8 = undefined
-            const directory = resolveParent(p, dirfd, path, &name, 0)
+            const directory = parentText(p, dirfd, text, &name)
             if directory < 0 { return directory }
             if name.length == 0 || isDot(name) { return Errno.EISDIR }
             if changeable(@bitCast(usize, directory)) < 0 { return Errno.EROFS }
@@ -370,23 +413,26 @@ pub const FileCalls = struct {
 
     fn statusOf(p: *Process, dirfd: isize, path: usize, flags: usize, address: usize, statx: bool) -> isize {
         const size = if statx { files.Stat.STATX_SIZE } else { files.Stat.SIZE }
-        if !p.prepare(address, size) { return Errno.EFAULT }
-        if flags & AT_EMPTY_PATH != 0 && p.prepareString(path) && Bytes.pointer(path)[0] == 0 {
+        if !p.prepare(address, size, true) { return Errno.EFAULT }
+        const fetched = fetchPath(p, path, 0)
+        if fetched < 0 { return fetched }
+        const text = translationBuffer(0)
+        if flags & AT_EMPTY_PATH != 0 && text[0] == 0 {
             if dirfd == AT_FDCWD {
-                files.Stat.ofNode(p.*.directory, Bytes.pointer(address), statx)
+                files.Stat.ofNode(p.*.directory, User.room(address), statx)
                 return 0
             }
-            return p.*.files.status(dirfd, Bytes.pointer(address), statx)
+            return p.*.files.status(dirfd, User.room(address), statx)
         }
-        const found = resolveWith(p, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        const found = resolveText(p, dirfd, text, flags & AT_SYMLINK_NOFOLLOW == 0)
         if found < 0 { return found }
-        files.Stat.ofNode(@bitCast(usize, found), Bytes.pointer(address), statx)
+        files.Stat.ofNode(@bitCast(usize, found), User.room(address), statx)
         return 0
     }
 
     fn statusOfDescriptor(p: *Process, fd: isize, address: usize, statx: bool) -> isize {
-        if !p.prepare(address, if statx { files.Stat.STATX_SIZE } else { files.Stat.SIZE }) { return Errno.EFAULT }
-        return p.*.files.status(fd, Bytes.pointer(address), statx)
+        if !p.prepare(address, if statx { files.Stat.STATX_SIZE } else { files.Stat.SIZE }, true) { return Errno.EFAULT }
+        return p.*.files.status(fd, User.room(address), statx)
     }
 
     // access: whether it is there (and, for X_OK, a directory or a file
@@ -406,8 +452,10 @@ pub const FileCalls = struct {
     }
 
     fn workingDirectory(p: *Process, address: usize, capacity: usize) -> isize {
-        if !p.prepare(address, capacity) { return Errno.EFAULT }
-        const length = vfs.fileSystem().pathOf(p.*.directory, Bytes.pointer(address), capacity)
+        if !p.prepare(address, capacity, true) { return Errno.EFAULT }
+        // (pathOf builds the path at the end of its room and moves it to
+        // the start: bytes it moves, none it acts on.)
+        const length = vfs.fileSystem().pathOf(p.*.directory, User.room(address), capacity)
         if length == 0 { return Errno.ERANGE }
         return @intCast(isize, length + 1)
     }
@@ -486,9 +534,16 @@ pub const FileCalls = struct {
 
     // A new node of `kind` named by a path: its index, or -errno.
     fn makeNamed(p: *Process, dirfd: isize, path: usize, kind: NodeKind, mode: usize) -> isize {
+        const fetched = fetchPath(p, path, 1)
+        if fetched < 0 { return fetched }
+        return makeNamedText(p, dirfd, translationBuffer(1), kind, mode)
+    }
+
+    // The same for a fetched path.
+    fn makeNamedText(p: *Process, dirfd: isize, text: [*]const u8, kind: NodeKind, mode: usize) -> isize {
         const tree = vfs.fileSystem()
         var name: []const u8 = undefined
-        const directory = resolveParent(p, dirfd, path, &name, 1)
+        const directory = parentText(p, dirfd, text, &name)
         if directory < 0 { return directory }
         if name.length == 0 || isDot(name) { return Errno.EEXIST }
         if changeable(@bitCast(usize, directory)) < 0 { return Errno.EROFS }
@@ -510,19 +565,24 @@ pub const FileCalls = struct {
 
     // symlink, symlinkat: a link holding `target` as it is.
     fn symbolicLink(p: *Process, target: usize, dirfd: isize, path: usize) -> isize {
-        if !p.prepareString(target) { return Errno.EFAULT }
-        const text = Bytes.pointer(target)
-        var length: usize = 0
-        while text[length] != 0 { length += 1 }
+        // The target as it is (not translated), copied once into slot 0;
+        // the path into slot 1, once, for the link and (when the target
+        // could not be written) for taking it out again.
+        const text = translationBuffer(0)
+        const got = p.fetchString(target, text, memory.Page.SIZE)
+        if got == -1 { return Errno.EFAULT }
+        if got < 0 { return Errno.ENAMETOOLONG }
+        const length = @bitCast(usize, got)
         if length == 0 { return Errno.ENOENT }
-        if length >= memory.Page.SIZE { return Errno.ENAMETOOLONG }
-        const made = makeNamed(p, dirfd, path, NodeKind.symlink, 0x1FF)
+        const fetched = fetchPath(p, path, 1)
+        if fetched < 0 { return fetched }
+        const made = makeNamedText(p, dirfd, translationBuffer(1), NodeKind.symlink, 0x1FF)
         if made < 0 { return made }
         const node = @bitCast(usize, made)
         const written = vfs.fileSystem().write(node, 0, text, length)
         if written < 0 {
             var name: []const u8 = undefined
-            const directory = resolveParent(p, dirfd, path, &name, 1)
+            const directory = parentText(p, dirfd, translationBuffer(1), &name)
             if directory >= 0 { _ = vfs.fileSystem().unlink(@bitCast(usize, directory), name.pointer, name.length) }
             return written
         }
@@ -539,17 +599,19 @@ pub const FileCalls = struct {
 
     // readlink: a link's target; /proc/self/exe's is the program's path.
     fn readLink(p: *Process, dirfd: isize, path: usize, address: usize, capacity: usize) -> isize {
-        if !p.prepareString(path) { return Errno.EFAULT }
-        if !isSelfExe(Bytes.pointer(path)) {
-            const found = resolveLink(p, dirfd, path)
+        const fetched = fetchPath(p, path, 0)
+        if fetched < 0 { return fetched }
+        const text = translationBuffer(0)
+        if !isSelfExe(text) {
+            const found = resolveText(p, dirfd, text, false)
             if found < 0 { return found }
             const node = @bitCast(usize, found)
             const tree = vfs.fileSystem()
             if !tree.node(node).isLink() { return Errno.EINVAL }
             const size = tree.node(node).*.size
             const count = if size > capacity { capacity } else { size }
-            if !p.prepare(address, count) { return Errno.EFAULT }
-            return @intCast(isize, tree.read(node, 0, Bytes.pointer(address), count))
+            if !p.prepare(address, count, true) { return Errno.EFAULT }
+            return @intCast(isize, tree.read(node, 0, User.payload(address), count))
         }
         if p.*.program == Vfs.NONE { return Errno.ENOENT }
         var buffer: [512]u8 = undefined
@@ -566,15 +628,15 @@ pub const FileCalls = struct {
                     buffer[length] = 47
                     length += 1
                 }
-                Bytes.copy(unsafe { @ptrFromInt([*]u8, @intFromPtr(&buffer) + length) }, name, nameLength)
+                Bytes.copy(Bytes.pointer(@intFromPtr(&buffer) + length), name, nameLength)
                 length += nameLength
                 break
             }
             slot += 1
         }
         const count = if length > capacity { capacity } else { length }
-        if !p.prepare(address, count) { return Errno.EFAULT }
-        Bytes.copy(Bytes.pointer(address), &buffer, count)
+        if !p.prepare(address, count, true) { return Errno.EFAULT }
+        User.store(address, &buffer, count)
         return @intCast(isize, count)
     }
 
@@ -652,12 +714,11 @@ pub const FileCalls = struct {
             n.*.accessed = now
             n.*.modified = now
         } else {
-            if !p.prepare(times, 32) { return Errno.EFAULT }
-            const t = Bytes.pointer(times)
-            const accessedNanoseconds = Bytes.read64(t, 8)
-            const modifiedNanoseconds = Bytes.read64(t, 24)
-            if accessedNanoseconds != UTIME_OMIT { n.*.accessed = if accessedNanoseconds == UTIME_NOW { now } else { Bytes.read64(t, 0) } }
-            if modifiedNanoseconds != UTIME_OMIT { n.*.modified = if modifiedNanoseconds == UTIME_NOW { now } else { Bytes.read64(t, 16) } }
+            if !p.prepare(times, 32, false) { return Errno.EFAULT }
+            const accessedNanoseconds = User.read64(times + 8)
+            const modifiedNanoseconds = User.read64(times + 24)
+            if accessedNanoseconds != UTIME_OMIT { n.*.accessed = if accessedNanoseconds == UTIME_NOW { now } else { User.read64(times) } }
+            if modifiedNanoseconds != UTIME_OMIT { n.*.modified = if modifiedNanoseconds == UTIME_NOW { now } else { User.read64(times + 16) } }
         }
         n.*.changed = now
         vfs.fileSystem().touch(node, false)
@@ -683,8 +744,8 @@ pub const FileCalls = struct {
             value.* = p.*.files.get(fd).?.*.offset
             return true
         }
-        if !p.prepare(address, 8) { return false }
-        value.* = Bytes.read64(Bytes.pointer(address), 0)
+        if !p.prepare(address, 8, true) { return false }
+        value.* = User.read64(address)
         return true
     }
 
@@ -692,7 +753,7 @@ pub const FileCalls = struct {
         if address == 0 {
             p.*.files.get(fd).?.*.offset = value
         } else {
-            Bytes.write64(Bytes.pointer(address), 0, value)
+            User.write64(address, value)
         }
     }
 
@@ -768,32 +829,31 @@ pub const FileCalls = struct {
     // statfs: a volume's room is its disk's (brixfs), the tmpfs's is
     // memory's.
     fn fileSystemStatus(p: *Process, node: usize, address: usize) -> isize {
-        if !p.prepare(address, STATFS_SIZE) { return Errno.EFAULT }
-        const into = Bytes.pointer(address)
-        Bytes.fill(into, STATFS_SIZE, 0)
+        if !p.prepare(address, STATFS_SIZE, true) { return Errno.EFAULT }
+        User.fill(address, STATFS_SIZE, 0)
         if node != Vfs.NONE && vfs.fileSystem().node(node).*.volume != 0 && !ext2.isExt2(vfs.fileSystem().node(node).*.volume) {
             const disk0 = volume.storeOf(vfs.fileSystem().node(node).*.volume)
-            Bytes.write64(into, 0, BRIXFS_MAGIC)
-            Bytes.write64(into, 8, memory.Page.SIZE)
-            Bytes.write64(into, 16, disk0.*.superblock.blocks)
+            User.write64(address, BRIXFS_MAGIC)
+            User.write64(address + 8, memory.Page.SIZE)
+            User.write64(address + 16, disk0.*.superblock.blocks)
             const free = disk0.freeBlocks()
-            Bytes.write64(into, 24, free)
-            Bytes.write64(into, 32, free)
-            Bytes.write64(into, 40, BrixfsFormat.MAX_INODES)
-            Bytes.write64(into, 48, BrixfsFormat.MAX_INODES - disk0.*.superblock.nextInode)
-            Bytes.write64(into, 64, BrixfsFormat.NAME_MAX)
-            Bytes.write64(into, 72, memory.Page.SIZE)
+            User.write64(address + 24, free)
+            User.write64(address + 32, free)
+            User.write64(address + 40, BrixfsFormat.MAX_INODES)
+            User.write64(address + 48, BrixfsFormat.MAX_INODES - disk0.*.superblock.nextInode)
+            User.write64(address + 64, BrixfsFormat.NAME_MAX)
+            User.write64(address + 72, memory.Page.SIZE)
             return 0
         }
         const frames = memory.allFrames()
-        Bytes.write64(into, 0, TMPFS_MAGIC)
-        Bytes.write64(into, 8, memory.Page.SIZE)
-        Bytes.write64(into, 16, frames.totalBytes() / memory.Page.SIZE)
-        Bytes.write64(into, 24, frames.freeBytes() / memory.Page.SIZE)
-        Bytes.write64(into, 32, frames.freeBytes() / memory.Page.SIZE)
-        Bytes.write64(into, 40, vfs.fileSystem().nodeCount())
-        Bytes.write64(into, 64, Vfs.NAME_MAX)
-        Bytes.write64(into, 72, memory.Page.SIZE)
+        User.write64(address, TMPFS_MAGIC)
+        User.write64(address + 8, memory.Page.SIZE)
+        User.write64(address + 16, frames.totalBytes() / memory.Page.SIZE)
+        User.write64(address + 24, frames.freeBytes() / memory.Page.SIZE)
+        User.write64(address + 32, frames.freeBytes() / memory.Page.SIZE)
+        User.write64(address + 40, vfs.fileSystem().nodeCount())
+        User.write64(address + 64, Vfs.NAME_MAX)
+        User.write64(address + 72, memory.Page.SIZE)
         return 0
     }
 }

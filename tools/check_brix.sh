@@ -426,6 +426,8 @@ memory kind 7
 zeroed 0
 from the branch (the branch wrote it)
 from the branch (its second page, mapped again)
+a read into it, mapped without its write right (bad address) 9
+the byte still there 1
 past its end (invalid) 10
 from the branch (still mapped after its handle closed)
 session kind 6
