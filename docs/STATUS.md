@@ -405,12 +405,20 @@ thread a process, none of it observable with one thread but through
   page; a call's write to a copy-on-write page copies it first, and a
   page read-only to the program is the call's bad address (the kernel
   stopped on a kernel-mode page fault before). No kernel entry inside a
-  hold is left in (P)'s workload (238 before).
+  hold is left in (P)'s workload (238 before); floats' user cycles
+  950,267,790 to 950,267,706 (-84; said since review round 1). Since
+  round 1 a read makes only the pages it writes the process's own
+  (`Process.prepareRead`: a 16-byte read into 256 pages shared after a
+  branch copied 256), and poll, readv and events_take bound a count
+  before multiplying it (poll and readv with a wrapping count stopped
+  the kernel).
 - Fetch once: bytes.mlx's `User` is the call layers' one way to a
   program's memory; paths, argv and envp, and every record the kernel
   acts on are read once into the kernel. tools/check_brix_fetch.sh
   (new) holds it through the code graph against tools/brix_fetch.audit
-  (106 sites, a verdict each); it fails on a planted second read.
+  (106 sites, a verdict each, 109 since round 1); it fails on a planted
+  second read (since round 1 also through User.once, User.fetch and a
+  read helper; what it does not see is in its header).
 - `Process.fault` answers true for a page that is present and allows
   the access (another thread made it first): not observable before
   step 7.
@@ -420,7 +428,12 @@ thread a process, none of it observable with one thread but through
   memoryobjects.mlx: 4,096 objects (32 before), their records and frame
   lists in frames of their own, a serial number each. At either limit
   the call answers no_memory. projects/brix/tools/regions and
-  tools/check_brix_regions.sh (new) are the stress.
+  tools/check_brix_regions.sh (new) are the stress. Since round 1 the
+  table refuses only at 32,768 (a map into a full table's middle was
+  refused from 32,641 on, after a pack of the whole table), takes its
+  frames unzeroed and maps at its end without a search; and
+  tools/check_brix_costs.sh (new) holds map, unmap, a fault, a branch
+  and a spawn call by call.
 - The bound: mappings whose place the kernel chooses end a page below
   the start stack (no_memory beyond); a length beyond the program's
   half is no_memory. Found on the way and fixed: an unmap walked the
@@ -476,8 +489,16 @@ thread a process, none of it observable with one thread but through
   beside it; the image holds what constant images hold (numbers,
   enums, optionals, structs and arrays of them, and the addresses of
   functions, string literals and constant tables). A call's result and
-  a variable's address are refused with MLX-E5001. `@tlsImage()` is the
-  image as a `[]const u8`, empty without a threadlocal.
+  a variable's address are refused with MLX-E5001 (since review round 1
+  its message says what the image holds: a named constant aggregate,
+  float arithmetic and a comptime call are refused too, as they were).
+  `@tlsImage()` is the image as a `[]const u8`, empty without a
+  threadlocal.
+- Since round 1: `threadlocal` is followed by `var` alone (MLX-E2001;
+  `threadlocal const` was a variable), and a threadlocal of an untyped
+  number with no type is MLX-E9001 (it was 0 bytes). The area comes
+  with a threadlocal in any module of the import closure, used or not
+  (said in the spec; step 8 weighs it before std has one).
 - `_start` of a program that declares a threadlocal maps 1 GiB + 8 +
   the area (mmap on Linux, memory_map on brixOS) and copies the image
   to r15 up to its last byte that is not zero or the end of its last
@@ -571,6 +592,50 @@ Open: what each step left open, but for what this branch ran (step
 9's check_brix_all, (P) and (S)'s brixOS half, its brixOS `_start`;
 step 5's bound against step 9's area). The brixOS threadlocal probe is
 not a check of the tree; step 8's threads are the first to need one.
+
+Review round 1, settled (SMART-THREADS.md, the same entry): 19
+findings, 17 fixed and 2 left open.
+
+- Fixed in the compiler (22eca6386): `threadlocal` takes `var` alone,
+  an untyped number without a type is refused, E5001 says what the
+  image holds, the image's symbol is checked, check_bootstrap.sh's
+  step 2 refuses a threadlocal or a newer builtin in the compiler's
+  closure, SPEC_CONFLICTS.md and the spec say what runs and that the
+  area is the closure's.
+- Fixed in the kernel: a read makes only the pages it writes and poll,
+  readv and events_take bound a count before multiplying it
+  (6aa8e430f); the region table refuses only at 32,768, takes its
+  frames unzeroed and maps at its end without a search (f0b2143a0).
+- Fixed in the checks: check_brix_fetch.sh finds a second read through
+  User.once, User.fetch and a read helper (bbd7fceee);
+  tools/check_brix_costs.sh (new, eb4d74d7a) holds map, unmap, a fault,
+  memory_region, a branch and a spawn call by call at 1 to 30,000
+  regions; the speed check's header says what a tick (153), a system
+  call (164) and a fault (152) add to the user counter (617f773d9).
+- Recorded again: (P) (7e0c8aad4: 19 faults more in its workload where
+  a program writes pages a read left alone, a fault 37 cycles more on
+  the mean, a system call 6 fewer at -smp 1; no bound raised), (S)'s
+  brixOS half (274c8aa2d: mlx4-build 608 cycles more on the old input,
+  four faults; the fixed input now round 1's compiler sources) and the
+  cost record's header (d249917b5).
+- Left open: a module-level `const IMG = @tlsImage()` is the backend's
+  unresolved symbol, not a diagnostic, as `const C = @cycles()` is
+  under 00960717d's compiler (the compiler's constants at module level,
+  no step's of the plan); check_bootstrap.sh's step 3, where mlx0 does
+  not parse std/bootstrap/os/brix.mlx (step 1's KernelCounters, the
+  same 101 errors at the base).
+- Run: (I) ((Ic) 706 of 707 the same, tests/186 excepted; (Is) against
+  3bcd219ed 21 differ, each round 1's, against 00960717d 34, the merge's
+  26 and eight more; both pass with those excepted); the 443 numbered
+  runtime tests (the base compiler's statuses), tests/run_threads.sh
+  (75), tests/run_std_modules.sh (139), tools/check_std_threads.sh
+  (seven fixtures, five runs each), tools/check_bootstrap.sh (as above),
+  tools/ensure_compiler.sh (nothing rebuilt), `./mlx build android
+  --force` (the main checkout's bytes), tools/check_aarch64_encoder.py
+  (139 of 139), tools/check_script_pipes.sh (12 scripts),
+  tools/check_brix_all.sh (38 of 38; check_brix_shape, which failed
+  twice at a load average of 28, alone); mlx-codemap layers 0, cycles
+  39, nothing unresolved in the files round 1 changes.
 
 ## brixOS kernel
 
