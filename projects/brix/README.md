@@ -2581,9 +2581,10 @@ The pieces:
   terminal, the clock), reached through functions (`process.current()`):
   - cpu.mlx: mlx4 has no privileged instructions, so the kernel asks the
     blob for them by SYSCALL from ring 0 (`Port`, `Cpu`, `Msr`,
-    `BootInfo`: port I/O, CR2/CR3, INVLPG, WRMSR, RDTSC, entering user
+    `BootInfo`: port I/O, CR2/CR3, INVLPG, WRMSR, entering user
     mode); the entry tells the kernel's calls from the program's by the
-    return address's half.
+    return address's half. The time-stamp counter is not privileged: the
+    kernel reads it itself (`Cpu.timestamp` is `@cycles()`).
   - serial.mlx, console.mlx: `Uart` (COM1: output polled, input by its
     receive interrupt) and `Console` (`console.out`).
   - interrupts.mlx: `Irq`, the two 8259 PICs moved to vectors 32 to 47
