@@ -110,7 +110,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 
 | Code | Name | Example fixture |
 | --- | --- | --- |
-| `MLX-E9001` | `UnsupportedInstructionLowering` | `tests/22_float_builtin_lowering.mlx`, `tests/25_atomic_signature_gap.mlx`, `tests/186_threadlocal_abi_gap.mlx` — documented Stage-0 gaps, confirmed by name in `SPEC_CONFLICTS.md`. `tests/26_vector_signature_gap.mlx` documents the same kind of gap for vector builtins, but `SPEC_CONFLICTS.md` doesn't name its exact code. |
+| `MLX-E9001` | `UnsupportedInstructionLowering` | `tests/22_float_builtin_lowering.mlx`, `tests/25_atomic_signature_gap.mlx` — documented Stage-0 gaps, confirmed by name in `SPEC_CONFLICTS.md` (`tests/186_threadlocal_runtime.mlx`, once the TLS gap's fixture, now runs: a `threadlocal` left where no thread-local area is gets this code, see [the reference](../reference/diagnostics-selfhost.md)). `tests/26_vector_signature_gap.mlx` documents the same kind of gap for vector builtins, but `SPEC_CONFLICTS.md` doesn't name its exact code. |
 | `MLX-E9002` | `RelocationOverflow` | — |
 | `MLX-E9003` | `ObjectFormatViolation` | — |
 

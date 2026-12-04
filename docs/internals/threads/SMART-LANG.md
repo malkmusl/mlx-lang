@@ -244,7 +244,7 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
 | Raw threads: `@spawnThread` is Linux clone (syscall 56) on every x86_64 target, brixOS included, and the child **inherits r14/r15**. `@threadPointer` is `fs:[0]`. | `memory.mlx:126-171`; `ir/lower.mlx:3446-3480` |
 | Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
 | Atomics: `@atomicLoad`, `@atomicStore`, `@atomicRmw` (`xchg add sub and nand or xor max min`), `@cmpxchgWeak`/`Strong` returning `(bool, T)`, `@fence`; on integers, bools, enums, pointers and optional pointers. | spec `atomics-tls.xml:3-17`; `sema/builtins/atomics.mlx:30-37` |
-| `threadlocal` is parsed, flagged and rejected with E9001. | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
+| `threadlocal` is parsed, flagged and rejected with E9001 (until L2; since, lowered on x86_64: §6.4, SMART-THREADS step 9). | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
 | Unsafe is a token-level scan for `@ptrCast`/`@ptrFromInt` outside `unsafe {` (E7004), run before declaration analysis. Sema keeps no "inside `unsafe`" fact, but it walks the nodes that would give it: `unsafe_block` opens a child scope, `unsafe_expression` is passed through. | `sema/unsafe_boundary.mlx:15-49`; `driver/pipeline.mlx:227-232`; `sema/control_flow.mlx:429`; `sema/declarations.mlx:1270` |
 | Ownership: `@noncopy` is a type constructor (copyability `copyable`/`explicit_nocopy`/`contains_nocopy`, propagated to aggregates); `@move` sets the binding Moved; E6001 after; conditional moves keep a runtime drop flag. | `sema/types/kind.mlx:31`; `declarations.mlx:540, 1323-1330`; `symbols/symbol.mlx:5, 84`; `ir/lower.mlx:81-93, 1867-1948` |
 | No closures and no anonymous functions. `fn(...) -> R` values are code addresses; the Allocator is a struct of function pointers with a `context: *anyopaque`. | `parser/expression.mlx:358-382`; `std/bootstrap/allocator.mlx:24-34` |
@@ -2108,7 +2108,7 @@ graph, and reports to Observatory.
 
 ### 6.4 TLS: `threadlocal`, Mlx-native and arena-relative
 
-Today `threadlocal` is E9001 (`lower.mlx:580-592`). The ABI is IF 9.1:
+Before step L2 `threadlocal` was E9001 (`lower.mlx:580-592`). The ABI is IF 9.1:
 a thread's thread-local area lies **directly above its arena's end**,
 `[r15, r15 + TLS_SIZE)`, with neither FS nor the C library. The
 compiler's part (step L2):
@@ -2144,6 +2144,25 @@ compiler's part (step L2):
 - **Why not FS:** std threads leave FS alone, so FS-relative TLS would
   alias the main thread's block; in linked programs FS belongs to the C
   library. The arena registers are already per thread and reserved.
+- **As built** (SMART-THREADS step 9; spec `atomics-tls.xml`, `<TLS>`):
+  - the offsets count from r15 - 8, which every arena with an area has
+    page-aligned (a threadlocal aligned to A has 8 + offset a multiple
+    of A); the order is the symbol store's (modules as loaded, then as
+    declared); TLS_SIZE is rounded up to 8 and at most 65536, an
+    alignment above 4096 is refused (E9001, at the name);
+  - the image is every byte of the area (`__mlx_tls_image`, read-only,
+    beside `__mlx_tls_size`); a function's, a string literal's or a
+    constant table's address in it is an address word the image writer
+    fills in, as in a constant table's image; a call's result or a
+    variable's address as an initial value is E5001;
+  - `_start` copies the image up to its last byte that is not zero or
+    the end of its last address word, whichever is later (`rep movsb`);
+  - E9001 is given at the first `tls_address` left after optimizing, so
+    a threadlocal used only in functions never called builds everywhere;
+    a function's local threadlocal and an `export` or `extern` one are
+    E9001 on every target;
+  - `--shared` is refused because its exports run on the caller's
+    arena, whose area is laid out for the caller's threadlocals.
 
 ---
 
@@ -2432,10 +2451,22 @@ step 3).
 | Kind | Fixture | Expected |
 |---|---|---|
 | runs (Linux; brixOS with S1) | `186` (becomes a runtime test): two threads on arenas of their own increment their own `counter`; the main thread's stays 0. With S1: through `std.thread.spawnRaw`. Before S1: the fixture maps two arenas with the TLS area by hand, `@arenaSwitch`es first thing in each `@spawnThread` child and copies `@tlsImage()` above the new r15 | exits 13 |
-| runs | `threads/threadlocal_main_runtime.mlx`: the main thread reads and writes its own; `_start` reserved the area | exits 13 on both targets |
+| runs | `threads/threadlocal_main_runtime.mlx`: the main thread reads and writes its own; `_start` reserved the area | exits 13 on both targets (as built: run on Linux; for brixOS `_start`'s bytes are checked, `tests/run_threads.sh`) |
 | refused | `threads/threadlocal_runtime_init.mlx` | E5001 |
 | refused | `threads/threadlocal_plugin.mlx` (`--plugin`), `threads/threadlocal_freestanding.mlx` | E9001 |
 | identity | programs without `threadlocal` | byte-identical |
+
+As built (SMART-THREADS step 9): `186` starts each thread's counter at 5
+(the image), the main thread adds 2 and finds 7, each child counts a
+million and ends at 1,000,005, all three at their own address; it runs
+on Linux, by hand (step 8's `spawnRaw` is not there yet). The fixtures
+added: `threadlocal_address_tail_runtime.mlx` (an image that ends with
+an address word), `threadlocal_dead.mlx` (refused nowhere),
+`threadlocal_local.mlx`, `threadlocal_export.mlx`,
+`threadlocal_limit.mlx` (E9001), `threadlocal_variable_address.mlx`
+(E5001); `threadlocal_plugin.mlx` is refused with `--plugin`,
+`--plugin --stack-arena` and `--shared`, `threadlocal_freestanding.mlx`
+for x86_64-freestanding and aarch64-linux.
 
 **L3: classes in the type system.**
 

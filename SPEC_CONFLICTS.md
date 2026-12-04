@@ -56,16 +56,24 @@ general non-pointer `?T`. Stage 0 therefore implements null-niche optional
 pointers and preserves the existing present-value path for other optionals,
 without exposing an invented general optional layout through reflection.
 
-### Thread-local storage ABI
+### Thread-local storage ABI (resolved on x86_64)
 
-`spec/00-language/atomics-tls.xml` fixes the source spelling, declaration
-scope, initializer requirement, and absence of heap allocation for
-`threadlocal`, but does not define the executable TLS model, TLS relocation
-model, per-thread initialization protocol, or how a freestanding executable
-obtains its thread pointer. The compiler preserves and validates the
-declaration marker, and the canonical compiler reports MLX-E9001 before object
-emission rather than silently treating TLS as ordinary global storage. It
-cannot emit a private TLS ABI until that contract is normative.
+`spec/00-language/atomics-tls.xml` now defines the model (`<TLS>`): a
+thread's threadlocals lie in the thread-local area at its arena's end
+(r15 on x86_64, `[r15 + offset]`, no relocation and no thread pointer),
+laid out in declaration order at each type's alignment and at most 65536
+bytes; every area starts as a copy of the program's thread-local image
+(`__mlx_tls_image`, `@tlsImage()`), which `_start` copies for the main
+thread and whoever starts a thread copies for it. The canonical compiler
+implements it on x86_64 Linux, and for brixOS the same `_start` maps and
+starts the area through memory_map (checked in its bytes; no brixOS run
+yet) (`tests/186_threadlocal_runtime.mlx`,
+`tests/threads/threadlocal_main_runtime.mlx`) and refuses a threadlocal
+that is left in a plugin, a shared object, a freestanding program or an
+aarch64 one with MLX-E9001, since none of them has such an area (aarch64
+until every thread there has an arena of its own). Stage 0 (mlx0) does not
+parse a `threadlocal` declaration (MLX-E2001, "Expected top-level
+declaration").
 
 ### Standard thread API details
 

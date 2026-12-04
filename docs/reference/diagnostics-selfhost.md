@@ -455,6 +455,70 @@ tests/threads/arena_switch_aarch64.mlx:9:6: error: MLX-E9001: @arenaSwitch has n
 
 Built for x86_64, the same file compiles and exits 13.
 
+## `MLX-E9001` (`UnsupportedInstructionLowering`): a `threadlocal` with no thread-local area
+
+A module-level `threadlocal var` lives in the thread-local area at the
+end of the thread's arena (`spec/00-language/atomics-tls.xml`, `<TLS>`):
+on x86_64 its address is `[r15 + offset]`, and `_start` maps the main
+thread's area and copies the program's thread-local image there. Where
+the code runs on an arena that has no such area, the compiler refuses
+the first threadlocal left once unreachable code is removed, at its
+name, and says why:
+
+- a plugin (`--plugin`, with or without `--stack-arena`): its exports
+  run on arenas of their own;
+- a shared object (`--shared`): its exports run on their caller's
+  arena, whose area is laid out for the caller's threadlocals;
+- a freestanding program (`--target=x86_64-freestanding`): the arena
+  its loader gives has no area;
+- aarch64: every thread allocates from the one global arena, until step
+  L11 of `docs/internals/threads/SMART-THREADS.md`.
+
+A threadlocal used only in functions that are never called refuses
+nothing (`tests/threads/threadlocal_dead.mlx` builds in each of these
+ways). `tests/threads/threadlocal_plugin.mlx` and
+`tests/threads/threadlocal_freestanding.mlx` (`tests/run_threads.sh`):
+
+```text
+tests/threads/threadlocal_plugin.mlx:10:5: error: MLX-E9001: threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area
+tests/threads/threadlocal_plugin.mlx:10:5: error: MLX-E9001: threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller
+tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal has no lowering in a freestanding program: the arena its loader gives has no thread-local area
+tests/threads/threadlocal_freestanding.mlx:10:12: error: MLX-E9001: threadlocal has no lowering on aarch64: every thread there allocates from the one global arena
+```
+
+Three declarations are refused on every target, at the name: a
+threadlocal in a function, an `export` or `extern` one, and the one that
+takes the area past its limit of 65536 bytes
+(`tests/threads/threadlocal_local.mlx`, `threadlocal_export.mlx`,
+`threadlocal_limit.mlx`):
+
+```text
+tests/threads/threadlocal_local.mlx:5:21: error: MLX-E9001: threadlocal declares a module-level variable: a function's local has no thread-local storage
+tests/threads/threadlocal_export.mlx:5:24: error: MLX-E9001: a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image
+tests/threads/threadlocal_limit.mlx:6:17: error: MLX-E9001: the program's threadlocals take more than 65536 bytes, the thread-local area's limit
+```
+
+A threadlocal aligned to more than 4096 bytes is refused the same way
+("a threadlocal cannot be aligned to more than 4096 bytes"); no type of
+the language has such an alignment yet, so no fixture shows it.
+
+## `MLX-E5001` (`ComptimeRuntimeDependency`): a threadlocal's initial value
+
+Every thread's area starts as a copy of the program's thread-local image,
+which the compiler writes when it builds the program; nothing runs for a
+thread before its own code. So a threadlocal's initial value is what a
+constant table's image can hold: integers, floats, bools, enums,
+optionals, structs and arrays of them, `undefined`, and the addresses of
+functions, string literals and constant tables. A call's result and a
+variable's address are not, and are refused at the initializer
+(`tests/threads/threadlocal_runtime_init.mlx`,
+`threadlocal_variable_address.mlx`):
+
+```text
+tests/threads/threadlocal_runtime_init.mlx:8:34: error: MLX-E5001: a threadlocal's initial value must be known at compile time, an address only of a function, a string or a constant table: every thread's area starts as a copy of the program's thread-local image
+tests/threads/threadlocal_variable_address.mlx:9:31: error: MLX-E5001: a threadlocal's initial value must be known at compile time, an address only of a function, a string or a constant table: every thread's area starts as a copy of the program's thread-local image
+```
+
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 
 The guide's table cites `tests/09_type_errors.mlx` for `MLX-E4001`, but a

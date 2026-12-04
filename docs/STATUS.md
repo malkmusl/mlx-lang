@@ -389,6 +389,65 @@ runs thread_table.mlx yet; mlxlibc's sigaction on brixOS (step 10);
 check_bootstrap.sh's mlx0 step, red as at f1f49e04d (mlx0's own parse,
 outside the plan).
 
+## Smart Threads, phase A: step 9, L2 (branch threads/l2)
+
+`threadlocal var` on x86_64 (docs/internals/threads/SMART-THREADS.md
+4.2, step 9, "As built"; spec/00-language/atomics-tls.xml's <TLS>):
+
+- Each thread's threadlocals lie in a thread-local area right after its
+  arena's end: the LIR's `tls_address` is `[r15 + offset]`, fused into
+  the next load or store. They are laid out in declaration order at
+  each type's alignment (8 + offset a multiple of it, r15 - 8 being
+  page-aligned), the size rounded up to 8, at most 65536 bytes and an
+  alignment of at most 4096 (MLX-E9001 otherwise).
+- Initial values are written at compile time into the read-only
+  `__mlx_tls_image`, every byte, zeros included, with `__mlx_tls_size`
+  beside it; the image holds what constant images hold (numbers,
+  enums, optionals, structs and arrays of them, and the addresses of
+  functions, string literals and constant tables). A call's result and
+  a variable's address are refused with MLX-E5001. `@tlsImage()` is the
+  image as a `[]const u8`, empty without a threadlocal.
+- `_start` of a program that declares a threadlocal maps 1 GiB + 8 +
+  the area (mmap on Linux, memory_map on brixOS) and copies the image
+  to r15 up to its last byte that is not zero or the end of its last
+  address word (a first build copied an image ending in an address word
+  short; a fixture holds it). A program without one is built byte for
+  byte as before ((Ic): 703 of 704 items the same; the one that differs
+  is tests/186, which the base compiler refuses).
+- MLX-E9001 where no area is, at the first `tls_address` left after
+  optimizing: a plugin (also `--stack-arena`), a shared object, a
+  freestanding program, and aarch64 until step L11; on every target a
+  threadlocal in a function and an `export` or `extern` one.
+- Step 8's part (std.thread does not exist yet) is written into step
+  8's entry: `spawnRaw` maps the area after each thread's arena and
+  copies the whole image there.
+- tests/186_threadlocal_runtime.mlx (was 186_threadlocal_abi_gap):
+  two threads started by hand with @spawnThread on Linux count a
+  million times each in the same threadlocal and each ends with its
+  own count. tests/threads: threadlocal_main_runtime (an image of 4272
+  bytes), threadlocal_address_tail_runtime, threadlocal_dead, and seven
+  refused fixtures, ten refusals (threadlocal_plugin with `--plugin`,
+  `--plugin --stack-arena` and `--shared`). tests/run_threads.sh
+  checks them with `_start`'s bytes for Linux and brixOS: 69 checks, 32
+  of them new. tools/ensure_compiler.sh's probe lowers_threadlocals.
+- Run: the compiler's fixed point (1,941,456 bytes); (Ic) item by item
+  (the disk had too little room for the script's two whole builds);
+  the 443 numbered runtime tests with the base's statuses and 186;
+  run_threads.sh 69, run_std_modules.sh 139, check_std_threads.sh;
+  check_bootstrap.sh (the base compiler builds the closure; mlx0 as at
+  the base); ensure_compiler.sh; `./mlx build android`;
+  check_aarch64_encoder.py 139 of 139; check_script_pipes.sh on the two
+  scripts; (S)'s host half (every operation as recorded at ba5ac68fe);
+  mlx-codemap layers 0, cycles 39.
+
+Open: tools/check_brix_all.sh, (P) and (S)'s brixOS half not run (the
+disk had 0.2 GB free, too little for QEMU's images): every brixOS
+program and the kernel are the same bytes by (Ic), but what (S)'s
+`mlx4-build` measures (this compiler's own speed under brixOS) is not
+covered and is for the step's merge; the brixOS `_start` is checked in
+its bytes, not run; step 5's bound in mmapAt must leave room for
+1 GiB + 68 KiB; stage 0 (mlx0) refuses `threadlocal var` (MLX-E2001).
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
