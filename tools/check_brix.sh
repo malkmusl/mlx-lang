@@ -392,10 +392,13 @@ of kind (terminate) 5
 the spawned echo exited 1
 with 0
 spawned
+memory objects until no descriptor is free (too many) 21
+a branch then (too many) 21
+a spawn then (too many) 21
 END
 output | sed -n '/^@@ objects$/,/^@@ objects end 0$/p' | sed '1d;$d' | grep -v '^$' > "$work/objects.brix"
 diff "$work/objects.expected" "$work/objects.brix" > "$work/objects.diff" || fail "the objects behave otherwise (< expected, > brixOS): $(cat "$work/objects.diff")"
-echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken"
+echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken; with no descriptor free a branch and a spawn answer too_many and make no process"
 
 # brixOS's other objects: a rename, a snapshot by handle, timers, a
 # memory object shared with a branch, groups and the session.
