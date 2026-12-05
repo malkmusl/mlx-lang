@@ -3519,8 +3519,10 @@ this one says what holds with both, and which step moves which figure.
     the compiler's that no step of this plan owns. And
     `check_bootstrap.sh`'s step 3 (mlx0 does not parse the closure:
     the same 101 errors, in the same order, on 00960717d's tree and on
-    this one): `std/bootstrap/os/brix.mlx`'s `KernelCounters`, step 1's
-    (9ae68bce5, 2cc0dd6be, 4c46d1687).
+    this one): 93 of them in `std/bootstrap/os/brix.mlx`, at a
+    `pub const` inside a struct, which mlx0 does not know, and 8 in
+    `std/src/diagnostics.mlx`. The same 101 come at f5a157fd3, before
+    step 1, and at 8747520da, master before #34: no step's of this plan.
   - (P), recorded again (7e0c8aad4; a check before it passed, `-smp
     1`'s system call below the least recorded). One phase of each
     kernel tells the commits apart: with 6aa8e430f's files alone on

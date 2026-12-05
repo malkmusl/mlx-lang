@@ -623,8 +623,11 @@ findings, 17 fixed and 2 left open.
   unresolved symbol, not a diagnostic, as `const C = @cycles()` is
   under 00960717d's compiler (the compiler's constants at module level,
   no step's of the plan); check_bootstrap.sh's step 3, where mlx0 does
-  not parse std/bootstrap/os/brix.mlx (step 1's KernelCounters, the
-  same 101 errors at the base).
+  not parse the closure: 93 errors in std/bootstrap/os/brix.mlx (a
+  `pub const` inside a struct, which mlx0 does not know) and 8 in
+  std/src/diagnostics.mlx. The same 101 come at f5a157fd3, before
+  step 1, and at 8747520da, master before #34, so they are no step's of
+  the plan.
 - Run: (I) ((Ic) 706 of 707 the same, tests/186 excepted; (Is) against
   3bcd219ed 21 differ, each round 1's, against 00960717d 34, the merge's
   26 and eight more; both pass with those excepted); the 443 numbered
