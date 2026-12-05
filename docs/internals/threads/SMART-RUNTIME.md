@@ -328,8 +328,10 @@ grow). Bounds: **256 threads and 15 more a further processor** (4,081 at
 256 processors; an id's slot field holds 4,095, 1.2), a process at most
 max(256, 2 x processors + 64), 128 kept for user 0's processes. That is
 about 512 KiB of records on one processor and 8 MiB at 256. A new thread
-takes the **lowest free slot**, and the scheduler keeps `top`, the highest
-slot in use plus one.
+takes the **lowest free slot** (a process's first thread takes its
+process's slot when that is free, as built in step 4 of
+SMART-THREADS.md), and the scheduler keeps `top`, the highest slot in
+use plus one.
 
 **The passes read briefs, up to `top`.** Every pass that goes over the
 process table today (`scan`, `runnableBeyond`, `nearestDeadline`,
@@ -1259,10 +1261,12 @@ is.
    which is all a plain recursion takes. So 8 MiB hold 2,000 to 3,000
    levels of nested scope where they hold 7,000 plain calls; std watches
    its own frames on this path with `mlx4 --report=frames NAME...`. The
-   program's frames are its own: frames above 32 KiB exist, 30 in Nebula,
-   the largest 148,816 bytes (SMART-LANG 1.4), and a recursion of scopes
-   through such a function has 50 levels on a worker, not 2,000. It ends
-   in the fault on the hole, with the report, like any deep recursion.)
+   program's frames are its own: frames above 32 KiB exist, 15 in Nebula,
+   the largest 119,200 bytes (SMART-THREADS step 3's `--report=frames`;
+   SMART-LANG 1.4's 30 and 148,816 were an older compiler's binary), and
+   a recursion of scopes through such a function has some 70 levels on
+   a worker, not 2,000. It ends in the fault on the hole, with the
+   report, like any deep recursion.)
 3. **Running elsewhere: help, within limits.** A worker takes other work
    (its deque, then stealing); a thread that is not a worker takes only
    from its own outside deque, so one long stolen task cannot take the UI
@@ -1792,7 +1796,11 @@ What std does for either:
   above r15. std's part of the guard: it maps the stack 64 KiB larger and
   unmaps the low 64 KiB (nothing was touched there, so nothing is held and
   nobody is interrupted). The stack is `Options.stackSize` rounded up to a
-  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). On Linux the
+  power of two, 1 MiB when 0; pool workers get 8 MiB (2.3). The arena,
+  r15 - r14, is the least 2^k + 8 (k from 16 to 46; the 8 is the fill
+  word's) that is at least `Options.arenaSize`: 64 KiB + 8 to
+  64 TiB + 8, 1 GiB + 8 when 0 (IF 9.1); pool workers take the default
+  (IF 9.6). On Linux the
   hole is 64 KiB of `PROT_NONE`.
 - **Mappings are kept, not unmapped.** The kernel never places a mapping
   where one was (1.8), so a thread whose mappings went at its end took
@@ -1800,11 +1808,20 @@ What std does for either:
   life, 19 minutes at 100 a second (the critic's `rc1/churn.mlx`). std
   keeps a **pair record** for every pair it mapped (in the shared heap:
   the stack's and the arena's bounds, the id word, the exit word) and a
-  cache of the pairs whose thread has ended, by stack size. A spawn takes
-  a pair from the cache before it maps one. An ending thread gives back
-  what it touched beyond 64 KiB of each mapping with a waiting discard
-  (1.7; at most two calls, and for a retiring worker few processors still
-  run the process), **marks its node ended under its scope's word when it
+  cache of the pairs whose thread has ended, by stack size and arena
+  size. A spawn takes a pair of its own two sizes from the cache before
+  it maps one, never a pair of another: a large pair given to a small
+  ask is not there for the next large one, which must map one more (two
+  arenas of 64 TiB do not fit), and a small one does not hold the ask.
+  Both sizes are powers of two, so a process has few classes (31 arena
+  sizes at most). A spawn whose arena mapping fails unmaps the stack it
+  mapped for it (nothing ran there) and answers `OutOfMemory`. An ending
+  thread gives back what it touched beyond 64 KiB of each mapping with a
+  waiting discard (1.7; at most two calls, and for a retiring worker few
+  processors still run the process; on brixOS the kernel gives a range
+  back by the page tables that are there, K2's `Process.giveBack`, so
+  the discard of a large arena costs what was touched, not its length),
+  **marks its node ended under its scope's word when it
   is a Safe Thread** (2.6: from then on no canceller touches its block),
   takes its arena out of the registry, puts its pair into the cache, and
   calls `thread_exit(value, 0, 0)`; the pair is taken again only once its
@@ -1812,8 +1829,11 @@ What std does for either:
   arena are stale bytes, as after any `turn`; the new thread writes the
   header. **What remains**: the pairs a process holds are as many as its
   threads were at once in each size class (at most the process's bound,
-  1.1: about 0.6 TiB of addresses and 1,152 regions at 256 processors),
-  never more by coming and going. Threads on memory their caller gives
+  1.1: about 0.6 TiB of addresses at the default sizes, a larger arena
+  its own size more, and 1,152 regions at 256 processors), never more by
+  coming and going. Larger arenas meet the 112 TiB of placed addresses
+  first (K2): past them a spawn that finds no pair of its sizes answers
+  `OutOfMemory`. Threads on memory their caller gives
   (`Start.stack`, `Start.arenaBase`) are the caller's to keep.
 - **The new thread writes its own block.** The spawner hands over a start
   block in the shared heap (the entry, the copied context of IF 2.3, the
@@ -1852,7 +1872,7 @@ line with nothing:
 | Line | From r14 | Contents | Written by |
 |---|---|---|---|
 | 0 | +0 | the fill word, alone | the owner, every allocation |
-| 1-2 | +64 | registry key (r14), stack bounds, native id (asked of the kernel once, at the thread's start: `std.thread.id()` is a load); held lock levels and count; `taskDepth`, `liveTasks`; `currentScope`, the current job and the **told** byte (2.6), saved and restored together where tasks nest; outside slot; the mark of `std.thread.Turns`; crash context; the debug heap's freed list | the owner only |
+| 1-2 | +64 | registry key (r14) and the arena's end (r15: an arena's size is the thread's own, IF 9.1), stack bounds, native id (asked of the kernel once, at the thread's start: `std.thread.id()` is a load); held lock levels and count; `taskDepth`, `liveTasks`; `currentScope`, the current job and the **told** byte (2.6), saved and restored together where tasks nest; outside slot; the mark of `std.thread.Turns`; crash context; the debug heap's freed list | the owner only |
 | 3 | +192 | park word and park record (state, object, links); `waitWord` (the ticket of a kernel wait) and its link in a scope's waiter list | the owner; wakers and cancellers |
 | 4 | +256 | exit state; the current job's id for Observatory's sampler | the owner; read by others |
 | 5-10 | +320 | the heap cache (3.5, S3): a list head and a count for each of the heap's 22 classes | the owner only |
@@ -2284,12 +2304,15 @@ every task body that allocates.
 
 So step S1 decides for each of the 86, and the table says which:
 
-- **made safe and wrapped (69):** the global is made safe under threads
+- **made safe and wrapped (73; 69 in the first count, before the frame
+  timeline's setup was found reachable from two threads, step 6's
+  review):** the global is made safe under threads
   (the column says how, in today's syntax), and its accesses go inside
   `unsafe { }`, R5's exception for the closure, a function at a time (the
   compiler carries the unsafe ranges into the LIR at block granularity
   from L1, SMART-LANG 8). A task or a Safe Thread may reach it.
-- **left unwrapped (17):** the global belongs to one thread, and nothing
+- **left unwrapped (13; 17 in the first count):** the global belongs to
+  one thread, and nothing
   is done to it. A thread entry that reaches it is refused (E7008; for
   `std.turns` E7015 first). Wrapping these would turn a refusal into a
   race.
@@ -2307,13 +2330,14 @@ S1's edits keep the names tables T2 and T3 list (IF 4: `fillWord`, `used`,
 | `general_purpose_allocator.mlx` (the heap's lock) | none (the lock word is in the heap) | — | its own lock, waiting through `pages.sleepOn`/`wakeOne` (native words on brixOS) instead of Linux's futex called directly (`:100-115`, a busy spin on brixOS today); the large path outside it (3.5) |
 | `tinypage_allocator.mlx` | `region` (8) | wrapped | set once by compare-exchange; its header's lock word already waits through `pages.sleepOn` |
 | `page_allocator.mlx`, `debug_allocator.mlx` | `watchAlloc`, `watchFree`, `pageWatcher` (16) | wrapped | kept as words: written with a release store by `watch`/`unwatch` (std.leaks' start), read with an acquire load at every block |
-| `leaks.mlx` | 14 globals (97) | wrapped | only with `MLX_LEAK_CHECK=1`: its recording under one lock word of its own, the snapshot writer one at a time |
-| `crash.mlx`, `crash_os.brixos.mlx` | 40 globals (131) | wrapped | the report's state under the existing `reportingThread` gate (`crash.mlx:159,285`), whose id becomes the native id (`threadId()` answers 1 on brixOS today, `crash_os.brixos.mlx:38`); `arenaBase`/`arenaRoom` and the context per thread, from the block through the hook (3.2); the symbol caches under the gate |
-| `host.brixos.mlx` | `remembered`, `cookies`, `primed`, `infoScratch`, `selfUser` (22) | wrapped | the descriptor tables under a lock word of the module's own; `primed` a state word with a compare-exchange; `infoScratch` a local |
-| `turns.mlx` | `located`, `releasedTurns`, `residency` (10) | **left** | nothing: the module is the main thread's (IF 4, T4). E7015 keeps every thread entry out of it; threads and tasks use `std.thread.Turns` (2.6) |
-| `diagnostics.mlx` | `gpuMemory` | wrapped | set once by compare-exchange; the record behind it under its own lock (`gpuLock`, `diagnostics.mlx:453-471`), which already waits through `pages.sleepOn` |
-| `diagnostics.mlx` | the 9 frame-timeline globals (62 sites with `gpuMemory`'s) | **left** | nothing: the timeline belongs to the thread that draws. A task or a Safe Thread that reaches `diagnostics`' frame functions is E7008; a renderer on a Safe Thread waits for a timeline a thread (not planned) |
-| `upcalls.mlx` | `handlers`, `handled`, `queued`, `installed`, `takenRecords` (15) | **left** | nothing: handlers are registered by the main thread, and the rest is used inside the upcall, which the kernel runs one at a time per process and which is no thread entry (SMART-LANG O3). A thread entry that registers a handler is E7008 |
+| `leaks.mlx` | 14 globals (97) | wrapped | only with `MLX_LEAK_CHECK=1`: its recording under one lock word of its own (`writing`, step 6), the snapshot writer one at a time; `mainFrame` is gone (step 6's review): the main thread's frame is `turns.mainFrame()` |
+| `crash.mlx`, `crash_os.mlx`, `crash_os.brixos.mlx` | 40 globals (131); 43 as built | wrapped | the report's state under the existing `reportingThread` gate (`crash.mlx`, `takeGate`; a thread that sleeps on it sets `GATE_WAITING`, and a release wakes only then), whose id becomes the native id (`threadId()` answers 1 on brixOS today, `crash_os.brixos.mlx`); `arenaBase`/`arenaRoom` and the context per thread, from the block through the hook (3.2); the symbol caches under the gate. Added as built: `reportArena`, and the buffers a report needs when the arena is full (`failureLine`, `crash_os.mlx`'s `residency`, `crash_os.brixos.mlx`'s `region`: a local whose address is taken is placed in the arena), all behind the gate |
+| `host.brixos.mlx` | `remembered`, `cookies`, `primed`, `infoScratch`, `selfUser` (22) | wrapped | no lock (SMART-THREADS 3.6 #18, which replaced the lock word first planned here): a handle is one `u32` read and written whole, one asked for is written by compare-exchange from the entry it replaces, and a call on a descriptor's handle that answers invalid_handle is made again while the descriptor has another handle each time (`renewed`; the first call is the site's own, so a call that works takes no instruction more, 8.1); `primed` gone (the review's second round): the tables' initial values are zeros, so nothing sets them up, where the zeroing at the first call, by the thread that claimed it, could put back to 0 a directory's cookie that another thread had set meanwhile; `infoScratch` a local |
+| `turns.mlx` | `located`, `releasedTurns`, `residency` (10); `locatedFrame` as built | **left** | nothing: the module is the main thread's (IF 4, T4). E7015 keeps every thread entry out of it; threads and tasks use `std.thread.Turns` (2.6). As built (step 6) a thread that reaches `begin` gets a Turns that releases nothing; `locatedFrame` is written by the main thread alone (on Linux the thread whose id is the process's) and read by the others with an acquire load (`mainFrame`) |
+| `diagnostics.mlx` | `gpuMemory` | wrapped | set once by compare-exchange; the record behind it under its own lock (`gpuLock`), which already waits through `pages.sleepOn`: its writers (`gpuDevice`, `gpuHeap`, `gpuType`, the blocks) and its readers take it |
+| `diagnostics.mlx` | the frame timeline's setup: `framesState`, `framesMemory`, `framesPath`, `framesPathLength` | wrapped | any thread that opens a GPU context asks `framesOn` (std.gpu's open): `framesState` a state word (0, 1 on, 2 off, 3 being looked at), taken from 0 by compare-exchange; the others written before its release store of 1, and a thread that finds 3 yields until it is 1 or 2 |
+| `diagnostics.mlx` | the frame timeline's 5 others (`frameCount`, `frameStarted`, `frameFirst`, `framesWritten`, `framesStartup`; 62 sites with `gpuMemory`'s and the setup's) | **left** | nothing: the timeline belongs to the thread that draws. A task or a Safe Thread that reaches `diagnostics`' frame functions is E7008; a renderer on a Safe Thread waits for a timeline a thread (not planned) |
+| `upcalls.mlx` | `handlers`, `handled`, `queued`, `installed`, `takenRecords` (15) | **left** | nothing: handlers are registered by the main thread, and the rest is used inside the upcall, which the kernel runs one at a time per process and which is no thread entry (SMART-LANG O3). A thread entry that registers a handler is E7008. **Except mlxlibc**: on brixOS its `sigaction` (`compiler/libc/sys_calls.brixos.mlx`, `upcalls.handle` and `release`) registers and releases handlers for C code, from whichever pthread calls it; foreign C threads are no Mlx thread entries, so E7008 never sees them. Before X0 (SMART-THREADS step 10) runs pthreads on brixOS, `sigaction` takes a lock word of its own around its table and those two calls |
 
 Until strict R5 exists, `mlx-codemap reach` from each spawn site lists the
 globals a task can reach (a check in `tools/`).
@@ -2470,7 +2494,7 @@ passes.
 | **K2b** | `clock_info` (100) | the user clock agrees with `clock_read` within 1 µs over 10 s at `-smp 4` |
 | **K2c** | the ready and to-tell counts, the list of polled waits walked only after the change count moved, and the deadline heap (1.6) | with 2,000 parked threads, entries visited a kernel entry are what they are with none; with 200 threads in a `read` and a program that only reads the clock, the same |
 | **K2d** | placed addresses handed out again in a process that has had a second thread (1.8); needs K2 | a threaded `threadtest` case maps and unmaps 200 TiB of mappings in all and goes on; a single-threaded program's addresses are what they were before the step |
-| **S1** | std: the seam (`wait*.mlx`; `pages.*` native, `pages.release` one call); the closure's four locks and its once flags on the seam, in their own code, without `@pause` (3.4); the heap's large path off its lock and its kept large mappings in a process with threads (3.5); untyped `std.sync` outside the closure (the word layer on 88/89, `Lock`, `Once.callFn`, the parking lot); `std.thread.spawnRaw` and `RawThread` on call 86 with the hole, the pair cache and the thread's own first touch (3.1); the thread block, the registry, identity, the closure's hook (3.2); std.crash's per-thread parts; the four lock copies outside the closure onto `Lock`, the O-class globals outside it onto `Once`; the closure's 86 globals: 69 made safe and wrapped in `unsafe`, 17 left to their thread (5.2); the tiny pages' keep rule (3.4); std.time's user clock where K2b and `@cycles` are in | host and brixOS: `sync_lock_stress`, `sync_once`, `thread_arena_isolation`, `thread_identity_foreign`, `thread_churn`, `heap_large_threads`, the language's `threads/stack_hole_runtime.mlx`; `tests/298`, `315` unchanged; **`tools/check_bootstrap.sh` passes (no new builtin in the closure)**; programs that link none of the changed modules byte-identical; for the others the instruction counts of 7.2 within 8.1's budget |
+| **S1** | std: the seam (`wait*.mlx`; `pages.*` native, `pages.release` one call); the closure's four locks and its once flags on the seam, in their own code, without `@pause` (3.4); the heap's large path off its lock and its kept large mappings in a process with threads (3.5); untyped `std.sync` outside the closure (the word layer on 88/89, `Lock`, `Once.callFn`, the parking lot); `std.thread.spawnRaw` and `RawThread` on call 86 with the hole, the pair cache and the thread's own first touch (3.1); the thread block, the registry, identity, the closure's hook (3.2); std.crash's per-thread parts; the four lock copies outside the closure onto `Lock`, the O-class globals outside it onto `Once`; the closure's 86 globals: 73 made safe and wrapped in `unsafe`, 13 left to their thread (5.2; 69 and 17 in the first count); the tiny pages' keep rule (3.4); std.time's user clock where K2b and `@cycles` are in | host and brixOS: `sync_lock_stress`, `sync_once`, `thread_arena_isolation`, `thread_identity_foreign`, `thread_churn`, `heap_large_threads`, the language's `threads/stack_hole_runtime.mlx`; `tests/298`, `315` unchanged; **`tools/check_bootstrap.sh` passes (no new builtin in the closure)**; programs that link none of the changed modules byte-identical; for the others the instruction counts of 7.2 within 8.1's budget |
 | **K3** | `memory_move` (93), priority order and hand-over on wake, `owner` (PI) with `owner_gone`, `thread_alert` (99) and the `alertable` flag | part 2: ping-pong across processors, the PI bound, the precedence test, the alert tests |
 | **S2** | the typed layer of IF 5.3 (`Mutex(T, level)`/`Guard`/`TryGuard`, `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`, `AtomicOwner`, `Frozen`, `Shared`, `Lazy`, `Region`, `FrozenRegion`, `Channel(T)`), `PiMutex`; `std.mem.shared` (the process heap as a `SharedAllocator`, its `allocator()`); the `blocking(K)` marks on every std function that waits; std's self-synchronized globals outside the closure redeclared `@shared(T)` (5.1); the run-time checks of IF 7 (held count, levels) | host and brixOS: `sync_condition`, `channel_mpmc`, `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap |
 | **S3** | (needs S2, L6, **L7**, L8, K3) the pool behind IF 5.1's API (L6 brought the API with a serial implementation, tasks at their spawn): workers on demand and their retirement, **the park protocol** (2.3), Chase-Lev deques, outside slots, slabs and the chunk cache, the join rule, the scope tree with its top-down words, cancellation (cancel words, tickets and alerts, delivery once, cleanup scopes, `drop`; on Linux the canceller's confirmation), errors (a Safe Thread's too), `parallel_*` (a static grain until the user clock; the reset a run), Safe Threads on the parking lot with their nodes, `std.thread.Turns`, the inline run at the spawn, the debug runs of IF 7, the pool's own bound; **the heap's thread cache behind `std.mem.shared`** (3.5); the h264, h265 and splash crews ported; `std.crypt`'s turns moved to `std.thread.Turns` | host and brixOS: the task tests of 7.2, the language's L6 and L8 fixtures run concurrently at `-smp 4/16/64`; h264/h265 decode tests unchanged |
@@ -2717,14 +2741,17 @@ of wall-clock runs is below a host's noise.
 4. **Values escaping a reset task arena.** No task block exists before L6,
    whose rules check every crossing (SMART-LANG 2.4); poison in debug
    runs.
-5. **Address space and regions**: 1 GiB + 8 of arena (plus the
+5. **Address space and regions**: an arena of `Options.arenaSize`
+   (1 GiB + 8 by default and for every pool worker; plus the
    thread-local area) and 1 or 8 MiB of stack reserved a thread, kept in
-   the pair cache: at most the process's thread bound in pairs (3.1).
+   the pair cache: at most the process's thread bound in pairs of each
+   size (3.1). A program of large arenas meets the 112 TiB of placed
+   addresses first, and its spawn answers `OutOfMemory`.
    Addresses used up by a program's own mapping and unmapping: the
    heap's kept mappings (3.5) and, for a threaded process, K2d (1.8); a
    single-threaded one keeps today's limit.
-6. **std's globals** (5): the closure's 86 are decided in S1 (69 wrapped,
-   17 left to their thread); the rest get real locks in S1 and their
+6. **std's globals** (5): the closure's 86 are decided in S1 (73 wrapped,
+   13 left to their thread; 69 and 17 in the first count); the rest get real locks in S1 and their
    `@shared` declarations in S2, before a Safe Thread can reach them (L6)
    and before strict R5 for tasks (L7); `mlx-codemap reach` meanwhile.
 7. **The bootstrap constraint**: the closure modules take no new builtin
@@ -2766,9 +2793,10 @@ of wall-clock runs is below a host's noise.
     against 1.1 for the plain recursion (2.3). A worker's stack is 8 MiB,
     std's frames on that path are watched (`mlx4 --report=frames`), and
     running out is a fault on the hole with a report, never a hang. The
-    program's own frames can be large (Nebula has thirty above 32 KiB,
-    up to 148,816 bytes): 8 MiB are 50 such levels, so recursion through
-    them belongs on a Safe Thread with a stack to match.
+    program's own frames can be large (Nebula has 15 above 32 KiB, up
+    to 119,200 bytes, step 3's report): 8 MiB are some 70 such levels,
+    so recursion through them belongs on a Safe Thread with a stack to
+    match.
 17. **Cleanup that does not end.** A told task's waits are plain waits
     (2.6): a rollback over a dead socket keeps its scope. A Safe Thread
     is bounded by `stopMs`; for tasks the report of `MLX_TASK_CHECK` is

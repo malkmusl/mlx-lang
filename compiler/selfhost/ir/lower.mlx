@@ -262,7 +262,32 @@ pub const Failure = enum(u8) {
     // A string (a slice) given for a comptime parameter, which this
     // compiler does not carry into an instance (MLX-E9001): it was said
     // to be not known at compile time.
-    comptime_slice_argument
+    comptime_slice_argument,
+    // A module-level `threadlocal var` whose initial value the image
+    // writer does not take (MLX-E5001): a call's result, a variable's
+    // address, and also values known at compile time that it does not
+    // fold (a named constant aggregate or an element of one, float
+    // arithmetic, a comptime call; as for a global's image). Every
+    // thread's area starts as a copy of the program's thread-local image
+    // (layOutThreadLocals).
+    thread_local_initializer,
+    // A `threadlocal var` with no thread-local storage (MLX-E9001): a
+    // function's local; an `export` or `extern` one; one aligned above
+    // THREAD_LOCAL_ALIGNMENT; one that takes the area past
+    // THREAD_LOCAL_LIMIT.
+    thread_local_local,
+    thread_local_linkage,
+    thread_local_alignment,
+    thread_local_size,
+    // A `threadlocal var` without `: T` whose value is an untyped number
+    // (MLX-E9001 at the name): comptime_int and comptime_float have no
+    // size in the area (it was laid out as 0 bytes, read as 0 and written
+    // past the area).
+    thread_local_type,
+    // A global whose initial value is a threadlocal's address (MLX-E5001):
+    // written when the program starts, it would be the main thread's
+    // instance, for every thread.
+    thread_local_global_address
 }
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
@@ -344,6 +369,22 @@ pub const LirBuilder = struct {
     // (setStaticAddresses). The constant's image being written (0: none)
     // and the words of it noted to hold an address (PendingAddress).
     staticAddresses: bool
+    // Whether the target keeps the aggregate arena in registers a thread
+    // can set (x86_64's r14 and r15; setArenaRegisters): `@arenaSwitch`
+    // has a lowering only there.
+    arenaRegisters: bool
+    // The program's module-level `threadlocal var`s (layOutThreadLocals):
+    // laid out once, each one's offset in the thread-local area by sema
+    // symbol (lir.NONE for every other symbol; made only in a program that
+    // declares one), and how many there are.
+    threadLocalsLaidOut: bool
+    threadLocalOffsets: [*]usize
+    threadLocalCount: usize
+    // Where the program is not loaded as linked (a shared object, a
+    // plugin, a freestanding program): the image's address words are
+    // zero, so neither a tls_address nor @tlsImage() may be left
+    // (layOutThreadLocals; the driver's gate refuses them, MLX-E9001).
+    threadLocalImageUnusable: bool
     staticImageBase: usize
     pendingAddresses: *vector.Vector
     // The operator or builtin being lowered (for an unsupported form).
@@ -490,6 +531,11 @@ pub fn init(
             .constantImages = constant_images,
             .constantImageCount = 0,
             .staticAddresses = false,
+            .arenaRegisters = true,
+            .threadLocalsLaidOut = false,
+            .threadLocalOffsets = @ptrFromInt([*]usize, 0),
+            .threadLocalCount = 0,
+            .threadLocalImageUnusable = false,
             .staticImageBase = 0,
             .pendingAddresses = pending_addresses,
             .initImageBase = 0,
@@ -536,6 +582,10 @@ pub fn init(
 // half): there such a table is built where it is used.
 pub fn setStaticAddresses(builder: *LirBuilder, enabled: bool) -> void {
     builder.*.staticAddresses = enabled
+}
+
+pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
+    builder.*.arenaRegisters = enabled
 }
 
 pub fn deinit(builder: *LirBuilder) -> void {
@@ -692,7 +742,15 @@ pub fn generateGlobalInitializers(builder: *LirBuilder, has_start: bool) -> void
         var entry: GlobalInit = undefined
         unsafe { entry = @ptrCast(*GlobalInit, vector.Vector.at(builder.*.globalInits.*, index)).* }
         switchToModule(builder, entry.moduleId)
+        const first_inst = lir.instCount(builder.*.lir)
         const value = lowerNode(builder, entry.node)
+        // (A threadlocal's address, made here, would be the main thread's,
+        // held by the global for every thread: MLX-E5001.)
+        var inst_index = first_inst
+        while value != lir.NONE && inst_index < lir.instCount(builder.*.lir) && lir.getInst(builder.*.lir, inst_index).opcode != lir.Opcode.tls_address { inst_index += 1 }
+        if value != lir.NONE && inst_index < lir.instCount(builder.*.lir) {
+            recordFailure(builder, firstTokenOf(builder, entry.node), Failure.thread_local_global_address)
+        }
         if value == lir.NONE {
             recordUnsupportedBuiltin(builder, ast_store.Store.get(getNodes(builder), entry.node).mainToken)
         } else {
@@ -753,18 +811,25 @@ pub fn generate(builder: *LirBuilder, root_index: usize) -> void {
 // module may use a global of a later one). Its initial value is a scalar
 // known at compile time (an integer, a bool, null); `undefined` and
 // aggregates start zeroed; any other initializer has no lowering yet and
-// is reported. `threadlocal` stays unsupported (lowerDeclaration).
+// is reported. A `threadlocal var` is no global: it is in the program's
+// thread-local area, laid out when the first one is met
+// (layOutThreadLocals).
 fn lowerGlobalDeclaration(builder: *LirBuilder, declaration: usize) -> void {
     const node = ast_store.Store.get(getNodes(builder), declaration)
-    if node.extra & 32 != 0 { return }
+    if node.extra & 32 != 0 {
+        layOutThreadLocals(builder)
+        return
+    }
     const found = scope_module.Scope.lookup(currentScope(builder), tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
     if !found.0 { return }
     if !isGlobalSymbol(symbols_store.Store.get(builder.*.symbolStore, found.1)) { return }
     const index = globalIndexFor(builder, found.1)
 }
 
+// (A `threadlocal var` is one too, as a name: its address is a
+// tls_address, globalAddress.)
 fn isGlobalSymbol(symbol: *symbol_module.Symbol) -> bool {
-    if symbol.*.flags & (symbol_module.FLAG_CONSTANT | symbol_module.FLAG_FUNCTION | symbol_module.FLAG_PARAMETER | symbol_module.FLAG_EXTERN | symbol_module.FLAG_THREADLOCAL) != 0 { return false }
+    if symbol.*.flags & (symbol_module.FLAG_CONSTANT | symbol_module.FLAG_FUNCTION | symbol_module.FLAG_PARAMETER | symbol_module.FLAG_EXTERN) != 0 { return false }
     return symbol.*.declaration != ast.NONE && symbol.*.typeId != 0 && symbol.*.ownerTypeId == 0
 }
 
@@ -1391,10 +1456,282 @@ fn lowerPlace(builder: *LirBuilder, node_index: usize) -> usize {
 pub fn constantImageCount(builder: *LirBuilder) -> usize { return builder.*.constantImageCount }
 
 fn globalAddress(builder: *LirBuilder, symbol_index: usize) -> usize {
+    if symbols_store.Store.get(builder.*.symbolStore, symbol_index).*.flags & symbol_module.FLAG_THREADLOCAL != 0 { return threadLocalAddress(builder, symbol_index) }
     var inst = lir.initInst(lir.Opcode.global_address, lir.NONE)
     inst.arg0 = globalIndexFor(builder, symbol_index)
     return lir.addInst(builder.*.lir, inst)
 }
+
+// The thread-local area (spec atomics-tls.xml, <TLS>): every module-level
+// `threadlocal var` of the program, in the order sema collected them (the
+// modules as they were loaded, each one's in the order it declares them),
+// each at its alignment, from the end of the aggregate arena (r15 on
+// x86_64). That end is 8 bytes past a page boundary (an arena is a
+// page-aligned mapping: its fill word, then whole pages of values), so a
+// variable at offset o is aligned to A when 8 + o is a multiple of A, for
+// an A of at most THREAD_LOCAL_ALIGNMENT. The area's size is a multiple
+// of 8 and at most THREAD_LOCAL_LIMIT bytes. Its image holds every
+// variable's initial bytes, known at compile time (zero without an
+// initializer, for `undefined` and for `null`), as a constant table's
+// image does (writeThreadLocalBytes): the read-only global
+// `__mlx_tls_image`, with the size in the word `__mlx_tls_size` after it
+// (lir.Lir.tlsImage, tlsSize). Laid out once: when the first is declared
+// (lowerGlobalDeclaration) or named (globalAddress), or @tlsImage is
+// asked for; a program without a `threadlocal` makes nothing.
+pub const THREAD_LOCAL_LIMIT: usize = 65536
+pub const THREAD_LOCAL_ALIGNMENT: usize = 4096
+
+fn isThreadLocalSymbol(symbol: *symbol_module.Symbol) -> bool {
+    return symbol.*.flags & symbol_module.FLAG_THREADLOCAL != 0 && symbol.*.declaration != ast.NONE && symbol.*.typeId != 0 && symbol.*.ownerTypeId == 0
+}
+
+fn layOutThreadLocals(builder: *LirBuilder) -> void {
+    if builder.*.threadLocalsLaidOut { return }
+    builder.*.threadLocalsLaidOut = true
+    var symbol_count = builder.*.lirSymbolCapacity
+    if symbol_count > builder.*.symbolStore.*.length { symbol_count = builder.*.symbolStore.*.length }
+    var index: usize = 0
+    while index < symbol_count && !isThreadLocalSymbol(symbols_store.Store.get(builder.*.symbolStore, index)) { index += 1 }
+    if index == symbol_count { return }
+    const memory = builder.*.allocator.alloc(builder.*.lirSymbolCapacity * @sizeOf(usize), @alignOf(usize))
+    if memory == null { return }
+    var offsets: [*]usize = undefined
+    unsafe { offsets = @ptrCast([*]usize, memory.?) }
+    index = 0
+    while index < builder.*.lirSymbolCapacity {
+        offsets[index] = lir.NONE
+        index += 1
+    }
+    builder.*.threadLocalOffsets = offsets
+    const previous_module = builder.*.currentModuleId
+    // (From 8: where the area starts in its page.)
+    var position: usize = 8
+    var too_large = false
+    index = 0
+    while index < symbol_count {
+        const symbol = symbols_store.Store.get(builder.*.symbolStore, index)
+        if isThreadLocalSymbol(symbol) {
+            var alignment = types_store.Store.alignOf(builder.*.typeStore, symbol.*.typeId)
+            if alignment == 0 { alignment = 1 }
+            const kind = types_store.Store.get(builder.*.typeStore, symbol.*.typeId).*.kind
+            if kind == types_store.Kind.comptime_int_type || kind == types_store.Kind.comptime_float_type {
+                switchToModule(builder, moduleForSymbol(builder, index))
+                recordFailure(builder, ast_store.Store.get(getNodes(builder), symbol.*.declaration).mainToken, Failure.thread_local_type)
+            } else if alignment > THREAD_LOCAL_ALIGNMENT || symbol.*.flags & (symbol_module.FLAG_EXPORT | symbol_module.FLAG_EXTERN) != 0 {
+                switchToModule(builder, moduleForSymbol(builder, index))
+                const name = ast_store.Store.get(getNodes(builder), symbol.*.declaration).mainToken
+                recordFailure(builder, name, if alignment > THREAD_LOCAL_ALIGNMENT { Failure.thread_local_alignment } else { Failure.thread_local_linkage })
+            } else {
+                position = (position + alignment - 1) / alignment * alignment
+                offsets[index] = position - 8
+                position += types_store.Store.sizeOf(builder.*.typeStore, symbol.*.typeId)
+                builder.*.threadLocalCount += 1
+                if position - 8 > THREAD_LOCAL_LIMIT && !too_large {
+                    too_large = true
+                    switchToModule(builder, moduleForSymbol(builder, index))
+                    recordFailure(builder, ast_store.Store.get(getNodes(builder), symbol.*.declaration).mainToken, Failure.thread_local_size)
+                }
+            }
+        }
+        index += 1
+    }
+    const size = (position - 8 + 7) / 8 * 8
+    if too_large || size == 0 {
+        switchToModule(builder, previous_module)
+        return
+    }
+    const image_memory = builder.*.allocator.alloc(size, 8)
+    if image_memory == null {
+        switchToModule(builder, previous_module)
+        return
+    }
+    var image = image_memory.?
+    var byte: usize = 0
+    while byte < size {
+        image[byte] = 0
+        byte += 1
+    }
+    const pending_before = builder.*.pendingAddresses.*.length
+    index = 0
+    while index < symbol_count {
+        if offsets[index] != lir.NONE { writeThreadLocalBytes(builder, index, image) }
+        index += 1
+    }
+    switchToModule(builder, previous_module)
+    var image_name: [*]const u8 = undefined
+    var size_name: [*]const u8 = undefined
+    unsafe {
+        image_name = @ptrCast([*]const u8, "__mlx_tls_image")
+        size_name = @ptrCast([*]const u8, "__mlx_tls_size")
+    }
+    // (Where the program is not loaded as linked, an address word of the
+    // image has no value to hold: it stays zero, and the image is not one
+    // a thread may start from; the driver refuses what would use it.)
+    var pending = pending_before
+    while pending < builder.*.pendingAddresses.*.length {
+        var entry: PendingAddress = undefined
+        unsafe { entry = @ptrCast(*PendingAddress, vector.Vector.at(builder.*.pendingAddresses.*, pending)).* }
+        if !builder.*.staticAddresses {
+            builder.*.threadLocalImageUnusable = true
+            byte = 0
+            while byte < 8 {
+                image[entry.offset + byte] = 0
+                byte += 1
+            }
+        }
+        pending += 1
+    }
+    const global = lir.addReadOnlyGlobal(builder.*.lir, image_name, 15, size, 8, image, lir.NONE)
+    pending = pending_before
+    while builder.*.staticAddresses && pending < builder.*.pendingAddresses.*.length {
+        var entry: PendingAddress = undefined
+        unsafe { entry = @ptrCast(*PendingAddress, vector.Vector.at(builder.*.pendingAddresses.*, pending)).* }
+        lir.addGlobalAddress(builder.*.lir, global, entry.offset, entry.kind, entry.target, entry.addend)
+        pending += 1
+    }
+    builder.*.pendingAddresses.*.length = pending_before
+    const size_memory = builder.*.allocator.alloc(8, 8)
+    if size_memory != null {
+        var word = size_memory.?
+        byte = 0
+        while byte < 8 {
+            word[byte] = @intCast(u8, (size >> @intCast(u6, byte * 8)) & 255)
+            byte += 1
+        }
+        const size_global = lir.addReadOnlyGlobal(builder.*.lir, size_name, 14, 8, 8, word, lir.NONE)
+    }
+    builder.*.lir.*.tlsSize = size
+    builder.*.lir.*.tlsImage = global
+}
+
+// A threadlocal's initial bytes, at its offset of the image (zeroed): its
+// initializer read as its module has it, as a constant table's image is
+// (constantImageFor), with the addresses known when the image is written
+// (a function, a string, another table's image) noted; where the program
+// is not loaded as linked, layOutThreadLocals leaves those words zero (the
+// same values are taken on every target, and a threadlocal no code uses
+// builds everywhere). A value the image does not hold is MLX-E5001; a
+// wrong one (an overflow) is said as it is.
+fn writeThreadLocalBytes(builder: *LirBuilder, symbol_index: usize, image: [*]u8) -> void {
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+    switchToModule(builder, moduleForSymbol(builder, symbol_index))
+    const nodes = getNodes(builder)
+    if symbol.*.declaration >= nodes.*.length { return }
+    const declaration = ast_store.Store.get(nodes, symbol.*.declaration)
+    if declaration.rhs == ast.NONE { return }
+    const initializer = ast_store.Store.get(nodes, declaration.rhs)
+    if initializer.tag == ast.Tag.undefined_literal || initializer.tag == ast.Tag.null_literal { return }
+    var target: [*]u8 = undefined
+    unsafe { target = @ptrFromInt([*]u8, @intFromPtr(image) + builder.*.threadLocalOffsets[symbol_index]) }
+    var own_bindings: vector.Vector = undefined
+    vector.Vector.initAt(&own_bindings, builder.*.allocator, @sizeOf(Binding), @alignOf(Binding), 4)
+    const saved_bindings = builder.*.bindings
+    const components_length = builder.*.bindingComponents.*.length
+    const saved_scope = builder.*.scopeOverride
+    const saved_owner = builder.*.currentMethodOwner
+    const saved_base = builder.*.initImageBase
+    const saved_static_base = builder.*.staticImageBase
+    const inits_before = builder.*.globalInits.*.length
+    const failures_before = builder.*.unsupportedLoweringCount
+    builder.*.bindings = &own_bindings
+    builder.*.scopeOverride = 0
+    builder.*.currentMethodOwner = lir.NONE
+    builder.*.initImageBase = 0
+    builder.*.staticImageBase = @intFromPtr(image)
+    var written = false
+    const value_kind = types_store.Store.get(builder.*.typeStore, symbol.*.typeId).*.kind
+    if isScalarInitializer(initializer.tag) && (value_kind == types_store.Kind.integer || value_kind == types_store.Kind.bool_type) {
+        const initial = lowerComptimeValue(builder, declaration.rhs)
+        if comptime_module.isError(initial) {
+            recordFailureWith(builder, firstTokenOf(builder, declaration.rhs), Failure.comptime_fault, initial)
+        } else if initial.kind == comptime_value.Kind.integer && isWideType(builder, symbol.*.typeId) {
+            // A type wider than 64 bits: the words above the first the
+            // sign's (globalIndexFor).
+            const size = types_store.Store.sizeOf(builder.*.typeStore, symbol.*.typeId)
+            const negative = initial.integer < 0 && (initial.typeId == 0 || (initial.typeId != comptime_value.WIDE && isSignedIntegerType(builder, initial.typeId)))
+            const low = @bitCast(u64, @intCast(i64, initial.integer))
+            var byte_index: usize = 0
+            while byte_index < size {
+                target[byte_index] = if byte_index < 8 { @intCast(u8, (low >> @intCast(u6, byte_index * 8)) & 0xFF) } else if negative { 0xFF } else { 0 }
+                byte_index += 1
+            }
+            written = true
+        } else {
+            written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+        }
+    } else {
+        written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+    }
+    builder.*.staticImageBase = saved_static_base
+    builder.*.initImageBase = saved_base
+    builder.*.globalInits.*.length = inits_before
+    builder.*.currentMethodOwner = saved_owner
+    builder.*.scopeOverride = saved_scope
+    builder.*.bindings = saved_bindings
+    builder.*.bindingComponents.*.length = components_length
+    vector.Vector.deinit(own_bindings)
+    if !written && builder.*.unsupportedLoweringCount == failures_before {
+        recordFailure(builder, firstTokenOf(builder, declaration.rhs), Failure.thread_local_initializer)
+    }
+}
+
+// An address made for a name (lowerAddress) comes from the name when it
+// is a threadlocal's: where the driver says a target with no thread-local
+// area refuses it (`counter += 1` came from its operator).
+fn markThreadLocalSite(builder: *LirBuilder, address: usize, token_index: usize) -> usize {
+    if address < lir.instCount(builder.*.lir) && lir.getInst(builder.*.lir, address).opcode == lir.Opcode.tls_address { lir.setSourceOf(builder.*.lir, address, (builder.*.currentModuleId << 32) | tokenStart(builder, token_index)) }
+    return address
+}
+
+// A threadlocal's address: where it is in the area of the arena the code
+// runs on (lir.Opcode.tls_address, its offset).
+fn threadLocalAddress(builder: *LirBuilder, symbol_index: usize) -> usize {
+    layOutThreadLocals(builder)
+    var inst = lir.initInst(lir.Opcode.tls_address, lir.NONE)
+    inst.arg0 = 0
+    if symbol_index < builder.*.lirSymbolCapacity && @intFromPtr(builder.*.threadLocalOffsets) != 0 && builder.*.threadLocalOffsets[symbol_index] != lir.NONE { inst.arg0 = builder.*.threadLocalOffsets[symbol_index] }
+    return lir.addInst(builder.*.lir, inst)
+}
+
+// @tlsImage(): the program's thread-local image, a []const u8 as long as
+// the area (`__mlx_tls_image`); empty, with no address, in a program
+// without a `threadlocal`. The image's address comes from the builtin's
+// name (`token_index`): where the image's address words are zero
+// (threadLocalImageUnusable) the driver refuses one that is left there.
+fn lowerTlsImage(builder: *LirBuilder, token_index: usize) -> usize {
+    layOutThreadLocals(builder)
+    var pointer = lir.NONE
+    if builder.*.lir.*.tlsImage == lir.NONE {
+        pointer = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
+    } else {
+        var address = lir.initInst(lir.Opcode.global_address, lir.NONE)
+        address.arg0 = builder.*.lir.*.tlsImage
+        pointer = lir.addInst(builder.*.lir, address)
+        lir.setSourceOf(builder.*.lir, pointer, (builder.*.currentModuleId << 32) | tokenStart(builder, token_index))
+    }
+    const length = lir.addInst(builder.*.lir, lir.constI(lir.NONE, builder.*.lir.*.tlsSize))
+    const extra_start = builder.*.lir.*.extraData.*.length
+    lir.addExtra(builder.*.lir, pointer)
+    lir.addExtra(builder.*.lir, length)
+    var result = lir.initInst(lir.Opcode.tuple_literal, tlsImageType(builder))
+    result.arg0 = extra_start
+    result.arg1 = 2
+    return lir.addInst(builder.*.lir, result)
+}
+
+fn tlsImageType(builder: *LirBuilder) -> usize {
+    return types_store.Store.slice(builder.*.typeStore, types_store.Store.integer(builder.*.typeStore, false, 8), true)
+}
+
+// How many module-level `threadlocal var`s the program has (0 until one is
+// declared or named): the driver's gate for refusing a tls_address left on
+// a target with no thread-local area.
+pub fn threadLocalCount(builder: *LirBuilder) -> usize { return builder.*.threadLocalCount }
+
+// Whether the thread-local image holds address words it could not write
+// (a program not loaded as linked): then an @tlsImage() left after
+// optimizing is refused as a tls_address is (the driver's gate).
+pub fn threadLocalImageUnusable(builder: *LirBuilder) -> bool { return builder.*.threadLocalImageUnusable }
 
 // The module-level var called `name`, when there is one (the function's
 // bindings are looked up first by the callers).
@@ -1998,6 +2335,9 @@ pub fn firstUnsupportedInstructionLength(builder: *LirBuilder) -> usize { return
 pub fn firstUnsupportedModuleId(builder: *LirBuilder) -> usize { return builder.*.firstUnsupportedModule }
 
 pub fn firstFailure(builder: *LirBuilder) -> Failure { return builder.*.firstUnsupportedReason }
+// Where an arena_switch made for a target without arena registers stands:
+// its module and the offset of the builtin's name (lowerArenaSwitch).
+pub fn arenaSwitchSite(instruction: lir.Inst) -> (usize, usize) { return -> (instruction.arg2 >> 32, instruction.arg2 & 4294967295) }
 pub fn firstFailureValue(builder: *LirBuilder) -> comptime_value.Value { return builder.*.firstFailureValue }
 pub fn firstHelp(builder: *LirBuilder) -> (usize, usize, u8) { return -> (builder.*.firstHelpOffset, builder.*.firstHelpLength, builder.*.firstHelpKind) }
 pub fn firstDetail(builder: *LirBuilder) -> (usize, usize) { return -> (builder.*.firstDetailOffset, builder.*.firstDetailLength) }
@@ -2016,10 +2356,6 @@ fn lowerDeclaration(builder: *LirBuilder, node_index: usize) -> usize {
     const n = ast_store.Store.get(nodes, node_index)
     if n.tag == ast.Tag.function_declaration {
         return lowerFunction(builder, node_index)
-    }
-    if n.tag == ast.Tag.variable_declaration && n.extra & 32 != 0 {
-        recordUnsupportedBuiltin(builder, n.mainToken)
-        return lir.NONE
     }
     // Skip constant/variable declarations at module level for now
     // (they are type definitions, imports, etc.)
@@ -3324,7 +3660,7 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
     if n.tag == ast.Tag.error_defer_statement { return lir.NONE }
     if n.tag == ast.Tag.constant_declaration || n.tag == ast.Tag.variable_declaration {
         if n.tag == ast.Tag.variable_declaration && n.extra & 32 != 0 {
-            recordUnsupportedBuiltin(builder, n.mainToken)
+            recordFailure(builder, n.mainToken, Failure.thread_local_local)
             return lir.NONE
         }
         return lowerLocalBinding(builder, node_index)
@@ -4390,6 +4726,40 @@ fn lowerSpawnThread(builder: *LirBuilder, node_index: usize) -> usize {
     return lir.addInst(builder.*.lir, spawn)
 }
 
+// @arena()'s type: (usize, usize), the base and the end.
+fn arenaPairType(builder: *LirBuilder) -> usize {
+    const usize_type = types_store.Store.sizeInteger(builder.*.typeStore, false)
+    const elements_start = types_store.Store.appendExtra(builder.*.typeStore, usize_type)
+    const appended = types_store.Store.appendExtra(builder.*.typeStore, usize_type)
+    return types_store.Store.tuple(builder.*.typeStore, elements_start, 2)
+}
+
+// @arenaSwitch(base, end): the two operands widened to usize. A target
+// whose threads share one arena has no lowering for it: there the switch
+// keeps where it stands (arg2: its module << 32 | the offset of its name,
+// arenaSwitchSite), and the driver refuses it with MLX-E9001 if a
+// function that survives the removal of unreachable functions holds it
+// (driver/pipeline.mlx), so a function that is never called may contain
+// one.
+fn lowerArenaSwitch(builder: *LirBuilder, node_index: usize) -> usize {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.lhs == ast.NONE { return lir.NONE }
+    const end_node = ast_store.Store.get(getNodes(builder), node.lhs).next
+    if end_node == ast.NONE { return lir.NONE }
+    const usize_type = types_store.Store.sizeInteger(builder.*.typeStore, false)
+    const base = atomicOperand(builder, node.lhs, usize_type)
+    const end = atomicOperand(builder, end_node, usize_type)
+    if base == lir.NONE || end == lir.NONE { return lir.NONE }
+    var switched = lir.initInst(lir.Opcode.arena_switch, lir.NONE)
+    switched.arg0 = base
+    switched.arg1 = end
+    if !builder.*.arenaRegisters { switched.arg2 = builder.*.currentModuleId << 32 | tokenStart(builder, node.mainToken) }
+    // (The frame probe's gate; optimize.mlx keeps it if a function that
+    // survives holds one.)
+    builder.*.lir.*.switchesArenas = true
+    return lir.addInst(builder.*.lir, switched)
+}
+
 fn atomicOperand(builder: *LirBuilder, node_index: usize, value_type: usize) -> usize {
     const value = lowerNode(builder, node_index)
     if value == lir.NONE { return lir.NONE }
@@ -4640,7 +5010,15 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         return lir.addInst(builder.*.lir, lir.constI(lir.NONE, @bitCast(usize, value.integer)))
     }
     if kind == builtins.Kind.languageVersion { return lir.addInst(builder.*.lir, lir.constI(lir.NONE, 10000)) }
-    if node.lhs == ast.NONE { return lir.NONE }
+    if node.lhs == ast.NONE {
+        // The arena builtins that take no argument (here, where no builtin
+        // with arguments pays their tests).
+        if kind == builtins.Kind.arena { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.arena_read, arenaPairType(builder))) }
+        if kind == builtins.Kind.pause { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.pause, lir.NONE)) }
+        if kind == builtins.Kind.cycles { return lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.cycles, types_store.Store.integer(builder.*.typeStore, false, 64))) }
+        if kind == builtins.Kind.tlsImage { return lowerTlsImage(builder, node.mainToken) }
+        return lir.NONE
+    }
     // `@hasField(T, name)` and `@hasDecl(T, name)` are known at compile
     // time or nothing: a name that is not (a parameter) stops the build at
     // the name (it was false, in silence).
@@ -4866,6 +5244,8 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast { return extendAsType(builder, converted, expressionType(builder, argument), result_type_id) }
         return converted
     }
+    // (Last: no other builtin pays the test.)
+    if kind == builtins.Kind.arenaSwitch { return lowerArenaSwitch(builder, node_index) }
     return lir.NONE
 }
 
@@ -5523,6 +5903,10 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.atomicStore || kind == builtins.Kind.fence { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type) }
         if kind == builtins.Kind.threadPointer || kind == builtins.Kind.frameAddress { return types_store.Store.sizeInteger(builder.*.typeStore, false) }
         if kind == builtins.Kind.spawnThread { return types_store.Store.sizeInteger(builder.*.typeStore, true) }
+        if kind == builtins.Kind.arena { return arenaPairType(builder) }
+        if kind == builtins.Kind.arenaSwitch || kind == builtins.Kind.pause { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type) }
+        if kind == builtins.Kind.cycles { return types_store.Store.integer(builder.*.typeStore, false, 64) }
+        if kind == builtins.Kind.tlsImage { return tlsImageType(builder) }
         return 0
     }
     if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
@@ -6047,12 +6431,12 @@ fn lowerAddress(builder: *LirBuilder, node_index: usize) -> usize {
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag == ast.Tag.identifier {
         const bound = findBinding(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-        if bound != lir.NONE { return bound }
+        if bound != lir.NONE { return markThreadLocalSite(builder, bound, node.mainToken) }
         return constantAddress(builder, node_index)
     }
     if node.tag == ast.Tag.field_expression {
         const global = globalTarget(builder, node_index)
-        if global.0 { return globalAddress(builder, global.1) }
+        if global.0 { return markThreadLocalSite(builder, globalAddress(builder, global.1), node.mainToken) }
         // (`&module.CONSTANT`: no field of an object, a constant's value.)
         if isModuleMember(builder, node_index) { return constantAddress(builder, node_index) }
         return lowerFieldAddress(builder, node_index)

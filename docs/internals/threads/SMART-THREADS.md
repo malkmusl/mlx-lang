@@ -41,8 +41,9 @@ found twenty-two more problems, in the plan and not in the rules: "not
 slower" was measured where it cannot be seen, steps were too large,
 tools were used that no step builds, and limits were missing from the
 owner's page. This version takes them (4.7); what it could not close is
-in 6.1. The rules are attacked again before step 21 and the pool's
-models before step 26 (gates G2 and G3, section 5).
+in 6.1. The rules are attacked again before step 21, the pool's
+models before step 26 and the models of the kernel's split lock before
+step 27 (gates G2, G3 and G4, section 5).
 
 ---
 
@@ -66,7 +67,7 @@ are adapters for foreign software and are built last.
     C and C++, both directly on the kernel's calls, outside the
     guarantees. Thread-local storage and shared memory come with them
     (steps 8 to 10); affinity, names and per-thread times in step 11;
-    priority classes in step 30.
+    priority classes in step 31.
 - **Four memory classes, enforced by the compiler.** Every address has
   one: **LOCAL** (the default: this thread's frames, arena and plain
   heap pointers; it never crosses), **SHARED** (several threads, through
@@ -81,18 +82,23 @@ are adapters for foreign software and are built last.
   in the kernel.
 - **The smart scheduler.** Workers start on demand and retire when
   idle; a join helps instead of blocking. From step 26 work is spread
-  by load; by priority, energy and topology from phase D (steps 30 and
-  31), where the kernel places threads by cache, package and memory
-  domain and every choice can be overridden per scope or per thread.
+  by load, and from step 27 the kernel parks and wakes threads without
+  its one lock; by priority, energy and topology from phase D (steps
+  31 and 32), where the kernel places threads by cache, package and
+  memory domain and every choice can be overridden per scope or per
+  thread.
 - **An arena per thread.** Every thread allocates its values from its
-  own 1 GiB arena through the same eight instructions as today; a
-  worker releases a task's values with one store when the task ends.
+  own arena through the same eight instructions as today: 1 GiB, or
+  the size the thread asks for, from 64 KiB to 64 TiB
+  (`Options.arenaSize`, step 8; the main thread's stays 1 GiB until
+  L13); a worker releases a task's values with one store when the task
+  ends.
 - **Observatory**, in stages, each where its data exists: crash reports
   name the thread and `mlx-profile` samples every thread (step 8); any
   process's threads, raw and C threads included, as a list (step 11);
   the static view `mlx-codemap threads` (step 23); the Thread Inspector
-  for task programs run with `MLX_TASKS=1` (step 28); per-processor
-  lanes (O2, after step 30).
+  for task programs run with `MLX_TASKS=1` (step 29); per-processor
+  lanes (O2, after step 31).
 
 **The owner's two lines.** `task.scope { let a = task.spawn { ... } }`
 is accepted as written but for `let` (Mlx says `const`): in a scope
@@ -117,7 +123,11 @@ that a copy-on-write tile is written by one job only.
    change to emitted code (IF 9.1).
 2. **A kernel thread has no kernel stack.** brixOS makes a waiting call
    again when its thread runs, so a thread is registers and a wait
-   record (about 2 KiB). The one kernel lock stays.
+   record (about 2 KiB). The one kernel lock stays until step 27
+   (K5b), which takes the waits and wakes on words, a yield, the switch
+   they make and an idle processor's return to its halt off it;
+   starting and ending a thread, every change of a space, faults and
+   events stay under it.
 3. **One address space on several processors is the hard kernel part.**
    A change that removes or narrows a mapping reaches every processor
    that runs the process before the frame or the address is used again,
@@ -147,9 +157,10 @@ that a copy-on-write tile is written by one job only.
 
 ### The first version, and what it does not give
 
-**"The first version" is the system after step 28**: phases A to C.
-Phase D (steps 29 to 32) adds priorities, energy, topology and
-NUMA-local memory; phase E (step 33) the Linux adapter.
+**"The first version" is the system after step 29**: phases A to C,
+with the kernel's waits and wakes off its one lock (step 27). Phase D
+(steps 30 to 33) adds priorities, energy, topology and NUMA-local
+memory; phase E (step 34) the Linux adapter.
 
 - **Reviews are not finished** (the status above): every round so far
   found holes, the last one twenty; each has a fix and none of the
@@ -176,8 +187,8 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
 
 | You cannot | Instead | Comes back |
 |---|---|---|
-| read the parent's data through a slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read | the data as the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | step 27 for what an owner holds (`owned.List`, `Box`); a plain slice: later |
-| wait in a task for another task or thread: no channel `send`/`receive`, no condition, semaphore, latch or event, no start of a Safe Thread; only `trySend`/`tryReceive` of copyable items | a result; a Safe Thread for the waiting side; producer and consumer between tasks is `task.pipeline` | step 31 (the pipeline) |
+| read the parent's data through a slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read | the data as the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | step 28 for what an owner holds (`owned.List`, `Box`); a plain slice: later |
+| wait in a task for another task or thread: no channel `send`/`receive`, no condition, semaphore, latch or event, no start of a Safe Thread; only `trySend`/`tryReceive` of copyable items | a result; a Safe Thread for the waiting side; producer and consumer between tasks is `task.pipeline` | step 32 (the pipeline) |
 | store a `Handle`: the loop that spawns N tasks and keeps N handles is refused (V2) | `parallel_for_at` over result slots | later (L12b) |
 | write a function that takes a task block, like `fanOut(s, body)` (V1) | the caller writes the `parallel_for` | later |
 | start a Safe Thread outside a scope, or let it capture by reference (V3, V13) | a `Shared(T)` clone for what both sides use | later |
@@ -186,20 +197,20 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
 | write a shared allocator of your own (V16) | `std.shared.heap` | later |
 
 - **Held against the goal** ("an MLX developer should in most cases
-  not have to care about threads by hand"): after step 28 nobody starts,
+  not have to care about threads by hand"): after step 29 nobody starts,
   joins or pins a thread by hand, and no lock is needed for
   `parallel_*`. What is still done by hand is **shaping the data**: it
   must be the items, a copy, frozen or behind a lock, and a container
-  that crosses must be an `owned` one. Step 27 lets tasks read what
+  that crosses must be an `owned` one. Step 28 lets tasks read what
   an owner holds; a plain slice of the parent stays out.
 - **Cleanup is bounded for Safe Threads only**: one that does not stop
   within its deadline ends the process with a report. A cancelled
   task's cleanup that waits for ever keeps its scope.
-- **Before step 32 (K5a) no memory is placed by domain.** Threads are
-  placed by topology from step 30; every page of a thread's stack and
+- **Before step 33 (K5a) no memory is placed by domain.** Threads are
+  placed by topology from step 31; every page of a thread's stack and
   arena is first touched by that thread, which only prepares for K5a:
   the kernel has one frame list until then.
-- **Raw threads cannot set a priority class before step 30**; the
+- **Raw threads cannot set a priority class before step 31**; the
   priority, domain and energy fields of a thread's start record are
   stored and ignored until then.
 - **Memory leaks through fields** are possible as today (`deinit` does
@@ -208,10 +219,17 @@ NUMA-local memory; phase E (step 33) the Linux adapter.
   with a Safe Thread does not compile): L11, decision 5.13. An export
   of a linked program entered from C on a std thread is outside the
   guarantee.
-- **The one kernel lock** serializes waits and wakes, a flush costs a
-  whole TLB, and task bodies that allocate from the plain heap
-  allocator share one lock; all three are stated costs (RT 8.2), later
-  steps.
+- **The one kernel lock** serializes waits and wakes until step 27
+  (K5b), and until then a flush costs a whole TLB and sends its
+  interrupts one by one. Step 27 takes the waits and wakes on words, a
+  yield and the switch they make off the lock, makes a thread that waits
+  on a pipe, a socket or a channel ready where the object changes, and
+  gives a flush PCID, ranges and one interrupt; starting and ending a
+  thread, every change of a space, faults and events stay under the
+  lock. After it one ready queue under one spin lock serves every
+  processor until K5c, which has no date, and PCID's tags stay off until
+  a run on a real processor (6.1). Task bodies that allocate from the
+  plain heap allocator share one lock, a stated cost (RT 8.2).
 
 ### What a program without threads will notice
 
@@ -244,11 +262,13 @@ was not.
 
 **Approve phase A (steps 1 to 13)** with decisions 5.1 (the tolerance),
 5.2 (the bounds) and 5.3 (C and C++ threads early). Nothing else is
-needed to start. The owner is asked again at three gates: **G1** before
+needed to start. The owner is asked again at four gates: **G1** before
 the source migrations of steps 14 and 15, with their counts in hand
 (decisions 5.9 and 5.12); **G2** before step 21, after the review of
 the three analyses (5.4 to 5.7 and 5.11); **G3** before step 26, after
-the pool's models (5.8 and the speedup threshold, 5.14).
+the pool's models (5.8 and the speedup threshold, 5.14); **G4** before
+step 27, after the models of the kernel's split lock, with step 26's
+figures of the lock in hand (no decision is asked).
 
 ---
 
@@ -511,22 +531,32 @@ that asked for it (flag 16), and std's own waits never do.
 stack mapping:   [ 64 KiB hole | stack: 1 MiB (8 MiB for a pool worker) ]
 arena mapping:   r14 + 0     the fill word, alone on its cache line
                  r14 + 64    the thread block (std's per-thread state), in a 4 KiB header
-                 ...         values, up to r15  (1 GiB + 8 from r14)
+                 ...         values, up to r15  (Options.arenaSize from r14; 1 GiB + 8 by default)
                  r15 + 0     the thread-local area: a copy of @tlsImage()
 ```
 
 - The emitted allocation is unchanged: `lock xadd [r14]`, a compare
   against r15. A `threadlocal` is `[r15 + offset]`, one instruction.
+- r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least
+  `Options.arenaSize` (the 8 is the fill word): 64 KiB + 8 at least,
+  1 GiB + 8 when 0, 64 TiB + 8 at most; above it, and where the kernel
+  or Linux finds no room, the spawn answers `OutOfMemory` (step 8, 3.6
+  #25). Pool workers and task scopes take the default: a task runs on
+  the arena of the thread that takes it, so a thread of another size
+  that joins tasks gives some of them other room (IF 9.6).
 - A brixOS mapping has no protection, so the guard is a hole: std maps
   the stack 64 KiB larger and unmaps the low part; the compiler touches
   every page of a frame above 32 KiB on entry, in programs that reach
-  an `@arenaSwitch` (frames up to 148,816 bytes exist in Nebula).
+  an `@arenaSwitch` (frames up to 119,200 bytes exist in Nebula: step
+  3's `--report=frames`; the 148,816 first counted were an older
+  compiler's binary).
 - The spawner writes nothing into the new arena; the thread writes its
   own fill word, block and thread-local image, so it touches every page
   of its memory first.
 - std never unmaps a thread's pair of mappings; an ended thread's pair
   is reused (the kernel does not place a mapping twice before K2d).
-- The main thread keeps `_start`'s arena, byte for byte.
+- The main thread keeps `_start`'s arena, byte for byte: 1 GiB + 8 (a
+  size of its own is L13, later).
 
 ### 3.3 What each side relies on
 
@@ -575,7 +605,7 @@ task.parallel_for(T, items, |x| { }), parallel_for_at, parallel_try, parallel_ra
 task.parallel_chunks(T, items: []T, size, |at, chunk| { })            // chunk: a distinct []T a run
 task.parallel_map(S, T, source: []const S, target: []T, size, |at, source, chunk| { })
                                            // every run reads the whole source; chunk: a distinct part of target
-task.checkpoint() -> Error!void            task.pipeline (step 31)
+task.checkpoint() -> Error!void            task.pipeline (step 32)
 std.sync: Mutex(T, level) / Guard, RwLock, Atomic, AtomicOwner, Once, Lazy, Condition, Channel(T), Shared(T), Frozen(T)
 std.owned: Box(T), List(T);  std.Region;  std.shared.heap : std.shared.SharedAllocator
 std.thread: spawnRaw(start) (unsafe), RawThread, Turns, Options, current(), id(), topology()
@@ -622,7 +652,7 @@ contains an `@arenaSwitch`.
 | 11 | Copy-on-write breaks under threads (H5) | a break stores the new frame **without the write bit** until its flush item is complete | with the entry writable at once a third thread writes the new frame while a second still reads the old one | RT 1.7 |
 | 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
 | 13 | K2 is two steps | **K2a** (what needs no second thread) and **K2** | each passes the existing checks alone (H8) | IF 10 |
-| 14 | Thread ids | lowest free slot stays (K1's passes depend on it); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
+| 14 | Thread ids | a process's first thread in its process's slot when free, else the lowest free slot; any other thread the lowest free slot (K1's passes run in their processes' order as before, and a zombie keeps its process's slot); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
 | 15 | Nebula | its source lands on L6a's serial tasks (step N1) and is measured when the pool arrives (S3), with no source change between | the first user exercises the rules before the pool exists | IF 10 |
 
 | 16 | `std.mem` is taken: it is `std/bootstrap/mem.mlx`, a closure module with 4,424 uses in the tree | the shared allocator's module is **`std/src/shared.mlx`, `std.shared`**: the sealed `SharedAllocator`, `AllocError`, and the process heap as **`std.shared.heap`**. Where the designs write `std.mem.shared`, read `std.shared.heap`. `std.mem` is not touched | a module that re-exports `std.mem`'s functions and adds the type changes the code of every caller (probe `plan5/alias`: 467 against 435 bytes) | IF 5.3, LANG 3, RT 3.5 |
@@ -630,10 +660,12 @@ contains an `@arenaSwitch`.
 | 18 | `host.brixos.mlx`'s descriptor tables (RT 5.2: "under a lock word of the module's own") | **no lock**: a `u32` a descriptor, read and written whole; a stale entry is caught by the handle's generation, as today | `handleFor` is on every read, write and close of every brixOS program; a lock pass there is outside decision 5.1's budget | RT 5.2, RT 8.1 |
 | 19 | A program whose threads all wait for each other (H7) | a thread in a word wait counts as able to go on alone in `wakesAlone`, as `pause` does today: the system idles, and Ctrl-C or kill ends the program | counted as waiting for another, one deadlocked program under a waiting shell would make the kernel restart the first process and free all others (`switchTo`, `trap.end`) | RT 1.3 |
 | 20 | Errors a parent can handle | step 20 makes `return Set.Member` compile in a function or block typed `!T`, and `match` on an open error union against set members. IF 5.1's sentence "Mlx cannot inspect an error union without propagating it" is true of the open union only, and only until then; V5 is narrowed (2.5) | probes `owner4/`: `open3`, `open4`, `open6` refused today; `catch4`, `catch6` (typed unions) exit 13 | IF 0, IF 5.1, LANG V5 |
-| 21 | Step names | **K0b**, **M0** new; S1 is **S1a** and **S1b**; L6 is **L6a** and **L6b** (+ S2b); K4 is **K4a** (calls 94, 95, 97 without classes) and **K4b**; K5 is **K5a** (frames by domain) and **K5b**; L12's first item is **L12a** (step 27); K2b moves before S4, and **the user clock is S4's**, in `std/src/thread/clock.mlx` (`std.time` is a closure module and takes no `@cycles`); the `unsafe` around the closure's 69 globals moves from S1 to L6b and L7 | 4.7 | IF 10, RT 7.1, LANG 8 |
+| 21 | Step names | **K0b**, **M0** new; S1 is **S1a** and **S1b**; L6 is **L6a** and **L6b** (+ S2b); K4 is **K4a** (calls 94, 95, 97 without classes) and **K4b**; K5 is **K5a** (frames by domain) and **K5b**; L12's first item is **L12a** (step 28); K2b moves before S4, and **the user clock is S4's**, in `std/src/thread/clock.mlx` (`std.time` is a closure module and takes no `@cycles`); the `unsafe` around the closure's 69 globals moves from S1 to L6b and L7 | 4.7 | IF 10, RT 7.1, LANG 8 |
 | 22 | The thread table's reserve | "128 slots kept for user 0" is dropped; in its place: a process takes at most half the table, and as many slots as the process table has entries are kept for first threads | decision 5.2 | IF 8, RT 1.1 |
 | 23 | The three checks | (I) has the modes (Ic) and (Is) and a list without WebKit's C++; (P) is by pass kind and by cause, at `-smp 1` and `4`, against committed numbers; (S) counts on brixOS under `-icount` and on the host for the small workload only (4.0) | each was defined in a way that could not see what it was used for | IF 9.9, RT 7.2, RT 8.1 |
 | 24 | K2c | brings the ready queue (one FIFO); K4b splits it by class | with every slot parked, a `scan` over the briefs still visited them all at each switch | RT 1.6 |
+| 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least the ask (the 8 is the fill word); so 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size, and a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size, and its handler's values leave a thread's arena | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only, and a task cannot have an arena of its own, since r14 names the thread's block and r15 its thread-local area | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
+| 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit`, `thread_alert`, waits with the flag `owner` or `alertable` and calls with `shared` stay under the big lock; `thread_exit` for good, which replaces RT 1.6 on that point: it frees a slot and changes the space, and a pool retires a worker only after a second parked. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
 
 Everything else stands as SMART-INTERFACE.md states it.
 
@@ -766,7 +798,7 @@ build them, on HEAD, before anything they measure changes.
 
 **QEMU set**: `tools/check_brix_threads.sh` (new in step 7, built like
 `tools/check_brix_smp.sh`) boots at `-smp 1`, `4`, `16` and `64`
-(`-accel tcg,thread=multi`, longer timeouts at 64) and from step 30 on
+(`-accel tcg,thread=multi`, longer timeouts at 64) and from step 31 on
 a two-node NUMA machine; tests check results and counts, never times.
 **Host**: the same std fixtures built for Linux run on the build
 machine; step 26's speedup is measured there, where wall time is real.
@@ -790,7 +822,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 5 | K2a | kernel groundwork that needs no second thread | K1 | large | yes |
 | 6 | S1a | std made safe under threads, with no thread API: the wait seam, the closure's locks, the heap's large path, its globals | M0 | medium | yes |
 | 7 | K2 | one space on several processors; calls 86-92; word waits | K2a | large | yes, with H5's rule (3.6 #11) |
-| 8 | S1b | untyped `std.sync`, `std.thread`: raw threads, an arena per thread; the profiler samples every thread | C0, S1a, K2 (for brixOS) | large | yes, with H2's rule (3.6 #5) |
+| 8 | S1b | untyped `std.sync`, `std.thread`: raw threads, an arena per thread of the size it asks for (`Options.arenaSize`); the profiler samples every thread | C0, S1a, K2 (for brixOS) | large | yes, with H2's rule (3.6 #5) and 3.6 #25 |
 | 9 | L2 | `threadlocal` | C0 | medium | yes |
 | 10 | X0 | C and C++ threads: mlxlibc's pthreads on the native calls | K2, S1a | medium | yes |
 | 11 | K4a | thread control: affinity, names, times, the thread list (calls 94, 95, 97) | K2 | medium | yes |
@@ -811,25 +843,27 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
-| 27 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
-| 28 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
+| 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
+| 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
+| 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
-| 29 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
-| 30 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c | large | yes |
-| 31 | S4 | priorities, energy, domain-aware stealing, the budget, the user clock, `task.pipeline` | S3, K4b, K2b | large | yes |
-| 32 | K5a | frames by memory domain: NUMA-local memory | K4b | medium | yes (decision 5.10) |
+| 30 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
+| 31 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c, K5b | large | yes |
+| 32 | S4 | priorities, energy, domain-aware stealing, the budget, the user clock, `task.pipeline` | S3, K4b, K2b | large | yes |
+| 33 | K5a | frames by memory domain: NUMA-local memory | K4b | medium | yes (decision 5.10) |
 | **E** | | **Linux compatibility** | | | |
-| 33 | X1 | the kernel's Linux layer as an adapter: clone, futex, tids, signals | K3, K4b | large | yes |
+| 34 | X1 | the kernel's Linux layer as an adapter: clone, futex, tids, signals | K3, K4b | large | yes |
 
 **Later**, each independent of the others; none is needed by a
 numbered step:
 
 | Step | What | Needs | Size | May start after |
 |---|---|---|---|---|
-| L11 | aarch64: an arena per thread (x28, x27), std threads there; tested by the L2, L6 and L8 runtime fixtures under `tools/aarch64_linux_emulator.py` | C0, L2, S1b | large | step 9; decision 5.13 |
-| L12b | the other relaxations, one at a time: V5 (moves out of payloads), V2 (handles in arrays), V1, V13, V3 | L12a | medium each | step 27 |
-| O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 30 |
-| K5b | wake lists on the objects, the word calls off the big lock, PCID, one IPI for a wide flush | K4b | large | step 30 |
+| L11 | aarch64: an arena per thread (x28, x27) of `Options.arenaSize`, std threads there; tested by the L2, L6 and L8 runtime fixtures under `tools/aarch64_linux_emulator.py` | C0, L2, S1b | large | step 9; decision 5.13 |
+| L12b | the other relaxations, one at a time: V5 (moves out of payloads), V2 (handles in arrays), V1, V13, V3 | L12a | medium each | step 28 |
+| L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
+| O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
+| K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
 | K6 | the descriptor table in frames (more than 64 handles) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
 
@@ -837,7 +871,8 @@ numbered step:
 that do not wait for each other: the kernel (4, 5, 7, 11 to 13), std
 (6 beside 4 and 5; 8 once 3 and 7 are in), the compiler (3, 9, and 14
 to 17: L0 needs only the tools). K3 beside L0 to L4. K2c and K2d block
-nothing before pools are measured at many processors.
+nothing before pools are measured at many processors. After step 26,
+K5b (27), L12a (28) and O1 (29) do not wait for each other.
 
 **What exists after which step.**
 
@@ -851,9 +886,10 @@ nothing before pools are measured at many processors.
 | 22 | Safe Threads | the guarantee of section 2 for Safe Threads (R5 is an error for them from this step) |
 | 25 | R5 strict for tasks, the deadlock rules; Nebula's loops written | every rule in force, tasks still serial |
 | 26 | Smart Tasks in parallel, spread by load. **Passes only if** Nebula's 4096 x 4096 blur on the Linux host is at least 3 times the serial run with 4 workers and at most 5% slower with one (decision 5.14) | the same guarantee, concurrent |
-| 28 | **the first version**: tasks may read their parent's owned data; the Thread Inspector | the same |
-| 32 | priorities, energy, topology, the pools' budget, NUMA-local memory | the same |
-| 33 | foreign Linux binaries with threads | nothing (adapters) |
+| 27 | waits and wakes on words, yields and the switches they make off the one kernel lock; a wait on a pipe, a socket or a channel made ready by its object; with PCID a flush keeps other spaces' translations and drops a range, and a wide one is one interrupt | the same |
+| 29 | **the first version**: tasks may read their parent's owned data; the Thread Inspector | the same |
+| 33 | priorities, energy, topology, the pools' budget, NUMA-local memory | the same |
+| 34 | foreign Linux binaries with threads | nothing (adapters) |
 
 Nothing safe runs concurrently before the rule that forbids its races:
 Safe Threads exist from step 22 under strict R5, and the pool waits for
@@ -1000,9 +1036,9 @@ and nothing about passes or the lock.
   and a call is never removed as redundant; on aarch64 MLX-E9001 until
   L11); `@pause()` (x86 `pause`, aarch64 `yield`); `@cycles()` (rdtsc;
   aarch64 `mrs cntvct_el0`); the probe that touches every page of a
-  frame above 32 KiB on entry, top down, in programs in which a
-  function that survives unreachable-function removal contains an
-  `@arenaSwitch`; the option `mlx4 --report=frames [NAME...]` (mlx4 has
+  frame above 32 KiB on entry, top down, in programs in which an
+  `@arenaSwitch` is left once unreachable code is removed (functions
+  never called, code after a return); the option `mlx4 --report=frames [NAME...]` (mlx4 has
   no `--report` option today). No rule, no check.
 - **Files** (`compiler/selfhost/`; the first seven are where
   `@spawnThread` and `@threadPointer` are handled today):
@@ -1029,10 +1065,318 @@ and nothing about passes or the lock.
   stack's last page; the mapping below is unchanged). On Linux a clone
   child has no alternate signal stack (`std/src/crash_os.mlx` sets one
   for the installing thread only), so the fixture installs its own.
-  Report: `--report=frames` on Nebula lists 30 functions above 32 KiB.
+  Report: `--report=frames` on Nebula lists the functions above 32 KiB
+  (15 as built, the largest 119,200 bytes; the 30 first counted were an
+  older compiler's binary).
   The Android packages build (4.0's base set from here on).
 - **A single-threaded program sees** nothing: (Ic).
 - Medium (two backends, the option).
+- **As built.**
+  - **Opcodes.** `arena_read`, `arena_switch`, `pause` and `cycles` are
+    the LIR opcodes (`ir/lir.mlx`). x86_64 (`codegen/memory.mlx`) reads
+    and sets r14 and r15; `pause` is `F3 90`; `rdtsc` is followed by
+    `shl rdx, 32; or rax, rdx`. On aarch64, `@arena` calls
+    `__mlx_arena_alloc` with 0, so the arena is mapped on first use,
+    then reads `__mlx_arena_base`, and the end is the base plus
+    1,073,741,832 (`codegen/runtime.mlx`). `@pause` is `yield` and
+    `@cycles` is `mrs xN, cntvct_el0` (`encoder.mlx`).
+    `encoder_check.mlx` has three cases more, and
+    `tools/check_aarch64_encoder.py` gives 139 of 139. `@arenaSwitch`
+    for aarch64 is MLX-E9001 at the builtin: "@arenaSwitch has no
+    lowering on aarch64: every thread there allocates from the one
+    global arena" (`driver/pipeline.mlx`; documented in
+    `docs/reference/diagnostics-selfhost.md`).
+  - **Where they sit.** The new `Kind`s come after every other one.
+    `arena_switch` and `pause` are opcodes 58 and 59, after
+    `clone_thread`. The readers of the processor's state
+    (`thread_pointer`, `frame_address`, `arena_read`, `cycles`) come
+    after mlx-cc's four, at 65 to 68. The reason is the bit masks. A
+    chain `x == A || x == B ...` of three or more constants below 128
+    is one bit mask (`lower.mlx`, `lowerMembership`), and it needs a
+    second mask once one constant is 64 or more. The chains that run
+    for every instruction and name `arena_switch` or `pause` keep one
+    mask: `optimize.mlx`'s `isBarrier`, `operands.mlx`'s
+    `isBinaryValue` and the x86_64 state's `takesSlot`. The readers are
+    named only by `escape.mlx`'s two chains, whose answers are kept per
+    opcode: by `escape.mlx`, and now by `registers.mlx`'s `scoreSlots`
+    too (see (S) below). Each backend emits the four in
+    `emitArenaPauseCycles` (`codegen/memory.mlx`). It is the last
+    dispatcher `Emitter.emitInstruction` asks, so no other instruction
+    pays for its match. In `lowerBuiltin`, the three without arguments
+    are tried only for a builtin call without arguments, and
+    `@arenaSwitch` is tried last.
+  - **Barrier properties.** Each was taken out of a compiler built for
+    the purpose, and the fixtures were built with it at -O2 on Linux:
+    - *Never inlined*: `inline.mlx`'s `expressionCost` answers
+      `ast.NONE` (no cost it can count) for a call of the builtin, so a
+      body that contains one is never a candidate. A builtin name is
+      looked up only when it has the 11 letters of `arenaSwitch`, in the
+      source of the module `inspect` is asking about. That module is
+      kept in two module variables for the walk, so no node's call
+      carries another argument. Without the test no fixture's result
+      changes (an earlier draft of this entry said `arena_switch_runtime`
+      exits 16; the export guard, `Loader.parsedArenaSwitch`, keeps
+      exports out since the first round, and a function that is not an
+      export does the same switch inlined or not). What shows it is
+      `mlx4 -O3 --report=frames enter main
+      tests/threads/arena_switch_inline.mlx`: `enter` is named, a
+      function of its own, and inlined without the test (second round,
+      below).
+    - *Never removed*: `arena_switch` is not in `isPure`. Without that,
+      it exits 3: the switch is dropped as unused, and `@arena()` reads
+      the first arena.
+    - *No load forwarded across it*: `isBarrier`. No program was found
+      whose result is wrong without it. Every arena allocation between
+      two loads stores to the new cell, and that store already ends
+      `forwardLoads`' epoch. A const aggregate whose address is kept is
+      moved into the frame. The metric "local loads forwarded" of
+      `arena_switch_runtime` is 9 without the barrier and 8 with it. So
+      the barrier is kept for what the optimizer cannot see (an
+      allocation without a store, which a later pass could make) and is
+      not shown by a wrong result.
+    - In `escape`, its arguments escape (`KIND_UNKNOWN`), and `arena_read`,
+      `pause` and `cycles` are inert.
+  - **Frame probe.**
+    - *Which programs*: the gate is `Lir.switchesArenas`. The lowering
+      sets it when it makes an `arena_switch`. Once every pass that
+      drops instructions has run (`function_dce.run`, and
+      `eliminatePostTerminator`, which makes code after a return dead),
+      `optimize.mlx` keeps it only if a function that survived still
+      holds a live one (`function_dce.switchesArenas`), so only such a
+      program's functions are scanned. mlx4 always runs the
+      whole-program passes; mlx-cc's `runLocal` never sets the gate,
+      and C has no `@arenaSwitch`. No program of the repository
+      switches arenas today, only the fixtures: `stack_hole_runtime`
+      has one probed frame, `wide` (163,792 bytes), and
+      `arena_switch_runtime` has none above 32 KiB.
+    - *Which frames*: those above `FRAME_PROBE_LIMIT`, 32,768 bytes, so
+      eight whole pages at least.
+    - *Order*: top down, in the prologue after `push rbp; mov rbp, rsp`
+      and before the callee-saved registers are stored. The code is
+      `mov r11, rsp; sub r11, pages * 4096`, then
+      `sub rsp, 4096; or qword [rsp], 0; cmp rsp, r11; jne` for each
+      whole page, then `sub rsp, rest; or qword [rsp], 0`. r11 carries
+      no argument on entry. rsp is never more than a page below memory
+      already touched.
+    - *Cost*: 4 instructions a page, plus 2 and 2 for the rest, and 32
+      bytes of code more than the plain `sub` per probed function.
+      `wide` runs 160 instructions and 40 touches a call.
+    - *Without the probe*, `stack_hole_runtime` exits 11: the call
+      `wide` makes first runs at the frame's bottom, 96 KiB past the
+      hole, inside the pattern.
+    - `stack_hole_runtime` handles its fault in an `export fn`, on an
+      alternate stack it installs per thread. It records `si_addr` and
+      ends the thread; std.crash's report is not used, because it sets
+      the alternate stack for the installing thread only.
+  - **`--report=frames [NAME...]`.** The names come right after the
+    option. Each frame is printed as its size and `path:line:name`,
+    from `object/symbol_table.functionName`, and `probed on entry` after
+    it when its prologue probes it (a plugin export's frame counts its
+    stack arena, and is marked when the arena is probed). The last line
+    gives the count and how many of them are probed, or that none can
+    be (no `@arenaSwitch` left). Without `-o` nothing is written. For
+    another target, or another `--report=`, the compiler exits 2 and
+    says why.
+    - On Nebula it lists **15** functions above 32 KiB, not 30. The
+      largest is 119,200 bytes (`std/src/flate/inflate.mlx:684:run`),
+      and two are above 64 KiB. The run takes 3.6 s, and
+      `--target=x86_64-brixos` gives the same 15. A Nebula built by the
+      base compiler agrees: objdump finds 15 `sub $imm, %rsp` above
+      32,768.
+    - The 30 (four above 64 KiB, the largest 148,816) are those of the
+      `mlx-out/bin/nebula` of 25 November, built by an older compiler:
+      objdump on that file gives 30 as well.
+    - At -O0 and -O1 the count is 14, at -O3 it is 23. mlx4 itself has
+      10, the largest 94,272 (`sema/declarations.mlx:expressionWithReturn`).
+  - **Bootstrapping.**
+    - The closure uses none of the new builtins: the base compiler
+      builds it (`tools/check_bootstrap.sh`). Planting `@pause()` in
+      `main.mlx`'s `main` in a copy makes the same check fail at step 1
+      with "MLX-E3001: unknown builtin `pause`".
+    - mlx0's parse of the closure fails with the same 101 errors at
+      f1f49e04d and here (fields without commas in
+      `std/bootstrap/os/brix.mlx`, and `std/src/diagnostics.mlx:397`).
+      It is left as found.
+    - `tools/ensure_compiler.sh` has the probe `switches_arenas`. With
+      the base compiler installed it rebuilt in three stages, and it
+      named the missing feature.
+  - **(Ic)**, the base compiler against this one, over the whole list:
+    704 items the same, 0 differ (53 refused by both).
+  - **(S)**, `tools/check_single_thread_speed.sh`, both halves, run with
+    a short TMPDIR because the QEMU socket path needs one:
+    - The host's operations are all the same as recorded.
+    - On brixOS, `single-speed` is 339,360,229 user cycles, the same.
+      `nebula-script` is 3,731,580,902, against the recorded
+      3,731,580,522.
+    - `mlx4-build` is 4,773,971,380, against the recorded
+      4,839,387,081: 1.35% fewer.
+    - The step's first build ran `mlx4-build` in 4,900,421,642, 1.26%
+      more, and the bound is 0.2%. The base f1f49e04d runs it in
+      4,846,221,034.
+    - Measured by putting groups of the changed files back to the
+      base:
+      - the new opcode enum alone cost 3,130,037 cycles (the new
+        `lir.mlx` field alone cost 24);
+      - `registers.mlx`'s `scoreSlots` asked `escape.opcodeShares` for
+        every instruction, without keeping the answer, and that chain
+        names `thread_pointer` and `frame_address`;
+      - with that answer kept, the backends cost 4.67M cycles more:
+        `Emitter.generateBinary` hands every instruction to
+        `emitInstruction`, dead ones too, and a dead instruction went
+        through every dispatcher, the new last one included.
+    - Now `scoreSlots` keeps its answers per opcode, and
+      `emitInstruction` returns at once for a dead instruction (the
+      kinds, the opcodes and the tests as above). The base with only
+      those two changes runs `mlx4-build` in 4,773,568,886. So the
+      builtins, the probe and the report cost 402,494 cycles (0.008%),
+      and this compiler is 72,249,654 cycles (1.49%) faster than the
+      base.
+    - The recorded figure was not recorded again here. On the branch
+      of steps 3, 4 and 6 it was, with this compiler's sources in the
+      fixed input (the entry after step 6).
+  - **Tests.** `./mlx build android` builds both packages.
+    `tests/run_threads.sh` runs the five fixtures: the runtime ones at
+    -O0 and -O2, the aarch64 one in the emulator, and the refused one.
+    It also runs the report. Test 153's list of builtins is the whole
+    of `Kind` now (it lacked `ceil`, `floor`, `sqrt` and `trunc`, and
+    failed with the base compiler). The four new names are last, as
+    in `Kind`.
+  - **Checks.**
+    - `tests/run_std_modules.sh`: all 139 pass.
+    - `tests/run_*.sh` with this compiler: all pass but
+      `run_wayland`, whose 3 failures are the same with the base
+      compiler.
+    - `tools/check_brix_all.sh`: every check that passed at the
+      recorded commit passes (35 pass, 0 fail, 0 skipped), (P)
+      (`check_brix_passes`) among them, each on its first run.
+    - `tools/check_script_pipes.sh` on `tests/run_threads.sh` and
+      `tools/ensure_compiler.sh`: PASS.
+    - `mlx-codemap`: `layers` 0 imports against the rules; `cycles` 39,
+      none through a file this step touches. `unresolved` on the
+      touched files names three things, each also at the base or not
+      code: `options.mlx`'s `brixos`, `declarations.mlx`'s `typeId`,
+      and the ordering `acquire` in the fixture's `@atomicLoad`.
+  - **The review's first round, settled** (on `threads/a346`; each
+    reproduced first, against the compiler of 274bf6c9d):
+    - *An export inlined.* At -O2 and -O3 the AST inliner put an export
+      into its caller when the export's return expression called a
+      function that switches arenas (`expressionCost` sees only the
+      export's own body), so the caller lost the export's r14 and r15
+      restore: the probe exited 2. Now the parser notes a call of
+      `@arenaSwitch` in any module it reads (`Parser.arenaSwitch`, by
+      the builtin's name), and `inspect` inlines no export in a program
+      that has one (`Loader.parsedArenaSwitch`).
+      `arena_switch_export_runtime` (two exports, one switching through
+      a function it calls, one through its return expression) exits 13
+      at -O0, -O2 and -O3; with 274bf6c9d's compiler it exits 2 at -O2
+      and -O3.
+    - *A plugin's arena.* A `--plugin` export maps its arena on entry
+      and unmapped `r14` on the way out, the arena it had switched to,
+      so the one it mapped stayed (python3 called the fixture's export
+      and died, 139). In a program that switches arenas, an export of a
+      plugin without `--stack-arena` keeps the mapping's base in its
+      frame (32 bytes more of frame) and unmaps that
+      (`Labels.keepsPluginArena`); others are as before.
+      `plugin_arena_switch` loaded by python3's ctypes, 2,000 calls: the
+      address space grows by fewer than 64 pages.
+    - *A stack arena unprobed.* `--stack-arena` took 64 KiB off the stack
+      with one `sub` in a program that switches arenas. Now that frame
+      is probed like any frame above `FRAME_PROBE_LIMIT` (16 pages;
+      "frames probed on entry: 1"), and `--report=frames` counts the
+      arena in the export's frame (66,192 bytes for the fixture's).
+    - *E9001 for code that does not survive.* The aarch64 refusal was
+      made in the lowering, for an `@arenaSwitch` in a function never
+      called or under `if NEVER`. Now it is made after `function_dce`,
+      from `Lir.switchesArenas`, at the first switch that survived
+      (its module, line and the builtin's name: `lower.arenaSwitchSite`).
+      `arena_switch_aarch64_dead` builds for aarch64-linux and exits 13
+      in the emulator; `arena_switch_aarch64` is refused as before.
+    - *The probe of ensure_compiler.* `switches_arenas` said yes for a
+      compiler without the frame probe or the report. Now it builds and
+      runs `arena_switch_runtime`, `cycles_pause_runtime`,
+      `stack_hole_runtime` and `arena_switch_export_runtime` (each must
+      exit 13), builds `arena_switch_aarch64_dead` for aarch64 and needs
+      the E9001 refusal of `arena_switch_aarch64`: no for 274bf6c9d's
+      compiler and for f1f49e04d's, yes for this one.
+    - *Small.* An unknown `--report=` printed an "unresolved backend
+      symbol" line besides its error: gone. `@arenaSwitch` took signed
+      and narrow integers: its arguments are `usize` (or `u64`) or
+      integer literals now ("@arenaSwitch takes the arena's base and its
+      end as addresses: usize").
+    - *`@cycles`' join unseen.* No check saw `shl rdx, 31`.
+      `tests/run_threads.sh` now finds the bytes `0f 31 48 c1 e2 20 48 09
+      d0` in `cycles_pause_runtime`'s program; the fixture's comment
+      says its run sees a wrong join only when the low word carries.
+      With the reviewer's plant (`shl rdx, 31` in `emitCycles`, a
+      compiler built with it) the fixture still exits 13 at -O2, and
+      `run_threads.sh` fails on that line alone (20 pass, 1 fails).
+  - **The review's second round, settled** (each reproduced first,
+    against the compiler of 60496418b):
+    - *A dead switch kept the gate.* `Lir.switchesArenas` was worked out
+      right after `function_dce`, before `eliminatePostTerminator` made
+      a switch after a return dead. `return 13` followed by an
+      `@arenaSwitch` gave "probed on entry" in the report and, for
+      aarch64, MLX-E9001 at `main.mlx:1:1` (no live switch to name);
+      the same in an imported module named the importer's 1:1. Now it
+      is worked out after the last pass that drops instructions, and
+      E9001 is said only when `firstArenaSwitch` finds a live one.
+      `arena_switch_aarch64_dead` has a called function with its switch
+      after its return: it builds for aarch64-linux (exits 13 in the
+      emulator), and its report says "not probed: no @arenaSwitch is
+      left". With the old order (a compiler built with it) the report
+      line fails.
+    - *"Never inlined" unseen.* See *Never inlined* above:
+      `arena_switch_inline.mlx` (a non-export `enter` whose body is one
+      `return @arenaSwitch(...)`) runs at -O0, -O2 and -O3, and the -O3
+      report names `enter`; a compiler without `expressionCost`'s test
+      inlines it and `run_threads.sh` fails on that line alone.
+    - *The probe of ensure_compiler, again.* `switches_arenas` carried
+      one fixture's status to the next (`status` set once), so a
+      fixture exiting 0 after one exiting 13 passed: a compiler whose
+      `cycles_pause_runtime` exits 0 was taken (shown with a wrapper
+      compiler). Each run is judged on its own now, and the probe also
+      needs `pause` (f3 90), the probe's loop and aarch64's `yield` in
+      the programs' bytes, the report's marks, `enter` not inlined, a
+      plugin's stack arena probed, the dead fixture unprobed, and the
+      refusals of `arena_switch_refused.mlx`. Eleven compilers built from
+      this branch's sources with one fault each (no `pause`, no
+      `yield`, no frame probe, a probe step of 16 KiB, no stack-arena
+      probe, no report mark, exports inlined, `enter` inlined, the dead
+      gate, the switch removable, `-1` taken) are each refused by the
+      probe, and each
+      fails `run_threads.sh` on its own lines. Not in the probe: the
+      barrier's forwarding (no program shows it) and the plugin's
+      unmapping (python3, in `run_threads.sh`).
+    - *`-1` as an address.* `@arenaSwitch(-1, end)` compiled (the
+      literal check took any integer literal). Now a literal argument
+      must fit a usize, as in `const x: usize = -1` (MLX-E4001, "`-1`
+      does not fit in `usize`"). `0 - 1` as an argument is not refused,
+      as it is not as any function's usize argument (`f(0 - 1)`
+      compiles with the base compiler too): that is the language's
+      rule for call arguments, not this step's.
+    - *The report and a stack arena at the limit.* A plugin export whose
+      frame and `--stack-arena` were each at most 32 KiB but above it
+      together (`--stack-arena=32768`, frame 33,424 bytes) was entered
+      with one `sub`, while the report said "probed on entry". Now the
+      arena is probed when the frame and the arena together are above
+      the limit and the frame is not probed already, each line of the
+      report says whether that frame is, and the last line counts them
+      ("1 of them probed on entry"). `run_threads.sh` builds the
+      fixture with `--stack-arena` and `--stack-arena=32768`.
+    - *Arity.* `@arenaSwitch(base)` said only "expression type could not
+      be resolved". Now each builtin with a wrong number of arguments
+      says "@arenaSwitch takes 2 arguments, not 1" (or "at least N",
+      "A to B"). `comptime @cycles()` compiles as `comptime` of any
+      run-time call does with the base compiler (`comptime f()`,
+      `comptime @threadPointer()`): the language's rule, not this
+      step's.
+    - *Bytes.* `run_threads.sh` now finds `pause` (f3 90) in
+      `cycles_pause_runtime`'s program, `yield` (d503203f) in the
+      aarch64 one, and the probe's loop in `stack_hole_runtime`'s, each
+      at a byte's start.
+    - *The export guard is parser-wide* (any module that names the
+      builtin, used or not): left to step 8, whose std modules are the
+      first to switch arenas (step 8's open points).
 
 #### Step 4. K1: the thread record, one thread per process
 
@@ -1080,8 +1424,12 @@ the process table. **The bounds** (decision 5.2): 256 threads and 15
 more a further processor; a process at most max(256, 2 x processors +
 64) and never more than half the table; and as many slots as the
 process table has entries are kept for the first thread of a process,
-so that a full thread table never stops `process_spawn`. A new thread
-takes the lowest free slot; the scheduler keeps `top`.
+so that a full thread table never stops `process_spawn`. A process's
+first thread takes its process's slot when that is free, else the
+lowest free slot; any other thread takes the lowest free slot (the
+review's first round); the scheduler keeps `top`. A brief marks a
+process's first thread (`Brief.FIRST`), so a thread let go gives back
+what it counted (second round).
 
 - **Order of the edits** (the kernel builds and boots after each; (P)
   after each):
@@ -1120,7 +1468,11 @@ takes the lowest free slot; the scheduler keeps `top`.
   `scheduler.mlx`, `trap.mlx`, `events.mlx`, `main.mlx`, `shell.mlx`,
   `counters.mlx`, `native/calls.mlx`, `native/objects.mlx`,
   `native/processes.mlx`, `native/system.mlx`, `linux/system.mlx`,
-  `linux/signals.mlx`, `linux/threads.mlx` (new); 15 files.
+  `linux/signals.mlx`, `linux/threads.mlx` (new); 15 files. As built:
+  13 files (`smp.mlx` for a comment); `main.mlx`, `shell.mlx` and
+  `native/system.mlx` are not edited, their code changes only through
+  the fields that moved (`filecalls.mlx`'s `open` reads its field at
+  0xaf0 where it read 0x1000).
 - **Tests.** The checks of `tools/brix_checks.expected` unchanged,
   among them `check_brix.sh` (one processor), `check_brix_smp.sh` (4),
   `check_brix_smp_many.sh` (8, 16, 65 and more); (P) against step 1's
@@ -1128,7 +1480,214 @@ takes the lowest free slot; the scheduler keeps `top`.
   not above the recorded median and 1% (they should fall: a brief is 16
   bytes where a pass touched a whole `Process`).
 - **A single-threaded program sees** nothing: one more index in
-  `running()`; (P).
+  `running()`; (P). As built: 48 instructions more a system call at
+  `-smp 1` (4,089 to 4,137 in (P), +1.2%) and 45 more a fault, 461 fewer
+  a call at `-smp 4`; the user cycles of `floats` as before (below).
+  After the review's first round 31 more a call (4,120, under step 1's
+  bound) and 15 more a fault, on the branch of steps 3, 4 and 6 (the
+  settle, below). And a machine whose memory bounds its processors runs
+  fewer: `eachProcessor()` budgets 15 thread records, briefs and Linux
+  views beside two process records a further processor, so 128
+  processors listed on 144 MiB run 54, not 57 ("smp: memory for 53 more
+  processors only"; `check_brix_smp_many.sh` prints it). Whether a
+  further processor should be budgeted all 15 slots before step 7 uses
+  them is left to step 7.
+- **As built** (branch `threads/k1`, a commit an edit: 2fee81be9,
+  3cf07dd9f, 8f71bcc00, 6df51bc04, 3d19120c9), as above, with these
+  settled on the way:
+  - `upcallThread` is the process's `Events.upcallThread`, beside the
+    upcall's own state, not a field of `Process`; `mainThread`,
+    `eventThread` and it are thread slots (`u32`, `Threads.NONE` for
+    none: a zombie). A zombie holds its process slot and no thread.
+  - The frames hold the process records, the thread records, the briefs
+    and the Linux views (`linux/threads.mlx`: `LinuxThread`, 48 bytes a
+    slot), each from a cache line; `eachProcessor()` counts 15 thread
+    records, briefs and views beside two process records.
+  - **The bounds** are `Threads.slotsFor`, `perProcessFor` and `kept`
+    (the process table's entries: 16 and 2 a further processor). A kernel
+    with one thread a process cannot reach them, so a **host model**
+    shows them: `tests/threads/thread_table.mlx` builds `thread.mlx` for
+    the host and checks the slots at ten counts of processors from 1 to
+    257 (4,095 at most: an id's slot field), a process's bound (max(256,
+    2 x processors + 64), half the table at most: 128, 150, 576 at 1, 4,
+    256 processors),
+    the reserve for first threads with the rest full, the lowest free
+    slot and `top`, and the ids ((slot + 1) | generation << 12, never 0,
+    a repeat in a slot only after 262,144 starts); five planted faults
+    each fail it (a reserve of one slot less, no cap at half the table,
+    `top` not coming down, a generation that does not move on, a search
+    that does not start at the lowest slot). `tools/check_brix_passes.sh`
+    runs it first (the review's second round).
+  - From edit 2 `current` holds the thread slot; from edit 3 trap.mlx's
+    two lookups of an entry take the process and the thread in one call
+    (`runningPair`). From edit 4 `scan` goes round the thread slots from
+    the processor's current one and answers a thread slot, which
+    `switchTo` enters (an order the process slots did not always have:
+    `check_brix_session` sees it, the entry after step 6); the five
+    passes go over `briefs[0 .. top)` and open a thread's process,
+    record and Linux view (`Scheduler.views`) only for the thread of
+    their round. `tools/check_brix_passes.sh`'s
+    code-graph rule holds that now (each pass reads the briefs at one
+    place, as `const b = &self.*.threads.briefs[k]`, and the process
+    table, the records and the views only as `processes[b.*.process]`,
+    `records[k]` and `views[k]`; the lookups read the process table at
+    one place and not the rest; outside `scheduler.mlx` only
+    `native/processes.mlx` reads the process table and only `thread.mlx`
+    the briefs and records).
+  - Edit 5: a signal sent to a process waits in its `eventThread`'s
+    view; a zombie has none and the signal is dropped, where it was set
+    before in a pending set nothing read again. `Signals` keeps the
+    actions, the senders and a fault's signal and address.
+  - (P), step 1's record (d20f05e10) and the step's (3d19120c9):
+
+    | | step 1 | step 4 |
+    |---|---|---|
+    | `-smp 1` scan_entries | 17.18 | 9.27 |
+    | `-smp 1` deadline_entries, tell_entries | 16.00, 16.00 | 4.61, 3.93 |
+    | `-smp 4` runnable_entries, quiet_entries | 37.18, 37.21 | 20.63, 20.66 |
+    | `-smp 1` call_cycles, fault_cycles | 4,089, 9,185 | 4,137, 9,230 |
+    | `-smp 1` interrupt_cycles, idle_cycles | 11,036, 6,370 | 10,674, 5,455 |
+    | `-smp 4` call_cycles, fault_cycles | 12,749, 15,214 | 12,288, 14,544 |
+    | `-smp 1` user_cycles of `floats` | 950,274,668 | 950,274,542 |
+
+    The entries fell where the passes read the briefs up to `top` (edit
+    4). The `-smp 1` call moved by edit: +18 (edit 2: the thread slot's
+    index in `running()`), +22 (edit 3: the thread handed through the
+    way out), -1, +9 (edit 5: the view's lookup on the way out of a
+    process whose events are the Linux layer's, less two calls saved
+    there); each commit says its moves. The user cycles moved by 126 at
+    edit 4, within (P)'s bound: the programs between the two `sysinfo`
+    runs see the kernel's timing. On the branch of steps 3, 4 and 6 the
+    `-smp 1` call is 4,144 and `floats` 950,273,622: step 6's larger
+    std, which the kernel copies inside the call that starts a program
+    (the entry after step 6).
+  - **The review's first round, settled** (on `threads/a346`):
+    - *The round's order.* One thread a process ran in another order
+      than the process slots gave before threads, for two reasons, both
+      shown by the reviewer's probe: a zombie holds its process slot and
+      no thread, so a new process's first thread took a lower thread
+      slot than its process's; and when the top came down below a
+      processor's current slot, `(from + step) % top` began the round
+      at an arbitrary slot. This is what failed `check_brix_session`
+      (on 274bf6c9d's tree it passed 2 of 5 and 0 of 4 runs alone in
+      the review's two tallies, 2 of 8 in the merged entry's). Now a
+      first thread takes its process's slot when it is free
+      (`Threads.take`), and a current slot at or past the top begins
+      the round at slot 0, as a pass over every slot did (`scan`). The
+      reviewer's probe (three children woken at once at `-smp 1`, after
+      two zombies and after the top slot's end) gives BAC and ABC now,
+      as f1f49e04d's kernel does (274bf6c9d's: ACB and BCA).
+      `check_brix_session`: 5 of 5 alone on this tree (load 0.22 to
+      0.35; the kernel then held the process index, not yet the
+      addresses below), and in `check_brix_all.sh` with them (the
+      entry after step 6). 274bf6c9d's
+      tree passed 3 of 3 alone in this round: the failure comes and
+      goes, so the order is what the probe shows. `thread_table.mlx`
+      says the rule (a first thread in its process's slot when free,
+      else the lowest free slot); with 274bf6c9d's `thread.mlx` it fails.
+    - *The switches.* `switchTo` counted a switch when the thread slot
+      changed, so a new process in the slot of the thread the processor
+      ran last was not counted (the reviewer's probe: 1 of 100 at -smp
+      2). A processor keeps the pid of the process it entered last
+      (`enteredPid`), and a switch is a change of it; counters.mlx says
+      so, a new process in the slot of one gone included. The probe
+      (100 short children at `-smp 2`, reaped after the next fork, then
+      before it; two rounds of each): 100, 100, 100, 100 (274bf6c9d's
+      kernel: 1, 0, 1, 0; f1f49e04d's, the reviewer's: 100 and 1, which
+      missed the second kind too).
+    - *The call.* The `-smp 1` system call was 4,144 cycles in (P),
+      above step 1's bound (4,130; step 1's 4,089), and passed only
+      against the record each edit had written again. `running()` took
+      the thread slot and then its brief's process, and each entry's
+      `runningPair` indexed two tables. A processor's entry
+      (`Scheduler.current`, a `Current`) holds the thread slot, the
+      process index and the two records' addresses now (`switchTo` and
+      `makeCurrent` set them; the tables do not move): `running()` and
+      `runningPair` read the entry and index nothing. (P), recorded
+      again, by figure against 274bf6c9d's record:
+      - `-smp 1` call_cycles 4,144 to 4,120 and fault_cycles 9,230 to
+        9,200, `-smp 4` call_cycles 12,311 to 12,281 and fault_cycles
+        14,534 to 14,519: the entry's addresses (with 274bf6c9d's std
+        the new kernel gives 4,117 and 9,199 in phase 0, and so it does
+        with this round's std but 274bf6c9d's host.brixos; with the
+        process index alone 4,139 and 9,221). The 3 more a call of
+        4,120 (in every phase) come with this round's host.brixos, with
+        15 more calls and 7 more faults a run, not traced call by call:
+        its retries make every program larger (the 73 coreutils
+        programs by 174,976 bytes in all, 2.4 KB each, from 840 bytes for
+        `nproc` to 5,344 for `cp`), and a program's
+        start copies its segments inside its system call (`elf.copy`).
+      - `-smp 1` scan_entries 9.24 to 9.76: the round's order (a first
+        thread in its process's slot can sit above free slots, which the
+        passes go over up to `top`; the order alone gave 9.73).
+      - `-smp 1` user_cycles of `floats` 950,273,622 to 950,273,646
+        (+24): this round's std (with 274bf6c9d's host.brixos
+        950,273,632 in phase 0; the retries' first version, which made
+        every call through one helper, 950,274,579).
+      - The others the same or within the five phases' spread
+        (interrupt 10,660 to 10,676, idle 5,455 to 5,456, `-smp 4`
+        tick_takes 0 in every phase).
+      Every bounded figure is within step 1's bounds again (d20f05e10's
+      record, figure by figure): the `-smp 1` call 31 cycles above step
+      1's (+0.8%), the fault 15 (+0.2%), the rest at or below.
+    - *The record's bounds.* That record, as each before it, still
+      wrote every bound as its own median and 1%: the call's 4,162 and
+      the fault's 9,292, above step 1's 4,130 and 9,277 (the call's had
+      gone to 4,171, 4,179 and 4,186 with the edits' and the merge's
+      records), so a later step would have been held against the moved
+      numbers, not step 1's (4.0). `check_brix_passes.sh --record` now
+      keeps an "up" bound where the file it replaces has a lower one,
+      and says so; a raise is the plan's decision, written into the file
+      by hand with it. The file has step 1's two bounds back, the rest
+      as recorded (2f57c30fd). That record (c8e34c1d3, before the rule)
+      raised four bounds against 274bf6c9d's file, and they stay raised:
+      `-smp 1` scan_entries 9.33 to 9.86 (the round's order, 9.24 to
+      9.76 above), interrupt_cycles 10,767 to 10,783 and idle_cycles
+      5,510 to 5,511 (within the five phases' spread), `-smp 4`
+      runnable_entries 20.84 to 20.85; each is within step 1's bound
+      (scan_entries 17.35).
+  - **The review's second round, settled:**
+    - *Two numberings that never differ.* With a first thread in its
+      process's slot, every thread slot was its process's, so a
+      `switchTo` that took `processes[slot]` for the process passed
+      every check (the reviewer's plant). `thread.mlx` has `APART`, a
+      constant false in every kernel that runs (the kernel is byte for
+      byte the one without its line): true, a process's first thread
+      takes the highest free slot. `check_brix_passes.sh` builds such a
+      kernel from a copy of the kernel's sources and runs its workload
+      at phase 0 at `-smp 1` and `-smp 4`, which must give check_brix's
+      statuses. The kernel passes (`-smp 1` in 24 s, `-smp 4` in 54 s,
+      with `--runs 1`); with the reviewer's `switchTo` plant (the
+      process taken as `processes[slot]`) the APART kernel stops at boot
+      ("brixOS: page fault (14) at 0xffff800000208c4c (kernel)", "the
+      kernel stopped (a fault of its own)") and the check fails there:
+      its wait for a line now stops at the kernel's own stop, where it
+      waited out its 1,200 s before.
+    - *A thread let go as a first.* `leaveEnded` released every ended
+      thread as its process's first, so the count of the others never
+      came down for one that was not (step 7's threads): the reviewer's
+      model took 240 of 300 threads started one after the other.
+      `take` marks a first thread in its brief (`Brief.FIRST`) and
+      `release(slot)` reads it; `dropThreads` and `leaveEnded` pass no
+      flag. `thread_table.mlx` takes and lets go 300 such threads (all
+      taken, the count back at 0) and a first thread with another live
+      (the count unchanged); with a `release` that never gives the
+      count back it fails ("240, not 300"). The reviewer's randomized
+      model against a reference: "300 of 300 taken in turn ... others
+      counted 0", exit 13.
+    - *The test no script ran.* `check_brix_passes.sh` builds
+      `thread_table.mlx` for the host first and needs exit 13.
+    - *The rule as written.* The file's head, 3.6 #14, the bounds above,
+      README.md, STATUS.md and RT 4 say the rule as built (a first
+      thread in its process's slot when free, else the lowest free).
+    - *144 MiB and 128 processors:* above ("A single-threaded program
+      sees"), and README.md's figures (54 run).
+    - *The README's sysinfo sample* was f1f49e04d's (18 entries a pass,
+      the process table at two processors): taken again on this kernel
+      with the same workload at `-smp 2` (a script in the scratch
+      directory, after check_brix_smp.sh): scan 47,153 entries in 3,047
+      passes (15.5 a pass), nearestDeadline 14,933 (4.9), anyToTell
+      6,450 in 1,306 (4.9); the two `floats` gave the host's bits.
 - Large.
 
 #### Step 5. K2a: the groundwork that needs no second thread
@@ -1175,8 +1734,326 @@ one thread a process.
   new tool beside `projects/brix/tools/sysinfo`; (P) within step 1's
   bounds, at `-smp 1` and `-smp 4`.
 - **A single-threaded program sees**: a kernel write to a copy-on-write
-  page prepared instead of faulting; `memory_region` answers a whole
-  mapping; one compare a mapping. Nothing else: (P).
+  page prepared instead of faulting (a read's: only the pages it
+  writes); `memory_region` answers a whole mapping; one compare a
+  mapping. Measured call by call (`tools/check_brix_costs.sh`, the least
+  of 64 under `-icount` at `-smp 1`; 00960717d's kernel, then this
+  branch's after review round 1): at one region a one-page map 2,318
+  and 2,384 cycles, its unmap 3,038 and 3,211, its first write (a
+  fault) 6,950 and 6,681, `memory_region` 3,146 and 2,572, a branch
+  340,566 and 341,256, a spawn 110,733 and 109,019, a spawn's run to
+  its end 422,497 and 421,505; at 150 regions the unmap 10,637 and
+  3,426, `memory_region` 9,851 and 2,692, a fault 13,610 and 6,730, a
+  branch 361,334 and 365,536 (its copy of the table); and flat to
+  30,000 regions (map 2,384, unmap 3,756, a fault 6,841,
+  `memory_region` 2,857; a branch 2,883,010), where the base had no
+  room past 254. **Round 2** added what those figures left out (the
+  tool's 78 figures, each kernel under the same tool: 00960717d's,
+  3bcd219ed's before round 1, 7e42be17b's after it, and this one's): a
+  read of 16 bytes from a file into a present page 3,820, 3,656, 3,873
+  and 3,883 cycles (round 1's bound on what a read writes, +217; from a
+  stream 3,869, 3,728, 3,878 and 3,888), of nothing into 256 fresh pages
+  1,259,148, 1,225,846, 66,471 and 8,631, of a file's 16 bytes into 256
+  pages shared copy-on-write with a branch 68,705, 2,272,237 (every page
+  copied), 38,663 and 18,911; a first write to a fresh 16-page map
+  79,474 (the 16 made) and to a page shared copy-on-write 10,516; the
+  unmap's median 5,229 at one region (its least is the last record's,
+  which moves none; the median is held too since round 2); and among
+  the regions, a fixed map into a guard page in the table's middle 3,158
+  (median 4,900) at 150 regions on this kernel and 9,514 (11,306) on the
+  base, its unmap 3,249 (5,672), and at 32,650 regions, every leaf of
+  the directory there, 883,668 (914,922), the kernel held, records
+  moved from leaf to leaf; a map at the end after the middle maps had
+  split the leaves 1,820,678. With the reads' samples before it a
+  fault at 150 regions is 6,840 on round 1's kernel too, and a branch
+  57,709 more at every size from 150 on (the tables the samples' fixed
+  window needs, made once, which a branch walks). The kernel's text
+  0x16b5b2 and 0x16f582 bytes (+16,336; 0x1702b2 after round 2), its
+  data 0x521818 and 0x424f40 (-1,034,456: the 32 objects' frame numbers
+  gone), its file 7,475,672 and 6,465,768 (6,471,952 after round 2), the
+  image `check_brix_costs.sh` builds 1,019,904 bytes smaller (8,855,552
+  and 7,835,648 with round 1's cost tool); the kernel's hold of the boot
+  up to the first program's start about 265,000 cycles less (31,450,894
+  and 31,185,602 by a probe of review round 2, `-icount` at `-smp 1`,
+  not run again; the boot lengths given here before came from a setup
+  no tool of the tree keeps). The rest: (P), which round 1 recorded
+  again (`threads/a59`'s entry): 19 faults more in its workload, where
+  a program writes the pages a read left alone, and a system call 6
+  cycles fewer at `-smp 1`; round 2 recorded it again for its
+  workload's longer objects tool (the same entry), a system call and a
+  fault the same at `-smp 1`.
+- **As built** (branch `threads/k2a`, on 00960717d; 2026-12-04): a
+  commit an item (d193856b0, fa12871af, 78708a67d, 9805e6059,
+  337c6727a, b9f8ffe6b) and the clock's (9cfc207a9), with these settled
+  on the way (decisions 5.1 to 5.3 unanswered: the plan's
+  recommendations taken):
+  1. **The loaded set.** `Space.activate`, the one writer of CR3, takes
+     the set of the space it loads (none for the boot tables) and moves
+     the processor from the set it was in into that one in one call
+     (`processors.Mask.move`, its four words written out); it answers
+     whether the processor is all the set holds. The assertion is
+     `Process.checkLoaded`, called by `Scheduler.switchTo` and by
+     `launch` (`native/processes.mlx`) when `activate` loaded the tables
+     and found other processors in the set: for a process with one
+     thread that is wrong, and the kernel says "brixOS: the loaded set
+     ..." once (console and log), makes the set its one processor and
+     goes on (nothing reads the set before step 7).
+     `check_brix_passes.sh`, `check_brix_smp.sh`,
+     `check_brix_smp_many.sh` and `check_brix_regions.sh` fail on the
+     line. A kernel planted to leave a processor in the set it left
+     failed `check_brix_smp.sh` with it; one planted never to enter a
+     set failed (P). A first form looked at every switch and took 176
+     cycles more an interrupt at one phase.
+  2. **`prepare`'s write flag.** `prepare(address, length, write)`, each
+     page one walk of the tables (`Space.pageEntry`, its four levels
+     written out: through `Space.entry` a level was three calls, and
+     that form came to a system call of 4,139 cycles, above the bound
+     of 4,130). A write to a copy-on-write page copies it first; a page
+     that stays read-only to the program is the call's `bad_address`
+     (the kinds tool reads into a read-only mapping and gets 9, a line
+     of `check_brix.sh`; before, the kernel stopped on a page fault in
+     kernel mode). The kernel entries inside a hold fell from 238 to
+     0, the workload's faults from 19,028 to 19,019, and `floats`' user
+     cycles from 950,267,790 to 950,267,706 (-84, the same in every
+     phase; found in review round 1 by a (P) run at each commit). The
+     causes, measured in review round 2 with kernels that count each
+     kind of fault (the base's and this item's, (P) at `-smp 1`, run
+     again here: the same counts): the 238 were each the kernel's own
+     write to a copy-on-write page of the program inside a call, an
+     entry inside the call's hold and so not among the faults; the 9
+     faults fewer are 17 pages of read buffers that `prepare(..., true)`
+     now copies first, though the kernel writes none of them, of which
+     the program writes 10 later and no longer faults on (the
+     program's copy-on-write faults 16,217 to 16,207), and one fault of
+     another kind more; and the -84 is where the kernel's code lies, not
+     what `floats` does: with one line more in `trap.mlx` in both
+     kernels both give 950,267,958. **Round 1** (6aa8e430f):
+     a read prepared its whole buffer for a write, so 16 bytes read from
+     a pipe into 256 pages shared copy-on-write after a branch copied
+     all 256 (the base, by the fault: 1), and a read into more than the
+     free frames answered `bad_address`. `Process.prepareRead(address,
+     length, written)` checks each page as `prepare(..., true)` does
+     but makes, and makes the process's own, only the pages of the first
+     `written` bytes, which `Descriptors.readBound` and `readBoundAt`
+     give (what a pipe holds, a file's or an archive's rest past the
+     offset, nothing of the null device, the capacity for anything
+     else; the kernel lock holds from the bound to the read); the Linux
+     read, pread and readv and the native read take it: 1 page again,
+     natively and through Linux. And a count is bounded before it is
+     multiplied: `Process.fits` in poll and events_take, readv's 1,024
+     iovecs (Linux's UIO_MAXIOV): poll with 2^61 entries and readv with
+     2^60 iovecs stopped the kernel on a fault of its own, events_take
+     took an address of the kernel's half; now -14, -22 and -9.
+     **Round 2** (0178746be, b83d3b8af): `prepareRead` still
+     looked at every page past what the call writes, each a walk of the
+     four levels and, for a page not there, a search of the regions,
+     the kernel held: a native read of nothing into an untouched mapping
+     of 1, 4, 16, 64 and 256 GiB took 0.05, 0.2, 0.8, 2.6 and 9.4 s
+     under QEMU, a Linux read of 64 GiB 2.7 s. Now a table that is not
+     there is passed in one look (`Space.tableOrGap`), one that is there
+     is read entry by entry (`Space.firstToLook`), and a region is looked
+     up once for the pages it has not made: under 0.3 ms each, the
+     answers the same (a tail past what is mapped -9 natively and -14
+     through Linux, across two adjacent mappings 0, into a read-only
+     view -14). Seven more calls that write less than they are given
+     prepared all of it for a write (getdents64, getcwd, node_list,
+     node_path, process_self, recvfrom and the native receive: 256
+     pages shared after a branch copied each); they work out what they
+     will write first (`Descriptors.listEntries`, `entriesBound`, a
+     socket's `receiveBound`, `vfs.nameLength`, `pathLength`) and make
+     1 page each now, with the same answers. (P) holds the 0 entries
+     inside a hold now (`check_brix_passes.sh` bounds nested as none at
+     both counts: a kernel whose reads prepare no page takes 28 there,
+     which passed before).
+  3. **Fetch once.** `bytes.mlx`'s `User` is the call layers' one way to
+     the program's memory (`read8` to `read64`, `write8` to `write64`,
+     `fetch`, `store`, `fill`; `payload`, `once` and `room` for bytes
+     moved as they are). A path is copied once (`Process.fetchString`)
+     and translated in place (`Compat.translate`); `Process.strings`
+     reads argv's and envp's addresses once and `buildStack` copies each
+     string once. The audit list is `tools/brix_fetch.audit`, beside
+     `tools/check_brix_fetch.sh`: 106 sites (the code graph's callers of
+     `prepare`, `prepareString` and `fetchString`) in 14 files, 56 in
+     the Linux layer, each with its verdict (once 34, payload 17, room
+     52, safe 3); the 4 places where the call layers make a pointer to
+     memory that is the kernel's own; the one pair of reads of one place
+     (ioctl's two requests, in branches that exclude each other). The
+     check fails on a planted second read (`User.read64(times + 8)` once
+     more in `setTimes`: "... projects/brix/kernel/linux/filecalls.mlx
+     (setTimes): times+8") and passes on the tree. It matches the reads'
+     argument text, so a read through another name of the same address
+     is not seen; the trivial aliases were taken out, so the reads name
+     the address as the call has it. **Round 1** (bbd7fceee): of ten
+     planted second reads the check found one; it took only `User.read8`
+     to `read64`. A read is now also a `User.once` or a `User.fetch` of
+     an address, and a call of a read helper (a function of the call
+     layers that reads so itself, found from one dump of the code graph)
+     is a read of its name and arguments; a `twice` entry names how many
+     reads it covers; a `Bytes.read` of a `User.payload` or `User.room`
+     fails. It finds seven of the ten; another text for one address, a
+     read in a loop and a function outside the layers that reads what it
+     is handed it does not, as its header and the audit say (the audit
+     lists the two functions handed a `User.once` pointer). 109 sites
+     now (`prepareRead`'s), 70 reads, 58 calls of 29 read helpers;
+     bind's and connect's `readAddress` and ioctl's three reads of its
+     argument are listed, each in its own branch. **Round 2**
+     (5e7c6b747): the review's ten plants (A to J) included what the
+     check passed: a direct read and a read helper's of one address (a
+     helper's call was keyed by its whole text), the base's second fetch
+     of a Linux path in execve (paths are read two calls down, and only
+     a function with a direct read was a helper), a payload or a room
+     kept in a local or indexed, a `User.once` copy's place read twice,
+     an address cast to a pointer by `@ptrCast` (and, found on the way,
+     `@bitCast`), and a read past what a prepare made or before it. Now
+     a read is keyed by its address with spaces, a const local that
+     holds it and `+0` taken out, and a helper's read by its address
+     with the caller's arguments put in, to a fixpoint (so
+     `fetchString`'s read of a path, listed as a "reader", is a read in
+     each call that names the path); in the four call switches, listed
+     as "dispatch", each `if number` branch is a call of its own; a
+     payload or room in a local, indexed or read with `Bytes.readN`
+     fails, as does a once copy read twice at one offset; `@ptrCast` of
+     other than `&` and `@bitCast` to a pointer count as `@ptrFromInt`
+     does; and each `User` read lies in a range prepared before it in
+     its function (base and offset, numbers checked), or reads a
+     parameter each caller prepared, else the audit lists it as
+     "unprepared" (none is). The ten plants and five more (a once kept
+     in a local and read twice, a local alias, `+ 0`, a room read
+     through a local, a `@bitCast` to a pointer) each fail it with the
+     kernel building; the tree passes: 109 places, 70 reads, 142 calls
+     of 71 read helpers, 4 dispatches, 1 pair listed, 0 unprepared. What
+     it still does not see its header says.
+  4. **The fault fix.** `Process.fault(address, write)` reads the
+     page's entry once before it looks for the region: present, the
+     program's and (for a write) writable answers true, and the access
+     is made again; present and not allowed answers false, as before.
+     The kernel sets neither no-execute nor SMAP, so the access does
+     not fault again. No check sees it with one thread a process (step
+     7's tests do).
+  5. **Regions and memory objects.** `regions.mlx` (new): records
+     (start, end, kind, the object's serial number) in leaf frames of
+     128 under one directory frame of 256, two binary searches written
+     out; a full leaf splits in half (or a new leaf at the end), a full
+     directory packs every leaf first. So the bound is 32,768 regions
+     a process, never below 16,384; at it (or with memory for a frame
+     out) a map answers `no_memory`. **Round 1** (f0b2143a0): after a
+     pack of more than 32,640 records every leaf but the last was full
+     again, so a map into the middle was refused with up to 127 places
+     free, and below that a pack of the whole table came every few maps
+     (50 refused maps into a full table's middle: 203,875 us). The pack
+     is gone: `Regions.makeRoom` moves the records between the full
+     leaf and the nearest leaf with room one place towards it, so a
+     table refuses only at 32,768 (50 such maps now made, 14,534 us);
+     its frames come unzeroed (`FrameAllocator.allocateUnzeroed`: each
+     record is written before it is read; a fork and a spawn had paid
+     two zeroed frames); a region after the last of a last leaf with
+     room goes there with no search, and `firstFrom`, `at` and
+     `removeAt` read the frames into locals (map +336 and unmap +564
+     over the base before, +66 and +173 now). The stress fills the
+     table at every other page and maps 100 into its middle with the
+     room at the end, then 100 with the room at the start (on
+     3bcd219ed's kernel: 0 and 72 made). `removeRange` (an unmap's cut
+     in the middle of a region) answers false with nothing changed, so
+     `munmap` answers `no_memory`. The kinds are `ANONYMOUS`, `SHARED`
+     (with the serial number) and `RESERVED`. A fixed map wholly inside
+     one anonymous region gives back its pages and keeps the region.
+     `memoryobjects.mlx`: 4,096 objects, their records in frames of 128
+     made on demand, an object's frame numbers in a frame of 512 or
+     under an index frame of up to 8 (16 MiB at most, as before), a
+     serial number each, never used again (for X1's shared keys); at
+     the limit `memory_object` answers `no_memory`, which no check
+     reaches and only a large machine can: a process holds 63 at most
+     (64 descriptors; 58 in a chain of branched processes, each with
+     its streams and its child's handle), so 4,096 take 66 processes or
+     more, and the process table holds 16 and 2 for each processor past
+     the first (`Scheduler.LEAST`, `PER_PROCESSOR`): 66 slots from 26
+     processors on, enough for such a chain and the processes beside it
+     from about 31. Review round 2's probe of a chain held 1,160 at
+     `-smp 4` when the table refused the next branch; at `-smp 32`
+     (run in round 2, not a check) it held 4,096 at a depth of 71 and
+     the next object was `no_memory`. Below that `no_memory` comes only
+     when memory runs out. The static array of 32 objects of
+     4,096 frame numbers (about 1 MiB of the kernel's data) is gone.
+     **Nebula's tile pool** fits: its blocks take 240 regions at most,
+     two of the table's leaf frames. **The stress** is
+     `projects/brix/tools/regions`, run by `tools/check_brix_regions.sh`
+     (512 MiB, 4 processors): memory filled to 347 MiB and emptied (395
+     MiB free after); 20,000 maps cut at random (2,169 whole, 1,439
+     first and 1,237 last pages, 1,079 splits), each live region as
+     `memory_region` says at both ends and its written page kept,
+     18,910 live at the end; one-page maps until the table is full
+     (32,766, with the process's own two), then `no_memory`, one unmap,
+     room again; the exact-inside map; 40 memory objects at once (5,834
+     pages, one of 4,096), each read back through a second mapping and
+     still mapped after its handle closed. On the base kernel the same
+     stress gets `no_memory` after 254 regions, cuts the exact-inside
+     mapping, reads back 32 of the 40 objects and ends with "regions:
+     17816 failures".
+  6. **The bound.** `Process.MMAP_END`, a page below the start stack,
+     and `roomFor`: `mmapAt` without a fixed address, `reserve` and
+     `mapShared` answer `no_memory` where a mapping would reach it, and
+     `mmapAt` answers `no_memory` for a length beyond the program's
+     half (`Page.up` came round past zero). A fixed map stays bounded by
+     the program's half only. The stress ends with it: a map of 64 TiB
+     fits, a second answers 8, a map of 2^64 - 1 bytes answers 8; on
+     item 5's kernel the second gave an address (a mapping from 80 TiB
+     past 128 TiB) and the third a mapping of no pages. **Found on the
+     way, and there before the step:** an unmap walked the four levels
+     of the tables for every page of its range (`Space.drop` a page),
+     the kernel held, so the stress's unmap of 64 TiB of untouched pages
+     did not end (it was stopped after 8 minutes), and any program could
+     do the same. `giveBack` gives a range of more than 32 pages back
+     by `Space.dropRange`, which walks only the tables that are there
+     (a missing table's 512 GiB, 1 GiB or 2 MiB in one look, written out
+     like `pageEntry`) and stops at the program's half.
+  7. **The clock** (the extra item). `Cpu.timestamp` asked the boot
+     blob for the counter by a SYSCALL from ring 0 only because mlx4
+     could not emit RDTSC before step 3 (cpu.mlx: "privileged
+     instructions, which mlx4 does not emit"); RDTSC is not privileged
+     in ring 0 (CR4.TSD is not set, and refuses it only outside ring
+     0), and nothing else held it there. It is `@cycles()` now; the
+     blob's chain starts with `OP_CPU_ID`, and `layout.Op` 13 is gone.
+     Each read loses the SYSCALL, the entry test, the chain and `kret`
+     (about 14 instructions, less the join's 3); the user cycles fall
+     too (the workload's by 18.3 million, about 22 an entry; `floats`'
+     by 9,218), because the kernel's instructions between a change of
+     mode and the read nearest it were counted as the program's.
+  - (P), the base record (00960717d) and each item's check run; the
+    last column is the run that recorded `tools/brix_passes.expected`
+    again (9cfc207a9):
+
+    | | base | 1 | 2 | 3 | 4 | 5 | 6 | clock |
+    |---|---|---|---|---|---|---|---|---|
+    | `-smp 1` call_cycles | 4,119 | 4,119 | 4,000 | 4,012 | 4,012 | 4,019 | 4,016 | 3,981 |
+    | `-smp 1` fault_cycles | 9,203 | 9,204 | 9,203 | 9,202 | 9,187 | 9,182 | 9,181 | 9,155 |
+    | `-smp 1` interrupt_cycles | 10,671 | 10,734 | 10,717 | 10,726 | 10,728 | 10,714 | 10,732 | 10,597 |
+    | `-smp 1` idle_cycles | 5,469 | 5,478 | 5,465 | 5,478 | 5,465 | 5,478 | 5,465 | 5,408 |
+    | `-smp 4` call_cycles | 12,258 | 12,269 | 12,143 | 12,149 | 12,162 | 12,159 | 12,152 | 12,072 |
+    | `-smp 4` fault_cycles | 14,507 | 14,546 | 14,520 | 14,518 | 14,508 | 14,488 | 14,499 | 14,427 |
+
+    Item 1: the set moved at each load of the tables (the interrupt,
+    which switches, +63). Item 2: the walk written out where
+    `translate` made three calls a level (-119 a call). Item 3: the
+    copies into the kernel (+12). Item 4: the fault's one walk (-15).
+    Item 5: the binary search where a fault scanned the regions (-5),
+    and +7 a call (most likely the calls that map, unmap or make pages,
+    where a short loop became a directory step and two searches; not
+    counted call by call then: `tools/check_brix_costs.sh` does since
+    round 1, above). Item 6: the unmaps of more than 32 pages walk
+    with no call (-3). The clock: -35 a call, -26 a fault, -135 an
+    interrupt, -57 an idle take. idle_cycles at `-smp 1` takes one of
+    two values in every run (5,465 and 5,478), with where the workload
+    falls among the ticks. The record's bounds fell to the new medians
+    and 1% (`-smp 1` call 4,021, fault 9,247, interrupt 10,703, idle
+    5,463; `-smp 4` call 12,193, fault 14,572); none rose. nested is 0
+    at both counts (238 before item 2).
+  - (I) Is against 00960717d: of the 704 items the kernel, `brix-image`
+    (the boot blob's chain) and the kinds tool (item 2's read into a
+    read-only mapping) differ, as the step means them to; the other 701
+    are the same in what is loaded. (S) within its bounds: the
+    workloads a little below the record, and each operation of
+    `single_speed` that enters the kernel 22 user cycles fewer an entry
+    (the clock). The runs are in docs/STATUS.md.
 
 #### Step 6. S1a: std made safe under threads, with no thread API
 
@@ -1200,7 +2077,9 @@ needs only step 2, and can be built beside steps 4 and 5.
      started a thread.
   3. **The closure's 86 written globals** (RT 5.2 has the table): 69
      made safe in their code, 17 left to their thread (`std.turns`' 3,
-     the frame timeline's 9, `upcalls.mlx`'s 5). The `unsafe { }`
+     the frame timeline's 9, `upcalls.mlx`'s 5); 73 and 13 since the
+     review (the timeline's four setup globals made safe: the entry
+     after step 6). The `unsafe { }`
      around the 69's 379 use sites is **not** part of this step: R5
      checks nothing before step 22, so the wrapping lands with the
      checker that says which accesses need it (steps 22 and 23).
@@ -1209,8 +2088,8 @@ needs only step 2, and can be built beside steps 4 and 5.
      whole; a stale entry is caught by the handle's generation and
      asked for again, as `transfer` does today. `handleFor` (26 call
      sites: every read, write and close) keeps its one load. `primed`
-     becomes a state word set by compare-exchange, `infoScratch` a
-     local.
+     goes (the tables' initial values are zeros, so there is nothing
+     to set up), `infoScratch` becomes a local.
   5. `std.turns.begin` answers a `Turns` that releases nothing when its
      caller's frame is not on the arena it located (one compare a
      `begin`). `std.crash` takes the faulting thread's arena and stack
@@ -1221,7 +2100,13 @@ needs only step 2, and can be built beside steps 4 and 5.
   `tinypage_allocator.mlx`, `page_allocator.mlx`, `debug_allocator.mlx`;
   `std/src/heap.mlx`, `turns.mlx`, `crash.mlx`, `crash_os.mlx`,
   `crash_os.brixos.mlx`, `leaks.mlx`, `diagnostics.mlx`; `codemap.layers`.
-- **Tests.** The base set; **`tools/check_bootstrap.sh` is the gate**.
+- **Tests.** The base set; **`tools/check_bootstrap.sh` is the gate**:
+  its steps 1, 2 and 4 (the previous compiler builds the closure, which
+  stays off the std root, and `layers` holds). Its mlx0 step is red at
+  f1f49e04d already when mlx0 is there (101 errors of mlx0's own parse,
+  in `std/bootstrap/os/brix.mlx` and `std/src/diagnostics.mlx`) and
+  green only when it is missing, so it gates nothing here; the same 101
+  errors are compared by hand (mlx0's, outside this plan).
   New fixtures, on Linux with `@spawnThread` by hand (as `tests/298`
   and `315` do): `crash_two_threads` (two threads fault at the same
   moment: one whole report, and it names one thread);
@@ -1237,6 +2122,721 @@ needs only step 2, and can be built beside steps 4 and 5.
   (4.0), `single_speed`'s descriptor operations included; programs
   that link none of the changed modules are identical, (Is).
 - Medium.
+- **As built** (branch `threads/s1a`, on f1f49e04d; 2026-12-03):
+  1. The seam: `wait.mlx`'s `wait`, `wake` (`ALL`: every sleeper) and
+     `yield`, a private futex and `sched_yield`; `wait.brixos.mlx`'s
+     three empty until step 8. `pages.mlx`'s three delegate to it;
+     std.sql's and fontconfig's locks, the two video decoders' pools and
+     std.crash's gate call it; `codemap.layers` keeps it below every
+     allocator and `std/src`. The futex calls left, and why: the
+     decoders' joins (`destroyPool`) wait on a thread's id word, which
+     the kernel clears and wakes as a **shared** futex (a private wait
+     there never wakes); outside std, the boot splash's bands
+     (`projects/desktop/splash/bands.mlx`, a program's own pool, for
+     `std.sync` in step 8), the PulseAudio and PipeWire shims for
+     foreign programs (`compiler/libc/pulse/c.mlx`: Linux's
+     priority-inheritance futex and timed waits; `pipewire/loop.mlx`),
+     and the tests that test or measure the call (`tests/180`, the joins
+     of `298`, `315` and `tests/threads/raw_threads.mlx`,
+     `single_speed`'s `wait`).
+  2. The heap's lock: one compare-exchange; taken, 40 looks at the word
+     and then `pages.sleepOn` (the slow path a function of its own: the
+     fast path's frame got smaller, 14 instructions fewer a small
+     block). The tiny pages', the debug allocator's and diagnostics'
+     locks already slept through `pages.sleepOn`, now the seam. No
+     `@pause`. The large path takes no lock; `largeCount` and
+     `largeBytes` are words of their own, changed by atomic adds (H7:
+     `liveBytes` is the classes' alone; `liveBytes()` answers both).
+     **How the heap knows** that a process started a thread:
+     `std.heap.noteThreadStarted()`, which `std.thread` calls for each
+     thread it starts (step 8) and a program that starts its own calls
+     before (the fixtures and the two video decoders' pools do, the
+     decoders since the review's second round; the splash's bands and
+     mlxlibc's `pthread_create` do not yet). Its first
+     call makes the keep's record (a page of the child, under the heap's
+     lock, published with a release store); each call counts the thread
+     there and in the tiny pages' header (word 8, so every image of the
+     process sees it). A large free reads one word (`heap.keep`) and
+     branches. The keep: 32 page counts, 8 mappings each, at most
+     max(64 MiB, 2 MiB a thread), the oldest given back past it, none
+     of more than 2 MiB (`KEEP_MOST`, the review's second round: none
+     of 256 MiB and more before), none once std.leaks watches the heap
+     (`keepNothing`, from `heap.watch`), all given back by `deinit`.
+     **Unlike RT 3.5**, a kept mapping is handed out **zeroed**: every
+     large block of std.heap was a fresh mapping until now, and which
+     programs rely on that is not known. Not built: `MLX_HEAP_KEEP`,
+     the parked pool worker's unmap (with the pool). The tiny pages
+     keep up to 4,096 empty pages in such a process (64 otherwise).
+  3. The 86, each (base f1f49e04d, the code graph's outline):
+     **made safe (69)**: `heap.mlx`'s `own`, `ownState`, `ownWatch`,
+     `heap`, `words` (`make`'s state word as before, `heap` published
+     after `words` with a release store, the loser yields through the
+     seam); the tiny pages' `region` (0, 1, 2 and 3 "being looked for",
+     taken by compare-exchange; one thread maps, the others yield until
+     1 or 2); `watchAlloc`, `watchFree`, `pageWatcher` (words written
+     whole with release stores, the free hook before the alloc hook and
+     gone after it, each read once a block); `leaks.mlx`'s `state`,
+     `watching`, `arena`, `arenaMark`, `releasedMark`, `describer`,
+     `buffers`, `snapshotPath`, `snapshotLength`, `lastSnapshot`,
+     `events`, `mainFrame`, `nameUsed`, `gpuChanges` (`watching` a state
+     word: the thread whose compare-exchange takes it sets up the rest,
+     its output, the arena, the marks and the snapshots' tables, then
+     publishes the debug allocator to the pages and the heap and stores
+     2; `describer` given at install; the mark and the snapshots under a
+     lock word of their own, `writing`, a snapshot of `tick` or
+     `afterNote` that finds it held skipped; `events` an atomic add);
+     `crash.mlx`'s 37 (`arenaBase`, `arenaRoom`, `contextPointer`,
+     `contextLength`, `contextBuffer`, `entered`, `reportingThread`,
+     `reportMessage`, `reportMessageLength`, `reportRecord`,
+     `reportRecordLength`, `reportFrames`, `reportFrameCount`,
+     `reportFirstFrame`, `reportNext`, `reportStatus`, `reportRoom`,
+     `reportScratch`, `reportMapsLength`, `withoutNames`,
+     `faultWhileNaming`, `mappingsOfProgram`, `describeScratch`,
+     `cachedPath`, `cachedPathLength`, `cachedImage`, `cachedSize`,
+     `cachedIndex`, `cachedIndexBytes`, `cachedCount`, `cachedSymbols`,
+     `cachedSymbolsSize`, `cachedStrings`, `cachedStringsSize`,
+     `demangleTables`, `demangledText`, `installed`) and
+     `crash_os.brixos.mlx`'s 3 (`handler`, `faultInfo`,
+     `faultRegisters`): the report's state and the symbol caches behind
+     the `reportingThread` gate, which `describeReturn` now takes too (a
+     thread that finds it taken waits on its word through the seam:
+     `os.idle` is gone); `arenaBase`, `arenaRoom`, `installed` and
+     `handler` written once by `install`, before a thread; the context
+     the process's (read once, its pages checked: a thread that says its
+     own overwrites another's until step 8 gives each thread one);
+     `faultInfo` and `faultRegisters` the fault upcall's, one at a time;
+     `host.brixos.mlx`'s `remembered`, `cookies`, `primed`,
+     `infoScratch`, `selfUser` (item 4); `diagnostics.mlx`'s `gpuMemory`
+     (set by compare-exchange, the second mapping given back).
+     **Left (17)**, the main thread's: `turns.mlx`'s `located`,
+     `residency`, `releasedTurns` (`located` now published with a
+     release store, after the frame that found it); the frame
+     timeline's `framesState`, `framesMemory`, `frameCount`,
+     `frameStarted`, `frameFirst`, `framesWritten`, `framesStartup`,
+     `framesPath`, `framesPathLength`; `upcalls.mlx`'s `handlers`,
+     `handled`, `queued`, `installed`, `takenRecords`. **New** written
+     globals: `turns.locatedFrame` (with `located`, by the thread that
+     locates it: std.crash's install on the main thread, first thing in
+     main), `crash.reportArena` (behind the gate), `leaks.writing` (the
+     lock word). No `unsafe { }` was added.
+  4. `host.brixos.mlx` takes no lock: its tables' initial values are
+     zeros (the program's zero data), so they need no setting up and
+     `primed` is gone, `handleFor` loads its entry once and writes a new
+     handle whole, `infoScratch` is a local of `duplicateTo`, `selfUser`
+     is read once. A `file` pass on brixOS is 18 cycles fewer. (Until
+     the review's second round `primed` was a state word taken by
+     compare-exchange, the tables zeroed by the thread that took it
+     while another went on without waiting: that one could set a
+     directory's cookie, which the zeroing then put back to 0, and the
+     directory was read again from "."; a model of that order,
+     replayed step by step, ends with the cookie 0.)
+  5. `std.turns.begin` answers a Turns that releases nothing when a word
+     placed by a call of its own is not in the arena located, or its
+     frame lies more than 64 MiB from the frame that located it (a clone
+     child sharing the main arena, on its own stack). Two compares and
+     a call, not one compare: a local whose address only feeds a
+     comparison is kept in the frame, not placed in the arena, so the
+     check places a word by a call (`allocateWord`). `begin` is not in
+     (S)'s operations; a turn is the same 87 instructions. std.crash
+     takes the faulting thread's arena from the fault's `r14` and `r15`
+     (a page-aligned start whose page is mapped, an arena's length to
+     the end, a fill past the start; else the arena found at install)
+     and its stack from `rsp`; its own values go there when a value it
+     places lies in that arena (or in the room its fill was moved to),
+     else to the main arena; the frames' naming gives its values back
+     to the arena they went to.
+- **Tests, as run.** `tools/check_std_threads.sh` builds the four
+  fixtures of `tests/threads` and runs each five times (ten: 140 s):
+  `crash_two_threads` (one report, of one thread, one line in
+  crashes.log, exit 132); `heap_large_threads` (16 threads, 10^5
+  rounds of 64 KiB to 4 MiB: kept mappings within the bounds; under
+  `MLX_LEAK_CHECK=1` exactly 100,000 allocations and 100,000 frees
+  noted, none out, nothing kept; on the main thread alone every free
+  unmaps, mincore says so after it); `tinypage_threads` (eight threads
+  from the region's first touch; 2,048 empty pages kept with threads
+  noted, 64 alone); `thread_turns_raw` (exits 20 at f1f49e04d's std).
+  The base set: the 442 runtime tests (`tests/*_runtime.mlx`; 448 with
+  the six numbered names that hold "runtime" otherwise, 74, 109 and 225
+  to 228, which exit the same at both) exit as they do at f1f49e04d;
+  `tools/check_bootstrap.sh`'s mlx0 step fails as there (the same 101
+  errors in the same order, diagnostics.mlx's 9 lines lower), its
+  other steps pass; `tests/run_std_modules.sh`; `./mlx build android`;
+  `tools/check_aarch64_encoder.py` (136 of 136); `mlx-codemap layers`
+  (0 against the rules), `cycles` (as at f1f49e04d), `unresolved` (the
+  atomic orders and operations only, as there);
+  `tools/check_brix_all.sh`, every one of its 35 checks passing, (P)'s
+  `check_brix_passes` among them (`check_brix_libc` once `./mlx build
+  cc` had built mlx-cc in the tree). Step 3's aarch64 fixture is not
+  in this tree (step 3 is built beside it); on the branch of steps 3, 4
+  and 6 it is, and passes (the entry after this one).
+- **A single-threaded program sees, measured** ((S), op by op, f1f49e04d
+  against the branch): on the host the small classes 14 instructions
+  fewer a pass, a large block 77 fewer (no lock, and the page
+  allocator's watchers read as words), carve-32768 595 fewer (its
+  seven blocks' 14 each, and `deinit` empties the class lists through
+  many-pointers: no bound check a store), tiny-keep 4 fewer (the
+  watchers), every other operation the same; on brixOS the
+  same and `file` 18 cycles fewer, single_speed as a whole 760,032
+  fewer (-0.22%), `nebula --script` 12,871 fewer, mlx4 building
+  d20f05e10's compiler 6,911 fewer. That build is +0.14% against the
+  number recorded at d20f05e10 at f1f49e04d already (4,846,221,034: the
+  compiler's changes merged since). The numbers were recorded again at
+  795380a24 (`--record`: the host's single steps; brixOS's two runs
+  the same figure for figure, mlx4-build's fixed input now 795380a24's
+  sources, 4,926,662,238; its brixOS half again at 7d3f688a8 on the
+  branch of steps 3, 4 and 6, the entry after this one). **Programs
+  that change** ((Is) of
+  f1f49e04d and 795380a24): 328 of 704, every one that links a changed
+  function (the allocators, pages and the seam, std.crash, std.leaks,
+  host.brixos.mlx) or the page allocator's watchers (two words of 8
+  bytes where two optional function pointers took 16 each: a program
+  that links the page allocator and nothing changed has 16 bytes less
+  data, the brix tools `as`, `events`, `gpucalls`, `native`,
+  `objects`, `signals` and 15 tests); the same: the kernel, libm,
+  libmlxunicode, libmlxz, libmlxxml2, libmlxfreetype, libmlxcpp, the
+  host's `floats` and `signals` and 367 tests (53 of them refused at
+  both).
+- **Open.** brixOS's `threadId()` stays 1 until step 8 (one thread a
+  process there until K2, so the gate is enough). A clone child has no
+  alternate signal stack (Linux clears it with `CLONE_VM`): its crash
+  is reported on its own stack, its stack overflow is not, until
+  std.thread gives each thread one. The handler gives the values of
+  each frame's naming back by moving the fill, which in an arena other
+  threads still fill can give theirs back too (as before this step;
+  the report is the process's end). std.leaks reads the first 8 KiB of
+  the environment for `MLX_LEAK_CHECK` (a longer environment hides it;
+  as before). The splash's bands start threads without
+  `noteThreadStarted`, and so does mlxlibc's `pthread_create` (a C
+  program's threads: step 10's, with X0 on brixOS and its `sigaction`;
+  its frees until then are a single-threaded program's: each large
+  block given back, as at f1f49e04d).
+- **The review's first round, settled** (on `threads/a346`; each
+  reproduced first with 274bf6c9d's std, in a copy, and run again here):
+  - *A thread that fills its own arena and fails* got no report at all
+    (exit 132, no line, nothing in crashes.log): the report's buffers
+    were locals whose address is taken, which the compiler places in
+    the arena, full by then. `failedWhileNaming`'s line, `crash_os.mlx`'s
+    mincore byte and `crash_os.brixos.mlx`'s region are the module's own
+    now (behind the gate). `crash_full_arena_thread` (a thread on an
+    arena of its own, filled to 200 KiB before its end, then a failed
+    check): one whole report that says the arena is full and names the
+    thread's frames, one line in crashes.log, 132.
+  - *std.turns when a thread locates first.* The frame `begin` compares
+    with was the frame of whichever thread located the arena first, so a
+    clone child that located first made the main thread's turns release
+    nothing and its own release. `locatedFrame` is set by the main
+    thread alone now (on Linux the thread whose id is the process's; one
+    `gettid` and one `getpid` a process, when it first locates), and
+    std.leaks reads it (`turns.mainFrame()`; its own `mainFrame` is
+    gone). `thread_turns_raw child-first` exits 13 (31 at 274bf6c9d).
+  - *framesOn from two threads* (std.gpu's open calls it): one of two
+    threads answered false with `MLX_FRAMES=1` (254 of 300 runs at
+    274bf6c9d). `framesState` is a state word now (3: being looked at),
+    taken from 0 by compare-exchange; the path and the mapping are
+    written before its release store; a thread that finds 3 yields. The
+    four setup globals move to "made safe" (RT 5.2: 73 and 13, not 69
+    and 17). `diagnostics_threads`: both answer true, 5 runs.
+  - *The GPU record outside gpuLock.* `gpuDevice`, `gpuHeap` and
+    `gpuType` wrote the record without the lock its readers take; a
+    reader saw a name of two devices (3 of 3 at 274bf6c9d). They take
+    `gpuLock` now; `diagnostics_threads gpu`: every read whole.
+  - *host.brixos's handles.* `handleFor` wrote a handle asked for with a
+    late plain store, over a newer one another thread had written, and
+    only five calls asked again, once. Now the write is a
+    compare-exchange from the entry read, and a call on a descriptor's
+    handle that answers invalid_handle is made again while the
+    descriptor has another handle each time, at every call that takes
+    one (30 sites through `renewed` and `renewedPair`; copyRange's and
+    readable's own loops). The first call stays the site's own, and
+    open's and close's failures are handled apart from them
+    (`openFailed`, `closeFailed`), so a call that works takes no
+    instruction more (RT 8.1): a first
+    version that made every call through one helper took 92.99 user
+    cycles more a pass of (S)'s `file` (an open, a read, a close); this
+    one takes 9.00 fewer than recorded, close no longer passing a
+    success through `asErrno`. brixOS has no second thread before step
+    7, so this is shown in the reviewer's host model (the table's logic
+    with a thread that replaces the descriptor twice a round), three
+    runs each: as at 274bf6c9d, 100 to 470 seeks and 17,886 to 23,473
+    writes of an open descriptor failed; with the compare-exchange
+    alone the seeks held and 20,431 to 20,911 writes still failed; with
+    both, none of either. RT 5.2's row said a lock word; 3.6 #18 decided
+    none, and the row says so now.
+  - *The gate's wake.* `describeReturn` woke the gate's word (a futex
+    call) at every release: 6 calls more than at f1f49e04d under
+    `MLX_LEAK_CHECK=1` in a single-threaded program. A sleeper sets
+    `GATE_WAITING` now and a release wakes only then (`takeGate`,
+    `releaseGate`): no futex call in that run; four threads naming 3,000
+    addresses each meet at the gate and all end. Its `gettid` a call
+    stays until step 8 gives a thread its id without one.
+  - *mlxlibc's sigaction* registers upcall handlers from any pthread on
+    brixOS (RT 5.2's `upcalls.mlx` row): stated there; step 10 takes a
+    lock word for it.
+  - *Android.* The text of the two packages' `libmain.so` (`./mlx
+    build android`, aarch64), which (I) does not list and (S) does not
+    measure, grew with step 6 by 7,784 bytes each: polaris 1,574,884 to
+    1,582,668, vulkan 1,423,036 to 1,430,820 (f1f49e04d's std against
+    274bf6c9d's, each built by f1f49e04d's compiler and by this one,
+    which give the same bytes). The reviewer's bisection puts 6,144 of
+    it in `general_purpose_allocator.mlx`'s Keep code (not run again:
+    the base's file does not build with this std). With this round's
+    std: 1,582,156 and 1,430,308, 7,272 more than at f1f49e04d and 512
+    fewer than at 274bf6c9d.
+- **The review's second round, settled** (on `threads/a346`; each
+  reproduced first, then run again with the change):
+  - *A kept mapping cleared whole.* A block taken from the keep is
+    handed out zeroed, and the clear touched every page of it: the
+    reviewer's probe (a 48 MiB block, one page written, given back and
+    taken again in a process told of a thread) found the second block
+    49,236 KiB resident and its take 20 to 27 ms (22.5 and 23.8 ms
+    here), where a fresh mapping is 88 KiB and 1 to 3 us. The keep
+    takes mappings of at most 2 MiB now (`KEEP_MOST`, which replaces
+    `KEEP_BELOW`'s 256 MiB), where the clear costs less than what it
+    saves: 200 rounds of a 2 MiB block with every page written take
+    89 to 97 us a round from the keep against 498 to 524 us fresh;
+    a sparse 2 MiB block taken again is 2,136 KiB resident (1 ms, once).
+    `tests/threads/heap_keep_sparse.mlx` (in `check_std_threads.sh`)
+    takes a 48 MiB block again and fails when that grows the resident
+    set by more than 4 MiB (the old keep: 49,148 KiB more, exit 4; now
+    4 KiB), and checks that a 2 MiB block is kept and handed out zeroed.
+    `heap.mlx`'s `zeroedAlloc` says what a kept block is.
+  - *std's own threads unnoted.* The two video decoders' pools
+    (`std/src/h264/decode.mlx`, `std/src/h265/decode.mlx`) call
+    `std.heap.noteThreadStarted()` before each worker they start
+    (tests 422 and 424 exit 13). mlxlibc's `pthread_create` does not
+    yet: step 10's, beside its `sigaction` (Open, above, and the open
+    points after the three steps).
+  - *(S)'s `wait` beside the seam.* single_speed's `wait` called the
+    futex directly, so the seam's wrapper (14 instructions more a wait,
+    the reviewer's count: 17,585 against 14,785 for 200 waits) was not
+    measured. The seam's `wait`, `wake` and `yield` are `pub inline`
+    now, one `return` each (on brixOS too, until step 8), and the
+    operation waits through `wait.mlx`: 200 waits 14,985 instructions
+    through the seam, 14,785 direct (one more a wait, the answer
+    passed back). (S)'s host half recorded again (the entry after the
+    three steps).
+  - *`primed`'s race* (`host.brixos.mlx`, read from the code: brixOS
+    runs one thread a process until step 7). Item 4 above; the tables'
+    initial values are zeros now, and nothing sets them up.
+  - *Counts in the notes:* 73 coreutils programs, 2.4 KB each (840 bytes
+    for `nproc` to 5,344 for `cp`), where the first round's note said
+    75 and 2.3 KB; RT 5.2's 73 made safe and 13 left in STATUS.md and
+    SMART-RUNTIME.md, as the plan says.
+
+#### Steps 3, 4 and 6 on one branch (`threads/a346`)
+
+Steps 3, 4 and 6 were each built on f1f49e04d, beside one another.
+`threads/a346` holds the three: step 3's branch, step 6's merged into
+it (93ccda74c), then step 4's (7d3f688a8). The entries above say what
+each step built and measured against the base; this one says what holds
+with all three, and which step moves which figure.
+
+- **The merges.**
+  - No file of code is changed by two steps. Step 3 changes the
+    compiler (26 files), the spec, two reference pages, SMART-LANG.md,
+    test 153, `tests/run_threads.sh` and its fixtures and
+    `tools/ensure_compiler.sh`; step 6 std (20 files), codemap.layers,
+    its fixtures, `tools/check_std_threads.sh` and (S)'s record; step 4
+    the kernel (12 files), `tests/threads/thread_table.mlx`,
+    `tools/check_brix_passes.sh`, (P)'s record and
+    projects/brix/README.md. This document (git merged each step's "As
+    built" into its place) and docs/STATUS.md are the only files two
+    steps change. (Those were the counts at the merges. After the
+    reviews' rounds `git diff --name-only f1f49e04d` lists 30 files of
+    the compiler, 13 of the kernel and 20 of std: the kernel's 13 with
+    `smp.mlx`, a comment; `main.mlx`, `shell.mlx` and
+    `native/system.mlx` are not among them, their code changes only
+    through the fields that moved.)
+  - Step 6 into step 3: no conflict. std/bootstrap changed under the
+    compiler, so it was built again to its fixed point, seeded by step
+    3's: stage 2 and stage 3 the same, 1,921,880 bytes (step 3's alone
+    1,909,904, the base's 1,890,736).
+  - Step 4: one conflict, in docs/STATUS.md, where step 4's section and
+    step 6's had each been put after the section of steps 1 and 2. Both
+    are kept whole, step 4's first. Step 4 changes no file of the
+    compiler or of std, so the compiler was not built again
+    (`tools/ensure_compiler.sh` rebuilt nothing).
+- **Where two steps meet.**
+  - A crash while a program runs in an arena it switched to: step 3's
+    `@arenaSwitch` sets r14 and r15, step 6's std.crash reads the
+    faulting thread's arena from them. A probe (not in the tree)
+    switches to 64 KiB of the heap, which is not an arena's length, so
+    std.crash takes the arena it found at install, and fails a bound
+    check there: the report is whole (`failsInside`, `main`, `_start`),
+    exit 132.
+  - The kernel copies a program's segments in the call that starts it,
+    inside that call's hold (`Process.loadSegments`), so step 6's larger
+    std lengthens step 4's `-smp 1` system call ((P), below).
+- **(P)**, `tools/check_brix_passes.sh`. Before the record every bounded
+  median of the merged branch was within step 4's bounds. Recorded again
+  at 7d3f688a8; the kernel is step 4's, the same file. By figure, step
+  4's record (3d19120c9) against this one:
+  - `-smp 1` call_cycles 4,137 to 4,144, +7: step 6. On the base kernel
+    the base tree gives 4,089 and step 6's 4,096. Step 6's code is
+    larger and the kernel copies it inside the call: 2,944 bytes of
+    code that never runs, added to the base heap alone, give 4,093;
+    step 6's `host.brixos.mlx` alone 4,089; 16 bytes more in the heap's
+    record change nothing.
+  - `-smp 1` user_cycles of `floats` 950,274,542 to 950,273,622, -920:
+    step 6 (on the base kernel 950,274,668 to 950,273,748, the same
+    -920; step 6's `host.brixos.mlx` alone -929).
+  - `-smp 1` interrupt_cycles 10,674 to 10,660 and scan_entries 9.27 to
+    9.24; `-smp 4` call_cycles 12,288 to 12,311 (+0.19%) and
+    fault_cycles 14,544 to 14,534: no step's, each within the spread of
+    the five phases (each phase is deterministic, the phases differ:
+    10,652 to 10,807, 12,298 to 12,321, 14,502 to 14,549 now).
+  - The same: `-smp 1` fault_cycles 9,230, idle_cycles 5,455,
+    deadline_entries 4.61, tell_entries 3.93; `-smp 4` runnable_entries
+    20.63, quiet_entries 20.66, the per-entry figures 1.00, tick_takes
+    0 (its most 2 in one phase, the bound 1).
+  - Said, not bounded: one `-smp 4` phase counted 951,985,771 user
+    cycles of `floats`, the other four 950,313,878 to 950,314,314.
+- **(S)**, `tools/check_single_thread_speed.sh`, both halves, against
+  step 6's record (795380a24):
+  - The host: every operation of single_speed the same as recorded
+    (step 6's figures; steps 3 and 4 change no host operation). Not
+    recorded again: the host's lines stay those of 795380a24.
+  - brixOS: single-speed 338,600,155 (-42) and nebula-script
+    3,731,566,793 (-259), every operation within 0.09 cycles a pass:
+    step 4's kernel, of the order step 4 measured against the base
+    kernel. mlx4-build on 795380a24's sources 4,853,239,849, 1.49%
+    fewer: step 3's compiler (73,422,389 fewer here; step 3 measured
+    its compiler 72,249,654 faster than the base).
+  - The brixOS half recorded again at 7d3f688a8 (`--record --brix`):
+    its fixed input is now this branch's sources, the compiler of step
+    3 and the std of step 6 among them, and mlx4-build is 4,899,687,174
+    (+46,447,325, +0.96%, for the larger input), single-speed
+    338,600,155, nebula-script 3,731,566,793. The record's two runs
+    agree figure for figure.
+  - The check again after the record, both halves: every figure the
+    same as recorded (71; single-speed, mlx4-build and nebula-script
+    the record's exactly).
+- **(I)**, `tools/check_threads_identity.sh`:
+  - (Ic), the base compiler (f1f49e04d's, the main checkout's) against
+    this branch's fixed point, on this branch's tree: 704 items the
+    same (53 refused by both), 0 differ. Neither step 3's compiler nor
+    step 6's std inside it gives a program another byte.
+  - (Is), f1f49e04d's tree against this branch's, with this branch's
+    compiler: 329 of 704 differ, 375 the same (53 refused by both, 79
+    with files that differ outside what is loaded). The 329 are exactly
+    the union of each step's own (Is) against f1f49e04d, each run here
+    with the same compiler: step 6's 328 (every program that links a
+    changed function of std or the page allocator's watcher words, as
+    its entry names them); step 3's 20 (mlx4 for the host and for
+    brixOS, mlx-cc, and the 17 tests that build the compiler's own
+    modules: 151 to 158, 179, 194, 199, 201, 202, 233, 414, 415, 420),
+    each also among step 6's 328, since each links std; step 4's 1, the
+    kernel. No program changes that no step changes.
+- **The steps' fixtures and the base set**, on this branch:
+  - `tests/run_threads.sh` (step 3): all pass, the five fixtures at -O0
+    and -O2, the aarch64 one in the emulator, the refused one, the
+    report.
+  - `tools/check_std_threads.sh` (step 6): the four fixtures pass, five
+    runs each.
+  - `tests/threads/thread_table.mlx` (step 4; no script runs it yet,
+    its first lines say how): "ok   the thread table's bounds and ids",
+    exit 13.
+  - The 442 runtime tests of `tests/` (`*_runtime.mlx`), built by this
+    branch's compiler: each exits as at f1f49e04d with the base
+    compiler, but 153, which exits 13 now (step 3 made its list the
+    whole of `Kind`); 243 and 245 fail to build at both (the Wayland
+    transport's module graph).
+  - `tests/run_std_modules.sh`: all 139 pass.
+  - `tools/check_bootstrap.sh`: the base compiler builds the closure,
+    the compiler it builds runs test 397, the closure does not reach
+    `std.mlx`, `layers` holds; the mlx0 step fails as at f1f49e04d (the
+    same 101 errors in the same order, four of them 9 lines lower in
+    `std/src/diagnostics.mlx`).
+  - `tools/ensure_compiler.sh`: the installed compiler, nothing rebuilt.
+  - `./mlx build cc` (mlx-cc embeds step 3's x86_64 backend), then
+    `tools/check_brix_all.sh`: 34 of the 35 checks pass, (P)'s
+    `check_brix_passes` among them; `check_brix_session` fails, twice
+    in that run and alone too (the finding below).
+  - `./mlx build android`: both packages. `tools/check_aarch64_encoder.py`:
+    139 of 139 (step 3's three cases among them; step 6's tree had the
+    base's 136). `tools/check_script_pipes.sh` on the four scripts the
+    steps change: PASS.
+  - `mlx-codemap`: `layers` 0 against the rules; `cycles` 39, the 38 of
+    f1f49e04d's tree and projects/webkit's generators (not in the copy
+    of the base that was indexed; no step touches them); `unresolved`
+    in the files the steps touch names nothing that is not unresolved
+    at f1f49e04d too (the atomic orders and operations, the generic
+    `PerProcessor`'s members, smp.mlx's `k`, `since` and `cycles`);
+    `diff f1f49e04d`: 426 added, 363 changed, 38 removed in 71 files.
+- **A finding: `check_brix_session`** fails on this branch in 6 of 8
+  runs (the two of `check_brix_all.sh`'s run, four of six alone, at a
+  load average of 0.4 as at 11), always at the same step: "a program
+  of another user asks for a power off".
+  - There `powerask poweroff` runs on the serial shell. sentinel writes
+    its line ("login: power off refused: :1.3 is user 0, the seat is
+    user 1000's") in pieces to its output stream, which impulse relays
+    to the console, and then answers powerask; powerask writes
+    "powerask: refused" to the console itself, and the shell its
+    prompt. When powerask and the shell run before impulse relays,
+    sentinel's line comes after the prompt (`root@brix:~# login: power
+    off refused: ...`) or is cut by powerask's line, and the check's
+    `^login: power off refused: ...$` is not found. The check needs
+    impulse to relay sentinel's line first.
+  - By tree, each a copy built by this branch's compiler (on this
+    branch's tree its output is the base compiler's: (Ic)), one run at
+    a time: f1f49e04d 4 of 4 pass,
+    step 6's 3 of 3, step 4's 2 of 3, this branch 2 of 8. So it is
+    step 4's kernel, and it shows more often with step 6's std beside
+    it. Step 4's `scan` goes round the thread slots, which can order
+    the threads otherwise than the process slots did: which one of the
+    ready runs first after sentinel's answer is the next one after
+    sentinel's slot. Likely, not shown: a zombie holds its process slot
+    and no thread, so sentinel, started as the splash quits, can take a
+    thread slot below those of the serial shell and powerask, and the
+    pass from sentinel's slot reaches them before impulse's.
+  - Not fixed here, and `tools/brix_checks.expected` is unchanged. The
+    order of the init's relay against another program's own writes to
+    the console is not something brixOS promises; either the check
+    stops depending on it (sentinel writing a line in one write, the
+    pattern allowing the shell's prompt before it), or the scheduler
+    keeps the order of before. That is step 4's to decide.
+  - Settled in the review's first round (below; step 4's entry): the
+    scheduler keeps the order of before, both causes shown by a probe
+    (the zombie's, and a round begun at an arbitrary slot when the top
+    came down).
+- **The review's first round, settled** (77235fa06 the compiler,
+  0409646cb std, c8e34c1d3 the kernel, 2c5fd6bbd two checks,
+  2f57c30fd (P)'s bounds, and the commit of these lines; each step's
+  entry says what was wrong, how it was shown and what holds now):
+  - Step 3, the compiler: an export inlined where arenas switch, a
+    plugin's arena, a stack arena unprobed, E9001 for code that does
+    not survive, the probe of `ensure_compiler.sh`, an unknown
+    `--report=`'s stray line and `@arenaSwitch`'s narrow arguments,
+    and `@cycles`' join, which `tests/run_threads.sh` now finds in the
+    program's bytes. The fixed point: 1,923,376 bytes (1,921,880 at
+    274bf6c9d), stage 2 and stage 3 the same.
+  - Step 4, the kernel: the round's order (the finding above), the
+    switches, and the call: (P) recorded again, every bounded figure
+    within step 1's bounds again (the `-smp 1` call 4,120, step 1's
+    bound 4,130). A record of (P) lowers a bound and never raises it
+    now, and the file holds step 1's bounds of the `-smp 1` call and
+    fault again (4,130 and 9,277; 2f57c30fd).
+  - Step 6, std: a full thread arena's crash, std.turns' main frame,
+    `framesOn`, the GPU record, host.brixos's handles, the gate's wake;
+    RT 5.2's count (73 made safe, 13 left) and step 10's `sigaction`;
+    the Android packages' text (+7,272 bytes against f1f49e04d).
+  - Outside the steps: `tools/check_brix_lock.sh` prints an empty line
+    before its log's end mark (the review saw the mark taken into the
+    compositor's unfinished line once); (S)'s verdict names both halves
+    when both fail. The figures that the tree does not give (448 and
+    442 runtime tests, Nebula's 148,816 bytes and 30 frames) say which
+    they are now. `check_bootstrap.sh`'s mlx0 step stays red as at
+    f1f49e04d (mlx0's own parse; step 6's gate is the script's other
+    three steps, its entry says so).
+  - (S)'s brixOS half recorded again at 274bf6c9d with the settle's
+    code (`--record --brix`; its two runs agree figure for figure),
+    since step 6's `file` is cheaper now: 1,268.41 to 1,259.41 user
+    cycles a pass (host.brixos's close, step 6's entry). `single-speed`
+    338,600,155 to 338,598,400 and `nebula-script` 3,731,566,793 to
+    3,731,563,719 (-0.0005% and -0.0001%); `mlx4-build` 4,899,687,174 to
+    4,900,258,878 (+0.0117%) on the same fixed input (7d3f688a8's and
+    274bf6c9d's compiler sources are the same), +0.0114% with
+    274bf6c9d's `host.brixos.mlx` put back, so not the descriptor calls
+    but the rest of the settle's compiler and std in the mlx4 that
+    builds (not split further). The other operations move by 0.10
+    cycles a pass or less either way (`once` 39.96 to 40.00, `sql-mutex`
+    104.96 to 105.06, `clock` 286.02 to 286.05; not traced one by one).
+    The host's half stays 795380a24's: no host operation changes.
+  - Run again on this branch after the settle, on the tree of the
+    commit of these lines, each with the compiler it installs
+    (1,923,376 bytes; built by itself from these sources, and that
+    build by itself, give the same file but for the version and commit
+    strings it embeds; how many bytes those are depends on the two
+    versions: 71 here, with 2c5fd6bbd's version module; 75 in the review's
+    second round, with 60496418b's) unless another is named:
+    - (Ic), the base compiler against it: 704 items the same, 0 differ.
+      (Is), f1f49e04d's tree against this one: 329 of 704 differ, the
+      same 329 items as before the settle (375 the same, 53 refused by
+      both, 79 with files that differ outside what is loaded).
+    - (P): every figure the record's of c8e34c1d3, median, least and
+      most (`-smp 1` call 4,120 in all five phases), run beside (S) at
+      a load average of about 3. Recorded again with the bound rule
+      (`--record`, beside (S)): every median, least and most the same
+      again, the two bounds kept ("kept -smp 1 call_cycles bound 4130
+      ... (the median and 1%: 4162)", and the fault's 9,277 for 9,292);
+      the check after it: every figure the same, `-smp 1` call 4,120
+      against the bound 4,130 and fault 9,200 against 9,277.
+    - (S), both halves, twice (beside (P) each time): 71 figures the
+      same as recorded (the host against 795380a24, brixOS against
+      274bf6c9d's record above), the two runs line for line the same.
+    - `tests/run_threads.sh`: all pass (the export at -O0, -O2 and
+      -O3, the `@cycles` bytes, the plugin's 2,000 calls and its stack
+      arena, the aarch64 switches that do not survive among them).
+      `tools/check_std_threads.sh`: the six fixtures, five runs each.
+      `thread_table.mlx`: exit 13. The 442 runtime tests: each exits as
+      before the settle. `tests/run_std_modules.sh`: 139.
+    - `tools/check_bootstrap.sh` with f1f49e04d's compiler and mlx0:
+      its steps 1, 2 and 4 pass; the mlx0 step fails with the same 101
+      errors in the same order as at f1f49e04d, four of them now 38
+      lines lower in `std/src/diagnostics.mlx`.
+      `tools/ensure_compiler.sh`: nothing rebuilt.
+    - `./mlx build cc` (mlx-cc 3,476,480 bytes, the settled backend
+      in it), then `tools/check_brix_all.sh`: 35 of 35
+      pass, each on its first run, `check_brix_session` and (P)'s
+      `check_brix_passes` among them (41 minutes, begun at a load
+      average of 0.67); `check_brix_session` alone after it:
+      3 of 3 runs pass, at load averages below 1 (a fourth, cut off by
+      a restart of the machine, is not counted).
+    - `./mlx build android`: both packages (text 1,582,156 and
+      1,430,308). `tools/check_aarch64_encoder.py`: 139 of 139.
+      `tools/check_script_pipes.sh` on the six scripts the steps and
+      the settle change: PASS.
+    - `mlx-codemap`: `layers` 0 against the rules; `cycles` 39, as
+      before; `unresolved` in the 81 files changed since f1f49e04d
+      names only what it named before the settle and more of the same
+      kinds (the atomic orders and operations; `Current`'s `thread`,
+      `process`, `t` and `p`, read through the generic
+      `PerProcessor`'s `at` and `items` as its `at` and `fill` were);
+      `diff f1f49e04d`: 500 added, 371 changed, 39 removed in 81
+      files (before the settle 426, 363 and 38 in 71; the one more
+      removed is std.leaks' own `mainFrame`).
+- **The review's second round, settled** (f6840896d the compiler,
+  41eb0863d the kernel, adb27426f std, 8fbe5e9f4 and ba5ac68fe the
+  record lines of (S) and (P), and the commit of these lines; each
+  step's entry says what was wrong, how it was shown and what holds
+  now):
+  - Step 3, the compiler: a dead `@arenaSwitch` kept the gate (E9001
+    at a bogus `1:1` for aarch64, a probe and "probed on entry" for
+    x86_64), "never inlined" unobservable, the `ensure_compiler.sh`
+    probe that passed compilers missing parts (and carried the first
+    fixture's 13 forward), `-1` as a base, the report against
+    `--stack-arena=32768`, the argument counts, and the bytes of
+    `@pause` and the probe's page step, which `tests/run_threads.sh`
+    now finds in the program. The fixed point: 1,928,712 bytes at
+    f6840896d, 1,928,552 now (this round's std/bootstrap under it: the
+    seam's wrappers inline, the keep's bound); stage 2 and stage 3 the
+    same.
+  - Step 4, the kernel: a kernel whose two numberings differ (APART, in
+    (P)'s script), a thread let go gives back what it counted
+    (`Brief.FIRST`), `thread_table.mlx` run by (P)'s script, the rule as
+    built in every text, 54 processors on 144 MiB, the README's sysinfo
+    sample, the four raised bounds named.
+  - Step 6, std: the keep takes mappings of at most 2 MiB (a kept one
+    is cleared whole), the decoders note their threads, the seam's
+    wrappers inline and (S)'s `wait` through them, `host.brixos.mlx`'s
+    tables set up by nothing (`primed`'s race), the counts in the notes.
+  - The checks' records: (S)'s record line says "and the changes on it"
+    when the tree had changes, and neither record counts the other's
+    file, or its own, as one (two commits: the first record of this
+    round found its own host half's file changed). The entry's file
+    counts above, and the bytes between a fixed point and its rebuild,
+    which depend on the two versions (73 between 8fbe5e9f4's and
+    ba5ac68fe's, whose sources are the same).
+  - Left open: the export guard is the parser's (step 8's entry says
+    so); mlxlibc's `pthread_create` without `noteThreadStarted` (step
+    10's); (Is)'s rule for the literals of a function not emitted
+    (step 2's tool; below).
+  - **(S)**, checked first against its record (795380a24's host,
+    274bf6c9d's brixOS, both with 274bf6c9d's fixed input): the host's
+    34 operations the same, `wait` 82 now through the seam; brixOS's
+    workloads within 0.2% (`mlx4-build` 4,900,304,862 against
+    4,900,258,878, +0.0009%) and every operation within its budget,
+    `file` 1,211.40 against 1,259.41. Recorded again at ba5ac68fe
+    (`--record`, both halves; the brixOS half's two runs the same
+    figure for figure), each figure against the record before:
+    - The host: the 34 lines the same, the commit line 795380a24 to
+      ba5ac68fe (nothing a host operation runs changed: `wait` goes
+      through the seam's inlined wrapper, which is the call it made).
+    - brixOS: `file` 1,259.41 to 1,211.38 user cycles a pass (-48.03,
+      -3.8%): `host.brixos.mlx`'s `prime()`, a call and a load and a
+      compare before every descriptor call, is gone (only brixOS runs
+      that file; the host's `file` stays 159). `single-speed`
+      338,598,400 to 338,578,018 (-20,382) and `nebula-script`
+      3,731,563,719 to 3,731,558,365 (-5,354): the same calls in the
+      whole programs (not traced one by one). `mlx4-build`
+      4,900,258,878 to 4,934,745,382 (+0.70%): the fixed input is now
+      ba5ac68fe's compiler sources, where it was 274bf6c9d's (step 3's
+      second round in the compiler, this round's std/bootstrap under
+      it); on the old input the same mlx4 takes 4,900,304,862 (above).
+      The other 33 operations move by 0.06 cycles a pass or less
+      either way (`turn` 87.00 to 86.94, `sql-mutex` 105.06 to 105.00,
+      `wait` 253.04 to 253.02, `lock` 53.01 to 53.02; not traced).
+  - **(P)**: run on 8fbe5e9f4's tree, every bounded median within its
+    bound, then recorded again at ba5ac68fe (the record's figures the
+    run's, run for run). Against c8e34c1d3's record, at `-smp 1`: call
+    4,120 to 4,119 (4,118 to 4,119), fault 9,200 to 9,203, interrupt
+    10,676 to 10,671, idle 5,456 to 5,469, scan 9.76 to 9.73, deadline
+    and tell the same; `user_cycles` 950,273,646 to 950,267,790
+    (-5,856), `workload_user_cycles` 3,182,192,877 to 3,172,222,040
+    (-0.31%), faults 19,042 to 19,028, calls 814,047 the same. A run of
+    phase 0 before `host.brixos.mlx`'s change (41eb0863d's kernel) gave
+    the record's figures (call 4,120, `user_cycles` 950,273,646,
+    `workload_user_cycles` 3,182,195,418, faults 19,050): the kernel's
+    change moves nothing; `prime()`'s going does (the workload's
+    programs run fewer instructions, and `ls` for one is 352 bytes
+    shorter, which the call that starts it copies). At `-smp 4`: call
+    12,281 to 12,258, fault 14,519 to 14,507, `user_cycles` 950,322,770
+    to 950,307,758, `workload_user_cycles` -0.19%, faults 19,051 to
+    19,038; the said figures that follow the processors' timing
+    (interrupt, idle, scan, deadline and tell entries and passes,
+    quiet ticks) within their spread of before. Bounds the rule lowered:
+    `-smp 1` interrupt 10,783 to 10,778 and scan 9.86 to 9.83, `-smp 4`
+    call 12,404 to 12,381, fault 14,665 to 14,653 and runnable 20.85 to
+    20.84; kept: `-smp 1` call 4,130, fault 9,277, idle 5,511.
+  - Run on this branch after the settle, each with the compiler it
+    installs (1,928,552 bytes, ba5ac68fe's fixed point):
+    - (Ic), the base compiler against it: 704 items the same, 0
+      differ. (Is), f1f49e04d's tree against this one: 329 differ, the
+      same items as the first round's (375 the same, 53 refused by
+      both, 79 with files that differ outside what is loaded).
+    - `tests/run_threads.sh`: 37 checks pass. `tools/check_std_threads.sh`:
+      the seven fixtures, five runs each. `thread_table.mlx`: exit 13
+      (and in (P)'s script). Tests 422 and 424: exit 13.
+      `tests/run_std_modules.sh`: 139.
+    - `tools/check_bootstrap.sh` with f1f49e04d's compiler and mlx0:
+      its steps 1, 2 and 4 pass; the mlx0 step fails with the same 101
+      errors in the same order as at f1f49e04d (its closure taken from
+      f1f49e04d, the line numbers of four of them in
+      `std/src/diagnostics.mlx` aside). `tools/ensure_compiler.sh`:
+      nothing rebuilt.
+    - `./mlx build cc` (mlx-cc 3,476,528 bytes), then
+      `tools/check_brix_all.sh`: 35 of 35 pass, each on its first run
+      (49 minutes alone, begun at a load average of 0.74), among them (P)'s
+      `check_brix_passes` and `check_brix_smp_many` ("128 processors on
+      144 MiB: 54 run").
+    - `./mlx build android`: both packages (text 1,582,036 and
+      1,430,188, 120 bytes fewer each than after the first round; not
+      split). `tools/check_aarch64_encoder.py`: 139 of 139.
+      `tools/check_script_pipes.sh` on the six scripts the steps and
+      the settle change: PASS.
+    - `mlx-codemap`: `layers` 0 against the rules; `cycles` 39, as
+      before; `callers` of `noteThreadStarted`: the two decoders'
+      `startWorker` and three fixtures; `unresolved` in the changed
+      files names only the kinds it named before (the atomic orders,
+      `PerProcessor`'s `at`, the target's `os`).
+- **Open**, as each step left it: step 3's (the barrier's
+  no-forwarding property has no program that fails without it; an
+  `alloca` with a byte count writes the fill word unseen by
+  `forwardLoads`; mlx-cc's frames are never probed;
+  `stack_hole_runtime` on Linux only until step 8); step 4's (a
+  process-directed signal to a zombie is dropped and `setAction`'s
+  discard acts on the calling thread's view, to be decided with more
+  threads; `Scheduler.views` duplicates `linux_threads`' pointer;
+  whether a further processor should be budgeted all 15 thread slots
+  before step 7 uses them; no script ran `thread_table.mlx` until the
+  second round); step 6's (`threadId()` 1 on brixOS until step 8; a
+  clone child has no alternate signal stack; the crash handler's fill
+  moves in a shared arena; std.leaks' first 8 KiB; the splash's bands
+  without `noteThreadStarted`); step 8's, from the second round: the
+  export guard (`Loader.parsedArenaSwitch`) is the parser's, so once
+  std has an `@arenaSwitch` no export of a program that imports std is
+  inlined (step 8's entry says so); step 10's, from the reviews:
+  mlxlibc's `sigaction` on brixOS registers handlers from any pthread,
+  without the lock word RT 5.2's row asks for before X0 runs pthreads
+  there, and its `pthread_create` does not call `noteThreadStarted`,
+  so a C program's large frees stay unkept; step 2's, from the second
+  round: (Is) says "no function: the literals of a function that is not
+  emitted" whenever the string literals' length changes and no
+  function's size does, also when a function of the same size changed
+  beside them (a `SPIN` of 41 in `contended` with a dead literal added:
+  the line names the literals, its first difference `contended`). The
+  mlx0 step of `check_bootstrap.sh` fails as at the base (mlx0's own
+  parse, outside the plan).
 
 #### Step 7. K2: one space on several processors, and the thread calls
 
@@ -1319,6 +2919,17 @@ and nobody gets a new or wider translation of that page. No timeout.
 - **Risk.** A flush error corrupts memory silently. The order of the
   steps is modelled (`probes/rt2/epoch.mlx`: 400,000 changes, and the
   reversed order fails at once); real processors see it here first.
+- **Open, this step's** (found in review round 2 of steps 5 and 9): a
+  program's text is writable. `Process.loadSegments` backs every
+  segment's pages writable whatever its flags, so a write to a
+  function's bytes goes through and the program runs on (a probe's
+  branch wrote a byte of its own text and exited 42, on 00960717d's
+  kernel and on `threads/a59`'s). With one thread a process it harms
+  only the program itself; once threads share a space, one thread's
+  stray write changes the code another runs. Before the thread calls:
+  the pages of a segment without PF_W are made without the write bit,
+  so that a write to them ends the program as a write to a read-only
+  mapping does.
 
 #### Step 8. S1b: untyped `std.sync`, `std.thread`, an arena per thread
 
@@ -1337,8 +2948,8 @@ and nobody gets a new or wider translation of that page. No timeout.
      call 86 with the 96-byte record (Linux: `@spawnThread`), the two
      mappings of 3.2 from a cache of pairs, the entry that calls
      `@arenaSwitch` first, writes its own block and copies
-     `@tlsImage()` (empty before step 9); `RawThread` with `join`,
-     `joinUntil`, `detach`: **a join waits on the exit word and then
+     `@tlsImage()` (step 9 is in: the thread-local area, below);
+     `RawThread` with `join`, `joinUntil`, `detach`: **a join waits on the exit word and then
      gives the pair to the cache; a detached thread caches its own; a
      pair is taken again only when its exit word reads 0**; the thread
      block and the registry (entries never moved: a key stays, a flag
@@ -1349,19 +2960,105 @@ and nobody gets a new or wider translation of that page. No timeout.
      every thread** of the program (`PTRACE_O_TRACECLONE`; today it
      samples the main thread, so `mlx-codemap hot` would show a
      threaded program's main thread in a join).
+  5. **`Options.arenaSize`: an arena as large as the thread asks** (IF
+     5.2, 9.1; 3.6 #25). r15 - r14 is the least 2^k + 8, k from 16 to
+     46, that is at least the size asked in bytes; the 8 is the fill
+     word. So 1 GiB and 1 GiB + 8 both give the default 1 GiB + 8, which
+     0 asks for, and 1 GiB + 9 gives 2 GiB + 8. The least is 64 KiB + 8:
+     the 4 KiB header and 60 KiB of values, the first 64 KiB of a
+     mapping, which an ending thread keeps (RT 3.1). The most is
+     64 TiB + 8, since 64 TiB is the largest power of two the 112 TiB of
+     placed addresses hold (step 5's `Process.roomFor`, below the start
+     stack); above it `spawnRaw` answers `SpawnError.OutOfMemory` with
+     no call. A mapping the kernel refuses (`no_memory`) or Linux
+     refuses (ENOMEM) is `OutOfMemory` too, and the stack mapped for
+     that spawn is unmapped again (nothing ran on it), so the process's
+     mappings are what they were. The arena mapping is the arena's size
+     (r15 - r14) and `@tlsImage().length` more, rounded up to a page;
+     its base is r14 and page-aligned, so r15 - 8 is page-aligned in
+     every arena. **Every 1 GiB + 8 that this entry or step 9's gives a
+     std thread's arena (its mapping, its r15, the room step 5's bound
+     leaves) is this default**: a thread's own is its r15 - r14, and
+     step 5's bound holds one arena of the most, 64 TiB + 8, with its
+     area. The cache keeps pairs by stack size and arena size, and a
+     spawn takes only a pair of its own two (RT 3.1). The thread block
+     holds the arena's end beside the registry key (IF 9.3). With
+     `Start.arenaBase` set the caller's `arenaEnd` is the end and
+     `arenaSize` is not read. Pool workers (step 26) and task scopes
+     take no size: a task runs on the arena of the thread that takes it,
+     so a thread of another size that joins tasks or runs `parallel_*`
+     bodies gives some runs other room (IF 9.6). The main thread keeps
+     `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw` before
+     L11 (IF 9.4), and L11 takes the field as it is.
+  6. **`std.crash` and an arena's own size.** It takes the faulting
+     thread's arena from r14 and r15 when r15 - r14 has item 5's shape
+     (`faultArena` and `handlerArena` took exactly 1 GiB + 8,
+     `turns.end(0)`), and the arena's end from r15 where it called
+     `turns.left` and `turns.end` (`std.turns` gets
+     `leftUntil(base, end)`; `left` and `end` stay the main arena's). An
+     arena is full when less than 1 MiB or an eighth of it is left,
+     whichever is less: with 1 MiB alone every failed check on a 64 KiB
+     arena would read as a full arena. That is read from the fault's r14
+     and r15 before the handler places a value. **Off the main arena the
+     handler's own values never go into the faulting arena**: one of
+     less than 1 MiB cannot hold the handler's `ARENA_ROOM`, and a full
+     one has none left. Before its first value the handler moves that
+     arena's fill into the first room that lies wholly below the arena's
+     end: the room `install` keeps in the main arena (on brixOS, where
+     every later mapping lies above the main arena, every thread's arena
+     included), else its scratch's `ARENA_ROOM` (on Linux, where the
+     kernel places the scratch below). Today it moves the fill only for
+     a full arena and only into its scratch, so on brixOS a thread's
+     handler would have had only what its arena had left. When neither
+     room lies below (Linux reused a hole above the thread's arena), the
+     report is `failedWhileNaming`'s line, with the crash's status. This
+     takes no `@arenaSwitch`: std.crash is in the compiler's closure,
+     which takes no new builtin for two compiler generations (6.2,
+     risk 6). The report names the arena's size and, off the main arena,
+     `std.thread.Turns`: "the values' arena is full: 64 MiB of values
+     never given back, a loop that does not release its turns with
+     std.thread.Turns". On the main arena the handler does what it does
+     today, and its line is today's, byte for byte.
 - **Files.** `std/bootstrap/os/wait.brixos.mlx` (new),
   `pages.brixos.mlx`; `std/src/thread.mlx`, `sync.mlx` and their
-  directories (new), `std/src/std.mlx`; `std/src/crash.mlx`;
+  directories (new), `std/src/std.mlx`; `std/src/crash.mlx`,
+  `turns.mlx`;
   `std/src/sql/os.mlx`, `os.brixos.mlx`, `fontconfig/mem.mlx`,
   `shaping/memory.mlx`, `unicode/collation.mlx`; `tools/profile/main.mlx`,
-  `tools/codemap/profiles.mlx`; `codemap.layers`.
+  `tools/codemap/profiles.mlx`; `codemap.layers`;
+  `tools/check_crash_report.sh`, `check_brix_crash.sh`,
+  `check_std_threads.sh`.
 - **Tests**, host and brixOS (QEMU set): `sync_lock_stress`,
   `sync_once`, `thread_arena_isolation` (each thread fills and turns
   its own arena, poison on; the others' values intact),
   `thread_identity_foreign`, `thread_churn` (200,000 threads one after
   the other: the process's mappings stay what they were after the
-  first), `thread_join_reused_pair` (a join that comes after another
+  first; then 200,000 that alternate arenas of 64 KiB and 4 GiB: they
+  stay what they were after the first two), `thread_join_reused_pair`
+  (a join that comes after another
   spawn took the ended thread's pair; and a detach after the end),
+  **`thread_arena_size`** (threads that ask 0, 1 GiB, 1 GiB + 8,
+  1 GiB + 9, 1, 100 KiB and 4 GiB find r15 - r14 to be 1 GiB + 8,
+  1 GiB + 8, 1 GiB + 8, 2 GiB + 8, 64 KiB + 8, 128 KiB + 8 and
+  4 GiB + 8 and their mappings that long. Each places a value at its
+  arena's start, moves its fill to 4 KiB below r15 (`turns.moveFill`),
+  places values up to r15, finds `turns.leftUntil` 0, and touches one
+  page every 64 MiB in between, so the run makes a few MiB resident,
+  not the arenas' 9 GiB; the 64 KiB and 128 KiB threads fill theirs
+  whole. Each finds the others' values intact. A 0 and a 1 GiB thread
+  one after the other run on one pair, a 4 GiB thread's pair goes to
+  no default spawn; 64 TiB + 8 is asked of the system and 64 TiB + 9
+  is `OutOfMemory` with no call; on brixOS one arena of 64 TiB fits
+  and a second is `OutOfMemory`, the process's mappings after it what
+  they were before it), **`crash_full_arena_size`** (a thread on a
+  64 MiB arena fills it to its last byte: one report that says
+  "64 MiB of values" and `std.thread.Turns`, exit 132, on brixOS too,
+  where the handler's values go into the main arena's room; a thread
+  on a 64 KiB arena that fails a bounds check with most of it free is
+  reported as a failed check), `crash_full_arena_thread` (its report
+  now names `std.thread.Turns`: its arena is not the main one; on
+  brixOS too), `tools/check_crash_report.sh` and `check_brix_crash.sh`
+  with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,
   **`files_threads`** (8 threads each create, write, read back and
   close their own 100 files on brixOS: exact contents, no descriptor
@@ -1373,9 +3070,54 @@ and nobody gets a new or wider translation of that page. No timeout.
   lock can only be its own, taken again from an upcall: it spun for
   ever before and waits for ever now);
   the four converted locks change by at most two instructions a pass:
-  (S); the rest identical, (Is).
+  (S); std.crash's handler reads an arena's length from the fault's
+  r15 where it assumed 1 GiB + 8, and a full main arena's report is
+  the same line, byte for byte; the rest identical, (Is).
 - **`spawnRaw` is a plain `fn` here** and an `unsafe fn` from L1;
   before L1 nothing is checked anyway, so this step waits for no rule.
+- **Before the first `@arenaSwitch` in std: the export guard.** C0's
+  guard against inlining an export (`ir/inline.mlx`, keyed on
+  `Loader.parsedArenaSwitch`) is parser-wide: any module that names
+  the builtin, called or not, turns export inlining off for the whole
+  program. The entry above calls `@arenaSwitch` from a std module that
+  `std.mlx` imports, so every program that imports std would lose
+  export inlining. This step keys the guard on what is left, as the
+  frame probe is (a surviving function that holds a live
+  `arena_switch`, `function_dce.switchesArenas`), or on the modules
+  reachable from the program's functions, and adds a check that a
+  program importing std without switching keeps its exports inlined
+  ((Ic) of such a program). Second round of C0's review.
+- **The thread-local area: step 9's edit, which is this step's** (step 9
+  landed first, before `std/src/thread.mlx` existed; spec
+  `atomics-tls.xml`, `<TLS>`). `spawnRaw`'s arena mapping is
+  1 GiB + 8 + `@tlsImage().length` bytes, rounded up to a page, from a
+  page-aligned base, and the thread's r15 is base + 1 GiB + 8 (with the
+  4 KiB header of 3.2 the values start later, the end stays there): the
+  area's alignments count from r15 - 8, which must be page-aligned. The
+  entry copies the **whole** `@tlsImage()` to `[r15, r15 + length)`
+  after `@arenaSwitch` and before the body, every time: a pair taken
+  from the cache holds the last thread's values, and the image's zeros
+  are part of it (`_start` copies less only because a fresh mapping is
+  zero). `@tlsImage()` is empty in a program without a threadlocal, and
+  then nothing is mapped or copied. Tests: `tests/186_threadlocal_runtime.mlx`
+  through `spawnRaw` on both systems (it starts its threads by hand on
+  Linux today), `threads/threadlocal_main_runtime.mlx` run on brixOS (its
+  `_start` bytes are checked there now, not its run), and a
+  `thread_churn` whose threads each find their threadlocals at their
+  initial values though the pair was used before.
+- **Before std has a threadlocal: the area is the closure's.** A
+  program has the thread-local area and the image when any module of
+  its import closure declares a threadlocal, used or not (step 9's
+  layout; spec `<MainThread>`). One threadlocal in a module std imports
+  (`std.thread`'s current thread, an errno) gives every std program the
+  area, an image and `_start`'s copy, and changes every (Is) item that
+  imports std; review round 1 of the merge measured it with one planted
+  in `std/bootstrap/mem.mlx` (a std program 11,320 to 11,400 bytes,
+  mapping 1 GiB + 16). This step either keeps std's threadlocals in a
+  module a program imports only with threads, or makes the layout from
+  the `tls_address` left after optimizing (as the gate already looks),
+  so a program that names none keeps `_start` as it is; and says which
+  in its (Is).
 - Large.
 
 #### Step 9. L2: `threadlocal`
@@ -1396,6 +3138,635 @@ Linux by hand); `threads/threadlocal_main_runtime.mlx`; refused:
 identical without a `threadlocal`: (Ic). Medium: it changes the object
 writers and the start code.
 
+- **As built** (branch `threads/l2`, on 00960717d; 2026-12-04; the
+  compiler and its tests in a89b5dc04, the documents after it):
+  - **The compiler.** `ir/lir.mlx`: the opcode `tls_address` (69, after
+    `cycles`; arg0 the offset, no operands, not pure, never dropped as
+    unread) and `Lir.tlsSize`, `Lir.tlsImage`; `ir/escape.mlx` takes it
+    as inert and sharing nothing. `ir/lower.mlx`: a threadlocal's
+    address is `tls_address` wherever a global's would be (its site the
+    name's token, for the refusals); `layOutThreadLocals` lays out every
+    threadlocal of the program the first time one is lowered, and writes
+    the image with the constant-image writer; `@tlsImage()` is a
+    `[]const u8` tuple of the image's address and length, (0, 0) without
+    a threadlocal (`sema/builtins/kind.mlx`, `registry.mlx`,
+    `analyze.mlx`). `backend/x86_64/codegen/memory.mlx`: `[r15 + off]`
+    fused into the next load or store, `lea` otherwise;
+    `codegen/emitter.mlx`: `_start` maps 1 GiB + 8 + `tlsSize` (mmap on
+    Linux, memory_map on brixOS) and copies the image to r15 (`rep
+    movsb`). `object/symbol_table.mlx` leaves the two read-only globals
+    `__mlx_tls_image` and `__mlx_tls_size` out of the constant tables'
+    one entry: they are named by their own names, as the runtime's
+    symbols are. `driver/pipeline.mlx`: the
+    messages, and the gate after optimizing.
+  - **Layout.** In the symbol store's order (modules as loaded, then as
+    declared); a threadlocal aligned to A is at an offset with
+    8 + offset a multiple of A, since r15 - 8 is page-aligned in every
+    arena with an area; the size rounded up to 8. At most 65536 bytes
+    (a thread's arena mapping is then at most 64 KiB longer, and the
+    kernel's bound a known figure; a larger buffer belongs in the
+    arena) and an alignment of at most 4096, each refused
+    with MLX-E9001 at the name; no type of the language is aligned above
+    4096 yet, so that refusal has no fixture.
+  - **Initial values** are written at compile time: every byte of the
+    area, zeros included, so `undefined` and a zero value are zero bytes.
+    What the constant-image writer writes is accepted: integers (wider
+    than 64 bits too), floats, bools, enums, optionals, structs and
+    arrays of them, and the addresses of functions, string literals and
+    constant tables as address words. A call's result and a variable's
+    address are refused with MLX-E5001 at the initializer (the message
+    says which addresses the image holds). **Round 1** (22eca6386): so
+    are values known at compile time that the image writer does not
+    fold (a named constant aggregate or an element of one, float
+    arithmetic, a comptime call), which E5001's message said were taken
+    ("must be known at compile time"), as the spec did; the message and
+    the spec's `<Image>` now say what the image holds
+    (`threadlocal_named_table.mlx`, `threadlocal_float_arithmetic.mlx`).
+    **Round 2** (dc8e5cdfb): a global initialized with a threadlocal's
+    address (`var where: *usize = &counter`) built and held the main
+    thread's instance for every thread, which no rule said: it is
+    MLX-E5001 at the initializer now, and the spec's new `<Globals>`
+    says why (`threadlocal_global_address.mlx`); a constant table that
+    names one is made again at each use and follows the thread, as
+    before. `docs/reference/memory-and-concurrency.md` said a
+    threadlocal's value need only be known at compile time; it says
+    what the image holds.
+  - **`_start`** copies the image up to its last byte that is not zero
+    or the end of its last address word, whichever is later; the rest of
+    a fresh mapping is zero. The first build copied only up to the last
+    byte that is not zero, so an image that ends with an address word
+    was copied short (a threadlocal function value last: the program
+    crashed); `tests/threads/threadlocal_address_tail_runtime.mlx` holds
+    it. A program that declares a threadlocal maps the area even when
+    no code uses it (`threadlocal_dead.mlx` on Linux): a threadlocal in
+    any module of its import closure, named in code or not (the layout
+    is made at the first declaration lowered, not from what is left
+    after optimizing), so one in a module std imports would change
+    every std program's `_start` and image (+8 bytes mapped and 80
+    bytes of a small program, measured in review round 1 with one
+    planted in `std/bootstrap/mem.mlx`): the spec's `<MainThread>` and
+    SMART-LANG 6.4 say so since round 1, and step 8 weighs it before std
+    has a threadlocal (its entry).
+  - **Refusals.** MLX-E9001 at the first `tls_address` left after
+    optimizing, in a plugin (also `--stack-arena`), a shared object (its
+    exports run on the caller's arena, laid out for the caller's
+    threadlocals), a freestanding program and for aarch64, each message
+    with its reason; a threadlocal only in functions never called builds
+    everywhere. On every target: one in a function and an `export` or
+    `extern` one (MLX-E9001). An export of a program linked with C code
+    reloads the main thread's arena, so its threadlocals are the main
+    thread's, whichever thread calls it. **Round 1** (22eca6386): the
+    parser took any word after `threadlocal` for `var` (`threadlocal
+    const k` was a variable the program wrote; `threadlocal let`,
+    `threadlocal 42` and `threadlocal return` built): `var` alone is
+    taken, anything else is MLX-E2001 at it ("threadlocal is followed by
+    var"; `threadlocal_const.mlx`, `threadlocal_keyword.mlx`). A
+    threadlocal of an untyped number with no type written was laid out
+    as 0 bytes (a read gave 0, a write went past the area): it is
+    MLX-E9001 at its name (`threadlocal_untyped.mlx`). And
+    `run_threads.sh` checks with `readelf -sW` that `__mlx_tls_image`
+    is the 4272 bytes of main_runtime's image and that no constant-table
+    symbol covers it (a compiler without the symbol table's exception
+    passed every check before; it fails this one).
+    `check_bootstrap.sh`'s step 2 fails when a module of the compiler's
+    closure declares a threadlocal or uses the newer builtins (the rule
+    of two compiler generations, which step 1 holds only while the
+    previous compiler lacks them, and mlx0's step 3 fails at the base
+    already). **Round 2** (dc8e5cdfb): in a plugin, a shared object and
+    a freestanding program a threadlocal used by no code was refused
+    with MLX-E5001 when its value was a function's or a string's
+    address (the image writer had no static base there), though the
+    rule above says it builds: the image takes the same values on every
+    target, its address words zero where the program is not loaded as
+    linked, and the driver's gate refuses an `@tlsImage()` left there
+    (MLX-E9001 at the builtin) as it refuses a `tls_address`
+    (`threadlocal_dead_address.mlx`, `threadlocal_image_plugin.mlx`).
+    `check_bootstrap.sh`'s step 2 missed `inline threadlocal var`,
+    `noinline threadlocal var` and one after another declaration on its
+    line: it takes strings and comments out, matches `threadlocal var`
+    anywhere on a line and fails when the stage-1 compiler has the
+    symbol `__mlx_tls_image` (each planted form fails, a string with the
+    words passes). `ensure_compiler.sh`'s `lowers_threadlocals` said yes
+    for a compiler whose symbol table covers `__mlx_tls_image` with the
+    constant tables' entry: it reads the symbol with `readelf` and
+    builds the dead-address fixture as a plugin (no for that variant
+    now). Test 153's list of the builtin registry's names has
+    `tlsImage` (it exits 1 with the name misspelt).
+  - **Step 8's edit** is step 8's (`std/src/thread.mlx` does not exist
+    yet): its entry now says what `spawnRaw` must do for the area.
+  - **Tests.** `tests/186_threadlocal_runtime.mlx` (renamed from
+    `186_threadlocal_abi_gap.mlx`): two threads started by hand with
+    `@spawnThread` on Linux, each on an arena of 64 KiB of values with
+    its area after it and the image copied there, count a million times
+    in `counter` (5 in the image) and end at 1,000,005, the main thread's
+    at 7, each at its own address (built with a plain `var` it fails:
+    exit 2 at the address check, 5 without it, the counts mixed).
+    `tests/threads/threadlocal_main_runtime.mlx` (an image of 4272
+    bytes: each kind of initial value, the offsets, `@tlsImage()`
+    unchanged while the area changes, a second arena with its own
+    area), `threadlocal_address_tail_runtime.mlx`, `threadlocal_dead.mlx`,
+    and the refused `threadlocal_plugin.mlx` (`--plugin`,
+    `--plugin --stack-arena`, `--shared`), `threadlocal_freestanding.mlx`
+    (x86_64-freestanding, aarch64-linux; it runs on Linux),
+    `threadlocal_local.mlx`, `threadlocal_export.mlx`,
+    `threadlocal_limit.mlx`, `threadlocal_runtime_init.mlx` and
+    `threadlocal_variable_address.mlx`. `tests/run_threads.sh` runs them
+    at -O0 and -O2 (main_runtime at -O3 too) with the bytes of `_start`
+    (`be b8 10 00 40`, `4c 89 ff b9 ab 10 00 00 f3 a4`, for brixOS
+    `b8 10 40 00 00 31 ff be b8 10 00 40 31 d2 0f 05`), a load at
+    `[r15 + 8]`, the two symbols' names, and the program without a
+    threadlocal at 1 GiB + 8 with no image: 69 checks, 32 of them new.
+    The base compiler passes step 3's 37 and the program without a
+    threadlocal, and fails the other 30 (the emulator's run is not
+    reached). `tools/ensure_compiler.sh` has the
+    probe `lowers_threadlocals` (runs, bytes, names, each refusal): yes
+    here, no with the base compiler.
+  - **Run** with this compiler (its fixed point: stage 1, built by
+    00960717d's compiler, stage 2 and stage 3 the same bytes, 1,941,456):
+    - (Ic), the base compiler against this one, over the whole list: 703
+      items the same (52 of them refused by both), one differs:
+      `tests/186_threadlocal_runtime`, which the base compiler refuses
+      (`unknown builtin tlsImage`). The disk had 0.2 GB free, too little
+      for `check_threads_identity.sh`'s two whole builds, so the list it
+      prints was built item by item by both compilers in the tree, each
+      pair compared with `cmp` and removed (libmlxcpp.a from each side's
+      mlx-cc and mlx-ar). Outside the list, the two Android packages,
+      five aarch64-linux programs and mlx4 for aarch64 are the same
+      bytes too.
+    - The numbered runtime tests: 443, each with the exit status of the
+      base's run (step 3's merged tree), and 186 exits 13.
+    - `run_threads.sh` all 69; `run_std_modules.sh` 139;
+      `check_std_threads.sh` its seven fixtures; `check_bootstrap.sh`
+      steps 1, 2 and 4 (the base compiler builds the closure; mlx0 stops
+      with the same 101 errors, in the same order, as on 00960717d's
+      closure); `ensure_compiler.sh` rebuilt nothing; `./mlx build
+      android` (polaris.apk 1,807,673 and vulkan.apk 1,660,157 bytes);
+      `check_aarch64_encoder.py` 139 of 139; `check_script_pipes.sh` on
+      the two scripts: PASS; the code graph: layers 0, cycles 39.
+    - (S)'s host half (`check_single_thread_speed.sh --host` with this
+      compiler): each of the 34 operations of `single_speed` the same
+      count as recorded at ba5ac68fe (`ok single_speed on this host:
+      every operation within the budget`); the large workloads are not
+      counted on this host, as before (no processor counter).
+    - Not run: `check_brix_all.sh`, (P) and (S)'s brixOS half (QEMU's
+      images do not fit on the disk). Every brixOS program, the kernel
+      and the tools the image is made of are in (Ic)'s list and the same
+      bytes, and so is `single_speed` for both systems; what (S)'s
+      `mlx4-build` measures, this compiler for brixOS compiling a fixed
+      input, is not: it is for the step's merge.
+  - **For step 5 (K2a item 6).** `_start` of a program with a
+    threadlocal maps 1 GiB + 8 + up to 65536 bytes (1 GiB + 68 KiB in
+    pages at most), and step 8's threads will map as much; the bound
+    must leave room for that.
+
+#### Steps 5 and 9 on one branch (`threads/a59`)
+
+Steps 5 and 9 were each built on 00960717d, beside one another.
+`threads/a59` is step 9's branch (`threads/l2`, 76348130b) with step
+5's (`threads/k2a`, 5fd0c69d9) merged into it (365ad1cb0). The entries
+of steps 5 and 9 say what each built and measured against the base;
+this one says what holds with both, and which step moves which figure.
+
+- **The merge.**
+  - No file of code is changed by both. Step 5 changes the kernel (25
+    files of `projects/brix/kernel`, `regions.mlx` new), the boot
+    blob, `layout.mlx`, the kinds tool and the new region tool, seven
+    files of Nebula (comments), the brixOS README, six brix checks, the
+    fetch audit and (P)'s and the checks' records; step 9 the compiler
+    (10 files of `compiler/selfhost`), the spec, the reference pages,
+    tests/186 (renamed), ten fixtures, `tests/run_threads.sh`,
+    `tools/ensure_compiler.sh` and SPEC_CONFLICTS.md. This document
+    (git merged step 5's "As built", step 9's and step 9's part of step
+    8's entry, each in its place) and docs/STATUS.md are the only files
+    both change.
+  - One conflict, in docs/STATUS.md, where each step had put its
+    section after the one of steps 3, 4 and 6. Both are kept whole,
+    step 5's first.
+  - The merge changes nothing under `compiler/`, `std/` or `spec/`
+    against step 9's branch, so the compiler is step 9's fixed point:
+    `tools/ensure_compiler.sh` rebuilt nothing, and the installed
+    compiler builds the merged sources into a compiler that builds
+    itself to the same bytes (1,941,456 at the merge; review round 1's
+    compiler 1,946,000, round 2's 1,946,576). The installed one differs
+    from that build only in the 73 bytes of its version module (its
+    first stage was built under 00960717d's).
+  - `mlx-codemap diff 00960717d`: 267 added, 340 changed, 15 removed in
+    58 files, the sum of the two steps' (step 5: 166, 142, 13 in 36
+    files; step 9: 101, 198, 2 in 22).
+- **Where the two steps meet.**
+  - Step 9's `_start` maps a threadlocal program's arena with its area,
+    1 GiB + 8 + the area (`memory_map` on brixOS), and step 5's bound
+    on the mappings whose place the kernel chooses (item 6) had to leave
+    room for it (step 9's last point). On the merged kernel a probe (in
+    scratch, not in the tree) built five brixOS programs and ran each in
+    brixOS at `-smp 4` and at `-smp 1` (512 MiB, booted as
+    `check_brix_regions.sh` boots): an area at the limit (65,536 bytes:
+    `_start` asks for 0x40010008 bytes and copies 65,530), the checks
+    of `threadlocal_main_runtime` without its second arena (0x400010b8,
+    4,267 bytes copied), `threadlocal_address_tail_runtime`,
+    `threadlocal_dead` (0x40000010, 1 byte) and
+    `threadlocal_main_runtime` itself, whose second arena is mapped by
+    Linux's mmap number. Each exits 13, at both counts, with no line of
+    the kernel's (no fault, no loaded set found wrong). So the brixOS
+    `_start`, which step 9 checked only in its bytes, runs, and
+    step 5's bound leaves room for the largest area.
+  - (S)'s `mlx4-build` is step 9's compiler, built for brixOS, run on
+    step 5's kernel: each step's part is told apart below.
+- **(P)**, `tools/check_brix_passes.sh`, against step 5's record
+  (9cfc207a9), as `tools/check_brix_all.sh` runs it: every figure is
+  the record's: each median, and the least and the most of the five
+  phases, at both counts (`-smp 1` a system call 3,981 cycles, a fault
+  9,155, an interrupt 10,597, an idle take 5,408, scan_entries 9.69,
+  `floats`' user cycles 950,258,488; `-smp 4` a system call 12,072, a
+  fault 14,427, runnable and quiet entries 20.63 and 20.66, 1.00 a
+  kernel entry each; nested 0). The kernel and the workload's programs
+  are the bytes of step 5's branch ((Ic) below: the same from either
+  compiler), and a phase's run is deterministic, so no step moves a
+  figure here. Not recorded again: tools/brix_passes.expected stays
+  step 5's (9cfc207a9), until round 1's kernel changes it (below).
+  `-smp 4`'s fault_cycles at phase 3 is 14,579, above the bound
+  14,572, as in step 5's record; the median holds.
+- **(S)**, `tools/check_single_thread_speed.sh`:
+  - The host: each of the 34 operations the same as recorded at
+    ba5ac68fe (neither step changes a host operation). Not recorded
+    again.
+  - brixOS, against ba5ac68fe's record (its fixed input ba5ac68fe's
+    compiler sources): single-speed 338,421,458 (-0.0462%),
+    nebula-script 3,731,524,596 (-0.0009%) and the six operations that
+    enter the kernel 22 cycles fewer an entry (large-65536 -44, file
+    -66.04, wait -21.99, tiny-release -65.95, carve-32768 -66.42, clock
+    -22.00): step 5's clock, the figures of step 5's own run
+    (single-speed exactly; nebula-script 153 cycles below it, where it
+    falls among the ticks after a longer `mlx4-build`). mlx4-build
+    4,934,800,237 (+0.0011%): step 5's kernel alone had 4,934,561,527
+    (-0.0037%), so step 9's compiler builds that input in 238,710 user
+    cycles more (0.0048%). Its gate after optimizing is skipped in a
+    program without a threadlocal; the rest is the lowering's and the
+    builtins' registry's added work, not counted part by part.
+  - The brixOS half recorded again at 90f805609 (`--record --brix`, the
+    two runs the same figure for figure): its fixed input is now this
+    branch's compiler sources, step 9's among them, and mlx4-build is
+    4,972,789,403 (+37,989,166, +0.77%, the input's growth);
+    single-speed 338,422,280 and nebula-script 3,731,524,443 (822 and
+    -153 cycles from the check run: what runs before them changed with
+    the input, so they fall otherwise among the ticks, 153 cycles a
+    tick since step 5's clock, a system call 164 and a fault 152 (the
+    probe of the speed check's header): -153 is one tick, and 822 a
+    whole number of none of them, not looked into further); the six
+    operations as above, the other 28 within 0.12 of their old figures.
+    The check again after the record, both halves: every figure the
+    same as recorded (71; single-speed, mlx4-build and
+    nebula-script the record's exactly).
+- **(I)**, `tools/check_threads_identity.sh` (TMPDIR on /dev/shm):
+  - (Ic), the base compiler (00960717d's, the main checkout's) against
+    this branch's, on this branch's tree: 705 items, 704 the same (52
+    refused by both), one differs: `host/tests/186_threadlocal_runtime`,
+    which the base compiler refuses (step 9's); with it excepted, "ok
+    (Ic): identity". The kernel and every brixOS program are the same
+    bytes from either compiler, so what (P) and (S) run on brixOS (but
+    for `mlx4-build`'s mlx4) is the bytes step 5's branch ran.
+  - (Is), 00960717d's tree against this branch's, with this branch's
+    compiler: 706 items (tests/186 under its old name and its new
+    one), 680 the same (52 refused by both, 4 whose files differ only
+    outside what is loaded, as many as in step 5's own (Is)), 26
+    differ, each a step's own:
+    - step 9's 22: `host/mlx4`, `brixos/mlx4` and `host/mlx-cc` (the
+      compiler's sources; mlx-cc links the LIR and the x86_64
+      backend); the selfhost tests that link the builtins' registry and
+      analysis (151 to 158 and 233) or `ir/lir.mlx` (179, 194, 199, 201,
+      202, 414, 415, 420); `186_threadlocal_abi_gap` (only in the base)
+      and `186_threadlocal_runtime` (only here);
+    - step 5's 4: `brixos/kernel`, `host/brix-image` (the blob's chain)
+      and `brixos/kinds` (item 2's read into a read-only mapping), as in
+      its own (Is), and `brixos/regions`, the new stress (refused in the
+      base tree, which has no such tool).
+
+    With the 26 excepted: "ok (Is): identity".
+  - Two things of the script were settled on the way (90f805609): the
+    list did not name `projects/brix/tools/regions`, a tool a brix check
+    builds for brixOS (its own definition of the list), so it has 705
+    items on this tree; and `--except` did not reach an item only the
+    second tree has (a numbered test added), which counted as differing
+    whatever was excepted: an (Is) of a step that adds a test could not
+    pass. Before the fix the same run, the same 26 excepted, failed on
+    `186_threadlocal_runtime` alone.
+- **The base set**, on this branch, with its compiler:
+  - The 443 numbered runtime tests, built by this compiler, each with
+    the exit status of step 9's run (the base's statuses, and 186's 13).
+  - `tests/run_threads.sh` all 69 checks; `tools/check_std_threads.sh`
+    its seven fixtures, five runs each; `tests/run_std_modules.sh` 139
+    ok (2 skipped, no conformance suite fetched, as before).
+  - `tools/check_bootstrap.sh` with 00960717d's compiler and mlx0: the
+    base compiler builds the closure (158 modules, not reaching
+    `std/src/std.mlx`) and its compiler runs test 397; mlx0 stops with
+    the same 101 errors, in the same order, as on 00960717d's closure;
+    the layers hold. `tools/ensure_compiler.sh`: nothing rebuilt.
+  - `./mlx build android --force` without the build cache: polaris.apk
+    (1,807,673 bytes) and vulkan.apk (1,660,157), the same bytes as on
+    step 9's branch. `tools/check_aarch64_encoder.py`: 139 of 139.
+  - `tools/check_script_pipes.sh` on the nine scripts the two steps and
+    this branch change: PASS. `tools/check_docs_coverage.py`: the 113
+    test-coverage failures of step 9's branch (fixtures no page cites),
+    the same list, none new.
+  - `tools/check_brix_all.sh` (with `check_brix_fetch` and
+    `check_brix_regions`, step 5's): 37 of 37 pass, each on its first
+    run: 36 in one run (52 minutes), and `check_brix_libc`, which said
+    "skip" there because this worktree had no mlx-cc (`./mlx build
+    cc`), alone after it was built.
+  - The code graph: `layers` 0 imports against the rules, `cycles` 39
+    (as at the base), `unresolved` on the 57 touched files of code: in
+    step 5's files only the names a copy of 00960717d gives for the
+    same files; in step 9's compiler files none; in tests/186 the
+    atomic ordering names, as in the base's tests 295 and 298 (a limit
+    of the graph).
+- **The review's first round, settled** (19 findings: 17 fixed, 2
+  left open as no step's of these two; 22eca6386 the compiler,
+  6aa8e430f and f0b2143a0 the kernel, bbd7fceee the fetch check,
+  eb4d74d7a the cost check (new), 617f773d9 the speed check's header,
+  7e0c8aad4 (P)'s record, 274c8aa2d (S)'s, d249917b5 the cost record's
+  header, and the commit of these lines; step 5's and step 9's entries
+  say what was wrong, how it was shown and what holds now, each under
+  "Round 1"):
+  - Step 9, the compiler (22eca6386): `threadlocal` takes `var` alone
+    (MLX-E2001; `threadlocal const` was a variable the program wrote);
+    a threadlocal of an untyped number without a type is MLX-E9001 (it
+    was 0 bytes); E5001's message and the spec's `<Image>` say what the
+    image holds; `run_threads.sh` (75 checks) holds the image's symbol
+    with `readelf`; `check_bootstrap.sh`'s step 2 refuses a threadlocal
+    or a newer builtin in the compiler's closure; SPEC_CONFLICTS.md no
+    longer says the brixOS area never ran; the area is the closure's,
+    said in the spec and SMART-LANG and weighed in step 8's entry.
+  - Step 5, the kernel: a read makes only the pages it writes
+    (`Process.prepareRead`; a 16-byte read into 256 pages shared after
+    a branch copied 256), and a count is bounded before it is multiplied
+    (`Process.fits`, readv's 1,024; poll and readv stopped the kernel,
+    events_take took the kernel's half) (6aa8e430f); the region table
+    refuses only at 32,768, without a pack, takes its frames unzeroed
+    and maps at its end without a search (f0b2143a0), its stress with a
+    phase that maps into a full table's middle; `check_brix_fetch.sh`
+    finds a second read through `User.once`, `User.fetch` and a read
+    helper (seven of ten planted, the three it cannot said)
+    (bbd7fceee); `tools/check_brix_costs.sh` holds 32 figures call by
+    call (eb4d74d7a), which step 5's "A single-threaded program sees"
+    now gives; floats' -84 is said; a tick adds 153 to the user
+    counter, a system call 164, a fault 152 (617f773d9, by a probe at
+    this kernel and at 00960717d's, 175, 186 and 174 there).
+  - Left open, no step of these two: a module-level
+    `const IMG = @tlsImage()` is refused by the backend
+    (MLX-E3004, an unresolved `.m0.IMG`), not by a diagnostic of its
+    own: the compiler's constants at module level, which do the same
+    with `const C = @cycles()` under 00960717d's compiler, a defect of
+    the compiler's that no step of this plan owns. And
+    `check_bootstrap.sh`'s step 3 (mlx0 does not parse the closure:
+    the same 101 errors, in the same order, on 00960717d's tree and on
+    this one): 93 of them in `std/bootstrap/os/brix.mlx`, at a
+    `pub const` inside a struct, which mlx0 does not know, and 8 in
+    `std/src/diagnostics.mlx`. The same 101 come at f5a157fd3, before
+    step 1, and at 8747520da, master before #34: no step's of this plan.
+  - (P), recorded again (7e0c8aad4; a check before it passed, `-smp
+    1`'s system call below the least recorded). One phase of each
+    kernel tells the commits apart: with 6aa8e430f's files alone on
+    3bcd219ed the workload takes 19 faults more (19,027 to 19,046 at
+    `-smp 1`, 19,029 to 19,048 at `-smp 4`) and a fault holds the
+    kernel 37 cycles more on the mean (9,151 to 9,188; 14,427 to
+    14,464): a read no longer makes the pages of its buffer past what it
+    writes, and where the program writes them later its own fault makes
+    them (about 880,000 cycles in those faults by the totals, about
+    46,000 a fault, which the read calls no longer spend; counted page
+    by page in review round 2: the 9 copy-on-write faults item 2 had
+    taken away come back, and 10 on pages not there yet that the base's
+    `prepare` had made, so 10 more than the base); with f0b2143a0 a
+    system call 3,981 to 3,975 at `-smp 1`. The record's medians:
+    `-smp 1` a system call 3,975, a fault 9,191, 19,038 faults,
+    interrupt_cycles 10,610 and scan_entries 9.71 (where the workload
+    now falls among the ticks), `floats`' user
+    cycles 950,258,488 as before; `-smp 4` a system call 12,065, a fault
+    14,468, 19,048 faults, runnable and quiet entries 20.63 and 20.66.
+    No bound raised: four kept where the median and 1% came out higher
+    (fault_cycles 9,247 and 14,572, interrupt_cycles 10,703,
+    scan_entries 9.79), three lowered (a system call 4,015 and 12,186,
+    deadline_entries 4.64).
+  - (S), both halves against the record: the host's 34 operations as
+    recorded; on brixOS single-speed and nebula-script the record's
+    exactly, the operations within 0.06, mlx4-build 608 cycles more
+    (4,972,790,011): four faults at 152, inferred from the count, as
+    with (P)'s. Recorded again (274c8aa2d, `--record --brix`, the two
+    runs the same) with this branch's compiler sources after round 1 as
+    the fixed input: mlx4-build 4,978,255,003 (+5,464,992, +0.11%, the
+    larger input), nebula-script 3,731,524,596 (one tick more, 153),
+    single-speed 338,422,280.
+  - (I), `tools/check_threads_identity.sh` (TMPDIR on /dev/shm): (Ic),
+    00960717d's compiler against this branch's on this tree, 707 items
+    (the cost tool and its end program new), 706 the same (52 refused by
+    both), `host/tests/186_threadlocal_runtime` differing as before;
+    with it excepted "ok (Ic): identity". (Is), 3bcd219ed's tree against
+    this one, this compiler: 21 of 707 differ, each round 1's: `mlx4`
+    for the host and brixOS (the compiler); what links the parser, 48
+    bytes more each (`parseDeclaration`'s check for `var`): Observatory
+    for the host and brixOS, `mlx-cheaders`, tests 146, 149 and 150, and
+    the sema tests 151 to 158 and 233; `brixos/kernel`; `brixos/regions`
+    (its new phase); `brixos/costs` and `brixos/costs-end` (new);
+    `mlx-cc`, `brix-image` and `kinds` the same. 00960717d's tree
+    against this one: 34 of 708 differ, the merge's 26 and those eight
+    (Observatory twice, `mlx-cheaders`, tests 146, 149 and 150, the two
+    cost programs); with the 34 excepted "ok (Is): identity" (674 the
+    same, 52 refused by both, 4 whose files differ only outside what is
+    loaded, as before).
+  - The base set, on the settled code (eb4d74d7a to d249917b5; the
+    commits after it change only records and comments): the 443 numbered
+    runtime tests, built by this compiler, each with the status
+    00960717d's compiler gives (347 exit 13; 186 exits 13, refused by
+    the base; 418 and 422 compared on this tree, where the base
+    compiler's builds exit 13 too, a partial copy of the base's tree
+    giving 12 and 3); `tests/run_threads.sh` all 75 checks;
+    `tests/run_std_modules.sh` 139 ok (2 skipped, no conformance suite
+    fetched); `tools/check_std_threads.sh` its seven fixtures, five runs
+    each; `tools/check_bootstrap.sh` with 00960717d's compiler and mlx0:
+    the base compiler builds the closure (158 modules, not reaching
+    `std/src/std.mlx`, no threadlocal or newer builtin in it) and its
+    compiler runs test 397, mlx0 stops as above, the layers hold;
+    `tools/ensure_compiler.sh` nothing rebuilt (the fixed point,
+    1,946,000 bytes); `./mlx build android --force` without the build
+    cache: polaris.apk (1,807,673 bytes) and vulkan.apk (1,660,157),
+    byte for byte the ones in the main checkout's `mlx-out`;
+    `tools/check_aarch64_encoder.py` 139 of 139;
+    `tools/check_script_pipes.sh` on the twelve scripts the branch
+    changes: PASS; `tools/check_docs_coverage.py` the 113 failures of
+    3bcd219ed, the same list (the five new fixtures are cited);
+    `tools/check_brix_all.sh` 38 of 38 (`check_brix_costs` among them):
+    20 in a run that the session's time limit stopped, the other 18 by
+    name after it; `check_brix_shape` failed twice there at a load
+    average of 28 ("no letters on the screen to measure": its screen
+    dumps come in the host's time) and passed alone (33 s). That it
+    failed for the load was not shown: review round 2 saw it fail at
+    loads of 3 to 0.6 and on 00960717d's tree too (two of seven), so it
+    fails now and then at any load, which no step of this plan changes
+    (the check is the boot screen's, 65034126f; left open, its cause in
+    round 2's account below); the code graph: `layers` 0 imports
+    against the rules, `cycles` 39, `unresolved` nothing in the 17
+    files of code round 1 changes, `diff 3bcd219ed` 48 added, 60
+    changed, 1 removed (`Regions.pack`) in 17 files.
+- **The review's second round, settled** (25 findings: 23 fixed, 2
+  left open as no step's of these two; dc8e5cdfb the compiler,
+  0178746be, 366a13315 and b83d3b8af the kernel, e446e93ae the objects
+  tool, 5e7c6b747 the fetch check, 35b272db9 (P)'s bounds, a4a31ef07
+  the cost check and its record, 61bd6bf02 (P)'s record, 18a5774fa
+  (S)'s, and the commit of these lines; step 5's and step 9's entries
+  say what was wrong, how it was shown and what holds now, each under
+  "Round 2"):
+  - Step 9, the compiler (dc8e5cdfb): a threadlocal no code uses, with
+    a function's or a string's address as its value, builds in a
+    plugin, a shared object and a freestanding program (it was
+    MLX-E5001), the driver's gate refusing an `@tlsImage()` left there;
+    a global that starts as a threadlocal's address is MLX-E5001 (it
+    held the main thread's instance for every thread);
+    `check_bootstrap.sh`'s step 2 sees `inline`, `noinline` and a
+    second declaration on a line, and the stage-1 compiler's
+    `__mlx_tls_image`; `ensure_compiler.sh`'s probe reads the symbol
+    and builds the dead-address fixture as a plugin; test 153 lists
+    `tlsImage`; `memory-and-concurrency.md` says what the image holds.
+    The compiler builds itself to the same bytes in two stages,
+    1,946,576 bytes; STATUS.md's a59 section, which gave the merge's
+    1,941,456 as today's, gives the three sizes.
+  - Step 5, the kernel: a read into an untouched mapping looked at
+    every page past what it writes, the kernel held (a native read of
+    nothing into 256 GiB took 9.4 s under QEMU, now 25 us), and seven
+    calls that write less than they are given made all of it (256
+    pages shared after a branch copied each; now 1) (0178746be); that
+    first form of the tail's walk made a read into 256 copy-on-write
+    pages 44,281 cycles, above round 1's 38,663, so a page table is
+    looked at once now (`Space.tableOrGap`, `Space.firstToLook`):
+    18,911 (b83d3b8af). Item 2 names what the 238 entries, the 9 faults
+    and floats' -84 were (counted fault by fault on kernels of the base
+    and of item 2) and round 1's +19 is split (9 copy-on-write, 10 not
+    there); item 5 says that 4,096 objects take 66 processes or more,
+    which the table holds from 26 processors on (at `-smp 32` a chain
+    of branches held 4,096 at depth 71 and the next object was
+    no_memory: run in round 2, not a check); "A single-threaded program
+    sees" gives the cost check's image and the boot's hold as they
+    reproduce, and the reads.
+  - Step 5's checks: `check_brix_fetch.sh` (5e7c6b747) keys a helper's
+    read by the address it reads, follows a Linux path three calls
+    down, fails on a payload or room in a local, on `@ptrCast` and
+    `@bitCast` to a pointer and on a `User` read no prepare before it
+    covers: the review's ten plants and five more fail it, the tree
+    passes. (P) holds the entries inside a hold at 0 at both processor
+    counts (35b272db9: a kernel whose reads prepare no page takes 28 at
+    `-smp 4`, which passed before). The cost check (a4a31ef07) measures
+    reads, the faults that make 16 pages or copy one, a fixed map and
+    its unmap among the regions and a full directory: 78 figures, each
+    least and median held; the review's plant (a loop in the read's
+    bound, `removeAt` spinning per moved record, `leafFor` linear)
+    fails it 53 times.
+  - Found outside the two steps and fixed, small and in the kernel
+    step 5 changes (366a13315, each older than both steps): a branch
+    or a spawn with no descriptor free answered too_many while its
+    child ran with no parent that could wait for it (now no process is
+    made; three lines of `check_brix.sh`'s objects tool, which the
+    previous kernel fails); a Linux `MAP_FIXED_NOREPLACE` map replaced
+    what was there (now -17, EEXIST); accept with an address it cannot
+    write answered -10 and kept the descriptor it opened (now -14, the
+    descriptor closed). (P)'s first run of round 2 then found the
+    objects tool's wait for that child: a loop of clock reads, 129,000
+    calls more in its workload; one wait with no item sleeps until the
+    deadline now (e446e93ae).
+  - Left open, no step of these two: a program's text is writable
+    (`Process.loadSegments` backs every segment writable; a branch
+    wrote a byte of its own text and exited 42 on 00960717d's kernel
+    and on this one): step 7's, before threads share text (its entry
+    says so). And `check_brix_shape.sh` failing now and then ("no
+    letters on the screen to measure"), whose cause is found and is
+    the boot screen's: each failing run's screen dump is black, every
+    byte, ignition having drawn one frame before it was told to quit,
+    and each passing run drew two (30 runs taken in turn on
+    00960717d's tree, 7e42be17b's and this one: 7 of 10 passed on
+    each, at loads of 0.3 to 1.3 with no other QEMU running). The
+    splash draws its first frame at its time 0, which its fade-in
+    makes black (`scene.mlx`, `smoothstep(0.0, 0.5, time)`:
+    `ignition-host --at 0` draws every pixel black, `--at 0.9` the
+    letters), and at one processor the next is due three frame costs
+    later (`share` 3.0, about 0.9 s). impulse lets the service that
+    takes the screen start no sooner than 3 s after it spawned the
+    splash (`SPLASH_MINIMUM`), a time that includes the splash's own
+    start before its clock; the splash was told to quit 0.5 to 1.0 s
+    into its clock in the failing runs, 1.2 to 1.5 s in the passing
+    ones, and the black frame is then the picture that stays. Over the
+    round 29 of 38 runs passed on this branch's tree (both tries in
+    `check_brix_all` at its end failed) and 25 of 28 on 00960717d's.
+    The check, the splash and impulse's minimum are the boot screen's
+    (65034126f), no step's of this plan; round 1's account, which put
+    it down to a load of 28, says now that this was not shown.
+  - (P), recorded again (61bd6bf02; the check before it passed, six
+    medians below the least recorded): the workload's objects tool has
+    a phase more (366a13315) with a 300 ms wait (e446e93ae). At `-smp
+    1` 814,049 calls to 814,187, 827 interrupts to 858 and the idle
+    loop taken 170 times to 201 (the wait's ticks), so interrupt_cycles
+    10,610 to 10,417 and idle_cycles 5,408 to 5,326 on the mean; 19,038
+    faults to 19,044; a system call 3,975 and a fault 9,191 as before;
+    floats' user cycles 950,258,488 to 950,258,530, one digit more
+    printed by the sysinfo that opens its window (the idle loop's
+    cycles, 919,284 with the tool's old clock loop and 1,070,434 with
+    the wait; runs with sysinfo's outputs kept, in which b83d3b8af's
+    kernel moves nothing and 194 bytes more kernel text nothing). At
+    `-smp 4` a system call 12,065 to 12,055 and a fault 14,468 to
+    14,456. No bound raised: both fault_cycles bounds kept, floats'
+    range kept by hand (the record's top came out 43 higher), six
+    lowered.
+  - (S), both halves against round 1's record: the host's 34
+    operations as recorded; on brixOS single-speed and nebula-script
+    exactly, the operations within 0.09, mlx4-build 328 cycles more
+    (4,978,255,331): 24 of them round 2's compiler (the same kernel
+    running an mlx4 of round 1's two compiler files gave 4,978,255,307)
+    and 304 the kernel's, two faults at 152, inferred from the count.
+    Recorded again (18a5774fa, `--record --brix`, the two runs the
+    same) with this branch's compiler sources after round 2 as the
+    fixed input: mlx4-build 4,982,461,222 (+0.084%, the larger input),
+    single-speed 338,422,280, nebula-script 3,731,524,443 (one tick
+    fewer, as at the merge). Checked against that record at the end of
+    the round: both halves pass, all 71 figures the same.
+  - (I), `tools/check_threads_identity.sh` (TMPDIR on /dev/shm): (Ic),
+    00960717d's compiler against this branch's on this tree, 707 items,
+    706 the same (52 refused by both), `host/tests/186_threadlocal_runtime`
+    excepted as before: "ok (Ic): identity". (Is), 7e42be17b's tree
+    against this one, this compiler: 6 of 707 differ, each round 2's:
+    `mlx4` for the host and brixOS and test 153 (the compiler and the
+    test's list), `brixos/kernel`, `brixos/objects` and `brixos/costs`;
+    `mlx-cc`, `brix-image` and `costs-end` the same; with the six
+    excepted "ok (Is): identity" (701 the same, 52 refused by both).
+  - The base set, on the settled code: the 443 numbered runtime tests,
+    built by this compiler, each with round 1's status (347 exit 13;
+    the list the same line for line); `tests/run_threads.sh` all 85
+    checks; `tests/run_std_modules.sh` 139 ok (2 skipped, no
+    conformance suite fetched); `tools/check_std_threads.sh` its seven
+    fixtures, five runs each; `tools/check_bootstrap.sh` with
+    00960717d's compiler and mlx0: steps 1, 2 and 4 pass (158 modules,
+    no threadlocal or newer builtin, no image in the stage-1
+    compiler), mlx0 stops with round 1's errors, in the same order;
+    `tools/ensure_compiler.sh` nothing rebuilt (1,946,576 bytes);
+    `./mlx build android --force` without the build cache: polaris.apk
+    and vulkan.apk byte for byte the main checkout's;
+    `tools/check_aarch64_encoder.py` 139 of 139;
+    `tools/check_script_pipes.sh` on the seven scripts round 2
+    changes: PASS; `tools/check_docs_coverage.py` the 113 failures of
+    round 1, the same list; `tools/check_brix_all.sh` 37 of 38 in 53
+    min (`check_brix_passes`, `check_brix_costs` and
+    `check_brix_fetch` among them), `check_brix_shape` failing both
+    tries (the boot screen's race above); the code graph: `layers` 0
+    imports against the rules, `cycles` 39, `unresolved` nothing in
+    the 19 files of code round 2 changes, `diff 7e42be17b` 34 added,
+    70 changed, 1 removed (`Process.mmap`) in 19 files.
+- **Open** (what each step left open stands, but for what this
+  branch closed):
+  - Closed here: step 9's runs of `check_brix_all.sh`, (P) and (S)'s
+    brixOS half (the disk has room now); its brixOS `_start`, run; step
+    5's bound against step 9's area.
+  - The brixOS threadlocal probe is not a check of the tree: step 8's
+    threads, whose `spawnRaw` maps an area after each arena (step 8's
+    entry), are the first to need one under QEMU.
+  - (S)'s fixed input is this branch's compiler sources after review
+    round 2, so a later step's `mlx4-build` is held against step 9's
+    compiler building them.
+
 #### Step 10. X0: threads for C and C++
 
 mlxlibc's pthreads on the native calls, not through the kernel's Linux
@@ -1414,7 +3785,11 @@ brixOS runs over the closure's os modules
   today.
 - `compiler/libc/sys_calls.brixos.mlx`: futex to
   `memory_wait`/`memory_wake`; `gettid` mlxlibc's own; `exit` against
-  `exit_group`.
+  `exit_group`. `sigaction` takes a lock word of its own around its
+  handler table and its `upcalls.handle`/`release` calls: it registers
+  upcall handlers from whichever pthread calls it, which RT 5.2's rule
+  for `upcalls.mlx` (the main thread registers them; E7008) cannot see
+  (step 6's review).
 - **What arrives later, and what C code gets until then.** A requeue
   is a wake of all, and a `PTHREAD_PRIO_INHERIT` mutex is a plain
   mutex, until K3 (step 18). `sched_getaffinity` answers every running
@@ -1436,7 +3811,7 @@ brixOS runs over the closure's os modules
 
 What a raw thread and Observatory need from the kernel before the
 smart scheduler exists; no priority classes, no placement by topology,
-no pool budget (those are step 30).
+no pool budget (those are step 31).
 
 - **Delivers.** `thread_set` (94): affinity (honoured by `scan`: a
   processor takes only threads whose set holds it), name, event
@@ -1444,8 +3819,8 @@ no pool budget (those are step 30).
   the times (run time, and step 1's user cycles a thread);
   `thread_list` (97): a 128-byte record a thread of any process the
   caller may see, its accounting fields beyond the times zero until
-  step 30. Priority, energy, domain and "counted" answer `unsupported`
-  until step 30. `sysinfo threads [PID]` prints the list; mlxlibc's
+  step 31. Priority, energy, domain and "counted" answer `unsupported`
+  until step 31. `sysinfo threads [PID]` prints the list; mlxlibc's
   affinity, names and thread clocks go onto the calls.
 - **Files.** `projects/brix/kernel/native/threads.mlx`, `thread.mlx`,
   `scheduler.mlx`, `native/calls.mlx`; the spec and
@@ -1465,8 +3840,9 @@ no pool budget (those are step 30).
   FIFO, linked through the thread records) whose head `scan` takes;
   ready and to-tell counts; a list of the polled waits that is walked
   only after something pollable changed; a deadline heap. A pass
-  becomes O(polled waits) and a switch O(1). Step 30 splits the queue
-  by class. Test, in the table's terms (H7): with every free thread
+  becomes O(polled waits) and a switch O(1). Step 27 gives the queue a
+  lock of its own and step 31 splits it by class. Test, in the table's
+  terms (H7): with every free thread
   slot parked on a word, entries visited **a kernel entry, switches
   included**, are what they are with none. Medium. (P): fewer.
 - **K2d** (`process.mlx`): a whole placed mapping, unmapped and with
@@ -1596,7 +3972,7 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap.
 *Single-threaded*: (S), (Is). Large.
 
-### 4.4 Phase C: structured concurrency (steps 20 to 28)
+### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
 **20. L5: sequential blocks; errors in `!T`** (LANG 5.1-5.3). The
 literal `|x| { ... }`, a bare block as an argument, the trailing block;
@@ -1734,11 +4110,17 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). *Tests*, host and QEMU set: step 21's and
-25's fixtures run concurrently; `task_one_processor` (the park
-protocol from outside, at `-smp 1`), `task_join_recursion`,
-`task_cancel_nested`, `task_cancel_cleanup_io`,
-`task_parallel_arena_inline`, `task_pool_retires`, `heap_shared_cache`.
+chunk cache of its own). std.crash's report of a full arena on a task
+names the arena's size and, when the task's scope belongs to a thread
+whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
+*Tests*, host and QEMU set: step 21's and 25's fixtures run
+concurrently; `task_one_processor` (the park protocol from outside, at
+`-smp 1`), `task_join_recursion`, `task_cancel_nested`,
+`task_cancel_cleanup_io`, `task_parallel_arena_inline`,
+`task_pool_retires`, `heap_shared_cache`, `crash_task_arena_size` (a
+thread of a 64 KiB arena runs a `parallel_for` of one item whose body
+needs 100 KiB; under the grain the body runs on the calling thread, RT
+2.7, and fills its arena: the report names both sizes).
 **The pass criterion for what tasks are for**, on the Linux host,
 where wall time is real (the build machine has 4 processors; the
 median of 9 runs with nothing else running): Nebula's 4096 x 4096
@@ -1747,10 +4129,207 @@ with 4 workers as step 24's serial run, and at most 5% slower with a
 pool of one worker**. Missed: the step stays open, and the owner
 decides whether to lower the number with the measurements in hand
 (decision 5.14). On brixOS the same run at `-smp 1/4/16` is checked
-for results, not time. *Single-threaded*: (S); the thread cache is not
-on the plain allocator's path. Large.
+for results, not time. **The lock's figures, for G4**: `counters` gets
+the `Hold` kind `WORD`, a hold taken by calls 88, 89, 91, 93 and 99
+(`brix_trap` picks the kind by the call's number at the take), and the
+QEMU set records the pool's fixtures above with `counters.holds` by kind
+at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.
+*Single-threaded*: (S); the thread cache is not on the plain
+allocator's path; of the kernel only the hold's kind changes, (P).
+Large.
 
-**27. L12a: a task reads its parent's owned data** (V12 lifted for
+**Gate G4** stands before step 27. It asks for host models, as G3 does,
+of what the split lock can race on: (1) a wait's outcome decided by one
+compare-exchange against a wake, a hand-over, a deadline, an event, an
+alert and the thread's end, the waiter on another processor between its
+compare and its enqueue (RT 1.3's promise with no common lock); a stop,
+a suspend and a resume, made under the big lock, against a wake made
+without it, both sides keeping the thread's mark and its place in the
+ready queue under the queue's lock; and a kept alert against the start
+of an alertable call; (2) `memory_move` between two buckets against a
+wake on each; (3) a processor that spins for a bucket's or the ready
+queue's lock with interrupts off while the holder waits for that
+processor's flush answer, and the window between a word call's walk of
+the tables and its last access of the word, in which it spins for no
+lock and answers no flush; (4) with PCID, a load made without the one
+lock against a change made under it, in the order of part (3): the
+change marks every holder of the space's tag and only then reads the
+loaded set, for every change, one whose T is empty too; the loading
+processor enters the set, then reads its marks, then loads, and answers
+no flush in between; a space's end, and a new space on the same root
+frame. No translation under a tag is used after its frame is freed (the
+order of `probes/rt2/epoch.mlx`, with tags and both sides); (5) the
+idle loop's return to its halt without the lock against a thread made
+ready meanwhile. It also asks for an adversarial review of the lock
+order (the big lock, a bucket, two buckets by address, the deadline
+heap, the ready queue) against every path that takes two, and of every
+reader of a brief, a count, a mark or a loaded set that the word path
+now writes. The owner sees the models and step 26's figures of the lock
+(`counters.holds` by kind at `-smp 16` and `64`, the word calls' kind
+`WORD` apart; `heldCycles` at `-smp 16`); no decision is asked.
+
+**27. K5b: the kernel's waits off its one lock** (RT 1.6, step 5 of its
+list; RT 1.7). Step 26's workers park and wake through `memory_wait` and
+`memory_wake`, and a contended `Mutex` waits and wakes through them.
+Before this step each is a kernel entry under the one lock, every flush
+drops a whole TLB, and a flush's interrupts are sent one processor at a
+time. Four parts, in this order, each with its tests:
+
+*(1) Wake lists on the objects.* A pipe, a socket, and the objects a
+`wait` on handles names (a channel, a timer at its expiry, a process at
+its end) keep a list of the threads that wait for them, and a process
+keeps one of its threads in a `child` wait. A waiting thread is linked
+into the list and made ready where the object changes (for a `child`
+wait, where one of the process's children ends, stops or goes on), and,
+as a thread in a word wait is (RT 1.3), where an event it can take is
+sent. The waits `pipe_read`, `pipe_write`, `socket`, `handles` and
+`child` leave step 12's polled list. These stay on it: the terminal and
+the control side of its session pair (`terminal`, `session_control`),
+the keyboard, the mouse, `poll`, and a `wait` that names a device's
+handle (the terminal, a framebuffer, a GPU fence). This part is still
+under the one lock.
+
+*(2) The word calls off the big lock.* `memory_wait`, `memory_wake`,
+`memory_move` and `thread_yield`, and the switch a wait or a yield
+makes, take the one lock no more. Step 7's 256 buckets get a spin lock
+each, and step 12's ready queue and deadline heap one each. `brix_trap`
+answers its own flush request and sends these calls to their path
+before it asks for the lock. A wait's `outcome` is a word of the thread
+record decided by one compare-exchange (a wake, a hand-over, a move's
+wake, the deadline, an event, an alert, an end); whoever wins takes the
+thread out of its bucket and makes it ready. The order: the big lock, a
+bucket (two by address), the deadline heap, the ready queue. Every new
+spin loop answers flush requests, as `take`'s does. **Between its walk
+of the tables and its last access of the program's word through it, a
+call spins for no lock and answers no flush**: an answer lets a change
+complete its item and free the frame. These go the old way, under the
+big lock: a call that finds the page not present or with an incomplete
+flush item; a call that writes the word (a hand-over, or the 0 of a
+hand-over that finds no waiter) and finds the page's entry without the
+write bit, copy-on-write or a mapping the program may only read (there
+`prepare(.., true)` makes the page the process's own, or the call is
+refused); a wait with the flag `owner`, and every call on a bucket that
+holds one (priority inheritance follows chains through other threads);
+a wait with the flag `alertable`; and a call with the flag `shared`
+(from step 34: its key is read from the region record). **`thread_alert`
+stays under the big lock**: the waits it ends are alertable calls, and
+every one of them runs under that lock (part (1) keeps the object waits
+under it, and an `alertable` word wait goes the old way), while a kept
+alert stored without the lock could be missed by an alertable call that
+starts under it; an alert is a cancel's, and rare. **A stop, a
+suspend and a resume meet a wake under the ready queue's lock**: a stop
+or a suspend (under the big lock) marks the thread, or for a stop its
+process, under the queue's lock and takes the thread out of the queue
+when it is there; a wake makes the thread ready under that lock and
+queues it only when neither it nor its process is marked; a resume, or
+the process's going on, queues it under that lock. The loaded set is
+changed with locked instructions (step 5's `processors.Mask.move`
+writes plainly, under the lock). These stay under the big lock:
+`thread_create`, `thread_exit` (it frees a slot and changes the space;
+no step takes it off, 3.6 #26), every change of a space, faults,
+events, the passes and an idle processor's work (the disk, the polled
+list). From here `counters`' kind `WORD` (step 26) counts the word calls
+that went the old way.
+
+*(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
+17), a processor gives each space it loads a tag (a few slots; a slot
+given to another space is loaded with a flush), and `Space.activate`
+loads CR3 with the tag and without a flush, so a processor keeps the
+translations of a space it left. **A slot, and `active`, name a space
+by a serial number that is never used twice**, as a memory object's is
+(RT 1.3), not by its root frame, which a new space can get: a slot of a
+dead space never matches a new one, so `Space.destroy` (from
+`Process.releaseMemory`, `Process.load` and a failed `Space.clone`)
+writes no other processor's `active`, and a space's end sends nothing
+for the tags. The loaded set
+then no longer says who may hold a space's translations: the space's
+holders do, a set kept beside it. **Both sides keep one order.** A
+change marks the space's tag stale on every processor that holds it, in
+the loaded set or not, and only then reads the loaded set, with a
+locked instruction between; it does so for every change, one whose T is
+empty too (a process with one thread that ran on another processor
+before), so RT 1.7's "nothing below happens" no longer covers the marks.
+A loading processor enters the loaded set, then reads its marks, then
+loads, and answers no flush in between; it drops a stale tag's
+translations at that load. So a change either finds the processor in
+the set and waits for its answer, or the processor finds the mark. The
+processors a flush waits for stay those that have the space loaded (RT
+1.7). An answer drops its current space's pending pages, one INVLPG a
+page up to 32 pages and the tag's translations above that, and marks
+every other tag it holds stale. Without PCID a load writes CR3 as
+today, and an answer drops pages the same way. **The tags are switched
+on (a constant in `cpu.mlx`) only once this part's tests have passed on
+a processor that keeps tagged translations** (KVM or bare metal): QEMU's
+TCG empties its whole TLB at every CR3 write, whatever the tag, so in
+the QEMU set a missed mark never shows old bytes. Until then a load
+flushes where CPUID has PCID too, and the QEMU set runs a kernel built
+with the tags on for their bookkeeping.
+
+*(4) One interrupt for a wide flush.* A change whose processors are more
+than half of those running sends `Vector.FLUSH` in one write, the APIC's
+all-but-self shorthand (RT 1.7). An idle processor that it or a wake
+brings out of its halt first answers the flush. Then it takes from the
+ready queue, under the queue's lock, the first thread whose affinity
+set holds it, as `scan` does (step 11), and otherwise goes back to its
+halt without the big lock, unless step 12's change count moved or a
+deadline came. So (2)'s wakes reach an idle processor without the big
+lock.
+
+*Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
+200 threads in reads of 200 pipes, and a writer to each in turn: each
+write readies its reader and no other, and the entries a pass visits do
+not grow with the readers; the same with sockets, a `wait` on channels
+and 200 `child` waits; a signal sent to a thread in a read ends it. 64
+threads lock and unlock 16 `Lock`s 10^6 times each, the counts exact.
+K3's part 2 runs again. A wake, a deadline, an alert and a kill that
+meet one wait give one outcome, and the lock is held exactly when the
+outcome says so. An alert sent while its target enters a pipe read ends
+that read. A thread suspended by `thread_set` while another wakes its
+word does not run until it is resumed, and a process stopped while a
+sibling wakes one of its threads runs none of them until it goes on. A
+hand-over on a word in a page shared copy-on-write with a branched
+child leaves the child's word as it was, and one on a mapping of a
+memory object made without `Map.WRITE` is refused (`bad_address`). The
+big lock is held by the word calls only on the old way. A page two
+threads read on two processors, unmapped and mapped again to another
+frame while one of them is parked on the boot tables, never shows the
+old bytes, with a kernel with the tags and one without. **The tags'
+bookkeeping**, which TCG does not hide: each slot keeps the space's
+change count as of its last drop or answer, a load without a flush
+checks that it is the space's count, and where it is not the kernel
+says "brixOS: a stale tag ..." once (console and log), a line the QEMU
+set fails on, as on step 5's loaded set; `counters` counts the marks
+set, the tags dropped and the loads without a flush, and the tests
+compare them with what their changes imply; a process that ends, and
+one started after it on a processor that ran the first and given its
+root frame, loads with a flush. At `-smp 64` an unmap in a process with
+threads on 40 of the processors writes one interrupt command, and the
+24 idle processors it wakes answer and halt again with 0 takes of the
+lock. Step 26's fixtures and `task_one_processor` run again, and the
+figures of the lock that step 26 recorded are recorded again, the same
+way, beside them. No 64-processor machine is at hand, so the step's
+speed is not timed.
+*Single-threaded*: a process with one thread makes no word call (an
+uncontended lock does not enter the kernel), and every change of its
+space still frees at once. It meets (1): a read of a pipe is made ready
+by the write instead of by a pass. Once the tags are on it also meets
+(3): its translations are kept when it comes back to a processor. (P):
+no figure above its bound, and the passes visit fewer entries where the
+workload waits on a pipe. (S): the same counts, since no std code
+changes and under `-icount` a translation kept or dropped is no
+instruction. (Is): of the list, only the kernel's bytes change.
+*Files*: `projects/brix/kernel/thread.mlx`, `wait.mlx`, `scheduler.mlx`
+(`switchTo` and its idle part, `scan`, `canGo`, `kickIdle`), `smp.mlx`
+(`take`, `unlock`, `wake`), `trap.mlx` (`brix_trap`),
+`native/threads.mlx`, `memory.mlx` (`Space.activate`, `Space.destroy`,
+`forgetActive`, the tags and the spaces' serial numbers), `process.mlx`
+(`Process.releaseMemory`, `Process.load`; `prepare` for the old way),
+`processors.mlx`, `cpu.mlx` (CPUID leaves 1 and 7, CR4), `counters.mlx`,
+`pipe.mlx`, `channel.mlx`, `timer.mlx`, `net/sockets.mlx`,
+`native/objects.mlx`; `projects/brix/tools/threadtest/main.mlx`. No call
+changes. Large.
+
+**28. L12a: a task reads its parent's owned data** (V12 lifted for
 what an owner holds; a plain LOCAL slice still does not cross; LANG
 L12's first item). A `const` borrow of an owner (`box.get()`,
 `list.items()`) is captured into an extent as an immutable borrow
@@ -1761,7 +4340,7 @@ table; reviewed like G2's before it is built. *Tests*: runs
 after the scope); refused: the parent appends inside the scope
 (E6008). *Single-threaded*: (Ic). Medium.
 
-**28. O1 + L9: the Thread Inspector, run-time part.** Its data exists
+**29. O1 + L9: the Thread Inspector, run-time part.** Its data exists
 from step 26: workers, the task tree by scope, waits and locks, lost
 ownership, the pool. Under `MLX_TASKS=1` std.task shares a memory
 object (brixOS: a listener node `/temporary/mlx/tasks/PROGRAM-PID`;
@@ -1770,30 +4349,38 @@ tasks`; `projects/observatory/threads_view.mlx`, which also shows step
 11's thread list for any process (raw and C threads); the compiler's
 `.mlx_tasks` section. The other stages are where their data is: crash
 reports and the profiler in step 8, the list in step 11, the static
-view in step 23, the kernel's full accounting in step 30, the lanes in
+view in step 23, the kernel's full accounting in step 31, the lanes in
 O2. Medium.
 
-### 4.5 Phases D and E (steps 29 to 33)
+### 4.5 Phases D and E (steps 30 to 34)
 
-**29. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100
-hands out the clock's scale once. Its user is step 31. Test: computed
+**30. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100
+hands out the clock's scale once. Its user is step 32. Test: computed
 with `@cycles()` it agrees with `clock_read` within 1 µs over 10 s at
 `-smp 4`. Small.
 
-**30. K4b: the smart scheduler's kernel half** (RT 1.4-1.6). Priority
+**31. K4b: the smart scheduler's kernel half** (RT 1.4-1.6). Priority
 classes (real-time, interactive, normal, background, idle): step 12's
-ready queue split by class; placement of a ready thread (its last
-processor, then the same cache group, package, domain; else it
-preempts a lower one through `Vector.RESCHEDULE = 0xF5`); topology read
-from CPUID by vendor, SRAT and SLIT (`system_topology`, 96); the rest
-of calls 94 and 95 (priority, energy, domain, counted) and of 97's
-record; `pool_watch` (101) with the budget of 8 x processors counted
-threads for all pools. *Tests*: `threadtest` part 3 on the NUMA
-machine; two programs with pools share the budget. *Single-threaded*:
-a program that sets nothing runs in one class, round robin as today;
-(P). **A raw thread's priority class arrives here.** Large.
+ready queue split by class, under the lock step 27 gave it; placement
+of a ready thread (its last processor, then the same cache group,
+package, domain; else it preempts a lower one through
+`Vector.RESCHEDULE = 0xF5`); topology read from CPUID by vendor, SRAT
+and SLIT (`system_topology`, 96); the rest of calls 94 and 95
+(priority, energy, domain, counted) and of 97's record; `pool_watch`
+(101) with the budget of 8 x processors counted threads for all pools.
+**On step 27's locks**: placement is made where a word call makes a
+thread ready, without the one lock. It reads the processors' idle and
+running words without a lock, and sends its interrupt after the queue's
+lock is let go. A priority lent by `owner` moves a queued thread under
+the queue's lock. A counted thread's blocked count changes by an atomic
+add where it blocks and where it is made ready, in the word path too.
+*Tests*: `threadtest` part 3 on the NUMA machine; two programs with
+pools share the budget; step 27's part 4 again with classes.
+*Single-threaded*: a program that sets nothing runs in one class,
+round robin as today; (P). **A raw thread's priority class arrives
+here.** Large.
 
-**31. S4: the smart parts of std.task** (RT 2.5). Priorities and the
+**32. S4: the smart parts of std.task** (RT 2.5). Priorities and the
 background pool, energy modes, stealing by distance, per-scope kind
 and affinity, the grant, **the user clock** (`std/src/thread/clock.mlx`,
 outside the closure: `@cycles()` scaled by call 100's record;
@@ -1802,9 +4389,9 @@ adaptive grain in cycles, `task.pipeline`, `MLX_TASK_CHECK=1` (the
 wait-for graph that reports the deadlocks the rules do not prevent).
 Large.
 
-**32. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
+**33. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
 `Process.fault` takes a frame from the faulting processor's domain
-(step 30's topology), the frame allocator split by domain under the
+(step 31's topology), the frame allocator split by domain under the
 one kernel lock; the heap's thread cache then keeps a thread's blocks
 on its domain. *Test*, on QEMU's two-node machine: a thread pinned to
 a domain touches 64 MiB, and every frame it got lies in that domain's
@@ -1813,7 +4400,7 @@ falls back to the nearest. Placement is tested; its speed cannot be in
 QEMU. *Single-threaded*: on a machine with one domain nothing; (P).
 Medium.
 
-**33. X1: Linux compatibility** (RT 4.3, THREADS 5). The kernel's Linux
+**34. X1: Linux compatibility** (RT 4.3, THREADS 5). The kernel's Linux
 layer maps clone with `CLONE_THREAD`, clone3, futex (the PI operations
 onto `owner` and hand-over), tids, `tgkill`, per-thread signal state,
 affinity and the robust list onto the native objects; `shared` word
@@ -1862,15 +4449,15 @@ change).
 | B6 | no warning channel; reachability unknown where sema reports | step 14 part 1; step 21 |
 | B7 | K1 is large; files missing; `current` between edits 2 and 4 | step 4 |
 | B8 | X0 needs std's closure made safe; C stacks without a guard on brixOS | step 10 |
-| B9 | K2c and K4 both rewrite how the next thread is found | steps 12, 30; 3.6 #24 |
-| B10 | `std.mem` is taken; "three homes"; the user clock in no step; L2's std file; `layout.mlx`'s path | 3.3, 3.6 #16, #21; steps 9, 31 |
+| B9 | K2c and K4 both rewrite how the next thread is found | steps 12, 31; 3.6 #24 |
+| B10 | `std.mem` is taken; "three homes"; the user clock in no step; L2's std file; `layout.mlx`'s path | 3.3, 3.6 #16, #21; steps 9, 32 |
 | B11 | N1, the old step 18 and L2 sized against section 6 | 4.1: N1, L6a and L6b, L2 |
 | O1 | "programs do not change" overstated | section 1; decision 5.1 |
 | O2 | what the owner's `parallel_for` line takes; Nebula's `unsafe` | section 1; 3.4; step 21; 3.6 #17 |
 | O3 | restrictions missing from page one | section 1's table |
 | O4 | raw threads' control only in phase D | steps 10, 11 |
-| O5 | Observatory absent from page one, late, in pieces | section 1; steps 8, 11, 28 |
-| O6 | "first version" tied to no step; "later" without rows; NUMA overstated | section 1; 4.1; steps 27, 32 |
+| O5 | Observatory absent from page one, late, in pieces | section 1; steps 8, 11, 29 |
+| O6 | "first version" tied to no step; "later" without rows; NUMA overstated | section 1; 4.1; steps 28, 33 |
 | O7 | no approval in stages; choices without options | section 5: the gates, 5.11 to 5.13, 5.5; 3.6 #19 |
 | O8 | the sentence on soundness | the status (header, section 1) |
 | O9 | no pass criterion for speed | step 26; decision 5.14 |
@@ -1885,21 +4472,23 @@ change).
 5.2 and 5.3. *G1* (before the migrations of steps 14 and 15, counts in
 hand): 5.9, and 5.12 (step 19 builds on it). *G2* (before step 21,
 after the review of the analyses): 5.4 to 5.7 and 5.11. *G3* (before
-step 26, after the pool's models): 5.8 and 5.14. 5.10 and 5.13 block
-no step before phase D.
+step 26, after the pool's models): 5.8 and 5.14. *G4* (before step
+27, after the models of the kernel's split lock): no decision; the
+owner sees the models and step 26's figures of the lock at `-smp 16`
+and `64`. 5.10 and 5.13 block no step before phase D.
 
 | # | Decision | Options and what each costs | Recommendation | Needed by |
 |---|---|---|---|---|
 | 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters and the counting of the passes (measured in step 1 under `-icount`: at one processor 164 instructions more a system call, +7.4% of a `clock_read` call, 207 a fault, 386 a tick; at four, where every entry also runs two counted passes, 385 a call, +5.1%; the boot 1.66% longer at one processor, 1.42% of it the boot blob's reordered operations; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
-| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 30); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
+| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |
-| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 27 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
-| 5.6 | **What a task may read** | (a) Ship step 21 with V12 (a task reads nothing LOCAL of its parent) and the two primitives `parallel_chunks` and `parallel_map`, which cover buffers cut in pieces and filters that read neighbours without a new rule; lift V12 for owners' contents in step 27, after the pool runs. (b) Without the two primitives: the owner's line works for tiles by value only, a flat buffer goes one element a call. (c) Hold step 21 until V12 is lifted: one more rule in the least reviewed part of the compiler before anything runs | **(a)**, the primitives being part of G2's review; if the review breaks one it is left out and listed on page one | G2 |
+| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
+| 5.6 | **What a task may read** | (a) Ship step 21 with V12 (a task reads nothing LOCAL of its parent) and the two primitives `parallel_chunks` and `parallel_map`, which cover buffers cut in pieces and filters that read neighbours without a new rule; lift V12 for owners' contents in step 28, after the pool runs. (b) Without the two primitives: the owner's line works for tiles by value only, a flat buffer goes one element a call. (c) Hold step 21 until V12 is lifted: one more rule in the least reviewed part of the compiler before anything runs | **(a)**, the primitives being part of G2's review; if the review breaks one it is left out and listed on page one | G2 |
 | 5.7 | **A Safe Thread that does not stop** when its scope ends | (a) After `Options.stopMs` (5 s by default) a report names the thread and the process ends with status 70: bounded, never a hang. (b) Wait for ever: a hang nobody reports. (c) Let the scope return and leave the thread: breaks "nothing outlives its scope" | **(a)** | G2 (step 22) |
 | 5.8 | **Single-threaded speed against task bodies that allocate** | (a) The plain heap allocator keeps one lock and not one instruction more; code written for threads takes `std.shared.heap` (a cache a thread, no lock). Task bodies on the plain allocator slow each other down. (b) The cache on the plain path: a load and a branch on every allocation of every program. (c) The cache on the plain path only in programs that run tasks (the regime gate); it is also what 5.5 (a) needs | **(a)**: it keeps the working rule of 5.1; measure Nebula's bodies in step 26 and decide (c) then | G3 |
 | 5.9 | **L0 and L1 touch existing sources** | L0 turns an explicit `deinit` into a move (about a dozen programs lose a second, redundant drop) and puts W6002 across the tree (`std.ArrayList` is non-copyable, with 322 uses). L1 asks for `unsafe` around about 1,200 raw system call lines and a few hundred other sites (same bytes). **Neither size is known**: steps 14 and 15 deliver the counts first, and the owner approves the migration with them. An existing program that adopts its first task must be free of W6002, W7005 and W7006 in everything it reaches, `std.ui` included: that is its adoption cost. Alternative: keep all three as warnings for ever outside programs that run tasks | **the counts first, then decide**; expected: do the migration, std first | G1 |
-| 5.10 | **NUMA-local memory** | (a) Step 32, K5a: frames by domain under the one lock, right after the topology exists. (b) Fold it into step 30. (c) Leave it with K5b (off the big lock), unscheduled: the owner's property then has no date | **(a)**: a medium step of its own with a test of placement; its speed needs a real NUMA machine | step 30 |
+| 5.10 | **NUMA-local memory** | (a) Step 33, K5a: frames by domain under the one lock, right after the topology exists. (b) Fold it into step 31. (c) Leave it with K5c (per-processor queues, after K4b), unscheduled: the owner's property then has no date | **(a)**: a medium step of its own with a test of placement; its speed needs a real NUMA machine | step 31 |
 | 5.11 | **Tasks are not coroutines** | (a) As designed: a task runs to its end on its worker's stack. Price: no wait for a sibling in a task (page one's table), a worker held in every kernel wait of its task (a spare thread is started), deep joins on the joiner's stack. (b) A stack a task, switched in user space: tasks could wait on channels; but the arena and `threadlocal` are per thread (r14, r15), so a task that moves between workers breaks both, and the one-store reset; a stack a task in memory. (c) A compiler transformation to state machines: a second kind of function through the whole language | **(a)** | G2 |
 | 5.12 | **Lock levels in the type** | (a) `Mutex(T, level)`: every mutex names a number or `LEAF`, nested locks rise, checked at compile time across functions (E7017). Price: a number on every declaration, and libraries must publish theirs. (b) No levels: lock-order cycles are found at run time, on request (`MLX_TASK_CHECK`). (c) Named ranks with a declared order: more language | **(a)**, with `LEAF` for the common lock under which nothing else is taken | G1 (step 19) |
 | 5.13 | **Where aarch64 goes (L11)** | (a) Later, unscheduled: no aarch64 program in the tree is known to need a thread (the Android packages are the aarch64 programs); tasks are correct and serial there, a Safe Thread does not compile. (b) After step 26: a large backend step before the smart scheduler | **(a)** until an aarch64 program needs a thread | none |
@@ -1913,24 +4502,27 @@ no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 27. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |
 | **The raw-wrapper baseline** (unsealed std types whose integer fields become addresses) has unknown length until L1's report exists | hole (b) stays open type by type; the types std.task, std.sync and the allocation path use must be off it before step 21 |
 | **A cancelled task's cleanup is unbounded** | a rollback over a dead socket keeps its scope for ever; reported under `MLX_TASK_CHECK` only |
 | **A pool at its bound whose workers all wait in the kernel** runs nothing new until one returns | queued tasks wait (they are not lost); a larger bound costs threads |
-| **Kernel waits on objects are polled** until K2c, and after it once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press, until K5b's wake lists |
-| **A flush is a whole TLB** on every processor that runs the process; IPIs are sent one by one | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); K5b |
+| **Kernel waits on devices are polled** (the terminal and its session pair's control side, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects, `child` waits included, are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
+| **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
+| **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
+| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
 | **Thread handles share 64 descriptors** until K6 | programs that want many threads among the items of one `wait`; std's threads take none |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
+| **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |
 | **An export of a linked program entered from C on a std thread** runs on the main arena (IF 9.5) | outside the guarantee, behind the `unsafe` of the foreign call; the route back (a stack-range lookup in the export prologue) is not planned |
 | **The W6002, W7006 and raw-wrapper counts** are unknown until steps 14 and 15 deliver them | the size of two migrations, and of step 24 (everything Nebula reaches, `std.ui` included), is not known today; G1 exists for this |
 | **No number of (P) or (S) exists yet.** That user cycles under `-icount` are the same in every run is expected, not measured; the 1% and 0.2% bounds have never been run | step 1 finds out on HEAD, before anything changes; if the counts spread, the bounds widen to the spread and decision 5.1 is put again |
 | **The large workloads are not counted on a Linux host** here (no hardware counter) | a slowdown of a Linux-only path of std that `single_speed` does not exercise is seen on brixOS only if brixOS shares the path; a host with a counter closes it |
 | **Step 26's threshold** (3 x at 4 workers) is a proposal, on a build machine with 4 processors that other jobs share | a noisy or missed measurement holds the step; decision 5.14 lets the owner reset it |
 | **How many threads the desktop and the WebKit port need** is not measured | decision 5.2's bounds may be small or generous; step 11's list shows it, and they are constants |
-| **The three designs still use the old names** (`std.mem.shared`, S1, L6, K4, the old step order) | a reader of them must apply 3.6 #16 to #24 until they are revised |
+| **The three designs still use the old names** (`std.mem.shared`, S1, L6, K4, K5, the old step order) | a reader of them must apply 3.6 #16 to #24 and #26 until they are revised (#25 is written into them) |
 
 ### 6.2 Risks
 
@@ -1949,7 +4541,8 @@ no step before phase D.
    models before code; `task_one_processor` and the QEMU set at 64.
 4. **The kernel lock under park and unpark storms**: workers spin
    before they park and wake at most one searcher; measured per thread
-   and as cycles held; K2c before pools are measured wide.
+   and as cycles held; K2c before pools are measured wide; step 27
+   takes parks and wakes off the lock (K5b).
 5. **Migration volume**: W6002 across the tree, R5 against 657 module
    variables of std and 260 of Nebula, about 1,200 system call lines.
    Staged as warnings; none blocks phase A.
@@ -1958,7 +4551,7 @@ no step before phase D.
    lock code and the tables carry it; `tools/check_bootstrap.sh` is
    the gate of steps 6 and 8.
 7. **Ergonomics**: V12 is the restriction every user meets first;
-   step 27 lifts it right after the pool runs.
+   step 28 lifts it right after the pool runs.
 8. **The serial std.task of step 21 hides concurrency bugs** until S3
    runs the same fixtures in parallel; Safe Threads are concurrent from
    step 22.
@@ -1968,6 +4561,16 @@ no step before phase D.
    after each.
 10. **QEMU at `-smp 64`** is slow and timing-sensitive: tests check
     results and counts; benchmarks only at 1, 4 and 16.
+11. **Races in the split kernel lock** (step 27): a lost wake, an
+    outcome decided twice, a translation kept under a stale tag, a
+    processor that spins for a bucket while its holder waits for that
+    processor's flush answer. Mitigation: G4's models before code; one
+    lock order; no spin and no flush answer between a word call's walk
+    of the tables and its last access of the word; the old way, under
+    the big lock, for a page that is not plainly mapped (or not
+    writable, for a write), for priority inheritance, alerts and shared
+    words; PCID's tags off until a run on a real processor;
+    `threadtest` part 4 and the QEMU set at 64.
 
 ---
 

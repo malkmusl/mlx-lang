@@ -85,7 +85,8 @@ for expected in '^100000$' '^done$' '^5$' '^50000$' '^20000$' '^30000$' '^waited
     grep -aq "$expected" "$work/serial.txt" || fail "no \"$expected\" on the serial line"
 done
 # (The kernel's report of one, not sysinfo's count of the page faults served.)
-grep -aq 'brixOS: page fault\|crashed\|every process waits' "$work/serial.txt" && fail "a fault on the way"
+found=$(grep -a -m 1 'brixOS: page fault\|crashed\|every process waits\|brixOS: the loaded set' "$work/serial.txt" || true)
+[[ -z $found ]] || fail "a fault on the way (or a loaded set the kernel found wrong): $found"
 echo "ok   4 processors run the kernel: pipelines and background jobs across them give the right answers"
 # The waits for the kernel as sysinfo says them (system_info's words 8 to
 # 13): the pipelines above made processors wait for it, and each wait has

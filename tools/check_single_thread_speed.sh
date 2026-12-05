@@ -97,15 +97,22 @@
 #   at 7754c0bdb's kernel with a probe of 2,000 calls and a loop alone,
 #   where they were 284 before brix_trap read the clock first (a system
 #   call 109 fewer likewise: a pass of `file`, three calls, 327 fewer, of
-#   `large-65536`, two, 218). So a change of the kernel's entry path moves
-#   them (record again on a K step once (P) passes); a tick every 10 ms of
-#   guest time adds 175 cycles in 10^7 to a pass (one cycle a pass of
-#   57,000 instructions). Where ticks fall moves the segments around a
-#   program's start and end (flux, sysinfo, the program's first and last
-#   calls) by a few system calls and faults: two runs whose ticks fell
-#   differently differed by up to 8,000 cycles in a segment, 0.14 a pass
-#   at 60,000 passes (measured before step 1's counters); hence the half
-#   instruction.
+#   `large-65536`, two, 218); since step 5's clock reads by @cycles
+#   (9cfc207a9) 153 for a tick, 164 for a system call and 152 for a
+#   fault, 22 fewer each (a probe at eb4d74d7a's kernel and at
+#   00960717d's that reads the counters itself around 1,000 and 10,000
+#   calls of umask, 18 user instructions a call, under this half's QEMU:
+#   a sample with a tick more counts 153 more, 175 at 00960717d, one
+#   with a fault more 152, 174 there, and 9,000 calls more 9,000 x 182,
+#   9,000 x 204 there). So a change of the kernel's entry
+#   path moves them (record again on a K step once (P) passes); a tick
+#   every 10 ms of guest time adds 153 cycles in 10^7 to a pass (one
+#   cycle a pass of 65,000 instructions). Where ticks fall moves the
+#   segments around a program's start and end (flux, sysinfo, the
+#   program's first and last calls) by a few system calls and faults:
+#   two runs whose ticks fell differently differed by up to 8,000 cycles
+#   in a segment, 0.14 a pass at 60,000 passes (measured before step 1's
+#   counters); hence the half instruction.
 #
 #   tools/check_single_thread_speed.sh [--record] [--host | --brix] [compiler]
 #
@@ -177,7 +184,13 @@ write_expected() {
         if [[ -f "$expected" ]]; then
             awk -v m="$method" '$1 != "#" && !($1 == "commit" && $2 == m) && $1 != m' "$expected"
         fi
-        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note"
+        # (After the fields others read, as (P)'s record says it: the
+        # figures of a tree with tracked changes are not HEAD's alone.
+        # The records themselves are not what is measured: the host
+        # half's, written just before the brixOS half, and (P)'s.)
+        local changes=
+        git diff --quiet HEAD -- compiler projects std tests tools ':!tools/single_thread_speed.expected' ':!tools/brix_passes.expected' 2> /dev/null || changes=' and the changes on it'
+        echo "commit $method $(git rev-parse --short=9 HEAD 2> /dev/null || echo unknown)$note$changes"
         cat "$measured"
     } > "$work/expected"
     mv "$work/expected" "$expected"
@@ -584,6 +597,10 @@ for half in $halves; do
     "${half}_half"
 done
 if [[ -n "$failed" ]]; then
-    echo "FAIL (S): the figures of the$failed half failed (above)"
+    if [[ $failed == " host brix" ]]; then
+        echo "FAIL (S): the figures of the host and brix halves failed (above)"
+    else
+        echo "FAIL (S): the figures of the$failed half failed (above)"
+    fi
     exit 1
 fi

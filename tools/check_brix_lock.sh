@@ -238,11 +238,13 @@ wait_for() {
 # The session compositor's log (the session has the screen, so kepler and
 # what it starts, umbra among them, write to a file in the person's home):
 # the root shell prints it on the serial line between two marks.
-# What it holds now is then in $work/session.log.
+# What it holds now is then in $work/session.log. (An empty line before
+# the end mark: the compositor may be in the middle of a line, which
+# would take the mark into it.)
 dumps=0
 session_log() {
     dumps=$((dumps + 1))
-    printf 'echo log-%s-begin; cat /users/brix/.config/mlx/compositor.log; echo log-%s-end\r' "$dumps" "$dumps" >&3
+    printf 'echo log-%s-begin; cat /users/brix/.config/mlx/compositor.log; echo; echo log-%s-end\r' "$dumps" "$dumps" >&3
     wait_for "^log-$dumps-end\$"
     output | sed -n "/^log-$dumps-begin\$/,/^log-$dumps-end\$/p" > "$work/session.log"
 }

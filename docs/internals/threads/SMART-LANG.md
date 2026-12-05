@@ -244,7 +244,7 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
 | Raw threads: `@spawnThread` is Linux clone (syscall 56) on every x86_64 target, brixOS included, and the child **inherits r14/r15**. `@threadPointer` is `fs:[0]`. | `memory.mlx:126-171`; `ir/lower.mlx:3446-3480` |
 | Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
 | Atomics: `@atomicLoad`, `@atomicStore`, `@atomicRmw` (`xchg add sub and nand or xor max min`), `@cmpxchgWeak`/`Strong` returning `(bool, T)`, `@fence`; on integers, bools, enums, pointers and optional pointers. | spec `atomics-tls.xml:3-17`; `sema/builtins/atomics.mlx:30-37` |
-| `threadlocal` is parsed, flagged and rejected with E9001. | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
+| `threadlocal` is parsed, flagged and rejected with E9001 (until L2; since, lowered on x86_64: §6.4, SMART-THREADS step 9). | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
 | Unsafe is a token-level scan for `@ptrCast`/`@ptrFromInt` outside `unsafe {` (E7004), run before declaration analysis. Sema keeps no "inside `unsafe`" fact, but it walks the nodes that would give it: `unsafe_block` opens a child scope, `unsafe_expression` is passed through. | `sema/unsafe_boundary.mlx:15-49`; `driver/pipeline.mlx:227-232`; `sema/control_flow.mlx:429`; `sema/declarations.mlx:1270` |
 | Ownership: `@noncopy` is a type constructor (copyability `copyable`/`explicit_nocopy`/`contains_nocopy`, propagated to aggregates); `@move` sets the binding Moved; E6001 after; conditional moves keep a runtime drop flag. | `sema/types/kind.mlx:31`; `declarations.mlx:540, 1323-1330`; `symbols/symbol.mlx:5, 84`; `ir/lower.mlx:81-93, 1867-1948` |
 | No closures and no anonymous functions. `fn(...) -> R` values are code addresses; the Allocator is a struct of function pointers with a `context: *anyopaque`. | `parser/expression.mlx:358-382`; `std/bootstrap/allocator.mlx:24-34` |
@@ -318,7 +318,7 @@ program's status with today's `mlx4`).
 | A bare `{` cannot start an expression or an argument (E2001), so a block as a call argument is free syntax. | `lang3/p_bareblock`, `p_bareblock2` |
 | A literal wrapped in `unsafe { }` (the expression form) and a field store in an `unsafe` block give a byte-identical `.text` at `-O0` and `-O2`. | `lang3/p_lit_a`, `p_lit_b` |
 | Explicit `deinit` calls on the non-copyable std containers: about 55 on locals (44 of them in a `defer`) and about 58 on fields, in 37 files. `var t: turns.Turns = undefined` is declared 59 times (23 Nebula, 10 desktop, 8 std, 5 mlxlibc, 13 elsewhere). | a script over the sources; grep |
-| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. | `objdump -d`, `sub $imm,%rsp` |
+| Frames above 32 KiB exist: `mlx4` has 5 (the largest 93,664 bytes), `mlx-codemap` 7 (118,848), `nebula` 30, four of them above 64 KiB (148,816: 37 pages). A frame is its slots, not only moved aggregates. Those were binaries of an older compiler. Step 3's `--report=frames` gives `nebula` 15, two above 64 KiB (the largest 119,200), and `mlx4` 10 (the largest 94,272) (SMART-THREADS step 3, As built). | `objdump -d`, `sub $imm,%rsp` |
 | std has 121 typed module constants of slice or pointer type and 67 untyped string constants; about 3,900 lines in 250 files of std write `[*]`. | grep |
 
 ---
@@ -2108,7 +2108,7 @@ graph, and reports to Observatory.
 
 ### 6.4 TLS: `threadlocal`, Mlx-native and arena-relative
 
-Today `threadlocal` is E9001 (`lower.mlx:580-592`). The ABI is IF 9.1:
+Before step L2 `threadlocal` was E9001 (`lower.mlx:580-592`). The ABI is IF 9.1:
 a thread's thread-local area lies **directly above its arena's end**,
 `[r15, r15 + TLS_SIZE)`, with neither FS nor the C library. The
 compiler's part (step L2):
@@ -2144,6 +2144,38 @@ compiler's part (step L2):
 - **Why not FS:** std threads leave FS alone, so FS-relative TLS would
   alias the main thread's block; in linked programs FS belongs to the C
   library. The arena registers are already per thread and reserved.
+- **As built** (SMART-THREADS step 9; spec `atomics-tls.xml`, `<TLS>`):
+  - the offsets count from r15 - 8, which every arena with an area has
+    page-aligned (a threadlocal aligned to A has 8 + offset a multiple
+    of A); the order is the symbol store's (modules as loaded, then as
+    declared); TLS_SIZE is rounded up to 8 and at most 65536, an
+    alignment above 4096 is refused (E9001, at the name);
+  - the image is every byte of the area (`__mlx_tls_image`, read-only,
+    beside `__mlx_tls_size`); a function's, a string literal's or a
+    constant table's address in it is an address word the image writer
+    fills in, as in a constant table's image; a call's result or a
+    variable's address as an initial value is E5001, and so are values
+    known at compile time that the image writer does not fold (a named
+    constant aggregate or an element of one, float arithmetic, a
+    comptime call: a global refuses them with E9001);
+  - `threadlocal` is followed by `var` alone (E2001 at any other word:
+    the parser took `threadlocal const` and `threadlocal let` for
+    `var`); a threadlocal of an untyped number with no type written is
+    E9001 (it was laid out as 0 bytes);
+  - a threadlocal in any module of the program's import closure, named
+    in code or not, gives the program the area and the image (the
+    layout is made at the first declaration, not from the `tls_address`
+    left after optimizing, which only the gate scans): one std
+    threadlocal would change every std program's `_start` (step 8
+    weighs it before std has one);
+  - `_start` copies the image up to its last byte that is not zero or
+    the end of its last address word, whichever is later (`rep movsb`);
+  - E9001 is given at the first `tls_address` left after optimizing, so
+    a threadlocal used only in functions never called builds everywhere;
+    a function's local threadlocal and an `export` or `extern` one are
+    E9001 on every target;
+  - `--shared` is refused because its exports run on the caller's
+    arena, whose area is laid out for the caller's threadlocals.
 
 ---
 
@@ -2174,7 +2206,9 @@ a global and a helper call with an LDXR/STXR loop.
   hole below it, not terabytes of nothing as the start stack has, and a
   frame is entered with a bare `sub rsp`. A frame is its slots, and
   they are not small: `mlx4` has five frames above 32 KiB, Nebula
-  thirty, four of those above 64 KiB, the largest 148,816 bytes (§1.4;
+  thirty, four of those above 64 KiB, the largest 148,816 bytes (§1.4,
+  an older compiler's binary; as built, SMART-THREADS step 3: Nebula 15,
+  the largest 119,200;
   round 2 expected none). IF 9.1 splits the work: std makes the hole
   64 KiB, and the compiler touches every page of a frame above 32 KiB
   on entry, top down, in programs that contain an `@arenaSwitch` only
@@ -2341,20 +2375,23 @@ the probe's code) are checked on both targets from the start.
 
 **C0: the builtins** (`@arena`, `@arenaSwitch`, `@pause`, `@cycles`; IF
 3). Two LIR opcodes (`pause`, `cycles`) and the arena pair; no rule.
-`@arenaSwitch` is E9001 on aarch64, is an optimizer barrier, and is
-never removed as redundant (§7.2). And the frame probe of IF 9.1: in a
+`@arenaSwitch` is E9001 on aarch64 (as built: where a function that
+survives holds one, SMART-THREADS step 3), is an optimizer barrier, and
+is never removed as redundant (§7.2). And the frame probe of IF 9.1: in a
 program that contains an `@arenaSwitch`, a function whose frame is
 above 32 KiB touches each of its pages on entry, top down.
 `mlx4 --report=frames [NAME...]` lists frame sizes: of the functions
 named, or of every function above 32 KiB. Such frames exist (§1.4): in
-Nebula thirty functions get the probe, up to 37 page touches a call.
+Nebula thirty functions get the probe, up to 37 page touches a call (an
+older compiler's binary; as built 15, up to 30 touches: SMART-THREADS
+step 3).
 
 | Kind | Fixture | Expected |
 |---|---|---|
 | runs | `threads/arena_switch_runtime.mlx`: map a second arena, switch, allocate, switch back; the first arena's fill is unchanged | exits 13 |
 | runs | `threads/cycles_pause_runtime.mlx`: `@cycles()` grows across `@pause()` | exits 13 |
 | runs (Linux; brixOS with S1) | `threads/stack_hole_runtime.mlx`: a thread on a stack with a 64 KiB hole below recurses until it faults; the mapping below the hole is unchanged (the fault's report names the thread). A second case enters one function with a 160 KiB frame at the stack's last page | the crash report, not a silent write |
-| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes |
+| report | `--report=frames` on `projects/nebula` | lists 30 functions above 32 KiB, the largest 148,816 bytes. As built (SMART-THREADS step 3): 15, the largest 119,200; the 30 were a binary of an older compiler |
 | identity | programs that use none of them | byte-identical |
 
 **L0: ownership conformance** (§4.2).
@@ -2427,10 +2464,25 @@ Nebula thirty functions get the probe, up to 37 page touches a call.
 | Kind | Fixture | Expected |
 |---|---|---|
 | runs (Linux; brixOS with S1) | `186` (becomes a runtime test): two threads on arenas of their own increment their own `counter`; the main thread's stays 0. With S1: through `std.thread.spawnRaw`. Before S1: the fixture maps two arenas with the TLS area by hand, `@arenaSwitch`es first thing in each `@spawnThread` child and copies `@tlsImage()` above the new r15 | exits 13 |
-| runs | `threads/threadlocal_main_runtime.mlx`: the main thread reads and writes its own; `_start` reserved the area | exits 13 on both targets |
+| runs | `threads/threadlocal_main_runtime.mlx`: the main thread reads and writes its own; `_start` reserved the area | exits 13 on both targets (as built: run on Linux; for brixOS `_start`'s bytes are checked, `tests/run_threads.sh`) |
 | refused | `threads/threadlocal_runtime_init.mlx` | E5001 |
 | refused | `threads/threadlocal_plugin.mlx` (`--plugin`), `threads/threadlocal_freestanding.mlx` | E9001 |
 | identity | programs without `threadlocal` | byte-identical |
+
+As built (SMART-THREADS step 9): `186` starts each thread's counter at 5
+(the image), the main thread adds 2 and finds 7, each child counts a
+million and ends at 1,000,005, all three at their own address; it runs
+on Linux, by hand (step 8's `spawnRaw` is not there yet). The fixtures
+added: `threadlocal_address_tail_runtime.mlx` (an image that ends with
+an address word), `threadlocal_dead.mlx` (refused nowhere),
+`threadlocal_local.mlx`, `threadlocal_export.mlx`,
+`threadlocal_limit.mlx` (E9001), `threadlocal_variable_address.mlx`
+(E5001); after round 1 of the merge's review `threadlocal_untyped.mlx`
+(E9001), `threadlocal_named_table.mlx` and
+`threadlocal_float_arithmetic.mlx` (E5001), `threadlocal_const.mlx` and
+`threadlocal_keyword.mlx` (E2001); `threadlocal_plugin.mlx` is refused with `--plugin`,
+`--plugin --stack-arena` and `--shared`, `threadlocal_freestanding.mlx`
+for x86_64-freestanding and aarch64-linux.
 
 **L3: classes in the type system.**
 
@@ -2585,7 +2637,8 @@ trap inside a task names `path:line:task` and the worker.
   audited type.
 - The filter bodies' lookup tables move to `Lazy` or comptime (L7); the
   tile pool stays the calling thread's, and R5 reports a body that
-  reaches it. Nebula's 30 frames above 32 KiB get the probe (C0).
+  reaches it. Nebula's frames above 32 KiB (15 as built, SMART-THREADS
+  step 3; 30 in an older compiler's binary) get the probe (C0).
 
 Tests: Nebula's `projects/nebula/test.sh` with filters compared pixel
 for pixel against a serial run, and a scaling benchmark at
@@ -2790,12 +2843,12 @@ Probe names are in `critic2/` unless they start with `lang3/`.
 | per join | helping in user space; when nothing is runnable, one `memory_wait` | — |
 | per scope | the `Scope` in `scope`'s frame: no mapping, no region, no shootdown | — |
 | **per worker, resident memory** | the reset is one store, so the pages a task touched stay resident: a worker's footprint is the high-water mark of its largest task, and a worker that goes from one large task to the next keeps it, by design. Unbounded, that is 512 workers × a 64 MiB task = 32 GiB at 256 processors. Bounded for an *idle* worker by the discard of IF 9.6: one that stayed parked for 50 ms gives back what lies more than the threshold (8 MiB) above its mark, so at most 4 GiB stays with 512 idle workers; one parked for a second ends. The discard is one kernel entry and, on brixOS, an IPI to each processor that runs the process, **which the call waits for** (IF 8); it is not made between tasks | — |
-| per thread, address space and regions | 1 GiB + 8 of arena plus the thread-local area, and a stack: 1 MiB by default, **8 MiB for a pool worker** (IF 9.1). 512 workers reserve 512 GiB of arena addresses and 4 GiB of stack addresses (reserved, not resident), of the 112 TiB a process has (SMART-RUNTIME 1.8). **Two regions** a thread, so 1,024 regions for 512 workers; the table grows | — |
+| per thread, address space and regions | an arena of `Options.arenaSize` plus the thread-local area: 1 GiB + 8 by default and for every pool worker, 64 KiB + 8 to 64 TiB + 8 (the least 2^k + 8 at least the ask) for a thread that asks, and a task runs on the arena of the thread that runs it, so a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); and a stack: 1 MiB by default, **8 MiB for a pool worker** (IF 9.1). 512 workers reserve 512 GiB of arena addresses and 4 GiB of stack addresses (reserved, not resident), of the 112 TiB a process has (SMART-RUNTIME 1.8); 64 Safe Threads of 64 GiB reserve 4 TiB more. std keeps an ended thread's pair, so what a size reserved stays reserved while the process lives, and past the 112 TiB a spawn answers `OutOfMemory`. Rounding up to a power of two costs addresses, not memory. **Two regions** a thread, so 1,024 regions for 512 workers; the table grows | — |
 | per export call | **nothing new**: the prologue is unchanged in every program (IF 9.5). Round 1's TCB lookup would have run on every C++ to Mlx call of the WebKit port | none |
 | per `threadlocal` access | one instruction, `[r15 + offset]` | — |
 | per task, debug | the poison loop: a byte store per byte the task allocated | — |
 | per guard binding | two marker instructions in the LIR, no code | none |
-| per call of a function whose frame is above 32 KiB, in programs with an `@arenaSwitch` | a touch a page of the frame on entry. Such frames exist: 5 in `mlx4`, 7 in `mlx-codemap`, 30 in Nebula, the largest 148,816 bytes: 37 touches a call of that function (§1.4). Above 64 KiB the probe is the only guard | none (no `@arenaSwitch`, no probe) |
+| per call of a function whose frame is above 32 KiB, in programs with an `@arenaSwitch` | a touch a page of the frame on entry. Such frames exist: 5 in `mlx4`, 7 in `mlx-codemap`, 30 in Nebula, the largest 148,816 bytes: 37 touches a call of that function (§1.4, binaries of an older compiler; as built, SMART-THREADS step 3: 10 in `mlx4`, 15 in Nebula, the largest 119,200 bytes, 30 touches; `mlx-codemap` not counted again). Above 64 KiB the probe is the only guard | none (no `@arenaSwitch`, no probe) |
 | per by-value read of a member of a tagged union that holds an address | a compare of the tag and a branch to a trap (§4.7) | none: the marker emits nothing |
 | compile time | `thread_check` runs only for programs that use a class-qualified type or a block literal, and its reach and write-set parts only in the safe-thread regime. Its passes have the shape of `escape.mlx`'s solve (one walk of the LIR, callees first), which runs for every whole program today inside an `optimize` phase of 110 ms out of 318 ms for `mlx-codemap` (1,981 functions, 186,840 LIR instructions, §1.3). Expected: well under that phase for a program of that size; measured with `mlx-profile` on a program with tasks before L6 lands. The raw-wrapper report is not part of a build | none: not run for WebKit, the desktop, or `mlx4` itself |
 | L0's analysis | a state per non-copyable binding and program point in sema, a loop body walked twice when its back-edge states differ. Non-copyable bindings are common (`std.ArrayList`), so this is paid by most programs; it is a walk of the AST sema already makes. To be measured on `mlx4` itself when L0 lands | the same |
