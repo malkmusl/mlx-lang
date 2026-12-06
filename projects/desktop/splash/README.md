@@ -155,7 +155,7 @@ plymouthd:
   mode set, with no text console in between);
 - `mlx-console` on the framebuffer (`quit`, the console back);
 - a display manager through the drop-in `ignition.conf`
-  (`ExecStartPre=-mlx-splashctl quit --retain-splash`);
+  (`ExecStartPre=-ignitionctl quit --retain-splash`);
 - without a display manager, `ignition-quit.service` before the login
   prompt on the first terminal.
 
