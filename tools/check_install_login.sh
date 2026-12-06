@@ -95,11 +95,12 @@ assert_link "$system/graphical.target.wants/sentinel.service" /custom/preexistin
 run_installer "$work/enable.log" --destdir "$stage" --prefix /opt/mlx --enable \
     --compiler "$fake_compiler"
 
-for program in sentinel aurora umbra; do
+# PROGRAM:SOURCE, the program and the directory of its Mlx source.
+for pair in sentinel:login aurora:greeter umbra:lock; do
+    program=${pair%%:*}
     path="$stage/opt/mlx/bin/mlx/$program"
     [[ -x "$path" ]] || fail "$program was not installed executable"
-    source_name=${program#mlx-}
-    grep -q "projects/desktop/$source_name/main.mlx" "$path" || fail "$program came from the wrong Mlx source"
+    grep -q "projects/desktop/${pair#*:}/main.mlx" "$path" || fail "$program came from the wrong Mlx source"
 done
 [[ "$(stat -c '%a' "$stage/opt/mlx/bin/mlx/sentinel")" == 755 ]] || fail "installed programs are not mode 0755"
 

@@ -99,56 +99,125 @@ cmp -s "$stage/etc/login.defs" "$work/login.defs.before" && cmp -s "$stage/etc/e
 echo "ok   the PATH additions go with the last program, the edited files as they were"
 
 # A machine with the layouts before: the root installer's /usr/bin, the
-# other installers' /usr/local, partly reinstalled.
+# other installers' /usr/local, partly reinstalled. They came before the
+# rename, so their copies have the names from before (mlx-compositor, now
+# kepler); a /usr/bin/vector is someone else's.
 old="$work/old-root"
 put() {
     install -d "$(dirname "$old$1")"
     printf '%s\n' "${2:-old}" > "$old$1"
 }
-put /usr/local/bin/kepler
-put /usr/local/bin/nexus
-put /usr/bin/vector
+put /usr/local/bin/mlx-compositor
+put /usr/local/bin/mlx-netd
+put /usr/bin/mlx-terminal
 put /usr/bin/ls "not ours"
+put /usr/bin/vector "not ours"
 ln -s mlx-observatory "$old/usr/local/bin/mlx-codemap"
 put /usr/local/share/applications/org.mlx.files.desktop
+put /usr/local/share/applications/mlx-settings.desktop
 put /usr/local/share/applications/someone-else.desktop "not ours"
 put /usr/local/share/mlx/dbus-1/services/org.mlx.Audio.service
 put /usr/local/lib/mlx-audio/libasound_module_pcm_pulse.so
 put /usr/local/share/mlx/sound-servers-replaced pipewire.socket
 put /etc/alsa/conf.d/99-zz-mlx-audio.conf 'pcm.mlx { type pulse lib "/usr/local/lib/mlx-audio/libasound_module_pcm_pulse.so" }'
-put /etc/systemd/system/sentinel.service 'ExecStart=/usr/local/bin/sentinel --greeter /usr/local/bin/kepler /usr/local/bin/aurora'
+put /etc/systemd/system/mlx-login.service 'ExecStart=/usr/local/bin/mlx-login --greeter /usr/local/bin/mlx-compositor /usr/local/bin/mlx-greeter'
 put /etc/systemd/system/nexus.service 'ExecStart=/usr/bin/mlx/nexus'
-for program in kepler vector mlx-codemap mlx-observatory; do put "/usr/bin/mlx/$program" new; done
+for program in kepler vector control mlx-codemap mlx-observatory; do put "/usr/bin/mlx/$program" new; done
 put /usr/share/applications/org.mlx.files.desktop new
+put /usr/share/applications/control.desktop new
 put /usr/share/mlx/dbus-1/services/org.mlx.Audio.service new
 put /usr/lib/mlx-audio/libasound_module_pcm_pulse.so new
 
 tools/remove_old_mlx_layout.sh --destdir "$old" > "$work/dry.log"
-grep -qx 'old     /usr/local/bin/kepler (now /usr/bin/mlx/kepler)' "$work/dry.log" || { cat "$work/dry.log" >&2; fail "the dry run did not list the old compositor"; }
-grep -qx 'kept    /usr/local/bin/nexus (no /usr/bin/mlx/nexus yet: reinstall first)' "$work/dry.log" || fail "the dry run did not keep nexus"
-grep -q '^stale   /etc/systemd/system/sentinel.service ' "$work/dry.log" || fail "the stale unit was not reported"
+grep -qx 'old     /usr/bin/mlx-terminal (now /usr/bin/mlx/vector)' "$work/dry.log" || { cat "$work/dry.log" >&2; fail "the dry run did not list the old terminal"; }
+grep -qx 'kept    /usr/local/bin/mlx-compositor (/etc/systemd/system/mlx-login.service still starts it)' "$work/dry.log" || fail "the dry run did not keep the compositor the old unit starts"
+grep -qx 'kept    /usr/local/bin/mlx-netd (no /usr/bin/mlx/nexus yet: reinstall first)' "$work/dry.log" || fail "the dry run did not keep mlx-netd"
+grep -q '^stale   /etc/systemd/system/mlx-login.service ' "$work/dry.log" || fail "the stale unit was not reported"
 if grep -q 'nexus.service' "$work/dry.log"; then fail "a unit of the new layout was reported stale"; fi
-[[ -f "$old/usr/local/bin/kepler" && -L "$old/usr/local/bin/mlx-codemap" ]] || fail "the dry run removed something"
+if grep -q '/usr/bin/vector' "$work/dry.log"; then fail "another program's /usr/bin/vector was taken for an old copy"; fi
+[[ -f "$old/usr/bin/mlx-terminal" && -L "$old/usr/local/bin/mlx-codemap" ]] || fail "the dry run removed something"
 echo "ok   remove_old_mlx_layout.sh lists without --remove and changes nothing"
 
 tools/remove_old_mlx_layout.sh --destdir "$old" --remove > "$work/remove.log"
-for path in /usr/local/bin/kepler /usr/local/bin/mlx-codemap /usr/bin/vector \
-    /usr/local/share/applications/org.mlx.files.desktop /usr/local/share/mlx/dbus-1/services/org.mlx.Audio.service \
+for path in /usr/local/bin/mlx-codemap /usr/bin/mlx-terminal \
+    /usr/local/share/applications/org.mlx.files.desktop /usr/local/share/applications/mlx-settings.desktop \
+    /usr/local/share/mlx/dbus-1/services/org.mlx.Audio.service \
     /usr/local/lib/mlx-audio/libasound_module_pcm_pulse.so /usr/local/share/mlx/sound-servers-replaced; do
     [[ ! -e "$old$path" && ! -L "$old$path" ]] || { cat "$work/remove.log" >&2; fail "$path was not removed"; }
 done
 [[ ! -e "$old/usr/local/share/mlx" && ! -e "$old/usr/local/lib/mlx-audio" ]] || fail "empty old directories remained"
-[[ -f "$old/usr/local/bin/nexus" ]] || fail "nexus went without a new copy"
-[[ "$(< "$old/usr/bin/ls")" == "not ours" && "$(< "$old/usr/local/share/applications/someone-else.desktop")" == "not ours" ]] || fail "a file that is not ours was touched"
-for program in kepler vector mlx-codemap; do
+[[ -f "$old/usr/local/bin/mlx-netd" ]] || fail "mlx-netd went without a new copy"
+[[ -f "$old/usr/local/bin/mlx-compositor" ]] || fail "the compositor went while the old unit starts it"
+[[ "$(< "$old/usr/bin/ls")" == "not ours" && "$(< "$old/usr/bin/vector")" == "not ours" && "$(< "$old/usr/local/share/applications/someone-else.desktop")" == "not ours" ]] || fail "a file that is not ours was touched"
+for program in kepler vector control mlx-codemap; do
     [[ "$(< "$old/usr/bin/mlx/$program")" == new ]] || fail "the new $program was touched"
 done
 [[ "$(< "$old/usr/share/mlx/sound-servers-replaced")" == pipewire.socket ]] || fail "the sound servers' marker did not move"
 grep -qF 'lib "/usr/lib/mlx-audio/libasound_module_pcm_pulse.so"' "$old/etc/alsa/conf.d/99-zz-mlx-audio.conf" || fail "the ALSA setting still names the old library"
 tools/remove_old_mlx_layout.sh --destdir "$old" --remove > "$work/again.log"
-grep -qx 'kept    /usr/local/bin/nexus (no /usr/bin/mlx/nexus yet: reinstall first)' "$work/again.log" && \
-    grep -qx '1 kept until their new counterparts are installed' "$work/again.log" || { cat "$work/again.log" >&2; fail "a second run did more than keep nexus"; }
-echo "ok   --remove takes the old copies with new counterparts, moves the sound marker, fixes ALSA's path, keeps the rest"
+grep -qx 'kept    /usr/local/bin/mlx-netd (no /usr/bin/mlx/nexus yet: reinstall first)' "$work/again.log" && \
+    grep -qx '2 kept (above, each with what it waits for)' "$work/again.log" || { cat "$work/again.log" >&2; fail "a second run did more than keep mlx-netd and the compositor"; }
+# The old unit gone (by hand, as the report says): the compositor goes too.
+rm -- "$old/etc/systemd/system/mlx-login.service"
+tools/remove_old_mlx_layout.sh --destdir "$old" --remove > "$work/third.log"
+[[ ! -e "$old/usr/local/bin/mlx-compositor" ]] || { cat "$work/third.log" >&2; fail "the compositor stayed once nothing started it"; }
+echo "ok   --remove takes the old copies with new counterparts, moves the sound marker, fixes ALSA's path, keeps the rest and what an old unit starts"
+
+# A machine with an install of PREFIX/bin/mlx from before the rename,
+# reinstalled under the new names: the copies, entries, impulse services,
+# drop-in and hook under the old names beside the new ones. What still
+# starts a program keeps it; the old units are only reported.
+renamed="$work/renamed-root"
+rput() {
+    install -d "$(dirname "$renamed$1")"
+    printf '%s\n' "${2:-old}" > "$renamed$1"
+}
+for program in mlx-compositor mlx-settings mlx-ipcd mlx-login mlx-greeter mlx-splash mlx-splashctl mlx-netd mlx-init; do rput "/usr/bin/mlx/$program"; done
+for program in kepler control synapse sentinel aurora ignition ignitionctl impulse; do rput "/usr/bin/mlx/$program" new; done
+rput /usr/share/applications/mlx-settings.desktop
+rput /usr/share/applications/control.desktop new
+rput /usr/share/wayland-sessions/mlx-compositor.desktop
+rput /usr/share/wayland-sessions/kepler.desktop new
+rput /etc/mlx/init/services/mlx-login.service 'exec = /usr/bin/mlx/mlx-login --greeter /usr/bin/mlx/mlx-compositor /usr/bin/mlx/mlx-greeter'
+rput /etc/mlx/init/services/sentinel.service new
+rput /etc/systemd/system/mlx-ipcd.service 'ExecStart=/usr/bin/mlx/mlx-ipcd --system'
+rput /etc/systemd/system/synapse.service 'ExecStart=/usr/bin/mlx/synapse --system'
+rput /etc/systemd/system/gdm.service.d/mlx-splash.conf 'ExecStartPre=-/usr/bin/mlx/mlx-splashctl quit --retain-splash'
+rput /etc/systemd/system/gdm.service.d/ignition.conf new
+rput /usr/lib/initcpio/install/mlx-splash "    add_binary '/usr/bin/mlx/mlx-splash'"
+rput /usr/lib/initcpio/hooks/mlx-splash '    /usr/bin/mlx/mlx-splashctl quit'
+rput /usr/lib/initcpio/install/ignition new
+rput /usr/lib/initcpio/hooks/ignition new
+rput /etc/mkinitcpio.conf 'HOOKS=(base udev kms mlx-splash block filesystems)'
+rput /boot/loader/entries/impulse-test.conf 'options root=/dev/sda2 init=/usr/bin/mlx/mlx-init'
+
+tools/remove_old_mlx_layout.sh --destdir "$renamed" --remove > "$work/renamed.log"
+for path in /usr/bin/mlx/mlx-settings /usr/bin/mlx/mlx-login /usr/bin/mlx/mlx-greeter /usr/bin/mlx/mlx-compositor \
+    /usr/share/applications/mlx-settings.desktop /usr/share/wayland-sessions/mlx-compositor.desktop \
+    /etc/mlx/init/services/mlx-login.service /etc/systemd/system/gdm.service.d/mlx-splash.conf; do
+    [[ ! -e "$renamed$path" ]] || { cat "$work/renamed.log" >&2; fail "$path was not removed"; }
+done
+grep -qx 'kept    /usr/bin/mlx/mlx-ipcd (/etc/systemd/system/mlx-ipcd.service still starts it)' "$work/renamed.log" || { cat "$work/renamed.log" >&2; fail "mlx-ipcd went while its unit starts it"; }
+grep -qx 'kept    /usr/lib/initcpio/install/mlx-splash (HOOKS in /etc/mkinitcpio.conf names mlx-splash: put ignition in its place, run mkinitcpio -P, then this again)' "$work/renamed.log" || fail "the hook went while HOOKS names it"
+[[ -f "$renamed/usr/lib/initcpio/hooks/mlx-splash" && -f "$renamed/usr/bin/mlx/mlx-splash" && -f "$renamed/usr/bin/mlx/mlx-splashctl" ]] || fail "the hook or the programs it starts went while HOOKS names it"
+grep -qx 'kept    /usr/bin/mlx/mlx-init (/boot/loader/entries/impulse-test.conf still starts it)' "$work/renamed.log" || fail "mlx-init went while a boot entry starts it"
+grep -qx 'kept    /usr/bin/mlx/mlx-netd (no /usr/bin/mlx/nexus yet: reinstall first)' "$work/renamed.log" || fail "mlx-netd went without a new copy"
+grep -q '^stale   /etc/systemd/system/mlx-ipcd.service (now synapse.service): ' "$work/renamed.log" || fail "the unit under its old name was not reported"
+[[ -f "$renamed/etc/systemd/system/mlx-ipcd.service" ]] || fail "a unit under its old name was removed"
+for path in /usr/bin/mlx/kepler /usr/bin/mlx/control /usr/bin/mlx/synapse /usr/share/applications/control.desktop \
+    /etc/mlx/init/services/sentinel.service /etc/systemd/system/gdm.service.d/ignition.conf /usr/lib/initcpio/install/ignition; do
+    [[ "$(< "$renamed$path")" == new ]] || fail "the new $path was touched"
+done
+# The hook named no more: the hook and the splash programs go.
+rput /etc/mkinitcpio.conf 'HOOKS=(base udev kms ignition block filesystems)'
+tools/remove_old_mlx_layout.sh --destdir "$renamed" --remove > "$work/renamed-again.log"
+for path in /usr/lib/initcpio/install/mlx-splash /usr/lib/initcpio/hooks/mlx-splash /usr/bin/mlx/mlx-splash /usr/bin/mlx/mlx-splashctl; do
+    [[ ! -e "$renamed$path" ]] || { cat "$work/renamed-again.log" >&2; fail "$path stayed once nothing named it"; }
+done
+# The installers' note.
+mlx_note_old_layout "$renamed" /usr/bin/mlx > "$work/note.log"
+grep -q '^note: programs under their names from before the rename are still in /usr/bin/mlx (.*mlx-ipcd' "$work/note.log" || { cat "$work/note.log" >&2; fail "the installers' note missed the old names"; }
+echo "ok   the names from before the rename: copies, entries, impulse services, drop-in and hook go; what something still starts stays; old units are reported"
 
 # mlx-session in PREFIX/bin/mlx: its MLXIPC services under PREFIX/share
 # and its directory on PATH. A stand-in synapse records how it was run.

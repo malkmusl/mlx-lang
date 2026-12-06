@@ -6,12 +6,22 @@
 # MLX Capture's libraries, the documentation, the session entry). A file
 # goes only when its counterpart in the new layout is there, so a removal
 # never takes a program away; reinstall first (./install_compositor.sh,
-# tools/install_login.sh, tools/install_network.sh).
+# tools/install_login.sh, tools/install_network.sh, tools/install_splash.sh).
+#
+# The same for what installs from before the programs took their product
+# names left (mlx-compositor, now kepler: mlx_renamed_programs): the
+# copies under the old names, the Settings and session entries, the
+# impulse services, the display manager's splash drop-in and the
+# mkinitcpio hook. A program under an old name stays while a unit, a
+# drop-in, an impulse service, a mkinitcpio hook or setting or a boot
+# entry still names it, and the hook while a HOOKS line names it.
 #
 # With --remove it also moves the marker of --replace-sound-servers to the
 # new prefix and points the ALSA setting of MLX Audio at the new library
-# directory. Units and impulse services that still name an old path are
-# only reported: the installers write them anew.
+# directory. Units and impulse services that still name an old path, and
+# the systemd units under the old names, are only reported: the
+# installers write the new ones, enabling them and disabling the old ones
+# is the administrator's.
 #
 # Usage: tools/remove_old_mlx_layout.sh [--remove] [--prefix DIR] [--destdir DIR]
 #   --remove         remove (default: only show what would go)
@@ -95,15 +105,95 @@ prune() {
     done
 }
 
+# A program under its name from before the rename and from a layout
+# before stays while something still starts it.
+retire_program() {
+    local old_path=$1 new_path=$2 user
+    [[ -e "$destdir$old_path" || -L "$destdir$old_path" ]] || return 0
+    user=$(started_by "$old_path")
+    if [[ -n "$user" ]]; then
+        found=$((found + 1))
+        kept=$((kept + 1))
+        echo "kept    $old_path (${user#"$destdir"} still starts it)"
+        return 0
+    fi
+    retire "$old_path" "$new_path"
+}
+
+# started_by PATH: the first unit, drop-in, impulse service, mkinitcpio
+# hook or setting, or boot entry below DESTDIR that names PATH as a whole
+# (not as the start of a longer name), or nothing.
+started_by() {
+    local path=$1 place files pattern
+    pattern=$(printf '%s' "$path" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+    # Before it: no name character and no directory ("ExecStartPre=-/usr/..."
+    # is a use); after it: no name character ("mlx-splash" in mlx-splashctl
+    # is not).
+    pattern="(^|[^A-Za-z0-9_./])$pattern(\$|[^A-Za-z0-9_.-])"
+    for place in /etc/systemd /etc/mlx/init /usr/lib/initcpio /etc/initcpio \
+        /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d /etc/mkinitcpio-mlx-init.conf \
+        /boot/loader/entries /efi/loader/entries /boot/efi/loader/entries; do
+        [[ -e "$destdir$place" ]] || continue
+        files=$(grep -rlsE -- "$pattern" "$destdir$place" || true)
+        if [[ -n "$files" ]]; then
+            echo "${files%%$'\n'*}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# What installs from before the rename left beside the new names (the
+# programs come below, once what may start them has gone): the Settings
+# and session entries of PREFIX, the impulse services, the display
+# manager's splash drop-in and the mkinitcpio hook.
+retire "$prefix/share/applications/mlx-settings.desktop" "$prefix/share/applications/control.desktop"
+retire "$prefix/share/wayland-sessions/mlx-compositor.desktop" "$prefix/share/wayland-sessions/kepler.desktop"
+for pair in mlx-ipcd:synapse mlx-netd:nexus mlx-login:sentinel mlx-splash:ignition; do
+    retire "/etc/mlx/init/services/${pair%%:*}.service" "/etc/mlx/init/services/${pair#*:}.service"
+done
+for dropin in "$destdir"/etc/systemd/system/*.service.d/mlx-splash.conf; do
+    [[ -f "$dropin" ]] || continue
+    dropin=${dropin#"$destdir"}
+    retire "$dropin" "$(dirname -- "$dropin")/ignition.conf"
+done
+# The mkinitcpio hook, once no HOOKS line names it any more.
+hooks_user=""
+for conf in "$destdir"/etc/mkinitcpio.conf "$destdir"/etc/mkinitcpio.conf.d/*.conf "$destdir"/etc/mkinitcpio-mlx-init.conf; do
+    [[ -f "$conf" ]] || continue
+    if grep -Eqs '^[[:space:]]*HOOKS=.*[^A-Za-z0-9_-]mlx-splash($|[^A-Za-z0-9_-])' "$conf"; then
+        hooks_user=${conf#"$destdir"}
+        break
+    fi
+done
+for part in install hooks; do
+    path=/usr/lib/initcpio/$part/mlx-splash
+    [[ -e "$destdir$path" ]] || continue
+    if [[ -n "$hooks_user" ]]; then
+        found=$((found + 1))
+        kept=$((kept + 1))
+        echo "kept    $path (HOOKS in $hooks_user names mlx-splash: put ignition in its place, run mkinitcpio -P, then this again)"
+    else
+        retire "$path" "/usr/lib/initcpio/$part/ignition"
+    fi
+done
+
+# The programs: under the old names beside the new ones in BINDIR, and in
+# the layouts before (which all came before the rename, so only the names
+# from before are ours there: /usr/bin/vector may be another program).
+for pair in "${mlx_renamed_programs[@]}"; do
+    retire_program "$bindir/${pair%%:*}" "$bindir/${pair#*:}"
+done
 for dir in /usr/local/bin /usr/bin; do
     [[ "$dir" == "$bindir" ]] && continue
     for program in "${mlx_all_programs[@]}"; do
-        retire "$dir/$program" "$bindir/$program"
+        retire_program "$dir/$(mlx_former_name "$program")" "$bindir/$program"
     done
 done
 
 if [[ "$prefix" != "$old" ]]; then
-    for name in control.desktop org.mlx.files.desktop org.mlx.observatory.desktop; do
+    retire "$old/share/applications/mlx-settings.desktop" "$prefix/share/applications/control.desktop"
+    for name in org.mlx.files.desktop org.mlx.observatory.desktop; do
         retire "$old/share/applications/$name" "$prefix/share/applications/$name"
     done
     for name in org.mlx.files.png org.mlx.settings.png org.mlx.observatory.png; do
@@ -123,7 +213,7 @@ if [[ "$prefix" != "$old" ]]; then
         retire "$old/share/doc/mlx/$part/README.md" "$prefix/share/doc/mlx/$part/README.md"
         prune "$old/share/doc/mlx/$part" "$old/share/doc"
     done
-    retire "$old/share/wayland-sessions/kepler.desktop" "$prefix/share/wayland-sessions/kepler.desktop"
+    retire "$old/share/wayland-sessions/mlx-compositor.desktop" "$prefix/share/wayland-sessions/kepler.desktop"
     prune "$old/share/wayland-sessions" "$old/share"
 
     # The masked sound servers' list: --restore-sound-servers reads it from
@@ -159,9 +249,25 @@ if [[ "$prefix" != "$old" ]]; then
     fi
 fi
 
+stale_units=0
+reported=()
+# The systemd units under the old names: only reported, since one may be
+# the display manager or the system bus the running system depends on.
+for pair in mlx-ipcd:synapse mlx-netd:nexus mlx-login:sentinel mlx-splash:ignition \
+    mlx-splash-quit:ignition-quit mlx-splash-poweroff:ignition-poweroff \
+    mlx-splash-reboot:ignition-reboot mlx-splash-switch-root:ignition-switch-root; do
+    unit=/etc/systemd/system/${pair%%:*}.service
+    [[ -f "$destdir$unit" ]] || continue
+    found=$((found + 1))
+    stale_units=$((stale_units + 1))
+    reported+=("$unit")
+    echo "stale   $unit (now ${pair#*:}.service): once that is installed and enabled (its installer's --enable), run: systemctl disable ${pair%%:*}.service && rm $unit && systemctl daemon-reload"
+done
+
 # Units and services that still start a program from an old place.
 for file in "$destdir"/etc/systemd/system/mlx-*.service "$destdir"/etc/mlx/init/services/*.service; do
     [[ -f "$file" ]] || continue
+    [[ " ${reported[*]} " == *" ${file#"$destdir"} "* ]] && continue
     if grep -Eq '(/usr/local/bin|/usr/bin)/mlx-' "$file"; then
         echo "stale   ${file#"$destdir"} starts a program from an old place: reinstall with the installer it came from"
     fi
@@ -172,6 +278,9 @@ if [[ $found -eq 0 ]]; then
 elif ! $remove; then
     echo "remove them with: sudo tools/remove_old_mlx_layout.sh --remove"
 elif [[ $kept -gt 0 ]]; then
-    echo "$kept kept until their new counterparts are installed"
+    echo "$kept kept (above, each with what it waits for)"
+fi
+if [[ $stale_units -gt 0 ]]; then
+    echo "systemd units under their old names to disable by hand (above): $stale_units"
 fi
 exit 0

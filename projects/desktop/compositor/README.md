@@ -749,8 +749,12 @@ PAM sessions and fish (the files are listed in
 [`tools/lib/mlx_layout.sh`](../../../tools/lib/mlx_layout.sh)), and
 `kepler.desktop` into `/usr/share/wayland-sessions`
 (`--sessions`), where both display managers look; programs from installs
-before that layout (in `/usr/local/bin` or `/usr/bin`) are listed by
-`tools/remove_old_mlx_layout.sh` and removed with `--remove`; `--destdir` stages everything for packaging, `--build-only` only
+before that layout (in `/usr/local/bin` or `/usr/bin`), and those under
+their names from before the rename (`mlx-compositor`, `mlx-settings`,
+their desktop and session entries beside `kepler.desktop` and
+`control.desktop`), are listed by `tools/remove_old_mlx_layout.sh` and
+removed with `--remove`, except what a unit, an impulse service, a
+mkinitcpio hook or a boot entry still starts; `--destdir` stages everything for packaging, `--build-only` only
 builds (into `mlx-out/session`). Then log out and pick "Mlx Compositor":
 in GDM with the gear button once your user is chosen, in SDDM in the
 session menu.
