@@ -293,6 +293,17 @@ Laid out before a press, the widgets are where the app's state puts them
 even when the press comes before the first frame (a platform may deliver
 it then) or after a change not drawn yet.
 
+On Wayland the window opens at `Options.width`/`height` unless the
+desktop gives less room: a desktop that sends `xdg_toplevel`'s
+`configure_bounds` (xdg_wm_base version 4; brixOS's desktop sends the
+screen without its bars) leaves the first size at most that. A program's
+own least size (`Options.minWidth`/`minHeight`, through
+`std.ui.wayland.panel.openWindowAtLeast`) stays the floor: under smaller
+bounds the window opens at that, not below it. Without one, the least size
+the window asks for is the size it opens at (`openWindow`); when the
+bounds cut that, the least size is lowered to the new size and sent
+again, so the desktop does not hold the window above the room there is.
+
 `examples/android/widgets.mlx` is a settings screen of switch rows, a
 check row, segments and a button, from one source on Android and on the
 desktop; control is one on Wayland.
@@ -312,6 +323,11 @@ wheel and by its bar, a tab closed, clipping, wrapping).
 (set, typed into the middle, grown past 8 KB, selected, deleted), draws it
 scrolled so the caret at its end is in view, places the caret by a click
 and a drag in the scrolled text, and wipes and frees its block.
+`tools/check_ui_bounds.sh` opens `examples/android/widgets.mlx` (no
+least size of its own) under `tools/wayland-test-host` with bounds larger
+than it, shorter, smaller both ways and none, and checks the size it
+opens at and the least sizes it asks for (the host logs each
+`set_min_size`).
 `tools/emulate_android_app.py` runs `examples/android/widgets.mlx` against
 a model of Android (Unicorn), drawn by a mock Vulkan driver and again on
 the CPU, and taps a switch row and a segment and drags over a row.
