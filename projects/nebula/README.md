@@ -242,11 +242,14 @@ Nebula is not finished. What is known to be open:
       keyboard's typematic repeat), which kept a modifier held past the
       repeat's delay held after its release and made Caps Lock lock and
       unlock (tests/535_compositor_key_repeat_runtime.mlx, through the
-      backend's own xkb.fromDevice); the kernel puts the keys of a PS/2
-      and a USB keyboard into one stream so that a key held on both goes
-      up at its last release (tests/538); the compositor's own Alt, Shift
-      and Control keep a pair's modifier while its other key is held
-      (tests/537).
+      backend's own xkb.fromDevice); the kernel puts the keys of the PS/2
+      keyboard and of each USB keyboard (one source each, two USB ones
+      too) into one stream so that a key held on more than one goes up at
+      its last release, lets go of what a keyboard no longer read held,
+      and passes Pause as one unit that holds no Control (tests/538); the
+      compositor reads Pause as Pause, not as Right Control let go
+      (tests/539); its own Alt, Shift and Control keep a pair's modifier
+      while its other key is held (tests/537).
       The palette's keys put a row's top in view in a docker shorter than
       a row (check 112 in 67).
 - [x] **brixOS.** It runs there (the picture above: launcher, top bar,
