@@ -100,26 +100,38 @@ are made so.
 
 Nebula is not finished. What is known to be open:
 
-- [ ] **Five tests are red.** With the new mlx4 49 of the 54 tests pass.
-      Open: 50_kit (does not compile for brixOS: the compiler limit
-      below), 56_filedialog (crashes, signal 11, no crash report),
-      57_chrome (51: the history docker's rows), 63_tools_transform (235:
-      the script step `key Enter` fails; the test still has its
-      reviewer's DEBUG lines) and 67_docker_color (237: the palette's
-      scrolling). The others failed on tests that still expected the
-      opaque docks, the menus before the real actions and formats before
-      the layered ones, and one real overflow (the kit's slider, fixed).
-- [ ] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
-      refuses tests/50_kit.mlx (std/src/demangle.mlx:238 "return value
-      does not match function type", then std/src/crash.mlx:1210) as soon
-      as the program has 3821 functions or more ("functions discovered"
-      without --quiet): with 3820 it builds, and one function added
-      anywhere (`fn probeExtra(value: usize) -> usize { return value + 1 }`
-      at the end of std/bootstrap/text.mlx) brings the error back. The
-      old mlx4 does the same: not one of the four fixes, but a capacity
-      in sema (the call resolves to the wrong type), to be found. Nebula
-      itself builds for brixOS.
-- [ ] **std.crash** prints no report for 56_filedialog's crash.
+- [x] **The tests are green again** (54 of 54 with mlx4 0.1.2219, for
+      Linux and brixOS). 50_kit builds for brixOS (the limit below is not
+      met any more). 56_filedialog did not crash: it ended with 139 =
+      check 130 + 9, the dialog's rounded corners over the window's glass
+      (translucent); the test checks the pixels its shape covers.
+      57_chrome: the history shares its panel with the layers, which are
+      in front (the test clicks its tab), and the bars are glass (drawn,
+      not opaque). 63_tools_transform: Control of Ctrl+Z stayed held for
+      the next press when no key event followed its release, so a press
+      picked "the layer under the pointer" (app/loop.mlx now takes the
+      keys held at every pointer event; check 179); the test finds window
+      pixels and marks as the canvas draws them (with the canvas's middle
+      on half a pixel an image pixel's middle is the border of two window
+      pixels). 67_docker_color: the palette's arrow keys bring the chosen
+      row into view, the export proposes a file's name ("Sky/Sea" was a
+      path), and the test clicks the colour tab where the narrower dock
+      shows it.
+- [ ] **The canvas on half a pixel.** When the canvas area (or the
+      image) has an odd size, the view's middle falls on half a window
+      pixel: at 100 % a window pixel's middle is the border between two
+      image pixels, so the pointer touches a border, not a pixel (a hard
+      1-pixel brush, a pick, a fill there go by rounding). Snapping the
+      middle to whole pixels when the view is not turned (as Krita snaps
+      its offset) is written (a viewport.middle used by the canvas view
+      and the overlays) but not in: a zoom at the pointer then keeps the
+      point under it to half a pixel, not exactly as 53_canvasview and
+      65_tools_view_text require. To be decided, and done with them.
+- [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
+      refused tests/50_kit.mlx at 3821 functions or more (std/src/
+      demangle.mlx:238 "return value does not match function type"). With
+      mlx4 0.1.2219 the kit has 3874 and builds; which change lifted the
+      limit was not looked into.
 - [ ] **The colour body**: the colour panel to grow in the 3D shape (or a
       large view on a double click); drawing sharp takes some hundred
       milliseconds (coarse first, sharper while idle; analytic faces for
