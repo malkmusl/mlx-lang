@@ -138,9 +138,20 @@ Nebula is not finished. What is known to be open:
       (of the two whole places next to the exact one, the nearer, unless
       only the other keeps the pixel), and exactly the point at any other
       zoom; turning keeps the point while turned and the pixel when it
-      comes upright. tests/51_viewport checks it over odd areas, mirrored,
-      up and down the zoom steps at many pointers; 53 and 65 ask for the
-      same pixel under the pointer where they asked for the same point.
+      comes upright. Aligned, image and window places go from the whole
+      place of image point (0, 0) by whole numbers, so a border at a whole
+      window place (the area's middle, where menu, keyboard and sliders
+      zoom) is exact, not a hair beside it that kept the neighbouring
+      pixel; a place within float noise of a half always rounds the same
+      way, so a drag at 300 %, 600 % or 1200 % moves the image a pixel per
+      pixel; and below 1 a zoom anchors on the exact point, so down to 50 %
+      and back up keeps the pixel the pointer was on (at 50 % a window
+      pixel's middle is an image pixel border). tests/51_viewport checks
+      it over odd areas, mirrored, up and down the zoom steps at many
+      pointers, round trips through the fractions, no-op zooms and turns at
+      the middle for 20000 centres, and one-pixel drags (checks 25-41); 53
+      and 65 ask for the same pixel under the pointer where they asked for
+      the same point.
 - [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
       refused tests/50_kit.mlx at 3821 functions or more (std/src/
       demangle.mlx:238 "return value does not match function type"). With
