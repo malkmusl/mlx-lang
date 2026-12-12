@@ -161,11 +161,32 @@ Nebula is not finished. What is known to be open:
       leaves to the window is at most those bounds (every std.ui app's,
       on brixOS and on a Linux desktop alike). `tools/check_nebula.sh`
       opens Nebula under bounds of 1000 x 700 (tools/wayland-test-host's
-      WIDTHxHEIGHT) and checks the window has that size. The
+      WIDTHxHEIGHT) and checks the window has that size. Not below the
+      least size the window gives, though (std.ui's openWindowAtLeast
+      hands it over before the first configure; the compositor holds a
+      resize to it): under bounds of 640 x 400 Nebula opens at its
+      720 x 480 and asks for no less (the host logs each least size). A
+      window without a least size of its own goes down with the bounds,
+      its least size too (`tools/check_ui_bounds.sh`). The
       compositor (projects/desktop/compositor, scene.place) placed a
       window that wide at the cascade's step and let it run past the
       screen's right edge; it moves it in now, as it already did at the
       bottom.
+- [x] **Modifier keys let go.** A key's own change of the modifiers
+      comes after it (Wayland's order), so app/loop.mlx takes a modifier
+      key as held from its press and let go from its release, unless
+      another key of it still is: both Shifts down, one let go, Shift is
+      held (the shapes' square, the selection's box and the sampler held
+      by Control stay; checks 163 in 61, 216 in 60, 32 in 63). Right Alt
+      counts for no Alt of its own (AltGr on the German, British, French
+      and Swiss layouts; check 7 in 63). A Shift held as the keyboard came
+      (the window is told the modifier, not the key) is held until its
+      own release (check 5 in 63). The shapes tool takes Shift and Alt
+      from the pointer's events as well. The other Alt going down while
+      one is held is a key between: no menu bar opens (check 116 in 54);
+      the tool sees every release, the one that opens the menu bar too.
+      The palette's keys put a row's top in view in a docker shorter than
+      a row (check 112 in 67).
 - [x] **brixOS.** It runs there (the picture above: launcher, top bar,
       dock, painting). `tools/check_brix_nebula.sh` boots the desktop's
       image with Nebula.app in QEMU, starts it from the launcher by the

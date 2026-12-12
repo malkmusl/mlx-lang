@@ -12,7 +12,8 @@
 #     dragged over the canvas paints, Ctrl+Z takes it back;
 #   - on a screen smaller than its 1280 x 800 (the host gives the window
 #     bounds of 1000 x 700, as brixOS's desktop gives the screen without
-#     its bars) the window opens at the bounds, not past them;
+#     its bars) the window opens at the bounds, not past them; under
+#     bounds smaller than its least size (720 x 480) it opens at that;
 #   - Control held as the keyboard leaves the window does not count when
 #     the pointer comes back: with "Zoom with" at ctrl+wheel the wheel
 #     then moves the view, it does not zoom.
@@ -141,7 +142,27 @@ header, size, rest = data.split(b'\n', 2)
 width, height = map(int, size.split())
 assert (width, height) == (1000, 700), (width, height)
 PY
+mins=$(sed -n 's/^host: min size //p' "$work/app-bounds.log.host" | tr '\n' ' ' | sed 's/ $//')
+[[ "$mins" == "720x480" ]] || fail "the least size nebula asks for under bounds of 1000 x 700: \"$mins\", not \"720x480\"" "$work/app-bounds.log.host"
 echo "ok   on a smaller screen: the window opens at the bounds it is given (1000 x 700)"
+# Bounds smaller than the window's least size: the least size wins (the
+# compositor holds a resize to it).
+cat > "$work/least.script" <<EOF
+wait 1500
+shot $work/least.ppm
+close
+EOF
+window "$work/least.script" "$work/app-least.log" "$work" 640x400
+python3 - "$work/least.ppm" <<'PY' || fail "the window under bounds smaller than its least size" "$work/app-least.log"
+import sys
+data = open(sys.argv[1], 'rb').read()
+header, size, rest = data.split(b'\n', 2)
+width, height = map(int, size.split())
+assert (width, height) == (720, 480), (width, height)
+PY
+mins=$(sed -n 's/^host: min size //p' "$work/app-least.log.host" | tr '\n' ' ' | sed 's/ $//')
+[[ "$mins" == "720x480" ]] || fail "the least size nebula asks for under bounds of 640 x 400: \"$mins\", not \"720x480\"" "$work/app-least.log.host"
+echo "ok   under bounds smaller than its least size: the window opens at that size (720 x 480), not below it, and asks for no less"
 
 # The keys held go with the keyboard. A stroke is painted; then Control
 # is down as the keyboard leaves the window (a desktop's shortcut took
