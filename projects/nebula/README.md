@@ -126,16 +126,21 @@ Nebula is not finished. What is known to be open:
       tab where the narrower dock shows it. 57's bars and docks are held
       to at least the glass's cover (nothing around the canvas clearer
       than the glass).
-- [ ] **The canvas on half a pixel.** When the canvas area (or the
-      image) has an odd size, the view's middle falls on half a window
-      pixel: at 100 % a window pixel's middle is the border between two
-      image pixels, so the pointer touches a border, not a pixel (a hard
-      1-pixel brush, a pick, a fill there go by rounding). Snapping the
-      middle to whole pixels when the view is not turned (as Krita snaps
-      its offset) is written (a viewport.middle used by the canvas view
-      and the overlays) but not in: a zoom at the pointer then keeps the
-      point under it to half a pixel, not exactly as 53_canvasview and
-      65_tools_view_text require. To be decided, and done with them.
+- [x] **The canvas on whole pixels.** An area or an image of odd size
+      put the view's middle on half a window pixel: at 100 % a window
+      pixel's middle was the border between two image pixels, and what the
+      pointer touched (a hard 1-pixel brush, a pick, a fill) went by
+      rounding. Now, where image pixels can lie on window pixels (the view
+      not turned, at a whole zoom or a whole fraction of one),
+      viewport.middle moves the middle by less than half a pixel so that
+      they do; the canvas view, its overlays and the tools all go by it.
+      A zoom at the pointer keeps the image pixel under it at 1 and more
+      (of the two whole places next to the exact one, the nearer, unless
+      only the other keeps the pixel), and exactly the point at any other
+      zoom; turning keeps the point while turned and the pixel when it
+      comes upright. tests/51_viewport checks it over odd areas, mirrored,
+      up and down the zoom steps at many pointers; 53 and 65 ask for the
+      same pixel under the pointer where they asked for the same point.
 - [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
       refused tests/50_kit.mlx at 3821 functions or more (std/src/
       demangle.mlx:238 "return value does not match function type"). With
