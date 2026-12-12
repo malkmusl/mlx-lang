@@ -148,16 +148,20 @@ Nebula is not finished. What is known to be open:
       exact point, so down to 50 % and back up keeps the pixel the pointer
       was on (at 50 % a window pixel's middle is an image pixel border),
       while a zoom to one between (a wheel step to 62.5 %) or a turn keeps
-      the point shown, held inside the exact point's pixel: at 50 % the
-      status bar's pixel does not change. The canvas view composes aligned
+      the point shown, held inside the exact point's pixel (at 50 % to a
+      hair; on a border, to the rounding of whole pixels, the pixel on the
+      shown point's side, never one the pointer's window pixel does not
+      show; the status bar, which takes the pixel past a border, can have
+      named the neighbour before). The canvas view composes aligned
       views by the same whole grid as the tools' toImage, so the image's
       last column at 50 % is drawn exactly when a click there finds the
       image. tests/51_viewport checks it over odd areas, mirrored, up and
       down the zoom steps at many pointers, round trips through the
       fractions, no-op zooms and turns at the middle for 20000 centres,
       one-pixel drags, and zooms and turns from 50 %, 33 % and 25 % for
-      2000 centres (checks 25-54); 53 checks the image's last column and
-      row at 50 % and 25 % (241), and 53 and 65 ask for the same pixel
+      2000 centres and for centres whole pixels round across a half
+      (checks 25-65); 53 checks the image's last column and row at 50 %
+      and 25 % (241), and 53 and 65 ask for the same pixel
       under the pointer where they asked for the same point.
 - [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
       refused tests/50_kit.mlx at 3821 functions or more (std/src/
@@ -208,9 +212,15 @@ Nebula is not finished. What is known to be open:
       Swiss ones (checks 7 and 9 in 63, 158 and 159 in 54); Caps Lock made
       a Control (ctrl:nocaps) holds Control while it is down and takes the
       sampler like a Control key, as Right Alt made one (ctrl:ralt_rctrl)
-      does (checks 218, 233-235 in 60); what a key holds other than its
-      name says has bits of its own, so Caps Lock's release leaves a
-      Control held as the keyboard came (230-232). A modifier held as the keyboard
+      does (checks 218, 233-235 in 60); the keys that hold a modifier
+      other than their names say are counted per modifier, apart from
+      the one held as the keyboard came: Caps Lock's release leaves a
+      Control held as the keyboard came (230-232), Caps Lock and Right
+      Alt both made a Control hold it till both are let go, either first
+      (236, 237), Caps Lock down as the keyboard came lets go of its
+      Control at its release (238), and a repeat is no press (239). Any
+      key the keymap gives a modifier counts, also one far past the
+      usual keys (Fn made a Super: 536). A modifier held as the keyboard
       came (the window is told the modifier, not the key) is held until
       its own release (check 5 in 63; a Control so, the sampler stays
       over the other Control's tap, 226 in 60); what the keyboard no
@@ -223,7 +233,8 @@ Nebula is not finished. What is known to be open:
       The menu bar's Alt tap: the other Alt going down while one is held
       is a key between, either order (checks 116, 119, 153 in 54); AltGr
       alone opens nothing (118), even where the keymap's reading says Alt
-      but the keyboard says none after its press (166); an Alt down as the keyboard left
+      but the keyboard says none after its press (a keymap std.xkb cannot
+      read falls back to the keys' names: 166); an Alt down as the keyboard left
       (Alt+Tab) opens nothing when let go back here (156); a Right Alt
       whose release was lost is dropped at the next event (165); the tool
       sees every release, the one that opens the menu bar too. On brixOS
