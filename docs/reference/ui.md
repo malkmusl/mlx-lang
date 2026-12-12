@@ -247,7 +247,11 @@ export fn ANativeActivity_onCreate(activity: usize, saved_state: usize, saved_st
 `create` only allocates, so the app has its host before the first event.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
-logical pixel), `typed` and `modifiers` (the current key), `wheelPixels`,
+logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
+the key types its third level, AltGr's, and the keyboard leaves Control
+and Alt out of `modifiers` for it), `modifiersOfKey` (the modifiers a key
+holds in the keymap, Right Alt Alt on US and AltGr on most others,
+Caps Lock Control under ctrl:nocaps), `wheelPixels`,
 `showKeyboard`/`hideKeyboard`, `home` (where its files are),
 `environmentValue`, `log`; what only a desktop has (`setTitle`,
 `setBlur`, `setFullscreen` after `open`, `acceptDrops`, `startDrag`)

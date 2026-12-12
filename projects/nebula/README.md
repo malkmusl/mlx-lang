@@ -182,22 +182,31 @@ Nebula is not finished. What is known to be open:
       key as held from its press and let go from its release, unless
       another key of it still is: both Shifts down, one let go, Shift is
       held (the shapes' square, the selection's box and the sampler held
-      by Control stay; checks 163 in 61, 216 in 60, 32 in 63). Right Alt
-      counts for no Alt of its own (AltGr on the German, British, French
-      and Swiss layouts; check 7 in 63). A Shift held as the keyboard came
-      (the window is told the modifier, not the key) is held until its
-      own release (check 5 in 63); what the keyboard no longer says is
-      held is dropped at the next key or pointer event (Caps Lock made a
-      Control: check 220 in 60). The sampler stays only while a Control
-      key it saw going down is held (check 219). The shapes tool takes
-      Shift and Alt from the pointer's events as well; on a US layout a
-      Right Alt pressed while dragging shows in the outline from the next
-      motion (at its press the keyboard has not said yet whether it is
-      Alt or AltGr). The menu bar's Alt tap: the other Alt going down
-      while one is held is a key between, either order (checks 116, 119,
-      153 in 54); AltGr alone opens nothing (118); an Alt down as the
-      keyboard left (Alt+Tab) opens nothing when let go back here (156);
-      the tool sees every release, the one that opens the menu bar too.
+      by Control stay; checks 163 in 61, 216 in 60, 32 in 63). What a key
+      holds comes from the keymap (std.ui's host.modifiersOfKey): Right
+      Alt holds Alt on the US layout and none of its own as AltGr on the
+      German, British, French and Swiss ones (checks 7 and 9 in 63, 158
+      and 159 in 54); Caps Lock made a Control (ctrl:nocaps) holds Control
+      while it is down (check 218 in 60). A modifier held as the keyboard
+      came (the window is told the modifier, not the key) is held until
+      its own release (check 5 in 63; a Control so, the sampler stays
+      over the other Control's tap, 226 in 60); what the keyboard no
+      longer says is held is dropped at the next key or pointer event (a
+      Control the keymap does not tell of: checks 220, 221 in 60), but
+      not while a key types its third level, for which the keyboard
+      leaves Control and Alt out (AltGr+E with both Controls held: 228).
+      The sampler stays while any Control is held (checks 219, 229). The
+      shapes tool takes Shift and Alt from the pointer's events as well.
+      The menu bar's Alt tap: the other Alt going down while one is held
+      is a key between, either order (checks 116, 119, 153 in 54); AltGr
+      alone opens nothing (118); an Alt down as the keyboard left
+      (Alt+Tab) opens nothing when let go back here (156); a Right Alt
+      whose release was lost is dropped at the next event (165); the tool
+      sees every release, the one that opens the menu bar too. On brixOS
+      the compositor drops a held key's repeated presses (the PS/2
+      keyboard's typematic repeat), which kept a modifier held past the
+      repeat's delay held after its release and made Caps Lock lock and
+      unlock (tests/535_compositor_key_repeat_runtime.mlx).
       The palette's keys put a row's top in view in a docker shorter than
       a row (check 112 in 67).
 - [x] **brixOS.** It runs there (the picture above: launcher, top bar,
