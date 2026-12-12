@@ -24,9 +24,9 @@ setting); here the elliptic selection with its marching ants.</td>
 </tr>
 </table>
 
-![Nebula on brixOS under QEMU: started from the launcher, a stroke
-painted with the mouse; the top bar and the dock show it with its
-icon](screenshots/brixos.png)
+![Nebula on brixOS under QEMU: started from the launcher, its window
+fitted to the 1024 x 768 screen, a stroke painted with the mouse; the top
+bar and the dock show it with its icon](screenshots/brixos.png)
 
 The picture above is brixOS's desktop in QEMU (1024 x 768). The others
 are frames of `nebula --script` (no window; see
@@ -80,12 +80,15 @@ draws with anyway (it says `nebula: drawing on the cpu`).
 
     projects/nebula/test.sh            # all; or test.sh 01 32 ... by number
     tools/check_nebula.sh              # the tests, both builds, a script, a window
+    tools/check_brix_nebula.sh         # on brixOS itself, booted in QEMU
 
 Every test is a program `tests/NN_name.mlx` that exits 13 when all is
 well, built for Linux and for brixOS and run here. `tools/check_nebula.sh`
 also plays a script without a window and drives the program in a window
 under `tools/wayland-test-host`: the canvas shows, a stroke paints,
-Ctrl+Z takes it back.
+Ctrl+Z takes it back. `tools/check_brix_nebula.sh` boots brixOS's desktop
+with Nebula.app in QEMU and does the same there: started from the
+launcher, its window on the screen, a stroke with QEMU's mouse, Ctrl+Z.
 
 ## Scripts
 
@@ -106,17 +109,23 @@ Nebula is not finished. What is known to be open:
       check 130 + 9, the dialog's rounded corners over the window's glass
       (translucent); the test checks the pixels its shape covers.
       57_chrome: the history shares its panel with the layers, which are
-      in front (the test clicks its tab), and the bars are glass (drawn,
-      not opaque). 63_tools_transform: Control of Ctrl+Z stayed held for
+      in front (the test clicks its tab), and the bars are glass
+      (translucent, not opaque). 63_tools_transform: Control of Ctrl+Z stayed held for
       the next press when no key event followed its release, so a press
       picked "the layer under the pointer" (app/loop.mlx now takes the
-      keys held at every pointer event; check 179); the test finds window
+      keys held at every pointer event; check 179). Keys held as the
+      keyboard leaves the window are forgotten there: std.ui (the leave
+      says nothing of them; the next enter says them again) and the
+      script's keyboard (check 255; `tools/check_nebula.sh` turns the
+      wheel after a leave with Control down). The test finds window
       pixels and marks as the canvas draws them (with the canvas's middle
       on half a pixel an image pixel's middle is the border of two window
       pixels). 67_docker_color: the palette's arrow keys bring the chosen
       row into view, the export proposes a file's name ("Sky/Sea" was a
-      path), and the test clicks the colour tab where the narrower dock
-      shows it.
+      path; DEL is a dash too, check 244), and the test clicks the colour
+      tab where the narrower dock shows it. 57's bars and docks are held
+      to at least the glass's cover (nothing around the canvas clearer
+      than the glass).
 - [ ] **The canvas on half a pixel.** When the canvas area (or the
       image) has an odd size, the view's middle falls on half a window
       pixel: at 100 % a window pixel's middle is the border between two
@@ -144,10 +153,26 @@ Nebula is not finished. What is known to be open:
       the further brush engines, the assistants and the animation are
       written; their adversarial reviews were stopped part way. Each
       package's test is to be run and its gaps read.
-- [ ] **brixOS.** It runs there (the picture above: launcher, top bar,
-      dock, painting); its window opens at 1280 x 800, larger than a
-      1024 x 768 screen: it is to open at the screen's size. A check of its
-      own (as `tools/check_brix_apps.sh`) is to come.
+- [x] **The window on a small screen.** It asked for 1280 x 800, more
+      than a 1024 x 768 screen has. The desktop tells a new window the
+      most it is to take (xdg_toplevel.configure_bounds: the screen
+      without its bars), but std.ui bound xdg_wm_base at version 3 and so
+      never heard it; it binds version 4 now, and a size the compositor
+      leaves to the window is at most those bounds (every std.ui app's,
+      on brixOS and on a Linux desktop alike). `tools/check_nebula.sh`
+      opens Nebula under bounds of 1000 x 700 (tools/wayland-test-host's
+      WIDTHxHEIGHT) and checks the window has that size. The
+      compositor (projects/desktop/compositor, scene.place) placed a
+      window that wide at the cascade's step and let it run past the
+      screen's right edge; it moves it in now, as it already did at the
+      bottom.
+- [x] **brixOS.** It runs there (the picture above: launcher, top bar,
+      dock, painting). `tools/check_brix_nebula.sh` boots the desktop's
+      image with Nebula.app in QEMU, starts it from the launcher by the
+      keyboard (Super, "neb", Enter) and checks that its window is on the
+      1024 x 768 screen (1020 x 642 at 2, 52), that the canvas shows the
+      new image, that a stroke dragged with QEMU's mouse paints and that
+      Ctrl+Z takes it back.
 - [ ] **The desktop's look beyond its glass**: Comet has a header and a
       prism stripe; Nebula still has a classic menu bar and toolbar.
 - [ ] **Canvas settings**: the ground's brightness, the checkerboard, the
