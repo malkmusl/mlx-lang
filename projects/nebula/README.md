@@ -144,14 +144,21 @@ Nebula is not finished. What is known to be open:
       zoom) is exact, not a hair beside it that kept the neighbouring
       pixel; a place within float noise of a half always rounds the same
       way, so a drag at 300 %, 600 % or 1200 % moves the image a pixel per
-      pixel; and below 1 a zoom anchors on the exact point, so down to 50 %
-      and back up keeps the pixel the pointer was on (at 50 % a window
-      pixel's middle is an image pixel border). tests/51_viewport checks
-      it over odd areas, mirrored, up and down the zoom steps at many
-      pointers, round trips through the fractions, no-op zooms and turns at
-      the middle for 20000 centres, and one-pixel drags (checks 25-41); 53
-      and 65 ask for the same pixel under the pointer where they asked for
-      the same point.
+      pixel; and below 1 a zoom to another whole fraction anchors on the
+      exact point, so down to 50 % and back up keeps the pixel the pointer
+      was on (at 50 % a window pixel's middle is an image pixel border),
+      while a zoom to one between (a wheel step to 62.5 %) or a turn keeps
+      the point shown, held inside the exact point's pixel: at 50 % the
+      status bar's pixel does not change. The canvas view composes aligned
+      views by the same whole grid as the tools' toImage, so the image's
+      last column at 50 % is drawn exactly when a click there finds the
+      image. tests/51_viewport checks it over odd areas, mirrored, up and
+      down the zoom steps at many pointers, round trips through the
+      fractions, no-op zooms and turns at the middle for 20000 centres,
+      one-pixel drags, and zooms and turns from 50 %, 33 % and 25 % for
+      2000 centres (checks 25-54); 53 checks the image's last column and
+      row at 50 % and 25 % (241), and 53 and 65 ask for the same pixel
+      under the pointer where they asked for the same point.
 - [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
       refused tests/50_kit.mlx at 3821 functions or more (std/src/
       demangle.mlx:238 "return value does not match function type"). With
@@ -194,11 +201,16 @@ Nebula is not finished. What is known to be open:
       another key of it still is: both Shifts down, one let go, Shift is
       held (the shapes' square, the selection's box and the sampler held
       by Control stay; checks 163 in 61, 216 in 60, 32 in 63). What a key
-      holds comes from the keymap (std.ui's host.modifiersOfKey): Right
-      Alt holds Alt on the US layout and none of its own as AltGr on the
-      German, British, French and Swiss ones (checks 7 and 9 in 63, 158
-      and 159 in 54); Caps Lock made a Control (ctrl:nocaps) holds Control
-      while it is down (check 218 in 60). A modifier held as the keyboard
+      holds comes from the keymap, in the layout in use (std.ui's
+      host.modifiersOfKey, any key; with us,de Right Alt is Alt in one and
+      AltGr in the other, tests/536): Right Alt holds Alt on the US layout
+      and none of its own as AltGr on the German, British, French and
+      Swiss ones (checks 7 and 9 in 63, 158 and 159 in 54); Caps Lock made
+      a Control (ctrl:nocaps) holds Control while it is down and takes the
+      sampler like a Control key, as Right Alt made one (ctrl:ralt_rctrl)
+      does (checks 218, 233-235 in 60); what a key holds other than its
+      name says has bits of its own, so Caps Lock's release leaves a
+      Control held as the keyboard came (230-232). A modifier held as the keyboard
       came (the window is told the modifier, not the key) is held until
       its own release (check 5 in 63; a Control so, the sampler stays
       over the other Control's tap, 226 in 60); what the keyboard no
@@ -210,14 +222,20 @@ Nebula is not finished. What is known to be open:
       shapes tool takes Shift and Alt from the pointer's events as well.
       The menu bar's Alt tap: the other Alt going down while one is held
       is a key between, either order (checks 116, 119, 153 in 54); AltGr
-      alone opens nothing (118); an Alt down as the keyboard left
+      alone opens nothing (118), even where the keymap's reading says Alt
+      but the keyboard says none after its press (166); an Alt down as the keyboard left
       (Alt+Tab) opens nothing when let go back here (156); a Right Alt
       whose release was lost is dropped at the next event (165); the tool
       sees every release, the one that opens the menu bar too. On brixOS
       the compositor drops a held key's repeated presses (the PS/2
       keyboard's typematic repeat), which kept a modifier held past the
       repeat's delay held after its release and made Caps Lock lock and
-      unlock (tests/535_compositor_key_repeat_runtime.mlx).
+      unlock (tests/535_compositor_key_repeat_runtime.mlx, through the
+      backend's own xkb.fromDevice); the kernel puts the keys of a PS/2
+      and a USB keyboard into one stream so that a key held on both goes
+      up at its last release (tests/538); the compositor's own Alt, Shift
+      and Control keep a pair's modifier while its other key is held
+      (tests/537).
       The palette's keys put a row's top in view in a docker shorter than
       a row (check 112 in 67).
 - [x] **brixOS.** It runs there (the picture above: launcher, top bar,
