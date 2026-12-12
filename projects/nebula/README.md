@@ -181,9 +181,17 @@ Nebula is not finished. What is known to be open:
       counts for no Alt of its own (AltGr on the German, British, French
       and Swiss layouts; check 7 in 63). A Shift held as the keyboard came
       (the window is told the modifier, not the key) is held until its
-      own release (check 5 in 63). The shapes tool takes Shift and Alt
-      from the pointer's events as well. The other Alt going down while
-      one is held is a key between: no menu bar opens (check 116 in 54);
+      own release (check 5 in 63); what the keyboard no longer says is
+      held is dropped at the next key or pointer event (Caps Lock made a
+      Control: check 220 in 60). The sampler stays only while a Control
+      key it saw going down is held (check 219). The shapes tool takes
+      Shift and Alt from the pointer's events as well; on a US layout a
+      Right Alt pressed while dragging shows in the outline from the next
+      motion (at its press the keyboard has not said yet whether it is
+      Alt or AltGr). The menu bar's Alt tap: the other Alt going down
+      while one is held is a key between, either order (checks 116, 119,
+      153 in 54); AltGr alone opens nothing (118); an Alt down as the
+      keyboard left (Alt+Tab) opens nothing when let go back here (156);
       the tool sees every release, the one that opens the menu bar too.
       The palette's keys put a row's top in view in a docker shorter than
       a row (check 112 in 67).
