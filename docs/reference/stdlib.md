@@ -120,8 +120,10 @@ checked as Name, NCName, QName or Nmtoken (`validName`, `isName`,
 `isNCName`, `isQName`, `isNmtoken`, `nameEnd`; test 383).
 
 `std.json` (`std/src/json.mlx`), `std.vulkan` (`std/src/vulkan.mlx`,
-materialized from the Vulkan registry, with `std.vulkan.loader` and
-`std.vulkan.icd` in `std/src/vulkan/`) and `std.spirv.core`,
+materialized from the Vulkan registry, with `std.vulkan.loader`,
+`std.vulkan.icd` and `std.vulkan.system` (the system's `dlopen` for
+Mesa's drivers on Linux, the one std module that declares C functions;
+none on brixOS) in `std/src/vulkan/`) and `std.spirv.core`,
 `std.spirv.builder`, `std.spirv.module` and `std.spirv.compute`
 (`std/src/spirv/`) and `std.gpu` with `std.gpu.shaders`, `std.gpu.text`,
 `std.gpu.swapchain` and `std.gpu.video` (H.264 on the GPU's video

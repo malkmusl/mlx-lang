@@ -1967,7 +1967,8 @@ finished`.
 - `arena.mlx`: releases what each turn of the event loop allocated (see
   Memory).
 - `modules.mlx`, `entries.mlx`: loading the shell and the renderer as
-  shared objects and calling them (see Changing it while it runs), with
+  shared objects (with `std.library`, the program's own loader) and
+  calling them (see Changing it while it runs), with
   their tables `shell_table.mlx` and `render_table.mlx` and the shared
   objects' roots `shell_module.mlx` and `render_module.mlx`.
 - `host.mlx`: the nested backend, a window on the session compositor

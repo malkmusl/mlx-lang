@@ -22,6 +22,11 @@ bootstrapped:
  ICD manifests + dlopen   system libvulkan
  (Linux: any installed    (Android: libvulkan.so;
   driver, e.g. lavapipe)   Linux: libvulkan.so.1)
+    |                        |
+    +-----+------------------+
+          |
+ std.vulkan.system (the system's dlopen; none on brixOS,
+                    where the driver is linked in)
 ```
 
 Applications import `std.vulkan` for the API (types, enums, constants and
@@ -46,7 +51,9 @@ pub fn main(arguments: [][*]const u8) -> u8 {
 ```
 
 On Linux the loader reads the installed drivers' ICD manifests, `dlopen`s a
-driver and negotiates the loader/driver interface with it directly: every
+driver (through `std.vulkan.system`, the one place std declares C
+functions: Mesa's drivers are glibc's shared objects, which only glibc's
+loader can load) and negotiates the loader/driver interface with it directly: every
 Mesa driver in the test environment loads, and lavapipe runs transfer work
 and an Mlx-built SPIR-V compute shader. On Android the system `libvulkan.so`
 is the loader applications must use; `openSystemLoader` takes that path,
@@ -54,6 +61,10 @@ and `examples/vulkan-android` builds into an APK with
 `--target=aarch64-android`. Calling C at all needed foreign functions in the compiler
 (`extern("c")`, `export fn`, dynamically linked executables); see
 [the ABI reference](reference/abi.md#c-functions-externc-and-export-fn).
+Only programs that use the GPU link that path (a std.ui program asks for
+the GPU canvas with `offerGpu`); every other program, and every program
+on brixOS, where the driver is linked in, is static
+(`tools/check_program_linking.sh`).
 
 ## Examples
 

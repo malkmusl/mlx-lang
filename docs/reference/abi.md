@@ -641,6 +641,18 @@ export fn mlx_foreign_worker(argument: usize) -> usize { ... }
 
 (`tests/247_foreign_c_runtime.mlx`)
 
+This is the language's door to foreign software; the repository's own
+programs do not go through it. An Mlx shared object is loaded by the
+program itself with `std.library` (see
+[the standard library](stdlib.md#loading-mlx-shared-objects-stdlibrary)),
+which refuses one that needs a C library, and the one std module that
+declares C functions is `std.vulkan.system`: glibc's `dlopen` of the
+system's Vulkan drivers (Mesa) on Linux, linked only by programs that
+use the GPU, and none on brixOS. `tools/check_c_declarations.sh` lists
+the few other files that declare C functions, each with its reason (the
+tests of this section among them), and `tools/check_program_linking.sh`
+checks that every other program is static.
+
 Integer and pointer arguments already follow System V (mlxcc passes them in
 `rdi rsi rdx rcx r8 r9` and float scalars in `xmm0..7`). What the C boundary
 adds on x86_64:
