@@ -16,7 +16,7 @@ right](screenshots/painting.png)
 <table>
 <tr>
 <td width="50%"><img src="screenshots/filter-menu.png" alt="The Filter menu open over a stroke"><br>
-<b>Menus.</b> The menu bar's lists come from the actions' tables; the
+<b>Menus.</b> The header's menus come from the actions' tables; the
 filters are grouped as their registry groups them.</td>
 <td width="50%"><img src="screenshots/german-selection.png" alt="The German interface with an elliptic selection being made"><br>
 <b>German.</b> Every text is English and German (the locale, or the
@@ -52,7 +52,7 @@ alpha, so it does not show that.
   colour balance, ...), blurs, sharpening and noise reduction, edges and
   emboss, artistic, map, gradient map, palettize; generators (noise,
   patterns, gradients).
-- **Window** ([`ui/`](ui/), [`app/`](app/)): menu bar, toolbar,
+- **Window** ([`ui/`](ui/), [`app/`](app/)): header, brush options bar,
   toolbox, document tabs, status bar, dock areas with tabbed dockers
   (colour, palette, tool options, brush presets, layers, history,
   overview, channels, histogram, grid, timeline), dialogs and a file
@@ -259,8 +259,51 @@ Nebula is not finished. What is known to be open:
       1024 x 768 screen (1020 x 642 at 2, 52), that the canvas shows the
       new image, that a stroke dragged with QEMU's mouse paints and that
       Ctrl+Z takes it back.
-- [ ] **The desktop's look beyond its glass**: Comet has a header and a
-      prism stripe; Nebula still has a classic menu bar and toolbar.
+- [x] **The desktop's look beyond its glass.** Nebula has a header as
+      Comet has (ui/header.mlx, 44 pixels at scale 1, the window's top):
+      the menus' titles set into it at the left; the document's name in
+      the middle with a dot in the prism's middle colour while it has
+      changes and the folder it is in (the home as "~"), or the
+      documents' tabs when there are two or more and they fit; New,
+      Open, Undo, Redo and Save at the right; Comet's prism line along
+      its bottom. Save is Comet's primary button. It takes presses while
+      the document in front has changes not saved or no file yet, and
+      it writes the document's own file without a dialog when it has
+      one in a format that keeps the image (checks 160-165 in 73). The
+      window's title names the document in front ("*" while it has
+      changes), also right after New (138). Where the titles and the
+      name do not both fit (below 825 pixels in English and 971 in
+      German at scale 1) a menu button takes the titles' place and
+      opens them as a strip under the header. A press on a title that
+      opens nothing, in the header or in the strip, closes the open
+      menu as a press anywhere else does; a press on the strip's frame
+      does not (150-157). The brush's options are a slimmer glass bar
+      (32 pixels) under the header. The right dock area goes from the
+      header down beside the bar when the bar keeps all its controls
+      there (from 1096 pixels wide in English, 1113 in German), so its
+      dockers are taller; otherwise the bar runs across the window and
+      the dock goes under it (brixOS's 1020 x 642). From 1000 pixels
+      wide no control of the bar goes to its "more" list (checks 185-195
+      in 57). Alt tapped alone, F10, the menus' mnemonics and the
+      shortcuts reach every action as before (54's checks on the Alt tap
+      hold). tests/73_header checks the line pixel for pixel (dark,
+      light, scale 2), the name, the buttons, the menus opened from the
+      header by the pointer, Alt and F10, the strip, and every part in
+      its place at 720 x 480 and 1024 x 768 in English and German at
+      scale 1, and at 1440 x 960 and 2048 x 1536 at scale 2.
+      check_nebula.sh looks at the line and the title in a window.
+      check_brix_nebula.sh finds the line on brixOS's screen: a row
+      unlike the glass above and under it along the window, from 12
+      pixels in; with NEBULA_SHOTS=DIR it keeps its screen dumps (the
+      brixOS picture above is one). The other pictures come from
+      screenshots/make.sh.
+
+      <table>
+      <tr>
+      <td width="50%"><img src="screenshots/header-light.png" alt="The light theme in brixOS's window (1020 x 642): two documents' tabs in the header, one with changes; the brush's options across the window"></td>
+      <td width="50%"><img src="screenshots/header-narrow.png" alt="The least window in German: the menu button and the strip of titles under the header"></td>
+      </tr>
+      </table>
 - [ ] **Canvas settings**: the ground's brightness, the checkerboard, the
       pixel grid and the cursor from the settings (canvasview still has its
       own).

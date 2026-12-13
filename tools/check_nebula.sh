@@ -9,7 +9,9 @@
 #     their keys, the eraser, the frame saved as a picture;
 #   - in a window under tools/wayland-test-host: it says it draws on the
 #     CPU, its window shows the canvas with the image on it, a stroke
-#     dragged over the canvas paints, Ctrl+Z takes it back;
+#     dragged over the canvas paints, Ctrl+Z takes it back; the header
+#     at its top has the prism line along its bottom, and the window's
+#     title names the document, with "*" while it has changes;
 #   - on a screen smaller than its 1280 x 800 (the host gives the window
 #     bounds of 1000 x 700, as brixOS's desktop gives the screen without
 #     its bars) the window opens at the bounds, not past them; under
@@ -127,6 +129,35 @@ assert at(stroke, 640, 340) == (255, 255, 255), at(stroke, 640, 340)
 assert at(undone, 640, 400) == (255, 255, 255), at(undone, 640, 400)
 PY
 echo "ok   in a window: the canvas shown, a stroke painted, Ctrl+Z takes it back"
+# The header along the window's top (ui/header.mlx, 44 pixels tall at
+# scale 1): the prism line lies in its last row, from 12 pixels in to
+# the right edge; the header's glass is above it and left of it. The
+# line runs from prism(0) at the left to prism(2) at the right, so its
+# two ends differ and each of its pixels has a colour, not a grey.
+python3 - "$work/start.ppm" <<'PY' || fail "the header's prism line" "$work/app.log"
+import sys
+data = open(sys.argv[1], 'rb').read()
+header, size, depth, pixels = data.split(b'\n', 3)
+width, height = map(int, size.split())
+def at(x, y): return tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+def apart(a, b): return sum(abs(p - q) for p, q in zip(a, b))
+glass = at(0, 42)
+assert all(at(x, 42) == glass for x in range(width)), "the row above the line is not plain glass"
+assert all(at(x, 43) == glass for x in range(12)), [at(x, 43) for x in range(12)]
+for x in range(12, width):
+    line = at(x, 43)
+    assert max(line) - min(line) >= 40, (x, line)
+    assert apart(line, glass) >= 60, (x, line, glass)
+    assert apart(line, at(x, 44)) >= 60, (x, line, at(x, 44))
+left, right = at(12, 43), at(width - 1, 43)
+assert apart(left, right) >= 100, (left, right)
+PY
+# The window's title names the document, with "*" while it has changes:
+# after the stroke and again without it after Ctrl+Z.
+titles=$(sed -n 's/^host: title //p' "$work/app.log.host" | grep -v '^Nebula$' | tr '\n' '|')
+[[ "$titles" == "Untitled-1 - Nebula|Untitled-1 * - Nebula|Untitled-1 - Nebula|" ]] \
+    || fail "the window's titles: \"$titles\"" "$work/app.log.host"
+echo "ok   in a window: the header's prism line, the document's name in the title, \"*\" while it has changes"
 
 # On a smaller screen: the window fits the bounds it is given.
 cat > "$work/bounds.script" <<EOF
