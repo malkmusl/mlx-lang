@@ -1649,6 +1649,20 @@ for k in range(min(len(code_golden), len(golden_rows))):
     hold("the copy engines' golden word %d" % k, code_golden[k], resolve(golden_rows[k]))
     if k % 3 == 0:
         named_as(golden_items[k], golden_rows[k], "the copy engines' golden word %d" % k)
+# F2's coarse clock gating rows: golden_settings_polaris10_a11's rows of
+# RLC_CGCG_CGLS_CTRL and RLC_CGCG_CGLS_CTRL_3D, row for row in its order.
+gfx_rows = golden(gfx_c, "golden_settings_polaris10_a11")
+gating_rows = []
+for k in range(0, len(gfx_rows), 3):
+    if gfx_rows[k] in ("mmRLC_CGCG_CGLS_CTRL", "mmRLC_CGCG_CGLS_CTRL_3D"):
+        gating_rows += gfx_rows[k:k + 3]
+gating_items = items(loaded_text, "CLOCK_GATING_OFF")
+code_gating = [item_number(x) for x in gating_items]
+hold("the coarse clock gating's golden rows, as many", len(code_gating), 6 if len(gating_rows) == 6 else -1)
+for k in range(min(len(code_gating), len(gating_rows))):
+    hold("the coarse clock gating's golden word %d" % k, code_gating[k], resolve(gating_rows[k]))
+    if k % 3 == 0:
+        named_as(gating_items[k], gating_rows[k], "the coarse clock gating's golden word %d" % k)
 # The list's order (smu7_request_smu_load_fw) and each kind's file
 # (gpu_engines.mlx's FILES: pfp, me, ce, mec, rlc, sdma, sdma1).
 order = re.findall(r"smu7_populate_single_firmware_entry\(hwmgr,\s*(UCODE_ID_\w+), &toc->entry", smu7_c)
