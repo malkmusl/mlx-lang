@@ -358,6 +358,9 @@ pub const STOP_MARK: usize = 95
 pub const WATCH_EVERY: usize = 1000000000
 // The registers the steps wrote, kept for the way back.
 pub const KEPT: usize = 1024
+// The read back's room for the spaces' registers that did not hold
+// (8 spaces, 4 registers each).
+pub const SPARED: usize = 32
 // The write-back page: a ring's record each (gpu_ring.mlx's RECORD), the
 // indirect buffer test's word.
 pub const KIQ_RECORD: usize = 0
@@ -387,6 +390,14 @@ pub const Compute = struct {
     selected: [KEPT]usize
     count: usize
     full: bool
+    // The last read back: what the register that did not hold read (under
+    // its own selector); the registers of the spaces from FIRST_KFD_VMID on
+    // that did not hold (init_compute_vmid's, which Linux never reads back
+    // and nothing here runs in): where in the record, what each read.
+    badRead: usize
+    spared: [SPARED]usize
+    sparedRead: [SPARED]usize
+    sparedCount: usize
     // G1: the SMC's clock divider word as it was (NONE: not written), the
     // golden words changed, the render back ends (their mask, how many),
     // the compute units in all and per shader engine, whether the raster
@@ -521,7 +532,7 @@ pub fn put(e: *engines.Engines, c: *Compute, number: usize, value: usize) -> voi
     c.*.register[c.*.count] = number
     c.*.value[c.*.count] = rd(e, number)
     c.*.given[c.*.count] = value & 0xFFFFFFFF
-    c.*.selected[c.*.count] = rd(e, engines.SRBM_GFX_CNTL)
+    c.*.selected[c.*.count] = e.*.selector
     c.*.count += 1
     wr(e, number, value)
 }
@@ -552,11 +563,16 @@ pub fn putBack(e: *engines.Engines, c: *Compute, mark: usize) -> usize {
 // The registers a step wrote from `mark` on read back, each under the
 // queue selector it was written under, the last value given to a register
 // alone (the selectors and the SMC's pair are not held); the first that
-// does not hold (NONE: none). The selector is left at 0.
+// does not hold (NONE: none), what it read in c.badRead. The address
+// spaces' registers from FIRST_KFD_VMID on that do not hold are kept in
+// c.spared instead (Linux writes them for its other subsystem and never
+// reads them back). The selector is left at 0.
 pub fn readBack(e: *engines.Engines, c: *Compute, mark: usize) -> usize {
     var k = mark
     var bad = NONE
-    var current: usize = 0
+    var current = e.*.selector
+    c.*.badRead = 0
+    c.*.sparedCount = 0
     while k < c.*.count && bad == NONE {
         const number = c.*.register[k]
         var later = false
@@ -570,12 +586,46 @@ pub fn readBack(e: *engines.Engines, c: *Compute, mark: usize) -> usize {
                 current = c.*.selected[k]
                 wr(e, engines.SRBM_GFX_CNTL, current)
             }
-            if rd(e, number) != c.*.given[k] { bad = k }
+            const got = rd(e, number)
+            if got != c.*.given[k] {
+                if spareable(number, c.*.selected[k]) && c.*.sparedCount < SPARED {
+                    c.*.spared[c.*.sparedCount] = k
+                    c.*.sparedRead[c.*.sparedCount] = got
+                    c.*.sparedCount += 1
+                } else {
+                    bad = k
+                    c.*.badRead = got
+                }
+            }
         }
         k += 1
     }
     if current != 0 { wr(e, engines.SRBM_GFX_CNTL, 0) }
     return bad
+}
+
+// Whether a register is one of an address space's own (SH_MEM_*) in a
+// space from FIRST_KFD_VMID on.
+fn spareable(number: usize, selected: usize) -> bool {
+    if number != SH_MEM_CONFIG && number != SH_MEM_BASES && number != SH_MEM_APE1_BASE && number != SH_MEM_APE1_LIMIT { return false }
+    return get(selected, loaded.SRBM_GFX_CNTL__VMID) >= FIRST_KFD_VMID
+}
+
+// The spaces' registers that did not hold, on one line (none: nothing).
+fn saySpared(e: *engines.Engines, c: *Compute) -> void {
+    if c.*.sparedCount == 0 { return }
+    say(e, "gpu: G1: the address spaces of the other subsystem (8 to 15, init_compute_vmid's, never read back by Linux, nothing here runs in them) do not hold every word:")
+    var k: usize = 0
+    while k < c.*.sparedCount {
+        const at = c.*.spared[k]
+        if k != 0 { say(e, ",") }
+        num(e, " space ", get(c.*.selected[at], loaded.SRBM_GFX_CNTL__VMID))
+        word(e, " ", c.*.register[at])
+        word(e, " reads ", c.*.sparedRead[k])
+        word(e, " for ", c.*.given[at])
+        k += 1
+    }
+    say(e, "\n")
 }
 
 // ---- The log's words.
@@ -696,6 +746,8 @@ pub fn begin(c: *Compute) -> void {
     c.*.g4 = engines.Outcome.not_tried
     c.*.count = 0
     c.*.full = false
+    c.*.badRead = 0
+    c.*.sparedCount = 0
     c.*.aclk = NONE
     c.*.golden = 0
     c.*.backendMask = 0
@@ -944,6 +996,7 @@ pub fn settings(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
     const mark = c.*.count
     c.*.golden = 0
     c.*.full = false
+    c.*.sparedCount = 0
     aside(e, true)
     var before: engines.Picture = undefined
     engines.look(e, &before)
@@ -981,6 +1034,7 @@ pub fn settings(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
     var later: engines.Picture = undefined
     engines.look(e, &later)
     aside(e, false)
+    saySpared(e, c)
     const minded = engines.changed(&before, &later)
     if !living { why = "the card no longer answers as it did" }
     if why.length != 0 || minded != engines.Change.none {
@@ -991,7 +1045,7 @@ pub fn settings(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
         } else if why.length != 0 {
             say(e, why)
             hex(e, c.*.register[bad])
-            word(e, " reads ", rd(e, c.*.register[bad]))
+            word(e, " reads ", c.*.badRead)
             word(e, " where ", c.*.given[bad])
             say(e, " was written")
             if c.*.selected[bad] != 0 { word(e, " (queue selector ", c.*.selected[bad]) }
@@ -1040,6 +1094,8 @@ pub fn settings(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
     }
     num(e, "; ", c.*.count - mark)
     say(e, " registers written, each read back")
+    if c.*.sparedCount != 0 { num(e, " (the other subsystem's spaces: ", c.*.sparedCount) }
+    if c.*.sparedCount != 0 { say(e, " words that do not hold, said above)") }
     degrees(e, c, after)
     engines.sayWatch(e, &before)
     took(e)
