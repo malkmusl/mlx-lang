@@ -304,12 +304,75 @@ Nebula is not finished. What is known to be open:
       <td width="50%"><img src="screenshots/header-narrow.png" alt="The least window in German: the menu button and the strip of titles under the header"></td>
       </tr>
       </table>
-- [ ] **Canvas settings**: the ground's brightness, the checkerboard, the
-      pixel grid and the cursor from the settings (canvasview still has its
-      own).
-- [ ] **Faster repaint while painting**: canvasview.refresh exists, the
-      loop still draws the whole window (the status bar's pointer field
-      has to come along).
+- [x] **Canvas settings.** The canvas view takes its look from the theme
+      and the Preferences' Canvas page (ui/canvasview.mlx lookOf), and
+      each of those is in the look's key, so a change shows at the next
+      frame. The ground: 50 is the theme's own, 0 black, 100 white; the
+      rim around the image goes toward the theme's text or, where that is
+      near the ground's lightness, toward black or white. The
+      checkerboard: its size in window pixels (8, times the scale) and two
+      colours, each the theme's (no alpha, the default; the Preferences
+      show the theme's swatch) or a chosen one (counted opaque). The pixel
+      grid shows from the chosen zoom (800 %, at least 100 %, 0 never)
+      while View > Pixel Grid is on. The defaults are the look the view
+      had; the settings' old ones (a ground of 25, 16 px, white and light
+      grey, 2400 %) were never used. nebula.conf holds every setting, its
+      default too, so a file written before holds those old defaults as
+      if they were chosen: the file now says its version first
+      ("version = 2"), and a value read from a file without one that was
+      such an old default takes today's, so the canvas looks as it did;
+      any other value was chosen and stays (app/settings.mlx upgrade();
+      checks 201-208 in 58). The cursor: the brush tools (brush, line,
+      dynamic, multibrush, patch) draw the tip's outline, the cross in its
+      middle, both or neither; the sampler's circle goes with the outline;
+      the tools with a crosshair keep it. Antialiased outlines off puts the
+      marks the tools draw (the cursor, lines, circles, the selection's
+      ants) on whole pixels. tests/59_canvas_settings checks each setting
+      in the drawn pixels (checks 20-43), a change after a first draw
+      (50-53, 70) and the cursor (60-69); 58 checks the new defaults.
+- [x] **Faster repaint while painting.** A frame of painting (a stroke
+      dragged with a tool that has a brush's outline, that outline moved
+      over the canvas, the brush's tick, the ants' step) draws only what
+      changed on the canvas (canvasview.refreshParts: the paint, the
+      outline where it was and where it is, the ants when they step, the
+      pointer's lines on the rulers; each in a rectangle of its own, those
+      that overlap as one, so that ants far from the brush's outline do
+      not make one rectangle across the canvas) and the status bar's
+      pointer field (statusbar.refreshPointer), and names only those
+      rectangles to the compositor (app/loop.mlx). The window is drawn
+      whole after any other event (a key, a press, the pointer over a
+      docker); while a menu, a list, a dialog or anything else lies over
+      the canvas; when what the window around the canvas is drawn from
+      changed (the loop sums it up: the layout, the look, the widgets
+      under the pointer, the document's history, selection and view, the
+      tool, the colours, the brush); when the status bar's other fields
+      would say something else (it sums them up, the memory among them,
+      after the canvas was drawn: bringing the canvas up to date makes
+      and drops tiles); and after the image changed while a docker shows
+      its pixels (the overview, the histogram, the channels say so:
+      api.showsImage). The window keeps its frame only before a frame of
+      painting (std.ui's host.keepFrames(host, on) is a switch now): a
+      frame drawn whole goes into the other buffer and is compared with
+      the one before. At 1280 x 800 without a window, a frame of a
+      stroke takes 0.20 to 0.23 ms instead of 5.6 to 6.1 ms drawn whole
+      (294 of 300 frames are frames of painting), the brush's outline
+      moved 0.03 to 0.04 ms instead of 4.9 to 6.0 ms (300 of 300); with
+      the ants of a 500 x 400 selection marching at the other corner of
+      the canvas, a frame names 11,465 pixels on average and none names
+      more than a quarter of the window (as one rectangle: 66,047, and 40
+      of 300 frames more than a quarter). In a window under the test host
+      (a stroke of 60 motions, then the outline moved 60 times, 16 ms
+      apart) 187 of 192 frames were frames of painting and took 0.04 to
+      0.9 ms (median 0.09 ms) against 5.8 to 10.6 ms drawn whole.
+      tests/74_partial_frames plays two Apps event for event, one
+      drawing frames of painting and one drawing every frame whole, and
+      after each frame compares their windows pixel for pixel and the
+      named rectangles with the pixels that changed (each scene's checks
+      are its base + 1 to + 9); scene 180 has the ants far from the
+      brush's outline (188: a frame names more than a quarter of the
+      window), and scene 190, with one App, frames in which drawing the
+      canvas makes tiles, each frame of painting compared with the same
+      App's frame drawn whole right after it (194: the memory field).
 - [ ] **Compiler, further:** 64-bit arithmetic does not trap on overflow;
       constant expressions that overflow their type compile; `<<` cuts the
       bits it shifts out; `std.io.printFmt` with an empty tuple does not

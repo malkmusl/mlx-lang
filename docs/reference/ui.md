@@ -151,11 +151,15 @@ every frame whole says nothing: its frame is compared with the one
 before (the other of the panel's two buffers still holds it), and the
 rectangle that differs is what the compositor is told changed
 (`wl_surface.damage`): a clock's digits, an icon under the pointer. An
-app that keeps what it drew calls `host.keepFrames` once; its draw then
-finds the frame before in the canvas whenever `host.kept` says so (not
-for the first frame, after a resize, or when the GPU draws), draws only
-what changed and names it with `host.damage`, or says `host.unchanged`
-(no frame goes out). `std.ui.terminal.update` is such a draw: it keeps
+app that keeps what it drew calls `host.keepFrames(host, true)`; its draw
+then finds the frame before in the canvas whenever `host.kept` says so
+(not for the first frame, after a resize, or when the GPU draws), draws
+only what changed and names it with `host.damage`, or says
+`host.unchanged` (no frame goes out). An app that draws parts only now
+and then (Nebula while a stroke is painted) says before each frame which
+it will be: off again, the frame is drawn whole into the other buffer and
+compared as before, where a whole frame drawn into the kept one would be
+all damage. `std.ui.terminal.update` is such a draw: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
 (`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
