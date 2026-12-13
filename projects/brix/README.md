@@ -538,9 +538,13 @@ controller's interrupt do, and the waits in between are deadlines a step
 looks at, so the kernel is held only for a command's or a request's round
 trip. A hub says which of its ports changed on its status endpoint. A
 device that goes gives its slot and its memory back, a hub's devices
-with it, and a keyboard's held keys are released. What the kernel has
-to say about it afterwards is in its log (/devices/klog), not on the
-console.
+with it, and a keyboard's held keys are released; so are those of a
+keyboard that is no longer read (its reports kept ending with an error,
+or its controller stopped answering). Each keyboard is a source of its
+own in /devices/keyboard (kernel/keysources.mlx): a key held on two goes
+down once and up at its last release, and a keyboard let go of releases
+only the keys no other keyboard holds. What the kernel has to say about
+it afterwards is in its log (/devices/klog), not on the console.
 
 The picture's mode is the monitor's own where the firmware can set it:
 the loader (image/efi.mlx) reads what the monitor says of itself (its
@@ -2968,8 +2972,11 @@ program with brixOS's devices under it: the display's pixels come from
 gives a Multiboot boot, set to 1024x768, or the framebuffer the EFI
 loader found through GOP, in the boot info; a read gives width, height,
 pitch and format, node_map the pixels, 32 bits each, blue first), the
-keys from /devices/keyboard (kernel/keyboard.mlx: the PS/2 keyboard's
-scancodes by IRQ 1, decoded by the console as a US layout with Shift,
+keys from /devices/keyboard (kernel/keyboard.mlx: the scancodes, set 1,
+of every keyboard as one, the PS/2 keyboard's by IRQ 1 and each USB
+keyboard's turned into set 1 by kernel/usb.mlx, a key held on more than
+one down once and up at its last release, Pause as E1 1D 45 E1 9D C5:
+kernel/keysources.mlx; decoded by the console as a US layout with Shift,
 Ctrl, Alt, Caps Lock, the arrows, F1 to F12), and flux runs on a
 session pair (spec calls 48 and 49: a terminal of its own, kernel/
 terminal.mlx's table; the console holds the control side, the shell the
@@ -3010,12 +3017,13 @@ each a platform file the compiler picks for `--target=x86_64-brixos`:
 - **The compositor's backend** (projects/desktop/compositor/drm.brixos.mlx)
   is the brixOS display: the framebuffer (/devices/framebuffer, mapped
   with node_map; the scene composed on the CPU and copied in, with the
-  damage), the keyboard (/devices/keyboard: PS/2 scancodes as evdev key
-  codes, the modifiers followed from the keys, no keymap sent) and the
-  mouse (/devices/mouse: kernel/mouse.mlx, the PS/2 auxiliary port by
-  IRQ 12, three bytes a packet, the first with bit 3 set: the buttons and
-  the motion, as wl_pointer events). No logind, no DRM, no Vulkan, no
-  Xwayland there.
+  damage), the keyboard (/devices/keyboard: every keyboard's scancodes,
+  PS/2 and USB as one, as evdev key codes, Pause as KEY_PAUSE:
+  compositor/scancodes.mlx; the modifiers followed from the keys, no
+  keymap sent) and the mouse (/devices/mouse: kernel/mouse.mlx, the PS/2
+  auxiliary port by IRQ 12, three bytes a packet, the first with bit 3
+  set: the buttons and the motion, as wl_pointer events). No logind, no
+  DRM, no Vulkan, no Xwayland there.
 - **std.terminal.pty** opens the terminal's shell on a session pair
   (spec calls 48 and 49) and spawns it natively with roles; std.ui's
   host for brixOS is Linux's (the Wayland client code).

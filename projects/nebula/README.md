@@ -24,9 +24,9 @@ setting); here the elliptic selection with its marching ants.</td>
 </tr>
 </table>
 
-![Nebula on brixOS under QEMU: started from the launcher, a stroke
-painted with the mouse; the top bar and the dock show it with its
-icon](screenshots/brixos.png)
+![Nebula on brixOS under QEMU: started from the launcher, its window
+fitted to the 1024 x 768 screen, a stroke painted with the mouse; the top
+bar and the dock show it with its icon](screenshots/brixos.png)
 
 The picture above is brixOS's desktop in QEMU (1024 x 768). The others
 are frames of `nebula --script` (no window; see
@@ -80,12 +80,15 @@ draws with anyway (it says `nebula: drawing on the cpu`).
 
     projects/nebula/test.sh            # all; or test.sh 01 32 ... by number
     tools/check_nebula.sh              # the tests, both builds, a script, a window
+    tools/check_brix_nebula.sh         # on brixOS itself, booted in QEMU
 
 Every test is a program `tests/NN_name.mlx` that exits 13 when all is
 well, built for Linux and for brixOS and run here. `tools/check_nebula.sh`
 also plays a script without a window and drives the program in a window
 under `tools/wayland-test-host`: the canvas shows, a stroke paints,
-Ctrl+Z takes it back.
+Ctrl+Z takes it back. `tools/check_brix_nebula.sh` boots brixOS's desktop
+with Nebula.app in QEMU and does the same there: started from the
+launcher, its window on the screen, a stroke with QEMU's mouse, Ctrl+Z.
 
 ## Scripts
 
@@ -100,26 +103,71 @@ are made so.
 
 Nebula is not finished. What is known to be open:
 
-- [ ] **Five tests are red.** With the new mlx4 49 of the 54 tests pass.
-      Open: 50_kit (does not compile for brixOS: the compiler limit
-      below), 56_filedialog (crashes, signal 11, no crash report),
-      57_chrome (51: the history docker's rows), 63_tools_transform (235:
-      the script step `key Enter` fails; the test still has its
-      reviewer's DEBUG lines) and 67_docker_color (237: the palette's
-      scrolling). The others failed on tests that still expected the
-      opaque docks, the menus before the real actions and formats before
-      the layered ones, and one real overflow (the kit's slider, fixed).
-- [ ] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
-      refuses tests/50_kit.mlx (std/src/demangle.mlx:238 "return value
-      does not match function type", then std/src/crash.mlx:1210) as soon
-      as the program has 3821 functions or more ("functions discovered"
-      without --quiet): with 3820 it builds, and one function added
-      anywhere (`fn probeExtra(value: usize) -> usize { return value + 1 }`
-      at the end of std/bootstrap/text.mlx) brings the error back. The
-      old mlx4 does the same: not one of the four fixes, but a capacity
-      in sema (the call resolves to the wrong type), to be found. Nebula
-      itself builds for brixOS.
-- [ ] **std.crash** prints no report for 56_filedialog's crash.
+- [x] **The tests are green again** (54 of 54 with mlx4 0.1.2219, for
+      Linux and brixOS). 50_kit builds for brixOS (the limit below is not
+      met any more). 56_filedialog did not crash: it ended with 139 =
+      check 130 + 9, the dialog's rounded corners over the window's glass
+      (translucent); the test checks the pixels its shape covers.
+      57_chrome: the history shares its panel with the layers, which are
+      in front (the test clicks its tab), and the bars are glass
+      (translucent, not opaque). 63_tools_transform: Control of Ctrl+Z stayed held for
+      the next press when no key event followed its release, so a press
+      picked "the layer under the pointer" (app/loop.mlx now takes the
+      keys held at every pointer event; check 179). Keys held as the
+      keyboard leaves the window are forgotten there: std.ui (the leave
+      says nothing of them; the next enter says them again) and the
+      script's keyboard (check 255; `tools/check_nebula.sh` turns the
+      wheel after a leave with Control down). The test finds window
+      pixels and marks as the canvas draws them (with the canvas's middle
+      on half a pixel an image pixel's middle is the border of two window
+      pixels). 67_docker_color: the palette's arrow keys bring the chosen
+      row into view, the export proposes a file's name ("Sky/Sea" was a
+      path; DEL is a dash too, check 244), and the test clicks the colour
+      tab where the narrower dock shows it. 57's bars and docks are held
+      to at least the glass's cover (nothing around the canvas clearer
+      than the glass).
+- [x] **The canvas on whole pixels.** An area or an image of odd size
+      put the view's middle on half a window pixel: at 100 % a window
+      pixel's middle was the border between two image pixels, and what the
+      pointer touched (a hard 1-pixel brush, a pick, a fill) went by
+      rounding. Now, where image pixels can lie on window pixels (the view
+      not turned, at a whole zoom or a whole fraction of one),
+      viewport.middle moves the middle by less than half a pixel so that
+      they do; the canvas view, its overlays and the tools all go by it.
+      A zoom at the pointer keeps the image pixel under it at 1 and more
+      (of the two whole places next to the exact one, the nearer, unless
+      only the other keeps the pixel), and exactly the point at any other
+      zoom; turning keeps the point while turned and the pixel when it
+      comes upright. Aligned, image and window places go from the whole
+      place of image point (0, 0) by whole numbers, so a border at a whole
+      window place (the area's middle, where menu, keyboard and sliders
+      zoom) is exact, not a hair beside it that kept the neighbouring
+      pixel; a place within float noise of a half always rounds the same
+      way, so a drag at 300 %, 600 % or 1200 % moves the image a pixel per
+      pixel; and below 1 a zoom to another whole fraction anchors on the
+      exact point, so down to 50 % and back up keeps the pixel the pointer
+      was on (at 50 % a window pixel's middle is an image pixel border),
+      while a zoom to one between (a wheel step to 62.5 %) or a turn keeps
+      the point shown, held inside the exact point's pixel (at 50 % to a
+      hair; on a border, to the rounding of whole pixels, the pixel on the
+      shown point's side, never one the pointer's window pixel does not
+      show; the status bar, which takes the pixel past a border, can have
+      named the neighbour before). The canvas view composes aligned
+      views by the same whole grid as the tools' toImage, so the image's
+      last column at 50 % is drawn exactly when a click there finds the
+      image. tests/51_viewport checks it over odd areas, mirrored, up and
+      down the zoom steps at many pointers, round trips through the
+      fractions, no-op zooms and turns at the middle for 20000 centres,
+      one-pixel drags, and zooms and turns from 50 %, 33 % and 25 % for
+      2000 centres and for centres whole pixels round across a half
+      (checks 25-65); 53 checks the image's last column and row at 50 %
+      and 25 % (241), and 53 and 65 ask for the same pixel
+      under the pointer where they asked for the same point.
+- [x] **Compiler: a limit near 3820 functions.** `--target=x86_64-brixos`
+      refused tests/50_kit.mlx at 3821 functions or more (std/src/
+      demangle.mlx:238 "return value does not match function type"). With
+      mlx4 0.1.2219 the kit has 3874 and builds; which change lifted the
+      limit was not looked into.
 - [ ] **The colour body**: the colour panel to grow in the 3D shape (or a
       large view on a double click); drawing sharp takes some hundred
       milliseconds (coarse first, sharper while idle; analytic faces for
@@ -132,10 +180,85 @@ Nebula is not finished. What is known to be open:
       the further brush engines, the assistants and the animation are
       written; their adversarial reviews were stopped part way. Each
       package's test is to be run and its gaps read.
-- [ ] **brixOS.** It runs there (the picture above: launcher, top bar,
-      dock, painting); its window opens at 1280 x 800, larger than a
-      1024 x 768 screen: it is to open at the screen's size. A check of its
-      own (as `tools/check_brix_apps.sh`) is to come.
+- [x] **The window on a small screen.** It asked for 1280 x 800, more
+      than a 1024 x 768 screen has. The desktop tells a new window the
+      most it is to take (xdg_toplevel.configure_bounds: the screen
+      without its bars), but std.ui bound xdg_wm_base at version 3 and so
+      never heard it; it binds version 4 now, and a size the compositor
+      leaves to the window is at most those bounds (every std.ui app's,
+      on brixOS and on a Linux desktop alike). `tools/check_nebula.sh`
+      opens Nebula under bounds of 1000 x 700 (tools/wayland-test-host's
+      WIDTHxHEIGHT) and checks the window has that size. Not below the
+      least size the window gives, though (std.ui's openWindowAtLeast
+      hands it over before the first configure; the compositor holds a
+      resize to it): under bounds of 640 x 400 Nebula opens at its
+      720 x 480 and asks for no less (the host logs each least size). A
+      window without a least size of its own goes down with the bounds,
+      its least size too (`tools/check_ui_bounds.sh`). The
+      compositor (projects/desktop/compositor, scene.place) placed a
+      window that wide at the cascade's step and let it run past the
+      screen's right edge; it moves it in now, as it already did at the
+      bottom.
+- [x] **Modifier keys let go.** A key's own change of the modifiers
+      comes after it (Wayland's order), so app/loop.mlx takes a modifier
+      key as held from its press and let go from its release, unless
+      another key of it still is: both Shifts down, one let go, Shift is
+      held (the shapes' square, the selection's box and the sampler held
+      by Control stay; checks 163 in 61, 216 in 60, 32 in 63). What a key
+      holds comes from the keymap, in the layout in use (std.ui's
+      host.modifiersOfKey, any key; with us,de Right Alt is Alt in one and
+      AltGr in the other, tests/536): Right Alt holds Alt on the US layout
+      and none of its own as AltGr on the German, British, French and
+      Swiss ones (checks 7 and 9 in 63, 158 and 159 in 54); Caps Lock made
+      a Control (ctrl:nocaps) holds Control while it is down and takes the
+      sampler like a Control key, as Right Alt made one (ctrl:ralt_rctrl)
+      does (checks 218, 233-235 in 60); the keys that hold a modifier
+      other than their names say are counted per modifier, apart from
+      the one held as the keyboard came: Caps Lock's release leaves a
+      Control held as the keyboard came (230-232), Caps Lock and Right
+      Alt both made a Control hold it till both are let go, either first
+      (236, 237), Caps Lock down as the keyboard came lets go of its
+      Control at its release (238), and a repeat is no press (239). Any
+      key the keymap gives a modifier counts, also one far past the
+      usual keys (Fn made a Super: 536). A modifier held as the keyboard
+      came (the window is told the modifier, not the key) is held until
+      its own release (check 5 in 63; a Control so, the sampler stays
+      over the other Control's tap, 226 in 60); what the keyboard no
+      longer says is held is dropped at the next key or pointer event (a
+      Control the keymap does not tell of: checks 220, 221 in 60), but
+      not while a key types its third level, for which the keyboard
+      leaves Control and Alt out (AltGr+E with both Controls held: 228).
+      The sampler stays while any Control is held (checks 219, 229). The
+      shapes tool takes Shift and Alt from the pointer's events as well.
+      The menu bar's Alt tap: the other Alt going down while one is held
+      is a key between, either order (checks 116, 119, 153 in 54); AltGr
+      alone opens nothing (118), even where the keymap's reading says Alt
+      but the keyboard says none after its press (a keymap std.xkb cannot
+      read falls back to the keys' names: 166); an Alt down as the keyboard left
+      (Alt+Tab) opens nothing when let go back here (156); a Right Alt
+      whose release was lost is dropped at the next event (165); the tool
+      sees every release, the one that opens the menu bar too. On brixOS
+      the compositor drops a held key's repeated presses (the PS/2
+      keyboard's typematic repeat), which kept a modifier held past the
+      repeat's delay held after its release and made Caps Lock lock and
+      unlock (tests/535_compositor_key_repeat_runtime.mlx, through the
+      backend's own xkb.fromDevice); the kernel puts the keys of the PS/2
+      keyboard and of each USB keyboard (one source each, two USB ones
+      too) into one stream so that a key held on more than one goes up at
+      its last release, lets go of what a keyboard no longer read held,
+      and passes Pause as one unit that holds no Control (tests/538); the
+      compositor reads Pause as Pause, not as Right Control let go
+      (tests/539); its own Alt, Shift and Control keep a pair's modifier
+      while its other key is held (tests/537).
+      The palette's keys put a row's top in view in a docker shorter than
+      a row (check 112 in 67).
+- [x] **brixOS.** It runs there (the picture above: launcher, top bar,
+      dock, painting). `tools/check_brix_nebula.sh` boots the desktop's
+      image with Nebula.app in QEMU, starts it from the launcher by the
+      keyboard (Super, "neb", Enter) and checks that its window is on the
+      1024 x 768 screen (1020 x 642 at 2, 52), that the canvas shows the
+      new image, that a stroke dragged with QEMU's mouse paints and that
+      Ctrl+Z takes it back.
 - [ ] **The desktop's look beyond its glass**: Comet has a header and a
       prism stripe; Nebula still has a classic menu bar and toolbar.
 - [ ] **Canvas settings**: the ground's brightness, the checkerboard, the

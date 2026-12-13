@@ -9,16 +9,19 @@
 // monitor's hub, a front panel's or a board's management controller's
 // virtual one), down to five hubs deep, a low- or full-speed device behind
 // a high-speed hub by that hub's transaction translator. Boot protocol
-// only: a keyboard's reports become Set-1 scancodes for keyboard.mlx, a
-// mouse's become PS/2 packets for mouse.mlx, so the console and the
-// compositor read them as before.
+// only: a keyboard's reports become Set-1 scancodes for keyboard.mlx
+// (each keyboard a source of its own there: keysources.mlx), a mouse's
+// become PS/2 packets for mouse.mlx, so the console and the compositor
+// read them as before.
 //
 // What is plugged in or pulled out while the system runs is seen: every
 // port (a controller's, a hub's) goes through the same few states, a step
 // at a time (`Port`): something connected, its contacts settled, its
 // reset, the device's time to recover, then its bring-up (a slot, an
 // address, its descriptors); a device that is gone gives its slot and its
-// memory back, a hub's devices with it, a keyboard's held keys released.
+// memory back, a hub's devices with it, a keyboard's held keys released
+// (those of a keyboard no longer read too: left alone after errors, or on
+// a controller that answers no commands).
 // The steps are taken on the timer tick and when a controller's interrupt
 // comes (a message, MSI or MSI-X, to layout.Vector.USB on the first
 // processor's local APIC, where the controller and the processor have
@@ -32,6 +35,8 @@ const memory = @import("./memory.mlx")
 const Pci = @import("./pci.mlx").Pci
 const Bytes = @import("./bytes.mlx").Bytes
 const keyboard = @import("./keyboard.mlx")
+const keysources = @import("./keysources.mlx")
+const usblimits = @import("./usblimits.mlx")
 const mouse = @import("./mouse.mlx")
 const console = @import("./console.mlx")
 const clock = @import("./clock.mlx")
@@ -140,12 +145,13 @@ const Ring = struct {
     }
 }
 
-// The keyboards and mice of a controller, its devices with a slot (hubs
-// among them), the ports of its own that are looked at, a hub's ports (a
-// route string names 15), and how many hubs deep a device may be (what a
-// route string holds).
-pub const MAX_HID: usize = 8
-pub const MAX_CONTROLLERS: usize = 4
+// The keyboards and mice of a controller and how many controllers
+// (usblimits.mlx: keysources.mlx has a source for each keyboard there can
+// be), its devices with a slot (hubs among them), the ports of its own
+// that are looked at, a hub's ports (a route string names 15), and how
+// many hubs deep a device may be (what a route string holds).
+pub const MAX_HID: usize = usblimits.MAX_HID
+pub const MAX_CONTROLLERS: usize = usblimits.MAX_CONTROLLERS
 const MAX_DEVICES: usize = 24
 const MAX_ROOT_PORTS: usize = 64
 const MAX_HUB_PORTS: usize = 15
@@ -244,6 +250,10 @@ const Hid = struct {
     device: usize
     slot: usize
     kind: u8 // 1 keyboard, 2 mouse
+    // A keyboard's source in keyboard.mlx's ring (keysources.usb of its
+    // controller's place times MAX_HID and its own place among the HIDs):
+    // its own, beside the PS/2 keyboard's and every other USB keyboard's.
+    source: usize
     ring: Ring
     report: usize // physical report buffer
     endpoint: usize // DCI of the interrupt endpoint
@@ -275,6 +285,8 @@ const Hid = struct {
 
 pub const Xhci = struct {
     present: bool
+    // Its place among the controllers (its keyboards' sources: Hid.source).
+    index: usize
     regs: usize
     opBase: usize
     rtBase: usize
@@ -533,6 +545,13 @@ pub const Xhci = struct {
         if self.*.unanswered >= 2 {
             console.out.write("usb: the controller answers no commands (left alone)\n")
             self.*.present = false
+            // (Its keyboards and mice are read no more: what they held is
+            // let go, or another keyboard's same key would stay dead.)
+            var k: usize = 0
+            while k < MAX_HID {
+                if self.*.hids[k].present { letGo(&self.*.hids[k]) }
+                k += 1
+            }
         }
         return 0
     }
@@ -820,7 +839,7 @@ fn discard(self: *Xhci, index: usize) -> void {
     while k < MAX_HID {
         const hid = &self.*.hids[k]
         if hid.*.present && hid.*.device == index {
-            if hid.*.kind == 1 { releaseKeys(hid) } else { releaseButtons() }
+            letGo(hid)
             hid.*.present = false
         }
         k += 1
@@ -1071,6 +1090,10 @@ fn serve(self: *Xhci, timed: bool) -> void {
             if hid.*.errors <= 3 {
                 _ = restart(self, hid.*.slot, hid.*.endpoint, &hid.*.ring)
                 postReport(self, hid)
+            } else if hid.*.errors == 4 {
+                // (Read no more: what it held is let go, or another
+                // keyboard's same key would stay dead.)
+                letGo(hid)
             }
         }
         k += 1
@@ -1371,6 +1394,7 @@ fn bringUp(self: *Xhci, place: Place, parent: usize, port: usize) -> usize {
         hid.*.device = index
         hid.*.slot = slot
         hid.*.kind = @intCast(u8, ifProto[k])
+        hid.*.source = keysources.usb(self.*.index * MAX_HID + which)
         hid.*.ring = intring
         hid.*.report = report
         hid.*.endpoint = dci
@@ -1512,20 +1536,19 @@ pub fn interrupted() -> void {
     _ = console.logOnly(was)
 }
 
-// A keyboard that is gone holds no key: each one its last report named
-// is released.
+// A keyboard or mouse that is gone, or no longer read (left alone after
+// errors, its controller silent), holds nothing: a keyboard's keys and a
+// mouse's buttons let go.
+fn letGo(hid: *Hid) -> void {
+    if hid.*.kind == 1 { releaseKeys(hid) } else { releaseButtons() }
+}
+
+// A keyboard that is gone, or no longer read, holds no key: each key it
+// held that no other keyboard holds is released (keyboard.forget, by what
+// went into the ring from it), its last report forgotten.
 fn releaseKeys(hid: *Hid) -> void {
-    var bit: usize = 0
-    while bit < 8 {
-        if hid.*.previous[0] & (@intCast(u8, 1) << @intCast(u3, bit)) != 0 { emitModifier(bit, false) }
-        bit += 1
-    }
-    var i: usize = 2
-    while i < 8 {
-        if hid.*.previous[i] >= 4 { emitKey(@intCast(usize, hid.*.previous[i]), false) }
-        i += 1
-    }
-    i = 0
+    keyboard.ps2().forget(hid.*.source)
+    var i: usize = 0
     while i < 8 {
         hid.*.previous[i] = 0
         i += 1
@@ -1548,7 +1571,7 @@ fn decodeKeyboard(hid: *Hid) -> void {
     while bit < 8 {
         const now = report[0] & (@intCast(u8, 1) << @intCast(u3, bit))
         const was = hid.*.previous[0] & (@intCast(u8, 1) << @intCast(u3, bit))
-        if now != was { emitModifier(bit, now != 0) }
+        if now != was { emitModifier(hid.*.source, bit, now != 0) }
         bit += 1
     }
     // The six key slots: a key present now but not before is a press, one
@@ -1556,13 +1579,13 @@ fn decodeKeyboard(hid: *Hid) -> void {
     var i: usize = 2
     while i < 8 {
         const key = report[i]
-        if key >= 4 && !inReport(hid.*.previous, key) { emitKey(@intCast(usize, key), true) }
+        if key >= 4 && !inReport(hid.*.previous, key) { emitKey(hid.*.source, @intCast(usize, key), true) }
         i += 1
     }
     i = 2
     while i < 8 {
         const key = hid.*.previous[i]
-        if key >= 4 && !inReportFrom(report, key) { emitKey(@intCast(usize, key), false) }
+        if key >= 4 && !inReportFrom(report, key) { emitKey(hid.*.source, @intCast(usize, key), false) }
         i += 1
     }
     i = 0
@@ -1590,9 +1613,9 @@ fn inReportFrom(report: [*]const u8, key: u8) -> bool {
     return false
 }
 
-// A modifier's make/break scancode (Set 1); the right-hand ones and the
-// GUI keys are extended (0xE0-prefixed).
-fn emitModifier(bit: usize, pressed: bool) -> void {
+// A modifier's make/break scancode (Set 1) from keyboard `source`; the
+// right-hand ones and the GUI keys are extended (0xE0-prefixed).
+fn emitModifier(source: usize, bit: usize, pressed: bool) -> void {
     var code: u8 = 0
     var extended = false
     if bit == 0 {
@@ -1616,15 +1639,17 @@ fn emitModifier(bit: usize, pressed: bool) -> void {
         code = 0x5C
         extended = true
     }
-    if extended { keyboard.ps2().push(0xE0) }
-    keyboard.ps2().push(if pressed { code } else { code | 0x80 })
+    if extended { keyboard.ps2().push(source, 0xE0) }
+    keyboard.ps2().push(source, if pressed { code } else { code | 0x80 })
 }
 
-fn emitKey(usage: usize, pressed: bool) -> void {
+// A key's make/break scancode (Set 1) from keyboard `source` by its USB
+// usage; nothing for a usage that has none.
+fn emitKey(source: usize, usage: usize, pressed: bool) -> void {
     const code = scancode[usage]
     if code == 0 { return }
-    if extendedKey[usage] != 0 { keyboard.ps2().push(0xE0) }
-    keyboard.ps2().push(if pressed { code } else { code | 0x80 })
+    if extendedKey[usage] != 0 { keyboard.ps2().push(source, 0xE0) }
+    keyboard.ps2().push(source, if pressed { code } else { code | 0x80 })
 }
 
 // A boot mouse report: buttons, dx, dy (relative, signed). Turned into a
@@ -1932,6 +1957,7 @@ pub fn probe() -> bool {
         n += 1
         const controller = &controllers[controllerCount]
         controller.*.present = false
+        controller.*.index = controllerCount
         Pci.enableMemory(address)
         const base = Pci.memBase(address, 0)
         console.out.write("usb: xHCI controller ")
