@@ -1511,7 +1511,9 @@ for name, value in xfer.items():
         LOADED_LINUX.setdefault(name, value)
 # (Written as products, held below.)
 LOADED_PRODUCTS = {"SMU_BUFFER_BYTES", "SDMA_RING_BYTES"}
-LOADED_OWN = {"MARK", "LIST_AT", "SMU_BUFFER_AT", "TRIAL_BYTES", "FILL_VALUE", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT",
+# (FILL_DWORDS: Mesa 24.0.0's radv_sdma_fill_buffer's fill_size, no
+# Linux file's: sdma_v3_0 tells the fill nothing of its size.)
+LOADED_OWN = {"MARK", "LIST_AT", "SMU_BUFFER_AT", "TRIAL_BYTES", "FILL_VALUE", "FILL_DWORDS", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT",
               "RING_TEST_AT", "IB_TEST_AT", "IB_TEST", "IB_FILL", "IB_COPY", "KEPT", "TRAPS", "NONE", "IB_VMID"}
 # ---- F1's AVFS levels (polaris10_avfs_event_mgr): the numbers.
 p10_plain = re.sub(r"/\*.*?\*/", "", p10_c, flags=re.S)

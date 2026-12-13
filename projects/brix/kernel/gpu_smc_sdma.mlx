@@ -97,6 +97,8 @@ pub const RLC_GPM_STAT__GFX_POWER_STATUS: usize = gfx_8_0.RLC_GPM_STAT__GFX_POWE
 pub const RLC_PG_CNTL: usize = gfx_8_0.RLC_PG_CNTL
 pub const RLC_CGTT_MGCG_OVERRIDE: usize = gfx_8_0.RLC_CGTT_MGCG_OVERRIDE
 pub const RLC_CGCG_CGLS_CTRL: usize = gfx_8_0.RLC_CGCG_CGLS_CTRL
+pub const RLC_CGCG_CGLS_CTRL__CGCG_EN: usize = gfx_8_0.RLC_CGCG_CGLS_CTRL__CGCG_EN
+pub const RLC_CGCG_CGLS_CTRL__CGLS_EN: usize = gfx_8_0.RLC_CGCG_CGLS_CTRL__CGLS_EN
 pub const GRBM_STATUS__GUI_ACTIVE: usize = gfx_8_0.GRBM_STATUS__GUI_ACTIVE
 // GRBM_STATUS2 of a block at rest (gfx_v8_0_is_idle, gfx_v8_0_rlc_is_idle).
 pub const IDLE_STATUS2: usize = 0x8
@@ -276,6 +278,7 @@ pub const SDMA_PKT_POLL_REGMEM_HEADER_hdp_flush_shift: usize = 26
 pub const SDMA_PKT_POLL_REGMEM_HEADER_func_shift: usize = 28
 pub const SDMA_PKT_POLL_REGMEM_DW5_retry_count_shift: usize = 16
 pub const SDMA_PKT_SRBM_WRITE_HEADER_byte_en_shift: usize = 28
+pub const SDMA_PKT_CONSTANT_FILL_HEADER_fillsize_shift: usize = 30
 // The values sdma_v3_0.c gives them: the host path's wait "equal" (3),
 // retried 0xfff times every 10; a register write's four bytes; the
 // indirect buffer's base on 32 bytes ("base must be 32 byte aligned");
@@ -325,6 +328,15 @@ pub const COPY_AT: usize = FILL_AT + 2 * 4096
 // bytes that differ: how the engine takes it is the study's card 15).
 pub const TRIAL_BYTES: usize = 4096
 pub const FILL_VALUE: usize = 0x11223344
+// Card 15, answered by the RX 580 (the N4 boot of 13 Dec): told nothing of
+// its size, as sdma_v3_0_emit_fill_buffer tells it, the fill writes the
+// value's low byte into every byte (0x4444444444444444 for 0x11223344).
+// The fill is told its size as Mesa 24.0.0's RADV tells it
+// (radv_sdma_fill_buffer: fill_size 2, "the count is in dwords", in the
+// header's two top bits), so that the 32-bit value lands as it is; the
+// count stays Linux's (bytes, not one less as RADV and sdma_v4_0 have it),
+// and the word after the page is looked at.
+pub const FILL_DWORDS: usize = 2
 // The write-back page: a 32-byte record per engine (its read pointer, its
 // write pointer, its fence), the two tests' words (32 bytes apart, as
 // Linux's write-back slots are).
@@ -1361,7 +1373,7 @@ fn list(e: *engines.Engines, l: *Loaded, at: *const [8]usize, jumpTable: usize, 
 // (amdgpu_gfx_rlc_enter_safe_mode: Polaris 10's clock gating flags name
 // CGCG and MGCG, vi.c; gfx_v8_0_set_safe_mode: the request, the block's
 // clock and power on, the request taken), so that the block's clock is
-// on when the RLC stops and no longer gates it (the second N4 boot on the
+// on when the RLC stops and no longer gates it (the third N4 boot on the
 // RX 580 froze at the first command processor register after a stop
 // without it); the block idle waited for and the graphics processors
 // halted only then (gfx_v8_0_wait_for_idle, gfx_v8_0_cp_gfx_enable,
@@ -1377,6 +1389,7 @@ fn haltEngines(e: *engines.Engines, l: *Loaded, copy: bool) -> []const u8 {
     var skipped: []const u8 = ""
     markState(e, "the RLC's state before the stop")
     var safe = false
+    var taken = true
     if rd(e, engines.RLC_CNTL) & engines.RLC_CNTL__RLC_ENABLE_F32 != 0 {
         mark(e, "the RLC asked into safe mode (RLC_SAFE_MODE written)")
         wr(e, RLC_SAFE_MODE, ((rd(e, engines.RLC_CNTL) | RLC_SAFE_MODE__CMD) & ~RLC_SAFE_MODE__MESSAGE) | field(RLC_SAFE_MODE__MESSAGE, 1))
@@ -1387,14 +1400,16 @@ fn haltEngines(e: *engines.Engines, l: *Loaded, copy: bool) -> []const u8 {
             pause(e, 1)
             k += 1
         }
+        const clocked = k < engines.AMDGPU_MAX_USEC_TIMEOUT
         mark(e, "the request taken waited for (RLC_SAFE_MODE)")
         k = 0
         while k < engines.AMDGPU_MAX_USEC_TIMEOUT && rd(e, RLC_SAFE_MODE) & RLC_SAFE_MODE__CMD != 0 {
             pause(e, 1)
             k += 1
         }
+        taken = clocked && k < engines.AMDGPU_MAX_USEC_TIMEOUT
         safe = true
-        markState(e, "the RLC's state in safe mode")
+        markState(e, if taken { "the RLC's state in safe mode" } else { "the RLC's state: safe mode not taken in 100 ms (Linux goes on)" })
     }
     mark(e, "the block idle waited for (GRBM_STATUS, GRBM_STATUS2)")
     if !blockIdle(e, false) {
@@ -1412,6 +1427,19 @@ fn haltEngines(e: *engines.Engines, l: *Loaded, copy: bool) -> []const u8 {
     mark(e, "the RLC idle waited for (GRBM_STATUS2)")
     if !blockIdle(e, true) {
         if skipped.length == 0 { skipped = "the RLC stayed busy for 100 ms: it was not stopped, as Linux leaves it (\"rlc is busy, skip halt rlc\")" }
+        leaveSafeMode(e, safe)
+        if copy {
+            mark(e, "the copy engines halted")
+            copyStop(e, l, 0, 2)
+        }
+        return skipped
+    }
+    // Ours, not Linux's: an RLC that took no safe mode while its coarse
+    // clock gating is on is not stopped (it could leave the block's clock
+    // off for good and the machine stopped at the next register of the
+    // block's; a step refused keeps the boot's log).
+    if !taken && rd(e, RLC_CGCG_CGLS_CTRL) & (RLC_CGCG_CGLS_CTRL__CGCG_EN | RLC_CGCG_CGLS_CTRL__CGLS_EN) != 0 {
+        if skipped.length == 0 { skipped = "the RLC took no safe mode in 100 ms with its coarse clock gating on: it was not stopped (its clock could stay off)" }
         leaveSafeMode(e, safe)
         if copy {
             mark(e, "the copy engines halted")
@@ -1629,12 +1657,12 @@ pub fn engineFirmware(e: *engines.Engines, l: *Loaded) -> bool {
     // F2; stage 5 starts them from there as Linux starts a stopped block:
     // gpu_compute.mlx's head says why); the copy engines too unless stage 4
     // follows; and all of them on a failure.
-    const haltedNow = true
     reachedWatched(e, "the engines the SMC unhalted halted again", &before)
     tracing = &before
     const skipped = haltEngines(e, l, e.*.stage < 4 || why.length != 0)
     tracing = null
-    if why.length == 0 && skipped.length != 0 { why = skipped }
+    const skippedOnly = why.length == 0 && skipped.length != 0
+    if skippedOnly { why = skipped }
     reachedWatched(e, "the control words read after the halt", &before)
     l.*.halted[0] = rd(e, engines.CP_ME_CNTL)
     l.*.halted[1] = rd(e, engines.CP_MEC_CNTL)
@@ -1649,14 +1677,7 @@ pub fn engineFirmware(e: *engines.Engines, l: *Loaded) -> bool {
     engines.look(e, &later)
     const minded = engines.changed(&before, &later)
     if !living { why = "the card no longer answers as it did" }
-    if (why.length != 0 || minded != engines.Change.none) && !haltedNow {
-        _ = haltEngines(e, l, true)
-        l.*.halted[0] = rd(e, engines.CP_ME_CNTL)
-        l.*.halted[1] = rd(e, engines.CP_MEC_CNTL)
-        l.*.halted[2] = rd(e, engines.RLC_CNTL)
-    } else if (why.length != 0 || minded != engines.Change.none) && e.*.stage >= 4 {
-        copyStop(e, l, 0, 2)
-    }
+    if (why.length != 0 || minded != engines.Change.none) && e.*.stage >= 4 { copyStop(e, l, 0, 2) }
     aside(e, false)
     if why.length != 0 || minded != engines.Change.none {
         l.*.f2 = engines.Outcome.failed
@@ -1695,7 +1716,15 @@ pub fn engineFirmware(e: *engines.Engines, l: *Loaded) -> bool {
                 say(e, ")")
             }
         }
-        say(e, "; the engines halted again (ME ")
+        if skipped.length != 0 && !skippedOnly {
+            say(e, "; ")
+            say(e, skipped)
+        }
+        if living && skippedOnly && minded != engines.Change.none {
+            say(e, "; ")
+            engines.sayChange(e, minded, &before, &later)
+        }
+        say(e, if skipped.length != 0 { "; the engines as the halt left them (ME " } else { "; the engines halted again (ME " })
         hex(e, l.*.halted[0])
         word(e, ", MEC ", l.*.halted[1])
         word(e, ", RLC ", l.*.halted[2])
@@ -2322,13 +2351,14 @@ pub fn bothEngines(e: *engines.Engines, l: *Loaded) -> bool {
         engine += 1
     }
 
-    // The fill (ours, by Linux's packet, sdma_v3_0_emit_fill_buffer, in an
-    // indirect buffer padded as sdma_v3_0_ring_pad_ib pads): engine 0
-    // fills a page of the card's memory.
+    // The fill (ours, by Linux's packet, sdma_v3_0_emit_fill_buffer, told
+    // its size in dwords as RADV tells it (FILL_DWORDS), in an indirect
+    // buffer padded as sdma_v3_0_ring_pad_ib pads): engine 0 fills a page
+    // of the card's memory.
     const fill = e.*.found.vramStart + e.*.limit + FILL_AT
     if why.length == 0 {
         const buffer = l.*.buffers + IB_FILL * IB_BYTES
-        const words = [_]usize{ header(SDMA_OP_CONST_FILL, 0), fill & 0xFFFFFFFF, fill >> 32, FILL_VALUE, TRIAL_BYTES }
+        const words = [_]usize{ header(SDMA_OP_CONST_FILL, 0) | FILL_DWORDS << @intCast(u6, SDMA_PKT_CONSTANT_FILL_HEADER_fillsize_shift), fill & 0xFFFFFFFF, fill >> 32, FILL_VALUE, TRIAL_BYTES }
         const length = padBuffer(l, 0, buffer, words[0..])
         submit(e, l, 0, buffer, length)
         if !fenced(e, l, 0) {
