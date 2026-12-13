@@ -376,6 +376,8 @@ pub const MOST_ARRAYS: usize = 2
 pub const MOST_UNITS: usize = 16
 // (No such thing.)
 pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
+pub const LATE: usize = 0xFFFFFFFFFFFFFFFE
+pub const IDLE_LOOKS: usize = 100
 
 // What stage 5 did and keeps.
 pub const Compute = struct {
@@ -419,6 +421,15 @@ pub const Compute = struct {
     spmVmid: usize
     serdes: usize
     busy: usize
+    // G2: how long the RLC took to let go of F2's safe mode request
+    // (microseconds; NONE: there was none; LATE: not in 100 ms).
+    safeLeft: usize
+    // G5's start: with the ring still empty, after the unhalt, in how many
+    // of IDLE_LOOKS looks the PFP waited on a register read, and the last
+    // CP_STAT and CP_STALLED_STAT2 seen.
+    idleReads: usize
+    idleStat: usize
+    idleStalled: usize
     // The rings and their memory (physical): the write-back page, each
     // ring's words, the queues' descriptors and end-of-pipe buffers (KIQ,
     // ring 0), the indirect buffers' page.
@@ -771,6 +782,10 @@ pub fn begin(c: *Compute) -> void {
     c.*.rasterRead[1] = 0
     c.*.spmVmid = 0
     c.*.serdes = 0
+    c.*.safeLeft = NONE
+    c.*.idleReads = 0
+    c.*.idleStat = 0
+    c.*.idleStalled = 0
     c.*.busy = NONE
     c.*.writeBack = 0
     c.*.rings[0] = 0
@@ -1152,7 +1167,7 @@ fn serdes(e: *engines.Engines, c: *Compute) -> void {
 
 // The four idle interrupts of CP_INT_CNTL_RING0
 // (gfx_v8_0_enable_gui_idle_interrupt).
-fn idleBits() -> usize { return loaded.CP_INT_CNTL_RING0__CNTX_BUSY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__CNTX_EMPTY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__CMP_BUSY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__GFX_IDLE_INT_ENABLE }
+pub fn idleBits() -> usize { return loaded.CP_INT_CNTL_RING0__CNTX_BUSY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__CNTX_EMPTY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__CMP_BUSY_INT_ENABLE | loaded.CP_INT_CNTL_RING0__GFX_IDLE_INT_ENABLE }
 
 // gfx_v8_0_rlc_stop: its enable cleared, the idle interrupts off, the
 // serial buses waited for (by `put` when `kept`).
@@ -1201,6 +1216,24 @@ pub fn rlc(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
     putField(e, c, engines.RLC_CNTL, engines.RLC_CNTL__RLC_ENABLE_F32, 1)
     put(e, c, loaded.CP_INT_CNTL_RING0, rd(e, loaded.CP_INT_CNTL_RING0) | idleBits())
     pause(e, 50)
+    // Linux's first start never has the RLC in safe mode (it resets a card
+    // whose SMC already runs, vi_need_reset_on_init); F2's stop leaves the
+    // request (gfx_v8_0_hw_fini's exit is nothing once the RLC is
+    // stopped), so it is let go here with the RLC running
+    // (gfx_v8_0_unset_safe_mode: the request without a message, its
+    // taking waited for). On the RX 580 the PFP stood at its first
+    // register read with it left (G5).
+    c.*.safeLeft = NONE
+    if rd(e, engines.RLC_CNTL) & engines.RLC_CNTL__RLC_ENABLE_F32 != 0 && rd(e, loaded.RLC_SAFE_MODE) & loaded.RLC_SAFE_MODE__MESSAGE != 0 {
+        const asked = now(e)
+        put(e, c, loaded.RLC_SAFE_MODE, (rd(e, engines.RLC_CNTL) | loaded.RLC_SAFE_MODE__CMD) & ~loaded.RLC_SAFE_MODE__MESSAGE)
+        var k: usize = 0
+        while k < engines.AMDGPU_MAX_USEC_TIMEOUT && rd(e, loaded.RLC_SAFE_MODE) & loaded.RLC_SAFE_MODE__CMD != 0 {
+            pause(e, 1)
+            k += 1
+        }
+        c.*.safeLeft = if k < engines.AMDGPU_MAX_USEC_TIMEOUT { (now(e) - asked) / 1000 } else { LATE }
+    }
     c.*.rlcAfter[0] = rd(e, engines.RLC_CNTL)
     c.*.rlcAfter[1] = rd(e, engines.RLC_STAT)
     c.*.rlcAfter[2] = rd(e, engines.GRBM_STATUS2)
@@ -1271,6 +1304,12 @@ pub fn rlc(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> bool {
     word(e, " (was ", c.*.rlcBefore[2])
     word(e, "), RLC_SAFE_MODE ", c.*.rlcAfter[3])
     word(e, " (was ", c.*.rlcBefore[3])
+    if c.*.safeLeft == LATE {
+        say(e, "; the request to leave F2's safe mode not taken in 100 ms")
+    } else if c.*.safeLeft != NONE {
+        num(e, "; F2's safe mode left after ", c.*.safeLeft)
+        say(e, " us, as Linux's first start has it")
+    }
     word(e, "), RLC_GPM_STAT ", c.*.rlcAfter[4])
     word(e, " (was ", c.*.rlcBefore[4])
     num(e, "), serdes idle after ", c.*.serdes)
@@ -1509,6 +1548,18 @@ pub fn graphicsStart(e: *engines.Engines, l: *loaded.Loaded, c: *Compute) -> voi
     put(e, c, CP_DEVICE_ID, DEVICE_ID)
     put(e, c, engines.CP_ME_CNTL, rd(e, engines.CP_ME_CNTL) & ~(engines.CP_ME_CNTL__ME_HALT | engines.CP_ME_CNTL__PFP_HALT | engines.CP_ME_CNTL__CE_HALT))
     pause(e, 50)
+    // Ours: with the ring still empty (nothing told, the write pointer 0),
+    // whether the PFP already waits on a register read, IDLE_LOOKS looks a
+    // microsecond apart; only reads.
+    c.*.idleReads = 0
+    var look: usize = 0
+    while look < IDLE_LOOKS {
+        c.*.idleStalled = rd(e, ring.CP_STALLED_STAT2)
+        c.*.idleStat = rd(e, ring.CP_STAT)
+        if c.*.idleStalled & ring.CP_STALLED_STAT2__PFP_RCIU_READ_PENDING != 0 { c.*.idleReads += 1 }
+        pause(e, 1)
+        look += 1
+    }
     g.*.up = true
     ring.emit(l, g, ring.packet3(ring.PACKET3_PREAMBLE_CNTL, 0))
     ring.emit(l, g, ring.PACKET3_PREAMBLE_BEGIN_CLEAR_STATE)
