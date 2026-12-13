@@ -87,6 +87,11 @@ pub const Graphics = struct {
     // and interrupts it brought.
     started: bool
     scratch: usize
+    // The ring fetched nothing by its doorbell, so its write pointer was
+    // told by register (CP_RB0_WPTR, the doorbell off), as Linux tells a
+    // ring without one; the first wait's microseconds.
+    byRegister: bool
+    bellWaited: usize
     // The ring's read pointer after the scratch test came to its write
     // pointer in the card's register while the copy written back stood
     // short (the card writes it a block at a time); what the copy read.
@@ -235,6 +240,8 @@ pub fn begin(g: *Graphics) -> void {
     g.*.scratch = 0
     g.*.ownTaken = false
     g.*.reported = 0
+    g.*.byRegister = false
+    g.*.bellWaited = 0
     g.*.how = ring.Waited.late
     g.*.fence = 0
     g.*.entries = 0
@@ -256,7 +263,7 @@ pub fn firstWords() -> usize {
 }
 
 // The ring's registers as gfx_v8_0_cp_gfx_resume leaves them (the pointers
-// and the doorbell's word, which the card moves, left out); the first that
+// left out, which the card moves, and the doorbell's hit bit); the first that
 // does not hold (NONE: none).
 fn ringHolds(e: *engines.Engines, r: *const ring.Ring) -> usize {
     const size = order(compute.RING_BYTES / 8)
@@ -271,8 +278,11 @@ fn ringHolds(e: *engines.Engines, r: *const ring.Ring) -> usize {
         if rd(e, numbers[k]) != values[k] { return numbers[k] }
         k += 1
     }
+    // The doorbell on, at the ring's slot; off where G5 turned it off (the
+    // write pointer then goes by register).
     const doorbell = rd(e, compute.CP_RB_DOORBELL_CONTROL)
-    if doorbell & CP_RB_DOORBELL_CONTROL__DOORBELL_EN == 0 || (doorbell & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 != compute.AMDGPU_DOORBELL_GFX_RING0 { return compute.CP_RB_DOORBELL_CONTROL }
+    const on = doorbell & CP_RB_DOORBELL_CONTROL__DOORBELL_EN != 0
+    if on != (r.*.doorbell != NONE) || (doorbell & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 != compute.AMDGPU_DOORBELL_GFX_RING0 { return compute.CP_RB_DOORBELL_CONTROL }
     if rd(e, engines.CP_ME_CNTL) & (engines.CP_ME_CNTL__ME_HALT | engines.CP_ME_CNTL__PFP_HALT | engines.CP_ME_CNTL__CE_HALT) != 0 { return engines.CP_ME_CNTL }
     return NONE
 }
@@ -370,8 +380,22 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     if why.length == 0 && minded == engines.Change.none {
         g.*.started = !r.*.up
         if g.*.started { compute.graphicsStart(e, l, c) }
-        if !ring.ringTest(e, l, r) {
-            why = "the graphics ring did not write the scratch register within 100 ms ("
+        var tested = ring.ringTest(e, l, r)
+        if !tested && r.*.doorbell != NONE && ring.ownReadPointer(e, r) == 0 {
+            // Nothing fetched (the clear state neither): the doorbell not
+            // taken. The write pointer told by register instead, the
+            // doorbell off (gfx_v8_0_set_cp_gfx_ring_doorbell without one,
+            // gfx_v8_0_ring_set_wptr_gfx's other way), the test waited for
+            // once more.
+            g.*.byRegister = true
+            g.*.bellWaited = r.*.waited
+            compute.put(e, c, compute.CP_RB_DOORBELL_CONTROL, rd(e, compute.CP_RB_DOORBELL_CONTROL) & ~compute.CP_RB_DOORBELL_CONTROL__DOORBELL_EN)
+            r.*.doorbell = NONE
+            ring.tell(e, l, r)
+            tested = ring.scratchWait(e, r)
+        }
+        if !tested {
+            why = if g.*.byRegister { "the graphics ring did not write the scratch register within 100 ms, by its doorbell nor by register (" } else { "the graphics ring did not write the scratch register within 100 ms (" }
             sayRing = true
         }
         g.*.scratch = r.*.waited
@@ -443,6 +467,7 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     if !living { why = "the card no longer answers as it did" }
     if why.length != 0 || minded != engines.Change.none {
         g.*.g5 = engines.Outcome.failed
+        if living && (sayRing || waited) { ring.sayStalls(e) }
         say(e, "gpu: step G5 failed: ")
         if !living {
             say(e, why)
@@ -509,6 +534,8 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     }
     num(e, ", its scratch test after ", g.*.scratch)
     say(e, " us")
+    if g.*.byRegister { num(e, " by register (its doorbell was not taken in ", g.*.bellWaited) }
+    if g.*.byRegister { say(e, " us: the write pointer goes by CP_RB0_WPTR, the doorbell off)") }
     if g.*.ownTaken { word(e, " (its read pointer the card's own; written back ", g.*.reported) }
     if g.*.ownTaken { say(e, ": the card writes it back a block at a time)") }
     num(e, "; an indirect buffer of 5 words ran: memory written, fence ", g.*.fence)

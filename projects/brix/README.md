@@ -1554,6 +1554,15 @@ the word Info.STAGE):
   its register has: DMIF_ADDR_CALC keeps the pipe interleave and the row
   size alone, so 0x22011003 reads back 0x20000000 there.
   These are the only display-side words any step writes.
+  When the ring test does not come back, a line before the failure says
+  where the graphics processor stands, read before it is halted: its
+  stall and busy words (CP_STALLED_STAT1 to 3, CP_BUSY_STAT, the
+  fetcher's), its queues' pointers and the last eight packet headers
+  each of PFP, ME and CE. Where the ring fetched nothing at all (the
+  card's own read pointer still 0), G5 turns the doorbell off and tells
+  the card the write pointer by CP_RB0_WPTR, and its line says so. On
+  the RX 580 the doorbell is taken: the ring fetched 0x88 words of the
+  clear state, and the PFP and CE stayed busy.
 - 7: stage 7, a program's address space ("gpu: step V1"): the kernel makes
   one, maps a page of the system's memory and a page of the card's memory
   in it, and runs small programs in it on compute ring 0: one writes a
