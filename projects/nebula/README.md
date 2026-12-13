@@ -64,7 +64,7 @@ alpha, so it does not show that.
 - **Files** ([`io/`](io/)): PNG, JPEG, WebP, BMP, TGA, PNM, QOI read and
   written; ORA, KRA, PSD, GIF and TIFF.
 - **Animation** ([`core/animation.mlx`](core/animation.mlx)): keys on
-  layers, holds, onion skin, PNG sequence export.
+  layers, holds, onion skin, PNG sequence export; KRA keeps the keys.
 
 ## Building and running
 
@@ -301,10 +301,42 @@ Nebula is not finished. What is known to be open:
       edges, the sketch engines' own wash, the shape tool's brushed
       outline, and median cut and k-means for palettes made from a
       picture. The brush editor has no switch for the mixing yet.
-- [ ] **Reviews of wave 4.** The tools, dockers, actions, layered formats,
-      the further brush engines, the assistants and the animation are
-      written; their adversarial reviews were stopped part way. Each
-      package's test is to be run and its gaps read.
+- [x] **Reviews of wave 4.** Each package (painting, shape and selection
+      tools; the other tools; the actions; dockers and animation; layered
+      formats and assistants; the further brush engines and the colour
+      and palette dockers) was attacked, fixed and checked again by
+      someone else. Each fix and each claim that had no check now has
+      one that fails with its own number on code broken on purpose.
+      What changed for a painter:
+      - The hand zooms with Control and turns with Shift; painting snaps
+        to the assistants, and the tools that place points to the grid
+        and the guides; the guides show while another tool is in use;
+        a crop moves the assistants; the measure belongs to its image.
+      - Gestures and assistant sets are tied to an image's number, so a
+        closed image's half-finished gesture or set never lands in a new
+        one. The smart patch stays inside the image; shapes paint greys
+        on masks.
+      - Merge Down mixes the lower layer as it is shown and keeps clones
+        showing what they showed; Select Opaque and Colour Range read
+        what a layer shows.
+      - Animated layers: transforms, Duplicate and Merge Down cover every
+        frame; playback goes on whatever docker is in front; KRA keeps
+        the keys, the rate and the clip, ORA and PSD say they keep only
+        the frame shown.
+      - KRA and ORA keep the painting assistants (open and Revert give
+        them back); a save says what its format left out, an opening
+        what it could not read; PSD reads ZIP channels and clipping.
+      - Every engine has a built-in preset, so all 16 can be chosen;
+        copies under wrap-around and mirrors are stable and exact; the
+        clone brush's source is set with Control+click; the colour
+        history fills (not when erasing); dyna's build-up keeps its
+        opacity.
+      Still open: Close All settles a busy tool only for the document in
+      front; the Image menu's crop and scale do not move the assistants;
+      other formats and flattening keep only an animated layer's frame
+      shown; Krita's keys for filters other than HSV; clone from the
+      sample cannot be reached; the fill tools do not note colours; no
+      check strokes with mirror and wrap-around together.
 - [x] **The window on a small screen.** It asked for 1280 x 800, more
       than a 1024 x 768 screen has. The desktop tells a new window the
       most it is to take (xdg_toplevel.configure_bounds: the screen
