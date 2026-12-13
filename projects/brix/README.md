@@ -1726,7 +1726,10 @@ the word Info.STAGE):
   address spaces 8 to 15 are set as Linux's init_compute_vmid sets them
   for its other subsystem, which Linux never reads back and nothing here
   runs in: where their words do not hold, G1 says each one ("gpu: G1:
-  the address spaces of the other subsystem ...") and goes on.
+  the address spaces of the other subsystem ...") and goes on. G3 takes
+  ring 0's read pointer from the copy the card writes back, or, where
+  that copy lags (the card writes it a block of the ring at a time), from
+  the queue's own register; its line says which.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
   state, tested, and a small program run on it. Before that, two words
   the picture's way goes through (HDP_ADDR_CONFIG and the display's

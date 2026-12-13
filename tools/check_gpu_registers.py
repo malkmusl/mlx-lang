@@ -1964,7 +1964,7 @@ for name, word in mqd_words.items():
 for name, offset in allocation.items():
     STAGE5_LINUX["vi_mqd_allocation__" + name] = offset
 # (Their own: the records, the marks, the room.)
-STAGE5_OWN = {"STOP_MARK", "WATCH_EVERY", "KEPT", "KIQ_RECORD", "RING0_RECORD", "GRAPHICS_RECORD", "IB_TEST_AT", "MOST_ENGINES",
+STAGE5_OWN = {"STOP_MARK", "WATCH_EVERY", "KEPT", "SPARED", "KIQ_RECORD", "RING0_RECORD", "GRAPHICS_RECORD", "IB_TEST_AT", "MOST_ENGINES",
               "MOST_ARRAYS", "MOST_UNITS", "NONE", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT", "COND_SLOT", "FRAME_WORDS", "FAULTS",
               # (the packet's length field, bits 19:0: the study's 5.7; no header of Linux's names it)
               "IB_LENGTH_MOST"}
