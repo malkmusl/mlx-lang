@@ -1692,15 +1692,18 @@ the word Info.STAGE):
 - 2: stage 2, the interrupt ring as well ("gpu: step I1").
 - 3: stage 3. The card's SMC is given its firmware and started ("gpu:
   step F1"), then it loads the engines' firmware ("gpu: step F2"). The
-  engines are halted again afterwards, as Linux stops them: the RLC
-  asked into safe mode first so that the graphics block's clock stays on
-  (the RLC's firmware gates it while the block is idle; a stop without
-  it froze the RX 580 at the next register of the block's), the
-  processors halted, the RLC stopped, and then, still in safe mode, the
-  coarse clock gating turned off as Linux's golden rows have it, so that
-  G2 can stop and start the RLC as Linux's start does. Nothing runs on
-  them yet. Three lines on the screen say the RLC's state before the
-  stop, in safe mode and after it; the log has a line before each of
+  engines are halted again afterwards, as Linux stops them. First, with
+  the RLC as the SMC left it (running, not in safe mode), the coarse
+  clock gating is turned off as Linux's golden rows have it, as Linux
+  writes them before its RLC start, so that the RLC itself turns the
+  block's clocks on (written with the RLC stopped, nothing wakes the 3D
+  pipe: on the RX 580 its PFP then stood at its first register read in
+  G5). Then the RLC is asked into safe mode so that the graphics block's
+  clock stays on (the RLC's firmware gates it while the block is idle; a
+  stop without it froze the RX 580 at the next register of the block's),
+  the processors are halted and the RLC stopped. Nothing runs on them
+  yet. Four lines on the screen say the RLC's state before the stop,
+  with the gating off, in safe mode and after it; the log has a line before each of
   the halt's register accesses ("gpu: F2 at: ..."). On a
   card with the AVFS fuse, as the RX 580 here has, F1 then writes
   Linux's default voltage and clock levels into the SMC's table, as
@@ -1735,7 +1738,12 @@ the word Info.STAGE):
   bit). G5 takes the graphics ring's read pointer the same way
   (CP_RB0_RPTR), and a ring is called hung only when neither the copy
   nor the card's own register came to its write pointer. G2's line also
-  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start. A
+  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start. The
+  safe mode F2's halt asked for outlives the RLC's stop; once G2 has
+  started the RLC again, it lets the RLC out of it as Linux's
+  unset_safe_mode does (the request without a message), so that the RLC
+  gates and wakes the block's clocks again as at Linux's first start,
+  which never enters safe mode; the line says how long that took. A
   ring's room for new work comes from the copy, or from the card's own
   register where the copy leaves less than any work asks for.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
@@ -1748,11 +1756,18 @@ the word Info.STAGE):
   its register has: DMIF_ADDR_CALC keeps the pipe interleave and the row
   size alone, so 0x22011003 reads back 0x20000000 there.
   These are the only display-side words any step writes.
+  The four idle interrupts (CP_INT_CNTL_RING0) are off from before the
+  graphics processor is unhalted until the ring test is over, as Linux
+  has them until all its rings passed their tests.
   When the ring test does not come back, a line before the failure says
   where the graphics processor stands, read before it is halted: its
   stall and busy words (CP_STALLED_STAT1 to 3, CP_BUSY_STAT, the
-  fetcher's), its queues' pointers and the last eight packet headers
-  each of PFP, ME and CE. Where the ring fetched nothing at all (the
+  fetcher's), the RLC's gating, safe mode and sleep words, the
+  interrupt and power words, GRBM_STATUS_SE0 to 3, GRBM_READ_ERROR
+  (before the start and now) and GRBM_READ_ERROR2, how often in 1000
+  looks the PFP waited on a register read, how often it did right
+  after the unhalt with the ring still empty, its queues' pointers and
+  the last eight packet headers each of PFP, ME and CE. Where the ring fetched nothing at all (the
   card's own read pointer still 0), G5 turns the doorbell off and tells
   the card the write pointer by CP_RB0_WPTR, and its line says so. On
   the RX 580 the doorbell is taken: the ring fetched 0x88 words of the
