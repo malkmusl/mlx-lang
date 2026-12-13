@@ -1,5 +1,7 @@
 // nebula io: Krita documents (.kra) read and written: the whole tree of
-// layers and masks, every device's pixels as they are.
+// layers and masks, every device's pixels as they are, the keys of the
+// animated layers (core/animation.mlx) and the painting assistants held
+// for the image (core/assistants.mlx).
 //
 //     var report: ora.Report = undefined
 //     const status = kra.write(image, &options, &bytes, &report)   // report.lossy: see below
@@ -9,7 +11,13 @@
 // "application/x-krita", maindoc.xml (the image and its tree),
 // documentinfo.xml (here only the title), a file for each device under
 // "<image name>/layers/", mergedimage.png (the composite) and
-// preview.png (the composite at most 256 pixels on its longer side).
+// preview.png (the composite at most 256 pixels on its longer side); for
+// an animated document "<image name>/animation/index.xml" (framerate,
+// range from-to, currentTime: Krita's animation metadata), and
+// ora.ASSISTANTS ("nebula/assistants.txt", Nebula's own: the text of
+// core/assistants.mlx, held for the image by who keeps its assistants;
+// Krita passes it over and keeps its own assistants elsewhere, which are
+// not read here).
 //
 // maindoc.xml's IMAGE has the size, the resolution (x-res, y-res: pixels
 // an inch) and the colour space ("RGBA": 8 bits a channel; a document of
@@ -40,7 +48,24 @@
 // channels shown, in the order of the pixel's bytes (blue, green, red, as
 // Krita lists the channels of RGBA). A vector or file layer is written as
 // a paint layer of its pixels, a colorize or transform mask is left out:
-// write() sets the report's `lossy` for them.
+// write() sets the report's `lossy` for them. maindoc.xml nests two
+// elements a group (<layer>, <layers>), and the XML may be no deeper than
+// text.mlx's writer allows: a group nested deeper than DEEPEST (29) is
+// written as a paint layer of its pixels (ora.flatten()), lossy too.
+//
+// An animated paint layer (a track of core/animation.mlx) carries
+// keyframes="layerN.keyframes.xml" and intimeline="1" (Krita's names);
+// that file is Krita's keyframes list: <keyframes><channel
+// name="content"> with a <keyframe time=".." frame=".."><offset
+// type="point" x=".." y=".."/></keyframe> for each key, the frame the
+// file of its pixels (the first key's layerN itself, the others
+// layerN.fK, K the key's place), the offset where its device sits. The
+// layer's own place and file are its first key's frame's. Reading: each
+// key's frame read into the layer's track (the first into the layer's
+// device), the keys in the order of their times, the frame rate, clip and
+// time from index.xml; a channel other than "content", or a key without
+// a frame or at a time outside 0 .. animation.LAST_TIME, is passed over
+// and sets `skipped`.
 //
 // A device's file: "VERSION 2", "TILEWIDTH 64", "TILEHEIGHT 64",
 // "PIXELSIZE 4" (1 for a mask), "DATA n", each line ending in a line
@@ -62,16 +87,26 @@
 // Param): the key is its name in small letters, every run of other bytes
 // than letters and digits one "_" ("Start x" is "start_x", "Anti-alias
 // threshold" "anti_alias_threshold"), the value the number in decimals
-// ("true" and "false" read as 1 and 0), or the text for a TEXT number.
-// What a file names otherwise is passed over; a number it does not name
-// keeps its initial value.
+// ("true" and "false" read as 1 and 0; a value in CDATA, as Krita writes
+// every one, too), or the text for a TEXT number. Where Krita has keys of
+// its own they are written and read instead (kritaKey): the HSV
+// adjustment's h, s, v, type and colorize (whole numbers with Krita's
+// type attribute; a colorizing one's hue 0 to 360, -120 written as 240,
+// its saturation 0 to 100, Nebula's -100 to 100 halved and moved), with
+// compatibilityMode false. A key a file names that is neither (nor one
+// known to change nothing) is passed over and sets `skipped`: the
+// layer's settings are not all taken (Krita's keys of the other filters
+// and of the generators are not known here yet). A number it does not
+// name keeps its initial value.
 //
 // Reading also passes over, and sets the report's `skipped` for, a node
 // of a kind not read here (file and vector layers, transform and colorize
 // masks, reference images: with what is in them), a layer anywhere but in
-// a group and a mask anywhere but on a layer (with what is in them), a
-// filter or generator not known here (the layer stays and does nothing),
-// a device file that is missing. A device file that is damaged makes the document damaged.
+// a group and a mask anywhere but on a layer (the image's root is none:
+// with what is in them), a filter or generator not known here (the layer
+// stays and does nothing), a mode not known here (read as Normal), a
+// device file that is missing, an assistants' entry that is no such
+// text. A device file that is damaged makes the document damaged.
 const std = @import("std")
 const xml = @import("std.xml")
 const zip = @import("./zip.mlx")
@@ -89,6 +124,7 @@ const scratch = @import("../core/scratch.mlx")
 const filters = @import("../filters/registry.mlx")
 const filter_types = @import("../filters/types.mlx")
 const generators = @import("../generators/registry.mlx")
+const animation = @import("../core/animation.mlx")
 
 pub const Allocator = std.allocator.Allocator
 pub const Report = ora.Report
@@ -100,6 +136,14 @@ const FOLDER: []const u8 = "image"
 const TILE_BYTES: usize = 16384
 // The longest name of a device file's path.
 const PATH: usize = 384
+// Where Krita keeps the animation's frame rate, clip and time.
+const ANIMATION_PATH: []const u8 = "image/animation/index.xml"
+// Groups nested deeper than this are written as their pixels (a paint
+// layer, and the file is lossy): maindoc.xml holds at most
+// text.XML_DEPTH open elements, the document three of them (DOC, IMAGE,
+// layers), each group two (layer, layers), and a layer in the deepest
+// group two more for its masks.
+const DEEPEST: usize = 29
 
 // ---------------------------------------------------------------------------
 // Names in files
@@ -164,6 +208,62 @@ pub fn paramKey(name: []const u8, into: [*]u8, capacity: usize) -> usize {
     return length
 }
 
+// Krita's own key for number `param` of the filter keyed `filter`, where
+// Krita does not use the key made of Nebula's name ("": it does, or has
+// no such number); kritaType() is the type Krita gives it. HSV/HSL
+// Adjustment's are Krita's h, s, v, type (0 HSV, 1 HSL, 2 HSI, 3 HSY, as
+// the Model's choices) and colorize (Krita's kis_hsv_adjustment_filter).
+fn kritaKey(filter: []const u8, param: usize) -> []const u8 {
+    if std.text.same(filter, "hsvadjustment") {
+        if param == 0 { return "type" }
+        if param == 1 { return "h" }
+        if param == 2 { return "s" }
+        if param == 3 { return "v" }
+        if param == 4 { return "colorize" }
+    }
+    return ""
+}
+
+fn kritaType(filter: []const u8, param: usize) -> []const u8 {
+    return if std.text.same(filter, "hsvadjustment") && param == 4 { "bool" } else { "int" }
+}
+
+// The parameter of `names` whose Krita key (kritaKey) is `key` (null:
+// none).
+fn kritaIndex(filter: []const u8, names: []const filter_types.Param, key: []const u8) -> ?usize {
+    var index: usize = 0
+    while index < names.length && index < node_module.VALUES {
+        const krita = kritaKey(filter, index)
+        if krita.length > 0 && std.text.same(krita, key) { return index }
+        index += 1
+    }
+    return null
+}
+
+// Whether `key` is one Krita writes for the filter that changes nothing
+// here (HSV/HSL Adjustment's compatibilityMode: Nebula's way is the one
+// it is false for).
+fn kritaExtra(filter: []const u8, key: []const u8) -> bool {
+    return std.text.same(filter, "hsvadjustment") && std.text.same(key, "compatibilityMode")
+}
+
+// Whether HSV/HSL Adjustment colorizes: Krita's hue is then 0 to 360 and
+// its saturation 0 to 100, Nebula's hue -180 to 180 (-120 is 240) and its
+// saturation -100 to 100 (half at 0).
+fn colorizes(filter: []const u8, params: *const node_module.Params) -> bool {
+    return std.text.same(filter, "hsvadjustment") && params.*.values[4] >= 0.5
+}
+
+// The number Krita has for parameter `param` (written under kritaKey).
+fn kritaValue(filter: []const u8, params: *const node_module.Params, param: usize) -> f64 {
+    var value = params.*.values[param]
+    if colorizes(filter, params) {
+        if param == 1 && value < 0.0 { value += 360.0 }
+        if param == 2 { value = (value + 100.0) / 2.0 }
+    }
+    return value
+}
+
 // The uuid written for node `id`: "{00000000-0000-4000-8000-0000000000ID}"
 // (the id in hexadecimal at the end), into `into` (38 bytes).
 fn uuidOf(id: u32, into: [*]u8) -> usize {
@@ -199,8 +299,12 @@ const Writing = struct {
     count: usize
     failed: bool
     lossy: bool
-    // The XML of a filterconfig or documentinfo.xml (maindoc.xml's is
-    // open meanwhile).
+    // How many groups are open around the node being written.
+    depth: usize
+    // The image's animation (null: none).
+    animation: ?*animation.Animation
+    // The XML of a filterconfig, a keyframes list, the animation or
+    // documentinfo.xml (maindoc.xml's is open meanwhile).
     config: text.XmlWriter
     // Text being made. (Here, not as locals: a buffer whose slice is
     // handed on is a new value of the arena at every call.)
@@ -212,6 +316,7 @@ const Writing = struct {
     pixel: [4]u8
     digits: [336]u8
     key: [64]u8
+    frameSuffix: [24]u8
 }
 
 // "image/layers/" + file + suffix into `into`; its length.
@@ -328,8 +433,11 @@ fn writeDevice(w: *Writing, device: *device_module.Device, file: []const u8, suf
     add(w, file, path[0..length], pixel_bytes[0..size], zip.STORED)
 }
 
-// The numbers of `params` as a filterconfig, as FILE.filterconfig.
-fn writeConfig(w: *Writing, params: *const node_module.Params, names: []const filter_types.Param, file: []const u8) -> void {
+// The numbers of `params` (of the filter or generator keyed `filter`) as
+// a filterconfig, as FILE.filterconfig: under Krita's keys where it has
+// its own (kritaKey: whole numbers, with Krita's type), else under
+// paramKey()'s.
+fn writeConfig(w: *Writing, params: *const node_module.Params, names: []const filter_types.Param, filter: []const u8, file: []const u8) -> void {
     w.*.data.clearRetainingCapacity()
     const writer = &w.*.config
     text.xmlBegin(writer, &w.*.data, 1)
@@ -341,6 +449,23 @@ fn writeConfig(w: *Writing, params: *const node_module.Params, names: []const fi
     const digits: [*]u8 = &w.*.digits
     var index: usize = 0
     while index < names.length && index < node_module.VALUES {
+        const krita = kritaKey(filter, index)
+        if krita.length > 0 {
+            text.xmlOpen(writer, "param")
+            text.xmlAttribute(writer, "name", krita)
+            const kind = kritaType(filter, index)
+            text.xmlAttribute(writer, "type", kind)
+            const value = kritaValue(filter, params, index)
+            if std.text.same(kind, "bool") {
+                text.xmlText(writer, if value >= 0.5 { "true" } else { "false" })
+            } else {
+                const written = text.formatInt(@intFromFloat(i64, @floor(value + 0.5)), digits, 24)
+                text.xmlText(writer, digits[0..written])
+            }
+            text.xmlClose(writer)
+            index += 1
+            continue
+        }
         const length = paramKey(names[index].name, key, 64)
         text.xmlOpen(writer, "param")
         text.xmlAttribute(writer, "name", key[0..length])
@@ -352,6 +477,13 @@ fn writeConfig(w: *Writing, params: *const node_module.Params, names: []const fi
         }
         text.xmlClose(writer)
         index += 1
+    }
+    if std.text.same(filter, "hsvadjustment") {
+        text.xmlOpen(writer, "param")
+        text.xmlAttribute(writer, "name", "compatibilityMode")
+        text.xmlAttribute(writer, "type", "bool")
+        text.xmlText(writer, "false")
+        text.xmlClose(writer)
     }
     if !text.xmlEnd(writer) { w.*.failed = true }
     add(w, file, ".filterconfig", w.*.data.items(), zip.DEFLATED)
@@ -373,13 +505,29 @@ fn channelFlags(node: *node_module.Node, into: [*]u8) -> usize {
 }
 
 fn writeNode(w: *Writing, node: *node_module.Node) -> void {
-    const kind = node.*.kind
+    var kind = node.*.kind
+    // A group nested deeper than DEEPEST: its pixels as a paint layer.
+    var flat: ora.Flat = undefined
+    flat.device = null
+    flat.owned = false
+    if kind == node_module.GROUP && w.*.depth >= DEEPEST {
+        if !ora.flatten(w.*.image, node, false, &flat) {
+            w.*.failed = true
+            return
+        }
+        w.*.lossy = true
+        kind = node_module.PAINT
+    }
+    const device = if flat.device != null { flat.device } else { node.*.device }
     const type_name = nodeType(kind)
     if type_name.length == 0 {
         w.*.lossy = true
         return
     }
     if kind == node_module.VECTOR || kind == node_module.FILE { w.*.lossy = true }
+    // The keys of an animated paint layer (null: it is not animated).
+    var track: ?*animation.Track = null
+    if kind == node_module.PAINT && flat.device == null && w.*.animation != null { track = animation.trackOf(w.*.animation.?, node.*.id) }
     const is_mask = node_module.isMask(kind)
     w.*.count += 1
     const file: [*]u8 = &w.*.file
@@ -388,8 +536,10 @@ fn writeNode(w: *Writing, node: *node_module.Node) -> void {
     // arena at every call.)
     file_length += text.formatInt(@intCast(i64, w.*.count), file + file_length, 24 - file_length)
     const name = file[0..file_length]
-    const x = devicePlace(node, true)
-    const y = devicePlace(node, false)
+    // (An animated layer's place and file are its first key's frame's.)
+    const placed = if track != null { animation.keyFrame(track.?, 0).*.device } else { device }
+    const x = if placed != null { placed.?.*.x } else { 0 }
+    const y = if placed != null { placed.?.*.y } else { 0 }
     const writer = &w.*.xml
     text.xmlOpen(writer, if is_mask { "mask" } else { "layer" })
     text.xmlAttribute(writer, "name", node_module.nameOf(node))
@@ -413,20 +563,25 @@ fn writeNode(w: *Writing, node: *node_module.Node) -> void {
     } else if node.*.alphaLocked {
         text.xmlAttribute(writer, "channellockflags", "1110")
     }
-    text.xmlAttribute(writer, "intimeline", "0")
+    if track != null {
+        // (Krita's name: the file's name and ".keyframes.xml".)
+        const keyframes: [*]u8 = &w.*.suffix
+        text.xmlAttribute(writer, "keyframes", keyframes[0..std.text.append(keyframes, std.text.append(keyframes, 0, 64, name), 64, ".keyframes.xml")])
+    }
+    text.xmlAttribute(writer, "intimeline", if track != null { "1" } else { "0" })
     if w.*.image.*.active != null && @intFromPtr(w.*.image.*.active.?) == @intFromPtr(node) { text.xmlAttribute(writer, "selected", "true") }
     if kind == node_module.GROUP { text.xmlAttribute(writer, "passthrough", flag(node.*.passThrough)) }
     if kind == node_module.FILTER || kind == node_module.FILTER_MASK {
         const info = filters.find(node.*.params.id)
         text.xmlAttribute(writer, "filtername", if info != null { info.?.*.key } else { "" })
         text.xmlAttribute(writer, "filterversion", "1")
-        if info != null { writeConfig(w, &node.*.params, info.?.*.params, name) }
+        if info != null { writeConfig(w, &node.*.params, info.?.*.params, info.?.*.key, name) }
     }
     if kind == node_module.FILL {
         const info = generators.find(node.*.params.id)
         text.xmlAttribute(writer, "generatorname", if info != null { info.?.*.key } else { "" })
         text.xmlAttribute(writer, "generatorversion", "1")
-        if info != null { writeConfig(w, &node.*.params, info.?.*.params, name) }
+        if info != null { writeConfig(w, &node.*.params, info.?.*.params, info.?.*.key, name) }
     }
     if kind == node_module.CLONE {
         const source = image_module.find(w.*.image, node.*.cloneOf)
@@ -437,20 +592,26 @@ fn writeNode(w: *Writing, node: *node_module.Node) -> void {
         text.xmlAttribute(writer, "clonetype", "0")
     }
     if kind == node_module.SELECTION_MASK { text.xmlAttribute(writer, "active", "0") }
-    // The node's pixels.
-    if node.*.device != null {
+    // The node's pixels (an animated layer's: every key's frame).
+    if track != null {
+        writeKeys(w, track.?, name)
+    } else if device != null {
         if kind == node_module.PAINT || kind == node_module.VECTOR || kind == node_module.FILE || kind == node_module.FILL {
-            writeDevice(w, node.*.device.?, name, "", 4)
+            writeDevice(w, device.?, name, "", 4)
         } else if kind != node_module.CLONE {
-            writeDevice(w, node.*.device.?, name, ".pixelselection", 1)
+            writeDevice(w, device.?, name, ".pixelselection", 1)
         }
     }
+    ora.endFlat(&flat)
     if kind == node_module.GROUP {
         text.xmlOpen(writer, "layers")
+        w.*.depth += 1
         writeChildren(w, node, false)
+        w.*.depth -= 1
         text.xmlClose(writer)
     }
-    if ora.hasMasks(node) {
+    // (A group made pixels has its masks in them.)
+    if node.*.kind == kind && ora.hasMasks(node) {
         text.xmlOpen(writer, "masks")
         writeChildren(w, node, true)
         text.xmlClose(writer)
@@ -458,10 +619,101 @@ fn writeNode(w: *Writing, node: *node_module.Node) -> void {
     text.xmlClose(writer)
 }
 
-// Where the node's device sits (0 for a group).
-fn devicePlace(node: *node_module.Node, horizontal: bool) -> i32 {
-    if node.*.device == null { return 0 }
-    return if horizontal { node.*.device.?.*.x } else { node.*.device.?.*.y }
+// The file of key `index`'s frame: the key's own, or that of the first
+// key with the same frame (a frame two keys show is written once). The
+// index of that first key.
+fn frameOwner(track: *animation.Track, index: usize) -> usize {
+    const frame = animation.keyFrame(track, index)
+    var earlier: usize = 0
+    while earlier < index {
+        if @intFromPtr(animation.keyFrame(track, earlier)) == @intFromPtr(frame) { return earlier }
+        earlier += 1
+    }
+    return index
+}
+
+// The suffix of key `index`'s frame file after the layer's (Krita's way:
+// none for the first key, ".fN" for the others) into w.frameSuffix; its
+// length.
+fn frameSuffix(w: *Writing, index: usize) -> usize {
+    const into: [*]u8 = &w.*.frameSuffix
+    if index == 0 { return 0 }
+    const length = std.text.append(into, 0, 24, ".f")
+    return length + text.formatInt(@intCast(i64, index), into + length, 24 - length)
+}
+
+// An animated layer's keys (FILE named `name`): each frame as a device
+// file (and its .defaultpixel), and FILE.keyframes.xml, Krita's list of
+// them: a channel "content" with a keyframe for each key, its time, the
+// frame's file and its place (offset).
+fn writeKeys(w: *Writing, track: *animation.Track, name: []const u8) -> void {
+    const count = animation.keyCount(track)
+    const suffix: [*]u8 = &w.*.frameSuffix
+    var index: usize = 0
+    while index < count && !w.*.failed {
+        if frameOwner(track, index) == index {
+            const length = frameSuffix(w, index)
+            writeDevice(w, animation.keyFrame(track, index).*.device, name, suffix[0..length], 4)
+        }
+        index += 1
+    }
+    if w.*.failed { return }
+    w.*.data.clearRetainingCapacity()
+    const writer = &w.*.config
+    text.xmlBegin(writer, &w.*.data, 1)
+    text.xmlDeclaration(writer)
+    text.xmlRaw(writer, "<!DOCTYPE keyframes PUBLIC '-//KDE//DTD krita-keyframes 1.0//EN' 'http://www.calligra.org/DTD/krita-keyframes-1.0.dtd'>")
+    text.xmlOpen(writer, "keyframes")
+    text.xmlAttribute(writer, "xmlns", "http://www.calligra.org/DTD/krita-keyframes")
+    text.xmlOpen(writer, "channel")
+    text.xmlAttribute(writer, "name", "content")
+    const path: [*]u8 = &w.*.path
+    index = 0
+    while index < count {
+        const owner = frameOwner(track, index)
+        const device = animation.keyFrame(track, index).*.device
+        text.xmlOpen(writer, "keyframe")
+        text.xmlAttributeInt(writer, "time", @intCast(i64, animation.keyTime(track, index)))
+        text.xmlAttribute(writer, "color-label", "0")
+        const length = frameSuffix(w, owner)
+        text.xmlAttribute(writer, "frame", path[0..std.text.append(path, std.text.append(path, 0, PATH, name), PATH, suffix[0..length])])
+        text.xmlOpen(writer, "offset")
+        text.xmlAttribute(writer, "type", "point")
+        text.xmlAttributeInt(writer, "x", @intCast(i64, device.*.x))
+        text.xmlAttributeInt(writer, "y", @intCast(i64, device.*.y))
+        text.xmlClose(writer)
+        text.xmlClose(writer)
+        index += 1
+    }
+    if !text.xmlEnd(writer) { w.*.failed = true }
+    add(w, name, ".keyframes.xml", w.*.data.items(), zip.DEFLATED)
+}
+
+// The image's animation as Krita keeps it: FOLDER/animation/index.xml
+// with the frame rate, the clip (range) and the time shown.
+fn writeAnimation(w: *Writing, anim: *animation.Animation) -> void {
+    w.*.data.clearRetainingCapacity()
+    const writer = &w.*.config
+    text.xmlBegin(writer, &w.*.data, 1)
+    text.xmlDeclaration(writer)
+    text.xmlRaw(writer, "<!DOCTYPE animation-metadata PUBLIC '-//KDE//DTD krita 1.1//EN' 'http://www.calligra.org/DTD/krita-1.1.dtd'>")
+    text.xmlOpen(writer, "animation-metadata")
+    text.xmlAttribute(writer, "xmlns", "http://www.calligra.org/DTD/krita")
+    text.xmlOpen(writer, "framerate")
+    text.xmlAttribute(writer, "type", "value")
+    text.xmlAttributeInt(writer, "value", @intCast(i64, anim.*.fps))
+    text.xmlClose(writer)
+    text.xmlOpen(writer, "range")
+    text.xmlAttribute(writer, "type", "timerange")
+    text.xmlAttributeInt(writer, "from", @intCast(i64, anim.*.start))
+    text.xmlAttributeInt(writer, "to", @intCast(i64, anim.*.end))
+    text.xmlClose(writer)
+    text.xmlOpen(writer, "currentTime")
+    text.xmlAttribute(writer, "type", "value")
+    text.xmlAttributeInt(writer, "value", @intCast(i64, anim.*.time))
+    text.xmlClose(writer)
+    if !text.xmlEnd(writer) { w.*.failed = true }
+    if !w.*.failed && !zip.add(&w.*.archive, ANIMATION_PATH, w.*.data.items(), zip.DEFLATED, w.*.level) { w.*.failed = true }
 }
 
 // The children of `node` that are masks (or layers), the topmost first.
@@ -503,6 +755,8 @@ fn startWriting(w: *Writing, image: *image_module.Image, into: *std.ArrayList(u8
     w.*.count = 0
     w.*.failed = false
     w.*.lossy = false
+    w.*.depth = 0
+    w.*.animation = animation.find(image)
     zip.begin(&w.*.archive, into, allocator)
     const slots = scratch.words(pool, lzf.SLOTS)
     const planes = scratch.bytes(pool, TILE_BYTES)
@@ -553,6 +807,8 @@ pub fn write(image: *image_module.Image, options: *const formats.SaveOptions, in
     if !text.xmlEnd(writer) { w.*.failed = true }
     if !w.*.failed { w.*.failed = !zip.add(&w.*.archive, "maindoc.xml", w.*.document.items(), zip.DEFLATED, options.*.level) }
     if !w.*.failed { writeInfo(w) }
+    if !w.*.failed && w.*.animation != null { writeAnimation(w, w.*.animation.?) }
+    if !w.*.failed { w.*.failed = !ora.writeAssistants(image, &w.*.archive, options.*.level) }
     if !w.*.failed {
         w.*.data.clearRetainingCapacity()
         w.*.failed = !ora.writeMerged(image, options.*.level, &w.*.data) || !zip.add(&w.*.archive, "mergedimage.png", w.*.data.items(), zip.STORED, 0)
@@ -576,10 +832,13 @@ pub fn write(image: *image_module.Image, options: *const formats.SaveOptions, in
     return formats.Status.ok
 }
 
-// write() as io/formats.mlx's list calls it.
+// write() as io/formats.mlx's list calls it (the report kept as the last
+// one: ora.last()).
 pub fn writeImage(image: *image_module.Image, options: *const formats.SaveOptions, into: *std.ArrayList(u8)) -> formats.Status {
     var report: Report = undefined
-    return write(image, options, into, &report)
+    const status = write(image, options, into, &report)
+    ora.keepLast(&report)
+    return status
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +976,16 @@ const Known = struct {
     name: u64
 }
 
+// A key of a layer's keyframes list as read: its time, its frame's file
+// (where the name is in the list's text) and the frame's place.
+const KeyRead = struct {
+    time: i64
+    at: usize
+    length: usize
+    x: i32
+    y: i32
+}
+
 const Reading = struct {
     tokenizer: xml.Tokenizer
     token: xml.Token
@@ -729,6 +998,8 @@ const Reading = struct {
     known: std.ArrayList(Known)
     // The clones, and the hashes of the uuid and the name they show.
     clones: std.ArrayList(Known)
+    // The keys of the keyframes list being read.
+    keys: std.ArrayList(KeyRead)
     folder: [256]u8
     folderLength: usize
     // Text read and made (here, not as locals: see Writing).
@@ -813,8 +1084,12 @@ fn paramIndex(r: *Reading, names: []const filter_types.Param, key: []const u8) -
     return null
 }
 
-// A filterconfig's numbers into `params` (set to the defaults before).
-fn readConfig(r: *Reading, allocator: Allocator, file: []const u8, params: *node_module.Params, names: []const filter_types.Param) -> void {
+// A filterconfig's numbers into `params` (set to the defaults before) of
+// the filter or generator keyed `filter`: under paramKey()'s keys or
+// Krita's own (kritaKey). A key that is neither (nor one known to change
+// nothing here) sets the report's `skipped`: the file's settings are not
+// all taken (a filter of Krita's whose numbers Nebula names otherwise).
+fn readConfig(r: *Reading, allocator: Allocator, file: []const u8, params: *node_module.Params, names: []const filter_types.Param, filter: []const u8, report: *Report) -> void {
     var size: usize = 0
     var missing = false
     const block = entry(r, allocator, file, ".filterconfig", &size, &missing)
@@ -828,6 +1103,8 @@ fn readConfig(r: *Reading, allocator: Allocator, file: []const u8, params: *node
         const token: *xml.Token = unsafe { @ptrCast(*xml.Token, memory.? + @sizeOf(xml.Tokenizer)) }
         xml.initAt(tokenizer, document.pointer, document.length)
         var current: ?usize = null
+        var krita = false
+        var unknown = false
         while xml.next(tokenizer, token) {
             // A number is the text right inside its <param>.
             if token.*.kind == xml.TokenKind.elementEnd { current = null }
@@ -836,7 +1113,17 @@ fn readConfig(r: *Reading, allocator: Allocator, file: []const u8, params: *node
                 if std.text.same(nameOf(token), "param") {
                     const key: [*]u8 = &r.*.key
                     const found = text.attributeText(document, token.*.offset, "name", key, 128)
-                    if found != null { current = paramIndex(r, names, found.?) }
+                    if found != null {
+                        current = paramIndex(r, names, found.?)
+                        if current == null {
+                            current = kritaIndex(filter, names, found.?)
+                            if current != null {
+                                krita = true
+                            } else if !kritaExtra(filter, found.?) {
+                                unknown = true
+                            }
+                        }
+                    }
                 }
             } else if (token.*.kind == xml.TokenKind.text || token.*.kind == xml.TokenKind.cdata) && current != null {
                 const raw = token.*.value.pointer[0..token.*.value.length]
@@ -848,6 +1135,12 @@ fn readConfig(r: *Reading, allocator: Allocator, file: []const u8, params: *node
             }
         }
         allocator.free(memory.?, @sizeOf(xml.Tokenizer) + @sizeOf(xml.Token), 16)
+        if unknown { report.*.skipped = true }
+        // Krita's colorizing hue and saturation as Nebula's.
+        if krita && colorizes(filter, params) {
+            if params.*.values[1] > 180.0 { params.*.values[1] -= 360.0 }
+            params.*.values[2] = params.*.values[2] * 2.0 - 100.0
+        }
     }
     zip.free(allocator, block.?, size)
 }
@@ -869,7 +1162,7 @@ fn setParam(params: *node_module.Params, names: []const filter_types.Param, inde
 }
 
 // What the attributes at `offset` say of a node (not its kind).
-fn readCommon(r: *Reading, document: []const u8, offset: usize, node: *node_module.Node, image: *image_module.Image) -> void {
+fn readCommon(r: *Reading, document: []const u8, offset: usize, node: *node_module.Node, image: *image_module.Image, report: *Report) -> void {
     const buffer: [*]u8 = &r.*.text
     const name = text.attributeText(document, offset, "name", buffer, 512)
     if name != null { node_module.setName(node, name.?) }
@@ -884,7 +1177,7 @@ fn readCommon(r: *Reading, document: []const u8, offset: usize, node: *node_modu
     const label = text.attributeIntOr(document, offset, "colorlabel", 0)
     node.*.label = @intCast(u8, if label < 0 || label > 255 { 0 } else { label })
     const mode = text.attributeText(document, offset, "compositeop", buffer, 512)
-    if mode != null { node.*.blend = blend.byName(mode.?) }
+    if mode != null { node.*.blend = ora.modeNamed(mode.?, report) }
     const channels = text.attributeOf(document, offset, "channelflags")
     if channels != null && channels.?.length == 4 {
         const shown = channels.?
@@ -921,9 +1214,9 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
         return null
     }
     const parent = r.*.parents[r.*.open - 1].?
-    // Layers belong in groups, masks in layers: what a file puts
-    // elsewhere is passed over.
-    const placed = if node_module.isMask(kind) { !node_module.isMask(parent.*.kind) } else { parent.*.kind == node_module.GROUP }
+    // Layers belong in groups, masks in layers (the image's root is none):
+    // what a file puts elsewhere is passed over.
+    const placed = if node_module.isMask(kind) { !node_module.isMask(parent.*.kind) && parent.*.parent != null } else { parent.*.kind == node_module.GROUP }
     if !placed {
         report.*.skipped = true
         return null
@@ -939,7 +1232,7 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
         status.* = formats.Status.noMemory
         return null
     }
-    readCommon(r, document, offset, node, image)
+    readCommon(r, document, offset, node, image, report)
     const file_buffer: [*]u8 = &r.*.file
     const found = text.attributeText(document, offset, "filename", file_buffer, 128)
     const file = if found != null { found.? } else { file_buffer[0..0] }
@@ -954,7 +1247,7 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
             report.*.skipped = true
         } else {
             filters.defaults(info.?.*.id, &node.*.params)
-            readConfig(r, allocator, file, &node.*.params, info.?.*.params)
+            readConfig(r, allocator, file, &node.*.params, info.?.*.params, info.?.*.key, report)
         }
     } else if kind == node_module.FILL {
         const generator_name = text.attributeText(document, offset, "generatorname", names_buffer, 128)
@@ -963,7 +1256,7 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
             report.*.skipped = true
         } else {
             generators.defaults(info.?.*.id, &node.*.params)
-            readConfig(r, allocator, file, &node.*.params, info.?.*.params)
+            readConfig(r, allocator, file, &node.*.params, info.?.*.params, info.?.*.key, report)
         }
     }
     if node.*.device != null && file.length > 0 {
@@ -975,6 +1268,16 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
     } else if kind == node_module.PAINT {
         report.*.skipped = true
     }
+    // An animated layer's keys (Krita's keyframes list: see the header);
+    // those of any other kind are not read.
+    const keyframes = text.attributeOf(document, offset, "keyframes")
+    if status.* == formats.Status.ok && keyframes != null && keyframes.?.length > 0 {
+        if kind == node_module.PAINT && node.*.device != null {
+            status.* = readKeys(r, allocator, image, node, keyframes.?, file, report)
+        } else {
+            report.*.skipped = true
+        }
+    }
     const known = Known.{ .node = node, .uuid = hashOf(r, document, offset, "uuid"), .name = std.hash.hashBytes(node_module.nameOf(node)) }
     if !r.*.known.append(known) { status.* = formats.Status.noMemory }
     if kind == node_module.CLONE {
@@ -982,6 +1285,206 @@ fn readNode(r: *Reading, allocator: Allocator, document: []const u8, offset: usi
         if !r.*.clones.append(wanted) { status.* = formats.Status.noMemory }
     }
     return node
+}
+
+// The name of the frame file of key `index` read (in `document`).
+fn frameName(r: *Reading, document: []const u8, index: usize) -> []const u8 {
+    const key = r.*.keys.items()[index]
+    return document[key.at..key.at + key.length]
+}
+
+// The keys of the keyframes list `list` into r.keys, sorted by time and
+// otherwise in the list's order (of two keys at one time keysInto takes
+// the first listed and reports the other; a key at a time outside
+// 0 .. animation.LAST_TIME, without a frame or of a channel other than
+// "content" is passed over, with its <offset>, and reported).
+fn listKeys(r: *Reading, allocator: Allocator, document: []const u8, report: *Report) -> bool {
+    r.*.keys.clearRetainingCapacity()
+    const memory = allocator.alloc(@sizeOf(xml.Tokenizer) + @sizeOf(xml.Token), 16)
+    if memory == null { return false }
+    const tokenizer: *xml.Tokenizer = unsafe { @ptrCast(*xml.Tokenizer, memory.?) }
+    const token: *xml.Token = unsafe { @ptrCast(*xml.Token, memory.? + @sizeOf(xml.Tokenizer)) }
+    xml.initAt(tokenizer, document.pointer, document.length)
+    var content = false
+    var depth: usize = 0
+    var whole = true
+    // Whether the <keyframe> open now was taken (its <offset> places it:
+    // that of one passed over places no other) and its depth.
+    var taken = false
+    var keyDepth: usize = 0
+    while whole && xml.next(tokenizer, token) {
+        if token.*.kind == xml.TokenKind.elementEnd {
+            if content && xml.depth(tokenizer) < depth { content = false }
+            if taken && xml.depth(tokenizer) < keyDepth { taken = false }
+            continue
+        }
+        if token.*.kind != xml.TokenKind.elementStart { continue }
+        const element = nameOf(token)
+        const at = token.*.offset
+        if std.text.same(element, "channel") {
+            const channel = text.attributeOf(document, at, "name")
+            content = channel != null && std.text.same(channel.?, "content")
+            depth = xml.depth(tokenizer)
+            if !content { report.*.skipped = true }
+        } else if content && std.text.same(element, "keyframe") {
+            taken = false
+            var time: i64 = -1
+            const frame = text.attributeOf(document, at, "frame")
+            if !text.attributeInt(document, at, "time", &time) || time < 0 || time > @intCast(i64, animation.LAST_TIME) || frame == null || frame.?.length == 0 {
+                report.*.skipped = true
+                continue
+            }
+            const start = @intFromPtr(frame.?.pointer) - @intFromPtr(document.pointer)
+            whole = r.*.keys.append(KeyRead.{ .time = time, .at = start, .length = frame.?.length, .x = 0, .y = 0 })
+            taken = true
+            keyDepth = xml.depth(tokenizer)
+        } else if content && taken && std.text.same(element, "offset") {
+            const last = &r.*.keys.items()[r.*.keys.count() - 1]
+            last.*.x = ora.placeOf(text.attributeIntOr(document, at, "x", 0))
+            last.*.y = ora.placeOf(text.attributeIntOr(document, at, "y", 0))
+        }
+    }
+    allocator.free(memory.?, @sizeOf(xml.Tokenizer) + @sizeOf(xml.Token), 16)
+    // In the order of their times (Krita writes them so already).
+    const keys = r.*.keys.items()
+    var index: usize = 1
+    while index < keys.length {
+        var at = index
+        while at > 0 && keys[at - 1].time > keys[at].time {
+            const held = keys[at]
+            keys[at] = keys[at - 1]
+            keys[at - 1] = held
+            at -= 1
+        }
+        index += 1
+    }
+    return whole
+}
+
+// Layer `node`'s keys from its keyframes list `list` (its device read
+// from `file` already): the first key's frame is the layer's device (read
+// again when the list names another file for it), each other key a frame
+// of its own read from the file the list names, at the place it gives;
+// the image's animation (core/animation.mlx) gets them as the layer's
+// track. A list that is missing leaves the layer as it is (reported).
+fn readKeys(r: *Reading, allocator: Allocator, image: *image_module.Image, node: *node_module.Node, list: []const u8, file: []const u8, report: *Report) -> formats.Status {
+    var size: usize = 0
+    var missing = false
+    const block = entry(r, allocator, list, "", &size, &missing)
+    if block == null {
+        report.*.skipped = true
+        return if missing { formats.Status.ok } else { formats.Status.damaged }
+    }
+    const document = block.?[0..size]
+    var status = formats.Status.noMemory
+    if listKeys(r, allocator, document, report) {
+        status = keysInto(r, allocator, image, node, document, file, report)
+    }
+    zip.free(allocator, block.?, size)
+    return status
+}
+
+fn keysInto(r: *Reading, allocator: Allocator, image: *image_module.Image, node: *node_module.Node, document: []const u8, file: []const u8, report: *Report) -> formats.Status {
+    const count = r.*.keys.count()
+    if count == 0 { return formats.Status.ok }
+    const first = r.*.keys.items()[0]
+    if !std.text.same(frameName(r, document, 0), file) {
+        const fresh = device_module.create(image.*.allocator, 0)
+        if fresh == null { return formats.Status.noMemory }
+        device_module.moveTo(fresh.?, first.x, first.y)
+        const status = readDevice(r, allocator, fresh.?, frameName(r, document, 0), "", 4, report)
+        if status != formats.Status.ok {
+            device_module.destroy(fresh.?)
+            return status
+        }
+        device_module.destroy(node.*.device.?)
+        node.*.device = fresh
+    }
+    const anim = animation.make(image)
+    if anim == null { return formats.Status.noMemory }
+    // The first key at its own time: the clip begins there for a moment
+    // (a layer's first key goes to the clip's start when that is earlier).
+    const start = anim.?.*.start
+    const end = anim.?.*.end
+    const time = @intCast(i32, first.time)
+    animation.setRange(anim.?, time, if time > end { time } else { end })
+    var status = formats.Status.ok
+    if !animation.addBlankKey(anim.?, image, node.*.id, time, "Open") { status = formats.Status.noMemory }
+    var index: usize = 1
+    var last = time
+    while status == formats.Status.ok && index < count {
+        const key = r.*.keys.items()[index]
+        const at = @intCast(i32, key.time)
+        index += 1
+        if at == last {
+            report.*.skipped = true
+            continue
+        }
+        last = at
+        var place: usize = 0
+        const track = animation.trackOf(anim.?, node.*.id)
+        if !animation.addBlankKey(anim.?, image, node.*.id, at, "Open") || track == null {
+            status = formats.Status.noMemory
+            break
+        }
+        if !animation.keyIndexAt(animation.trackOf(anim.?, node.*.id).?, at, &place) {
+            status = formats.Status.noMemory
+            break
+        }
+        const frame = animation.keyFrame(animation.trackOf(anim.?, node.*.id).?, place).*.device
+        device_module.moveTo(frame, key.x, key.y)
+        status = readDevice(r, allocator, frame, frameName(r, document, index - 1), "", 4, report)
+    }
+    animation.setRange(anim.?, start, end)
+    return status
+}
+
+// The animation's frame rate, clip and time shown from
+// FOLDER/animation/index.xml (when a layer is animated; what the file
+// does not say stays as it is), and every animated layer showing the
+// frame of that time.
+fn readAnimation(r: *Reading, allocator: Allocator, image: *image_module.Image) -> void {
+    const anim = animation.find(image)
+    if anim == null { return }
+    const path: [*]u8 = &r.*.path
+    const folder: [*]const u8 = &r.*.folder
+    var length = std.text.append(path, 0, PATH, folder[0..r.*.folderLength])
+    length = std.text.append(path, length, PATH, "/animation/index.xml")
+    var time = anim.?.*.time
+    const index = if length < PATH { zip.find(&r.*.reader, path[0..length]) } else { null }
+    const block = if index != null { zip.read(&r.*.reader, index.?, allocator) } else { null }
+    if block != null {
+        const size = zip.size(&r.*.reader, index.?)
+        const document = block.?[0..size]
+        const memory = allocator.alloc(@sizeOf(xml.Tokenizer) + @sizeOf(xml.Token), 16)
+        if memory != null {
+            const tokenizer: *xml.Tokenizer = unsafe { @ptrCast(*xml.Tokenizer, memory.?) }
+            const token: *xml.Token = unsafe { @ptrCast(*xml.Token, memory.? + @sizeOf(xml.Tokenizer)) }
+            xml.initAt(tokenizer, document.pointer, document.length)
+            var start = @intCast(i64, anim.?.*.start)
+            var end = @intCast(i64, anim.?.*.end)
+            var whole: i64 = 0
+            while xml.next(tokenizer, token) {
+                if token.*.kind != xml.TokenKind.elementStart { continue }
+                const element = nameOf(token)
+                const at = token.*.offset
+                if std.text.same(element, "framerate") && text.attributeInt(document, at, "value", &whole) && whole >= 1 && whole <= 1000 {
+                    animation.setRate(anim.?, @intCast(i32, whole))
+                } else if std.text.same(element, "range") {
+                    start = text.attributeIntOr(document, at, "from", start)
+                    end = text.attributeIntOr(document, at, "to", end)
+                } else if std.text.same(element, "currentTime") && text.attributeInt(document, at, "value", &whole) && whole >= 0 && whole <= @intCast(i64, animation.LAST_TIME) {
+                    time = @intCast(i32, whole)
+                }
+            }
+            allocator.free(memory.?, @sizeOf(xml.Tokenizer) + @sizeOf(xml.Token), 16)
+            const last = @intCast(i64, animation.LAST_TIME)
+            if start >= 0 && start <= last && end >= 0 && end <= last { animation.setRange(anim.?, @intCast(i32, start), @intCast(i32, end)) }
+        }
+        zip.free(allocator, block.?, size)
+    }
+    _ = animation.setTime(anim.?, image, time)
+    _ = animation.sync(anim.?, image)
 }
 
 // Each clone shows the node of the uuid it names, else the first of the
@@ -1073,6 +1576,7 @@ pub fn read(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult, 
     const r: *Reading = unsafe { @ptrCast(*Reading, memory.?) }
     r.*.known = std.ArrayList(Known).init(allocator)
     r.*.clones = std.ArrayList(Known).init(allocator)
+    r.*.keys = std.ArrayList(KeyRead).init(allocator)
     var status = formats.Status.unknownFormat
     if zip.open(&r.*.reader, bytes, allocator) {
         const index = zip.find(&r.*.reader, "maindoc.xml")
@@ -1087,6 +1591,7 @@ pub fn read(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult, 
     }
     r.*.known.deinit()
     r.*.clones.deinit()
+    r.*.keys.deinit()
     allocator.free(memory.?, @sizeOf(Reading), 16)
     return status
 }
@@ -1109,10 +1614,14 @@ fn readArchive(allocator: Allocator, r: *Reading, index: usize, into: *formats.L
             status = formats.Status.noMemory
             if made != null {
                 status = readTree(r, allocator, document, made.?, report)
+                if status == formats.Status.ok && !ora.readAssistants(allocator, &r.*.reader, made.?, report) { status = formats.Status.noMemory }
                 if status == formats.Status.ok {
+                    readAnimation(r, allocator, made.?)
                     ora.finish(made.?)
                     into.*.image = made
                 } else {
+                    // (Its animation first: its frames are the nodes'.)
+                    animation.release(made.?)
                     image_module.destroy(made.?)
                 }
             }
@@ -1122,8 +1631,11 @@ fn readArchive(allocator: Allocator, r: *Reading, index: usize, into: *formats.L
     return status
 }
 
-// read() as io/formats.mlx's list calls it.
+// read() as io/formats.mlx's list calls it (the report kept as the last
+// one: ora.last()).
 pub fn readImage(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult) -> formats.Status {
     var report: Report = undefined
-    return read(allocator, bytes, into, &report)
+    const status = read(allocator, bytes, into, &report)
+    ora.keepLast(&report)
+    return status
 }
