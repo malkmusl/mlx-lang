@@ -1525,7 +1525,14 @@ the word Info.STAGE):
   program of the card's run on that ring, its end and its interrupt
   checked ("gpu: step G4"). When copy engine 0 does not read its ring at
   such a boot, G1 and G2 come first and D1 is tried once more; the log
-  says which order worked.
+  says which order worked. G1 reads back every register it wrote, each
+  under the queue selector it was written under; the driver keeps that
+  selector itself, since the card reads SRBM_GFX_CNTL as 0. A register
+  that does not hold is named with what it read and its selector. The
+  address spaces 8 to 15 are set as Linux's init_compute_vmid sets them
+  for its other subsystem, which Linux never reads back and nothing here
+  runs in: where their words do not hold, G1 says each one ("gpu: G1:
+  the address spaces of the other subsystem ...") and goes on.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
   state, tested, and a small program run on it. Before that, two words
   the picture's way goes through (HDP_ADDR_CONFIG and the display's
