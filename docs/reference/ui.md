@@ -237,6 +237,7 @@ const host = @import("std.ui.host")
 pub fn main(arguments: [][*]const u8) -> !void {
     const state = newState()     // its std.ui.view.Ui, theme, fonts
     state.*.host = host.create(options(), @ptrCast(*anyopaque, state), draw, onEvent).?
+    host.offerGpu(state.*.host)   // draw on the GPU where Vulkan works
     try host.open(state.*.host, arguments)
     try host.run(state.*.host)
 }
@@ -249,6 +250,17 @@ export fn ANativeActivity_onCreate(activity: usize, saved_state: usize, saved_st
 ```
 
 `create` only allocates, so the app has its host before the first event.
+`offerGpu`, before `open`, asks for the GPU canvas: the app then draws on
+the GPU when a Vulkan device works (`MLX_CANVAS=cpu` still keeps it on the
+CPU). An app that does not call it draws on the CPU and links none of the
+GPU's opening (`std.ui.gpu_canvas.offer` makes `open` reachable, and
+without it the compiler leaves `std.vulkan` out): on Linux no Vulkan
+driver path and not the system's dynamic linker that loads Mesa's
+drivers, so the program is static, as every program is on brixOS (where
+`std.vulkan.system` has no C function). Nebula, which composes its canvas
+pixel by pixel, is such an app. A program on `std.ui.wayland.panel`
+itself asks with `panel.offerGpu()` before `connect`; on Android the
+activity always looks for Vulkan.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
 logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
@@ -282,7 +294,7 @@ middle click.
 
 | Platform | Drawn by | Input |
 | --- | --- | --- |
-| Linux (`std.ui.wayland.panel`) | the GPU (linux-dmabuf or shared memory) or the CPU | pointer, wheel, keyboard (`std.xkb`), drag and drop |
+| Linux (`std.ui.wayland.panel`) | the GPU (linux-dmabuf or shared memory) when the app offered it (`offerGpu`), else the CPU | pointer, wheel, keyboard (`std.xkb`), drag and drop |
 | Android | the GPU (`std.ui.gpu_canvas` into a `VK_KHR_android_surface` swapchain, frames by `AChoreographer`), the CPU into the locked window without Vulkan | the finger is the left button; dragged past a slop it scrolls (`EVENT_WHEEL`, no click), held still it is the right button; keys (a hardware or the on-screen keyboard) as Linux codes; `$HOME` is the app's `internalDataPath` |
 
 ```mlx

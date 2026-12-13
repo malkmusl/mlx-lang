@@ -73,8 +73,11 @@ alpha, so it does not show that.
     ./nebula
 
 `./mlx build` builds it with the desktop (`mlx-out/bin/nebula`) and puts
-it into the brixOS image as Nebula.app. `MLX_CANVAS=cpu` is what Nebula
-draws with anyway (it says `nebula: drawing on the cpu`).
+it into the brixOS image as Nebula.app. Nebula draws on the CPU (it says
+`nebula: drawing on the cpu`): it never asks std.ui for the GPU canvas,
+so neither build links a Vulkan driver path, and both are static
+programs that need no C library: no interpreter, no shared library
+(`tools/check_nebula.sh` holds them to that).
 
 ## Tests
 

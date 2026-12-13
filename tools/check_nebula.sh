@@ -3,7 +3,10 @@
 #   - its tests (projects/nebula/test.sh: the engine, the brushes, the
 #     filters, the file formats, the widgets and the program as a whole,
 #     each built for Linux and for brixOS and run here);
-#   - the program builds for both systems;
+#   - the program builds for both systems, and both builds are static:
+#     no interpreter, no dynamic section, no shared library, and nothing
+#     of std.vulkan in them (Nebula draws on the CPU and never offers
+#     std.ui's GPU canvas, so no Vulkan driver path is linked);
 #   - played by a script without a window (nebula --script): a new image,
 #     a stroke that becomes one step of the history, undo and redo by
 #     their keys, the eraser, the frame saved as a picture;
@@ -41,6 +44,30 @@ echo "ok   nebula's tests: $(grep -c '^ok' "$work/tests.log") passed, for Linux 
 "$compiler" --quiet projects/nebula/main.mlx -o "$work/nebula" || fail "nebula does not build"
 "$compiler" --quiet --target=x86_64-brixos projects/nebula/main.mlx -o "$work/nebula-brixos" || fail "nebula does not build for brixOS"
 echo "ok   nebula builds for Linux and for brixOS"
+# What in FILE makes it more than a static program of our own: its
+# interpreter, dynamic section and libraries, and the std.vulkan
+# functions it holds; nothing when there is none.
+not_static() {
+    local file=$1 found="" needed vulkan
+    readelf -lW "$file" > "$work/headers"
+    grep -q 'Requesting program interpreter' "$work/headers" && found+="an interpreter, "
+    grep -Eq '^ +DYNAMIC ' "$work/headers" && found+="a dynamic section, "
+    needed=$(readelf -dW "$file" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+    [[ -z "$needed" ]] || found+="shared libraries (${needed% }), "
+    vulkan=$(readelf -sW "$file" | awk '$8 ~ /^std\/src\/vulkan\// { count++ } END { print count + 0 }')
+    (( vulkan == 0 )) || found+="$vulkan functions of std.vulkan, "
+    echo "${found%, }"
+}
+# (The negative control: a program that offers the GPU canvas is found.)
+printf '%s\n' 'const gpu_canvas = @import("std.ui.gpu_canvas")' 'pub fn main() -> u8 {' '    gpu_canvas.offer()' '    return 13' '}' > "$work/offers.mlx"
+"$compiler" --quiet "$work/offers.mlx" -o "$work/offers" || fail "the negative control does not build"
+control=$(not_static "$work/offers")
+[[ "$control" == *interpreter*std.vulkan* ]] || fail "the negative control: a program offering the GPU canvas was not found (${control:-static})"
+for build in nebula nebula-brixos; do
+    found=$(not_static "$work/$build")
+    [[ -z "$found" ]] || fail "$build is not a static program of its own: it has $found"
+done
+echo "ok   both builds are static, with nothing of std.vulkan (a program offering the GPU canvas has $control)"
 
 # Played by a script.
 cat > "$work/first.script" <<EOF

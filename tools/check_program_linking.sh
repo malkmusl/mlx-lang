@@ -1,20 +1,34 @@
 #!/usr/bin/env bash
-# What our programs link (CLAUDE.md, "Native first"): no C on brixOS.
+# What our programs link (CLAUDE.md, "Native first"): no C on brixOS, and
+# on Linux only glibc's dlopen of the system's Vulkan drivers (Mesa), in
+# the programs that use the GPU.
 #
-#   - Every program build.mlx builds for brixOS (its brix steps, built
-#     one by one by `mlx build`: not the brix group, which also holds
-#     mlxlibc, and the brix-coreutils) is a static executable: no
+#   - brixOS: every program build.mlx builds for brixOS (its brix steps,
+#     built one by one by `mlx build`: not the brix group, which also
+#     holds mlxlibc, and the brix-coreutils) is a static executable: no
 #     PT_INTERP, no PT_DYNAMIC, no DT_NEEDED. Its Vulkan driver is linked
 #     in (std.vulkan.loader's offer); std.vulkan.system, the one place std
-#     declares C functions (glibc's dlopen for Mesa on Linux), has none
-#     there (system.brixos.mlx), and the loader reads no manifests.
+#     declares C functions, has none there (system.brixos.mlx).
+#   - Linux: every program of the groups desktop, login, network, splash,
+#     init, coreutils, tools and examples is static, but for the ones on
+#     GPU_PROGRAMS: those draw on the GPU (they offer std.ui's GPU canvas)
+#     or open Vulkan themselves, and are dynamic for Mesa alone: the
+#     interpreter /lib64/ld-linux-x86-64.so.2, libc.so.6 the one library,
+#     and nothing imported but the dynamic linker's dlopen, dlsym and
+#     dlclose (std.vulkan.system's) and exit (a linked program's _start
+#     leaves through it); std.vulkan's loader is in the program. A program
+#     on the list that is static fails too: it no longer asks for the GPU
+#     (or the list is out of date).
 #
-# A program on EXPECTED_DYNAMIC_BRIX may still be dynamic, with the reason
-# beside it; one on it that is static fails too (the list is out of date).
+# A brixOS program on EXPECTED_DYNAMIC_BRIX may still be dynamic, and a
+# Linux program on MORE_IMPORTS may import more, with the reason beside
+# it; one on either list that no longer needs to be there fails.
 #
 # Before it looks at the programs, the check shows that it would see what
-# it looks for: a probe that calls a C function, built for brixOS, must be
-# found dynamic (its negative control).
+# it looks for (its negative controls): a probe that calls a C function,
+# built for brixOS and for Linux, must be found dynamic and fail as a
+# program that is not on the list, and a static program must fail as one
+# on the list.
 #
 #   tools/check_program_linking.sh [compiler]
 set -euo pipefail
@@ -33,6 +47,36 @@ declare -A EXPECTED_DYNAMIC_BRIX=(
     [kepler]="the compositor's modules (modules.mlx) still go through the system's dlopen"
 )
 
+# The Linux programs that use the GPU, and how.
+declare -A GPU_PROGRAMS=(
+    [kepler]="the compositor: its renderer opens the GPU"
+    [vector]="draws on the GPU"
+    [orbit]="draws on the GPU"
+    [horizon]="draws on the GPU"
+    [launch]="draws on the GPU"
+    [control]="draws on the GPU"
+    [polaris]="draws on the GPU"
+    [pulsar]="draws on the GPU"
+    [comet]="draws on the GPU"
+    [mlx-observatory]="draws on the GPU"
+    [mlx-capture]="draws on the GPU"
+    [scope]="draws on the GPU"
+    [beacon]="draws on the GPU"
+    [aurora]="draws on the GPU"
+    [umbra]="draws on the GPU"
+    [session-lock-test]="a test client drawing as the desktop's do"
+    [wayland-drag-source]="a test client drawing as the desktop's do"
+    [vulkan-info]="a Vulkan example"
+    [vulkan-decode]="a Vulkan example"
+    [vulkan-wayland-client]="a Vulkan example"
+)
+# What a GPU program imports: the dynamic linker's three and exit.
+ALLOWED_IMPORTS="dlclose dlopen dlsym exit"
+declare -A MORE_IMPORTS=(
+    [kepler]="dlerror"
+)
+LINUX_GROUPS=(desktop login network splash init coreutils tools examples)
+
 # What makes FILE a dynamically linked program: its interpreter, its
 # dynamic section and the libraries it needs, one line; nothing when it
 # is static.
@@ -50,7 +94,51 @@ dynamic_parts() {
     echo "${parts% }"
 }
 
-# The negative control: a program calling a C function, for brixOS.
+# The symbols FILE imports, sorted, on one line.
+imports_of() {
+    readelf --dyn-syms -W "$1" 2> /dev/null | awk '$7 == "UND" && $8 != "" { sub(/@.*/, "", $8); print $8 }' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+# What is wrong with the brixOS program NAME at FILE (nothing: it is as
+# it should be).
+brixos_problem() {
+    local name=$1 file=$2 parts
+    parts=$(dynamic_parts "$file")
+    if [[ -n "${EXPECTED_DYNAMIC_BRIX[$name]:-}" ]]; then
+        [[ -n "$parts" ]] || echo "is static now: take it off EXPECTED_DYNAMIC_BRIX"
+    elif [[ -n "$parts" ]]; then
+        echo "is a dynamically linked program on brixOS: $parts"
+    fi
+}
+
+# What is wrong with the Linux program NAME at FILE; LISTED: whether it
+# counts as on GPU_PROGRAMS.
+linux_problem() {
+    local name=$1 file=$2 listed=$3 parts imports allowed symbol extra
+    parts=$(dynamic_parts "$file")
+    if [[ "$listed" != yes ]]; then
+        [[ -z "$parts" ]] || echo "is dynamically linked but uses no GPU (not on GPU_PROGRAMS): $parts"
+        return
+    fi
+    if [[ -z "$parts" ]]; then
+        echo "is on GPU_PROGRAMS but static: it no longer asks for the GPU, or the list is out of date"
+        return
+    fi
+    [[ "$parts" == "INTERP /lib64/ld-linux-x86-64.so.2 DYNAMIC NEEDED libc.so.6" ]] || { echo "links more than the system's loader and libc.so.6: $parts"; return; }
+    allowed=" $ALLOWED_IMPORTS ${MORE_IMPORTS[$name]:-} "
+    imports=$(imports_of "$file")
+    for symbol in $imports; do
+        [[ "$allowed" == *" $symbol "* ]] || { echo "imports $symbol (only the dynamic linker's dlopen, dlsym, dlclose and exit)"; return; }
+    done
+    for extra in ${MORE_IMPORTS[$name]:-}; do
+        [[ " $imports " == *" $extra "* ]] || { echo "no longer imports $extra: take it off MORE_IMPORTS"; return; }
+    done
+    readelf -sW "$file" > "$work/symbols" 2> /dev/null || true
+    grep -q 'std/src/vulkan/loader.mlx:' "$work/symbols" || echo "imports dlopen, but has no std.vulkan loader"
+}
+
+# The negative controls: a program calling a C function, for brixOS and
+# for Linux, and a static one.
 cat > "$work/probe.mlx" <<'EOF'
 extern("c") fn getpid() -> i32
 pub fn main() -> u8 {
@@ -58,46 +146,92 @@ pub fn main() -> u8 {
     return 13
 }
 EOF
+cat > "$work/static.mlx" <<'EOF'
+pub fn main() -> u8 { return 13 }
+EOF
 "$compiler" --quiet --target=x86_64-brixos "$work/probe.mlx" -o "$work/probe-brixos"
-control=$(dynamic_parts "$work/probe-brixos")
-if [[ "$control" != *INTERP* || "$control" != *NEEDED* ]]; then
-    echo "FAIL the negative control: a brixOS program calling a C function was not found dynamic ($control)"
-    exit 1
-fi
-echo "ok   the negative control: a brixOS program calling a C function is found dynamic ($control)"
+"$compiler" --quiet "$work/probe.mlx" -o "$work/probe-linux"
+"$compiler" --quiet "$work/static.mlx" -o "$work/static-linux"
+control=$(brixos_problem probe "$work/probe-brixos")
+[[ "$control" == *"dynamically linked"*INTERP*NEEDED* ]] || { echo "FAIL the negative control: a brixOS program calling a C function was not found dynamic ($control)"; exit 1; }
+echo "ok   the negative control: a brixOS program calling a C function is found: $control"
+control=$(linux_problem probe "$work/probe-linux" no)
+[[ "$control" == *"uses no GPU"* ]] || { echo "FAIL the negative control: a Linux program calling a C function, not on the list, was not found ($control)"; exit 1; }
+echo "ok   the negative control: a Linux program calling a C function, not on the list, is found: $control"
+control=$(linux_problem probe "$work/probe-linux" yes)
+[[ "$control" == *"imports getpid"* ]] || { echo "FAIL the negative control: a listed program importing getpid was not found ($control)"; exit 1; }
+echo "ok   the negative control: a listed program importing more than dlopen is found: $control"
+control=$(linux_problem probe "$work/static-linux" yes)
+[[ "$control" == *"static"* ]] || { echo "FAIL the negative control: a static program on the list was not found ($control)"; exit 1; }
+echo "ok   the negative control: a static program on the list is found: $control"
 
-# The brixOS programs, by build.mlx's own steps.
-# (The list goes to stderr.)
+# build.mlx's steps: name, kind, output (the list goes to stderr).
 ./mlx build --list > "$work/steps" 2>&1
-mapfile -t brix_steps < <(awk '$2 == "program" && $1 ~ /^brix\// && $1 != "brix/kernel" { print $1 }' "$work/steps")
+declare -A kind_of output_of
+while read -r step kind output _; do
+    kind_of[$step]=$kind
+    output_of[$step]=$output
+done < <(awk '/^steps:/ { inside = 1; next } inside && NF >= 3 { print $1, $2, $3 }' "$work/steps")
+mapfile -t brix_steps < <(awk '/^steps:/ { inside = 1; next } inside && $2 == "program" && $1 ~ /^brix\// && $1 != "brix/kernel" { print $1 }' "$work/steps")
 (( ${#brix_steps[@]} > 20 )) || { echo "FAIL build.mlx lists only ${#brix_steps[@]} brixOS programs" >&2; exit 1; }
-./mlx build "${brix_steps[@]}" brix-coreutils > "$work/build.log" 2>&1 || { cat "$work/build.log"; echo "FAIL the brixOS programs do not build"; exit 1; }
+# The groups' steps, in the order they would be built.
+./mlx build --dry-run --force "${LINUX_GROUPS[@]}" > "$work/linux-steps" 2>&1
+mapfile -t linux_steps < <(sed -n 's/^\[[0-9]*\/[0-9]*\] //p' "$work/linux-steps")
+(( ${#linux_steps[@]} > 50 )) || { echo "FAIL the groups ${LINUX_GROUPS[*]} hold only ${#linux_steps[@]} steps" >&2; exit 1; }
+
+# (mlx build takes at most 64 names at a time.)
+build() {
+    ./mlx build "$@" >> "$work/build.log" 2>&1 || { cat "$work/build.log"; echo "FAIL the programs do not build"; exit 1; }
+}
+for (( at = 0; at < ${#brix_steps[@]}; at += 60 )); do
+    build "${brix_steps[@]:at:60}"
+done
+build brix-coreutils "${LINUX_GROUPS[@]}"
+
+# brixOS.
 checked=0
+before=$failures
 for step in "${brix_steps[@]}"; do
     name=${step#brix/}
     file=mlx-out/bin/brix/$name
     [[ -f "$file" ]] || { fail "$step: no $file"; continue; }
-    parts=$(dynamic_parts "$file")
     checked=$((checked + 1))
-    if [[ -n "${EXPECTED_DYNAMIC_BRIX[$name]:-}" ]]; then
-        if [[ -z "$parts" ]]; then
-            fail "$step is static now: take it off EXPECTED_DYNAMIC_BRIX"
-        else
-            echo "note $step is still dynamic ($parts): ${EXPECTED_DYNAMIC_BRIX[$name]}"
-        fi
-    elif [[ -n "$parts" ]]; then
-        fail "$step is a dynamically linked program on brixOS: $parts"
+    problem=$(brixos_problem "$name" "$file")
+    if [[ -n "$problem" ]]; then
+        fail "$step $problem"
+    elif [[ -n "${EXPECTED_DYNAMIC_BRIX[$name]:-}" ]]; then
+        echo "note $step is still dynamic: ${EXPECTED_DYNAMIC_BRIX[$name]}"
     fi
 done
 for file in mlx-out/bin/brix/coreutils/*; do
     [[ -f "$file" ]] || continue
-    parts=$(dynamic_parts "$file")
     checked=$((checked + 1))
-    [[ -z "$parts" ]] || fail "brix-coreutils ${file##*/} is a dynamically linked program on brixOS: $parts"
+    problem=$(brixos_problem "coreutils/${file##*/}" "$file")
+    [[ -z "$problem" ]] || fail "brix-coreutils ${file##*/} $problem"
 done
-if (( failures == 0 )); then
-    echo "ok   $checked brixOS programs are static: no interpreter, no dynamic section, no library"
-fi
+(( failures > before )) || echo "ok   $checked brixOS programs are static: no interpreter, no dynamic section, no library"
+
+# Linux.
+checked=0
+gpu=0
+before=$failures
+declare -A seen=()
+for step in "${linux_steps[@]}"; do
+    [[ "${kind_of[$step]:-}" == program ]] || continue
+    file=${output_of[$step]}
+    [[ "$file" == mlx-out/bin/* ]] || continue
+    [[ -f "$file" ]] || { fail "$step: no $file"; continue; }
+    seen[$step]=1
+    checked=$((checked + 1))
+    listed=no
+    if [[ -n "${GPU_PROGRAMS[$step]:-}" ]]; then listed=yes; gpu=$((gpu + 1)); fi
+    problem=$(linux_problem "$step" "$file" "$listed")
+    [[ -z "$problem" ]] || fail "$step $problem"
+done
+for name in "${!GPU_PROGRAMS[@]}"; do
+    [[ -n "${seen[$name]:-}" ]] || fail "$name is on GPU_PROGRAMS but no program of the groups ${LINUX_GROUPS[*]}"
+done
+(( failures > before )) || echo "ok   $checked Linux programs: $((checked - gpu)) static, $gpu that use the GPU dynamic for Mesa alone (the system's loader, libc.so.6, dlopen, dlsym, dlclose and exit)"
 
 if (( failures > 0 )); then
     echo "$failures failure(s)"

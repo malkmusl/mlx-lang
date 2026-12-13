@@ -190,7 +190,11 @@ and its input (`panel.mlx`, with `panel_input.mlx`, `panel_frames.mlx`,
 popup menus in `panel_menu.mlx` and drag and drop in `panel_drag.mlx`), the keymap (`keyboard.mlx`),
 desktop entries and their PNG icons (`apps.mlx`, with `std.png`) and the
 per-turn value release (`turns.mlx`). They draw with Vulkan, the
-desktop's standard for every app: `std.ui.canvas` records what it is
+desktop's standard for every app, which each asks for
+(`panel.offerGpu`, `std.ui.host.offerGpu`; a program that does not, such
+as Nebula, draws on the CPU and links no Vulkan driver path, and on Linux
+not the system's dynamic linker that loads Mesa's drivers, so it stays
+static): `std.ui.canvas` records what it is
 asked to draw and `std.ui.gpu_canvas` has the `paint` compute shader draw it all in
 one pass, into buffers handed to the compositor as dma-bufs
 (linux-dmabuf, ARGB8888, in device memory the compositor can map), or,
