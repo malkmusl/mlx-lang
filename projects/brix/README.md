@@ -1564,14 +1564,25 @@ the word Info.STAGE):
   These are the only display-side words any step writes.
   The four idle interrupts (CP_INT_CNTL_RING0) are off from before the
   graphics processor is unhalted until the ring test is over, as Linux
-  has them until all its rings passed their tests.
+  has them until all its rings passed their tests. Before the PFP, ME
+  and CE are unhalted the first time, while they are still halted, G5
+  reads their microcode RAMs back through their ports
+  (CP_PFP_UCODE_ADDR/DATA, CP_ME_RAM_RADDR/DATA, CP_CE_UCODE_ADDR/DATA),
+  word for word, and holds them against the files the SMC loaded them
+  from; one line says, for each, its address word as found (put back
+  afterwards), how many words hold, the first that does not, and its
+  first words.
   When the ring test does not come back, a line before the failure says
   where the graphics processor stands, read before it is halted: its
   stall and busy words (CP_STALLED_STAT1 to 3, CP_BUSY_STAT, the
   fetcher's), the RLC's gating, safe mode and sleep words, the
   interrupt and power words, GRBM_STATUS_SE0 to 3, GRBM_READ_ERROR
-  (before the start and now) and GRBM_READ_ERROR2, how often in 1000
-  looks the PFP waited on a register read, how often it did right
+  (before the start and now) and GRBM_READ_ERROR2, where each processor
+  starts (CP_*_PRGRM_CNTR_START, CP_*_INTR_ROUTINE_START), the PFP's load,
+  buffer and completion words, the ring's control and write pointer poll
+  words, how often in 1000 looks the PFP waited on a register read (and
+  the GRBM's two request bits of the pipe, the PFP parsing packets, the
+  ME waiting on a register read), how often it did right
   after the unhalt with the ring still empty, its queues' pointers and
   the last eight packet headers each of PFP, ME and CE. Where the ring fetched nothing at all (the
   card's own read pointer still 0), G5 turns the doorbell off and tells
