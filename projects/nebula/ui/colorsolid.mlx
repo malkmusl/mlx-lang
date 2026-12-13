@@ -17,11 +17,35 @@
 //
 // It is drawn forwards: points on the cube's six faces (and on the cut
 // face) are put where the space and the view place them, the nearest one
-// of each pixel kept (a depth buffer), each a little larger than the
+// of each sample kept (a depth buffer), each a little larger than the
 // space between them so no gap shows. The points are worked out once
-// (Cloud): turning and morphing only project them again. A pixel shows a colour exactly as
-// it is: what is picked is what is seen. Pixels are straight 0xAARRGGBB
-// (alpha 0 around the body, or `background`).
+// (Cloud), in the two spaces a morph goes between: turning, morphing and
+// switching between those two spaces only project them again. Then every
+// sample gets the colour exactly where its ray meets the body (refine):
+// a pixel shows a colour exactly as it is, and what is picked is what is
+// seen. Pixels are straight 0xAARRGGBB (alpha 0 around the body, or
+// `background`).
+//
+// The sharp picture (four samples a pixel, each refined) takes time: at
+// the docker's size (260 x 260) 40 to 160 ms of a core, at 600 x 600 0.2
+// to 0.8 s, the sRGB cube cut the most (the README has the numbers).
+// render() makes it at once; begin() shows the plain one (a sample a
+// pixel, the dots as they are; a few milliseconds) at once, and advance()
+// makes the sharp one in steps of a given time (its samples cleared, its
+// dots drawn sixteen rows of a face at a time, a row of samples refined
+// after the other, each row of pixels shown when its samples are), for a
+// program that draws a frame between them:
+//
+//     _ = colorsolid.begin(&solid, 300, 300)
+//     ... a frame later, and in each frame until it says so:
+//     if !colorsolid.advance(&solid, 8000000) { ... wake for another frame ... }
+//
+// The faces of the two cubes are planes: their samples are where the ray
+// meets the planes (analytic, the default), and a cube's cut face where
+// the lightness along the ray first comes down to the cut from the front
+// (Newton's steps; cutOfCube); OKLab's body is searched along the ray
+// from where the dots put it (a sample between dots far apart, from
+// where they put theirs).
 const std = @import("std")
 const math = @import("std.math")
 const color = @import("../core/color.mlx")
@@ -37,6 +61,33 @@ pub const OKLAB: u8 = 2
 // OKLab's a and b are stretched by this, so its body is about as wide as
 // the cube.
 const OKLAB_SPREAD: f64 = 2.1
+
+// The most points a side of a face has.
+const MOST_STEPS: i32 = 600
+
+// What a render needs on the way: the view's turn, the picture's middle
+// and scale, the dot's size.
+const Frame = struct {
+    cosYaw: f64
+    sinYaw: f64
+    cosPitch: f64
+    sinPitch: f64
+    centreX: f64
+    centreY: f64
+    scale: f64
+    dot: i32
+    // Samples a pixel each way (the ring is drawn so much larger).
+    factor: i32
+}
+
+// Where the picture made in steps is (begin, advance): none (the picture
+// is as render made it, or as the last step finished it); the plain one
+// shown, the sharp one's samples to clear next; its dots being drawn; its
+// rows being refined.
+const PASS_NONE: u8 = 0
+const PASS_START: u8 = 1
+const PASS_DOTS: u8 = 2
+const PASS_ROWS: u8 = 3
 
 pub const Solid = struct {
     allocator: Allocator
@@ -54,6 +105,9 @@ pub const Solid = struct {
     // A colour marked with a ring where it lies (hasMark).
     mark: u32
     hasMark: bool
+    // The cubes' faces where the ray meets their planes (true), or
+    // searched along the ray as OKLab's body is (false; for comparison).
+    analytic: bool
     // The picture, `width` x `height` (heap memory), made from one
     // `supersample` times as large each way (its colours and depth:
     // `work`), each pixel the mean of its samples: smooth edges, no dots.
@@ -70,6 +124,15 @@ pub const Solid = struct {
     // The points, kept between renders.
     faces: Cloud
     cutFace: Cloud
+    // The picture being made in steps: where it is, the next row (of the
+    // faces' points, or of samples to refine), its view; the plain
+    // picture's depths (heap memory, a pixel each) while its dots are
+    // being drawn.
+    pass: u8
+    next: i32
+    frame: Frame
+    shownDepth: usize
+    shownCapacity: usize
 }
 
 pub fn init(solid: *Solid, allocator: Allocator) -> void {
@@ -83,6 +146,7 @@ pub fn init(solid: *Solid, allocator: Allocator) -> void {
     solid.*.background = 0
     solid.*.mark = 0
     solid.*.hasMark = false
+    solid.*.analytic = true
     solid.*.width = 0
     solid.*.height = 0
     solid.*.pixels = 0
@@ -95,6 +159,11 @@ pub fn init(solid: *Solid, allocator: Allocator) -> void {
     solid.*.workCapacity = 0
     solid.*.faces = emptyCloud()
     solid.*.cutFace = emptyCloud()
+    solid.*.pass = PASS_NONE
+    solid.*.next = 0
+    solid.*.shownDepth = 0
+    solid.*.shownCapacity = 0
+    solid.*.frame = Frame.{ .cosYaw = 1.0, .sinYaw = 0.0, .cosPitch = 1.0, .sinPitch = 0.0, .centreX = 0.0, .centreY = 0.0, .scale = 1.0, .dot = 3, .factor = 1 }
 }
 
 // Gives back the points kept and the picture.
@@ -102,12 +171,17 @@ pub fn release(solid: *Solid) -> void {
     freeCloud(solid.*.allocator, &solid.*.faces)
     freeCloud(solid.*.allocator, &solid.*.cutFace)
     releasePicture(solid)
+    solid.*.pass = PASS_NONE
 }
 
 fn releasePicture(solid: *Solid) -> void {
     if solid.*.capacity != 0 {
         unsafe { solid.*.allocator.free(@ptrFromInt([*]u8, solid.*.pixels), solid.*.capacity * 4, 16) }
         solid.*.capacity = 0
+    }
+    if solid.*.shownCapacity != 0 {
+        unsafe { solid.*.allocator.free(@ptrFromInt([*]u8, solid.*.shownDepth), solid.*.shownCapacity * 8, 16) }
+        solid.*.shownCapacity = 0
     }
     releaseWork(solid)
 }
@@ -138,8 +212,13 @@ pub fn turn(solid: *Solid, dx: i32, dy: i32) -> void {
     solid.*.pitch = pitch
 }
 
-// Where a colour (sRGB channels 0..1, its OKLab beside) lies in `space`.
-fn place(space: u8, r: f64, g: f64, b: f64, l: f64, oa: f64, ob: f64, x: *f64, y: *f64, z: *f64) -> void {
+// The space a switch from `space` goes to, the other one a cloud keeps
+// while it is still: OKLab's and the sRGB cube's are each the other's.
+fn partner(space: u8) -> u8 { return if space == OKLAB { SRGB } else { OKLAB } }
+
+// Where a colour (sRGB channels 0..1, the same in linear light, its OKLab)
+// lies in `space`.
+fn place(space: u8, r: f64, g: f64, b: f64, lr: f64, lg: f64, lb: f64, l: f64, oa: f64, ob: f64, x: *f64, y: *f64, z: *f64) -> void {
     if space == OKLAB {
         x.* = oa * OKLAB_SPREAD
         y.* = l - 0.5
@@ -147,9 +226,9 @@ fn place(space: u8, r: f64, g: f64, b: f64, l: f64, oa: f64, ob: f64, x: *f64, y
         return
     }
     if space == LINEAR {
-        x.* = color.srgbToLinear(r) - 0.5
-        y.* = color.srgbToLinear(b) - 0.5
-        z.* = color.srgbToLinear(g) - 0.5
+        x.* = lr - 0.5
+        y.* = lb - 0.5
+        z.* = lg - 0.5
         return
     }
     x.* = r - 0.5
@@ -158,35 +237,55 @@ fn place(space: u8, r: f64, g: f64, b: f64, l: f64, oa: f64, ob: f64, x: *f64, y
 }
 
 // The points of the body, worked out once: for every point its colour,
-// its OKLab lightness (for the cut) and its place in the two spaces of
-// the morph. Turning the body or moving along the morph only puts them
-// into the picture again; the colour conversions (three cube roots a
-// point) run when the size or the spaces change (and the cut face's when
-// the cut does). Each array is its own heap block (none near brixOS's 16
-// MiB a block: some 8 MB of them at the largest size).
+// its OKLab lightness (for the cut) and its place in two spaces (those
+// of the morph; while the body is still, its space and the one a switch
+// goes to). Turning the body, moving along the morph or switching between
+// the two only puts them into the picture again; the colour conversions
+// (three cube roots a point) run when the size or another space is asked
+// for (and the cut face's when the cut moves). Each array is its own heap
+// block.
 const Cloud = struct {
     count: usize
     capacity: usize
     colours: usize
     light: usize
-    from: usize
-    to: usize
-    // What it was made for.
+    first: usize
+    second: usize
+    // What it was made for: the points a side, its two spaces, the cut.
     steps: i32
-    fromSpace: u8
-    toSpace: u8
+    firstSpace: u8
+    secondSpace: u8
     cut: f64
     valid: bool
 }
 
 fn emptyCloud() -> Cloud {
-    return Cloud.{ .count = 0, .capacity = 0, .colours = 0, .light = 0, .from = 0, .to = 0, .steps = 0, .fromSpace = 0, .toSpace = 0, .cut = 0.0, .valid = false }
+    return Cloud.{ .count = 0, .capacity = 0, .colours = 0, .light = 0, .first = 0, .second = 0, .steps = 0, .firstSpace = 0, .secondSpace = 0, .cut = 0.0, .valid = false }
 }
 
 fn colours(cloud: *const Cloud) -> [*]u32 { return unsafe { @ptrFromInt([*]u32, cloud.*.colours) } }
 fn lights(cloud: *const Cloud) -> [*]f64 { return unsafe { @ptrFromInt([*]f64, cloud.*.light) } }
-fn fromPlaces(cloud: *const Cloud) -> [*]f64 { return unsafe { @ptrFromInt([*]f64, cloud.*.from) } }
-fn toPlaces(cloud: *const Cloud) -> [*]f64 { return unsafe { @ptrFromInt([*]f64, cloud.*.to) } }
+
+// The places of the cloud's points in `space` (one of its two).
+fn placesIn(cloud: *const Cloud, space: u8) -> [*]f64 {
+    const at = if cloud.*.firstSpace == space { cloud.*.first } else { cloud.*.second }
+    return unsafe { @ptrFromInt([*]f64, at) }
+}
+
+// Whether the cloud has places in both spaces of the solid's morph, at
+// `steps` points a side.
+fn holds(cloud: *const Cloud, solid: *const Solid, steps: i32) -> bool {
+    if !cloud.*.valid || cloud.*.steps != steps { return false }
+    const has_from = cloud.*.firstSpace == solid.*.from || cloud.*.secondSpace == solid.*.from
+    const has_to = cloud.*.firstSpace == solid.*.to || cloud.*.secondSpace == solid.*.to
+    return has_from && has_to
+}
+
+// The two spaces to work a cloud out in for the solid.
+fn spacesFor(solid: *const Solid, cloud: *Cloud) -> void {
+    cloud.*.firstSpace = solid.*.from
+    cloud.*.secondSpace = if solid.*.to != solid.*.from { solid.*.to } else { partner(solid.*.from) }
+}
 
 fn freeCloud(allocator: Allocator, cloud: *Cloud) -> void {
     if cloud.*.capacity != 0 {
@@ -194,8 +293,8 @@ fn freeCloud(allocator: Allocator, cloud: *Cloud) -> void {
         unsafe {
             allocator.free(@ptrFromInt([*]u8, cloud.*.colours), n * 4, 16)
             allocator.free(@ptrFromInt([*]u8, cloud.*.light), n * 8, 16)
-            allocator.free(@ptrFromInt([*]u8, cloud.*.from), n * 24, 16)
-            allocator.free(@ptrFromInt([*]u8, cloud.*.to), n * 24, 16)
+            allocator.free(@ptrFromInt([*]u8, cloud.*.first), n * 24, 16)
+            allocator.free(@ptrFromInt([*]u8, cloud.*.second), n * 24, 16)
         }
     }
     cloud.* = emptyCloud()
@@ -205,6 +304,7 @@ fn freeCloud(allocator: Allocator, cloud: *Cloud) -> void {
 fn reserve(allocator: Allocator, cloud: *Cloud, count: usize) -> bool {
     if count <= cloud.*.capacity {
         cloud.*.count = 0
+        cloud.*.valid = false
         return true
     }
     freeCloud(allocator, cloud)
@@ -221,15 +321,16 @@ fn reserve(allocator: Allocator, cloud: *Cloud, count: usize) -> bool {
     }
     cloud.*.colours = @intFromPtr(a.?)
     cloud.*.light = @intFromPtr(b.?)
-    cloud.*.from = @intFromPtr(c.?)
-    cloud.*.to = @intFromPtr(d.?)
+    cloud.*.first = @intFromPtr(c.?)
+    cloud.*.second = @intFromPtr(d.?)
     cloud.*.capacity = count
     cloud.*.count = 0
     return true
 }
 
-// One more point: sRGB channels 0..1 and their OKLab.
-fn add(cloud: *Cloud, r: f64, g: f64, b: f64, l: f64, oa: f64, ob: f64) -> void {
+// One more point: its sRGB channels 0..1, the same in linear light, its
+// OKLab.
+fn add(cloud: *Cloud, r: f64, g: f64, b: f64, lr: f64, lg: f64, lb: f64, l: f64, oa: f64, ob: f64) -> void {
     const at = cloud.*.count
     if at >= cloud.*.capacity { return }
     colours(cloud)[at] = pixel.pack(255, @intFromFloat(u32, r * 255.0 + 0.5), @intFromFloat(u32, g * 255.0 + 0.5), @intFromFloat(u32, b * 255.0 + 0.5))
@@ -237,48 +338,58 @@ fn add(cloud: *Cloud, r: f64, g: f64, b: f64, l: f64, oa: f64, ob: f64) -> void 
     var x: f64 = 0.0
     var y: f64 = 0.0
     var z: f64 = 0.0
-    place(cloud.*.fromSpace, r, g, b, l, oa, ob, &x, &y, &z)
-    const first = fromPlaces(cloud)
+    place(cloud.*.firstSpace, r, g, b, lr, lg, lb, l, oa, ob, &x, &y, &z)
+    const first: [*]f64 = unsafe { @ptrFromInt([*]f64, cloud.*.first) }
     first[at * 3] = x
     first[at * 3 + 1] = y
     first[at * 3 + 2] = z
-    place(cloud.*.toSpace, r, g, b, l, oa, ob, &x, &y, &z)
-    const second = toPlaces(cloud)
+    place(cloud.*.secondSpace, r, g, b, lr, lg, lb, l, oa, ob, &x, &y, &z)
+    const second: [*]f64 = unsafe { @ptrFromInt([*]f64, cloud.*.second) }
     second[at * 3] = x
     second[at * 3 + 1] = y
     second[at * 3 + 2] = z
     cloud.*.count = at + 1
 }
 
-fn addRgb(cloud: *Cloud, r: f64, g: f64, b: f64) -> void {
+// The linear light of the faces' channel values i / steps (a face's
+// points take theirs from here: no power a point).
+var gridLight: [601]f64 = undefined
+
+// A point of a face at grid places (i, j, k) of `steps` (each 0..steps).
+fn addGrid(cloud: *Cloud, i: i32, j: i32, k: i32, last: f64) -> void {
+    const lr = gridLight[@intCast(usize, i)]
+    const lg = gridLight[@intCast(usize, j)]
+    const lb = gridLight[@intCast(usize, k)]
     var l: f64 = 0.0
     var oa: f64 = 0.0
     var ob: f64 = 0.0
-    color.linearToOklab(color.srgbToLinear(r), color.srgbToLinear(g), color.srgbToLinear(b), &l, &oa, &ob)
-    add(cloud, r, g, b, l, oa, ob)
+    oklabOf(lr, lg, lb, &l, &oa, &ob)
+    add(cloud, @floatFromInt(f64, i) / last, @floatFromInt(f64, j) / last, @floatFromInt(f64, k) / last, lr, lg, lb, l, oa, ob)
 }
 
 // The cube's six faces, `steps` points a side.
 fn makeFaces(solid: *Solid, steps: i32) -> bool {
     const cloud = &solid.*.faces
-    if cloud.*.valid && cloud.*.steps == steps && cloud.*.fromSpace == solid.*.from && cloud.*.toSpace == solid.*.to { return true }
+    if holds(cloud, solid, steps) { return true }
     const side = @intCast(usize, steps + 1)
     if !reserve(solid.*.allocator, cloud, side * side * 6) { return false }
-    cloud.*.fromSpace = solid.*.from
-    cloud.*.toSpace = solid.*.to
+    spacesFor(solid, cloud)
     const last = @floatFromInt(f64, steps)
+    var at: i32 = 0
+    while at <= steps {
+        gridLight[@intCast(usize, at)] = color.srgbToLinear(@floatFromInt(f64, at) / last)
+        at += 1
+    }
     var i: i32 = 0
     while i <= steps {
-        const u = @floatFromInt(f64, i) / last
         var j: i32 = 0
         while j <= steps {
-            const v = @floatFromInt(f64, j) / last
-            addRgb(cloud, u, v, 0.0)
-            addRgb(cloud, u, v, 1.0)
-            addRgb(cloud, u, 0.0, v)
-            addRgb(cloud, u, 1.0, v)
-            addRgb(cloud, 0.0, u, v)
-            addRgb(cloud, 1.0, u, v)
+            addGrid(cloud, i, j, 0, last)
+            addGrid(cloud, i, j, steps, last)
+            addGrid(cloud, i, 0, j, last)
+            addGrid(cloud, i, steps, j, last)
+            addGrid(cloud, 0, i, j, last)
+            addGrid(cloud, steps, i, j, last)
             j += 1
         }
         i += 1
@@ -293,12 +404,11 @@ fn makeFaces(solid: *Solid, steps: i32) -> bool {
 fn makeCut(solid: *Solid, steps: i32) -> bool {
     const cloud = &solid.*.cutFace
     const l = solid.*.cut
-    if cloud.*.valid && cloud.*.steps == steps && cloud.*.cut == l && cloud.*.fromSpace == solid.*.from && cloud.*.toSpace == solid.*.to { return true }
+    if holds(cloud, solid, steps) && cloud.*.cut == l { return true }
     const count = steps * 2
     const side = @intCast(usize, count + 1)
     if !reserve(solid.*.allocator, cloud, side * side) { return false }
-    cloud.*.fromSpace = solid.*.from
-    cloud.*.toSpace = solid.*.to
+    spacesFor(solid, cloud)
     const reach: f64 = 0.4
     var i: i32 = 0
     while i <= count {
@@ -311,7 +421,7 @@ fn makeCut(solid: *Solid, steps: i32) -> bool {
             var lb: f64 = 0.0
             color.oklabToLinear(l, oa, ob, &lr, &lg, &lb)
             if lr >= 0.0 && lr <= 1.0 && lg >= 0.0 && lg <= 1.0 && lb >= 0.0 && lb <= 1.0 {
-                add(cloud, color.linearToSrgb(lr), color.linearToSrgb(lg), color.linearToSrgb(lb), l, oa, ob)
+                add(cloud, color.linearToSrgb(lr), color.linearToSrgb(lg), color.linearToSrgb(lb), lr, lg, lb, l, oa, ob)
             }
             j += 1
         }
@@ -323,30 +433,18 @@ fn makeCut(solid: *Solid, steps: i32) -> bool {
     return true
 }
 
-// What a render needs on the way: the view's turn, the picture's middle
-// and scale, the dot's size.
-const Frame = struct {
-    cosYaw: f64
-    sinYaw: f64
-    cosPitch: f64
-    sinPitch: f64
-    centreX: f64
-    centreY: f64
-    scale: f64
-    dot: i32
-    // Samples a pixel each way (the ring is drawn so much larger).
-    factor: i32
-}
-
 // The points of `cloud` (those not lighter than `cut`) into the picture,
-// each where the morph places it, the nearest kept.
-fn project(solid: *Solid, frame: *const Frame, cloud: *const Cloud, cut: f64) -> void {
+// each where the morph places it, the nearest kept: of the faces the rows
+// first..last of their lattice, every `stride`th point of each side (a
+// face's point (i, j) is the cloud's (i * (steps + 1) + j) * 6 + face);
+// the cut face's points are one row (first 0, last 1).
+fn project(solid: *Solid, frame: *const Frame, cloud: *const Cloud, cut: f64, stride: i32, first: i32, last: i32) -> void {
     const into = picture(solid)
     const deep = depths(solid)
     const shade = colours(cloud)
     const light = lights(cloud)
-    const first = fromPlaces(cloud)
-    const second = toPlaces(cloud)
+    const from_places = placesIn(cloud, solid.*.from)
+    const to_places = placesIn(cloud, solid.*.to)
     const t = solid.*.morph
     const keep = 1.0 - t
     const cy = frame.*.cosYaw
@@ -359,44 +457,61 @@ fn project(solid: *Solid, frame: *const Frame, cloud: *const Cloud, cut: f64) ->
     const width = solid.*.innerWidth
     const height = solid.*.innerHeight
     const dot = frame.*.dot
-    var k: usize = 0
-    while k < cloud.*.count {
-        if light[k] <= cut {
-            const x = first[k * 3] * keep + second[k * 3] * t
-            const y = first[k * 3 + 1] * keep + second[k * 3 + 1] * t
-            const z = first[k * 3 + 2] * keep + second[k * 3 + 2] * t
-            const turned_x = x * cy + z * sy
-            const turned_z = z * cy - x * sy
-            const up = y * cp - turned_z * sp
-            const near = y * sp + turned_z * cp
-            const left = @intFromFloat(i32, centre_x + turned_x * scale) - dot / 2
-            const top = @intFromFloat(i32, centre_y - up * scale) - dot / 2
-            if left >= 0 && top >= 0 && left + dot <= width && top + dot <= height {
-                var row: i32 = 0
-                while row < dot {
-                    var index = @intCast(usize, top + row) * @intCast(usize, width) + @intCast(usize, left)
-                    var column: i32 = 0
-                    while column < dot {
-                        if near > deep[index] {
-                            deep[index] = near
-                            into[index] = shade[k]
+    const lattice = cloud == &solid.*.faces
+    const columns: usize = if lattice { @intCast(usize, cloud.*.steps + 1) } else { cloud.*.count }
+    const per: usize = if lattice { 6 } else { 1 }
+    const step = @intCast(usize, if lattice && stride > 1 { stride } else { 1 })
+    var i = @intCast(usize, first)
+    while i < @intCast(usize, last) {
+        var j: usize = 0
+        while j < columns {
+            var k = (i * columns + j) * per
+            const stop = k + per
+            while k < stop {
+                if light[k] <= cut {
+                    const x = from_places[k * 3] * keep + to_places[k * 3] * t
+                    const y = from_places[k * 3 + 1] * keep + to_places[k * 3 + 1] * t
+                    const z = from_places[k * 3 + 2] * keep + to_places[k * 3 + 2] * t
+                    const turned_x = x * cy + z * sy
+                    const turned_z = z * cy - x * sy
+                    const up = y * cp - turned_z * sp
+                    const near = y * sp + turned_z * cp
+                    const left = @intFromFloat(i32, centre_x + turned_x * scale) - dot / 2
+                    const top = @intFromFloat(i32, centre_y - up * scale) - dot / 2
+                    if left >= 0 && top >= 0 && left + dot <= width && top + dot <= height {
+                        var row: i32 = 0
+                        while row < dot {
+                            var index = @intCast(usize, top + row) * @intCast(usize, width) + @intCast(usize, left)
+                            var column: i32 = 0
+                            while column < dot {
+                                if near > deep[index] {
+                                    deep[index] = near
+                                    into[index] = shade[k]
+                                }
+                                index += 1
+                                column += 1
+                            }
+                            row += 1
                         }
-                        index += 1
-                        column += 1
                     }
-                    row += 1
                 }
+                k += 1
             }
+            j += step
         }
-        k += 1
+        i += step
     }
 }
 
-// Draws the body at `width` x `height` into the solid's own pixels. False
-// when there is no memory for them.
-pub fn render(solid: *Solid, width: i32, height: i32) -> bool {
+fn factorOf(solid: *const Solid) -> i32 {
+    return if solid.*.supersample > 3 { 3 } else if solid.*.supersample < 1 { 1 } else { solid.*.supersample }
+}
+
+// Memory for a picture `width` x `height` at `factor` samples a pixel
+// each way, its samples cleared (the background, no depth), the view it
+// is drawn for, the points worked out. False without memory.
+fn prepare(solid: *Solid, width: i32, height: i32, factor: i32, frame: *Frame) -> bool {
     if width < 1 || height < 1 || width > 4096 || height > 4096 { return false }
-    const factor = if solid.*.supersample > 3 { 3 } else if solid.*.supersample < 1 { 1 } else { solid.*.supersample }
     const count = @intCast(usize, width) * @intCast(usize, height)
     if count > solid.*.capacity {
         if solid.*.capacity != 0 {
@@ -437,82 +552,510 @@ pub fn render(solid: *Solid, width: i32, height: i32) -> bool {
         index += 1
     }
     const side = if inner_width < inner_height { inner_width } else { inner_height }
-    const frame = Frame.{
+    frame.* = Frame.{
         .cosYaw = math.cos(solid.*.yaw), .sinYaw = math.sin(solid.*.yaw),
         .cosPitch = math.cos(solid.*.pitch), .sinPitch = math.sin(solid.*.pitch),
         .centreX = @floatFromInt(f64, inner_width) / 2.0, .centreY = @floatFromInt(f64, inner_height) / 2.0,
         .scale = @floatFromInt(f64, side) / 1.6, .dot = 3, .factor = factor,
     }
-    // A point every sample and a half: the dots of three cover the gaps.
-    var steps = @intFromFloat(i32, frame.scale * 0.75)
+    // A point every sample and a third of the sharp picture, a dot of
+    // three samples each. (The plain picture takes every other point of a
+    // side, a pixel and a third apart: as many points for one sample a
+    // pixel as for two, so a still body and a turning one share them.)
+    const dense = if factor < 2 { 2 } else { factor }
+    const least = if width < height { width } else { height }
+    var steps = @intFromFloat(i32, @floatFromInt(f64, least * dense) / 1.6 * 0.75)
     if steps < 16 { steps = 16 }
-    if steps > 600 { steps = 600 }
+    if steps > MOST_STEPS { steps = MOST_STEPS }
     if !makeFaces(solid, steps) { return false }
-    const cut: f64 = if solid.*.cut < 1.0 { solid.*.cut } else { 2.0 }
-    project(solid, &frame, &solid.*.faces, cut)
-    if solid.*.cut < 1.0 && solid.*.cut > 0.0 {
-        if !makeCut(solid, steps) { return false }
-        project(solid, &frame, &solid.*.cutFace, 2.0)
-    }
-    if factor >= 2 { refine(solid, &frame) }
-    if solid.*.hasMark { drawMark(solid, &frame) }
-    shrink(solid, factor)
+    if hasCut(solid) && !makeCut(solid, steps) { return false }
     return true
 }
 
-// Every sample the colour exactly where its ray meets the body: from the
-// depth its dot gave, the ray is searched for the body's first point (its
-// surface or the cut face: forward while the place is still inside, then
-// halving between outside and inside) and the colour of that point is the
-// sample's. So the picture has no dots and no steps of colour: between
-// samples it changes as the body does. (Along a morph between two spaces
-// the dots stay as they are; a sample whose ray does not meet the body
-// near its dot, at the very edge, keeps its dot's colour.)
-fn refine(solid: *Solid, frame: *const Frame) -> void {
-    if solid.*.from != solid.*.to && solid.*.morph > 0.0 && solid.*.morph < 1.0 { return }
+fn hasCut(solid: *const Solid) -> bool { return solid.*.cut < 1.0 && solid.*.cut > 0.0 }
+
+// The faces' points of lattice rows first..last into the picture (every
+// other point of a side for the plain picture).
+fn projectFaces(solid: *Solid, frame: *const Frame, first: i32, last: i32) -> void {
+    const cut: f64 = if solid.*.cut < 1.0 { solid.*.cut } else { 2.0 }
+    project(solid, frame, &solid.*.faces, cut, if frame.*.factor < 2 { 2 } else { 1 }, first, last)
+}
+
+// The samples of a picture `width` x `height` at `factor` samples a pixel
+// each way, as the dots put them (their colours and depths), and the
+// view they were drawn for. False without memory.
+fn drawDots(solid: *Solid, width: i32, height: i32, factor: i32, frame: *Frame) -> bool {
+    if !prepare(solid, width, height, factor, frame) { return false }
+    projectFaces(solid, frame, 0, solid.*.faces.steps + 1)
+    if hasCut(solid) { project(solid, frame, &solid.*.cutFace, 2.0, 1, 0, 1) }
+    return true
+}
+
+// Draws the body at `width` x `height` into the solid's own pixels, at
+// once (a picture being made in steps is given up). False when there is
+// no memory for them.
+pub fn render(solid: *Solid, width: i32, height: i32) -> bool {
+    solid.*.pass = PASS_NONE
+    const factor = factorOf(solid)
+    var frame = solid.*.frame
+    if !drawDots(solid, width, height, factor, &frame) { return false }
+    if factor >= 2 { refineRows(solid, &frame, 0, solid.*.innerHeight) }
+    if solid.*.hasMark { drawMark(solid, &frame) }
+    shrinkRows(solid, factor, 0, solid.*.height)
+    return true
+}
+
+// Begins the picture at `width` x `height` in steps: the plain one (a
+// sample a pixel, the dots as they are) at once into the solid's pixels;
+// advance() makes the sharp one (`supersample` samples a pixel each way).
+// With a supersample of 1 the plain one is all there is. False without
+// memory.
+pub fn begin(solid: *Solid, width: i32, height: i32) -> bool {
+    const factor = factorOf(solid)
+    if factor < 2 { return render(solid, width, height) }
+    solid.*.supersample = 1
+    const made = render(solid, width, height)
+    solid.*.supersample = factor
+    if !made { return false }
+    // (What is in front where, as the plain picture has it: seen() asks
+    // it while the sharp one's dots are being drawn.)
+    const count = @intCast(usize, width) * @intCast(usize, height)
+    if count > solid.*.shownCapacity {
+        if solid.*.shownCapacity != 0 {
+            unsafe { solid.*.allocator.free(@ptrFromInt([*]u8, solid.*.shownDepth), solid.*.shownCapacity * 8, 16) }
+            solid.*.shownCapacity = 0
+        }
+        const memory = solid.*.allocator.alloc(count * 8, 16)
+        if memory == null { return true }
+        solid.*.shownDepth = @intFromPtr(memory.?)
+        solid.*.shownCapacity = count
+    }
+    const from = depths(solid)
+    const into: [*]f64 = unsafe { @ptrFromInt([*]f64, solid.*.shownDepth) }
+    var index: usize = 0
+    while index < count {
+        into[index] = from[index]
+        index += 1
+    }
+    solid.*.pass = PASS_START
+    return true
+}
+
+// Whether the picture is finished (not one being made in steps).
+pub fn sharp(solid: *const Solid) -> bool { return solid.*.pass == PASS_NONE }
+
+// The faces' lattice rows projected in one step of the dots.
+const ROWS_A_STEP: i32 = 16
+
+// Goes on with the picture begin() began for about `nanoseconds` (at
+// least one step: the sharp picture's samples cleared, sixteen rows of
+// the faces' points or the cut face's points drawn, or a row of samples
+// refined): the rows of pixels done are in the pixels at once, the rest
+// show the plain picture. True when the picture is sharp (then it is the
+// one render() makes); false while more is to come.
+pub fn advance(solid: *Solid, nanoseconds: usize) -> bool {
+    if solid.*.pass == PASS_NONE { return true }
+    const started = std.time.monotonicNanoseconds()
+    const factor = factorOf(solid)
+    while solid.*.pass != PASS_NONE {
+        if solid.*.pass == PASS_START {
+            var frame = solid.*.frame
+            if !prepare(solid, solid.*.width, solid.*.height, factor, &frame) {
+                solid.*.pass = PASS_NONE
+                return true
+            }
+            solid.*.frame = frame
+            solid.*.next = 0
+            solid.*.pass = PASS_DOTS
+        } else if solid.*.pass == PASS_DOTS {
+            const rows = solid.*.faces.steps + 1
+            if solid.*.next < rows {
+                const last = if solid.*.next + ROWS_A_STEP < rows { solid.*.next + ROWS_A_STEP } else { rows }
+                projectFaces(solid, &solid.*.frame, solid.*.next, last)
+                solid.*.next = last
+            } else {
+                if hasCut(solid) { project(solid, &solid.*.frame, &solid.*.cutFace, 2.0, 1, 0, 1) }
+                solid.*.pass = PASS_ROWS
+                // (Along a morph nothing is refined: the dots are the
+                // picture.)
+                solid.*.next = if morphing(solid) { solid.*.innerHeight } else { 0 }
+            }
+        } else if solid.*.next < solid.*.innerHeight {
+            const row = solid.*.next
+            refineRows(solid, &solid.*.frame, row, row + 1)
+            solid.*.next = row + 1
+            // A row of pixels when its samples are all refined.
+            if solid.*.next % factor == 0 || solid.*.next == solid.*.innerHeight {
+                const shown = row / factor
+                shrinkRows(solid, factor, shown, shown + 1)
+                // The ring over the rows refined (and those it covers
+                // shown with it): render() draws it after refining, so
+                // it ends as there.
+                if solid.*.hasMark {
+                    drawMark(solid, &solid.*.frame)
+                    var top: i32 = 0
+                    var bottom: i32 = 0
+                    markRows(solid, &solid.*.frame, &top, &bottom)
+                    if top < shown + 1 { shrinkRows(solid, factor, top, if bottom < shown + 1 { bottom } else { shown + 1 }) }
+                }
+            }
+        } else {
+            if solid.*.hasMark { drawMark(solid, &solid.*.frame) }
+            shrinkRows(solid, factor, 0, solid.*.height)
+            solid.*.pass = PASS_NONE
+            return true
+        }
+        if std.time.elapsedNanoseconds(started, std.time.monotonicNanoseconds()) >= nanoseconds { return false }
+    }
+    return true
+}
+
+fn morphing(solid: *const Solid) -> bool {
+    return solid.*.from != solid.*.to && solid.*.morph > 0.0 && solid.*.morph < 1.0
+}
+
+// The near values between which the ray through (turned_x, up) of the
+// view is inside the cube (the sRGB cube's and the linear one's place,
+// -0.5..0.5 each way): each of the cube's coordinates along the ray is
+// a + b * near, and each pair of faces holds it between two values of
+// near. False when the ray misses the cube.
+fn throughCube(turned_x: f64, up: f64, cy: f64, sy: f64, cp: f64, sp: f64, back: *f64, front: *f64) -> bool {
+    return throughBox(turned_x, up, cy, sy, cp, sp, 0.5, back, front)
+}
+
+// The same for a box `wide` from the middle across (x and z) and 0.5 up
+// and down: the cube's with 0.5, OKLab's body's with OKLAB_WIDE.
+fn throughBox(turned_x: f64, up: f64, cy: f64, sy: f64, cp: f64, sp: f64, wide: f64, back: *f64, front: *f64) -> bool {
+    var low: f64 = -1000.0
+    var high: f64 = 1000.0
+    if !between(turned_x * cy + up * sp * sy, -cp * sy, wide, &low, &high) { return false }
+    if !between(up * cp, sp, 0.5, &low, &high) { return false }
+    if !between(turned_x * sy - up * sp * cy, cp * cy, wide, &low, &high) { return false }
+    back.* = low
+    front.* = high
+    return true
+}
+
+// sRGB in OKLab has a from -0.234 to 0.276 and b from -0.312 to 0.199,
+// so its body (a and b times OKLAB_SPREAD) lies within 0.66 of the
+// middle across.
+const OKLAB_WIDE: f64 = 0.7
+
+// Narrows low..high to where a + b * near lies in -half..half.
+fn between(a: f64, b: f64, half: f64, low: *f64, high: *f64) -> bool {
+    if b > -0.000000000001 && b < 0.000000000001 {
+        return a >= -half && a <= half
+    }
+    var one = (-half - a) / b
+    var other = (half - a) / b
+    if one > other {
+        const swap = one
+        one = other
+        other = swap
+    }
+    if one > low.* { low.* = one }
+    if other < high.* { high.* = other }
+    return low.* <= high.*
+}
+
+// The colour of the cube's place at `near` on the ray (held to the cube:
+// the faces' planes leave it by a rounding), and whether it is not
+// lighter than the cut.
+fn cubeColour(solid: *const Solid, space: u8, turned_x: f64, up: f64, near: f64, cy: f64, sy: f64, cp: f64, sp: f64, r: *f64, g: *f64, b: *f64) -> bool {
+    const y = up * cp + near * sp
+    const turned_z = near * cp - up * sp
+    const x = turned_x * cy - turned_z * sy
+    const z = turned_x * sy + turned_z * cy
+    const red = clampUnit(x + 0.5)
+    const green = clampUnit(z + 0.5)
+    const blue = clampUnit(y + 0.5)
+    if space == LINEAR {
+        r.* = color.linearToSrgb(red)
+        g.* = color.linearToSrgb(green)
+        b.* = color.linearToSrgb(blue)
+    } else {
+        r.* = red
+        g.* = green
+        b.* = blue
+    }
+    if solid.*.cut >= 1.0 { return true }
+    return cubeLightness(space, red, green, blue) <= solid.*.cut
+}
+
+// The OKLab lightness of a place of the cube in `space`.
+fn cubeLightness(space: u8, red: f64, green: f64, blue: f64) -> f64 {
+    var l: f64 = 0.0
+    var oa: f64 = 0.0
+    var ob: f64 = 0.0
+    if space == LINEAR {
+        oklabOf(red, green, blue, &l, &oa, &ob)
+    } else {
+        oklabOf(toLinear(red), toLinear(green), toLinear(blue), &l, &oa, &ob)
+    }
+    return l
+}
+
+// core/color's linearToOklab and srgbToLinear with the roots below: what
+// the cloud and the searches take a million times. (They agree with
+// those to a few units of the last bit.)
+fn oklabOf(red: f64, green: f64, blue: f64, l: *f64, a: *f64, b: *f64) -> void {
+    const cone_l = cubeRoot(0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue)
+    const cone_m = cubeRoot(0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue)
+    const cone_s = cubeRoot(0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue)
+    l.* = 0.2104542553 * cone_l + 0.7936177850 * cone_m - 0.0040720468 * cone_s
+    a.* = 1.9779984951 * cone_l - 2.4285922050 * cone_m + 0.4505937099 * cone_s
+    b.* = 0.0259040371 * cone_l + 0.7827717662 * cone_m - 0.8086757660 * cone_s
+}
+
+fn toLinear(value: f64) -> f64 {
+    if value <= 0.04045 { return value / 12.92 }
+    // (t^2.4 is the square of t^2 times the fifth root of t^-2, twice.)
+    const t = (value + 0.055) / 1.055
+    const square = t * t
+    if !(square > 0.000000000001) { return math.pow(t, 2.4) }
+    var r = @bitCast(f64, 0x4CB8A8C199999800 - @intFromFloat(u64, @floatFromInt(f64, @bitCast(u64, square)) * 0.2))
+    r = r * (6.0 - square * r * r * r * r * r) * 0.2
+    r = r * (6.0 - square * r * r * r * r * r) * 0.2
+    r = r * (6.0 - square * r * r * r * r * r) * 0.2
+    r = r * (6.0 - square * r * r * r * r * r) * 0.2
+    const fifth = square * r * r
+    return fifth * fifth
+}
+
+// The cube root of a number above 0 to the last bits (within 2e-15 of
+// it), some times quicker than std.math's, which starts from the
+// logarithm: the inverse root guessed from the number's bits (its
+// exponent divided by three, the constant chosen for the least error, 3.5
+// per cent at most; the bits divided as a float, which is quicker), four
+// of Newton's steps for it (no division), and the root from it.
+// (toLinear takes a fifth root so.) Up to 1e-12: std.math's.
+fn cubeRoot(x: f64) -> f64 {
+    if !(x > 0.000000000001) { return math.cbrt(x) }
+    var r = @bitCast(f64, 0x553EF0F800000000 - @intFromFloat(u64, @floatFromInt(f64, @bitCast(u64, x)) * 0.3333333333333333))
+    r = r * (4.0 - x * r * r * r) * 0.3333333333333333
+    r = r * (4.0 - x * r * r * r) * 0.3333333333333333
+    r = r * (4.0 - x * r * r * r) * 0.3333333333333333
+    r = r * (4.0 - x * r * r * r) * 0.3333333333333333
+    return x * r * r
+}
+
+// The cut face of a cube: the first place of the ray, coming from the
+// front, that is not lighter than the cut, between `back` and `front`
+// (where the ray is in the cube; at `front` it is lighter than the cut).
+// The lightness grows with every channel, and along a line through the
+// cube it falls and rises again at most once: what of the ray is not
+// lighter than the cut is one stretch of it (so on 60000 lines at random
+// through either cube, at 49 cuts each, seen from both ends), and the
+// face is the stretch's front end, the one place where the lightness
+// goes up through the cut toward the front. The dot's depth is only where
+// to begin: seen from below at a slant, the ray can enter lighter, go
+// below the cut and come up through it again before the back, and where
+// the cut face's dots leave a gap the dot of the stretch's back end shows
+// (the lightness there falls toward the front). So first a place in the
+// stretch: Newton's steps from the dot's depth (the lightness and how
+// fast it changes along the ray, worked out together) go down the
+// lightness; where they come to the cut with the lightness falling toward
+// the front, the stretch begins just in front of it, and where they find
+// nothing (16 steps) a walk from the front in 64 steps looks for it. Then
+// its front end, between that place and the front: Newton's steps kept
+// between the last places found lighter and not lighter (halving between
+// them when a step would leave them or the lightness does not rise toward
+// the front there), until a step is below 1e-7: the place then within
+// some 1e-13. Some three lightnesses a sample where halving takes a
+// dozen. False when the ray is lighter than the cut all through the cube.
+fn cutOfCube(solid: *const Solid, space: u8, turned_x: f64, up: f64, near: f64, back: f64, front: f64, cy: f64, sy: f64, cp: f64, sp: f64, r: *f64, g: *f64, b: *f64) -> bool {
+    const cut = solid.*.cut
+    var slope: f64 = 0.0
+    var at = if near > front { front } else if near < back { back } else { near }
+    var above = lightSlope(space, turned_x, up, at, cy, sy, cp, sp, &slope) - cut
+    var outside = front
+    // A place in the stretch.
+    var round: i32 = 0
+    while above > 0.0 && round < 16 {
+        if !(slope > 0.0 || slope < 0.0) { break }
+        const aim = at - above / slope
+        const next = if aim > front { front } else if aim < back { back } else { aim }
+        const moved = if next > at { next - at } else { at - next }
+        // (Held at an end it was at already: nothing that way.)
+        if next != aim && moved == 0.0 { break }
+        if moved < 0.0000001 && next == aim {
+            if slope > 0.0 {
+                // Come down to the cut from in front, the lightness
+                // rising toward the front: the face.
+                _ = cubeColour(solid, space, turned_x, up, next, cy, sy, cp, sp, r, g, b)
+                return true
+            }
+            // The stretch's back end: the stretch is in front of it.
+            var ahead: f64 = 0.000001
+            var tries: i32 = 0
+            while tries < 4 {
+                at = next + ahead
+                if at > front { at = front }
+                above = lightSlope(space, turned_x, up, at, cy, sy, cp, sp, &slope) - cut
+                if !(above > 0.0) { break }
+                ahead = ahead * 16.0
+                tries += 1
+            }
+            break
+        }
+        at = next
+        above = lightSlope(space, turned_x, up, at, cy, sy, cp, sp, &slope) - cut
+        round += 1
+    }
+    if above > 0.0 {
+        var previous = front
+        var step: i32 = 1
+        while step <= 64 {
+            at = front - (front - back) * @floatFromInt(f64, step) / 64.0
+            above = lightSlope(space, turned_x, up, at, cy, sy, cp, sp, &slope) - cut
+            if !(above > 0.0) {
+                outside = previous
+                break
+            }
+            previous = at
+            step += 1
+        }
+        if above > 0.0 { return false }
+    }
+    // Its front end, between `within` and `outside`.
+    var within = at
+    round = 0
+    while round < 60 {
+        var next = (within + outside) * 0.5
+        if slope > 0.0 {
+            const aim = at - above / slope
+            const moved = if aim > at { aim - at } else { at - aim }
+            if moved < 0.0000001 && aim > within - 0.0000001 && aim < outside + 0.0000001 {
+                at = aim
+                break
+            }
+            if aim > within && aim < outside { next = aim }
+        }
+        if outside - within < 0.000000001 {
+            at = within
+            break
+        }
+        at = next
+        above = lightSlope(space, turned_x, up, at, cy, sy, cp, sp, &slope) - cut
+        if above > 0.0 { outside = at } else { within = at }
+        round += 1
+    }
+    if round >= 60 { at = within }
+    // (The colour at the place found.)
+    _ = cubeColour(solid, space, turned_x, up, at, cy, sy, cp, sp, r, g, b)
+    return true
+}
+
+// The OKLab lightness of the cube's place at `near` on the ray, and in
+// `slope` how fast it grows along the ray (per unit of near): what the
+// channels' change does to the linear light, the cones' and their cube
+// roots'.
+fn lightSlope(space: u8, turned_x: f64, up: f64, near: f64, cy: f64, sy: f64, cp: f64, sp: f64, slope: *f64) -> f64 {
+    const y = up * cp + near * sp
+    const turned_z = near * cp - up * sp
+    const x = turned_x * cy - turned_z * sy
+    const z = turned_x * sy + turned_z * cy
+    var red = x + 0.5
+    var green = z + 0.5
+    var blue = y + 0.5
+    var d_red = -cp * sy
+    var d_green = cp * cy
+    var d_blue = sp
+    // (Held to the cube: there the channel does not change.)
+    if red < 0.0 || red > 1.0 {
+        red = clampUnit(red)
+        d_red = 0.0
+    }
+    if green < 0.0 || green > 1.0 {
+        green = clampUnit(green)
+        d_green = 0.0
+    }
+    if blue < 0.0 || blue > 1.0 {
+        blue = clampUnit(blue)
+        d_blue = 0.0
+    }
+    var lr = red
+    var lg = green
+    var lb = blue
+    if space != LINEAR {
+        lr = toLinear(red)
+        lg = toLinear(green)
+        lb = toLinear(blue)
+        d_red = d_red * linearSlope(red, lr)
+        d_green = d_green * linearSlope(green, lg)
+        d_blue = d_blue * linearSlope(blue, lb)
+    }
+    const cone_l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
+    const cone_m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
+    const cone_s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
+    const root_l = cubeRoot(cone_l)
+    const root_m = cubeRoot(cone_m)
+    const root_s = cubeRoot(cone_s)
+    // (d cbrt(c) = cbrt(c) / 3c dc; none at black, where it has no end.)
+    const d_l = if cone_l > 0.000000000001 { root_l / (3.0 * cone_l) * (0.4122214708 * d_red + 0.5363325363 * d_green + 0.0514459929 * d_blue) } else { 0.0 }
+    const d_m = if cone_m > 0.000000000001 { root_m / (3.0 * cone_m) * (0.2119034982 * d_red + 0.6806995451 * d_green + 0.1073969566 * d_blue) } else { 0.0 }
+    const d_s = if cone_s > 0.000000000001 { root_s / (3.0 * cone_s) * (0.0883024619 * d_red + 0.2817188376 * d_green + 0.6299787005 * d_blue) } else { 0.0 }
+    slope.* = 0.2104542553 * d_l + 0.7936177850 * d_m - 0.0040720468 * d_s
+    return 0.2104542553 * root_l + 0.7936177850 * root_m - 0.0040720468 * root_s
+}
+
+// How fast an sRGB channel's linear light grows with it, at `value`
+// (whose linear light is `linear`).
+fn linearSlope(value: f64, linear: f64) -> f64 {
+    if value <= 0.04045 { return 1.0 / 12.92 }
+    // (t^2.4 grows by 2.4 t^1.4 = 2.4 t^2.4 / t, t = (value + 0.055) / 1.055.)
+    return 2.4 * linear / (value + 0.055)
+}
+
+// Samples of rows first..last (of `work`) the colour exactly where their
+// ray meets the body. With `analytic`, a cube's samples are where the ray
+// meets the faces' planes, and where it enters lighter than the cut, where
+// its lightness comes down to the cut (cutOfCube). Otherwise the ray is
+// searched for the body's first point (found) from the depth its dot gave
+// and the colour of that point is the sample's. So the picture has no
+// dots and no steps of colour: between samples it changes as the body
+// does. (Along a morph between two spaces the dots stay as they are; a
+// sample whose ray does not meet the body near its dot, at the very edge,
+// keeps its dot's colour, as one whose ray misses the cube does.)
+fn refineRows(solid: *Solid, frame: *const Frame, first: i32, last: i32) -> void {
+    if morphing(solid) { return }
     const space = if solid.*.morph <= 0.0 { solid.*.from } else { solid.*.to }
+    const planes = solid.*.analytic && space != OKLAB
     const into = picture(solid)
     const deep = depths(solid)
     const width = solid.*.innerWidth
-    const height = solid.*.innerHeight
     const cy = frame.*.cosYaw
     const sy = frame.*.sinYaw
     const cp = frame.*.cosPitch
     const sp = frame.*.sinPitch
     const reach = 3.0 / frame.*.scale
-    var py: i32 = 0
-    while py < height {
+    var py = first
+    while py < last {
         const up = (frame.*.centreY - (@floatFromInt(f64, py) + 0.5)) / frame.*.scale
         var px: i32 = 0
         while px < width {
             const index = @intCast(usize, py) * @intCast(usize, width) + @intCast(usize, px)
-            const near = deep[index]
+            var near = deep[index]
+            // (A sample no dot covers between samples dots cover: a gap
+            // where the dots lie far apart, OKLab's near black most. Its
+            // ray is searched from the nearer of those dots' depths, and
+            // the sample keeps the ground when it misses the body.)
+            if !(near > -1000.0) { near = enclosed(deep, width, solid.*.innerHeight, px, py) }
             if near > -1000.0 {
                 const turned_x = (@floatFromInt(f64, px) + 0.5 - frame.*.centreX) / frame.*.scale
-                var front = near + reach
-                var stride = reach
-                var tries: i32 = 0
-                while tries < 14 && inside(solid, space, turned_x, up, front, cy, sy, cp, sp) {
-                    stride = stride * 2.0
-                    front = front + stride
-                    tries += 1
-                }
-                const back = near - reach
-                if tries < 14 && inside(solid, space, turned_x, up, back, cy, sy, cp, sp) {
-                    var outside = front
-                    var within = back
-                    var round: i32 = 0
-                    while round < 14 {
-                        const middle = (outside + within) / 2.0
-                        if inside(solid, space, turned_x, up, middle, cy, sy, cp, sp) { within = middle } else { outside = middle }
-                        round += 1
+                var r: f64 = 0.0
+                var g: f64 = 0.0
+                var b: f64 = 0.0
+                var back: f64 = 0.0
+                var front: f64 = 0.0
+                if planes {
+                    if throughCube(turned_x, up, cy, sy, cp, sp, &back, &front) {
+                        if cubeColour(solid, space, turned_x, up, front, cy, sy, cp, sp, &r, &g, &b) || cutOfCube(solid, space, turned_x, up, near, back, front, cy, sy, cp, sp, &r, &g, &b) {
+                            into[index] = pixel.pack(255, channel(r), channel(g), channel(b))
+                        }
                     }
-                    var r: f64 = 0.0
-                    var g: f64 = 0.0
-                    var b: f64 = 0.0
-                    if colourAt(solid, space, turned_x, up, within, cy, sy, cp, sp, &r, &g, &b) {
-                        into[index] = pixel.pack(255, channel(r), channel(g), channel(b))
-                    }
+                } else if found(solid, space, turned_x, up, near, reach, cy, sy, cp, sp, &r, &g, &b) {
+                    into[index] = pixel.pack(255, channel(r), channel(g), channel(b))
                 }
             }
             px += 1
@@ -521,16 +1064,140 @@ fn refine(solid: *Solid, frame: *const Frame) -> void {
     }
 }
 
-// The picture from its samples: each pixel the mean of its factor x
-// factor samples (weighed by their alpha, so the edge of the body fades
-// into what is behind it).
-fn shrink(solid: *Solid, factor: i32) -> void {
+// The depth of the dots round sample (px, py) of `deep` when dots cover
+// samples on both sides of it, left and right or above and below, at most
+// GAP_MOST away (the nearer of the two found on the side nearest the
+// viewer); -1000 when none do. (Every sample of the ground asks, so the
+// right is looked at only when the left has a dot, and below only when
+// above has one: looking at all four took a fifth of OKLab's sharp
+// render at 260 pixels, and this takes 5 to 10 % off it.)
+const GAP_MOST: i32 = 6
+
+fn enclosed(deep: [*]const f64, width: i32, height: i32, px: i32, py: i32) -> f64 {
+    var best: f64 = -1000.0
+    var axis: i32 = 0
+    while axis < 2 {
+        const dx: i32 = if axis == 0 { 1 } else { 0 }
+        const dy: i32 = 1 - dx
+        const one = coveredFrom(deep, width, height, px, py, 0 - dx, 0 - dy)
+        if one > -1000.0 {
+            const other = coveredFrom(deep, width, height, px, py, dx, dy)
+            if other > -1000.0 {
+                const nearer = if one > other { one } else { other }
+                if nearer > best { best = nearer }
+            }
+        }
+        axis += 1
+    }
+    return best
+}
+
+// The depth of the first sample a dot covers from (px, py) on in steps of
+// (dx, dy), at most GAP_MOST away; -1000 when there is none.
+fn coveredFrom(deep: [*]const f64, width: i32, height: i32, px: i32, py: i32, dx: i32, dy: i32) -> f64 {
+    var x = px
+    var y = py
+    var step: i32 = 1
+    while step <= GAP_MOST {
+        x += dx
+        y += dy
+        if x < 0 || y < 0 || x >= width || y >= height { return -1000.0 }
+        const depth = deep[@intCast(usize, y) * @intCast(usize, width) + @intCast(usize, x)]
+        if depth > -1000.0 { return depth }
+        step += 1
+    }
+    return -1000.0
+}
+
+// The search of refineRows from `near` (a dot's depth): the colour of the
+// body's first point on the ray. From a reach behind the dot forward
+// while the place is inside, or, when it is not inside there, at half
+// reaches up to a reach in front of the dot and then further back,
+// halving between the last place outside and the first inside. (Dots of
+// a face seen at a slant lie far apart in depth, and a ray near the edge
+// passes through a thin part: a search only about the dot's depth would
+// miss both and leave the dot's colour.) False when the ray does not
+// meet the body from a reach in front of the dot to the back of the
+// body's box.
+//
+// Behind the dot its steps do not grow. A dot is three samples wide, so
+// at a fold of the body a dot of the near side covers samples whose ray
+// passes it and meets the far side well behind. Steps that doubled
+// passed over the far side where it is thin along the ray and kept the
+// dot's colour: OKLab turned 2.3 and 1.2 at 200 pixels showed 0x02F8F7
+// at (118, 115), where the rays meet 0x08FFFF, 0x006E58, 0x00E4DF and
+// 0x004F34 (a mean of 0x02A89B, as pickAt has it).
+const BACK_STEP: f64 = 2.0
+
+fn found(solid: *const Solid, space: u8, turned_x: f64, up: f64, near: f64, reach: f64, cy: f64, sy: f64, cp: f64, sp: f64, r: *f64, g: *f64, b: *f64) -> bool {
+    var within = near - reach
+    var outside = near + reach
+    var stride = reach
+    var tries: i32 = 0
+    var bracketed = false
+    if !inside(solid, space, turned_x, up, within, cy, sy, cp, sp) {
+        // Not in the body behind the dot: the ray meets it further forward
+        // (through a thin edge), or further back (a face seen at a slant
+        // has its dots' depths far apart).
+        var probe = within + reach * 0.5
+        while probe < near + reach * 1.25 && !inside(solid, space, turned_x, up, probe, cy, sy, cp, sp) {
+            probe = probe + reach * 0.5
+        }
+        if probe < near + reach * 1.25 {
+            within = probe
+            outside = probe + reach
+        } else {
+            // Behind the dot as far as the body's box goes: in half reaches
+            // for four reaches, a thin edge not to be stepped over, then
+            // BACK_STEP reaches at a time.
+            var back: f64 = 0.0
+            var front: f64 = 0.0
+            const wide = if space == OKLAB { OKLAB_WIDE } else { 0.5 }
+            if !throughBox(turned_x, up, cy, sy, cp, sp, wide, &back, &front) { return false }
+            var met = false
+            while within > back {
+                outside = within
+                within = within - (if tries < 8 { reach * 0.5 } else { reach * BACK_STEP })
+                tries += 1
+                if inside(solid, space, turned_x, up, within, cy, sy, cp, sp) {
+                    met = true
+                    break
+                }
+            }
+            if !met { return false }
+            bracketed = true
+        }
+    }
+    if !bracketed {
+        while tries < 14 && inside(solid, space, turned_x, up, outside, cy, sy, cp, sp) {
+            stride = stride * 2.0
+            outside = outside + stride
+            tries += 1
+        }
+        if tries >= 14 { return false }
+    }
+    // (Halved to within a 500th of the reach, a 170th of a sample: ten
+    // halvings where the dot was right.)
+    var round: i32 = 0
+    while round < 30 && outside - within > reach * 0.002 {
+        const middle = (outside + within) / 2.0
+        if inside(solid, space, turned_x, up, middle, cy, sy, cp, sp) { within = middle } else { outside = middle }
+        round += 1
+    }
+    return colourAt(solid, space, turned_x, up, within, cy, sy, cp, sp, r, g, b)
+}
+
+// The picture from its samples, rows first..last of it: each pixel the
+// mean of its factor x factor samples (weighed by their alpha, so the
+// edge of the body fades into what is behind it).
+fn shrinkRows(solid: *Solid, factor: i32, first: i32, last: i32) -> void {
     const into: [*]u32 = unsafe { @ptrFromInt([*]u32, solid.*.pixels) }
     const from = picture(solid)
     const row_words = @intCast(usize, solid.*.innerWidth)
     const n = @intCast(u32, factor * factor)
-    var y: i32 = 0
-    while y < solid.*.height {
+    var y = if first < 0 { 0 } else { first }
+    const stop = if last > solid.*.height { solid.*.height } else { last }
+    while y < stop {
         var x: i32 = 0
         while x < solid.*.width {
             var sa: u32 = 0
@@ -564,32 +1231,37 @@ fn shrink(solid: *Solid, factor: i32) -> void {
     }
 }
 
-// A ring where the marked colour lies (white, a dark one outside it).
-fn drawMark(solid: *Solid, frame: *const Frame) -> void {
+// Where the marked colour lies in the samples (the morph's place).
+fn markCentre(solid: *const Solid, frame: *const Frame, cx: *f64, cy: *f64) -> void {
     const r = @floatFromInt(f64, pixel.red(solid.*.mark)) / 255.0
     const g = @floatFromInt(f64, pixel.green(solid.*.mark)) / 255.0
     const b = @floatFromInt(f64, pixel.blue(solid.*.mark)) / 255.0
-    var l: f64 = 0.0
-    var oa: f64 = 0.0
-    var ob: f64 = 0.0
-    color.linearToOklab(color.srgbToLinear(r), color.srgbToLinear(g), color.srgbToLinear(b), &l, &oa, &ob)
-    var x0: f64 = 0.0
-    var y0: f64 = 0.0
-    var z0: f64 = 0.0
-    var x1: f64 = 0.0
-    var y1: f64 = 0.0
-    var z1: f64 = 0.0
-    place(solid.*.from, r, g, b, l, oa, ob, &x0, &y0, &z0)
-    place(solid.*.to, r, g, b, l, oa, ob, &x1, &y1, &z1)
-    const t = solid.*.morph
-    const x = x0 + (x1 - x0) * t
-    const y = y0 + (y1 - y0) * t
-    const z = z0 + (z1 - z0) * t
+    var x: f64 = 0.0
+    var y: f64 = 0.0
+    var z: f64 = 0.0
+    placeMorphed(solid, r, g, b, &x, &y, &z)
     const turned_x = x * frame.*.cosYaw + z * frame.*.sinYaw
     const turned_z = z * frame.*.cosYaw - x * frame.*.sinYaw
     const up = y * frame.*.cosPitch - turned_z * frame.*.sinPitch
-    const cx = frame.*.centreX + turned_x * frame.*.scale
-    const cy = frame.*.centreY - up * frame.*.scale
+    cx.* = frame.*.centreX + turned_x * frame.*.scale
+    cy.* = frame.*.centreY - up * frame.*.scale
+}
+
+// The rows of the picture (pixels) the ring covers, first..last.
+fn markRows(solid: *const Solid, frame: *const Frame, first: *i32, last: *i32) -> void {
+    var cx: f64 = 0.0
+    var cy: f64 = 0.0
+    markCentre(solid, frame, &cx, &cy)
+    const f = frame.*.factor
+    first.* = (@intFromFloat(i32, cy) - 9 * f) / f - 1
+    last.* = (@intFromFloat(i32, cy) + 9 * f) / f + 2
+}
+
+// A ring where the marked colour lies (white, a dark one outside it).
+fn drawMark(solid: *Solid, frame: *const Frame) -> void {
+    var cx: f64 = 0.0
+    var cy: f64 = 0.0
+    markCentre(solid, frame, &cx, &cy)
     const into = picture(solid)
     const f = frame.*.factor
     var row: i32 = -9 * f
@@ -610,31 +1282,39 @@ fn drawMark(solid: *Solid, frame: *const Frame) -> void {
     }
 }
 
-// Where `colour` lies in the picture (x, y in pixels of it, fractions
-// count), as it was drawn last: what draws a ring over the body for the
-// colour chosen asks here, so the body need not be drawn again when only
-// the colour changes. False before the first render.
-pub fn placeOf(solid: *const Solid, colour: u32, x: *f64, y: *f64) -> bool {
-    if solid.*.capacity == 0 { return false }
-    const r = @floatFromInt(f64, pixel.red(colour)) / 255.0
-    const g = @floatFromInt(f64, pixel.green(colour)) / 255.0
-    const b = @floatFromInt(f64, pixel.blue(colour)) / 255.0
+// Where a colour (sRGB channels 0..1) lies along the morph.
+fn placeMorphed(solid: *const Solid, r: f64, g: f64, b: f64, x: *f64, y: *f64, z: *f64) -> void {
+    const lr = color.srgbToLinear(r)
+    const lg = color.srgbToLinear(g)
+    const lb = color.srgbToLinear(b)
     var l: f64 = 0.0
     var oa: f64 = 0.0
     var ob: f64 = 0.0
-    color.linearToOklab(color.srgbToLinear(r), color.srgbToLinear(g), color.srgbToLinear(b), &l, &oa, &ob)
+    color.linearToOklab(lr, lg, lb, &l, &oa, &ob)
     var x0: f64 = 0.0
     var y0: f64 = 0.0
     var z0: f64 = 0.0
     var x1: f64 = 0.0
     var y1: f64 = 0.0
     var z1: f64 = 0.0
-    place(solid.*.from, r, g, b, l, oa, ob, &x0, &y0, &z0)
-    place(solid.*.to, r, g, b, l, oa, ob, &x1, &y1, &z1)
+    place(solid.*.from, r, g, b, lr, lg, lb, l, oa, ob, &x0, &y0, &z0)
+    place(solid.*.to, r, g, b, lr, lg, lb, l, oa, ob, &x1, &y1, &z1)
     const t = solid.*.morph
-    const px = x0 + (x1 - x0) * t
-    const py = y0 + (y1 - y0) * t
-    const pz = z0 + (z1 - z0) * t
+    x.* = x0 + (x1 - x0) * t
+    y.* = y0 + (y1 - y0) * t
+    z.* = z0 + (z1 - z0) * t
+}
+
+// Where `colour` lies in the picture (x, y in pixels of it, fractions
+// count), as it was drawn last: what draws a ring over the body for the
+// colour chosen asks here, so the body need not be drawn again when only
+// the colour changes. False before the first render.
+pub fn placeOf(solid: *const Solid, colour: u32, x: *f64, y: *f64) -> bool {
+    if solid.*.capacity == 0 { return false }
+    var px: f64 = 0.0
+    var py: f64 = 0.0
+    var pz: f64 = 0.0
+    placeMorphed(solid, @floatFromInt(f64, pixel.red(colour)) / 255.0, @floatFromInt(f64, pixel.green(colour)) / 255.0, @floatFromInt(f64, pixel.blue(colour)) / 255.0, &px, &py, &pz)
     const cy = math.cos(solid.*.yaw)
     const sy = math.sin(solid.*.yaw)
     const turned_x = px * cy + pz * sy
@@ -655,34 +1335,24 @@ pub fn seen(solid: *const Solid, colour: u32) -> bool {
     var x: f64 = 0.0
     var y: f64 = 0.0
     if !placeOf(solid, colour, &x, &y) { return false }
-    const factor = @floatFromInt(f64, solid.*.innerWidth) / @floatFromInt(f64, solid.*.width)
+    // (While the sharp picture's dots are being drawn, the plain one's
+    // depths: what is shown.)
+    const plain = (solid.*.pass == PASS_START || solid.*.pass == PASS_DOTS) && solid.*.shownCapacity != 0
+    const inner_width = if plain { solid.*.width } else { solid.*.innerWidth }
+    const inner_height = if plain { solid.*.height } else { solid.*.innerHeight }
+    const factor = @floatFromInt(f64, inner_width) / @floatFromInt(f64, solid.*.width)
     const sx = @intFromFloat(i32, x * factor)
     const sy = @intFromFloat(i32, y * factor)
-    if sx < 0 || sy < 0 || sx >= solid.*.innerWidth || sy >= solid.*.innerHeight { return false }
+    if sx < 0 || sy < 0 || sx >= inner_width || sy >= inner_height { return false }
     // The colour's own depth, as render puts it.
-    const r = @floatFromInt(f64, pixel.red(colour)) / 255.0
-    const g = @floatFromInt(f64, pixel.green(colour)) / 255.0
-    const b = @floatFromInt(f64, pixel.blue(colour)) / 255.0
-    var l: f64 = 0.0
-    var oa: f64 = 0.0
-    var ob: f64 = 0.0
-    color.linearToOklab(color.srgbToLinear(r), color.srgbToLinear(g), color.srgbToLinear(b), &l, &oa, &ob)
-    var x0: f64 = 0.0
-    var y0: f64 = 0.0
-    var z0: f64 = 0.0
-    var x1: f64 = 0.0
-    var y1: f64 = 0.0
-    var z1: f64 = 0.0
-    place(solid.*.from, r, g, b, l, oa, ob, &x0, &y0, &z0)
-    place(solid.*.to, r, g, b, l, oa, ob, &x1, &y1, &z1)
-    const t = solid.*.morph
-    const px = x0 + (x1 - x0) * t
-    const py = y0 + (y1 - y0) * t
-    const pz = z0 + (z1 - z0) * t
+    var px: f64 = 0.0
+    var py: f64 = 0.0
+    var pz: f64 = 0.0
+    placeMorphed(solid, @floatFromInt(f64, pixel.red(colour)) / 255.0, @floatFromInt(f64, pixel.green(colour)) / 255.0, @floatFromInt(f64, pixel.blue(colour)) / 255.0, &px, &py, &pz)
     const turned_z = pz * math.cos(solid.*.yaw) - px * math.sin(solid.*.yaw)
     const near = py * math.sin(solid.*.pitch) + turned_z * math.cos(solid.*.pitch)
-    const deep: [*]const f64 = unsafe { @ptrFromInt([*]const f64, solid.*.depth) }
-    const surface = deep[@intCast(usize, sy) * @intCast(usize, solid.*.innerWidth) + @intCast(usize, sx)]
+    const deep: [*]const f64 = unsafe { @ptrFromInt([*]const f64, if plain { solid.*.shownDepth } else { solid.*.depth }) }
+    const surface = deep[@intCast(usize, sy) * @intCast(usize, inner_width) + @intCast(usize, sx)]
     // (A body's thickness is about 1; its dots lie a little apart.)
     return near >= surface - 0.02
 }
@@ -695,18 +1365,16 @@ pub fn pick(solid: *const Solid, x: i32, y: i32, into: *u32) -> bool {
 
 // The colour exactly where (x, y) of the picture (fractions of a pixel
 // count) meets the body: a ray from the viewer through that place to the
-// first point of the body (its surface, or the cut face), found by steps
-// and then halving to within 1e-6 of the body's size, and the colour of
-// that point (not of the dots drawn: between them it changes evenly).
+// first point of the body, and the colour of that point (not of the dots
+// drawn: between them it changes evenly). A cube's face is where the ray
+// meets its plane (with `analytic`); OKLab's body and a cut face are
+// found by steps and then halving to within 1e-6 of the body's size.
 // Along a morph between two spaces, the colour of the dot shown there.
 pub fn pickAt(solid: *const Solid, x: f64, y: f64, into: *u32) -> bool {
     if solid.*.capacity == 0 || !(x >= 0.0) || !(y >= 0.0) { return false }
     if x >= @floatFromInt(f64, solid.*.width) || y >= @floatFromInt(f64, solid.*.height) { return false }
-    const space = solid.*.to
-    if solid.*.from != solid.*.to && solid.*.morph < 1.0 {
-        if solid.*.morph > 0.0 { return pickShown(solid, x, y, into) }
-    }
-    const the_space = if solid.*.morph <= 0.0 { solid.*.from } else { space }
+    if morphing(solid) { return pickShown(solid, x, y, into) }
+    const the_space = if solid.*.morph <= 0.0 { solid.*.from } else { solid.*.to }
     const side = if solid.*.width < solid.*.height { solid.*.width } else { solid.*.height }
     const scale = @floatFromInt(f64, side) / 1.6
     const turned_x = (x - @floatFromInt(f64, solid.*.width) / 2.0) / scale
@@ -715,6 +1383,19 @@ pub fn pickAt(solid: *const Solid, x: f64, y: f64, into: *u32) -> bool {
     const sy = math.sin(solid.*.yaw)
     const cp = math.cos(solid.*.pitch)
     const sp = math.sin(solid.*.pitch)
+    var r: f64 = 0.0
+    var g: f64 = 0.0
+    var b: f64 = 0.0
+    if solid.*.analytic && the_space != OKLAB {
+        var back: f64 = 0.0
+        var front: f64 = 0.0
+        if !throughCube(turned_x, up, cy, sy, cp, sp, &back, &front) { return false }
+        if cubeColour(solid, the_space, turned_x, up, front, cy, sy, cp, sp, &r, &g, &b) {
+            into.* = pixel.pack(255, channel(r), channel(g), channel(b))
+            return true
+        }
+        // (Lighter than the cut where it enters: the cut face, below.)
+    }
     // From the front (near = 2) to the back (near = -2).
     const steps: i32 = 1600
     var before: f64 = 2.0
@@ -731,9 +1412,6 @@ pub fn pickAt(solid: *const Solid, x: f64, y: f64, into: *u32) -> bool {
                 if inside(solid, the_space, turned_x, up, middle, cy, sy, cp, sp) { within = middle } else { outside = middle }
                 round += 1
             }
-            var r: f64 = 0.0
-            var g: f64 = 0.0
-            var b: f64 = 0.0
             if !colourAt(solid, the_space, turned_x, up, within, cy, sy, cp, sp, &r, &g, &b) { return false }
             into.* = pixel.pack(255, channel(r), channel(g), channel(b))
             return true
@@ -795,16 +1473,26 @@ fn colourAt(solid: *const Solid, space: u8, turned_x: f64, up: f64, near: f64, c
 fn clampUnit(value: f64) -> f64 { return if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value } }
 
 // Whether the place is in the body: in sRGB and, with a cut, not lighter
-// than it.
+// than it. (What the searches ask most: OKLab's lightness is the place's
+// height, a cube's place is its channels; no sRGB curve is worked out
+// that the answer does not need.)
 fn inside(solid: *const Solid, space: u8, turned_x: f64, up: f64, near: f64, cy: f64, sy: f64, cp: f64, sp: f64) -> bool {
-    var r: f64 = 0.0
-    var g: f64 = 0.0
-    var b: f64 = 0.0
-    if !colourAt(solid, space, turned_x, up, near, cy, sy, cp, sp, &r, &g, &b) { return false }
+    const y = up * cp + near * sp
+    const turned_z = near * cp - up * sp
+    const x = turned_x * cy - turned_z * sy
+    const z = turned_x * sy + turned_z * cy
+    if space == OKLAB {
+        if solid.*.cut < 1.0 && y + 0.5 > solid.*.cut { return false }
+        var lr: f64 = 0.0
+        var lg: f64 = 0.0
+        var lb: f64 = 0.0
+        color.oklabToLinear(y + 0.5, x / OKLAB_SPREAD, z / OKLAB_SPREAD, &lr, &lg, &lb)
+        return lr >= -0.000001 && lr <= 1.000001 && lg >= -0.000001 && lg <= 1.000001 && lb >= -0.000001 && lb <= 1.000001
+    }
+    const red = x + 0.5
+    const green = z + 0.5
+    const blue = y + 0.5
+    if !(red >= 0.0 && red <= 1.0 && green >= 0.0 && green <= 1.0 && blue >= 0.0 && blue <= 1.0) { return false }
     if solid.*.cut >= 1.0 { return true }
-    var l: f64 = 0.0
-    var oa: f64 = 0.0
-    var ob: f64 = 0.0
-    color.linearToOklab(color.srgbToLinear(r), color.srgbToLinear(g), color.srgbToLinear(b), &l, &oa, &ob)
-    return l <= solid.*.cut
+    return cubeLightness(space, red, green, blue) <= solid.*.cut
 }

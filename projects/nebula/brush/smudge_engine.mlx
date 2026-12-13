@@ -22,6 +22,20 @@
 //              first dab); D = over(picked, K, C) for every pixel;
 //              p' = mix(p, D, M O).
 //
+// When the brush mixes in OKLab (Settings.mixing, the default), mix and
+// over are core/color.mlx's mixOklab8 and overOklab8, A is the mean in
+// OKLab, and the dabs are laid down with mixOklab8 (clone_engine's
+// layDownIn): half blue and half yellow is a light sky blue (108, 171,
+// 199), not the bytes' mid grey (128, 128, 128), and red into green goes
+// through orange and yellow (208, 168, 0 at the half), not a dark olive
+// (128, 128, 0). (OKLab mixes as light does to the eye, not as pigments
+// do: blue and yellow do not make green.) The alpha comes out as in the
+// bytes, to the bit (mix's straight lerp of the two alphas, over's
+// a + b (1 - a)); the colours are mixed as if premultiplied, each
+// counting by its alpha times its share, so a transparent pixel's colour
+// does not count. With VALUE_KEEP_ALPHA or the alpha lock the alpha
+// stays as it was either way.
+//
 // So S = 0 paints the picture with the brush's colour laid over at C (with
 // C = 0 nothing changes), and with S near 1 paint is dragged far. When
 // smearing, the paint under the dab travels with it and only what its
@@ -59,6 +73,7 @@ const types = @import("./types.mlx")
 const shared = @import("./clone_engine.mlx")
 const geom = @import("../core/geom.mlx")
 const pixel = @import("../core/pixel.mlx")
+const color_module = @import("../core/color.mlx")
 const device_module = @import("../core/device.mlx")
 const scratch = @import("../core/scratch.mlx")
 const table = @import("../core/table.mlx")
@@ -104,6 +119,8 @@ const Own = struct {
     dulling: bool
     overlay: bool
     keepAlpha: bool
+    // Settings.mixing is MIX_OKLAB.
+    oklab: bool
 }
 
 fn ownOf(stroke: *types.Stroke) -> *Own {
@@ -148,6 +165,7 @@ fn begin(stroke: *types.Stroke) -> bool {
     own.*.dulling = settings.*.values[VALUE_MODE] > 0.5
     own.*.overlay = isOn(settings, VALUE_OVERLAY)
     own.*.keepAlpha = isOn(settings, VALUE_KEEP_ALPHA)
+    own.*.oklab = settings.*.mixing == types.MIX_OKLAB
     stroke.*.engineState = @intFromPtr(own)
     return true
 }
@@ -232,6 +250,7 @@ fn rate(stroke: *types.Stroke, dab: *const types.Dab) -> u32 {
 // becomes what the dab leaves there (the next dab's carried pixels);
 // `want` gets D; `weights` are the amounts (null: all 0).
 fn smear(own: *Own, slot: usize, centre_x: i32, centre_y: i32, under: [*]u32, want: [*]u32, weights: ?[*]const u8, smudge: u32, color_rate: u32, color: u32, lock: bool) -> void {
+    const oklab = own.*.oklab
     const area = &own.*.area
     const width = shared.areaWidth(area)
     const height = shared.areaHeight(area)
@@ -263,16 +282,24 @@ fn smear(own: *Own, slot: usize, centre_x: i32, centre_y: i32, under: [*]u32, wa
                 const carried_x = @intCast(i32, x) - from_x
                 if carried_x >= 0 && carried_x < carried_width {
                     const source = carried[@intCast(usize, carried_y * carried_width + carried_x)]
-                    paint = if (before & source) >> 24 == 255 { shared.opaqueMix(before, source, smudge) } else { pixel.mix(before, source, smudge) }
+                    if oklab {
+                        paint = color_module.mixOklab8(before, source, smudge)
+                    } else {
+                        paint = if (before & source) >> 24 == 255 { shared.opaqueMix(before, source, smudge) } else { pixel.mix(before, source, smudge) }
+                    }
                 }
             }
-            if color_rate != 0 { paint = pixel.over(paint, color, color_rate) }
+            if color_rate != 0 { paint = if oklab { color_module.overOklab8(paint, color, color_rate) } else { pixel.over(paint, color, color_rate) } }
             if lock { paint = (paint & 0x00FFFFFF) | (before & 0xFF000000) }
             want[row + x] = paint
             if weights != null {
                 const amount = @intCast(u32, weights.?[row + x])
                 if amount != 0 {
-                    if (before & paint) >> 24 == 255 {
+                    if oklab {
+                        var after = color_module.mixOklab8(before, paint, amount)
+                        if lock && (before & paint) >> 24 != 255 { after = if before >> 24 == 0 { before } else { (after & 0x00FFFFFF) | (before & 0xFF000000) } }
+                        under[row + x] = after
+                    } else if (before & paint) >> 24 == 255 {
                         under[row + x] = if amount == 255 { paint } else { shared.opaqueMix(before, paint, amount) }
                     } else {
                         var after = pixel.mix(before, paint, amount)
@@ -290,8 +317,10 @@ fn smear(own: *Own, slot: usize, centre_x: i32, centre_y: i32, under: [*]u32, wa
 // The mean colour (alpha weighted) of the picture within `radius` of
 // (x, y): `buffer` holds the picture of the square of `side` pixels
 // around it, its first pixel at the floor of (x - radius, y - radius).
-// 0 where there is nothing.
-fn meanAround(buffer: [*]const u32, side: usize, x: f64, y: f64, radius: f64) -> u32 {
+// 0 where there is nothing. With `oklab` the colours' mean is taken in
+// OKLab (the alpha's is the same).
+fn meanAround(buffer: [*]const u32, side: usize, x: f64, y: f64, radius: f64, oklab: bool) -> u32 {
+    if oklab { return meanAroundOklab(buffer, side, x, y, radius) }
     const left = @floor(x - radius)
     const top = @floor(y - radius)
     var red: u64 = 0
@@ -323,6 +352,47 @@ fn meanAround(buffer: [*]const u32, side: usize, x: f64, y: f64, radius: f64) ->
     const half = alpha / 2
     const mean_alpha = @intCast(u32, (alpha + count / 2) / count)
     return (mean_alpha << 24) | (@intCast(u32, (red + half) / alpha) << 16) | (@intCast(u32, (green + half) / alpha) << 8) | @intCast(u32, (blue + half) / alpha)
+}
+
+fn meanAroundOklab(buffer: [*]const u32, side: usize, x: f64, y: f64, radius: f64) -> u32 {
+    const left = @floor(x - radius)
+    const top = @floor(y - radius)
+    var light: f64 = 0.0
+    var green_red: f64 = 0.0
+    var blue_yellow: f64 = 0.0
+    var alpha: u64 = 0
+    var count: u64 = 0
+    const reach = radius * radius
+    var row: usize = 0
+    while row < side {
+        const dy = top + @floatFromInt(f64, row) + 0.5 - y
+        var column: usize = 0
+        while column < side {
+            const dx = left + @floatFromInt(f64, column) + 0.5 - x
+            if dx * dx + dy * dy <= reach {
+                const value = buffer[row * side + column]
+                const a = value >> 24
+                if a != 0 {
+                    var l: f64 = 0.0
+                    var ga: f64 = 0.0
+                    var gb: f64 = 0.0
+                    color_module.oklab8(value, &l, &ga, &gb)
+                    const weight = @floatFromInt(f64, a)
+                    light += weight * l
+                    green_red += weight * ga
+                    blue_yellow += weight * gb
+                }
+                alpha += @intCast(u64, a)
+                count += 1
+            }
+            column += 1
+        }
+        row += 1
+    }
+    if count == 0 || alpha == 0 { return 0 }
+    const total = @floatFromInt(f64, alpha)
+    const mean_alpha = @intCast(u32, (alpha + count / 2) / count)
+    return (mean_alpha << 24) | color_module.rgbOfOklab(light / total, green_red / total, blue_yellow / total)
 }
 
 fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
@@ -363,12 +433,14 @@ fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
         }
         const square = geom.rect(@intFromFloat(i32, @floor(dab.*.x - radius)), @intFromFloat(i32, @floor(dab.*.y - radius)), @intCast(i32, side), @intCast(i32, side))
         readPicture(stroke, own, square, around.?, spare, side * side)
-        var picked = meanAround(around.?, side, dab.*.x, dab.*.y, radius)
-        if slot < TRAILS && own.*.trails[slot].live && smudge != 0 { picked = pixel.mix(picked, own.*.carried[slot].color, smudge) }
-        const wanted = if color_rate != 0 { pixel.over(picked, dab.*.color, color_rate) } else { picked }
+        const oklab = own.*.oklab
+        var picked = meanAround(around.?, side, dab.*.x, dab.*.y, radius, oklab)
+        if slot < TRAILS && own.*.trails[slot].live && smudge != 0 { picked = if oklab { color_module.mixOklab8(picked, own.*.carried[slot].color, smudge) } else { pixel.mix(picked, own.*.carried[slot].color, smudge) } }
+        var wanted = picked
+        if color_rate != 0 { wanted = if oklab { color_module.overOklab8(picked, dab.*.color, color_rate) } else { pixel.over(picked, dab.*.color, color_rate) } }
         device_module.fillWords(row.?, width, wanted)
         if any {
-            shared.layDown(stroke, area, row.?, 0, weights.?, lock)
+            shared.layDownIn(stroke, area, row.?, 0, weights.?, lock, oklab)
             changed = true
         }
         if slot < TRAILS {
@@ -389,7 +461,7 @@ fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
         if any { amounts_of = weights.? }
         smear(own, slot, centre_x, centre_y, under.?, want.?, amounts_of, smudge, color_rate, dab.*.color, lock)
         if any {
-            shared.layDown(stroke, area, want.?, width, weights.?, lock)
+            shared.layDownIn(stroke, area, want.?, width, weights.?, lock, own.*.oklab)
             changed = true
         }
         // What the dab left is carried on (without room for it the copy

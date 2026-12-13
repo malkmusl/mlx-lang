@@ -168,14 +168,139 @@ Nebula is not finished. What is known to be open:
       demangle.mlx:238 "return value does not match function type"). With
       mlx4 0.1.2219 the kit has 3874 and builds; which change lifted the
       limit was not looked into.
-- [ ] **The colour body**: the colour panel to grow in the 3D shape (or a
-      large view on a double click); drawing sharp takes some hundred
-      milliseconds (coarse first, sharper while idle; analytic faces for
-      the cubes; a GPU path once brixOS has Vulkan); the switch between
-      OKLab and sRGB animated; tests for the Shift pick and the cut that
-      follows the colour.
-- [ ] **OKLab further**: the palette's nearest colour, the smudge engine's
-      mixing and soft brush edges in OKLab.
+- [x] **The colour body.** A double click on the body in the colour
+      docker opens it large: a dialog (Colour Body) as large as the
+      window allows, at most 720 pixels of the screen a side whatever the
+      scale, with a picker of its own. It starts from the docker's view
+      (turn, cut, shape), picks and turns as the small one does (click,
+      drag, Shift+drag), and closes on Escape, Close or a double click in
+      it; the docker's body then takes the view it was left in. The
+      small body is not drawn while the large one is open; the large
+      one's memory is given back when it closes. At 720 a side its sharp
+      picture takes 0.7 s of a core (OKLab) to 1.1 s (the sRGB cube cut),
+      1 to 1.6 s when its points are made first, and holds 156 MB, 243 MB
+      with a cut, most of it the points (at 1440, which twice the scale
+      gave before, 2.8 to 5 s and 237 to 324 MB with the points made).
+      The sharp picture (four samples a pixel, each refined) was
+      drawn whole in the frame that needed it. Now the plain one (a
+      sample a pixel: 6 ms at 260 x 260, 30 to 40 ms at 600 and 720) is
+      shown at once and the sharp one is made in steps of 8 ms over the
+      frames after (colorsolid.begin and advance); while steps are left
+      the picker asks the kit for the next frame (its wakeIn, as
+      dockers/timeline.mlx does: app/loop.mlx is unchanged). The sharp
+      picture is there after 6 to 20 frames at 260, 29 to 94 at 600 and
+      85 to 132 at 720; a step goes past its 8 ms by up to one step of
+      work (9 ms at 260, 17 ms at 600, 22 ms at 720). The cubes' faces
+      are where the ray meets their planes. A cube's cut face is where
+      the lightness along the ray first comes down to the cut from the
+      front: what of the ray is not lighter than the cut is one stretch,
+      found by Newton's steps from the dot's depth (or a walk from the
+      front when they find nothing), and its front end by Newton's steps
+      kept between places on either side of it. Seen from below at a
+      slant a ray can go below the cut and come up through it again
+      before the back; steps only from the dot's depth then ended behind
+      the face or inside the body, and showed colours up to 110 off in a
+      channel from what is picked there (the sRGB cube cut at 0.6,
+      turned 0.9 and tipped -0.7: 52 pixels of 200 x 200 wrong; now none
+      in 120 views, cuts and cubes). OKLab's body is searched along the
+      ray as before, but the search no longer misses faces seen at a
+      slant and thin edges, nor the far side of a fold behind a dot of
+      the near side (its steps behind the dot no longer double), and a
+      sample no dot covers between dots far apart, near the black tip, is
+      searched from the depth of the dots on either side (6 samples at
+      most). Against what pickAt picks (a march along each ray), every
+      third pixel of 27 views of OKLab's body at 200 x 200: before this
+      work up to 80 pixels of a view were more than 8 off in a channel,
+      up to 255; now at most one, up to 23. Holes in OKLab's body (a
+      transparent pixel with the eight round it opaque): none at 260, one
+      at 720 (1 and 10 before). CPU time of one sharp render, before this
+      work and now (best of 5 with the points kept, a load of 1 to 2.5 on
+      4 cores): at 260 x 260 OKLab 140 and 91 ms, cut at 0.6 134 and 61,
+      the sRGB cube 66 and 40, cut at 0.6 934 and 156, the linear cube
+      273 and 75; at 600 x 600 OKLab 773 and 487, the sRGB cube cut at
+      0.6 5155 and 771. The switch between OKLab and sRGB moves every
+      colour to its place in the other in 250 ms (eased), plain on the
+      way, sharp at its end; a click on the way turns it back from where
+      it is. Tests: 38 checks 11, 12, 14 to 18 (the steps start with the
+      plain picture and end with the one render() makes; seen() while
+      the dots are drawn; the planes against the faces searched along
+      the ray: inside the body within 1 of 255 in a channel, at its edge
+      within 2; a switch at 0 and at 1 is each shape exactly; what is
+      shown is what is picked, within 2 for the sRGB cube cut and seen
+      from below, within 8 at a fold of OKLab's body; no holes) and
+      39_colorbody (in the docker: the steps and the wake, the Shift
+      pick, the cut that follows the colour, the switch, the large view,
+      at twice the scale too); every new check failed with its own number
+      on code broken on purpose. screenshots/colorsolid.gif is test 38's
+      demonstration (NEBULA_SHOTS: 72 frames, 70 ms each),
+      colorsolid-docker.png test 39's picture of the docker, cut to it.
+- [ ] **The colour body on the GPU.** Not written. It waits for a GPU it
+      can run and be tested on: on brixOS the kernel lists no compute
+      ring, so vkCreateDevice is refused; QEMU, where brixOS is tested,
+      has no card; and the compute shader compiler has no floats, no
+      `break` and no calls, which the search along the ray needs. On
+      Linux the Vulkan compute path works only on the host's card model.
+- [ ] **OKLab's black tip.** The outline of the sharp OKLab body is
+      ragged by a few pixels at its black tip: the cube root puts the
+      faces' points far apart there (the first ones about 37 samples from
+      the tip), farther than the search between dots reaches (6
+      samples), so samples there keep the ground or a dot's edge. Inside
+      the body no hole is left at 260 a side, one at 720. It was so
+      before the work above.
+- [x] **OKLab further.** The palette's nearest colour is the nearest in
+      OKLab with a and b counted twice (color.distanceOklab2), not by
+      CIE76's distance in Lab: palette.nearest, the Finder, and so
+      quantize and filters/palettize.mlx without a dither. OKLab's own
+      distance (a and b once) counts a step of colour near grey for less
+      than the eye does: with it 88 of the 256 greys went to a coloured
+      entry of the web-safe palette (a grey of 128 to 0x669999, of 10 to
+      0x330000), 40 of the default palette's; counted twice no grey does,
+      in the web-safe, default, Material and PC palettes, as with CIE76.
+      A dither now takes the nearest in the bytes (their straight
+      distance), where every dither took CIE76's before: the error that
+      diffusion (Floyd-Steinberg, Atkinson) spreads and the thresholds a
+      pattern adds are in the bytes, and a nearest by another distance
+      moves a flat area's mean (a grey of 10 on the web-safe palette came
+      out with a mean red of 14.6 under Floyd-Steinberg by OKLab, 22.3
+      under Bayer's 8 x 8; by the bytes 10.0 and 10.4). So GIF's
+      indices, which are dithered, go by the bytes too. A brush mixes in
+      OKLab or in the bytes (Settings.mixing; "mixing = oklab" or "srgb" in a
+      preset; the default, and what a preset without the key gets, is
+      OKLab). In OKLab a soft edge, an opacity or a flow below 1 mixes
+      the colours in OKLab: built up, Normal is blend.NORMAL_OKLAB;
+      washed, the overlay's colour is raised in OKLab and the overlay
+      merges as NORMAL_OKLAB. The colour smudge mixes what it picks up
+      in OKLab, smearing and dulling: blue into yellow at a half is a
+      sky blue (108, 171, 199), not the bytes' grey. The alpha comes out
+      as in the bytes, to the bit; the colours mix premultiplied (each
+      counts by its alpha), so a transparent pixel's colour does not
+      count. A pixel covered wholly or not at all is what it was before.
+      Painting a mask (amounts, not colours) mixes in the bytes. Tables
+      keep it fast: the cone roots of the last 1024 colours, a table of
+      cube roots, and 16384 mixes remembered. A soft stroke of 40
+      pixels, 560 across (microseconds, before and after, the mean of 3
+      runs of 40 rounds): washed 7085 and 7451 over two colours (5 %),
+      7227 and 8687 over a gradient (20 %); built up 6441 and 13037
+      (2.0 times), 6536 and 22161 (3.4 times; every pixel a colour of its
+      own). The colour smudge in test 34's long strokes over a gradient:
+      smearing about 10600 and 5700 dabs a second, dulling 23500 and
+      17500.
+      Tests: 19_oklab (new: color.oklab8 and the mixes against the
+      formulas, the alpha to the bit, premultiplied, spans, the soft
+      edge's middle pixel against an OKLab mix worked out in the test,
+      covered and uncovered pixels exact, presets), 18 checks 49, 64, 65
+      (a palette where the bytes and CIE76 call olive nearest to yellow
+      and OKLab the pale yellow), 45 (no entry nearer by distanceOklab2),
+      236 (diffusion's nearest in the bytes), 238 (the patterns keep a
+      flat area's mean, greys and colours), 239 (every grey's nearest is
+      a grey entry, by nearest() and in a picture), 34 checks 91 to 94
+      (the smudge in OKLab, in the bytes, a translucent colour, dulling);
+      every new check failed with its own number on code broken on
+      purpose.
+      Still in the bytes: the clone, filter and deform brushes' soft
+      edges, the sketch engines' own wash, the shape tool's brushed
+      outline, and median cut and k-means for palettes made from a
+      picture. The brush editor has no switch for the mixing yet.
 - [ ] **Reviews of wave 4.** The tools, dockers, actions, layered formats,
       the further brush engines, the assistants and the animation are
       written; their adversarial reviews were stopped part way. Each

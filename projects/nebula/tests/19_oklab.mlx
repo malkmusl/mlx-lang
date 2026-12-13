@@ -1,0 +1,529 @@
+// nebula test 19: colours mixed in OKLab (core/color.mlx's OKLab for
+// pixel loops, core/blend.mlx's NORMAL_OKLAB, brush/types.mlx's
+// Settings.mixing):
+//   - color.oklab8 is color.toOklab, to some 1e-14, also asked again
+//     (from what it remembers); rgbOfOklab gives every byte colour back
+//     as itself;
+//   - mixOklab8, overOklab8 and towardOklab8: the alpha is pixel.mix's
+//     and pixel.over's to the bit, a share of all or nothing gives the
+//     one pixel exactly, a transparent pixel's colour does not count, and
+//     two translucent colours mix as if premultiplied (each counting by
+//     its alpha times its share), worked out here from the formulas;
+//   - compositeSpanAt in NORMAL_OKLAB leaves what blendPixelAt gives, for
+//     every pixel of random spans, masked or not, under every lock;
+//   - a soft brush's edge, red on green, built up on the layer and washed
+//     on an overlay that is then merged: the pixel half covered is the
+//     OKLab mix of green and red by its coverage, worked out here from
+//     color.toOklab and fromOklab; a pixel covered wholly is red and one
+//     not covered is green, to the bit, as an sRGB brush leaves them; an
+//     sRGB brush still mixes in the bytes; a wash over paint of another
+//     colour mixes the two in OKLab;
+//   - the mixing is a preset's ("mixing = oklab" or "srgb"), a preset
+//     without it mixes in OKLab, and only Normal mixes so
+//     (types.paintBlend);
+//   - how long a soft stroke takes, in OKLab and in the bytes (printed).
+const std = @import("std")
+const types = @import("../brush/types.mlx")
+const stroke_module = @import("../brush/stroke.mlx")
+const point = @import("../brush/point.mlx")
+const device = @import("../core/device.mlx")
+const geom = @import("../core/geom.mlx")
+const node = @import("../core/node.mlx")
+const image_module = @import("../core/image.mlx")
+const ops = @import("../core/ops.mlx")
+const pixel = @import("../core/pixel.mlx")
+const blend = @import("../core/blend.mlx")
+const color = @import("../core/color.mlx")
+
+const Device = device.Device
+const Stroke = types.Stroke
+const Settings = types.Settings
+const Target = types.Target
+
+const RED: u32 = 0xFFFF0000
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFF0000FF
+const YELLOW: u32 = 0xFFFFFF00
+
+fn show(what: []const u8, value: usize) -> void {
+    _ = std.io.print(what)
+    _ = std.io.writeUnsigned(std.io.stdout(), value)
+    _ = std.io.println("")
+}
+
+fn larger(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+fn gap(a: f64, b: f64) -> f64 { return if a > b { a - b } else { b - a } }
+
+// Whether two pixels are within `levels` of each other in every byte.
+fn near(a: u32, b: u32, levels: u32) -> bool {
+    var shift: u32 = 0
+    while shift < 32 {
+        const x = (a >> shift) & 255
+        const y = (b >> shift) & 255
+        if (if x > y { x - y } else { y - x }) > levels { return false }
+        shift += 8
+    }
+    return true
+}
+
+// The OKLab mix of the colours of `from` and `to`, `share` of the way,
+// opaque: straight from the formulas (toOklab, fromOklab), not the fast
+// path the painting takes.
+fn formulaMix(from: u32, to: u32, share: f64) -> u32 {
+    var l0: f64 = 0.0
+    var a0: f64 = 0.0
+    var b0: f64 = 0.0
+    var l1: f64 = 0.0
+    var a1: f64 = 0.0
+    var b1: f64 = 0.0
+    color.toOklab(from, &l0, &a0, &b0)
+    color.toOklab(to, &l1, &a1, &b1)
+    return color.fromOklab(l0 + (l1 - l0) * share, a0 + (a1 - a0) * share, b0 + (b1 - b0) * share, 255)
+}
+
+var state: u64 = 0x9E3779B97F4A7C15
+
+fn random() -> u32 {
+    state = state *% 6364136223846793005 +% 1442695040888963407
+    return @intCast(u32, state >> 33)
+}
+
+fn randomPixel() -> u32 {
+    const value = random()
+    const kind = random() % 6
+    if kind == 0 { return value & 0x00FFFFFF }
+    if kind == 1 { return value | 0xFF000000 }
+    return value
+}
+
+// ---------------------------------------------------------------------------
+// The fast path agrees with the formulas
+
+fn agreement() -> u8 {
+    var red: u32 = 0
+    while red < 256 {
+        var green: u32 = 0
+        while green < 256 {
+            var blue: u32 = 0
+            while blue < 256 {
+                const rgb = (red << 16) | (green << 8) | blue
+                var l: f64 = 0.0
+                var a: f64 = 0.0
+                var b: f64 = 0.0
+                var wl: f64 = 0.0
+                var wa: f64 = 0.0
+                var wb: f64 = 0.0
+                color.oklab8(rgb, &l, &a, &b)
+                color.toOklab(0xFF000000 | rgb, &wl, &wa, &wb)
+                if !(larger(gap(l, wl), larger(gap(a, wa), gap(b, wb))) <= 1.0e-12) { return 10 }
+                if color.rgbOfOklab(l, a, b) != rgb { return 11 }
+                var again_l: f64 = 0.0
+                var again_a: f64 = 0.0
+                var again_b: f64 = 0.0
+                color.oklab8(rgb, &again_l, &again_a, &again_b)
+                if again_l != l || again_a != a || again_b != b { return 12 }
+                blue += 5
+            }
+            green += 3
+        }
+        red += 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Mixing pixels
+
+const ALPHAS = [7]u32{ 0, 1, 64, 128, 200, 254, 255 }
+const SHARES = [7]u32{ 0, 1, 77, 128, 200, 254, 255 }
+
+fn mixing() -> u8 {
+    for aa in ALPHAS {
+        for ba in ALPHAS {
+            for t in SHARES {
+                const first = (aa << 24) | 0x00FF0000
+                const second = (ba << 24) | 0x0000FF00
+                const mixed = color.mixOklab8(first, second, t)
+                // The alpha is the bytes' to the bit.
+                if mixed >> 24 != pixel.mix(first, second, t) >> 24 { return 20 }
+                // All or nothing: the one pixel exactly.
+                if (t == 0 && mixed != first) || (t == 255 && mixed != second) { return 21 }
+                // A transparent end's colour does not count.
+                if t != 0 && t != 255 && mixed >> 24 != 0 {
+                    if aa == 0 && mixed & 0x00FFFFFF != 0x0000FF00 { return 21 }
+                    if ba == 0 && mixed & 0x00FFFFFF != 0x00FF0000 { return 21 }
+                }
+                // Over at the share as opacity.
+                const under = first
+                const source = second
+                const laid = color.overOklab8(under, source, t)
+                if laid >> 24 != pixel.over(under, source, t) >> 24 { return 22 }
+                const shown = pixel.mul(ba, t)
+                if shown == 0 && laid != under { return 23 }
+                if shown == 255 && laid != (source | 0xFF000000) { return 23 }
+                if shown != 0 && aa == 0 && laid & 0x00FFFFFF != source & 0x00FFFFFF { return 23 }
+            }
+        }
+    }
+    // Translucent yellow (alpha 128) and opaque blue at 128: alpha 192 as
+    // in the bytes, the colour 255 x 128 / (128 x 127 + 255 x 128) of the
+    // way to blue in OKLab (each colour counts by its alpha times its
+    // share), not 128 / 255 of the way (as if both were opaque).
+    const translucent: u32 = 0x80FFFF00
+    const premultiplied = color.mixOklab8(translucent, BLUE, 128)
+    const weighted = formulaMix(YELLOW, BLUE, (255.0 * 128.0) / (128.0 * 127.0 + 255.0 * 128.0))
+    const straight = formulaMix(YELLOW, BLUE, 128.0 / 255.0)
+    if premultiplied >> 24 != pixel.mix(translucent, BLUE, 128) >> 24 || premultiplied >> 24 != 192 { return 24 }
+    if !near(premultiplied & 0x00FFFFFF, weighted & 0x00FFFFFF, 1) || near(premultiplied & 0x00FFFFFF, straight & 0x00FFFFFF, 8) { return 24 }
+    // The opaque lerp under a lock: the colour only, all or nothing exact.
+    if color.towardOklab8(GREEN, RED, 0) != GREEN || color.towardOklab8(GREEN, RED, 255) != RED || !near(color.towardOklab8(GREEN, RED, 128), formulaMix(GREEN, RED, 128.0 / 255.0), 1) { return 25 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// A span in NORMAL_OKLAB is its pixels
+
+const FLAG_SETS = [6]u32{ 0, blend.FLAG_ALPHA_LOCK, blend.FLAG_LOCK_RED, blend.FLAG_LOCK_GREEN | blend.FLAG_LOCK_BLUE, blend.FLAG_ALPHA_LOCK | blend.FLAG_LOCK_BLUE, blend.FLAG_ALPHA_LOCK | blend.FLAG_LOCK_RED | blend.FLAG_LOCK_GREEN }
+const OPACITIES = [4]u32{ 255, 200, 64, 1 }
+
+fn spans() -> u8 {
+    var under: [80]u32 = undefined
+    var source: [80]u32 = undefined
+    var wanted: [80]u32 = undefined
+    var amounts: [80]u8 = undefined
+    var round: usize = 0
+    while round < 400 {
+        const flags = FLAG_SETS[round % 6]
+        const opacity = OPACITIES[(round / 6) % 4]
+        const masked = round % 2 == 1
+        const count: usize = 1 + @intCast(usize, random() % 78)
+        var index: usize = 0
+        while index < count + 2 {
+            under[index] = randomPixel()
+            source[index] = randomPixel()
+            // Runs of one colour, as pictures have them.
+            if index > 0 && random() % 3 == 0 {
+                under[index] = under[index - 1]
+                source[index] = source[index - 1]
+            }
+            const cover = random()
+            amounts[index] = @intCast(u8, if cover % 5 == 0 { 0 } else if cover % 5 == 1 { 255 } else { (cover >> 8) & 255 })
+            var amount = opacity
+            if masked { amount = pixel.mul(opacity, @intCast(u32, amounts[index])) }
+            wanted[index] = if index < count { blend.blendPixelAt(blend.NORMAL_OKLAB, under[index], source[index], amount, flags, 0) } else { under[index] }
+            index += 1
+        }
+        const under_at: [*]u32 = &under
+        const source_at: [*]const u32 = &source
+        var mask: ?[*]const u8 = null
+        if masked { mask = &amounts }
+        blend.compositeSpanAt(blend.NORMAL_OKLAB, under_at, source_at, count, opacity, mask, flags, 0)
+        index = 0
+        while index < count + 2 {
+            if under[index] != wanted[index] { return if index < count { 30 } else { 31 } }
+            index += 1
+        }
+        round += 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Soft edges
+
+// A soft round brush of 40 pixels, red, as the tests paint it.
+fn softBrush(settings: *Settings, mode: u8, mixing_of: u8) -> void {
+    types.defaults(settings)
+    settings.*.size = 40.0
+    settings.*.tip.horizontalFade = 0.3
+    settings.*.tip.verticalFade = 0.3
+    settings.*.tip.spacing = 0.1
+    settings.*.options[types.OPTION_SIZE].on = false
+    settings.*.paintMode = mode
+    settings.*.mixing = mixing_of
+}
+
+fn targetOn(image: *image_module.Image, layer: *node.Node, onto: *Device, direct: bool) -> Target {
+    return Target.{ .image = image, .node = layer, .device = onto, .direct = direct, .foreground = RED, .background = GREEN, .selection = null, .alphaLock = false, .mirrorHorizontal = false, .axisX = 0.0, .mirrorVertical = false, .axisY = 0.0, .wrap = false, .seed = 1, .sample = null }
+}
+
+fn tap(stroke: *Stroke, target: *const Target, settings: *const Settings, x: f64, y: f64) -> void {
+    const first = point.at(x, y, 1.0, 0.0)
+    _ = stroke_module.begin(stroke, target, settings, &first)
+    _ = stroke_module.end(stroke)
+}
+
+// The place on row 100 right of the dab's centre (100.5, 100.5) whose
+// alpha on `coverage` is nearest to half: the edge's middle pixel.
+fn middleOf(coverage: *Device) -> i32 {
+    var best: i32 = 100
+    var off: u32 = 255
+    var x: i32 = 100
+    while x < 130 {
+        const alpha = device.pixel(coverage, x, 100) >> 24
+        const apart = if alpha > 128 { alpha - 128 } else { 128 - alpha }
+        if apart < off {
+            off = apart
+            best = x
+        }
+        x += 1
+    }
+    return best
+}
+
+// The overlay merged onto `layer` as the layer's pixels and its overlay
+// are drawn and merged (core/render.mlx, ops.mergeOverlay): in the blend
+// mode the paint tool gives the overlay (stroke.mergeBlend), row by row,
+// over the `width` x `height` pixels from the origin (width up to 600).
+fn merge(layer: *Device, overlay: *Device, mode: u16, width: i32, height: i32) -> void {
+    var row: [600]u32 = undefined
+    var over: [600]u32 = undefined
+    const row_at: [*]u32 = &row
+    const over_at: [*]u32 = &over
+    var y: i32 = 0
+    while y < height {
+        const line = geom.rect(0, y, width, 1)
+        device.readRect(layer, line, row_at, 600)
+        device.readRect(overlay, line, over_at, 600)
+        blend.compositeSpan(mode, row_at, over_at, @intCast(usize, width), 255, null, 0)
+        _ = device.writeRect(layer, line, row_at, 600)
+        y += 1
+    }
+}
+
+// Every pixel of the 200 x 200 square that `coverage` covers wholly or
+// not at all is the same on `a` and on `b`.
+fn sameWhereWhole(coverage: *Device, a: *Device, b: *Device) -> bool {
+    var y: i32 = 0
+    while y < 200 {
+        var x: i32 = 0
+        while x < 200 {
+            const alpha = device.pixel(coverage, x, y) >> 24
+            if (alpha == 0 || alpha == 255) && device.pixel(a, x, y) != device.pixel(b, x, y) { return false }
+            x += 1
+        }
+        y += 1
+    }
+    return true
+}
+
+fn softEdges(image: *image_module.Image, layer: *node.Node, stroke: *Stroke, brush: *Settings) -> u8 {
+    const allocator = std.heap.allocator()
+    const coverage = device.create(allocator, 0).?
+    defer device.destroy(coverage)
+    const painted = device.create(allocator, 0).?
+    defer device.destroy(painted)
+    const bytes = device.create(allocator, 0).?
+    defer device.destroy(bytes)
+    const whole = geom.rect(0, 0, 200, 200)
+
+    // Built up on the layer. The dab on a transparent layer leaves its
+    // coverage as alpha (the colour is laid on where nothing was).
+    softBrush(brush, types.MODE_BUILD_UP, types.MIX_OKLAB)
+    var target = targetOn(image, layer, coverage, true)
+    tap(stroke, &target, brush, 100.5, 100.5)
+    const middle = middleOf(coverage)
+    const cover = device.pixel(coverage, middle, 100) >> 24
+    if cover < 100 || cover > 156 { return 40 }
+    _ = device.fill(painted, whole, GREEN)
+    target.device = painted
+    tap(stroke, &target, brush, 100.5, 100.5)
+    // The middle pixel: green and red mixed in OKLab by the coverage
+    // (about 208, 168, 0 at the half), not in the bytes (128, 128, 0).
+    const in_oklab = formulaMix(GREEN, RED, @floatFromInt(f64, cover) / 255.0)
+    const in_bytes = pixel.over(GREEN, RED, cover)
+    if !near(device.pixel(painted, middle, 100), in_oklab, 1) || near(in_oklab, in_bytes, 30) { return 40 }
+    // Covered wholly: red; not at all: green, to the bit.
+    if device.pixel(painted, 100, 100) != RED || device.pixel(painted, 150, 100) != GREEN || device.pixel(painted, 100, 140) != GREEN { return 41 }
+    // An sRGB brush: the bytes' mix at the edge, and every pixel covered
+    // wholly or not at all as the OKLab brush leaves it.
+    softBrush(brush, types.MODE_BUILD_UP, types.MIX_SRGB)
+    _ = device.fill(bytes, whole, GREEN)
+    target.device = bytes
+    tap(stroke, &target, brush, 100.5, 100.5)
+    if device.pixel(bytes, middle, 100) != in_bytes { return 42 }
+    if !sameWhereWhole(coverage, painted, bytes) { return 43 }
+
+    // Washed: the dab on an overlay, merged in the mode the paint tool
+    // merges with (blend.NORMAL_OKLAB for an OKLab brush).
+    softBrush(brush, types.MODE_WASH, types.MIX_OKLAB)
+    if stroke_module.mergeBlend(brush) != blend.NORMAL_OKLAB { return 44 }
+    device.clear(coverage)
+    target = targetOn(image, layer, coverage, false)
+    tap(stroke, &target, brush, 100.5, 100.5)
+    const washed = middleOf(coverage)
+    const shown = device.pixel(coverage, washed, 100) >> 24
+    if shown < 100 || shown > 156 || device.pixel(coverage, washed, 100) & 0x00FFFFFF != 0x00FF0000 { return 44 }
+    _ = device.fill(painted, whole, GREEN)
+    merge(painted, coverage, stroke_module.mergeBlend(brush), 200, 200)
+    if !near(device.pixel(painted, washed, 100), formulaMix(GREEN, RED, @floatFromInt(f64, shown) / 255.0), 1) { return 44 }
+    if device.pixel(painted, 100, 100) != RED || device.pixel(painted, 150, 100) != GREEN { return 45 }
+    softBrush(brush, types.MODE_WASH, types.MIX_SRGB)
+    if stroke_module.mergeBlend(brush) != blend.NORMAL { return 45 }
+    _ = device.fill(bytes, whole, GREEN)
+    merge(bytes, coverage, stroke_module.mergeBlend(brush), 200, 200)
+    if device.pixel(bytes, washed, 100) != pixel.over(GREEN, (shown << 24) | 0x00FF0000, 255) || !sameWhereWhole(coverage, painted, bytes) { return 45 }
+
+    // A wash at flow 0.5 over the overlay's own green: at the dab's
+    // centre (covered wholly) the colour goes 128/255 of the way to red,
+    // in OKLab.
+    softBrush(brush, types.MODE_WASH, types.MIX_OKLAB)
+    brush.*.flow = 0.5
+    _ = device.fill(coverage, whole, 0x8000FF00)
+    tap(stroke, &target, brush, 100.5, 100.5)
+    const centre = device.pixel(coverage, 100, 100)
+    if centre >> 24 != 192 || !near(centre & 0x00FFFFFF, formulaMix(GREEN, RED, 128.0 / 255.0) & 0x00FFFFFF, 1) { return 46 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Presets
+
+fn holds(text: []const u8, piece: []const u8) -> bool {
+    if piece.length > text.length { return false }
+    var at: usize = 0
+    while at + piece.length <= text.length {
+        if std.text.same(text[at..at + piece.length], piece) { return true }
+        at += 1
+    }
+    return false
+}
+
+fn presets(brush: *Settings, back: *Settings) -> u8 {
+    const allocator = std.heap.allocator()
+    var text = std.ArrayList(u8).init(allocator)
+    defer text.deinit()
+    types.defaults(brush)
+    if brush.*.mixing != types.MIX_OKLAB { return 50 }
+    if !types.write(brush, &text) || !holds(text.items(), "mixing = oklab") { return 51 }
+    back.*.mixing = types.MIX_SRGB
+    if !types.parse(text.items(), back) || back.*.mixing != types.MIX_OKLAB { return 51 }
+    brush.*.mixing = types.MIX_SRGB
+    text.clearRetainingCapacity()
+    if !types.write(brush, &text) || !holds(text.items(), "mixing = srgb") || !types.parse(text.items(), back) || back.*.mixing != types.MIX_SRGB { return 51 }
+    // A preset of before (no mixing in it) mixes in OKLab.
+    if !types.parse("size = 30\nmode = buildup\n", back) || back.*.mixing != types.MIX_OKLAB || back.*.size != 30.0 { return 52 }
+    // A value it does not know is passed over (as every key's is): the
+    // default stays.
+    if !types.parse("size = 30\nmixing = cmyk\n", back) || back.*.mixing != types.MIX_OKLAB || back.*.size != 30.0 { return 53 }
+    // Only Normal mixes in OKLab; the mode keeps its name.
+    types.defaults(brush)
+    if types.paintBlend(brush) != blend.NORMAL_OKLAB || !std.text.same(blend.name(blend.NORMAL_OKLAB), blend.name(blend.NORMAL)) { return 54 }
+    brush.*.mixing = types.MIX_SRGB
+    if types.paintBlend(brush) != blend.NORMAL { return 54 }
+    brush.*.mixing = types.MIX_OKLAB
+    brush.*.blend = blend.MULTIPLY
+    if types.paintBlend(brush) != blend.MULTIPLY { return 54 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Speed
+
+// A soft stroke of 40 pixels across a picture of two colours, as the
+// brush mixes, `rounds` times: the nanoseconds it took. Built up, it
+// mixes into the layer dab by dab; washed, its dabs go onto an overlay
+// of their own colour (nothing to mix there) and the overlay is merged
+// at the end, as the paint tool merges it (the window draws it the same
+// way while the stroke goes on, every frame where it changed).
+// `varied`: over a picture whose every pixel has a colour of its own (a
+// gradient), not two colours.
+fn timeStroke(image: *image_module.Image, layer: *node.Node, stroke: *Stroke, brush: *Settings, on: *Device, overlay: *Device, mode: u8, mixing_of: u8, varied: bool, rounds: usize) -> u64 {
+    softBrush(brush, mode, mixing_of)
+    brush.*.opacity = 0.8
+    brush.*.flow = 0.6
+    const direct = mode == types.MODE_BUILD_UP
+    var target = targetOn(image, layer, if direct { on } else { overlay }, direct)
+    var spent: u64 = 0
+    var round: usize = 0
+    while round < rounds {
+        device.clear(on)
+        device.clear(overlay)
+        if varied {
+            gradient(on)
+        } else {
+            _ = device.fill(on, geom.rect(0, 0, 300, 200), GREEN)
+            _ = device.fill(on, geom.rect(300, 0, 300, 200), BLUE)
+        }
+        const began = std.time.monotonicNanoseconds()
+        var pen = point.at(20.5, 80.5, 1.0, 0.0)
+        _ = stroke_module.begin(stroke, &target, brush, &pen)
+        var piece: usize = 1
+        while piece <= 20 {
+            const part = @floatFromInt(f64, piece) / 20.0
+            pen = point.at(20.5 + 560.0 * part, 80.5 + 40.0 * part, 1.0, 1000.0 * part)
+            _ = stroke_module.to(stroke, &pen)
+            piece += 1
+        }
+        _ = stroke_module.end(stroke)
+        if !direct { merge(on, overlay, stroke_module.mergeBlend(brush), 600, 200) }
+        spent += std.time.monotonicNanoseconds() - began
+        round += 1
+    }
+    return spent
+}
+
+fn gradient(on: *Device) -> void {
+    var row: [600]u32 = undefined
+    const row_at: [*]const u32 = &row
+    var y: u32 = 0
+    while y < 200 {
+        var x: u32 = 0
+        while x < 600 {
+            row[@intCast(usize, x)] = 0xFF000000 | ((x * 255 / 599) << 16) | ((y * 255 / 199) << 8) | (((x + y) * 3) & 255)
+            x += 1
+        }
+        _ = device.writeRect(on, geom.rect(0, @intCast(i32, y), 600, 1), row_at, 600)
+        y += 1
+    }
+}
+
+fn speed(image: *image_module.Image, layer: *node.Node, stroke: *Stroke, brush: *Settings) -> u8 {
+    const on = device.create(std.heap.allocator(), 0).?
+    defer device.destroy(on)
+    const overlay = device.create(std.heap.allocator(), 0).?
+    defer device.destroy(overlay)
+    const names = [2][]const u8{ "wash", "build-up" }
+    const modes = [2]u8{ types.MODE_WASH, types.MODE_BUILD_UP }
+    var which: usize = 0
+    while which < 4 {
+        const mode = modes[which % 2]
+        const varied = which >= 2
+        // (Once first: the tip's masks are made at their first use.)
+        _ = timeStroke(image, layer, stroke, brush, on, overlay, mode, types.MIX_OKLAB, varied, 1)
+        const in_bytes = timeStroke(image, layer, stroke, brush, on, overlay, mode, types.MIX_SRGB, varied, 20)
+        const in_oklab = timeStroke(image, layer, stroke, brush, on, overlay, mode, types.MIX_OKLAB, varied, 20)
+        _ = std.io.print("a soft stroke of 40 pixels, 560 across, ")
+        _ = std.io.print(names[which % 2])
+        _ = std.io.print(if varied { " over a gradient" } else { " over two colours" })
+        show(", microseconds: in the bytes ", @intCast(usize, in_bytes / 20000))
+        _ = std.io.print("    in OKLab ")
+        _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, in_oklab / 20000))
+        show(", per cent of the bytes' ", @intCast(usize, in_oklab * 100 / in_bytes))
+        which += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    const allocator = std.heap.allocator()
+    const image = image_module.create(allocator, 600, 400, 72.0).?
+    const layer = ops.newLayer(image, node.PAINT, "Layer", "New layer").?
+    const brush_memory = allocator.alloc(@sizeOf(Settings), 16)
+    const back_memory = allocator.alloc(@sizeOf(Settings), 16)
+    if brush_memory == null || back_memory == null { return 1 }
+    const brush: *Settings = unsafe { @ptrCast(*Settings, brush_memory.?) }
+    const back: *Settings = unsafe { @ptrCast(*Settings, back_memory.?) }
+    types.defaults(back)
+    const made = stroke_module.create(allocator)
+    if made == null { return 1 }
+    const stroke = made.?
+    var failed = agreement()
+    if failed == 0 { failed = mixing() }
+    if failed == 0 { failed = spans() }
+    if failed == 0 { failed = softEdges(image, layer, stroke, brush) }
+    if failed == 0 { failed = presets(brush, back) }
+    if failed == 0 { failed = speed(image, layer, stroke, brush) }
+    if failed != 0 { return failed }
+    return 13
+}
