@@ -168,9 +168,10 @@ those calls: one that draws on the GPU (it offers std.ui's GPU canvas)
 or opens Vulkan itself. Every other shared object is loaded by
 `std.library`, which refuses one that needs a C library. On brixOS there
 are no foreign drivers: the driver is linked into the programs that use
-it (`offer`), `system.brixos.mlx` declares no C function, and
-`findDrivers`, `openDriver` and `openSystemLoader` find and open nothing,
-so every program there is static. `tools/check_program_linking.sh` holds
+it (`offer`), `system.brixos.mlx` declares no C function,
+`findDrivers` and `openDriver` find and open only the drivers linked into
+the program (no manifest, no system library) and `openSystemLoader` opens
+nothing, so every program there is static. `tools/check_program_linking.sh` holds
 the programs to this, and `tools/check_c_declarations.sh` the sources.
 
 A `Driver` is one implementation: unlike the Khronos loader, the ICD path

@@ -30,7 +30,9 @@ manifest=${2:-/usr/share/vulkan/icd.d/lvp_icd.json}
 [[ -f "$manifest" ]] || { echo "check_observatory.sh: no Vulkan driver manifest at $manifest" >&2; exit 2; }
 command -v xkbcli > /dev/null || { echo "check_observatory.sh: xkbcli is not installed" >&2; exit 2; }
 
-work=$(mktemp -d)
+# (Its real path: the programs print resolved paths, and TMPDIR may be a
+# symbolic link.)
+work=$(cd "$(mktemp -d)" && pwd -P)
 trap '[[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"' EXIT
 "$compiler" --quiet projects/observatory/check_shader.mlx -o "$work/check-shader"
 "$compiler" --quiet projects/observatory/main.mlx -o "$work/mlx-observatory"
