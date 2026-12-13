@@ -1498,7 +1498,16 @@ the word Info.STAGE):
 - 2: stage 2, the interrupt ring as well ("gpu: step I1").
 - 3: stage 3. The card's SMC is given its firmware and started ("gpu:
   step F1"), then it loads the engines' firmware ("gpu: step F2"). The
-  engines are halted again afterwards: nothing runs on them yet. On a
+  engines are halted again afterwards, as Linux stops them: the RLC
+  asked into safe mode first so that the graphics block's clock stays on
+  (the RLC's firmware gates it while the block is idle; a stop without
+  it froze the RX 580 at the next register of the block's), the
+  processors halted, the RLC stopped, and then, still in safe mode, the
+  coarse clock gating turned off as Linux's golden rows have it, so that
+  G2 can stop and start the RLC as Linux's start does. Nothing runs on
+  them yet. Three lines on the screen say the RLC's state before the
+  stop, in safe mode and after it; the log has a line before each of
+  the halt's register accesses ("gpu: F2 at: ..."). On a
   card with the AVFS fuse, as the RX 580 here has, F1 then writes
   Linux's default voltage and clock levels into the SMC's table, as
   every Linux start of such a card does before the engines' firmware is
@@ -1584,7 +1593,8 @@ step has one line that says whether it worked; a step that fails puts
 its registers back as the firmware had them and no later step runs (a
 failed F1 leaves the SMC held in reset and the kernel watching the
 card's temperature, a failed F2, D1, D2 or G step leaves the engines
-halted). No
+halted, but where F2's halt skipped a part as Linux skips it, which its
+line says). No
 step writes a register of the display's but G5 its one word
 (DMIF_ADDR_CALC, only where it differs), and the picture is watched
 around each one. From stage 3 on each step says the card's temperature
