@@ -24,6 +24,8 @@
 #   - The compositor's modules (the shared objects build.mlx builds,
 #     libmlx-shell.so and libmlx-render.so, loaded by std.library): no
 #     interpreter, no library, nothing imported.
+#   - The compiler itself ($compiler, mlx4: no step of build.mlx) is a
+#     static Linux program.
 #   - std's modules as a program takes them, beyond what build.mlx's
 #     programs import today: the programs of STD_PROBES (the tests of
 #     std.unicode: its memory, the environment, the clock, cldr.dat, the
@@ -314,6 +316,10 @@ for entry in "${module_steps[@]}"; do
     [[ -z "$problem" ]] || fail "$step $problem"
 done
 (( failures > before )) || echo "ok   ${#module_steps[@]} shared objects (the compositor's modules): no interpreter, no library, nothing imported"
+
+# The compiler.
+problem=$(linux_problem mlx4 "$compiler" no)
+if [[ -n "$problem" ]]; then fail "the compiler $compiler $problem"; else echo "ok   the compiler ($compiler) is static"; fi
 
 # std's modules in a program.
 before=$failures

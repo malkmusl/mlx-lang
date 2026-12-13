@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Where our Mlx code declares C functions (CLAUDE.md, "Native first"; the
 # programs' side is tools/check_program_linking.sh): nowhere in std/,
-# projects/, tools/, examples/ and tests/ but in the files of ALLOWED,
-# each with the reason beside it. A declaration is an `extern` function
-# or variable with the C ABI: `extern("c")`, or `extern` with no ABI
-# (spec/01-abi/foreign-abi.xml). `extern("syscall")` (the kernel's
-# calls) and `extern struct` / `extern union` (a C layout) declare none.
-# compiler/ (the C toolchain, mlxlibc and mlxlibcpp) and projects/webkit
-# (the one exception, which uses C and C++) are not looked at.
+# projects/, tools/, examples/, tests/ and the compiler's own Mlx
+# programs (compiler/selfhost, mlx4; compiler/ld, mlx-ld) but in the
+# files of ALLOWED, each with the reason beside it. A declaration is an
+# `extern` function or variable with the C ABI: `extern("c")`, or
+# `extern` with no ABI (spec/01-abi/foreign-abi.xml). `extern("syscall")`
+# (the kernel's calls) and `extern struct` / `extern union` (a C layout)
+# declare none. The rest of compiler/ (cc, the C compiler; libc and
+# libcpp, mlxlibc and mlxlibcpp; bootstrap, the first compiler, not Mlx)
+# and projects/webkit (the one exception, which uses C and C++) are not
+# looked at.
 #
 # A file on ALLOWED that declares no C function any more fails: take it
 # off the list. Before it looks at the repository, the check shows that
@@ -22,7 +25,7 @@ cd "$repo_root"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-ROOTS=(std projects tools examples tests)
+ROOTS=(std projects tools examples tests compiler/selfhost compiler/ld)
 # Files (a path) or trees (a path ending in /) that may declare C
 # functions, and why.
 declare -A ALLOWED=(
@@ -105,4 +108,4 @@ if (( failures > 0 )); then
     echo "$failures failure(s)"
     exit 1
 fi
-echo "ok   ${#declares[@]} files in ${existing[*]} declare C functions, each on ALLOWED with its reason; no other file does (compiler/ and projects/webkit not looked at)"
+echo "ok   ${#declares[@]} files in ${existing[*]} declare C functions, each on ALLOWED with its reason; no other file does (compiler/cc, libc, libcpp, bootstrap and projects/webkit not looked at)"
