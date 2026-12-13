@@ -1589,6 +1589,19 @@ the word Info.STAGE):
   the card the write pointer by CP_RB0_WPTR, and its line says so. On
   the RX 580 the doorbell is taken: the ring fetched 0x88 words of the
   clear state, and the PFP and CE stayed busy.
+  Why it stayed there is in the firmware's own words: the graphics
+  processor's start (polaris10_pfp_2.bin, words 43 to 47) waits, before
+  its first packet, for bit 7 of the status word of compute queue 1.0.0
+  (CP_HQD_HQ_STATUS0's SCRATCH_RAM_INIT), the compute processor's mark
+  that its scratch RAM is set up (polaris10_mec_2.bin sets it at its
+  start, in that queue alone). A map loads that word from the queue's
+  descriptor, and Linux's descriptor has 0 there; Linux is not caught
+  because it starts the graphics ring before it maps a compute queue.
+  Here stage 5 maps compute ring 0 first and stage 6 starts the graphics
+  ring after, so ring 0's descriptor keeps the mark (the one word of it
+  that is not Linux's), and G3's line says the word before the map and
+  after it. Should the word lack the mark at G5 all the same, G5 puts it
+  there by register, waits for the test once more, and says so.
 - 7: stage 7, a program's address space ("gpu: step V1"): the kernel makes
   one, maps a page of the system's memory and a page of the card's memory
   in it, and runs small programs in it on compute ring 0: one writes a
