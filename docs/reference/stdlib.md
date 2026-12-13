@@ -1554,6 +1554,64 @@ const length = spawn.capture(&options, true, &output, 4096, &ending)
 if ending.status() != 0 { ... }
 ```
 
+## Loading Mlx shared objects (`std.library`)
+
+**Implementation:** `std/src/library.mlx` (with `pages.protect` in
+`std/bootstrap/os/pages.mlx`)
+**Source tests:** `540_native_library_runtime.mlx` with
+`tests/support/native_library.mlx` (run by `tests/run_std_modules.sh`)
+
+A program loads an Mlx shared object (`mlx4 --shared --no-libc`) itself,
+without the system's dynamic linker, so the program stays static:
+`open(path, &library, &why)` maps it into a `Library` the caller keeps,
+`symbol(&library, name)` gives a symbol's address (0 when the object does
+not define it; DT_HASH, a chain walked at most as many steps as there
+are symbols), and `close` unmaps it. Two opens of one path are two
+independent copies, each with its own variables; a `Library` is not for
+two threads at once.
+
+The loader takes what mlx4 writes and nothing more. An object that needs
+a C library is refused first, by name: a DT_NEEDED of `libc.so*`,
+`libm.so*`, `libpthread.so*`, `libdl.so*`, `librt.so*`, `libstdc++.so*`,
+`libgcc_s.so*`, `ld-linux*` or `ld-musl*` gives "needs the C library
+(DT_NEEDED libc.so.6)", and a symbol it only names gives "imports getpid
+(a C library symbol)" (or "imports NAME"): nothing is looked up in the
+program or in another object. Taken are a 64-bit little-endian x86_64
+ET_DYN with PT_LOAD segments on whole pages that are R, RX or RW (never
+writable and executable), PT_DYNAMIC, PT_PHDR, PT_NULL and a
+non-executable PT_GNU_STACK; the tags HASH, STRTAB, SYMTAB, STRSZ,
+SYMENT, RELA, RELASZ, RELAENT, FLAGS, FLAGS_1, SONAME, VERSYM, VERDEF,
+VERDEFNUM and DEBUG; and the relocations R_X86_64_NONE and
+R_X86_64_GLOB_DAT against a symbol the object defines. PT_INTERP,
+PT_TLS, other DT_NEEDED, initialisers and finalisers (DT_INIT, DT_FINI,
+their arrays, DT_PREINIT_ARRAY), DT_VERNEED, a GNU hash table without
+DT_HASH, lazy binding (DT_JMPREL, DT_PLTGOT, DT_PLTREL), DT_REL, DT_RELR
+and text relocations are refused by name, any other tag as "unknown tag
+N", a file cut short as "truncated: ...", and one whose size or time
+changed between the start and the end of the load as "changed while
+loading" (`reason(&why)` has the text).
+
+The span is reserved without access, each segment's pages are made
+writable and its bytes read in (short reads read on), the relocations
+are written, and only then does each segment get its own access
+(`pages.protect`), so no page is ever writable and executable. Every
+bound is checked without overflow, a span is at most 256 MiB, whatever
+fails unmaps all that was mapped, and the caller's `Library` is written
+only when the object loaded. On brixOS `open` answers "not supported": a
+program there links what it runs.
+
+```mlx
+const library_module = @import("std.library")
+
+var library: library_module.Library = undefined
+var why: library_module.Why = undefined
+if !library_module.open(path, &library, &why) {
+    say(library_module.reason(&why))
+    return
+}
+const entry = library_module.symbol(&library, "mlx_compositor_module")
+```
+
 ## Events on brixOS (`std.events`)
 
 **Implementation:** `std/src/events.mlx`

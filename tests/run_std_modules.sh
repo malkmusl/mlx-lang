@@ -176,6 +176,10 @@
 #                                       Vulkan driver on them with its
 #                                       self-test on the card; the
 #                                       compositor's choice and its line
+#   tests/540_native_library_runtime.mlx  std.library: Mlx shared objects
+#                                       (tests/support/native_library.mlx)
+#                                       loaded by the program itself, and
+#                                       the objects it refuses, with why
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -405,6 +409,74 @@ else
     echo "FAIL zero_data_headers did not compile"
     failures=$((failures + 1))
 fi
+
+# std.library (tests/540_native_library_runtime.mlx): the shared object
+# tests/support/native_library.mlx (--shared --no-libc) and a copy, and
+# what the loader must refuse: the same built without --no-libc (it needs
+# libc.so.6), one importing getpid, one cut short, one whose code segment
+# is patched to writable and executable, one with its DT_DEBUG tag
+# patched to 77777. The test is a static program (no interpreter, no
+# dynamic section). Before it is believed, it must fail when handed the
+# object that needs the C library as the good one (its negative control).
+native_library() {
+    local dir=$work/native_library status=0
+    mkdir -p "$dir"
+    if ! "$compiler" --quiet --shared --no-libc tests/support/native_library.mlx -o "$dir/good.so" \
+        || ! "$compiler" --quiet --shared tests/support/native_library.mlx -o "$dir/needs-c.so" \
+        || ! "$compiler" --quiet tests/540_native_library_runtime.mlx -o "$dir/test"; then
+        echo "FAIL 540_native_library_runtime: the test or its objects did not compile"
+        failures=$((failures + 1))
+        return
+    fi
+    cp "$dir/good.so" "$dir/copy.so"
+    printf '%s\n' 'extern("c") fn getpid() -> i32' 'export fn mlx_native_library_entry(index: usize) -> usize { return @intCast(usize, getpid()) }' > "$dir/imports.mlx"
+    "$compiler" --quiet --shared --no-libc "$dir/imports.mlx" -o "$dir/imports.so"
+    head -c 6000 "$dir/good.so" > "$dir/truncated.so"
+    python3 - "$dir/good.so" "$dir/wx.so" "$dir/unknown.so" <<'PY'
+import struct, sys
+data = bytes(open(sys.argv[1], 'rb').read())
+phoff, = struct.unpack_from('<Q', data, 32)
+count, = struct.unpack_from('<H', data, 56)
+headers = [phoff + i * 56 for i in range(count)]
+# The code segment (PT_LOAD, R+X) said to be R+W+X.
+wx = bytearray(data)
+code = [h for h in headers if struct.unpack_from('<II', data, h) == (1, 5)]
+assert len(code) == 1, code
+struct.pack_into('<I', wx, code[0] + 4, 7)
+open(sys.argv[2], 'wb').write(wx)
+# DT_DEBUG (21) made a tag nobody knows.
+unknown = bytearray(data)
+dynamic = [h for h in headers if struct.unpack_from('<I', data, h)[0] == 2][0]
+offset, = struct.unpack_from('<Q', data, dynamic + 8)
+size, = struct.unpack_from('<Q', data, dynamic + 32)
+tags = [offset + i * 16 for i in range(size // 16) if struct.unpack_from('<Q', data, offset + i * 16)[0] == 21]
+assert len(tags) == 1, tags
+struct.pack_into('<Q', unknown, tags[0], 77777)
+open(sys.argv[3], 'wb').write(unknown)
+PY
+    readelf -lW "$dir/test" > "$dir/headers"
+    if grep -Eq 'INTERP|DYNAMIC' "$dir/headers"; then
+        echo "FAIL 540_native_library_runtime: the test is not a static program"
+        failures=$((failures + 1))
+        return
+    fi
+    local rest=("$dir/copy.so" "$dir/needs-c.so" "$dir/imports.so" "$dir/truncated.so" "$dir/wx.so" "$dir/unknown.so")
+    "$dir/test" "$dir/needs-c.so" "${rest[@]}" > "$dir/control.log" 2>&1 || status=$?
+    if [[ $status -ne 2 ]]; then
+        echo "FAIL 540_native_library_runtime: handed the object that needs the C library as the good one, it exited $status, not 2"
+        failures=$((failures + 1))
+        return
+    fi
+    status=0
+    "$dir/test" "$dir/good.so" "${rest[@]}" || status=$?
+    if [[ $status -eq 13 ]]; then
+        echo "ok   540_native_library_runtime: three independent copies of an Mlx shared object loaded by the program, static itself (its export var through the GOT, its own counters, a string of it, no page writable and executable); refused with their reasons: an object needing libc.so.6, one importing getpid, one cut short, a writable and executable segment, an unknown tag, a missing file (and the test fails when the good object needs the C library)"
+    else
+        echo "FAIL 540_native_library_runtime: check $status failed"
+        failures=$((failures + 1))
+    fi
+}
+native_library
 
 # A packed struct wider than a word is refused with the message that says
 # so (tests/support/packed_too_wide).
