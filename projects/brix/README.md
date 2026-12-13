@@ -1675,7 +1675,20 @@ the word Info.STAGE):
   written but three index words, each put back.
 - 1: stage 1. The card's memory seen by the processor is divided: the
   display keeps all but the top 64 MiB, the driver takes those ("gpu:
-  step M1"); then the GART is turned on ("gpu: step M2").
+  step M1"); then the GART is turned on ("gpu: step M2"). Before the
+  GART, M2 writes the host path's 160 surface words (32 records of the
+  path the processor's accesses to the card's memory take) to 0, as
+  Linux does at every boot without looking. S0 says them first: one line
+  for each run of records that hold the same words, with the words that
+  are not 0 and the sixth word of each record, which Linux leaves alone.
+  When any of the 160 is not 0, M2 measures the picture (its frames and
+  the sum of its memory) and the processor's way to the card's memory (a
+  pattern at the driver's part, read back through the aperture and
+  through the index window) before the clear and after it. If anything
+  differs, the words are written back, M2 is refused and its line says
+  what differed ("gpu: step M2 refused: with the host path's surface
+  words cleared, ..."). Otherwise the log says "gpu: host path cleared
+  as Linux does: ..." and M2 goes on to the GART.
 - 2: stage 2, the interrupt ring as well ("gpu: step I1").
 - 3: stage 3. The card's SMC is given its firmware and started ("gpu:
   step F1"), then it loads the engines' firmware ("gpu: step F2"). The

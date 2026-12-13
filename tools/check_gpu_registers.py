@@ -118,7 +118,15 @@
 # the waits, the golden tables in their order, the firmware files' names
 # and header versions), the display's runs of tests/support/
 # engine_card.mlx made again from dce_11_2_d.h, and that no register a
-# step writes is the display's (the files are named at that section).
+# step writes is the display's (the files are named at that section); of
+# the host path's surface words: the five of a record as
+# gmc_v8_0_mc_program writes them (the sixth not among them, none read
+# first), its order (the golden words, the 160, HDP_REG_COHERENCY_FLUSH_
+# CNTL, the wait, the system aperture) and M2's the same, the picture and
+# the processor's two ways looked at before and after the clear, the words
+# outside the surfaces and the host path's control written by Linux only
+# as a guest or back as read (and by no step here), the index window as
+# amdgpu_device_mm_access takes it and the flush as vi_flush_hdp does.
 # Of stages 3 and 4 (gpu_smc_sdma.mlx: the SMC's firmware, the engines'
 # firmware through it, the copy engines): every register, field, SMC
 # address, message, kind and bit of the engines' list, packet word and
@@ -1083,12 +1091,16 @@ print("a passive adapter: %d numbers of gpu_adapter.mlx held against Linux's fil
 #   amdgpu/amdgpu_cgs.c                 which SMC file a card takes
 #   pm/powerplay/smumgr/smu7_smumgr.c, polaris10_smumgr.c
 #                                       the SMC running, its RAM, the fuse
+#   amdgpu/amdgpu_device.c amdgpu/vi.c  the index window's access and the
+#                                       host path's flush (M2's look at
+#                                       the card's memory around the
+#                                       host path's clear)
 # and the display's runs of tests/support/engine_card.mlx made again from
 # dce_11_2_d.h; and that no register the steps write is the display's.
 engines_needed = ("gmc_8_1_sh_mask.h", "oss_3_0_d.h", "oss_3_0_sh_mask.h", "bif_5_0_sh_mask.h", "gfx_8_0_d.h", "gfx_8_0_sh_mask.h",
                   "smu_7_1_3_d.h", "smu_7_1_3_sh_mask.h", "cikd.h", "gmc_v8_0.c", "amdgpu_gmc.c", "amdgpu_gmc.h", "amdgpu_vm.h",
                   "amdgpu_gart.h", "amdgpu.h", "tonga_ih.c", "amdgpu_ih.h", "gfx_v8_0.c", "sdma_v3_0.c", "amdgpu_ucode.h",
-                  "amdgpu_cgs.c", "smu7_smumgr.c", "polaris10_smumgr.c")
+                  "amdgpu_cgs.c", "smu7_smumgr.c", "polaris10_smumgr.c", "amdgpu_device.c", "vi.c")
 engines_missing = [name for name in engines_needed if not os.path.exists(os.path.join(hdr, name))]
 if engines_missing:
     sys.exit("the card's engines are not held: not in %s: %s" % (hdr, " ".join(engines_missing)))
@@ -1279,6 +1291,66 @@ for name in sorted(written_names):
     number = engine_names[name]
     in_display = any(runs[k] <= number <= runs[k + 1] for k in range(0, len(runs), 2))
     hold("%s (%#x) written by a step is no register of the display's" % (name, number), int(in_display), 0)
+# The host path's surface words (S0 reads them, M2 clears them, guarded):
+# what gmc_v8_0_mc_program writes, in which order, what it writes around
+# them, what it leaves alone, and the same in gpu_engines.mlx.
+def body(text, head):
+    # A function's text from its head to the first line that is a lone
+    # closing brace.
+    at = text.index(head)
+    return text[at:text.index("\n}", at) + 2]
+
+def ordered(text, marks):
+    # Each mark found after the one before it.
+    at = 0
+    for mark in marks:
+        found = text.find(mark, at)
+        if found < 0:
+            return 0
+        at = found + len(mark)
+    return 1
+
+mc_program = body(gmc_c, "static void gmc_v8_0_mc_program(struct amdgpu_device *adev)")
+surface_writes = re.findall(r"WREG32\(\((0x[0-9a-fA-F]+) \+ j\), 0x00000000\);", mc_program)
+hold("gmc_v8_0_mc_program writes a record's five words in order, one after the other",
+     int([int(x, 0) for x in surface_writes] == [LINUX["HDP_SURFACE_FIRST"] + k for k in range(LINUX["HDP_SURFACE_WORDS"])]), 1)
+hold("a record's sixth word (0xb0a + 6k) is not among them: the step is one more than the words",
+     int(LINUX["HDP_SURFACE_STEP"] == LINUX["HDP_SURFACE_WORDS"] + 1 and "0xb0a" not in gmc_c.lower()), 1)
+hold("Linux reads none of the 160 before writing them", int(re.search(r"RREG32\(\(?0xb0[5-9]", gmc_c) is None), 1)
+hold("gmc_v8_0_mc_program: the 160, then HDP_REG_COHERENCY_FLUSH_CNTL 0, then the wait for idle, then the system aperture",
+     ordered(mc_program, ["WREG32((0xb05 + j), 0x00000000);", "WREG32((0xb09 + j), 0x00000000);", "WREG32(mmHDP_REG_COHERENCY_FLUSH_CNTL, 0);",
+                          "gmc_v8_0_wait_for_idle((void *)adev)", "WREG32(mmMC_VM_SYSTEM_APERTURE_LOW_ADDR,"]), 1)
+hold("gmc_v8_0_hw_init: the golden words before gmc_v8_0_mc_program",
+     ordered(body(gmc_c, "static int gmc_v8_0_hw_init(void *handle)"), ["gmc_v8_0_init_golden_registers(adev);", "gmc_v8_0_mc_program(adev);"]), 1)
+clear_text = body(engines_text, "fn clearHostPath(e: *Engines, mark: usize) -> bool {")
+gart_text = body(engines_text, "pub fn gart(e: *Engines) -> bool {")
+hold("clearHostPath writes the 160 record by record, word by word, then HDP_REG_COHERENCY_FLUSH_CNTL where it differs, then the wait",
+     ordered(clear_text, ["while surface < HDP_SURFACES {", "while w < HDP_SURFACE_WORDS {", "put(e, HDP_SURFACE_FIRST + surface * HDP_SURFACE_STEP + w, 0)",
+                          "whereDiffers(e, HDP_REG_COHERENCY_FLUSH_CNTL, 0)", "idle(e, true)"]), 1)
+hold("M2: the golden words, the host path (the clear, or HDP_REG_COHERENCY_FLUSH_CNTL and the wait), then the system aperture",
+     ordered(gart_text, ["whereDiffers(e, number, value)", "if !clearHostPath(e, mark) { return false }",
+                         "whereDiffers(e, HDP_REG_COHERENCY_FLUSH_CNTL, 0)\n        idle(e, true)", "whereDiffers(e, MC_VM_SYSTEM_APERTURE_LOW_ADDR"]), 1)
+hold("the picture and the processor's two ways looked at before the clear, again after it, the words put back on a difference",
+     ordered(clear_text, ["look(e, &before)", "var seen = view(e, from, bytes, false, true)", "put(e, HDP_SURFACE_FIRST", "look(e, &after)",
+                          "seen = view(e, from, bytes, false, false)", "seen = view(e, from, bytes, true, true)", "const back = putBack(e, mark)"]), 1)
+sriov = re.search(r"if \(amdgpu_sriov_vf\(adev\)\) \{(.*?)\n\t\}", mc_program, re.S)
+hold("Linux writes HDP_NONSURFACE_BASE, _INFO, _SIZE only as a guest's virtual function",
+     int(sriov is not None and all("WREG32(mmHDP_NONSURFACE_%s," % w in sriov.group(1) for w in ("BASE", "INFO", "SIZE"))
+         and mc_program.count("mmHDP_NONSURFACE_") == 3), 1)
+hold("Linux writes HDP_HOST_PATH_CNTL back as it reads it", int("tmp = RREG32(mmHDP_HOST_PATH_CNTL);\n\tWREG32(mmHDP_HOST_PATH_CNTL, tmp);" in mc_program), 1)
+for name in ("HDP_HOST_PATH_CNTL", "HDP_NONSURFACE_BASE", "HDP_NONSURFACE_INFO", "HDP_NONSURFACE_SIZE"):
+    hold("%s is read by S0 and written by no step" % name, int(("rd(e, %s)" % name) in engines_text and name not in written_names), 1)
+hold("the host path's surface words are written only by the clear (its put and the way back)",
+     int(len(re.findall(r"HDP_SURFACE_FIRST \+ [^\n]*, 0\)", engines_text)) == 1), 1)
+mm_access = body(text_of("amdgpu_device.c"), "void amdgpu_device_mm_access(struct amdgpu_device *adev, loff_t pos,")
+view_text = body(engines_text, "fn view(e: *Engines, from: usize, bytes: usize, inverse: bool, write: bool) -> Sight {")
+hold("the index window as amdgpu_device_mm_access takes it: the offset with bit 31 for each word, MM_INDEX_HI only when it changes",
+     int(ordered(mm_access, ["tmp = pos >> 31;", "WREG32_NO_KIQ(mmMM_INDEX, ((uint32_t)pos) | 0x80000000);", "if (tmp != hi) {", "WREG32_NO_KIQ(mmMM_INDEX_HI, tmp);", "*data++ = RREG32_NO_KIQ(mmMM_DATA);"]) == 1
+         and ordered(view_text, ["if (offset >> 31) != high {", "wr(e, MM_INDEX_HI, high)", "wr(e, MM_INDEX, (offset & MM_INDEX__MM_OFFSET) | MM_INDEX__MM_APER)", "rd(e, MM_DATA)"]) == 1
+         and engine_names.get("MM_INDEX__MM_APER") == 0x80000000), 1)
+hold("the host path flushed after the processor's writes as vi_flush_hdp does: written 1 and read back",
+     int(ordered(body(text_of("vi.c"), "static void vi_flush_hdp(struct amdgpu_device *adev, struct amdgpu_ring *ring)"), ["WREG32(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);", "RREG32(mmHDP_MEM_COHERENCY_FLUSH_CNTL);"]) == 1
+         and ordered(view_text, ["vramWrite(e, at, viewPattern(at, inverse))", "wr(e, HDP_MEM_COHERENCY_FLUSH_CNTL, 1)", "_ = rd(e, HDP_MEM_COHERENCY_FLUSH_CNTL)", "vramRead(e, at)"]) == 1), 1)
 print("the card's engines: %d numbers of gpu_engines.mlx (and engine_card.mlx's display runs) held against Linux's files, %d wrong" % (held - engines_before, bad - engines_bad_before))
 # ---- Stages 3 and 4: gpu_smc_sdma.mlx (the SMC's firmware, the engines'
 # firmware loaded through it, the two copy engines). Beside the files
