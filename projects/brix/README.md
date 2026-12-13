@@ -1498,7 +1498,15 @@ the word Info.STAGE):
 - 2: stage 2, the interrupt ring as well ("gpu: step I1").
 - 3: stage 3. The card's SMC is given its firmware and started ("gpu:
   step F1"), then it loads the engines' firmware ("gpu: step F2"). The
-  engines are halted again afterwards: nothing runs on them yet.
+  engines are halted again afterwards: nothing runs on them yet. On a
+  card with the AVFS fuse, as the RX 580 here has, F1 then writes
+  Linux's default voltage and clock levels into the SMC's table, as
+  every Linux start of such a card does before the engines' firmware is
+  loaded (one line, "gpu: SMC: Linux's AVFS levels written into its
+  table at 0x3f294: ..."). They are entries of the SMC's power
+  management, which nothing here turns on; no message goes with them,
+  and each word is read back. If they do not hold, F1 puts back the
+  words they changed and fails.
 - 4: stage 4, the two copy engines run: one by itself first ("gpu: step
   D1"), then both, with a fill and a copy of the card's memory checked
   by the processor ("gpu: step D2").
@@ -1581,8 +1589,10 @@ step writes a register of the display's but G5 its one word
 (DMIF_ADDR_CALC, only where it differs), and the picture is watched
 around each one. From stage 3 on each step says the card's temperature
 before and after, and none begins at 85 C or more; nothing sets a clock,
-a voltage or the fan; while a ring runs the kernel reads the temperature
-once a second, takes no new work at 85 C and stops every ring at 95 C.
+a voltage or the fan (the AVFS levels F1 writes are entries of the SMC's
+table and go with no message, see above); while a ring runs the kernel
+reads the temperature once a second, takes no new work at 85 C and
+stops every ring at 95 C.
 Try 1 first, then 2, 3, 4, 5, 6 and 7. tests/493, 494, 500, 501, 504,
 505, 506 and 507 hold the steps on a card that is a table;
 tools/check_gpu_registers.py holds their numbers against Linux's, and
