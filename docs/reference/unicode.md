@@ -10,6 +10,15 @@ Unicode Character Database 16.0, the Collation Algorithm's table (DUCET)
 and the IDNA mapping table, its locale data from CLDR 48, its time zones
 (`std.timezone.database`) from the IANA database 2026c.
 
+It stands on std alone, no C library: its working memory is the
+program's heap (`std.heap`, behind `std.unicode.memory`), the default
+locale (`LC_ALL`, `LC_MESSAGES`, `LANG`), the zone (`TZ`) and
+`MLX_UNICODE_DATA` are read from the environment the process started
+with (`std.diagnostics.environmentValue`), the clock is `std.time`'s,
+`cldr.dat` is mapped through `std.fs`, and digits become doubles by its
+own correctly rounded conversion (`decimal.toDouble`). A program that
+imports it is static on Linux and on brixOS.
+
 The same implementation is ICU's C API for C and C++ programs:
 `compiler/libc/icu` exports each part's ICU functions as
 `libmlxunicode.so`, with headers made of Mlx modules
@@ -96,7 +105,13 @@ charsets);
 `tests/346_unicode_locale_runtime.mlx` the locale parts over `cldr.dat`
 (tags, likely subtags, display names, calendar fields in Berlin and in
 the Thai Buddhist calendar, numbers, plural categories, dates, lists,
-relative times) and `std.timezone.database` by name.
+relative times) and `std.timezone.database` by name;
+`tests/541_unicode_native_runtime.mlx` what it stands on: a static
+program, digits to the nearest double (ties, subnormals, the largest
+double, long expansions; every double back from its shortest digits),
+the memory, the clock, the environment (the test run again with `LANG`,
+`TZ` and `MLX_UNICODE_DATA` of its own) and the decimal formats'
+doubles.
 `tools/check_unicode.sh` runs them with the C tests.
 
 ## Time zones

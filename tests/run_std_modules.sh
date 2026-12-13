@@ -180,6 +180,10 @@
 #                                       (tests/support/native_library.mlx)
 #                                       loaded by the program itself, and
 #                                       the objects it refuses, with why
+#   tests/541_unicode_native_runtime.mlx  std.unicode on std alone (no C
+#                                       library): a static program, digits
+#                                       to the nearest double, its memory,
+#                                       the clock and the environment
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -225,6 +229,7 @@ run 355_passwd_runtime "accounts and groups by name and number, malformed lines 
 run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
+run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"

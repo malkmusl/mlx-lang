@@ -24,6 +24,10 @@
 #   - The compositor's modules (the shared objects build.mlx builds,
 #     libmlx-shell.so and libmlx-render.so, loaded by std.library): no
 #     interpreter, no library, nothing imported.
+#   - std's modules as a program takes them, beyond what build.mlx's
+#     programs import today: the programs of STD_PROBES (the tests of
+#     std.unicode: its memory, the environment, the clock, cldr.dat, the
+#     formatters), built for brixOS and for Linux, are static.
 #
 # A brixOS program on EXPECTED_DYNAMIC_BRIX may still be dynamic, and a
 # Linux program on MORE_IMPORTS may import more, with the reason beside
@@ -79,6 +83,8 @@ declare -A GPU_PROGRAMS=(
 ALLOWED_IMPORTS="dlclose dlopen dlsym exit"
 declare -A MORE_IMPORTS=()
 LINUX_GROUPS=(desktop login network splash init coreutils tools examples)
+# Programs that take std's modules no step of build.mlx takes yet.
+STD_PROBES=(tests/345_unicode_text_runtime.mlx tests/346_unicode_locale_runtime.mlx tests/541_unicode_native_runtime.mlx)
 # Program steps of no group above that this check does not build, and
 # why (a name ending in * stands for all that start so).
 declare -A LEFT_OUT=(
@@ -308,6 +314,19 @@ for entry in "${module_steps[@]}"; do
     [[ -z "$problem" ]] || fail "$step $problem"
 done
 (( failures > before )) || echo "ok   ${#module_steps[@]} shared objects (the compositor's modules): no interpreter, no library, nothing imported"
+
+# std's modules in a program.
+before=$failures
+for probe in "${STD_PROBES[@]}"; do
+    name=$(basename "$probe" .mlx)
+    "$compiler" --quiet --target=x86_64-brixos "$probe" -o "$work/$name-brixos" || { fail "$probe does not build for brixOS"; continue; }
+    "$compiler" --quiet "$probe" -o "$work/$name-linux" || { fail "$probe does not build"; continue; }
+    problem=$(brixos_problem "$name" "$work/$name-brixos")
+    [[ -z "$problem" ]] || fail "$probe (brixOS) $problem"
+    problem=$(linux_problem "$name" "$work/$name-linux" no)
+    [[ -z "$problem" ]] || fail "$probe (Linux) $problem"
+done
+(( failures > before )) || echo "ok   ${#STD_PROBES[@]} programs of std's modules (std.unicode's tests), for brixOS and Linux: static"
 
 if (( failures > 0 )); then
     echo "$failures failure(s)"
