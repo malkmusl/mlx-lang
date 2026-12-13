@@ -18,7 +18,9 @@
 #     dlclose (std.vulkan.system's) and exit (a linked program's _start
 #     leaves through it); std.vulkan's loader is in the program. A program
 #     on the list that is static fails too: it no longer asks for the GPU
-#     (or the list is out of date).
+#     (or the list is out of date). So is every other program step of
+#     build.mlx (the toolchain's Mlx tools, the generators, the brixOS
+#     image tools), built one by one, but for those on LEFT_OUT.
 #   - The compositor's modules (the shared objects build.mlx builds,
 #     libmlx-shell.so and libmlx-render.so, loaded by std.library): no
 #     interpreter, no library, nothing imported.
@@ -77,6 +79,13 @@ declare -A GPU_PROGRAMS=(
 ALLOWED_IMPORTS="dlclose dlopen dlsym exit"
 declare -A MORE_IMPORTS=()
 LINUX_GROUPS=(desktop login network splash init coreutils tools examples)
+# Program steps of no group above that this check does not build, and
+# why (a name ending in * stands for all that start so).
+declare -A LEFT_OUT=(
+    [mlx-cc]="the C compiler (compiler/cc): the C toolchain's own checks"
+    [webkit-*]="WebKit's build tools (the webkit group): WebKit is the one exception"
+    [*.apk]="Android's packages: a foreign platform's (std/src/android.mlx)"
+)
 
 # What makes FILE a dynamically linked program: its interpreter, its
 # dynamic section and the libraries it needs, one line; nothing when it
@@ -213,6 +222,24 @@ mapfile -t brix_steps < <(awk '/^steps:/ { inside = 1; next } inside && $2 == "p
 ./mlx build --dry-run --force "${LINUX_GROUPS[@]}" > "$work/linux-steps" 2>&1
 mapfile -t linux_steps < <(sed -n 's/^\[[0-9]*\/[0-9]*\] //p' "$work/linux-steps")
 (( ${#linux_steps[@]} > 50 )) || { echo "FAIL the groups ${LINUX_GROUPS[*]} hold only ${#linux_steps[@]} steps" >&2; exit 1; }
+# The other program steps (not brixOS's, not the groups', not left out).
+left_out() {
+    local name=$1 key
+    for key in "${!LEFT_OUT[@]}"; do
+        # shellcheck disable=SC2053
+        [[ "$name" == $key ]] && return 0
+    done
+    return 1
+}
+declare -A in_groups=()
+for step in "${linux_steps[@]}"; do in_groups[$step]=1; done
+other_steps=()
+while read -r step; do
+    [[ -n "${in_groups[$step]:-}" ]] && continue
+    left_out "$step" && continue
+    other_steps+=("$step")
+done < <(awk '/^steps:/ { inside = 1; next } inside && $2 == "program" && $1 !~ /^brix\// { print $1 }' "$work/steps")
+(( ${#other_steps[@]} > 5 )) || { echo "FAIL build.mlx has only ${#other_steps[@]} program steps outside the groups" >&2; exit 1; }
 
 # (mlx build takes at most 64 names at a time.)
 build() {
@@ -222,6 +249,9 @@ for (( at = 0; at < ${#brix_steps[@]}; at += 60 )); do
     build "${brix_steps[@]:at:60}"
 done
 build brix-coreutils "${LINUX_GROUPS[@]}" "${module_steps[@]%% *}"
+for (( at = 0; at < ${#other_steps[@]}; at += 60 )); do
+    build "${other_steps[@]:at:60}"
+done
 
 # brixOS.
 checked=0
@@ -251,7 +281,7 @@ checked=0
 gpu=0
 before=$failures
 declare -A seen=()
-for step in "${linux_steps[@]}"; do
+for step in "${linux_steps[@]}" "${other_steps[@]}"; do
     [[ "${kind_of[$step]:-}" == program ]] || continue
     file=${output_of[$step]}
     [[ "$file" == mlx-out/bin/* ]] || continue
@@ -266,7 +296,7 @@ done
 for name in "${!GPU_PROGRAMS[@]}"; do
     [[ -n "${seen[$name]:-}" ]] || fail "$name is on GPU_PROGRAMS but no program of the groups ${LINUX_GROUPS[*]}"
 done
-(( failures > before )) || echo "ok   $checked Linux programs: $((checked - gpu)) static, $gpu that use the GPU dynamic for Mesa alone (the system's loader, libc.so.6, dlopen, dlsym, dlclose and exit)"
+(( failures > before )) || echo "ok   $checked Linux programs (the groups' and ${#other_steps[@]} other steps; left out: ${!LEFT_OUT[*]}): $((checked - gpu)) static, $gpu that use the GPU dynamic for Mesa alone (the system's loader, libc.so.6, dlopen, dlsym, dlclose and exit)"
 
 # The compositor's modules.
 before=$failures
