@@ -190,7 +190,11 @@ and its input (`panel.mlx`, with `panel_input.mlx`, `panel_frames.mlx`,
 popup menus in `panel_menu.mlx` and drag and drop in `panel_drag.mlx`), the keymap (`keyboard.mlx`),
 desktop entries and their PNG icons (`apps.mlx`, with `std.png`) and the
 per-turn value release (`turns.mlx`). They draw with Vulkan, the
-desktop's standard for every app: `std.ui.canvas` records what it is
+desktop's standard for every app, which each asks for
+(`panel.offerGpu`, `std.ui.host.offerGpu`; a program that does not, such
+as Nebula, draws on the CPU and links no Vulkan driver path, and on Linux
+not the system's dynamic linker that loads Mesa's drivers, so it stays
+static): `std.ui.canvas` records what it is
 asked to draw and `std.ui.gpu_canvas` has the `paint` compute shader draw it all in
 one pass, into buffers handed to the compositor as dma-bufs
 (linux-dmabuf, ARGB8888, in device memory the compositor can map), or,
@@ -1239,10 +1243,19 @@ in `state.mlx` marks changes sizes do not show). A build that does not
 compile leaves the running version alone. Old versions stay loaded, so
 nothing that still points into one breaks.
 
-The shared objects come from `mlx4 --shared` (see
-[Formats](../../../docs/reference/formats.md#shared-objects)); they run on the
-compositor's value arena, which is released every turn of the event loop
-as before. `tools/check_compositor_modules.sh [compiler] [cpu|vulkan]` runs
+The shared objects come from `mlx4 --shared --no-libc` (see
+[Formats](../../../docs/reference/formats.md#shared-objects)) and are
+loaded by the compositor itself with `std.library`, not by the system's
+dynamic linker: every version is a copy of its own, and a module that
+needs the C library (or is anything else `mlx4 --shared` does not write)
+is refused with the loader's reason (`modules: ...: the loader refused it
+(needs the C library (DT_NEEDED libc.so.6)); what runs stays`). The
+renderer opens its Vulkan driver and device through the program
+(`compositor.openDevice`, `vulkan.openDevice`), so `libmlx-render.so`
+holds no driver path and imports nothing; brixOS loads no shared object
+into a program, and there the built-in shell and renderer run. The
+modules run on the compositor's value arena, which is released every
+turn of the event loop as before. `tools/check_compositor_modules.sh [compiler] [cpu|vulkan]` runs
 the compositor with modules and, while a terminal is open, replaces both
 with builds of changed sources (a red background, new window placement):
 both must load, the terminal must keep taking keys, the changes must show,
@@ -1954,7 +1967,8 @@ finished`.
 - `arena.mlx`: releases what each turn of the event loop allocated (see
   Memory).
 - `modules.mlx`, `entries.mlx`: loading the shell and the renderer as
-  shared objects and calling them (see Changing it while it runs), with
+  shared objects (with `std.library`, the program's own loader) and
+  calling them (see Changing it while it runs), with
   their tables `shell_table.mlx` and `render_table.mlx` and the shared
   objects' roots `shell_module.mlx` and `render_module.mlx`.
 - `host.mlx`: the nested backend, a window on the session compositor

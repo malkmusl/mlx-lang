@@ -82,8 +82,8 @@ done
 # The compositor's shell and renderer as shared objects (loaded again while
 # it runs), and the shell's handler tables.
 for module in shell render; do
-    if "$compiler" --quiet --shared "projects/desktop/compositor/${module}_module.mlx" -o "$work/libmlx-$module.so"; then
-        echo "ok   projects/desktop/compositor/${module}_module.mlx (builds with --shared)"
+    if "$compiler" --quiet --shared --no-libc "projects/desktop/compositor/${module}_module.mlx" -o "$work/libmlx-$module.so"; then
+        echo "ok   projects/desktop/compositor/${module}_module.mlx (builds with --shared --no-libc)"
     else
         echo "FAIL (compile) projects/desktop/compositor/${module}_module.mlx"
         failures=$((failures + 1))

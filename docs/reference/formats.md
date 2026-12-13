@@ -159,7 +159,12 @@ executable (GOT slots with `R_X86_64_GLOB_DAT`, `libc.so.6` needed).
 A shared object has no aggregate arena of its own: its exported functions
 keep the caller's (see [ABI](abi.md#c-functions-externc-and-export-fn)), so
 it is meant to be loaded by an Mlx program and called on its threads, its
-functions and the functions it hands out as pointers alike.
+functions and the functions it hands out as pointers alike. Such a
+program loads it itself, with `std.library` (see
+[the standard library](stdlib.md#loading-mlx-shared-objects-stdlibrary)),
+and stays static: built with `--no-libc` and importing nothing, the
+object is what that loader takes, and one that needs `libc.so.6` is
+refused by name (the compositor's modules are built so).
 
 `mlx4 --plugin` writes the same kind of object for a host that is not an
 Mlx program (an OBS plugin): each exported function, on entry, reserves an

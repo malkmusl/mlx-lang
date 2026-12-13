@@ -2,8 +2,11 @@
 # Nebula, the painting program (projects/nebula), on brixOS itself: the
 # image is the desktop's (the manner of tools/check_brix_apps.sh: kepler
 # as the screen service, its log on the serial line) with Nebula.app in
-# /system/share/apps, as build.mlx's image ships it. Nebula is started
-# from the launcher by the keyboard (Super, "neb", Enter); then
+# /system/share/apps, as build.mlx's image ships it. Its programs are
+# static, as every program of ours on brixOS (no interpreter, no dynamic
+# section, no library; a probe calling a C function shows the check
+# would see one that is not). Nebula is started from the launcher by the
+# keyboard (Super, "neb", Enter); then
 #   - it says it draws (on the CPU: QEMU has no Vulkan here);
 #   - its window is on the 1024 x 768 screen: Nebula asks for 1280 x 800,
 #     and the desktop's bounds (xdg_toplevel.configure_bounds: the screen
@@ -83,6 +86,30 @@ for service in "$work"/services/*.service; do entries+=("settings/init/services/
 entries+=("share/apps/Nebula.app/app.ini=projects/desktop/apps/Nebula.app/app.ini" "share/apps/Nebula.app/icon.png=projects/desktop/apps/Nebula.app/icon.png")
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "nebula=$work/nebula" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "$work/bin/"
 echo "ok   the kernel, the desktop, nebula and a boot image with Nebula.app build"
+
+# What makes FILE a dynamically linked program (nothing: it is static).
+linking_of() {
+    readelf -lW "$1" > "$work/headers" 2> /dev/null || { echo "unreadable"; return; }
+    readelf -dW "$1" > "$work/dynamic" 2> /dev/null || true
+    local parts=""
+    grep -Eq '^ +INTERP ' "$work/headers" && parts+="an interpreter, "
+    grep -Eq '^ +DYNAMIC ' "$work/headers" && parts+="a dynamic section, "
+    grep -q '(NEEDED)' "$work/dynamic" && parts+="libraries, "
+    echo "${parts%, }"
+}
+if command -v readelf > /dev/null; then
+    printf 'extern("c") fn getpid() -> i32\npub fn main() -> u8 {\n    if getpid() < 0 { return 1 }\n    return 13\n}\n' > "$work/probe.mlx"
+    "$compiler" --quiet $brix "$work/probe.mlx" -o "$work/probe"
+    [[ "$(linking_of "$work/probe")" == *interpreter*librar* ]] || fail "the negative control: a brixOS program calling a C function was not found dynamic"
+    statics=0
+    for program in flux impulse impulsectl ignition kepler launch orbit horizon nebula bin/cat bin/echo; do
+        linking=$(linking_of "$work/$program")
+        if [[ -n "$linking" ]]; then problem "$program on the image has $linking"; else statics=$((statics + 1)); fi
+    done
+    (( statics < 11 )) || echo "ok   the image's 11 programs are static (no interpreter, no dynamic section, no library; a probe calling C is found)"
+else
+    echo "skip the image's programs static: no readelf"
+fi
 
 # The QEMU monitor on a socket: screen dumps, keys, the mouse.
 monitor() {
