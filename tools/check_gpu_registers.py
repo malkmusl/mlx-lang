@@ -1603,6 +1603,8 @@ LOADED_LINUX.update({
     "VOLTAGE_SCALE": defines(os.path.join(hdr, "hwmgr.h")).get("VOLTAGE_SCALE"),
     "AVFS_WORDS": sum(((piece_bytes[x] or 0) + 3) // 4 for x in pieces) if len(pieces) == 4 else None,
     "AVFS_LARGEST": max((piece_bytes[x] or 0) for x in pieces) if pieces else None,
+    # haltEngines' idle waits (gfx_v8_0_is_idle, gfx_v8_0_rlc_is_idle).
+    "IDLE_STATUS2": int(re.search(r"RREG32\(mmGRBM_STATUS2\) != (0x[0-9a-fA-F]+)\)", re.sub(r"/\*.*?\*/", "", gfx_c, flags=re.S)).group(1), 0),
 })
 
 loaded_names = {}
