@@ -2224,7 +2224,21 @@ for name in sorted(written67):
         continue
     in_display = any(runs[k] <= number <= runs[k + 1] for k in range(0, len(runs), 2))
     hold("%s (%#x) written by stage 6 or 7 is %s register of the display's" % (name, number, "the one" if name == "DMIF_ADDR_CALC" else "no"), int(in_display), int(name == "DMIF_ADDR_CALC"))
-hold("DMIF_ADDR_CALC is written only where it differs", int("if g.*.dmifWas != config {\n            compute.put(e, c, engines.DMIF_ADDR_CALC, config)" in graphics_text), 1)
+hold("DMIF_ADDR_CALC is written only where its fields differ", int("const dmifWrite = g.*.dmifWas & engines.DMIF_FIELDS != config & engines.DMIF_FIELDS" in graphics_text and "if dmifWrite {\n            compute.put(e, c, engines.DMIF_ADDR_CALC, config)" in graphics_text), 1)
+# The two words held to the fields their registers have: DMIF_ADDR_CALC's
+# two (dce_11_2_sh_mask.h), HDP_ADDR_CONFIG's nine (oss_3_0_sh_mask.h).
+dmif_masks = defines(os.path.join(hdr, "dce_11_2_sh_mask.h"))
+hdp_masks = defines(os.path.join(hdr, "oss_3_0_sh_mask.h"))
+dmif_fields = 0
+for k, v in dmif_masks.items():
+    if k.startswith("DMIF_ADDR_CALC__") and k.endswith("_MASK"):
+        dmif_fields |= v
+hdp_fields = 0
+for k, v in hdp_masks.items():
+    if k.startswith("HDP_ADDR_CONFIG__") and k.endswith("_MASK"):
+        hdp_fields |= v
+hold("DMIF_ADDR_CALC's fields are the header's two (0x30000070)", int(dmif_fields == 0x30000070 and "pub const DMIF_FIELDS: usize = dce_11_2.DMIF_ADDR_CALC__ADDR_CONFIG_PIPE_INTERLEAVE_SIZE | dce_11_2.DMIF_ADDR_CALC__ADDR_CONFIG_ROW_SIZE" in engines_text), 1)
+hold("HDP_ADDR_CONFIG's fields are the header's nine (0x73773777)", int(hdp_fields == 0x73773777 and engines_text.count("oss_3_0.HDP_ADDR_CONFIG__") == 9), 1)
 print("stages 6 and 7: %d numbers of gpu_graphics.mlx, gpu_space.mlx, gpu_first_space.mlx and gpu_ring.mlx held against Linux's files, %d wrong" % (held - stage67_before, bad - stage67_bad_before))
 
 # ---- The programs' work: gpu_work.mlx (the native calls 80 to 85). Beside
