@@ -420,9 +420,17 @@ fi
 # what the loader must refuse: the same built without --no-libc (it needs
 # libc.so.6), one importing getpid, one cut short, one whose code segment
 # is patched to writable and executable, one with its DT_DEBUG tag
-# patched to 77777. The test is a static program (no interpreter, no
-# dynamic section). Before it is believed, it must fail when handed the
-# object that needs the C library as the good one (its negative control).
+# patched to 77777; refused for the C library first: the one needing
+# libc.so.6 with its code segment moved off its page, one given the
+# interpreter /lib64/ld-linux-x86-64.so.2, one importing strdup, and the
+# system's C libraries where they are installed; one importing a name of
+# no C library (from another object); one whose relocation is aimed at
+# its own symbols, one at its hash table (their segment made writable);
+# and two that load but whose entry is not found: its value moved past
+# the object, its section made SHN_ABS. The test is a static program (no
+# interpreter, no dynamic section). Before it is believed, it must fail
+# when handed the object that needs the C library as the good one (its
+# negative control).
 native_library() {
     local dir=$work/native_library status=0
     mkdir -p "$dir"
@@ -436,13 +444,19 @@ native_library() {
     cp "$dir/good.so" "$dir/copy.so"
     printf '%s\n' 'extern("c") fn getpid() -> i32' 'export fn mlx_native_library_entry(index: usize) -> usize { return @intCast(usize, getpid()) }' > "$dir/imports.mlx"
     "$compiler" --quiet --shared --no-libc "$dir/imports.mlx" -o "$dir/imports.so"
+    printf '%s\n' 'extern("c") fn strdup(text: [*]const u8) -> usize' 'export fn mlx_native_library_entry(index: usize) -> usize { return strdup("x".pointer) + index }' > "$dir/strdup.mlx"
+    "$compiler" --quiet --shared --no-libc "$dir/strdup.mlx" -o "$dir/strdup.so"
+    printf '%s\n' 'extern fn mlx_native_elsewhere() -> usize' 'export fn mlx_native_library_entry(index: usize) -> usize { return mlx_native_elsewhere() + index }' > "$dir/elsewhere.mlx"
+    "$compiler" --quiet --shared --no-libc "$dir/elsewhere.mlx" -o "$dir/elsewhere.so"
     head -c 6000 "$dir/good.so" > "$dir/truncated.so"
-    python3 - "$dir/good.so" "$dir/wx.so" "$dir/unknown.so" <<'PY'
+    python3 - "$dir/good.so" "$dir/wx.so" "$dir/unknown.so" "$dir/needs-c.so" "$dir" <<'PY'
 import struct, sys
 data = bytes(open(sys.argv[1], 'rb').read())
-phoff, = struct.unpack_from('<Q', data, 32)
-count, = struct.unpack_from('<H', data, 56)
-headers = [phoff + i * 56 for i in range(count)]
+def program_headers(data):
+    phoff, = struct.unpack_from('<Q', data, 32)
+    count, = struct.unpack_from('<H', data, 56)
+    return [phoff + i * 56 for i in range(count)]
+headers = program_headers(data)
 # The code segment (PT_LOAD, R+X) said to be R+W+X.
 wx = bytearray(data)
 code = [h for h in headers if struct.unpack_from('<II', data, h) == (1, 5)]
@@ -458,6 +472,47 @@ tags = [offset + i * 16 for i in range(size // 16) if struct.unpack_from('<Q', d
 assert len(tags) == 1, tags
 struct.pack_into('<Q', unknown, tags[0], 77777)
 open(sys.argv[3], 'wb').write(unknown)
+out = sys.argv[5]
+# The object needing libc.so.6 with its code segment moved off its page.
+needs = bytes(open(sys.argv[4], 'rb').read())
+layout = bytearray(needs)
+code = [h for h in program_headers(needs) if struct.unpack_from('<II', needs, h) == (1, 5)]
+assert len(code) == 1, code
+for field in (8, 16, 24):
+    value, = struct.unpack_from('<Q', needs, code[0] + field)
+    struct.pack_into('<Q', layout, code[0] + field, value + 16)
+open(out + '/c-layout.so', 'wb').write(layout)
+# Its PT_NULL header made a PT_INTERP naming the C library's loader.
+interp = bytearray(data)
+empty = [h for h in headers if struct.unpack_from('<I', data, h)[0] == 0]
+assert len(empty) >= 1, empty
+path = b'/lib64/ld-linux-x86-64.so.2\0'
+struct.pack_into('<IIQQQQQQ', interp, empty[0], 3, 4, len(data), 0, 0, len(path), len(path), 1)
+interp += path
+open(out + '/c-interp.so', 'wb').write(interp)
+# Its dynamic tags (in the first segment, the file offset is the address).
+tag = {}
+for i in range(size // 16):
+    key, value = struct.unpack_from('<QQ', data, offset + i * 16)
+    tag.setdefault(key, value)
+symtab, hash_table, rela = tag[6], tag[4], tag[7]
+first = [h for h in headers if struct.unpack_from('<I', data, h)[0] == 1][0]
+assert struct.unpack_from('<QQ', data, first + 8) == (0, 0)
+assert struct.unpack_from('<I', data, rela + 8)[0] == 6, 'the first relocation is a GLOB_DAT'
+entry = 24  # symbol 1, mlx_native_library_entry
+# The first segment made writable, the relocation aimed into its tables.
+for name, target in (('symbol-reloc', symtab + entry + 8), ('hash-reloc', hash_table + 4)):
+    aimed = bytearray(data)
+    struct.pack_into('<I', aimed, first + 4, 6)
+    struct.pack_into('<Q', aimed, rela, target)
+    open(out + '/' + name + '.so', 'wb').write(aimed)
+# The entry's value past the object; its section SHN_ABS.
+far = bytearray(data)
+struct.pack_into('<Q', far, symtab + entry + 8, 0x10000000)
+open(out + '/far.so', 'wb').write(far)
+absolute = bytearray(data)
+struct.pack_into('<H', absolute, symtab + entry + 6, 0xfff1)
+open(out + '/absolute.so', 'wb').write(absolute)
 PY
     readelf -lW "$dir/test" > "$dir/headers"
     if grep -Eq 'INTERP|DYNAMIC' "$dir/headers"; then
@@ -465,7 +520,14 @@ PY
         failures=$((failures + 1))
         return
     fi
-    local rest=("$dir/copy.so" "$dir/needs-c.so" "$dir/imports.so" "$dir/truncated.so" "$dir/wx.so" "$dir/unknown.so")
+    local rest=("$dir/copy.so" "$dir/needs-c.so" "$dir/imports.so" "$dir/truncated.so" "$dir/wx.so" "$dir/unknown.so"
+        "$dir/c-layout.so" "$dir/c-interp.so" "$dir/strdup.so" "$dir/elsewhere.so" "$dir/symbol-reloc.so" "$dir/hash-reloc.so"
+        "$dir/far.so" "$dir/absolute.so")
+    local system_c=0 object
+    for object in /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libm.so.6 \
+        /lib/x86_64-linux-gnu/libz.so.1 /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libvulkan.so.1; do
+        if [[ -f $object ]]; then rest+=("$object"); system_c=$((system_c + 1)); fi
+    done
     "$dir/test" "$dir/needs-c.so" "${rest[@]}" > "$dir/control.log" 2>&1 || status=$?
     if [[ $status -ne 2 ]]; then
         echo "FAIL 540_native_library_runtime: handed the object that needs the C library as the good one, it exited $status, not 2"
@@ -475,7 +537,7 @@ PY
     status=0
     "$dir/test" "$dir/good.so" "${rest[@]}" || status=$?
     if [[ $status -eq 13 ]]; then
-        echo "ok   540_native_library_runtime: three independent copies of an Mlx shared object loaded by the program, static itself (its export var through the GOT, its own counters, a string of it, no page writable and executable); refused with their reasons: an object needing libc.so.6, one importing getpid, one cut short, a writable and executable segment, an unknown tag, a missing file (and the test fails when the good object needs the C library)"
+        echo "ok   540_native_library_runtime: three independent copies of an Mlx shared object loaded by the program, static itself (its export var through the GOT, its own counters, a string of it, no page writable and executable); refused with their reasons: an object needing libc.so.6, one importing getpid, one cut short, a writable and executable segment, an unknown tag, a missing file; the C library named first (off-page layout, ld-linux interpreter, strdup, $system_c system C libraries), an import from another object, relocations into its own symbols and hash table; a symbol past the object and an absolute one not found (and the test fails when the good object needs the C library)"
     else
         echo "FAIL 540_native_library_runtime: check $status failed"
         failures=$((failures + 1))
