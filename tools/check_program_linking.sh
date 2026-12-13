@@ -7,8 +7,8 @@
 #     built one by one by `mlx build`: not the brix group, which also
 #     holds mlxlibc, and the brix-coreutils) is a static executable: no
 #     PT_INTERP, no PT_DYNAMIC, no DT_NEEDED. Its Vulkan driver is linked
-#     in (std.vulkan.loader's offer); std.vulkan.system, the one place std
-#     declares C functions, has none there (system.brixos.mlx).
+#     in (std.vulkan.loader's offer); std.vulkan.system, which declares C
+#     functions for Mesa on Linux, has none there (system.brixos.mlx).
 #   - Linux: every program of the groups desktop, login, network, splash,
 #     init, coreutils, tools and examples is static, but for the ones on
 #     GPU_PROGRAMS: those draw on the GPU (they offer std.ui's GPU canvas)

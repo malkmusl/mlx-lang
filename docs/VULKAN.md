@@ -51,9 +51,9 @@ pub fn main(arguments: [][*]const u8) -> u8 {
 ```
 
 On Linux the loader reads the installed drivers' ICD manifests, `dlopen`s a
-driver (through `std.vulkan.system`, the one place std declares C
-functions: Mesa's drivers are glibc's shared objects, which only glibc's
-loader can load) and negotiates the loader/driver interface with it directly: every
+driver (through `std.vulkan.system`, which declares C functions for
+this one exception: Mesa's drivers are glibc's shared objects, which only
+glibc's loader can load) and negotiates the loader/driver interface with it directly: every
 Mesa driver in the test environment loads, and lavapipe runs transfer work
 and an Mlx-built SPIR-V compute shader. On Android the system `libvulkan.so`
 is the loader applications must use; `openSystemLoader` takes that path,

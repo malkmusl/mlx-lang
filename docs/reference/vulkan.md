@@ -157,8 +157,9 @@ itself a loader and takes its `vkGetInstanceProcAddr`:
 `loader.SYSTEM_LOADER_ANDROID` (`libvulkan.so`, the only way in on Android)
 or `loader.SYSTEM_LOADER_LINUX` (`libvulkan.so.1`, when layers are wanted).
 
-`std.vulkan.system` (`std/src/vulkan/system.mlx`) is the one place std
-declares C functions, for one exception: the system's drivers (Mesa's
+`std.vulkan.system` (`std/src/vulkan/system.mlx`) declares C functions
+for the one exception our programs have (the only other std module that
+declares any is `std.android`, the NDK's bindings): the system's drivers (Mesa's
 and other vendors' shared objects, linked against glibc) can be loaded
 only by glibc's own `dlopen`, and Android's `libvulkan.so` only by
 bionic's. A program links it, and so becomes a dynamically linked

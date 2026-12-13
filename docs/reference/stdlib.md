@@ -122,8 +122,9 @@ checked as Name, NCName, QName or Nmtoken (`validName`, `isName`,
 `std.json` (`std/src/json.mlx`), `std.vulkan` (`std/src/vulkan.mlx`,
 materialized from the Vulkan registry, with `std.vulkan.loader`,
 `std.vulkan.icd` and `std.vulkan.system` (the system's `dlopen` for
-Mesa's drivers on Linux, the one std module that declares C functions;
-none on brixOS) in `std/src/vulkan/`) and `std.spirv.core`,
+Mesa's drivers on Linux, the one exception our programs have; with
+`std.android`'s NDK bindings the only std modules that declare C
+functions; none on brixOS) in `std/src/vulkan/`) and `std.spirv.core`,
 `std.spirv.builder`, `std.spirv.module` and `std.spirv.compute`
 (`std/src/spirv/`) and `std.gpu` with `std.gpu.shaders`, `std.gpu.text`,
 `std.gpu.swapchain` and `std.gpu.video` (H.264 on the GPU's video
@@ -1573,12 +1574,20 @@ independent copies, each with its own variables; a `Library` is not for
 two threads at once.
 
 The loader takes what mlx4 writes and nothing more. An object that needs
-a C library is refused first, by name: a DT_NEEDED of `libc.so*`,
-`libm.so*`, `libpthread.so*`, `libdl.so*`, `librt.so*`, `libstdc++.so*`,
-`libgcc_s.so*`, `ld-linux*` or `ld-musl*` gives "needs the C library
-(DT_NEEDED libc.so.6)", and a symbol it only names gives "imports getpid
-(a C library symbol)" (or "imports NAME"): nothing is looked up in the
-program or in another object. Taken are a 64-bit little-endian x86_64
+a C library is refused first, by name, before its layout is checked, so
+the system's `libc.so.6`, `libm.so.6` or `libz.so.1` is refused for
+needing the C library and not for its segments: an interpreter that is a
+C library's loader ("needs the C library (its interpreter is
+/lib64/ld-linux-x86-64.so.2)"), a DT_NEEDED of a C library or C++
+runtime (`libc.so*`, `libm.so*`, `libpthread.so*`, `libdl.so*`,
+`librt.so*`, `libresolv.so*`, `libstdc++.so*`, `libc++.so*`,
+`libgcc_s.so*`, `libunwind.so*`, mlxlibc's `libmlxc.so*`, `ld-linux*`,
+`ld-musl*` and the like: "needs the C library (DT_NEEDED libc.so.6)"),
+its own DT_SONAME being one, DT_VERNEED naming one, or an import of a C
+function or variable ("needs the C library (imports strdup)"). A symbol
+it only names that is no C function gives "imports NAME from another
+object ...": nothing is looked up in the program or in another object.
+Taken are a 64-bit little-endian x86_64
 ET_DYN with PT_LOAD segments on whole pages that are R, RX or RW (never
 writable and executable), PT_DYNAMIC, PT_PHDR, PT_NULL and a
 non-executable PT_GNU_STACK; the tags HASH, STRTAB, SYMTAB, STRSZ,
@@ -1597,8 +1606,14 @@ The span is reserved without access, each segment's pages are made
 writable and its bytes read in (short reads read on), the relocations
 are written, and only then does each segment get its own access
 (`pages.protect`), so no page is ever writable and executable. Every
-bound is checked without overflow, a span is at most 256 MiB, whatever
-fails unmaps all that was mapped, and the caller's `Library` is written
+bound is checked without overflow, a span is at most 256 MiB, a
+relocation may write only into a writable segment and not into the
+object's own tables (dynamic section, hash table, symbols, names,
+relocations: "a relocation writes into the object's own tables"),
+`symbol` walks the hash table by the counts taken while loading and
+answers only a symbol defined in a section of the object (not
+`SHN_ABS`) whose value lies within it, whatever fails unmaps all that
+was mapped, and the caller's `Library` is written
 only when the object loaded. On brixOS `open` answers "not supported": a
 program there links what it runs.
 
