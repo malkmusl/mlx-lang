@@ -1541,13 +1541,18 @@ the word Info.STAGE):
   bit). G5 takes the graphics ring's read pointer the same way
   (CP_RB0_RPTR), and a ring is called hung only when neither the copy
   nor the card's own register came to its write pointer. G2's line also
-  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start.
+  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start. A
+  ring's room for new work comes from the copy, or from the card's own
+  register where the copy leaves less than any work asks for.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
   state, tested, and a small program run on it. Before that, two words
   the picture's way goes through (HDP_ADDR_CONFIG and the display's
   DMIF_ADDR_CALC) are given the card's address layout, each only when it
   does not hold it already, with the picture watched around those two
   writes alone; the line says what each held and how many were written.
+  Each word is written whole, as Linux writes it, and held to the fields
+  its register has: DMIF_ADDR_CALC keeps the pipe interleave and the row
+  size alone, so 0x22011003 reads back 0x20000000 there.
   These are the only display-side words any step writes.
 - 7: stage 7, a program's address space ("gpu: step V1"): the kernel makes
   one, maps a page of the system's memory and a page of the card's memory
