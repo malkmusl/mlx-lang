@@ -11,7 +11,11 @@
 // LoadUcodes as the study (3.4) has the SMC do it (the list read from the
 // card's memory, each engine's image read through the GART and held
 // against its file, the load status word in the SMC's RAM, the RLC and
-// the compute processor unhalted), and the two copy engines: their rings
+// the compute processor unhalted), Linux's AVFS levels as its firmware
+// takes them (single words of its RAM written while it runs; its table's
+// place in its header's word at 0x20034, where
+// polaris10_setup_graphics_level_structure reads it), and the two copy
+// engines: their rings
 // read through the GART from the read pointer to the write pointer told
 // by register or doorbell, the packets of tonga_sdma_pkt_open.h carried
 // out (NOP, write, copy, fill, fence, trap, indirect buffer, the host
@@ -73,6 +77,28 @@ pub var noFlags = false
 pub var otherVersion = false
 pub var stuckCounter = false
 pub var loadOnly: usize = NEVER
+// What goes wrong around the AVFS levels: the table's place in the
+// firmware's header is changed when it starts; the card is at 85 C (the
+// kernel's mark itself) once the firmware runs; a word of its RAM (an SMC
+// address; NEVER: none) whose single writes are lost while it runs; a
+// word whose write brings the card to 85 C, one whose write changes the
+// picture's memory, one whose write leaves the card answering nothing.
+pub var otherTable = false
+pub var hotOnStart = false
+// What the firmware may hold or do that Linux's code allows for: the two
+// bytes after the boot MVDD in its table (the low half of that word,
+// which smu7_copy_bytes_to_smc reads and keeps) set to this when it
+// starts (0: as the payload has them, 0); once running, no answer to any
+// message (it takes them and says nothing).
+pub var mvddNeighbours: usize = 0
+pub var mute = false
+pub var forget: usize = NEVER
+pub var heatAt: usize = NEVER
+pub var scribbleAtWord: usize = NEVER
+pub var goneAtWord: usize = NEVER
+// The VRConfig word of the table when LoadUcodes came (NEVER: it did
+// not).
+pub var vrConfigAtLoad: usize = NEVER
 // What the load found wrong (for the test's own look): the list's entries
 // read, the bits loaded, why one was not (text).
 pub var loadedBits: usize = 0
@@ -209,6 +235,12 @@ fn run() -> void {
     card.smcSet(engines.ixSMC_PC_C, 0x20A40)
     card.counterStep = if stuckCounter { 0 } else { 0x14 }
     if otherVersion { ram[5] = ram[5] ^ 0x100 }
+    if otherTable { ram[13] = ram[13] ^ 0x10 }
+    if hotOnStart { card.smcSet(engines.ixCG_MULT_THERMAL_STATUS, loaded.MARK << 9) }
+    if mvddNeighbours != 0 {
+        const at = (@intCast(usize, ram[13]) + loaded.SMU74_Discrete_DpmTable__BootMVdd - loaded.SMU7_FIRMWARE_HEADER_LOCATION) / 4
+        ram[at] = ram[at] | @intCast(u32, mvddNeighbours & 0xFFFF)
+    }
 }
 
 // The image in RAM is the payload of the file the card's key takes.
@@ -251,14 +283,18 @@ fn messaged(number: usize) -> void {
         card.registers[loaded.SMC_RESP_0] = triggerAnswer
         return
     }
-    if smc != Smc.running { return }
+    if smc != Smc.running || mute { return }
     card.registers[loaded.SMC_RESP_0] = if answerTo == NEVER || answerTo == number { answerWith } else { 1 }
     if card.registers[loaded.SMC_RESP_0] != 1 { return }
     if number == loaded.PPSMC_MSG_SMU_DRAM_ADDR_HI { smuHigh = parameter }
     if number == loaded.PPSMC_MSG_SMU_DRAM_ADDR_LO { smuLow = parameter }
     if number == loaded.PPSMC_MSG_DRV_DRAM_ADDR_HI { listHigh = parameter }
     if number == loaded.PPSMC_MSG_DRV_DRAM_ADDR_LO { listLow = parameter }
-    if number == loaded.PPSMC_MSG_LoadUcodes { load(parameter) }
+    if number == loaded.PPSMC_MSG_LoadUcodes {
+        const vr = ramWord(loaded.SMU7_FIRMWARE_HEADER_LOCATION + loaded.SMU74_Firmware_Header__DpmTable) + loaded.SMU74_Discrete_DpmTable__VRConfig
+        if inRam(vr) { vrConfigAtLoad = ramWord(vr) }
+        load(parameter)
+    }
 }
 
 // LoadUcodes: for each engine the mask names, its entry of the list, its
@@ -509,18 +545,40 @@ pub fn read(number: usize) -> u32 {
     return card.read(number)
 }
 
+// A single write into the SMC's RAM, which this file keeps: in the log of
+// writes with what a write does to the card there (the picture, the card
+// gone: engine_card.mlx's), but not into that card's table of the SMC's
+// words, whose 64 places are for the SMC's registers (the card's register
+// does not take it, as engine_card.mlx's `stuck` has it).
+fn ramWrite(value32: u32) -> void {
+    const was = card.stuck
+    card.stuck = engines.SMC_IND_DATA_11
+    card.write(engines.SMC_IND_DATA_11, value32)
+    card.stuck = was
+}
+
 pub fn write(number: usize, value32: u32) -> void {
     const value = @intCast(usize, value32)
     if number == engines.SMC_IND_DATA_11 && !card.gone {
         const address = card.registers[engines.SMC_IND_INDEX_11]
         if inRam(address) {
+            const single = card.registers[loaded.SMC_IND_ACCESS_CNTL] & loaded.SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11 == 0
+            if single && smc == Smc.running {
+                if address == heatAt { card.smcSet(engines.ixCG_MULT_THERMAL_STATUS, loaded.MARK << 9) }
+                if address == scribbleAtWord { card.scribbleAt = engines.SMC_IND_DATA_11 }
+                if address == goneAtWord { card.goneAt = engines.SMC_IND_DATA_11 }
+                if address == forget {
+                    ramWrite(value32)
+                    return
+                }
+            }
             ram[(address - loaded.SMU7_FIRMWARE_HEADER_LOCATION) / 4] = value32
-            if card.registers[loaded.SMC_IND_ACCESS_CNTL] & loaded.SMC_IND_ACCESS_CNTL__AUTO_INCREMENT_IND_11 != 0 {
+            if !single {
                 ramWrites += 1
                 stepIndex()
                 return
             }
-            card.write(number, value32)
+            ramWrite(value32)
             return
         }
         card.write(number, value32)
@@ -654,6 +712,15 @@ pub fn reset() -> void {
     otherVersion = false
     stuckCounter = false
     loadOnly = NEVER
+    otherTable = false
+    hotOnStart = false
+    mvddNeighbours = 0
+    mute = false
+    forget = NEVER
+    heatAt = NEVER
+    scribbleAtWord = NEVER
+    goneAtWord = NEVER
+    vrConfigAtLoad = NEVER
     loadedBits = 0
     loadWhy = ""
     listEntries = 0
