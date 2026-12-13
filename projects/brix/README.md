@@ -1535,7 +1535,13 @@ the word Info.STAGE):
   the address spaces of the other subsystem ...") and goes on. G3 takes
   ring 0's read pointer from the copy the card writes back, or, where
   that copy lags (the card writes it a block of the ring at a time), from
-  the queue's own register; its line says which.
+  the queue's own register; its line says which. On the RX 580 the
+  copy still reads 0 after ring 0's 256-word test, and spaces 8 to 15
+  read SH_MEM_CONFIG 0x5a for Linux's 0x5e (the card has no PRIVATE_ATC
+  bit). G5 takes the graphics ring's read pointer the same way
+  (CP_RB0_RPTR), and a ring is called hung only when neither the copy
+  nor the card's own register came to its write pointer. G2's line also
+  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
   state, tested, and a small program run on it. Before that, two words
   the picture's way goes through (HDP_ADDR_CONFIG and the display's
