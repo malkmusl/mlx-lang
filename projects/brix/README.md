@@ -1564,14 +1564,7 @@ the word Info.STAGE):
   These are the only display-side words any step writes.
   The four idle interrupts (CP_INT_CNTL_RING0) are off from before the
   graphics processor is unhalted until the ring test is over, as Linux
-  has them until all its rings passed their tests. Before the PFP, ME
-  and CE are unhalted the first time, while they are still halted, G5
-  reads their microcode RAMs back through their ports
-  (CP_PFP_UCODE_ADDR/DATA, CP_ME_RAM_RADDR/DATA, CP_CE_UCODE_ADDR/DATA),
-  word for word, and holds them against the files the SMC loaded them
-  from; one line says, for each, its address word as found (put back
-  afterwards), how many words hold, the first that does not, and its
-  first words.
+  has them until all its rings passed their tests.
   When the ring test does not come back, a line before the failure says
   where the graphics processor stands, read before it is halted: its
   stall and busy words (CP_STALLED_STAT1 to 3, CP_BUSY_STAT, the
