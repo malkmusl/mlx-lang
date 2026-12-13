@@ -38,8 +38,8 @@ xkbcli compile-keymap --layout us > "$work/us.xkb"
 build_modules() {
     local sources=$1 output=$2
     mkdir -p "$output"
-    "$compiler" --quiet --shared "$sources/projects/desktop/compositor/shell_module.mlx" -o "$output/libmlx-shell.so"
-    "$compiler" --quiet --shared "$sources/projects/desktop/compositor/render_module.mlx" -o "$output/libmlx-render.so"
+    "$compiler" --quiet --shared --no-libc "$sources/projects/desktop/compositor/shell_module.mlx" -o "$output/libmlx-shell.so"
+    "$compiler" --quiet --shared --no-libc "$sources/projects/desktop/compositor/render_module.mlx" -o "$output/libmlx-render.so"
 }
 build_modules . "$work/modules"
 mkdir -p "$work/changed/projects" "$work/layout/projects"

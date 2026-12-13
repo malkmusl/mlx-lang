@@ -19,16 +19,21 @@
 #     leaves through it); std.vulkan's loader is in the program. A program
 #     on the list that is static fails too: it no longer asks for the GPU
 #     (or the list is out of date).
+#   - The compositor's modules (the shared objects build.mlx builds,
+#     libmlx-shell.so and libmlx-render.so, loaded by std.library): no
+#     interpreter, no library, nothing imported.
 #
 # A brixOS program on EXPECTED_DYNAMIC_BRIX may still be dynamic, and a
 # Linux program on MORE_IMPORTS may import more, with the reason beside
-# it; one on either list that no longer needs to be there fails.
+# it; one on either list that no longer needs to be there fails. Both are
+# empty now.
 #
 # Before it looks at the programs, the check shows that it would see what
 # it looks for (its negative controls): a probe that calls a C function,
 # built for brixOS and for Linux, must be found dynamic and fail as a
-# program that is not on the list, and a static program must fail as one
-# on the list.
+# program that is not on the list, a static program must fail as one on
+# the list, and shared objects built without --no-libc or calling a C
+# function must fail as modules.
 #
 #   tools/check_program_linking.sh [compiler]
 set -euo pipefail
@@ -43,9 +48,7 @@ failures=0
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
 
 # brixOS programs that may be dynamic for now, and why.
-declare -A EXPECTED_DYNAMIC_BRIX=(
-    [kepler]="the compositor's modules (modules.mlx) still go through the system's dlopen"
-)
+declare -A EXPECTED_DYNAMIC_BRIX=()
 
 # The Linux programs that use the GPU, and how.
 declare -A GPU_PROGRAMS=(
@@ -72,9 +75,7 @@ declare -A GPU_PROGRAMS=(
 )
 # What a GPU program imports: the dynamic linker's three and exit.
 ALLOWED_IMPORTS="dlclose dlopen dlsym exit"
-declare -A MORE_IMPORTS=(
-    [kepler]="dlerror"
-)
+declare -A MORE_IMPORTS=()
 LINUX_GROUPS=(desktop login network splash init coreutils tools examples)
 
 # What makes FILE a dynamically linked program: its interpreter, its
@@ -137,8 +138,21 @@ linux_problem() {
     grep -q 'std/src/vulkan/loader.mlx:' "$work/symbols" || echo "imports dlopen, but has no std.vulkan loader"
 }
 
+# What is wrong with the compositor's module at FILE: a shared object
+# std.library loads has a dynamic section, and nothing else of linking.
+module_problem() {
+    local file=$1 parts imports
+    readelf -hW "$file" > "$work/header" 2> /dev/null || { echo "is unreadable"; return; }
+    grep -Eq '^ +Type: +DYN ' "$work/header" || { echo "is not a shared object"; return; }
+    parts=$(dynamic_parts "$file")
+    [[ "$parts" == "DYNAMIC" ]] || { echo "links more than itself: $parts"; return; }
+    imports=$(imports_of "$file")
+    [[ -z "$imports" ]] || echo "imports $imports"
+}
+
 # The negative controls: a program calling a C function, for brixOS and
-# for Linux, and a static one.
+# for Linux, and a static one; shared objects with the C library and with
+# a C function, and one without.
 cat > "$work/probe.mlx" <<'EOF'
 extern("c") fn getpid() -> i32
 pub fn main() -> u8 {
@@ -164,6 +178,24 @@ echo "ok   the negative control: a listed program importing more than dlopen is 
 control=$(linux_problem probe "$work/static-linux" yes)
 [[ "$control" == *"static"* ]] || { echo "FAIL the negative control: a static program on the list was not found ($control)"; exit 1; }
 echo "ok   the negative control: a static program on the list is found: $control"
+cat > "$work/module.mlx" <<'EOF'
+export fn mlx_probe_module() -> i32 { return 13 }
+EOF
+cat > "$work/module-import.mlx" <<'EOF'
+extern("c") fn getpid() -> i32
+export fn mlx_probe_module() -> i32 { return getpid() }
+EOF
+"$compiler" --quiet --shared "$work/module.mlx" -o "$work/module-libc.so"
+"$compiler" --quiet --shared --no-libc "$work/module-import.mlx" -o "$work/module-import.so"
+"$compiler" --quiet --shared --no-libc "$work/module.mlx" -o "$work/module.so"
+control=$(module_problem "$work/module-libc.so")
+[[ "$control" == *"NEEDED libc.so.6"* ]] || { echo "FAIL the negative control: a module built without --no-libc was not found ($control)"; exit 1; }
+echo "ok   the negative control: a module built without --no-libc is found: $control"
+control=$(module_problem "$work/module-import.so")
+[[ "$control" == *"imports getpid"* ]] || { echo "FAIL the negative control: a module calling a C function was not found ($control)"; exit 1; }
+echo "ok   the negative control: a module calling a C function is found: $control"
+control=$(module_problem "$work/module.so")
+[[ -z "$control" ]] || { echo "FAIL the negative control: a module of Mlx alone was refused ($control)"; exit 1; }
 
 # build.mlx's steps: name, kind, output (the list goes to stderr).
 ./mlx build --list > "$work/steps" 2>&1
@@ -172,6 +204,9 @@ while read -r step kind output _; do
     kind_of[$step]=$kind
     output_of[$step]=$output
 done < <(awk '/^steps:/ { inside = 1; next } inside && NF >= 3 { print $1, $2, $3 }' "$work/steps")
+# (A shared object's kind is two words.)
+mapfile -t module_steps < <(awk '/^steps:/ { inside = 1; next } inside && $2 == "shared" && $3 == "object" { print $1 " " $4 }' "$work/steps")
+(( ${#module_steps[@]} >= 2 )) || { echo "FAIL build.mlx lists only ${#module_steps[@]} shared objects (the compositor's modules)" >&2; exit 1; }
 mapfile -t brix_steps < <(awk '/^steps:/ { inside = 1; next } inside && $2 == "program" && $1 ~ /^brix\// && $1 != "brix/kernel" { print $1 }' "$work/steps")
 (( ${#brix_steps[@]} > 20 )) || { echo "FAIL build.mlx lists only ${#brix_steps[@]} brixOS programs" >&2; exit 1; }
 # The groups' steps, in the order they would be built.
@@ -186,7 +221,7 @@ build() {
 for (( at = 0; at < ${#brix_steps[@]}; at += 60 )); do
     build "${brix_steps[@]:at:60}"
 done
-build brix-coreutils "${LINUX_GROUPS[@]}"
+build brix-coreutils "${LINUX_GROUPS[@]}" "${module_steps[@]%% *}"
 
 # brixOS.
 checked=0
@@ -232,6 +267,17 @@ for name in "${!GPU_PROGRAMS[@]}"; do
     [[ -n "${seen[$name]:-}" ]] || fail "$name is on GPU_PROGRAMS but no program of the groups ${LINUX_GROUPS[*]}"
 done
 (( failures > before )) || echo "ok   $checked Linux programs: $((checked - gpu)) static, $gpu that use the GPU dynamic for Mesa alone (the system's loader, libc.so.6, dlopen, dlsym, dlclose and exit)"
+
+# The compositor's modules.
+before=$failures
+for entry in "${module_steps[@]}"; do
+    step=${entry%% *}
+    file=${entry#* }
+    [[ -f "$file" ]] || { fail "$step: no $file"; continue; }
+    problem=$(module_problem "$file")
+    [[ -z "$problem" ]] || fail "$step $problem"
+done
+(( failures > before )) || echo "ok   ${#module_steps[@]} shared objects (the compositor's modules): no interpreter, no library, nothing imported"
 
 if (( failures > 0 )); then
     echo "$failures failure(s)"

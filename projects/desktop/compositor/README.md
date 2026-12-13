@@ -1243,10 +1243,19 @@ in `state.mlx` marks changes sizes do not show). A build that does not
 compile leaves the running version alone. Old versions stay loaded, so
 nothing that still points into one breaks.
 
-The shared objects come from `mlx4 --shared` (see
-[Formats](../../../docs/reference/formats.md#shared-objects)); they run on the
-compositor's value arena, which is released every turn of the event loop
-as before. `tools/check_compositor_modules.sh [compiler] [cpu|vulkan]` runs
+The shared objects come from `mlx4 --shared --no-libc` (see
+[Formats](../../../docs/reference/formats.md#shared-objects)) and are
+loaded by the compositor itself with `std.library`, not by the system's
+dynamic linker: every version is a copy of its own, and a module that
+needs the C library (or is anything else `mlx4 --shared` does not write)
+is refused with the loader's reason (`modules: ...: the loader refused it
+(needs the C library (DT_NEEDED libc.so.6)); what runs stays`). The
+renderer opens its Vulkan driver and device through the program
+(`compositor.openDevice`, `vulkan.openDevice`), so `libmlx-render.so`
+holds no driver path and imports nothing; brixOS loads no shared object
+into a program, and there the built-in shell and renderer run. The
+modules run on the compositor's value arena, which is released every
+turn of the event loop as before. `tools/check_compositor_modules.sh [compiler] [cpu|vulkan]` runs
 the compositor with modules and, while a terminal is open, replaces both
 with builds of changed sources (a red background, new window placement):
 both must load, the terminal must keep taking keys, the changes must show,

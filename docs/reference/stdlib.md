@@ -1600,6 +1600,12 @@ fails unmaps all that was mapped, and the caller's `Library` is written
 only when the object loaded. On brixOS `open` answers "not supported": a
 program there links what it runs.
 
+The compositor's modules are its first user
+(`projects/desktop/compositor/modules.mlx`): kepler loads
+`libmlx-shell.so` and `libmlx-render.so` with it, says the loader's
+reason when one is refused and keeps what runs, and on brixOS runs its
+built-in shell and renderer.
+
 ```mlx
 const library_module = @import("std.library")
 
