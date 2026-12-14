@@ -12,7 +12,8 @@
 # Installs (PREFIX is /usr unless --prefix says otherwise):
 #   PREFIX/bin/mlx/kepler, vector, flux, mlx-console,
 #                                     mlx-session, orbit, horizon,
-#                                     launch, control, polaris,
+#                                     launch, control, polaris, pulsar,
+#                                     comet, nebula,
 #                                     mlx-observatory, mlx-codemap,
 #                                     mlx-profile, mlx-capture, synapse,
 #                                     mlx-ipc (MLXIPC, the session bus),
@@ -80,6 +81,7 @@
 #                     take it from ./mlx build, which builds only what is
 #                     not current)
 #   --build-only      build into mlx-out/session and stop
+#   --without-voyager  leave any installed Voyager unchanged
 #   --uninstall       remove what an install put there (and restore the
 #                     sound servers when they were replaced)
 #   --replace-sound-servers
@@ -132,6 +134,7 @@ replace_sound=0
 replace_libpulse=0
 replace_libpipewire=0
 restore_sound=0
+without_voyager=0
 while [[ $# -gt 0 ]]; do
     case $1 in
     --prefix) prefix=$2; shift ;;
@@ -139,6 +142,7 @@ while [[ $# -gt 0 ]]; do
     --destdir) destdir=$2; shift ;;
     --compiler) compiler=$2; shift ;;
     --build-only) build_only=1 ;;
+    --without-voyager) without_voyager=1 ;;
     --uninstall) uninstall=1 ;;
     --replace-sound-servers) replace_sound=1 ;;
     --replace-libpulse) replace_libpulse=1 ;;
@@ -160,7 +164,8 @@ fi
 
 prefix=${prefix%/}
 bindir=$(mlx_bindir "$prefix")
-programs=(kepler vector flux mlx-console mlx-session orbit horizon launch control polaris mlx-observatory mlx-codemap mlx-profile mlx-capture synapse mlx-ipc resonance mlx-audio scope beacon mlx-notify)
+programs=(kepler vector flux mlx-console mlx-session orbit horizon launch control polaris pulsar comet nebula mlx-observatory mlx-codemap mlx-profile mlx-capture synapse mlx-ipc resonance mlx-audio scope beacon mlx-notify)
+extra_apps=(Pulsar Comet Nebula)
 applications="$prefix/share/applications"
 icons="$prefix/share/icons/hicolor/128x128/apps"
 services="$prefix/share/mlx/dbus-1/services"
@@ -314,6 +319,11 @@ if [[ $uninstall -eq 1 ]]; then
     for path in "$destdir$applications/control.desktop" "$destdir$applications/org.mlx.files.desktop" "$destdir$applications/org.mlx.observatory.desktop" "$destdir$icons/org.mlx.files.png" "$destdir$icons/org.mlx.settings.png" "$destdir$icons/org.mlx.observatory.png" "$destdir$bindir/voyager" "$destdir$applications/org.mlx.voyager.desktop" "$destdir$icons/org.mlx.voyager.png" "$destdir$services/org.mlx.Audio.service" "$destdir$services/org.mlx.PermissionAgent.service" "$destdir$services/org.freedesktop.portal.Desktop.service" "$destdir$services/org.freedesktop.Notifications.service"; do
         [[ -e "$path" ]] && as_owner "$path" rm -f -- "$path" && echo "removed $path"
     done
+    for app in "${extra_apps[@]}"; do
+        for path in "$destdir$applications/org.mlx.${app,,}.desktop" "$destdir$icons/org.mlx.${app,,}.png"; do
+            [[ ! -e "$path" ]] || as_owner "$path" rm -f -- "$path"
+        done
+    done
     mlx_remove_path_files "$destdir" "$bindir" "$(owner_runner "$destdir/etc")"
     exit 0
 fi
@@ -332,6 +342,9 @@ if [[ -n "$compiler" ]]; then
     "$compiler" --quiet projects/desktop/launcher/main.mlx -o "$build/launch"
     "$compiler" --quiet projects/desktop/settings/main.mlx -o "$build/control"
     "$compiler" --quiet projects/desktop/files/main.mlx -o "$build/polaris"
+    "$compiler" --quiet projects/desktop/pulsar/main.mlx -o "$build/pulsar"
+    "$compiler" --quiet projects/desktop/comet/main.mlx -o "$build/comet"
+    "$compiler" --quiet projects/nebula/main.mlx -o "$build/nebula"
     "$compiler" --quiet projects/observatory/main.mlx -o "$build/mlx-observatory"
     "$compiler" --quiet tools/profile/main.mlx -o "$build/mlx-profile"
     "$compiler" --quiet projects/desktop/capture/main.mlx -o "$build/mlx-capture"
@@ -375,7 +388,7 @@ echo "built $build/libpipewire: MLX Capture's libpipewire${deb:+, the package ml
 
 # Install.
 as_owner "$destdir$bindir" install -d "$destdir$bindir"
-as_owner "$destdir$bindir" install -m 755 "$build/kepler" "$build/vector" "$build/flux" "$build/mlx-console" "$build/orbit" "$build/horizon" "$build/launch" "$build/control" "$build/polaris" "$build/mlx-observatory" "$build/mlx-profile" "$build/mlx-capture" "$build/synapse" "$build/mlx-ipc" "$build/resonance" "$build/mlx-audio" "$build/scope" "$build/beacon" "$build/mlx-notify" projects/desktop/compositor/session/mlx-session "$destdir$bindir/"
+as_owner "$destdir$bindir" install -m 755 "$build/kepler" "$build/vector" "$build/flux" "$build/mlx-console" "$build/orbit" "$build/horizon" "$build/launch" "$build/control" "$build/polaris" "$build/pulsar" "$build/comet" "$build/nebula" "$build/mlx-observatory" "$build/mlx-profile" "$build/mlx-capture" "$build/synapse" "$build/mlx-ipc" "$build/resonance" "$build/mlx-audio" "$build/scope" "$build/beacon" "$build/mlx-notify" projects/desktop/compositor/session/mlx-session "$destdir$bindir/"
 # The command line of the code map under its own name (the same program).
 as_owner "$destdir$bindir" ln -sf mlx-observatory "$destdir$bindir/mlx-codemap"
 as_owner "$destdir$sessions" install -d "$destdir$sessions"
@@ -384,10 +397,19 @@ as_owner "$destdir$applications" install -d "$destdir$applications"
 as_owner "$destdir$applications" install -m 644 "$build/control.desktop" "$build/org.mlx.files.desktop" "$build/org.mlx.observatory.desktop" "$destdir$applications/"
 as_owner "$destdir$icons" install -d "$destdir$icons"
 as_owner "$destdir$icons" install -m 644 projects/desktop/files/org.mlx.files.png projects/desktop/settings/org.mlx.settings.png projects/observatory/org.mlx.observatory.png "$destdir$icons/"
+for app in "${extra_apps[@]}"; do
+    program=${app,,}
+    sed -e "s|^Exec=|Exec=$bindir/|" -e "s|^Icon=.*|Icon=org.mlx.$program|" \
+        "projects/desktop/apps/$app.app/app.ini" > "$build/org.mlx.$program.desktop"
+    as_owner "$destdir$applications" install -m 644 "$build/org.mlx.$program.desktop" "$destdir$applications/"
+    as_owner "$destdir$icons" install -m 644 "projects/desktop/apps/$app.app/icon.png" "$destdir$icons/org.mlx.$program.png"
+done
 # Voyager, the browser, when its WebKit build is there (it takes a while:
 # ./mlx build webkit-mlx-voyager, PORT.md).
 voyager=mlx-out/webkit/mlx/bin/voyager
-if [[ -x "$voyager" ]]; then
+if [[ $without_voyager -eq 1 ]]; then
+    echo "Voyager excluded: installed files unchanged"
+elif [[ -x "$voyager" ]]; then
     as_owner "$destdir$bindir" install -m 755 "$voyager" "$destdir$bindir/"
     as_owner "$destdir$applications" install -m 644 "$build/org.mlx.voyager.desktop" "$destdir$applications/"
     as_owner "$destdir$icons" install -m 644 projects/voyager/org.mlx.voyager.png "$destdir$icons/"

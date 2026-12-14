@@ -39,6 +39,39 @@ any checkout of the repository, is taken from the result cache
 (`~/.cache/mlx/build`, `MLX_BUILD_CACHE`). Programs go to `mlx-out/bin`,
 libraries to `mlx-out/lib`; see [`docs/reference/build-system.md`](docs/reference/build-system.md).
 
+## Installing the Linux applications
+
+```sh
+./install_mlx                         # install everything, or update an existing install
+./install_mlx --compiler ./mlx4       # use a supplied Mlx compiler
+./install_mlx --without-voyager       # leave the browser unchanged; skip building WebKit
+./install_mlx --destdir /tmp/mlx-root # stage the installation without changing the system
+```
+
+Run as your normal user; system installation requests sudo. The installer
+combines the desktop, tools, audio/capture client libraries, Voyager,
+network, login and splash installers. Pulsar, Comet and Nebula include
+launcher entries and icons. Voyager is built incrementally before installation,
+not silently skipped or copied from an unchecked old build; its first WebKit
+build can take a long time. A build/install failure stops the installer.
+
+Existing configuration is preserved. Aurora login is activated by default:
+sentinel starts the Aurora greeter at the next boot, without ending your current
+session. `--no-enable-login` keeps the current display-manager selection instead.
+Replacing the network service or Plymouth requires `--enable-network` or
+`--enable-splash`, respectively. Nothing restarts running
+services, replaces distribution packages or rebuilds the initramfs; the component
+installers print the necessary next commands. Their existing `--disable`
+options undo those explicit service selections.
+
+After the next login, `install_mlx` on PATH runs the installer from this
+checkout again; keep the checkout in place. Update its sources yourself first
+if desired: the installer never runs `git pull`. The installed command remembers
+the chosen prefix and compiler. `--destdir` stages system files
+only, including an update command that requires the checkout at the same path
+on the target machine. The individual installers remain available;
+`./install_compositor.sh --check` and `--log` still diagnose the desktop session.
+
 ## Core rules
 
 - no hidden heap allocation, GC or implicit reference counting
