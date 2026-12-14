@@ -297,6 +297,14 @@ else
     problem "the dock does not show Polaris's window with its icon ($blue pixels of its blue in the dock; over 800 with it)"
 fi
 
+# Polaris carries the card's driver like every program of the desktop; QEMU
+# has no card: it says so and draws on the processor as before (the dock
+# and the top bar said the same at their start).
+canvases=$(count_of '^canvas: no card; drawing on the cpu$')
+(( canvases >= 3 )) || fail "the dock, the top bar and Polaris do not all say \"canvas: no card; drawing on the cpu\" ($canvases lines)"
+(( $(count_of '^polaris: drawing on the cpu$') >= 1 )) || fail "Polaris does not draw on the processor"
+echo "ok   without a card the programs say \"canvas: no card; drawing on the cpu\" ($canvases so far) and draw on the processor"
+
 # Control: org.mlx.settings.
 start_app c o n 'control: drawing on the ' \
     'horizon: shows Control for org.mlx.settings$' \

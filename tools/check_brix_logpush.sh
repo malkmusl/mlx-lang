@@ -360,11 +360,12 @@ def main():
             fail("%s is not %s and more, with %s in what came after" % (sys.argv[4], sys.argv[3], sys.argv[5]))
         print(len(late) - len(early))
     elif command == "previous":
-        # The log of the boot before: the beginning of that boot's own
-        # upload (klogsave wrote it early in that boot).
+        # The log of the boot before: that boot's log as klogsave last
+        # wrote it (it follows the log, so it is the beginning of that
+        # boot's own upload or that upload and what the kernel said after).
         kept = open(os.path.join(work, "store", sys.argv[3]), "rb").read()
         whole = open(os.path.join(work, "store", sys.argv[4]), "rb").read()
-        if len(kept) < 200 or not whole.startswith(kept):
+        if len(kept) < 200 or not (whole.startswith(kept) or kept.startswith(whole)):
             fail("%s (%d bytes) is not the beginning of the boot before's log %s (%d bytes)" % (sys.argv[3], len(kept), sys.argv[4], len(whole)))
         print(len(kept))
     elif command == "part":

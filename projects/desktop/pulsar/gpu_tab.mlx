@@ -1,0 +1,685 @@
+// Pulsar's GPU tab: how the graphics card fares, in the window's own look.
+// Four cards on the header's glass (the card's load with its last minute
+// as a curve and its temperature where the system knows it, the card's
+// own memory programs hold of what they may hold, the system's memory
+// held for the card, the submits a second) above a table of the processes
+// that hold a context on the card, the busiest first: each one's share of
+// the card's time as a bar, the memory it holds of both kinds, its submits
+// a second, and "lost" where a context of its was lost. The footer says
+// what serves the card.
+//
+// The figures are the differences of two looks at the card a second apart
+// (model.Card, which is brixOS's record of /devices/gpuN: std.gpucard):
+// the time its ring had work in flight over the time that went by is the
+// load, a process's part of that time its share. Each frame the
+// compositor composes on the card is one submit, so the submits a second
+// are near the frames a second the desktop draws.
+//
+// Nothing is shown that the system did not say: without a card the tab
+// is one line, and for a card whose record has no work (no ring takes
+// programs' work) it is the card's name, its memory and the reason.
+//
+// The words and the places are functions of their own (loadWords, cell,
+// layout, ...), which the drawing uses, so that a test reads what is
+// shown and where (tests/541_pulsar_gpu_tab_runtime.mlx).
+const std = @import("std")
+const gpucard = @import("std.gpucard")
+const canvas_module = @import("std.ui.canvas")
+const text_module = @import("std.ui.text")
+const ui = @import("std.ui")
+const controls = @import("std.ui.controls")
+const sidebar_module = @import("std.ui.sidebar")
+const popup = @import("std.ui.popup")
+const look = @import("./look.mlx")
+const model = @import("./model.mlx")
+
+const Canvas = look.Canvas
+const Look = look.Look
+const Card = model.Card
+const Process = model.Process
+
+const HISTORY: usize = look.HISTORY
+const MOST: usize = gpucard.MOST_PROCESSES
+// A line of words at most.
+const LINE: usize = 192
+// A window narrower than this many pixels (at scale 1) is a narrow one.
+const NARROW: i32 = 760
+// Where the line under a card's figure begins, from the card's top: two
+// pixels above the other tab's, whose line has no letter that reaches
+// below it into the bar.
+pub const NOTE_TOP: i32 = 62
+
+// What the tab shows of the card: that there is none, what it is and why
+// no ring takes programs' work, or its work.
+pub const NO_CARD: u8 = 0
+pub const NO_WORK: u8 = 1
+pub const WORK: u8 = 2
+
+// The table's columns.
+pub const NAME: usize = 0
+pub const PID: usize = 1
+pub const LOAD: usize = 2
+pub const CARD: usize = 3
+pub const SYSTEM: usize = 4
+pub const SUBMITS: usize = 5
+pub const COLUMNS: usize = 6
+
+pub const Tab = struct {
+    // The card at the last sample and at the one before, and whether
+    // there was one before.
+    card: Card
+    before: Card
+    sampled: bool
+    // Whether the last two samples are a pair to take differences of
+    // (both with the card's work, the later one later by the card's
+    // clock).
+    paired: bool
+    // The card's load between them (per mille), a second each for the
+    // last minute, and the submits a second (in tenths).
+    load: u32
+    history: [60]u32
+    historyCount: usize
+    rate: u32
+    // Each listed process's share of the card's time (per mille) and its
+    // submits a second (tenths), and the processes in the order shown
+    // (indices into the card's list).
+    share: [16]u32
+    rates: [16]u32
+    order: [16]usize
+    // How far the table is scrolled (pixels).
+    scroll: i32
+}
+
+fn cardOf(tab: *Tab) -> *Card { unsafe { return @ptrCast(*Card, &tab.*.card) } }
+fn beforeOf(tab: *Tab) -> *Card { unsafe { return @ptrCast(*Card, &tab.*.before) } }
+
+pub fn init(tab: *Tab) -> void {
+    tab.*.card.present = false
+    tab.*.card.native = true
+    tab.*.card.work.served = false
+    tab.*.card.processCount = 0
+    tab.*.before.present = false
+    tab.*.before.work.served = false
+    tab.*.before.processCount = 0
+    tab.*.sampled = false
+    tab.*.paired = false
+    tab.*.load = 0
+    tab.*.historyCount = 0
+    tab.*.rate = 0
+    tab.*.scroll = 0
+}
+
+pub fn shows(tab: *Tab) -> u8 {
+    if !tab.*.card.present { return NO_CARD }
+    return if tab.*.card.work.served { WORK } else { NO_WORK }
+}
+
+// Whether the card's compute ring hung at this boot and was left down.
+pub fn ringDown(tab: *Tab) -> bool {
+    return tab.*.card.present && (tab.*.card.work.flags & gpucard.WorkFlag.RING_DOWN != 0 || tab.*.card.device.why == gpucard.Why.RING_DOWN)
+}
+
+// ---------------------------------------------------------------------------
+// The figures
+
+// `count` things in `elapsed` nanoseconds as tenths a second, rounded.
+fn perSecond(count: u64, elapsed: u64) -> u32 {
+    if elapsed == 0 { return 0 }
+    const most: u64 = 100000000
+    const things = if count > most { most } else { count }
+    const tenths = (things * 10000000000 + elapsed / 2) / elapsed
+    return @intCast(u32, if tenths > 4000000000 { 4000000000 } else { tenths })
+}
+
+// Whether the process at `a` of the card's list goes before the one at
+// `b`: the larger share first, then the more time of the card in all,
+// then the smaller pid.
+fn busier(tab: *Tab, a: usize, b: usize) -> bool {
+    if tab.*.share[a] != tab.*.share[b] { return tab.*.share[a] > tab.*.share[b] }
+    const x = &tab.*.card.processes[a]
+    const y = &tab.*.card.processes[b]
+    if x.*.busy != y.*.busy { return x.*.busy > y.*.busy }
+    return x.*.process < y.*.process
+}
+
+// Takes a sample: the card as `read` gives it now, and what it did since
+// the sample before.
+pub fn take(tab: *Tab, read: fn(into: *Card) -> void) -> void {
+    if tab.*.sampled { tab.*.before = tab.*.card }
+    read(cardOf(tab))
+    const now = cardOf(tab)
+    const before = beforeOf(tab)
+    if now.*.processCount > MOST { now.*.processCount = MOST }
+    tab.*.paired = tab.*.sampled && now.*.present && before.*.present && now.*.work.served && before.*.work.served && now.*.work.at > before.*.work.at
+    tab.*.sampled = true
+    tab.*.load = 0
+    tab.*.rate = 0
+    var index: usize = 0
+    while index < MOST {
+        tab.*.share[index] = 0
+        tab.*.rates[index] = 0
+        tab.*.order[index] = index
+        index += 1
+    }
+    // A card that went, or whose work is not said: no curve of it.
+    if !now.*.present || !now.*.work.served { tab.*.historyCount = 0 }
+    if tab.*.paired {
+        const elapsed = now.*.work.at - before.*.work.at
+        tab.*.load = gpucard.loadPerMille(&before.*.work, &now.*.work)
+        if now.*.work.submits > before.*.work.submits { tab.*.rate = perSecond(now.*.work.submits - before.*.work.submits, elapsed) }
+        if tab.*.historyCount == HISTORY {
+            var shift: usize = 1
+            while shift < HISTORY {
+                tab.*.history[shift - 1] = tab.*.history[shift]
+                shift += 1
+            }
+            tab.*.historyCount -= 1
+        }
+        tab.*.history[tab.*.historyCount] = tab.*.load
+        tab.*.historyCount += 1
+        // Each process against its record of the sample before (one that
+        // was not listed then has no share yet).
+        index = 0
+        while index < now.*.processCount {
+            const process = &now.*.processes[index]
+            var earlier: usize = 0
+            while earlier < before.*.processCount {
+                const was = &before.*.processes[earlier]
+                if was.*.process == process.*.process {
+                    tab.*.share[index] = gpucard.processPerMille(was, process, elapsed)
+                    if process.*.submits > was.*.submits { tab.*.rates[index] = perSecond(process.*.submits - was.*.submits, elapsed) }
+                    break
+                }
+                earlier += 1
+            }
+            index += 1
+        }
+    }
+    // The busiest first (insertion sort: sixteen at most).
+    index = 1
+    while index < now.*.processCount {
+        const item = tab.*.order[index]
+        var at = index
+        while at > 0 && busier(tab, item, tab.*.order[at - 1]) {
+            tab.*.order[at] = tab.*.order[at - 1]
+            at -= 1
+        }
+        tab.*.order[at] = item
+        index += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Words
+
+fn add(into: [*]u8, at: usize, text: []const u8) -> usize { return std.text.append(into, at, LINE, text) }
+
+fn addNumber(into: [*]u8, at: usize, value: u64) -> usize { return std.text.appendUnsigned(into, at, LINE, @intCast(usize, value)) }
+
+// Tenths as a figure: whole from ten on, one decimal under it.
+fn addTenths(into: [*]u8, at: usize, tenths: u32) -> usize {
+    if tenths == 0 { return add(into, at, "0") }
+    if tenths >= 100 { return addNumber(into, at, @intCast(u64, (tenths + 5) / 10)) }
+    var length = addNumber(into, at, @intCast(u64, tenths / 10))
+    length = add(into, length, ".")
+    return addNumber(into, length, @intCast(u64, tenths % 10))
+}
+
+// The line beside the window's name: the card's name and its own memory.
+pub fn subtitle(tab: *Tab, into: [*]u8) -> usize {
+    if shows(tab) == NO_CARD { return 0 }
+    var length = add(into, 0, gpucard.nameOf(&tab.*.card.device))
+    if tab.*.card.device.memory > 0 {
+        if length > 0 { length = add(into, length, ", ") }
+        length = look.bytesText(into, length, tab.*.card.device.memory)
+    }
+    return length
+}
+
+// The load now ("23 %").
+pub fn loadWords(tab: *Tab, into: [*]u8) -> usize { return look.percentText(into, 0, tab.*.load) }
+
+// The temperature ("54 °C"); nothing where the system does not know it.
+pub fn temperatureWords(tab: *Tab, into: [*]u8) -> usize {
+    const work = &tab.*.card.work
+    if shows(tab) != WORK || work.*.known & gpucard.Known.TEMPERATURE == 0 { return 0 }
+    var length: usize = 0
+    var thousandths = work.*.temperature
+    if thousandths < 0 {
+        length = add(into, length, "-")
+        thousandths = 0 - thousandths
+    }
+    length = addNumber(into, length, @intCast(u64, (thousandths + 500) / 1000))
+    return add(into, length, " °C")
+}
+
+// The fan's turns a minute ("1200 rpm"); nothing where it is not known.
+pub fn fanWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    const work = &tab.*.card.work
+    if shows(tab) != WORK || work.*.known & gpucard.Known.FAN == 0 { return 0 }
+    const length = addNumber(into, 0, @intCast(u64, work.*.fan))
+    return add(into, length, look.tr(l, " rpm", " U/min"))
+}
+
+// Of how much ("of 7.7 GiB"): all a narrow card has room for.
+pub fn mostWords(l: *Look, most: u64, into: [*]u8) -> usize {
+    const length = add(into, 0, look.tr(l, "of ", "von "))
+    return look.bytesText(into, length, most)
+}
+
+// The card's own memory programs hold, and of how much.
+pub fn cardWords(tab: *Tab, into: [*]u8) -> usize { return look.bytesText(into, 0, tab.*.card.work.cardUsed) }
+
+pub fn cardMostWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    return add(into, mostWords(l, tab.*.card.work.cardMost, into), look.tr(l, " for programs", " für Programme"))
+}
+
+// The system's memory held for the card, and of how much.
+pub fn systemWords(tab: *Tab, into: [*]u8) -> usize { return look.bytesText(into, 0, tab.*.card.work.systemUsed) }
+
+pub fn systemMostWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    return add(into, mostWords(l, tab.*.card.work.systemMost, into), look.tr(l, " for the card", " für die Karte"))
+}
+
+// The submits a second; a dash where the system does not count them.
+pub fn submitsWords(tab: *Tab, into: [*]u8) -> usize {
+    if !tab.*.card.native { return add(into, 0, "–") }
+    return addTenths(into, 0, tab.*.rate)
+}
+
+// What the submits mean, under their figure.
+pub fn submitsNote(tab: *Tab, l: *Look) -> []const u8 {
+    if !tab.*.card.native { return look.tr(l, "not said by this system", "sagt dieses System nicht") }
+    return look.tr(l, "about the desktop's frames a second", "etwa die Bilder des Desktops je Sekunde")
+}
+
+// Why no ring takes programs' work, in the language shown.
+fn whyWords(l: *Look, why: u32) -> []const u8 {
+    if !l.*.german { return gpucard.whyText(why) }
+    if why == gpucard.Why.NOT_STARTED_YET { return "das System startet die Einheiten der Karte bei diesem Start nicht für Programme" }
+    if why == gpucard.Why.CARD_NOT_STARTED { return "die Firmware hat die Karte nicht gestartet" }
+    if why == gpucard.Why.OTHER_CARD { return "das System kennt nur die Einheiten einer Polaris-10-Karte" }
+    if why == gpucard.Why.RING_DOWN { return "der Compute-Ring der Karte hat sich aufgehängt und bleibt bis zum nächsten Start aus" }
+    return "eine Einheit nimmt Aufträge an"
+}
+
+// What serves the card, in one line: the stage of brixOS's own driver
+// (compute ring 0 for programs), that the ring was left down, or why no
+// ring takes programs' work.
+pub fn servingWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    const state = shows(tab)
+    if state == NO_CARD { return add(into, 0, look.tr(l, "The system serves no graphics card here.", "Das System bedient hier keine Grafikkarte.")) }
+    const device = &tab.*.card.device
+    if !tab.*.card.native { return add(into, 0, look.tr(l, "The figures are amdgpu's, read from /sys/class/drm", "Die Zahlen sind die von amdgpu, gelesen aus /sys/class/drm")) }
+    if ringDown(tab) { return add(into, 0, look.tr(l, "Compute ring 0 hung at this boot: left down until the next boot", "Compute-Ring 0 hat sich bei diesem Start aufgehängt: bleibt bis zum nächsten Start aus")) }
+    if device.*.computeRings == 0 {
+        const length = add(into, 0, look.tr(l, "No ring takes programs' work: ", "Kein Ring nimmt Aufträge von Programmen an: "))
+        return add(into, length, whyWords(l, device.*.why))
+    }
+    if state == NO_WORK { return add(into, 0, look.tr(l, "Compute ring 0 takes programs' work; this system does not say how much", "Compute-Ring 0 nimmt Aufträge von Programmen an; wie viele, sagt dieses System nicht")) }
+    var length = add(into, 0, look.tr(l, "Our driver's stage: compute ring 0 for programs", "Stand unseres Treibers: Compute-Ring 0 für Programme"))
+    if device.*.graphicsRings > 0 { length = add(into, length, look.tr(l, ", and a graphics ring", " und ein Grafik-Ring")) }
+    return length
+}
+
+// The contexts there are and those lost ("2 contexts, 1 lost since the
+// start"), with the fan after them where it is known.
+pub fn contextsWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    if shows(tab) != WORK || !tab.*.card.native { return fanWords(tab, l, into) }
+    const work = &tab.*.card.work
+    var length = addNumber(into, 0, @intCast(u64, work.*.contexts))
+    length = add(into, length, if work.*.contexts == 1 { look.tr(l, " context", " Kontext") } else { look.tr(l, " contexts", " Kontexte") })
+    if work.*.lost > 0 {
+        length = add(into, length, ", ")
+        length = addNumber(into, length, @intCast(u64, work.*.lost))
+        length = add(into, length, look.tr(l, " lost since the start", " seit dem Start verloren"))
+    }
+    if work.*.known & gpucard.Known.FAN != 0 {
+        length = add(into, length, ", ")
+        length = addNumber(into, length, @intCast(u64, work.*.fan))
+        length = add(into, length, look.tr(l, " rpm", " U/min"))
+    }
+    return length
+}
+
+// What stands in the table's place where it has no rows.
+pub fn emptyWords(tab: *Tab, l: *Look) -> []const u8 {
+    if !tab.*.card.native { return look.tr(l, "Which processes hold the card is not read on this system.", "Welche Prozesse die Karte halten, wird auf diesem System nicht gelesen.") }
+    return look.tr(l, "No process holds a context on the card.", "Kein Prozess hält einen Kontext auf der Karte.")
+}
+
+// The card's own memory in all, for a card whose work is not known.
+pub fn memoryWords(tab: *Tab, l: *Look, into: [*]u8) -> usize {
+    const length = look.bytesText(into, 0, tab.*.card.device.memory)
+    return add(into, length, look.tr(l, " of its own memory", " eigener Speicher"))
+}
+
+// How many rows the table has.
+pub fn rowCount(tab: *Tab) -> usize { return if shows(tab) == WORK { tab.*.card.processCount } else { 0 } }
+
+// Whether a context of the process in row `position` was lost.
+pub fn rowLost(tab: *Tab, position: usize) -> bool {
+    return tab.*.card.processes[tab.*.order[position]].flags & gpucard.ProcessFlag.LOST != 0
+}
+
+// The share of the card's time of the process in row `position` (per
+// mille).
+pub fn rowShare(tab: *Tab, position: usize) -> u32 { return tab.*.share[tab.*.order[position]] }
+
+pub fn columnName(l: *Look, column: usize) -> []const u8 {
+    return match column {
+        0 => look.tr(l, "Process", "Prozess"),
+        1 => "PID",
+        2 => "GPU",
+        3 => look.tr(l, "Card memory", "Kartenspeicher"),
+        4 => look.tr(l, "System memory", "Systemspeicher"),
+        else => look.tr(l, "Submits/s", "Aufträge/s")
+    }
+}
+
+// What row `position` says in `column`: the process's name (from
+// Pulsar's `count` processes at `names`, by its pid; "pid N" for one not
+// among them), its pid, its share, the memory it holds of the card's and
+// of the system's, its submits a second.
+pub fn cell(tab: *Tab, names: [*]const Process, count: usize, position: usize, column: usize, into: [*]u8) -> usize {
+    const index = tab.*.order[position]
+    const process = &tab.*.card.processes[index]
+    if column == NAME {
+        var at: usize = 0
+        while at < count {
+            if names[at].pid == process.*.process && names[at].nameLength > 0 {
+                const bytes: [*]const u8 = &names[at].name
+                return add(into, 0, bytes[0..names[at].nameLength])
+            }
+            at += 1
+        }
+        return addNumber(into, add(into, 0, "pid "), @intCast(u64, process.*.process))
+    }
+    if column == PID { return addNumber(into, 0, @intCast(u64, process.*.process)) }
+    if column == LOAD { return look.percentText(into, 0, tab.*.share[index]) }
+    if column == CARD { return look.bytesText(into, 0, process.*.card) }
+    if column == SYSTEM { return look.bytesText(into, 0, process.*.system) }
+    return addTenths(into, 0, tab.*.rates[index])
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+// Where the tab's parts are in a window of `width` x `height` pixels.
+pub const Layout = struct {
+    width: i32
+    // The header's height: with the four cards where the card's work is
+    // known, the window's name alone where it is not.
+    header: i32
+    // The cards (load, card memory, system memory, submits), the load's
+    // curve and the two bars.
+    cards: [4]ui.Rect
+    graph: ui.Rect
+    cardBar: ui.Rect
+    systemBar: ui.Rect
+    // The table: its heads' top, its rows' area, each column's left and
+    // width; the footer's top.
+    heads: i32
+    rows: ui.Rect
+    xs: [6]i32
+    widths: [6]i32
+    footer: i32
+}
+
+// The header's height (pixels) for what the tab shows.
+pub fn headerHeight(tab: *Tab, l: *Look) -> i32 {
+    return look.px(l, if shows(tab) == WORK { look.HEADER } else { 52 })
+}
+
+pub fn layout(tab: *Tab, l: *Look, width: i32, height: i32) -> Layout {
+    var place: Layout = undefined
+    place.width = width
+    place.header = headerHeight(tab, l)
+    const top = look.px(l, 44)
+    const tall = look.px(l, look.HEADER) - top - look.px(l, 14)
+    const gap = look.px(l, 12)
+    const wide = (width - look.px(l, look.PAD * 2) - gap * 3) / 4
+    var index: usize = 0
+    while index < 4 {
+        place.cards[index] = ui.rect(look.px(l, look.PAD) + (wide + gap) * @intCast(i32, index), top, wide, tall)
+        index += 1
+    }
+    place.graph = ui.rect(place.cards[0].x + look.px(l, 14), place.cards[0].y + look.px(l, 62), wide - look.px(l, 28), tall - look.px(l, 72))
+    place.cardBar = ui.rect(place.cards[1].x + look.px(l, 14), place.cards[1].y + tall - look.px(l, 22), wide - look.px(l, 28), look.px(l, 8))
+    place.systemBar = ui.rect(place.cards[2].x + look.px(l, 14), place.cards[2].y + tall - look.px(l, 22), wide - look.px(l, 28), look.px(l, 8))
+    place.footer = height - look.px(l, look.FOOTER)
+    place.heads = place.header + look.px(l, 8)
+    place.rows = ui.rect(0, place.header + look.px(l, look.TABLE_TOP), width, place.footer - place.header - look.px(l, look.TABLE_TOP))
+    // The figures' columns, closer together in a narrow window so that
+    // the name keeps room beside them.
+    const narrow = width < look.px(l, NARROW)
+    place.widths[PID] = look.px(l, if narrow { 48 } else { 60 })
+    place.widths[LOAD] = look.px(l, if narrow { 112 } else { 126 })
+    place.widths[CARD] = look.px(l, if narrow { 92 } else { 104 })
+    place.widths[SYSTEM] = look.px(l, if narrow { 98 } else { 108 })
+    place.widths[SUBMITS] = look.px(l, if narrow { 72 } else { 92 })
+    const fixed = place.widths[PID] + place.widths[LOAD] + place.widths[CARD] + place.widths[SYSTEM] + place.widths[SUBMITS]
+    const left = width - look.px(l, look.PAD * 2) - fixed
+    place.widths[NAME] = if left > look.px(l, 112) { left } else { look.px(l, 112) }
+    place.xs[NAME] = look.px(l, look.PAD)
+    index = 1
+    while index < COLUMNS {
+        place.xs[index] = place.xs[index - 1] + place.widths[index - 1]
+        index += 1
+    }
+    return place
+}
+
+// Row `position`'s area for a table scrolled by `scroll` pixels.
+pub fn rowArea(place: *const Layout, l: *Look, position: usize, scroll: i32) -> ui.Rect {
+    return ui.rect(look.px(l, 8), place.*.rows.y + @intCast(i32, position) * look.px(l, look.ROW) - scroll, place.*.width - look.px(l, 16), look.px(l, look.ROW - 2))
+}
+
+// The bar of a row's share, in the row at `row`.
+pub fn rowBar(place: *const Layout, l: *Look, row: ui.Rect) -> ui.Rect {
+    return ui.rect(place.*.xs[LOAD], row.y + (row.height - look.px(l, 6)) / 2, look.px(l, 56), look.px(l, 6))
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+// What is held of all as a bar of the prism in `area`, `filled` pixels
+// of it, on a track that shows on the look's ground.
+fn bar(l: *Look, canvas: *Canvas, area: ui.Rect, filled: i32) -> void {
+    canvas_module.fillRoundedRect(canvas, area.x, area.y, area.width, area.height, area.height / 2, look.track(l, 40))
+    look.prismStripe(canvas, area.x, area.y, filled, area.height, area.width, 255)
+}
+
+// The line under a memory's figure: of how much it is, and for whom
+// (`whole` of `whole_length` bytes) where the card is wide enough for
+// that, else of how much alone.
+fn memoryNote(l: *Look, area: ui.Rect, most: u64, whole: [*]u8, whole_length: usize) -> void {
+    const small = look.smallOf(l)
+    const room = area.width - look.px(l, 28)
+    var length = whole_length
+    if text_module.measure(small, whole[0..length]) > room { length = mostWords(l, most, whole) }
+    controls.label(look.uiOf(l), small, whole[0..length], area.x + look.px(l, 14), area.y + look.px(l, NOTE_TOP), look.themeOf(l).*.dim, room)
+}
+
+// A card's label, its figure and the line under it.
+fn figure(l: *Look, canvas: *Canvas, area: ui.Rect, label: []const u8, value: []const u8, note: []const u8) -> void {
+    const theme = look.themeOf(l)
+    look.card(l, canvas, area)
+    controls.label(look.uiOf(l), look.smallOf(l), label, area.x + look.px(l, 14), area.y + look.px(l, 12), theme.*.dim, area.width - look.px(l, 28))
+    text_module.drawText(canvas, look.bigOf(l), value, area.x + look.px(l, 14), area.y + look.px(l, 28), theme.*.text, area.width - look.px(l, 28))
+    if note.length > 0 { _ = popup.wrapped(look.uiOf(l), look.smallOf(l), note, area.x + look.px(l, 14), area.y + look.px(l, NOTE_TOP), area.width - look.px(l, 28), look.px(l, 14), 2, theme.*.dim) }
+}
+
+fn drawCards(tab: *Tab, l: *Look, canvas: *Canvas, place: *const Layout) -> void {
+    if place.*.cards[0].width <= 0 { return }
+    const theme = look.themeOf(l)
+    var buffer: [192]u8 = undefined
+    const bytes: [*]u8 = &buffer
+    var note: [192]u8 = undefined
+    const note_bytes: [*]u8 = &note
+    // The load, its temperature in the corner, its last minute.
+    const first = place.*.cards[0]
+    var length = loadWords(tab, bytes)
+    figure(l, canvas, first, look.tr(l, "GPU load", "GPU-Last"), bytes[0..length], "")
+    length = temperatureWords(tab, bytes)
+    if length > 0 {
+        const degrees = bytes[0..length]
+        text_module.drawText(canvas, look.smallOf(l), degrees, first.x + first.width - look.px(l, 14) - text_module.measure(look.smallOf(l), degrees), first.y + look.px(l, 12), theme.*.dim, 0)
+    }
+    const history: [*]const u32 = &tab.*.history
+    look.curve(l, canvas, place.*.graph, history, tab.*.historyCount, HISTORY)
+    // The memory of both kinds: what is held of what may be, and a bar.
+    const work = &tab.*.card.work
+    length = cardWords(tab, bytes)
+    var note_length = cardMostWords(tab, l, note_bytes)
+    figure(l, canvas, place.*.cards[1], look.tr(l, "Card memory", "Kartenspeicher"), bytes[0..length], "")
+    memoryNote(l, place.*.cards[1], work.*.cardMost, note_bytes, note_length)
+    bar(l, canvas, place.*.cardBar, look.barFilled(work.*.cardUsed, work.*.cardMost, place.*.cardBar.width))
+    length = systemWords(tab, bytes)
+    note_length = systemMostWords(tab, l, note_bytes)
+    figure(l, canvas, place.*.cards[2], look.tr(l, "System memory", "Systemspeicher"), bytes[0..length], "")
+    memoryNote(l, place.*.cards[2], work.*.systemMost, note_bytes, note_length)
+    bar(l, canvas, place.*.systemBar, look.barFilled(work.*.systemUsed, work.*.systemMost, place.*.systemBar.width))
+    // The submits a second.
+    length = submitsWords(tab, bytes)
+    figure(l, canvas, place.*.cards[3], look.tr(l, "Submits a second", "Aufträge je Sekunde"), bytes[0..length], submitsNote(tab, l))
+}
+
+fn drawTable(tab: *Tab, l: *Look, canvas: *Canvas, place: *const Layout, names: [*]const Process, count: usize) -> void {
+    const theme = look.themeOf(l)
+    const context = look.uiOf(l)
+    const small = look.smallOf(l)
+    const body = look.bodyOf(l)
+    // The heads; the one the rows are sorted by in the accent, with its
+    // mark (the busiest first).
+    const head_height = look.px(l, 26)
+    var column: usize = 0
+    while column < COLUMNS {
+        const name = columnName(l, column)
+        const sorted = column == LOAD
+        controls.label(context, small, name, place.*.xs[column], controls.textTop(small, place.*.heads, head_height), if sorted { theme.*.accent } else { theme.*.dim }, place.*.widths[column] - look.px(l, 8))
+        if sorted {
+            const mark_x = place.*.xs[column] + text_module.measure(small, name) + look.px(l, 6)
+            const mark_y = place.*.heads + head_height / 2
+            var line: i32 = 0
+            while line < look.px(l, 4) {
+                const half = look.px(l, 4) - 1 - line
+                canvas_module.fillRect(canvas, mark_x + look.px(l, 4) - half, mark_y - look.px(l, 2) + line, half * 2 + 1, 1, theme.*.accent)
+                line += 1
+            }
+        }
+        column += 1
+    }
+    const rows = rowCount(tab)
+    if rows == 0 {
+        controls.label(context, body, emptyWords(tab, l), place.*.xs[NAME], place.*.rows.y + look.px(l, 8), theme.*.dim, place.*.width - look.px(l, look.PAD * 2))
+        return
+    }
+    // Scrolled by whole rows; only whole rows are drawn.
+    const row_height = look.px(l, look.ROW)
+    const fitting = place.*.rows.height / row_height
+    const most = (@intCast(i32, rows) - fitting) * row_height
+    if tab.*.scroll > most { tab.*.scroll = most }
+    if tab.*.scroll < 0 { tab.*.scroll = 0 }
+    tab.*.scroll = tab.*.scroll / row_height * row_height
+    var buffer: [192]u8 = undefined
+    const bytes: [*]u8 = &buffer
+    var position: usize = 0
+    while position < rows {
+        const area = rowArea(place, l, position, tab.*.scroll)
+        if area.y < place.*.rows.y || area.y + row_height > ui.bottom(place.*.rows) {
+            position += 1
+            continue
+        }
+        const text_y = controls.textTop(body, area.y, area.height)
+        const lost = rowLost(tab, position)
+        const share = rowShare(tab, position)
+        // The name, with a dot: the prism's colour while the process has
+        // the card at work, the danger's where a context of its was lost.
+        const dot = look.px(l, 8)
+        const dot_color = if lost { theme.*.danger } else if share > 0 { look.prismAt(200, 255) } else { theme.*.disabled }
+        canvas_module.fillRoundedRect(canvas, place.*.xs[NAME], area.y + (area.height - dot) / 2, dot, dot, dot / 2, dot_color)
+        var length = cell(tab, names, count, position, NAME, bytes)
+        var name_width = place.*.widths[NAME] - look.px(l, 24)
+        if lost {
+            // "lost" after the name, on a pill of the danger's colour.
+            const word = look.tr(l, "lost", "verloren")
+            const pill_width = text_module.measure(small, word) + look.px(l, 16)
+            const pill_height = look.px(l, 18)
+            name_width -= pill_width + look.px(l, 8)
+            const shown = text_module.measure(body, bytes[0..length])
+            const pill_x = place.*.xs[NAME] + look.px(l, 16) + (if shown < name_width { shown } else { name_width }) + look.px(l, 8)
+            const pill_y = area.y + (area.height - pill_height) / 2
+            const danger = theme.*.danger
+            canvas_module.fillRoundedRect(canvas, pill_x, pill_y, pill_width, pill_height, pill_height / 2, canvas_module.color(56, (danger >> 16) & 255, (danger >> 8) & 255, danger & 255))
+            controls.label(context, small, word, pill_x + look.px(l, 8), controls.textTop(small, pill_y, pill_height), theme.*.text, 0)
+        }
+        controls.label(context, body, bytes[0..length], place.*.xs[NAME] + look.px(l, 16), text_y, theme.*.text, name_width)
+        length = cell(tab, names, count, position, PID, bytes)
+        controls.label(context, body, bytes[0..length], place.*.xs[PID], text_y, theme.*.dim, place.*.widths[PID])
+        // The share: a bar of the prism and the figure.
+        const share_bar = rowBar(place, l, area)
+        canvas_module.fillRoundedRect(canvas, share_bar.x, share_bar.y, share_bar.width, share_bar.height, share_bar.height / 2, look.track(l, 36))
+        look.prismStripe(canvas, share_bar.x, share_bar.y, @intCast(i32, if share > 1000 { 1000 } else { share }) * share_bar.width / 1000, share_bar.height, share_bar.width, 255)
+        length = cell(tab, names, count, position, LOAD, bytes)
+        controls.label(context, body, bytes[0..length], share_bar.x + share_bar.width + look.px(l, 8), text_y, theme.*.text, place.*.widths[LOAD] - share_bar.width - look.px(l, 8))
+        column = CARD
+        while column < COLUMNS {
+            length = cell(tab, names, count, position, column, bytes)
+            controls.label(context, body, bytes[0..length], place.*.xs[column], text_y, theme.*.text, place.*.widths[column] - look.px(l, 8))
+            column += 1
+        }
+        position += 1
+    }
+}
+
+// The tab below the window's name (which the window draws on the header's
+// glass, `headerHeight` tall): the cards, the table set into the glass
+// and the footer, in a window of `width` x `height` pixels. The processes'
+// names are those of Pulsar's list (`count` at `names`).
+pub fn draw(tab: *Tab, l: *Look, canvas: *Canvas, width: i32, height: i32, names: [*]const Process, count: usize) -> void {
+    const theme = look.themeOf(l)
+    const context = look.uiOf(l)
+    const place = layout(tab, l, width, height)
+    const state = shows(tab)
+    sidebar_module.card(context, ui.rect(0, place.header, width, height - place.header))
+    var buffer: [192]u8 = undefined
+    const bytes: [*]u8 = &buffer
+    const left = look.px(l, look.PAD)
+    const across = width - look.px(l, look.PAD * 2)
+    if state == NO_CARD {
+        // One line, and nothing made up.
+        const length = servingWords(tab, l, bytes)
+        controls.label(context, look.bodyOf(l), bytes[0..length], left, place.header + look.px(l, 22), theme.*.dim, across)
+        return
+    }
+    if state == NO_WORK {
+        // What the card is, its memory, and why no ring takes work.
+        text_module.drawText(canvas, look.titleOf(l), gpucard.nameOf(&tab.*.card.device), left, place.header + look.px(l, 20), theme.*.text, across)
+        var length = memoryWords(tab, l, bytes)
+        controls.label(context, look.bodyOf(l), bytes[0..length], left, place.header + look.px(l, 54), theme.*.text, across)
+        length = servingWords(tab, l, bytes)
+        _ = popup.wrapped(context, look.bodyOf(l), bytes[0..length], left, place.header + look.px(l, 80), across, look.px(l, 20), 3, if ringDown(tab) { theme.*.danger } else { theme.*.dim })
+        return
+    }
+    drawCards(tab, l, canvas, &place)
+    drawTable(tab, l, canvas, &place, names, count)
+    // The footer: what serves the card, and the contexts.
+    const footer = look.px(l, look.FOOTER)
+    canvas_module.fillRect(canvas, left, place.footer, across, l.*.scale, theme.*.divider)
+    const small = look.smallOf(l)
+    const line_y = controls.textTop(small, place.footer, footer)
+    const length = servingWords(tab, l, bytes)
+    var right: [192]u8 = undefined
+    const right_bytes: [*]u8 = &right
+    var right_length = contextsWords(tab, l, right_bytes)
+    var right_width = text_module.measure(small, right_bytes[0..right_length]) + look.px(l, look.PAD)
+    // What serves the card comes first: where the window is too narrow
+    // for both, the contexts' count gives way to it.
+    if text_module.measure(small, bytes[0..length]) > across - right_width {
+        right_length = 0
+        right_width = 0
+    }
+    if right_length > 0 { text_module.drawText(canvas, small, right_bytes[0..right_length], width - right_width, line_y, theme.*.dim, 0) }
+    controls.label(context, small, bytes[0..length], left, line_y, if ringDown(tab) { theme.*.danger } else { theme.*.dim }, across - right_width)
+}

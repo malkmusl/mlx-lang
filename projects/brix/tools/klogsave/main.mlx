@@ -17,6 +17,20 @@
 // video BIOS ROM at boot (/devices/gpurom): the ROM's bytes as they are,
 // to be fetched from the volume and sent when the network is not there
 // (logserve gives the same bytes as /gpu.rom when it is).
+//
+// And the compositor's logs: for each home under /users that has
+// .config/mlx/compositor.log, compositor.NAME.log beside boot.log (NAME
+// the home's directory: compositor.brix.log), its last megabyte at most.
+//
+// "klogsave follow" (the service) does the same and stays: every two
+// seconds it writes boot.log and each compositor log anew where the
+// source has grown, so what the kernel and the compositor said is on the
+// disk when the machine is switched off without a shutdown. A file is
+// written beside its place (NAME.new), synced and then renamed over it:
+// what is on the volume is always a whole earlier state, never a half
+// written one. The first time it writes a compositor log it keeps the one
+// that was there as compositor.NAME.previous.log: the boot before's. It
+// ends at once, as klogsave does, where no volume can be written.
 const std = @import("std")
 const crash = @import("std.crash")
 const brix = std.os.brix
@@ -134,9 +148,169 @@ fn buildPath(into: *[256]u8, name: std.string.String, suffix: []const u8) -> usi
     return at
 }
 
+// A compositor log's last megabyte at most.
+const SESSION_CAPACITY: usize = 1 << 20
+const HOMES: usize = 8
+var sessionBuffer: [SESSION_CAPACITY]u8 = undefined // (per run)
+var sourceBuffer: [256]u8 = undefined // (per run)
+var newBuffer: [256]u8 = undefined // (per run)
+// How long each home's log was when it was last written, and the kernel's.
+var sessionSaved: [HOMES]usize = undefined // (per run)
+var logSaved: usize = 0 // (per run)
+
+fn add(into: *[256]u8, at: usize, text: []const u8) -> usize {
+    var k: usize = 0
+    while k < text.length {
+        into.*[at + k] = text[k]
+        k += 1
+    }
+    return at + text.length
+}
+
+// "/volumes/VOLUME" and the three parts into `into` (NUL-terminated);
+// its length, or 0 when it would not fit.
+fn volumeFile(into: *[256]u8, volume: []const u8, first: []const u8, middle: []const u8, last: []const u8) -> usize {
+    if 9 + volume.length + first.length + middle.length + last.length + 1 > 256 { return 0 }
+    var at = add(into, 0, "/volumes/")
+    at = add(into, at, volume)
+    at = add(into, at, first)
+    at = add(into, at, middle)
+    at = add(into, at, last)
+    into.*[at] = 0
+    return at
+}
+
+// The file at `path` into sessionBuffer, its newest bytes when it is
+// longer than that: how many are there, and in `total` the file's length.
+fn readSession(path: [*]const u8, total: *usize) -> usize {
+    total.* = 0
+    const file = std.fs.open(path, std.fs.READ_ONLY, 0)
+    if !std.fs.isValid(file) { return 0 }
+    var held: usize = 0
+    var more = true
+    while more {
+        if held == SESSION_CAPACITY {
+            const half = SESSION_CAPACITY / 2
+            var k: usize = 0
+            while k < half {
+                sessionBuffer[k] = sessionBuffer[half + k]
+                k += 1
+            }
+            held = half
+        }
+        const into = unsafe { @ptrFromInt([*]u8, @intFromPtr(&sessionBuffer) + held) }
+        const got = std.fs.read(file, into, SESSION_CAPACITY - held)
+        if got <= 0 {
+            more = false
+        } else {
+            held += @intCast(usize, got)
+            total.* += @intCast(usize, got)
+        }
+    }
+    _ = std.fs.close(file)
+    return held
+}
+
+// `bytes` as the file FIRST MIDDLE LAST at the top of `volume`: written
+// beside it, synced, renamed over it. With `keep` the file that was there
+// becomes FIRST MIDDLE ".previous.log" first.
+fn writeWhole(volume: []const u8, first: []const u8, middle: []const u8, last: []const u8, bytes: [*]const u8, length: usize, keep: bool) -> bool {
+    const targetLength = volumeFile(&pathBuffer, volume, first, middle, last)
+    const newLength = volumeFile(&newBuffer, volume, first, middle, ".new")
+    if targetLength == 0 || newLength == 0 { return false }
+    if keep {
+        const previousLength = volumeFile(&previousBuffer, volume, first, middle, ".previous.log")
+        if previousLength != 0 { _ = brix.rename(0, pathBuffer[0..targetLength], 0, previousBuffer[0..previousLength]) }
+    }
+    const fresh: [*]const u8 = &newBuffer
+    const out = std.fs.open(fresh, std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE, 0x1A4)
+    if !std.fs.isValid(out) { return false }
+    const whole = std.fs.writeAllBytes(out, bytes, length)
+    if whole { _ = std.fs.syncFile(out, false) }
+    _ = std.fs.close(out)
+    if !whole { return false }
+    return brix.rename(0, newBuffer[0..newLength], 0, pathBuffer[0..targetLength]) >= 0
+}
+
+// The same on every volume that can be written; whether on one at least.
+fn writeOnVolumes(first: []const u8, middle: []const u8, last: []const u8, bytes: [*]const u8, length: usize, keep: bool, tell: bool) -> bool {
+    const handle = std.fs.open("/volumes\x00".pointer, std.linux.O_DIRECTORY, 0).descriptor
+    if handle < 0 { return false }
+    var listing: [4096]u8 = undefined
+    const listed: [*]u8 = &listing
+    var reader = std.fs.entries(std.fs.File.{ .descriptor = handle }, listed, 4096)
+    var entry: std.fs.Entry = undefined
+    var any = false
+    while std.fs.nextEntry(&reader, &entry) {
+        const name = entry.name
+        if std.fs.isDotName(name) || same(name, "boot") { continue }
+        if writeWhole(name.pointer[0..name.length], first, middle, last, bytes, length, keep) {
+            any = true
+            if tell {
+                _ = std.io.print("klogsave: wrote ")
+                _ = std.io.printString(std.string.fromParts(&pathBuffer, volumeFile(&pathBuffer, name.pointer[0..name.length], first, middle, last)))
+                _ = std.io.print(if keep { " (the one before is .previous.log beside it)\n" } else { "\n" })
+            }
+        }
+    }
+    _ = std.fs.close(std.fs.File.{ .descriptor = handle })
+    return any
+}
+
+// Each home's compositor log that has grown since it was written, onto
+// the volumes. `follow`: the first write keeps the file that was there.
+fn saveSessions(follow: bool) -> void {
+    const handle = std.fs.open("/users\x00".pointer, std.linux.O_DIRECTORY, 0).descriptor
+    if handle < 0 { return }
+    var listing: [4096]u8 = undefined
+    const listed: [*]u8 = &listing
+    var reader = std.fs.entries(std.fs.File.{ .descriptor = handle }, listed, 4096)
+    var entry: std.fs.Entry = undefined
+    var slot: usize = 0
+    while slot < HOMES && std.fs.nextEntry(&reader, &entry) {
+        const name = entry.name
+        if std.fs.isDotName(name) || name.length > 64 { continue }
+        const who = name.pointer[0..name.length]
+        var at = add(&sourceBuffer, 0, "/users/")
+        at = add(&sourceBuffer, at, who)
+        at = add(&sourceBuffer, at, "/.config/mlx/compositor.log")
+        sourceBuffer[at] = 0
+        const source: [*]const u8 = &sourceBuffer
+        var total: usize = 0
+        const held = readSession(source, &total)
+        const mine = slot
+        slot += 1
+        if held == 0 || total == sessionSaved[mine] { continue }
+        const first = sessionSaved[mine] == 0
+        const bytes: [*]const u8 = &sessionBuffer
+        if writeOnVolumes("/compositor.", who, ".log", bytes, held, follow && first, first) { sessionSaved[mine] = total }
+    }
+    _ = std.fs.close(std.fs.File.{ .descriptor = handle })
+}
+
+// Stays: every two seconds, what has grown is written anew.
+fn followLogs() -> void {
+    var none: [1]brix.WaitItem = undefined
+    var going = true
+    while going {
+        _ = brix.wait(none[0..0], brix.clock(brix.Clock.MONOTONIC) + 2000000000)
+        const length = readLog()
+        if length != 0 && length != logSaved {
+            const bytes: [*]const u8 = &logBuffer
+            if writeOnVolumes("/boot", "", ".log", bytes, length, false, false) { logSaved = length }
+        }
+        saveSessions(true)
+    }
+}
+
 pub fn main(arguments: [][*]const u8) -> u8 {
     crash.install()
-    _ = arguments
+    const follow = arguments.length > 1 && same(std.process.fromCString(arguments[1]), "follow")
+    var home: usize = 0
+    while home < HOMES {
+        sessionSaved[home] = 0
+        home += 1
+    }
     const length = readLog()
     if length == 0 {
         _ = std.io.print("klogsave: the kernel log is empty\n")
@@ -198,5 +372,8 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         _ = std.io.print("klogsave: no writable brixfs volume\n")
         return 1
     }
+    logSaved = length
+    saveSessions(follow)
+    if follow { followLogs() }
     return 0
 }

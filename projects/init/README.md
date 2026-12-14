@@ -48,7 +48,15 @@ XDG_DATA_DIRS=/system/share for its launcher's entries; or mlx-console,
 `console.service`, disabled by default) takes the screen; the
 picture stays at least 3 s; `impulsectl message TEXT` puts a line on
 it, and a poweroff or reboot shows the shutdown with the splash in that
-mode, each stopping service named. projects/brix/README.md says more;
+mode, each stopping service named. Once the splash is up and before the
+first service starts, the init asks the kernel for the graphics card's
+engines (`system_graphics`; graphics.mlx): where they wait for the
+system (an RX 580, no digit held while the machine started), the splash
+is let fade in, says "Starting the graphics card", and the machine
+stands still while the kernel brings them up, about ten seconds; on any
+other machine nothing is waited for. One line of the init's log says
+what the kernel answered ("impulse: the graphics card's engines: ..."),
+and the boot goes on whatever it was. projects/brix/README.md says more;
 tools/check_brix_init.sh checks it in QEMU.
 
 ## What happens at boot

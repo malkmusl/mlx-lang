@@ -1,0 +1,1355 @@
+// The direct way end to end on the host: the desktop compositor's frames
+// written into the display's picture by the card itself, over our Vulkan
+// driver over the kernel's own code (tests/support/calls_card.mlx, as
+// tests/523 has it: the kernel's gpu_work on the user's RX 580 as a
+// table, the programs' buffers run by the host card's engine through the
+// address space's tables). The display's picture is a part of the
+// model's card memory, as the kernel's display side says it (5 MiB into
+// the card's memory, as on the user's machine), filled with a pattern
+// that only a write changes; the backend's part (drm.brixos.mlx's
+// present) is played here with the backend's own module for the way
+// (projects/desktop/compositor/direct.mlx) and its own loop for the
+// processor's copy (framebuffer.mlx's copyRows).
+// - the first frames while the opening fade runs go by copy and the card
+//   writes nothing into the picture; the first frame after it is the
+//   picture's first: written whole both ways, copied back on the card,
+//   held against the frame in the system's memory, and the line says
+//   "frames reach the screen on the card itself";
+// - frames in a row the direct way (the pointer moving, a client's own
+//   cursor, a window drawn anew in a part, a window moved off the edge,
+//   nothing changed): after each the picture, as the monitor shows it,
+//   is the processor's composition of the whole output pixel for pixel;
+//   the rows' ends past the output's width and the pages before and
+//   after the picture are as they were; the processor copied nothing
+//   (the backend's frame is not written, nothing is copied out of the
+//   card's memory); the kernel holds what it held after the frame
+//   before; a frame that changed something is one dispatch more than the
+//   same frame by copy. With rows wider than the output (64 pixels in
+//   rows of 128), with rows of the output's width (3840, the user's
+//   pitch), blue first and red first, parts that begin below the first
+//   row and are not a multiple of 16 wide;
+// - the readers of the frame in the system's memory: while something
+//   reads every frame (a capture of the output, a further display) each
+//   frame is copied out as well, the first whole, and the backend's
+//   frame is the processor's composition; what reads once (the picture
+//   left for the next program, a screenshot) has the frame read back
+//   then (direct.bring); leaving the card for the processor (the mode's
+//   question, a display of another size, a frame not composed) draws
+//   everything anew by the processor;
+// - the picture taken away before a mode change (the kernel's
+//   pictureAway): the frame under way is refused, nothing of it run, the
+//   context not lost; composed again by copy; nothing writes where the
+//   picture was from then on; the display's new picture (another place,
+//   another pitch, the other pixel order) asked for, its first frame
+//   checked, frames direct again;
+// - refused: to a process that does not have the display, where the
+//   card shows no picture, where the picture is not on whole pages, at
+//   another size than the picture's, to a second context while the first
+//   has it, by a driver that does not list the extension: frames go by
+//   copy, the line says why, and the screen is right all the same;
+// - the picture's first frame read back with a pixel that is not the
+//   frame's: the picture given back, the processor's copy over all of
+//   it, frames by copy from there, the line says so;
+// - everything closed with the picture held (the device closed: the
+//   context's end; the card left; the process ended with every handle
+//   open): the kernel's state as before the look, nobody has the picture.
+// The kernel lost no context and the card ran every buffer, at every
+// step.
+// Not here: the kernel's own side of the take-away with a submit under
+// way (tests/517: the ring past the work in time, or the context lost and
+// its space emptied), the native calls and the display's node on brixOS
+// (who has the display: check_brix_*.sh boot them on a machine without a
+// card, where nothing asks for the picture), a frame of 3840x1080 the
+// direct way (with the argument "whole" this test writes one into the
+// model's picture, 16 MiB at the user's pitch, and holds it: the present
+// dispatch alone, minutes on the host's engine).
+// Run from the repository root. With an argument, the kernel's log and
+// the counts of every case are printed.
+// Exits 13.
+const std = @import("std")
+const vk = @import("std.vulkan")
+const loader = @import("std.vulkan.loader")
+const gpu = @import("std.gpu")
+const ui = @import("std.ui")
+const tt = @import("std.truetype")
+const wl = @import("std.wayland")
+const driver = @import("../projects/brix/vulkan/driver.mlx")
+const selftest = @import("../projects/brix/vulkan/selftest.mlx")
+const work = @import("../projects/brix/kernel/gpu_work.mlx")
+const record = @import("../projects/brix/kernel/gpu_record.mlx")
+const state = @import("../projects/desktop/compositor/state.mlx")
+const entries = @import("../projects/desktop/compositor/entries.mlx")
+const scene = @import("../projects/desktop/compositor/scene.mlx")
+const settings = @import("../projects/desktop/compositor/settings.mlx")
+const buffers = @import("../projects/desktop/compositor/buffers.mlx")
+const vulkan = @import("../projects/desktop/compositor/vulkan.mlx")
+const modules = @import("../projects/desktop/compositor/modules.mlx")
+const kms = @import("../projects/desktop/compositor/kms.mlx")
+const choice = @import("../projects/desktop/compositor/card_choice.mlx")
+const direct = @import("../projects/desktop/compositor/direct.mlx")
+const framebuffer = @import("../projects/desktop/compositor/framebuffer.mlx")
+const calls = @import("./support/calls_card.mlx")
+const engine = @import("./support/engine_card.mlx")
+const crash = @import("std.crash")
+
+const Compositor = state.Compositor
+const Surface = state.Surface
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const bytes: [*]u8 = &text
+    say(bytes[0..std.text.appendUnsigned(bytes, 0, 24, value)])
+}
+
+var show = false
+var failed: u8 = 0
+
+fn expect(holds: bool, what: []const u8) -> void {
+    if holds { return }
+    say("not as expected: ")
+    say(what)
+    say("\n")
+    if failed == 0 { failed = 1 }
+}
+
+fn shown() -> void {
+    if show {
+        say(engine.log[0..engine.logged])
+        say("--\n")
+    }
+}
+
+const MIB: usize = 1024 * 1024
+// The system's memory for programs: all the model has (at a boot a
+// quarter of the machine's, 4 GiB at the most: gpu.mlx's workSystem), of
+// which a process may hold half.
+const SYSTEM_MOST: usize = calls.FRAMES * 4096
+
+// An argument list whose environment names no manifest of the host's.
+var block: [3][*]const u8 = undefined
+
+fn noManifests() -> [][*]const u8 {
+    block[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+    block[1] = "VK_DRIVER_FILES=/nonexistent/none.json".pointer
+    block[2] = unsafe { @ptrFromInt([*]const u8, 0) }
+    return block[0..0]
+}
+
+// An environment with nothing in it (the compositor reads no file of the
+// host's settings, writes none).
+var noEnvironment: [1][*]const u8 = undefined
+
+// ---- The kernel's counts.
+
+const Counts = struct {
+    handles: usize
+    living: usize
+    objects: usize
+    mapped: usize
+    fences: usize
+    frames: usize
+    cardFree: usize
+    system: usize
+}
+
+fn counts() -> Counts {
+    return Counts.{ .handles = calls.handles(), .living = work.living(&calls.w), .objects = work.objects(&calls.w), .mapped = work.mapped(&calls.w), .fences = work.fenceCount(&calls.w), .frames = calls.framesHeld(), .cardFree = work.cardFree(&calls.w), .system = work.holding(&calls.w, calls.PROCESS).system }
+}
+
+fn same(a: Counts, b: Counts) -> bool {
+    return a.handles == b.handles && a.living == b.living && a.objects == b.objects && a.mapped == b.mapped && a.fences == b.fences && a.frames == b.frames && a.cardFree == b.cardFree && a.system == b.system
+}
+
+fn sayCounts(what: []const u8, c: Counts) -> void {
+    if !show { return }
+    say(what)
+    say(": handles ")
+    sayNumber(c.handles)
+    say(", contexts ")
+    sayNumber(c.living)
+    say(", memory objects ")
+    sayNumber(c.objects)
+    say(", mappings ")
+    sayNumber(c.mapped)
+    say(", fences ")
+    sayNumber(c.fences)
+    say(", frames ")
+    sayNumber(c.frames)
+    say(", card memory free ")
+    sayNumber(c.cardFree / MIB)
+    say(" MiB, system memory ")
+    sayNumber(c.system / 1024)
+    say(" KiB; submits ")
+    sayNumber(calls.w.submitted)
+    say(", buffers run ")
+    sayNumber(calls.buffers)
+    say(", dispatches ")
+    sayNumber(calls.dispatched)
+    say("\n")
+}
+
+// The card ran every buffer the kernel gave it, the kernel refused no
+// stream and lost no context.
+fn clean(what: []const u8) -> void {
+    expect(calls.failed == 0 && calls.faulted == 0 && calls.w.refusedStreams == 0 && calls.w.lostCount == 0 && calls.w.submitted == calls.buffers && !work.ringDown(&calls.w), what)
+    if show && (calls.failed != 0 || calls.w.refusedStreams != 0) {
+        say("  the card failed ")
+        sayNumber(calls.failed)
+        say(" buffers; the kernel refused ")
+        sayNumber(calls.w.refusedStreams)
+        say(" streams: ")
+        say(calls.w.refusedWhy)
+        say("\n")
+    }
+}
+
+// ---- The look (card.brixos.mlx's look(), on the kernel's calls here).
+
+var name: [256]u8 = undefined
+var nameLength: usize = 0
+
+fn equal(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// Whether a device opened (it is closed again: the renderer opens its
+// own), as look() finds out.
+fn look(allocator: std.allocator.Allocator) -> bool {
+    _ = driver.offer(calls.interface())
+    var manifests: loader.Manifests = undefined
+    if loader.findDrivers(&manifests, noManifests(), allocator) == 0 {
+        expect(false, "the loader finds our driver")
+        return false
+    }
+    var options = gpu.defaultOptions("kepler".pointer)
+    options.wantSharing = true
+    var index: usize = 0
+    while index < manifests.count {
+        var opened: loader.Driver = undefined
+        const manifest = loader.manifestAt(&manifests, index)
+        index += 1
+        if loader.openDriver(&opened, manifest, allocator) != loader.Status.ok { continue }
+        var context: gpu.Context = undefined
+        const status = gpu.open(&context, opened, &options, allocator)
+        expect(manifest.*.builtIn != 0, "the driver the loader lists first is ours (built in)")
+        expect(status == gpu.Status.ok, "std.gpu opens on brix-radeon: Status.ok")
+        if status == gpu.Status.ok {
+            const given = gpu.deviceName(&context)
+            nameLength = 0
+            while nameLength < 256 && given[nameLength] != 0 {
+                name[nameLength] = given[nameLength]
+                nameLength += 1
+            }
+            // What the renderer goes by: nothing shared with this device
+            // (no dma-buf, no host memory imported), a card.
+            expect(!context.dmaBufImport && !context.dmaBufExport && !context.hostMemory, "a compute-only device shares no memory: no dma-buf, no imported host memory")
+            expect(context.deviceType != vk.PhysicalDeviceType.cpu, "not a CPU device")
+            gpu.close(&context)
+            loader.closeDriver(&opened)
+            return true
+        }
+        if show {
+            say("  std.gpu: ")
+            say(gpu.statusMessage(status))
+            say("; the driver: ")
+            say(driver.refusalText(driver.refusal()))
+            say("\n")
+        }
+        loader.closeDriver(&opened)
+        return false
+    }
+    expect(false, "a driver opens")
+    return false
+}
+
+// ---- The compositor's record and the backend's frame.
+
+var compositor: Compositor = undefined
+var output: kms.Output = undefined
+var frame: [*]u8 = undefined
+var mine: [*]u8 = undefined
+var frameBytes: usize = 0
+
+fn zero(memory: [*]u8, size: usize) -> void { std.mem.set(memory, 0, size) }
+
+// A compositor as main.mlx has it when card.look runs on brixOS: the
+// record empty, the settings' defaults (no file: the background made of
+// the colours), the built-in renderer's entries, the title font, the
+// backend's frame (drm.brixos.mlx's start: width * height * 4 of the
+// system's memory), the pointer in the middle of the output.
+fn setUp(width: usize, height: usize, allocator: std.allocator.Allocator) -> void {
+    zero(unsafe { @ptrCast([*]u8, &compositor) }, @sizeOf(Compositor))
+    zero(unsafe { @ptrCast([*]u8, &output) }, @sizeOf(kms.Output))
+    compositor.allocator = allocator
+    noEnvironment[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+    compositor.environment = &noEnvironment
+    compositor.width = width
+    compositor.height = height
+    compositor.stack = state.newList(allocator)
+    compositor.surfaces = state.newList(allocator)
+    compositor.blurred = state.newList(allocator)
+    compositor.noFpsOption = true
+    modules.useBuiltins(&compositor)
+    settings.init(&compositor)
+    // The titles' font (main.mlx's loadFont).
+    unsafe {
+        compositor.font = @ptrCast(*tt.Font, state.allocate(&compositor, @sizeOf(tt.Font)))
+        compositor.atlas = @ptrCast(*tt.Atlas, state.allocate(&compositor, @sizeOf(tt.Atlas)))
+        compositor.run = @ptrCast(*tt.Run, state.allocate(&compositor, @sizeOf(tt.Run)))
+    }
+    compositor.hasText = tt.loadFile(compositor.font, "tests/support/fonts/DejaVuSans-subset.ttf".pointer, allocator) == tt.Status.ok && tt.initAtlas(compositor.atlas, compositor.font, scene.TITLE_TEXT_SIZE, 512, 256, allocator) && tt.initRun(compositor.run, 64, allocator)
+    expect(compositor.hasText, "the titles' font (tests/support/fonts)")
+    frameBytes = width * height * 4
+    frame = state.allocate(&compositor, frameBytes)
+    mine = state.allocate(&compositor, frameBytes)
+    zero(frame, frameBytes)
+    compositor.lastFrame = frame
+    compositor.lastFrameStride = width * 4
+    compositor.pointerX = @intCast(i32, width / 2)
+    compositor.pointerY = @intCast(i32, height / 2)
+    compositor.pointerInside = true
+    scene.damageAll(&compositor)
+    output.width = width
+    output.height = height
+}
+
+// The whole output composed on the processor beside the backend's frame:
+// how they differ.
+fn held() -> choice.Check {
+    entries.composeCpu(&compositor, mine, scene.outputRect(&compositor))
+    const theirs: [*]const u32 = unsafe { @ptrCast([*]const u32, frame) }
+    const ours: [*]const u32 = unsafe { @ptrCast([*]const u32, mine) }
+    return choice.compare(theirs, ours, compositor.width * compositor.height)
+}
+
+fn sayCheck(what: []const u8, check: choice.Check) -> void {
+    if check.differ == 0 { return }
+    say("  ")
+    say(what)
+    say(": ")
+    sayNumber(check.differ)
+    say(" pixels differ, the first at ")
+    sayNumber(check.first % compositor.width)
+    say(",")
+    sayNumber(check.first / compositor.width)
+    const theirs: [*]const u32 = unsafe { @ptrCast([*]const u32, frame) }
+    const ours: [*]const u32 = unsafe { @ptrCast([*]const u32, mine) }
+    var text: [24]u8 = undefined
+    const bytes: [*]u8 = &text
+    say(" (the card's 0x")
+    say(bytes[0..std.text.appendHex(bytes, 0, 24, @intCast(usize, theirs[check.first]))])
+    say(", the processor's 0x")
+    say(bytes[0..std.text.appendHex(bytes, 0, 24, @intCast(usize, ours[check.first]))])
+    say(")\n")
+}
+
+// onTheCard's start: the output's two slots both the backend's frame, the
+// renderer opened on it, the first frame composed on the card whole, read
+// back and held against the processor's. Whether the card composes.
+fn onTheCard() -> bool {
+    const width = compositor.width
+    const height = compositor.height
+    var slot: usize = 0
+    while slot < 2 {
+        output.addresses[slot] = @intFromPtr(frame)
+        output.pitches[slot] = width * 4
+        output.sizes[slot] = width * height * 4
+        slot += 1
+    }
+    if !entries.openRenderer(&compositor, noManifests(), &output) {
+        say("  the renderer does not start: ")
+        say(vulkan.whyNot())
+        say("\n")
+        expect(false, "entries.openRenderer starts the Vulkan renderer on the device")
+        return false
+    }
+    scene.damageAll(&compositor)
+    var changed: ui.Rect = undefined
+    _ = scene.takeDamage(&compositor, 0, &changed)
+    compositor.copyRegion = scene.outputRect(&compositor)
+    const dispatched = calls.dispatched
+    const composed = entries.compose(&compositor, 0)
+    expect(composed, "the first frame is composed on the card (entries.compose)")
+    if !composed { return false }
+    expect(calls.dispatched == dispatched + 2, "the first frame is two dispatches on the card: the background and the cursor")
+    const check = held()
+    sayCheck("the first frame", check)
+    expect(check.differ == 0, "the first frame (the background and the cursor) is the processor's, pixel for pixel")
+    scene.damageAll(&compositor)
+    return check.differ == 0
+}
+
+fn rendererOf() -> *vulkan.Renderer { return unsafe { @ptrFromInt(*vulkan.Renderer, compositor.renderer) } }
+
+// ---- Clients' surfaces.
+
+// A client: its surface, its buffer (a pool of the system's memory, as a
+// wl_shm pool's is in the compositor) and what it draws.
+const Client = struct {
+    surface: *Surface
+    buffer: *state.Buffer
+    pixels: [*]u32
+    width: usize
+    height: usize
+    xrgb: bool
+    salt: u32
+}
+
+const CLIENTS: usize = 5
+var clients: [CLIENTS]Client = undefined
+var clientCount: usize = 0
+
+// What a client draws at (x, y): every pixel its own colour. An XRGB
+// buffer's fourth byte is not alpha (0x5a here: neither renderer may read
+// it); an ARGB one is premultiplied, its alpha between 64 and 223, with
+// pixels of none and of all of it among them.
+fn pixelOf(x: usize, y: usize, salt: u32, xrgb: bool) -> u32 {
+    const red = @intCast(u32, (x * 5 + y * 3 + @intCast(usize, salt)) & 255)
+    const green = @intCast(u32, (x * 2 + y * 7 + @intCast(usize, salt) * 3) & 255)
+    const blue = @intCast(u32, (x + y * 11 + @intCast(usize, salt) * 5) & 255)
+    if xrgb { return 0x5a000000 | (red << 16) | (green << 8) | blue }
+    var alpha = 64 + @intCast(u32, (x * 3 + y * 5 + @intCast(usize, salt)) % 160)
+    if (x + y * 2) % 9 == 0 { alpha = 255 }
+    if (x + y * 2) % 9 == 1 { alpha = 0 }
+    return (alpha << 24) | ((red * alpha / 255) << 16) | ((green * alpha / 255) << 8) | (blue * alpha / 255)
+}
+
+// The client draws `area` of its buffer anew.
+fn draw(client: *Client, area: ui.Rect) -> void {
+    client.*.salt += 37
+    var row = area.y
+    while row < ui.bottom(area) {
+        var column = area.x
+        while column < ui.right(area) {
+            client.*.pixels[@intCast(usize, row) * client.*.width + @intCast(usize, column)] = pixelOf(@intCast(usize, column), @intCast(usize, row), client.*.salt, client.*.xrgb)
+            column += 1
+        }
+        row += 1
+    }
+}
+
+// A commit of the client's buffer with `damage` named (empty: none
+// named), as the compositor takes it with the Vulkan renderer: the buffer
+// shown in place (buffers.mlx's holdBuffer, its lines: no Wayland client
+// here to release a buffer to), the surface damaged before and after
+// (windows.mlx's applyCommit). And the processor's copy of the same pixels
+// (buffers.mlx's takePixels, what its copyBuffer does on a commit without
+// the renderer), for entries.composeCpu to read: on brixOS the
+// compositor's surfaces have the one or the other, here both.
+fn commit(client: *Client, damage: ui.Rect) -> void {
+    const surface = client.*.surface
+    const buffer = client.*.buffer
+    if surface.*.hasContent { scene.damageContent(&compositor, surface) }
+    surface.*.current = @intFromPtr(buffer)
+    compositor.commits += 1
+    surface.*.contentSerial = compositor.commits
+    surface.*.bufferWidth = buffer.*.width
+    surface.*.bufferHeight = buffer.*.height
+    const changed = if ui.isEmpty(damage) { ui.rect(0, 0, buffer.*.width, buffer.*.height) } else { damage }
+    surface.*.uploadDamage = scene.unionRect(surface.*.uploadDamage, changed)
+    surface.*.pixelWidth = client.*.width
+    surface.*.pixelHeight = client.*.height
+    surface.*.hasContent = true
+    surface.*.opaque = client.*.xrgb
+    var part: ui.Rect = undefined
+    _ = buffers.takePixels(surface, @intFromPtr(client.*.pixels), client.*.width, client.*.height, client.*.width * 4, client.*.xrgb, damage, &part)
+    scene.damageContent(&compositor, surface)
+}
+
+fn makeClient(role: u8, x: i32, y: i32, width: usize, height: usize, xrgb: bool, salt: u32) -> *Client {
+    const client = &clients[clientCount]
+    clientCount += 1
+    const memory = state.allocate(&compositor, @sizeOf(Surface))
+    zero(memory, @sizeOf(Surface))
+    const surface: *Surface = unsafe { @ptrCast(*Surface, memory) }
+    buffers.initSurface(surface)
+    surface.*.compositor = &compositor
+    surface.*.role = role
+    surface.*.x = x
+    surface.*.y = y
+    surface.*.children = state.newList(compositor.allocator)
+    const pool_memory = state.allocate(&compositor, @sizeOf(state.Pool))
+    zero(pool_memory, @sizeOf(state.Pool))
+    const pool: *state.Pool = unsafe { @ptrCast(*state.Pool, pool_memory) }
+    const pixels = state.allocate(&compositor, width * height * 4)
+    pool.*.compositor = &compositor
+    pool.*.memory.address = @intFromPtr(pixels)
+    pool.*.memory.size = width * height * 4
+    pool.*.references = 1
+    const buffer_memory = state.allocate(&compositor, @sizeOf(state.Buffer))
+    zero(buffer_memory, @sizeOf(state.Buffer))
+    const buffer: *state.Buffer = unsafe { @ptrCast(*state.Buffer, buffer_memory) }
+    buffer.*.compositor = &compositor
+    buffer.*.pool = pool
+    buffer.*.offset = 0
+    buffer.*.width = @intCast(i32, width)
+    buffer.*.height = @intCast(i32, height)
+    buffer.*.stride = @intCast(i32, width * 4)
+    buffer.*.format = if xrgb { @intFromEnum(wl.wl_shm.Format.xrgb8888) } else { @intFromEnum(wl.wl_shm.Format.argb8888) }
+    client.*.surface = surface
+    client.*.buffer = buffer
+    client.*.pixels = unsafe { @ptrCast([*]u32, pixels) }
+    client.*.width = width
+    client.*.height = height
+    client.*.xrgb = xrgb
+    client.*.salt = salt
+    draw(client, ui.rect(0, 0, @intCast(i32, width), @intCast(i32, height)))
+    commit(client, ui.rect(0, 0, 0, 0))
+    compositor.surfaces = state.listAppend(compositor.surfaces, @intFromPtr(surface))
+    return client
+}
+
+// On the output: in the stack (in its band), drawn from the next frame on.
+fn map(client: *Client) -> void {
+    const surface = client.*.surface
+    surface.*.mapped = true
+    compositor.stack = state.listAppend(compositor.stack, @intFromPtr(surface))
+    scene.restack(&compositor)
+    scene.damageSurface(&compositor, surface)
+}
+
+fn setTitle(client: *Client, title: []const u8) -> void {
+    var index: usize = 0
+    while index < title.length && index < 64 {
+        client.*.surface.*.title[index] = title[index]
+        index += 1
+    }
+    client.*.surface.*.titleLength = index
+}
+
+fn movePointer(x: i32, y: i32) -> void {
+    scene.damageCursor(&compositor)
+    compositor.pointerX = x
+    compositor.pointerY = y
+    scene.damageCursor(&compositor)
+}
+
+fn moveWindow(client: *Client, x: i32, y: i32) -> void {
+    scene.damageSurface(&compositor, client.*.surface)
+    client.*.surface.*.x = x
+    client.*.surface.*.y = y
+    scene.damageSurface(&compositor, client.*.surface)
+}
+
+fn focus(client: *Client) -> void {
+    const before = compositor.keyboardFocus
+    compositor.keyboardFocus = @intFromPtr(client.*.surface)
+    if before != 0 { scene.damageSurface(&compositor, state.surfaceAt(before)) }
+    scene.raise(&compositor, @intFromPtr(client.*.surface))
+}
+
+// What the kernel holds for the process must not grow from frame to frame.
+fn steady(what: []const u8, at_rest: Counts) -> void {
+    const now = counts()
+    if same(now, at_rest) { return }
+    sayCounts(what, now)
+    say("  ")
+    say(what)
+    say(": the kernel holds more or less than after the frame before\n")
+    expect(false, "frames in a row leave the kernel's counts as they are")
+}
+
+// Where a desktop's surfaces are on an output: sized with a small output;
+// on a wide one small and at its far end and across its middle (the cost
+// on the host's engine is the pixels drawn, the columns are the point).
+const Places = struct {
+    panel: ui.Rect
+    first: ui.Rect
+    second: ui.Rect
+    popup: ui.Rect
+}
+
+fn placesOn(width: usize, height: usize) -> Places {
+    const wide = @intCast(i32, width)
+    const high = @intCast(i32, height)
+    if width < 1024 {
+        return Places.{ .panel = ui.rect(0, 0, wide, 7), .first = ui.rect(wide / 12, high / 2 + 2, wide * 7 / 16, high * 3 / 8), .second = ui.rect(wide / 3, high / 2 + 8, wide * 3 / 8, high * 5 / 12), .popup = ui.rect(wide / 12 + 6, high / 2 + 6, wide / 6 + 4, high / 6 + 2) }
+    }
+    return Places.{ .panel = ui.rect(wide / 2 - 40, 0, 96, 7), .first = ui.rect(wide - 190, high - 12, 150, 14), .second = ui.rect(wide - 96, high - 9, 120, 10), .popup = ui.rect(wide - 180, high - 8, 34, 6) }
+}
+
+// ---- The display's picture in the model.
+
+// Where the display's picture lies in the card's memory (5 MiB in, as on
+// the user's machine; after a mode change a MiB further), its rows'
+// bytes and whether red comes first. Every word of it, and so the rows'
+// ends past the output's width, and of a page before and a page after it
+// is PATTERN until something writes it.
+const PICTURE_AT: usize = 0x500000
+const PATTERN: u32 = 0xA5C33C5A
+var pictureAt: usize = 0
+var pitch: usize = 0
+var swap = false
+
+fn wordsAt(offset: usize) -> [*]u32 { return unsafe { @ptrFromInt([*]u32, engine.vram + offset) } }
+
+fn pattern(offset: usize, bytes: usize) -> void {
+    const words = wordsAt(offset)
+    var k: usize = 0
+    while k < bytes / 4 {
+        words[k] = PATTERN
+        k += 1
+    }
+}
+
+// How many words of `bytes` at `offset` are no longer PATTERN.
+fn written(offset: usize, bytes: usize) -> usize {
+    const words = wordsAt(offset)
+    var changed: usize = 0
+    var k: usize = 0
+    while k < bytes / 4 {
+        if words[k] != PATTERN { changed += 1 }
+        k += 1
+    }
+    return changed
+}
+
+// The display shows a picture at `at` with rows of `rowBytes`: what the
+// kernel's display side says of it at a gpu_memory call, and this
+// process the one that has the display.
+fn showPicture(at: usize, rowBytes: usize, redFirst: bool) -> void {
+    pictureAt = at
+    pitch = rowBytes
+    swap = redFirst
+    calls.pictureOffset = at
+    calls.pictureBytes = rowBytes * compositor.height
+    calls.drawer = calls.PROCESS
+    pattern(at - 4096, rowBytes * compositor.height + 8192)
+}
+
+// The picture as the monitor shows it (rows `pitch` bytes apart, red and
+// blue changed back when red comes first) against the processor's
+// composition of the whole output, pixel for pixel; and the words around
+// the pixels (the rows' ends, the page before and the page after) as
+// they were.
+fn onScreen(what: []const u8) -> bool {
+    entries.composeCpu(&compositor, mine, scene.outputRect(&compositor))
+    const ours: [*]const u32 = unsafe { @ptrCast([*]const u32, mine) }
+    const theirs = wordsAt(pictureAt)
+    const row = pitch / 4
+    var differ: usize = 0
+    var first: usize = 0
+    var around: usize = 0
+    var y: usize = 0
+    while y < compositor.height {
+        var x: usize = 0
+        while x < row {
+            var pixel = theirs[y * row + x]
+            if x < compositor.width {
+                if swap { pixel = (pixel & 0xFF00FF00) | ((pixel & 0xFF) << 16) | ((pixel >> 16) & 0xFF) }
+                if pixel != ours[y * compositor.width + x] {
+                    if differ == 0 { first = y * compositor.width + x }
+                    differ += 1
+                }
+            } else if pixel != PATTERN {
+                around += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    around += written(pictureAt - 4096, 4096) + written(pictureAt + pitch * compositor.height, 4096)
+    if differ != 0 || around != 0 {
+        say("  ")
+        say(what)
+        say(": on the screen ")
+        sayNumber(differ)
+        say(" pixels are not the processor's, the first at ")
+        sayNumber(first % compositor.width)
+        say(",")
+        sayNumber(first / compositor.width)
+        say("; ")
+        sayNumber(around)
+        say(" words around the picture's pixels written\n")
+    }
+    expect(differ == 0, "the picture, as the monitor shows it, is the processor's frame pixel for pixel")
+    expect(around == 0, "nothing beside the picture's pixels is written (the rows' ends, the pages around it)")
+    return differ == 0 && around == 0
+}
+
+// ---- The backend's part (drm.brixos.mlx's present, on the card).
+
+var way: direct.Way = undefined
+// Frames go to the screen as they are (no opening fade runs); something
+// reads every frame in the system's memory; the processor's copies reach
+// the picture (not between the kernel's take-away and the display's new
+// picture being mapped).
+var ready = true
+var reader = false
+var mapped = true
+// The picture's first frame, as the card copied it back, gets a pixel
+// that is not the frame's before it is held against the frame; or the
+// display's memory, as the processor reads it, a row that is not the
+// frame's (the card's copy of the picture is right all the same).
+var spoil = false
+var elsewhere = false
+// Of the last frame: what changed, what the processor copied into the
+// picture, the card's dispatches. The frames the kernel refused for a
+// picture taken away, the frames that reached the screen on the card,
+// and those of them whose part began below the first row and was not a
+// multiple of 16 wide.
+var lastRegion: ui.Rect = undefined
+var lastCopied: ui.Rect = undefined
+var lastDispatches: usize = 0
+var refusedFrames: usize = 0
+var directFrames: usize = 0
+var oddParts: usize = 0
+// The line that said the way last.
+var wayLine: [320]u8 = undefined
+var wayLineLength: usize = 0
+// The backend's frame as it was when it was whole last.
+var kept: [*]u8 = undefined
+var frames: usize = 0
+
+const DIRECT_LINE = "renderer: frames reach the screen on the card itself ("
+const COPY_LINE = "renderer: frames reach the screen by copy through a readback buffer: "
+
+fn startsWith(text: []const u8, start: []const u8) -> bool {
+    return text.length >= start.length && equal(text[0..start.length], start)
+}
+
+fn contains(text: []const u8, part: []const u8) -> bool {
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if equal(text[at..at + part.length], part) { return true }
+        at += 1
+    }
+    return false
+}
+
+fn lineSaid() -> []const u8 { return wayLine[0..wayLineLength] }
+
+fn pixelsOf(part: ui.Rect) -> usize { return if ui.isEmpty(part) { 0 } else { @intCast(usize, part.width) * @intCast(usize, part.height) } }
+
+fn sameBytes(a: [*]const u8, b: [*]const u8, count: usize) -> bool {
+    var k: usize = 0
+    while k < count {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// A frame as drm.brixos.mlx's present() runs it on the card: what
+// changed taken, the way asked (direct.before), entries.compose into slot
+// 0, a frame refused for a picture taken away composed again, and what
+// is left for the processor (direct.after) copied into the picture by
+// the backend's own loop.
+fn present(what: []const u8) -> bool {
+    var changed: ui.Rect = undefined
+    var region = scene.takeDamage(&compositor, 0, &changed)
+    compositor.copyRegion = direct.before(&way, &compositor, region, ready, reader, pitch, swap)
+    const dispatched = calls.dispatched
+    var done = entries.compose(&compositor, 0)
+    if !done && direct.lost(&way, &compositor) {
+        refusedFrames += 1
+        scene.damageAll(&compositor)
+        region = scene.takeDamage(&compositor, 0, &changed)
+        compositor.copyRegion = direct.before(&way, &compositor, region, ready, reader, pitch, swap)
+        done = entries.compose(&compositor, 0)
+    }
+    if !done {
+        say("  ")
+        say(what)
+        say(": the card composed no frame\n")
+        expect(false, "a frame is composed on the card")
+        return false
+    }
+    if spoil && vulkan.isChecking(&compositor) {
+        const back: [*]u32 = unsafe { @ptrFromInt([*]u32, vulkan.pictureBack(&compositor)) }
+        back[(compositor.height - 1) * @intCast(usize, rendererOf().*.stride) + compositor.width - 1] ^= 0x00010000
+    }
+    if elsewhere && vulkan.isChecking(&compositor) {
+        // (What the monitor is shown from is not what the card wrote: as
+        // if the card's addresses of the picture led elsewhere.)
+        const row = (compositor.height / 2) * (pitch / 4)
+        wordsAt(pictureAt)[row + compositor.width / 2] ^= 0x00000100
+        wordsAt(pictureAt)[row + compositor.width / 2 + 1] ^= 0x00000100
+        wordsAt(pictureAt)[row + compositor.width / 2 - 1] ^= 0x00000100
+        var column: usize = 0
+        while column < compositor.width {
+            wordsAt(pictureAt)[row + column] ^= 0x00000100
+            column += 1
+        }
+    }
+    const copied = direct.after(&way, &compositor, region, @intFromPtr(frame), engine.vram + pictureAt)
+    if ready && mapped { framebuffer.copyRows(engine.vram + pictureAt, pitch, @intFromPtr(frame), compositor.width * 4, copied, swap) }
+    lastRegion = region
+    lastCopied = copied
+    lastDispatches = calls.dispatched - dispatched
+    frames += 1
+    if direct.onCard(&way) {
+        directFrames += 1
+        if !ui.isEmpty(region) && region.y > 0 && region.width % 16 != 0 { oddParts += 1 }
+    }
+    const text = direct.told(&way)
+    if text.length != 0 {
+        wayLineLength = 0
+        while wayLineLength < text.length && wayLineLength < 320 {
+            wayLine[wayLineLength] = text[wayLineLength]
+            wayLineLength += 1
+        }
+        if show {
+            say("  ")
+            say(text)
+        }
+    }
+    if show {
+        say("  ")
+        say(what)
+        say(": changed ")
+        sayNumber(@intCast(usize, region.width))
+        say("x")
+        sayNumber(@intCast(usize, region.height))
+        say(" at ")
+        sayNumber(@intCast(usize, region.x))
+        say(",")
+        sayNumber(@intCast(usize, region.y))
+        say("; the card wrote ")
+        sayNumber(vulkan.wroteBytes(&compositor))
+        say(" bytes into the picture and copied ")
+        sayNumber(vulkan.copiedBytes(&compositor))
+        say(" out, the processor copied ")
+        sayNumber(vulkan.copiedBytes(&compositor) + pixelsOf(copied) * 4)
+        say("; ")
+        sayNumber(lastDispatches)
+        say(" dispatches\n")
+    }
+    return true
+}
+
+// After a frame that went the direct way with nothing reading it: on the
+// card, nothing copied out of the card's memory or by the processor, the
+// backend's frame as it was, and the screen right.
+fn directAlone(what: []const u8) -> void {
+    expect(vulkan.isDirect(&compositor) && direct.onCard(&way), "the frame reaches the screen on the card itself")
+    expect(ui.isEmpty(lastCopied) && vulkan.copiedBytes(&compositor) == 0, "the direct way alone: nothing copied out of the card's memory, nothing by the processor")
+    expect(vulkan.wroteBytes(&compositor) == pixelsOf(lastRegion) * 4, "the card writes what the frame changed into the picture, no more")
+    expect(sameBytes(frame, kept, frameBytes), "the backend's frame is not written by a frame that goes the direct way alone")
+    _ = onScreen(what)
+}
+
+// After a frame that went by copy, with the reason the line gave: read
+// back whole into the backend's frame, copied by the processor, and the
+// screen right.
+fn byCopy(what: []const u8) -> void {
+    expect(!vulkan.isDirect(&compositor) && !direct.onCard(&way), "the frame goes by copy")
+    expect(pixelsOf(lastCopied) == pixelsOf(lastRegion), "by copy the processor copies what the frame changed")
+    const check = held()
+    sayCheck(what, check)
+    expect(check.differ == 0, "by copy the backend's frame is the processor's composition")
+    _ = onScreen(what)
+}
+
+fn refused(what: []const u8, reason: []const u8) -> void {
+    if !startsWith(lineSaid(), COPY_LINE) || !contains(lineSaid(), reason) {
+        say("  ")
+        say(what)
+        say(": the line is: ")
+        say(lineSaid())
+    }
+    expect(startsWith(lineSaid(), COPY_LINE) && contains(lineSaid(), reason), "the line says frames go by copy, and why")
+    expect(work.pictureHolder(&calls.w) == work.NONE, "nobody has the picture")
+    byCopy(what)
+}
+
+fn granted(what: []const u8) -> void {
+    if !startsWith(lineSaid(), DIRECT_LINE) {
+        say("  ")
+        say(what)
+        say(": the line is: ")
+        say(lineSaid())
+    }
+    expect(startsWith(lineSaid(), DIRECT_LINE), "the line says frames reach the screen on the card itself")
+    expect(vulkan.isDirect(&compositor) && direct.onCard(&way) && ui.isEmpty(lastCopied), "the picture's first frame held: frames go the direct way, the processor copies nothing of it")
+    expect(vulkan.wroteBytes(&compositor) == frameBytes && vulkan.copiedBytes(&compositor) == frameBytes, "the picture's first frame is written whole and copied out whole")
+    expect(work.pictureHolder(&calls.w) == calls.PROCESS, "the process that has the display has the picture")
+    const check = held()
+    sayCheck(what, check)
+    expect(check.differ == 0, "the backend's frame has the picture's first frame, the processor's composition")
+    _ = onScreen(what)
+    std.mem.copy(kept, frame, frameBytes)
+}
+
+// The compositor's start as tests/523 has it, the picture shown, the
+// backend's way begun.
+fn start(width: usize, height: usize, rowBytes: usize, redFirst: bool, allocator: std.allocator.Allocator) -> bool {
+    setUp(width, height, allocator)
+    kept = state.allocate(&compositor, frameBytes)
+    clientCount = 0
+    direct.begin(&way)
+    ready = true
+    reader = false
+    mapped = true
+    spoil = false
+    elsewhere = false
+    wayLineLength = 0
+    showPicture(PICTURE_AT, rowBytes, redFirst)
+    if !onTheCard() { return false }
+    expect(written(PICTURE_AT - 4096, rowBytes * height + 8192) == 0, "the first frame, read back for the choice, wrote nothing into the picture")
+    return true
+}
+
+// A desktop whose frames go the direct way, on an output of width x
+// height shown from rows of `rowBytes`, red first when `redFirst`; then
+// the readers, the display's change, and the end: 0 the device closed
+// with the picture held, 1 the card left for the processor, 2 the
+// process ended with every handle open.
+fn desktop(width: usize, height: usize, rowBytes: usize, redFirst: bool, brief: bool, ending: usize, allocator: std.allocator.Allocator, before: Counts) -> void {
+    const high = @intCast(i32, height)
+    const places = placesOn(width, height)
+    if !start(width, height, rowBytes, redFirst, allocator) {
+        clean("the first frame")
+        return
+    }
+    clean("the first frame")
+    expect(rendererOf().*.context.*.displayPicture, "the device lists the display's picture (VK_BRIX_display_picture) and std.gpu enabled it")
+
+    // The scene of tests/523: a panel, an opaque window with a popup, a
+    // translucent window over a part of it, the pointer over both.
+    const panel = makeClient(state.ROLE_LAYER, places.panel.x, places.panel.y, @intCast(usize, places.panel.width), @intCast(usize, places.panel.height), false, 11)
+    panel.*.surface.*.layer = state.LAYER_TOP
+    panel.*.surface.*.blurOps[0] = state.RegionOp.{ .subtract = false, .x = 0, .y = 0, .width = places.panel.width, .height = places.panel.height }
+    panel.*.surface.*.blurOps[1] = state.RegionOp.{ .subtract = true, .x = 3, .y = 2, .width = 5, .height = 3 }
+    panel.*.surface.*.blurCount = 2
+    panel.*.surface.*.hasBlur = true
+    compositor.blurred = state.listAppend(compositor.blurred, @intFromPtr(panel.*.surface))
+    const first = makeClient(state.ROLE_TOPLEVEL, places.first.x, places.first.y, @intCast(usize, places.first.width), @intCast(usize, places.first.height), true, 23)
+    setTitle(first, "Files")
+    const second = makeClient(state.ROLE_TOPLEVEL, places.second.x, places.second.y, @intCast(usize, places.second.width), @intCast(usize, places.second.height), false, 41)
+    setTitle(second, "Terminal")
+    const popup = makeClient(state.ROLE_POPUP, places.popup.x, places.popup.y, @intCast(usize, places.popup.width), @intCast(usize, places.popup.height), false, 67)
+    popup.*.surface.*.parent = @intFromPtr(first.*.surface)
+    map(panel)
+    map(first)
+    map(popup)
+    map(second)
+    compositor.keyboardFocus = @intFromPtr(second.*.surface)
+    movePointer(places.second.x + 3, places.second.y + 2)
+
+    // While the opening fade runs the backend blends each frame over the
+    // picture before: the frame is read back, the picture not asked for,
+    // and the card writes nothing into it.
+    ready = false
+    if !present("the desktop while the fade runs") { return }
+    expect(!way.asked && work.pictureHolder(&calls.w) == work.NONE, "while the fade runs the picture is not asked for")
+    expect(!vulkan.isDirect(&compositor) && !direct.onCard(&way) && pixelsOf(lastCopied) == pixelsOf(lastRegion), "while the fade runs frames go by copy")
+    expect(held().differ == 0, "while the fade runs the backend's frame is the processor's composition")
+    expect(written(pictureAt - 4096, pitch * height + 8192) == 0, "while the fade runs the card writes nothing into the picture")
+
+    // The fade's last frame is the whole output (the backend damages it):
+    // the picture's first.
+    ready = true
+    scene.damageAll(&compositor)
+    if !present("the picture's first frame") { return }
+    granted("the picture's first frame")
+    clean("the picture's first frame")
+    if !brief {
+        // A client's own cursor over the windows.
+        const cursor = makeClient(state.ROLE_CURSOR, 0, 0, 9, 11, false, 89)
+        compositor.cursorSurface = @intFromPtr(cursor.*.surface)
+        compositor.cursorHotspotX = 2
+        compositor.cursorHotspotY = 3
+        scene.damageCursor(&compositor)
+        _ = present("a client's cursor")
+        directAlone("a client's cursor")
+        compositor.cursorSurface = 0
+        scene.damageCursor(&compositor)
+        _ = present("the arrow again")
+        directAlone("the arrow again")
+    }
+    const at_rest = counts()
+    sayCounts("the direct way", at_rest)
+
+    // Frames in a row the direct way, nothing reading them. A frame with
+    // nothing changed is the scene's dispatches and no more; one that
+    // changed something is one dispatch more.
+    _ = present("a frame with nothing changed")
+    directAlone("a frame with nothing changed")
+    const scene_dispatches = lastDispatches
+    movePointer(places.first.x + places.first.width / 2, places.first.y + 3)
+    _ = present("the pointer moved")
+    directAlone("the pointer moved")
+    expect(lastDispatches == scene_dispatches + 1, "a frame the direct way is one dispatch more than the scene's: the one that writes the picture")
+    steady("the pointer moved", at_rest)
+    movePointer(1, high - 2)
+    _ = present("the pointer at the edge")
+    directAlone("the pointer at the edge")
+    steady("the pointer at the edge", at_rest)
+    const part = ui.rect(@intCast(i32, first.*.width / 4), @intCast(i32, first.*.height / 3), @intCast(i32, first.*.width / 3), @intCast(i32, first.*.height / 3))
+    draw(first, part)
+    commit(first, part)
+    _ = present("a window drawn anew in a part")
+    directAlone("a window drawn anew in a part")
+    steady("a window drawn anew in a part", at_rest)
+    if !brief {
+        draw(second, ui.rect(0, 0, @intCast(i32, second.*.width), @intCast(i32, second.*.height)))
+        commit(second, ui.rect(0, 0, 0, 0))
+        _ = present("a translucent window drawn anew")
+        directAlone("a translucent window drawn anew")
+    }
+    moveWindow(second, places.second.x + 9, places.second.y - 5)
+    _ = present("a window moved")
+    directAlone("a window moved")
+    // The pointer where nothing else is, moved by a few pixels: on the
+    // wide output, where no blur is within reach of it (scene.mlx widens
+    // what changed by what a blur near it reads), a small part below the
+    // first row, not a multiple of 16 wide.
+    const roomy = width >= 1024
+    const free_x: i32 = if roomy { 100 } else { @intCast(i32, width) * 5 / 8 }
+    const free_y: i32 = if roomy { 10 } else { 12 }
+    movePointer(free_x, free_y)
+    _ = present("the pointer where nothing else is")
+    directAlone("the pointer where nothing else is")
+    movePointer(free_x + 3, free_y + 2)
+    _ = present("the pointer moved a little")
+    directAlone("the pointer moved a little")
+    if roomy { expect(lastRegion.y > 0 && lastRegion.width % 16 != 0 && pixelsOf(lastRegion) < width * height / 2, "a small part below the first row, not a multiple of 16 wide, written into the picture") }
+    steady("the pointer moved a little", at_rest)
+    clean("frames in a row the direct way")
+    const rest = counts()
+    sayCounts("after the frames in a row", rest)
+
+    // Something reads every frame (a capture of the output begins: a
+    // frame is composed with nothing changed): copied out as well, the
+    // first whole, and the backend's frame is the processor's.
+    expect(held().differ != 0, "the backend's frame lacks the frames that went the direct way alone")
+    reader = true
+    compositor.captureOutputs = 1
+    _ = present("a reader's first frame")
+    expect(direct.onCard(&way) && ui.isEmpty(lastCopied), "with a reader the frame reaches the screen on the card all the same")
+    expect(vulkan.copiedBytes(&compositor) == frameBytes, "the reader's first frame is copied out whole")
+    expect(held().differ == 0, "the reader's first frame: the backend's frame is the processor's composition")
+    _ = onScreen("a reader's first frame")
+    movePointer(places.second.x + 5, places.second.y + 4)
+    _ = present("the pointer moved, read")
+    expect(direct.onCard(&way) && vulkan.copiedBytes(&compositor) == pixelsOf(lastRegion) * 4 && vulkan.wroteBytes(&compositor) == pixelsOf(lastRegion) * 4, "with a reader what changed is written into the picture and copied out")
+    expect(held().differ == 0, "with a reader the backend's frame is the processor's composition after every frame")
+    _ = onScreen("the pointer moved, read")
+    reader = false
+    compositor.captureOutputs = 0
+    std.mem.copy(kept, frame, frameBytes)
+
+    // What reads the frame once (the picture left for the next program,
+    // a screenshot): read back then.
+    moveWindow(second, places.second.x + 4, places.second.y - 2)
+    _ = present("a window moved back")
+    directAlone("a window moved back")
+    expect(held().differ != 0, "the backend's frame lacks that frame")
+    const submits = calls.w.submitted
+    expect(direct.bring(&way, &compositor) && calls.w.submitted == submits + 1, "the frame is read back for what reads it once, by one submit")
+    expect(held().differ == 0, "the frame read back is the processor's composition, all of it")
+    expect(direct.bring(&way, &compositor) && calls.w.submitted == submits + 1, "asked for again with no frame since: nothing to read back")
+    std.mem.copy(kept, frame, frameBytes)
+    steady("the frame read back", rest)
+
+    // The display's mode changes (the same size): the kernel takes the
+    // picture away before it writes the display. The ring is past the
+    // context's work: the context is not lost. What was the picture is
+    // the display's own business from here.
+    const taken = calls.w.picturesAway
+    calls.pictureAway()
+    expect(calls.w.picturesAway == taken + 1 && work.pictureHolder(&calls.w) == work.NONE, "the kernel took the picture away")
+    expect(calls.w.lostCount == 0, "the take-away with the ring idle loses no context")
+    const old = pictureAt
+    const oldBytes = pitch * height
+    pattern(old - 4096, oldBytes + 8192)
+    mapped = false
+    const refusedBefore = refusedFrames
+    movePointer(places.first.x + 2, places.first.y + 2)
+    _ = present("a frame before the display's change is seen")
+    expect(refusedFrames == refusedBefore + 1, "the kernel refuses the frame that would write where the picture was")
+    if !contains(lineSaid(), "took the display's picture away") {
+        say("  the line is: ")
+        say(lineSaid())
+    }
+    expect(startsWith(lineSaid(), COPY_LINE) && contains(lineSaid(), "took the display's picture away"), "the line says the picture was taken away and frames go by copy")
+    expect(!vulkan.isDirect(&compositor) && !direct.onCard(&way) && pixelsOf(lastCopied) == width * height, "the refused frame is composed again by copy, all of it")
+    expect(held().differ == 0, "the frame composed again: the backend's frame is the processor's composition")
+    expect(written(old - 4096, oldBytes + 8192) == 0, "nothing of the refused frame wrote where the picture was")
+    expect(calls.w.lostCount == 0 && !work.ringDown(&calls.w), "a refused frame loses no context")
+
+    // The compositor follows the display (drm.brixos.mlx's remap): the
+    // new picture a MiB further, its rows twice as wide, the other pixel
+    // order; asked for, its first frame checked.
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT + 0x100000, rowBytes * 2, !redFirst)
+    mapped = true
+    scene.damageAll(&compositor)
+    if !present("the new picture's first frame") { return }
+    granted("the new picture's first frame")
+    movePointer(places.first.x + 6, places.first.y + 5)
+    _ = present("the pointer moved on the new picture")
+    directAlone("the pointer moved on the new picture")
+    expect(written(old - 4096, oldBytes + 8192) == 0, "nothing writes where the picture was before the change")
+    clean("the display's change")
+    sayCounts("after the display's change", counts())
+
+    if ending == 0 {
+        close(before)
+    } else if ending == 1 {
+        leave(before)
+    } else {
+        // The process ends where it stands.
+        calls.processEnds()
+        compositor.renderer = 0
+        const after = counts()
+        sayCounts("the process ended", after)
+        expect(same(after, before), "the process ended with the picture held: the kernel's state as before the look")
+        clean("the process ended")
+    }
+    expect(work.pictureHolder(&calls.w) == work.NONE, "at the end nobody has the picture")
+}
+
+// Left for the processor with the picture held and the backend's frame
+// behind, as drm.brixos.mlx's leaveCard does it (the mode's question, a
+// display of another size, a frame not composed): the kernel's state as
+// before the look, and the processor's first frame, all of the output,
+// copied into the picture by the processor.
+fn leave(before: Counts) -> void {
+    const renderer = rendererOf()
+    var index: usize = 0
+    while index < clientCount {
+        clients[index].surface.*.current = 0
+        index += 1
+    }
+    var nothing: ui.Rect = undefined
+    _ = scene.takeDamage(&compositor, 0, &nothing)
+    entries.adoptCpuRenderer(&compositor)
+    gpu.close(renderer.*.context)
+    expect(compositor.renderer == 0, "the card left: the compositor has no renderer of the card's")
+    const after = counts()
+    sayCounts("left", after)
+    expect(same(after, before), "the card left with the picture held: the kernel's state as before the look")
+    index = 0
+    while index < clientCount {
+        entries.releaseSurface(&compositor, clients[index].surface)
+        index += 1
+    }
+    var changed: ui.Rect = undefined
+    const region = scene.takeDamage(&compositor, 0, &changed)
+    expect(pixelsOf(region) == compositor.width * compositor.height, "the card left: all of the output is drawn anew")
+    entries.composeCpu(&compositor, frame, changed)
+    framebuffer.copyRows(engine.vram + pictureAt, pitch, @intFromPtr(frame), compositor.width * 4, region, swap)
+    _ = onScreen("the processor's first frame after the card")
+    clean("left")
+}
+
+// Closed with whatever is held: the surfaces' buffers of the renderer's,
+// then the device. The kernel's state as before the look.
+fn close(before: Counts) -> void {
+    const renderer = rendererOf()
+    var index: usize = 0
+    while index < clientCount {
+        entries.releaseSurface(&compositor, clients[index].surface)
+        index += 1
+    }
+    gpu.close(renderer.*.context)
+    compositor.renderer = 0
+    const after = counts()
+    sayCounts("closed", after)
+    expect(same(after, before), "everything closed: the kernel's state as before the look")
+    expect(calls.frameMisses == 0, "no frame of the system's memory asked for in vain")
+    clean("closed")
+}
+
+// A second device of the same process, as look() opens one.
+fn second(context: *gpu.Context, opened: *loader.Driver, allocator: std.allocator.Allocator) -> bool {
+    var manifests: loader.Manifests = undefined
+    if loader.findDrivers(&manifests, noManifests(), allocator) == 0 { return false }
+    var options = gpu.defaultOptions("second".pointer)
+    options.wantSharing = true
+    if loader.openDriver(opened, loader.manifestAt(&manifests, 0), allocator) != loader.Status.ok { return false }
+    if gpu.open(context, opened.*, &options, allocator) != gpu.Status.ok {
+        loader.closeDriver(opened)
+        return false
+    }
+    return true
+}
+
+// The picture refused, each time with the screen right by copy; then
+// given, and refused to a second context meanwhile; then its first frame
+// read back with a pixel that is not the frame's.
+fn refusals(allocator: std.allocator.Allocator, before: Counts) -> void {
+    const width: usize = 64
+    const height: usize = 48
+    if !start(width, height, 512, false, allocator) {
+        clean("the first frame")
+        return
+    }
+    const window = makeClient(state.ROLE_TOPLEVEL, 6, 22, 30, 18, true, 23)
+    setTitle(window, "Files")
+    map(window)
+    compositor.keyboardFocus = @intFromPtr(window.*.surface)
+    movePointer(12, 28)
+
+    // Another process has the display (it mapped the display's pixels
+    // last).
+    calls.drawer = calls.PROCESS + 1
+    if !present("another process has the display") { return }
+    refused("another process has the display", "the system did not give the display's picture")
+    movePointer(14, 30)
+    _ = present("the pointer moved by copy")
+    expect(way.asked && work.pictureHolder(&calls.w) == work.NONE, "refused once, the picture is not asked for with every frame")
+    byCopy("the pointer moved by copy")
+
+    // The card shows no picture.
+    direct.again(&way, &compositor)
+    calls.drawer = calls.PROCESS
+    calls.pictureBytes = 0
+    scene.damageAll(&compositor)
+    _ = present("the card shows no picture")
+    refused("the card shows no picture", "the system did not give the display's picture")
+
+    // A picture that is not whole pages (rows of 320 bytes: 15360 bytes).
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT, 320, false)
+    scene.damageAll(&compositor)
+    _ = present("a picture not on whole pages")
+    refused("a picture not on whole pages", "the system did not give the display's picture")
+
+    // A size asked for that is not the picture's.
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT, 512, false)
+    calls.pictureBytes = 1024 * height
+    scene.damageAll(&compositor)
+    _ = present("another size than the picture's")
+    refused("another size than the picture's", "the system did not give the display's picture")
+
+    // Given. A second context of the same process does not get it
+    // meanwhile, and the first keeps it when the second ends.
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT, 512, false)
+    scene.damageAll(&compositor)
+    if !present("the picture given") { return }
+    granted("the picture given")
+    var other: gpu.Context = undefined
+    var opened: loader.Driver = undefined
+    if second(&other, &opened, allocator) {
+        var theirs: gpu.Buffer = undefined
+        expect(other.displayPicture, "the second device lists the picture too")
+        expect(!gpu.importDisplayPicture(&other, &theirs, @intCast(u64, 512 * height)), "a second context does not get the picture while the first has it")
+        expect(work.pictureHolder(&calls.w) == calls.PROCESS, "the first still has it")
+        gpu.close(&other)
+        loader.closeDriver(&opened)
+    } else {
+        expect(false, "a second device opens")
+    }
+    movePointer(20, 34)
+    _ = present("the pointer moved beside a second context")
+    directAlone("the pointer moved beside a second context")
+
+    // The picture's first frame read back with a pixel that is not the
+    // frame's: the picture given back, the processor's copy over all of
+    // it, frames by copy from there.
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT, 512, false)
+    scene.damageAll(&compositor)
+    spoil = true
+    _ = present("a first frame that is not the frame composed")
+    spoil = false
+    expect(pixelsOf(lastCopied) == width * height, "a first frame that differs: the processor copies all of the output over it")
+    refused("a first frame that is not the frame composed", "was not the frame composed")
+    movePointer(9, 25)
+    _ = present("the pointer moved after it")
+    byCopy("the pointer moved after it")
+    expect(work.pictureHolder(&calls.w) == work.NONE && way.asked, "and the picture is not asked for again")
+
+    // The card's own copy of the picture is the frame, but the display's
+    // memory, as the processor reads it, is not: the same way back.
+    direct.again(&way, &compositor)
+    showPicture(PICTURE_AT, 512, false)
+    scene.damageAll(&compositor)
+    elsewhere = true
+    _ = present("a first frame that is not in the display's memory")
+    elsewhere = false
+    expect(pixelsOf(lastCopied) == width * height, "a first frame not seen in the display's memory: the processor copies all of the output")
+    refused("a first frame that is not in the display's memory", "is not in the display's memory as the processor reads it")
+    clean("the refusals")
+    close(before)
+}
+
+// A driver that does not list the extension (the host's own card, a
+// driver of another system): frames by copy, the line says so.
+fn withoutExtension(allocator: std.allocator.Allocator, before: Counts) -> void {
+    var plain = calls.interface()
+    plain.picture = false
+    _ = driver.offer(plain)
+    if start(64, 48, 512, false, allocator) {
+        expect(!rendererOf().*.context.*.displayPicture, "a driver whose system gives no picture does not list the extension")
+        movePointer(12, 28)
+        if present("a driver without the extension") { refused("a driver without the extension", "the driver does not give the display's picture") }
+        close(before)
+    }
+    _ = driver.offer(calls.interface())
+}
+
+// With the argument "whole": the user's whole output, 3840x1080 in rows
+// of 15360 bytes at 5 MiB of the card's memory, 4050 pages: the first
+// frame composed and the picture's first frame written, copied back and
+// held (the background and the cursor; minutes on the host's engine).
+fn wholePicture(allocator: std.allocator.Allocator, before: Counts) -> void {
+    if !start(3840, 1080, 15360, false, allocator) {
+        clean("3840x1080: the first frame")
+        return
+    }
+    if !present("3840x1080: the picture's first frame") { return }
+    granted("3840x1080: the picture's first frame")
+    movePointer(3000, 700)
+    _ = present("3840x1080: the pointer moved")
+    directAlone("3840x1080: the pointer moved")
+    clean("3840x1080")
+    close(before)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    const whole = std.process.count(arguments) == 2 && std.string.eql(std.process.argument(arguments, 1), std.string.fromSlice("whole"))
+    show = std.process.count(arguments) == 2
+    _ = crash.install()
+    if !engine.makeRom(true) {
+        say("the ROM could not be made\n")
+        return 5
+    }
+    const names = [_][]const u8{ "polaris10_pfp_2.bin", "polaris10_me_2.bin", "polaris10_ce_2.bin", "polaris10_mec_2.bin", "polaris10_rlc.bin", "polaris10_sdma.bin", "polaris10_sdma1.bin", "polaris10_k_smc.bin", "polaris10_smc_sk.bin" }
+    for name_of in names {
+        if !engine.load(name_of) {
+            say("the firmware files could not be read (run from the repository's top)\n")
+            return 6
+        }
+    }
+    const allocator = std.heap.allocator()
+    expect(calls.boot(7, SYSTEM_MOST), "a boot of stage 7: the calls served")
+    const before = counts()
+    sayCounts("before", before)
+    expect(look(allocator), "the look: a device opens")
+    expect(same(counts(), before), "the look's device given back: the kernel's state as before")
+    clean("the look")
+    if whole {
+        wholePicture(allocator, before)
+    } else {
+        if failed == 0 { desktop(64, 48, 512, false, false, 0, allocator, before) }
+        if failed == 0 { desktop(64, 160, 512, true, true, 1, allocator, before) }
+        if failed == 0 { refusals(allocator, before) }
+        if failed == 0 { withoutExtension(allocator, before) }
+        if failed == 0 { expect(oddParts != 0, "frames the direct way whose part begins below the first row and is not a multiple of 16 wide") }
+        if failed == 0 { desktop(3840, 24, 15360, false, true, 2, allocator, before) }
+    }
+    shown()
+    if show {
+        say("frames composed on the card: ")
+        sayNumber(frames)
+        say(", of them on the card to the screen: ")
+        sayNumber(directFrames)
+        say("\n")
+    }
+    if failed != 0 { return failed }
+    return 13
+}

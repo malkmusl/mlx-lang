@@ -143,6 +143,31 @@ pub const Renderer = struct {
     originY: i32
     offscreen: bool
     blurSlot: u32
+    // The direct way (brixOS; with copyOutput): the display's picture,
+    // the memory the monitor is shown from, as a buffer of the card's
+    // (std.gpu.picture), its rows `picturePitch` pixels apart, red first
+    // when `pictureSwap`. What a frame changed is written into it by one
+    // dispatch of `present` from the frame composed in device memory, so
+    // the frame reaches the screen without leaving the card. `direct`:
+    // frames go that way (the picture's first frame was held against the
+    // frame read back: pictureHolds). For that first frame the card
+    // copies the picture's pixels back into the readback buffer where
+    // slot 1's frame would be, which no frame of slot 0 uses
+    // (`checking`: the next frame is that one, written whole both ways,
+    // in slot 0). `keepCopy`: this frame is copied out through the
+    // readback buffer as well, for a reader of the frame in the system's
+    // memory (the caller says so before each frame). `wrote` and `copied`:
+    // the bytes the last frame wrote into the picture and copied out.
+    present: *gpu.Kernel
+    hasPresent: bool
+    picture: *gpu.Buffer
+    picturePitch: u32
+    pictureSwap: bool
+    direct: bool
+    checking: bool
+    keepCopy: bool
+    wrote: usize
+    copied: usize
 }
 
 // The palette's rows: the focus colour, the frame colour (both at the
@@ -288,7 +313,16 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
         renderer.*.shrink = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
         renderer.*.warpScratch = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.warpGrid = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.present = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
+        renderer.*.picture = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
     }
+    renderer.*.hasPresent = false
+    clearBuffer(renderer.*.picture)
+    renderer.*.direct = false
+    renderer.*.checking = false
+    renderer.*.keepCopy = false
+    renderer.*.wrote = 0
+    renderer.*.copied = 0
     renderer.*.context = context
     renderer.*.blit = kernel
     renderer.*.failed = false
@@ -646,6 +680,171 @@ pub fn copyInstead(compositor: *Compositor, output: *kms.Output) -> bool {
     // Nothing is in flight: frames are waited for.
     if !attachDumbCopy(compositor, renderer, output) { return false }
     renderer.*.verified = true
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The direct way: frames written into the display's picture on the card
+
+// Why the picture could not be taken or was given up (takePicture,
+// pictureHolds), for the line that says which way frames go.
+var pictureWhy: []const u8 = undefined // (per run)
+var pictureWhyKept: bool = false // (per run)
+
+pub fn whyNoPicture() -> []const u8 { return if pictureWhyKept { pictureWhy } else { "" } }
+
+fn noPicture(compositor: *Compositor, reason: []const u8) -> bool {
+    pictureWhy = reason
+    pictureWhyKept = true
+    dropPicture(compositor)
+    return false
+}
+
+// Takes the display's picture (rows `pitch` bytes apart, red first when
+// `swap`) as the place frames are written to on the card: the next frame
+// is to be composed in slot 0 with the whole output as what changed, and
+// pictureHolds asked after it. Only where frames are composed in device
+// memory and copied out (copyOutput) through a readback buffer of two
+// frames. False, with whyNoPicture, when the device gives no picture.
+pub fn takePicture(compositor: *Compositor, pitch: usize, swap: bool) -> bool {
+    const renderer = rendererOf(compositor)
+    const context = renderer.*.context
+    dropPicture(compositor)
+    pictureWhyKept = false
+    if !renderer.*.copyOutput { return noPicture(compositor, "the frames are not composed in the card's memory") }
+    if !context.*.displayPicture { return noPicture(compositor, "the driver does not give the display's picture") }
+    if pitch % 4 != 0 || pitch < compositor.*.width * 4 { return noPicture(compositor, "the display's pitch is not one of whole pixels") }
+    const frame_pixels = @intCast(u64, renderer.*.stride) * @intCast(u64, compositor.*.height)
+    if @intCast(u64, renderer.*.targetOffsets[1]) < @intCast(u64, renderer.*.targetOffsets[0]) + frame_pixels || renderer.*.readback.*.address == 0 || renderer.*.readback.*.size < (@intCast(u64, renderer.*.targetOffsets[1]) + frame_pixels) * 4 { return noPicture(compositor, "no room in the readback buffer to check the picture's first frame with") }
+    if !renderer.*.hasPresent {
+        var code: [*]u32 = undefined
+        const words = shaders.buildPresentWords(compositor.*.allocator, &code)
+        if words == 0 || !gpu.createKernel(context, renderer.*.present, code, words, 2, shaders.PRESENT_WORDS) { return noPicture(compositor, "the shader that writes the picture could not be made") }
+        renderer.*.hasPresent = true
+    }
+    const bytes = @intCast(u64, pitch * compositor.*.height)
+    if !gpu.importDisplayPicture(context, renderer.*.picture, bytes) {
+        clearBuffer(renderer.*.picture)
+        return noPicture(compositor, "the system did not give the display's picture (it is this program's to draw on, on whole pages of the card's memory, only)")
+    }
+    renderer.*.picturePitch = @intCast(u32, pitch / 4)
+    renderer.*.pictureSwap = swap
+    // Where the picture is copied back to holds no frame until the card
+    // has copied it (a check after a display's change is of the frame
+    // the check before saw: what that one left there would pass for it).
+    const back: [*]u32 = unsafe { @ptrFromInt([*]u32, pictureBack(compositor)) }
+    var word: usize = 0
+    while word < @intCast(usize, frame_pixels) {
+        back[word] = NOT_COPIED
+        word += 1
+    }
+    renderer.*.checking = true
+    return true
+}
+
+// The picture given back (frames are copied out again); nothing when
+// none was taken. After the system took it away (pictureTaken), this
+// lets the device's frames run again.
+pub fn dropPicture(compositor: *Compositor) -> void {
+    const renderer = rendererOf(compositor)
+    const context = renderer.*.context
+    renderer.*.direct = false
+    renderer.*.checking = false
+    if renderer.*.picture.*.buffer != 0 || renderer.*.picture.*.memory != 0 { gpu.releaseDisplayPicture(context, renderer.*.picture) }
+    clearBuffer(renderer.*.picture)
+}
+
+// Whether the system took the picture away (a mode set, the display
+// another program's): the frame that was to be written was not run.
+pub fn pictureTaken(compositor: *Compositor) -> bool { return rendererOf(compositor).*.context.*.pictureTaken }
+
+// What the place the picture is copied back to holds before the card
+// copied it: no frame is this in every pixel.
+const NOT_COPIED: u32 = 0x5AA5C33C
+
+// Where the card copies the picture's pixels back to for pictureHolds:
+// the readback buffer's place of slot 1's frame (rows `stride` pixels
+// apart).
+pub fn pictureBack(compositor: *Compositor) -> usize {
+    const renderer = rendererOf(compositor)
+    return renderer.*.readback.*.address + @intCast(usize, renderer.*.targetOffsets[1]) * 4
+}
+
+// After the frame composed since takePicture (the whole output written
+// into the picture and copied out the way that was there first): whether
+// the picture, as the card copied it back, is that frame pixel for pixel
+// (the caller's frame in the system's memory, slot 0's; red and blue
+// changed back for a red-first picture). True: frames go the direct way
+// from here. False: the picture is given back, with whyNoPicture.
+pub fn pictureHolds(compositor: *Compositor) -> bool {
+    const renderer = rendererOf(compositor)
+    if !renderer.*.checking { return false }
+    renderer.*.checking = false
+    const frame: [*]const u32 = unsafe { @ptrFromInt([*]const u32, renderer.*.copyTo[0]) }
+    const shown: [*]const u32 = unsafe { @ptrFromInt([*]const u32, pictureBack(compositor)) }
+    const stride = renderer.*.copyPitch[0] / 4
+    const pitch = @intCast(usize, renderer.*.stride)
+    var same = true
+    var row: usize = 0
+    while row < compositor.*.height && same {
+        var x: usize = 0
+        while x < compositor.*.width && same {
+            var pixel = shown[row * pitch + x]
+            if renderer.*.pictureSwap { pixel = (pixel & 0xFF00FF00) | ((pixel & 0xFF) << 16) | ((pixel >> 16) & 0xFF) }
+            if pixel != frame[row * stride + x] { same = false }
+            x += 1
+        }
+        row += 1
+    }
+    if !same { return noPicture(compositor, "the picture's first frame written on the card was not the frame composed") }
+    renderer.*.direct = true
+    return true
+}
+
+// Whether frames go the direct way, and whether the frame after
+// takePicture is still to be composed and checked.
+pub fn isDirect(compositor: *Compositor) -> bool { return rendererOf(compositor).*.direct }
+
+pub fn isChecking(compositor: *Compositor) -> bool { return rendererOf(compositor).*.checking }
+
+// Says whether the next frame is copied out through the readback buffer
+// as well (a reader of the frame in the system's memory needs it); while
+// frames do not go the direct way they always are.
+pub fn keepCopy(compositor: *Compositor, keep: bool) -> void { rendererOf(compositor).*.keepCopy = keep }
+
+// The bytes the last frame wrote into the picture and copied out.
+pub fn wroteBytes(compositor: *Compositor) -> usize { return rendererOf(compositor).*.wrote }
+
+pub fn copiedBytes(compositor: *Compositor) -> usize { return rendererOf(compositor).*.copied }
+
+// `part` of the frame being recorded written into the picture.
+fn presentPart(renderer: *Renderer, part: ui.Rect) -> void {
+    if renderer.*.failed || ui.isEmpty(part) { return }
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ renderer.*.target, renderer.*.picture.*.buffer }
+    const push = shaders.Present.{ .width = @intCast(u32, part.width), .height = @intCast(u32, part.height), .sourceOffset = renderer.*.offset + @intCast(u32, part.y) * renderer.*.stride + @intCast(u32, part.x), .sourceStride = renderer.*.stride, .targetOffset = @intCast(u32, part.y) * renderer.*.picturePitch + @intCast(u32, part.x), .targetStride = renderer.*.picturePitch, .swap = if renderer.*.pictureSwap { 1 } else { 0 } }
+    unsafe {
+        if !gpu.dispatch(renderer.*.context, renderer.*.present, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
+    }
+    renderer.*.wrote = @intCast(usize, part.width) * @intCast(usize, part.height) * 4
+}
+
+// The last frame composed (slot 0, in device memory), all of it, copied
+// out into the caller's frame in the system's memory now: for a reader of
+// it after frames that went the direct way alone. False when the card
+// did not do it.
+pub fn readFrame(compositor: *Compositor) -> bool {
+    const renderer = rendererOf(compositor)
+    const context = renderer.*.context
+    if !renderer.*.copyOutput || !gpu.begin(context) { return false }
+    gpu.copyBlock(context, renderer.*.targets[0].*.buffer, renderer.*.readback.*.buffer, @intCast(u64, renderer.*.targetOffsets[0]), @intCast(u64, renderer.*.stride), 0, 0, @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
+    if !gpu.submit(context) { return false }
+    const source = renderer.*.readback.*.address + @intCast(usize, renderer.*.targetOffsets[0]) * 4
+    const pitch = renderer.*.copyPitch[0]
+    var row: usize = 0
+    while row < compositor.*.height {
+        state.copyPixels(renderer.*.copyTo[0] + row * pitch, source + row * @intCast(usize, renderer.*.stride) * 4, compositor.*.width)
+        row += 1
+    }
     return true
 }
 
@@ -1363,9 +1562,25 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
     if renderer.*.failed { return false }
     // Copied out: only the part the output buffer lacks (the rest is there
     // from before), first by the GPU into host memory.
-    const area = ui.intersect(compositor.*.copyRegion, scene.outputRect(compositor))
-    if renderer.*.copyOutput && !ui.isEmpty(area) {
+    var area = ui.intersect(compositor.*.copyRegion, scene.outputRect(compositor))
+    // The direct way: that part written into the display's picture by the
+    // card; the picture's first frame all of it, both ways, and the
+    // picture copied back for pictureHolds. Copied out as well only
+    // while a reader of the frame in the system's memory needs it.
+    renderer.*.wrote = 0
+    renderer.*.copied = 0
+    if renderer.*.checking {
+        area = scene.outputRect(compositor)
+        presentPart(renderer, area)
+        gpu.copyRows(context, renderer.*.picture.*.buffer, renderer.*.readback.*.buffer, 0, @intCast(u64, renderer.*.picturePitch), @intCast(u64, renderer.*.targetOffsets[1]), @intCast(u64, renderer.*.stride), @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
+    } else if renderer.*.direct {
+        presentPart(renderer, area)
+    }
+    if renderer.*.failed { return false }
+    const copies = renderer.*.copyOutput && (!renderer.*.direct || renderer.*.keepCopy)
+    if copies && !ui.isEmpty(area) {
         gpu.copyBlock(context, renderer.*.target, renderer.*.readback.*.buffer, @intCast(u64, renderer.*.offset), @intCast(u64, renderer.*.stride), @intCast(u64, area.x), @intCast(u64, area.y), @intCast(u64, area.width), @intCast(u64, area.height))
+        renderer.*.copied = @intCast(usize, area.width) * @intCast(usize, area.height) * 4
     }
     // Captured: what changed into host memory too (the readback buffer is
     // that already), all of it the first time.
@@ -1374,7 +1589,7 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
     if compositor.*.captureOutputs == 0 {
         renderer.*.captureSynced[0] = false
         renderer.*.captureSynced[1] = false
-    } else if renderer.*.copyOutput {
+    } else if copies {
         capture_base = renderer.*.readback.*.address
     } else if captureBuffer(compositor, renderer) {
         const changed = if renderer.*.captureSynced[slot] { area } else { scene.outputRect(compositor) }
@@ -1392,7 +1607,7 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
     }
     const copying = state.microseconds()
     compositor.*.gpuMicros += copying - submitted
-    if renderer.*.copyOutput {
+    if copies {
         // From the frame in host memory (rows `stride` pixels apart) into
         // the output buffer.
         const source = renderer.*.readback.*.address + @intCast(usize, renderer.*.offset) * 4

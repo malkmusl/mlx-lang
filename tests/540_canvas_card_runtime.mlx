@@ -1,0 +1,560 @@
+// A desktop program's drawing on the card, from end to end on this
+// machine: std.ui's canvas on the card (std.ui.gpu_canvas, what a program's
+// panel draws its frames with) over our Vulkan driver (projects/brix/vulkan)
+// over the kernel's own code for the card's calls (gpu_work.mlx and what
+// it stands on, in tests/support/calls_card.mlx) over the model of the
+// card that runs the shader's machine code (tests/support/engine_card.mlx).
+// It is the path of projects/desktop/shared/card.brixos.mlx's offer and of
+// std.ui.wayland.panel's frames where the device shares no memory with the
+// compositor (FRAMES_SHM_COPY): the frame is recorded, painted by the card
+// into a buffer in the system's memory and copied out of it
+// (std.ui.gpu_upload's copyBytes) into the window's own.
+//
+// WHAT IS SHOWN
+// - The canvas opens on the driver the program offered and says which
+//   device draws: the line "canvas: AMD Radeon RX 580 (Polaris 10)".
+// - The canvas's own check of the device (std.ui.gpu_canvas_check, what
+//   the panel asks before a window's first frame): its test picture on
+//   the card is the processor's.
+// - Frames of a window as a program draws one (a backdrop, a title bar and
+//   a side bar, rounded rows with an icon and a line of text each, a
+//   rounded outline, a translucent sheet over part of it; the rows
+//   scrolled from frame to frame), painted on the card and copied out,
+//   are the frames the processor's canvas (std.ui.canvas) draws, pixel
+//   for pixel.
+// - Frame after frame the kernel's counts stand still: no handle, memory
+//   object, mapping, fence or frame more.
+// - Two programs' canvases at once, each with its own context on the
+//   card, their frames interleaved: each still draws its own frame.
+// - Everything closed, the kernel's state is as before the first open.
+// - What a 1200x800 window's frame costs (with the argument "show"): the
+//   dispatches and submits a frame, the bytes the program writes for the
+//   card and the bytes copied out. The card's model does not run that
+//   frame's shader (it would take minutes): the figures are counts.
+// - Every context a process may have taken: one canvas more opens no
+//   device and says "the card's contexts are all taken by other programs".
+// - A card that hangs in a frame: the paint answers false after the
+//   wait's five seconds, the program closes the device and draws the same
+//   frames on the processor; the kernel's watchdog leaves the ring down,
+//   and the next program's canvas says why it has no device ("no compute
+//   engine takes commands"), as it says "kept off the card" where the
+//   settings are the reason (projects/desktop/shared/card_reason.mlx).
+// - A system whose memory for the card does not hold the canvas's
+//   buffers: no device, a line that says so, everything given back.
+//
+// With an argument the test shows the model's log and the counts.
+const std = @import("std")
+const loader = @import("std.vulkan.loader")
+const gpu = @import("std.gpu")
+const canvas_module = @import("std.ui.canvas")
+const text_module = @import("std.ui.text")
+const gpu_canvas = @import("std.ui.gpu_canvas")
+const gpu_upload = @import("std.ui.gpu_upload")
+const gpu_canvas_check = @import("std.ui.gpu_canvas_check")
+const png = @import("std.png")
+const driver = @import("../projects/brix/vulkan/driver.mlx")
+const selftest = @import("../projects/brix/vulkan/selftest.mlx")
+const work = @import("../projects/brix/kernel/gpu_work.mlx")
+const record = @import("../projects/brix/kernel/gpu_record.mlx")
+const reason = @import("../projects/desktop/shared/card_reason.mlx")
+const calls = @import("./support/calls_card.mlx")
+const engine = @import("./support/engine_card.mlx")
+const crash = @import("std.crash")
+
+const Canvas = canvas_module.Canvas
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const bytes: [*]u8 = &text
+    say(bytes[0..std.text.appendUnsigned(bytes, 0, 24, value)])
+}
+
+var show = false // (per run)
+var failed: u8 = 0 // (per run)
+
+fn expect(holds: bool, what: []const u8) -> void {
+    if holds { return }
+    say("not as expected: ")
+    say(what)
+    say("\n")
+    if failed == 0 { failed = 1 }
+}
+
+const SYSTEM_MOST: usize = calls.FRAMES * 4096
+
+// An argument list whose environment names no manifest of the host's: the
+// loader lists the driver the test offers and nothing else.
+var block: [3][*]const u8 = undefined // (per run)
+
+fn noManifests() -> [][*]const u8 {
+    block[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+    block[1] = "VK_DRIVER_FILES=/nonexistent/none.json".pointer
+    block[2] = unsafe { @ptrFromInt([*]const u8, 0) }
+    return block[0..0]
+}
+
+fn equal(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// ---- The kernel's counts.
+
+const Counts = struct {
+    handles: usize
+    living: usize
+    objects: usize
+    mapped: usize
+    fences: usize
+    frames: usize
+    cardFree: usize
+    system: usize
+}
+
+fn counts() -> Counts {
+    return Counts.{ .handles = calls.handles(), .living = work.living(&calls.w), .objects = work.objects(&calls.w), .mapped = work.mapped(&calls.w), .fences = work.fenceCount(&calls.w), .frames = calls.framesHeld(), .cardFree = work.cardFree(&calls.w), .system = work.holding(&calls.w, calls.PROCESS).system }
+}
+
+fn same(a: Counts, b: Counts) -> bool {
+    return a.handles == b.handles && a.living == b.living && a.objects == b.objects && a.mapped == b.mapped && a.fences == b.fences && a.frames == b.frames && a.cardFree == b.cardFree && a.system == b.system
+}
+
+fn sayCounts(what: []const u8, c: Counts) -> void {
+    if !show { return }
+    say(what)
+    say(": handles ")
+    sayNumber(c.handles)
+    say(", contexts ")
+    sayNumber(c.living)
+    say(", memory objects ")
+    sayNumber(c.objects)
+    say(", mappings ")
+    sayNumber(c.mapped)
+    say(", fences ")
+    sayNumber(c.fences)
+    say(", frames ")
+    sayNumber(c.frames)
+    say(", system memory ")
+    sayNumber(c.system / 1024)
+    say(" KiB; submits ")
+    sayNumber(calls.w.submitted)
+    say(", dispatches ")
+    sayNumber(calls.dispatched)
+    say("\n")
+}
+
+// The card ran every buffer the kernel gave it, the kernel refused no
+// stream and lost no context.
+fn clean(what: []const u8) -> void {
+    expect(calls.failed == 0 && calls.faulted == 0 && calls.w.refusedStreams == 0 && calls.w.lostCount == 0 && calls.w.submitted == calls.buffers && !work.ringDown(&calls.w), what)
+    if show && calls.w.refusedStreams != 0 {
+        say("  the kernel refused a stream: ")
+        say(calls.w.refusedWhy)
+        say("\n")
+    }
+}
+
+// ---- A program's window: its canvas on the card, the buffer the card
+// paints into, the window's own memory the frame is copied to, and the
+// same frame as the processor draws it.
+
+const Window = struct {
+    device: *gpu_canvas.Device
+    target: gpu.Buffer
+    width: usize
+    height: usize
+    own: [*]u32
+    processor: [*]u32
+    // What tells this program's frames from another's.
+    tint: u32
+}
+
+var small: text_module.Text = undefined // (per run)
+var icon: png.Image = undefined // (per run)
+
+// An icon as a program loads one: a disc with a soft edge on nothing.
+fn makeIcon(allocator: std.allocator.Allocator) -> bool {
+    const side: usize = 24
+    const memory = allocator.alloc(side * side * 4, 16)
+    if memory == null { return false }
+    icon.pixels = unsafe { @ptrCast([*]u32, memory.?) }
+    icon.width = side
+    icon.height = side
+    icon.allocator = allocator
+    var y: usize = 0
+    while y < side {
+        var x: usize = 0
+        while x < side {
+            const dx = @intCast(i32, x) * 2 - 23
+            const dy = @intCast(i32, y) * 2 - 23
+            const d = dx * dx + dy * dy
+            var alpha: u32 = 0
+            if d < 400 { alpha = 255 } else if d < 529 { alpha = @intCast(u32, (529 - d) * 255 / 129) }
+            const red = alpha * (40 + @intCast(u32, x) * 8) / 255
+            const green = alpha * (200 - @intCast(u32, y) * 5) / 255
+            const blue = alpha * 220 / 255
+            icon.pixels[y * side + x] = alpha << 24 | red << 16 | green << 8 | blue
+            x += 1
+        }
+        y += 1
+    }
+    return true
+}
+
+// The window's frame: what a program's draw callback does, on whichever
+// canvas it is handed. `scroll` moves the rows.
+fn draw(canvas: *Canvas, tint: u32, scroll: i32) -> void {
+    const width = @intCast(i32, canvas.*.width)
+    const height = @intCast(i32, canvas.*.height)
+    canvas_module.clear(canvas, canvas_module.color(255, 24, 26, 32))
+    // The side bar and the title bar.
+    canvas_module.fillRect(canvas, 0, 0, 34, height, canvas_module.color(255, 36, 38, 48) + tint)
+    canvas_module.fillRoundedRect(canvas, 38, 4, width - 42, 20, 6, canvas_module.color(255, 52, 56, 70))
+    text_module.drawText(canvas, &small, "Files", 46, 8, canvas_module.color(255, 236, 238, 244), 0)
+    // The rows, some of them partly or wholly outside the window.
+    var row: i32 = 0
+    while row < 6 {
+        const top = 30 + row * 26 - scroll
+        const shade = @intCast(u32, 60 + row * 9)
+        canvas_module.fillRoundedRect(canvas, 40, top, width - 48, 22, 5, canvas_module.color(255, shade, shade + 6, shade + 22))
+        canvas_module.drawImage(canvas, &icon, 44, top - 1, 24, 255)
+        text_module.drawText(canvas, &small, if row % 2 == 0 { "notes.txt" } else { "Pictures" }, 74, top + 4, canvas_module.color(255, 230, 232, 240), 0)
+        row += 1
+    }
+    // The row the pointer is on, and a sheet half through over the rest.
+    canvas_module.strokeRoundedRect(canvas, 40, 56 - scroll, width - 48, 22, 5, 2, canvas_module.color(255, 124, 92, 255))
+    canvas_module.fillRoundedRect(canvas, width / 2, height / 2, width / 2 - 6, height / 2 - 6, 8, canvas_module.color(120, 20, 120, 200))
+    canvas_module.drawImage(canvas, &icon, 6, 6, 24, 160)
+}
+
+fn openWindow(window: *Window, width: usize, height: usize, tint: u32, allocator: std.allocator.Allocator) -> bool {
+    const opened = gpu_canvas.open(noManifests(), allocator)
+    if opened == null { return false }
+    window.*.device = opened.?
+    window.*.width = width
+    window.*.height = height
+    window.*.tint = tint
+    const bytes = width * height * 4
+    const own = allocator.alloc(bytes, 64)
+    const processor = allocator.alloc(bytes, 64)
+    if own == null || processor == null { return false }
+    window.*.own = unsafe { @ptrCast([*]u32, own.?) }
+    window.*.processor = unsafe { @ptrCast([*]u32, processor.?) }
+    // The buffer the card paints into (panel.mlx's fitBuffers).
+    return gpu.createReadbackBuffer(gpu_canvas.context(window.*.device), &window.*.target, bytes)
+}
+
+fn closeWindow(window: *Window) -> void {
+    gpu.destroyBuffer(gpu_canvas.context(window.*.device), &window.*.target)
+    gpu_canvas.close(window.*.device)
+}
+
+// The frame on the processor's canvas.
+fn onProcessor(window: *Window, scroll: i32) -> void {
+    var canvas = Canvas.{ .pixels = window.*.processor, .width = window.*.width, .height = window.*.height, .stride = window.*.width, .swapRedBlue = false, .device = 0, .opacity = 255 }
+    draw(&canvas, window.*.tint, scroll)
+}
+
+// The frame on the card, as panel.mlx's redraw makes it: recorded, painted
+// into the target, copied out. False when the card did not paint it.
+fn onCard(window: *Window, scroll: i32) -> bool {
+    gpu_canvas.begin(window.*.device, @intCast(u32, window.*.width), @intCast(u32, window.*.height))
+    const nowhere: [*]u32 = unsafe { @ptrFromInt([*]u32, 16) }
+    var canvas = Canvas.{ .pixels = nowhere, .width = window.*.width, .height = window.*.height, .stride = window.*.width, .swapRedBlue = false, .device = @intFromPtr(window.*.device), .opacity = 255 }
+    draw(&canvas, window.*.tint, scroll)
+    if !gpu_canvas.paint(window.*.device, window.*.target.buffer, 0, @intCast(u32, window.*.width)) { return false }
+    gpu_upload.copyBytes(@intFromPtr(window.*.own), window.*.target.address, window.*.width * window.*.height * 4)
+    return true
+}
+
+var framesOnCard: usize = 0 // (per run)
+
+// How many pixels of the window's frame are not the processor's.
+fn differing(window: *Window) -> usize {
+    var count: usize = 0
+    var worst: u32 = 0
+    var k: usize = 0
+    while k < window.*.width * window.*.height {
+        const a = window.*.own[k]
+        const b = window.*.processor[k]
+        if a != b {
+            if show && count == 0 {
+                say("  first differing pixel ")
+                sayNumber(k % window.*.width)
+                say(",")
+                sayNumber(k / window.*.width)
+                say(": the card ")
+                sayNumber(@intCast(usize, a))
+                say(", the processor ")
+                sayNumber(@intCast(usize, b))
+                say("\n")
+            }
+            count += 1
+            var shift: u32 = 0
+            while shift < 32 {
+                const ca = (a >> shift) & 255
+                const cb = (b >> shift) & 255
+                const d = if ca > cb { ca - cb } else { cb - ca }
+                if d > worst { worst = d }
+                shift += 8
+            }
+        }
+        k += 1
+    }
+    if show && count != 0 {
+        say("  ")
+        sayNumber(count)
+        say(" pixels differ, by ")
+        sayNumber(@intCast(usize, worst))
+        say(" at the most\n")
+    }
+    return count
+}
+
+// One frame on both, compared.
+fn frame(window: *Window, scroll: i32, what: []const u8) -> void {
+    unsafe { std.mem.set(@ptrCast([*]u8, window.*.own), 0x5A, window.*.width * window.*.height * 4) }
+    if !onCard(window, scroll) {
+        expect(false, "the card paints the frame")
+        return
+    }
+    framesOnCard += 1
+    onProcessor(window, scroll)
+    expect(differing(window) == 0, what)
+}
+
+// ---- One program, then two.
+
+fn programs(allocator: std.allocator.Allocator, before: Counts) -> void {
+    var first: Window = undefined
+    expect(openWindow(&first, 160, 120, 0, allocator), "the canvas opens on the card")
+    if failed != 0 { return }
+    const given = gpu_canvas.name(first.device)
+    var length: usize = 0
+    while given[length] != 0 { length += 1 }
+    expect(equal(given[0..length], "AMD Radeon RX 580 (Polaris 10)"), "the device's name")
+    expect(selftest.last.outcome == selftest.Outcome.passed, "the driver's self-test passed")
+    expect(work.living(&calls.w) == 1, "one context on the card")
+    // What the panel asks of a device of the program's own driver before
+    // a window's first frame.
+    var found: gpu_canvas_check.Result = undefined
+    expect(first.device.*.own, "the device is of the driver the program offered")
+    expect(gpu_canvas_check.holds(first.device, allocator, &found), "the canvas's test picture on the card is the processor's")
+    // A card whose reciprocal is a unit high in the last place (the
+    // model's): the picture differs, and the check says by how much.
+    calls.rcpError = 1
+    const wrong = !gpu_canvas_check.holds(first.device, allocator, &found)
+    calls.rcpError = 0
+    expect(wrong && found.painted && found.differing != 0, "a card that computes a little wrong: the picture differs and the check says so")
+    if show {
+        var line: [160]u8 = undefined
+        say("  a reciprocal a unit high: ")
+        say(if wrong { line[0..gpu_canvas_check.words(&found, &line, 160)] } else { "the picture is the same" })
+        say("\n")
+    }
+    frame(&first, 0, "the first frame is the processor's, pixel for pixel")
+    const rest = counts()
+    sayCounts("after the first frame", rest)
+    var scroll: i32 = 3
+    while scroll <= 40 && failed == 0 {
+        const submits = calls.w.submitted
+        const dispatches = calls.dispatched
+        frame(&first, scroll, "a scrolled frame is the processor's, pixel for pixel")
+        expect(calls.w.submitted - submits == 1 && calls.dispatched - dispatches == 1, "a frame is one submit of one dispatch")
+        expect(same(counts(), rest), "frame after frame the kernel's counts stand still")
+        scroll += 13
+    }
+    clean("one program's frames")
+    if failed != 0 { return }
+    // A second program beside it.
+    var second: Window = undefined
+    expect(openWindow(&second, 96, 72, 0x00060300, allocator), "a second canvas opens on the card")
+    if failed != 0 { return }
+    expect(work.living(&calls.w) == 2, "two contexts on the card")
+    frame(&second, 0, "the second program's first frame is the processor's")
+    frame(&first, 20, "the first program's frame after it is the processor's")
+    const both = counts()
+    var round: i32 = 1
+    while round < 3 && failed == 0 {
+        frame(&second, round * 9, "the second program's frame is the processor's")
+        frame(&first, 20 - round * 7, "the first program's frame between the second's is the processor's")
+        expect(same(counts(), both), "two programs' frames: the kernel's counts stand still")
+        round += 1
+    }
+    clean("two programs' frames")
+    closeWindow(&second)
+    expect(same(counts(), rest), "the second program closed: the counts of one")
+    closeWindow(&first)
+    expect(same(counts(), before), "everything closed: the kernel's state as before")
+    sayCounts("closed", counts())
+}
+
+// ---- Every context taken: one program more draws on the processor.
+
+fn taken(allocator: std.allocator.Allocator, before: Counts) -> void {
+    // As many devices as the kernel gives one process (on the card it is
+    // the address spaces that run out, a program each: gpu_space.mlx).
+    var manifests: loader.Manifests = undefined
+    expect(loader.findDrivers(&manifests, noManifests(), allocator) == 1, "the loader lists our driver alone")
+    var options = gpu.defaultOptions("filler".pointer)
+    var opened: [8]loader.Driver = undefined
+    var contexts: [8]gpu.Context = undefined
+    var count: usize = 0
+    while count < 8 {
+        if loader.openDriver(&opened[count], loader.manifestAt(&manifests, 0), allocator) != loader.Status.ok { break }
+        if gpu.open(&contexts[count], opened[count], &options, allocator) != gpu.Status.ok {
+            loader.closeDriver(&opened[count])
+            break
+        }
+        count += 1
+    }
+    expect(count == work.CONTEXTS_PER_PROCESS && driver.refusal() == driver.Refusal.ALL_TAKEN, "the kernel gives a process its contexts and refuses one more")
+    expect(gpu_canvas.open(noManifests(), allocator) == null, "a canvas more opens no device")
+    expect(equal(why(), "the card's contexts are all taken by other programs"), "and says why: the card's contexts are all taken")
+    while count > 0 {
+        count -= 1
+        gpu.close(&contexts[count])
+        loader.closeDriver(&opened[count])
+    }
+    expect(same(counts(), before), "the devices closed: the kernel's state as before")
+    clean("the contexts taken and given back")
+}
+
+// ---- What a 1200x800 window's frame costs.
+
+fn cost(allocator: std.allocator.Allocator, before: Counts) -> void {
+    var window: Window = undefined
+    expect(openWindow(&window, 1200, 800, 0, allocator), "a canvas for a 1200x800 window")
+    if failed != 0 { return }
+    const held = counts()
+    // The model takes the frames' work and runs no shader for them.
+    calls.idles = true
+    expect(onCard(&window, 0), "a first frame (the images and the glyphs go to the card)")
+    const submits = calls.w.submitted
+    expect(onCard(&window, 5), "a frame")
+    expect(calls.w.submitted - submits == 1, "a frame is one submit")
+    say("a 1200x800 window's frame: ")
+    sayNumber(calls.w.submitted - submits)
+    say(" submit of one dispatch (not run by the model), ")
+    sayNumber(window.width * window.height * 4)
+    say(" bytes copied out of the card's buffer; the program holds ")
+    sayNumber((held.system - before.system) / 1024)
+    say(" KiB of the system's memory for the card\n")
+    calls.idles = false
+    closeWindow(&window)
+    expect(same(counts(), before), "the large window closed: the kernel's state as before")
+}
+
+// ---- A card that hangs in a frame, and the reasons a program gives.
+
+var words: [200]u8 = undefined // (per run)
+
+fn why() -> []const u8 { return words[0..reason.why(&words, 200)] }
+
+fn lost(allocator: std.allocator.Allocator) -> void {
+    var window: Window = undefined
+    expect(openWindow(&window, 96, 72, 0, allocator), "a canvas")
+    if failed != 0 { return }
+    frame(&window, 0, "a frame before the card hangs")
+    calls.choke = true
+    const clock = engine.clock
+    expect(!onCard(&window, 4), "the card hangs in a frame: the paint answers false")
+    expect(engine.clock - clock >= 5000000000, "after the wait's five seconds of the card's time")
+    expect(equal(gpu_canvas.frameFailure(window.device), "the device did not finish a frame"), "what the program says of it")
+    // The program leaves the card (panel_frames.mlx's leaveGpu): the
+    // buffers and the device closed, the frame drawn on the processor.
+    closeWindow(&window)
+    expect(calls.handles() == 0, "the program's handles on the card are closed")
+    onProcessor(&window, 4)
+    var canvas = Canvas.{ .pixels = window.own, .width = window.width, .height = window.height, .stride = window.width, .swapRedBlue = false, .device = 0, .opacity = 255 }
+    draw(&canvas, window.tint, 4)
+    expect(differing(&window) == 0, "the program goes on on the processor: the same frame")
+    // The kernel's watchdog leaves the ring down; the next program's
+    // canvas has no device and says why.
+    var ticks: usize = 0
+    while !work.ringDown(&calls.w) && ticks < 20000 {
+        engine.clock += calls.TICK
+        work.tick(&calls.w)
+        ticks += 1
+    }
+    expect(work.ringDown(&calls.w), "the watchdog: compute ring 0 left down")
+    calls.choke = false
+    expect(gpu_canvas.open(noManifests(), allocator) == null, "the next program's canvas opens no device")
+    expect(equal(why(), "no compute engine takes commands"), "and says why: no compute engine takes commands")
+}
+
+fn reasons(allocator: std.allocator.Allocator) -> void {
+    // The settings' line.
+    expect(reason.saysCpu("# the desktop\nwallpaper = none\n  canvas =  cpu \n") && reason.saysCpu("canvas=cpu"), "the settings' line canvas = cpu is read")
+    expect(!reason.saysCpu("# canvas = cpu\ncanvas = card\ncanvases = cpu\ncanvas = cpus\n") && !reason.saysCpu(""), "and nothing else is taken for it")
+    reason.keptOff = true
+    expect(equal(why(), "kept off the card by /system/settings/desktop.conf"), "kept off: the reason names the settings")
+    reason.keptOff = false
+    // A system with little memory for the card (16 MiB in all, half of it
+    // a process's): the device opens, the canvas's buffers do not fit; the
+    // canvas says so, and what it had taken is given back.
+    expect(calls.boot(7, 16 * 1024 * 1024), "a boot with 16 MiB for programs on the card")
+    _ = driver.offer(calls.interface())
+    const none = counts()
+    expect(gpu_canvas.open(noManifests(), allocator) == null, "no memory for the canvas's buffers: no device")
+    expect(why().length == 0, "the driver refused nothing: the line is the canvas's own")
+    expect(same(counts(), none), "what the canvas had taken is given back")
+    // A boot whose card does not serve programs.
+    expect(!calls.boot(6, SYSTEM_MOST), "a boot of stage 6: the calls are not served")
+    _ = driver.offer(calls.interface())
+    gpu_canvas.explainWith(@intFromPtr(reason.why))
+    // (The model's card is there all the same: "no card" is what a system
+    // without /devices/gpu0 gives, QEMU's, where tools/check_brix_apps.sh
+    // and check_brix_desktop.sh read it in the programs' logs.)
+    expect(driver.hasCard(), "the card is listed")
+    expect(gpu_canvas.open(noManifests(), allocator) == null && equal(why(), "no compute engine takes commands"), "no device, and the driver's reason: no compute engine takes commands")
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = std.process.count(arguments) == 2
+    _ = crash.install()
+    if !engine.makeRom(true) {
+        say("the ROM could not be made\n")
+        return 5
+    }
+    const names = [_][]const u8{ "polaris10_pfp_2.bin", "polaris10_me_2.bin", "polaris10_ce_2.bin", "polaris10_mec_2.bin", "polaris10_rlc.bin", "polaris10_sdma.bin", "polaris10_sdma1.bin", "polaris10_k_smc.bin", "polaris10_smc_sk.bin" }
+    for name_of in names {
+        if !engine.load(name_of) {
+            say("the firmware files could not be read (run from the repository's top)\n")
+            return 6
+        }
+    }
+    const allocator = std.heap.allocator()
+    if !text_module.loadFontFile(&small, "tests/support/fonts/DejaVuSans-subset.ttf".pointer, 13, allocator) || !makeIcon(allocator) {
+        say("the font could not be read (run from the repository's top)\n")
+        return 7
+    }
+    expect(calls.boot(7, SYSTEM_MOST), "a boot of stage 7: the calls served")
+    const facts = calls.facts()
+    expect(facts.computeRings == 1 && facts.flags & record.Flag.PROGRAMS != 0, "the record: compute ring 0, the calls' flag")
+    const before = counts()
+    sayCounts("before", before)
+    // What card.brixos.mlx's offer does, over the kernel's code here.
+    _ = driver.offer(calls.interface())
+    gpu_canvas.explainWith(@intFromPtr(reason.why))
+    programs(allocator, before)
+    if failed == 0 { taken(allocator, before) }
+    if failed == 0 && show { cost(allocator, before) }
+    if failed == 0 { lost(allocator) }
+    if failed == 0 { reasons(allocator) }
+    if show {
+        say(engine.log[0..engine.logged])
+        say("--\nframes painted on the card and compared: ")
+        sayNumber(framesOnCard)
+        say("\n")
+    }
+    if failed != 0 { return failed }
+    return 13
+}

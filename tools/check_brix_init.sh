@@ -141,9 +141,15 @@ for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor ]] && break; sleep 0.1; do
 wait_for '^impulse: brixOS.s init$'
 wait_for '^impulse: services defined: 5$'
 echo "ok   the kernel starts impulse as the first process; it reads the five services"
+# Before the first service starts the init asks the kernel for the graphics
+# card's engines (system_graphics); QEMU has no card of ours, and its log
+# says what the kernel answered.
+wait_for "^impulse: the graphics card's engines: no card here whose engines the kernel brings up\$"
 # (On the line the serial shell's prompt may have started: both come
 # up at once, and which prints first is the scheduler's.)
 wait_for 'hello-from-the-oneshot$'
+output | awk '/^impulse: the graphics card.s engines: / { if (!asked) asked = NR } /hello-from-the-oneshot$/ { if (!service) service = NR } END { exit !(asked && service && asked < service) }' || fail "the init's line about the card's engines does not come before its first service's"
+echo "ok   the init asks for the graphics card's engines before a service starts; without a card of ours the kernel answers that there is none, and the init says so"
 echo "ok   a oneshot with log = console writes to the serial console through the init"
 # (The splash's notes land on the serial line beside the prompt.)
 wait_for '^root@brix:[^#]*# '

@@ -6,11 +6,26 @@
 // same bytes from facts a test gives it, so that the driver reads one form
 // on both; std.gpucard reads it. Nothing is imported here: the kernel and
 // host programs build this file alike.
+//
+// The record has two parts. The first RECORD bytes say what the card is
+// (`Facts`). A kernel that serves programs' contexts on the card puts the
+// card's work now after them (`Work`: how long compute ring 0 had work in
+// flight, the memory programs hold, the temperature where the kernel has
+// it, and a record for each process that holds a context, the busiest
+// first), and the first word is then the length of both. A task manager
+// reads the node twice and takes the difference of `busy` over the
+// difference of `at` for the card's load.
 
-// The record's bytes, which is also its first word: a later kernel's
-// record may be longer (its new fields after these), and a program reads
-// what it knows of it.
+// The first part's bytes, and the record's first word where it has no
+// second part: a later kernel's record may be longer (its new fields
+// after these), and a program reads what it knows of it.
 pub const RECORD: usize = 136
+// The second part: its fixed bytes, a process's record's, how many
+// processes it lists at most, and the longest record there is.
+pub const WORK: usize = 96
+pub const PROCESS_WORK: usize = 48
+pub const MOST_PROCESSES: usize = 16
+pub const MOST: usize = RECORD + WORK + MOST_PROCESSES * PROCESS_WORK
 
 // The flags.
 pub const Flag = struct {
@@ -88,6 +103,71 @@ pub const Facts = struct {
     name: []const u8
 }
 
+// What of the card's work is known (`Work.known`).
+pub const Known = struct {
+    pub const TEMPERATURE: u32 = 0x1
+    pub const FAN: u32 = 0x2
+}
+
+// The work's flags: compute ring 0 was left down (it hung) at this boot;
+// `busy` stands where it was then.
+pub const WorkFlag = struct {
+    pub const RING_DOWN: u32 = 0x1
+}
+
+// A process's flags: a context of its was lost.
+pub const ProcessFlag = struct {
+    pub const LOST: u32 = 0x1
+}
+
+// The card's work now, the record's second part.
+pub const Work = struct {
+    // Whether the record has this part (the kernel serves programs'
+    // contexts on the card); nothing below is said without it.
+    served: bool
+    // When the record was made, nanoseconds since the start (the kernel's
+    // monotonic clock), and the nanoseconds compute ring 0 had work in
+    // flight up to then, summed since the start.
+    at: usize
+    busy: usize
+    // The submits taken since the start.
+    submits: usize
+    // The card's own memory programs hold now and may hold in all, and
+    // the system's memory held for the card (the copy areas too) and its
+    // limit, bytes.
+    cardUsed: usize
+    cardMost: usize
+    systemUsed: usize
+    systemMost: usize
+    // What is known (Known), the temperature in thousandths of a degree
+    // Celsius and the fan's turns a minute (each 0 when not known).
+    known: u32
+    temperature: i32
+    fan: u32
+    // The contexts there are, those lost since the start, how many
+    // process records follow, the flags (WorkFlag).
+    contexts: u32
+    lost: u32
+    processes: u32
+    flags: u32
+}
+
+// What one process has of the card.
+pub const ProcessWork = struct {
+    // Its pid, the contexts it holds, its submits taken.
+    process: u32
+    contexts: u32
+    submits: usize
+    // The nanoseconds of the ring's time its submits took.
+    busy: usize
+    // The card's memory it holds and the system's it holds for the card
+    // (its contexts' copy areas too), bytes.
+    card: usize
+    system: usize
+    // ProcessFlag.
+    flags: u32
+}
+
 fn put32(into: [*]u8, at: usize, value: usize) -> void {
     into[at] = @intCast(u8, value & 0xFF)
     into[at + 1] = @intCast(u8, (value >> 8) & 0xFF)
@@ -136,12 +216,100 @@ pub fn encode(facts: *const Facts, into: [*]u8) -> void {
 }
 
 // The bytes of the record from `offset` on into `into`, at most
-// `capacity`: how many (0 at its end). A read of a node goes so.
+// `capacity`: how many (0 at its end). A read of a node goes so where the
+// record has its first part alone.
 pub fn readAt(facts: *const Facts, offset: usize, into: [*]u8, capacity: usize) -> usize {
     if offset >= RECORD { return 0 }
     var record: [RECORD]u8 = undefined
     encode(facts, &record)
     var count = RECORD - offset
+    if count > capacity { count = capacity }
+    var k: usize = 0
+    while k < count {
+        into[k] = record[offset + k]
+        k += 1
+    }
+    return count
+}
+
+// How many process records a record of `work` lists: what it says, the
+// most a record has at most.
+fn listed(work: *const Work) -> usize {
+    const said = @intCast(usize, work.*.processes)
+    return if said > MOST_PROCESSES { MOST_PROCESSES } else { said }
+}
+
+// The whole record's bytes with `work`: its first part alone when the
+// work is not served.
+pub fn length(work: *const Work) -> usize {
+    if !work.*.served { return RECORD }
+    return RECORD + WORK + listed(work) * PROCESS_WORK
+}
+
+// The record's second part of `work` and the first of `processes` it
+// lists, from byte `base` of `into` (WORK + PROCESS_WORK bytes a process):
+// its bytes.
+fn putWork(work: *const Work, processes: [*]const ProcessWork, into: [*]u8, base: usize) -> usize {
+    const count = listed(work)
+    const bytes = WORK + count * PROCESS_WORK
+    var k: usize = 0
+    while k < bytes {
+        into[base + k] = 0
+        k += 1
+    }
+    put64(into, base, work.*.at)
+    put64(into, base + 8, work.*.busy)
+    put64(into, base + 16, work.*.submits)
+    put64(into, base + 24, work.*.cardUsed)
+    put64(into, base + 32, work.*.cardMost)
+    put64(into, base + 40, work.*.systemUsed)
+    put64(into, base + 48, work.*.systemMost)
+    put32(into, base + 56, @intCast(usize, work.*.known))
+    put32(into, base + 60, @intCast(usize, @bitCast(u32, work.*.temperature)))
+    put32(into, base + 64, @intCast(usize, work.*.fan))
+    put32(into, base + 68, @intCast(usize, work.*.contexts))
+    put32(into, base + 72, @intCast(usize, work.*.lost))
+    put32(into, base + 76, count)
+    put32(into, base + 80, PROCESS_WORK)
+    put32(into, base + 84, @intCast(usize, work.*.flags))
+    var n: usize = 0
+    while n < count {
+        const at = base + WORK + n * PROCESS_WORK
+        const p = &processes[n]
+        put32(into, at, @intCast(usize, p.*.process))
+        put32(into, at + 4, @intCast(usize, p.*.contexts))
+        put64(into, at + 8, p.*.submits)
+        put64(into, at + 16, p.*.busy)
+        put64(into, at + 24, p.*.card)
+        put64(into, at + 32, p.*.system)
+        put32(into, at + 40, @intCast(usize, p.*.flags))
+        n += 1
+    }
+    return bytes
+}
+
+// The second part alone into `into`: its bytes.
+pub fn encodeWork(work: *const Work, processes: [*]const ProcessWork, into: [*]u8) -> usize { return putWork(work, processes, into, 0) }
+
+// The whole record of `facts` with `work` and its processes into `into`
+// (MOST bytes at most): its bytes, which its first word says too.
+pub fn encodeWith(facts: *const Facts, work: *const Work, processes: [*]const ProcessWork, into: [*]u8) -> usize {
+    encode(facts, into)
+    if !work.*.served { return RECORD }
+    const bytes = RECORD + putWork(work, processes, into, RECORD)
+    put32(into, 0, bytes)
+    return bytes
+}
+
+// A read of the node from `offset`, at most `capacity` bytes into `into`:
+// the whole record made once of `facts` and `work`, and the bytes asked
+// for taken out of it, so that one read large enough has one consistent
+// record. How many (0 at its end).
+pub fn readWith(facts: *const Facts, work: *const Work, processes: [*]const ProcessWork, offset: usize, into: [*]u8, capacity: usize) -> usize {
+    var record: [MOST]u8 = undefined
+    const bytes = encodeWith(facts, work, processes, &record)
+    if offset >= bytes { return 0 }
+    var count = bytes - offset
     if count > capacity { count = capacity }
     var k: usize = 0
     while k < count {
