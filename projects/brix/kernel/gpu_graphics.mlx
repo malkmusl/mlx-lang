@@ -25,7 +25,9 @@
 //        it there (38 words: the surface sync, the conditional execution,
 //        the host path's flush by the pre-fetch parser, the buffer, the
 //        invalidate, the end of pipe twice, the first one below the fence
-//        and without an interrupt). Proved by the two words and the ring's
+//        and asking for no interrupt). The interrupt ring's entries are
+//        taken once before the submission, so that one from before it does
+//        not count for the fence's. Proved by the two words and the ring's
 //        registers reading back, the scratch register, the buffer's word,
 //        the fence, the interrupt ring's entry of source 181 with ring id
 //        0, and the interrupt.
@@ -68,6 +70,9 @@ pub const SET_BASE_WORDS: usize = 4
 // below these; 32 bytes apart, as Linux's write-back slots are).
 pub const BUFFER_AT: usize = 256
 pub const TEST_AT: usize = 288
+// The microseconds an entry raised by the end-of-pipe interrupt's turning
+// on is given to come to the interrupt ring before the submission.
+pub const EARLY_US: usize = 100
 // (No such thing.)
 pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
 
@@ -108,6 +113,11 @@ pub const Graphics = struct {
     how: ring.Waited
     fence: usize
     entries: usize
+    // Of them, those the interrupt ring had before the indirect buffer was
+    // submitted (none is expected), and CP_INT_STATUS_RING0 before the
+    // end-of-pipe interrupt was turned on.
+    early: usize
+    stampBefore: usize
     interrupts: usize
     // The temperature before the step.
     before: usize
@@ -257,6 +267,8 @@ pub fn begin(g: *Graphics) -> void {
     g.*.how = ring.Waited.late
     g.*.fence = 0
     g.*.entries = 0
+    g.*.early = 0
+    g.*.stampBefore = 0
     g.*.interrupts = 0
     g.*.before = 0
 }
@@ -297,6 +309,30 @@ fn ringHolds(e: *engines.Engines, r: *const ring.Ring) -> usize {
     if on != (r.*.doorbell != NONE) || (doorbell & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 != compute.AMDGPU_DOORBELL_GFX_RING0 { return compute.CP_RB_DOORBELL_CONTROL }
     if rd(e, engines.CP_ME_CNTL) & (engines.CP_ME_CNTL__ME_HALT | engines.CP_ME_CNTL__PFP_HALT | engines.CP_ME_CNTL__CE_HALT) != 0 { return engines.CP_ME_CNTL }
     return NONE
+}
+
+// The end-of-pipe entries of the step where they are not the one expected:
+// how many, how many of them before the submission, and of the last
+// ring.EOPS each one's data, third word and the fence word when it was
+// taken; CP_INT_STATUS_RING0 before the interrupt was turned on.
+fn sayEntries(e: *engines.Engines, g: *const Graphics, r: *const ring.Ring) -> void {
+    num(e, " (entries: ", g.*.entries)
+    num(e, ", ", g.*.early)
+    say(e, " of them before the submission")
+    var n = r.*.entries - g.*.entries
+    if g.*.entries > ring.EOPS { n = r.*.entries - ring.EOPS }
+    var first = true
+    while n < r.*.entries {
+        say(e, if first { ": " } else { "; " })
+        word(e, "data ", r.*.eopData[n % ring.EOPS])
+        word(e, ", word ", r.*.eopWord[n % ring.EOPS])
+        word(e, ", the fence word ", r.*.eopFence[n % ring.EOPS])
+        say(e, " then")
+        first = false
+        n += 1
+    }
+    word(e, "; CP_INT_STATUS_RING0 ", g.*.stampBefore)
+    say(e, " before the end-of-pipe interrupt was turned on)")
 }
 
 // "HDP_ADDR_CONFIG 0x22011003 as found" or "... 0x0 -> 0x22011003".
@@ -459,6 +495,7 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     var waited = false
     g.*.fence = NONE
     if why.length == 0 && minded == engines.Change.none {
+        g.*.stampBefore = rd(e, ring.CP_INT_STATUS_RING0)
         compute.put(e, c, loaded.CP_INT_CNTL_RING0, rd(e, loaded.CP_INT_CNTL_RING0) | compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE)
         const check = c.*.writeBack + TEST_AT
         memoryWrite(l, check, loaded.TEST_BEFORE)
@@ -470,6 +507,12 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
             memoryWrite(l, buffer + k * 4, words[k])
             k += 1
         }
+        // What the interrupt ring has for this ring before the submission
+        // (an entry the turning on itself raised, say) is taken here: the
+        // wait below then counts only what comes after.
+        pause(e, EARLY_US)
+        ring.entries(e, l, r)
+        g.*.early = r.*.entries - entriesBefore
         g.*.fence = ring.submit(e, l, r, ring.gartAddress(e, buffer), words.length, 0)
         if g.*.fence == ring.NONE {
             why = "the graphics ring took no submission"
@@ -579,13 +622,12 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     if g.*.ownTaken { word(e, " (its read pointer the card's own; written back ", g.*.reported) }
     if g.*.ownTaken { say(e, ": the card writes it back a block at a time)") }
     num(e, "; an indirect buffer of 5 words ran: memory written, fence ", g.*.fence)
-    say(e, " (the end of pipe twice, the first below it without an interrupt), end-of-pipe entry (source ")
+    say(e, " (the end of pipe twice, the first below it and asking for no interrupt), end-of-pipe entry (source ")
     decimal(e, ring.VISLANDS30_IV_SRCID_CP_END_OF_PIPE)
     word(e, ", ring ", GRAPHICS_ID)
     num(e, ") after ", r.*.waited)
     say(e, " us")
-    if g.*.entries != 1 { num(e, " (entries: ", g.*.entries) }
-    if g.*.entries != 1 { say(e, ")") }
+    if g.*.entries != 1 || g.*.early != 0 { sayEntries(e, g, r) }
     if !e.*.routed {
         say(e, ", no interrupt (the card has neither MSI nor MSI-X)")
     } else {
