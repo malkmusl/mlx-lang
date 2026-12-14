@@ -1834,7 +1834,11 @@ submits, all of its work run"), for the first 16 contexts of a boot. A
 context's loss says how many submits it had made, and on the way down
 one line sums the boot up ("gpu: programs' work at this boot: 3 contexts
 made, 8125 submits taken, 0 lost before the way down"); the log of the
-boot before, which a machine keeps, shows both. A ring that does not move for 10 seconds
+boot before, which a machine keeps, shows both. The first time the
+card's interrupt comes to the kernel's handler is said once ("gpu: the
+card's interrupt came to the kernel's handler for the first time at this
+boot"): the steps themselves run with interrupts off, and the timer's
+tick takes the card's entries as well, so no other line shows it. A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
