@@ -657,15 +657,33 @@ Please carefully review the following terms and conditions before using the Soft
 
 ### <p align="center">Additional Project-Specific Terms and Conditions</p>
 
-**Project Name:** [Project Name]
+**Project Name:** Mlx
 
-**Covered Software or Release:** [Software / Version / Repository / Product]
+**Covered Software or Release:** The Mlx 1.0 specification suite and implementation workspace in the `malkmusl/mlx-lang` repository, including Mlx-authored software and documentation and the brixOS kernel. Third-Party Components remain subject to their separate licenses.
 
-**License Scope:** [Internal Use / Number of Users / Number of Devices / Duration / Other Limits]
+**License Scope:** Subject to Sections 3 and 4 and any applicable written order, except for the brixOS development permission below. No separate numerical user, device, or duration limits are specified here.
 
-**Permitted Exceptions:** [None / Description]
+**Permitted Exceptions:** The brixOS development permission below, rights that cannot be restricted by applicable law, and permissions expressly granted in a separate written agreement.
 
-**Additional Terms:** [None / Description]
+**Additional Terms:**
+
+- **Mlx Components:** The Software includes the project-authored Mlx compiler and toolchain, standard library, specifications and documentation, MLX Observatory, and desktop applications, where supplied with this Agreement. These examples do not limit the other project-authored materials covered by it.
+
+- **brixOS Kernel:** The brixOS kernel and its project-authored source code, specifications, design documents, interfaces, and related materials are part of the Software covered by this Agreement. The restrictions on modification, distribution, disclosure, and use in competing products in Sections 3 and 6 apply to these materials.
+
+- **MLX Smart Threads:** The MLX Smart Threads design and related project-authored materials are part of the Software covered by this Agreement. These include the documented Safe Threads, Smart Tasks, and Raw Threads model, as well as related threading, task, memory-safety, scheduling, and concurrency designs and their specifications, interfaces, source code, and implementations, where supplied. The restrictions in Sections 3 and 6 apply to these materials, including their incorporation into other software or use in developing a competing product.
+
+- **brixOS Development:** When brixOS and its development tools are made available, the Licensee may use them to develop, test, run, and distribute the Licensee's own independent programs for brixOS, including commercially and under a license of the Licensee's choice for the Licensee's own contributions. This permission is an exception to the Internal Use and distribution restrictions in Sections 3, 4, and 6 to the extent necessary for those activities. It does not permit modification of existing project-supplied programs, the kernel, development tools, libraries, or other project-supplied Software, except where mandatory law permits it. The Licensee may modify their own programs.
+
+- **Compiler Output and Runtime:** Using the Mlx toolchain does not transfer ownership of the Licensee's own source code or original contributions to generated output to malkmusl. Any Software components included in or linked into that output, including runtime or standard-library code, remain subject to their applicable license terms. For the brixOS development permission above, the Licensee may distribute unmodified project-supplied components, including in compiled or linked form, only as incorporated in or bundled with their own brixOS programs and only to the extent necessary to run those programs. Otherwise, distributing output containing components covered by this Agreement requires prior written authorization, except where otherwise permitted by applicable law or a separate written agreement. Ownership of the Licensee's contributions does not itself grant rights in included Software components.
+
+- **Project and Product Names:** Mlx, brixOS, MLX Smart Threads, and MLX Observatory are project or product names covered by Section 13. Their inclusion here does not represent that any name is a registered trademark.
+
+- **Public Availability:** Public availability of the repository does not by itself grant rights beyond those provided by this Agreement. Rights arising under applicable law or separately granted permissions remain unaffected.
+
+- **Patent Rights:** Any applicable patent rights relating to the brixOS kernel or MLX Smart Threads are reserved, subject to Section 14 and applicable law. As an exception to Section 14, a non-exclusive patent license is granted under patent rights licensable by malkmusl only to the extent necessary to exercise the brixOS development permission above. It does not grant a right to implement or distribute patented project technology independently of that permission. This reservation does not represent that a patent application has been filed or a patent granted.
+
+- **Scope of Protection:** These terms do not claim exclusive rights over ideas, principles, methods, or independently developed implementations as such, without prejudice to any applicable patent rights. They do not restrict rights that cannot be excluded under applicable law. Third-Party Components remain subject to Section 11 and their applicable licenses.
 
 *Note: Project-specific terms apply only where completed and expressly included with the relevant Software release or separately accepted by the Licensee. A project-specific term must not silently modify the general license for unrelated projects.*
 
@@ -673,7 +691,7 @@ Please carefully review the following terms and conditions before using the Soft
 
 ### <p align="center">Revision History</p>
 
-- **Revision 1**: Initial project-specific revision for [Project Name], July 15, 2026.
+- **Revision 1**: Initial project-specific revision for Mlx, December 14, 2026.
 
 ---
 
