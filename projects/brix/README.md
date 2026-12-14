@@ -679,7 +679,12 @@ mapped write-combining) until a graphical program maps it, and kept in a
 log (/devices/klog; klogsave writes it to boot.log on the brixfs
 volumes and keeps the boot before's beside it as boot.previous.log: what
 the kernel said in a boot that ended with a dark screen is read after
-the next one). `console.screen(false)` keeps a long dump off the screen (in
+the next one; the service stays, `klogsave follow`, and every two seconds
+writes boot.log anew where the log has grown, and beside it each home's
+compositor log as compositor.NAME.log, its last megabyte at most, the
+one of the boot before kept as compositor.NAME.previous.log: each file
+written beside its place, synced and renamed over it, so a machine
+switched off without a shutdown has them whole). `console.screen(false)` keeps a long dump off the screen (in
 the log and on the serial line only). A fault of the kernel's own stops
 it with a report on the screen (trap.mlx `stop`: what, where, the
 registers, the callers), drawn over whatever is there.
