@@ -1854,8 +1854,18 @@ that is what failed (the first wrong word, what it was and what the
 processor makes of it, or the step that failed and its answer), why the
 renderer did not start, or how many pixels of the first frame differ
 and where the first one is; and a frame the card could not compose
-later. So the kernel log a machine uploads by itself (logpush) says
-whether the desktop is composed on the card, and if not, why not. A ring that does not move for 10 seconds
+later. The self-test holds every word, so its account also says how far
+it went wrong ("64 of 256 words wrong, 0 of them as they were before
+the dispatch", or "255 of 256 words wrong, each as it was before the
+dispatch": the card ran no shader). The card's line has what the first
+frame took on the card and on the processor ("it took the card 41.3 ms,
+the processor 12.0 ms"), and after 120 frames one line says what a
+frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
+14.9 ms the longest"). So the kernel log a machine uploads by itself
+(logpush) says whether the desktop is composed on the card, how fast,
+and if not, why not. (A submit the kernel answers busy the driver asks
+again, for five seconds at the most: busy is the card not having run
+enough of the earlier work, not a failure.) A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
