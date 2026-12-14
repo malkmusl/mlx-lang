@@ -1789,6 +1789,15 @@ the word Info.STAGE):
   that is not Linux's), and G3's line says the word before the map and
   after it. Should the word lack the mark at G5 all the same, G5 puts it
   there by register, waits for the test once more, and says so.
+  The small program's fence is sent as Linux sends it on this ring: the
+  end of pipe twice, the first one below the fence and asking for no
+  interrupt. The interrupt ring's entries for the ring are taken once
+  before the program is submitted, so that an entry from before it cannot
+  stand for the fence's. One entry is expected; the RX 580 gave two at
+  its first passing boot, and where the count is not one the line says
+  how many came, how many of them before the submission, each one's
+  words and the fence word when it was taken, and the ring's interrupt
+  status before its interrupt was turned on.
 - 7: stage 7, a program's address space ("gpu: step V1"): the kernel makes
   one, maps a page of the system's memory and a page of the card's memory
   in it, and runs small programs in it on compute ring 0: one writes a
