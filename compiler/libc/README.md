@@ -135,8 +135,10 @@ and where it goes.
 - **`signal.mlx`**: `sigaction` with a restorer of its own, `signal`,
   `raise`, `kill`, sigsets, `sigprocmask`.
 - **`pthread.mlx`**: threads on `@spawnThread` (clone) with their own
-  blocks and stacks and the loaded modules' static TLS below the block
-  (next to glibc, the program's TLS adopted from `/proc/self/auxv`),
+  blocks and stacks, the loaded modules' static TLS below the block
+  (next to glibc, the program's TLS adopted from `/proc/self/auxv`), and
+  an alternate signal stack installed at the thread's entry (so
+  `std.crash` can report a worker's fault through `SA_ONSTACK`),
   `pthread_join`/`detach` (a registry of the live threads: a handle
   already joined answers ESRCH), mutexes (normal, recursive,
   error-checking), condition variables, rwlocks, spin locks, barriers,
