@@ -1683,7 +1683,13 @@ a ring that hangs before it passed that fence gets a second line saying
 so. A process has 255 handles (as many as a handle's slot byte names):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
-more a window. So the kernel log a machine uploads by itself
+more a window; and 1024 address regions (256 before), one for each
+mapping. A call on a context that is refused other than a submit
+(gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
+was made) and a refused mapping for the processor are said in the
+kernel's log with their status and, where the kernel knows it, the limit
+("gpu: context 0 (process 41): gpu_memory of 16588800 bytes answered
+status 21: no handle left in the process's table"), a few a context. So the kernel log a machine uploads by itself
 (logpush) says whether the desktop is composed on the card, how fast,
 and if not, why not. (A submit the kernel answers busy the driver asks
 again, for five seconds at the most: busy is the card not having run
