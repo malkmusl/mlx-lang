@@ -1865,7 +1865,21 @@ frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
 processor, for good and with a line, where its renderer does not follow
 yet: when the display's size changes (the renderer's buffers are made
 for one size) and while the question whether to keep a display mode is
-on the screen (only the processor's composition draws it). A window whose upload buffer cannot be made fails its frame with
+on the screen (only the processor's composition draws it). `gpucheck` (projects/brix/tools/gpucheck) runs std.gpu's kernels on the
+machine's card and holds every word against the processor's: a divider
+over the edges of 32 bits, the test pattern, NV12, text, paint, and the
+four the desktop is composed with (blit, the blur, warp, shrink). The
+compositor checks one frame of the blit when it starts; the others first
+run in the frames a person looks at, so this is how a machine says
+whether its card computes them as the processor does ("gpucheck: 9 of 9
+of std.gpu's kernels are the processor's on the card, word for word, in
+412 ms (divider ok, pattern ok, ...)"), and where not ("gpucheck: blur
+(check 55): word 17 is 0x..., the processor's 0x...; 300 words of the
+comparison differ"). Its lines go into the kernel's log too.
+`gpucheck words` shows every word that differs. tests/524 runs its work
+on the host's card; tools/check_brix_vulkan.sh runs it in QEMU, where
+there is no card.
+A window whose upload buffer cannot be made fails its frame with
 that reason ("renderer: no memory in Vulkan for a window's upload
 buffer; composing on the processor from now on") instead of being left
 out of the picture. The kernel says once a boot that its first fill of

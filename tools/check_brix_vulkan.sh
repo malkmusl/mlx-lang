@@ -7,6 +7,9 @@
 #    /devices/gpu0 and there is none;
 # 2. vkinfo (the image's own tool, the driver linked in) says in one line
 #    that there is no Vulkan device, and ends with status 1;
+#    gpucheck (std.gpu's kernels on the card against the processor's)
+#    says the same in its line, ends with status 1, and its line is in
+#    the kernel's log by its name;
 # 3. the calls of a card's context answer as the spec says without a card:
 #    no card, no context of one (not_found), each of the six on no handle
 #    and on a made-up one invalid_handle, on a handle that is no context
@@ -54,10 +57,11 @@ mkdir -p "$work/bin" "$work/services"
 "$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet $brix projects/brix/tools/vkinfo/main.mlx -o "$work/vkinfo"
 "$compiler" --quiet $brix projects/brix/tools/gpucalls/main.mlx -o "$work/gpucalls"
+"$compiler" --quiet $brix projects/brix/tools/gpucheck/main.mlx -o "$work/gpucheck"
 for program in ls cat echo; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "vkinfo=$work/vkinfo" "gpucalls=$work/gpucalls" "$work/bin/"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "vkinfo=$work/vkinfo" "gpucheck=$work/gpucheck" "gpucalls=$work/gpucalls" "$work/bin/"
 echo "ok   the kernel, vkinfo, the probe of the calls and the image build"
 
 boot() {
@@ -132,17 +136,25 @@ output | to_end grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1
 output > "$work/now"
 grep -aq '^GPU0:' "$work/now" && fail "vkinfo lists a device"
 echo "ok   vkinfo runs on brixOS without the card: \"no Vulkan device\", status 1"
+type_line 'gpucheck; echo gpucheck $?'
+wait_for '^gpucheck [0-9]*$'
+output | to_end grep -aqx 'gpucheck: no Vulkan device (no card our driver serves)' || fail "gpucheck does not say that there is no Vulkan device"
+output | to_end grep -aq '^gpucheck 1$' || fail "gpucheck does not end with status 1 without a device"
+type_line 'cat /devices/klog; echo logged $?'
+wait_for '^logged 0$'
+output | to_end grep -aq '(gpucheck) notes: gpucheck: no Vulkan device (no card our driver serves)$' || fail "gpucheck's line is not in the kernel's log"
+echo "ok   gpucheck runs on brixOS without the card: its line on the output and in the kernel's log, status 1"
 
 # ---- 3. the calls ----
 type_line 'gpucalls; echo probed $?'
 wait_for '^probed 0$'
 for want in 'gpucalls: cards 0' 'gpucalls: describe gpu0 -6' 'gpucalls: open gpu0 -6' \
     'gpucalls: no handle: -1 -1 -1 -1 -1 -1' 'gpucalls: made-up handle: -1 -1 -1 -1 -1 -1' \
-    "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: call 86 -18'; do
+    "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: call 87 -18'; do
     output | to_end grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
 done
 stop
-echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 86 unsupported"
+echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 87 unsupported"
 
 # ---- 4. the desktop ----
 if [[ ! -f $fonts/DejaVuSansMono.ttf || ! -f $fonts/DejaVuSans.ttf ]]; then

@@ -1,0 +1,349 @@
+// gpucheck's work, over a card interface (the native one in main.mlx; a
+// host's in tests/524): std.gpu's kernels run on the card through std.gpu
+// over our driver, every word of their results held against the
+// processor's.
+//
+// The cases are tests/497's, run through a runner of ours as tests/509
+// runs them on the host's card: a divider over the edges of 32 bits (the
+// division our compiler lowers to the card's reciprocal), the test
+// pattern, NV12, text, paint, and the four the desktop is composed with:
+// blit, the blur (its pass and its mask), warp and shrink. The compositor
+// holds one frame of the blit against the processor's when it starts
+// (card.brixos.mlx); the others first run in the frames a person looks
+// at. This says of each whether a machine's card computes it as the
+// processor does, and where not: the check of the case that failed, the
+// first word that differs, what it is and what the processor makes of
+// it.
+//
+// Said on the output, and in a few lines to `note` (on brixOS the
+// kernel's log: what leaves the machine by itself).
+const std = @import("std")
+const vk = @import("std.vulkan")
+const loader = @import("std.vulkan.loader")
+const gpu = @import("std.gpu")
+const card = @import("../../vulkan/card.mlx")
+const driver = @import("../../vulkan/driver.mlx")
+const shader = @import("../../vulkan/shader.mlx")
+const selftest = @import("../../vulkan/selftest.mlx")
+const kernels = @import("../../../../tests/497_gcn_compiler_runtime.mlx")
+
+pub const Say = fn([]const u8) -> void
+
+// A line for the log: at most as long as a note may be.
+pub const LINE: usize = 320
+// How many of the cases that failed get a line of their own in the log
+// (a process has a few notes; the summary names every case).
+pub const DETAILS: usize = 3
+pub const CASES: usize = 9
+
+var context: gpu.Context = undefined // (per run)
+var opened: loader.Driver = undefined // (per run)
+var kernel: gpu.Kernel = undefined // (per run)
+var buffers: [4]gpu.Buffer = undefined // (per run)
+var handles: [4]vk.Buffer = undefined // (per run)
+
+// What the kernel binds and pushes, by our compiler (the driver compiles
+// it again at the pipeline), and the kernel made of it.
+fn compileThrough(words: []const u32) -> bool {
+    var facts: shader.Facts = undefined
+    var failure: shader.Failure = undefined
+    var room: [16384]u32 = undefined
+    if !shader.compile(words, std.page_allocator.init(), room[0..], &facts, &failure) { return false }
+    var bindings: u32 = 0
+    while bindings < 32 && (facts.bindings >> @intCast(u5, bindings)) != 0 { bindings += 1 }
+    return gpu.createKernel(&context, &kernel, words.pointer, words.length, bindings, facts.pushWords)
+}
+
+// The cases' four buffers into the card's, the kernel dispatched in a
+// frame of its own, and the card's buffers back.
+fn dispatchThrough(push: []const u32, bufferCount: usize, groupsX: u32, groupsY: u32) -> bool {
+    var b: usize = 0
+    while b < 4 {
+        const into: [*]u32 = unsafe { @ptrFromInt([*]u32, buffers[b].address) }
+        var k: usize = 0
+        while k < kernels.WORDS {
+            into[k] = kernels.buffers[b][k]
+            k += 1
+        }
+        b += 1
+    }
+    var words: [32]u32 = undefined
+    var k: usize = 0
+    while k < 32 {
+        words[k] = if k < push.length { push[k] } else { 0 }
+        k += 1
+    }
+    if !gpu.begin(&context) { return false }
+    if !gpu.dispatch(&context, &kernel, &handles, &words, groupsX, groupsY) { return false }
+    if !gpu.submit(&context) { return false }
+    b = 0
+    while b < 4 {
+        const from: [*]const u32 = unsafe { @ptrFromInt([*]const u32, buffers[b].address) }
+        k = 0
+        while k < kernels.WORDS {
+            kernels.buffers[b][k] = from[k]
+            k += 1
+        }
+        b += 1
+    }
+    return true
+}
+
+pub fn caseName(which: usize) -> []const u8 {
+    if which == 0 { return "divider" }
+    if which == 1 { return "pattern" }
+    if which == 2 { return "nv12" }
+    if which == 3 { return "text" }
+    if which == 4 { return "paint" }
+    if which == 5 { return "blit" }
+    if which == 6 { return "blur" }
+    if which == 7 { return "warp" }
+    return "shrink"
+}
+
+// The divider over every pair of the edges (no divisor 0), as tests/509
+// has it: its checks are 80 (it does not compile) and 81 (a quotient or a
+// remainder is not the processor's).
+fn divider() -> void {
+    var count: usize = 0
+    for n in kernels.EDGES {
+        for d in kernels.EDGES {
+            if d != 0 && count < 320 {
+                kernels.buffers[0][count * 2] = n
+                kernels.buffers[0][count * 2 + 1] = d
+                count += 1
+            }
+        }
+    }
+    if !kernels.compileDivider() {
+        kernels.failed = 80
+    } else if !kernels.divisions(count) {
+        kernels.failed = 81
+    }
+}
+
+fn runCase(which: usize) -> void {
+    if which == 0 { divider() }
+    if which == 1 { kernels.testPattern() }
+    if which == 2 { kernels.testNv12() }
+    if which == 3 { kernels.testText() }
+    if which == 4 { kernels.testPaint() }
+    if which == 5 { kernels.testBlit() }
+    if which == 6 { kernels.testBlur() }
+    if which == 7 { kernels.testWarp() }
+    if which == 8 { kernels.testShrink() }
+}
+
+// What a case's check number says of where it failed (tests/497's
+// numbers: the tens are the case, the units the step).
+const Step = enum(u8) {
+    made,
+    dispatched,
+    resources,
+    words,
+}
+
+fn stepOf(check: u8, haveWord: bool) -> Step {
+    if check == 21 || check == 22 { return Step.resources }
+    if check == 1 || check == 53 || check >= 10 && check % 10 == 0 { return Step.made }
+    if check == 2 || check == 23 || check == 54 || check >= 10 && check % 10 == 1 && check != 21 && check != 81 { return Step.dispatched }
+    // (The divider's one check is its dispatch and its words: a word
+    // that differs was kept, or the dispatch did not run.)
+    if check == 81 && !haveWord { return Step.dispatched }
+    return Step.words
+}
+
+fn stepWords(step: Step) -> []const u8 {
+    if step == Step.resources { return "its font or atlas could not be made" }
+    if step == Step.made { return "the kernel could not be made" }
+    if step == Step.dispatched { return "the dispatch did not run" }
+    return "words differ"
+}
+
+// Why no device opened, in the driver's words where it is ours.
+fn refusalWords(status: gpu.Status, ours: bool, into: [*]u8, at: usize) -> usize {
+    var length = at
+    if ours && driver.refusal() != driver.Refusal.NONE {
+        length = std.text.append(into, length, LINE, driver.refusalText(driver.refusal()))
+        if driver.refusal() == driver.Refusal.SELF_TEST {
+            length = std.text.append(into, length, LINE, " (")
+            length = selftest.detail(into, length, LINE)
+            length = std.text.append(into, length, LINE, ")")
+        }
+        return length
+    }
+    return std.text.append(into, length, LINE, gpu.statusMessage(status))
+}
+
+// Whether to show the cases' own account of a word that differs on the
+// output (every such word's place, tests/497's `show`).
+pub var details = false // (per run)
+// Whether std.gpu's own report of a device that is lost is left out (it
+// goes to the person's crashes.log: a test that loses one on purpose).
+pub var quiet = false // (per run)
+
+// 0: every case as the processor's. 1: not, or no device.
+pub fn run(interface: card.Card, arguments: [][*]const u8, say: Say, note: Say) -> u8 {
+    const allocator = std.heap.allocator()
+    var line: [LINE]u8 = undefined
+    var length: usize = 0
+    _ = driver.offer(interface)
+    var manifests: loader.Manifests = undefined
+    const found = loader.findDrivers(&manifests, arguments, allocator)
+    var have = false
+    var refused = false
+    var index: usize = 0
+    while index < found && !have {
+        const manifest = loader.manifestAt(&manifests, index)
+        index += 1
+        if loader.openDriver(&opened, manifest, allocator) != loader.Status.ok { continue }
+        var options = gpu.defaultOptions("gpucheck".pointer)
+        context.device = 0
+        const status = gpu.open(&context, opened, &options, allocator)
+        if status == gpu.Status.ok {
+            have = true
+            if quiet { context.diagnostics = 0 }
+        } else {
+            if !refused {
+                length = std.text.append(&line, 0, LINE, "gpucheck: no Vulkan device opens: ")
+                length = refusalWords(status, manifest.*.builtIn != 0, &line, length)
+                refused = true
+            }
+            loader.closeDriver(&opened)
+        }
+    }
+    if !have {
+        if !refused { length = std.text.append(&line, 0, LINE, "gpucheck: no Vulkan device (no card our driver serves)") }
+        say(line[0..length])
+        say("\n")
+        note(line[0..length])
+        return 1
+    }
+    const given = gpu.deviceName(&context)
+    var name: [256]u8 = undefined
+    var nameLength: usize = 0
+    while nameLength < 256 && given[nameLength] != 0 {
+        name[nameLength] = given[nameLength]
+        nameLength += 1
+    }
+    say("gpucheck: ")
+    say(name[0..nameLength])
+    say(": std.gpu's kernels on the card, every word against the processor's\n")
+    var k: usize = 0
+    var made = true
+    while k < 4 {
+        if made && !gpu.createBuffer(&context, &buffers[k], @intCast(u64, kernels.WORDS * 4), false) { made = false }
+        if made { handles[k] = buffers[k].buffer }
+        k += 1
+    }
+    if !made {
+        length = std.text.append(&line, 0, LINE, "gpucheck: no memory in Vulkan for the cases' four buffers")
+        say(line[0..length])
+        say("\n")
+        note(line[0..length])
+        gpu.close(&context)
+        loader.closeDriver(&opened)
+        return 1
+    }
+    kernels.show = details
+    kernels.runner = kernels.Runner.{ .compile = compileThrough, .dispatch = dispatchThrough }
+    kernels.runnerSet = true
+    var failedAt: [CASES]u8 = undefined
+    var firstSet: [CASES]bool = undefined
+    var firstWord: [CASES]usize = undefined
+    var firstGot: [CASES]u32 = undefined
+    var firstWant: [CASES]u32 = undefined
+    var firstCount: [CASES]usize = undefined
+    var right: usize = 0
+    const began = std.time.milliseconds()
+    var which: usize = 0
+    while which < CASES {
+        kernels.failed = 0
+        kernels.firstSet = false
+        runCase(which)
+        failedAt[which] = kernels.failed
+        firstSet[which] = kernels.firstSet
+        firstWord[which] = kernels.firstWord
+        firstGot[which] = kernels.firstGot
+        firstWant[which] = kernels.firstWant
+        firstCount[which] = kernels.firstCount
+        say("  ")
+        say(caseName(which))
+        if kernels.failed == 0 {
+            right += 1
+            say(": the processor's\n")
+        } else {
+            length = std.text.append(&line, 0, LINE, ": NOT the processor's (check ")
+            length = std.text.appendUnsigned(&line, length, LINE, @intCast(usize, kernels.failed))
+            length = std.text.append(&line, length, LINE, ": ")
+            length = std.text.append(&line, length, LINE, stepWords(stepOf(kernels.failed, kernels.firstSet)))
+            length = std.text.append(&line, length, LINE, ")\n")
+            say(line[0..length])
+        }
+        which += 1
+    }
+    const took = std.time.milliseconds() - began
+    kernels.runnerSet = false
+    kernels.failed = 0
+    gpu.close(&context)
+    loader.closeDriver(&opened)
+    // The summary: how many, then every case by name.
+    length = std.text.append(&line, 0, LINE, "gpucheck: ")
+    length = std.text.appendUnsigned(&line, length, LINE, right)
+    length = std.text.append(&line, length, LINE, " of ")
+    length = std.text.appendUnsigned(&line, length, LINE, CASES)
+    length = std.text.append(&line, length, LINE, " of std.gpu's kernels are the processor's on the card, word for word, in ")
+    length = std.text.appendUnsigned(&line, length, LINE, took)
+    length = std.text.append(&line, length, LINE, " ms (")
+    which = 0
+    while which < CASES {
+        if which != 0 { length = std.text.append(&line, length, LINE, ", ") }
+        length = std.text.append(&line, length, LINE, caseName(which))
+        if failedAt[which] == 0 {
+            length = std.text.append(&line, length, LINE, " ok")
+        } else {
+            length = std.text.append(&line, length, LINE, " WRONG, check ")
+            length = std.text.appendUnsigned(&line, length, LINE, @intCast(usize, failedAt[which]))
+        }
+        which += 1
+    }
+    length = std.text.append(&line, length, LINE, ")")
+    say(line[0..length])
+    say("\n")
+    note(line[0..length])
+    // The first cases that failed, each in a line: where.
+    var said: usize = 0
+    which = 0
+    while which < CASES && said < DETAILS {
+        if failedAt[which] != 0 {
+            length = std.text.append(&line, 0, LINE, "gpucheck: ")
+            length = std.text.append(&line, length, LINE, caseName(which))
+            length = std.text.append(&line, length, LINE, " (check ")
+            length = std.text.appendUnsigned(&line, length, LINE, @intCast(usize, failedAt[which]))
+            length = std.text.append(&line, length, LINE, "): ")
+            const step = stepOf(failedAt[which], firstSet[which])
+            // (A word is the case's own only where its words were what
+            // failed: after a dispatch that did not run the buffers hold
+            // what was put in.)
+            if step == Step.words && firstSet[which] {
+                length = std.text.append(&line, length, LINE, "word ")
+                length = std.text.appendUnsigned(&line, length, LINE, firstWord[which])
+                length = std.text.append(&line, length, LINE, " is 0x")
+                length = std.text.appendHex(&line, length, LINE, @intCast(usize, firstGot[which]))
+                length = std.text.append(&line, length, LINE, ", the processor's 0x")
+                length = std.text.appendHex(&line, length, LINE, @intCast(usize, firstWant[which]))
+                length = std.text.append(&line, length, LINE, "; ")
+                length = std.text.appendUnsigned(&line, length, LINE, firstCount[which])
+                length = std.text.append(&line, length, LINE, if firstCount[which] == 1 { " word of the comparison differs" } else { " words of the comparison differ" })
+            } else {
+                length = std.text.append(&line, length, LINE, stepWords(step))
+            }
+            say(line[0..length])
+            say("\n")
+            note(line[0..length])
+            said += 1
+        }
+        which += 1
+    }
+    return if right == CASES { 0 } else { 1 }
+}
