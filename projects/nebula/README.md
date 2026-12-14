@@ -209,14 +209,15 @@ Nebula is not finished. What is known to be open:
       ray as before, but the search no longer misses faces seen at a
       slant and thin edges, nor the far side of a fold behind a dot of
       the near side (its steps behind the dot no longer double), and a
-      sample no dot covers between dots far apart, near the black tip, is
+      sample no dot covers between dots far apart is
       searched from the depth of the dots on either side (6 samples at
       most). Against what pickAt picks (a march along each ray), every
       third pixel of 27 views of OKLab's body at 200 x 200: before this
       work up to 80 pixels of a view were more than 8 off in a channel,
       up to 255; now at most one, up to 23. Holes in OKLab's body (a
-      transparent pixel with the eight round it opaque): none at 260, one
-      at 720 (1 and 10 before). CPU time of one sharp render, before this
+      transparent pixel with the eight round it opaque): none at 260 or
+      720 (1 and 10 before; the last one at 720 went with the black tip's
+      points). CPU time of one sharp render, before this
       work and now (best of 5 with the points kept, a load of 1 to 2.5 on
       4 cores): at 260 x 260 OKLab 140 and 91 ms, cut at 0.6 134 and 61,
       the sRGB cube 66 and 40, cut at 0.6 934 and 156, the linear cube
@@ -243,13 +244,34 @@ Nebula is not finished. What is known to be open:
       has no card; and the compute shader compiler has no floats, no
       `break` and no calls, which the search along the ray needs. On
       Linux the Vulkan compute path works only on the host's card model.
-- [ ] **OKLab's black tip.** The outline of the sharp OKLab body is
-      ragged by a few pixels at its black tip: the cube root puts the
-      faces' points far apart there (the first ones about 37 samples from
-      the tip), farther than the search between dots reaches (6
-      samples), so samples there keep the ground or a dot's edge. Inside
-      the body no hole is left at 260 a side, one at 720. It was so
-      before the work above.
+- [x] **OKLab's black tip.** The sharp OKLab body's outline is now as
+      clean at its black tip as elsewhere. The cube root put the faces'
+      points far apart there (at 720 a side the first about 37 samples
+      from the tip), farther than the search between dots reaches. Now
+      the three faces at black have points of their own (up to 0.1 in
+      the other channel, closer together towards black; 1.2 % more
+      points, drawn only where OKLab is shown); nothing below 0 counts as
+      inside (a millionth of light made the body round black up to 0.02
+      larger, where pickAt picked black and nothing was drawn); and the
+      search from the dots and pickAt's march look for a thin sliver of
+      the body between two steps past different bounds of it (a wedge
+      near an edge, black to blue the worst). The points after the
+      faces' rows are drawn a part a step (the cut face's alone took
+      14 ms in one step at 720). Against an exact reference (along a ray
+      the channels are cubics), within 0.3 of the tip in 16 views:
+      samples showing the ground where the body is were up to 233, 1208
+      and 1976 at 260, 600 and 720, pixels more than 8 off up to 63, 340
+      and 567, holes up to 1, 5 and 7; now none of each, nor anywhere in
+      the picture, nor in a sweep of 224 views at 260 and 720. A sharp
+      render, before and now (best of 5): OKLab 87 and 93 ms at 260, 478
+      and 505 at 600; cut at 0.6 60 and 63, 321 and 333; the cubes within
+      2 to 4 %; OKLab's plain picture 5 to 11 % longer (6.3 ms at 260);
+      12 frames until sharp at 260 (11 before). Tests: 38 checks 19 to 23,
+      and check 18 now wants no hole at 720; each failed with its own
+      number on code broken on purpose. The screenshots are remade.
+      Still so, as before: the last step (the whole picture shrunk again)
+      takes 11 to 13 ms at 600 and 16 to 18 at 720, and opaque samples
+      reach one sample past the outline.
 - [x] **OKLab further.** The palette's nearest colour is the nearest in
       OKLab with a and b counted twice (color.distanceOklab2), not by
       CIE76's distance in Lab: palette.nearest, the Finder, and so
