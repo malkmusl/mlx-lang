@@ -1895,7 +1895,10 @@ so. A process has 255 handles (as many as a handle's slot byte names):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
 more a window; and one address region for each mapping (regions.mlx:
-32,768 at most). A call on a context that is refused other than a submit
+32,768 at most). The table's size costs a process nothing it does not
+use: it keeps the highest slot it has used, and beginning, branching and
+ending a process go over the slots up to there (tools/check_brix_costs.sh
+holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
 (gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
 was made) and a refused mapping for the processor are said in the
 kernel's log with their status and, where the kernel knows it, the limit
