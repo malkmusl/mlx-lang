@@ -338,11 +338,15 @@ a note of 320 bytes 0
 a note past a process's most (too many) 21
 the note is in the kernel's log, by its process's name
 no refused note is in the kernel's log
+more than 200 handles at once
+the highest slot a handle names 255
+a handle past a process's most (too many) 21
+a handle again once they are closed
 END
 output | sed -n '/^@@ native$/,/^@@ end 7$/p' | sed '1d;$d' | grep -v '^$' > "$work/native.brix"
 diff "$work/native.expected" "$work/native.brix" > "$work/native.diff" || fail "the native calls answer otherwise (< expected, > brixOS): $(cat "$work/native.diff")"
 output | grep -q 'notes: native: a line a program left here' && fail "a program's note for the kernel's log is on the serial line too"
-echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, process_exit"
+echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, 255 handles a process, process_exit"
 
 # brixOS's events: the queue, the upcall, a wait it interrupts, a default
 # action, a fault through the upcall.

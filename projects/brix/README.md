@@ -1865,7 +1865,19 @@ frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
 processor, for good and with a line, where its renderer does not follow
 yet: when the display's size changes (the renderer's buffers are made
 for one size) and while the question whether to keep a display mode is
-on the screen (only the processor's composition draws it). So the kernel log a machine uploads by itself
+on the screen (only the processor's composition draws it). A window whose upload buffer cannot be made fails its frame with
+that reason ("renderer: no memory in Vulkan for a window's upload
+buffer; composing on the processor from now on") instead of being left
+out of the picture. The kernel says once a boot that its first fill of
+the card's memory ran ("gpu: the kernel's first fill of the card's
+memory at this boot (16588800 bytes cleared by DMA_DATA in compute ring
+0 itself, fence 3) was seen done 10 ms after it was given"): the fill is
+the kernel's own DMA_DATA at the ring's level, which no stage runs, and
+a ring that hangs before it passed that fence gets a second line saying
+so. A process has 255 handles (as many as a handle's slot byte names):
+a program on the card holds one for its context, each fence and each
+block of memory, the compositor's renderer 26 at its first frame and one
+more a window. So the kernel log a machine uploads by itself
 (logpush) says whether the desktop is composed on the card, how fast,
 and if not, why not. (A submit the kernel answers busy the driver asks
 again, for five seconds at the most: busy is the card not having run
