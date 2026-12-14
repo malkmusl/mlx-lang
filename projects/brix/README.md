@@ -1826,7 +1826,11 @@ mappings; the seven address spaces bound the contexts in all. A fault
 in a program's address space, a privileged register or instruction (told
 to the program whose stream it came in), or a ring that
 hangs loses that program's context ("gpu: context 0 (process 41) lost:
-..."), and the others go on. A ring that does not move for 10 seconds
+..."), and the others go on. The kernel's log also says whose work ran
+on the card: one line when a context's first work has run ("gpu: context
+0 (process 41): its first work ran on compute ring 0, in address space 1
+(fence 9)") and one when it ends ("gpu: context 0 (process 41) ended: 12
+submits, all of its work run"), for the first 16 contexts of a boot. A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
