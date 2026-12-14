@@ -121,7 +121,7 @@ driver, proven on the host card, whose submits are executed.
 
 | File | What it is |
 | --- | --- |
-| `device.mlx` | What the parts share: the card interface, the device and queue objects, host memory, the card's memory the driver makes for itself and the card addresses it chooses (code below 4 GiB, everything else above) |
+| `device.mlx` | What the parts share: the card interface, the device and queue objects, host memory, the card's memory the driver makes for itself and the card addresses it chooses (code below 4 GiB, everything else above); every block of the kernel's memory the device holds, so that vkDestroyDevice gives back what a program left undestroyed (its memory, pipelines and pools would stay the process's in the kernel until it ends) |
 | `memory.mlx` | vkAllocateMemory (a memory handle of the card, mapped at the device's address, zeroed), vkMapMemory (the processor's mapping, kept), vkFreeMemory; buffers and their binding |
 | `pipeline.mlx` | Shader modules, descriptor set layouts, pools and sets (16-byte buffer descriptors in the card's memory, binding b at 16 * b), pipeline layouts, compute pipelines (our compiler; the code below 4 GiB at 256 bytes; the 15 register words of the study's 4.3 A) |
 | `commands.mlx` | Command pools and buffers as growing streams of packets; bind, push, dispatch, barrier, copy and fill as RADV writes them on a compute ring of GFX8 |
