@@ -13,6 +13,20 @@
 //     if gpucard.describe(0, &device) == 0 { ... device.name, device.memory ... }
 //     const context = gpucard.open(0)          // a gpu handle, or a status
 //
+// At a boot whose kernel serves contexts the record goes on with the
+// card's work now (Work: how long its ring had work in flight, the memory
+// programs hold, the temperature, and a ProcessWork for each process that
+// holds a context, the busiest first). `look` reads both parts in one
+// read; two looks a while apart give the card's load between them:
+//
+//     var before: gpucard.Work = undefined
+//     var now: gpucard.Work = undefined
+//     var list: [gpucard.MOST_PROCESSES]gpucard.ProcessWork = undefined
+//     _ = gpucard.look(0, &device, &before, &list, list.length)
+//     ...                                      // a second, say
+//     const count = gpucard.look(0, &device, &now, &list, list.length)
+//     if count >= 0 && now.served { ... gpucard.loadPerMille(&before, &now) ... }
+//
 // What a context does (memory for the card, its addresses, submits and
 // fences) is served by the kernel at a boot whose card's engines came up
 // as far as programs' address spaces (`Device.computeRings` is 1 then and
@@ -51,9 +65,21 @@ pub const GPU_FENCE: usize = brix.NATIVE_BASE + 85
 pub const KIND: u32 = 10
 pub const FENCE_KIND: u32 = 11
 
-// The record's bytes as this module knows it (a longer one of a later
-// kernel is read as far as these go).
+// The bytes of the record's first part, what the card is (a longer
+// record is read as far as these go by `decode` and `describe`).
 pub const RECORD: usize = 136
+
+// The record's second part, the card's work now (Work), which a kernel
+// that serves contexts gives after the first: where it begins, its fixed
+// bytes, the bytes of a process's record as this module knows it, and the
+// most processes a record lists. The record's first word is then the
+// length of both parts and the process records.
+pub const WORK_AT: usize = 136
+pub const WORK: usize = 96
+pub const PROCESS_WORK: usize = 48
+pub const MOST_PROCESSES: usize = 16
+// The longest record there is: what `look` reads into.
+pub const MOST_RECORD: usize = WORK_AT + WORK + MOST_PROCESSES * PROCESS_WORK
 
 // The most cards looked for (/devices/gpu0 to gpu7).
 pub const MOST: usize = 8
@@ -132,7 +158,8 @@ pub const Stream = struct {
 
 // A card's record, as read.
 pub const Device = struct {
-    // The record's bytes as the kernel has it.
+    // The record's bytes as the kernel has it: all of it, the card's
+    // work and the process records too where the kernel gives them.
     length: u32
     flags: u32
     vendor: u32
@@ -167,6 +194,77 @@ pub const Device = struct {
     name: [32]u8
 }
 
+// What of the card's work is known (Work.known).
+pub const Known = struct {
+    pub const TEMPERATURE: u32 = 0x1
+    pub const FAN: u32 = 0x2
+}
+
+// The work's flags (Work.flags): the card's compute ring hung at this
+// boot and stays down; `busy` stands where it was then.
+pub const WorkFlag = struct {
+    pub const RING_DOWN: u32 = 0x1
+}
+
+// A process's flags (ProcessWork.flags): a context of its was lost.
+pub const ProcessFlag = struct {
+    pub const LOST: u32 = 0x1
+}
+
+// The card's work now, the record's second part.
+pub const Work = struct {
+    // Whether the record had this part (false: a kernel that serves no
+    // context, or an older one; every other field is 0 then).
+    served: bool
+    // When the kernel made the record, nanoseconds since the system's
+    // start by its monotonic clock, and the nanoseconds the card's
+    // compute ring had work in flight up to then, summed since the start
+    // (a program's work or the kernel's own clearing of the card's
+    // memory). The difference of `busy` over the difference of `at`
+    // between two looks is the card's load (loadPerMille).
+    at: u64
+    busy: u64
+    // The submits taken since the start.
+    submits: u64
+    // The card's own memory programs hold now and may hold in all; the
+    // system's memory held for the card (what the kernel keeps for a
+    // context too) and its limit; bytes.
+    cardUsed: u64
+    cardMost: u64
+    systemUsed: u64
+    systemMost: u64
+    // What is known (Known); the temperature in thousandths of a degree
+    // Celsius and the fan's turns a minute, each 0 when not known.
+    known: u32
+    temperature: i32
+    fan: u32
+    // The contexts there are now, those lost since the start, how many
+    // process records the kernel's record has (the busiest MOST_PROCESSES
+    // at most), the flags (WorkFlag).
+    contexts: u32
+    lost: u32
+    processes: u32
+    flags: u32
+}
+
+// What one process has of the card.
+pub const ProcessWork = struct {
+    // Its pid (process_list's), the contexts it holds, its submits taken.
+    process: u32
+    contexts: u32
+    submits: u64
+    // The nanoseconds of the ring's time its submits took, summed while it
+    // has held something of the card (the one that runs now counted up to
+    // the moment of the record).
+    busy: u64
+    // The card's memory it holds and the system's it holds for the card,
+    // bytes.
+    card: u64
+    system: u64
+    // ProcessFlag.
+    flags: u32
+}
+
 fn get32(bytes: [*]const u8, at: usize) -> u32 {
     return @intCast(u32, @intCast(usize, bytes[at]) | (@intCast(usize, bytes[at + 1]) << 8) | (@intCast(usize, bytes[at + 2]) << 16) | (@intCast(usize, bytes[at + 3]) << 24))
 }
@@ -177,7 +275,8 @@ fn get64(bytes: [*]const u8, at: usize) -> u64 {
 
 // The record in `bytes` (`length` of them read) into `into`: false when it
 // is not one (shorter than its fixed part, or its first word says less).
-// What a longer record of a later kernel adds is not read.
+// What a longer record adds is not read here (the card's work:
+// decodeWork).
 pub fn decode(bytes: [*]const u8, length: usize, into: *Device) -> bool {
     if length < RECORD { return false }
     const said = @intCast(usize, get32(bytes, 0))
@@ -209,6 +308,79 @@ pub fn decode(bytes: [*]const u8, length: usize, into: *Device) -> bool {
     }
     into.*.why = get32(bytes, 128)
     return true
+}
+
+// The record's second part in `bytes` (`length` of them read, from the
+// record's start) into `into`, and its process records into `processes`,
+// `capacity` of them at most: how many were read. `into.served` is false
+// (and everything else 0) when the record has no such part: it is as long
+// as its first part alone, or less was read than the part's fixed bytes.
+// A process record a later kernel made longer is read as far as this one
+// goes; process records beyond what was read or beyond `capacity` are
+// left out (`into.processes` still says how many the record has).
+pub fn decodeWork(bytes: [*]const u8, length: usize, into: *Work, processes: [*]ProcessWork, capacity: usize) -> usize {
+    into.* = Work.{ .served = false, .at = 0, .busy = 0, .submits = 0, .cardUsed = 0, .cardMost = 0, .systemUsed = 0, .systemMost = 0, .known = 0, .temperature = 0, .fan = 0, .contexts = 0, .lost = 0, .processes = 0, .flags = 0 }
+    if length < WORK_AT + WORK { return 0 }
+    const said = @intCast(usize, get32(bytes, 0))
+    if said < WORK_AT + WORK { return 0 }
+    const have = if said < length { said } else { length }
+    into.*.served = true
+    into.*.at = get64(bytes, WORK_AT)
+    into.*.busy = get64(bytes, WORK_AT + 8)
+    into.*.submits = get64(bytes, WORK_AT + 16)
+    into.*.cardUsed = get64(bytes, WORK_AT + 24)
+    into.*.cardMost = get64(bytes, WORK_AT + 32)
+    into.*.systemUsed = get64(bytes, WORK_AT + 40)
+    into.*.systemMost = get64(bytes, WORK_AT + 48)
+    into.*.known = get32(bytes, WORK_AT + 56)
+    into.*.temperature = @bitCast(i32, get32(bytes, WORK_AT + 60))
+    into.*.fan = get32(bytes, WORK_AT + 64)
+    into.*.contexts = get32(bytes, WORK_AT + 68)
+    into.*.lost = get32(bytes, WORK_AT + 72)
+    into.*.processes = get32(bytes, WORK_AT + 76)
+    into.*.flags = get32(bytes, WORK_AT + 84)
+    const each = @intCast(usize, get32(bytes, WORK_AT + 80))
+    if each < PROCESS_WORK { return 0 }
+    var count: usize = 0
+    while count < @intCast(usize, into.*.processes) && count < capacity {
+        const at = WORK_AT + WORK + count * each
+        if at + each > have { break }
+        processes[count] = ProcessWork.{ .process = get32(bytes, at), .contexts = get32(bytes, at + 4), .submits = get64(bytes, at + 8), .busy = get64(bytes, at + 16), .card = get64(bytes, at + 24), .system = get64(bytes, at + 32), .flags = get32(bytes, at + 40) }
+        count += 1
+    }
+    return count
+}
+
+// `busy` nanoseconds of work in `elapsed` nanoseconds, in thousandths (0
+// to 1000; 0 when no time went by).
+pub fn perMille(busy: u64, elapsed: u64) -> u32 {
+    if elapsed == 0 { return 0 }
+    if busy >= elapsed { return 1000 }
+    // (Both made small enough for the product: the quotient is the same
+    // to a thousandth.)
+    var part = @intCast(usize, busy)
+    var whole = @intCast(usize, elapsed)
+    while whole >= 0x10000000000000 {
+        part = part >> 1
+        whole = whole >> 1
+    }
+    return @intCast(u32, part * 1000 / whole)
+}
+
+// The card's load between two looks, in thousandths (0 to 1000): the
+// time its ring had work in flight over the time that went by. 0 when
+// `at` did not advance, or one of the two has no work part.
+pub fn loadPerMille(before: *const Work, now: *const Work) -> u32 {
+    if !before.*.served || !now.*.served || now.*.at <= before.*.at || now.*.busy <= before.*.busy { return 0 }
+    return perMille(now.*.busy - before.*.busy, now.*.at - before.*.at)
+}
+
+// A process's share of the ring's time between two looks that took
+// `elapsed` nanoseconds (the difference of the two Work.at), in
+// thousandths: its record of the earlier look and of the later one.
+pub fn processPerMille(before: *const ProcessWork, now: *const ProcessWork, elapsed: u64) -> u32 {
+    if now.*.process != before.*.process || now.*.busy <= before.*.busy { return 0 }
+    return perMille(now.*.busy - before.*.busy, elapsed)
 }
 
 // The name's bytes (up to its NUL).
@@ -252,6 +424,35 @@ pub fn describe(index: usize, into: *Device) -> isize {
     if got < 0 { return got }
     if !decode(&record, @bitCast(usize, got), into) { return -brix.Status.invalid }
     return 0
+}
+
+// What `look` makes of the `length` bytes it read into `bytes`: the
+// card's record into `device` and its work into `work` and `processes`
+// (decodeWork). The count of process records read, or invalid negated
+// when the bytes are no record.
+pub fn lookIn(bytes: [*]const u8, length: usize, device: *Device, work: *Work, processes: [*]ProcessWork, capacity: usize) -> isize {
+    if !decode(bytes, length, device) { return -brix.Status.invalid }
+    return @intCast(isize, decodeWork(bytes, length, work, processes, capacity))
+}
+
+// Card `index`'s record and its work now, by one read of its node into a
+// buffer that holds the longest record, so that both parts and the
+// process records are of one moment: the record into `device`, the work
+// into `work` (`work.served` false where the kernel gives none), the
+// process records into `processes` (`capacity` of them at most). The
+// count of process records read, or a Status negated (not_found: no such
+// card).
+pub fn look(index: usize, device: *Device, work: *Work, processes: [*]ProcessWork, capacity: usize) -> isize {
+    if index >= MOST { return -brix.Status.not_found }
+    var name: [16]u8 = undefined
+    const length = path(index, &name)
+    const opened = brix.open(0, name[0..length], brix.Open.READ, 0)
+    if opened < 0 { return opened }
+    var record: [MOST_RECORD]u8 = undefined
+    const got = brix.read(@intCast(Handle, opened), record[0..MOST_RECORD], 0)
+    _ = brix.close(@intCast(Handle, opened))
+    if got < 0 { return got }
+    return lookIn(&record, @bitCast(usize, got), device, work, processes, capacity)
 }
 
 // How many cards there are (the nodes found before the first missing).

@@ -168,6 +168,9 @@ wait_for() {
 for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor ]] && break; sleep 0.1; done
 wait_for '^impulse: brixOS.s init$'
 wait_for '^impulse: services defined: 2$'
+# The init asked for the graphics card's engines before the desktop's
+# service starts; there is no card of ours in QEMU.
+wait_for "^impulse: the graphics card's engines: no card here whose engines the kernel brings up\$"
 wait_for '^root@brix:[^#]*# '
 # The splash quits for the screen service; the compositor says its settings.
 wait_for '^ignition: told to quit, the picture stays$'
@@ -189,6 +192,12 @@ wait_for '^launch: orbit$'
 wait_for '^layer: orbit '
 wait_for '^layer: horizon 1024x30 at 0,0 in layer 2$'
 echo "ok   the compositor starts its helpers natively (process_spawn): the dock and the top bar take their layers"
+# The dock and the top bar carry the card's driver (shared/card.brixos.mlx).
+# QEMU has no card: each says so and draws on the processor as before.
+wait_for '^canvas: no card; drawing on the cpu$' 2
+wait_for '^orbit: drawing on the cpu$'
+wait_for '^horizon: drawing on the cpu$'
+echo "ok   without a card the dock and the top bar say \"canvas: no card; drawing on the cpu\" and draw on the processor"
 # Alt+Enter: the compositor starts vector, which connects over the
 # listener node and maps its window.
 monitor "sendkey alt-ret"

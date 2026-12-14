@@ -77,7 +77,12 @@ offers it (`driver.offer(card_brix.interface())`), and
 `std.vulkan.loader`'s native path lists it first, as `builtin:brix-radeon`,
 while it has a card, and opens it by its entry points with the interface
 negotiated as for any driver. `vkinfo` (projects/brix/tools/vkinfo, in the
-image) and the compositor (its `card.brixos.mlx`) do so.
+image), the compositor (its `card.brixos.mlx`) and the desktop's programs
+(one line each, `projects/desktop/shared/card.brixos.mlx`'s `offer`) do
+so. The compiler's large tables (shader_ir.mlx's and shader_code.mlx's,
+16 MiB together) are made at the first compile, not kept in the
+program's data: a program that carries the driver and finds no card
+holds 0.4 MiB of zeroed data for it, not 16.
 
 What it answers: the instance is Vulkan 1.1 and answers every
 instance-level command of 1.0 and 1.1 (all of them queries); at stage
@@ -199,6 +204,33 @@ against the processor's, pixel for pixel: the same, and every frame is
 composed on the card and read back into the frame that goes to
 /devices/framebuffer; else the processor composes, as before
 (projects/desktop/compositor/card.brixos.mlx).
+
+THE DESKTOP'S PROGRAMS draw on the card the same way: each offers the
+driver before its first window, std.ui's canvas (std.ui.gpu_canvas)
+opens a device of its own (a context on the card, the self-test run
+once more), records a frame's commands, has the card paint them into a
+buffer in the system's memory and copies the frame from there into the
+window's shared memory (the panel's "gpu, copied into shared memory":
+the device shares no memory with the compositor yet). A program's log
+says which device draws, `canvas: AMD Radeon RX 580 (Polaris 10)`, or
+why it draws on the processor: `no card` (QEMU; a boot below the stage
+that serves programs says the record's reason), the self-test with its
+account, no memory for the canvas's buffers, `the card's contexts are
+all taken by other programs` (the kernel hands out seven address
+spaces, gpu_space.mlx: the compositor and six programs draw on the card
+at once, one more on the processor), or `kept off the card by
+/system/settings/desktop.conf` (its line `canvas = cpu` keeps every
+program on the processor; MLX_CANVAS=cpu one program's run). A refusal
+of the driver's goes to the kernel's log too. A frame the card does not
+finish (the wait's five seconds) closes the program's device, and the
+program draws on the processor from then on and says so. What a program
+holds of the system's memory for the card: 24.6 MiB for the canvas (its
+lists and tiles, 4.6 MiB; four glyph atlases and the images, 20 MiB)
+and its window's frame twice (a 1200x800 window: 3.8 MiB each).
+`tests/540_canvas_card_runtime.mlx` runs this path over the kernel's
+code and the card's model: frames of a window against the processor's
+canvas pixel for pixel, the kernel's counts from frame to frame, two
+programs at once, a hang in a frame, the reasons.
 
 The proof: `tests/508_vulkan_host_card_runtime.mlx` (the host card: the
 calls, streams built by hand word for word as the study's 4.2 and 4.3

@@ -4,7 +4,8 @@
 # map, ExitBootServices, out of long mode, the image to 1 MiB) as
 # EFI/BOOT/BOOTX64.EFI on a FAT disk, started by OVMF in QEMU; the kernel
 # says itself, the shell answers. And the display's mode: the one the
-# image names is set when the firmware has it.
+# image names is set when the firmware has it. And the init's request for
+# the graphics card's engines on this way in (no card of ours in QEMU).
 #
 #   tools/check_brix_efi.sh [compiler]
 set -euo pipefail
@@ -178,4 +179,22 @@ output | to_end grep -aq "^brixOS: the loader set this mode, the nearest the fir
 output | to_end grep -aq "^brixOS: the monitor's own mode is 3840x1080, which was not set" || fail "the kernel does not say the monitor's own mode (the loader's reading of the EDID)"
 output | to_end grep -aq "^gpu: the monitor's own timing is 3840x1080 at 60.00 Hz: pixel clock 266640 kHz, h 3840 4000 (front 48 sync 32 +), v 1080 1111 (front 3 sync 10 -) (the least demanding of 2 of that size)\$" || fail "the kernel does not say the monitor's own timing from the EDID the loader passed on (both blocks of it)"
 echo "ok   with an EDID from the firmware the loader takes the monitor's own mode from it and passes the EDID on: the kernel says the monitor's own timing, the least demanding of the two the base block and the extension hold"
+
+# The graphics card's engines on this way in. Started by our loader, which
+# read the firmware's keyboard and saw no digit, a boot leaves the card's
+# engines to the system (projects/brix/engine_choice.mlx): the init asks
+# the kernel for them before its first service (system_graphics). QEMU
+# has no card of ours, so the kernel says that nothing of a card's
+# engines is read or written, answers the init that there is none, and
+# the boot goes on to the shell.
+"$compiler" --quiet --target=x86_64-brixos projects/init/brixos.mlx -o "$work/impulse"
+"$work/brix-image" "$work/kernel" "$work/esp/EFI/BOOT/BOOTX64.EFI" "flux=$work/flux" "impulse=$work/impulse" \
+    "settings/init/services/serial-shell.service=projects/brix/settings/init/services/serial-shell.service" "$work/bin/"
+start 1G
+wait_for '^impulse: services defined: 1$'
+wait_for "^impulse: the graphics card's engines: no card here whose engines the kernel brings up\$"
+wait_for '^root@brix:[^#]*# $'
+stop
+output | to_end grep -aq "^gpu: there is no card of ours here: nothing of a card's engines is read or written (no digit was pressed)\$" || fail "started by our loader without a digit, the kernel does not say that no digit was pressed"
+echo "ok   started by our loader without a digit: the init asks for the graphics card's engines, the kernel answers that there is no card of ours, the shell comes up"
 echo PASS
