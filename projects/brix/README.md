@@ -1838,7 +1838,24 @@ boot before, which a machine keeps, shows both. The first time the
 card's interrupt comes to the kernel's handler is said once ("gpu: the
 card's interrupt came to the kernel's handler for the first time at this
 boot"): the steps themselves run with interrupts off, and the timer's
-tick takes the card's entries as well, so no other line shows it. A ring that does not move for 10 seconds
+tick takes the card's entries as well, so no other line shows it. A
+submit the kernel refuses is said with why, the first four of a context
+("gpu: context 0 (process 41): a submit of 1 stream refused (status 10):
+stream 0's word 12 of 40, header 0xc0027600, the word after it 0x2c0: no
+packet a program's stream may have, or not with these words; nothing of
+the submit run"): a driver whose work is not taken is read out of the
+log. What only the program knows it leaves there itself, by system_note
+(call 86: a line of printable characters, a few a process, said as
+"brixOS: process 41 (kepler) notes: ..."): the compositor's choice
+between the card and the processor ("renderer: the Vulkan device AMD
+Radeon RX 580 (Polaris 10) composes the desktop: its self-test and the
+first frame's check passed ..."), with the self-test's own account when
+that is what failed (the first wrong word, what it was and what the
+processor makes of it, or the step that failed and its answer), why the
+renderer did not start, or how many pixels of the first frame differ
+and where the first one is; and a frame the card could not compose
+later. So the kernel log a machine uploads by itself (logpush) says
+whether the desktop is composed on the card, and if not, why not. A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
