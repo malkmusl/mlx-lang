@@ -52,8 +52,15 @@ pub const LAST: usize = compute.CP_HQD_EOP_DONES
 pub const WORDS: usize = LAST - FIRST + 1
 pub const QUEUES: usize = card.QUEUES
 pub var queueRegs: [QUEUES][WORDS]usize = undefined
-// The shader memory words of the sixteen address spaces.
+// The shader memory words of the sixteen address spaces; the space whose
+// SH_MEM_CONFIG ignores writes (NEVER: none); whether SH_MEM_CONFIG drops
+// PRIVATE_ATC (bit 2) in every space, as a card without that path might.
 pub var shMem: [16][4]usize = undefined
+pub var stuckSpace: usize = NEVER
+pub var noAtc = false
+// The spaces from this one on ignore every write of their four words
+// (NEVER: none).
+pub var deafFrom: usize = NEVER
 // By shader engine: the render back ends and compute units disabled (the
 // fields' bits), whether its compute units' serial bus stays busy.
 pub var rbDisabled: [4]usize = undefined
@@ -107,6 +114,12 @@ pub var mapRefused = false
 pub var mapNeedsGraphics = false
 pub var ringDeaf = false
 pub var noEntry = false
+// The graphics ring's first end of pipe (INT_SEL 0) raises an entry too,
+// as the RX 580's boot of 14 Dec may have it (two entries for one fence).
+pub var firstEopToo = false
+// The graphics ring's time stamp status stands before its interrupt is
+// turned on: the turning on raises an entry, before any submission.
+pub var stampStale = false
 pub var noFenceWrite = false
 pub var privFault = false
 // The privileged fault's entry sent only when CP_INT_CNTL_RING0's
@@ -115,10 +128,24 @@ pub var privFault = false
 pub var privNeedsEnable = false
 pub var kiqMute = false
 pub var graphicsDeaf = false
+// The graphics ring's doorbell not taken (its CP_RB0_WPTR by register is).
+pub var graphicsBellDeaf = false
 // The graphics ring reads no word at or beyond this one (NEVER: none): a
 // ring that took what came before and stops there.
 pub var graphicsStallAt: usize = NEVER
+// The compute processor's mark (CP_HQD_HQ_STATUS0's SCRATCH_RAM_INIT in
+// queue 1.0.0's status word: polaris10_mec_2.bin's start sets it when it
+// runs, a map loads the word from the descriptor) and the graphics
+// processor's start, which waits for it before its first packet
+// (polaris10_pfp_2.bin) each time it is unhalted. A card whose map drops
+// the mark whatever the descriptor has.
+pub var markDropped = false
+var pfpStarted = false
+var mecRan = false
 pub var noReadBack = false
+// The rings' own read pointer (CP_HQD_PQ_RPTR, CP_RB0_RPTR) reads 0
+// whatever they took.
+pub var ownReadStuck = false
 pub var sdmaNeedsRlc = false
 // More of what the processors do wrong: the end-of-pipe entry carries
 // another ring's id (NEVER: its own); the KIQ writes the scratch register
@@ -212,6 +239,9 @@ fn shMemIndex(number: usize) -> usize {
 pub fn read(number: usize) -> u32 {
     if card.gone { return 0xFFFFFFFF }
     if ownQueueRegister(number) { return @intCast(u32, queueRegs[selected()][number - FIRST] & 0xFFFFFFFF) }
+    if (number == engines.CP_HQD_PQ_RPTR || number == ring.CP_RB0_RPTR) && ownReadStuck { return 0 }
+    // (TIME_STAMP_INT_STAT, bit 26, standing.)
+    if number == ring.CP_INT_STATUS_RING0 && stampStale { return smc.read(number) | 0x4000000 }
     const sh = shMemIndex(number)
     if sh != NEVER { return @intCast(u32, shMem[vmidSelected()][sh] & 0xFFFFFFFF) }
     if number == compute.CC_RB_BACKEND_DISABLE { return @intCast(u32, (rbDisabled[engineSelected()] << 16) & 0xFF0000) }
@@ -221,11 +251,25 @@ pub fn read(number: usize) -> u32 {
     return smc.read(number)
 }
 
+// The compute processor's start, once each time it comes to run (unhalted
+// by the SMC's load, or by the driver): its mark.
+fn mecStart() -> void {
+    if card.registers[engines.CP_MEC_CNTL] & engines.CP_MEC_CNTL__MEC_ME1_HALT != 0 {
+        mecRan = false
+        return
+    }
+    if mecDead || mecRan { return }
+    mecRan = true
+    queueRegs[queueOf(compute.RING0_ME, compute.RING0_PIPE, compute.RING0_QUEUE)][compute.CP_HQD_HQ_STATUS0 - FIRST] |= compute.CP_HQD_HQ_STATUS0__SCRATCH_RAM_INIT
+}
+
 pub fn write(number: usize, value32: u32) -> void {
     const value = @intCast(usize, value32)
+    mecStart()
     const wasMec = card.registers[engines.CP_MEC_CNTL]
     const wasMe = card.registers[engines.CP_ME_CNTL]
     const wasActive = card.queueActive[selected()]
+    const wasStamp = card.registers[loaded.CP_INT_CNTL_RING0] & compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE
     smc.write(number, value32)
     if card.gone || number == card.stuck { return }
     if number == engines.CP_HQD_DEQUEUE_REQUEST && value & engines.CP_HQD_DEQUEUE_REQUEST__DEQUEUE_REQ != 0 {
@@ -236,15 +280,23 @@ pub fn write(number: usize, value32: u32) -> void {
     if ownQueueRegister(number) { queueRegs[selected()][number - FIRST] = value }
     if number == engines.CP_HQD_ACTIVE { card.queueActive[selected()] = value & 1 }
     const sh = shMemIndex(number)
-    if sh != NEVER { shMem[vmidSelected()][sh] = value }
+    if sh != NEVER && !(sh == 0 && vmidSelected() == stuckSpace) && !(deafFrom != NEVER && vmidSelected() >= deafFrom) {
+        shMem[vmidSelected()][sh] = if sh == 0 && noAtc { value & ~@intCast(usize, 4) } else { value }
+    }
     if number == compute.GRBM_SOFT_RESET {
         if value & compute.GRBM_SOFT_RESET__SOFT_RESET_RLC != 0 { rlcResets += 1 }
         if resetSticks && rlcResets != 0 { card.registers[number] |= compute.GRBM_SOFT_RESET__SOFT_RESET_RLC }
     }
     if number == engines.RLC_CNTL && value & engines.RLC_CNTL__RLC_ENABLE_F32 != 0 && sdmaNeedsRlc { smc.dead = NEVER }
     vm.written(number, value)
+    if number == loaded.CP_INT_CNTL_RING0 && stampStale && wasStamp == 0 && value & compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE != 0 && !card.gone {
+        stampStale = false
+        smc.deliver(ring.VISLANDS30_IV_SRCID_CP_END_OF_PIPE, 0, 0)
+    }
+    mecStart()
+    if number == engines.CP_ME_CNTL && value & engines.CP_ME_CNTL__PFP_HALT != 0 { pfpStarted = false }
     if number == engines.CP_MEC_CNTL && wasMec != value { runAll() }
-    if number == engines.CP_ME_CNTL && wasMe != value { runGraphics() }
+    if (number == engines.CP_ME_CNTL && wasMe != value) || number == engines.CP_MEC_CNTL || number == compute.CP_HQD_HQ_STATUS0 { runGraphics() }
     if number == compute.CP_RB0_CNTL && value & compute.CP_RB0_CNTL__RB_RPTR_WR_ENA != 0 { graphicsRead = 0 }
     if number == ring.CP_RB0_WPTR && card.registers[compute.CP_RB_DOORBELL_CONTROL] & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_EN == 0 {
         graphicsHeld = value
@@ -257,6 +309,7 @@ pub fn doorbell(index: usize, value: u32) -> void {
     if card.registers[engines.BIF_DOORBELL_APER_EN] & engines.BIF_DOORBELL_APER_EN__BIF_DOORBELL_APER_EN == 0 { return }
     const control = card.registers[compute.CP_RB_DOORBELL_CONTROL]
     if control & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_EN != 0 && (control & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 == index {
+        if graphicsBellDeaf { return }
         graphicsHeld = @intCast(usize, value)
         runGraphics()
         return
@@ -351,6 +404,7 @@ fn map(base: usize, words: usize, k: usize) -> void {
     // (The doorbell's offset is the packet's.)
     const offset = (placed >> 2) & 0x1FFFFF
     queueRegs[q][compute.CP_HQD_PQ_DOORBELL_CONTROL - FIRST] = (queueRegs[q][compute.CP_HQD_PQ_DOORBELL_CONTROL - FIRST] & ~compute.CP_HQD_PQ_DOORBELL_CONTROL__DOORBELL_OFFSET) | (offset << 2)
+    if markDropped { queueRegs[q][compute.CP_HQD_HQ_STATUS0 - FIRST] &= ~compute.CP_HQD_HQ_STATUS0__SCRATCH_RAM_INIT }
     card.queueActive[q] = 1
     card.queueRead[q] = 0
     card.queueWrite[q] = 0
@@ -477,7 +531,8 @@ fn carry(q: usize, base: usize, words: usize, k: usize) -> usize {
         releases += 1
         const target = (take(base, words, k, 2) & 0xFFFFFFFC) | ((take(base, words, k, 3) & 0xFFFF) << 32)
         if !noFenceWrite { writeCard(target, take(base, words, k, 4)) }
-        if (take(base, words, k, 3) >> 24) & 7 == 2 && card.registers[loaded.CP_INT_CNTL_RING0] & compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE != 0 && !noEntry {
+        const select = (take(base, words, k, 3) >> 24) & 7
+        if (select == 2 || (select == 0 && firstEopToo)) && card.registers[loaded.CP_INT_CNTL_RING0] & compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE != 0 && !noEntry {
             eopEntries += 1
             smc.deliver(ring.VISLANDS30_IV_SRCID_CP_END_OF_PIPE, 0, 0)
         }
@@ -529,6 +584,10 @@ fn carry(q: usize, base: usize, words: usize, k: usize) -> usize {
 fn runGraphics() -> void {
     const halts = engines.CP_ME_CNTL__ME_HALT | engines.CP_ME_CNTL__PFP_HALT | engines.CP_ME_CNTL__CE_HALT
     if graphicsDeaf || card.registers[engines.CP_ME_CNTL] & halts != 0 { return }
+    if !pfpStarted {
+        if queueRegs[queueOf(compute.RING0_ME, compute.RING0_PIPE, compute.RING0_QUEUE)][compute.CP_HQD_HQ_STATUS0 - FIRST] & compute.CP_HQD_HQ_STATUS0__SCRATCH_RAM_INIT == 0 { return }
+        pfpStarted = true
+    }
     const control = card.registers[compute.CP_RB0_CNTL]
     const words = @intCast(usize, 2) << @intCast(u6, control & 0x3F)
     const base = ((card.registers[compute.CP_RB0_BASE_HI] << 32) | card.registers[compute.CP_RB0_BASE]) << 8
@@ -588,6 +647,9 @@ pub fn reset() -> void {
         queueRegs[q][compute.CP_HQD_PQ_DOORBELL_CONTROL - FIRST] = 0
         q += 1
     }
+    stuckSpace = NEVER
+    noAtc = false
+    deafFrom = NEVER
     var v: usize = 0
     while v < 16 {
         shMem[v][0] = 0
@@ -630,13 +692,20 @@ pub fn reset() -> void {
     mapNeedsGraphics = false
     ringDeaf = false
     noEntry = false
+    firstEopToo = false
+    stampStale = false
     noFenceWrite = false
     privFault = false
     privNeedsEnable = false
     kiqMute = false
     graphicsDeaf = false
+    graphicsBellDeaf = false
     graphicsStallAt = NEVER
+    markDropped = false
+    pfpStarted = false
+    mecRan = false
     noReadBack = false
+    ownReadStuck = false
     sdmaNeedsRlc = false
     entryRing = NEVER
     kiqLate = 0

@@ -25,9 +25,20 @@
 // processor, not taken: `interruptsOn`); a flush request is answered;
 // a queue lets go when asked to dequeue.
 //
+// The host path's surface records are 0 as the study expects, or, by
+// `userHostPath`, as the user's machine has them (the boot of 13 Dec,
+// N and 2 held); a record can be made to tile the driver's part of the
+// aperture for the processor's accesses while its fourth word is not 0
+// (`tiledRecord`), for both of its ways to the card's memory or for the
+// aperture alone (`windowBypasses`); or, once that word is 0, move the
+// index window's accesses there or lose the processor's writes there
+// (`recordDoes`). The host path can take the record's words only at its
+// register flush (`takeAtFlush`).
+//
 // What the card can be made to do wrong is a variable each, below.
 const std = @import("std")
 const engines = @import("../../projects/brix/kernel/gpu_engines.mlx")
+const gfx_8_0 = @import("../../projects/brix/registers/gfx_8_0.mlx")
 const scanout = @import("../../projects/brix/kernel/gpu_display.mlx")
 const atom = @import("../../projects/brix/kernel/atom.mlx")
 const rom = @import("./atom_rom.mlx")
@@ -48,6 +59,46 @@ pub const WRITES: usize = 16384
 pub var writtenTo: [WRITES]usize = undefined
 pub var writtenWith: [WRITES]usize = undefined
 pub var written: usize = 0
+// The writes to the host path's surface records and to its register
+// coherency word, in order, apart (a step that reads the card's memory
+// through the index window writes more than the log above keeps).
+pub const HOST_WRITES: usize = 1024
+pub var hostTo: [HOST_WRITES]usize = undefined
+pub var hostWith: [HOST_WRITES]usize = undefined
+pub var hostWritten: usize = 0
+
+// The host path's surface records as the user's machine has them: the
+// log of 13 Dec says 64 of the 160 words Linux writes are not 0 and names
+// the first, 0xb08 (record 0's fourth word), 0x20080. The rest is this
+// model's own: every record's fourth word as the first, its fifth at a
+// value of its own (USER_WORD5, any value not 0 would do), the other words
+// and the sixth 0.
+pub const USER_WORD4: usize = 0x20080
+pub const USER_WORD5: usize = 0x10
+// A record that tiles the processor's accesses to the aperture from
+// `tiledFrom` to `tiledTo` while its fourth word is not 0 (NEVER: none):
+// the two halves of every 128 bytes swapped on the way to the card's
+// memory. The index window goes through the host path as the aperture
+// does, unless `windowBypasses`.
+pub var tiledRecord: usize = NEVER
+pub var tiledFrom: usize = 192 * 1024 * 1024
+pub var tiledTo: usize = 256 * 1024 * 1024
+pub var windowBypasses = false
+// What the record does instead (`recordDoes`): TILES as above; WINDOW
+// once its fourth word is 0, the index window's accesses in that part
+// land in the other half of their 128 bytes (the aperture's do not);
+// WRITES_LOST once its fourth word is 0, the processor's writes to that part
+// through the aperture do not land (its reads do).
+pub const TILES: usize = 0
+pub const WINDOW: usize = 1
+pub const WRITES_LOST: usize = 2
+pub var recordDoes: usize = TILES
+// The host path takes the record's words only at its register flush (a
+// write of HDP_REG_COHERENCY_FLUSH_CNTL), not as they are written: what
+// it took is `taken` (the record's fourth word then), from
+// `takeAtFlush()` on.
+pub var atFlush = false
+var taken: usize = 0
 
 // The SMC's words (address, value), a few dozen.
 pub const SMC_ROOM: usize = 64
@@ -85,10 +136,11 @@ pub var dmaUsed: usize = 0
 pub var dmaPages: usize = 2048
 pub var dmaBase: usize = DMA_BASE
 // The card's memory beyond the aperture that programs are given (the
-// native calls' card memory, tests 517 and 518): its first 64 MiB, made
-// at the first reset and never cleared by it (a test that looks for the
-// kernel's clearing fills it first).
-pub const BEYOND_VRAM: usize = 64 * 1024 * 1024
+// native calls' card memory, tests 517 and 518): its first 128 MiB (the
+// compositor's renderer on 3840x1080 takes five frames of it, tests/523),
+// made at the first reset and never cleared by it (a test that looks for
+// the kernel's clearing fills it first).
+pub const BEYOND_VRAM: usize = 128 * 1024 * 1024
 pub var beyondVram: usize = 0
 
 // The PCI command word, whether the card can raise a message-signalled
@@ -174,7 +226,17 @@ pub var ringBusy = false
 // written.
 pub var goneAt: usize = NEVER
 pub var gone = false
-
+// The graphics block's second status word (at rest 0x8, as gfx_v8_0_is_idle
+// and gfx_v8_0_rlc_is_idle want it) becomes `status2To` once this register
+// is written (NEVER: never): a block that goes busy after a write.
+pub var status2At: usize = NEVER
+pub var status2To: usize = 0
+// A safe mode request the RLC never takes: RLC_GPM_STAT never says the
+// block's clock and power on, RLC_SAFE_MODE keeps its CMD.
+pub var noSafeMode = false
+// A register that keeps its word whatever is written to it (NEVER: none):
+// the writes are recorded, the word does not change.
+pub var deafAt: usize = NEVER
 fn mem(at: usize) -> *usize { return unsafe { @ptrFromInt(*usize, at) } }
 
 fn word32(at: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, at) } }
@@ -226,10 +288,67 @@ fn beyondFind(offset: usize) -> usize {
 
 fn windowOffset() -> usize { return (registers[engines.MM_INDEX_HI] << 31) | (registers[engines.MM_INDEX] & engines.MM_INDEX__MM_OFFSET) }
 
+// Whether the record's fourth word, as the host path uses it, is not 0:
+// the register itself, or what it held at the last register flush.
+fn recordOn() -> bool {
+    if tiledRecord == NEVER { return false }
+    if atFlush { return taken != 0 }
+    return registers[engines.HDP_SURFACE_FIRST + tiledRecord * engines.HDP_SURFACE_STEP + 3] != 0
+}
+
+// From now on the host path takes the record's words at its register
+// flush; until the next one it keeps what the record holds now.
+pub fn takeAtFlush() -> void {
+    atFlush = true
+    taken = registers[engines.HDP_SURFACE_FIRST + tiledRecord * engines.HDP_SURFACE_STEP + 3]
+}
+
+// Whether the tiling record tiles the aperture now (as the host path uses
+// its words).
+pub fn tiling() -> bool { return recordDoes == TILES && recordOn() }
+
+fn inRecord(offset: usize) -> bool { return tiledRecord != NEVER && offset >= tiledFrom && offset < tiledTo }
+
+// Where a processor's access at `offset` of the aperture lands in the
+// card's memory: in the tiled part while the tiling record is on, the
+// other half of its 128 bytes; else where it says.
+fn landing(offset: usize) -> usize {
+    if recordDoes != TILES || !recordOn() || !inRecord(offset) { return offset }
+    return offset ^ 0x40
+}
+
+// Where the index window's access lands.
+fn windowLanding(offset: usize) -> usize {
+    if windowBypasses { return offset }
+    if recordDoes == WINDOW && !recordOn() && inRecord(offset) { return offset ^ 0x40 }
+    return landing(offset)
+}
+
+fn hostWord(number: usize) -> bool { return number >= engines.HDP_SURFACE_FIRST && number < engines.HDP_SURFACE_FIRST + engines.HDP_SURFACES * engines.HDP_SURFACE_STEP }
+
+// The host path's records as the user's machine has them (above).
+pub fn userHostPath() -> void {
+    var k: usize = 0
+    while k < engines.HDP_SURFACES {
+        registers[engines.HDP_SURFACE_FIRST + k * engines.HDP_SURFACE_STEP + 3] = USER_WORD4
+        registers[engines.HDP_SURFACE_FIRST + k * engines.HDP_SURFACE_STEP + 4] = USER_WORD5
+        k += 1
+    }
+}
+
+// How often the queue selector was read (the driver keeps it itself).
+pub var selectorReads: usize = 0
+
 pub fn read(number: usize) -> u32 {
     if gone { return 0xFFFFFFFF }
     var value = registers[number % ROOM]
-    if number == scanout.CRTC_STATUS_FRAME_COUNT {
+    if number == engines.SRBM_GFX_CNTL {
+        // As the RX 580 answers (the N5 boot of 13 Dec): the queue
+        // selector reads 0 whatever was written; its banks follow what was
+        // written all the same (selected()). Counted: the driver never asks.
+        value = 0
+        selectorReads += 1
+    } else if number == scanout.CRTC_STATUS_FRAME_COUNT {
         value = frames()
     } else if number == engines.SMC_IND_DATA_11 {
         const address = registers[engines.SMC_IND_INDEX_11]
@@ -240,7 +359,7 @@ pub fn read(number: usize) -> u32 {
     } else if number == engines.MM_DATA && registers[engines.MM_INDEX] & engines.MM_INDEX__MM_APER != 0 {
         const offset = windowOffset()
         if offset + 4 <= VIEW {
-            value = @intCast(usize, word32(vram + offset).*)
+            value = @intCast(usize, word32(vram + windowLanding(offset)).*)
             if offset & ~@intCast(usize, 7) == unseen { value = value ^ 0x10 }
         } else {
             const k = beyondFind(offset)
@@ -263,6 +382,13 @@ pub fn read(number: usize) -> u32 {
         value = engines.SRBM_STATUS__MCB_BUSY | (if ringBusy { engines.SRBM_STATUS__IH_BUSY } else { 0 }) | (if mcBusy { engines.SRBM_STATUS__MCC_BUSY } else { 0 })
     } else if number == engines.DMIF_STATUS {
         value = registers[number]
+    } else if number == gfx_8_0.RLC_GPM_STAT {
+        // The block's clock and power on, as the RLC keeps them in safe
+        // mode (gfx_v8_0_set_safe_mode waits for both), unless `noSafeMode`.
+        if !noSafeMode { value = value | gfx_8_0.RLC_GPM_STAT__GFX_CLOCK_STATUS | gfx_8_0.RLC_GPM_STAT__GFX_POWER_STATUS }
+    } else if number == gfx_8_0.RLC_SAFE_MODE {
+        // A request taken at once by a running RLC, unless `noSafeMode`.
+        if !noSafeMode && registers[engines.RLC_CNTL] & engines.RLC_CNTL__RLC_ENABLE_F32 != 0 { value = value & ~gfx_8_0.RLC_SAFE_MODE__CMD }
     }
     return @intCast(u32, value & 0xFFFFFFFF)
 }
@@ -274,7 +400,16 @@ pub fn write(number: usize, value32: u32) -> void {
         writtenWith[written] = value
     }
     written += 1
+    if hostWord(number) || number == engines.HDP_REG_COHERENCY_FLUSH_CNTL {
+        if hostWritten < HOST_WRITES {
+            hostTo[hostWritten] = number
+            hostWith[hostWritten] = value
+        }
+        hostWritten += 1
+    }
     if gone { return }
+    if number == deafAt { return }
+    if number == engines.HDP_REG_COHERENCY_FLUSH_CNTL && atFlush { taken = registers[engines.HDP_SURFACE_FIRST + tiledRecord * engines.HDP_SURFACE_STEP + 3] }
     if number == goneAt { gone = true }
     if number == stopFramesAt { framesStopped = true }
     if number == dryAt { registers[engines.DMIF_STATUS] |= engines.DMIF_STATUS__DMIF_UNDERFLOW }
@@ -287,6 +422,7 @@ pub fn write(number: usize, value32: u32) -> void {
         registers[engines.VM_CONTEXT0_PROTECTION_FAULT_ADDR + faultSpace] = 0x0FF00800
     }
     if number == slowAt { millihertz = slowTo }
+    if number == status2At { registers[engines.GRBM_STATUS2] = status2To }
     if number == engines.IH_RB_CNTL && value & engines.IH_RB_CNTL__WPTR_OVERFLOW_CLEAR != 0 && overflowing {
         overflowing = false
         registers[engines.IH_RB_WPTR] &= ~engines.IH_RB_WPTR__RB_OVERFLOW
@@ -301,7 +437,7 @@ pub fn write(number: usize, value32: u32) -> void {
     if number == engines.MM_DATA && registers[engines.MM_INDEX] & engines.MM_INDEX__MM_APER != 0 {
         const offset = windowOffset()
         if offset + 4 <= VIEW {
-            word32(vram + offset).* = value32
+            word32(vram + windowLanding(offset)).* = value32
         } else {
             var k = beyondFind(offset)
             if k == NEVER && beyondCount < BEYOND {
@@ -328,6 +464,24 @@ pub fn write(number: usize, value32: u32) -> void {
     }
     if number == engines.VM_INVALIDATE_REQUEST {
         registers[engines.VM_INVALIDATE_RESPONSE] = value
+        return
+    }
+    // The AGP aperture's three words keep 18 bits, as the card does
+    // (gmc_8_1_sh_mask.h): Linux's 0x0FFFFFFF reads back as 0x3FFFF.
+    if number == engines.MC_VM_AGP_TOP || number == engines.MC_VM_AGP_BOT || number == engines.MC_VM_AGP_BASE {
+        registers[number % ROOM] = value & 0x3FFFF
+        return
+    }
+    // DMIF_ADDR_CALC keeps its two fields alone, the pipe interleave and
+    // the row size (dce_11_2_sh_mask.h: 0x70 and 0x30000000), as the card
+    // does: 0x22011003 reads back as 0x20000000. HDP_ADDR_CONFIG keeps
+    // its nine (oss_3_0_sh_mask.h).
+    if number == engines.DMIF_ADDR_CALC {
+        registers[number % ROOM] = value & 0x30000070
+        return
+    }
+    if number == engines.HDP_ADDR_CONFIG {
+        registers[number % ROOM] = value & 0x73773777
         return
     }
     registers[number % ROOM] = value
@@ -411,14 +565,15 @@ pub fn putAside(on: bool) -> void {
 
 pub fn vramRead(offset: usize) -> usize {
     if offset + 8 > VIEW { return NEVER }
-    var value = mem(vram + offset).*
+    var value = mem(vram + landing(offset)).*
     if offset == badWord { value = value ^ 1 }
     return value
 }
 
 pub fn vramWrite(offset: usize, value: usize) -> void {
     if offset + 8 > VIEW { return }
-    mem(vram + offset).* = value
+    if recordDoes == WRITES_LOST && !recordOn() && inRecord(offset) { return }
+    mem(vram + landing(offset)).* = value
 }
 
 pub fn dma(bytes: usize) -> usize {
@@ -554,6 +709,14 @@ pub fn reset() -> void {
     stride = 1000
     pauses = 0
     written = 0
+    hostWritten = 0
+    tiledRecord = NEVER
+    tiledFrom = 192 * 1024 * 1024
+    tiledTo = 256 * 1024 * 1024
+    windowBypasses = false
+    recordDoes = TILES
+    atFlush = false
+    taken = 0
     logged = 0
     aside = false
     asides = 0
@@ -596,11 +759,16 @@ pub fn reset() -> void {
     ringBusy = false
     goneAt = NEVER
     gone = false
+    status2At = NEVER
+    status2To = 0
+    noSafeMode = false
+    deafAt = NEVER
     millihertz = 59980
     // The memory, as the machine's log has it.
     registers[engines.CONFIG_MEMSIZE] = 8192
     registers[engines.MC_VM_FB_LOCATION] = 0xF5FFF400
     registers[engines.GRBM_STATUS] = 0x3028
+    registers[engines.GRBM_STATUS2] = 0x8 // at rest (gfx_v8_0_is_idle)
     registers[engines.BIOS_SCRATCH_7] = engines.ATOM_S7_ASIC_INIT_COMPLETE_MASK
     registers[engines.BIF_FB_EN] = engines.BIF_FB_EN__FB_READ_EN | engines.BIF_FB_EN__FB_WRITE_EN
     registers[engines.MC_VM_SYSTEM_APERTURE_LOW_ADDR] = 0x0F400000

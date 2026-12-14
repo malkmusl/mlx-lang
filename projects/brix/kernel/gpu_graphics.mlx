@@ -25,7 +25,9 @@
 //        it there (38 words: the surface sync, the conditional execution,
 //        the host path's flush by the pre-fetch parser, the buffer, the
 //        invalidate, the end of pipe twice, the first one below the fence
-//        and without an interrupt). Proved by the two words and the ring's
+//        and asking for no interrupt). The interrupt ring's entries are
+//        taken once before the submission, so that one from before it does
+//        not count for the fence's. Proved by the two words and the ring's
 //        registers reading back, the scratch register, the buffer's word,
 //        the fence, the interrupt ring's entry of source 181 with ring id
 //        0, and the interrupt.
@@ -68,25 +70,54 @@ pub const SET_BASE_WORDS: usize = 4
 // below these; 32 bytes apart, as Linux's write-back slots are).
 pub const BUFFER_AT: usize = 256
 pub const TEST_AT: usize = 288
+// The microseconds an entry raised by the end-of-pipe interrupt's turning
+// on is given to come to the interrupt ring before the submission.
+pub const EARLY_US: usize = 100
 // (No such thing.)
 pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
 
 // What stage 6 did and keeps.
 pub const Graphics = struct {
     g5: engines.Outcome
-    // The two display-side words as found, and how many were written
-    // (each only when it did not hold the address configuration).
+    // The two display-side words as found and as they read after the step's
+    // writes, and how many were written (each only when its fields did not
+    // hold the address configuration's: DMIF_ADDR_CALC has two of them).
     hdpWas: usize
     dmifWas: usize
+    hdpNow: usize
+    dmifNow: usize
     displayWrites: usize
     // The step started the ring (false: stage 5's second trial had), the
     // scratch test's microseconds, the wait's end, the fence, the entries
     // and interrupts it brought.
     started: bool
     scratch: usize
+    // The ring fetched nothing by its doorbell, so its write pointer was
+    // told by register (CP_RB0_WPTR, the doorbell off), as Linux tells a
+    // ring without one; the first wait's microseconds.
+    byRegister: bool
+    // GRBM_READ_ERROR before the ring's start (a stall's line compares).
+    readError: usize
+    bellWaited: usize
+    // Queue 1.0.0's status word when the ring's test did not come back
+    // (NONE: not read), and whether the compute processor's mark was put
+    // there by register (the word lacked it).
+    mark: usize
+    marked: bool
+    markWaited: usize
+    // The ring's read pointer after the scratch test came to its write
+    // pointer in the card's register while the copy written back stood
+    // short (the card writes it a block at a time); what the copy read.
+    ownTaken: bool
+    reported: usize
     how: ring.Waited
     fence: usize
     entries: usize
+    // Of them, those the interrupt ring had before the indirect buffer was
+    // submitted (none is expected), and CP_INT_STATUS_RING0 before the
+    // end-of-pipe interrupt was turned on.
+    early: usize
+    stampBefore: usize
     interrupts: usize
     // The temperature before the step.
     before: usize
@@ -94,15 +125,9 @@ pub const Graphics = struct {
 
 // ---- Reaching the card.
 
-fn rd(e: *engines.Engines, number: usize) -> usize {
-    const read = e.*.hands.read
-    return @intCast(usize, read(number))
-}
+fn rd(e: *engines.Engines, number: usize) -> usize { return engines.registerRead(e, number) }
 
-fn wr(e: *engines.Engines, number: usize, value: usize) -> void {
-    const write = e.*.hands.write
-    write(number, @intCast(u32, value & 0xFFFFFFFF))
-}
+fn wr(e: *engines.Engines, number: usize, value: usize) -> void { engines.registerWrite(e, number, value) }
 
 fn say(e: *engines.Engines, text: []const u8) -> void {
     const write = e.*.hands.say
@@ -226,12 +251,24 @@ pub fn begin(g: *Graphics) -> void {
     g.*.g5 = engines.Outcome.not_tried
     g.*.hdpWas = NONE
     g.*.dmifWas = NONE
+    g.*.hdpNow = NONE
+    g.*.dmifNow = NONE
     g.*.displayWrites = 0
     g.*.started = false
     g.*.scratch = 0
+    g.*.ownTaken = false
+    g.*.reported = 0
+    g.*.byRegister = false
+    g.*.readError = 0
+    g.*.bellWaited = 0
+    g.*.mark = NONE
+    g.*.marked = false
+    g.*.markWaited = 0
     g.*.how = ring.Waited.late
     g.*.fence = 0
     g.*.entries = 0
+    g.*.early = 0
+    g.*.stampBefore = 0
     g.*.interrupts = 0
     g.*.before = 0
 }
@@ -250,7 +287,7 @@ pub fn firstWords() -> usize {
 }
 
 // The ring's registers as gfx_v8_0_cp_gfx_resume leaves them (the pointers
-// and the doorbell's word, which the card moves, left out); the first that
+// left out, which the card moves, and the doorbell's hit bit); the first that
 // does not hold (NONE: none).
 fn ringHolds(e: *engines.Engines, r: *const ring.Ring) -> usize {
     const size = order(compute.RING_BYTES / 8)
@@ -265,10 +302,37 @@ fn ringHolds(e: *engines.Engines, r: *const ring.Ring) -> usize {
         if rd(e, numbers[k]) != values[k] { return numbers[k] }
         k += 1
     }
+    // The doorbell on, at the ring's slot; off where G5 turned it off (the
+    // write pointer then goes by register).
     const doorbell = rd(e, compute.CP_RB_DOORBELL_CONTROL)
-    if doorbell & CP_RB_DOORBELL_CONTROL__DOORBELL_EN == 0 || (doorbell & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 != compute.AMDGPU_DOORBELL_GFX_RING0 { return compute.CP_RB_DOORBELL_CONTROL }
+    const on = doorbell & CP_RB_DOORBELL_CONTROL__DOORBELL_EN != 0
+    if on != (r.*.doorbell != NONE) || (doorbell & compute.CP_RB_DOORBELL_CONTROL__DOORBELL_OFFSET) >> 2 != compute.AMDGPU_DOORBELL_GFX_RING0 { return compute.CP_RB_DOORBELL_CONTROL }
     if rd(e, engines.CP_ME_CNTL) & (engines.CP_ME_CNTL__ME_HALT | engines.CP_ME_CNTL__PFP_HALT | engines.CP_ME_CNTL__CE_HALT) != 0 { return engines.CP_ME_CNTL }
     return NONE
+}
+
+// The end-of-pipe entries of the step where they are not the one expected:
+// how many, how many of them before the submission, and of the last
+// ring.EOPS each one's data, third word and the fence word when it was
+// taken; CP_INT_STATUS_RING0 before the interrupt was turned on.
+fn sayEntries(e: *engines.Engines, g: *const Graphics, r: *const ring.Ring) -> void {
+    num(e, " (entries: ", g.*.entries)
+    num(e, ", ", g.*.early)
+    say(e, " of them before the submission")
+    var n = r.*.entries - g.*.entries
+    if g.*.entries > ring.EOPS { n = r.*.entries - ring.EOPS }
+    var first = true
+    while n < r.*.entries {
+        say(e, if first { ": " } else { "; " })
+        word(e, "data ", r.*.eopData[n % ring.EOPS])
+        word(e, ", word ", r.*.eopWord[n % ring.EOPS])
+        word(e, ", the fence word ", r.*.eopFence[n % ring.EOPS])
+        say(e, " then")
+        first = false
+        n += 1
+    }
+    word(e, "; CP_INT_STATUS_RING0 ", g.*.stampBefore)
+    say(e, " before the end-of-pipe interrupt was turned on)")
 }
 
 // "HDP_ADDR_CONFIG 0x22011003 as found" or "... 0x0 -> 0x22011003".
@@ -324,27 +388,37 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     var watched = false
 
     // gfx_v8_0_constants_init's two words: the host path's, then the
-    // display's, each only where it differs; the picture watched around
-    // these two writes alone.
+    // display's, each written whole (as Linux writes them) only where its
+    // fields differ, and held to its fields alone (DMIF_ADDR_CALC keeps
+    // two: the card reads its other bits as 0); the picture watched
+    // around these two writes alone.
     const config = e.*.found.addressConfig
     g.*.hdpWas = rd(e, engines.HDP_ADDR_CONFIG)
     g.*.dmifWas = rd(e, engines.DMIF_ADDR_CALC)
+    g.*.hdpNow = g.*.hdpWas
+    g.*.dmifNow = g.*.dmifWas
     g.*.displayWrites = 0
-    if g.*.hdpWas != config || g.*.dmifWas != config {
-        if g.*.hdpWas != config {
+    var displayBad = false
+    const hdpWrite = g.*.hdpWas & engines.HDP_FIELDS != config & engines.HDP_FIELDS
+    const dmifWrite = g.*.dmifWas & engines.DMIF_FIELDS != config & engines.DMIF_FIELDS
+    if hdpWrite || dmifWrite {
+        if hdpWrite {
             compute.put(e, c, engines.HDP_ADDR_CONFIG, config)
             g.*.displayWrites += 1
         }
-        if g.*.dmifWas != config {
+        if dmifWrite {
             compute.put(e, c, engines.DMIF_ADDR_CALC, config)
             g.*.displayWrites += 1
         }
         engines.look(e, &between)
         watched = true
         minded = engines.changed(&before, &between)
-        if minded == engines.Change.none && (rd(e, engines.HDP_ADDR_CONFIG) != config || rd(e, engines.DMIF_ADDR_CALC) != config) {
-            why = "the display's two words do not hold the address configuration written, "
+        g.*.hdpNow = rd(e, engines.HDP_ADDR_CONFIG)
+        g.*.dmifNow = rd(e, engines.DMIF_ADDR_CALC)
+        if minded == engines.Change.none && (g.*.hdpNow & engines.HDP_FIELDS != config & engines.HDP_FIELDS || g.*.dmifNow & engines.DMIF_FIELDS != config & engines.DMIF_FIELDS) {
+            why = "the display's two words do not hold their fields of the address configuration written, "
             value = config
+            displayBad = true
         }
     }
 
@@ -352,21 +426,58 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     // ring test; the read pointer come to the write pointer; the
     // registers.
     if why.length == 0 && minded == engines.Change.none {
+        // The four idle interrupts off while the ring is started and
+        // tested, on again after its test (gfx_v8_0_cp_resume: off before
+        // cp_gfx_resume, on only after every ring's test).
+        const idle = rd(e, loaded.CP_INT_CNTL_RING0) & compute.idleBits()
+        if idle != 0 { compute.put(e, c, loaded.CP_INT_CNTL_RING0, rd(e, loaded.CP_INT_CNTL_RING0) & ~idle) }
+        g.*.readError = rd(e, ring.GRBM_READ_ERROR)
         g.*.started = !r.*.up
         if g.*.started { compute.graphicsStart(e, l, c) }
-        if !ring.ringTest(e, l, r) {
-            why = "the graphics ring did not write the scratch register within 100 ms ("
+        var tested = ring.ringTest(e, l, r)
+        if !tested {
+            // The graphics processor's start waits for the compute
+            // processor's mark in queue 1.0.0's status word
+            // (gpu_compute.mlx's mqdInit keeps it in the descriptor). Where
+            // the word lacks it all the same, it is put there by register
+            // (the scratch RAM is set up: the compute processor took the
+            // map), and the test waited for once more.
+            g.*.mark = compute.mark(e, true)
+            if g.*.mark & compute.CP_HQD_HQ_STATUS0__SCRATCH_RAM_INIT == 0 {
+                g.*.marked = true
+                g.*.markWaited = r.*.waited
+                tested = ring.scratchWait(e, r)
+            }
+        }
+        if !tested && r.*.doorbell != NONE && ring.ownReadPointer(e, r) == 0 {
+            // Nothing fetched (the clear state neither): the doorbell not
+            // taken. The write pointer told by register instead, the
+            // doorbell off (gfx_v8_0_set_cp_gfx_ring_doorbell without one,
+            // gfx_v8_0_ring_set_wptr_gfx's other way), the test waited for
+            // once more.
+            g.*.byRegister = true
+            g.*.bellWaited = r.*.waited
+            compute.put(e, c, compute.CP_RB_DOORBELL_CONTROL, rd(e, compute.CP_RB_DOORBELL_CONTROL) & ~compute.CP_RB_DOORBELL_CONTROL__DOORBELL_EN)
+            r.*.doorbell = NONE
+            ring.tell(e, l, r)
+            tested = ring.scratchWait(e, r)
+        }
+        if tested && idle != 0 { compute.put(e, c, loaded.CP_INT_CNTL_RING0, rd(e, loaded.CP_INT_CNTL_RING0) | idle) }
+        if !tested {
+            why = if g.*.byRegister { "the graphics ring did not write the scratch register within 100 ms, by its doorbell nor by register (" } else { "the graphics ring did not write the scratch register within 100 ms (" }
             sayRing = true
         }
         g.*.scratch = r.*.waited
     }
     if why.length == 0 && minded == engines.Change.none {
         var k: usize = 0
-        while ring.readPointer(e, r) != r.*.wptr && k < engines.AMDGPU_MAX_USEC_TIMEOUT {
+        while ring.readPointer(e, r) != r.*.wptr && ring.ownReadPointer(e, r) != r.*.wptr && k < engines.AMDGPU_MAX_USEC_TIMEOUT {
             pause(e, 1)
             k += 1
         }
-        if ring.readPointer(e, r) != r.*.wptr {
+        g.*.reported = ring.readPointer(e, r)
+        g.*.ownTaken = g.*.reported != r.*.wptr && ring.ownReadPointer(e, r) == r.*.wptr
+        if g.*.reported != r.*.wptr && !g.*.ownTaken {
             why = "the graphics ring's read pointer is not its write pointer ("
             sayRing = true
         }
@@ -384,6 +495,7 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     var waited = false
     g.*.fence = NONE
     if why.length == 0 && minded == engines.Change.none {
+        g.*.stampBefore = rd(e, ring.CP_INT_STATUS_RING0)
         compute.put(e, c, loaded.CP_INT_CNTL_RING0, rd(e, loaded.CP_INT_CNTL_RING0) | compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE)
         const check = c.*.writeBack + TEST_AT
         memoryWrite(l, check, loaded.TEST_BEFORE)
@@ -395,6 +507,12 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
             memoryWrite(l, buffer + k * 4, words[k])
             k += 1
         }
+        // What the interrupt ring has for this ring before the submission
+        // (an entry the turning on itself raised, say) is taken here: the
+        // wait below then counts only what comes after.
+        pause(e, EARLY_US)
+        ring.entries(e, l, r)
+        g.*.early = r.*.entries - entriesBefore
         g.*.fence = ring.submit(e, l, r, ring.gartAddress(e, buffer), words.length, 0)
         if g.*.fence == ring.NONE {
             why = "the graphics ring took no submission"
@@ -425,6 +543,7 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
     if !living { why = "the card no longer answers as it did" }
     if why.length != 0 || minded != engines.Change.none {
         g.*.g5 = engines.Outcome.failed
+        if living && (sayRing || waited) { ring.sayStalls(e, g.*.readError, c.*.idleReads, c.*.idleStat, c.*.idleStalled) }
         say(e, "gpu: step G5 failed: ")
         if !living {
             say(e, why)
@@ -452,9 +571,20 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
             say(e, why)
             ring.sayState(e, r)
             say(e, ")")
+            if g.*.mark != NONE {
+                word(e, "; queue 1.0.0's status word ", g.*.mark)
+                say(e, if g.*.marked { " (bit 7, the compute processor's mark the graphics processor's start waits for, was not there: put there by register, and the ring did not answer then either)" } else { " (bit 7, the compute processor's mark the graphics processor's start waits for, is there)" })
+            }
         } else if value != NONE {
             say(e, why)
             hex(e, value)
+            if displayBad {
+                word(e, ": HDP_ADDR_CONFIG reads ", g.*.hdpNow)
+                word(e, " (its fields ", engines.HDP_FIELDS)
+                word(e, "), DMIF_ADDR_CALC reads ", g.*.dmifNow)
+                word(e, " (its fields ", engines.DMIF_FIELDS)
+                say(e, ")")
+            }
         } else {
             say(e, why)
         }
@@ -483,14 +613,21 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
         say(e, "started with its clear state by G3's second trial")
     }
     num(e, ", its scratch test after ", g.*.scratch)
-    num(e, " us; an indirect buffer of 5 words ran: memory written, fence ", g.*.fence)
-    say(e, " (the end of pipe twice, the first below it without an interrupt), end-of-pipe entry (source ")
+    say(e, " us")
+    if g.*.marked { word(e, " (queue 1.0.0's status word ", g.*.mark) }
+    if g.*.marked { num(e, " lacked bit 7, the compute processor's mark the graphics processor's start waits for: put there by register after ", g.*.markWaited) }
+    if g.*.marked { say(e, " us without an answer)") }
+    if g.*.byRegister { num(e, " by register (its doorbell was not taken in ", g.*.bellWaited) }
+    if g.*.byRegister { say(e, " us: the write pointer goes by CP_RB0_WPTR, the doorbell off)") }
+    if g.*.ownTaken { word(e, " (its read pointer the card's own; written back ", g.*.reported) }
+    if g.*.ownTaken { say(e, ": the card writes it back a block at a time)") }
+    num(e, "; an indirect buffer of 5 words ran: memory written, fence ", g.*.fence)
+    say(e, " (the end of pipe twice, the first below it and asking for no interrupt), end-of-pipe entry (source ")
     decimal(e, ring.VISLANDS30_IV_SRCID_CP_END_OF_PIPE)
     word(e, ", ring ", GRAPHICS_ID)
     num(e, ") after ", r.*.waited)
     say(e, " us")
-    if g.*.entries != 1 { num(e, " (entries: ", g.*.entries) }
-    if g.*.entries != 1 { say(e, ")") }
+    if g.*.entries != 1 || g.*.early != 0 { sayEntries(e, g, r) }
     if !e.*.routed {
         say(e, ", no interrupt (the card has neither MSI nor MSI-X)")
     } else {
@@ -498,8 +635,8 @@ pub fn graphicsRing(e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compute,
         if !waitedBefore && waiting() { say(e, ", one waits at the processor (interrupts are off while the kernel starts)") }
         if waitedBefore { say(e, ", one of the card's waited at the processor before (a new one cannot be told from it)") }
     }
-    sayWord(e, "; HDP_ADDR_CONFIG ", g.*.hdpWas, config)
-    sayWord(e, ", DMIF_ADDR_CALC ", g.*.dmifWas, config)
+    sayWord(e, "; HDP_ADDR_CONFIG ", g.*.hdpWas, g.*.hdpNow)
+    sayWord(e, ", DMIF_ADDR_CALC ", g.*.dmifWas, g.*.dmifNow)
     if g.*.displayWrites == 0 {
         say(e, ": no display-side word written")
     } else {

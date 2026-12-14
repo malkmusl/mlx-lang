@@ -118,13 +118,34 @@
 # the waits, the golden tables in their order, the firmware files' names
 # and header versions), the display's runs of tests/support/
 # engine_card.mlx made again from dce_11_2_d.h, and that no register a
-# step writes is the display's (the files are named at that section).
+# step writes is the display's (the files are named at that section); of
+# the host path's surface words: the five of a record as
+# gmc_v8_0_mc_program writes them (the sixth not among them, none read
+# first), its order (the golden words, the 160, HDP_REG_COHERENCY_FLUSH_
+# CNTL, the wait, the system aperture) and M2's the same, that word written
+# whatever it holds (radeon's r7xx reads HDP_DEBUG1 in place of that write:
+# it is a flush) and again after a way back, the picture and the
+# processor's two ways looked at before and after the clear, the words
+# outside the surfaces and the host path's control written by Linux only
+# as a guest or back as read (and by no step here), the index window as
+# amdgpu_device_mm_access takes it, the flush as vi_flush_hdp does and the
+# read cache emptied before the aperture is read as
+# amdgpu_device_aper_access does (vi_invalidate_hdp).
 # Of stages 3 and 4 (gpu_smc_sdma.mlx: the SMC's firmware, the engines'
 # firmware through it, the copy engines): every register, field, SMC
 # address, message, kind and bit of the engines' list, packet word and
 # Linux's value against the SMC's, the list's, the packets' and the
 # copy engines' files, the list's order and the copies', the golden
-# table, and that no register those steps write is the display's.
+# table, and that no register those steps write is the display's. Of
+# F1's AVFS levels: the table's place in the firmware's header and the
+# four pieces' places in the packed SMU74_Discrete_DpmTable, the levels'
+# field widths and values against polaris10_smumgr.c's tables, VRConfig,
+# the boot MVDD and its scale, the copies' order, the words
+# smu7_copy_bytes_to_smc makes of them (tests/500's table), and what in
+# Linux's source decides that they are written: the fuse and the
+# default feature mask, smu7_init, the event manager inside
+# polaris10_start_smu's branch before the load, the start not behind
+# the dpm switch, PerformBtc's parameter never set.
 # Of stage 5 (gpu_compute.mlx, gpu_ring.mlx, gpu_clear_state.mlx: the
 # graphics block, the RLC, the KIQ and compute ring 0, the ring as an
 # interface): every register, field, packet and macro's shift, the golden
@@ -1083,12 +1104,19 @@ print("a passive adapter: %d numbers of gpu_adapter.mlx held against Linux's fil
 #   amdgpu/amdgpu_cgs.c                 which SMC file a card takes
 #   pm/powerplay/smumgr/smu7_smumgr.c, polaris10_smumgr.c
 #                                       the SMC running, its RAM, the fuse
+#   amdgpu/amdgpu_device.c amdgpu/vi.c  the index window's access, the
+#                                       host path's flush and its read
+#                                       cache emptied (M2's look at the
+#                                       card's memory around the host
+#                                       path's clear)
+#   radeon/rv770.c                      the register flush after the 160
+#                                       (r7xx reads HDP_DEBUG1 instead)
 # and the display's runs of tests/support/engine_card.mlx made again from
 # dce_11_2_d.h; and that no register the steps write is the display's.
 engines_needed = ("gmc_8_1_sh_mask.h", "oss_3_0_d.h", "oss_3_0_sh_mask.h", "bif_5_0_sh_mask.h", "gfx_8_0_d.h", "gfx_8_0_sh_mask.h",
                   "smu_7_1_3_d.h", "smu_7_1_3_sh_mask.h", "cikd.h", "gmc_v8_0.c", "amdgpu_gmc.c", "amdgpu_gmc.h", "amdgpu_vm.h",
                   "amdgpu_gart.h", "amdgpu.h", "tonga_ih.c", "amdgpu_ih.h", "gfx_v8_0.c", "sdma_v3_0.c", "amdgpu_ucode.h",
-                  "amdgpu_cgs.c", "smu7_smumgr.c", "polaris10_smumgr.c")
+                  "amdgpu_cgs.c", "smu7_smumgr.c", "polaris10_smumgr.c", "amdgpu_device.c", "vi.c", "rv770.c")
 engines_missing = [name for name in engines_needed if not os.path.exists(os.path.join(hdr, name))]
 if engines_missing:
     sys.exit("the card's engines are not held: not in %s: %s" % (hdr, " ".join(engines_missing)))
@@ -1279,6 +1307,81 @@ for name in sorted(written_names):
     number = engine_names[name]
     in_display = any(runs[k] <= number <= runs[k + 1] for k in range(0, len(runs), 2))
     hold("%s (%#x) written by a step is no register of the display's" % (name, number), int(in_display), 0)
+# The host path's surface words (S0 reads them, M2 clears them, guarded):
+# what gmc_v8_0_mc_program writes, in which order, what it writes around
+# them, what it leaves alone, and the same in gpu_engines.mlx.
+def body(text, head):
+    # A function's text from its head to the first line that is a lone
+    # closing brace.
+    at = text.index(head)
+    return text[at:text.index("\n}", at) + 2]
+
+def ordered(text, marks):
+    # Each mark found after the one before it.
+    at = 0
+    for mark in marks:
+        found = text.find(mark, at)
+        if found < 0:
+            return 0
+        at = found + len(mark)
+    return 1
+
+mc_program = body(gmc_c, "static void gmc_v8_0_mc_program(struct amdgpu_device *adev)")
+surface_writes = re.findall(r"WREG32\(\((0x[0-9a-fA-F]+) \+ j\), 0x00000000\);", mc_program)
+hold("gmc_v8_0_mc_program writes a record's five words in order, one after the other",
+     int([int(x, 0) for x in surface_writes] == [LINUX["HDP_SURFACE_FIRST"] + k for k in range(LINUX["HDP_SURFACE_WORDS"])]), 1)
+hold("a record's sixth word (0xb0a + 6k) is not among them: the step is one more than the words",
+     int(LINUX["HDP_SURFACE_STEP"] == LINUX["HDP_SURFACE_WORDS"] + 1 and "0xb0a" not in gmc_c.lower()), 1)
+hold("Linux reads none of the 160 before writing them", int(re.search(r"RREG32\(\(?0xb0[5-9]", gmc_c) is None), 1)
+hold("gmc_v8_0_mc_program: the 160, then HDP_REG_COHERENCY_FLUSH_CNTL 0, then the wait for idle, then the system aperture",
+     ordered(mc_program, ["WREG32((0xb05 + j), 0x00000000);", "WREG32((0xb09 + j), 0x00000000);", "WREG32(mmHDP_REG_COHERENCY_FLUSH_CNTL, 0);",
+                          "gmc_v8_0_wait_for_idle((void *)adev)", "WREG32(mmMC_VM_SYSTEM_APERTURE_LOW_ADDR,"]), 1)
+hold("gmc_v8_0_hw_init: the golden words before gmc_v8_0_mc_program",
+     ordered(body(gmc_c, "static int gmc_v8_0_hw_init(void *handle)"), ["gmc_v8_0_init_golden_registers(adev);", "gmc_v8_0_mc_program(adev);"]), 1)
+clear_text = body(engines_text, "fn clearHostPath(e: *Engines, mark: usize) -> bool {")
+gart_text = body(engines_text, "pub fn gart(e: *Engines) -> bool {")
+hold("clearHostPath writes the 160 record by record, word by word, then HDP_REG_COHERENCY_FLUSH_CNTL, then the wait",
+     ordered(clear_text, ["while surface < HDP_SURFACES {", "while w < HDP_SURFACE_WORDS {", "put(e, HDP_SURFACE_FIRST + surface * HDP_SURFACE_STEP + w, 0)",
+                          "registerFlush(e)", "idle(e, true)"]), 1)
+rv770_mc = body(text_of("rv770.c"), "static void rv770_mc_program(struct radeon_device *rdev)")
+hold("radeon's rv770_mc_program reads HDP_DEBUG1 after the 160 \"rather than writing to HDP_REG_COHERENCY_FLUSH_CNTL\" (the write is a flush)",
+     ordered(rv770_mc, ["WREG32((0x2c24 + j), 0x00000000);", "Read from HDP_DEBUG1 rather", "than writing to HDP_REG_COHERENCY_FLUSH_CNTL", "tmp = RREG32(HDP_DEBUG1);"]), 1)
+flush_text = body(engines_text, "fn registerFlush(e: *Engines) -> void {")
+hold("after the 160 HDP_REG_COHERENCY_FLUSH_CNTL is written 0 whatever it holds (kept only when it held something else)",
+     int("whereDiffers(e, HDP_REG_COHERENCY_FLUSH_CNTL, 0)" in flush_text and "wr(e, HDP_REG_COHERENCY_FLUSH_CNTL, 0)" in flush_text), 1)
+hold("a way back that wrote the 160 back flushes the host path's registers once more (the clear's refusal, a later failure of M2)",
+     int("const back = putBack(e, mark)\n        reflush(e)" in clear_text and "if e.*.hostCleared != 0 { reflush(e) }" in gart_text
+         and "wr(e, HDP_REG_COHERENCY_FLUSH_CNTL, rd(e, HDP_REG_COHERENCY_FLUSH_CNTL))" in engines_text), 1)
+hold("M2: the golden words, the host path (the clear, or HDP_REG_COHERENCY_FLUSH_CNTL and the wait), then the system aperture",
+     ordered(gart_text, ["whereDiffers(e, number, value)", "if !clearHostPath(e, mark) { return false }",
+                         "whereDiffers(e, HDP_REG_COHERENCY_FLUSH_CNTL, 0)\n        idle(e, true)", "whereDiffers(e, MC_VM_SYSTEM_APERTURE_LOW_ADDR"]), 1)
+hold("the picture and the processor's two ways looked at before the clear, again after it, the words put back on a difference and the memory emptied with them as found",
+     ordered(clear_text, ["look(e, &before)", "var seen = view(e, from, bytes, false, true)", "put(e, HDP_SURFACE_FIRST", "look(e, &after)",
+                          "seen = view(e, from, bytes, false, false)", "seen = view(e, from, bytes, true, true)", "const back = putBack(e, mark)", "reflush(e)", "emptied(e, from, bytes)"]), 1)
+sriov = re.search(r"if \(amdgpu_sriov_vf\(adev\)\) \{(.*?)\n\t\}", mc_program, re.S)
+hold("Linux writes HDP_NONSURFACE_BASE, _INFO, _SIZE only as a guest's virtual function",
+     int(sriov is not None and all("WREG32(mmHDP_NONSURFACE_%s," % w in sriov.group(1) for w in ("BASE", "INFO", "SIZE"))
+         and mc_program.count("mmHDP_NONSURFACE_") == 3), 1)
+hold("Linux writes HDP_HOST_PATH_CNTL back as it reads it", int("tmp = RREG32(mmHDP_HOST_PATH_CNTL);\n\tWREG32(mmHDP_HOST_PATH_CNTL, tmp);" in mc_program), 1)
+for name in ("HDP_HOST_PATH_CNTL", "HDP_NONSURFACE_BASE", "HDP_NONSURFACE_INFO", "HDP_NONSURFACE_SIZE"):
+    hold("%s is read by S0 and written by no step" % name, int(("rd(e, %s)" % name) in engines_text and name not in written_names), 1)
+hold("the host path's surface words are written only by the clear (its put and the way back)",
+     int(len(re.findall(r"HDP_SURFACE_FIRST \+ [^\n]*, 0\)", engines_text)) == 1), 1)
+mm_access = body(text_of("amdgpu_device.c"), "void amdgpu_device_mm_access(struct amdgpu_device *adev, loff_t pos,")
+view_text = body(engines_text, "fn view(e: *Engines, from: usize, bytes: usize, inverse: bool, write: bool) -> Sight {")
+hold("the index window as amdgpu_device_mm_access takes it: the offset with bit 31 for each word, MM_INDEX_HI only when it changes",
+     int(ordered(mm_access, ["tmp = pos >> 31;", "WREG32_NO_KIQ(mmMM_INDEX, ((uint32_t)pos) | 0x80000000);", "if (tmp != hi) {", "WREG32_NO_KIQ(mmMM_INDEX_HI, tmp);", "*data++ = RREG32_NO_KIQ(mmMM_DATA);"]) == 1
+         and ordered(view_text, ["wr(e, MM_INDEX, (offset & MM_INDEX__MM_OFFSET) | MM_INDEX__MM_APER)", "if (offset >> 31) != high {", "wr(e, MM_INDEX_HI, high)", "rd(e, MM_DATA)"]) == 1
+         and engine_names.get("MM_INDEX__MM_APER") == 0x80000000), 1)
+hold("the host path flushed after the processor's writes as vi_flush_hdp does: written 1 and read back",
+     int(ordered(body(text_of("vi.c"), "static void vi_flush_hdp(struct amdgpu_device *adev, struct amdgpu_ring *ring)"), ["WREG32(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);", "RREG32(mmHDP_MEM_COHERENCY_FLUSH_CNTL);"]) == 1
+         and ordered(view_text, ["vramWrite(e, at, viewPattern(at, inverse))", "wr(e, HDP_MEM_COHERENCY_FLUSH_CNTL, 1)", "_ = rd(e, HDP_MEM_COHERENCY_FLUSH_CNTL)", "vramRead(e, at)"]) == 1), 1)
+aper_access = body(text_of("amdgpu_device.c"), "size_t amdgpu_device_aper_access(struct amdgpu_device *adev, loff_t pos,")
+hold("the read cache emptied before every read of the aperture's words, as amdgpu_device_aper_access does (vi_invalidate_hdp: HDP_DEBUG0 written 1 and read back)",
+     int(ordered(aper_access, ["} else {", "amdgpu_device_invalidate_hdp(adev, NULL);", "mb();", "memcpy_fromio(buf, addr, count);"]) == 1
+         and ordered(body(text_of("vi.c"), "static void vi_invalidate_hdp(struct amdgpu_device *adev,"), ["WREG32(mmHDP_DEBUG0, 1);", "RREG32(mmHDP_DEBUG0);"]) == 1
+         and ordered(view_text, ["_ = rd(e, HDP_MEM_COHERENCY_FLUSH_CNTL)\n    }", "wr(e, HDP_DEBUG0, 1)", "_ = rd(e, HDP_DEBUG0)", "@fence(seq_cst)", "vramRead(e, at)"]) == 1
+         and view_text.count("vramRead(") == 1), 1)
 print("the card's engines: %d numbers of gpu_engines.mlx (and engine_card.mlx's display runs) held against Linux's files, %d wrong" % (held - engines_before, bad - engines_bad_before))
 # ---- Stages 3 and 4: gpu_smc_sdma.mlx (the SMC's firmware, the engines'
 # firmware loaded through it, the two copy engines). Beside the files
@@ -1303,6 +1406,17 @@ smc_sdma_needed = ("smu7_ppsmc.h", "smu7.h", "smu74.h", "smu_ucode_xfer_vi.h", "
 smc_sdma_missing = [name for name in smc_sdma_needed if not os.path.exists(os.path.join(hdr, name))]
 if smc_sdma_missing:
     sys.exit("stages 3 and 4 are not held: not in %s: %s" % (hdr, " ".join(smc_sdma_missing)))
+# And for F1's AVFS levels, of Linux 6.6's drivers/gpu/drm/amd:
+#   pm/powerplay/inc/smu74_discrete.h   the SMC's DPM table and its levels
+#   pm/powerplay/inc/hwmgr.h            VOLTAGE_SCALE
+#   pm/powerplay/inc/pp_endian.h        PP_HOST_TO_SMC_US
+#   pm/powerplay/amd_powerplay.c        pp_dpm_load_fw
+#   pm/amdgpu_dpm.c                     amdgpu_pm_load_smu_firmware
+#   amdgpu/amdgpu_device.c              amdgpu_device_fw_loading
+avfs_needed = ("smu74_discrete.h", "hwmgr.h", "pp_endian.h", "amd_powerplay.c", "amdgpu_dpm.c", "amdgpu_device.c")
+avfs_missing = [name for name in avfs_needed if not os.path.exists(os.path.join(hdr, name))]
+if avfs_missing:
+    sys.exit("F1's AVFS levels are not held: not in %s: %s" % (hdr, " ".join(avfs_missing)))
 loaded_before = held
 loaded_bad_before = bad
 loaded_text = open(os.path.join(here, "gpu_smc_sdma.mlx")).read()
@@ -1397,8 +1511,104 @@ for name, value in xfer.items():
         LOADED_LINUX.setdefault(name, value)
 # (Written as products, held below.)
 LOADED_PRODUCTS = {"SMU_BUFFER_BYTES", "SDMA_RING_BYTES"}
-LOADED_OWN = {"MARK", "LIST_AT", "SMU_BUFFER_AT", "TRIAL_BYTES", "FILL_VALUE", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT",
+# (FILL_DWORDS: Mesa 24.0.0's radv_sdma_fill_buffer's fill_size, no
+# Linux file's: sdma_v3_0 tells the fill nothing of its size.)
+LOADED_OWN = {"MARK", "LIST_AT", "SMU_BUFFER_AT", "TRIAL_BYTES", "FILL_VALUE", "FILL_DWORDS", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT",
               "RING_TEST_AT", "IB_TEST_AT", "IB_TEST", "IB_FILL", "IB_COPY", "KEPT", "TRAPS", "NONE", "IB_VMID"}
+# ---- F1's AVFS levels (polaris10_avfs_event_mgr): the numbers.
+p10_plain = re.sub(r"/\*.*?\*/", "", p10_c, flags=re.S)
+discrete_h = re.sub(r"/\*.*?\*/", "", text_of("smu74_discrete.h"), flags=re.S)
+discrete_h = re.sub(r"//[^\n]*", "", discrete_h)
+smu74_plain = re.sub(r"//[^\n]*", "", smu74_h)
+PACKED_TEXT = smu74_plain + "\n" + discrete_h
+PACKED_DEFINES = {}
+for m in re.finditer(r"#define\s+(\w+)\s+(\w+)", PACKED_TEXT):
+    PACKED_DEFINES.setdefault(m.group(1), m.group(2))
+PRIMITIVES = {"uint8_t": 1, "int8_t": 1, "uint16_t": 2, "int16_t": 2, "uint32_t": 4, "int32_t": 4}
+TYPEDEFS = {m.group(2): m.group(1) for m in re.finditer(r"typedef\s+(\w+)\s+(\w+)\s*;", PACKED_TEXT)}
+TYPEDEFS.update({m.group(2): m.group(1) for m in re.finditer(r"typedef\s+struct\s+(\w+)\s+(\w+)\s*;", PACKED_TEXT)})
+
+def packed_number(item):
+    # An array's count: a number, or a define (of a define) of one.
+    while not re.match(r"\d+$|0x[0-9a-fA-F]+$", item):
+        item = PACKED_DEFINES[item]
+    return int(item, 0)
+
+def packed_fields(struct):
+    # The fields of `struct NAME { ... };` as (type, name, count), and
+    # whether the structure lies where #pragma pack(push, 1) holds.
+    m = re.search(r"struct\s+%s\s*\{(.*?)\};" % struct, PACKED_TEXT, re.S)
+    before = PACKED_TEXT[:m.start()]
+    packed = before.count("#pragma pack(push, 1)") > before.count("#pragma pack(pop)")
+    out = []
+    for kind, name, dims in re.findall(r"(\w+)\s+(\w+)\s*((?:\[\s*\w+\s*\]\s*)*);", m.group(1)):
+        count = 1
+        for d in re.findall(r"\[\s*(\w+)\s*\]", dims):
+            count *= packed_number(d)
+        out.append((kind, name, count))
+    return out, packed
+
+PACKED_ALL = [True]
+def packed_widths(kind):
+    # The bytes of each primitive field of one `kind`, flattened in order.
+    # (`typedef struct NAME NAME;` names the structure itself.)
+    while kind in TYPEDEFS and TYPEDEFS[kind] != kind:
+        kind = TYPEDEFS[kind]
+    if kind in PRIMITIVES:
+        return [PRIMITIVES[kind]]
+    fields, packed = packed_fields(kind)
+    PACKED_ALL[0] = PACKED_ALL[0] and packed
+    out = []
+    for sub, name, count in fields:
+        out += packed_widths(sub) * count
+    return out
+
+def packed_offset(struct, field):
+    fields, packed = packed_fields(struct)
+    PACKED_ALL[0] = PACKED_ALL[0] and packed
+    at = 0
+    for kind, name, count in fields:
+        if name == field:
+            return at
+        at += sum(packed_widths(kind)) * count
+    return None
+
+def c_values(name):
+    # A table's initializer in polaris10_smumgr.c, its numbers in order.
+    body = re.search(r"%s(?:\[\d+\])?\s*=\s*\{(.*?)\};" % name, p10_plain, re.S).group(1)
+    return [int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", body)]
+
+setup_c = c_function(p10_plain, "static int polaris10_setup_graphics_level_structure")
+event_c = c_function(p10_plain, "static int polaris10_avfs_event_mgr")
+btc_c = c_function(p10_plain, "static int polaris10_perform_btc")
+start_c = c_function(p10_plain, "static int polaris10_start_smu")
+graphics_widths = packed_widths("SMU74_Discrete_GraphicsLevel")
+memory_widths = packed_widths("SMU74_Discrete_MemoryLevel")
+linux_graphics = c_values("avfs_graphics_level_polaris10")
+linux_memory = c_values("avfs_memory_level_polaris10")
+linux_levels = int(re.search(r"avfs_graphics_level_polaris10\[(\d+)\]", p10_plain).group(1))
+pieces = re.findall(r"offsetof\(SMU74_Discrete_DpmTable, (\w+)\)", setup_c)
+# The pieces' bytes as Linux copies them: a uint32_t, the levels' table,
+# the memory level, the u16.
+piece_bytes = {"VRConfig": 4 if "(uint8_t *)&vr_config, sizeof(uint32_t)" in setup_c else None,
+               "GraphicsLevel": linux_levels * sum(graphics_widths) if "graphics_level_size = sizeof(avfs_graphics_level_polaris10);" in setup_c else None,
+               "MemoryLevel": sum(memory_widths) if "sizeof(avfs_memory_level_polaris10)" in setup_c else None,
+               "BootMVdd": 2 if "uint16_t u16_boot_mvdd;" in setup_c and "sizeof(u16_boot_mvdd)" in setup_c else None}
+LOADED_LINUX.update({
+    "SMU74_Firmware_Header__DpmTable": c_struct_offset(smu74_h, "SMU74_Firmware_Header", "DpmTable") if "SMU7_FIRMWARE_HEADER_LOCATION + offsetof(SMU74_Firmware_Header, DpmTable)" in setup_c else None,
+    "SMU74_Discrete_DpmTable__VRConfig": packed_offset("SMU74_Discrete_DpmTable", "VRConfig"),
+    "SMU74_Discrete_DpmTable__GraphicsLevel": packed_offset("SMU74_Discrete_DpmTable", "GraphicsLevel"),
+    "SMU74_Discrete_DpmTable__MemoryLevel": packed_offset("SMU74_Discrete_DpmTable", "MemoryLevel"),
+    "SMU74_Discrete_DpmTable__BootMVdd": packed_offset("SMU74_Discrete_DpmTable", "BootMVdd"),
+    "AVFS_VR_CONFIG": int(re.search(r"vr_config = (0x[0-9a-fA-F]+);", setup_c).group(1), 0),
+    "AVFS_BOOT_MVDD": int(re.search(r"u16_boot_mvdd = PP_HOST_TO_SMC_US\((\d+) \* VOLTAGE_SCALE\);", setup_c).group(1)),
+    "VOLTAGE_SCALE": defines(os.path.join(hdr, "hwmgr.h")).get("VOLTAGE_SCALE"),
+    "AVFS_WORDS": sum(((piece_bytes[x] or 0) + 3) // 4 for x in pieces) if len(pieces) == 4 else None,
+    "AVFS_LARGEST": max((piece_bytes[x] or 0) for x in pieces) if pieces else None,
+    # haltEngines' idle waits (gfx_v8_0_is_idle, gfx_v8_0_rlc_is_idle).
+    "IDLE_STATUS2": int(re.search(r"RREG32\(mmGRBM_STATUS2\) != (0x[0-9a-fA-F]+)\)", re.sub(r"/\*.*?\*/", "", gfx_c, flags=re.S)).group(1), 0),
+})
+
 loaded_names = {}
 for name, value, inside in constants(loaded_text):
     loaded_names[name] = value
@@ -1439,6 +1649,20 @@ for k in range(min(len(code_golden), len(golden_rows))):
     hold("the copy engines' golden word %d" % k, code_golden[k], resolve(golden_rows[k]))
     if k % 3 == 0:
         named_as(golden_items[k], golden_rows[k], "the copy engines' golden word %d" % k)
+# F2's coarse clock gating rows: golden_settings_polaris10_a11's rows of
+# RLC_CGCG_CGLS_CTRL and RLC_CGCG_CGLS_CTRL_3D, row for row in its order.
+gfx_rows = golden(gfx_c, "golden_settings_polaris10_a11")
+gating_rows = []
+for k in range(0, len(gfx_rows), 3):
+    if gfx_rows[k] in ("mmRLC_CGCG_CGLS_CTRL", "mmRLC_CGCG_CGLS_CTRL_3D"):
+        gating_rows += gfx_rows[k:k + 3]
+gating_items = items(loaded_text, "CLOCK_GATING_OFF")
+code_gating = [item_number(x) for x in gating_items]
+hold("the coarse clock gating's golden rows, as many", len(code_gating), 6 if len(gating_rows) == 6 else -1)
+for k in range(min(len(code_gating), len(gating_rows))):
+    hold("the coarse clock gating's golden word %d" % k, code_gating[k], resolve(gating_rows[k]))
+    if k % 3 == 0:
+        named_as(gating_items[k], gating_rows[k], "the coarse clock gating's golden word %d" % k)
 # The list's order (smu7_request_smu_load_fw) and each kind's file
 # (gpu_engines.mlx's FILES: pfp, me, ce, mec, rlc, sdma, sdma1).
 order = re.findall(r"smu7_populate_single_firmware_entry\(hwmgr,\s*(UCODE_ID_\w+), &toc->entry", smu7_c)
@@ -1474,6 +1698,72 @@ for name in sorted(written):
     for at in (number, number + 0x200 if name.startswith("SDMA0") else number):
         in_display = any(runs[k] <= at <= runs[k + 1] for k in range(0, len(runs), 2))
         hold("%s (%#x) written by stage 3 or 4 is no register of the display's" % (name, at), int(in_display), 0)
+# ---- F1's AVFS levels: the tables, the copies, the words, and what in
+# Linux's source decides that they are written.
+avfs_before = held
+avfs_bad_before = bad
+hold("the SMC's table and its levels lie where #pragma pack(push, 1) holds", int(PACKED_ALL[0]), 1)
+hold("the graphics level's field widths (SMU74_Discrete_GraphicsLevel, SMU_SclkSetting within)", int([item_number(x) for x in items(loaded_text, "AVFS_GRAPHICS_FIELDS")] == graphics_widths), 1)
+hold("the memory level's field widths (SMU74_Discrete_MemoryLevel)", int([item_number(x) for x in items(loaded_text, "AVFS_MEMORY_FIELDS")] == memory_widths), 1)
+code_graphics = [item_number(x) for x in items(loaded_text, "AVFS_GRAPHICS_LEVELS")]
+code_memory_level = [item_number(x) for x in items(loaded_text, "AVFS_MEMORY_LEVEL")]
+hold("avfs_graphics_level_polaris10's values, as many (8 levels of their fields)", len(code_graphics), len(linux_graphics))
+hold("avfs_graphics_level_polaris10 has a value for every field of its levels", len(linux_graphics), linux_levels * len(graphics_widths))
+for k in range(min(len(code_graphics), len(linux_graphics))):
+    hold("avfs_graphics_level_polaris10's value %d" % k, code_graphics[k], linux_graphics[k])
+hold("avfs_memory_level_polaris10's values, as many", len(code_memory_level), len(linux_memory))
+hold("avfs_memory_level_polaris10 has a value for every field", len(linux_memory), len(memory_widths))
+for k in range(min(len(code_memory_level), len(linux_memory))):
+    hold("avfs_memory_level_polaris10's value %d" % k, code_memory_level[k], linux_memory[k])
+hold("the line's count of graphics levels is the table's", int("AVFS_GRAPHICS_LEVELS.length / AVFS_GRAPHICS_FIELDS.length" in loaded_text and len(code_graphics) // max(1, len(graphics_widths)) == linux_levels), 1)
+hold("the copies in polaris10_setup_graphics_level_structure's order (VRConfig, GraphicsLevel, MemoryLevel, BootMVdd)", int(items(loaded_text, "AVFS_PLACES") == ["SMU74_Discrete_DpmTable__" + x for x in pieces] and pieces == ["VRConfig", "GraphicsLevel", "MemoryLevel", "BootMVdd"]), 1)
+hold("each piece's bytes: VRConfig a uint32_t, the levels' table, the memory level, the u16 boot MVDD", int(None not in piece_bytes.values()), 1)
+hold("PP_HOST_TO_SMC_US is big-endian (the boot MVDD's bytes the most significant first)", int(re.search(r"#define PP_HOST_TO_SMC_US\(X\) cpu_to_be16\(X\)", text_of("pp_endian.h")) is not None and "into.*[0] = @intCast(u8, (mvdd >> 8) & 0xFF)" in loaded_text), 1)
+hold("the table's place read as smu7_read_smc_sram_dword reads it", int("smu7_read_smc_sram_dword(hwmgr,\n\t\t\t\tSMU7_FIRMWARE_HEADER_LOCATION + offsetof(SMU74_Firmware_Header, DpmTable)" in setup_c and "const table = sram(e, SMU7_FIRMWARE_HEADER_LOCATION + SMU74_Firmware_Header__DpmTable)" in loaded_text), 1)
+copy_c = c_function(smu7_c, "int smu7_copy_bytes_to_smc")
+address_c = c_function(smu7_c, "static int smu7_set_smc_sram_address")
+hold("smu7_copy_bytes_to_smc writes four bytes the first the most significant, a short end into its word's top", int("data = src[0] * 0x1000000 + src[1] * 0x10000 + src[2] * 0x100 + src[3];" in copy_c and "extra_shift = 8 * (4 - byte_count);" in copy_c and "data <<= extra_shift;" in copy_c and "data |= (original_data & ~((~0UL) << extra_shift));" in copy_c and "const shift = 8 * (4 - (bytes.length - at))" in loaded_text), 1)
+hold("smu7_copy_bytes_to_smc keeps the low bytes of a short end's word as the card holds them (data |= original & ~(~0 << shift))", int("data |= (original_data & ~((~0UL) << extra_shift));" in copy_c and "| (original & ((@intCast(usize, 1) << @intCast(u6, shift)) - 1))" in loaded_text), 1)
+hold("its address checks: four bytes aligned, the bytes below the limit (0x40000)", int("(0 == (3 & smc_start_address))" in copy_c and "(limit > (smc_start_address + byte_count))" in copy_c and setup_c.count("0x40000") == 5 and "table & 3 == 0" in loaded_text and ">= SMC_RAM_END { fits = false }" in loaded_text), 1)
+hold("a word chosen as smu7_set_smc_sram_address chooses it (the index, the auto increment off)", int("cgs_write_register(hwmgr->device, mmSMC_IND_INDEX_11, smc_addr);" in address_c and "PHM_WRITE_FIELD(hwmgr->device, SMC_IND_ACCESS_CNTL, AUTO_INCREMENT_IND_11, 0);" in address_c), 1)
+# The words those copies give the table on the user's card, as tests/500
+# writes them out (the host's structures little-endian, each four bytes
+# read the first the most significant).
+def laid(widths, values):
+    out = b""
+    for k, v in enumerate(values):
+        out += v.to_bytes(widths[k % len(widths)], "little")
+    return out
+image_bytes = LOADED_LINUX["AVFS_VR_CONFIG"].to_bytes(4, "little") + laid(graphics_widths, linux_graphics) + laid(memory_widths, linux_memory)
+linux_words = [int.from_bytes(image_bytes[i:i + 4], "big") for i in range(0, len(image_bytes), 4)]
+test500 = open(os.path.join(here, "..", "..", "..", "tests", "500_gpu_engines_firmware_runtime.mlx")).read()
+test_words = [int(x, 0) for x in re.search(r"const LEVEL_WORDS = \[_\]usize\{([^}]*)\}", test500).group(1).replace("\n", " ").split(",") if x.strip()]
+hold("tests/500's words, as many", len(test_words), len(linux_words))
+for k in range(min(len(test_words), len(linux_words))):
+    hold("tests/500's word %d is smu7_copy_bytes_to_smc's" % k, test_words[k], linux_words[k])
+with open(os.path.join(firmware_dir, "polaris10_k_smc.bin"), "rb") as f:
+    smc_file = f.read()
+smc_payload = smc_file[int.from_bytes(smc_file[24:28], "little"):]
+hold("tests/500's table is polaris10_k_smc.bin's DpmTable word", int(re.search(r"const TABLE: usize = (0x[0-9A-F]+)", test500).group(1), 0), int.from_bytes(smc_payload[52:56], "little"))
+hold("tests/500's boot MVDD is 1300 mV times VOLTAGE_SCALE", int("0x14500000 | (payloadWord(TABLE + 1592) & 0xFFFF)" in test500), int(LOADED_LINUX["AVFS_BOOT_MVDD"] * LOADED_LINUX["VOLTAGE_SCALE"] == 0x1450))
+# What decides that the levels are written on this card at every start.
+feature_mask = int(re.search(r"uint amdgpu_pp_feature_mask = (0x[0-9a-fA-F]+);", drv_c).group(1), 0)
+avfs_mask = int(re.search(r"PP_AVFS_MASK = (0x[0-9a-fA-F]+),", text_of("amd_shared.h")).group(1), 0)
+hold("the module's default feature mask has PP_AVFS_MASK", int(feature_mask & avfs_mask != 0), 1)
+hold("neither hwmgr_early_init nor the device's start takes PP_AVFS_MASK out", int("PP_AVFS_MASK" not in c_function(text_of("hwmgr.c"), "int hwmgr_early_init") and "PP_AVFS_MASK" not in text_of("amdgpu_device.c")), 1)
+hold("smu7_init: AVFS supported when the fuse says so and the mask has it", int(re.search(r"if \(smum_is_hw_avfs_present\(hwmgr\) &&\s*\(hwmgr->feature_mask & PP_AVFS_MASK\)\)\s*hwmgr->avfs_supported = true;", c_function(smu7_c, "int smu7_init")) is not None), 1)
+hold("the fuse is bit 0 of SMU_EFUSE_0 + 49 * 4 (polaris10_is_hw_avfs_present)", int("efuse &= 0x00000001;" in c_function(p10_plain, "static bool polaris10_is_hw_avfs_present")), 1)
+branch = start_c.find("if (!smu7_is_smc_ram_running(hwmgr) && hwmgr->not_vf) {")
+order = [start_c.find(x) for x in ("polaris10_start_smu_in_protection_mode(hwmgr);", "if (result != 0)", "\t\tpolaris10_avfs_event_mgr(hwmgr);\n\t}", "offsetof(SMU74_Firmware_Header, SoftRegisters)", "result = smu7_request_smu_load_fw(hwmgr);")]
+hold("polaris10_start_smu: the event manager inside its branch for an SMC not running, right after a start that passed, its result not looked at, then (outside) the load", int(branch >= 0 and all(x > branch for x in order) and order == sorted(order)), 1)
+hold("the event manager: nothing without AVFS, then the four copies; the power virus only with avfs_btc_param above 1", int(event_c.find("if (!hwmgr->avfs_supported)\n\t\treturn 0;") < event_c.find("polaris10_setup_graphics_level_structure(hwmgr)") < event_c.find("if (smu_data->avfs_btc_param > 1) {") < event_c.find("smu7_setup_pwr_virus(hwmgr)")), 1)
+hold("PerformBtc only with avfs_btc_param not 0", int(btc_c.find("if (0 != smu_data->avfs_btc_param) {") < btc_c.find("PPSMC_MSG_PerformBtc") and btc_c.find("if (0 != smu_data->avfs_btc_param) {") >= 0), 1)
+hold("avfs_btc_param is never set (its structure made zero by kzalloc)", int(not any(re.search(r"avfs_btc_param\s*=[^=]", text_of(name)) for name in ("polaris10_smumgr.c", "smu7_smumgr.c", "smu7_smumgr.h", "hwmgr.c", "amd_powerplay.c", "smu7_hwmgr.c")) and "smu_data = kzalloc(sizeof(struct polaris10_smumgr), GFP_KERNEL);" in p10_plain), 1)
+hold("F1 sends no PerformBtc", int("message(e, l, PPSMC_MSG_PerformBtc" not in loaded_text), 1)
+hold("tests/500's PERFORM_BTC is smu7_ppsmc.h's PPSMC_MSG_PerformBtc", int(re.search(r"const PERFORM_BTC: usize = (0x[0-9A-Fa-f]+)", test500).group(1), 0), int(re.search(r"#define PPSMC_MSG_PerformBtc\s+\(\(uint16_t\)\s*(0x[0-9A-Fa-f]+)\)", text_of("smu7_ppsmc.h")).group(1), 0))
+hold("the SMC is started by the firmware load, not behind the dpm switch (pp_dpm_load_fw, amdgpu_pm_load_smu_firmware, amdgpu_device_fw_loading; hwmgr_hw_init, the switch's, starts nothing)", int("hwmgr->smumgr_funcs->start_smu(hwmgr)" in c_function(text_of("amd_powerplay.c"), "static int pp_dpm_load_fw") and "pp_funcs->load_firmware(adev->powerplay.pp_handle);" in c_function(text_of("amdgpu_dpm.c"), "int amdgpu_pm_load_smu_firmware") and "amdgpu_dpm" not in c_function(text_of("amdgpu_dpm.c"), "int amdgpu_pm_load_smu_firmware").replace("amdgpu_dpm_", "") and re.search(r"if \(!amdgpu_sriov_vf\(adev\) \|\| adev->asic_type == CHIP_TONGA\)\s*r = amdgpu_pm_load_smu_firmware\(adev, &smu_version\);", c_function(text_of("amdgpu_device.c"), "static int amdgpu_device_fw_loading")) is not None and "start_smu" not in c_function(text_of("hwmgr.c"), "int hwmgr_hw_init") and "amdgpu_dpm" in c_function(text_of("hwmgr.c"), "int hwmgr_hw_init")), 1)
+hold("F1 writes the levels only after a start of its own, with the fuse", int("if why.length == 0 && !l.*.running && f.*.fuse & 1 != 0 { why = defaultLevels(e, l, payload, &value) }" in loaded_text), 1)
+print("F1's AVFS levels: %d numbers and facts of gpu_smc_sdma.mlx and tests/500 held against Linux's files, %d wrong" % (held - avfs_before, bad - avfs_bad_before))
 print("stages 3 and 4: %d numbers of gpu_smc_sdma.mlx held against Linux's files, %d wrong" % (held - loaded_before, bad - loaded_bad_before))
 # ---- Stage 5: gpu_compute.mlx, gpu_ring.mlx, gpu_clear_state.mlx (the
 # graphics block's settings, the RLC, the KIQ and compute ring 0, the ring
@@ -1674,7 +1964,7 @@ for name, word in mqd_words.items():
 for name, offset in allocation.items():
     STAGE5_LINUX["vi_mqd_allocation__" + name] = offset
 # (Their own: the records, the marks, the room.)
-STAGE5_OWN = {"STOP_MARK", "WATCH_EVERY", "KEPT", "KIQ_RECORD", "RING0_RECORD", "GRAPHICS_RECORD", "IB_TEST_AT", "MOST_ENGINES",
+STAGE5_OWN = {"EOPS", "EARLY_US", "STOP_MARK", "WATCH_EVERY", "KEPT", "SPARED", "HEADERS", "LATE", "IDLE_LOOKS", "STALL_LOOKS", "KIQ_RECORD", "RING0_RECORD", "GRAPHICS_RECORD", "IB_TEST_AT", "MOST_ENGINES",
               "MOST_ARRAYS", "MOST_UNITS", "NONE", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT", "COND_SLOT", "FRAME_WORDS", "FAULTS",
               # (the packet's length field, bits 19:0: the study's 5.7; no header of Linux's names it)
               "IB_LENGTH_MOST"}
@@ -1849,7 +2139,7 @@ for name in ("RANGE", "DUMMY_PAGE", "PDE0", "VALID", "READ", "WRITE", "EXECUTE")
     STAGE67_LINUX[whole] = masks.get(whole + "_MASK")
     hold("gmc_v8_0_vm_fault_interrupt_state sets %s in both address spaces' words" % whole, int(whole + "_MASK" in fault_state and "tmp = RREG32(mmVM_CONTEXT0_CNTL);\n\t\ttmp |= bits;" in fault_state and "tmp = RREG32(mmVM_CONTEXT1_CNTL);\n\t\ttmp |= bits;" in fault_state), 1)
     hold("%s is the same bit in VM_CONTEXT0_CNTL" % whole, masks.get(whole + "_MASK"), masks.get(whole.replace("CONTEXT1", "CONTEXT0") + "_MASK"))
-STAGE67_OWN = {"BUFFER_AT", "TEST_AT", "NONE", "UNHELD", "POOL_AT", "KERNEL", "KERNEL_PASID", "KEPT_FAULTS", "RINGS", "SYSTEM_AT", "CARD_AT",
+STAGE67_OWN = {"EARLY_US", "BUFFER_AT", "TEST_AT", "NONE", "UNHELD", "POOL_AT", "KERNEL", "KERNEL_PASID", "KEPT_FAULTS", "RINGS", "SYSTEM_AT", "CARD_AT",
                "UNMAPPED_AT", "FIRST_AT", "SECOND_AT", "THIRD_AT", "WORD_AT", "FIRST_WORD", "CARD_WORD", "STRAY_WORD", "THIRD_WORD",
                "FAULT_LATER_MS", "SPACE_FRAME_WORDS"}
 STAGE67_PRODUCTS = {"POOL_PAGES", "POOL_WORDS", "DIRECTORY_ENTRIES", "DIRECTORY_BYTES", "TABLE_ENTRIES", "TABLE_BYTES"}
@@ -1934,7 +2224,21 @@ for name in sorted(written67):
         continue
     in_display = any(runs[k] <= number <= runs[k + 1] for k in range(0, len(runs), 2))
     hold("%s (%#x) written by stage 6 or 7 is %s register of the display's" % (name, number, "the one" if name == "DMIF_ADDR_CALC" else "no"), int(in_display), int(name == "DMIF_ADDR_CALC"))
-hold("DMIF_ADDR_CALC is written only where it differs", int("if g.*.dmifWas != config {\n            compute.put(e, c, engines.DMIF_ADDR_CALC, config)" in graphics_text), 1)
+hold("DMIF_ADDR_CALC is written only where its fields differ", int("const dmifWrite = g.*.dmifWas & engines.DMIF_FIELDS != config & engines.DMIF_FIELDS" in graphics_text and "if dmifWrite {\n            compute.put(e, c, engines.DMIF_ADDR_CALC, config)" in graphics_text), 1)
+# The two words held to the fields their registers have: DMIF_ADDR_CALC's
+# two (dce_11_2_sh_mask.h), HDP_ADDR_CONFIG's nine (oss_3_0_sh_mask.h).
+dmif_masks = defines(os.path.join(hdr, "dce_11_2_sh_mask.h"))
+hdp_masks = defines(os.path.join(hdr, "oss_3_0_sh_mask.h"))
+dmif_fields = 0
+for k, v in dmif_masks.items():
+    if k.startswith("DMIF_ADDR_CALC__") and k.endswith("_MASK"):
+        dmif_fields |= v
+hdp_fields = 0
+for k, v in hdp_masks.items():
+    if k.startswith("HDP_ADDR_CONFIG__") and k.endswith("_MASK"):
+        hdp_fields |= v
+hold("DMIF_ADDR_CALC's fields are the header's two (0x30000070)", int(dmif_fields == 0x30000070 and "pub const DMIF_FIELDS: usize = dce_11_2.DMIF_ADDR_CALC__ADDR_CONFIG_PIPE_INTERLEAVE_SIZE | dce_11_2.DMIF_ADDR_CALC__ADDR_CONFIG_ROW_SIZE" in engines_text), 1)
+hold("HDP_ADDR_CONFIG's fields are the header's nine (0x73773777)", int(hdp_fields == 0x73773777 and engines_text.count("oss_3_0.HDP_ADDR_CONFIG__") == 9), 1)
 print("stages 6 and 7: %d numbers of gpu_graphics.mlx, gpu_space.mlx, gpu_first_space.mlx and gpu_ring.mlx held against Linux's files, %d wrong" % (held - stage67_before, bad - stage67_bad_before))
 
 # ---- The programs' work: gpu_work.mlx (the native calls 80 to 85). Beside

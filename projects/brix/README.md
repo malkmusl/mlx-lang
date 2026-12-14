@@ -1675,11 +1675,44 @@ the word Info.STAGE):
   written but three index words, each put back.
 - 1: stage 1. The card's memory seen by the processor is divided: the
   display keeps all but the top 64 MiB, the driver takes those ("gpu:
-  step M1"); then the GART is turned on ("gpu: step M2").
+  step M1"); then the GART is turned on ("gpu: step M2"). Before the
+  GART, M2 writes the host path's 160 surface words (32 records of the
+  path the processor's accesses to the card's memory take) to 0, as
+  Linux does at every boot without looking. S0 says them first: one line
+  for each run of records that hold the same words, with the words that
+  are not 0 and the sixth word of each record, which Linux leaves alone.
+  When any of the 160 is not 0, M2 measures the picture (its frames and
+  the sum of its memory) and the processor's way to the card's memory (a
+  pattern at the driver's part, read back through the aperture and
+  through the index window) before the clear and after it. If anything
+  differs, the words are written back, M2 is refused and its line says
+  what differed ("gpu: step M2 refused: with the host path's surface
+  words cleared, ..."). Otherwise the log says "gpu: host path cleared
+  as Linux does: ..." and M2 goes on to the GART.
 - 2: stage 2, the interrupt ring as well ("gpu: step I1").
 - 3: stage 3. The card's SMC is given its firmware and started ("gpu:
   step F1"), then it loads the engines' firmware ("gpu: step F2"). The
-  engines are halted again afterwards: nothing runs on them yet.
+  engines are halted again afterwards, as Linux stops them. First, with
+  the RLC as the SMC left it (running, not in safe mode), the coarse
+  clock gating is turned off as Linux's golden rows have it, as Linux
+  writes them before its RLC start, so that the RLC itself turns the
+  block's clocks on (written with the RLC stopped, nothing wakes the 3D
+  pipe: on the RX 580 its PFP then stood at its first register read in
+  G5). Then the RLC is asked into safe mode so that the graphics block's
+  clock stays on (the RLC's firmware gates it while the block is idle; a
+  stop without it froze the RX 580 at the next register of the block's),
+  the processors are halted and the RLC stopped. Nothing runs on them
+  yet. Four lines on the screen say the RLC's state before the stop,
+  with the gating off, in safe mode and after it; the log has a line before each of
+  the halt's register accesses ("gpu: F2 at: ..."). On a
+  card with the AVFS fuse, as the RX 580 here has, F1 then writes
+  Linux's default voltage and clock levels into the SMC's table, as
+  every Linux start of such a card does before the engines' firmware is
+  loaded (one line, "gpu: SMC: Linux's AVFS levels written into its
+  table at 0x3f294: ..."). They are entries of the SMC's power
+  management, which nothing here turns on; no message goes with them,
+  and each word is read back. If they do not hold, F1 puts back the
+  words they changed and fails.
 - 4: stage 4, the two copy engines run: one by itself first ("gpu: step
   D1"), then both, with a fill and a copy of the card's memory checked
   by the processor ("gpu: step D2").
@@ -1689,14 +1722,82 @@ the word Info.STAGE):
   program of the card's run on that ring, its end and its interrupt
   checked ("gpu: step G4"). When copy engine 0 does not read its ring at
   such a boot, G1 and G2 come first and D1 is tried once more; the log
-  says which order worked.
+  says which order worked. G1 reads back every register it wrote, each
+  under the queue selector it was written under; the driver keeps that
+  selector itself, since the card reads SRBM_GFX_CNTL as 0. A register
+  that does not hold is named with what it read and its selector. The
+  address spaces 8 to 15 are set as Linux's init_compute_vmid sets them
+  for its other subsystem, which Linux never reads back and nothing here
+  runs in: where their words do not hold, G1 says each one ("gpu: G1:
+  the address spaces of the other subsystem ...") and goes on. G3 takes
+  ring 0's read pointer from the copy the card writes back, or, where
+  that copy lags (the card writes it a block of the ring at a time), from
+  the queue's own register; its line says which. On the RX 580 the
+  copy still reads 0 after ring 0's 256-word test, and spaces 8 to 15
+  read SH_MEM_CONFIG 0x5a for Linux's 0x5e (the card has no PRIVATE_ATC
+  bit). G5 takes the graphics ring's read pointer the same way
+  (CP_RB0_RPTR), and a ring is called hung only when neither the copy
+  nor the card's own register came to its write pointer. G2's line also
+  shows RLC_SAFE_MODE and RLC_GPM_STAT before and after the start. The
+  safe mode F2's halt asked for outlives the RLC's stop; once G2 has
+  started the RLC again, it lets the RLC out of it as Linux's
+  unset_safe_mode does (the request without a message), so that the RLC
+  gates and wakes the block's clocks again as at Linux's first start,
+  which never enters safe mode; the line says how long that took. A
+  ring's room for new work comes from the copy, or from the card's own
+  register where the copy leaves less than any work asks for.
 - 6: stage 6, the graphics ring ("gpu: step G5"): started with its clear
   state, tested, and a small program run on it. Before that, two words
   the picture's way goes through (HDP_ADDR_CONFIG and the display's
   DMIF_ADDR_CALC) are given the card's address layout, each only when it
   does not hold it already, with the picture watched around those two
   writes alone; the line says what each held and how many were written.
+  Each word is written whole, as Linux writes it, and held to the fields
+  its register has: DMIF_ADDR_CALC keeps the pipe interleave and the row
+  size alone, so 0x22011003 reads back 0x20000000 there.
   These are the only display-side words any step writes.
+  The four idle interrupts (CP_INT_CNTL_RING0) are off from before the
+  graphics processor is unhalted until the ring test is over, as Linux
+  has them until all its rings passed their tests.
+  When the ring test does not come back, a line before the failure says
+  where the graphics processor stands, read before it is halted: its
+  stall and busy words (CP_STALLED_STAT1 to 3, CP_BUSY_STAT, the
+  fetcher's), the RLC's gating, safe mode and sleep words, the
+  interrupt and power words, GRBM_STATUS_SE0 to 3, GRBM_READ_ERROR
+  (before the start and now) and GRBM_READ_ERROR2, where each processor
+  starts (CP_*_PRGRM_CNTR_START, CP_*_INTR_ROUTINE_START), the PFP's load,
+  buffer and completion words, the ring's control and write pointer poll
+  words, how often in 1000 looks the PFP waited on a register read (and
+  the GRBM's two request bits of the pipe, the PFP parsing packets, the
+  ME waiting on a register read), how often it did right
+  after the unhalt with the ring still empty, its queues' pointers and
+  the last eight packet headers each of PFP, ME and CE. Where the ring fetched nothing at all (the
+  card's own read pointer still 0), G5 turns the doorbell off and tells
+  the card the write pointer by CP_RB0_WPTR, and its line says so. On
+  the RX 580 the doorbell is taken: the ring fetched 0x88 words of the
+  clear state, and the PFP and CE stayed busy.
+  Why it stayed there is in the firmware's own words: the graphics
+  processor's start (polaris10_pfp_2.bin, words 43 to 47) waits, before
+  its first packet, for bit 7 of the status word of compute queue 1.0.0
+  (CP_HQD_HQ_STATUS0's SCRATCH_RAM_INIT), the compute processor's mark
+  that its scratch RAM is set up (polaris10_mec_2.bin sets it at its
+  start, in that queue alone). A map loads that word from the queue's
+  descriptor, and Linux's descriptor has 0 there; Linux is not caught
+  because it starts the graphics ring before it maps a compute queue.
+  Here stage 5 maps compute ring 0 first and stage 6 starts the graphics
+  ring after, so ring 0's descriptor keeps the mark (the one word of it
+  that is not Linux's), and G3's line says the word before the map and
+  after it. Should the word lack the mark at G5 all the same, G5 puts it
+  there by register, waits for the test once more, and says so.
+  The small program's fence is sent as Linux sends it on this ring: the
+  end of pipe twice, the first one below the fence and asking for no
+  interrupt. The interrupt ring's entries for the ring are taken once
+  before the program is submitted, so that an entry from before it cannot
+  stand for the fence's. One entry is expected; the RX 580 gave two at
+  its first passing boot, and where the count is not one the line says
+  how many came, how many of them before the submission, each one's
+  words and the fence word when it was taken, and the ring's interrupt
+  status before its interrupt was turned on.
 - 7: stage 7, a program's address space ("gpu: step V1"): the kernel makes
   one, maps a page of the system's memory and a page of the card's memory
   in it, and runs small programs in it on compute ring 0: one writes a
@@ -1725,7 +1826,102 @@ mappings; the seven address spaces bound the contexts in all. A fault
 in a program's address space, a privileged register or instruction (told
 to the program whose stream it came in), or a ring that
 hangs loses that program's context ("gpu: context 0 (process 41) lost:
-..."), and the others go on. A ring that does not move for 10 seconds
+..."), and the others go on. The kernel's log also says whose work ran
+on the card: one line when a context's first work has run ("gpu: context
+0 (process 41): its first work ran on compute ring 0, in address space 1
+(fence 9)") and one when it ends ("gpu: context 0 (process 41) ended: 12
+submits, all of its work run"), for the first 16 contexts of a boot. A
+context's loss says how many submits it had made, and on the way down
+one line sums the boot up ("gpu: programs' work at this boot: 3 contexts
+made, 8125 submits taken, 0 lost before the way down"); the log of the
+boot before, which a machine keeps, shows both. The first time the
+card's interrupt comes to the kernel's handler is said once ("gpu: the
+card's interrupt came to the kernel's handler for the first time at this
+boot"): the steps themselves run with interrupts off, and the timer's
+tick takes the card's entries as well, so no other line shows it. A
+submit the kernel refuses is said with why, the first four of a context
+("gpu: context 0 (process 41): a submit of 1 stream refused (status 10):
+stream 0's word 12 of 40, header 0xc0027600, the word after it 0x2c0: no
+packet a program's stream may have, or not with these words; nothing of
+the submit run"): a driver whose work is not taken is read out of the
+log. What only the program knows it leaves there itself, by system_note
+(call 86: a line of printable characters, a few a process, said as
+"brixOS: process 41 (kepler) notes: ..."): the compositor's choice
+<<<<<<< HEAD
+between the card and the processor ("renderer: the Vulkan device AMD
+Radeon RX 580 (Polaris 10) composes the desktop: its self-test and the
+first frame's check passed ..."), with the self-test's own account when
+=======
+between the card and the processor ("renderer: the card composes the
+desktop (AMD Radeon RX 580 (Polaris 10)); first frame 3840x1080: the
+card 41.3 ms, the processor 12.0 ms, the same pixel for pixel ..."; the
+compositor begins on the processor and hands the output to the card
+before its first frame is shown, and the title bars' frame counter says
+which composes), with the self-test's own account when
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
+that is what failed (the first wrong word, what it was and what the
+processor makes of it, or the step that failed and its answer), why the
+renderer did not start, or how many pixels of the first frame differ
+and where the first one is; and a frame the card could not compose
+later. The self-test holds every word, so its account also says how far
+it went wrong ("64 of 256 words wrong, 0 of them as they were before
+the dispatch", or "255 of 256 words wrong, each as it was before the
+dispatch": the card ran no shader). The card's line has what the first
+frame took on the card and on the processor ("it took the card 41.3 ms,
+the processor 12.0 ms"), and after 120 frames one line says what a
+frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
+14.9 ms the longest"). The compositor leaves the card for the
+processor, for good and with a line, where its renderer does not follow
+yet: when the display's size changes (the renderer's buffers are made
+for one size) and while the question whether to keep a display mode is
+on the screen (only the processor's composition draws it). Leaving
+closes the device, so the kernel has the renderer's handles and memory
+back at once and says the context's end then (tests/523 leaves a
+desktop that way). `gpucheck` (projects/brix/tools/gpucheck) runs std.gpu's kernels on the
+machine's card and holds every word against the processor's: a divider
+over the edges of 32 bits, the test pattern, NV12, text, paint, and the
+four the desktop is composed with (blit, the blur, warp, shrink). The
+compositor checks one frame of the blit when it starts; the others first
+run in the frames a person looks at, so this is how a machine says
+whether its card computes them as the processor does ("gpucheck: 9 of 9
+of std.gpu's kernels are the processor's on the card, word for word, in
+412 ms (divider ok, pattern ok, ...)"), and where not ("gpucheck: blur
+(check 55): word 17 is 0x..., the processor's 0x...; 300 words of the
+comparison differ"). Its lines go into the kernel's log too.
+`gpucheck words` shows every word that differs. tests/524 runs its work
+on the host's card; tools/check_brix_vulkan.sh runs it in QEMU, where
+there is no card.
+A window whose upload buffer cannot be made fails its frame with
+that reason ("renderer: no memory in Vulkan for a window's upload
+buffer; composing on the processor from now on") instead of being left
+out of the picture. The kernel says once a boot that its first fill of
+the card's memory ran ("gpu: the kernel's first fill of the card's
+memory at this boot (16588800 bytes cleared by DMA_DATA in compute ring
+0 itself, fence 3) was seen done 10 ms after it was given"): the fill is
+the kernel's own DMA_DATA at the ring's level, which no stage runs, and
+a ring that hangs before it passed that fence gets a second line saying
+so. A process has 255 handles (as many as a handle's slot byte names):
+a program on the card holds one for its context, each fence and each
+block of memory, the compositor's renderer 26 at its first frame and one
+<<<<<<< HEAD
+more a window; and 1024 address regions (256 before), one for each
+mapping. A call on a context that is refused other than a submit
+=======
+more a window; and one address region for each mapping (regions.mlx:
+32,768 at most). The table's size costs a process nothing it does not
+use: it keeps the highest slot it has used, and beginning, branching and
+ending a process go over the slots up to there (tools/check_brix_costs.sh
+holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
+(gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
+was made) and a refused mapping for the processor are said in the
+kernel's log with their status and, where the kernel knows it, the limit
+("gpu: context 0 (process 41): gpu_memory of 16588800 bytes answered
+status 21: no handle left in the process's table"), a few a context. So the kernel log a machine uploads by itself
+(logpush) says whether the desktop is composed on the card, how fast,
+and if not, why not. (A submit the kernel answers busy the driver asks
+again, for five seconds at the most: busy is the card not having run
+enough of the earlier work, not a failure.) A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
@@ -1757,13 +1953,16 @@ step has one line that says whether it worked; a step that fails puts
 its registers back as the firmware had them and no later step runs (a
 failed F1 leaves the SMC held in reset and the kernel watching the
 card's temperature, a failed F2, D1, D2 or G step leaves the engines
-halted). No
+halted, but where F2's halt skipped a part as Linux skips it, which its
+line says). No
 step writes a register of the display's but G5 its one word
 (DMIF_ADDR_CALC, only where it differs), and the picture is watched
 around each one. From stage 3 on each step says the card's temperature
 before and after, and none begins at 85 C or more; nothing sets a clock,
-a voltage or the fan; while a ring runs the kernel reads the temperature
-once a second, takes no new work at 85 C and stops every ring at 95 C.
+a voltage or the fan (the AVFS levels F1 writes are entries of the SMC's
+table and go with no message, see above); while a ring runs the kernel
+reads the temperature once a second, takes no new work at 85 C and
+stops every ring at 95 C.
 Try 1 first, then 2, 3, 4, 5, 6 and 7. tests/493, 494, 500, 501, 504,
 505, 506 and 507 hold the steps on a card that is a table;
 tools/check_gpu_registers.py holds their numbers against Linux's, and
