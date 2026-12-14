@@ -345,12 +345,8 @@ a handle again once they are closed
 END
 output | sed -n '/^@@ native$/,/^@@ end 7$/p' | sed '1d;$d' | grep -v '^$' > "$work/native.brix"
 diff "$work/native.expected" "$work/native.brix" > "$work/native.diff" || fail "the native calls answer otherwise (< expected, > brixOS): $(cat "$work/native.diff")"
-<<<<<<< HEAD
-output | grep -q 'notes: native: a line a program left here' && fail "a program's note for the kernel's log is on the serial line too"
-=======
 output > "$work/now"
 grep -q 'notes: native: a line a program left here' "$work/now" && fail "a program's note for the kernel's log is on the serial line too"
->>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, 255 handles a process, process_exit"
 
 # brixOS's events: the queue, the upcall, a wait it interrupts, a default

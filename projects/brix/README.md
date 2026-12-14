@@ -1847,18 +1847,12 @@ the submit run"): a driver whose work is not taken is read out of the
 log. What only the program knows it leaves there itself, by system_note
 (call 86: a line of printable characters, a few a process, said as
 "brixOS: process 41 (kepler) notes: ..."): the compositor's choice
-<<<<<<< HEAD
-between the card and the processor ("renderer: the Vulkan device AMD
-Radeon RX 580 (Polaris 10) composes the desktop: its self-test and the
-first frame's check passed ..."), with the self-test's own account when
-=======
 between the card and the processor ("renderer: the card composes the
 desktop (AMD Radeon RX 580 (Polaris 10)); first frame 3840x1080: the
 card 41.3 ms, the processor 12.0 ms, the same pixel for pixel ..."; the
 compositor begins on the processor and hands the output to the card
 before its first frame is shown, and the title bars' frame counter says
 which composes), with the self-test's own account when
->>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 that is what failed (the first wrong word, what it was and what the
 processor makes of it, or the step that failed and its answer), why the
 renderer did not start, or how many pixels of the first frame differ
@@ -1903,16 +1897,11 @@ a ring that hangs before it passed that fence gets a second line saying
 so. A process has 255 handles (as many as a handle's slot byte names):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
-<<<<<<< HEAD
-more a window; and 1024 address regions (256 before), one for each
-mapping. A call on a context that is refused other than a submit
-=======
 more a window; and one address region for each mapping (regions.mlx:
 32,768 at most). The table's size costs a process nothing it does not
 use: it keeps the highest slot it has used, and beginning, branching and
 ending a process go over the slots up to there (tools/check_brix_costs.sh
 holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
->>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 (gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
 was made) and a refused mapping for the processor are said in the
 kernel's log with their status and, where the kernel knows it, the limit

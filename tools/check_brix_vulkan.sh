@@ -138,19 +138,11 @@ grep -aq '^GPU0:' "$work/now" && fail "vkinfo lists a device"
 echo "ok   vkinfo runs on brixOS without the card: \"no Vulkan device\", status 1"
 type_line 'gpucheck; echo gpucheck $?'
 wait_for '^gpucheck [0-9]*$'
-<<<<<<< HEAD
-output | grep -aqx 'gpucheck: no Vulkan device (no card our driver serves)' || fail "gpucheck does not say that there is no Vulkan device"
-output | grep -aq '^gpucheck 1$' || fail "gpucheck does not end with status 1 without a device"
-type_line 'cat /devices/klog; echo logged $?'
-wait_for '^logged 0$'
-output | grep -aq '(gpucheck) notes: gpucheck: no Vulkan device (no card our driver serves)$' || fail "gpucheck's line is not in the kernel's log"
-=======
 output | to_end grep -aqx 'gpucheck: no Vulkan device (no card our driver serves)' || fail "gpucheck does not say that there is no Vulkan device"
 output | to_end grep -aq '^gpucheck 1$' || fail "gpucheck does not end with status 1 without a device"
 type_line 'cat /devices/klog; echo logged $?'
 wait_for '^logged 0$'
 output | to_end grep -aq '(gpucheck) notes: gpucheck: no Vulkan device (no card our driver serves)$' || fail "gpucheck's line is not in the kernel's log"
->>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 echo "ok   gpucheck runs on brixOS without the card: its line on the output and in the kernel's log, status 1"
 
 # ---- 3. the calls ----
@@ -159,11 +151,7 @@ wait_for '^probed 0$'
 for want in 'gpucalls: cards 0' 'gpucalls: describe gpu0 -6' 'gpucalls: open gpu0 -6' \
     'gpucalls: no handle: -1 -1 -1 -1 -1 -1' 'gpucalls: made-up handle: -1 -1 -1 -1 -1 -1' \
     "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: call 87 -18'; do
-<<<<<<< HEAD
-    output | grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
-=======
     output | to_end grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
->>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 done
 stop
 echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 87 unsupported"
