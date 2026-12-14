@@ -221,6 +221,16 @@ downloads' list) is `~/.local/share/voyager`, its HTTP cache
 `MLXWEB_CA_FILE=PATH` adds the certificates of a PEM bundle to the ones
 it trusts.
 
+`libvoyager.so` installs `std.crash` from its `DT_INIT`, before the
+engine starts and installs its JIT signal handlers. Fatal faults are
+reported on standard error and saved in Mlx's crash log, independently
+of whether mlxlibc's loader installed a reporter.
+`tests/crash.mlx`, linked with `--library` pointing to `libvoyager.so`,
+deliberately faults inside the library without installing a handler in
+the executable. It must exit 139, name `voyager_open_file` on standard
+error and write `$XDG_STATE_HOME/mlx/crashes.log` (or the default state
+directory), with either the system loader or mlxlibc.
+
 `tools/install_compositor_session.sh` installs Voyager with the desktop
 when it is built: `voyager` in `PREFIX/bin/mlx`, its desktop entry
 (`org.mlx.voyager.desktop`, which the launcher lists; it takes `http`,
