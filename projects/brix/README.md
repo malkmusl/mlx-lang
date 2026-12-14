@@ -1667,7 +1667,11 @@ dispatch": the card ran no shader). The card's line has what the first
 frame took on the card and on the processor ("it took the card 41.3 ms,
 the processor 12.0 ms"), and after 120 frames one line says what a
 frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
-14.9 ms the longest"). So the kernel log a machine uploads by itself
+14.9 ms the longest"). The compositor leaves the card for the
+processor, for good and with a line, where its renderer does not follow
+yet: when the display's size changes (the renderer's buffers are made
+for one size) and while the question whether to keep a display mode is
+on the screen (only the processor's composition draws it). So the kernel log a machine uploads by itself
 (logpush) says whether the desktop is composed on the card, how fast,
 and if not, why not. (A submit the kernel answers busy the driver asks
 again, for five seconds at the most: busy is the card not having run
