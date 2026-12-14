@@ -23,6 +23,7 @@ const std = @import("std")
 const vk = @import("std.vulkan")
 const loader = @import("std.vulkan.loader")
 const gpu_diagnostics = @import("std.gpu.diagnostics")
+const display_picture = @import("std.gpu.picture")
 const diagnostics = @import("std.diagnostics")
 
 pub const Allocator = std.allocator.Allocator
@@ -115,6 +116,13 @@ pub const Context = struct {
     dmaBufExport: bool
     hostMemory: bool
     hostAlignment: u64
+    // The display's picture (std.gpu.picture, with wantSharing): whether
+    // the device gives it (importDisplayPicture), and whether the system
+    // took the one imported away: a submit was refused for it, nothing of
+    // it run, and submits are refused until the picture's buffer is
+    // destroyed (releaseDisplayPicture).
+    displayPicture: bool
+    pictureTaken: bool
     // The video decode queue (with wantVideo): its family (NONE_FAMILY
     // without one), the queue, and the codecs it decodes.
     videoFamily: u32
@@ -223,6 +231,8 @@ pub fn open(context: *Context, driver: loader.Driver, options: *const Options, a
     context.*.dmaBufExport = false
     context.*.hostMemory = false
     context.*.hostAlignment = 4096
+    context.*.displayPicture = false
+    context.*.pictureTaken = false
     context.*.videoFamily = NONE_FAMILY
     context.*.videoQueue = 0
     context.*.videoH264 = false
@@ -343,6 +353,13 @@ pub fn open(context: *Context, driver: loader.Driver, options: *const Options, a
             name_count += 2
             context.*.dmaBufImport = true
             context.*.dmaBufExport = canExport(context)
+        }
+        var shown: [*]const u8 = undefined
+        unsafe { shown = @ptrCast([*]const u8, display_picture.EXTENSION_NAME) }
+        if hasDeviceExtension(context, shown) {
+            names[name_count] = shown
+            name_count += 1
+            context.*.displayPicture = true
         }
         if hasDeviceExtension(context, host) {
             names[name_count] = host
@@ -1009,6 +1026,97 @@ pub fn importHostMemory(context: *Context, result: *Buffer, address: usize, size
     return true
 }
 
+// Records copies of `height` rows of `width` pixels from `source` (its
+// first row `source_offset` pixels in, its rows `source_stride` pixels
+// apart) to `target` (`target_offset`, `target_stride`), then makes them
+// visible to the host: a block between two buffers whose rows are not
+// the same distance apart.
+pub fn copyRows(context: *Context, source: vk.Buffer, target: vk.Buffer, source_offset: u64, source_stride: u64, target_offset: u64, target_stride: u64, width: u64, height: u64) -> void {
+    if width == 0 || height == 0 { return }
+    gpu_diagnostics.passStart(context, gpu_diagnostics.COPY)
+    const commands = context.*.commandBuffer
+    var regions: [32]vk.BufferCopy = undefined
+    var count: u32 = 0
+    if width == source_stride && width == target_stride {
+        // Whole rows on both sides: one block.
+        var region = vk.BufferCopy.init()
+        region.srcOffset = source_offset * 4
+        region.dstOffset = target_offset * 4
+        region.size = width * height * 4
+        regions[0] = region
+        count = 1
+    } else {
+        var row: u64 = 0
+        while row < height {
+            var region = vk.BufferCopy.init()
+            region.srcOffset = (source_offset + row * source_stride) * 4
+            region.dstOffset = (target_offset + row * target_stride) * 4
+            region.size = width * 4
+            regions[count] = region
+            count += 1
+            row += 1
+            if count == 32 || row == height {
+                vk.cmdCopyBuffer(context.*.commands, commands, source, target, count, &regions)
+                count = 0
+            }
+        }
+    }
+    if count > 0 {
+        vk.cmdCopyBuffer(context.*.commands, commands, source, target, count, &regions)
+    }
+    var barrier = vk.MemoryBarrier.init()
+    barrier.srcAccessMask = vk.ACCESS_TRANSFER_WRITE_BIT
+    barrier.dstAccessMask = vk.ACCESS_HOST_READ_BIT
+    vk.cmdPipelineBarrier(context.*.commands, commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, null, 0, null)
+    gpu_diagnostics.passEnd(context)
+}
+
+// A storage buffer that is the display's picture, the memory the monitor
+// is shown from (std.gpu.picture; brixOS, for the program that has the
+// display): `size` is the picture's bytes, the framebuffer's pitch times
+// its height. What a dispatch writes into it is on the screen. Not mapped
+// (`result.address` stays 0: the display's own mapping is the
+// processor's way to it). False when the device does not give it.
+pub fn importDisplayPicture(context: *Context, result: *Buffer, size: u64) -> bool {
+    result.*.buffer = 0
+    result.*.memory = 0
+    result.*.size = size
+    result.*.address = 0
+    result.*.fd = -1
+    if !context.*.displayPicture || size == 0 { return false }
+    var info = vk.BufferCreateInfo.init()
+    info.size = size
+    info.usage = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT
+    info.sharingMode = vk.SharingMode.exclusive
+    var buffer: vk.Buffer = 0
+    if vk.createBuffer(context.*.commands, context.*.device, &info, null, &buffer) != vk.Result.success { return false }
+    result.*.buffer = buffer
+    var requirements: vk.MemoryRequirements = undefined
+    vk.getBufferMemoryRequirements(context.*.commands, context.*.device, buffer, &requirements)
+    var import_info = display_picture.Import.init()
+    var allocation = vk.MemoryAllocateInfo.init()
+    allocation.pNext = &import_info
+    allocation.allocationSize = size
+    allocation.memoryTypeIndex = memoryType(context, requirements.memoryTypeBits, 0)
+    var memory: vk.DeviceMemory = 0
+    if allocation.memoryTypeIndex == 4294967295 || vk.allocateMemory(context.*.commands, context.*.device, &allocation, null, &memory) != vk.Result.success || vk.bindBufferMemory(context.*.commands, context.*.device, buffer, memory, 0) != vk.Result.success {
+        if memory != 0 { vk.freeMemory(context.*.commands, context.*.device, memory, null) }
+        vk.destroyBuffer(context.*.commands, context.*.device, buffer, null)
+        result.*.buffer = 0
+        return false
+    }
+    result.*.memory = memory
+    context.*.pictureTaken = false
+    return true
+}
+
+// The picture's buffer given back (destroyBuffer), which lets the
+// device's submits run again after the system took the picture away.
+pub fn releaseDisplayPicture(context: *Context, buffer: *Buffer) -> void {
+    destroyBuffer(context, buffer)
+    context.*.pictureTaken = false
+}
+
 pub fn destroyBuffer(context: *Context, buffer: *Buffer) -> void {
     if buffer.*.address != 0 { vk.unmapMemory(context.*.commands, context.*.device, buffer.*.memory) }
     if buffer.*.buffer != 0 { vk.destroyBuffer(context.*.commands, context.*.device, buffer.*.buffer, null) }
@@ -1184,6 +1292,9 @@ pub fn submitFrame(context: *Context, wait: vk.Semaphore, wait_stage: vk.Pipelin
     }
     const submitted = vk.queueSubmit(context.*.commands, context.*.queue, 1, &submit, context.*.fence)
     if submitted != vk.Result.success {
+        // (The display's picture was taken away, std.gpu.picture: no
+        // crash of the device's.)
+        if submitted == vk.Result.errorOutOfDateKhr { context.*.pictureTaken = true }
         gpu_diagnostics.failed(context, submitted)
         return false
     }

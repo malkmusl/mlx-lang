@@ -1,0 +1,243 @@
+// Which way the card's frames reach the screen on brixOS, worked out
+// apart from the backend (drm.brixos.mlx calls it around each frame the
+// card composes) so that the host's tests run it over the kernel's model
+// (tests/523).
+//
+// THE DIRECT WAY. The card composes each frame in its own memory. By the
+// way that was there first, what a frame changed is copied on the card
+// into a readback buffer in the system's memory, from there by the
+// processor into the backend's frame and from there by the processor
+// into the display's picture: three copies, two of them the processor's.
+// The direct way writes what the frame changed into the picture on the
+// card, by one dispatch (vulkan.mlx: the picture is a buffer of the
+// card's, std.gpu.picture), and the processor copies nothing.
+//
+// The picture is asked for once frames go to the screen as they are (not
+// while the opening fade blends them over the picture before). Its first
+// frame is checked twice: the whole output is written both ways, the
+// card copies the picture back, and it is held against the frame in the
+// system's memory pixel for pixel; and the processor reads SAMPLES of
+// its pixels through the display's own mapping (the memory the backend
+// writes when it copies: slow to read, so not all of it) and holds them
+// against the frame too, which says that what the card wrote is where
+// the monitor is shown from and not elsewhere in the card's memory. Both
+// the same: frames go the direct way. Not the same, or no picture to be
+// had (the system gives it to the program that has the display, on whole
+// pages; a driver of another system does not know it): the way that was
+// there first stays, the processor copies this frame over whatever the
+// card wrote, and the line says why.
+//
+// THE READERS OF THE FRAME IN THE SYSTEM'S MEMORY. The backend's frame is
+// what the further displays show, what a capture of the output copies,
+// what is left for the program that takes the screen next and what a
+// screenshot is written from. While one of the first two reads every
+// frame (`reader`), each frame is copied out as well, the first of them
+// whole when frames before went the direct way alone (`behind`). The
+// last two read once: `bring` copies the frame out then. Everything else
+// that needs the frame composes it anew by the processor (the mode's
+// question, a display of another size, leaving the card), all of it.
+//
+// THE PICTURE TAKEN AWAY. Before the display's mode changes and when the
+// display goes to another program, the system takes the picture away (no
+// work of ours writes where it was) and refuses our frames until the
+// buffer is given back. `lost` does that when a frame was refused, and
+// the frame is composed again by copy; `again` when the display says it
+// changed, and the picture is asked for anew, checked as the first.
+const ui = @import("std.ui")
+const state = @import("./state.mlx")
+const scene = @import("./scene.mlx")
+const vulkan = @import("./vulkan.mlx")
+const choice = @import("./card_choice.mlx")
+
+const Compositor = state.Compositor
+
+// How many pixels of the picture's first frame the processor reads back
+// through the display's mapping: a grid of SAMPLE_GRID by SAMPLE_GRID over
+// the output, and its four corners.
+const SAMPLE_GRID: usize = 16
+
+pub const Way = struct {
+    // The picture was asked for (once for each picture the display has).
+    asked: bool
+    // The picture asked for: its rows' bytes, and whether red comes
+    // first.
+    pitch: usize
+    swap: bool
+    // The frame being composed is the picture's first, checked after it.
+    first: bool
+    // The frame being composed is copied out as well.
+    kept: bool
+    // Frames went the direct way alone since the backend's frame was
+    // whole: it lacks what they changed.
+    behind: bool
+    // The last frame reached the screen on the card itself.
+    onCard: bool
+    // The line that says the way, to be said when `tell`.
+    line: choice.Line
+    tell: bool
+    // Since the start: the frames that reached the screen on the card
+    // itself, the bytes the card wrote into the picture for them and the
+    // bytes it copied out into the readback buffer.
+    frames: usize
+    wrote: usize
+    copied: usize
+}
+
+pub fn begin(way: *Way) -> void {
+    way.*.asked = false
+    way.*.pitch = 0
+    way.*.swap = false
+    way.*.first = false
+    way.*.kept = true
+    way.*.behind = false
+    way.*.onCard = false
+    way.*.line.length = 0
+    way.*.tell = false
+    way.*.frames = 0
+    way.*.wrote = 0
+    way.*.copied = 0
+}
+
+// Before the card composes a frame that changed `region`: what the frame
+// is to be copied out for (compositor.copyRegion). `ready`: frames go to
+// the screen as they are (the display's picture is mapped, its rows
+// `pitch` bytes apart, red first when `swap`, and no fade runs).
+// `reader`: something reads every frame in the system's memory.
+pub fn before(way: *Way, compositor: *Compositor, region: ui.Rect, ready: bool, reader: bool, pitch: usize, swap: bool) -> ui.Rect {
+    way.*.first = false
+    way.*.kept = true
+    if ready && !way.*.asked {
+        way.*.asked = true
+        way.*.pitch = pitch
+        way.*.swap = swap
+        if vulkan.takePicture(compositor, pitch, swap) {
+            way.*.first = true
+            return scene.outputRect(compositor)
+        }
+        choice.sayWay(&way.*.line, false, 0, 0, vulkan.whyNoPicture())
+        way.*.tell = true
+    }
+    if !vulkan.isDirect(compositor) { return region }
+    way.*.kept = reader
+    vulkan.keepCopy(compositor, reader)
+    if reader && way.*.behind { return scene.outputRect(compositor) }
+    return region
+}
+
+// One pixel of the display's mapping against the frame's.
+fn sampleSame(way: *const Way, compositor: *const Compositor, frame: usize, shown: usize, x: usize, y: usize) -> bool {
+    const theirs: [*]const u32 = unsafe { @ptrFromInt([*]const u32, shown + y * way.*.pitch) }
+    const ours: [*]const u32 = unsafe { @ptrFromInt([*]const u32, frame + y * compositor.*.width * 4) }
+    var pixel = theirs[x]
+    if way.*.swap { pixel = (pixel & 0xFF00FF00) | ((pixel & 0xFF) << 16) | ((pixel >> 16) & 0xFF) }
+    return pixel == ours[x]
+}
+
+// Whether the picture's first frame is in the display's memory as the
+// processor reads it at `shown` (its mapping of the display's pixels):
+// the samples held against the backend's frame at `frame`.
+fn seen(way: *const Way, compositor: *const Compositor, frame: usize, shown: usize) -> bool {
+    const width = compositor.*.width
+    const height = compositor.*.height
+    if shown == 0 || width == 0 || height == 0 { return false }
+    var same = sampleSame(way, compositor, frame, shown, 0, 0) && sampleSame(way, compositor, frame, shown, width - 1, 0) && sampleSame(way, compositor, frame, shown, 0, height - 1) && sampleSame(way, compositor, frame, shown, width - 1, height - 1)
+    var row: usize = 0
+    while row < SAMPLE_GRID && same {
+        var column: usize = 0
+        while column < SAMPLE_GRID && same {
+            same = sampleSame(way, compositor, frame, shown, (column * 2 + 1) * width / (SAMPLE_GRID * 2), (row * 2 + 1) * height / (SAMPLE_GRID * 2))
+            column += 1
+        }
+        row += 1
+    }
+    return same
+}
+
+// After the card composed that frame: what of it the processor is still
+// to copy from the backend's frame into the display's picture (nothing
+// when the card wrote it there; all of the output when the picture's
+// first frame was not the frame composed). `frame`: the backend's frame
+// (the output's width times 4 bytes a row); `shown`: the processor's
+// mapping of the display's pixels.
+pub fn after(way: *Way, compositor: *Compositor, region: ui.Rect, frame: usize, shown: usize) -> ui.Rect {
+    way.*.onCard = false
+    way.*.wrote += vulkan.wroteBytes(compositor)
+    way.*.copied += vulkan.copiedBytes(compositor)
+    if way.*.first {
+        way.*.first = false
+        way.*.behind = false
+        var holds = vulkan.pictureHolds(compositor)
+        var why = vulkan.whyNoPicture()
+        if holds && !seen(way, compositor, frame, shown) {
+            // The card's own copy of the picture is the frame, the
+            // display's memory is not: the card wrote elsewhere.
+            vulkan.dropPicture(compositor)
+            holds = false
+            why = "what the card wrote as the picture's first frame is not in the display's memory as the processor reads it"
+        }
+        choice.sayWay(&way.*.line, holds, compositor.*.width, compositor.*.height, why)
+        way.*.tell = true
+        if !holds { return scene.outputRect(compositor) }
+        way.*.onCard = true
+        way.*.frames += 1
+        return ui.rect(0, 0, 0, 0)
+    }
+    if !vulkan.isDirect(compositor) { return region }
+    if way.*.kept {
+        way.*.behind = false
+    } else if !ui.isEmpty(region) {
+        way.*.behind = true
+    }
+    way.*.onCard = true
+    way.*.frames += 1
+    return ui.rect(0, 0, 0, 0)
+}
+
+// After a frame the card did not compose: whether that was the system
+// taking the display's picture away. Then the picture's buffer is given
+// back, which lets the card's frames run again, frames go by copy from
+// here and the line says so; the caller composes the frame again, all of
+// it (the backend's frame may lack what earlier frames changed).
+pub fn lost(way: *Way, compositor: *Compositor) -> bool {
+    way.*.first = false
+    way.*.onCard = false
+    if !vulkan.pictureTaken(compositor) { return false }
+    vulkan.dropPicture(compositor)
+    way.*.behind = false
+    choice.sayWay(&way.*.line, false, 0, 0, "the system took the display's picture away (the display's mode changes, or another program draws on it)")
+    way.*.tell = true
+    return true
+}
+
+// The display changed (another mode, its picture another one): the
+// picture the card wrote into is given back and the next frame asks for
+// the display's new one. The caller draws everything anew.
+pub fn again(way: *Way, compositor: *Compositor) -> void {
+    vulkan.dropPicture(compositor)
+    way.*.asked = false
+    way.*.first = false
+    way.*.behind = false
+    way.*.onCard = false
+}
+
+// The backend's frame made whole for a reader of it now (what is left
+// for the next program, a screenshot): the card copies the last frame
+// out when frames went the direct way alone. False when it could not
+// (the frame then lacks what those frames changed).
+pub fn bring(way: *Way, compositor: *Compositor) -> bool {
+    if !way.*.behind { return true }
+    if !vulkan.readFrame(compositor) { return false }
+    way.*.behind = false
+    return true
+}
+
+// Whether the last frame reached the screen on the card itself.
+pub fn onCard(way: *const Way) -> bool { return way.*.onCard }
+
+// The line that says the way, once after each time it was made (empty
+// otherwise).
+pub fn told(way: *Way) -> []const u8 {
+    if !way.*.tell { return "" }
+    way.*.tell = false
+    return choice.text(&way.*.line)
+}

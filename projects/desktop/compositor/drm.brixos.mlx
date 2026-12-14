@@ -11,7 +11,11 @@
 //   changed rows copied into the framebuffer (red and blue swapped when
 //   it is RGBX; framebuffer.mlx has the loops). The framebuffer is only
 //   ever written: it is video memory mapped write-combining, and reading
-//   it back takes seconds.
+//   it back takes seconds. Where the system gives the display's picture
+//   to the card's renderer, the card writes what a frame changed into
+//   the framebuffer itself and nothing is read back or copied by the
+//   processor (direct.mlx: the direct way, and who still gets the frame
+//   in our memory).
 // - Further displays (a machine with a second graphics adapter:
 //   /devices/framebuffer1 and on) show the same picture, fitted to their
 //   size (std.displays): what a frame changed is named to them after the
@@ -79,30 +83,56 @@ const clock = @import("../shared/clock.mlx")
 const mode_question = @import("./mode_question.mlx")
 const mode_change = @import("./mode_change.mlx")
 const display_module = @import("./display.mlx")
+const direct = @import("./direct.mlx")
 
 const Compositor = state.Compositor
 
 // The frames the card composed since it was chosen and what they took
-// (its dispatches, the wait for them and the copy back of what changed):
-// said once, in the kernel's log too, when they are CARD_FRAMES. What a
-// frame takes on the card is what a first run on a machine is to show.
+// (its dispatches, the wait for them and the copy back of what changed),
+// how many of them reached the screen on the card itself (direct.mlx)
+// and what the processor's copying took (out of the readback buffer and
+// into the display's picture): said once, in the kernel's log too, when
+// they are CARD_FRAMES. What a frame takes on the card is what a first
+// run on a machine is to show.
 const CARD_FRAMES: usize = 120
 var cardFrames: usize = 0 // (per run)
 var cardMicros: usize = 0 // (per run)
 var cardLongest: usize = 0 // (per run)
+var cardDirect: usize = 0 // (per run)
+var cardCopying: usize = 0 // (per run)
 
-fn cardFrame(spent: usize) -> void {
+fn cardFrame(spent: usize, onCard: bool, copying: usize) -> void {
     if cardFrames >= CARD_FRAMES { return }
     cardFrames += 1
     cardMicros += spent
     if spent > cardLongest { cardLongest = spent }
+    if onCard { cardDirect += 1 }
+    cardCopying += copying
     if cardFrames != CARD_FRAMES { return }
     var line: choice.Line = undefined
-    choice.sayFrames(&line, cardFrames, cardMicros, cardLongest)
+    choice.sayFrames(&line, cardFrames, cardMicros, cardLongest, cardDirect, cardCopying)
     const text = choice.text(&line)
     state.say(text)
     // (Without its newline: a note is one line.)
     _ = brix.note(text[0..text.length - 1])
+}
+
+// The line that says which way the card's frames reach the screen
+// (direct.mlx makes it when the way is known and when it changes): said,
+// and in the kernel's log too the first WAY_NOTES times (a display whose
+// mode is changed often would use up the notes a program has).
+const WAY_NOTES: usize = 2
+var wayNotes: usize = 0 // (per run)
+
+fn tellWay(way: *direct.Way) -> void {
+    const text = direct.told(way)
+    if text.length == 0 { return }
+    state.say(text)
+    if wayNotes >= WAY_NOTES { return }
+    wayNotes += 1
+    var length = text.length - 1
+    if length > brix.NOTE_BYTES { length = brix.NOTE_BYTES }
+    _ = brix.note(text[0..length])
 }
 
 // The card's renderer left for the processor's, for good: said with its
@@ -137,8 +167,11 @@ pub const Backend = struct {
     swap: bool
     // The further displays, which show the frame too.
     further: displays.Further
-    // Our frame (width * height * 4), composed on the CPU.
+    // Our frame (width * height * 4), composed on the CPU, or read back
+    // into from the card's frames (while they go to the screen on the
+    // card itself, only when something reads it: `way`, direct.mlx).
     frame: [*]u8
+    way: direct.Way
     // The previous program's last frame while `fading` (width * height *
     // 4, in our frame's byte order), taken at start from the file that
     // program left (picture.take), not from the framebuffer: the opening
@@ -264,6 +297,7 @@ pub fn start(compositor: *Compositor) -> usize {
     backend.*.modeCount = 0
     backend.*.asking.listener = -1
     backend.*.asking.pathLength = 0
+    direct.begin(&backend.*.way)
     if !openDisplay(backend) {
         state.say("brix: no display (/devices/framebuffer)\n")
         return 0
@@ -355,6 +389,16 @@ pub fn output(backend: *Backend) -> *kms.Output { return outputOf(backend) }
 // into when the card composes (card.brixos.mlx).
 pub fn frameOf(backend: *Backend) -> [*]u8 { return backend.*.frame }
 
+// Our frame made whole for a reader of it now (the screenshot at the
+// end, the picture left for the next program): the card's last frame is
+// read back into it when frames went to the screen on the card alone.
+// False when the card did not do it.
+pub fn bringFrame(backend: *Backend) -> bool {
+    const compositor = backend.*.compositor
+    if compositor.*.renderer == 0 { return true }
+    return direct.bring(&backend.*.way, compositor)
+}
+
 pub fn stop(backend: *Backend) -> void {
     mode_change.end(&backend.*.asking, backend.*.compositor)
     // Our last frame stays on the screen: it is handed to the program that
@@ -363,7 +407,10 @@ pub fn stop(backend: *Backend) -> void {
     // between two pictures then): the next program then starts without one.
     const compositor = backend.*.compositor
     if backend.*.presented > 0 && !backend.*.fading {
-        const left = picture.leave(@intFromPtr(backend.*.frame), compositor.*.width, compositor.*.height, compositor.*.width * 4, picture.BLUE_FIRST)
+        // (Read back from the card first when our frame lacks the frames
+        // the card wrote to the screen itself; a frame that cannot be is
+        // not left: the next program then starts without one.)
+        const left = bringFrame(backend) && picture.leave(@intFromPtr(backend.*.frame), compositor.*.width, compositor.*.height, compositor.*.width * 4, picture.BLUE_FIRST)
         if compositor.*.verbose { state.say(if left { "brix: the last frame left for the next program\n" } else { "brix: the last frame could not be left for the next program\n" }) }
     }
     if backend.*.keyboard != 0 { _ = brix.close(backend.*.keyboard) }
@@ -424,6 +471,10 @@ fn remap(backend: *Backend, now: *const displaymodes.State) -> void {
     const output = outputOf(backend)
     const oldWidth = compositor.*.width
     const oldHeight = compositor.*.height
+    // The picture the card wrote into is the display's no more (the
+    // system took it away before the change): given back, and the next
+    // frame asks for the new one.
+    if compositor.*.renderer != 0 { direct.again(&backend.*.way, compositor) }
     // The old mapping is memory the display shows no more: it goes.
     if backend.*.address != 0 { _ = brix.unmap(backend.*.address, backend.*.pitch * output.*.height) }
     backend.*.address = 0
@@ -875,13 +926,34 @@ pub fn present(backend: *Backend) -> void {
     if compositor.*.renderer != 0 && compositor.*.question.shown { leaveCard(compositor, "the question whether to keep the display's mode is not drawn by the card's renderer yet") }
     var changed: ui.Rect = undefined
     var region = scene.takeDamage(compositor, 0, &changed)
+    // What of the frame the processor copies into the framebuffer: what
+    // changed, or nothing of a frame the card wrote there itself.
+    var mine = region
+    var onCard = false
+    var cardSpent: usize = 0
+    const copiedBefore = compositor.*.copyMicros
     if compositor.*.renderer != 0 {
-        // On the card: the whole frame there, what our frame lacks read
-        // back into it; a frame it cannot compose hands the output to the
+        // On the card: the whole frame there, and what changed written
+        // into the display's picture by the card itself (direct.mlx: once
+        // no fade runs and the picture's first frame was checked) or read
+        // back into our frame, which a reader of it has read back in
+        // either case; a frame it cannot compose hands the output to the
         // processor for good.
-        compositor.*.copyRegion = region
+        const way = &backend.*.way
+        const ready = backend.*.address != 0 && !backend.*.fading
+        const reader = backend.*.further.count != 0 || compositor.*.captureOutputs != 0
+        compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
         const began = state.microseconds()
-        if !entries.compose(compositor, 0) {
+        var done = entries.compose(compositor, 0)
+        if !done && direct.lost(way, compositor) {
+            // The system took the display's picture away and ran nothing
+            // of the frame: composed again, all of it, and copied.
+            scene.damageAll(compositor)
+            region = scene.takeDamage(compositor, 0, &changed)
+            compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
+            done = entries.compose(compositor, 0)
+        }
+        if !done {
             // (With the renderer's own reason when it has one; else the
             // driver's or the kernel's line says what happened.)
             const why = vulkan.whyNot()
@@ -891,9 +963,13 @@ pub fn present(backend: *Backend) -> void {
             scene.damageAll(compositor)
             region = scene.takeDamage(compositor, 0, &changed)
             entries.composeCpu(compositor, backend.*.frame, changed)
+            mine = region
         } else {
-            cardFrame(state.microseconds() - began)
+            mine = direct.after(way, compositor, region, @intFromPtr(backend.*.frame), backend.*.address)
+            onCard = true
+            cardSpent = state.microseconds() - began
         }
+        tellWay(way)
     } else {
         entries.composeCpu(compositor, backend.*.frame, changed)
     }
@@ -907,8 +983,9 @@ pub fn present(backend: *Backend) -> void {
     } else if weight < 256 {
         framebuffer.fadeRows(backend.*.address, backend.*.pitch, @intFromPtr(backend.*.frame), @intFromPtr(backend.*.previous), stride, scene.outputRect(compositor), weight, backend.*.swap)
     } else {
-        framebuffer.copyRows(backend.*.address, backend.*.pitch, @intFromPtr(backend.*.frame), stride, region, backend.*.swap)
+        framebuffer.copyRows(backend.*.address, backend.*.pitch, @intFromPtr(backend.*.frame), stride, mine, backend.*.swap)
     }
+    if onCard { cardFrame(cardSpent, direct.onCard(&backend.*.way), compositor.*.copyMicros - copiedBefore + state.microseconds() - composed) }
     // The further displays: what this frame changed waits for them from
     // here, and a slice of it is brought now, after the main display has
     // its frame (they show the frame as it is, also while the opening
