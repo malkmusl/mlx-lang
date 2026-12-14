@@ -709,6 +709,16 @@ in QEMU.
 
 ## Desktop session (GDM, SDDM)
 
+For the complete Linux suite, use [`./install_mlx`](../../../install_mlx)
+at the repository root. It installs or updates the desktop applications and
+tools, Voyager (including its incremental WebKit build), network, login and
+splash components together. Aurora login (managed by sentinel) is activated by
+default for the next boot; `--no-enable-login` keeps the existing display-manager selection.
+Network and splash selections stay unchanged unless `--enable-network` or
+`--enable-splash` is supplied.
+`--without-voyager` leaves the browser unchanged. The separate scripts below
+remain available for a desktop-only install and diagnostics.
+
 `install_compositor.sh` at the repository root builds the compositor and
 the terminal, installs them into `/usr/bin` as a session that GDM and SDDM
 offer at login, and then checks the installation and the machine:

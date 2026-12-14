@@ -29,11 +29,12 @@ mlx_bindir() {
 # layouts before PREFIX/bin/mlx (/usr/local/bin, /usr/bin).
 mlx_all_programs=(
     kepler vector flux mlx-console mlx-session orbit
-    horizon launch control polaris mlx-observatory
+    horizon launch control polaris pulsar comet nebula mlx-observatory
     mlx-codemap mlx-profile mlx-capture synapse mlx-ipc resonance
     mlx-audio scope beacon mlx-notify
     sentinel aurora umbra
     nexus mlx-net
+    ignition ignitionctl install_mlx voyager
 )
 
 # The names these programs had before they took their product names
