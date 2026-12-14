@@ -33,7 +33,7 @@ pub fn lowerTupleLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index 
             .data = .{ .gep = .{ .base = base, .index = offset, .stride = 1 } },
         });
         const value_node = builder.sema.ast_tree.extra_data[node.data.lhs + 1 + index];
-        const value = try builder.lowerNode(value_node) orelse return null;
+        const value = try builder.lowerTyped(value_node, field.type_id) orelse return null;
         if (isAggregate(builder, field.type_id)) {
             _ = try builder.emitInst(.{
                 .opcode = .memory_copy,
@@ -128,7 +128,7 @@ pub fn lowerLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index {
             .type_id = pointer_type,
             .data = .{ .gep = .{ .base = base, .index = offset, .stride = 1 } },
         });
-        const value = try builder.lowerNode(value_node) orelse return null;
+        const value = try builder.lowerTyped(value_node, field.type_id) orelse return null;
         if (isAggregate(builder, field.type_id)) {
             _ = try builder.emitInst(.{
                 .opcode = .memory_copy,

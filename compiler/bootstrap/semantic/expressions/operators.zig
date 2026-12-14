@@ -34,6 +34,11 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         try sema.node_types.put(node_index, result);
         return result;
     }
+    if (isPointerStep(operator, lhs_type, rhs_type)) {
+        try validatePointerStride(sema, node, lhs_type);
+        try sema.node_types.put(node_index, lhs);
+        return lhs;
+    }
     if (isShift(operator)) {
         if (!lhs_type.isInteger() or !rhs_type.isInteger()) try invalidOperands(sema, node, "Shift operators require integer operands");
         if (sema.const_values.get(node.data.rhs)) |count| {
@@ -138,17 +143,30 @@ fn foldInteger(sema: anytype, node_index: Node.Index, node: Node, operator: Tag,
 
 fn analyzeAssignment(sema: anytype, node_index: Node.Index, scope: *Scope, operator: Tag) !Type.Id {
     const node = sema.ast_tree.nodes.get(node_index);
+    if (operator == .equal and lvalue.isDiscard(sema, node.data.lhs)) {
+        // `_ = value`: the value, dropped. An error union stays one, so it
+        // must still be handled.
+        const dropped = try sema.analyzeNode(node.data.rhs, scope);
+        const result = if (sema.type_pool.get(dropped).data == .error_union)
+            dropped
+        else
+            try sema.type_pool.internPrimitive(.void_type);
+        try sema.node_types.put(node_index, result);
+        return result;
+    }
     const target = sema.ast_tree.nodes.get(node.data.lhs);
     const target_type = if (operator == .equal)
         try lvalue.validateReinitialization(sema, node.data.lhs, scope, sema.ast_tree.tokens[node.main_token].start)
     else
         try lvalue.validateMutable(sema, node.data.lhs, scope, sema.ast_tree.tokens[node.main_token].start);
     const value_type = try sema.analyzeNode(node.data.rhs, scope);
-    if (!sema.type_pool.isCoercible(value_type, target_type)) {
+    const target_value = sema.type_pool.get(target_type);
+    const stepping = isPointerStep(operator, target_value, sema.type_pool.get(value_type));
+    if (stepping) try validatePointerStride(sema, node, target_value);
+    if (!stepping and !sema.type_pool.isCoercible(value_type, target_type)) {
         try sema.reportError(4001, .sema, sema.ast_tree.tokens[node.main_token].start, "Assigned expression does not match target type");
     }
-    if (operator != .equal) {
-        const target_value = sema.type_pool.get(target_type);
+    if (operator != .equal and !stepping) {
         if (!(target_value.isInteger() or target_value.isFloat())) {
             try invalidOperands(sema, node, "Compound assignment requires a numeric or integer destination");
         }
@@ -161,6 +179,19 @@ fn analyzeAssignment(sema: anytype, node_index: Node.Index, scope: *Scope, opera
     const result = try sema.type_pool.internPrimitive(.void_type);
     try sema.node_types.put(node_index, result);
     return result;
+}
+
+pub fn isPointerStep(operator: Tag, left: Type, right: Type) bool {
+    return (operator == .plus or operator == .minus or operator == .plus_equal or operator == .minus_equal) and
+        left.data == .pointer and left.data.pointer.size == .Many and right.isInteger();
+}
+
+fn validatePointerStride(sema: anytype, node: Node, pointer: Type) !void {
+    const size = sema.type_pool.sizeOf(pointer.data.pointer.child_type) catch {
+        try invalidOperands(sema, node, "Pointer arithmetic requires a known element size");
+        return;
+    };
+    if (size > 2147483647) try invalidOperands(sema, node, "Pointer element size is too large for bootstrap code generation");
 }
 
 fn invalidOperands(sema: anytype, node: Node, message: []const u8) !void {

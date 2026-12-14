@@ -182,8 +182,14 @@ pub const Lexer = struct {
                     },
                 },
                 .int_or_float => {
-                    // `..` starts a range and is never part of a floating literal.
-                    if (c == '.' and self.index + 1 < self.buffer.len and self.buffer[self.index + 1] == '.') {
+                    // Like the self-hosted lexer, a decimal point belongs to
+                    // a number only when followed by a digit of its base.
+                    const number_prefix = self.buffer[result.start..self.index];
+                    const hexadecimal = std.mem.startsWith(u8, number_prefix, "0x") or std.mem.startsWith(u8, number_prefix, "0X");
+                    const following = if (self.index + 1 < self.buffer.len) self.buffer[self.index + 1] else 0;
+                    const next_is_digit = (following >= '0' and following <= '9') or
+                        (hexadecimal and ((following >= 'a' and following <= 'f') or (following >= 'A' and following <= 'F')));
+                    if (c == '.' and !next_is_digit) {
                         const number = self.buffer[result.start..self.index];
                         const is_hex = std.mem.startsWith(u8, number, "0x") or std.mem.startsWith(u8, number, "0X");
                         const has_fraction = std.mem.indexOfScalar(u8, number, '.') != null;
@@ -715,6 +721,15 @@ test "lexer: numbers and strings (simple)" {
 
 test "lexer: integer range is not a float" {
     try expectTokens("0..8", &.{ .integer, .dot_dot, .integer });
+}
+
+test "lexer: tuple part followed by a field or postfix" {
+    try expectTokens("sum.1.negative pair.1.? pair.1.*", &.{
+        .ident, .dot, .integer, .dot, .ident,
+        .ident, .dot, .integer, .dot_question,
+        .ident, .dot, .integer, .dot_asterisk,
+    });
+    try expectTokens("1.5 0x1.8p3", &.{ .float, .float });
 }
 
 test "lexer: exponent sign remains part of float literal" {

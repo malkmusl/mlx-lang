@@ -1,6 +1,7 @@
 const std = @import("std");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -22,20 +23,11 @@ fn lowerConst(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
     const token = builder.sema.ast_tree.tokens[identifier_token_index];
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const name = source[token.start..token.end];
-    const expression = (try builder.lowerNode(expression_node)) orelse return null;
-    const address = try builder.emitInst(.{
-        .opcode = .addr,
-        .type_id = type_id,
-        .data = .{ .addr = identifier_token_index },
-    });
+    const expression = try ownedValue(builder, expression_node, (try builder.lowerTyped(expression_node, type_id)) orelse return null, type_id);
+    const address = try slices.local(builder, identifier_token_index, type_id);
 
     try builder.var_addresses.put(name, address);
-    if (builder.slice_lengths.get(expression)) |length| try builder.var_slice_lengths.put(name, length);
-    _ = try builder.emitInst(.{
-        .opcode = .store,
-        .type_id = type_id,
-        .data = .{ .store = .{ .ptr = address, .val = expression } },
-    });
+    try slices.storeValue(builder, address, expression, type_id, node_idx);
     try builder.pushAutoDrop(address, type_id, node_idx);
     return expression;
 }
@@ -45,26 +37,33 @@ fn lowerVar(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Ins
     const identifier_token_index = node.data.lhs;
     const init_node = builder.sema.ast_tree.extra_data[node.data.rhs + 1];
     const type_id = builder.sema.node_types.get(node_idx) orelse return null;
-    const rhs = try builder.lowerNode(init_node) orelse return null;
+    const rhs = try ownedValue(builder, init_node, try builder.lowerTyped(init_node, type_id) orelse return null, type_id);
 
     const token = builder.sema.ast_tree.tokens[identifier_token_index];
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const name = source[token.start..token.end];
-    const address = try builder.emitInst(.{
-        .opcode = .addr,
-        .type_id = type_id,
-        .data = .{ .addr = identifier_token_index },
-    });
+    const address = try slices.local(builder, identifier_token_index, type_id);
 
     try builder.var_addresses.put(name, address);
-    if (builder.slice_lengths.get(rhs)) |length| try builder.var_slice_lengths.put(name, length);
-    const store = try builder.emitInst(.{
-        .opcode = .store,
-        .type_id = type_id,
-        .data = .{ .store = .{ .ptr = address, .val = rhs } },
-    });
+    try slices.storeValue(builder, address, rhs, type_id, node_idx);
     try builder.pushAutoDrop(address, type_id, node_idx);
-    return @as(?Inst.Index, store);
+    return null;
+}
+
+/// An aggregate value is the address of its storage. A variable owns its
+/// storage: initialized from a place (another variable, a field, an element,
+/// what a pointer points to), it gets a copy, not the place's address. A
+/// literal, a call's result and an undefined value are storage of their own.
+fn ownedValue(builder: anytype, value_node: Node.Index, value: Inst.Index, type_id: u32) std.mem.Allocator.Error!Inst.Index {
+    switch (builder.sema.type_pool.get(type_id).data) {
+        .array, .@"struct", .@"union", .tuple => {},
+        else => return value,
+    }
+    switch (builder.sema.ast_tree.nodes.get(value_node).tag) {
+        .aggregate_literal, .array_literal, .tuple_literal, .undefined_literal, .call => return value,
+        else => {},
+    }
+    return builder.emitInst(.{ .opcode = .aggregate_copy, .type_id = type_id, .data = .{ .aggregate_copy = value } });
 }
 
 fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
@@ -93,11 +92,5 @@ fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Err
     }
 
     const address = builder.var_addresses.get(name) orelse return null;
-    const result = try builder.emitInst(.{
-        .opcode = .load,
-        .type_id = type_id,
-        .data = .{ .load = .{ .ptr = address } },
-    });
-    if (builder.var_slice_lengths.get(name)) |length| try builder.slice_lengths.put(result, length);
-    return result;
+    return try slices.loadValue(builder, address, type_id);
 }

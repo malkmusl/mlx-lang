@@ -36,6 +36,10 @@ fn analyzeBlock(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Allo
     while (i < node.data.rhs) : (i += 1) {
         const child_idx = sema.ast_tree.extra_data[i];
         last_type = try sema.analyzeNode(child_idx, &child_scope);
+        const child_tag = sema.ast_tree.nodes.get(child_idx).tag;
+        if (child_tag == .const_decl or child_tag == .var_decl) {
+            last_type = try sema.type_pool.internPrimitive(.void_type);
+        }
         if (sema.type_pool.get(last_type).data == .error_union and flow_analysis.isDiscardedExpression(sema, child_idx)) {
             const child = sema.ast_tree.nodes.get(child_idx);
             try sema.reportError(4008, .sema, sema.ast_tree.tokens[child.main_token].start, "Error-union value must be handled explicitly");

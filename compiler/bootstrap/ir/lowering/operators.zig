@@ -7,6 +7,8 @@ const Type = @import("../../semantic/type.zig").Type;
 const lir = @import("../lir.zig");
 const Inst = lir.Inst;
 const lvalue = @import("lvalue.zig");
+const slices = @import("slices.zig");
+const lvalue_semantics = @import("../../semantic/expressions/lvalue.zig");
 
 const Core = enum { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr };
 const Policy = enum { checked, wrapping, saturating };
@@ -33,6 +35,11 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
         const result = try emitComparison(builder, tag, lhs, rhs, type_id);
         return result;
     }
+    const lhs_type = builder.sema.type_pool.get(builder.sema.node_types.get(node.data.lhs) orelse return null);
+    const rhs_type = builder.sema.type_pool.get(builder.sema.node_types.get(node.data.rhs) orelse return null);
+    if (semantic_operators.isPointerStep(tag, lhs_type, rhs_type)) {
+        return try emitPointerStep(builder, lhs, rhs, type_id, tag == .minus);
+    }
     if (shiftSpec(tag)) |spec| {
         const result = try emitShift(builder, spec, lhs, rhs, type_id);
         return result;
@@ -44,16 +51,33 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
 
 fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
-    const address = try lvalue.lowerAddress(builder, node.data.lhs) orelse return null;
-    const value = try builder.lowerNode(node.data.rhs) orelse return null;
+    if (assignment == .equal and lvalue_semantics.isDiscard(builder.sema, node.data.lhs)) {
+        // `_ = value`: the value is worked out and dropped.
+        _ = try builder.lowerNode(node.data.rhs);
+        return null;
+    }
     const target_type = builder.sema.node_types.get(node.data.lhs) orelse return null;
-    if (assignment == .equal and isMemoryAggregateTarget(builder, node.data.lhs, target_type)) {
+    const address = try lvalue.lowerAddress(builder, node.data.lhs) orelse return null;
+    const rhs_type = builder.sema.node_types.get(node.data.rhs) orelse return null;
+    const stepping = semantic_operators.isPointerStep(assignment, builder.sema.type_pool.get(target_type), builder.sema.type_pool.get(rhs_type));
+    const value = (if (stepping)
+        try builder.lowerNode(node.data.rhs)
+    else
+        try builder.lowerTyped(node.data.rhs, target_type)) orelse return null;
+    if (assignment == .equal and isMemoryAggregate(builder, target_type)) {
         const size = builder.sema.type_pool.sizeOf(target_type) catch return null;
         const copy_size = std.math.cast(u32, size) orelse return null;
+        // An aggregate is assigned by copying its bytes into the target's
+        // storage. A field, an element and a pointer's target are that
+        // storage; a variable holds its address.
+        const destination = if (isMemoryAggregateTarget(builder, node.data.lhs, target_type))
+            address
+        else
+            try builder.emitInst(.{ .opcode = .load, .type_id = target_type, .data = .{ .load = .{ .ptr = address } } });
         _ = try builder.emitInst(.{
             .opcode = .memory_copy,
             .type_id = target_type,
-            .data = .{ .memory_copy = .{ .destination = address, .source = value, .size = copy_size } },
+            .data = .{ .memory_copy = .{ .destination = destination, .source = value, .size = copy_size } },
         });
         try builder.markInitialized(node.data.lhs);
         return null;
@@ -62,17 +86,25 @@ fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?
         value
     else blk: {
         const current = try builder.emitInst(.{ .opcode = .load, .type_id = target_type, .data = .{ .load = .{ .ptr = address } } });
+        if (stepping) break :blk try emitPointerStep(builder, current, value, target_type, assignment == .minus_equal);
         const operator = assignmentOperator(assignment) orelse return null;
         if (shiftSpec(operator)) |spec| break :blk try emitShift(builder, spec, current, value, target_type);
         break :blk try emitPolicy(builder, coreForToken(operator) orelse return null, policyForToken(operator), current, value, target_type);
     };
-    _ = try builder.emitInst(.{
-        .opcode = .store,
-        .type_id = target_type,
-        .data = .{ .store = .{ .ptr = address, .val = stored_value } },
-    });
+    try slices.storeValue(builder, address, stored_value, target_type, node_index);
     if (assignment == .equal) try builder.markInitialized(node.data.lhs);
     return null;
+}
+
+fn emitPointerStep(builder: anytype, base: Inst.Index, index: Inst.Index, type_id: Type.Id, subtract: bool) !Inst.Index {
+    const pointer = builder.sema.type_pool.get(type_id).data.pointer;
+    const size = builder.sema.type_pool.sizeOf(pointer.child_type) catch unreachable;
+    const stride = std.math.cast(i32, size) orelse unreachable;
+    return try builder.emitInst(.{
+        .opcode = .gep,
+        .type_id = type_id,
+        .data = .{ .gep = .{ .base = base, .index = index, .stride = if (subtract) -stride else stride } },
+    });
 }
 
 fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Type.Id) bool {
@@ -80,8 +112,12 @@ fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Ty
     const addressesInlineStorage = node.tag == .field_access or node.tag == .array_access or
         (node.tag == .unary_op and builder.sema.ast_tree.tokens[node.main_token].tag == .dot_asterisk);
     if (!addressesInlineStorage) return false;
+    return isMemoryAggregate(builder, type_id);
+}
+
+fn isMemoryAggregate(builder: anytype, type_id: Type.Id) bool {
     return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union" => true,
+        .array, .@"struct", .@"union", .tuple => true,
         else => false,
     };
 }

@@ -19,7 +19,7 @@ fn analyzeIdentifier(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem
     const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
     const name = source[token.start..token.end];
 
-    if (scope.get(name)) |symbol| {
+    if (scope.get(name) orelse try sema.declareRootBinding(name)) |symbol| {
         if (sema.local_states.get(symbol.decl_node)) |state| {
             if (state == .moved) try sema.reportError(6001, .sema, token.start, "Use of moved value");
         }
@@ -132,6 +132,9 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
                     const method_node = method_sema.ast_tree.nodes.get(method.declaration);
                     if (method_node.decl_flags.public) try sema.registerExternalAggregateMethod(method);
                 }
+                for (target_sema.aggregate_constants.items) |constant| {
+                    if (constant.owner_type == owner_type) try sema.registerAggregateConstant(constant);
+                }
             }
         }
         return declaration.type_id;
@@ -188,6 +191,18 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
             try sema.node_types.put(node_idx, method_type);
             return method_type;
         }
+        if (sema.aggregateConstant(type_value, field_name)) |constant| {
+            const SemaType = @TypeOf(sema.*);
+            const owner_sema: *SemaType = @ptrFromInt(constant.analysis_address);
+            const constant_type = owner_sema.node_types.get(constant.declaration) orelse {
+                try sema.reportError(4001, .sema, field_token.start, "Aggregate constant type is unavailable");
+                return sema.putBuiltinResult(node_idx, try sema.type_pool.internPrimitive(.void_type));
+            };
+            if (owner_sema.const_values.get(constant.declaration)) |value| try sema.const_values.put(node_idx, value);
+            if (owner_sema.type_values.get(constant.declaration)) |value| try sema.type_values.put(node_idx, value);
+            try sema.node_types.put(node_idx, constant_type);
+            return constant_type;
+        }
         if (reflected.data == .@"enum" or reflected.data == .error_set) {
             const member = sema.type_pool.aggregateField(type_value, field_name) orelse {
                 try sema.reportError(3001, .resolve, field_token.start, if (reflected.data == .error_set) "Unknown error-set member" else "Unknown enum member");
@@ -239,6 +254,18 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
     if (sema.type_pool.aggregateField(base_type, field_name)) |field| {
         try sema.node_types.put(node_idx, field.type_id);
         return field.type_id;
+    }
+    const is_slice = base.data == .pointer and base.data.pointer.size == .Slice;
+    if ((is_slice or base.data == .array) and std.mem.eql(u8, field_name, "length")) {
+        const length_type = try sema.type_pool.internSizeInt(false);
+        if (base.data == .array) try sema.const_values.put(node_idx, base.data.array.len);
+        try sema.node_types.put(node_idx, length_type);
+        return length_type;
+    }
+    if (is_slice and std.mem.eql(u8, field_name, "pointer")) {
+        const pointer_type = try sema.type_pool.internManyPtr(base.data.pointer.child_type, base.data.pointer.is_const);
+        try sema.node_types.put(node_idx, pointer_type);
+        return pointer_type;
     }
     try sema.reportError(3001, .resolve, field_token.start, "Unknown field or declaration");
     try sema.node_types.put(node_idx, base_type);

@@ -26,6 +26,7 @@ pub fn parse(parser: anytype) std.mem.Allocator.Error!?Node.Index {
         .keyword_for => control_flow.parseFor(parser, std.math.maxInt(u32)),
         .keyword_match => control_flow.parseMatch(parser),
         .keyword_return => statements.parseReturn(parser),
+        .keyword_unsafe => statements.parseUnsafe(parser),
         .l_brace => statements.parseBlock(parser),
         .keyword_struct, .keyword_enum, .keyword_union => aggregate.parseType(parser),
         .keyword_error => aggregate.parseErrorSet(parser),

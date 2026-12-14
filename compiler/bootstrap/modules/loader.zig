@@ -130,6 +130,8 @@ pub const Loader = struct {
 
         const import_nodes = try collectImports(self.allocator, &tree, bytes);
         defer self.allocator.free(import_nodes);
+        const working_directory = try std.process.currentPathAlloc(self.io, self.allocator);
+        defer self.allocator.free(working_directory);
         for (import_nodes) |import_node| {
             const imported_path = stringLiteralContent(&tree, bytes, import_node.string_node) orelse continue;
             const resolved_path = resolver.resolvePath(self.allocator, canonical_path, imported_path, self.options) catch {
@@ -137,8 +139,10 @@ pub const Loader = struct {
                 continue;
             };
             defer self.allocator.free(resolved_path);
+            const imported_canonical = try resolver.canonicalPath(self.allocator, working_directory, resolved_path);
+            defer self.allocator.free(imported_canonical);
             const imported_id = try self.loadCanonical(
-                resolved_path,
+                imported_canonical,
                 source_id,
                 tree.tokens[tree.nodes.get(import_node.builtin_node).main_token].start,
                 null,

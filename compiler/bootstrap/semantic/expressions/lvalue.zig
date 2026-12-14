@@ -29,6 +29,15 @@ fn validateMutableWithState(sema: anytype, node_index: Node.Index, scope: *Scope
     return type_id;
 }
 
+/// `_` as an assignment's target: `_ = value` works the value out and drops it.
+pub fn isDiscard(sema: anytype, node_index: Node.Index) bool {
+    const node = sema.ast_tree.nodes.get(node_index);
+    if (node.tag != .identifier) return false;
+    const token = sema.ast_tree.tokens[node.main_token];
+    const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
+    return token.end - token.start == 1 and source[token.start] == '_';
+}
+
 pub fn isAddressable(sema: anytype, node_index: Node.Index) bool {
     const node = sema.ast_tree.nodes.get(node_index);
     return switch (node.tag) {
@@ -38,7 +47,7 @@ pub fn isAddressable(sema: anytype, node_index: Node.Index) bool {
     };
 }
 
-fn isConstStorage(sema: anytype, node_index: Node.Index, scope: *Scope) bool {
+pub fn isConstStorage(sema: anytype, node_index: Node.Index, scope: *Scope) bool {
     const node = sema.ast_tree.nodes.get(node_index);
     return switch (node.tag) {
         .identifier => blk: {

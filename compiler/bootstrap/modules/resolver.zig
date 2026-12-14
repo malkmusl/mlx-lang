@@ -125,6 +125,19 @@ pub fn resolvePath(
     };
 }
 
+/// One module per file: a resolved path is made absolute against the working
+/// directory before it names a module. A relative standard-library root and an
+/// importer's absolute path then lead to the same module, not to two copies
+/// of it with two sets of types.
+pub fn canonicalPath(
+    allocator: std.mem.Allocator,
+    working_directory: []const u8,
+    resolved_path: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    if (std.mem.eql(u8, resolved_path, "builtin")) return allocator.dupe(u8, resolved_path);
+    return std.fs.path.resolve(allocator, &.{ working_directory, resolved_path });
+}
+
 fn standardRelativePath(allocator: std.mem.Allocator, import_path: []const u8) ![]u8 {
     if (std.mem.eql(u8, import_path, "std")) return allocator.dupe(u8, "std.mlx");
     const suffix = import_path["std.".len..];
@@ -164,6 +177,29 @@ test "resolves relative, standard, builtin and mapped package imports" {
     const package = try resolvePath(allocator, "/work/compiler/main.mlx", "example", .{ .std_root = "/work/std", .packages = &packages });
     defer allocator.free(package);
     try std.testing.expectEqualStrings("/packages/example/root.mlx", package);
+}
+
+test "a module reached through the standard root and through a relative import is one module" {
+    const allocator = std.testing.allocator;
+    const through_std = try resolvePath(allocator, "/work/compiler/main.mlx", "std.crash", .{ .std_root = "std/src" });
+    defer allocator.free(through_std);
+    const std_module = try canonicalPath(allocator, "/work", through_std);
+    defer allocator.free(std_module);
+    try std.testing.expectEqualStrings("/work/std/src/crash.mlx", std_module);
+
+    const from_std = try resolvePath(allocator, std_module, "../bootstrap/text.mlx", .{ .std_root = "std/src" });
+    defer allocator.free(from_std);
+    const first = try canonicalPath(allocator, "/work", from_std);
+    defer allocator.free(first);
+    const from_compiler = try resolvePath(allocator, "/work/compiler/main.mlx", "../std/bootstrap/text.mlx", .{ .std_root = "std/src" });
+    defer allocator.free(from_compiler);
+    const second = try canonicalPath(allocator, "/work", from_compiler);
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings(first, second);
+
+    const builtin = try canonicalPath(allocator, "/work", "builtin");
+    defer allocator.free(builtin);
+    try std.testing.expectEqualStrings("builtin", builtin);
 }
 
 test "module graph deduplicates canonical paths and tracks cycles by state" {

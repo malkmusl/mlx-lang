@@ -1,5 +1,6 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 const aggregate = @import("aggregate.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
@@ -16,7 +17,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const result_type = builder.sema.node_types.get(node_index) orelse 0;
     const merge_block = try builder.newBlock();
     const result_address = if (builder.hasRuntimeValuePublic(result_type))
-        try builder.emitInst(.{ .opcode = .addr, .type_id = result_type, .data = .{ .addr = 0xb800_0000 | node_index } })
+        try slices.local(builder, 0xb800_0000 | node_index, result_type)
     else
         null;
 
@@ -60,7 +61,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
         const body_value = try builder.lowerNode(body_node);
         if (!builder.currentBlockTerminatedPublic()) {
             if (result_address) |address| if (body_value) |value| {
-                _ = try builder.emitInst(.{ .opcode = .store, .type_id = result_type, .data = .{ .store = .{ .ptr = address, .val = value } } });
+                try slices.storeValue(builder, address, value, result_type, body_node);
             };
             _ = try builder.emitInst(.{ .opcode = .br, .type_id = 0, .data = .{ .br = .{ .dest = merge_block } } });
         }
@@ -69,8 +70,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     }
     builder.current_block = merge_block;
     if (result_address) |address| {
-        const result = try builder.emitInst(.{ .opcode = .load, .type_id = result_type, .data = .{ .load = .{ .ptr = address } } });
-        return result;
+        return try slices.loadValue(builder, address, result_type);
     }
     return null;
 }

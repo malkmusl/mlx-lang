@@ -102,6 +102,49 @@ pub fn main() -> u8 {
 }
 MLX
 
+# Large symbol tables and histories must not fill the compiler's value arena.
+mkdir -p "$work/stress/bin" "$work/stress/git"
+python3 - "$work/stress" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+count = 300000
+strings = b"\0app/main.mlx:3:main\0"
+symbols = 256 + len(strings)
+header = bytearray(256)
+header[:5] = b"\x7fELF\x02"
+struct.pack_into("<Q", header, 40, 64)
+struct.pack_into("<H", header, 60, 3)
+struct.pack_into("<I", header, 64 + 64 + 4, 2)
+struct.pack_into("<QQ", header, 64 + 64 + 24, symbols, count * 24)
+struct.pack_into("<I", header, 64 + 64 + 40, 2)
+struct.pack_into("<QQ", header, 64 + 128 + 24, 256, len(strings))
+entry = struct.pack("<IBBHQQ", 1, 2, 0, 0, 0, 1)
+(work / "bin" / "symbols").write_bytes(header + strings + entry * count)
+(work / "log").write_bytes(b"\x011790000000\n" + b"lib/helper.mlx\n" * count)
+PY
+MLX_CODEMAP_BINARIES="$work/stress/bin" "$work/mlx-observatory" -C "$tree" programs > "$work/stress/programs.txt" \
+    || fail "large binary symbol table filled the value arena" "$work/stress/programs.txt"
+grep -q "app: app/main.mlx, reaches .* built: $work/stress/bin/symbols (300000 bytes of code)" "$work/stress/programs.txt" \
+    || fail "large binary symbol table was not measured" "$work/stress/programs.txt"
+cat > "$work/stress/git/git" <<'SH'
+#!/usr/bin/env bash
+case "$3" in
+    rev-parse) echo true ;;
+    log) cat "$MLX_TEST_GIT_LOG" ;;
+    blame) echo "0123456789abcdef0123456789abcdef01234567 1 1 100" ;;
+esac
+SH
+chmod +x "$work/stress/git/git"
+PATH="$work/stress/git:$PATH" MLX_TEST_GIT_LOG="$work/stress/log" XDG_CACHE_HOME="$work/stress/cache" \
+    "$work/mlx-observatory" -C "$tree" churn > "$work/stress/churn.txt" \
+    || fail "large Git history filled the value arena" "$work/stress/churn.txt"
+grep -q "function greet (1 commits, the file 300000)" "$work/stress/churn.txt" \
+    || fail "large Git history was not counted" "$work/stress/churn.txt"
+echo "ok   large symbol tables and histories fit in the value arena"
+
 # The command line.
 "$work/mlx-observatory" -C "$tree" callers greet > "$work/callers.txt"
 grep -q "app/main.mlx:5:.*main" "$work/callers.txt" && grep -q "lib/extra.mlx:3:.*twice" "$work/callers.txt" || fail "the command line did not find greet's callers" "$work/callers.txt"
@@ -137,9 +180,10 @@ grep -A2 "^== 2 files import each other$" "$work/cycles.txt" | to_end grep -q "l
 grep -q "^lib/bad.mlx:1:7: imports app/main.mlx (lib !-> app)$" "$work/layers.txt" || fail "the import against codemap.layers is not found" "$work/layers.txt"
 echo "ok   the command line: programs, reach, unreachable, sizes, cycles, layers"
 if command -v git > /dev/null; then
-    ( cd "$tree" && git init -q && git add -A && git -c user.email=check@mlx -c user.name=check commit -qm one \
+    ( cd "$tree" && export GIT_AUTHOR_NAME=check GIT_AUTHOR_EMAIL=check@mlx GIT_COMMITTER_NAME=check GIT_COMMITTER_EMAIL=check@mlx \
+        && git init -q && git add -A && git -c commit.gpgsign=false -c user.email=check@mlx -c user.name=check commit -q -m one -m 'Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>' \
         && sed -i 's/return times + count/return times + count + 0/' lib/helper.mlx \
-        && git -c user.email=check@mlx -c user.name=check commit -qam two )
+        && git -c commit.gpgsign=false -c user.email=check@mlx -c user.name=check commit -qa -m two -m 'Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>' )
     XDG_CACHE_HOME="$work/cache" "$work/mlx-observatory" -C "$tree" churn > "$work/churn.txt"
     grep -q "^lib/helper.mlx:4:8: function greet (2 commits, the file 2)$" "$work/churn.txt" || fail "greet should have two commits" "$work/churn.txt"
     echo "ok   the command line: churn (git blame)"

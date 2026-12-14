@@ -313,12 +313,28 @@ pub const TypePool = struct {
             }
             return self.isCoercible(from_id, to.data.error_union.payload);
         }
+        // usize and u64, isize and i64: one width on every target, so each
+        // takes the other with no cast.
+        if (sixtyFourBitSign(from)) |from_signed| {
+            if (sixtyFourBitSign(to)) |to_signed| return from_signed == to_signed;
+        }
         if (from.data == .pointer and to.data == .pointer) {
             const from_pointer = from.data.pointer;
             const to_pointer = to.data.pointer;
-            return from_pointer.size == to_pointer.size and
-                from_pointer.child_type == to_pointer.child_type and
-                (!from_pointer.is_const or to_pointer.is_const);
+            if (from_pointer.is_const and !to_pointer.is_const) return false;
+            if (from_pointer.size == .Slice or to_pointer.size == .Slice or from_pointer.size == .C or to_pointer.size == .C) {
+                return from_pointer.size == to_pointer.size and from_pointer.child_type == to_pointer.child_type;
+            }
+            // `*T` and `[*]T` are one address: each takes the other.
+            if (from_pointer.child_type == to_pointer.child_type) return true;
+            if (from_pointer.size != .One) return false;
+            // Any single-item pointer converts to *anyopaque.
+            const target_child = self.get(to_pointer.child_type);
+            if (to_pointer.size == .One and target_child.data == .primitive and target_child.data.primitive == .anyopaque_type) return true;
+            // A pointer to an array is a many-item pointer to its first
+            // element: the same address, the length dropped.
+            const pointee = self.get(from_pointer.child_type);
+            return to_pointer.size == .Many and pointee.data == .array and pointee.data.array.child_type == to_pointer.child_type;
         }
         if (from.data == .tuple and to.data == .tuple) {
             const from_fields = self.aggregateFields(from_id) orelse return false;
@@ -343,6 +359,15 @@ pub const TypePool = struct {
             return true;
         }
         return false;
+    }
+
+    /// The signedness of a 64-bit integer type (usize, isize, u64, i64).
+    fn sixtyFourBitSign(value: Type) ?bool {
+        return switch (value.data) {
+            .size_int => |size| size.is_signed,
+            .integer => |integer| if (integer.bits == 64) integer.is_signed else null,
+            else => null,
+        };
     }
 
     /// Append param type IDs for a function type; returns the start index.
@@ -370,6 +395,20 @@ pub const TypePool = struct {
     /// Intern a primitive type.
     pub fn internPrimitive(self: *TypePool, prim: Type.Primitive) !Type.Id {
         return self.intern(.{ .primitive = prim }, .copyable);
+    }
+
+    /// Intern a many-item pointer `[*]T` or `[*]const T`.
+    pub fn internManyPtr(self: *TypePool, child: Type.Id, is_const: bool) !Type.Id {
+        return self.intern(.{ .pointer = .{
+            .child_type = child,
+            .is_const = is_const,
+            .is_volatile = false,
+            .is_allowzero = false,
+            .is_optional = false,
+            .alignment = null,
+            .size = .Many,
+            .sentinel = null,
+        } }, .copyable);
     }
 
     /// Intern a simple single-pointer `*T` or `*const T`.
@@ -810,4 +849,55 @@ test "tagged union layout includes discriminator and aligned payload" {
     try testing.expectEqual(@as(u64, 4), try pool.alignOf(tagged));
     try testing.expectEqual(@as(u64, 4), pool.aggregateField(tagged, "none").?.offset);
     try testing.expectEqual(@as(u64, 4), pool.aggregateField(tagged, "data").?.offset);
+}
+
+test "coercion: 64-bit integers, pointers to one and to many, arrays, anyopaque" {
+    const testing = std.testing;
+    var pool = TypePool.init(testing.allocator);
+    defer pool.deinit();
+
+    const usize_id = try pool.internSizeInt(false);
+    const isize_id = try pool.internSizeInt(true);
+    const u64_id = try pool.internInt(false, 64);
+    const i64_id = try pool.internInt(true, 64);
+    const u32_id = try pool.internInt(false, 32);
+    const u8_id = try pool.internInt(false, 8);
+    try testing.expect(pool.isCoercible(usize_id, u64_id));
+    try testing.expect(pool.isCoercible(u64_id, usize_id));
+    try testing.expect(pool.isCoercible(isize_id, i64_id));
+    try testing.expect(!pool.isCoercible(usize_id, i64_id));
+    try testing.expect(!pool.isCoercible(isize_id, usize_id));
+    try testing.expect(!pool.isCoercible(u32_id, usize_id));
+
+    const one = try pool.internPtr(u8_id, false);
+    const one_const = try pool.internPtr(u8_id, true);
+    var many_data = pool.get(one).data;
+    many_data.pointer.size = .Many;
+    const many = try pool.intern(many_data, .copyable);
+    var many_const_data = many_data;
+    many_const_data.pointer.is_const = true;
+    const many_const = try pool.intern(many_const_data, .copyable);
+    const slice = try pool.internSlice(u8_id, false);
+    try testing.expect(pool.isCoercible(one, many));
+    try testing.expect(pool.isCoercible(many, one));
+    try testing.expect(pool.isCoercible(one, many_const));
+    try testing.expect(!pool.isCoercible(one_const, many));
+    try testing.expect(!pool.isCoercible(many, slice));
+    try testing.expect(!pool.isCoercible(slice, many));
+
+    const array = try pool.internArray(u8_id, 8);
+    const array_pointer = try pool.internPtr(array, false);
+    const array_pointer_const = try pool.internPtr(array, true);
+    try testing.expect(pool.isCoercible(array_pointer, many));
+    try testing.expect(pool.isCoercible(array_pointer_const, many_const));
+    try testing.expect(!pool.isCoercible(array_pointer_const, many));
+    try testing.expect(!pool.isCoercible(array_pointer, one));
+    const words = try pool.internArray(u32_id, 8);
+    try testing.expect(!pool.isCoercible(try pool.internPtr(words, false), many));
+
+    const opaque_pointer = try pool.internPtr(try pool.internPrimitive(.anyopaque_type), false);
+    try testing.expect(pool.isCoercible(array_pointer, opaque_pointer));
+    try testing.expect(pool.isCoercible(one, opaque_pointer));
+    try testing.expect(!pool.isCoercible(many, opaque_pointer));
+    try testing.expect(!pool.isCoercible(opaque_pointer, one));
 }
