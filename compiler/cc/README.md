@@ -318,7 +318,9 @@ the last write of its bytes left there, followed through each copy back
 to the store, the zeroing or the constant bytes it came from, and with
 the load's register class (a double's bits read as a word are bitcast);
 a place then read by nothing loses its writes, the copies into it with
-them. What is left of the frame's places is packed after the optimizer
+them. The optimizer also folds constant left shifts and nonzero unsigned
+divisions, including the page-size calculations exposed by those loads.
+What is left of the frame's places is packed after the optimizer
 (`compiler/selfhost/ir/frame.mlx`, a `frame_local` carrying its place's
 size), so the frame is as big as what is still reached. To narrow a
 miscompilation: `MLX_CC_NO_REGION_FOLD` and `MLX_CC_NO_REGION_DROP` turn
