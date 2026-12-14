@@ -212,4 +212,505 @@ Please carefully review the following terms and conditions before using the Soft
    - For automated comparison intended to replicate the Software's protected expression, non-public implementation, or confidential functionality.
    - For text and data mining, except to the extent such use cannot lawfully be excluded.
 
-   To the extent legally effective, malkmusl reserves the rights of reproduction and extraction for text and data mining, including und
+   To the extent legally effective, malkmusl reserves the rights of reproduction and extraction for text and data mining, including under § 44b Abs. 3 UrhG in conjunction with the applicable provisions for computer programs. Where the Software is made publicly available online, this reservation should additionally be expressed in an appropriate machine-readable form where required by law.
+
+   This section does not prohibit ordinary use of an authorized development tool merely because that tool contains automated functionality, provided no protected or confidential part of the Software is submitted to an unauthorized external system and the use does not otherwise violate this Agreement.
+
+10. **Benchmarking and Publication of Results**:
+
+    The Licensee may conduct internal performance testing solely for its own lawful evaluation of the Software.
+
+    Unless expressly authorized in writing, the Licensee must not publicly disclose or commercially use benchmark results, security-test results, comparative analyses, vulnerability information, non-public performance data, or other test results relating to the Software where disclosure would reveal confidential information, create a material security risk, misrepresent the testing conditions, or violate applicable law.
+
+    This clause does not prevent disclosures that are required by law, protected whistleblowing, lawful vulnerability reporting, academic freedom where mandatorily protected, or truthful statements that cannot lawfully be restricted.
+
+11. **Third-Party Components and Separate Licenses**:
+
+    The Software may include, depend on, communicate with, or be distributed alongside Third-Party Components.
+
+    Third-Party Components remain subject to their respective license terms, notices, attribution requirements, warranty terms, and restrictions. Where a Third-Party Component is governed by a separate license, that separate license controls solely with respect to that component.
+
+    Nothing in this Agreement is intended to restrict rights granted directly under an applicable open-source or third-party license or to impose additional restrictions where such restrictions are prohibited by that license.
+
+    The Licensee is responsible for reviewing and complying with third-party terms applicable to components, services, plugins, extensions, fonts, models, content, or data independently obtained or added by the Licensee.
+
+    The presence of a Third-Party Component does not cause the proprietary portions of the Software to become open-source or subject to the third party's license unless the applicable third-party license legally requires that result.
+
+12. **Licensee-Supplied Components, Plugins, Data, and Content**:
+
+    The Licensee is solely responsible for components, plugins, modifications, models, data, content, credentials, instructions, and other materials that the Licensee introduces into or uses with the Software.
+
+    The Licensee represents that it has the rights and permissions necessary for such use and must not use the Software to process or distribute unlawful, infringing, malicious, or unauthorized materials.
+
+    Unless separately agreed, malkmusl obtains no ownership of Licensee-supplied content merely because it is processed by the Software.
+
+13. **No Implied Trademark Rights**:
+
+    All names, logos, product names, project names, domain names, trade dress, visual identifiers, and marks associated with malkmusl or the Software remain the property of their respective owners.
+
+    No trademark license, branding right, endorsement right, right of attribution, or right to use confusingly similar identifiers is granted under this Agreement.
+
+    The Licensee may use the unmodified name of the Software solely where reasonably necessary to identify the lawfully licensed product, provided such use is truthful and does not imply sponsorship, certification, partnership, or endorsement.
+
+14. **No Implied Patent License**:
+
+    Except to the minimum extent necessarily implied by mandatory law for the exercise of the license expressly granted under this Agreement, no patent license is granted.
+
+    In particular, no right is granted to manufacture, have manufactured, sell, offer for sale, import, export, distribute, sublicense, or commercially exploit any patented invention, implementation, method, or system.
+
+    A separate written patent license may be required where applicable.
+
+15. **Updates, Upgrades, Maintenance, and Support**:
+
+    Unless expressly stated in a separate written agreement:
+
+    - The Licensee has no automatic entitlement to Updates, upgrades, new versions, maintenance, support, compatibility work, security fixes, feature additions, or continued service availability.
+    - malkmusl may decide whether, when, and in what form to release an Update.
+    - An Update may replace or modify parts of the Software.
+    - An Update may require acceptance of license terms applicable to that Update.
+    - Refusal to accept new terms does not retroactively alter the license for an existing lawfully obtained version, but it may mean that the Licensee cannot use the new Update.
+    - malkmusl is not obligated to maintain compatibility with any operating system, hardware, service, interface, third-party component, or earlier Software version.
+    - Security-critical Updates may be identified as necessary for continued safe use. Any suspension or restriction based on failure to install such an Update must remain proportionate and legally permissible.
+
+    Where maintenance, support, updates, or digital services are owed under a paid agreement or mandatory consumer law, the separate agreement and applicable statutory provisions prevail.
+
+16. **Fees and Payment**:
+
+    If the Software is licensed for a fee, the applicable price, currency, payment schedule, taxes, license term, usage limits, and billing conditions must be stated in an order, invoice, offer, checkout process, or separate written agreement.
+
+    Failure to pay a due and undisputed amount may result in suspension or termination after any legally required notice or cure period.
+
+    The Licensee may exercise statutory rights of retention, set-off, reduction, reimbursement, or withholding where those rights cannot lawfully be excluded. Any contractual restriction on such rights applies only to the extent legally valid.
+
+17. **Warranty and Defects (BGB)**:
+
+    Statutory warranty and defect rights apply except to the extent they are validly modified by this Agreement or a separate written agreement.
+
+    - **Software Provided Free of Charge**:
+
+      Where the Software is permanently provided free of charge, liability for defects is limited in accordance with the statutory rules applicable to the legal nature of the arrangement. In particular, liability may remain for fraudulently concealed defects, guarantees, intent, gross negligence, injury to life, body, or health, and other cases in which liability cannot lawfully be excluded.
+
+      The legal classification of a free license is determined by the actual arrangement and is not conclusively established merely by labeling it a donation, gift, or loan.
+
+    - **Software Provided for a Fee in B2B Transactions**:
+
+      Where the Licensee is acting as an entrepreneur and the Software is supplied for a fee, the Software must substantially conform to the contractually agreed specifications.
+
+      To the extent legally permissible in the particular transaction, the limitation period for defect claims may be reduced to one (1) year. This reduction does not apply to claims based on intent, fraudulent concealment, an expressly assumed guarantee, injury to life, body, or health, claims under the Product Liability Act, or any other claim for which a limitation is prohibited by law.
+
+    - **Consumer Transactions**:
+
+      Where the Licensee is a consumer, mandatory consumer warranty rights, including applicable provisions governing digital products under §§ 327 et seq. BGB, remain unaffected. No one-year limitation applies merely by virtue of this Agreement where such limitation would be invalid.
+
+    - **No Unstated Guarantee**:
+
+      Product descriptions, roadmaps, examples, demonstrations, compatibility statements, or general promotional statements do not constitute a guarantee unless expressly identified as a legally binding guarantee by malkmusl.
+
+    Except for expressly agreed qualities, guarantees, and mandatory statutory rights, no assurance is given that the Software will be uninterrupted, error-free, secure against every possible threat, compatible with every system, suitable for a particular purpose, or free from all third-party claims.
+
+18. **Limitation of Liability (BGB)**:
+
+    malkmusl is liable without limitation:
+
+    - For intent (*Vorsatz*) and gross negligence (*grobe Fahrlässigkeit*).
+    - For injury to life, body, or health.
+    - Under the German Product Liability Act (*Produkthaftungsgesetz*).
+    - Where malkmusl has fraudulently concealed a defect.
+    - To the extent an expressly assumed guarantee covers the damage.
+    - In any other case where liability cannot lawfully be limited.
+
+    For simple negligence (*einfache Fahrlässigkeit*), malkmusl is liable only for breach of a material contractual obligation whose performance is essential to proper execution of the Agreement and on whose performance the Licensee may normally rely. In such cases, liability is limited to damage that was typical and reasonably foreseeable when the Agreement was concluded.
+
+    Any further liability for simple negligence is excluded to the extent legally permissible.
+
+    These limitations apply correspondingly to claims against malkmusl's employees, representatives, agents, assistants, and other persons used to perform contractual obligations.
+
+    Nothing in this section reverses a statutory burden of proof to the disadvantage of a consumer or otherwise restricts mandatory consumer rights.
+
+19. **Licensee Responsibilities and Data Protection**:
+
+    The Licensee is responsible for:
+
+    - Selecting the Software for its intended use.
+    - Operating it within the agreed technical and legal scope.
+    - Maintaining appropriate backups of the Licensee's data.
+    - Protecting credentials and access mechanisms.
+    - Verifying results before relying on them in safety-critical, financial, legal, medical, industrial, or other high-risk contexts.
+    - Obtaining all necessary rights, permissions, and legal bases for data entered into or processed through the Software.
+    - Complying with applicable retention, deletion, transparency, security, and documentation obligations.
+
+    Unless expressly agreed otherwise, the Licensee acts as the controller or otherwise independently responsible party for personal data introduced by the Licensee.
+
+    If malkmusl processes personal data on behalf of the Licensee in a manner requiring a data-processing agreement under Article 28 GDPR, the parties must enter into an appropriate separate agreement before such processing begins.
+
+20. **Compliance with Applicable Laws (GG, GDPR, TDDDG, and Other Laws)**:
+
+    Each party must comply with the laws applicable to its own activities under this Agreement.
+
+    The Licensee must not use the Software in violation of:
+
+    - Applicable data-protection and digital-privacy laws, including the GDPR and the German Telecommunications Digital Services Data Protection Act (*Telekommunikation-Digitale-Dienste-Datenschutz-Gesetz* — TDDDG), where applicable.
+    - Applicable intellectual-property and trade-secret laws.
+    - Export-control, sanctions, customs, and foreign-trade laws.
+    - Cybersecurity, computer-misuse, telecommunications, competition, consumer-protection, employment, and sector-specific laws.
+    - The legally protected rights of third parties.
+
+    References to foreign laws, including the California Consumer Privacy Act ("CCPA"), apply only where those laws are actually applicable to the relevant party or processing activity.
+
+    The Licensee must respect applicable personality rights and rights relating to informational self-determination. References to Articles 1 Abs. 1 and 2 Abs. 1 of the German Basic Law describe the constitutional context but do not by themselves create contractual obligations beyond applicable law.
+
+21. **Security Measures**:
+
+    The Licensee must implement appropriate technical and organizational security measures proportionate to:
+
+    - The nature and sensitivity of the Software.
+    - The Licensee's licensed use.
+    - The risks of unauthorized access, copying, disclosure, alteration, or distribution.
+    - The state of the art, implementation costs, and circumstances of the Licensee.
+
+    Measures may include, as appropriate, access controls, authentication, least-privilege principles, encryption, secure backups, patch management, logging, staff confidentiality, secure deletion, incident response, and restrictions on removable or external storage.
+
+    The Licensee must notify malkmusl without undue delay after discovering a material unauthorized disclosure, compromise, or distribution of the Software, unless such notification would violate applicable law or instructions from a competent authority.
+
+    Notification does not constitute an admission of liability.
+
+22. **Confidentiality and Trade Secrets (GeschGehG)**:
+
+    Non-public source code, credentials, private keys, technical documentation, algorithms, internal structures, development materials, security information, business information, and other materials identified as confidential or reasonably recognizable as confidential must be treated as confidential.
+
+    Information qualifies as a trade secret under the German Trade Secrets Protection Act (*Geschäftsgeheimnisgesetz* — GeschGehG) only where the statutory requirements are fulfilled, including the existence of reasonable confidentiality measures and a legitimate interest in secrecy.
+
+    The Licensee must:
+
+    - Use confidential information only for lawful use of the Software within the licensed scope.
+    - Restrict access to persons who need access for an authorized purpose.
+    - Bind authorized recipients to appropriate confidentiality obligations.
+    - Apply reasonable physical, organizational, and technical safeguards.
+    - Refrain from unauthorized acquisition, copying, use, disclosure, or exploitation.
+    - Notify malkmusl of a material unauthorized disclosure or compromise without undue delay.
+
+    Confidentiality obligations do not apply to information that the Licensee can demonstrate:
+
+    - Was lawfully known without confidentiality restriction before disclosure.
+    - Becomes public without breach of this Agreement.
+    - Is lawfully received from a third party without confidentiality duty.
+    - Is independently developed without use of confidential information.
+    - Must be disclosed under applicable law or a binding order.
+
+    Where disclosure is legally required, the Licensee should, to the extent legally permitted, give malkmusl reasonable advance notice and disclose only the legally required information.
+
+    Nothing in this Agreement restricts lawful whistleblowing, employee participation rights, freedom of expression, disclosures in the public interest protected by law, or the exceptions under § 5 GeschGehG.
+
+    Confidentiality obligations survive termination for as long as the relevant information remains confidential or protected by applicable law.
+
+23. **Vulnerability Reporting and Security Research**:
+
+    The Licensee must not publicly disclose a non-public vulnerability before giving malkmusl a reasonable opportunity to assess and address it, where such temporary confidentiality is legally permissible and proportionate.
+
+    Security testing must not:
+
+    - Exceed the Licensee's authorized access.
+    - Damage systems or data.
+    - Disrupt services.
+    - Access unrelated third-party data.
+    - Circumvent protections beyond what is necessary for lawful testing.
+    - Violate applicable law.
+
+    This section does not prohibit good-faith security research that is expressly authorized, protected by applicable law, or conducted under a separately published vulnerability-disclosure policy.
+
+24. **Indemnification**:
+
+    To the extent legally permissible, the Licensee must indemnify malkmusl against justified third-party claims arising directly from:
+
+    - The Licensee's culpable unlawful use of the Software.
+    - A culpable breach of this Agreement.
+    - Licensee-supplied content or components that infringe third-party rights.
+    - The Licensee's unauthorized distribution, hosting, modification, or commercial exploitation of the Software.
+
+    Indemnification applies only to the extent the Licensee is responsible for the relevant act or omission (*Vertretenmüssen*).
+
+    malkmusl must:
+
+    - Notify the Licensee of the claim without undue delay.
+    - Provide reasonable information and cooperation.
+    - Avoid acknowledging or settling the claim at the Licensee's expense without reasonable consultation, except where immediate action is legally necessary.
+
+    The Licensee is not responsible for costs unnecessarily increased by malkmusl or for claims caused solely by malkmusl's own culpable conduct.
+
+    This provision does not deprive a consumer of mandatory statutory protections.
+
+25. **Audit and Verification Rights**:
+
+    Where reasonably necessary to investigate specific indications of a material license violation, malkmusl may request information sufficient to verify compliance.
+
+    Any audit must:
+
+    - Be based on a legitimate and proportionate compliance concern.
+    - Be announced in writing at least fourteen (14) business days in advance, except where delay would create a substantial risk of evidence destruction or where immediate action is legally authorized.
+    - Take place during regular business hours.
+    - Minimize disruption to the Licensee's operations.
+    - Be limited to records and information reasonably necessary to verify compliance.
+    - Respect applicable data-protection, confidentiality, cybersecurity, employment, and third-party obligations.
+    - Avoid access to unrelated personal data, trade secrets, customer information, privileged materials, or production systems wherever verification can reasonably be achieved by less intrusive means.
+
+    The Licensee is not required to provide unrestricted system, network, account, source-code, customer-data, or physical-premises access.
+
+    Verification should ordinarily be performed through license records, deployment counts, relevant configuration information, written confirmations, or other proportionate evidence.
+
+    Where an on-site or technical audit is necessary, it may be performed by an independent professional bound by confidentiality, particularly where direct disclosure to malkmusl would expose sensitive third-party information.
+
+    Each party bears its own audit costs unless a material intentional or grossly negligent violation is established and applicable law permits reasonable audit costs to be recovered.
+
+    Audit rights may not be exercised abusively, excessively, or for competitive intelligence.
+
+26. **Suspension and Termination**:
+
+    This Agreement remains effective until it expires or is terminated.
+
+    malkmusl may suspend access or terminate the license for a material breach where:
+
+    - The breach cannot reasonably be cured.
+    - The Licensee refuses to cure the breach.
+    - The Licensee fails to cure the breach within a reasonable period after notice.
+    - Immediate suspension or termination is justified by the seriousness of the breach, an urgent security risk, unlawful conduct, unauthorized distribution, intentional circumvention, or another legally sufficient reason.
+
+    A warning or cure period is not required where it would be unreasonable under applicable law, including in cases of intentional piracy, unauthorized disclosure of source code, deliberate security circumvention, or serious misuse.
+
+    Where the license was granted for a fixed term, it ends upon expiration unless renewed.
+
+    Termination rights granted by mandatory law remain unaffected.
+
+27. **Consequences of Termination**:
+
+    Upon effective termination or expiration, the Licensee must:
+
+    - Immediately stop using the Software.
+    - Disable access by Authorized Users.
+    - Uninstall and delete all copies within the Licensee's control.
+    - Delete unauthorized backup copies, deployment artifacts, container images, virtual-machine images, build artifacts, and distributions.
+    - Return or securely delete confidential materials where legally required.
+
+    The Licensee may retain:
+
+    - Copies required by mandatory law.
+    - Automatically created archival copies that cannot reasonably be selectively deleted, provided they remain protected, inaccessible for operational use, and are deleted under the normal retention cycle.
+    - Evidence reasonably required for legal claims, compliance, or defense, subject to continuing confidentiality.
+
+    At reasonable request, an authorized representative of the Licensee must confirm completion of the required deletion in writing.
+
+    Termination does not affect accrued payment claims, damages, confidentiality duties, ownership rights, audit rights relating to the pre-termination period, or provisions that by their nature are intended to survive.
+
+28. **Future License Updates**:
+
+    Lucas Malkmus may update, modify, or replace the license for future Software releases or future agreements.
+
+    - Updated license terms apply automatically only to Software releases, transactions, renewals, or services to which those terms were validly assigned and accepted.
+    - Changes do not retroactively alter an existing license unless both parties validly agree or applicable law permits the change.
+    - Material changes require the form of consent required by applicable law and the relevant contractual relationship.
+    - Silence or continued use constitutes acceptance only where such a mechanism was validly agreed, the Licensee received clear advance notice, the consequences were expressly explained, the Licensee had a reasonable opportunity to object, and applicable law permits that mechanism.
+    - Consumer contracts are not unilaterally modified merely because an updated license is published online.
+    - Refusal of new terms may prevent use of a future Update or renewed service but does not automatically terminate rights in an existing version unless a valid contractual or statutory ground exists.
+
+    Where an ongoing digital service is modified, mandatory provisions governing modifications of digital products remain unaffected.
+
+29. **Minor Fixes and Clarifications**:
+
+    Lucas Malkmus may correct typographical errors, broken references, formatting problems, inconsistent numbering, or other non-material defects in the published license text.
+
+    A correction does not modify an existing agreement where it would alter the Licensee's substantive rights or obligations.
+
+    Any change imposing an additional restriction, expanding liability, reducing a granted right, or materially changing the contractual balance must be issued and accepted as a substantive license update rather than characterized solely as a clarification.
+
+    Updated license documents should include an appropriate version-history entry.
+
+30. **No Assignment or Transfer**:
+
+    The Licensee must not assign, transfer, sublicense, delegate, sell, or otherwise dispose of this Agreement or any licensed right without prior written consent from malkmusl.
+
+    This restriction applies, to the extent legally permissible, to transfers arising from merger, reorganization, change of control, outsourcing, asset sale, insolvency transaction, or operation of law.
+
+    Mandatory rules governing the exhaustion of distribution rights, lawful resale, corporate succession, insolvency, or other non-excludable transfers remain unaffected.
+
+    malkmusl may transfer contractual rights or obligations only to the extent permitted by applicable law. A transfer must not unlawfully reduce mandatory consumer protections or materially prejudice the Licensee.
+
+31. **Export Controls and Sanctions**:
+
+    The Licensee must comply with export-control, import-control, sanctions, embargo, customs, and foreign-trade laws applicable to the Licensee, the Software, the destination, the end user, and the intended use.
+
+    The Licensee must not export, re-export, transfer, provide, or make the Software available where prohibited by applicable law.
+
+    The Licensee is responsible for obtaining licenses, authorizations, and approvals required for its own transfer or use.
+
+    This section does not require either party to violate applicable anti-boycott, blocking, fundamental-rights, or other mandatory laws.
+
+32. **High-Risk and Prohibited Uses**:
+
+    Unless expressly authorized in a separate written agreement specifically addressing the relevant risks, the Software is not designed, certified, or intended as the sole control or safety mechanism for:
+
+    - Nuclear facilities.
+    - Weapons systems.
+    - Aviation or spacecraft control.
+    - Emergency-response systems.
+    - Medical life-support or diagnostic systems.
+    - Autonomous vehicles or industrial safety systems.
+    - Critical infrastructure whose failure could reasonably result in death, personal injury, severe environmental harm, or major property damage.
+
+    This section does not prohibit ordinary administrative or non-safety-critical use in such sectors. The Licensee remains responsible for appropriate testing, redundancy, professional review, certification, and human oversight.
+
+33. **Force Majeure**:
+
+    Neither party is liable for a failure or delay caused by events beyond its reasonable control, including natural disasters, war, terrorism, civil unrest, labor disputes not limited to that party's own workforce, epidemics, pandemics, government measures, utility failures, widespread network failures, supply-chain interruptions, or comparable events.
+
+    Force majeure does not excuse payment obligations already due for properly provided performance and does not limit mandatory rights.
+
+    The affected party must take reasonable measures to reduce the impact and resume performance where possible.
+
+34. **Notices**:
+
+    Contractually relevant notices must be sent through an official communication channel designated by the relevant party, such as:
+
+    - An address stated in an order or invoice.
+    - An official account or customer portal.
+    - An email address expressly designated for legal or contractual notices.
+    - Another agreed durable medium.
+
+    A notice is effective when received, subject to applicable statutory rules.
+
+    Publication on a website or repository alone does not constitute individual notice where individual notice is legally or contractually required.
+
+35. **Consumer Rights and Withdrawal Information**:
+
+    Nothing in this Agreement excludes mandatory consumer-protection rights.
+
+    Where the Licensee is a consumer and concludes a distance or off-premises contract, statutory information and withdrawal rights may apply.
+
+    Any premature expiration of a withdrawal right for digital content not supplied on a tangible medium requires the statutory conditions to be met, including, where applicable:
+
+    - The consumer's express consent to begin performance before expiration of the withdrawal period.
+    - The consumer's acknowledgment that the withdrawal right may be lost by giving such consent.
+    - Provision of the legally required contractual confirmation.
+
+    This Agreement alone does not replace legally required checkout information, withdrawal instructions, model forms, durable-medium confirmations, price disclosures, or other consumer information.
+
+    Mandatory provisions concerning digital products, updates, conformity, remedies, burden of proof, and modifications under §§ 327 et seq. BGB remain unaffected.
+
+36. **No Waiver**:
+
+    A failure or delay by either party to exercise a right does not constitute a waiver of that right.
+
+    A waiver is effective only for the specific matter for which it is given and does not constitute a continuing waiver unless expressly stated.
+
+37. **Severability**:
+
+    If a provision of this Agreement is wholly or partly invalid, illegal, or unenforceable, the remaining provisions remain unaffected to the extent legally possible.
+
+    The invalid provision is replaced by the applicable statutory rule.
+
+    Where legally permissible and necessary, the parties may agree on a valid provision that most closely reflects the legitimate commercial purpose of the invalid provision. This clause does not authorize an impermissible reduction of the legal standard governing pre-formulated contractual terms.
+
+38. **Order of Precedence and Entire Agreement**:
+
+    This Agreement and any validly incorporated project-specific terms constitute the complete agreement concerning the licensed use of the Software and supersede prior statements relating to that subject.
+
+    In the event of conflict, the following order of precedence applies unless expressly agreed otherwise:
+
+    1. A separately signed individual agreement.
+    2. An applicable order document or commercial license certificate.
+    3. Expressly identified Additional Project-Specific Terms and Conditions.
+    4. These General Terms and Conditions.
+    5. General Documentation.
+
+    Individually negotiated contractual terms take precedence over pre-formulated terms to the extent required by applicable law.
+
+    Third-party license terms remain controlling solely for the Third-Party Components to which they apply.
+
+39. **Language**:
+
+    The authoritative language of this Agreement is English unless a project-specific agreement expressly designates another language as authoritative.
+
+    A translation may be provided for convenience. Where legally permissible, the English text controls in the event of a discrepancy.
+
+    This clause does not restrict statutory language, transparency, or consumer-information requirements.
+
+40. **Governing Law, Jurisdiction, and Commercial Duties (HGB & ZPO)**:
+
+    This Agreement is governed by the laws of the Federal Republic of Germany, excluding:
+
+    - The UN Convention on Contracts for the International Sale of Goods ("CISG").
+    - Conflict-of-law rules that would require application of another jurisdiction's law, to the extent such exclusion is legally permissible.
+
+    For consumers, this choice of law does not deprive the consumer of mandatory protections provided by the law of the country in which the consumer has their habitual residence where those protections apply under mandatory conflict-of-law rules.
+
+    If both parties are merchants (*Kaufleute*), legal entities under public law, or special funds under public law, the courts having jurisdiction at malkmusl's registered place of business or residence in Hessen, Germany, have exclusive jurisdiction to the extent permitted by § 38 ZPO.
+
+    A reference merely to "the courts located in Hessen" does not designate a specific local court. The legally competent court at malkmusl's relevant place of business or residence applies unless a more specific valid agreement is made.
+
+    malkmusl may additionally bring proceedings at another legally available venue where such reservation is validly agreed.
+
+    Mandatory consumer venues and other exclusive statutory jurisdictions remain unaffected.
+
+    Where § 377 HGB applies to a mutual commercial transaction, the commercial Licensee must inspect the delivered Software within the period required by the proper course of business and notify recognizable defects without undue delay. Hidden defects must be notified without undue delay after discovery.
+
+    § 377 HGB applies only where its statutory requirements are fulfilled. The Agreement does not create an inspection obligation under § 377 HGB where that provision would not otherwise apply.
+
+---
+
+### <p align="center">Additional Project-Specific Terms and Conditions</p>
+
+**Project Name:** [Project Name]
+
+**Covered Software or Release:** [Software / Version / Repository / Product]
+
+**License Scope:** [Internal Use / Number of Users / Number of Devices / Duration / Other Limits]
+
+**Permitted Exceptions:** [None / Description]
+
+**Additional Terms:** [None / Description]
+
+*Note: Project-specific terms apply only where completed and expressly included with the relevant Software release or separately accepted by the Licensee. A project-specific term must not silently modify the general license for unrelated projects.*
+
+---
+
+### <p align="center">Revision History</p>
+
+- **Revision 1**: Initial project-specific revision for [Project Name], July 15, 2026.
+
+---
+
+### <p align="center">Version History</p>
+
+- **Version 2.0**: Major Update
+  - Added comprehensive definitions for the Software, Licensee, Authorized Users, Internal Use, Commercial Exploitation, Updates, and Third-Party Components.
+  - Clarified contract formation and acceptance requirements.
+  - Clarified that the license is terminable according to contractual and statutory grounds rather than arbitrarily revocable.
+  - Defined permitted internal use and restrictions relating to employees, affiliates, contractors, devices, virtual machines, containers, and cloud environments.
+  - Added explicit restrictions concerning software-as-a-service, hosted access, white-label use, container distribution, embedded distribution, application stores, package repositories, and continuous-integration artifacts.
+  - Added artificial-intelligence, machine-learning, automated-analysis, and text-and-data-mining provisions while preserving mandatory statutory exceptions.
+  - Added benchmarking and responsible-security-disclosure provisions.
+  - Added rules for open-source software, Third-Party Components, Licensee-supplied plugins, data, content, and models.
+  - Added express reservations concerning trademarks and patents.
+  - Clarified Update, upgrade, maintenance, compatibility, and support entitlements.
+  - Added fee and payment provisions.
+  - Revised warranty provisions to distinguish free Software, paid B2B licenses, and mandatory consumer rights.
+  - Revised data-protection provisions and added a separate requirement for an Article 28 GDPR agreement where legally necessary.
+  - Replaced unrestricted system-access audit language with proportionate compliance-verification procedures.
+  - Added suspension, termination, deletion, archival-copy, survival, and notice provisions.
+  - Clarified future license updates and prevented retroactive or silent material changes.
+  - Added consumer withdrawal and digital-product safeguards.
+  - Clarified assignment, export controls, high-risk use, force majeure, language, order of precedence, governing law, jurisdiction, and § 377 HGB.
+  - Corrected the governing-law provision so that German federal law applies while Hessen remains relevant to the competent contractual venue.
+  - Clarified that criminal liability depends on the statutory requirements of the individual case.
+  - Preserved mandatory rights under §§ 69d and 69e UrhG and other applicable non-excludable laws.
+  - Refined and enhanced the Terms and Conditions section for improved clarity and stronger protection of the Software.
+  - Added provisions addressing confidentiality, security measures, audit rights, and export restrictions.
+  - Aligned warranty and liability provisions with German civil-law principles.
+  - Integrated provisions of the German Copyright Act relating to computer programs, including §§ 69a et seq., 69d, and 69e UrhG.
+  - Addressed protection under the German Trade Secrets Protection Act, potential criminal-law implications under § 202a et seq. StGB, and commercial inspection duties under § 377 HGB.
+  - Introduced a tiered versioning system.
+  - Added support for expressly marked project-specific changes.
+  - Distinguished general License Versions from project-specific Revisions.
+
+- **Version 1.3**:
+  - Added provisions for version patch updates.
+  - Enhanced explanations of the distinction between Versions and Revisions.
+  - Clarified terms to improve usability for early adopters.
