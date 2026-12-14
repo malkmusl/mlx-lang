@@ -1077,6 +1077,7 @@ var demangleTables: demangle.Tables = undefined
 var demangledText: [1024]u8 = undefined
 const SHT_SYMTAB: usize = 2
 const SHT_DYNSYM: usize = 11
+const SORT_LIMIT: usize = 8192
 
 // Looks `in_file` (an offset in the ELF file at `path`) up in its symbol
 // table, or its dynamic symbols; writes name+0xOFFSET when found. A memfd
@@ -1177,6 +1178,7 @@ fn indexImage(image: usize, size: usize) -> void {
         at += 24
     }
     if count == 0 { return }
+    cachedCount = count
     cachedIndexBytes = (count * 16 + 4095) & 18446744073709547520
     const memory = os.mapMemory(cachedIndexBytes)
     if memory == 0 { return }
@@ -1192,9 +1194,15 @@ fn indexImage(image: usize, size: usize) -> void {
         }
         at += 24
     }
-    sortPairs(list, count)
+    if count > SORT_LIMIT {
+        if !radixSortPairs(list, count) {
+            os.unmapMemory(memory, cachedIndexBytes)
+            return
+        }
+    } else {
+        sortPairs(list, count)
+    }
     cachedIndex = memory
-    cachedCount = count
 }
 
 // A defined function (STT_FUNC with a section: not an import).
@@ -1217,6 +1225,56 @@ fn sortPairs(list: [*]usize, count: usize) -> void {
         swapPairs(list, 0, end)
         siftPairs(list, 0, end)
     }
+}
+
+// Linear sorting for the very large static symbol table of a linked
+// browser: eight least-significant-byte passes, then the index still
+// supports the usual binary lookup for every reported frame.
+fn radixSortPairs(list: [*]usize, count: usize) -> bool {
+    const memory = os.mapMemory(cachedIndexBytes)
+    if memory == 0 { return false }
+    var scratch: [*]usize = undefined
+    unsafe { scratch = @ptrFromInt([*]usize, memory) }
+    var source = list
+    var target = scratch
+    var counts: [256]usize = undefined
+    var offsets: [256]usize = undefined
+    var pass: usize = 0
+    while pass < 8 {
+        var bucket: usize = 0
+        while bucket < 256 {
+            counts[bucket] = 0
+            bucket += 1
+        }
+        var entry: usize = 0
+        while entry < count {
+            const byte = (source[entry * 2] >> @intCast(u6, pass * 8)) & 255
+            counts[byte] += 1
+            entry += 1
+        }
+        var offset: usize = 0
+        bucket = 0
+        while bucket < 256 {
+            offsets[bucket] = offset
+            offset += counts[bucket]
+            bucket += 1
+        }
+        entry = 0
+        while entry < count {
+            const byte = (source[entry * 2] >> @intCast(u6, pass * 8)) & 255
+            const at = offsets[byte]
+            target[at * 2] = source[entry * 2]
+            target[at * 2 + 1] = source[entry * 2 + 1]
+            offsets[byte] = at + 1
+            entry += 1
+        }
+        const next = source
+        source = target
+        target = next
+        pass += 1
+    }
+    os.unmapMemory(memory, cachedIndexBytes)
+    return true
 }
 
 fn swapPairs(list: [*]usize, first: usize, second: usize) -> void {
@@ -1273,6 +1331,7 @@ fn nameInImage(image: usize, size: usize, in_file: usize, exact: bool, out: [*]u
         index += 1
     }
     if !placed || cachedCount == 0 { return false }
+    if cachedIndex == 0 { return nameLinear(image, address, exact, out, out_length) }
     // The last function starting at or before the address (binary
     // search), back past those that end before it.
     var list: [*]const usize = undefined
@@ -1315,6 +1374,49 @@ fn nameInImage(image: usize, size: usize, in_file: usize, exact: bool, out: [*]u
         }
     }
     lineInImage(image, size, address, start, read64(image, symbol + 16), out, out_length)
+    return true
+}
+
+// Fallback when a large symbol table's second radix-sort mapping could
+// not be made. Scan the ELF table directly instead.
+fn nameLinear(image: usize, address: usize, exact: bool, out: [*]u8, out_length: *usize) -> bool {
+    var start: usize = 0
+    var symbol: usize = 0
+    var found = false
+    var at = cachedSymbols
+    while at + 24 <= cachedSymbols + cachedSymbolsSize {
+        if isFunction(image, at) {
+            const candidate = read64(image, at + 8)
+            if candidate <= address && (!found || candidate >= start) {
+                const extent = read64(image, at + 16)
+                if extent == 0 || address < candidate + extent {
+                    start = candidate
+                    symbol = at
+                    found = true
+                }
+            }
+        }
+        at += 24
+    }
+    if !found { return false }
+    const name_offset = read32(image, symbol)
+    if name_offset >= cachedStringsSize { return false }
+    const name = bytesAt(image + cachedStrings + name_offset)
+    var length: usize = 0
+    while name_offset + length < cachedStringsSize && name[length] != 0 { length += 1 }
+    putBytes(out, out_length, name, length)
+    put(out, out_length, "+")
+    putHex(out, out_length, if exact { address - start } else { address + 1 - start })
+    if demangle.isMangled(name[0..length]) {
+        const text_bytes: [*]u8 = &demangledText
+        const written = demangle.demangleWith(name[0..length], text_bytes, 1024, &demangleTables)
+        if written > 0 {
+            put(out, out_length, " (")
+            putBytes(out, out_length, text_bytes, written)
+            put(out, out_length, ")")
+        }
+    }
+    lineInImage(image, cachedSize, address, start, read64(image, symbol + 16), out, out_length)
     return true
 }
 
