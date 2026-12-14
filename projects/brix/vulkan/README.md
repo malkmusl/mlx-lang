@@ -67,8 +67,9 @@ record (what it is, where it sits on PCI, its memory, the ROM's counts of
 its graphics block, the rings that take commands and why there are none);
 opening it to write gives a handle of the kind gpu, which is the
 process's context on the card. Memory for the card, its addresses,
-submits and fences are specified and refused for now (unsupported): the
-kernel starts none of the card's engines yet.
+submits and fences are served at a boot whose card came up to stage 7
+(compute ring 0 takes programs' work then) and refused at any other
+(unsupported).
 
 How a program reaches the driver: x86_64 writes no shared objects, so the
 driver is a module of the program (the study's decision 3). The program
@@ -96,9 +97,12 @@ card's record lists no compute ring; on the host card that lists one it
 opens a context on the card, which the device holds.
 
 On the user's machine `vkinfo` lists the RX 580 (its name, ids, memory,
-compute units) and says that no device can be made yet; the compositor
-says in its log that it found the device and composes on the processor,
-as before. Without the card (QEMU) both say there is no Vulkan device.
+compute units) and says whether a device can be made: at a boot that
+came up to stage 7 it is made when its self-test passed, at any other
+no engine takes commands. The compositor makes its choice between the
+card and the processor at its start and says it, in its log and in the
+kernel's (projects/brix/README.md). Without the card (QEMU) both say
+there is no Vulkan device.
 
 The proof: `tests/502_gpu_card_interface_runtime.mlx` (the interface's
 calls and statuses, and the record against the spec, on the host card),
@@ -182,11 +186,15 @@ frame's sets; a frame without such a barrier at its end does need it
 (tests/509). The preamble keeps it at every submit, as RADV does.
 
 On brixOS the kernel's record lists no compute ring until its calls 80 to
-85 are served, so vkCreateDevice is refused there as before: vkinfo says
-"not yet: no engine of the card takes commands" and the compositor
-composes on the processor. Where a device opens (its self-test passed),
-the compositor says so and still composes on the processor: the brixOS
-backend offers the Vulkan renderer no output yet.
+85 are served (a boot that came up to stage 7), so vkCreateDevice is
+refused at any other boot: vkinfo says "not yet: no engine of the card
+takes commands" and the compositor composes on the processor. Where a
+device opens (its self-test passed), the compositor starts its Vulkan
+renderer on it, composes the first frame on the card and holds it
+against the processor's, pixel for pixel: the same, and every frame is
+composed on the card and read back into the frame that goes to
+/devices/framebuffer; else the processor composes, as before
+(projects/desktop/compositor/card.brixos.mlx).
 
 The proof: `tests/508_vulkan_host_card_runtime.mlx` (the host card: the
 calls, streams built by hand word for word as the study's 4.2 and 4.3
