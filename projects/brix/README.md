@@ -1636,7 +1636,11 @@ hangs loses that program's context ("gpu: context 0 (process 41) lost:
 on the card: one line when a context's first work has run ("gpu: context
 0 (process 41): its first work ran on compute ring 0, in address space 1
 (fence 9)") and one when it ends ("gpu: context 0 (process 41) ended: 12
-submits, all of its work run"), for the first 16 contexts of a boot. A ring that does not move for 10 seconds
+submits, all of its work run"), for the first 16 contexts of a boot. A
+context's loss says how many submits it had made, and on the way down
+one line sums the boot up ("gpu: programs' work at this boot: 3 contexts
+made, 8125 submits taken, 0 lost before the way down"); the log of the
+boot before, which a machine keeps, shows both. A ring that does not move for 10 seconds
 is left down until the next boot, said in one line ("gpu: compute ring 0
 has not moved for 10 s ...: it stays down until the next boot; ..."):
 Linux's way back for it writes words whose reach on the display its
