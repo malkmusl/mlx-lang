@@ -244,6 +244,11 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         };
     }
+    if (engine.error_count > 0) {
+        engine.renderDebug();
+        std.debug.print("Compilation failed with {d} error(s).\n", .{engine.error_count});
+        return 1;
+    }
     if (verbose) {
         lir_builder.printLir();
     }
@@ -347,4 +352,5 @@ test {
     _ = @import("platform/linux/raw.zig");
     _ = @import("platform/linux/posix.zig");
     _ = @import("modules/root.zig");
+    _ = @import("modules/resolver.zig");
 }

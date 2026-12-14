@@ -1,8 +1,9 @@
 # Canonical self-hosted Mlx compiler
 
 This directory contains the canonical Mlx compiler written entirely in Mlx.
-`mlx0` compiles it into `mlx1`; a complete `mlx1` will then compile the same
-sources into `mlx2`. Do not add Zig dependencies here.
+The intended cold bootstrap is for `mlx0` to compile it into `mlx1`, which
+then compiles the same sources into `mlx2`. Currently `mlx0` cannot complete
+that build; see "Bootstrapping" below. Do not add Zig dependencies here.
 
 The executable entry point is intentionally small, while the compiler and its
 runtime foundation remain independent of libc and Zig dependencies:
@@ -134,11 +135,10 @@ written in the language those compilers already know:
   `@import("./diagnostics.mlx")`). `codemap.layers` states this for each
   module of the closure, and `mlx-codemap layers` checks it.
 - What mlx0 parses: declarations, `if`/`while`/`for`/`match`/`defer`
-  statements, and `unsafe { ... }` only as a *statement* (a block), never
-  as an expression: write `var p: [*]u8 = undefined` and then
-  `unsafe { p = @ptrFromInt([*]u8, address) }`, not `const p: [*]u8 =
-  unsafe { @ptrFromInt([*]u8, address) }`. No import cycles: mlx0 does not
-  analyze a module graph with a cycle (`std.crash` gives `std.leaks` its
+  statements, and `unsafe { ... }` blocks as statements or expressions.
+  It accepts integer and type constants in aggregate namespaces but reports
+  an error for constants requiring storage and aggregate variables. No import cycles:
+  mlx0 does not analyze a module graph with a cycle (`std.crash` gives `std.leaks` its
   `describeReturn` with `leaks.describeWith` instead of being imported
   back).
 

@@ -3,6 +3,7 @@ const Node = @import("../../syntax/ast.zig").Node;
 const Type = @import("../../semantic/type.zig").Type;
 const Inst = @import("../lir.zig").Inst;
 const lvalue = @import("lvalue.zig");
+const slices = @import("slices.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
@@ -21,12 +22,7 @@ pub fn lowerUnarySuffix(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const pointer = try builder.lowerNode(node.data.lhs) orelse return null;
     const result_type = builder.sema.node_types.get(node_index) orelse return null;
     if (isAggregate(builder, result_type)) return pointer;
-    const result = try builder.emitInst(.{
-        .opcode = .load,
-        .type_id = result_type,
-        .data = .{ .load = .{ .ptr = pointer } },
-    });
-    return result;
+    return try slices.loadValue(builder, pointer, result_type);
 }
 
 fn isAggregate(builder: anytype, type_id: Type.Id) bool {
@@ -72,12 +68,7 @@ fn lowerIndex(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const child_type = builder.sema.node_types.get(node_index) orelse return null;
     const address = try lvalue.lowerAddress(builder, node_index) orelse return null;
     if (isAggregate(builder, child_type)) return address;
-    const result = try builder.emitInst(.{
-        .opcode = .load,
-        .type_id = child_type,
-        .data = .{ .load = .{ .ptr = address } },
-    });
-    return result;
+    return try slices.loadValue(builder, address, child_type);
 }
 
 fn lowerSlice(builder: anytype, node_index: Node.Index) !?Inst.Index {

@@ -1,6 +1,7 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Scope = @import("../scope.zig").Scope;
 const Type = @import("../type.zig").Type;
+const lvalue = @import("lvalue.zig");
 
 pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !?Type.Id {
     const node = sema.ast_tree.nodes.get(node_index);
@@ -53,12 +54,16 @@ fn analyzeAddressOf(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.
     const operand_node = sema.ast_tree.nodes.get(node.data.lhs);
     const operand_type = try sema.analyzeNode(node.data.lhs, scope);
     var is_const = false;
-    if (operand_node.tag != .identifier) {
+    if (!lvalue.isAddressable(sema, node.data.lhs)) {
         try sema.reportError(7001, .sema, sema.ast_tree.tokens[node.main_token].start, "Address-of requires addressable storage");
-    } else {
+    } else if (operand_node.tag == .identifier) {
         const token = sema.ast_tree.tokens[operand_node.main_token];
         const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
         if (scope.get(source[token.start..token.end])) |symbol| is_const = symbol.is_const;
+    } else {
+        // A field or element is as writable as the place it is in: a
+        // variable, or what a mutable pointer points to.
+        is_const = lvalue.isConstStorage(sema, node.data.lhs, scope);
     }
     const result_type = try sema.type_pool.internPtr(operand_type, is_const);
     try sema.node_types.put(node_index, result_type);

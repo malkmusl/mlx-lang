@@ -517,3 +517,68 @@ test "parser: canonical function and multi-return syntax" {
     try std.testing.expect(std.mem.indexOfScalar(Node.Tag, tags, .tuple_literal) != null);
     try std.testing.expect(std.mem.indexOfScalar(Node.Tag, tags, .return_stmt) != null);
 }
+
+test "parser: aggregate declarations and unsafe expression" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\const S = struct {
+        \\    pub const C = 1
+        \\    var v = 2
+        \\    pub field: u8
+        \\    fn method() -> u8 { return unsafe { C } }
+        \\}
+    ;
+    var sm = SourceManager.init(allocator);
+    defer sm.deinit();
+    _ = try sm.addFile("<test>", source);
+    var diags = DiagnosticEngine.init(allocator, &sm);
+    defer diags.deinit();
+    var lexer = @import("lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(Token).empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = Parser.init(allocator, tokens.items, &diags, 0);
+    var tree = try parser.parse();
+    defer tree.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u32, 0), diags.error_count);
+    const tags = tree.nodes.items(.tag);
+    const struct_index = std.mem.indexOfScalar(Node.Tag, tags, .struct_decl).?;
+    const aggregate = tree.nodes.get(struct_index);
+    const members = tree.extra_data[aggregate.data.lhs + 1 .. aggregate.data.rhs];
+    try std.testing.expectEqual(@as(usize, 4), members.len);
+    try std.testing.expectEqual(Node.Tag.const_decl, tags[members[0]]);
+    try std.testing.expect(tree.nodes.items(.decl_flags)[members[0]].public);
+    try std.testing.expectEqual(Node.Tag.var_decl, tags[members[1]]);
+    try std.testing.expect(!tree.nodes.items(.decl_flags)[members[1]].public);
+    try std.testing.expectEqual(Node.Tag.field_decl, tags[members[2]]);
+    try std.testing.expect(tree.nodes.items(.decl_flags)[members[2]].public);
+    try std.testing.expectEqual(Node.Tag.fn_decl, tags[members[3]]);
+    try std.testing.expect(std.mem.indexOfScalar(Node.Tag, tags, .unsafe_block) != null);
+}
+
+test "parser: malformed aggregate declaration reports an error" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 = "const S = struct { pub const = 1 }";
+    var sm = SourceManager.init(allocator);
+    defer sm.deinit();
+    _ = try sm.addFile("<test>", source);
+    var diags = DiagnosticEngine.init(allocator, &sm);
+    defer diags.deinit();
+    var lexer = @import("lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(Token).empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = Parser.init(allocator, tokens.items, &diags, 0);
+    var tree = try parser.parse();
+    defer tree.deinit(allocator);
+    try std.testing.expect(diags.error_count > 0);
+}

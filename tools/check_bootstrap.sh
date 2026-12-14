@@ -18,8 +18,7 @@
 #   3. mlx0 (zig-out/bin/mlx0, when there is one) parses that closure and
 #      analyzes its module graph (no syntax it lacks, no import cycle), and
 #      builds it; the build itself is reported, and required only with
-#      MLX0_STRICT=1 (mlx0 lacks language changes made since, such as a
-#      slice's `.length`, so it stops in its third step);
+#      MLX0_STRICT=1 (mlx0 still lacks some language features);
 #   4. mlx-codemap layers finds no import against codemap.layers (which
 #      says the same as 2 for each module of the closure).
 #
@@ -117,6 +116,22 @@ fi
 
 # 3. mlx0.
 if [[ -x "$mlx0" ]]; then
+    for source in tests/234_slice_var_reassign_bootstrap_bug.mlx \
+        tests/support/bootstrap_slice_runtime.mlx \
+        tests/support/bootstrap_constants_runtime.mlx \
+        tests/support/bootstrap_pointer_runtime.mlx; do
+        status=0
+        if "$mlx0" "$source" --quiet -o "$work/mlx0-smoke" > "$work/mlx0-smoke.log" 2>&1; then
+            "$work/mlx0-smoke" > /dev/null 2>&1 || status=$?
+        else
+            status=-1
+        fi
+        if [[ $status == 13 ]]; then
+            pass "$mlx0 compiles and runs $source"
+        else
+            fail "$mlx0 does not compile $source to a program exiting 13 (status $status)" "$work/mlx0-smoke.log"
+        fi
+    done
     if "$mlx0" compiler/selfhost/main.mlx -o "$work/mlx1" > "$work/mlx0.log" 2>&1; then
         pass "$mlx0 builds compiler/selfhost/main.mlx"
     else

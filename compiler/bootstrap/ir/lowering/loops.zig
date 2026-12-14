@@ -2,6 +2,7 @@ const std = @import("std");
 const Node = @import("../../syntax/ast.zig").Node;
 const Type = @import("../../semantic/type.zig").Type;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -22,11 +23,7 @@ fn lowerWhile(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
 
     const result_type = builder.sema.node_types.get(node_idx) orelse 0;
     const result_addr = if (builder.hasRuntimeValuePublic(result_type))
-        try builder.emitInst(.{
-            .opcode = .addr,
-            .type_id = result_type,
-            .data = .{ .addr = 0xd000_0000 | node_idx },
-        })
+        try slices.local(builder, 0xd000_0000 | node_idx, result_type)
     else
         null;
 
@@ -60,7 +57,7 @@ fn lowerWhile(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
 
     builder.current_block = end_block;
     if (result_addr) |address| {
-        return try builder.emitInst(.{ .opcode = .load, .type_id = result_type, .data = .{ .load = .{ .ptr = address } } });
+        return try slices.loadValue(builder, address, result_type);
     }
     return null;
 }
@@ -72,11 +69,7 @@ fn lowerBreak(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
     if (node.data.rhs != std.math.maxInt(u32)) {
         const value = try builder.lowerNode(node.data.rhs) orelse return null;
         if (targets.result_addr) |address| {
-            _ = try builder.emitInst(.{
-                .opcode = .store,
-                .type_id = targets.result_type,
-                .data = .{ .store = .{ .ptr = address, .val = value } },
-            });
+            try slices.storeValue(builder, address, value, targets.result_type, node.data.rhs);
         }
     }
     try builder.emitCleanups(targets.cleanup_depth, false);
@@ -225,8 +218,10 @@ fn lowerIterableFor(
     const index_type = try builder.sema.type_pool.internSizeInt(false);
     const length = switch (iterable_type.data) {
         .array => |array| try builder.emitInst(.{ .opcode = .const_i, .type_id = index_type, .data = .{ .const_i = array.len } }),
-        .pointer => builder.slice_lengths.get(base) orelse
-            try builder.emitInst(.{ .opcode = .const_i, .type_id = index_type, .data = .{ .const_i = 0 } }),
+        .pointer => builder.slice_lengths.get(base) orelse blk: {
+            try builder.refuse(iterable_node, "Stage 0 cannot lower this slice value: its length is not known here");
+            break :blk try builder.emitInst(.{ .opcode = .const_i, .type_id = index_type, .data = .{ .const_i = 0 } });
+        },
         else => unreachable,
     };
     const stride: i32 = switch (iterable_type.data) {
@@ -245,7 +240,7 @@ fn lowerIterableFor(
         try builder.sema.type_pool.internPtr(child_type, false)
     else
         child_type;
-    const item_addr = try builder.emitInst(.{ .opcode = .addr, .type_id = item_type, .data = .{ .addr = item_token } });
+    const item_addr = try slices.local(builder, item_token, item_type);
 
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const item_source_token = builder.sema.ast_tree.tokens[item_token];
@@ -297,8 +292,8 @@ fn lowerIterableFor(
     const captured_value = if ((capture_flags & 1) != 0)
         element_address
     else
-        try builder.emitInst(.{ .opcode = .load, .type_id = child_type, .data = .{ .load = .{ .ptr = element_address } } });
-    _ = try builder.emitInst(.{ .opcode = .store, .type_id = item_type, .data = .{ .store = .{ .ptr = item_addr, .val = captured_value } } });
+        try slices.loadValue(builder, element_address, child_type);
+    try slices.storeValue(builder, item_addr, captured_value, item_type, iterable_node);
 
     try builder.loop_stack.append(builder.allocator, .{
         .label_token = label_token,

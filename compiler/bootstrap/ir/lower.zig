@@ -20,6 +20,7 @@ const call_lowering = @import("lowering/calls.zig");
 const return_lowering = @import("lowering/returns.zig");
 const binding_lowering = @import("lowering/bindings.zig");
 const builtin_lowering = @import("lowering/builtins.zig");
+const slices = @import("lowering/slices.zig");
 
 const LoopTargets = struct {
     label_token: u32,
@@ -50,7 +51,6 @@ pub const LirBuilder = struct {
     current_block: ?u32,
     var_addresses: std.StringHashMap(u32),
     drop_flags: std.StringHashMap(Inst.Index),
-    var_slice_lengths: std.StringHashMap(Inst.Index),
     slice_lengths: std.AutoHashMap(Inst.Index, Inst.Index),
     synthetic_local_counter: u32,
     param_counter: u32 = 0,
@@ -69,7 +69,6 @@ pub const LirBuilder = struct {
             .current_block = null,
             .var_addresses = std.StringHashMap(u32).init(allocator),
             .drop_flags = std.StringHashMap(Inst.Index).init(allocator),
-            .var_slice_lengths = std.StringHashMap(Inst.Index).init(allocator),
             .slice_lengths = std.AutoHashMap(Inst.Index, Inst.Index).init(allocator),
             .synthetic_local_counter = std.math.maxInt(u32),
             .current_return_type = null,
@@ -83,7 +82,6 @@ pub const LirBuilder = struct {
     pub fn deinit(self: *LirBuilder) void {
         self.var_addresses.deinit();
         self.drop_flags.deinit();
-        self.var_slice_lengths.deinit();
         self.slice_lengths.deinit();
         self.loop_stack.deinit(self.allocator);
         self.cleanup_stack.deinit(self.allocator);
@@ -182,6 +180,13 @@ pub const LirBuilder = struct {
         _ = try self.lowerNode(self.sema.generic_instances.items[instance_id].declaration);
     }
 
+    /// What the lowering cannot translate is an error at the place it stands,
+    /// never an omission in the program.
+    pub fn refuse(self: *LirBuilder, node_index: Node.Index, message: []const u8) std.mem.Allocator.Error!void {
+        const node = self.sema.ast_tree.nodes.get(node_index);
+        self.sema.reportError(9001, .lowering, self.sema.ast_tree.tokens[node.main_token].start, message) catch return error.OutOfMemory;
+    }
+
     pub fn emitInst(self: *LirBuilder, inst: Inst) !Inst.Index {
         const idx = @as(Inst.Index, @intCast(self.lir.insts.items.len));
         try self.lir.insts.append(self.allocator, inst);
@@ -242,10 +247,11 @@ pub const LirBuilder = struct {
                 });
                 return result;
             },
-            .null_literal, .undefined_literal => {
+            .null_literal => {
                 const type_id = self.sema.node_types.get(node_idx) orelse return null;
                 return try self.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
             },
+            .undefined_literal => return self.lowerUndefined(node_idx, self.sema.node_types.get(node_idx) orelse return null),
             .enum_literal => {
                 const type_id = self.sema.node_types.get(node_idx) orelse return null;
                 const value = self.sema.const_values.get(node_idx) orelse 0;
@@ -315,12 +321,9 @@ pub const LirBuilder = struct {
                         .type_id = pointer_type,
                         .data = .{ .gep = .{ .base = base_address, .index = element_index, .stride = @intCast(element_size) } },
                     });
-                    const value = try self.lowerNode(self.sema.ast_tree.extra_data[extra_start + 3 + index]) orelse return null;
-                    _ = try self.emitInst(.{
-                        .opcode = .store,
-                        .type_id = array_type.child_type,
-                        .data = .{ .store = .{ .ptr = address, .val = value } },
-                    });
+                    const element_node = self.sema.ast_tree.extra_data[extra_start + 3 + index];
+                    const value = try self.lowerNode(element_node) orelse return null;
+                    try slices.storeValue(self, address, value, array_type.child_type, element_node);
                 }
                 const length_type = try self.sema.type_pool.internSizeInt(false);
                 const length = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = count } });
@@ -374,12 +377,69 @@ pub const LirBuilder = struct {
                         .data = .{ .const_i = value },
                     });
                 }
+                if (self.sema.node_types.get(node.data.lhs)) |base_type| {
+                    if (slices.isSlice(self, base_type) and self.sema.type_pool.aggregateField(base_type, self.tokenText(node.main_token)) == null) {
+                        const base = try self.lowerNode(node.data.lhs) orelse return null;
+                        if (std.mem.eql(u8, self.tokenText(node.main_token), "pointer")) return base;
+                        return self.slice_lengths.get(base) orelse {
+                            try self.refuse(node_idx, "Stage 0 cannot lower this slice value: its length is not known here");
+                            return null;
+                        };
+                    }
+                }
                 return aggregate_lowering.lowerField(self, node_idx);
             },
             .call => return call_lowering.lower(self, node_idx),
             .return_stmt => return return_lowering.lower(self, node_idx),
             else => return null, // Unimplemented for now
         }
+    }
+
+    /// Lowers `node_idx` as a value of `expected_type`. `undefined` has no type
+    /// of its own; it takes the type of the place it initializes.
+    pub fn lowerTyped(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
+        if (self.sema.ast_tree.nodes.get(node_idx).tag == .undefined_literal) return self.lowerUndefined(node_idx, expected_type);
+        return self.lowerNode(node_idx);
+    }
+
+    /// An undefined value of `type_id`. An aggregate value is the address of
+    /// its storage, so an undefined one has storage with nothing written; a
+    /// slice has both words (length 0); a scalar is 0.
+    fn lowerUndefined(self: *LirBuilder, node_idx: Node.Index, type_id: Type.Id) std.mem.Allocator.Error!?Inst.Index {
+        switch (self.sema.type_pool.get(type_id).data) {
+            .array, .@"struct", .@"union", .tuple => {
+                const size = self.sema.type_pool.sizeOf(type_id) catch {
+                    try self.refuse(node_idx, "Stage 0 cannot lower an undefined value of a type without a layout");
+                    return null;
+                };
+                return try self.emitInst(.{
+                    .opcode = .alloca,
+                    .type_id = type_id,
+                    .data = .{ .alloca = .{
+                        .id = self.nextSyntheticLocal(),
+                        .size = std.math.cast(u32, @max(size, 1)) orelse {
+                            try self.refuse(node_idx, "Stage 0 cannot lower an undefined value this large");
+                            return null;
+                        },
+                        .alignment = @intCast(self.sema.type_pool.alignOf(type_id) catch 8),
+                    } },
+                });
+            },
+            else => {},
+        }
+        const result = try self.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+        if (slices.isSlice(self, type_id)) {
+            const length_type = try self.sema.type_pool.internSizeInt(false);
+            const length = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = 0 } });
+            try self.slice_lengths.put(result, length);
+        }
+        return result;
+    }
+
+    pub fn tokenText(self: *const LirBuilder, token_index: u32) []const u8 {
+        const token = self.sema.ast_tree.tokens[token_index];
+        const source = self.sema.diags.source_manager.getFile(self.sema.source_id).?.content;
+        return source[token.start..token.end];
     }
 
     pub fn newBlock(self: *LirBuilder) !u32 {
@@ -584,3 +644,157 @@ pub const LirBuilder = struct {
         std.debug.print("================\n", .{});
     }
 };
+
+test "lowering: a slice in storage is two words, written and read together" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source: [:0]const u8 =
+        \\fn length(flag: bool) -> usize {
+        \\    var text: []const u8 = ""
+        \\    if flag { text = "hello" }
+        \\    return text.length
+        \\}
+    ;
+
+    var sm = @import("../source/source_manager.zig").SourceManager.init(allocator);
+    _ = try sm.addFile("<test>", source);
+    var diags = @import("../source/diagnostics.zig").DiagnosticEngine.init(allocator, &sm);
+    var lexer = @import("../syntax/lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(@import("../syntax/token.zig").Token).empty;
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = @import("../syntax/parser.zig").Parser.init(allocator, tokens.items, &diags, 0);
+    const tree = try parser.parse();
+    var type_pool = TypePool.init(allocator);
+    var root_scope = @import("../semantic/scope.zig").Scope.init(allocator, null);
+    var sema = Sema.init(allocator, tree, 0, &diags, &type_pool, &root_scope);
+    try sema.analyze();
+    var builder = LirBuilder.init(allocator, &sema, false, true);
+    try builder.generate();
+    try std.testing.expectEqual(@as(u32, 0), diags.error_count);
+
+    // One 16-byte block for `text`; each of the two writes stores the pointer
+    // and the length; the read loads both.
+    const length_type = try type_pool.internSizeInt(false);
+    var blocks: u32 = 0;
+    var slice_stores: u32 = 0;
+    var length_stores: u32 = 0;
+    var slice_loads: u32 = 0;
+    var length_loads: u32 = 0;
+    for (builder.lir.insts.items) |inst| {
+        const is_slice = slices.isSlice(&builder, inst.type_id);
+        switch (inst.opcode) {
+            .alloca => {
+                if (is_slice and inst.data.alloca.size == slices.storage_size) blocks += 1;
+            },
+            .store => {
+                if (is_slice) slice_stores += 1;
+                if (inst.type_id == length_type and builder.lir.insts.items[inst.data.store.ptr].opcode == .gep) length_stores += 1;
+            },
+            .load => {
+                if (is_slice) slice_loads += 1;
+                if (inst.type_id == length_type and builder.lir.insts.items[inst.data.load.ptr].opcode == .gep) length_loads += 1;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), blocks);
+    try std.testing.expectEqual(@as(u32, 2), slice_stores);
+    try std.testing.expectEqual(@as(u32, 2), length_stores);
+    try std.testing.expectEqual(@as(u32, 1), slice_loads);
+    try std.testing.expectEqual(@as(u32, 1), length_loads);
+}
+
+test "lowering: an undefined aggregate has storage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source: [:0]const u8 =
+        \\const Tables = struct { count: usize, values: [4]u8, }
+        \\fn count() -> usize {
+        \\    var tables: Tables = undefined
+        \\    tables.count = 3
+        \\    return tables.count
+        \\}
+    ;
+
+    var sm = @import("../source/source_manager.zig").SourceManager.init(allocator);
+    _ = try sm.addFile("<test>", source);
+    var diags = @import("../source/diagnostics.zig").DiagnosticEngine.init(allocator, &sm);
+    var lexer = @import("../syntax/lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(@import("../syntax/token.zig").Token).empty;
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = @import("../syntax/parser.zig").Parser.init(allocator, tokens.items, &diags, 0);
+    const tree = try parser.parse();
+    var type_pool = TypePool.init(allocator);
+    var root_scope = @import("../semantic/scope.zig").Scope.init(allocator, null);
+    var sema = Sema.init(allocator, tree, 0, &diags, &type_pool, &root_scope);
+    try sema.analyze();
+    var builder = LirBuilder.init(allocator, &sema, false, true);
+    try builder.generate();
+    try std.testing.expectEqual(@as(u32, 0), diags.error_count);
+
+    // The variable holds the address of a block of the struct's size, not 0.
+    var blocks: u32 = 0;
+    for (builder.lir.insts.items) |inst| {
+        if (inst.opcode == .alloca and inst.data.alloca.size == 16 and inst.data.alloca.alignment == 8) blocks += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), blocks);
+}
+
+test "lowering: a variable owns its aggregate; assigning copies the bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source: [:0]const u8 =
+        \\const Point = struct { x: usize, y: usize, }
+        \\fn move(start: Point) -> usize {
+        \\    var first = Point.{ .x = 1, .y = 2 }
+        \\    var second = first
+        \\    var third = start
+        \\    third = second
+        \\    second.x = 10
+        \\    return first.x + third.x
+        \\}
+    ;
+
+    var sm = @import("../source/source_manager.zig").SourceManager.init(allocator);
+    _ = try sm.addFile("<test>", source);
+    var diags = @import("../source/diagnostics.zig").DiagnosticEngine.init(allocator, &sm);
+    var lexer = @import("../syntax/lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(@import("../syntax/token.zig").Token).empty;
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = @import("../syntax/parser.zig").Parser.init(allocator, tokens.items, &diags, 0);
+    const tree = try parser.parse();
+    var type_pool = TypePool.init(allocator);
+    var root_scope = @import("../semantic/scope.zig").Scope.init(allocator, null);
+    var sema = Sema.init(allocator, tree, 0, &diags, &type_pool, &root_scope);
+    try sema.analyze();
+    var builder = LirBuilder.init(allocator, &sema, false, true);
+    try builder.generate();
+    try std.testing.expectEqual(@as(u32, 0), diags.error_count);
+
+    // `second` and `third` are copies of the places they are initialized
+    // from (the literal is `first`'s own storage); `third = second` copies
+    // 16 bytes into `third`'s storage.
+    var copies: u32 = 0;
+    var byte_copies: u32 = 0;
+    for (builder.lir.insts.items) |inst| {
+        if (inst.opcode == .aggregate_copy) copies += 1;
+        if (inst.opcode == .memory_copy and inst.data.memory_copy.size == 16) byte_copies += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 2), copies);
+    try std.testing.expectEqual(@as(u32, 1), byte_copies);
+}

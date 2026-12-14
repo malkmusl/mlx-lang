@@ -61,6 +61,12 @@ pub const Sema = struct {
         module_id: ModuleId,
         analysis_address: usize,
     };
+    pub const AggregateConstant = struct {
+        owner_type: Type.Id,
+        name: []const u8,
+        declaration: Node.Index,
+        analysis_address: usize,
+    };
 
     allocator: std.mem.Allocator,
     ast_tree: ast.Ast,
@@ -86,6 +92,8 @@ pub const Sema = struct {
     generic_instances: std.ArrayList(generic_model.Instance),
     generic_calls: std.AutoHashMap(Node.Index, generic_model.Call),
     aggregate_methods: std.ArrayList(AggregateMethod),
+    aggregate_constants: std.ArrayList(AggregateConstant),
+    root_bindings: std.AutoHashMap(Node.Index, bool),
     module_id: ?ModuleId = null,
     import_ids: ?*const std.AutoHashMap(Node.Index, ModuleId) = null,
     module_registry: ?*const module_namespace.Registry = null,
@@ -122,6 +130,8 @@ pub const Sema = struct {
             .generic_instances = std.ArrayList(generic_model.Instance).empty,
             .generic_calls = std.AutoHashMap(Node.Index, generic_model.Call).init(allocator),
             .aggregate_methods = std.ArrayList(AggregateMethod).empty,
+            .aggregate_constants = std.ArrayList(AggregateConstant).empty,
+            .root_bindings = std.AutoHashMap(Node.Index, bool).init(allocator),
             .unsafe_depth = 0,
             .eval_branch_quota = 1_000_000,
             .current_return_type = null,
@@ -144,6 +154,8 @@ pub const Sema = struct {
         self.generic_calls.deinit();
         for (self.aggregate_methods.items) |method| self.allocator.free(method.qualified_name);
         self.aggregate_methods.deinit(self.allocator);
+        self.aggregate_constants.deinit(self.allocator);
+        self.root_bindings.deinit();
         self.loop_stack.deinit(self.allocator);
     }
 
@@ -195,6 +207,20 @@ pub const Sema = struct {
         return null;
     }
 
+    pub fn registerAggregateConstant(self: *Sema, constant: AggregateConstant) !void {
+        for (self.aggregate_constants.items) |existing| {
+            if (existing.owner_type == constant.owner_type and std.mem.eql(u8, existing.name, constant.name)) return;
+        }
+        try self.aggregate_constants.append(self.allocator, constant);
+    }
+
+    pub fn aggregateConstant(self: *Sema, owner_type: Type.Id, name: []const u8) ?AggregateConstant {
+        for (self.aggregate_constants.items) |constant| {
+            if (constant.owner_type == owner_type and std.mem.eql(u8, constant.name, name)) return constant;
+        }
+        return null;
+    }
+
     pub fn methodForDeclaration(self: *Sema, declaration: Node.Index) ?AggregateMethod {
         for (self.aggregate_methods.items) |method| {
             // AST node indices are local to a module. Imported methods can
@@ -229,8 +255,44 @@ pub const Sema = struct {
         while (i < extra_end) : (i += 1) {
             const child_idx = self.ast_tree.extra_data[i];
             if (trace_enabled) std.debug.print("   SEMA: Analyzing root child node {d}\n", .{child_idx});
+            const tag = self.ast_tree.nodes.get(child_idx).tag;
+            if (tag == .const_decl or tag == .var_decl) {
+                if (self.root_bindings.contains(child_idx)) continue;
+                try self.root_bindings.put(child_idx, false);
+                _ = try self.analyzeNode(child_idx, self.root_scope);
+                try self.root_bindings.put(child_idx, true);
+                continue;
+            }
             _ = try self.analyzeNode(child_idx, self.root_scope);
         }
+    }
+
+    pub fn declareRootBinding(self: *Sema, name: []const u8) std.mem.Allocator.Error!?Scope.Symbol {
+        const root = self.ast_tree.nodes.get(self.ast_tree.nodes.len - 1);
+        if (root.tag != .root) return null;
+        const source = self.diags.source_manager.getFile(self.source_id).?.content;
+        var index = root.data.lhs;
+        while (index < root.data.rhs) : (index += 1) {
+            const declaration_index = self.ast_tree.extra_data[index];
+            const declaration = self.ast_tree.nodes.get(declaration_index);
+            if (declaration.tag != .const_decl and declaration.tag != .var_decl) continue;
+            const token = self.ast_tree.tokens[declaration.data.lhs];
+            if (!std.mem.eql(u8, source[token.start..token.end], name)) continue;
+            if (self.root_bindings.contains(declaration_index)) return null;
+            try self.root_bindings.put(declaration_index, false);
+            const previous_unsafe_depth = self.unsafe_depth;
+            const previous_return_type = self.current_return_type;
+            self.unsafe_depth = 0;
+            self.current_return_type = null;
+            defer {
+                self.unsafe_depth = previous_unsafe_depth;
+                self.current_return_type = previous_return_type;
+            }
+            _ = try self.analyzeNode(declaration_index, self.root_scope);
+            try self.root_bindings.put(declaration_index, true);
+            return self.root_scope.get(name);
+        }
+        return null;
     }
 
     pub fn analyzeNode(self: *Sema, node_idx: Node.Index, scope: *Scope) std.mem.Allocator.Error!Type.Id {
@@ -417,7 +479,7 @@ pub const Sema = struct {
             .identifier => {
                 const token = self.ast_tree.tokens[node.main_token];
                 const src = self.diags.source_manager.getFile(self.source_id).?.content;
-                if (scope.get(src[token.start..token.end])) |symbol| {
+                if (scope.get(src[token.start..token.end]) orelse try self.declareRootBinding(src[token.start..token.end])) |symbol| {
                     if (self.type_values.get(symbol.decl_node)) |type_value| return type_value;
                 }
                 return try self.resolveTypeExpr(node_idx);
@@ -501,4 +563,157 @@ pub const Sema = struct {
 
 fn isPrimitive(ty: Type, primitive: Type.Primitive) bool {
     return ty.data == .primitive and ty.data.primitive == primitive;
+}
+
+fn testErrorCount(source: [:0]const u8) !u32 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var sm = @import("../source/source_manager.zig").SourceManager.init(allocator);
+    _ = try sm.addFile("<test>", source);
+    var diags = DiagnosticEngine.init(allocator, &sm);
+    var lexer = @import("../syntax/lexer.zig").Lexer.init(source);
+    var tokens = std.ArrayList(Token).empty;
+    while (true) {
+        const token = lexer.next();
+        try tokens.append(allocator, token);
+        if (token.tag == .eof) break;
+    }
+    var parser = @import("../syntax/parser.zig").Parser.init(allocator, tokens.items, &diags, 0);
+    const tree = try parser.parse();
+    var pool = TypePool.init(allocator);
+    var root_scope = Scope.init(allocator, null);
+    var sema = Sema.init(allocator, tree, 0, &diags, &pool, &root_scope);
+    try sema.analyze();
+    return diags.error_count;
+}
+
+test "sema: addresses of fields and arrays preserve mutability" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\const Events = struct { count: usize, records: [8]u8, }
+        \\fn first(events: *Events, shared: *const Events) -> usize {
+        \\    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
+        \\    const bytes: [*]u8 = &record
+        \\    const records: [*]u8 = &events.*.records
+        \\    const count: *usize = &events.*.count
+        \\    const element: *u8 = &record[1]
+        \\    const target: *Events = &events.*
+        \\    const seen: [*]const u8 = &shared.*.records
+        \\    if bytes == records || element == bytes || target == events || seen == records { return 1 }
+        \\    return count.*
+        \\}
+    ));
+    try std.testing.expect(try testErrorCount(
+        \\const Events = struct { count: usize, }
+        \\fn count(shared: *const Events) -> *usize { return &shared.*.count }
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\fn one() -> usize { return 1 }
+        \\fn address() -> *usize { return &one() }
+    ) != 0);
+}
+
+test "sema: aggregate constants belong to their namespace" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\const Status = struct {
+        \\    pub const OK: isize = 0
+        \\    pub const LIMIT: usize = 8
+        \\    pub const DOUBLE: usize = LIMIT * 2
+        \\    code: isize
+        \\    fn limit() -> usize { return LIMIT + Self.DOUBLE }
+        \\}
+        \\fn total() -> usize {
+        \\    const status = Status.{ .code = Status.OK }
+        \\    if status.code != 0 { return 0 }
+        \\    return Status.LIMIT + Status.limit()
+        \\}
+    ));
+    try std.testing.expect(try testErrorCount(
+        \\const Status = struct { pub const LIMIT: usize = 8 }
+        \\fn total() -> usize { return LIMIT }
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\const Status = struct { pub const LIMIT: usize = 8 }
+        \\fn total() -> usize { return Status.OTHER }
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\const Status = struct { pub const value: usize = 8, value: usize }
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\const Names = struct { pub const first: []const u8 = "one" }
+    ) != 0);
+}
+
+test "sema: module bindings can be used before their declarations" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\fn total(tables: *Tables) -> usize {
+        \\    var local: Tables = undefined
+        \\    local.count = LIMIT
+        \\    return tables.*.count + local.count + DOUBLE
+        \\}
+        \\const DOUBLE: usize = LIMIT * 2
+        \\const Tables = struct { count: usize, first: Entry }
+        \\const Entry = struct { value: [LIMIT]u8 }
+        \\const LIMIT: usize = 4
+    ));
+    try std.testing.expect(try testErrorCount(
+        \\const FIRST: usize = SECOND + 1
+        \\const SECOND: usize = FIRST + 1
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\fn early() -> usize {
+        \\    const first = second
+        \\    const second: usize = 1
+        \\    return first
+        \\}
+    ) != 0);
+}
+
+test "sema: discards and array lengths" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\const WORDS: usize = 4
+        \\fn count() -> usize { return WORDS }
+        \\fn run() -> void {
+        \\    var values: [WORDS]u8 = [4]u8{ 1, 2, 3, 4 }
+        \\    var bytes: [0x10]u8 = undefined
+        \\    _ = count()
+        \\    _ = values
+        \\    _ = bytes
+        \\}
+    ));
+    try std.testing.expect(try testErrorCount(
+        \\fn run() -> usize { return _ }
+    ) != 0);
+    try std.testing.expect(try testErrorCount(
+        \\fn run(count: usize) -> void { var values: [count]u8 = undefined }
+    ) != 0);
+}
+
+test "sema: a declaration at the end of a block has no value" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\fn consume(value: usize) -> void { _ = value }
+        \\fn run(flag: bool) -> void {
+        \\    if flag { consume(1) } else { const ignored = 2 }
+        \\}
+    ));
+}
+
+test "sema: only many pointers may step by an integer" {
+    try std.testing.expectEqual(@as(u32, 0), try testErrorCount(
+        \\fn run(p: [*]u32, n: isize) -> [*]u32 {
+        \\    var q = p + n
+        \\    q -= 1
+        \\    q += 2
+        \\    return q - n
+        \\}
+    ));
+    try std.testing.expect((try testErrorCount(
+        \\fn run(p: *u32) -> *u32 { return p + 1 }
+    )) > 0);
+    try std.testing.expect((try testErrorCount(
+        \\fn run(p: [*]u32) -> [*]u32 { return 1 + p }
+    )) > 0);
+    try std.testing.expect((try testErrorCount(
+        \\fn run(p: [*]u32) -> [*]u32 { return p * 2 }
+    )) > 0);
 }

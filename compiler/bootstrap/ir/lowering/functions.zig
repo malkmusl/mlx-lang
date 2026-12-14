@@ -1,6 +1,7 @@
 const std = @import("std");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -22,7 +23,6 @@ fn lowerDeclaration(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Er
     builder.param_counter = 0;
     builder.var_addresses.clearRetainingCapacity();
     builder.drop_flags.clearRetainingCapacity();
-    builder.var_slice_lengths.clearRetainingCapacity();
     builder.slice_lengths.clearRetainingCapacity();
     builder.loop_stack.clearRetainingCapacity();
     builder.cleanup_stack.clearRetainingCapacity();
@@ -76,23 +76,8 @@ fn lowerParameter(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Erro
         .data = .{ .param = builder.param_counter },
     });
     builder.param_counter += 1;
-    const address = try builder.emitInst(.{
-        .opcode = .addr,
-        .type_id = type_id,
-        .data = .{ .addr = name_token_index },
-    });
-    _ = try builder.emitInst(.{
-        .opcode = .store,
-        .type_id = type_id,
-        .data = .{ .store = .{ .ptr = address, .val = parameter } },
-    });
-
-    const token = builder.sema.ast_tree.tokens[name_token_index];
-    const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
-    const name = source[token.start..token.end];
-    try builder.var_addresses.put(name, address);
-    try builder.pushAutoDrop(address, type_id, node_idx);
     if (isSlice(builder, type_id)) {
+        // A slice arrives as two parameters: the pointer, then the length.
         const length_type = try builder.sema.type_pool.internSizeInt(false);
         const length = try builder.emitInst(.{
             .opcode = .param,
@@ -100,8 +85,16 @@ fn lowerParameter(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Erro
             .data = .{ .param = builder.param_counter },
         });
         builder.param_counter += 1;
-        try builder.var_slice_lengths.put(name, length);
+        try builder.slice_lengths.put(parameter, length);
     }
+    const address = try slices.local(builder, name_token_index, type_id);
+    try slices.storeValue(builder, address, parameter, type_id, node_idx);
+
+    const token = builder.sema.ast_tree.tokens[name_token_index];
+    const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
+    const name = source[token.start..token.end];
+    try builder.var_addresses.put(name, address);
+    try builder.pushAutoDrop(address, type_id, node_idx);
     return null;
 }
 

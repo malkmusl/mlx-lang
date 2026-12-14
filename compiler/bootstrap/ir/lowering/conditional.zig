@@ -1,5 +1,6 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
@@ -18,7 +19,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const merge_block = try builder.newBlock();
     const result_type = builder.sema.node_types.get(node_index) orelse 0;
     const result_address = if (has_else and builder.hasRuntimeValuePublic(result_type))
-        try builder.emitInst(.{ .opcode = .addr, .type_id = result_type, .data = .{ .addr = 0xc000_0000 | node_index } })
+        try slices.local(builder, 0xc000_0000 | node_index, result_type)
     else
         null;
     _ = try builder.emitInst(.{
@@ -31,7 +32,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const then_value = try builder.lowerNode(builder.sema.ast_tree.extra_data[start + 1]);
     if (!builder.currentBlockTerminatedPublic()) {
         if (result_address) |address| if (then_value) |value| {
-            _ = try builder.emitInst(.{ .opcode = .store, .type_id = result_type, .data = .{ .store = .{ .ptr = address, .val = value } } });
+            try slices.storeValue(builder, address, value, result_type, builder.sema.ast_tree.extra_data[start + 1]);
         };
         _ = try builder.emitInst(.{ .opcode = .br, .type_id = 0, .data = .{ .br = .{ .dest = merge_block } } });
     }
@@ -41,13 +42,13 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
         const else_value = try builder.lowerNode(builder.sema.ast_tree.extra_data[start + 2]);
         if (!builder.currentBlockTerminatedPublic()) {
             if (result_address) |address| if (else_value) |value| {
-                _ = try builder.emitInst(.{ .opcode = .store, .type_id = result_type, .data = .{ .store = .{ .ptr = address, .val = value } } });
+                try slices.storeValue(builder, address, value, result_type, builder.sema.ast_tree.extra_data[start + 2]);
             };
             _ = try builder.emitInst(.{ .opcode = .br, .type_id = 0, .data = .{ .br = .{ .dest = merge_block } } });
         }
     }
 
     builder.current_block = merge_block;
-    if (result_address) |address| return try builder.emitInst(.{ .opcode = .load, .type_id = result_type, .data = .{ .load = .{ .ptr = address } } });
+    if (result_address) |address| return try slices.loadValue(builder, address, result_type);
     return null;
 }

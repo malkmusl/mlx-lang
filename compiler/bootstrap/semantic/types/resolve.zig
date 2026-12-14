@@ -16,7 +16,7 @@ pub fn resolveInScope(sema: anytype, node_index: Node.Index, scope: anytype) std
         .identifier => blk: {
             const token = sema.ast_tree.tokens[node.main_token];
             const name = source[token.start..token.end];
-            if (scope.get(name)) |symbol| {
+            if (scope.get(name) orelse try sema.declareRootBinding(name)) |symbol| {
                 if (sema.type_values.get(symbol.decl_node)) |type_value| break :blk type_value;
             }
             break :blk resolveBuiltinName(sema, name, token.start);
@@ -146,9 +146,17 @@ fn resolveArray(sema: anytype, node: Node, source: []const u8, scope: anytype) s
     const size_node_index = sema.ast_tree.extra_data[node.data.lhs];
     const size_node = sema.ast_tree.nodes.get(size_node_index);
     var length: u64 = 0;
-    if (size_node.tag == .integer_literal) {
-        const token = sema.ast_tree.tokens[size_node.main_token];
-        length = std.fmt.parseInt(u64, source[token.start..token.end], 10) catch 0;
+    const size_token = sema.ast_tree.tokens[size_node.main_token];
+    const inferred = size_node.tag == .identifier and std.mem.eql(u8, source[size_token.start..size_token.end], "_");
+    if (!inferred) {
+        // The length is any comptime integer: a literal in any base, a named
+        // constant, an expression of both. Anything else is an error, never
+        // an array of no elements.
+        if (size_node.tag != .integer_literal) _ = try sema.analyzeNode(size_node_index, scope);
+        length = comptimeInteger(sema, size_node_index) orelse blk: {
+            try sema.reportError(5001, .@"comptime", size_token.start, "Array length must be a comptime integer");
+            break :blk 0;
+        };
     }
     return sema.type_pool.intern(.{ .array = .{
         .child_type = element_type,

@@ -87,13 +87,16 @@ pub fn analyze(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Alloc
     }
 
     const function = target_type.data.function;
-    const params = sema.type_pool.functionParams(function);
+    // The parameter list lives in the type pool, which grows while an
+    // argument is analyzed (an argument may be the first use of a function).
+    // It is therefore read again after each analysis, never held across one.
     const implicit_count: u32 = if (implicit_receiver == null) 0 else 1;
-    if (num_args + implicit_count != params.len) {
+    if (num_args + implicit_count != function.params_len) {
         try sema.reportError(4001, .sema, sema.ast_tree.tokens[node.main_token].start, "Function argument count does not match its declaration");
     }
     if (implicit_receiver) |receiver| {
         const receiver_type = try sema.analyzeNode(receiver, scope);
+        const params = sema.type_pool.functionParams(function);
         if (params.len == 0 or !sema.type_pool.isCoercible(receiver_type, params[0])) {
             try sema.reportError(4001, .sema, sema.ast_tree.tokens[sema.ast_tree.nodes.get(receiver).main_token].start, "Method receiver type does not match its declaration");
         }
@@ -102,6 +105,7 @@ pub fn analyze(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Alloc
     while (i < num_args) : (i += 1) {
         const arg_node = sema.ast_tree.extra_data[extra_start + 1 + i];
         const arg_type = try sema.analyzeNode(arg_node, scope);
+        const params = sema.type_pool.functionParams(function);
         if (i + implicit_count < params.len) {
             const parameter_type = sema.type_pool.get(params[i + implicit_count]);
             const accepts_anytype = isPrimitive(parameter_type, .anytype_type);

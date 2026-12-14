@@ -94,7 +94,7 @@ pub fn parseReturn(parser: anytype) std.mem.Allocator.Error!?Node.Index {
     return @intCast(parser.nodes.len - 1);
 }
 
-fn parseUnsafe(parser: anytype) std.mem.Allocator.Error!?Node.Index {
+pub fn parseUnsafe(parser: anytype) std.mem.Allocator.Error!?Node.Index {
     const unsafe_token = parser.index;
     parser.consumeToken("Consume unsafe");
     const body = try parseBlock(parser) orelse return null;
