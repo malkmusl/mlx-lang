@@ -102,7 +102,11 @@ came up to stage 7 it is made when its self-test passed, at any other
 no engine takes commands. The compositor makes its choice between the
 card and the processor at its start and says it, in its log and in the
 kernel's (projects/brix/README.md). Without the card (QEMU) both say
-there is no Vulkan device.
+there is no Vulkan device. `gpucheck` (projects/brix/tools/gpucheck) is
+the check to run on the card itself: std.gpu's nine kernels, each
+dispatched on the device and held word for word against the processor,
+its verdict in the kernel's log; `tests/524_gpucheck_runtime.mlx` runs
+it on the host card, right and with a wrong reciprocal.
 
 The proof: `tests/502_gpu_card_interface_runtime.mlx` (the interface's
 calls and statuses, and the record against the spec, on the host card),
