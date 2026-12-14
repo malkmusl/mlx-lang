@@ -215,6 +215,11 @@ pub const CONTEXTS_PER_PROCESS: usize = 4
 // The contexts of a boot whose first work and whose end are said in the
 // log (the first SAID_CONTEXTS: who uses the card, and no flood of lines).
 pub const SAID_CONTEXTS: usize = 16
+// The refused submits the log says, a context (each with why, and for a
+// stream the kernel's check did not take the packet and the word it is
+// at: a driver whose work is not taken can be read out of the log, and no
+// flood of lines).
+pub const SAID_REFUSALS: usize = 4
 pub const MEMORY_PER_PROCESS: usize = 512
 pub const FENCES_PER_PROCESS: usize = MOST_FENCES / 8
 pub const MAPPINGS_PER_PROCESS: usize = MOST_MAPPINGS / 8
@@ -311,6 +316,8 @@ pub const Context = struct {
     // its first work has run (said then).
     told: bool
     ran: bool
+    // How many of its submits were refused (the first SAID_REFUSALS said).
+    refusals: usize
 }
 
 pub const Memory = struct {
@@ -429,6 +436,16 @@ pub const Work = struct {
     submitted: usize
     refusedStreams: usize
     filled: usize
+    // Why the submit under way is refused, and for a stream the check did
+    // not take (`refusedPacket`) which one, the word of it the packet is
+    // at, how many it has, the packet's header and the word after it.
+    refusedWhy: []const u8
+    refusedPacket: bool
+    refusedStream: usize
+    refusedWord: usize
+    refusedWords: usize
+    refusedHeader: usize
+    refusedNext: usize
 }
 
 // ---- Reaching the card.
@@ -594,6 +611,13 @@ pub fn begin(w: *Work, hands: *const Hands, systemMost: usize) -> void {
     w.*.submitted = 0
     w.*.refusedStreams = 0
     w.*.filled = 0
+    w.*.refusedWhy = ""
+    w.*.refusedPacket = false
+    w.*.refusedStream = 0
+    w.*.refusedWord = 0
+    w.*.refusedWords = 0
+    w.*.refusedHeader = 0
+    w.*.refusedNext = 0
 }
 
 // The calls served on the card the stages brought up at this boot, when
@@ -994,7 +1018,7 @@ pub fn open(w: *Work, k: usize, process: usize) -> isize {
         }
     }
     w.*.owners[at].contexts += 1
-    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false }
+    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false, .refusals = 0 }
     if w.*.made == SAID_CONTEXTS {
         say(w, "gpu: more than ")
         decimal(w, SAID_CONTEXTS)
@@ -1574,6 +1598,26 @@ fn allowed(w: *Work, list: usize, at: usize, header: usize, count: usize) -> boo
     return false
 }
 
+// A stream the check does not take: counted, and what the submit's line
+// says of it kept (the word `n` of `words` its packet is at, the header,
+// the word after it). NONE.
+fn refuse(w: *Work, n: usize, words: usize, header: usize, next: usize, why: []const u8) -> usize {
+    w.*.refusedStreams += 1
+    w.*.refusedPacket = true
+    w.*.refusedWord = n
+    w.*.refusedWords = words
+    w.*.refusedHeader = header
+    w.*.refusedNext = next
+    w.*.refusedWhy = why
+    return NONE
+}
+
+// A submit refused with `status` for `why`.
+fn no(w: *Work, status: isize, why: []const u8) -> isize {
+    w.*.refusedWhy = why
+    return status
+}
+
 // Stream `s` of context `k` copied and checked into its copy area from
 // byte `at`: how many words, or NONE (a packet a program's stream may not
 // have, or one that runs past the stream's end; `w.refusedStreams` counts
@@ -1598,24 +1642,17 @@ fn copyStream(w: *Work, k: usize, g: *const Mapping, s: *const Stream, at: usize
             length = 1
         } else if header >> 30 == 3 {
             const count = ((header >> 16) & 0x3FFF) + 1
-            if n + 1 + count > words {
-                w.*.refusedStreams += 1
-                return NONE
-            }
+            if n + 1 + count > words { return refuse(w, n, words, header, 0, "the packet runs past the stream's end") }
             var j: usize = 1
             while j <= count {
                 const place = at + (n + j) * 4
                 setWord32(w, frameOf(w, list, place / PAGE), place % PAGE, streamWord(w, g, address, n + j))
                 j += 1
             }
-            if !allowed(w, list, byte, header, count) {
-                w.*.refusedStreams += 1
-                return NONE
-            }
+            if !allowed(w, list, byte, header, count) { return refuse(w, n, words, header, copyWord(w, list, byte, 1), "no packet a program's stream may have, or not with these words") }
             length = count + 1
         } else {
-            w.*.refusedStreams += 1
-            return NONE
+            return refuse(w, n, words, header, 0, "no packet of type 3 or 2")
         }
         n += length
     }
@@ -1627,26 +1664,72 @@ fn copyStream(w: *Work, k: usize, g: *const Mapping, s: *const Stream, at: usize
 // (NONE: none) readable when they are done. The context's submit number,
 // or a Status.
 pub fn submit(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: usize) -> isize {
+    w.*.refusedWhy = ""
+    w.*.refusedPacket = false
+    const answer = submitChecked(w, k, streams, count, f)
+    if answer < 0 { sayRefused(w, k, count, answer) }
+    return answer
+}
+
+// A refused submit of context `k` said, the first SAID_REFUSALS of a
+// context that is said: "gpu: context 0 (process 41): a submit of 2
+// streams refused (status 10): stream 1's word 12 of 40, header
+// 0xc0027600, the word after it 0x2c0: no packet a program's stream may
+// have, or not with these words; nothing of the submit run". (A context
+// that is lost says so once, where it is lost; busy is the driver's to
+// wait out, and is said as the others are: it should not come.)
+fn sayRefused(w: *Work, k: usize, count: usize, status: isize) -> void {
+    if k >= MOST_CONTEXTS || !w.*.contexts[k].used || !w.*.contexts[k].told || status == Status.peer_gone { return }
+    const x = contextOf(w, k)
+    x.*.refusals += 1
+    if x.*.refusals > SAID_REFUSALS { return }
+    sayContext(w, k)
+    say(w, ": a submit of ")
+    decimal(w, count)
+    say(w, if count == 1 { " stream refused (status " } else { " streams refused (status " })
+    decimal(w, @bitCast(usize, -status) & 0xFFFF)
+    say(w, "): ")
+    if w.*.refusedPacket {
+        say(w, "stream ")
+        decimal(w, w.*.refusedStream)
+        say(w, "'s word ")
+        decimal(w, w.*.refusedWord)
+        say(w, " of ")
+        decimal(w, w.*.refusedWords)
+        say(w, ", header ")
+        hex(w, w.*.refusedHeader)
+        say(w, ", the word after it ")
+        hex(w, w.*.refusedNext)
+        say(w, ": ")
+    }
+    say(w, if w.*.refusedWhy.length != 0 { w.*.refusedWhy } else { "the context takes no work" })
+    say(w, "; nothing of the submit run")
+    if x.*.refusals == SAID_REFUSALS { say(w, " (the context's later refusals are not said)") }
+    say(w, "\n")
+}
+
+fn submitChecked(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: usize) -> isize {
     const ok = usable(w, k)
     if ok < 0 { return ok }
     const r = ringOf(w)
-    if w.*.down || r.*.hung { return Status.unsupported }
-    if f != NONE && (f >= MOST_FENCES || !w.*.fences[f].used) { return Status.invalid_handle }
-    if f != NONE && w.*.fences[f].context != k { return Status.invalid }
-    if count == 0 || count > MOST_STREAMS { return Status.invalid }
+    if w.*.down || r.*.hung { return no(w, Status.unsupported, "the ring takes no work (the way down, or it hung)") }
+    if f != NONE && (f >= MOST_FENCES || !w.*.fences[f].used) { return no(w, Status.invalid_handle, "no such fence") }
+    if f != NONE && w.*.fences[f].context != k { return no(w, Status.invalid, "the fence is another context's") }
+    if count == 0 || count > MOST_STREAMS { return no(w, Status.invalid, "no stream, or more than a submit may have") }
     var total: usize = 0
     var n: usize = 0
     while n < count {
         const s = &streams[n]
-        if @intCast(usize, s.*.engine) != COMPUTE || s.*.flags != 0 || s.*.words == 0 { return Status.invalid }
+        w.*.refusedStream = n
+        if @intCast(usize, s.*.engine) != COMPUTE || s.*.flags != 0 || s.*.words == 0 { return no(w, Status.invalid, "a stream for another engine than compute, with flags, or of no words") }
         const address = @intCast(usize, s.*.address)
         const words = @intCast(usize, s.*.words)
-        if address & 3 != 0 || words > ring.IB_LENGTH_MOST || streamMapping(w, k, address, words * 4) == NONE { return Status.bad_address }
+        if address & 3 != 0 || words > ring.IB_LENGTH_MOST || streamMapping(w, k, address, words * 4) == NONE { return no(w, Status.bad_address, "a stream not on a word, longer than a buffer may be, or not within one mapping of the context that may be run, of the system's memory") }
         total += words
         n += 1
     }
-    if total > ring.IB_LENGTH_MOST || total * 4 > COPY_BYTES { return Status.invalid }
-    if !copyArea(w, k) { return Status.no_memory }
+    if total > ring.IB_LENGTH_MOST || total * 4 > COPY_BYTES { return no(w, Status.invalid, "the streams together are longer than a submit may be") }
+    if !copyArea(w, k) { return no(w, Status.no_memory, "no memory for the kernel's copy of the streams") }
     // The room: the ring passing the context's older work, a little while.
     const bytes = (total * 4 + COPY_ALIGN - 1) / COPY_ALIGN * COPY_ALIGN
     retire(w)
@@ -1658,13 +1741,14 @@ pub fn submit(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: usi
         retire(w)
         at = roomFor(w, k, bytes)
     }
-    if at == NONE || w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS) { return Status.busy }
+    if at == NONE || w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS) { return no(w, Status.busy, "the card has not run enough of the earlier work to take more (busy)") }
     // The streams copied and checked, one after the other.
     var place = at
     n = 0
     while n < count {
         const s = &streams[n]
         const g = &w.*.mappings[streamMapping(w, k, @intCast(usize, s.*.address), @intCast(usize, s.*.words) * 4)]
+        w.*.refusedStream = n
         const copied = copyStream(w, k, g, s, place)
         if copied == NONE { return Status.invalid }
         place += copied * 4
@@ -1674,7 +1758,7 @@ pub fn submit(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: usi
     const x = contextOf(w, k)
     const idleBefore = w.*.queued == 0
     const sequence = spaces.submit(w.*.e, w.*.l, w.*.s, r, x.*.space, COPY_AT + at, total, false)
-    if sequence == spaces.NONE { return Status.busy }
+    if sequence == spaces.NONE { return no(w, Status.busy, "the ring has no room for the submit (busy)") }
     w.*.queue[(w.*.first + w.*.queued) % MOST_QUEUED] = Queued.{ .context = k, .fence = sequence, .start = at, .end = at + bytes }
     w.*.queued += 1
     x.*.head = at + bytes
