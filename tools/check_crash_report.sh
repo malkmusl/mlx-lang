@@ -57,18 +57,6 @@ grep -q 'segmentation fault touching 0x8$' "$work/null.out" || fail "no fault ad
 grep -q '^  at tests/support/crash_report.mlx:21:store+0x[0-9a-f]* at tests/support/crash_report.mlx:22$' "$work/null.out" || fail "the fault is not placed in store, line 22" "$work/null.out"
 echo "ok   a bad store names its function"
 
-# A signal stack is per thread: a worker needs one of its own, rather than
-# relying on the one crash.install() gave the main thread.
-"$compiler" --quiet tests/support/crash_worker.mlx -o "$work/crash-worker"
-set +e
-XDG_STATE_HOME="$work/state" "$work/crash-worker" > "$work/crash-worker.out" 2>&1
-status=$?
-set -e
-[[ $status -eq 139 ]] || fail "crash-worker exited $status, not 139" "$work/crash-worker.out"
-grep -q '^crash-worker: crashed: segmentation fault touching 0x8$' "$work/crash-worker.out" || fail "a worker's crash was not reported" "$work/crash-worker.out"
-grep -q '^  at tests/support/crash_worker.mlx:6:worker+0x[0-9a-f]*' "$work/crash-worker.out" || fail "a worker's crash did not name worker" "$work/crash-worker.out"
-echo "ok   a crash in a pthread is reported on that thread's signal stack"
-
 run deep 139
 grep -q 'the stack ran out' "$work/deep.out" || fail "the overflow is not recognised" "$work/deep.out"
 grep -q '^  from tests/support/crash_report.mlx:25:deeper+0x[0-9a-f]* at tests/support/crash_report.mlx:28 ([0-9]* more times)$' "$work/deep.out" || fail "the recursion is not said once" "$work/deep.out"
@@ -120,8 +108,8 @@ echo "ok   a context whose memory is gone is left out of the report"
 
 log="$work/state/mlx/crashes.log"
 [[ -f "$log" ]] || fail "no crashes.log"
-[[ $(wc -l < "$log") -eq 10 ]] || fail "crashes.log does not hold ten crashes" "$log"
-awk -F'\t' '$1 != "crash" || $2 !~ /^[0-9]+$/ || ($3 != "crashy" && $3 != "crash-worker") || NF < 5 { bad = 1 } END { exit bad }' "$log" || fail "crashes.log lines are not crash/time/program/reason/frames" "$log"
+[[ $(wc -l < "$log") -eq 9 ]] || fail "crashes.log does not hold nine crashes" "$log"
+awk -F'\t' '$1 != "crash" || $2 !~ /^[0-9]+$/ || $3 != "crashy" || NF < 5 { bad = 1 } END { exit bad }' "$log" || fail "crashes.log lines are not crash/time/program/reason/frames" "$log"
 grep -q "	tests/support/crash_report.mlx:16:middle+0x[0-9a-f]* at tests/support/crash_report.mlx:13	" "$log" || fail "the kept crash has no frames" "$log"
 grep -q "	illegal instruction ([^	]*), while compiling src/widget.c:12	tests/support/crash_report.mlx:16:middle" "$log" || fail "the kept crash does not have the context with its reason" "$log"
 echo "ok   every crash is kept in \$XDG_STATE_HOME/mlx/crashes.log, the context with the reason"

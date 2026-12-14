@@ -154,6 +154,19 @@ grep -q '^crash: crashed: aborted' "$work/crash.err" || fail "abort() is not rep
 [[ $(wc -l < "$work/state/mlx/crashes.log") -eq 2 ]] || fail "crashes.log does not hold the two crashes"
 awk -F'\t' '$1 != "crash" || $3 != "crash" { bad = 1 } END { exit bad }' "$work/state/mlx/crashes.log" || fail "crashes.log does not name the program: $(cat "$work/state/mlx/crashes.log")"
 echo "ok   crash report: a program crashing under the loader says the function and the callers, and the crash is kept"
+# A C signal wrapper, as WebKit's JSC dispatcher is, replaces std.crash's
+# SA_ONSTACK handler. A pthread worker overflowing its stack must still run
+# the wrapper and the old handler on that worker's alternate signal stack.
+"$compiler" --quiet tests/support/crash_worker.mlx -o "$work/crash-worker" || fail "building the worker crash probe"
+set +e
+env -i XDG_STATE_HOME="$work/state" "$lib" "$work/crash-worker" > "$work/crash-worker.out" 2> "$work/crash-worker.err"
+status=$?
+set -e
+[[ $status -eq 139 ]] || fail "the worker crash exited $status, not 139: $(head -4 "$work/crash-worker.err")"
+grep -q '^crash-worker: crashed: segmentation fault touching 0x.*: the stack ran out' "$work/crash-worker.err" || fail "the worker stack overflow was not reported: $(head -4 "$work/crash-worker.err")"
+grep -q '^  at tests/support/crash_worker.mlx:16:worker+0x[0-9a-f]*' "$work/crash-worker.err" || fail "the worker stack overflow did not name worker: $(head -6 "$work/crash-worker.err")"
+awk -F'\t' '$1 == "crash" && $3 == "crash-worker" { found = 1 } END { exit !found }' "$work/state/mlx/crashes.log" || fail "the worker crash was not kept: $(tail -1 "$work/state/mlx/crashes.log")"
+echo "ok   crash report: a pthread worker's stack overflow runs through a C signal wrapper"
 # The system's own programs (glibc-linked) under the loader.
 ran=()
 if [[ -x /bin/echo ]]; then
