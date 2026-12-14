@@ -1,0 +1,202 @@
+// std.heap's large blocks (above 32 KiB: a mapping each) from 16 threads
+// at once, started by hand (raw_threads.mlx) before std has a thread API
+// (docs/internals/threads/SMART-THREADS.md 4.2, step 6). 10^5 rounds in
+// all, the threads taking every 16th each: a block of 64 KiB to 4 MiB
+// (64 KiB times a power of two, the larger ones rarer) is taken, found
+// zeroed where it is marked, marked with its round, the marks checked
+// and the block given back. At the end the counts are exact: no large
+// block out, the heap's bytes what they were; under MLX_LEAK_CHECK=1
+// std.leaks' debug allocator noted 10^5 allocations and 10^5 frees, none
+// out and no bad free, and the heap kept no freed mapping (a leak run
+// sees each come and go); without it the heap was told a thread started
+// (std.heap.noteThreadStarted) and kept freed mappings, within its bounds.
+//
+//     heap_large_threads [single]
+//
+// `single`: the same rounds on the main thread alone, the heap never told
+// of a thread, so it keeps nothing: each round maps its block and its free
+// unmaps it (the block's first page is not mapped after the free), the
+// mapping calls a program made before there were threads. It prints what
+// it counted and exits 13 when every check held (another number: the
+// check that failed). tools/check_std_threads.sh runs it.
+const std = @import("std")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const raw = @import("./raw_threads.mlx")
+
+const gpa = std.general_purpose_allocator
+const linux = std.linux
+
+const THREADS: usize = 16
+const ROUNDS: usize = 100000
+const SMALLEST: usize = 65536
+// Marks every MARK_EVERY bytes of a block, and its last word.
+const MARK_EVERY: usize = 262144
+const ENOMEM: isize = -12
+
+var crew: raw.Crew = undefined
+var gate: u32 = 0
+var done: [16]usize = undefined
+var failures: [16]usize = undefined
+// mincore's answer for a page (the main thread's alone).
+var residency: [1]u8 = undefined
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while rest > 0 || count == 0 {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        say(digits[count..count + 1])
+    }
+}
+
+// A round's block: 64 KiB doubled once for each low zero bit of the
+// round's number scrambled (so that every thread draws from all sizes), up
+// to 4 MiB: half the rounds 64 KiB, one in 64 4 MiB.
+fn sizeOf(number: usize) -> usize {
+    var size = SMALLEST
+    var rest = (number *% 11400714819323198485) >> 32
+    while rest & 1 == 0 && size < 4194304 {
+        size = size * 2
+        rest = rest >> 1
+    }
+    return size
+}
+
+fn wordsAt(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+// One round; 0 when it held, else the check that failed. `unmapped`: the
+// block's first page must be gone after the free.
+fn round(number: usize, unmapped: bool) -> usize {
+    const allocator = std.heap.allocator()
+    const size = sizeOf(number)
+    const block = allocator.alloc(size, 16)
+    if block == null { return 20 }
+    const address = @intFromPtr(block.?)
+    const words = wordsAt(address)
+    const last = size / 8 - 1
+    // Zeroed where the last user of the mapping marked it.
+    var at: usize = 0
+    while at < size / 8 {
+        if words[at] != 0 { return 21 }
+        at += MARK_EVERY / 8
+    }
+    if words[last] != 0 { return 21 }
+    const mark = number * 2 + 1
+    at = 0
+    while at < size / 8 {
+        words[at] = mark
+        at += MARK_EVERY / 8
+    }
+    words[last] = mark
+    // No other thread was given the block meanwhile.
+    _ = linux.thread.yield()
+    at = 0
+    while at < size / 8 {
+        if words[at] != mark { return 22 }
+        at += MARK_EVERY / 8
+    }
+    if words[last] != mark { return 22 }
+    allocator.free(block.?, size, 16)
+    if unmapped && linux.syscall3(linux.SYS_mincore, address, 4096, @intFromPtr(&residency)) != ENOMEM { return 23 }
+    return 0
+}
+
+fn worker(index: usize) -> usize {
+    raw.arrive(&gate, @intCast(u32, THREADS))
+    var number = index
+    while number < ROUNDS {
+        const failed = round(number, false)
+        if failed != 0 {
+            failures[index] = failed
+            return 0
+        }
+        done[index] += 1
+        number += THREADS
+    }
+    return 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    const watched = leaks.watch()
+    const alone = arguments.length > 1 && arguments[1][0] == 115
+    const bytes_before = std.heap.liveBytes()
+    leaks.mark()
+    const allocations_before = leaks.allocationCount()
+    const frees_before = leaks.freeCount()
+    if alone {
+        // Each block goes back to the kernel at its free (its first page
+        // is gone), and nothing is kept.
+        var number: usize = 0
+        while number < ROUNDS {
+            const failed = round(number, true)
+            if failed != 0 { return @intCast(u8, failed) }
+            if std.heap.keptCount() != 0 { return 2 }
+            number += 1
+        }
+    } else {
+        std.heap.noteThreadStarted()
+        var index: usize = 0
+        while index < THREADS {
+            done[index] = 0
+            failures[index] = 0
+            index += 1
+        }
+        if !raw.start(&crew, THREADS, worker) { return 3 }
+        raw.join(&crew)
+        index = 0
+        var rounds: usize = 0
+        while index < THREADS {
+            if failures[index] != 0 { return @intCast(u8, failures[index]) }
+            rounds += done[index]
+            index += 1
+        }
+        if rounds != ROUNDS { return 4 }
+    }
+    say(if alone { "heap_large_threads: the main thread alone, " } else { "heap_large_threads: 16 threads, " })
+    sayNumber(ROUNDS)
+    say(" rounds")
+    if std.heap.largeCount() != 0 { return 5 }
+    if std.heap.liveBytes() != bytes_before { return 6 }
+    const kept = std.heap.keptCount()
+    const kept_bytes = std.heap.keptBytes()
+    say(", kept ")
+    sayNumber(kept)
+    say(" mappings (")
+    sayNumber(kept_bytes / 1024)
+    say(" KiB)")
+    if kept > gpa.KEEP_SIZES * gpa.KEEP_EACH { return 7 }
+    if kept_bytes > gpa.KEEP_LEAST && kept_bytes > gpa.KEEP_A_THREAD * THREADS { return 7 }
+    if watched || alone {
+        // Nothing kept: a leak run, and a process without threads.
+        if kept != 0 { return 8 }
+    } else if kept == 0 {
+        // A process with threads keeps what it frees.
+        return 9
+    }
+    if watched {
+        const allocations = leaks.allocationCount() - allocations_before
+        const frees = leaks.freeCount() - frees_before
+        say(", noted ")
+        sayNumber(allocations)
+        say(" allocations and ")
+        sayNumber(frees)
+        say(" frees")
+        if allocations != ROUNDS || frees != ROUNDS { return 10 }
+        if leaks.liveCount() != 0 { return 11 }
+        if leaks.problemCount() != 0 { return 12 }
+    }
+    say("\n")
+    return 13
+}

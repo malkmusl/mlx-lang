@@ -1,0 +1,106 @@
+// SMART-RUNTIME 2.3, "Scheduling a task", as written: a worker that found
+// nothing spins and parks on its park word; "a push wakes one parked worker
+// when no worker is searching". Nothing says that a worker looks at the
+// deques once more after it stopped counting as a searcher.
+//
+// The interleaving (forced here by two gates, so that it happens every run):
+//   W (the one worker, searching)        M (the main thread, an outside deque)
+//   scans M's deque: empty
+//                                        pushes T
+//                                        reads searching == 1: wakes nobody
+//   searching = 0; parks on its word
+//                                        waits in a sibling wait (a channel
+//                                        receive that T's trySend would end)
+// RESCAN = false: the text. T is never run: exits 2 (found by a deadline on
+//   M's wait instead of waiting for ever).
+// RESCAN = true: the worker, after it stopped counting as a searcher and
+//   said that it parks, looks at the deques once more: exits 13.
+const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+
+const RESCAN: bool = false
+
+var queued: u32 = 0      // M's deque: one task or none
+var searching: u32 = 0   // workers that look for work
+var parkedCount: u32 = 0 // workers that said they park
+var parkWord: u32 = 0    // the worker's park word
+var received: u32 = 0    // what M waits for (the channel's item)
+var scanned: u32 = 0     // gate: W has looked and found nothing
+var pushed: u32 = 0      // gate: M has pushed and decided about a wake
+var woke: u32 = 0
+var childTcb: [8]usize = undefined
+var childTid: u32 = 0
+var parentTid: u32 = 0
+
+// A deadline of two seconds for a word wait (a timespec).
+var twoSeconds: [2]usize = undefined
+
+fn takeTask() -> bool { return @cmpxchgStrong(u32, &queued, 1, 0, acquire, monotonic).0 }
+
+fn runTask() -> void {
+    // T: a trySend into the channel M waits on.
+    @atomicStore(u32, &received, 1, release)
+    _ = thread.futexWake(&received, 1, true)
+}
+
+fn worker(argument: usize) -> usize {
+    // It searches: M's deque is empty.
+    _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+    if takeTask() { runTask() }
+    @atomicStore(u32, &scanned, 1, release)
+    // (The push happens here.)
+    while @atomicLoad(u32, &pushed, acquire) == 0 { _ = thread.yield() }
+    // It found nothing: no searcher any more, and it parks.
+    _ = @atomicRmw(u32, &searching, sub, 1, seq_cst)
+    _ = @atomicRmw(u32, &parkedCount, add, 1, seq_cst)
+    if RESCAN && takeTask() {
+        _ = @atomicRmw(u32, &parkedCount, sub, 1, seq_cst)
+        runTask()
+        return 0
+    }
+    while @atomicLoad(u32, &parkWord, acquire) == 0 { _ = thread.futexWait(&parkWord, 0, 0, true) }
+    _ = @atomicRmw(u32, &parkedCount, sub, 1, seq_cst)
+    if takeTask() { runTask() }
+    return 0
+}
+
+// A push: the task, then one parked worker woken when no worker searches.
+fn push() -> void {
+    @atomicStore(u32, &queued, 1, seq_cst)
+    if @atomicLoad(u32, &searching, seq_cst) == 0 && @atomicLoad(u32, &parkedCount, seq_cst) != 0 {
+        @atomicStore(u32, &parkWord, 1, release)
+        _ = thread.futexWake(&parkWord, 1, true)
+        woke = 1
+    }
+}
+
+pub fn main() -> u8 {
+    childTcb[0] = @intFromPtr(&childTcb)
+    const size: usize = 1024 * 1024
+    const mapped = linux.syscall6(linux.SYS_mmap, 0, size, 3, 34, 18446744073709551615, 0)
+    if mapped < 0 { return 3 }
+    const top = @intCast(usize, mapped) + size
+    const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_SETTLS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+    childTid = 1
+    const tid = @spawnThread(flags, top, @intFromPtr(&parentTid), @intFromPtr(&childTid), @intFromPtr(&childTcb), worker, 0)
+    if tid <= 0 { return 4 }
+    while @atomicLoad(u32, &scanned, acquire) == 0 { _ = thread.yield() }
+    push()
+    @atomicStore(u32, &pushed, 1, release)
+    // The sibling wait of the scope's body (a thread may make one): until
+    // the task sent its item, two seconds at most.
+    twoSeconds[0] = 2
+    twoSeconds[1] = 0
+    while @atomicLoad(u32, &received, acquire) == 0 {
+        const slept = thread.futexWait(&received, 0, @intFromPtr(&twoSeconds), true)
+        if slept == -110 {
+            // Timed out: the task is still queued, the worker parked, and
+            // nobody was woken.
+            if @atomicLoad(u32, &queued, acquire) == 1 && woke == 0 { _ = linux.syscall1(231, 2) }
+            _ = linux.syscall1(231, 6)
+        }
+    }
+    _ = linux.syscall1(231, 13)
+    return 13
+}

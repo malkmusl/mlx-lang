@@ -1,0 +1,134 @@
+// The fix SMART-THREADS.md takes for H2 (3.6 #5): a JOINABLE thread's pair
+// goes to the cache at its join, by the joiner; a DETACHED thread caches
+// its own before it ends, and a cached pair is taken only once its exit
+// word reads 0. Another thread of the program (the spawner) wants a pair
+// all the time and takes whichever is in the cache.
+//
+//   A (joinable) ends      -> pairA.exit = 0; NOT in the cache
+//   the spawner looks      -> nothing cached: it waits
+//   join(A)                -> reads 0, returns; the joiner caches pairA
+//   the spawner            -> takes pairA for B (long-lived)
+//   D (detached) ends      -> caches pairD itself, then leaves its stack
+//   the spawner            -> takes pairD only when pairD.exit reads 0
+//
+// Exits 13: join(A) returned although the spawner was waiting for a pair
+// the whole time, and both pairs were used again. 2: the join timed out.
+const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+
+const Pair = struct {
+    stackTop: usize
+    exit: u32          // the id while the thread lives, 0 once it is off the stack
+    cached: u32        // 1: in the cache
+}
+
+var pairA: Pair = undefined
+var pairD: Pair = undefined
+var pairS: Pair = undefined
+var tcb: [8]usize = undefined
+var parentTid: u32 = 0
+var stop: u32 = 0
+var taken: u32 = 0
+var deadline: [2]usize = undefined
+var pause: [2]usize = undefined
+
+fn short(argument: usize) -> usize { return 0 }
+
+fn detached(argument: usize) -> usize {
+    // A detached thread gives its own pair to the cache before it ends.
+    @atomicStore(u32, &pairD.cached, 1, seq_cst)
+    return 0
+}
+
+fn long(argument: usize) -> usize {
+    while @atomicLoad(u32, &stop, acquire) == 0 { _ = thread.futexWait(&stop, 0, 0, true) }
+    return 0
+}
+
+fn spawnOn(p: *Pair, entry: fn(usize) -> usize) -> u32 {
+    const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_SETTLS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+    @atomicStore(u32, &p.*.exit, 1, seq_cst)
+    const tid = @spawnThread(flags, p.*.stackTop, @intFromPtr(&parentTid), @intFromPtr(&p.*.exit), @intFromPtr(&tcb), entry, 0)
+    if tid <= 0 { _ = linux.syscall1(231, 4) }
+    _ = @cmpxchgStrong(u32, &p.*.exit, 1, @intCast(u32, tid), seq_cst, seq_cst)
+    return @intCast(u32, tid)
+}
+
+// The cache's taker: a pair that is cached and whose exit word reads 0.
+fn takeFrom(p: *Pair) -> bool {
+    if @atomicLoad(u32, &p.*.cached, seq_cst) == 0 { return false }
+    if @atomicLoad(u32, &p.*.exit, seq_cst) != 0 { return false }
+    const swapped = @cmpxchgStrong(u32, &p.*.cached, 1, 0, seq_cst, seq_cst)
+    return swapped.0
+}
+
+// Another thread that spawns as soon as it can get a pair, twice.
+fn spawner(argument: usize) -> usize {
+    var got: u32 = 0
+    while got < 2 {
+        if takeFrom(&pairA) {
+            _ = spawnOn(&pairA, long)
+            got += 1
+        } else if takeFrom(&pairD) {
+            _ = spawnOn(&pairD, long)
+            got += 1
+        }
+    }
+    @atomicStore(u32, &taken, 1, seq_cst)
+    _ = thread.futexWake(&taken, 1, true)
+    return 0
+}
+
+// RawThread.join: until the exit word reads 0; then the joiner caches the pair.
+fn join(p: *Pair) -> bool {
+    while true {
+        const now = @atomicLoad(u32, &p.*.exit, seq_cst)
+        if now == 0 {
+            @atomicStore(u32, &p.*.cached, 1, seq_cst)
+            return true
+        }
+        const slept = thread.futexWait(&p.*.exit, now, @intFromPtr(&deadline), true)
+        if slept == -110 { return false }
+    }
+    return false
+}
+
+fn stackFor(p: *Pair) -> bool {
+    const size: usize = 1024 * 1024
+    const mapped = linux.syscall6(linux.SYS_mmap, 0, size, 3, 34, 18446744073709551615, 0)
+    if mapped < 0 { return false }
+    p.*.stackTop = @intCast(usize, mapped) + size
+    p.*.exit = 0
+    p.*.cached = 0
+    return true
+}
+
+pub fn main() -> u8 {
+    deadline[0] = 2
+    deadline[1] = 0
+    pause[0] = 0
+    pause[1] = 200000000
+    tcb[0] = @intFromPtr(&tcb)
+    if !stackFor(&pairA) || !stackFor(&pairD) || !stackFor(&pairS) { return 3 }
+    _ = spawnOn(&pairS, spawner)
+    _ = spawnOn(&pairA, short)
+    // A ended long ago and the spawner has looked for a pair all the while.
+    while @atomicLoad(u32, &pairA.exit, seq_cst) != 0 {}
+    _ = linux.syscall2(35, @intFromPtr(&pause), 0)
+    const ok = join(&pairA)
+    // A detached thread: nobody joins it.
+    _ = spawnOn(&pairD, detached)
+    // Both pairs are used again.
+    var waited = true
+    while @atomicLoad(u32, &taken, seq_cst) == 0 {
+        if thread.futexWait(&taken, 0, @intFromPtr(&deadline), true) == -110 {
+            waited = false
+            break
+        }
+    }
+    @atomicStore(u32, &stop, 1, seq_cst)
+    _ = thread.futexWake(&stop, 2, true)
+    _ = linux.syscall1(231, if ok && waited { 13 } else { 2 })
+    return 0
+}

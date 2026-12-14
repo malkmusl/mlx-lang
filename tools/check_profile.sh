@@ -8,6 +8,10 @@
 #
 #   tools/check_profile.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -29,10 +33,10 @@ grep -q "% with calls, 0% itself: tests/support/profile_busy.mlx:14:work$" "$wor
 echo "ok   mlx-profile names spin, and work and main through it"
 
 profile=$(ls "$work"/state/mlx/profiles/busy-*.profile)
-head -1 "$profile" | grep -q "^profile	busy	[0-9]*	[0-9]*	2000	processor$" || fail "the profile's header is wrong" "$profile"
+head -1 "$profile" | to_end grep -q "^profile	busy	[0-9]*	[0-9]*	2000	processor$" || fail "the profile's header is wrong" "$profile"
 grep -q "^[0-9]*	[0-9]*	tests/support/profile_busy.mlx:4:spin$" "$profile" || fail "the profile does not list spin" "$profile"
 echo "ok   the profile is written"
 
 XDG_STATE_HOME="$work/state" "$work/mlx-codemap" hot tests/support > "$work/hot.txt"
-head -3 "$work/hot.txt" | grep -q "^tests/support/profile_busy.mlx:[0-9]*:[0-9]*: function \(spin\|work\|main\)" || fail "mlx-codemap hot does not read the profile" "$work/hot.txt"
+head -3 "$work/hot.txt" | to_end grep -q "^tests/support/profile_busy.mlx:[0-9]*:[0-9]*: function \(spin\|work\|main\)" || fail "mlx-codemap hot does not read the profile" "$work/hot.txt"
 echo "ok   mlx-codemap hot reads it"

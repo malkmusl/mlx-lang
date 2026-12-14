@@ -1,0 +1,198 @@
+// SMART-RUNTIME 2.3, the join rule (the critic's C3): a joiner claims the
+// unstarted job it waits for by a compare-exchange on the job's state and
+// runs it itself; whoever pops the entry later skips it; the help limit
+// counts helping with OTHER work only; a joiner parks only on a job that
+// runs on another thread.
+//
+// The counter-program: down(d) spawns down(d - 1) and joins it. Two
+// threads (main and one worker, a raw Linux thread), one deque.
+// CLAIM = true: the rule above; exits 13 with the right sum at any depth.
+// CLAIM = false: round 1's rule (the awaited job is run only by helping,
+// 32 levels deep at most, then the joiner parks on the job's state word);
+// both threads end parked on jobs nobody runs: exits 2 (the hang, found
+// by a count of parked joiners instead of waiting for ever).
+const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+
+const CLAIM: bool = true
+const DEPTH: usize = 200
+const HELP_LIMIT: usize = 32
+const JOBS: usize = 20000
+const NONE: usize = 0xFFFFFFFF
+
+const QUEUED: u32 = 1
+const RUNNING: u32 = 2
+const DONE: u32 = 3
+
+const Job = struct { state: u32, argument: usize, result: usize }
+
+var jobs: [JOBS]Job = undefined
+var made: usize = 0
+
+// The deque: a stack of job numbers under a spin word (the newest first).
+var stack: [JOBS]usize = undefined
+var top: usize = 0
+var word: u32 = 0
+
+// How deep each thread helps (0: main, 1: the worker), how many joiners
+// are parked, and the worker's stack (to tell the threads apart).
+var helping: [2]usize = undefined
+var parked: u32 = 0
+var workerLow: usize = 0
+var workerHigh: usize = 0
+var claimed: usize = 0
+var skipped: usize = 0
+var deepest: usize = 0
+var tcb: [8]usize = undefined
+var childTcb: [8]usize = undefined
+var childTid: u32 = 0
+var parentTid: u32 = 0
+
+fn me() -> usize {
+    const at = @frameAddress()
+    return if at >= workerLow && at < workerHigh { 1 } else { 0 }
+}
+
+fn take() -> void {
+    while true {
+        const got = @cmpxchgWeak(u32, &word, 0, 1, acquire, monotonic)
+        if got.0 { return }
+    }
+}
+
+fn give() -> void { @atomicStore(u32, &word, 0, release) }
+
+fn push(job: usize) -> void {
+    take()
+    stack[top] = job
+    top += 1
+    give()
+}
+
+fn pop() -> usize {
+    take()
+    var job = NONE
+    if top > 0 {
+        top -= 1
+        job = stack[top]
+    }
+    give()
+    return job
+}
+
+fn spawn(argument: usize) -> usize {
+    const job = @atomicRmw(usize, &made, add, 1, monotonic)
+    jobs[job].argument = argument
+    jobs[job].result = 0
+    @atomicStore(u32, &jobs[job].state, QUEUED, release)
+    push(job)
+    return job
+}
+
+fn run(job: usize) -> void {
+    jobs[job].result = down(jobs[job].argument)
+    @atomicStore(u32, &jobs[job].state, DONE, release)
+}
+
+// Whether this thread got the job (queued to running): one compare-exchange
+// decides between a joiner, a helper and the worker.
+fn claim(job: usize) -> bool { return @cmpxchgStrong(u32, &jobs[job].state, QUEUED, RUNNING, acquire, monotonic).0 }
+
+fn join(job: usize) -> usize {
+    const who = me()
+    while true {
+        if @atomicLoad(u32, &jobs[job].state, acquire) == DONE { return jobs[job].result }
+        // The job the joiner waits for, while nobody started it: run here,
+        // at any depth (it is the program's own recursion).
+        if CLAIM && claim(job) {
+            _ = @atomicRmw(usize, &claimed, add, 1, monotonic)
+            run(job)
+            return jobs[job].result
+        }
+        // Other work, within the help limit.
+        if helping[who] < HELP_LIMIT {
+            const other = pop()
+            if other != NONE {
+                if claim(other) {
+                    helping[who] += 1
+                    if helping[who] > deepest { deepest = helping[who] }
+                    run(other)
+                    helping[who] -= 1
+                } else {
+                    // (Claimed by its joiner meanwhile: the entry is skipped.)
+                    _ = @atomicRmw(usize, &skipped, add, 1, monotonic)
+                }
+                continue
+            }
+        }
+        // Parked on the job's state word. Both threads parked: nobody is
+        // left to run anything.
+        const now = @atomicRmw(u32, &parked, add, 1, seq_cst) + 1
+        var turns: usize = 0
+        while @atomicLoad(u32, &jobs[job].state, acquire) != DONE {
+            if @atomicLoad(u32, &parked, seq_cst) == 2 {
+                turns += 1
+                if turns > 2000 { _ = linux.syscall1(231, 2) }
+            } else {
+                turns = 0
+            }
+            _ = thread.yield()
+        }
+        _ = @atomicRmw(u32, &parked, sub, 1, seq_cst)
+    }
+    return 0
+}
+
+fn down(depth: usize) -> usize {
+    if depth == 0 { return 1 }
+    const rest = spawn(depth - 1)
+    return 1 + join(rest)
+}
+
+// The worker: takes the newest job; one its joiner claimed is skipped.
+fn worker(argument: usize) -> usize {
+    while true {
+        const job = pop()
+        if job == NONE {
+            _ = thread.yield()
+            continue
+        }
+        if claim(job) { run(job) } else { _ = @atomicRmw(usize, &skipped, add, 1, monotonic) }
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    helping[0] = 0
+    helping[1] = 0
+    tcb[0] = @intFromPtr(&tcb)
+    if linux.syscall2(158, 4098, @intFromPtr(&tcb)) != 0 { return 1 }
+    childTcb[0] = @intFromPtr(&childTcb)
+    const size: usize = 256 * 1024 * 1024
+    const mapped = linux.syscall6(linux.SYS_mmap, 0, size, 3, 34 | 0x4000, 18446744073709551615, 0)
+    if mapped < 0 { return 3 }
+    workerLow = @intCast(usize, mapped)
+    workerHigh = workerLow + size
+    const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_SETTLS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+    childTid = 1
+    const tid = @spawnThread(flags, workerHigh, @intFromPtr(&parentTid), @intFromPtr(&childTid), @intFromPtr(&childTcb), worker, 0)
+    if tid <= 0 { return 4 }
+    var round: usize = 0
+    while round < 50 {
+        @atomicStore(usize, &made, 0, release)
+        const total = down(DEPTH)
+        if total != DEPTH + 1 { _ = linux.syscall1(231, 5) }
+        // (Every job done before the table is used again.)
+        while true {
+            take()
+            const empty = top == 0
+            give()
+            if empty { break }
+            _ = thread.yield()
+        }
+        round += 1
+    }
+    _ = linux.syscall1(231, 13)
+    return 13
+}

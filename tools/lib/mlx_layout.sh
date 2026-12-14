@@ -36,6 +36,33 @@ mlx_all_programs=(
     nexus mlx-net
 )
 
+# The names these programs had before they took their product names
+# (fdf2c030d), OLD:NEW: an install from before keeps its copies, entries,
+# units and services under the old names beside the new ones until
+# tools/remove_old_mlx_layout.sh takes them away.
+mlx_renamed_programs=(
+    mlx-compositor:kepler mlx-terminal:vector mlx-sh:flux mlx-dock:orbit
+    mlx-topbar:horizon mlx-launcher:launch mlx-settings:control
+    mlx-files:polaris mlx-ipcd:synapse mlx-audiod:resonance
+    mlx-permissions:scope mlx-notifyd:beacon mlx-login:sentinel
+    mlx-greeter:aurora mlx-lock:umbra mlx-netd:nexus
+    mlx-splash:ignition mlx-splashctl:ignitionctl
+    mlx-init:impulse mlx-initctl:impulsectl
+)
+
+# The name PROGRAM had before the rename; PROGRAM itself when it kept its
+# name.
+mlx_former_name() {
+    local pair
+    for pair in "${mlx_renamed_programs[@]}"; do
+        if [[ "${pair#*:}" == "$1" ]]; then
+            echo "${pair%%:*}"
+            return 0
+        fi
+    done
+    echo "$1"
+}
+
 # The files mlx_install_path_files writes, relative to DESTDIR.
 mlx_path_files=(
     /etc/profile.d/mlx.sh
@@ -164,19 +191,29 @@ mlx_remove_path_files() {
     return 0
 }
 
-# Says so when copies from the layouts before PREFIX/bin/mlx are still
-# there (tools/remove_old_mlx_layout.sh lists and removes them).
+# Says so when copies from the layouts before PREFIX/bin/mlx, or programs
+# under their names from before the rename, are still there
+# (tools/remove_old_mlx_layout.sh lists and removes them).
 mlx_note_old_layout() {
-    local destdir=$1 bindir=$2 dir program found=0
+    local destdir=$1 bindir=$2 dir program pair found=0 renamed=()
+    # The layouts before came before the rename too: their copies have the
+    # names from before.
     for dir in /usr/local/bin /usr/bin; do
         [[ "$dir" == "$bindir" ]] && continue
         for program in "${mlx_all_programs[@]}"; do
-            if [[ -e "$destdir$dir/$program" ]]; then found=1; fi
+            if [[ -e "$destdir$dir/$(mlx_former_name "$program")" ]]; then found=1; fi
         done
+    done
+    for pair in "${mlx_renamed_programs[@]}"; do
+        if [[ -e "$destdir$bindir/${pair%%:*}" ]]; then renamed+=("${pair%%:*}"); fi
     done
     if [[ $found -eq 1 ]]; then
         echo "note: copies from before $bindir are still in /usr/local/bin or /usr/bin;"
         echo "      tools/remove_old_mlx_layout.sh shows them, with --remove it removes them"
+    fi
+    if [[ ${#renamed[@]} -gt 0 ]]; then
+        echo "note: programs under their names from before the rename are still in $bindir (${renamed[*]});"
+        echo "      tools/remove_old_mlx_layout.sh shows them with their entries and units, with --remove it removes them"
     fi
     return 0
 }

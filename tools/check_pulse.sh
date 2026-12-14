@@ -32,6 +32,10 @@
 #
 #   tools/check_pulse.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -233,7 +237,7 @@ sleep 0.6
 inputs=$(pactl list sink-inputs)
 [[ "$inputs" == *"media.name = \"long-tone\""* && "$inputs" == *"application.name = \"checker\""* ]] || fail "the sink input: $inputs"
 echo "ok   the sink input is listed with its app and name"
-index=$(pactl list sink-inputs short | awk '{print $1; exit}')
+index=$(pactl list sink-inputs short | to_end awk '{print $1; exit}')
 pactl set-sink-input-volume "$index" 50% || fail "set-sink-input-volume"
 expect "a stream's volume" "50%" pactl list sink-inputs
 pactl set-sink-volume @DEFAULT_SINK@ 50% || fail "set-sink-volume"

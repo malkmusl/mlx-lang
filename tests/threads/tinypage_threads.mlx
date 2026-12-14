@@ -1,0 +1,280 @@
+// std.tinypage_allocator under threads started by hand (raw_threads.mlx,
+// before std has a thread API: docs/internals/threads/SMART-THREADS.md
+// 4.2, step 6), through std.page_allocator as a program takes them:
+//
+//   1. eight threads touch the tiny pages first, at the same moment (the
+//      region is looked for once, by the thread whose compare-exchange
+//      takes it, the others wait for its answer), and take and give back
+//      blocks of 16 to 2048 bytes, each zeroed when it comes, inside the
+//      region, filled with its thread's mark and found unchanged when it
+//      goes;
+//   2. the heap is told a thread started (std.heap.noteThreadStarted), and
+//      eight threads fill 2,048 pages with blocks of 2 KiB (every page
+//      step 1 left among them) and give them all back: every empty page
+//      is kept (up to 4,096 in a process with threads, a page given back
+//      being a flush in every processor), so its memory is still there
+//      (mincore).
+//
+//     tinypage_threads [alone]
+//
+// `alone`: step 2 on the main thread, the heap never told of a thread: 64
+// empty pages are kept and the others' memory goes back, as before there
+// were threads. Exits 13 when every check held (another number: the check
+// that failed). tools/check_std_threads.sh runs it.
+const std = @import("std")
+const raw = @import("./raw_threads.mlx")
+
+const tiny = std.tinypage_allocator
+const linux = std.linux
+
+const THREADS: usize = 8
+const BLOCKS: usize = 300
+const ROUNDS: usize = 20
+const FILL_BLOCKS: usize = 512
+const FILL_SIZE: usize = 2048
+// The tiny pages' empty pages kept (std/bootstrap/tinypage_allocator.mlx:
+// KEEP_EMPTY, KEEP_THREADED).
+const KEEP_EMPTY: usize = 64
+const KEEP_THREADED: usize = 4096
+const LOOKED_AT: usize = 16384
+
+var crew: raw.Crew = undefined
+var gate: u32 = 0
+var held_all: u32 = 0
+var failures: [8]usize = undefined
+var held: [8][512]usize = undefined
+// mincore's answer for the region's pages.
+var residency: [16384]u8 = undefined
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+// A small pseudo-random sequence (no clock: each run is the same).
+fn next(seed: *usize) -> usize {
+    seed.* = seed.* *% 6364136223846793005 +% 1442695040888963407
+    return seed.* >> 33
+}
+
+fn zeroed(address: usize, length: usize) -> bool {
+    const bytes = bytesAt(address)
+    var at: usize = 0
+    while at < length {
+        if bytes[at] != 0 { return false }
+        at += 1
+    }
+    return true
+}
+
+fn fill(address: usize, length: usize, mark: u8) -> void {
+    const bytes = bytesAt(address)
+    var at: usize = 0
+    while at < length {
+        bytes[at] = mark
+        at += 1
+    }
+}
+
+fn holds(address: usize, length: usize, mark: u8) -> bool {
+    const bytes = bytesAt(address)
+    var at: usize = 0
+    while at < length {
+        if bytes[at] != mark { return false }
+        at += 1
+    }
+    return true
+}
+
+fn inRegion(address: usize) -> bool { return address >= tiny.DATA && address < tiny.END }
+
+// Step 1: blocks of every size, taken and given back in rounds.
+fn mixed(index: usize) -> usize {
+    raw.arrive(&gate, @intCast(u32, THREADS))
+    const allocator = std.page_allocator.init()
+    const mark = @intCast(u8, 1 + index)
+    var seed = index + 1
+    var lengths: [300]usize = undefined
+    var round: usize = 0
+    while round < ROUNDS {
+        var taken: usize = 0
+        while taken < BLOCKS {
+            const length = 16 + next(&seed) % 2033
+            const block = allocator.alloc(length, 8)
+            if block == null {
+                failures[index] = 30
+                return 0
+            }
+            const address = @intFromPtr(block.?)
+            if !inRegion(address) {
+                failures[index] = 31
+                return 0
+            }
+            if !zeroed(address, length) {
+                failures[index] = 32
+                return 0
+            }
+            fill(address, length, mark)
+            held[index][taken] = address
+            lengths[taken] = length
+            taken += 1
+        }
+        taken = 0
+        while taken < BLOCKS {
+            if !holds(held[index][taken], lengths[taken], mark) {
+                failures[index] = 33
+                return 0
+            }
+            allocator.free(bytesAt(held[index][taken]), lengths[taken], 8)
+            taken += 1
+        }
+        round += 1
+    }
+    return 0
+}
+
+// Step 2: 512 blocks of 2 KiB (256 pages) a thread, held until every
+// thread has taken its own (2,048 pages at once), then all given back.
+fn filling(index: usize) -> usize {
+    raw.arrive(&gate, @intCast(u32, THREADS))
+    const took = takeAll(index)
+    raw.arrive(&held_all, @intCast(u32, THREADS))
+    if took { giveAll(index) }
+    return 0
+}
+
+fn takeAll(index: usize) -> bool {
+    const allocator = std.page_allocator.init()
+    const mark = @intCast(u8, 101 + index)
+    var taken: usize = 0
+    while taken < FILL_BLOCKS {
+        const block = allocator.alloc(FILL_SIZE, FILL_SIZE)
+        if block == null {
+            failures[index] = 40
+            return false
+        }
+        const address = @intFromPtr(block.?)
+        if !inRegion(address) || !zeroed(address, FILL_SIZE) {
+            failures[index] = 41
+            return false
+        }
+        fill(address, FILL_SIZE, mark)
+        held[index][taken] = address
+        taken += 1
+    }
+    return true
+}
+
+fn giveAll(index: usize) -> void {
+    const allocator = std.page_allocator.init()
+    const mark = @intCast(u8, 101 + index)
+    var taken: usize = 0
+    while taken < FILL_BLOCKS {
+        if !holds(held[index][taken], FILL_SIZE, mark) {
+            failures[index] = 42
+            return
+        }
+        allocator.free(bytesAt(held[index][taken]), FILL_SIZE, FILL_SIZE)
+        taken += 1
+    }
+}
+
+fn checked() -> usize {
+    var index: usize = 0
+    while index < THREADS {
+        if failures[index] != 0 { return failures[index] }
+        index += 1
+    }
+    return 0
+}
+
+// With no block out, every page handed out is empty: those whose memory
+// is still there are the ones kept (of the first LOOKED_AT; a page given
+// back has no memory until it is used again).
+fn keptPages() -> usize {
+    var usage: tiny.Usage = undefined
+    tiny.usage(&usage)
+    if usage.blocks != 0 { return 0 }
+    const pages = if usage.pages > LOOKED_AT { LOOKED_AT } else { usage.pages }
+    if linux.syscall3(linux.SYS_mincore, tiny.DATA, pages * 4096, @intFromPtr(&residency)) != 0 { return 0 }
+    var count: usize = 0
+    var page: usize = 0
+    while page < pages {
+        if residency[page] & 1 != 0 { count += 1 }
+        page += 1
+    }
+    return count
+}
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while rest > 0 || count == 0 {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        say(digits[count..count + 1])
+    }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    const alone = arguments.length > 1 && arguments[1][0] == 97
+    var index: usize = 0
+    while index < THREADS {
+        failures[index] = 0
+        index += 1
+    }
+    var usage: tiny.Usage = undefined
+    if alone {
+        var thread: usize = 0
+        while thread < THREADS {
+            if !takeAll(thread) { return @intCast(u8, failures[thread]) }
+            thread += 1
+        }
+        thread = 0
+        while thread < THREADS {
+            giveAll(thread)
+            thread += 1
+        }
+        const failed = checked()
+        if failed != 0 { return @intCast(u8, failed) }
+        tiny.usage(&usage)
+        if usage.blocks != 0 { return 5 }
+        const kept = keptPages()
+        say("tinypage_threads: the main thread alone, ")
+        sayNumber(usage.empty)
+        say(" empty pages, ")
+        sayNumber(kept)
+        say(" kept\n")
+        if kept != KEEP_EMPTY { return 6 }
+        return 13
+    }
+    if !raw.start(&crew, THREADS, mixed) { return 3 }
+    raw.join(&crew)
+    const mixed_failed = checked()
+    if mixed_failed != 0 { return @intCast(u8, mixed_failed) }
+    tiny.usage(&usage)
+    if usage.pages == 0 { return 4 }
+    if usage.blocks != 0 { return 5 }
+    std.heap.noteThreadStarted()
+    gate = 0
+    if !raw.start(&crew, THREADS, filling) { return 3 }
+    raw.join(&crew)
+    const filling_failed = checked()
+    if filling_failed != 0 { return @intCast(u8, filling_failed) }
+    tiny.usage(&usage)
+    if usage.blocks != 0 { return 7 }
+    const kept = keptPages()
+    say("tinypage_threads: 8 threads, ")
+    sayNumber(usage.empty)
+    say(" empty pages, ")
+    sayNumber(kept)
+    say(" kept\n")
+    if usage.pages < THREADS * FILL_BLOCKS * FILL_SIZE / 4096 || kept != usage.pages || kept > KEEP_THREADED { return 8 }
+    return 13
+}

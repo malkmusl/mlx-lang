@@ -23,6 +23,10 @@
 #
 #   tools/check_brix_session.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -299,7 +303,7 @@ ask() {
 start -machine q35 -no-reboot
 wait_for '^brixOS: display 1024x768 '
 wait_for '^brixOS: power off by ACPI: PM1a control at 0x[0-9a-f]*, S5 type [0-7].*; reset by ACPI.s reset register (port 0xcf9, value 0x[0-9a-f]*)$'
-echo "ok   q35: $(output | grep -a '^brixOS: power off by ACPI' | head -1 | sed 's/^brixOS: //')"
+echo "ok   q35: $(output | grep -a '^brixOS: power off by ACPI' | to_end head -1 | sed 's/^brixOS: //')"
 greeter_up 1
 echo "ok   the greeter shows Restart and Shut Down under its card"
 click_for "the greeter's question before a restart" "${greeter_restart[@]}" blue "${greeter_confirm_button[@]}" 1500
@@ -321,7 +325,7 @@ echo "ok   Restart on the greeter: sentinel lets the user who holds the seat, im
 start
 wait_for '^brixOS: display 1024x768 '
 wait_for '^brixOS: power off by ACPI: PM1a control at 0x[0-9a-f]*, S5 type [0-7].*; reset by port 0xcf9 (the tables name no reset register)$'
-echo "ok   pc: $(output | grep -a '^brixOS: power off by ACPI' | head -1 | sed 's/^brixOS: //')"
+echo "ok   pc: $(output | grep -a '^brixOS: power off by ACPI' | to_end head -1 | sed 's/^brixOS: //')"
 greeter_up 1
 log_in 1
 echo "ok   the greeter logs brix in; the desktop is up"
@@ -334,7 +338,8 @@ printf 'DBUS_SYSTEM_BUS_ADDRESS=unix:path=/temporary/bus powerask poweroff\r' >&
 wait_for '^ipc: powerask may use login.power$'
 wait_for '^login: power off refused: :1\.[0-9]* is user 0, the seat is user 1000.s$'
 wait_for '^powerask: refused$'
-output | grep -a -q '^impulse: poweroff$' && fail "a power off asked by a user who does not hold the seat reached the init"
+output > "$work/now"
+grep -a -q '^impulse: poweroff$' "$work/now" && fail "a power off asked by a user who does not hold the seat reached the init"
 echo "ok   a program of another user (root on the serial console) asks for a power off: sentinel refuses it, the init never hears of it"
 
 # The session menu: five rows, the last two Restart and Shut Down.
@@ -359,7 +364,8 @@ time.sleep(0.5)
 PY
 wait_pixels "the question of Restart after a double click on its row" blue "${menu_confirm_button[@]}" 1500
 sleep 2
-output | grep -a -q '^impulse: reboot$' && fail "a double click on Restart restarted the machine: its second click answered the question"
+output > "$work/now"
+grep -a -q '^impulse: reboot$' "$work/now" && fail "a double click on Restart restarted the machine: its second click answered the question"
 (( $(pixels blue "${menu_confirm_button[@]}") > 1500 )) || fail "the question of Restart is gone after a double click on its row"
 echo "ok   a double click on Restart only asks: the question stays, nothing restarts"
 
@@ -367,8 +373,9 @@ echo "ok   a double click on Restart only asks: the question stays, nothing rest
 click "${menu_cancel[@]}"
 wait_pixels "the session menu's list after Cancel" light "${row_settings[@]}" 40
 (( $(pixels blue "${menu_confirm_button[@]}") < 200 )) || fail "the question is still there after Cancel"
-output | grep -a -q '^impulse: \(reboot\|poweroff\)$' && fail "Cancel did not cancel: the init was asked to end the system"
-output | grep -a -q 'login: session ended' && fail "Cancel did not cancel: the session ended"
+output > "$work/now"
+grep -a -q '^impulse: \(reboot\|poweroff\)$' "$work/now" && fail "Cancel did not cancel: the init was asked to end the system"
+grep -a -q 'login: session ended' "$work/now" && fail "Cancel did not cancel: the session ended"
 echo "ok   Cancel takes the question away: the list is back, the session goes on"
 
 # Log Out: asked first, then the session ends and the greeter is back.

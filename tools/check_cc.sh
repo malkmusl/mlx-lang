@@ -32,6 +32,10 @@
 #
 #   tools/check_cc.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -52,7 +56,7 @@ echo "ok   the prefix snapshot's lists name every variable of the compiler's mod
 
 tests=compiler/cc/tests
 (cd "$tests" && "$cc" -E preprocess.c) > "$work/preprocess.out" 2> "$work/preprocess.err" || fail "-E: $(head -3 "$work/preprocess.err")"
-cmp -s "$tests/preprocess.expected" "$work/preprocess.out" || fail "-E differs: $(diff "$tests/preprocess.expected" "$work/preprocess.out" | head -10)"
+cmp -s "$tests/preprocess.expected" "$work/preprocess.out" || fail "-E differs: $(diff "$tests/preprocess.expected" "$work/preprocess.out" | to_end head -10)"
 echo "ok   -E: the C11 examples expand as the standard says"
 
 # The test programs: NAME.c (and NAME2.c), their expected output.
@@ -73,7 +77,7 @@ for name in "${programs[@]}"; do
     status=0
     (cd "$work/run" && timeout 20 "$work/$name" arg > "$work/$name.out" 2>&1) || status=$?
     echo "exit $status" >> "$work/$name.out"
-    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.out" | head -12)"
+    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.out" | to_end head -12)"
 done
 echo "ok   ${#programs[@]} programs compile and run as expected: ${programs[*]}"
 
@@ -120,7 +124,7 @@ for name in "${programs[@]}"; do
     status=0
     (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$lib" "$work/$name" arg > "$work/$name.mlxlibc" 2>&1) || status=$?
     echo "exit $status" >> "$work/$name.mlxlibc"
-    cmp -s "$tests/$name.expected" "$work/$name.mlxlibc" || fail "$name on mlxlibc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.mlxlibc" | head -12)"
+    cmp -s "$tests/$name.expected" "$work/$name.mlxlibc" || fail "$name on mlxlibc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.mlxlibc" | to_end head -12)"
 done
 echo "ok   the ${#programs[@]} programs run alike on mlxlibc as loader and C library"
 
@@ -129,7 +133,7 @@ echo "ok   the ${#programs[@]} programs run alike on mlxlibc as loader and C lib
 status=0
 (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$work/own" arg > "$work/own.out" 2>&1) || status=$?
 echo "exit $status" >> "$work/own.out"
-cmp -s "$tests/libc.expected" "$work/own.out" || fail "the program with mlxlibc as interpreter prints otherwise: $(diff "$tests/libc.expected" "$work/own.out" | head -8)"
+cmp -s "$tests/libc.expected" "$work/own.out" || fail "the program with mlxlibc as interpreter prints otherwise: $(diff "$tests/libc.expected" "$work/own.out" | to_end head -8)"
 echo "ok   --dynamic-linker: a program naming libmlxc.so.1 as its interpreter runs on its own"
 
 # Separate compilation: the programs from objects and archives.
@@ -149,11 +153,11 @@ for name in "${programs[@]}"; do
     status=0
     (cd "$work/run" && timeout 20 "$work/sep/$name" arg > "$work/sep/$name.out" 2>&1) || status=$?
     echo "exit $status" >> "$work/sep/$name.out"
-    cmp -s "$tests/$name.expected" "$work/sep/$name.out" || fail "$name from objects prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/sep/$name.out" | head -12)"
+    cmp -s "$tests/$name.expected" "$work/sep/$name.out" || fail "$name from objects prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/sep/$name.out" | to_end head -12)"
     status=0
     (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$lib" "$work/sep/$name" arg > "$work/sep/$name.mlxlibc" 2>&1) || status=$?
     echo "exit $status" >> "$work/sep/$name.mlxlibc"
-    cmp -s "$tests/$name.expected" "$work/sep/$name.mlxlibc" || fail "$name from objects on mlxlibc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.mlxlibc" | head -12)"
+    cmp -s "$tests/$name.expected" "$work/sep/$name.mlxlibc" || fail "$name from objects on mlxlibc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.mlxlibc" | to_end head -12)"
 done
 echo "ok   -c, mlx-ar, -L and -l: the ${#programs[@]} programs built from objects and archives run alike, on glibc and on mlxlibc"
 # -MD, -MMD, -MF, -MT: the dependency file make and mlx build read.

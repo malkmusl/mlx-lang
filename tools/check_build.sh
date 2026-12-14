@@ -11,6 +11,10 @@
 #
 #   tools/check_build.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -166,7 +170,7 @@ grep -q '^mlx build: 6 built' "$work/after-clean.log" || fail "after --clean not
 echo "ok   --force, an unknown step, --clean"
 
 (cd "$project" && "$compiler" --quiet --depfile="$work/deps" src/hello.mlx -o "$work/hello") || fail "--depfile failed"
-head -n 2 "$work/deps" | tr '\n' ' ' | grep -qx 'src/hello.mlx src/greet.mlx ' || head -n 1 "$work/deps" | grep -qx 'src/hello.mlx' || fail "--depfile did not list the modules" "$work/deps"
+head -n 2 "$work/deps" | tr '\n' ' ' | to_end grep -qx 'src/hello.mlx src/greet.mlx ' || head -n 1 "$work/deps" | to_end grep -qx 'src/hello.mlx' || fail "--depfile did not list the modules" "$work/deps"
 grep -qx 'src/greet.mlx' "$work/deps" && grep -q '^std/' "$work/deps" || fail "--depfile left out imports" "$work/deps"
 echo "ok   the compiler lists the modules it read with --depfile"
 # A command's dependency file in make's form (as mlx-cc -MD writes it):

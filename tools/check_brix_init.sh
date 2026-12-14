@@ -13,6 +13,10 @@
 #
 #   tools/check_brix_init.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -167,7 +171,7 @@ wait_for '^ignition: told to quit, the picture stays$'
 # animation stutters this line tells drawing from the copy to the display
 # from a splash kept waiting.
 wait_for '^ignition: [0-9]*x[0-9]*, [0-9]* frames in [0-9.]* s ([0-9.]* a second); a frame: [0-9.]* ms to draw, [0-9.]* ms to the display, [0-9.]* ms at most$'
-echo "ok   the splash says what its frames cost when it ends: $(output | grep -a '^ignition: [0-9]*x[0-9]*, ' | head -1 | sed 's/^ignition: //')"
+echo "ok   the splash says what its frames cost when it ends: $(output | grep -a '^ignition: [0-9]*x[0-9]*, ' | to_end head -1 | sed 's/^ignition: //')"
 # Then mlx-console takes the screen: its prompt, pixel for pixel.
 same() {
     local dump=$1 text=$2 what=$3

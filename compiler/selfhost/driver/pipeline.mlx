@@ -9,6 +9,11 @@ const builtin_module = @import("./builtin.mlx")
 const types = @import("../types.mlx")
 const symbols = @import("../symbols.mlx")
 const diagnostic = @import("../diagnostic.mlx")
+const array_lengths = @import("../sema/array_lengths.mlx")
+const comptime_faults = @import("../sema/comptime_faults.mlx")
+const type_names = @import("../sema/type_names.mlx")
+const builtins = @import("../builtins.mlx")
+const literal_fit = @import("../sema/literal_fit.mlx")
 const lir = @import("../ir/lir.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
@@ -40,7 +45,22 @@ pub const Pipeline = struct {
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
+            if options.invalidOptionLength != 0 && Self.isReportOption(options) {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.reportFrames && !Self.namesSource(options) {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--report=frames: the names come right after the option, before the .mlx file it reports on")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
             if !Self.androidOptionsValid(&reporter, options) {
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.reportFrames && options.target != options_module.Target.x86_64_linux && options.target != options_module.Target.x86_64_brixos && options.target != options_module.Target.x86_64_freestanding {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--report=frames reports the x86_64 backend's frames; build for an x86_64 target")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -104,7 +124,9 @@ pub const Pipeline = struct {
             var symbol_store = symbols.initStore(allocator, modules.moduleCount(loader) * 64 + 64)
             crash.contextAt("checking", input, 0)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
-            if status == 0 && options.hasOutput {
+            // (--report=frames without -o: the code is made, and nothing
+            // written.)
+            if status == 0 && (options.hasOutput || options.reportFrames) {
                 crash.contextAt("writing the program of", input, 0)
                 status = Self.emitExecutable(loader, allocator, &type_store, &symbol_store, options, &reporter)
             }
@@ -179,7 +201,37 @@ pub const Pipeline = struct {
             }
             reporter_module.Reporter.failureAt(diagnostic.Code.unexpected_byte, diagnostic.Phase.lexer, at, token_length, message, failing_path, failing_source)
         } else {
-            reporter_module.Reporter.failureAt(diagnostic.Code.unexpected_token, diagnostic.Phase.parser, modules.firstSyntaxByte(loader), modules.firstSyntaxLength(loader), "unexpected token while parsing module", failing_path, failing_source)
+            const message: []const u8 = if Self.followsThreadlocal(failing_source, modules.firstSyntaxByte(loader)) { "threadlocal is followed by var: `threadlocal var NAME: T = VALUE` is the one form (a constant needs no thread-local storage)" } else { "unexpected token while parsing module" }
+            reporter_module.Reporter.failureAt(diagnostic.Code.unexpected_token, diagnostic.Phase.parser, modules.firstSyntaxByte(loader), modules.firstSyntaxLength(loader), message, failing_path, failing_source)
+        }
+    }
+
+    // Whether the token at `at` comes right after the word `threadlocal`
+    // (spaces and tabs between): the parser takes only `var` there
+    // (parser/syntax.mlx, parseDeclaration).
+    fn followsThreadlocal(source: []const u8, at: usize) -> bool {
+        const word: []const u8 = "threadlocal"
+        var end = if at <= source.length { at } else { source.length }
+        while end > 0 && (source[end - 1] == 32 || source[end - 1] == 9) { end -= 1 }
+        if end == at || end < word.length { return false }
+        const start = end - word.length
+        var k: usize = 0
+        while k < word.length {
+            if source[start + k] != word[k] { return false }
+            k += 1
+        }
+        if start == 0 { return true }
+        const before = source[start - 1]
+        return !(before == 95 || (before >= 48 && before <= 57) || (before >= 65 && before <= 90) || (before >= 97 && before <= 122))
+    }
+
+    // `text` after `length.*` bytes of `into`, up to `limit` bytes in all.
+    fn putClipped(into: [*]u8, length: *usize, text: []const u8, limit: usize) -> void {
+        for byte in text {
+            if length.* < limit {
+                into[length.*] = byte
+                length.* += 1
+            }
         }
     }
 
@@ -230,6 +282,12 @@ pub const Pipeline = struct {
             reporter_module.Reporter.failActiveStep(reporter, unsafe_errors)
             return 5
         }
+        const literal_errors = modules.literalRanges(loader)
+        if literal_errors != 0 {
+            reporter_module.Reporter.failureIn(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, "integer literal larger than the compiler holds", Self.pathForFirstError(loader))
+            reporter_module.Reporter.failActiveStep(reporter, literal_errors)
+            return 5
+        }
         reporter_module.Reporter.progress(reporter, 3, "analyze declaration types")
         const declaration_errors = modules.analyzeDeclarations(loader, type_store, symbol_store)
         if declaration_errors != 0 {
@@ -252,11 +310,27 @@ pub const Pipeline = struct {
         return 0
     }
 
+    // Whether the program runs at the addresses it is linked for, so that
+    // the image writer can put addresses into a constant table's image (its
+    // strings, functions and other tables: lower.setStaticAddresses).
+    // An executable for Linux or brixOS (ET_EXEC, static or dynamically
+    // linked) is; a shared object (--shared, --plugin, Android's
+    // libmain.so) is loaded anywhere, and a kernel (x86_64-freestanding:
+    // brixOS's is linked at 0x400000 and runs in the higher half) is not.
+    fn loadedAsLinked(options: options_module.Options) -> bool {
+        if options.shared || options.plugin { return false }
+        return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.aarch64_linux
+    }
+
     fn emitExecutable(loader: *modules.Loader, allocator: arena_allocator.Allocator, type_store: *types.Store, symbol_store: *symbols.Store, options: options_module.Options, reporter: *reporter_module.Reporter) -> u8 {
         reporter_module.Reporter.progress(reporter, 5, "lower typed AST to LIR")
         const node_count = modules.nodeCount(loader)
         var ir = lir.initCapacity(allocator, node_count + node_count / 2 + 64, node_count / 2 + 64)
         var builder = lower.init(&ir, type_store, symbol_store, loader, allocator, options.optimizationLevel, options.runtimeSafety)
+        lower.setStaticAddresses(&builder, Self.loadedAsLinked(options))
+        // (x86_64 keeps the aggregate arena in r14 and r15; aarch64 in one
+        // global its helper bumps.)
+        lower.setArenaRegisters(&builder, Self.hasArenaRegisters(options))
         reporter_module.Reporter.metric(reporter, "runtime safety checks", if options.runtimeSafety { 1 } else { 0 })
         Self.lowerModules(loader, &builder, !options.shared && !options.plugin)
         Self.traceLir(reporter, &builder, &ir)
@@ -266,15 +340,227 @@ pub const Pipeline = struct {
             const unsupported = lower.unsupportedInstructionCount(&builder)
             reporter_module.Reporter.metric(reporter, "unsupported executable lowerings", unsupported)
             const unsupported_module = lower.firstUnsupportedModuleId(&builder)
+            // What the lowering stopped at: a construct it has no lowering
+            // for, or a value that had to be known at compile time and was
+            // not (in a generic function's body, which sema does not read,
+            // this is where that is found out; an array's length is said
+            // with sema's words, sema/array_lengths.mlx).
+            const failure = lower.firstFailure(&builder)
+            var failure_code = diagnostic.Code.unsupported_instruction_lowering
+            var failure_phase = diagnostic.Phase.codegen
+            var failure_message: []const u8 = "construct has no specified executable lowering"
+            if failure == lower.Failure.array_length_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.UNKNOWN
+            } else if failure == lower.Failure.array_length_negative {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.NEGATIVE
+            } else if failure == lower.Failure.builtin_value_unknown {
+                failure_code = diagnostic.Code.invalid_type_reflection
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "this builtin takes a type, and its argument is none that could be resolved"
+            } else if failure == lower.Failure.type_unresolved {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "this type could not be resolved"
+            } else if failure == lower.Failure.array_literal_length {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.LITERAL
+            } else if failure == lower.Failure.array_too_large {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.TOO_LARGE
+            } else if failure == lower.Failure.comptime_condition_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the condition marked `comptime` is not known at compile time"
+            } else if failure == lower.Failure.reflection_name_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the name a reflection builtin takes must be known at compile time"
+            } else if failure == lower.Failure.comptime_argument_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the argument of a comptime parameter must be known at compile time"
+            } else if failure == lower.Failure.inferred_array {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "`[_]T` takes the length of an array of T, and this initializer is none"
+            } else if failure == lower.Failure.type_argument_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "an argument of a generic type is a type, or an integer or bool known at compile time"
+            } else if failure == lower.Failure.alignment_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.ALIGNMENT_UNKNOWN
+            } else if failure == lower.Failure.alignment_power {
+                failure_code = diagnostic.Code.alignment_violation
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.ALIGNMENT_POWER
+            } else if failure == lower.Failure.sentinel_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.SENTINEL_UNKNOWN
+            } else if failure == lower.Failure.array_sentinel {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = array_lengths.SENTINEL
+            } else if failure == lower.Failure.quota_unknown {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the quota @setEvalBranchQuota sets must be an integer known at compile time"
+            } else if failure == lower.Failure.comptime_slice_argument {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a string or another slice as a comptime parameter's argument is not supported by this compiler (a comptime parameter takes a type, an integer, a bool or an enum's value)"
+            } else if failure == lower.Failure.thread_local_initializer {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a threadlocal's initial value must be one the thread-local image holds: integer and bool constants, float literals, enum values, `undefined`, `null`, optionals, struct and array literals of them, and the addresses of functions, strings and constant tables (not a call's result, a variable's address, a named constant aggregate or an element of one, float arithmetic or a comptime call): every thread's area starts as a copy of the image"
+            } else if failure == lower.Failure.thread_local_local {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "threadlocal declares a module-level variable: a function's local has no thread-local storage"
+            } else if failure == lower.Failure.thread_local_linkage {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image"
+            } else if failure == lower.Failure.thread_local_alignment {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a threadlocal cannot be aligned to more than 4096 bytes: the thread-local area starts 8 bytes past a page boundary"
+            } else if failure == lower.Failure.thread_local_size {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the program's threadlocals take more than 65536 bytes, the thread-local area's limit"
+            } else if failure == lower.Failure.thread_local_type {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a threadlocal of an untyped number needs its type written (threadlocal var NAME: T = VALUE): comptime_int and comptime_float have no size in the thread-local area"
+            } else if failure == lower.Failure.thread_local_global_address {
+                failure_code = diagnostic.Code.comptime_runtime_dependency
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)"
+            } else if failure == lower.Failure.generic_depth {
+                failure_code = diagnostic.Code.comptime_branch_quota_exceeded
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "instances of generic functions nest more than 1000 deep here (a comptime recursion that does not end?)"
+            }
+            // (A value that is wrong is said with sema's words for it.)
+            var fault_bytes: [256]u8 = undefined
+            if failure == lower.Failure.comptime_fault {
+                const fault = lower.firstFailureValue(&builder)
+                var fault_text: [*]u8 = undefined
+                unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
+                var fault_length: usize = 0
+                comptime_faults.describe(type_store, symbol_store, fault, fault_text, &fault_length)
+                failure_code = comptime_faults.code(fault)
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = fault_bytes[0..fault_length]
+            }
+            // (What names a name, a field or a @compileError's text: said
+            // with it.)
+            const detail = lower.firstDetail(&builder)
+            const detail_source = modules.moduleSource(loader, unsupported_module)
+            var detail_text: []const u8 = ""
+            if detail.1 != 0 && detail.0 + detail.1 <= detail_source.length { detail_text = detail_source[detail.0..detail.0 + detail.1] }
+            if failure == lower.Failure.compile_error {
+                failure_code = diagnostic.Code.compile_error_builtin
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "@compileError"
+                if detail_text.length >= 2 && detail_text[0] == 34 { failure_message = detail_text[1..detail_text.length - 1] }
+            }
+            if failure == lower.Failure.name_unknown || failure == lower.Failure.field_unknown || failure == lower.Failure.member_unknown || failure == lower.Failure.reflection_field || failure == lower.Failure.reflection_index || failure == lower.Failure.builtin_operand {
+                var fault_text: [*]u8 = undefined
+                unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
+                var fault_length: usize = 0
+                const named = lower.firstFailureValue(&builder)
+                failure_phase = diagnostic.Phase.lowering
+                failure_code = diagnostic.Code.type_mismatch
+                if failure == lower.Failure.name_unknown {
+                    failure_code = diagnostic.Code.unknown_identifier
+                    literal_fit.put(fault_text, &fault_length, "unknown name `")
+                    Self.putClipped(fault_text, &fault_length, detail_text, 120)
+                    literal_fit.put(fault_text, &fault_length, "`")
+                } else if failure == lower.Failure.member_unknown {
+                    failure_code = diagnostic.Code.unknown_identifier
+                    literal_fit.put(fault_text, &fault_length, "`")
+                    type_names.write(type_store, symbol_store, named.typeId, fault_text, &fault_length, 100)
+                    literal_fit.put(fault_text, &fault_length, "` has no member `")
+                    Self.putClipped(fault_text, &fault_length, detail_text, 120)
+                    literal_fit.put(fault_text, &fault_length, "`")
+                } else if failure == lower.Failure.builtin_operand {
+                    var taken: []const u8 = "@tagOf takes a tagged union or an enum"
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.fieldName)) { taken = "@fieldName takes a struct, a union or an enum" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.offsetOf)) { taken = "@offsetOf takes a struct or a union" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.field)) { taken = "@field takes a struct, a union or a tuple" }
+                    if named.integer == @intCast(isize, @intFromEnum(builtins.Kind.fieldType)) { taken = "@fieldType takes a struct, a union or a tuple" }
+                    literal_fit.put(fault_text, &fault_length, taken)
+                    literal_fit.put(fault_text, &fault_length, ", and this is `")
+                    type_names.write(type_store, symbol_store, named.typeId, fault_text, &fault_length, 200)
+                    literal_fit.put(fault_text, &fault_length, "`")
+                } else {
+                    if failure != lower.Failure.field_unknown { failure_code = diagnostic.Code.invalid_type_reflection }
+                    literal_fit.put(fault_text, &fault_length, "`")
+                    type_names.write(type_store, symbol_store, named.typeId, fault_text, &fault_length, 100)
+                    if failure == lower.Failure.reflection_index {
+                        literal_fit.put(fault_text, &fault_length, "` has ")
+                        literal_fit.putNumber(fault_text, &fault_length, types.get(type_store, named.typeId).*.extraLength)
+                        literal_fit.put(fault_text, &fault_length, " fields, and none at index ")
+                        literal_fit.putNumber(fault_text, &fault_length, @bitCast(usize, named.integer))
+                    } else {
+                        // (A name given as a string literal: its text.)
+                        var field_name = detail_text
+                        if field_name.length >= 2 && field_name[0] == 34 { field_name = field_name[1..field_name.length - 1] }
+                        literal_fit.put(fault_text, &fault_length, "` has no field `")
+                        Self.putClipped(fault_text, &fault_length, field_name, 220)
+                        literal_fit.put(fault_text, &fault_length, "`")
+                    }
+                }
+                failure_message = fault_bytes[0..fault_length]
+            }
+            if failure == lower.Failure.array_length_not_integer {
+                var fault_text: [*]u8 = undefined
+                unsafe { fault_text = @ptrCast([*]u8, &fault_bytes) }
+                var fault_length: usize = 0
+                array_lengths.describeNotInteger(type_store, symbol_store, lower.firstFailureValue(&builder), fault_text, &fault_length)
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = fault_bytes[0..fault_length]
+            }
             reporter_module.Reporter.failureAt(
-                diagnostic.Code.unsupported_instruction_lowering,
-                diagnostic.Phase.codegen,
+                failure_code,
+                failure_phase,
                 lower.firstUnsupportedInstructionOffset(&builder),
                 lower.firstUnsupportedInstructionLength(&builder),
-                "construct has no specified executable lowering",
+                failure_message,
                 modules.modulePath(loader, unsupported_module),
                 modules.moduleSource(loader, unsupported_module),
             )
+            // What the name that is not known is, as sema says it.
+            const help = lower.firstHelp(&builder)
+            if help.1 != 0 {
+                const help_source = modules.moduleSource(loader, unsupported_module)
+                var help_bytes: [200]u8 = undefined
+                var help_length: usize = 0
+                help_bytes[0] = 96
+                help_length = 1
+                var at = help.0
+                while at < help.0 + help.1 && at < help_source.length && help_length < 100 {
+                    help_bytes[help_length] = help_source[at]
+                    help_length += 1
+                    at += 1
+                }
+                help_bytes[help_length] = 96
+                help_length += 1
+                var what: []const u8 = " is a parameter or a capture: its value is not known at compile time"
+                if help.2 == lower.BINDING_VAR { what = " is a `var`: its value is not known at compile time" }
+                if help.2 == lower.BINDING_CONSTANT { what = " is a constant whose initializer is not known at compile time" }
+                if help.2 == lower.BINDING_WIDE { what = " is wider than the compiler works out at compile time (-9223372036854775808 to 18446744073709551615)" }
+                for byte in what {
+                    help_bytes[help_length] = byte
+                    help_length += 1
+                }
+                const said = diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, help.0, help.0 + help.1, help_bytes[0..help_length]), modules.modulePath(loader, unsupported_module), help_source)
+            }
             reporter_module.Reporter.failActiveStep(reporter, unsupported)
             lower.deinit(&builder)
             lir.deinit(&ir)
@@ -309,6 +595,52 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
+        // An @arenaSwitch left once the optimizer removed unreachable code
+        // (lir.Lir.switchesArenas, kept by optimize) on a target whose
+        // threads share one arena: MLX-E9001 at the first one
+        // (lower.arenaSwitchSite). One in a function that is never called,
+        // or after a return, is gone by now and refuses nothing.
+        if !Self.hasArenaRegisters(options) && ir.switchesArenas && Self.firstArenaSwitch(&ir) < lir.instCount(&ir) {
+            const site = lower.arenaSwitchSite(lir.getInst(&ir, Self.firstArenaSwitch(&ir)))
+            reporter_module.Reporter.failureAt(
+                diagnostic.Code.unsupported_instruction_lowering,
+                diagnostic.Phase.lowering,
+                site.1,
+                11,
+                "@arenaSwitch has no lowering on aarch64: every thread there allocates from the one global arena",
+                modules.modulePath(loader, site.0),
+                modules.moduleSource(loader, site.0),
+            )
+            reporter_module.Reporter.failActiveStep(reporter, 1)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
+        // A threadlocal named in code that is left once the optimizer
+        // removed unreachable code, on a target with no thread-local area
+        // (threadLocalRefusal): MLX-E9001 at the first one, as for
+        // @arenaSwitch above; and an @tlsImage() left there when the
+        // image's address words could not be written. A program that
+        // declares none is not scanned.
+        if lower.threadLocalCount(&builder) != 0 && Self.threadLocalRefusal(options).length != 0 && Self.firstTlsAddress(&ir, lower.threadLocalImageUnusable(&builder)) < lir.instCount(&ir) {
+            var site = lir.sourceOf(&ir, Self.firstTlsAddress(&ir, lower.threadLocalImageUnusable(&builder)))
+            if site == lir.NONE { site = 0 }
+            const site_module = site >> 32
+            const site_offset = site & 4294967295
+            reporter_module.Reporter.failureAt(
+                diagnostic.Code.unsupported_instruction_lowering,
+                diagnostic.Phase.lowering,
+                site_offset,
+                Self.nameLengthAt(modules.moduleSource(loader, site_module), site_offset),
+                Self.threadLocalRefusal(options),
+                modules.modulePath(loader, site_module),
+                modules.moduleSource(loader, site_module),
+            )
+            reporter_module.Reporter.failActiveStep(reporter, 1)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
         if options.target != options_module.Target.x86_64_linux && options.target != options_module.Target.x86_64_brixos && options.target != options_module.Target.x86_64_freestanding {
             const status = Self.emitAarch64(allocator, &ir, type_store, options, reporter)
             lower.deinit(&builder)
@@ -321,6 +653,7 @@ pub const Pipeline = struct {
         // stays in its file, which its loader copies as it is.
         if options.target != options_module.Target.x86_64_freestanding { encoder_module.placeZeroDataApart(&encoder) }
         var codegen = codegen_module.Codegen.init(allocator, &encoder, &ir, type_store)
+        if options.reportFrames { codegen_module.Codegen.recordFrames(&codegen, allocator) }
         if options.target == options_module.Target.x86_64_freestanding {
             codegen_module.Codegen.generateFreestanding(&codegen)
         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
@@ -349,6 +682,14 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "backend direct calls", codegen_module.Codegen.directCallCount(&codegen))
         reporter_module.Reporter.metric(reporter, "aggregate allocation sites", codegen_module.Codegen.aggregateAllocationCount(&codegen))
         reporter_module.Reporter.metric(reporter, "aggregate allocation bytes (static)", codegen_module.Codegen.aggregateAllocationBytes(&codegen))
+        reporter_module.Reporter.metric(reporter, "frames probed on entry", codegen_module.Codegen.frameProbeCount(&codegen))
+        if options.reportFrames {
+            Self.reportFrames(allocator, loader, &ir, &codegen, options)
+            if !options.hasOutput {
+                Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+                return 0
+            }
+        }
         reporter_module.Reporter.progress(reporter, 8, "resolve backend symbols")
         if !encoder_module.applyFixups(&encoder) {
             Self.reportUnresolved(reporter, &encoder)
@@ -396,6 +737,18 @@ pub const Pipeline = struct {
                 zero_start = zero_offset - data_offset
                 encoder_module.applyLinkFixups(&encoder, 0, data_offset, zero_offset)
             }
+            // The addresses a constant table's image holds, as the program
+            // is loaded: the code at TEXT_VADDR, the data area on the page
+            // after it.
+            const code_address = @intCast(u64, elf64.TEXT_VADDR)
+            if !encoder_module.fillCodeAddresses(&encoder, code_address, code_address + @intCast(u64, elf64.dataOffsetAfterCode(encoder.buf.*.length))) {
+                const missing = encoder_module.unresolvedCodeAddressName(&encoder)
+                reporter_module.Reporter.unresolvedSymbol(reporter, missing.0, missing.1)
+                Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.linker, "unresolved backend symbol")
+                reporter_module.Reporter.failActiveStep(reporter, 1)
+                return 8
+            }
             wrote = elf64.writeExecutable(allocator, encoder.buf.*.items, encoder.buf.*.length, 0, data, data_length, zero_start, encoder_module.zeroDataSize(&encoder), encoder_module.zeroDataAlignment(&encoder), options.outputPointer)
         }
         if wrote {
@@ -408,6 +761,192 @@ pub const Pipeline = struct {
             return 9
         }
         return 0
+    }
+
+    // Whether the malformed option is a --report= one.
+    // Whether the target keeps the arena a thread allocates from in
+    // registers it can switch (x86_64: r14 and r15).
+    fn hasArenaRegisters(options: options_module.Options) -> bool {
+        return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
+    }
+
+    // The first arena_switch of the program's instructions; instCount
+    // when there is none (optimize keeps lir.Lir.switchesArenas only
+    // while one is left).
+    fn firstArenaSwitch(ir: *lir.Lir) -> usize {
+        var index: usize = 0
+        while index < lir.instCount(ir) && lir.getInst(ir, index).opcode != lir.Opcode.arena_switch { index += 1 }
+        return index
+    }
+
+    // Why the target has no thread-local area (spec atomics-tls.xml,
+    // <TLS>), "" when it has one: x86_64's programs for Linux and brixOS
+    // map it above the main thread's arena in `_start` (step L2 of
+    // SMART-THREADS.md); aarch64 has it from step L11.
+    fn threadLocalRefusal(options: options_module.Options) -> []const u8 {
+        if !Self.hasArenaRegisters(options) { return "threadlocal has no lowering on aarch64: every thread there allocates from the one global arena" }
+        if options.plugin { return "threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area" }
+        if options.shared { return "threadlocal has no lowering in a shared object: its exports run on their caller's arena, whose thread-local area is laid out for the caller" }
+        if options.target == options_module.Target.x86_64_freestanding { return "threadlocal has no lowering in a freestanding program: the arena its loader gives has no thread-local area" }
+        return ""
+    }
+
+    // The first tls_address of the program's instructions, or (`image`)
+    // the first that takes the thread-local image's address; instCount
+    // when there is none.
+    fn firstTlsAddress(ir: *lir.Lir, image: bool) -> usize {
+        var index: usize = 0
+        while index < lir.instCount(ir) {
+            const inst = lir.getInst(ir, index)
+            if inst.opcode == lir.Opcode.tls_address { return index }
+            if image && inst.opcode == lir.Opcode.global_address && inst.arg0 == ir.*.tlsImage { return index }
+            index += 1
+        }
+        return index
+    }
+
+    // How long the name at `offset` of `source` is (at least 1): what a
+    // message about a threadlocal named there underlines.
+    fn nameLengthAt(source: []const u8, offset: usize) -> usize {
+        var end = offset
+        while end < source.length && (source[end] == 95 || (source[end] >= 48 && source[end] <= 57) || (source[end] >= 65 && source[end] <= 90) || (source[end] >= 97 && source[end] <= 122)) { end += 1 }
+        return if end > offset { end - offset } else { 1 }
+    }
+
+    // Whether the file to build is a .mlx file (with --report=frames, a
+    // name after it is taken for the file).
+    fn namesSource(options: options_module.Options) -> bool {
+        const length = options.inputLength
+        if length < 4 { return false }
+        const name = options.inputPointer
+        return name[length - 4] == 46 && name[length - 3] == 109 && name[length - 2] == 108 && name[length - 1] == 120
+    }
+
+    fn isReportOption(options: options_module.Options) -> bool {
+        const prefix: []const u8 = "--report="
+        if options.invalidOptionLength < prefix.length { return false }
+        var at: usize = 0
+        while at < prefix.length {
+            if options.invalidOptionPointer[at] != prefix[at] { return false }
+            at += 1
+        }
+        return true
+    }
+
+    // `mlx4 --report=frames [NAME...]` on stdout: each function whose
+    // frame is above lir.FRAME_PROBE_LIMIT, or, with names, each function
+    // a NAME names (its name, Owner.name or path:line:name) whatever its
+    // frame; largest first, a line each: the bytes its prologue reserves
+    // below the saved frame pointer, its name as the program's symbol
+    // table has it (symbol_table.functionName), and "probed on entry" when
+    // the code generator probed it (Codegen.frameProbed). Then how many,
+    // how many of them are probed, and whether the program switches arenas
+    // (an @arenaSwitch is left in it: lir.Lir.switchesArenas), without
+    // which none is.
+    fn reportFrames(allocator: arena_allocator.Allocator, loader: *modules.Loader, ir: *lir.Lir, codegen: *codegen_module.Codegen, options: options_module.Options) -> void {
+        const symbol_count = lir.symbolCount(ir)
+        const capacity: usize = 4096
+        var chosen: [*]usize = undefined
+        var name: [*]u8 = undefined
+        unsafe {
+            chosen = @ptrCast([*]usize, allocator.alloc((symbol_count + 1) * @sizeOf(usize), @alignOf(usize)).?)
+            name = allocator.alloc(capacity, 1).?
+        }
+        var count: usize = 0
+        var symbol: usize = 0
+        while symbol < symbol_count {
+            const size = codegen_module.Codegen.frameSize(codegen, symbol)
+            var wanted = false
+            if size != 0 && options.reportNameCount == 0 { wanted = size > lir.FRAME_PROBE_LIMIT }
+            if size != 0 && options.reportNameCount != 0 {
+                const length = symbol_table.functionName(loader, ir, symbol, name, capacity)
+                var at: usize = 0
+                while at < options.reportNameCount && !wanted {
+                    wanted = Self.namesFunction(name, length, options_module.Options.reportName(options, at))
+                    at += 1
+                }
+            }
+            if wanted {
+                // Insertion by size, largest first (then by symbol).
+                var place = count
+                while place > 0 && codegen_module.Codegen.frameSize(codegen, chosen[place - 1]) < size {
+                    chosen[place] = chosen[place - 1]
+                    place -= 1
+                }
+                chosen[place] = symbol
+                count += 1
+            }
+            symbol += 1
+        }
+        const out = io.stdout()
+        var probedCount: usize = 0
+        var index: usize = 0
+        while index < count {
+            const size = codegen_module.Codegen.frameSize(codegen, chosen[index])
+            var digits: usize = 1
+            var rest = size / 10
+            while rest > 0 {
+                digits += 1
+                rest = rest / 10
+            }
+            while digits < 9 {
+                const space = io.writeAll(out, " ")
+                digits += 1
+            }
+            const number = io.writeUnsigned(out, size)
+            const gap = io.writeAll(out, "  ")
+            var length = symbol_table.functionName(loader, ir, chosen[index], name, capacity)
+            if length == 0 {
+                const raw = lir.getSymbol(ir, chosen[index])
+                const plain = io.writeAllBytes(out, raw.pointer, raw.length)
+            } else {
+                const named = io.writeAllBytes(out, name, length)
+            }
+            if codegen_module.Codegen.frameProbed(codegen, chosen[index]) {
+                const mark = io.writeAll(out, "  probed on entry")
+                probedCount += 1
+            }
+            const ended = io.writeAll(out, "\n")
+            index += 1
+        }
+        const total = io.writeUnsigned(out, count)
+        if options.reportNameCount == 0 {
+            const what = io.writeAll(out, if count == 1 { " function with a frame above " } else { " functions with a frame above " })
+            const limit = io.writeUnsigned(out, lir.FRAME_PROBE_LIMIT)
+            const bytes = io.writeAll(out, " bytes")
+        } else {
+            const what = io.writeAll(out, if count == 1 { " function named" } else { " functions named" })
+        }
+        if ir.*.switchesArenas {
+            const separator = io.writeAll(out, "; ")
+            const probed = io.writeUnsigned(out, probedCount)
+            const said = io.writeAll(out, " of them probed on entry: the program switches arenas\n")
+        } else {
+            const none = io.writeAll(out, "; not probed: no @arenaSwitch is left in the program\n")
+        }
+    }
+
+    // Whether `wanted` names the function called `name` (path:line:name):
+    // the whole, or what follows its last ':' or '.'.
+    fn namesFunction(name: [*]u8, length: usize, wanted: process.String) -> bool {
+        if length == 0 || wanted.length == 0 || wanted.length > length { return false }
+        var at: usize = 0
+        var whole = wanted.length == length
+        while whole && at < length {
+            if name[at] != wanted.pointer[at] { whole = false }
+            at += 1
+        }
+        if whole { return true }
+        if wanted.length == length { return false }
+        const start = length - wanted.length
+        const before = name[start - 1]
+        if before != 58 && before != 46 { return false }
+        at = 0
+        while at < wanted.length {
+            if name[start + at] != wanted.pointer[at] { return false }
+            at += 1
+        }
+        return true
     }
 
     // A program that calls C functions is loaded by the system dynamic

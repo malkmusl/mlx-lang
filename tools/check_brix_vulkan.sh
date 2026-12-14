@@ -22,6 +22,10 @@
 #
 #   tools/check_brix_vulkan.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 . "$(dirname "$0")/brix_classic_look.sh"
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -116,27 +120,37 @@ PY
 boot "$work/brix.img"
 wait_for '^brixOS: probing gpu$'
 wait_for '^root@brix:[^#]*# $'
-output | grep -aq 'devices/gpu' && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
+output > "$work/now"
+grep -aq 'devices/gpu' "$work/now" && fail "the kernel speaks of a /devices/gpuN on a machine without the card"
 type_line 'ls /devices/gpu0; echo gpu0 $?; ls /devices/null; echo null $?'
 wait_for '^null [0-9]*$'
-output | grep -aq '^gpu0 [1-9][0-9]*$' || fail "/devices/gpu0 is there on a machine without the card"
-output | grep -aq '^null 0$' || fail "ls does not find /devices/null"
+output | to_end grep -aq '^gpu0 [1-9][0-9]*$' || fail "/devices/gpu0 is there on a machine without the card"
+output | to_end grep -aq '^null 0$' || fail "ls does not find /devices/null"
 echo "ok   the kernel offers programs no graphics card: no line of /devices/gpu0, no node"
 
 # ---- 2. vkinfo ----
 type_line 'vkinfo; echo vkinfo $?'
 wait_for '^vkinfo [0-9]*$'
-output | grep -aq '^vkinfo: no Vulkan device: this machine has no graphics card our driver serves (no /devices/gpu0) and no other driver$' || fail "vkinfo does not say that there is no Vulkan device"
-output | grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1 without a device"
-output | grep -aq '^GPU0:' && fail "vkinfo lists a device"
+output | to_end grep -aq '^vkinfo: no Vulkan device: this machine has no graphics card our driver serves (no /devices/gpu0) and no other driver$' || fail "vkinfo does not say that there is no Vulkan device"
+output | to_end grep -aq '^vkinfo 1$' || fail "vkinfo does not end with status 1 without a device"
+output > "$work/now"
+grep -aq '^GPU0:' "$work/now" && fail "vkinfo lists a device"
 echo "ok   vkinfo runs on brixOS without the card: \"no Vulkan device\", status 1"
 type_line 'gpucheck; echo gpucheck $?'
 wait_for '^gpucheck [0-9]*$'
+<<<<<<< HEAD
 output | grep -aqx 'gpucheck: no Vulkan device (no card our driver serves)' || fail "gpucheck does not say that there is no Vulkan device"
 output | grep -aq '^gpucheck 1$' || fail "gpucheck does not end with status 1 without a device"
 type_line 'cat /devices/klog; echo logged $?'
 wait_for '^logged 0$'
 output | grep -aq '(gpucheck) notes: gpucheck: no Vulkan device (no card our driver serves)$' || fail "gpucheck's line is not in the kernel's log"
+=======
+output | to_end grep -aqx 'gpucheck: no Vulkan device (no card our driver serves)' || fail "gpucheck does not say that there is no Vulkan device"
+output | to_end grep -aq '^gpucheck 1$' || fail "gpucheck does not end with status 1 without a device"
+type_line 'cat /devices/klog; echo logged $?'
+wait_for '^logged 0$'
+output | to_end grep -aq '(gpucheck) notes: gpucheck: no Vulkan device (no card our driver serves)$' || fail "gpucheck's line is not in the kernel's log"
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 echo "ok   gpucheck runs on brixOS without the card: its line on the output and in the kernel's log, status 1"
 
 # ---- 3. the calls ----
@@ -145,7 +159,11 @@ wait_for '^probed 0$'
 for want in 'gpucalls: cards 0' 'gpucalls: describe gpu0 -6' 'gpucalls: open gpu0 -6' \
     'gpucalls: no handle: -1 -1 -1 -1 -1 -1' 'gpucalls: made-up handle: -1 -1 -1 -1 -1 -1' \
     "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: call 87 -18'; do
+<<<<<<< HEAD
     output | grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
+=======
+    output | to_end grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 done
 stop
 echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 87 unsupported"

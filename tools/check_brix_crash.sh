@@ -165,7 +165,8 @@ printf '%s\r' 'echo still $((6 * 7))' >&3
 wait_for '^still 42$'
 echo "ok   flux goes on after its programs' crashes"
 
-if output | grep -q '^\[brixOS: system call'; then
-    fail "system calls the reports made are missing: $(output | grep '^\[brixOS: system call' | tr '\n' ' ')"
+output > "$work/now"
+if grep -q '^\[brixOS: system call' "$work/now"; then
+    fail "system calls the reports made are missing: $(grep '^\[brixOS: system call' "$work/now" | tr '\n' ' ')"
 fi
 echo "ok   no system call the reports made was missing"

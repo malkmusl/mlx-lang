@@ -7,6 +7,10 @@
 #
 #   tests/run_atomics.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -37,7 +41,7 @@ expect() {
         echo "ok   $fixture: $message"
     else
         echo "FAIL $fixture: expected '$message', got:"
-        echo "$output" | head -3
+        echo "$output" | to_end head -3
         failures=$((failures + 1))
     fi
 }

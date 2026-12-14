@@ -11,6 +11,10 @@
 #
 #   tools/check_brix_system.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -94,8 +98,8 @@ type_line 'uname -o; echo kept > /users/root/note; cd /temporary && seq 3 > t &&
 wait_for '^brixOS$'
 wait_for '^3$'
 wait_for '^written$'
-output | grep -q '^programs  settings$' || fail "the boot archive is not at /volumes/boot"
-inodes=$(output | grep -E '^[0-9]+ [0-9]+$' | head -n 1)
+output | to_end grep -q '^programs  settings$' || fail "the boot archive is not at /volumes/boot"
+inodes=$(output | grep -E '^[0-9]+ [0-9]+$' | to_end head -n 1)
 [[ -n "$inodes" && ${inodes% *} == "${inodes#* }" ]] || fail "/system and /volumes/disk0/system are not the same node ($inodes)"
 # Users: a file of user 7, mode 600; user 7 reads and writes it, user 8
 # may not; a directory of user 7, mode 700, user 8 cannot list; the

@@ -1,0 +1,168 @@
+// A thread's stack over a hole (SMART-INTERFACE 9.1: std maps a stack with
+// 64 KiB below it left unmapped, PROT_NONE on Linux) and the frame probe
+// (step C0): this program switches arenas (each thread here switches to an
+// arena of its own as it starts), so every frame above 32 KiB is touched a
+// page at a time from the top down as it is entered. One mapping holds,
+// from the bottom up, 256 KiB filled with a pattern (another thread's
+// memory, as the mapping below a stack is), the 64 KiB hole and the stack.
+//
+// - A thread recurses on the 128 KiB stack until it faults: its frames are
+//   small (below 32 KiB, no probe), and each call writes its return
+//   address at the bottom of its caller's frame, so the fault is in the
+//   hole.
+// - A thread enters a function with a frame of about 160 KiB from the
+//   stack's last page: unprobed, the frame would reach 96 KiB past the
+//   hole into the pattern, and the call the function makes first would
+//   write there; the probe's first touch faults in the hole instead.
+//
+// Each time the fault's address is in the hole and the pattern is
+// unchanged. A fault ends the thread: its SIGSEGV handler runs on an
+// alternate signal stack the thread installs itself (on Linux a clone
+// child has none: std/src/crash_os.mlx sets one for the installing thread
+// only), notes the address and exits the thread; the main thread joins it
+// by CLONE_CHILD_CLEARTID and a futex. Runs on Linux now and on brixOS
+// with step 8 of SMART-THREADS.md. Exits 13.
+const bootstrap = @import("../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+const wide_frame = @import("./support/wide_frame.mlx")
+
+const PAGE: usize = 4096
+const BELOW: usize = 262144
+const HOLE: usize = 65536
+const STACK: usize = 131072
+const PATTERN: u8 = 165
+// Each thread's own arena.
+const ARENA: usize = 65536
+const SA_SIGINFO: usize = 4
+const SA_ONSTACK: usize = 134217728
+const SA_RESTORER: usize = 67108864
+const SA_NODEFER: usize = 1073741824
+
+const SignalAction = struct { handler: usize, flags: usize, restorer: usize, mask: usize }
+
+var region: usize = 0
+var arenas: usize = 0
+var fault: usize = 0
+var childTid: u32 = 0
+var parentTid: u32 = 0
+var alternate: [16384]usize = undefined
+var reached: usize = 0
+
+// The fault's address (siginfo_t's si_addr), then the thread ends.
+export fn stackHoleFault(signal: i32, info: usize, context: usize) -> void {
+    unsafe { fault = @ptrFromInt(*usize, info + 16).* }
+    const ended = linux.syscall1(linux.SYS_exit, 0)
+}
+
+// The kernel insists on a return path (SA_RESTORER); the handler never
+// returns.
+export fn stackHoleReturn() -> void {
+    const returned = linux.syscall0(linux.SYS_rt_sigreturn)
+}
+
+fn onAlternateStack() -> bool {
+    var stack: [3]usize = [3]usize{ @intFromPtr(&alternate), 0, @sizeOf([16384]usize) }
+    return linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&stack), 0) == 0
+}
+
+// The thread's start: its alternate signal stack, its own arena.
+fn begin(which: usize) -> bool {
+    if !onAlternateStack() { return false }
+    const base = arenas + which * ARENA
+    unsafe { @ptrFromInt(*usize, base).* = base + 8 }
+    @arenaSwitch(base, base + ARENA)
+    return true
+}
+
+// Small frames, without end (the depth is never that large).
+fn dive(depth: usize) -> usize {
+    var pad: [64]usize = undefined
+    pad[depth & 63] = depth
+    reached = depth
+    if depth > 1000000000 { return pad[0] }
+    return dive(depth + 1) + pad[depth & 63]
+}
+
+fn recurse(argument: usize) -> usize {
+    if !begin(0) { return 1 }
+    return dive(0)
+}
+
+fn first(value: usize) -> usize {
+    reached = value
+    return value + 1
+}
+
+fn widen(argument: usize) -> usize {
+    if !begin(1) { return 1 }
+    return wide_frame.wide(argument, first)
+}
+
+fn join() -> void {
+    while true {
+        const seen = @atomicLoad(u32, &childTid, acquire)
+        if seen == 0 { break }
+        const waited = thread.futexWait(&childTid, seen, 0, false)
+    }
+}
+
+fn run(entry: fn(usize) -> usize, top: usize) -> isize {
+    const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+    childTid = 1
+    fault = 0
+    const tid = @spawnThread(flags, top, @intFromPtr(&parentTid), @intFromPtr(&childTid), 0, entry, 7)
+    if tid > 0 { join() }
+    return tid
+}
+
+fn patternKept() -> bool {
+    var at: usize = 0
+    while at < BELOW {
+        unsafe { if @ptrFromInt(*u8, region + at).* != PATTERN { return false } }
+        at += 1
+    }
+    return true
+}
+
+fn inHole(address: usize) -> bool {
+    return address >= region + BELOW && address < region + BELOW + HOLE
+}
+
+pub fn main() -> u8 {
+    const mapped = linux.syscall6(linux.SYS_mmap, 0, BELOW + HOLE + STACK, 3, 34, 18446744073709551615, 0)
+    if mapped < 0 { return 1 }
+    region = @intCast(usize, mapped)
+    const arena_mapping = linux.syscall6(linux.SYS_mmap, 0, 2 * ARENA, 3, 34, 18446744073709551615, 0)
+    if arena_mapping < 0 { return 2 }
+    arenas = @intCast(usize, arena_mapping)
+    var at: usize = 0
+    while at < BELOW {
+        unsafe { @ptrFromInt(*u8, region + at).* = PATTERN }
+        at += 1
+    }
+    if linux.syscall3(linux.SYS_mprotect, region + BELOW, HOLE, 0) != 0 { return 3 }
+    var restorer: usize = 0
+    var handler: usize = 0
+    unsafe {
+        restorer = @intFromPtr(stackHoleReturn)
+        handler = @intFromPtr(stackHoleFault)
+    }
+    var action = SignalAction.{ .handler = handler, .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
+    if linux.syscall4(linux.SYS_rt_sigaction, linux.SIGSEGV, @intFromPtr(&action), 0, 8) != 0 { return 4 }
+    const stack_base = region + BELOW + HOLE
+
+    // Recursion down the whole stack.
+    if run(recurse, stack_base + STACK) <= 0 { return 5 }
+    if !inHole(fault) { return 6 }
+    if reached < 16 { return 7 }
+    if !patternKept() { return 8 }
+
+    // The wide frame, entered from the stack's last page.
+    reached = 0
+    if run(widen, stack_base + PAGE) <= 0 { return 9 }
+    if !inHole(fault) { return 10 }
+    if reached != 0 { return 11 }
+    if !patternKept() { return 12 }
+    return 13
+}

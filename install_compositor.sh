@@ -21,6 +21,10 @@
 # The build and the copying are tools/install_compositor_session.sh's; this
 # script adds the checks.
 set -uo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")" && pwd)
 cd "$repo_root"
@@ -76,7 +80,7 @@ if [[ $mode == log ]]; then
     if command -v coredumpctl > /dev/null 2>&1 && coredumpctl list kepler > /dev/null 2>&1; then
         echo
         echo "== the last core dump of kepler (coredumpctl): the crashing thread comes first"
-        coredumpctl info --no-pager kepler 2> /dev/null | tail -n 60 | grep -v "^ *#[0-9]* .*libc.so\|pthread_cond_wait\|libvulkan_radeon\|Stack trace of thread\|^ *$" | head -n 40
+        coredumpctl info --no-pager kepler 2> /dev/null | tail -n 60 | grep -v "^ *#[0-9]* .*libc.so\|pthread_cond_wait\|libvulkan_radeon\|Stack trace of thread\|^ *$" | to_end head -n 40
     fi
     if command -v journalctl > /dev/null 2>&1; then
         echo
@@ -123,7 +127,7 @@ for program in kepler vector mlx-session orbit launch control; do
     fi
 done
 if [[ -x "$bindir/kepler" ]]; then
-    if head -c 4 "$bindir/kepler" | grep -q ELF; then
+    if head -c 4 "$bindir/kepler" | to_end grep -q ELF; then
         ok "kepler is a program ($(sha256sum "$bindir/kepler" | cut -c1-16))"
     else
         bad "$bindir/kepler is not an ELF program"
@@ -208,7 +212,7 @@ else
     bad "no system bus at /run/dbus/system_bus_socket: without logind the devices are opened directly, which needs the video and input groups"
 fi
 if command -v loginctl > /dev/null 2>&1; then
-    if loginctl list-seats --no-legend 2> /dev/null | grep -q seat0; then ok "logind seat0"; else note "logind lists no seat0"; fi
+    if loginctl list-seats --no-legend 2> /dev/null | to_end grep -q seat0; then ok "logind seat0"; else note "logind lists no seat0"; fi
 fi
 cards=$(ls /dev/dri/card* 2> /dev/null || true)
 if [[ -n "$cards" ]]; then

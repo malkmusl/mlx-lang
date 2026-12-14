@@ -93,6 +93,10 @@
 # The second argument picks the compositor's renderer (default cpu; vulkan
 # needs a Vulkan driver, e.g. VK_DRIVER_FILES naming lavapipe's manifest).
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -1263,7 +1267,7 @@ SCRIPT
     grep -q "^xwm: paired" "$work/x11-compositor.log" || { echo "the X window was not paired with its surface" >&2; cat "$work/x11-compositor.log" >&2; exit 1; }
     grep -q "^map: Event Tester" "$work/x11-compositor.log" || { echo "xev's window was not mapped with its title" >&2; cat "$work/x11-compositor.log" >&2; exit 1; }
     for key in a b c; do
-        grep -A2 "^KeyPress" "$work/xev.log" | grep -q "keysym 0x6[123], $key)" || { echo "xev did not get the key $key" >&2; cat "$work/xev.log" "$work/x11-compositor.log" >&2; exit 1; }
+        grep -A2 "^KeyPress" "$work/xev.log" | to_end grep -q "keysym 0x6[123], $key)" || { echo "xev did not get the key $key" >&2; cat "$work/xev.log" "$work/x11-compositor.log" >&2; exit 1; }
     done
     echo "ok   X programs run through Xwayland: xev's window is mapped, titled, focused and gets keys"
 else

@@ -83,3 +83,55 @@ them too, `mlx-codemap gpu` the GPU's.
 checks that the time goes to `spin`, and to `work` and `main` through
 it. `tools/check_gpu_diagnostics.sh` profiles the GPU of
 `tests/support/gpu_diagnostics_program.mlx` on lavapipe.
+
+## Counting instructions
+
+```
+mlx-profile --count [--fixed-addresses] PROGRAM [ARGUMENT...]
+```
+
+counts the instructions a program runs in user mode, not where its time
+goes: what a change costs a program, in a number that does not depend on
+the machine's load (`tools/check_single_thread_speed.sh`, the single-thread
+speed check of [Smart Threads](../../docs/internals/threads/SMART-THREADS.md)).
+It runs the program with the environment as it is, prints
+
+```
+mlx-profile: 301037 instructions in user mode, by single steps (201027 in the program's first thread, 100010 in the 2 threads and processes it started)
+```
+
+after it ended, and exits with its status.
+
+- Where the host has a processor's counter (`perf_event_open`'s
+  instructions, in user mode), it counts with it: one counter set on the
+  program before its exec, its threads' and children's counts added as
+  they end.
+- Where it has none (a virtual machine whose
+  `/sys/bus/event_source/devices` lists no `cpu`), it steps the program
+  under ptrace, one instruction a step, and every thread and process it
+  starts (they are attached as they are made): exact for a program whose
+  instructions do not depend on time, and slow, about 45 µs a step on
+  such a machine (a million instructions in 45 s).
+- The two do not count alike: stepped, each iteration of a repeated
+  string instruction is a step (the processor traps after each), so std's
+  block moves (`rep movsb`) count a byte at a time; the counter counts the
+  instruction once. Compare counts of one method only.
+- Stepped, each stop's `SIGTRAP` is told apart by its siginfo
+  (`PTRACE_GETSIGINFO`): a step (`TRAP_TRACE`; `TRAP_BRKPT` for the step
+  over a system call) is counted; the stop that reports a signal's
+  delivery to a handler (its code is `SIGTRAP` itself) is no instruction
+  and is not counted; a `SIGTRAP` the program raises (an `int3`,
+  `SI_KERNEL`: counted, as the instruction it is; a `kill`) is passed on
+  to the program, so std.crash's handler runs as it would without the
+  tool. Other signals are passed on and not counted.
+- `--fixed-addresses` starts the program without randomized addresses
+  (`ADDR_NO_RANDOMIZE`): a program whose instructions depend on where its
+  memory is (std.turns finds its arena by reading `/proc/self/maps` a
+  character at a time) counts alike in every run.
+- `tests/threads/known_count.mlx` writes a program whose instructions are
+  known one by one (a loop, a `rep movsb`, a child, a thread), and the
+  speed check holds `--count` against it first.
+- On brixOS the speed check does not step a program: under QEMU's
+  `-icount shift=0` the kernel's clock counts the guest's instructions,
+  and the check reads the kernel's word of user cycles with `sysinfo`
+  before and after each workload (projects/brix/README.md, system_info).

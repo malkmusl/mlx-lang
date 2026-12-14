@@ -19,6 +19,10 @@
 #
 #   tools/check_build_runner.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -116,12 +120,12 @@ values() {
     (cd "$tree" && PROBE_STEPS=$steps PROBE_DEPS=$deps XDG_RUNTIME_DIR="$work/run" MLX_LEAK_CHECK=1 "$compiler" build -j 4 "$group") > "$log" 2>&1 \
         || fail "the build of $steps trivial steps and $deps with depfiles failed" "$log"
     local snapshot
-    snapshot=$(ls "$work"/run/mlx/memory/runner-*.memory 2> /dev/null | head -1)
+    snapshot=$(ls "$work"/run/mlx/memory/runner-*.memory 2> /dev/null | to_end head -1)
     [[ -n "$snapshot" ]] || fail "the runner left no memory snapshot (MLX_LEAK_CHECK)" "$log"
     # (What `mlx-codemap memory runner` says of it, when there is one.)
     if [[ -x mlx-out/bin/mlx-codemap ]]; then
         mkdir -p "$work/empty"
-        XDG_RUNTIME_DIR="$work/run" mlx-out/bin/mlx-codemap -C "$work/empty" memory runner 2> /dev/null | head -1 > "$log.codemap" || true
+        XDG_RUNTIME_DIR="$work/run" mlx-out/bin/mlx-codemap -C "$work/empty" memory runner 2> /dev/null | to_end head -1 > "$log.codemap" || true
     fi
     # memory, program, pid, seconds, allocations, frees, blocks, bytes, mapped, peak, values, resident
     awk -F '\t' '$1 == "memory" { print $11; exit }' "$snapshot"

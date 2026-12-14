@@ -14,11 +14,19 @@
 // that names the mapping. The interface carries the length and alignment
 // into free, as Zig's does, so no block needs a header of its own.
 //
-// One lock (a futex word) covers the lists: taken with a compare-exchange,
-// slept on through the kernel when contended.
+// One lock (a word: 0 free, 1 taken, 2 taken with waiters) covers the
+// classes: taken with a compare-exchange, looked at a few dozen times when
+// it is taken, then slept on through the seam (os/wait.mlx, by way of
+// pages.sleepOn). The large blocks take no lock: their bytes and count
+// are words of their own, changed by atomic adds, so one thread's mapping
+// call never holds up another's small block. In a process that has
+// started a thread (noteThreadStarted: std.thread, or a program that
+// starts its own, tells the heap) a freed large mapping is kept for the
+// next block of its page count, under a lock of its own (the keep, below):
+// a free there is an unmap in every processor that runs the process.
 const allocator_module = @import("./allocator.mlx")
-const linux = @import("./os/linux.mlx")
 const mem = @import("./mem.mlx")
+const pages = @import("./os/pages.mlx")
 
 pub const Allocator = allocator_module.Allocator
 
@@ -41,10 +49,57 @@ pub const Heap = struct {
     // The slabs, newest first, through their records.
     slabs: usize
     slabCount: usize
-    // Bytes the program holds (as it asked for them) and large mappings
-    // out at the moment.
+    // Bytes the program holds in class blocks (as it asked for them),
+    // under the lock.
     liveBytes: usize
+    // The large blocks out at the moment, and their bytes (as asked for):
+    // atomic adds, outside the lock.
     largeCount: usize
+    largeBytes: usize
+    // The keep's record (0: none yet, NEVER: nothing is ever kept), made
+    // when the heap is first told of a thread.
+    keep: usize
+}
+
+// The keep: freed large mappings of a process that has started a thread,
+// for the next block of the same page count (a free knows the length its
+// caller gives, so a mapping serves its own page count again and no
+// other). Up to KEEP_SIZES page counts with up to KEEP_EACH mappings
+// each, at most max(KEEP_LEAST, KEEP_A_THREAD a thread started) bytes in
+// all; past that the oldest mapping goes back to the child (its unmap is
+// what every free cost before). A kept mapping is handed out zeroed, as a
+// fresh one is, and clearing it touches every page of it, so a mapping of
+// more than KEEP_MOST bytes is never kept: a sparse block of 48 MiB taken
+// again from the keep was 49,236 KiB resident and took 20 to 27 ms to clear,
+// where a fresh mapping is resident only where it is written. (A
+// reservation, page_allocator.RESERVE_FROM, is far above it.) Nothing is
+// kept while std.leaks watches the heap (keepNothing), so a leak run
+// counts what it counted before.
+pub const KEEP_SIZES: usize = 32
+pub const KEEP_EACH: usize = 8
+pub const KEEP_LEAST: usize = 67108864
+pub const KEEP_A_THREAD: usize = 2097152
+pub const KEEP_MOST: usize = 2097152
+const KEEP_ENTRIES: usize = 256
+const NEVER: usize = 1
+
+const Keep = struct {
+    lock: u32
+    // 1: nothing is kept any more (keepNothing).
+    off: u32
+    // The threads the process has started (noteThreadStarted).
+    threads: usize
+    // The mappings kept and their bytes; the stamp the next one gets.
+    count: usize
+    bytes: usize
+    clock: usize
+    // Per slot: the page count of its mappings (0: none yet) and how many
+    // it holds, the first `held` of its KEEP_EACH entries, oldest first,
+    // with the stamp each was kept at.
+    pageCounts: [KEEP_SIZES]usize
+    held: [KEEP_SIZES]usize
+    mappings: [KEEP_ENTRIES]usize
+    stamps: [KEEP_ENTRIES]usize
 }
 
 // The classes, every one a multiple of 16 (so a block of any class is
@@ -94,24 +149,39 @@ fn writeWord(address: usize, value: usize) -> void {
 }
 
 // The lock: 0 free, 1 taken, 2 taken with waiters (Drepper's second
-// mutex). The fast path is one compare-exchange; a loser marks the word
-// contended and sleeps on it until the holder's release wakes it. (The
-// casts: sema types `&heap.*.lock` as a const pointer.)
+// mutex). The fast path is one compare-exchange; a loser looks at the
+// word SPIN times (a holder's section is a few dozen instructions), then
+// marks it contended and sleeps on it through the seam until the
+// holder's release wakes it. (The slow path is a function of its own, so
+// that the fast path's frame stays what it was.)
+const SPIN: usize = 40
+
 fn acquire(heap: *Heap) -> void {
-    const word = &heap.*.lock
-    const fast = @cmpxchgWeak(u32, word, 0, 1, acquire, monotonic)
+    const fast = @cmpxchgWeak(u32, &heap.*.lock, 0, 1, acquire, monotonic)
     if fast.0 { return }
+    contended(&heap.*.lock)
+}
+
+fn contended(word: *u32) -> void {
+    var looks: usize = 0
+    while looks < SPIN {
+        if @atomicLoad(u32, word, monotonic) == 0 {
+            const taken = @cmpxchgWeak(u32, word, 0, 1, acquire, monotonic)
+            if taken.0 { return }
+        }
+        looks += 1
+    }
     while true {
         const previous = @atomicRmw(u32, word, xchg, 2, acquire)
         if previous == 0 { return }
-        const slept = linux.thread.futexWait(word, 2, 0, true)
+        pages.sleepOn(word, 2)
     }
 }
 
 fn release(heap: *Heap) -> void {
     const word = &heap.*.lock
     const previous = @atomicRmw(u32, word, xchg, 0, release)
-    if previous == 2 { const woken = linux.thread.futexWake(word, 1, true) }
+    if previous == 2 { pages.wakeOne(word) }
 }
 
 // A new slab for `class`: the record at its end, the blocks before it.
@@ -143,34 +213,191 @@ fn takeBlock(heap: *Heap, class: usize) -> usize {
 
 fn pageRound(length: usize) -> usize { return (length + PAGE - 1) / PAGE * PAGE }
 
-// A large block: its own mapping. Aligned beyond a page, the mapping is
-// over-allocated and the block starts at the first aligned address after
-// a header word pair naming the mapping's base and size.
-fn largeAlloc(heap: *Heap, length: usize, alignment: usize) -> ?[*]u8 {
-    if alignment <= PAGE {
-        const block = heap.*.child.alloc(pageRound(length), PAGE)
-        if block != null { heap.*.largeCount += 1 }
-        return block
+fn keepAt(address: usize) -> *Keep {
+    unsafe { return @ptrFromInt(*Keep, address) }
+}
+
+fn lockKeep(keep: *Keep) -> void {
+    const fast = @cmpxchgWeak(u32, &keep.*.lock, 0, 1, acquire, monotonic)
+    if fast.0 { return }
+    contended(&keep.*.lock)
+}
+
+fn unlockKeep(keep: *Keep) -> void {
+    const previous = @atomicRmw(u32, &keep.*.lock, xchg, 0, release)
+    if previous == 2 { pages.wakeOne(&keep.*.lock) }
+}
+
+// A kept mapping of `total` bytes taken out of the keep (the newest of
+// its page count: the one most likely still in the caches), 0 when there
+// is none.
+fn takeKept(keep: *Keep, total: usize) -> usize {
+    const count = total / PAGE
+    var found: usize = 0
+    lockKeep(keep)
+    var slot: usize = 0
+    while slot < KEEP_SIZES && found == 0 {
+        if keep.*.pageCounts[slot] == count && keep.*.held[slot] != 0 {
+            const last = keep.*.held[slot] - 1
+            found = keep.*.mappings[slot * KEEP_EACH + last]
+            keep.*.held[slot] = last
+            keep.*.count -= 1
+            keep.*.bytes -= total
+        }
+        slot += 1
     }
-    const total = pageRound(length + alignment + RECORD)
-    const mapping = heap.*.child.alloc(total, PAGE)
-    if mapping == null { return null }
-    const base = @intFromPtr(mapping.?)
+    unlockKeep(keep)
+    return found
+}
+
+// The oldest mapping of `slot` taken out of the keep (its bytes in
+// `bytes`), under the keep's lock.
+fn evict(keep: *Keep, slot: usize, bytes: *usize) -> usize {
+    const first = slot * KEEP_EACH
+    const victim = keep.*.mappings[first]
+    var index: usize = 1
+    while index < keep.*.held[slot] {
+        keep.*.mappings[first + index - 1] = keep.*.mappings[first + index]
+        keep.*.stamps[first + index - 1] = keep.*.stamps[first + index]
+        index += 1
+    }
+    keep.*.held[slot] -= 1
+    bytes.* = keep.*.pageCounts[slot] * PAGE
+    keep.*.count -= 1
+    keep.*.bytes -= bytes.*
+    return victim
+}
+
+// The slot holding the oldest mapping kept (KEEP_SIZES: none).
+fn oldestSlot(keep: *Keep) -> usize {
+    var best = KEEP_SIZES
+    var slot: usize = 0
+    while slot < KEEP_SIZES {
+        if keep.*.held[slot] != 0 && (best == KEEP_SIZES || keep.*.stamps[slot * KEEP_EACH] < keep.*.stamps[best * KEEP_EACH]) { best = slot }
+        slot += 1
+    }
+    return best
+}
+
+// The slot for mappings of `count` pages: its own, else one that holds
+// none (taken for `count`); KEEP_SIZES when every slot holds another's.
+fn slotFor(keep: *Keep, count: usize) -> usize {
+    var empty = KEEP_SIZES
+    var slot: usize = 0
+    while slot < KEEP_SIZES {
+        if keep.*.pageCounts[slot] == count { return slot }
+        if empty == KEEP_SIZES && keep.*.held[slot] == 0 { empty = slot }
+        slot += 1
+    }
+    if empty < KEEP_SIZES { keep.*.pageCounts[empty] = count }
+    return empty
+}
+
+fn keepBound(keep: *Keep) -> usize {
+    const threads = @atomicLoad(usize, &keep.*.threads, monotonic)
+    if threads > KEEP_LEAST / KEEP_A_THREAD { return threads * KEEP_A_THREAD }
+    return KEEP_LEAST
+}
+
+// Keeps the freed mapping of `total` bytes at `base`: true when it is kept,
+// false when it is to go back to the child. Past the bound, or with its
+// page count's slot full, the oldest mapping goes back first, outside the
+// keep's lock.
+fn keepMapping(heap: *Heap, keep: *Keep, base: usize, total: usize) -> bool {
+    if total > KEEP_MOST || total > keepBound(keep) { return false }
+    const count = total / PAGE
+    while true {
+        lockKeep(keep)
+        if keep.*.off != 0 {
+            unlockKeep(keep)
+            return false
+        }
+        const slot = slotFor(keep, count)
+        if slot == KEEP_SIZES {
+            unlockKeep(keep)
+            return false
+        }
+        var victim: usize = 0
+        var bytes: usize = 0
+        if keep.*.held[slot] == KEEP_EACH {
+            victim = evict(keep, slot, &bytes)
+        } else if keep.*.bytes + total > keepBound(keep) {
+            const oldest = oldestSlot(keep)
+            if oldest < KEEP_SIZES { victim = evict(keep, oldest, &bytes) }
+        }
+        if victim == 0 {
+            const at = slot * KEEP_EACH + keep.*.held[slot]
+            keep.*.mappings[at] = base
+            keep.*.stamps[at] = keep.*.clock
+            keep.*.clock += 1
+            keep.*.held[slot] += 1
+            keep.*.count += 1
+            keep.*.bytes += total
+            unlockKeep(keep)
+            return true
+        }
+        unlockKeep(keep)
+        unsafe { heap.*.child.free(@ptrFromInt([*]u8, victim), bytes, PAGE) }
+    }
+    return false
+}
+
+// Every kept mapping back to the child, one at a time (each out of the
+// keep under its lock, given back outside it).
+fn dropKept(heap: *Heap, keep: *Keep) -> void {
+    while true {
+        lockKeep(keep)
+        const slot = oldestSlot(keep)
+        if slot == KEEP_SIZES {
+            unlockKeep(keep)
+            return
+        }
+        var bytes: usize = 0
+        const victim = evict(keep, slot, &bytes)
+        unlockKeep(keep)
+        unsafe { heap.*.child.free(@ptrFromInt([*]u8, victim), bytes, PAGE) }
+    }
+}
+
+// A large block: its own mapping (kept or new). Aligned beyond a page,
+// the mapping is over-allocated and the block starts at the first aligned
+// address after a header word pair naming the mapping's base and size.
+fn largeAlloc(heap: *Heap, length: usize, alignment: usize) -> ?[*]u8 {
+    const total = if alignment <= PAGE { pageRound(length) } else { pageRound(length + alignment + RECORD) }
+    var base: usize = 0
+    const keep = heap.*.keep
+    if keep > NEVER {
+        base = takeKept(keepAt(keep), total)
+        if base != 0 { unsafe { mem.zero(@ptrFromInt([*]u8, base), total) } }
+    }
+    if base == 0 {
+        const mapping = heap.*.child.alloc(total, PAGE)
+        if mapping == null { return null }
+        base = @intFromPtr(mapping.?)
+    }
+    _ = @atomicRmw(usize, &heap.*.largeCount, add, 1, monotonic)
+    _ = @atomicRmw(usize, &heap.*.largeBytes, add, length, monotonic)
+    if alignment <= PAGE {
+        unsafe { return @ptrFromInt([*]u8, base) }
+    }
     const start = (base + RECORD + alignment - 1) / alignment * alignment
     writeWord(start - RECORD, base)
     writeWord(start - RECORD + 8, total)
-    heap.*.largeCount += 1
     unsafe { return @ptrFromInt([*]u8, start) }
 }
 
 fn largeFree(heap: *Heap, memory: [*]u8, length: usize, alignment: usize) -> void {
-    heap.*.largeCount -= 1
-    if alignment <= PAGE {
-        heap.*.child.free(memory, pageRound(length), PAGE)
-        return
+    _ = @atomicRmw(usize, &heap.*.largeCount, sub, 1, monotonic)
+    _ = @atomicRmw(usize, &heap.*.largeBytes, sub, length, monotonic)
+    var base = @intFromPtr(memory)
+    var total = pageRound(length)
+    if alignment > PAGE {
+        total = readWord(base - RECORD + 8)
+        base = readWord(base - RECORD)
     }
-    const start = @intFromPtr(memory)
-    unsafe { heap.*.child.free(@ptrFromInt([*]u8, readWord(start - RECORD)), readWord(start - RECORD + 8), PAGE) }
+    const keep = heap.*.keep
+    if keep > NEVER && keepMapping(heap, keepAt(keep), base, total) { return }
+    unsafe { heap.*.child.free(@ptrFromInt([*]u8, base), total, PAGE) }
 }
 
 fn heapAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
@@ -178,15 +405,14 @@ fn heapAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
     var heap: *Heap = undefined
     unsafe { heap = @ptrCast(*Heap, context) }
     const class = classFor(length, alignment)
+    if class == CLASS_COUNT { return largeAlloc(heap, length, alignment) }
     acquire(heap)
     var result: ?[*]u8 = null
-    if class == CLASS_COUNT {
-        result = largeAlloc(heap, length, alignment)
-    } else {
-        const block = takeBlock(heap, class)
-        if block != 0 { unsafe { result = @ptrFromInt([*]u8, block) } }
+    const block = takeBlock(heap, class)
+    if block != 0 {
+        unsafe { result = @ptrFromInt([*]u8, block) }
+        heap.*.liveBytes += length
     }
-    if result != null { heap.*.liveBytes += length }
     release(heap)
     return result
 }
@@ -198,13 +424,16 @@ fn heapResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usiz
     var heap: *Heap = undefined
     unsafe { heap = @ptrCast(*Heap, context) }
     const class = classFor(length, alignment)
-    var fits = false
     if class == CLASS_COUNT {
-        fits = classFor(new_length, alignment) == CLASS_COUNT && pageRound(new_length) == pageRound(length)
-    } else {
-        fits = classFor(new_length, alignment) == class
+        if classFor(new_length, alignment) != CLASS_COUNT || pageRound(new_length) != pageRound(length) { return false }
+        if new_length > length {
+            _ = @atomicRmw(usize, &heap.*.largeBytes, add, new_length - length, monotonic)
+        } else {
+            _ = @atomicRmw(usize, &heap.*.largeBytes, sub, length - new_length, monotonic)
+        }
+        return true
     }
-    if !fits { return false }
+    if classFor(new_length, alignment) != class { return false }
     acquire(heap)
     heap.*.liveBytes = heap.*.liveBytes + new_length - length
     release(heap)
@@ -226,15 +455,15 @@ fn heapFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize)
     var heap: *Heap = undefined
     unsafe { heap = @ptrCast(*Heap, context) }
     const class = classFor(length, alignment)
-    acquire(heap)
-    heap.*.liveBytes -= length
     if class == CLASS_COUNT {
         largeFree(heap, memory, length, alignment)
-    } else {
-        const block = @intFromPtr(memory)
-        writeWord(block, heap.*.freeLists[class])
-        heap.*.freeLists[class] = block
+        return
     }
+    acquire(heap)
+    heap.*.liveBytes -= length
+    const block = @intFromPtr(memory)
+    writeWord(block, heap.*.freeLists[class])
+    heap.*.freeLists[class] = block
     release(heap)
 }
 
@@ -249,6 +478,8 @@ pub fn init(child: Allocator) -> Heap {
         .slabCount = 0,
         .liveBytes = 0,
         .largeCount = 0,
+        .largeBytes = 0,
+        .keep = 0,
     }
     var index: usize = 0
     while index < CLASS_COUNT {
@@ -272,9 +503,11 @@ pub fn interface(heap: *Heap) -> Allocator {
     }
 }
 
-// Gives the slabs back (large blocks still out stay the program's to
-// free); the heap is empty afterwards and usable again.
+// Gives the slabs and the kept mappings back (large blocks still out stay
+// the program's to free); the heap is empty afterwards and usable again
+// (its keep's record stays, with the threads it was told of).
 pub fn deinit(heap: *Heap) -> void {
+    if heap.*.keep > NEVER { dropKept(heap, keepAt(heap.*.keep)) }
     var slab = heap.*.slabs
     while slab != 0 {
         const next = readWord(slab + SLAB - RECORD)
@@ -283,21 +516,82 @@ pub fn deinit(heap: *Heap) -> void {
     }
     heap.*.slabs = 0
     heap.*.slabCount = 0
+    // The classes emptied through many-pointers (no bound check a store).
+    var lists: [*]usize = undefined
+    var cursors: [*]usize = undefined
+    var limits: [*]usize = undefined
+    unsafe {
+        lists = @ptrCast([*]usize, &heap.*.freeLists)
+        cursors = @ptrCast([*]usize, &heap.*.cursor)
+        limits = @ptrCast([*]usize, &heap.*.limit)
+    }
     var index: usize = 0
     while index < CLASS_COUNT {
-        heap.*.freeLists[index] = 0
-        heap.*.cursor[index] = 0
-        heap.*.limit[index] = 0
+        lists[index] = 0
+        cursors[index] = 0
+        limits[index] = 0
         index += 1
     }
 }
 
-// The bytes the program holds through this heap (as it asked for them).
-pub fn liveBytes(heap: *Heap) -> usize { return heap.*.liveBytes }
+// The bytes the program holds through this heap (as it asked for them):
+// its class blocks' and its large blocks'.
+pub fn liveBytes(heap: *Heap) -> usize { return heap.*.liveBytes + @atomicLoad(usize, &heap.*.largeBytes, monotonic) }
 
 pub fn slabCount(heap: *Heap) -> usize { return heap.*.slabCount }
 
-pub fn largeCount(heap: *Heap) -> usize { return heap.*.largeCount }
+pub fn largeCount(heap: *Heap) -> usize { return @atomicLoad(usize, &heap.*.largeCount, monotonic) }
+
+// Tells the heap that the process has started a thread (std.thread does,
+// and a program that starts its own with @spawnThread): from the first,
+// its freed large mappings are kept (the keep), up to KEEP_A_THREAD bytes
+// a thread past KEEP_LEAST. The record is made here, under the heap's
+// lock, once: a mapping from the child of a page or two. False when it
+// could not be made (nothing is kept then) or nothing is to be kept
+// (keepNothing).
+pub fn noteThreadStarted(heap: *Heap) -> bool {
+    acquire(heap)
+    var keep = heap.*.keep
+    if keep == 0 {
+        const record = heap.*.child.alloc(pageRound(@sizeOf(Keep)), PAGE)
+        if record != null {
+            keep = @intFromPtr(record.?)
+            // The record comes zeroed (a fresh mapping): every slot empty.
+            @atomicStore(usize, &heap.*.keep, keep, release)
+        }
+    }
+    release(heap)
+    if keep <= NEVER { return false }
+    _ = @atomicRmw(usize, &keepAt(keep).*.threads, add, 1, monotonic)
+    return true
+}
+
+// From now on nothing is kept, and what is kept goes back (std.leaks'
+// watch: a leak run sees every mapping come and go, as before).
+pub fn keepNothing(heap: *Heap) -> void {
+    acquire(heap)
+    const keep = heap.*.keep
+    if keep == 0 { @atomicStore(usize, &heap.*.keep, NEVER, release) }
+    release(heap)
+    if keep <= NEVER { return }
+    lockKeep(keepAt(keep))
+    keepAt(keep).*.off = 1
+    unlockKeep(keepAt(keep))
+    dropKept(heap, keepAt(keep))
+}
+
+// The mappings kept at the moment, and their bytes (tests, diagnostics).
+pub fn keptCount(heap: *Heap) -> usize {
+    const keep = heap.*.keep
+    if keep <= NEVER { return 0 }
+    return @atomicLoad(usize, &keepAt(keep).*.count, monotonic)
+}
+
+pub fn keptBytes(heap: *Heap) -> usize {
+    const keep = heap.*.keep
+    if keep <= NEVER { return 0 }
+    return @atomicLoad(usize, &keepAt(keep).*.bytes, monotonic)
+}
 
 // The class size a block of `length` bytes at `alignment` occupies, 0 for a
 // large block (tests and the C library's malloc_usable_size).

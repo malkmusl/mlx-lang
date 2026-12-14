@@ -374,8 +374,48 @@ value known at compile time, not only a number written out: a named
 constant, another module's constant, an expression over them
 (`[room.ROOM * 2 + 8]u8`); `tests/294_array_length_constant_runtime.mlx`
 covers those, with the other module's constant in
-`tests/support/array_room.mlx`. A slice, `[]T`, is a pointer+length
-view and supports Python-style range indexing:
+`tests/support/array_room.mlx`.
+
+A constant declared inside a function is such a value too, from its
+declaration to the end of its block, when its initializer is known at
+compile time; so is a comptime parameter, and a constant made of one:
+
+```mlx
+const OUTER: usize = 17
+
+fn sizes(comptime N: usize) -> usize {
+    const ROOM: usize = OUTER + 256      // 273
+    const TWICE = N * 2
+    const BYTES = @sizeOf([ROOM]u32)     // 1092
+    var block: [ROOM]usize = undefined
+    var twice: [TWICE]u8 = undefined
+    var raw: [BYTES]u8 = undefined
+    return block.length + twice.length + raw.length
+}
+```
+
+That holds wherever a length is written: a declaration, a nested array
+(`[ROWS][COLUMNS]u8`), a pointer to an array (`*[ROOM]u8`), a field of a
+struct declared in the function, an array literal (`[ROOM]u8{ ... }`,
+which then has `ROOM` elements), a builtin's type argument
+(`@sizeOf([ROOM]u32)`, `@ptrCast(*[ROOM]u8, raw)`), a type alias declared
+in the function (`const Row = [ROOM]u8`), a tuple or a function type. A
+local constant hides a module's constant of the same name, and the length
+is the local one's. `[_]T` written as a binding's type takes the
+initializer's length (`var block: [_]u8 = [_]u8{ 4, 4, 5 }`).
+`tests/529_array_length_local_constant_runtime.mlx` covers all of it
+(`tests/run_array_lengths.sh` runs it with tests 294 and 426).
+
+A length that is not known at compile time is refused with `MLX-E5001`,
+and each name in it that has no value yet is said: a `var`, a parameter, a
+constant whose initializer runs when the program does
+(`const count: usize = four()`). No array is ever given a length by
+default. The programs in `tests/support/array_lengths_invalid` are each
+refused with the message that names the mistake; see
+[the diagnostics reference](../reference/diagnostics-selfhost.md).
+
+A slice, `[]T`, is a pointer+length view and supports Python-style range
+indexing:
 
 ```mlx
 pub fn main() u8 {

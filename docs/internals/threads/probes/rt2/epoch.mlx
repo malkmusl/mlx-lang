@@ -1,0 +1,162 @@
+// SMART-RUNTIME 1.7: the order of the shootdown's steps, as a model on
+// four host threads (each a "processor"). One page-table entry (a version
+// number), each processor's translation of it (0: none; filled from the
+// entry when used), the kernel lock, the epoch, flushedAt and flushWanted.
+//
+// A change (under the lock): the entry written, then N = ++epoch, then
+// flushWanted set for every other processor (the IPI). The changer lets
+// the lock go and waits, without it, until flushedAt >= N for each of
+// them, answering requests itself while it waits. Then it looks: no other
+// processor may still hold a translation older than its entry.
+//
+// A processor answers (in "user mode": the interrupt; in the lock's wait
+// loop; right after it has the lock): if its flushWanted was set (taken
+// by an exchange), it reads the epoch, drops its translation, and stores
+// what it read into flushedAt.
+//
+// ORDER = true: as above; exits 13 after 400,000 changes.
+// ORDER = false: the epoch and the requests go out before the entry is
+// written (a processor may answer and fill its translation from the old
+// entry): exits 2 at the first stale translation found.
+const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+
+const ORDER: bool = true
+const PROCESSORS: usize = 4
+const CHANGES: usize = 400000
+
+// (Each on a line of its own in the kernel; here a word each is enough.)
+var entry: usize = 1
+var epoch: usize = 0
+var kernel: u32 = 0
+var translation: [PROCESSORS]usize = undefined
+var flushedAt: [PROCESSORS]usize = undefined
+var flushWanted: [PROCESSORS]u32 = undefined
+var changes: usize = 0
+var answered: usize = 0
+var finished: usize = 0
+var tcbs: [PROCESSORS][8]usize = undefined
+var tids: [PROCESSORS]u32 = undefined
+var parents: [PROCESSORS]u32 = undefined
+
+fn answer(id: usize) -> void {
+    if @atomicRmw(u32, &flushWanted[id], xchg, 0, seq_cst) == 0 { return }
+    const seen = @atomicLoad(usize, &epoch, acquire)
+    @atomicStore(usize, &translation[id], 0, seq_cst)
+    @atomicStore(usize, &flushedAt[id], seen, release)
+    _ = @atomicRmw(usize, &answered, add, 1, monotonic)
+}
+
+// The program runs: its translation is used (filled from the entry when
+// there is none), an interrupt is taken.
+fn user(id: usize) -> void {
+    if @atomicLoad(usize, &translation[id], seq_cst) == 0 { @atomicStore(usize, &translation[id], @atomicLoad(usize, &entry, seq_cst), seq_cst) }
+    answer(id)
+}
+
+fn take(id: usize) -> void {
+    while true {
+        if @atomicLoad(u32, &kernel, monotonic) == 0 {
+            const got = @cmpxchgWeak(u32, &kernel, 0, 1, acquire, monotonic)
+            if got.0 { break }
+        }
+        answer(id)
+    }
+    answer(id)
+}
+
+fn change(id: usize) -> void {
+    take(id)
+    var version: usize = 0
+    var number: usize = 0
+    if ORDER {
+        version = @atomicLoad(usize, &entry, seq_cst) + 1
+        @atomicStore(usize, &entry, version, seq_cst)
+        @atomicStore(usize, &translation[id], 0, seq_cst)
+        number = @atomicLoad(usize, &epoch, monotonic) + 1
+        @atomicStore(usize, &epoch, number, release)
+    } else {
+        number = @atomicLoad(usize, &epoch, monotonic) + 1
+        @atomicStore(usize, &epoch, number, release)
+    }
+    var other: usize = 0
+    while other < PROCESSORS {
+        if other != id { @atomicStore(u32, &flushWanted[other], 1, seq_cst) }
+        other += 1
+    }
+    if !ORDER {
+        // (A while later, as a processor between the two steps would be.)
+        var spin: usize = 0
+        while spin < 200 {
+            _ = @atomicLoad(usize, &epoch, monotonic)
+            spin += 1
+        }
+        version = @atomicLoad(usize, &entry, seq_cst) + 1
+        @atomicStore(usize, &entry, version, seq_cst)
+        @atomicStore(usize, &translation[id], 0, seq_cst)
+    }
+    @atomicStore(u32, &kernel, 0, release)
+    // Waited for without the lock; its own requests answered meanwhile.
+    while true {
+        var complete = true
+        other = 0
+        while other < PROCESSORS {
+            if other != id && @atomicLoad(usize, &flushedAt[other], acquire) < number { complete = false }
+            other += 1
+        }
+        if complete { break }
+        answer(id)
+    }
+    other = 0
+    while other < PROCESSORS {
+        if other != id {
+            const held = @atomicLoad(usize, &translation[other], seq_cst)
+            if held != 0 && held < version { _ = linux.syscall1(231, 2) }
+        }
+        other += 1
+    }
+    _ = @atomicRmw(usize, &changes, add, 1, monotonic)
+}
+
+fn processor(id: usize) -> usize {
+    var state: usize = 0x9E3779B97F4A7C15 + id * 7919
+    while @atomicLoad(usize, &changes, monotonic) < CHANGES {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        if state % 8 == 0 { change(id) } else { user(id) }
+    }
+    // (The others may still wait for this one's answers: it goes on
+    // answering; the first thread ends the program when all are here.)
+    _ = @atomicRmw(usize, &finished, add, 1, seq_cst)
+    while id != 0 || @atomicLoad(usize, &finished, seq_cst) < PROCESSORS { answer(id) }
+    return 0
+}
+
+pub fn main() -> u8 {
+    var k: usize = 0
+    while k < PROCESSORS {
+        translation[k] = 0
+        flushedAt[k] = 0
+        flushWanted[k] = 0
+        tids[k] = 0
+        tcbs[k][0] = @intFromPtr(&tcbs[k])
+        k += 1
+    }
+    if linux.syscall2(158, 4098, @intFromPtr(&tcbs[0])) != 0 { return 1 }
+    const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_SETTLS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+    k = 1
+    while k < PROCESSORS {
+        const mapped = linux.syscall6(linux.SYS_mmap, 0, 1048576, 3, 34, 18446744073709551615, 0)
+        if mapped < 0 { return 3 }
+        tids[k] = 1
+        const tid = @spawnThread(flags, @intCast(usize, mapped) + 1048576, @intFromPtr(&parents[k]), @intFromPtr(&tids[k]), @intFromPtr(&tcbs[k]), processor, k)
+        if tid <= 0 { return 4 }
+        k += 1
+    }
+    _ = processor(0)
+    if @atomicLoad(usize, &answered, monotonic) == 0 { return 5 }
+    _ = linux.syscall1(231, 13)
+    return 13
+}

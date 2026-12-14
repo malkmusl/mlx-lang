@@ -18,6 +18,10 @@
 #
 #   tools/check_observatory.sh [compiler] [lavapipe manifest]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -103,8 +107,8 @@ MLX
 grep -q "app/main.mlx:5:.*main" "$work/callers.txt" && grep -q "lib/extra.mlx:3:.*twice" "$work/callers.txt" || fail "the command line did not find greet's callers" "$work/callers.txt"
 echo "ok   the command line: mlx-codemap -C TREE callers greet"
 "$work/mlx-observatory" -C "$tree" workarounds > "$work/workarounds.txt"
-grep -A1 "^== 1x Arrays cast to many-pointers" "$work/workarounds.txt" | grep -q "lib/extra.mlx:5:8: function first" \
-    && grep -A1 "^== 1x Declared undefined, set in unsafe" "$work/workarounds.txt" | grep -q "lib/extra.mlx:5:8: function first" \
+grep -A1 "^== 1x Arrays cast to many-pointers" "$work/workarounds.txt" | to_end grep -q "lib/extra.mlx:5:8: function first" \
+    && grep -A1 "^== 1x Declared undefined, set in unsafe" "$work/workarounds.txt" | to_end grep -q "lib/extra.mlx:5:8: function first" \
     || fail "the command line did not find the workarounds in first" "$work/workarounds.txt"
 echo "ok   the command line: mlx-codemap -C TREE workarounds"
 HOME="$work" XDG_STATE_HOME= "$work/mlx-observatory" -C "$tree" crashes > "$work/crashes.txt"
@@ -128,7 +132,7 @@ grep -q "^lib/extra.mlx:3:8: function twice$" "$work/unreachable.txt" && ! grep 
 MLX_CODEMAP_BINARIES="$work/bin" "$work/mlx-observatory" -C "$tree" sizes app > "$work/sizes.txt"
 grep -q "function main [0-9]* bytes$" "$work/sizes.txt" || fail "the machine code of main is not measured" "$work/sizes.txt"
 "$work/mlx-observatory" -C "$tree" cycles > "$work/cycles.txt"
-grep -A2 "^== 2 files import each other$" "$work/cycles.txt" | grep -q "lib/a.mlx" || fail "the cycle a <-> b is not found" "$work/cycles.txt"
+grep -A2 "^== 2 files import each other$" "$work/cycles.txt" | to_end grep -q "lib/a.mlx" || fail "the cycle a <-> b is not found" "$work/cycles.txt"
 "$work/mlx-observatory" -C "$tree" layers > "$work/layers.txt"
 grep -q "^lib/bad.mlx:1:7: imports app/main.mlx (lib !-> app)$" "$work/layers.txt" || fail "the import against codemap.layers is not found" "$work/layers.txt"
 echo "ok   the command line: programs, reach, unreachable, sizes, cycles, layers"
@@ -190,7 +194,7 @@ pub fn main() -> u8 {
 }
 MLX
 MLX_COMPILER="$repo_root/$compiler" "$work/mlx-observatory" -C "$work/rewrite" rewrite dropped > "$work/rewrite.txt"
-grep -A1 "^app/main.mlx:10: const ignored = three()$" "$work/rewrite.txt" | grep -q "^  -> _ = three()$" \
+grep -A1 "^app/main.mlx:10: const ignored = three()$" "$work/rewrite.txt" | to_end grep -q "^  -> _ = three()$" \
     && grep -q "^the compiler accepts them: --apply writes them$" "$work/rewrite.txt" \
     || fail "rewrite should show const ignored = three() becoming _ = three()" "$work/rewrite.txt"
 MLX_COMPILER="$repo_root/$compiler" "$work/mlx-observatory" -C "$work/rewrite" rewrite dropped --apply > "$work/rewrite.txt"
@@ -310,10 +314,10 @@ run() {
     grep -q "^codemap: program app$" "$log" || fail "codemap ($name): the program app was not chosen" "$log"
     grep -q "^codemap: crashes 1 kept, on 2 declarations$" "$log" || fail "codemap ($name): the kept crash is not on greet and main" "$log"
     grep -q "^codemap: selected tree/lib/helper.mlx/greet/$" "$log" || fail "codemap ($name): typing greet and Enter did not select it" "$log"
-    grep -A1 "^codemap: selected tree/lib/helper.mlx/greet/$" "$log" | grep -q "^codemap: related out 1 in 2$" || fail "codemap ($name): greet should use count and be called from main and twice" "$log"
+    grep -A1 "^codemap: selected tree/lib/helper.mlx/greet/$" "$log" | to_end grep -q "^codemap: related out 1 in 2$" || fail "codemap ($name): greet should use count and be called from main and twice" "$log"
     grep -q "^codemap: selected $" "$log" || fail "codemap ($name): Escape did not clear the selection" "$log"
     grep -q "^codemap: selected tree/app/$" "$log" || fail "codemap ($name): the sidebar's app group was not selected" "$log"
-    grep -A1 "^codemap: selected tree/app/$" "$log" | grep -q "^codemap: related out 1 in 1$" || fail "codemap ($name): the app group should depend on the lib group (and lib/bad.mlx on app)" "$log"
+    grep -A1 "^codemap: selected tree/app/$" "$log" | to_end grep -q "^codemap: related out 1 in 1$" || fail "codemap ($name): the app group should depend on the lib group (and lib/bad.mlx on app)" "$log"
     # Its check box leaves lib out: its declarations, and the workarounds
     # in it; the crash (through main in app) stays.
     grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 2 1 [0-9]* [0-9]* [0-9]* 2 [0-9]* 0 [0-9]* [0-9]*$" "$log" || fail "codemap ($name): at first everything is shown" "$log"
@@ -554,7 +558,7 @@ wait "$host_pid" 2> /dev/null || true
 rm -rf -- "$runtime"
 [[ $status -eq 0 ]] || fail "codemap (demo): the app exited with status $status" "$work/demo.log"
 for picture in start query memory hot flight-000 flight-001 flight-002; do
-    head -c 15 "$work/demo/$picture.ppm" 2> /dev/null | grep -q "^P6$" || fail "codemap (demo): $picture.ppm is missing" "$work/demo.log"
+    head -c 15 "$work/demo/$picture.ppm" 2> /dev/null | to_end grep -q "^P6$" || fail "codemap (demo): $picture.ppm is missing" "$work/demo.log"
 done
 grep -q "^codemap: memory program pid 4242: 2 places, 2 on declarations, 3 blocks, 2 holes, 2 GPU blocks in 1 places$" "$work/demo.log" || fail "codemap (demo): Memory did not read the program's memory (with its GPU's)" "$work/demo.log"
 grep -q "^codemap: frames program pid 4242: 10 frames, 2 spikes, 2 over budget$" "$work/demo.log" || fail "codemap (demo): Hot did not read the program's frames" "$work/demo.log"
@@ -565,14 +569,14 @@ echo "ok   codemap (demo): a script played, its frames written"
 # name nobody declared is saved and the compiler's error lands on its
 # line; undone and saved, the file is as it was and the error gone.
 for picture in editor problem; do
-    head -c 15 "$work/demo/$picture.ppm" 2> /dev/null | grep -q "^P6$" || fail "editor: $picture.ppm is missing" "$work/demo.log"
+    head -c 15 "$work/demo/$picture.ppm" 2> /dev/null | to_end grep -q "^P6$" || fail "editor: $picture.ppm is missing" "$work/demo.log"
 done
 grep -q "^codemap: editor open $tree/app/main.mlx$" "$work/demo.log" || fail "editor: app/main.mlx was not opened" "$work/demo.log"
 grep -q "^codemap: definition greet$" "$work/demo.log" && grep -q "^codemap: editor open $tree/lib/helper.mlx$" "$work/demo.log" \
     || fail "editor: F12 on greet did not open its declaration" "$work/demo.log"
 grep -q "^codemap: saved lib/helper.mlx$" "$work/demo.log" || fail "editor: the file was not saved" "$work/demo.log"
-grep -A3 "^codemap: saved lib/helper.mlx$" "$work/demo.log" | grep -q "^codemap: checked, problems [1-9]" || fail "editor: the compiler's error did not come back" "$work/demo.log"
-grep -A4 "^codemap: demo undo$" "$work/demo.log" | grep -q "^codemap: checked, problems 0$" || fail "editor: the error did not go after undo and save" "$work/demo.log"
+grep -A3 "^codemap: saved lib/helper.mlx$" "$work/demo.log" | to_end grep -q "^codemap: checked, problems [1-9]" || fail "editor: the compiler's error did not come back" "$work/demo.log"
+grep -A4 "^codemap: demo undo$" "$work/demo.log" | to_end grep -q "^codemap: checked, problems 0$" || fail "editor: the error did not go after undo and save" "$work/demo.log"
 ( cd "$tree" && git diff --quiet -- lib/helper.mlx ) 2> /dev/null || [[ -z "${have_git:-}" ]] || fail "editor: undo and save did not bring the file back" "$work/demo.log"
 grep -q "^codemap: hover local const point in function main, app/main.mlx:4 | type Point: struct in lib/helper.mlx:10$" "$work/demo.log" \
     && grep -q "^codemap: hover field x of struct Point, lib/helper.mlx:11 | $" "$work/demo.log" \
@@ -625,7 +629,7 @@ grep -q "^codemap: build done: Built app in [0-9.]* s: mlx-out/bin/app$" "$work/
 echo "ok   build: the chosen program, into mlx-out/bin"
 # Run: built again, started, its end said (in Build's list, the shot run).
 grep -q "^codemap: run app$" "$work/demo.log" && grep -q "^codemap: run ended [0-9]*$" "$work/demo.log" \
-    && head -c 15 "$work/demo/run.ppm" 2> /dev/null | grep -q "^P6$" || fail "run: the program app did not run from Build's list" "$work/demo.log"
+    && head -c 15 "$work/demo/run.ppm" 2> /dev/null | to_end grep -q "^P6$" || fail "run: the program app did not run from Build's list" "$work/demo.log"
 echo "ok   run: Build's list builds the program and starts it, and says how it ended"
 if [[ -n "${have_git:-}" ]]; then
     grep -q "^codemap: commit done: exit 0$" "$work/demo.log" && [[ "$(git -C "$tree" log -1 --format=%s)" == "Observatory check: a line" ]] \
@@ -641,8 +645,9 @@ if [[ -n "${have_git:-}" ]]; then
 fi
 # Escape in the editor keeps its file; the map reads the saved files
 # again when it is shown.
-sed -n '/^codemap: commit done/,$p' "$work/demo.log" | grep -q "^codemap: editor open" && fail "editor: Escape opened another file" "$work/demo.log"
-sed -n '/^codemap: demo view map$/,$p' "$work/demo.log" | grep -q "^codemap: read again$" || fail "map: the saved files were not read again" "$work/demo.log"
+sed -n '/^codemap: commit done/,$p' "$work/demo.log" > "$work/demo.after-commit"
+grep -q "^codemap: editor open" "$work/demo.after-commit" && fail "editor: Escape opened another file" "$work/demo.log"
+sed -n '/^codemap: demo view map$/,$p' "$work/demo.log" | to_end grep -q "^codemap: read again$" || fail "map: the saved files were not read again" "$work/demo.log"
 echo "ok   map and editor: Escape stays in the file, the map follows the saved files"
 
 # A German keyboard in the editor: AltGr+Q and Ctrl+Alt+Q type @, AltGr+7

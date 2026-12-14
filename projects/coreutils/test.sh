@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 bin_dir=${MLX_COREUTILS_BIN_DIR:-"$repo_root/mlx-out/bin/coreutils"}
@@ -318,8 +322,8 @@ compare_head -c 0 "$work_dir/head-a" || fail 'head zero byte count differs'
 compare_head -n 1 "$work_dir/head-a" "$work_dir/head-b" || fail 'head multiple-file headers differ'
 compare_head -q -n 1 "$work_dir/head-a" "$work_dir/head-b" || fail 'head quiet output differs'
 compare_head -v -n 1 "$work_dir/head-a" || fail 'head verbose output differs'
-printf 'left\nright\nlast\n' | "$bin_dir/head" -n 2 > "$work_dir/actual"
-printf 'left\nright\nlast\n' | /usr/bin/head -n 2 > "$work_dir/expected"
+printf 'left\nright\nlast\n' | to_end "$bin_dir/head" -n 2 > "$work_dir/actual"
+printf 'left\nright\nlast\n' | to_end /usr/bin/head -n 2 > "$work_dir/expected"
 cmp "$work_dir/actual" "$work_dir/expected" || fail 'head stdin output differs'
 printf 'one\0two\0three\0' > "$work_dir/head-zero"
 "$bin_dir/head" -z -n 2 "$work_dir/head-zero" > "$work_dir/actual"
@@ -1052,8 +1056,8 @@ for block_size in K KB KiB M MB MiB E EB; do
 done
 # The behavioral target is 9.11; a host's older GNU ls is told what 9.5
 # on does by itself (--dired implies -l).
-host_ls_version=$(/usr/bin/ls --version | head -n 1 | awk '{print $NF}')
-host_ls_older() { [[ "$(printf '%s\n%s\n' "$1" "$host_ls_version" | sort -V | head -n 1)" != "$1" ]]; }
+host_ls_version=$(/usr/bin/ls --version | to_end head -n 1 | awk '{print $NF}')
+host_ls_older() { [[ "$(printf '%s\n%s\n' "$1" "$host_ls_version" | sort -V | to_end head -n 1)" != "$1" ]]; }
 host_dired_flags=
 host_ls_older 9.5 && host_dired_flags=-l
 for ls_flags in '--dired --time-style=long-iso' '--dired -l --quoting-style=shell-escape --time-style=long-iso'; do
@@ -1639,7 +1643,7 @@ printf 'alpha\tbeta\nctl\001x\nback\bspace\na line too long for a narrow column 
 touch -d '2020-05-06 07:08:09' "$work_dir/pr200" "$work_dir/prmixed"
 # The header: -D as strftime has it, widths as mbswidth counts them.
 for pr_flags in '-D %_5d|%^b|%G-W%V|%:z|%-%' '-D %c' '-h 日本語-é- x' '-h abc\001\377'; do
-    diff <(TZ=Asia/Kolkata LC_ALL=C.UTF-8 "$bin_dir/pr" -l 11 "$pr_flags" "$work_dir/pr200" 2>&1 | head -n 4) <(TZ=Asia/Kolkata LC_ALL=C.UTF-8 /usr/bin/pr -l 11 "$pr_flags" "$work_dir/pr200" 2>&1 | head -n 4) > /dev/null || fail "pr $pr_flags header differs"
+    diff <(TZ=Asia/Kolkata LC_ALL=C.UTF-8 "$bin_dir/pr" -l 11 "$pr_flags" "$work_dir/pr200" 2>&1 | to_end head -n 4) <(TZ=Asia/Kolkata LC_ALL=C.UTF-8 /usr/bin/pr -l 11 "$pr_flags" "$work_dir/pr200" 2>&1 | to_end head -n 4) > /dev/null || fail "pr $pr_flags header differs"
 done
 for pr_flags in '-3' '-2 -a' '-4 -t -a' '-m' '-3 -l 20' '-J -2' '-W 20' '-w 40 -3' '-s: -3' '-S|| -2' '-e:4 -t' '-i.5 -t' '-c' '-v' '-n:3 -2' '-N 5 -n' '-d -2' '-o 3 -2' '+2:3 -3' '-D %d.%m.%Y -2' '-F -3' '-T -2' '-2 -h TITLE'; do
     for pr_input in pr200 prmixed; do

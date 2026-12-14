@@ -9,6 +9,10 @@
 #
 #   tools/check_brixfs_fuse.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -81,11 +85,11 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 [[ -n "$mounted" ]] || fail "the driver did not mount the volume"
-ls "$work/mnt" | grep -q 'marker.txt' || fail "the driver did not list marker.txt"
-ls "$work/mnt" | grep -q 'logs' || fail "the driver did not list the logs directory"
+ls "$work/mnt" | to_end grep -q 'marker.txt' || fail "the driver did not list marker.txt"
+ls "$work/mnt" | to_end grep -q 'logs' || fail "the driver did not list the logs directory"
 [[ "$(cat "$work/mnt/marker.txt")" == "brixfs-fuse-ok" ]] || fail "marker.txt content mismatch"
-ls "$work/mnt/logs" | grep -q 'boot.log' || fail "the driver did not find logs/boot.log"
-cat "$work/mnt/logs/boot.log" | grep -q '^brixOS: ' || fail "boot.log does not look like the kernel log"
+ls "$work/mnt/logs" | to_end grep -q 'boot.log' || fail "the driver did not find logs/boot.log"
+cat "$work/mnt/logs/boot.log" | to_end grep -q '^brixOS: ' || fail "boot.log does not look like the kernel log"
 umount "$work/mnt" 2>/dev/null || true
 sleep 0.3
 kill -9 "$fuse_pid" 2>/dev/null || true; fuse_pid=

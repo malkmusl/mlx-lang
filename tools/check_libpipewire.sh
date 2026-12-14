@@ -20,6 +20,10 @@
 #
 #   tools/check_libpipewire.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -52,7 +56,7 @@ deb=()
 command -v dpkg-deb > /dev/null && deb=(--deb)
 tools/build_libpipewire.sh --compiler "$compiler" --out "$work/lib" "${deb[@]}" > /dev/null
 lib="$work/lib/libpipewire-0.3.so.0"
-system=$(ldconfig -p 2> /dev/null | awk '/libpipewire-0.3.so.0 \(/ {print $NF; exit}' || true)
+system=$(ldconfig -p 2> /dev/null | to_end awk '/libpipewire-0.3.so.0 \(/ {print $NF; exit}' || true)
 [[ -n "$system" && -f "$system" ]] || system=""
 
 # Exports, soname, what it needs.
@@ -69,7 +73,7 @@ grep -qE " [DB] pw_log_level$" <<< "$defined" && grep -qE " [DB] PW_LOG_TOPIC_DE
 if [[ -n "$system" ]]; then
     ours=$(awk '{print $3}' <<< "$defined" | grep '^pw_\|^PW_' | sort)
     theirs=$(nm -D --defined-only "$system" | awk '{print $3}' | grep '^pw_\|^PW_' | sort)
-    [[ "$ours" == "$theirs" ]] || fail "exports otherwise than PipeWire's: $(diff <(echo "$ours") <(echo "$theirs") | head -5)"
+    [[ "$ours" == "$theirs" ]] || fail "exports otherwise than PipeWire's: $(diff <(echo "$ours") <(echo "$theirs") | to_end head -5)"
     echo "ok   libpipewire-0.3.so.0: PipeWire's $(echo "$theirs" | wc -l) symbols, soname, libc alone"
 else
     echo "ok   libpipewire-0.3.so.0: $(awk '{print $3}' <<< "$defined" | grep -c '^pw_') pw_ symbols, soname, libc alone (no PipeWire library here to compare with)"

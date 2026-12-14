@@ -99,6 +99,10 @@
 #
 #   tools/check_desktop_clients.sh [compiler] [lavapipe manifest]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -809,7 +813,7 @@ SCRIPT
     log="$work/xdnd-back.log"
     [[ "$(cat "$out/back-dropped")" == "file:///tmp/y.txt" ]] || fail "xdnd from x: dragged over Wayland and back, the X window did not get the drop ($(cat "$out/back-target.err"))" "$log"
     grep -q "^drag: ended by the X program" "$log" || fail "xdnd from x: the Wayland drag did not end when the X program dropped on an X window" "$log"
-    sed -n '/^drag: ended by the X program/,/^client disconnected/p' "$log" | grep -q "^focus: XDst" || fail "xdnd from x: after the drag a click did not reach the file manager" "$log"
+    sed -n '/^drag: ended by the X program/,/^client disconnected/p' "$log" | to_end grep -q "^focus: XDst" || fail "xdnd from x: after the drag a click did not reach the file manager" "$log"
     echo "ok   dragged out over Wayland and back, X windows take it among themselves and the pointer is the clients' again"
     sed 's/^pointer 600 320$/pointer 1000 700/; s/^pointer 610 330$/pointer 1005 705/' "$work/xdnd-x.script" > "$work/xdnd-desk.script"
     sed 's/x-source.err/desk-source.err/; s/XSrc\/x.txt/XSrc\/none.txt/' "$work/xdnd-x-clients.sh" > "$work/xdnd-desk-clients.sh"

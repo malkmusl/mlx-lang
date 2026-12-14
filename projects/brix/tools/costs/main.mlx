@@ -1,0 +1,439 @@
+// costs: what a single-threaded program pays the kernel for one call of
+// the memory and process calls on brixOS (SMART-THREADS.md, step 5), for
+// tools/check_brix_costs.sh. Under -icount shift=0 the time-stamp counter
+// the program reads (@cycles) counts the guest's instructions. Each figure
+// is 64 samples around one operation: the least (no tick inside it), the
+// median and the most, with the process holding about 1, 150, 4,000,
+// 30,000 and 32,650 regions (one-page maps, a guard page between; at
+// 32,650 the table's directory is full, so a region put among the others
+// moves records from leaf to leaf). A line each:
+// "cost NAME regions R: least L median M most X"; the last "cost done".
+// The operations: a call that does little (umask), memory_region of the
+// newest region, a one-page map, the first write to it (a fault), its
+// unmap, a branch (the parent's view; the child exits at once and is
+// waited for), and a spawn of /system/programs/costs-end (end.mlx beside
+// this, which ends at once): the call alone and the run to its end. Then
+// the first write to a fresh 16-page map (a fault that makes the 16), the
+// first write to a page shared copy-on-write with a branch that waits
+// (fault-cow), and reads of 16 bytes: from a file and from a stream into
+// a present page, of nothing (the null device) into 256 fresh pages, and
+// from the file into 256 pages shared copy-on-write with a branch that
+// waits (read-file, read-stream, read-fresh, read-cow). From 150 regions
+// on, a map at a fixed place among the regions (a guard page in the
+// table's middle: records moved in a leaf, a leaf split, or at 32,650
+// records moved between leaves) and the unmap of it (records moved back:
+// fixed, unmap-among). Native calls only, no heap.
+const std = @import("std")
+const brix = std.os.brix
+
+const PAGE: usize = 4096
+const REPS: usize = 64
+const KEEP: usize = 32768
+const FIXED: usize = 1
+const BIG: usize = 256
+
+var samples: [REPS]usize = undefined // (per run)
+var whole: [REPS]usize = undefined // (per run)
+var addresses: [REPS]usize = undefined // (per run)
+var filler: [KEEP]usize = undefined // (per run)
+var fillers: usize = 0 // (per run)
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn word(address: usize) -> *usize { return unsafe { @ptrFromInt(*usize, address) } }
+
+fn now() -> usize { return @cycles() }
+
+// The samples sorted; "cost NAME regions R: least L median M most X".
+fn report(name: []const u8, regions: usize) -> void {
+    var i: usize = 1
+    while i < REPS {
+        const v = samples[i]
+        var j = i
+        while j > 0 && samples[j - 1] > v {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = v
+        i += 1
+    }
+    say("cost ")
+    say(name)
+    say(" regions ")
+    number(regions)
+    say(": least ")
+    number(samples[0])
+    say(" median ")
+    number(samples[REPS / 2])
+    say(" most ")
+    number(samples[REPS - 1])
+    say("\n")
+}
+
+// Regions of one page each (a guard page between: each its own region)
+// until the process has about `want` of its own.
+fn grow(want: usize) -> bool {
+    while fillers < want {
+        const mapped = brix.map(PAGE)
+        if mapped < 0 { return false }
+        filler[fillers] = @bitCast(usize, mapped)
+        fillers += 1
+    }
+    return true
+}
+
+fn bytes(address: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, address) } }
+
+// The maps the faults' and the reads' samples make, each at one fixed
+// place far above the regions (unmapped after each): the page tables
+// they need are made once, so what a later branch walks is the same at
+// each sample and each table size.
+const WINDOW: usize = 0x300000000000
+fn window(size: usize) -> isize { return brix.call3(brix.MEMORY_MAP, WINDOW, size, FIXED) }
+
+// A branch that waits until `ends[1]` is written, then ends: what it
+// shares copy-on-write stays shared while the parent measures. Its
+// handle (0 when the branch failed: said).
+fn waiting(ends: [2]u32) -> u32 {
+    const child = brix.branch()
+    if child == 0 {
+        var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = ends[0], .want = brix.State.READABLE, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(items[0..1], brix.FOREVER)
+        brix.exit(0)
+    }
+    if child < 0 {
+        failed("branch", child)
+        return 0
+    }
+    return @intCast(u32, child)
+}
+
+fn release(ends: [2]u32, child: u32) -> void {
+    var wake: [1]u8 = [1]u8{ 1 }
+    _ = brix.write(ends[1], wake[0..1], brix.STREAM)
+    awaitEnd(child)
+    var drained: [1]u8 = undefined
+    _ = brix.read(ends[0], drained[0..1], brix.STREAM)
+}
+
+fn awaitEnd(h: u32) -> void {
+    var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = h, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+    _ = brix.wait(items[0..1], brix.FOREVER)
+    var change = brix.Change.{ .what = 0, .value = 0, .detail = 0, .reserved = 0 }
+    _ = brix.change(h, &change)
+    _ = brix.close(h)
+}
+
+fn failed(what: []const u8, status: isize) -> void {
+    say("cost ")
+    say(what)
+    say(" failed ")
+    number(@bitCast(usize, -status))
+    say("\n")
+}
+
+fn measure(regions: usize) -> void {
+    var k: usize = 0
+    while k < REPS {
+        const t = now()
+        _ = brix.setUmask(18)
+        samples[k] = now() - t
+        k += 1
+    }
+    report("umask", regions)
+    var got = [2]usize{ 0, 0 }
+    k = 0
+    while k < REPS {
+        const t = now()
+        _ = brix.memoryRegion(filler[fillers - 1], &got)
+        samples[k] = now() - t
+        k += 1
+    }
+    report("region", regions)
+    k = 0
+    while k < REPS {
+        const t = now()
+        const mapped = brix.map(PAGE)
+        samples[k] = now() - t
+        if mapped < 0 {
+            failed("map", mapped)
+            return
+        }
+        addresses[k] = @bitCast(usize, mapped)
+        k += 1
+    }
+    report("map", regions)
+    k = 0
+    while k < REPS {
+        const a = addresses[k]
+        const t = now()
+        word(a).* = k
+        samples[k] = now() - t
+        k += 1
+    }
+    report("fault", regions)
+    k = 0
+    while k < REPS {
+        const a = addresses[k]
+        const t = now()
+        _ = brix.unmap(a, PAGE)
+        samples[k] = now() - t
+        k += 1
+    }
+    report("unmap", regions)
+    k = 0
+    while k < REPS {
+        const t = now()
+        const child = brix.branch()
+        if child == 0 { brix.exit(0) }
+        samples[k] = now() - t
+        if child < 0 {
+            failed("branch", child)
+            return
+        }
+        awaitEnd(@intCast(u32, child))
+        k += 1
+    }
+    report("branch", regions)
+    const opened = brix.open(0, "/system/programs/costs-end", brix.Open.READ, 0)
+    if opened < 0 {
+        failed("open", opened)
+        return
+    }
+    const program = @intCast(u32, opened)
+    var arguments: [2]usize = [2]usize{ @intFromPtr("costs-end"), 0 }
+    var environment: [1]usize = [1]usize{ 0 }
+    const start = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = 0, .count = 0 }
+    var none: [0]u32 = undefined
+    k = 0
+    while k < REPS {
+        const t = now()
+        const child = brix.spawn(program, &start, none[0..0])
+        samples[k] = now() - t
+        if child < 0 {
+            failed("spawn", child)
+            return
+        }
+        const h = @intCast(u32, child)
+        var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = h, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(items[0..1], brix.FOREVER)
+        whole[k] = now() - t
+        awaitEnd(h)
+        k += 1
+    }
+    _ = brix.close(program)
+    report("spawn", regions)
+    k = 0
+    while k < REPS {
+        samples[k] = whole[k]
+        k += 1
+    }
+    report("spawnrun", regions)
+    if !faults(regions) { return }
+    if !reads(regions) { return }
+    if regions >= 150 { among(regions) }
+}
+
+// The first write to a fresh 16-page map, and to a page a waiting branch
+// shares.
+fn faults(regions: usize) -> bool {
+    var k: usize = 0
+    while k < REPS {
+        const mapped = window(16 * PAGE)
+        if mapped < 0 {
+            failed("map of 16 pages", mapped)
+            return false
+        }
+        const a = @bitCast(usize, mapped)
+        const t = now()
+        word(a).* = k
+        samples[k] = now() - t
+        _ = brix.unmap(a, 16 * PAGE)
+        k += 1
+    }
+    report("fault-16", regions)
+    var ends: [2]u32 = undefined
+    const made = brix.streamPair(&ends)
+    if made < 0 {
+        failed("stream pair", made)
+        return false
+    }
+    k = 0
+    while k < REPS {
+        const mapped = window(PAGE)
+        if mapped < 0 {
+            failed("map", mapped)
+            return false
+        }
+        const a = @bitCast(usize, mapped)
+        word(a).* = 1
+        const child = waiting(ends)
+        if child == 0 { return false }
+        const t = now()
+        word(a).* = k
+        samples[k] = now() - t
+        release(ends, child)
+        _ = brix.unmap(a, PAGE)
+        k += 1
+    }
+    report("fault-cow", regions)
+    _ = brix.close(ends[0])
+    _ = brix.close(ends[1])
+    return true
+}
+
+var present: [PAGE]u8 = undefined // (per run)
+
+// Reads of 16 bytes into a present page (from a file, from a stream), of
+// nothing into 256 fresh pages, and of 16 bytes into 256 pages a
+// waiting branch shares.
+fn reads(regions: usize) -> bool {
+    present[0] = 1
+    const opened = brix.open(0, "/temporary/costs-read", brix.Open.READ | brix.Open.WRITE | brix.Open.CREATE, 0x1A4)
+    if opened < 0 {
+        failed("open of a file", opened)
+        return false
+    }
+    const file = @intCast(u32, opened)
+    _ = brix.write(file, "sixteen bytes...", 0)
+    var k: usize = 0
+    while k < REPS {
+        const t = now()
+        const got = brix.read(file, present[0..16], 0)
+        samples[k] = now() - t
+        if got != 16 {
+            failed("read of the file", if got < 0 { got } else { -1 })
+            return false
+        }
+        k += 1
+    }
+    report("read-file", regions)
+    var ends: [2]u32 = undefined
+    const made = brix.streamPair(&ends)
+    if made < 0 {
+        failed("stream pair", made)
+        return false
+    }
+    k = 0
+    while k < REPS {
+        _ = brix.write(ends[1], "sixteen bytes...", brix.STREAM)
+        const t = now()
+        const got = brix.read(ends[0], present[0..16], brix.STREAM)
+        samples[k] = now() - t
+        if got != 16 {
+            failed("read of the stream", if got < 0 { got } else { -1 })
+            return false
+        }
+        k += 1
+    }
+    report("read-stream", regions)
+    const device = brix.open(0, "/devices/null", brix.Open.READ, 0)
+    if device < 0 {
+        failed("open of the null device", device)
+        return false
+    }
+    k = 0
+    while k < REPS {
+        const mapped = window(BIG * PAGE)
+        if mapped < 0 {
+            failed("map of 256 pages", mapped)
+            return false
+        }
+        const a = @bitCast(usize, mapped)
+        const t = now()
+        const got = brix.read(@intCast(u32, device), bytes(a)[0 .. BIG * PAGE], brix.STREAM)
+        samples[k] = now() - t
+        _ = brix.unmap(a, BIG * PAGE)
+        if got != 0 {
+            failed("read of the null device", if got < 0 { got } else { -1 })
+            return false
+        }
+        k += 1
+    }
+    report("read-fresh", regions)
+    _ = brix.close(@intCast(u32, device))
+    k = 0
+    while k < REPS {
+        const mapped = window(BIG * PAGE)
+        if mapped < 0 {
+            failed("map of 256 pages", mapped)
+            return false
+        }
+        const a = @bitCast(usize, mapped)
+        var page: usize = 0
+        while page < BIG {
+            bytes(a)[page * PAGE] = 1
+            page += 1
+        }
+        const child = waiting(ends)
+        if child == 0 { return false }
+        const t = now()
+        const got = brix.read(file, bytes(a)[0 .. BIG * PAGE], 0)
+        samples[k] = now() - t
+        release(ends, child)
+        _ = brix.unmap(a, BIG * PAGE)
+        if got != 16 {
+            failed("read into shared pages", if got < 0 { got } else { -1 })
+            return false
+        }
+        k += 1
+    }
+    report("read-cow", regions)
+    _ = brix.close(ends[0])
+    _ = brix.close(ends[1])
+    _ = brix.close(file)
+    _ = brix.remove(0, "/temporary/costs-read")
+    return true
+}
+
+// A fixed map into the guard pages after 64 of the table's middle
+// regions, and their unmaps.
+fn among(regions: usize) -> void {
+    const middle = fillers / 2 - REPS / 2
+    var k: usize = 0
+    while k < REPS {
+        const a = filler[middle + k] + PAGE
+        const t = now()
+        const mapped = brix.call3(brix.MEMORY_MAP, a, PAGE, FIXED)
+        samples[k] = now() - t
+        if mapped != @bitCast(isize, a) {
+            failed("fixed map", if mapped < 0 { mapped } else { -1 })
+            return
+        }
+        k += 1
+    }
+    report("fixed", regions)
+    k = 0
+    while k < REPS {
+        const a = filler[middle + k] + PAGE
+        const t = now()
+        _ = brix.unmap(a, PAGE)
+        samples[k] = now() - t
+        k += 1
+    }
+    report("unmap-among", regions)
+}
+
+pub fn main() -> u8 {
+    _ = grow(1)
+    measure(1)
+    if grow(150) { measure(150) } else { say("cost no room for 150\n") }
+    if grow(4000) { measure(4000) } else { say("cost no room for 4000\n") }
+    if grow(30000) { measure(30000) } else { say("cost no room for 30000\n") }
+    if grow(32650) { measure(32650) } else { say("cost no room for 32650\n") }
+    say("cost done\n")
+    return 0
+}

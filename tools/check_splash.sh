@@ -6,6 +6,10 @@
 #
 #   tools/check_splash.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -37,7 +41,7 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 mkdir "$work/frames"
 "$work/ignition" --size 640x360 --frames "$work/frames" --count 3 --mode shutdown || fail "--frames"
 [[ -f "$work/frames/frame-0002.png" ]] || fail "--frames wrote no third frame"
-"$work/ignition" --size 1280x720 --bench 5 | grep -q "^set up: [0-9]* ms, frame: [0-9]* us, [0-9]* threads$" || fail "--bench"
+"$work/ignition" --size 1280x720 --bench 5 | to_end grep -q "^set up: [0-9]* ms, frame: [0-9]* us, [0-9]* threads$" || fail "--bench"
 echo "ok   pictures: --png, --frames, --bench"
 
 # Initramfs can start before a DRM node exists. Hide the host's cards in

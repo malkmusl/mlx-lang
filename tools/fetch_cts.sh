@@ -21,6 +21,10 @@
 #     --sources DIR  the cache (default: $CTS_SOURCES, else mlx-out/cts/sources)
 #     --check        fetch nothing: hold what is there against the record
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -41,7 +45,7 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 # The record's lines `    NAME.FIELD: VALUE`.
 field() {
     local value
-    value=$(sed -n "s/^    $1: //p" "$record" | head -1)
+    value=$(sed -n "s/^    $1: //p" "$record" | to_end head -1)
     [[ -n "$value" ]] || fail "$record has no '$1'"
     echo "$value"
 }
@@ -75,7 +79,7 @@ fetch() {
     # file, projects/cts/build.mlx) names that commit, by the tag object
     # recorded.
     local tag
-    tag=$(sed -n "s/^    $name\.tag: //p" "$record" | head -1)
+    tag=$(sed -n "s/^    $name\.tag: //p" "$record" | to_end head -1)
     if [[ -n "$tag" ]]; then
         if ! $check_only && ! git -C "$dir" rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
             git -C "$dir" fetch -q --filter=blob:none origin "refs/tags/$tag:refs/tags/$tag" || fail "cannot fetch the tag $tag of $url"

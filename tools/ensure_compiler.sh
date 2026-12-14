@@ -21,6 +21,10 @@
 #
 #   compiler=$(tools/ensure_compiler.sh)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -53,7 +57,8 @@ leaves_brixos_by_process_exit() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && tr '\0' '\n' < "$probe/probe" | grep -qx 'getpid' && ! tr '\0' '\n' < "$probe/probe" | grep -qx 'exit'; then
+        && tr '\0' '\n' < "$probe/probe" > "$probe/words" \
+        && grep -qx 'getpid' "$probe/words" && ! grep -qx 'exit' "$probe/words"; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -69,7 +74,7 @@ maps_brixos_arena_natively() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet --target=x86_64-brixos tests/support/brixos_linked_exit/main.mlx -o "$probe/probe" > /dev/null 2>&1 \
-        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | grep -q 'b810400000'; then
+        && od -An -tx1 -v "$probe/probe" | tr -d ' \n' | to_end grep -q 'b810400000'; then
         ok=0
     fi
     rm -rf -- "$probe"
@@ -165,6 +170,24 @@ extends_signed_wrapping() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
     if "$1" --quiet tests/359_signed_wrapping_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether programs $1 builds trap on an overflow of a type narrower than
+# 64 bits and hold its values in range (tests/524_narrow_overflow_runtime.mlx
+# exits 13: its overflowing cases end children by the trap); older
+# compilers checked the unsigned types only, so the sum of two i32 kept
+# its 33rd bit and compared greater than the i32 maximum.
+traps_narrow_overflow() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/524_narrow_overflow_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
         local status=0
         "$probe/probe" > /dev/null 2>&1 || status=$?
         [[ $status -eq 13 ]] && ok=0
@@ -537,6 +560,22 @@ negates_floats_by_sign() {
     return $ok
 }
 
+# Whether $1 passes a comparison of floats as a bool
+# (tests/456_float_comparison_values_runtime.mlx exits 13); older
+# compilers passed it in a float register, where the callee did not look.
+passes_float_comparisons_as_values() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/456_float_comparison_values_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 types a function named in a module-level initializer above
 # its declaration (tests/439_function_before_declaration_runtime.mlx
 # exits 13).
@@ -893,7 +932,7 @@ runs_build() {
 # Whether $1 says its version (mlx4 --version: "mlx4 MAJOR.MINOR.BUILD",
 # from mlx-out/version.mlx).
 says_its_version() {
-    "$1" --version 2> /dev/null | grep -q '^mlx4 [0-9]'
+    "$1" --version 2> /dev/null | to_end grep -q '^mlx4 [0-9]'
 }
 
 # Whether $1's inliner keeps an inlined function's names its own: a
@@ -1042,6 +1081,50 @@ shifts_powers_of_two() {
     return $ok
 }
 
+# Whether $1 gives a module-level const table whose rows hold strings,
+# functions and slices of other tables one read-only image holding their
+# addresses (tests/523_constant_table_addresses_runtime.mlx exits 13: a
+# row, a field, the length, a slice of the table and a walk over it take
+# nothing from the aggregate arena, two slices of it are the same storage,
+# a row's slice is the other table's image).
+reads_constant_tables_with_addresses() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/523_constant_table_addresses_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 keeps an optional holding its payload's zero apart from null
+# and an absent one null (tests/526_optional_zero_values_runtime.mlx exits
+# 13): an optional float tagged as the integers are (it was its payload
+# alone, so a `?f64` holding 0.0 was null), an inline function's result and
+# an `if`'s or a `match`'s branches made the optional, a local's tag where
+# a pointer to it finds it, `null` for a generic `?T` passed whole; and
+# whether it writes module-level optionals given a float or a struct with
+# their tag (tests/527_optional_zero_globals_runtime.mlx compiles and exits
+# 13; older compilers refused them, MLX-E9001).
+tags_optional_zeros() {
+    local probe test
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=0
+    for test in tests/526_optional_zero_values_runtime.mlx tests/527_optional_zero_globals_runtime.mlx; do
+        local status=1
+        if "$1" --quiet "$test" -o "$probe/probe" > /dev/null 2>&1; then
+            status=0
+            "$probe/probe" > /dev/null 2>&1 || status=$?
+        fi
+        [[ $status -eq 13 ]] || ok=1
+    done
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether programs $1 builds keep their globals that start zero out of the
 # file, in a .bss in memory only (tests/support/zero_data_static.mlx, test
 # 512's program static, exits 13); earlier compilers wrote every global's
@@ -1057,6 +1140,235 @@ keeps_zero_data_out_of_files() {
     fi
     rm -rf -- "$probe"
     [[ $status -eq 13 ]]
+}
+
+# Whether $1 gives an array whose length names a constant declared inside
+# the function that many elements (tests/529_array_length_local_constant_runtime.mlx
+# exits 13) and refuses a length that is not known at compile time
+# (tests/support/array_lengths_invalid/variable.mlx, MLX-E5001). Earlier
+# compilers knew such a constant only while they checked the function:
+# where the code was generated the array had no type, its binding was one
+# word, and what was written through its address went over the frame; a
+# local that hides a module's constant was read as that constant.
+resolves_local_constant_lengths() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/529_array_length_local_constant_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/variable.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q "MLX-E5001: the length of an array must be a compile-time-known integer" <<< "$output"
+}
+
+# Whether $1 works out compile-time values where it generates the code as
+# the program has them (tests/530_comptime_values_runtime.mlx exits 13:
+# integers at their type's width, a defer's and a generic signature's own
+# scope, structs of generic bodies, generic methods called on a value) and
+# refuses one that is wrong (tests/support/array_lengths_invalid/
+# typed_constant.mlx: a u8 constant of 300, MLX-E4001). Earlier compilers
+# decided `~N == 254` for a u8 N the other way, wrapped overflows to 0 and
+# could crash on a shift count of 64.
+works_out_typed_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/530_comptime_values_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/typed_constant.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: the value of this expression does not fit in `u8` (0 to 255)' <<< "$output"
+}
+
+# tests/531 runs (a defer's block as a scope, every operator, enums of
+# 2^63 and up, integers wider than 64 bits, types written with builtins)
+# and a literal of 2^64 or more is refused. Earlier compilers took such a
+# literal modulo 2^64 and the operators of 531 as no value.
+works_out_exact_values() {
+    local probe status=0 output
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/531_comptime_values_exact_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    output=$("$1" --quiet tests/support/array_lengths_invalid/literal_range.mlx -o "$probe/refused" 2>&1) || true
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]] && grep -q 'MLX-E4001: this integer is larger than the compiler holds' <<< "$output"
+}
+
+# Whether $1 decides every condition known at compile time where the code
+# is generated (tests/532_comptime_pruning_runtime.mlx exits 13: a match
+# over a known subject, an `if` over a function's constant, `&&` and `||`
+# a known left side decides, a loop never entered; a plain function's
+# branch not selected reaches no @compileError). Earlier compilers
+# generated what such a condition removes and refused it there.
+prunes_known_conditions() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/532_comptime_pruning_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
+# Whether programs $1 builds give a global of a type wider than 64 bits
+# its value at its width (tests/534_wide_global_initializers_runtime.mlx
+# exits 13: a negative one, one outside what the compiler holds at compile
+# time computed when the program starts). Earlier compilers kept the low
+# word or refused the initializer (MLX-E9001).
+initializes_wide_globals() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/534_wide_global_initializers_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
+# Whether $1 has the arena builtins of Smart Threads step C0, each
+# fixture of tests/threads exiting 13 (each run judged by its own status):
+# arena_switch_runtime (@arena, @arenaSwitch as a barrier),
+# cycles_pause_runtime (@pause, @cycles), stack_hole_runtime (the frame
+# probe: without it the thread steps over its stack's hole and exits 11)
+# and arena_switch_export_runtime (no export inlined in a program that
+# switches arenas: inlined, it exits 2); the instructions' bytes, @pause's
+# pause (f3 90) and the probe's loop (48 81 ec 00 10 00 00 48 83 0c 24 00
+# 4c 39 dc 75) on x86_64, yield (d503203f) on aarch64; --report=frames
+# marking the wide frame probed, and naming arena_switch_inline's `enter`
+# at -O3 (a function that switches arenas is not inlined); a plugin's
+# stack arena probed (plugin_arena_switch --plugin --stack-arena: "frames
+# probed on entry: 1"); and whether it refuses @arenaSwitch on aarch64
+# (MLX-E9001) only where one is left (arena_switch_aarch64_dead, whose
+# switches are in functions never called or after a return, builds
+# there, and none of its frames is probed); arena_switch_refused refused
+# with its messages (a negative address, a wrong number of arguments).
+# Not covered here: the barrier's forwarding (no program shows it)
+# and the plugin's unmapping (tests/run_threads.sh loads it in python3).
+# Earlier compilers refused the builtins as unknown names (MLX-E3001).
+switches_arenas() {
+    local probe status name output works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in arena_switch_runtime cycles_pause_runtime stack_hole_runtime arena_switch_export_runtime; do
+        status=0
+        if "$1" --quiet "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        [[ "$(od -An -v -tx1 "$probe/cycles_pause_runtime" | tr -s ' \n' ' ')" == *" f3 90 "* ]] || works=0
+        [[ "$(od -An -v -tx1 "$probe/stack_hole_runtime" | tr -s ' \n' ' ')" == *" 48 81 ec 00 10 00 00 48 83 0c 24 00 4c 39 dc 75 "* ]] || works=0
+        output=$("$1" --quiet --report=frames tests/threads/stack_hole_runtime.mlx 2>&1) || works=0
+        [[ "$output" == *":wide  probed on entry"* && "$output" == *"1 of them probed on entry"* ]] || works=0
+        output=$("$1" --quiet -O3 --report=frames enter main tests/threads/arena_switch_inline.mlx 2>&1) || works=0
+        [[ "$output" == *":enter"* ]] || works=0
+        output=$("$1" --plugin --stack-arena tests/threads/plugin_arena_switch.mlx -o "$probe/plugin.so" 2>&1) || works=0
+        [[ "$output" == *"frames probed on entry: 1"* ]] || works=0
+        if "$1" --quiet --target=aarch64-linux tests/threads/builtins_aarch64_runtime.mlx -o "$probe/builtins_aarch64" > /dev/null 2>&1; then
+            [[ "$(od -An -v -tx1 "$probe/builtins_aarch64" | tr -s ' \n' ' ')" == *" 3f 20 03 d5 "* ]] || works=0
+        else
+            works=0
+        fi
+        "$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64_dead.mlx -o "$probe/dead" > /dev/null 2>&1 || works=0
+        output=$("$1" --quiet --report=frames tests/threads/arena_switch_aarch64_dead.mlx 2>&1) || works=0
+        [[ "$output" == *"not probed: no @arenaSwitch is left"* ]] || works=0
+        output=$("$1" --quiet tests/threads/arena_switch_refused.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *'`-1` does not fit in `usize`'* && "$output" == *"@arenaSwitch takes 2 arguments, not 1"* ]] || works=0
+        output=$("$1" --quiet --target=aarch64-linux tests/threads/arena_switch_aarch64.mlx -o "$probe/refused" 2>&1) || true
+        grep -q 'MLX-E9001: @arenaSwitch has no lowering on aarch64' <<< "$output" || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 lowers `threadlocal` (Smart Threads step L2; spec
+# atomics-tls.xml, <TLS>), each part of it: tests/186_threadlocal_runtime
+# (two threads count in their own areas), tests/threads/
+# threadlocal_main_runtime (each kind of initial value, the layout,
+# @tlsImage(), one area per arena) and threadlocal_address_tail_runtime
+# (an image that ends with an address word) exit 13 at -O2; in
+# threadlocal_main_runtime's program `_start` maps the area (mov esi,
+# 0x400010b8; memory_map's length the same for brixOS) and copies the
+# image to r15 (mov rdi, r15; mov ecx, 0x10ab; rep movsb), a threadlocal
+# is read at [r15 + 8], and the symbols __mlx_tls_image and __mlx_tls_size
+# are named, the image's (readelf -sW) as long as the image, 4272 bytes,
+# with no constant-table symbol over it (a compiler that leaves the image
+# out of the symbol table's exception names it with 0 bytes); each
+# refusal with its place and code (a threadlocal left in a plugin, a
+# shared object, a freestanding program or on aarch64; one in a function,
+# an exported one, the area's limit: MLX-E9001; an initial value from a
+# call or a variable's address, and a global whose initial value is a
+# threadlocal's address: MLX-E5001); and threadlocal_dead.mlx and
+# threadlocal_dead_address.mlx (an address as the initial value), whose
+# threadlocals are left in no code, built as a plugin. Earlier compilers
+# refused every threadlocal (MLX-E9001: construct has no specified
+# executable lowering).
+lowers_threadlocals() {
+    local probe status name output bytes symbols image_at image_size tables_at tables_size refusal options file expected works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in tests/186_threadlocal_runtime tests/threads/threadlocal_main_runtime tests/threads/threadlocal_address_tail_runtime; do
+        status=0
+        if "$1" --quiet -O2 "$name.mlx" -o "$probe/${name##*/}" > /dev/null 2>&1; then
+            "$probe/${name##*/}" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        bytes=$(od -An -v -tx1 "$probe/threadlocal_main_runtime" | tr -s ' \n' ' ')
+        [[ "$bytes" == *" be b8 10 00 40 "* && "$bytes" == *" 4c 89 ff b9 ab 10 00 00 f3 a4 "* ]] || works=0
+        [[ "$bytes" =~ \ 4[9d]\ 8b\ [4-7][7f]\ 08\  ]] || works=0
+        [[ "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 69 6d 61 67 65 00 "* && "$bytes" == *" 00 5f 5f 6d 6c 78 5f 74 6c 73 5f 73 69 7a 65 00 "* ]] || works=0
+        if command -v readelf > /dev/null; then
+            symbols=$(readelf -sW "$probe/threadlocal_main_runtime" 2> /dev/null || true)
+            read -r image_at image_size <<< "$(awk '$8 == "__mlx_tls_image" { print $2, $3 }' <<< "$symbols")"
+            read -r tables_at tables_size <<< "$(awk '$8 == "__mlx_constant_tables" { print $2, $3 }' <<< "$symbols")"
+            [[ $image_size == 4272 ]] || works=0
+            if [[ $works == 1 && -n $tables_at ]]; then
+                (( 16#$tables_at + tables_size <= 16#$image_at || 16#$tables_at >= 16#$image_at + image_size )) || works=0
+            fi
+        fi
+        if "$1" --quiet -O2 --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$probe/brixos" > /dev/null 2>&1; then
+            [[ "$(od -An -v -tx1 "$probe/brixos" | tr -s ' \n' ' ')" == *" b8 10 40 00 00 31 ff be b8 10 00 40 31 d2 0f 05 "* ]] || works=0
+        else
+            works=0
+        fi
+        for refusal in \
+            "--plugin|threadlocal_plugin|:10:5: error: MLX-E9001: threadlocal has no lowering in a plugin" \
+            "--shared|threadlocal_plugin|:10:5: error: MLX-E9001: threadlocal has no lowering in a shared object" \
+            "--target=x86_64-freestanding|threadlocal_freestanding|:10:12: error: MLX-E9001: threadlocal has no lowering in a freestanding program" \
+            "--target=aarch64-linux|threadlocal_freestanding|:10:12: error: MLX-E9001: threadlocal has no lowering on aarch64" \
+            "-O0|threadlocal_local|:5:21: error: MLX-E9001: threadlocal declares a module-level variable" \
+            "-O0|threadlocal_export|:5:24: error: MLX-E9001: a threadlocal cannot be export or extern" \
+            "-O0|threadlocal_limit|:6:17: error: MLX-E9001: the program's threadlocals take more than 65536 bytes" \
+            "-O0|threadlocal_runtime_init|:8:34: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_variable_address|:9:31: error: MLX-E5001: a threadlocal's initial value must be one the thread-local image holds" \
+            "-O0|threadlocal_const|:6:13: error: MLX-E2001: threadlocal is followed by var" \
+            "-O0|threadlocal_untyped|:7:17: error: MLX-E9001: a threadlocal of an untyped number needs its type written" \
+            "-O0|threadlocal_global_address|:12:21: error: MLX-E5001: a global's initial value cannot be a threadlocal's address"; do
+            IFS='|' read -r options file expected <<< "$refusal"
+            output=$("$1" --quiet "$options" "tests/threads/$file.mlx" -o "$probe/refused" 2>&1) && works=0
+            [[ "$output" == *"tests/threads/$file.mlx$expected"* ]] || works=0
+        done
+        "$1" --quiet --plugin tests/threads/threadlocal_dead.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
+        "$1" --quiet --plugin tests/threads/threadlocal_dead_address.mlx -o "$probe/dead.so" > /dev/null 2>&1 || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
 }
 
 # The probes with what each one stands for.
@@ -1125,13 +1437,24 @@ probes=(
     "reads_constant_tables_from_static_data|module-level const tables read from static data"
     "aligns_functions|functions at multiples of 16"
     "types_slices_of_constants|slices of constants and of by-value parameters as []const T"
+    "passes_float_comparisons_as_values|comparisons of floats passed as bools"
     "takes_addresses_of_constants|the address of a module-level constant"
     "writes_places_through_try|places with a try among their parts as writable as without"
     "nests_function_types|function types with function types among their parameters"
     "ends_statements_after_postfix|a statement ended by a line's last .* or .?"
     "addresses_constants|the address of a module-level constant"
     "shifts_powers_of_two|divisions and products by a constant power of two as shifts and masks"
+    "reads_constant_tables_with_addresses|const tables of strings, functions and slices of other tables read from one read-only image"
+    "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
+    "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
+    "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
+    "works_out_typed_values|compile-time values at their type's width where the code is generated, a wrong one refused (MLX-E4001)"
+    "works_out_exact_values|compile-time values exact in kind and width (enums, u128, every operator), a literal of 2^64 or more refused"
+    "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
+    "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
+    "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
+    "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
@@ -1232,7 +1555,7 @@ if [[ ! -x $canonical ]]; then
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
-        echo "rebuilding $canonical from the current compiler sources: it lacks $(paste -sd '|' <<< "$missing" | sed 's/|/, /g')" >&2
+        echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
             seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }

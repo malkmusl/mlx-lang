@@ -1,0 +1,429 @@
+// SMART-RUNTIME 2.3 (round 3), the park protocol of the pool, as a model on
+// host threads: SLOTS worker threads (a slot that is "retired" stands for a
+// thread that does not exist; starting it stands for thread_create), one
+// queue that stands for every deque and the injection queue, a stack of
+// parked workers, and the counts `searching`, `active`, `blocked`.
+//
+//   a worker's last steps before its park:   a push:
+//   (1) onto the parked stack, then          (a) the task stored (a fence)
+//       searching - 1                         (b) searching == 0: one parked
+//   (2) every queue looked at once more           worker popped and woken; none
+//   (3) memory_wait(park word, the value          parked and active - blocked
+//       read in (1), the retire deadline)         < target: one started; none to
+//   a park that times out: off the stack          be had and nobody runnable:
+//   (or, popped by a waker meanwhile, woken),     the task run inline, at the
+//   counted out, (2) again, then the end          spawn
+//
+// The main thread stands for a scope body in a sibling wait: it pushes
+// tasks and then waits (two seconds at most) for what they do. Rounds:
+//   plain    1 to 3 tasks, after a pause that lets workers park or retire
+//   blocked  TARGET tasks that wait "in the kernel" for a gate, then one
+//            plain task pushed while every worker is blocked (the critic's
+//            F4 (b)); the gate opens when that task ran
+// Exits 13 when every round completes; 2 when a task stayed queued with
+// nobody to run it (the main thread's wait timed out).
+// The three switches turn one rule off each (build with sed, see run.sh):
+//   RESCAN = false        step (2) left out: the critic's F4 (a)
+//   PUSH_TEST = false     a push starts a worker only below the target (the
+//                         round-2 text): F4 (b)
+//   RETIRE_RESCAN = false a retiring worker does not look again: F4 (c)
+//   INLINE = false        a spawn never runs its task itself
+// Between the steps every thread waits a random short while (jitter), so
+// that the windows a real pool has for a few nanoseconds are open for
+// microseconds here: the protocol must hold for any timing.
+const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+const thread = linux.thread
+
+const RESCAN: bool = true
+const PUSH_TEST: bool = false
+const RETIRE_RESCAN: bool = true
+const INLINE: bool = true
+
+const SLOTS: usize = 4          // the pool's bound
+const TARGET: u32 = 2
+const ROUNDS: usize = 30000
+const QUEUE: usize = 64
+const PLAIN: usize = 1
+const BLOCKING: usize = 2
+
+// The queue under a spin word.
+var queue: [QUEUE]usize = undefined
+var queued: u32 = 0
+var queueWord: u32 = 0
+
+// The pool's counts and the parked stack (under stackWord).
+var searching: u32 = 0
+var active: u32 = 0             // started, not parked
+var blocked: u32 = 0
+var started: u32 = 0
+var stackWord: u32 = 0
+var parkedStack: [SLOTS]usize = undefined
+var parkedCount: usize = 0
+var onStack: [SLOTS]u32 = undefined
+var parkWord: [SLOTS]u32 = undefined
+var exists: [SLOTS]u32 = undefined      // 1: started (a thread)
+var startWord: [SLOTS]u32 = undefined   // thread_create's stand-in
+
+// What the main thread waits for.
+var ran: u32 = 0
+var gate: u32 = 0
+var inlineRuns: usize = 0
+var starts: usize = 0
+var wakes: usize = 0
+var retirements: usize = 0
+var rescued: usize = 0
+var retireRescued: usize = 0
+
+var tcbs: [SLOTS][8]usize = undefined
+var tids: [SLOTS]u32 = undefined
+var parentTids: [SLOTS]u32 = undefined
+var deadline: [2]usize = undefined
+var retireAfter: [2]usize = undefined
+var seed: usize = 88172645463325252
+
+fn lock(word: *u32) -> void {
+    while true {
+        if @cmpxchgWeak(u32, word, 0, 1, acquire, monotonic).0 { return }
+    }
+}
+fn unlock(word: *u32) -> void { @atomicStore(u32, word, 0, release) }
+
+fn put(kind: usize) -> void {
+    lock(&queueWord)
+    queue[@intCast(usize, queued)] = kind
+    // (seq_cst: the fence a deque's push ends with.)
+    @atomicStore(u32, &queued, queued + 1, seq_cst)
+    unlock(&queueWord)
+}
+
+fn take() -> usize {
+    if @atomicLoad(u32, &queued, seq_cst) == 0 { return 0 }
+    lock(&queueWord)
+    var kind: usize = 0
+    if queued > 0 {
+        kind = queue[@intCast(usize, queued - 1)]
+        @atomicStore(u32, &queued, queued - 1, seq_cst)
+    }
+    unlock(&queueWord)
+    return kind
+}
+
+fn runTask(kind: usize, worker: bool) -> void {
+    if kind == BLOCKING {
+        // A kernel wait in a task: the worker counts as blocked, and the
+        // thread that is about to block acts when that leaves too few.
+        if worker {
+            _ = @atomicRmw(u32, &blocked, add, 1, seq_cst)
+            if @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
+        }
+        while @atomicLoad(u32, &gate, acquire) == 0 { _ = thread.futexWait(&gate, 0, 0, true) }
+        if worker { _ = @atomicRmw(u32, &blocked, sub, 1, seq_cst) }
+    }
+    _ = @atomicRmw(u32, &ran, add, 1, seq_cst)
+    _ = thread.futexWake(&ran, 1, true)
+}
+
+// One parked worker woken, or one started; false when none is to be had.
+fn wakeOrStart() -> bool {
+    lock(&stackWord)
+    if parkedCount > 0 {
+        parkedCount -= 1
+        const w = parkedStack[parkedCount]
+        onStack[w] = 0
+        _ = @atomicRmw(u32, &active, add, 1, seq_cst)
+        _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+        unlock(&stackWord)
+        _ = @atomicRmw(u32, &parkWord[w], add, 1, seq_cst)
+        _ = thread.futexWake(&parkWord[w], 1, true)
+        _ = @atomicRmw(usize, &wakes, add, 1, monotonic)
+        return true
+    }
+    const runnable = @atomicLoad(u32, &active, seq_cst) - @atomicLoad(u32, &blocked, seq_cst)
+    const below = if PUSH_TEST { runnable < TARGET } else { started < TARGET }
+    if below {
+        var w: usize = 0
+        while w < SLOTS {
+            if exists[w] == 0 {
+                exists[w] = 1
+                started += 1
+                _ = @atomicRmw(u32, &active, add, 1, seq_cst)
+                _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+                unlock(&stackWord)
+                @atomicStore(u32, &startWord[w], 1, seq_cst)
+                _ = thread.futexWake(&startWord[w], 1, true)
+                _ = @atomicRmw(usize, &starts, add, 1, monotonic)
+                return true
+            }
+            w += 1
+        }
+    }
+    unlock(&stackWord)
+    return false
+}
+
+// A spawn: the task, then (b).
+fn push(kind: usize) -> void {
+    put(kind)
+    jitter(SLOTS)
+    if @atomicLoad(u32, &searching, seq_cst) != 0 { return }
+    if wakeOrStart() { return }
+    if !INLINE { return }
+    // No worker to be had. While one runs a task it comes by when the task
+    // ends; with none runnable the task runs here, at the spawn.
+    if @atomicLoad(u32, &active, seq_cst) - @atomicLoad(u32, &blocked, seq_cst) == 0 {
+        const mine = take()
+        if mine != 0 {
+            inlineRuns += 1
+            runTask(mine, false)
+        }
+    }
+}
+
+fn worker(index: usize) -> usize {
+    while true {
+        // (Not started: the thread does not exist.)
+        while @atomicLoad(u32, &startWord[index], seq_cst) == 0 { _ = thread.futexWait(&startWord[index], 0, 0, true) }
+        // Searching (counted so by whoever started or woke it).
+        var live = true
+        while live {
+            const kind = take()
+            if kind != 0 {
+                // The last searcher that finds work while more is queued
+                // brings one more.
+                const left = @atomicRmw(u32, &searching, sub, 1, seq_cst) - 1
+                if left == 0 && @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
+                runTask(kind, true)
+                _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+                continue
+            }
+            jitter(index)
+            // (1) parked: on the stack with the park word's value, then no
+            // searcher any more.
+            lock(&stackWord)
+            parkedStack[parkedCount] = index
+            parkedCount += 1
+            onStack[index] = 1
+            const value = @atomicLoad(u32, &parkWord[index], seq_cst)
+            _ = @atomicRmw(u32, &active, sub, 1, seq_cst)
+            unlock(&stackWord)
+            _ = @atomicRmw(u32, &searching, sub, 1, seq_cst)
+            jitter(index)
+            // (2) once more.
+            if RESCAN && @atomicLoad(u32, &queued, seq_cst) != 0 {
+                if leaveStack(index) {
+                    _ = @atomicRmw(u32, &active, add, 1, seq_cst)
+                    _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+                }
+                // (Popped by a waker meanwhile: it counted this worker in.)
+                _ = @atomicRmw(usize, &rescued, add, 1, monotonic)
+                continue
+            }
+            // (3) the park, with the retire deadline.
+            const slept = thread.futexWait(&parkWord[index], value, @intFromPtr(&retireAfter), true)
+            if slept != -110 && @atomicLoad(u32, &parkWord[index], seq_cst) == value { 
+                // (A spurious return: as parked as before; wait again.)
+                while @atomicLoad(u32, &parkWord[index], seq_cst) == value {
+                    const again = thread.futexWait(&parkWord[index], value, @intFromPtr(&retireAfter), true)
+                    if again == -110 { break }
+                }
+            }
+            if @atomicLoad(u32, &parkWord[index], seq_cst) != value && onStack[index] == 0 { continue }
+            // Timed out. Still on the stack: it retires (nobody can wake it
+            // any more), counted out, and looks once more. Popped by a
+            // waker meanwhile: it is woken.
+            lock(&stackWord)
+            var retiring = false
+            if onStack[index] == 1 {
+                removeFromStack(index)
+                exists[index] = 0
+                started -= 1
+                @atomicStore(u32, &startWord[index], 0, seq_cst)
+                retiring = true
+            }
+            unlock(&stackWord)
+            if !retiring { continue }
+            jitter(index)
+            if RETIRE_RESCAN && @atomicLoad(u32, &queued, seq_cst) != 0 {
+                lock(&stackWord)
+                if exists[index] == 0 {
+                    exists[index] = 1
+                    started += 1
+                    _ = @atomicRmw(u32, &active, add, 1, seq_cst)
+                    _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+                    @atomicStore(u32, &startWord[index], 1, seq_cst)
+                    _ = @atomicRmw(usize, &retireRescued, add, 1, monotonic)
+                }
+                // (Started again by a push meanwhile: counted in by it.)
+                unlock(&stackWord)
+                continue
+            }
+            _ = @atomicRmw(usize, &retirements, add, 1, monotonic)
+            live = false
+        }
+    }
+    return 0
+}
+
+// (Under stackWord.)
+fn removeFromStack(index: usize) -> void {
+    var k: usize = 0
+    while k < parkedCount {
+        if parkedStack[k] == index {
+            parkedStack[k] = parkedStack[parkedCount - 1]
+            parkedCount -= 1
+            break
+        }
+        k += 1
+    }
+    onStack[index] = 0
+}
+
+// Whether this worker took itself off the stack (false: a waker had it).
+fn leaveStack(index: usize) -> bool {
+    lock(&stackWord)
+    const mine = onStack[index] == 1
+    if mine { removeFromStack(index) }
+    unlock(&stackWord)
+    return mine
+}
+
+// A thread's own short random delay (its seed in its slot; SLOTS: main).
+var seeds: [SLOTS + 1]usize = undefined
+fn jitter(who: usize) -> void {
+    var x = seeds[who]
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    seeds[who] = x
+    var turns = x % 400
+    if x % 5 == 0 { turns = 0 }
+    var k: usize = 0
+    while k < turns { k += 1 }
+}
+
+fn random() -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return seed
+}
+
+// Until `ran` is `wanted`; exits 2 when two seconds pass with a task
+// queued and nobody running it.
+fn await(wanted: u32) -> void {
+    while true {
+        const now = @atomicLoad(u32, &ran, seq_cst)
+        if now == wanted { return }
+        const slept = thread.futexWait(&ran, now, @intFromPtr(&deadline), true)
+        if slept == -110 && @atomicLoad(u32, &ran, seq_cst) == now { _ = linux.syscall1(231, 2) }
+    }
+}
+
+pub fn main() -> u8 {
+    deadline[0] = 2
+    deadline[1] = 0
+    retireAfter[0] = 0
+    retireAfter[1] = 150000 // (150 µs: the model's "second parked")
+    var w: usize = 0
+    seeds[SLOTS] = 2463534242
+    while w < SLOTS {
+        seeds[w] = 88172645463325252 + w * 7919
+        tcbs[w][0] = @intFromPtr(&tcbs[w])
+        onStack[w] = 0
+        parkWord[w] = 0
+        exists[w] = 0
+        startWord[w] = 0
+        const size: usize = 1024 * 1024
+        const mapped = linux.syscall6(linux.SYS_mmap, 0, size, 3, 34, 18446744073709551615, 0)
+        if mapped < 0 { return 3 }
+        const flags = thread.CLONE_VM | thread.CLONE_FS | thread.CLONE_FILES | thread.CLONE_SIGHAND | thread.CLONE_THREAD | thread.CLONE_SYSVSEM | thread.CLONE_SETTLS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID | thread.CLONE_CHILD_SETTID
+        tids[w] = 1
+        const tid = @spawnThread(flags, @intCast(usize, mapped) + size, @intFromPtr(&parentTids[w]), @intFromPtr(&tids[w]), @intFromPtr(&tcbs[w]), worker, w)
+        if tid <= 0 { return 4 }
+        w += 1
+    }
+    var done: u32 = 0
+    var round: usize = 0
+    while round < ROUNDS {
+        // A pause of 0 to about 300 µs: workers spin, park or retire.
+        var pause = random() % 60000
+        if round % 7 == 0 { pause = 0 }
+        var spin: usize = 0
+        while spin < pause { spin += 1 }
+        if round % 5 == 4 {
+            // Every target worker into a "kernel wait", then one more task.
+            @atomicStore(u32, &gate, 0, seq_cst)
+            var k: u32 = 0
+            while k < TARGET {
+                push(BLOCKING)
+                k += 1
+            }
+            // (Until both wait: blocked == TARGET, or they ran inline.)
+            var turns: usize = 0
+            while @atomicLoad(u32, &blocked, seq_cst) < TARGET && turns < 2000000 { turns += 1 }
+            push(PLAIN)
+            done += 1
+            // The plain task must run while the others are blocked: the
+            // gate opens only after it did.
+            awaitAtLeast(done)
+            @atomicStore(u32, &gate, 1, seq_cst)
+            _ = thread.futexWake(&gate, 64, true)
+            done += TARGET
+            await(done)
+        } else {
+            const count = 1 + random() % 3
+            var k: usize = 0
+            while k < count {
+                push(PLAIN)
+                k += 1
+            }
+            done += @intCast(u32, count)
+            await(done)
+        }
+        round += 1
+    }
+    if @atomicLoad(u32, &queued, seq_cst) != 0 { _ = linux.syscall1(231, 5) }
+    report()
+    _ = linux.syscall1(231, 13)
+    return 13
+}
+
+// Until `ran` is at least `wanted` (the blocked tasks have not counted yet).
+fn awaitAtLeast(wanted: u32) -> void {
+    while true {
+        const now = @atomicLoad(u32, &ran, seq_cst)
+        if now >= wanted { return }
+        const slept = thread.futexWait(&ran, now, @intFromPtr(&deadline), true)
+        if slept == -110 && @atomicLoad(u32, &ran, seq_cst) == now { _ = linux.syscall1(231, 2) }
+    }
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 23
+    into.*[k] = 10
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(label: []const u8, value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 2, @intFromPtr(label.pointer), label.length)
+    _ = linux.syscall3(1, 2, @intFromPtr(&text) + from, 24 - from)
+}
+
+fn report() -> void {
+    say("wakes ", wakes)
+    say("starts ", starts)
+    say("retirements ", retirements)
+    say("found at the second look ", rescued)
+    say("found by a retiring worker ", retireRescued)
+    say("run inline ", inlineRuns)
+}

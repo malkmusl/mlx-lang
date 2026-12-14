@@ -22,6 +22,7 @@ pub const Emitter = struct {
             Self.emitInstruction(state, index, instruction)
             index += 1
         }
+        Self.emitReadOnlyGlobals(state)
         Self.emitStringLiterals(state)
     }
 
@@ -29,25 +30,82 @@ pub const Emitter = struct {
     // get their places in the data area first, in their order, so a
     // global_address instruction finds its entry by the global's index;
     // the image writers put the initial values there and name the
-    // exported ones.
+    // exported ones. A read-only global (a constant table's image) has no
+    // place there, only an empty entry for its index: its bytes are code
+    // (emitReadOnlyGlobals).
     fn reserveGlobals(state: *state_module.State) -> void {
         var index: usize = 0
         while index < lir_module.globalCount(state.*.lir) {
             const entry = lir_module.getGlobal(state.*.lir, index)
-            const offset = encoder.reserveData(state.*.enc, entry.pointer, entry.length, entry.size, entry.alignment, entry.value, entry.bytes, entry.byteCount, entry.exported)
+            if entry.readOnly {
+                unsafe { const empty = encoder.reserveData(state.*.enc, @ptrCast([*]const u8, ""), 0, 0, 1, 0, @ptrFromInt([*]const u8, 0), 0, false) }
+            } else {
+                const offset = encoder.reserveData(state.*.enc, entry.pointer, entry.length, entry.size, entry.alignment, entry.value, entry.bytes, entry.byteCount, entry.exported)
+            }
             index += 1
         }
+    }
+
+    // The read-only globals (constant tables' images), after the
+    // functions: each at its alignment under its label, which code reaches
+    // RIP-relative as it reaches a string literal; nothing writes there
+    // (the code is not writable). The words of them that hold addresses
+    // (lir.GlobalAddress: a string literal's or a function's place in the
+    // code, another image's) are noted for the image writer, which knows
+    // where the code is loaded (encoder.fillCodeAddresses).
+    fn emitReadOnlyGlobals(state: *state_module.State) -> void {
+        const count = lir_module.globalCount(state.*.lir)
+        if count == 0 { return }
+        var places = state.*.allocator.alloc(count * @sizeOf(usize), @alignOf(usize)).?
+        var placed: [*]usize = undefined
+        unsafe { placed = @ptrCast([*]usize, places) }
+        var index: usize = 0
+        while index < count {
+            const entry = lir_module.getGlobal(state.*.lir, index)
+            placed[index] = 0
+            if entry.readOnly {
+                while entry.alignment > 1 && encoder.pos(state.*.enc) % entry.alignment != 0 { encoder.emit1(state.*.enc, 0) }
+                placed[index] = encoder.pos(state.*.enc)
+                encoder.defineSymbol(state.*.enc, entry.pointer, entry.length)
+                encoder.appendBytes(state.*.enc, entry.bytes, entry.size)
+            }
+            index += 1
+        }
+        index = 0
+        while index < lir_module.globalAddressCount(state.*.lir) {
+            const address = lir_module.getGlobalAddress(state.*.lir, index)
+            const place = placed[address.global] + address.offset
+            if address.kind == lir_module.ADDRESS_GLOBAL {
+                const target_global = lir_module.getGlobal(state.*.lir, address.target)
+                if target_global.readOnly {
+                    encoder.addCodeAddress(state.*.enc, place, target_global.pointer, target_global.length, encoder.NO_DATA_TARGET, address.addend)
+                } else {
+                    unsafe { encoder.addCodeAddress(state.*.enc, place, @ptrCast([*]const u8, ""), 0, encoder.dataEntryAt(state.*.enc, address.target).offset, address.addend) }
+                }
+            } else if address.kind == lir_module.ADDRESS_STRING {
+                const literal = lir_module.getStringLiteral(state.*.lir, address.target)
+                encoder.addCodeAddress(state.*.enc, place, literal.namePointer, literal.nameLength, encoder.NO_DATA_TARGET, address.addend)
+            } else {
+                const symbol = lir_module.getSymbol(state.*.lir, address.target)
+                encoder.addCodeAddress(state.*.enc, place, symbol.pointer, symbol.length, encoder.NO_DATA_TARGET, address.addend)
+            }
+            index += 1
+        }
+        state.*.allocator.free(places, count * @sizeOf(usize), @alignOf(usize))
     }
 
     // (Public for a client that runs the loop itself: mlx-cc, which emits
     // its own lir.Opcode.external instructions between.)
     pub fn emitInstruction(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
+        // (A dead instruction makes no code: no dispatcher is asked.)
+        if instruction.opcode == lir_module.Opcode.dead { return }
         if labels.Labels.emit(state, index, instruction) { return }
         if memory.Memory.emit(state, index, instruction) { return }
         if arithmetic.Arithmetic.emit(state, index, instruction) { return }
         if values.Values.emit(state, index, instruction) { return }
         if calls.Calls.emit(state, index, instruction) { return }
-        const handled = control.Control.emit(state, index, instruction)
+        if control.Control.emit(state, index, instruction) { return }
+        const handled = memory.Memory.emitArenaPauseCycles(state, index, instruction)
     }
 
     fn emitStartStub(state: *state_module.State) -> void {
@@ -136,17 +194,24 @@ pub const Emitter = struct {
     // programs.)
     // brixOS: its own memory_map (NATIVE_BASE + 16: the kernel picks the
     // place; pages come when touched), not the Linux layer's mmap.
+    //
+    // A program that declares a `threadlocal` (lir.Lir.tlsSize) maps its
+    // thread-local area right after the arena's end (r15, which stays
+    // where it is), and starts it as the program's image
+    // (__mlx_tls_image): its bytes up to the last that is not zero, copied
+    // with rep movsb (the rest of a fresh mapping is zero already).
     fn emitAggregateArena(state: *state_module.State) -> void {
         const capacity: i64 = 1073741832
+        const mapped = capacity + @intCast(i64, state.*.lir.*.tlsSize)
         if state.*.brixos {
             encoder.emitMovRegImm64(state.*.enc, target.Register.rax, 0x4010)
             encoder.emitMovRegImm64(state.*.enc, target.Register.rdi, 0)
-            encoder.emitMovRegImm64(state.*.enc, target.Register.rsi, capacity)
+            encoder.emitMovRegImm64(state.*.enc, target.Register.rsi, mapped)
             encoder.emitMovRegImm64(state.*.enc, target.Register.rdx, 0)
         } else {
             encoder.emitMovRegImm64(state.*.enc, target.Register.rax, 9)
             encoder.emitMovRegImm64(state.*.enc, target.Register.rdi, 0)
-            encoder.emitMovRegImm64(state.*.enc, target.Register.rsi, capacity)
+            encoder.emitMovRegImm64(state.*.enc, target.Register.rsi, mapped)
             encoder.emitMovRegImm64(state.*.enc, target.Register.rdx, 3)
             encoder.emitMovRegImm64(state.*.enc, target.Register.r10, 16418)
             encoder.emitMovRegImm64(state.*.enc, target.Register.r8, -1)
@@ -160,6 +225,28 @@ pub const Emitter = struct {
         encoder.emitMovRegImm64(state.*.enc, target.Register.rcx, 8)
         encoder.emitAdd(state.*.enc, target.Register.rax, target.Register.rcx)
         encoder.emitStorePointer(state.*.enc, target.Register.r14, target.Register.rax, 8)
+        if state.*.lir.*.tlsImage != lir_module.NONE { Self.emitThreadLocalImage(state) }
+    }
+
+    // lea rsi, [rip + __mlx_tls_image]; mov rdi, r15; mov rcx, length;
+    // rep movsb. The length reaches the last byte that is not zero and the
+    // end of the last address word (a function's or a string's address,
+    // zero in the bytes until the image writer puts it there).
+    fn emitThreadLocalImage(state: *state_module.State) -> void {
+        const image = lir_module.getGlobal(state.*.lir, state.*.lir.*.tlsImage)
+        var length = image.size
+        while length > 0 && image.bytes[length - 1] == 0 { length -= 1 }
+        var index: usize = 0
+        while index < lir_module.globalAddressCount(state.*.lir) {
+            const address = lir_module.getGlobalAddress(state.*.lir, index)
+            if address.global == state.*.lir.*.tlsImage && address.offset + 8 > length { length = address.offset + 8 }
+            index += 1
+        }
+        if length == 0 { return }
+        encoder.emitLeaRipRel(state.*.enc, target.Register.rsi, image.pointer, image.length)
+        encoder.emitMovRegReg(state.*.enc, target.Register.rdi, target.Register.r15)
+        encoder.emitMovRegImm64(state.*.enc, target.Register.rcx, @intCast(i64, length))
+        encoder.emit2(state.*.enc, 0xF3, 0xA4)
     }
 
     fn emitStringLiterals(state: *state_module.State) -> void {

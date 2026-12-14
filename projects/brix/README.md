@@ -26,19 +26,66 @@ layout and copy on write:
         -drive file=mlx-out/bin/brix/disk.img,format=raw,if=virtio
     tools/check_brix.sh        # the same, typed at, checked
 
-With `-smp N`, the kernel finds the processors in ACPI's MADT and starts
-the others through the local APIC (INIT and startup IPIs naming the
-trampoline's page, image/ap.mlx, kernel/smp.mlx): they reach long mode on
-the boot page tables, take a number each (the trampoline's counter), go
-on in the blob's code64 (the kernel's GDT and IDT, a TSS and a block of
-their own, layout.PerCpu, as the kernel's GS base: trap stack, arena,
-number) and come into the kernel at brix_ap ("brixOS: 4 processors, 3
-more started", "brixOS: processor 1 runs"; tools/check_brix_smp.sh). Up
-to Memory.MAX_CPUS (8) run the kernel; more stay halted. Each
-processor's arena (mlx4's aggregate arena, 4 MiB of the kernel's 32) is
-loaded into r14 and r15 at each entry to the kernel; an idle processor,
-which stays in the kernel, releases each round of its loop's
-(Scheduler.switchTo: smp.arenaMark, arenaRelease).
+With `-smp N`, the kernel finds the processors in ACPI's MADT
+(kernel/processors.mlx reads its local APIC and x2APIC entries) and
+starts every one the firmware lists as on, however many: a 64-core
+machine runs 64, a board with two large processors up to
+Memory.MAX_CPUS (256; x2APIC ids beyond 255 too, the local APICs put
+into x2APIC mode where the firmware left them in the other). Processors
+listed as off are not started; they are counted, each once, and of them
+those the firmware may bring on later by the rule Linux has (tables of
+ACPI 6.3 or later, by the FADT's version: the ones marked "online
+capable"; older tables: every one under a hypervisor, none on a machine
+itself, where "off" means unusable). /system/settings/processors (a
+number) lets fewer run, and so does a machine with little memory for its
+processors: what the others take of the frames' memory (their trap
+stacks, their arenas past the region, their entries of the process and
+thread tables) is half of what is free at most, the rest is the
+programs' (128 processors on 144 MiB: 54 run, "smp: memory for 53 more
+processors only"; 57 before the thread table, step 4 of
+docs/internals/threads/SMART-THREADS.md, which budgets 15 thread slots
+a further processor). What each one
+needs is made at boot for the processors found (kernel/smp.mlx): a trap
+stack of 64 pages with a page above it for its block (layout.PerCpu:
+trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
+descriptor in a GDT the kernel makes for all of them (the blob's GDTR64
+points at it), and its share of the aggregate arena (mlx4's r14 and
+r15, the kernel's 32 MiB at 80 MiB: the first processor keeps the first
+4 MiB the boot runs in, the others divide the rest, 4 MiB each up to
+eight, 512 KiB at least, those past what the region holds at that from
+the frames: at 256 processors 56 shares in the region and 199 of the
+frames; a system call takes a few KiB of it). The others are started at
+once (INIT to each, then two startup IPIs naming the trampoline's page,
+image/ap.mlx): they reach long mode on the boot page tables, say their
+local APIC id and take a number each (the trampoline's counter, which
+the kernel closes after a second: one that never answers holds up
+nothing, is said in the log, and one that comes later halts there; one
+that was counted and is held up before it says its id is waited for as
+long again, runs all the same, and is sent no interrupt until it has
+said it in the kernel), go
+on in the blob's code64 with their block's address (the kernel's GDT
+and IDT, their TSS, their block) and come into the kernel at brix_ap
+("brixOS: smp: 4 processors listed, 4 running", "brixOS: processor 1
+runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
+16 and 65, each one busy, and its short boots: processors listed as off
+and a system told to run two, processors without CPUID's leaf 0xB, 128
+processors on 144 MiB). With 64: 63 trap stacks and blocks (16 MiB),
+seven arenas of the frames (3.5 MiB) and a process table of 142
+(Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
+most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
+for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
+for each further processor). An idle
+processor, which stays in the kernel, releases each round of its loop's
+arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
+the count from system_info (std.os.processorCount; `nproc`, and `nproc
+--all` the processors listed; the kernel's Linux layer answers
+sched_getaffinity with the same processors, mlxlibc's own answer for a C
+program is still one: Next), and system_info has each
+processor's time running programs after its record (sysinfo:
+"processors listed: 64; 0 more the firmware may bring on", "processors
+that ran programs: 64 of 64"). std.build runs as many jobs as there are
+processors, 48 at most on brixOS (a job is one of the runner's 64
+handles).
 
 The kernel runs on one processor at a time: every entry (brix_trap,
 brix_ap) takes the kernel lock (smp.mlx; an interrupt while the kernel
@@ -54,8 +101,29 @@ the clock at boot); the PIC's interrupts (the serial line, the disks)
 reach the first one only, so another processor polls a disk request.
 On the way out of the kernel a processor that leaves a process runnable
 (ready, or a blocked one whose wait is over) while another idles wakes
-that one with an IPI (Vector.WAKE); an idle processor also looks again
-at its timer's tick. A process ending or the shell restarting on one
+that one with an IPI (Vector.WAKE), one for each such process beyond
+those a processor was woken for already (smp.waking: 63 idle ones are
+not woken one after the other for one process); which idle is a set of
+256 bits (processors.Mask), looked through a word at a time. An idle
+processor other than the first stops its timer (it is woken by the IPI),
+but for one: the next wait's deadline, however far, is one idle
+processor's to wake for, its timer set to fire once then (a second away
+at most: it looks and sets it again); when that one is given work,
+another idle one is woken to take the deadline over. A wait so ends at
+its deadline also while the first processor runs a program (which looks
+at the waits at its slice's end only). A time
+slice's end on a processor while no process waits for one (smp's hint,
+worked out after every slice's end and after every entry while it says
+nothing waits, where more than one processor runs) is taken without the
+kernel's lock: the process goes on,
+and 63 busy processors do not queue for the kernel a hundred times a
+second each; a processor that waits for the lock for such a tick leaves
+the queue when the hint turns. The hint says "something" also while a
+running process has an event or a signal to take (as the way back from
+the kernel gives them: a fault sent to a program with std.crash's
+report waits in the program's own queue), so its processor's next tick
+gives it. While a processor idles, a slice's end
+does not take a waiting process from it (no musical chairs). A process ending or the shell restarting on one
 processor leaves the processes running on others alone (they end as
 usual).
 
@@ -189,9 +257,25 @@ processor loads a process's page tables only when they are not the ones
 it has (Space.activate: writing CR3 drops the whole TLB, and a process
 going on after a system call or a tick is in its space still; a space
 whose pages were just made copy-on-write is flushed, and a process that
-ran on another processor last is loaded anew there); a
+ran on another processor last is loaded anew there), and a process keeps
+the set of processors that have its tables loaded (`Process.loaded`,
+moved by Space.activate; a process with one thread has its processor
+alone in it, and a kernel that finds otherwise says "brixOS: the loaded
+set ..." once and makes it right); a
 program that asks for more than there is gets null from mmap, and the
 runtime says "out of memory" on stderr before the program's own report.
+A process's mappings (kernel/regions.mlx: anonymous, a memory object's,
+a device's reserve) are sorted records in frames of their own, 128 a
+leaf frame under one directory frame of 256, found by two binary
+searches: 32,768 a process (a map beyond answers no_memory), and an
+exact-address map inside one anonymous mapping gives back its pages and
+keeps it whole. The mappings whose place the kernel chooses take
+addresses from 16 TiB up and end a page below the start stack (at 128
+TiB less 8 MiB): a map, a reserve or a memory object's mapping that
+would run into it answers no_memory.
+projects/brix/tools/regions maps 20,000 regions and cuts them at random
+on a machine whose memory was filled and emptied once, fills the table,
+and holds 40 memory objects at once (tools/check_brix_regions.sh).
 
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
@@ -218,12 +302,113 @@ in the kernel and delay nobody). Nothing is measured where the kernel is
 free when asked for; tools/check_brix_smp.sh runs `sysinfo` on four
 processors.
 
+After each running processor's time (in room for the most there can
+be, 256) come the kernel's counters (projects/brix/kernel/counters.mlx),
+its own work in cycles of the time-stamp counter: the cycles the
+processors spent in user mode, each stretch from a return there to the
+next entry of the kernel (the counter is read as an entry comes in and
+as the kernel is let go on the way back: two reads an entry); how long
+the kernel lock was held and how many times, by what the hold was for
+(the entry that took the kernel: a system call, a program's fault, an
+interrupt; the idle loop; the start), an entry inside a hold (an
+interrupt in a driver's wait; a page the kernel writes for a call no
+longer faults, as the call prepares it for writing) counted as the
+hold's and apart; the scheduler's passes over the threads (their
+briefs, projects/brix/kernel/thread.mlx), of each kind, and the entries
+they looked at, those of the lookups of the process table a pass makes
+for a blocked thread (`canGo`'s `find`, `child`, `changed`, `hasChild`,
+`groupLives`) counted as the pass's; the other processors' time
+slices that ended taking the kernel, and those that ended without it. A
+program that asks for 273 words or fewer (the record and that room: all
+one asked for before there were counters) is answered as before them,
+17 and the processors' times, so that it takes no counter for a time.
+`sysinfo` prints them a line each, here on two processors after
+`seq 1 100000 | wc -l`, two `floats` at once and `ls / | wc -l` (the
+passes look at about 15 briefs a scan and 5 a nearestDeadline, up to
+the threads' `top`, where they looked at the process table's 18
+entries each before the thread table):
+
+    user mode: 9970757780 cycles (4.729 s)
+    kernel held by system calls: 12092619224 cycles, 397271 times
+    kernel held by faults: 70280246 cycles, 563 times
+    kernel held by interrupts: 185626884 cycles, 2129 times
+    kernel held by the idle loop: 173558186 cycles, 1305 times
+    kernel held by the start: 268624584 cycles, 2 times
+    kernel entries inside a hold: 13
+    pass scan: 3047 times, 47153 entries
+    pass runnableBeyond: 2426 times, 21856 entries
+    pass nearestDeadline: 3047 times, 14933 entries
+    pass anyToTell: 1306 times, 6450 entries
+    pass noteQuiet: 399075 times, 6371689 entries
+    slice ends taking the kernel: 4
+    slice ends without the kernel: 183
+
+tools/check_brix_passes.sh runs check_brix.sh's system through a fixed
+workload under `-icount shift=0,sleep=off` on single-threaded TCG, where
+the counter counts the guest's instructions, at one processor and at
+four. The workload starts with the boot (an init oneshot service), and
+nothing answers in the host's time (`-nodefaults`, no disk, `-seed`,
+`-rtc clock=vm`), so a run is the same, figure for figure, whatever the
+host's load. Where the workload falls among the ticks does move the
+figures, and any change of the kernel moves that, so a check is five
+runs at five phases (the workload started after 0 to 4 x 1013 lines of
+`seq`), and their median is held against the median
+tools/brix_passes.expected recorded (`--record`, with the QEMU it was
+recorded under), 1% above, or against an earlier record's bound where
+that is lower: a record lowers a bound and never raises it, so every
+step is held against the numbers of the first (SMART-THREADS.md 4.0).
+What is bounded: the entries a pass of each kind reads, the
+cycles of a hold for a system call, a fault, an interrupt and an idle
+take, the slice ends that take the kernel, and the user cycles of one
+`floats` (950273646 at one processor, 0.2% both ways). Each pass reads
+the threads' briefs, and each lookup the process table, at one place,
+in its loop, and counts the rounds its loop ran; a pass opens a
+thread's process, record and Linux view only for the thread of its
+round; the script holds that with the code graph (`mlx-codemap refs` of
+the tables) before it runs. At four processors, while a processor
+idles, every kernel entry ends with two passes over the threads
+(`runnableBeyond`, to give the idle one work, and `noteQuiet`): they
+were most of a call's hold there while they went over the process table
+(a `clock_read` call held the kernel 7,691 cycles against 2,168 at one
+processor, and 1,959 without those two passes; the workload's system
+calls held it 12,749 cycles on average then, and 12,288 since the
+passes read the briefs, 12,311 in the record of 7d3f688a8 and
+12,281 in that of c8e34c1d3), so the
+holds of a
+system call and a fault, the entries of those two passes and their
+passes a kernel entry are held there too. QEMU also runs the four on
+one thread and one instruction clock, so a processor's hold or user
+stretch counts what the others ran meanwhile when they run (4,000
+calls held the kernel 7,601 cycles a call alone and 9,441 beside a
+child that spins, 1,840 more; 2,078 and 2,081 at one processor): the
+interrupts' and idle takes' cycles, the user cycles and the other
+passes' entries follow where the ticks fall there and are said. Every
+counter counts modulo 2^64 (the user cycles, a sum over the
+processors, come round after about 278 days of 256 processors busy at
+3 GHz); a figure is a difference of two readings of one run.
+
+tools/check_single_thread_speed.sh reads the user cycles the same way at
+one processor, with `sysinfo` before and after each of its workloads:
+tests/threads/single_speed.mlx as a whole and operation by operation,
+mlx4 building a compiler of fixed sources (those of the commit the
+numbers were recorded at, unpacked into the tmpfs, as
+tools/check_brix_selfhost.sh has it; a build of the tree's own sources,
+which grow with every step, is made too and not counted) and `nebula
+--script`. There the
+workload starts with the boot (the image's init runs it as a oneshot
+service on the serial console), QEMU's clock jumps to the next timer
+where the processor idles (`-icount shift=0,sleep=off`), and the
+processor's random numbers, the date and the devices are fixed (`-seed`,
+`-rtc clock=vm`, `-nodefaults`): nothing comes in the host's time, and
+two runs count the same, figure for figure.
+
 std.build's runner takes its memory figures from it on brixOS (on Linux
 from /proc/meminfo), and build.mlx says what the big compiles take
 (Build.memory: the desktop's programs 350 to 420 MiB each), so `mlx build
 brix -j 2` in brixOS runs two jobs where they fit and one where they do
 not. tools/check_brix.sh runs the native test program's system_info
-line; tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
+lines (the words for a buffer of the record, of the record and the
+processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
 
 ## Copy on write
@@ -231,9 +416,14 @@ with two jobs.
 A physical page counts who holds it (`Frames.share`, `Frames.free`):
 
 - fork shares every page of the parent with the child, read-only and
-  marked copy-on-write in both; the first write (by the program, or by
-  the kernel for a system call: CR0.WP is on) copies the page, or takes
-  it back writable when it is the last holder (`Space.copyOnWrite`).
+  marked copy-on-write in both; the first write copies the page, or
+  takes it back writable when it is the last holder
+  (`Space.copyOnWrite`). The program's write faults; a system call that
+  writes into the program's memory prepares the range for writing first
+  (`Process.prepare(address, length, write)`: one walk of the page
+  tables a page), which copies such a page before the kernel writes, so
+  the kernel's write does not fault (CR0.WP is on), and a page the
+  program may not write is the call's bad address.
 - Files share pages: copy_file_range and the FICLONE ioctl share whole
   pages between files (`Vfs.copyRange`), and a write to a shared page
   copies it first (`writableBlock`). std.fs.copy (cp, and every copy of
@@ -348,9 +538,13 @@ controller's interrupt do, and the waits in between are deadlines a step
 looks at, so the kernel is held only for a command's or a request's round
 trip. A hub says which of its ports changed on its status endpoint. A
 device that goes gives its slot and its memory back, a hub's devices
-with it, and a keyboard's held keys are released. What the kernel has
-to say about it afterwards is in its log (/devices/klog), not on the
-console.
+with it, and a keyboard's held keys are released; so are those of a
+keyboard that is no longer read (its reports kept ending with an error,
+or its controller stopped answering). Each keyboard is a source of its
+own in /devices/keyboard (kernel/keysources.mlx): a key held on two goes
+down once and up at its last release, and a keyboard let go of releases
+only the keys no other keyboard holds. What the kernel has to say about
+it afterwards is in its log (/devices/klog), not on the console.
 
 The picture's mode is the monitor's own where the firmware can set it:
 the loader (image/efi.mlx) reads what the monitor says of itself (its
@@ -1653,9 +1847,18 @@ the submit run"): a driver whose work is not taken is read out of the
 log. What only the program knows it leaves there itself, by system_note
 (call 86: a line of printable characters, a few a process, said as
 "brixOS: process 41 (kepler) notes: ..."): the compositor's choice
+<<<<<<< HEAD
 between the card and the processor ("renderer: the Vulkan device AMD
 Radeon RX 580 (Polaris 10) composes the desktop: its self-test and the
 first frame's check passed ..."), with the self-test's own account when
+=======
+between the card and the processor ("renderer: the card composes the
+desktop (AMD Radeon RX 580 (Polaris 10)); first frame 3840x1080: the
+card 41.3 ms, the processor 12.0 ms, the same pixel for pixel ..."; the
+compositor begins on the processor and hands the output to the card
+before its first frame is shown, and the title bars' frame counter says
+which composes), with the self-test's own account when
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 that is what failed (the first wrong word, what it was and what the
 processor makes of it, or the step that failed and its answer), why the
 renderer did not start, or how many pixels of the first frame differ
@@ -1700,8 +1903,16 @@ a ring that hangs before it passed that fence gets a second line saying
 so. A process has 255 handles (as many as a handle's slot byte names):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
+<<<<<<< HEAD
 more a window; and 1024 address regions (256 before), one for each
 mapping. A call on a context that is refused other than a submit
+=======
+more a window; and one address region for each mapping (regions.mlx:
+32,768 at most). The table's size costs a process nothing it does not
+use: it keeps the highest slot it has used, and beginning, branching and
+ending a process go over the slots up to there (tools/check_brix_costs.sh
+holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 (gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
 was made) and a refused mapping for the processor are said in the
 kernel's log with their status and, where the kernel knows it, the limit
@@ -2595,9 +2806,10 @@ The pieces:
   terminal, the clock), reached through functions (`process.current()`):
   - cpu.mlx: mlx4 has no privileged instructions, so the kernel asks the
     blob for them by SYSCALL from ring 0 (`Port`, `Cpu`, `Msr`,
-    `BootInfo`: port I/O, CR2/CR3, INVLPG, WRMSR, RDTSC, entering user
+    `BootInfo`: port I/O, CR2/CR3, INVLPG, WRMSR, entering user
     mode); the entry tells the kernel's calls from the program's by the
-    return address's half.
+    return address's half. The time-stamp counter is not privileged: the
+    kernel reads it itself (`Cpu.timestamp` is `@cycles()`).
   - serial.mlx, console.mlx: `Uart` (COM1: output polled, input by its
     receive interrupt) and `Console` (`console.out`).
   - interrupts.mlx: `Irq`, the two 8259 PICs moved to vectors 32 to 47
@@ -2625,11 +2837,40 @@ The pieces:
     address space.
   - process.mlx: `Process`: a program from the archive (a static ELF, as
     mlx4 and mlx-ld write them) in its own `Space`, its stack (argv,
-    envp, auxv), break, anonymous mappings and stack as `Region`s of
-    pages made on first touch (page faults, or the kernel preparing a
-    range it is handed), its `Descriptors`, its pid, parent and group,
-    what it waits for, and its registers while it does not run.
-  - scheduler.mlx: `Scheduler`, the table of processes: fork (the
+    envp, auxv) and break, its mappings as regions (regions.mlx:
+    `Regions`, sorted `Region`s in leaf frames under a directory frame;
+    pages made on first touch: page faults, or the kernel preparing a
+    range it is handed, for writing where it writes), its `Descriptors`,
+    its pid, parent and group, its state (`ProcessState`: alive,
+    stopped, a zombie), its threads (one for now: `mainThread`,
+    `eventThread`), the set of processors with its tables loaded. A
+    fault on a page that is there and allows the access (another
+    thread's processor made it first) is answered as made, and the
+    access made again.
+  - bytes.mlx: `User`, the one way the call layers reach a program's
+    memory (a load or store of 1 to 8 bytes, a copy into or out of the
+    kernel, a fill): a value the kernel acts on is read once, into a
+    local or a kernel copy (a path by `Process.fetchString`, argv and
+    envp by `Process.strings`), and only bytes moved as they are (a
+    read's, a write's) are copied straight. tools/check_brix_fetch.sh
+    holds the call layers to it through the code graph, against
+    tools/brix_fetch.audit (each site that prepares the program's
+    memory, with its verdict).
+  - thread.mlx: `Thread`, what a program does: what it waits for, its
+    registers, SSE registers and FS base while it does not run, the
+    processor it ran on last, its processor time and user cycles; its
+    `Brief` (16 bytes: whether it is ready, runs, waits or is stopped,
+    the kind and deadline of its wait, its process), all the scheduler's
+    passes read of it; `Threads`, the table of both (256 slots and 15 a
+    further processor, a process at most max(256, 2 x processors + 64)
+    and half the table, as many slots kept for first threads as the
+    process table has entries; a process's first thread in its
+    process's slot when that is free, else the lowest free slot, as any
+    other thread; ids (slot + 1) | generation << 12; a brief marks a
+    process's first thread, so a thread let go gives back what it
+    counted; docs/internals/threads/SMART-THREADS.md step 4).
+  - scheduler.mlx: `Scheduler`, the table of processes and the thread
+    table beside it, made once in contiguous frames: fork (the
     pages shared copy-on-write, `Space.clone`), the end of a process (a zombie
     until its parent's wait4; SIGCHLD to it), signals sent (kill, Ctrl-C,
     Ctrl-\\ and Ctrl-Z to the terminal's foreground group: pending until
@@ -2661,9 +2902,12 @@ The pieces:
     (`Clock`: the TSC, its rate measured against the `Pit`, the `Cmos`
     clock), uname, getrandom, signals. A call it lacks is said once on the console (`[brixOS: system call N
     not there]`) and gets ENOSYS.
-  - signals.mlx: `Signals`, a process's actions (rt_sigaction), mask
-    (rt_sigprocmask, rt_sigsuspend), pending signals with their senders,
-    alternate stack (sigaltstack). Delivered on the way back to user
+  - signals.mlx: `Signals`, a process's actions (rt_sigaction) and who
+    sent each pending signal; threads.mlx: `LinuxThread`, a thread's
+    view (its mask: rt_sigprocmask, rt_sigsuspend; the signals pending
+    for it, a signal sent to the process waiting for the thread that
+    takes its events; its alternate stack: sigaltstack), indexed by the
+    thread's slot. Delivered on the way back to user
     mode: the default action (ignore, stop, or end the process; the shell
     is ended only by its faults and never stops), or the handler on a frame as Linux builds
     it (rt_sigframe: the return to the restorer, the ucontext with the
@@ -2755,7 +2999,10 @@ snapshots of a tree by its handle (kernel/names.mlx, the core's, which
 the Linux layer's rename and SNAPSHOT use too), timers (kernel/timer.mlx:
 readable when expired, a read takes the count; native/timers.mlx),
 memory objects (kernel/memoryobjects.mlx: pages mapped shared, an entry
-bit keeps them shared through a branch), files mapped (node_map: the
+bit keeps them shared through a branch; 4,096 in the system, 16 MiB
+each at most, their records and frame lists in frames of their own,
+each with a serial number never used again, which its mappings
+record), files mapped (node_map: the
 file's own pages, copy on write, so every view and the file share them
 until one writes), groups (group_join; a group
 handle in front of the session, an event to all of it). Native programs
@@ -2924,8 +3171,11 @@ program with brixOS's devices under it: the display's pixels come from
 gives a Multiboot boot, set to 1024x768, or the framebuffer the EFI
 loader found through GOP, in the boot info; a read gives width, height,
 pitch and format, node_map the pixels, 32 bits each, blue first), the
-keys from /devices/keyboard (kernel/keyboard.mlx: the PS/2 keyboard's
-scancodes by IRQ 1, decoded by the console as a US layout with Shift,
+keys from /devices/keyboard (kernel/keyboard.mlx: the scancodes, set 1,
+of every keyboard as one, the PS/2 keyboard's by IRQ 1 and each USB
+keyboard's turned into set 1 by kernel/usb.mlx, a key held on more than
+one down once and up at its last release, Pause as E1 1D 45 E1 9D C5:
+kernel/keysources.mlx; decoded by the console as a US layout with Shift,
 Ctrl, Alt, Caps Lock, the arrows, F1 to F12), and flux runs on a
 session pair (spec calls 48 and 49: a terminal of its own, kernel/
 terminal.mlx's table; the console holds the control side, the shell the
@@ -2966,12 +3216,13 @@ each a platform file the compiler picks for `--target=x86_64-brixos`:
 - **The compositor's backend** (projects/desktop/compositor/drm.brixos.mlx)
   is the brixOS display: the framebuffer (/devices/framebuffer, mapped
   with node_map; the scene composed on the CPU and copied in, with the
-  damage), the keyboard (/devices/keyboard: PS/2 scancodes as evdev key
-  codes, the modifiers followed from the keys, no keymap sent) and the
-  mouse (/devices/mouse: kernel/mouse.mlx, the PS/2 auxiliary port by
-  IRQ 12, three bytes a packet, the first with bit 3 set: the buttons and
-  the motion, as wl_pointer events). No logind, no DRM, no Vulkan, no
-  Xwayland there.
+  damage), the keyboard (/devices/keyboard: every keyboard's scancodes,
+  PS/2 and USB as one, as evdev key codes, Pause as KEY_PAUSE:
+  compositor/scancodes.mlx; the modifiers followed from the keys, no
+  keymap sent) and the mouse (/devices/mouse: kernel/mouse.mlx, the PS/2
+  auxiliary port by IRQ 12, three bytes a packet, the first with bit 3
+  set: the buttons and the motion, as wl_pointer events). No logind, no
+  DRM, no Vulkan, no Xwayland there.
 - **std.terminal.pty** opens the terminal's shell on a session pair
   (spec calls 48 and 49) and spawns it natively with roles; std.ui's
   host for brixOS is Linux's (the Wayland client code).
@@ -3070,10 +3321,10 @@ quit KILL. Its figures are the kernel's own, natively: process_list (call
 57: a 64-byte record a process, its pid, parent, user, state, processor
 time and resident memory, its program's name) and process_open (call 58:
 a handle to a process of the caller's user, or any for user 0), to which
-event_send ends it. The scheduler counts each process's processor time as
-it switches (Scheduler.charge); the memory is its space's present pages
-that are not a device's. On Linux the same app reads /proc
-(processes.mlx; processes.brixos.mlx is the native path).
+event_send ends it. The scheduler counts each process's processor time
+(its thread's) as it switches (Scheduler.charge); the memory is its
+space's present pages that are not a device's. On Linux the same app
+reads /proc (processes.mlx; processes.brixos.mlx is the native path).
 **Comet.app** (projects/desktop/comet) is the text editor, on MLX
 Observatory's editor model (projects/desktop/shared/editor.mlx, now
 shared: initSized gives an app with several documents smaller buffers):
@@ -3165,6 +3416,27 @@ starts umbra again) and finds neither password in a log.
    APIC's timer, IPIs); ext2 written too.
 3. std.posix as the facade for what programs still ask the Linux layer
    (stat, fcntl, signals of their own), once the native ground holds.
+4. The processors, open after their start: mlxlibc's sched_getaffinity
+   (compiler/libc/sys_calls.brixos.mlx: sysconf, get_nprocs) still says
+   one processor, where the kernel's Linux layer and system_info say
+   them all; it waits for mlxlibc's threads (a C program that sizes a
+   pool of threads by it has none to make yet). What the scheduler
+   saves is asserted by no check (an idle processor's timer stopped, a
+   slice's end without the kernel's lock, one wake-up for each runnable
+   process: the checks see the results, the waits and the shares, not
+   the savings; that needs counts of them in system_info). The way out
+   of the kernel looks through the threads' briefs twice where a
+   processor idles and the hint says nothing waits (kickIdle's pass and
+   the hint's): one pass would do.
+5. Events and the processes' making: a process branched off (or forked)
+   while its maker has an event or a signal to take, and has not taken
+   it yet, starts with nothing pending and is not in what the group was
+   sent: Ctrl-C to a job that is still making its processes can leave
+   one running (seen with `smp-spin 64 0` interrupted at once; Linux
+   makes the fork again after the signal). flux's kill sends an abort
+   or a fault's signal as the user event (its number is lost on the
+   way: `kill -ABRT` does not make a program write its crash report;
+   the Linux layer's kill and event_send's fault do).
 
 ## The plan from the start
 

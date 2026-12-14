@@ -71,11 +71,11 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 
 | Code | Name | Example fixture |
 | --- | --- | --- |
-| `MLX-E5001` | `ComptimeRuntimeDependency` | `tests/74_comptime_runtime_dependency.mlx`, `tests/109_comptime_argument_runtime_dependency.mlx` — see [Comptime and generics](08-comptime-and-generics.md) |
+| `MLX-E5001` | `ComptimeRuntimeDependency` | `tests/74_comptime_runtime_dependency.mlx`, `tests/109_comptime_argument_runtime_dependency.mlx` — see [Comptime and generics](08-comptime-and-generics.md); an array length that is not known at compile time, `tests/support/array_lengths_invalid/variable.mlx` and its neighbours (`tests/run_array_lengths.sh`) — see [the diagnostics reference](../reference/diagnostics-selfhost.md) |
 | `MLX-E5002` | `ComptimeBranchQuotaExceeded` | `tests/233_selfhost_comptime_diagnostic_runtime.mlx` |
 | `MLX-E5003` | `CompileErrorBuiltin` | `tests/13_compile_error_builtin.mlx` — see [Comptime and generics](08-comptime-and-generics.md) |
 | `MLX-E5004` | `ComptimeCycle` | — |
-| `MLX-E5005` | `InvalidTypeReflection` | `tests/24_reflection_schema_gap.mlx` (`@languageVersion`) — see [Comptime and generics](08-comptime-and-generics.md) |
+| `MLX-E5005` | `InvalidTypeReflection` | `tests/24_reflection_schema_gap.mlx` (`@languageVersion`) — see [Comptime and generics](08-comptime-and-generics.md); a layout builtin given what is no type, `tests/support/array_lengths_invalid/size_of_value.mlx` |
 
 ## Copyability, `@move`, initialization state (`MLX-E6xxx`)
 
@@ -110,7 +110,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 
 | Code | Name | Example fixture |
 | --- | --- | --- |
-| `MLX-E9001` | `UnsupportedInstructionLowering` | `tests/22_float_builtin_lowering.mlx`, `tests/25_atomic_signature_gap.mlx`, `tests/186_threadlocal_abi_gap.mlx` — documented Stage-0 gaps, confirmed by name in `SPEC_CONFLICTS.md`. `tests/26_vector_signature_gap.mlx` documents the same kind of gap for vector builtins, but `SPEC_CONFLICTS.md` doesn't name its exact code. |
+| `MLX-E9001` | `UnsupportedInstructionLowering` | `tests/22_float_builtin_lowering.mlx`, `tests/25_atomic_signature_gap.mlx` — documented Stage-0 gaps, confirmed by name in `SPEC_CONFLICTS.md` (`tests/186_threadlocal_runtime.mlx`, once the TLS gap's fixture, now runs: a `threadlocal` left where no thread-local area is gets this code, see [the reference](../reference/diagnostics-selfhost.md)). `tests/26_vector_signature_gap.mlx` documents the same kind of gap for vector builtins, but `SPEC_CONFLICTS.md` doesn't name its exact code. |
 | `MLX-E9002` | `RelocationOverflow` | — |
 | `MLX-E9003` | `ObjectFormatViolation` | — |
 

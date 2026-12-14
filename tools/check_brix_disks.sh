@@ -11,6 +11,10 @@
 #
 #   tools/check_brix_disks.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if ! command -v qemu-system-x86_64 > /dev/null; then
@@ -121,7 +125,7 @@ wait_for '^brixfs: mounted at /volumes/disk3p1$'
 wait_for '^brixfs: mounted at /volumes/disk3p2$'
 wait_for '^boot  disk0  disk1  disk2  disk3p1  disk3p2$'
 wait_for '^formatted$'
-inodes=$(output | grep -E '^[0-9]+ [0-9]+$' | head -n 1)
+inodes=$(output | grep -E '^[0-9]+ [0-9]+$' | to_end head -n 1)
 [[ -n "$inodes" && ${inodes% *} == "${inodes#* }" ]] || fail "/system is not /volumes/disk0/system ($inodes)"
 stop
 echo "ok   booted from disk0 with disk1's file kept; a snapshot of disk1 made and removed; ext2 read beside them; disk3's partitions seen, formatted and written"

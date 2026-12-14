@@ -52,6 +52,10 @@
 #
 #   tools/check_webkit_mlx_network.sh [--no-build] [PAGE...]
 set -uo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -85,7 +89,7 @@ program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 [[ -x "$program" ]] || fail "$program is missing"
 mlx-out/bin/compiler/mlx4 --quiet tools/http-test-server/main.mlx -o "$work/http-test-server" || fail "tools/http-test-server does not compile"
 
-serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | head -1)
+serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | to_end head -1)
 [[ -n "$serif" ]] || fail "no Liberation fonts (LiberationSerif-Regular.ttf) in /usr/share/fonts"
 cat > "$work/fonts.conf" << EOF
 <?xml version="1.0"?>
@@ -153,7 +157,7 @@ while read -r name path wait; do
     else
         failed=$(( failed + 1 ))
         echo "FAIL $name ($path):"
-        diff "$network/expected/$name.txt" "$work/$name.txt" | head -10 | sed 's/^/     /'
+        diff "$network/expected/$name.txt" "$work/$name.txt" | to_end head -10 | sed 's/^/     /'
         grep -v '^  ' "$work/err.txt" | tail -2 | sed 's/^/     /'
     fi
 done < "$network/pages.txt"
@@ -181,7 +185,7 @@ compare() { # NAME (the output in $work/NAME.txt)
     else
         failed=$(( failed + 1 ))
         echo "FAIL $1 ($2):"
-        diff "$network/expected/$1.txt" "$work/$1.txt" | head -10 | sed 's/^/     /'
+        diff "$network/expected/$1.txt" "$work/$1.txt" | to_end head -10 | sed 's/^/     /'
         grep -v '^  ' "$work/err.txt" | tail -2 | sed 's/^/     /'
     fi
 }

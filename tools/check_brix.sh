@@ -38,6 +38,10 @@
 #
 #   tools/check_brix.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -257,7 +261,7 @@ host_shell=$(realpath "$work/linux-tools/flux")
 (cd "$work/host" && env -i T="$work/host" PATH="$work/linux-tools/bin" HOME=/users/root "$host_shell" "$repo_root/tools/brix_programs.sh" < /dev/null > "$work/programs.host" 2>&1) || true
 type_line 'flux /system/programs/every-program < /devices/null'
 tries=0
-until output | grep -q '^@@ done$'; do
+until output | to_end grep -q '^@@ done$'; do
     (( tries++ < 1200 )) || fail "tools/brix_programs.sh did not end in brixOS"
     sleep 0.1
 done
@@ -281,7 +285,10 @@ wait_for '^@@ end$'
 output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | grep -v '^$' > "$work/signals.brix"
 diff "$work/signals.host" "$work/signals.brix" > "$work/signals.diff" || fail "signals differ from the host's (< host, > brixOS): $(cat "$work/signals.diff")"
 # brixOS's own calls (std.os.brix): handles, the one wait, positioned
-# and streaming reads and writes, the clock, process_exit.
+# and streaming reads and writes, the clock, process_exit. (system_info
+# has 17 words and a time for each processor: 18 on this one, also for a
+# buffer that ends at the room for the most processors' times, 273; one
+# beyond it reaches the kernel's counters, and its words end at 298.)
 type_line 'echo @@ native; native; echo @@ end $?'
 wait_for '^@@ end 7$'
 cat > "$work/native.expected" <<'END'
@@ -289,7 +296,9 @@ native calls
 output kind (session) 6
 output writable
 pipe kind (stream) 4
-system info words 15
+system info words 18
+system info words, room for the processors' times 18
+system info words, with the counters 298
 memory, free and processors make sense
 wait now (timed out) 5
 wait 50 ms (timed out) 5
@@ -336,7 +345,12 @@ a handle again once they are closed
 END
 output | sed -n '/^@@ native$/,/^@@ end 7$/p' | sed '1d;$d' | grep -v '^$' > "$work/native.brix"
 diff "$work/native.expected" "$work/native.brix" > "$work/native.diff" || fail "the native calls answer otherwise (< expected, > brixOS): $(cat "$work/native.diff")"
+<<<<<<< HEAD
 output | grep -q 'notes: native: a line a program left here' && fail "a program's note for the kernel's log is on the serial line too"
+=======
+output > "$work/now"
+grep -q 'notes: native: a line a program left here' "$work/now" && fail "a program's note for the kernel's log is on the serial line too"
+>>>>>>> 6ec718017b97f8a393db647e32cc325a2db07bae
 echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, 255 handles a process, process_exit"
 
 # brixOS's events: the queue, the upcall, a wait it interrupts, a default
@@ -396,10 +410,13 @@ of kind (terminate) 5
 the spawned echo exited 1
 with 0
 spawned
+memory objects until no descriptor is free (too many) 21
+a branch then (too many) 21
+a spawn then (too many) 21
 END
 output | sed -n '/^@@ objects$/,/^@@ objects end 0$/p' | sed '1d;$d' | grep -v '^$' > "$work/objects.brix"
 diff "$work/objects.expected" "$work/objects.brix" > "$work/objects.diff" || fail "the objects behave otherwise (< expected, > brixOS): $(cat "$work/objects.diff")"
-echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken"
+echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken; with no descriptor free a branch and a spawn answer too_many and make no process"
 
 # brixOS's other objects: a rename, a snapshot by handle, timers, a
 # memory object shared with a branch, groups and the session.
@@ -430,6 +447,8 @@ memory kind 7
 zeroed 0
 from the branch (the branch wrote it)
 from the branch (its second page, mapped again)
+a read into it, mapped without its write right (bad address) 9
+the byte still there 1
 past its end (invalid) 10
 from the branch (still mapped after its handle closed)
 session kind 6
@@ -553,8 +572,9 @@ type_line 'echo again'
 wait_for '^again$'
 echo "ok   exit ends the shell and the kernel starts it again"
 
-if output | grep -q '^\[brixOS: system call'; then
-    fail "system calls the programs made are missing: $(output | grep '^\[brixOS: system call' | tr '\n' ' ')"
+output > "$work/now"
+if grep -q '^\[brixOS: system call' "$work/now"; then
+    fail "system calls the programs made are missing: $(grep '^\[brixOS: system call' "$work/now" | tr '\n' ' ')"
 fi
 echo "ok   no system call the programs made was missing"
 

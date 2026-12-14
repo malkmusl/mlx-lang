@@ -126,6 +126,24 @@ it pixel by pixel would (`tests/470_canvas_loops_runtime.mlx` compares
 them with such loops, bit for bit). `tools/draw-bench` times them on a
 canvas in memory.
 
+What runs every frame takes none of the compiler's value arena, which a
+window's loop gives back only where it turns (`std.turns`): a call that
+took some made every frame larger. Text keeps what its drawing works in
+(a row's coverage, what the colour gave over a pixel) in its `Text`, a
+terminal's frame its row of cells, the rows' sums and a run's
+characters in its `std.ui.terminal.View`, and the file chooser a row's
+note in its `Chooser`; an image is scaled 256 columns at a time (three
+arrays of 1 KiB, what a function's frame takes); `view.region`,
+`view.pushClip` and `ui.next` hand rectangles on without a variable
+given another value, and `std.ui.scheme.glass` (which `theme.at`, the
+look an app takes every frame, calls with the desktop's colours) hands
+on the scheme it reads without a scheme variable. drawText and
+drawCells took 4128 bytes of the arena a call, `drawImageRect` 6 KiB, a
+widget 16 bytes, a terminal's frame 20 KiB and a KiB a row drawn,
+`theme.at` 48 bytes (`tests/525_std_drawing_arena_runtime.mlx` measures
+each with `std.turns` and compares what is drawn, and the colours, with
+the code it replaced).
+
 ## Frames in part
 
 A window's frame costs what it changes. A `std.ui.host` app that draws
@@ -229,7 +247,11 @@ export fn ANativeActivity_onCreate(activity: usize, saved_state: usize, saved_st
 `create` only allocates, so the app has its host before the first event.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
-logical pixel), `typed` and `modifiers` (the current key), `wheelPixels`,
+logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
+the key types its third level, AltGr's, and the keyboard leaves Control
+and Alt out of `modifiers` for it), `modifiersOfKey` (the modifiers any
+key holds in the keymap's layout in use, Right Alt Alt on US and AltGr
+on most others, Caps Lock Control under ctrl:nocaps), `wheelPixels`,
 `showKeyboard`/`hideKeyboard`, `home` (where its files are),
 `environmentValue`, `log`; what only a desktop has (`setTitle`,
 `setBlur`, `setFullscreen` after `open`, `acceptDrops`, `startDrag`)
@@ -275,6 +297,17 @@ Laid out before a press, the widgets are where the app's state puts them
 even when the press comes before the first frame (a platform may deliver
 it then) or after a change not drawn yet.
 
+On Wayland the window opens at `Options.width`/`height` unless the
+desktop gives less room: a desktop that sends `xdg_toplevel`'s
+`configure_bounds` (xdg_wm_base version 4; brixOS's desktop sends the
+screen without its bars) leaves the first size at most that. A program's
+own least size (`Options.minWidth`/`minHeight`, through
+`std.ui.wayland.panel.openWindowAtLeast`) stays the floor: under smaller
+bounds the window opens at that, not below it. Without one, the least size
+the window asks for is the size it opens at (`openWindow`); when the
+bounds cut that, the least size is lowered to the new size and sent
+again, so the desktop does not hold the window above the room there is.
+
 `examples/android/widgets.mlx` is a settings screen of switch rows, a
 check row, segments and a button, from one source on Android and on the
 desktop; control is one on Wayland.
@@ -294,6 +327,11 @@ wheel and by its bar, a tab closed, clipping, wrapping).
 (set, typed into the middle, grown past 8 KB, selected, deleted), draws it
 scrolled so the caret at its end is in view, places the caret by a click
 and a drag in the scrolled text, and wipes and frees its block.
+`tools/check_ui_bounds.sh` opens `examples/android/widgets.mlx` (no
+least size of its own) under `tools/wayland-test-host` with bounds larger
+than it, shorter, smaller both ways and none, and checks the size it
+opens at and the least sizes it asks for (the host logs each
+`set_min_size`).
 `tools/emulate_android_app.py` runs `examples/android/widgets.mlx` against
 a model of Android (Unicorn), drawn by a mock Vulkan driver and again on
 the CPU, and taps a switch row and a segment and drags over a row.

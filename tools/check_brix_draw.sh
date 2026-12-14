@@ -34,6 +34,10 @@
 #
 #   tools/check_brix_draw.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 . "$(dirname "$0")/brix_classic_look.sh"
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -303,7 +307,7 @@ settle
 before=$(mark)
 tick=
 for (( i = 0; i < 900 && ${#tick} == 0; i++ )); do
-    tick=$(since "$before" | frames_of horizon | awk '$3 > 0 && $3 <= 6000 && $4 > $1 / 2 { print; exit }')
+    tick=$(since "$before" | frames_of horizon | to_end awk '$3 > 0 && $3 <= 6000 && $4 > $1 / 2 { print; exit }')
     sleep 0.1
 done
 [[ -n $tick ]] || fail "the top bar said no frame that changed its clock alone within a minute and a half"
@@ -328,7 +332,7 @@ before=$(mark)
 monitor "sendkey a"
 for (( i = 0; i < 200; i++ )); do [[ -n $(since "$before" | frames_of org.mlx.terminal | awk '$3 > 0') ]] && break; sleep 0.1; done
 settle
-typed=$(since "$before" | frames_of org.mlx.terminal | awk '$3 > 0 { print; exit }')
+typed=$(since "$before" | frames_of org.mlx.terminal | to_end awk '$3 > 0 { print; exit }')
 [[ -n $typed ]] || fail "the terminal said no frame for a character typed"
 read -r window_width window_height changed changed_at took <<< "$typed"
 (( changed > 0 && changed <= 2048 )) || fail "a character typed changed $changed pixels of the terminal's ${window_width}x${window_height} window, not two cells (512 pixels of a 15 pixel font)"

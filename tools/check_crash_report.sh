@@ -181,7 +181,8 @@ if command -v readelf > /dev/null; then
         grep -qE "$symbol" "$work/symtab" || fail "no symbol like '$symbol' in mlx-cc's program" "$work/symtab"
     done
     awk '/^Symbol table .\.symtab/ { on = 1; next } on && $4 == "FUNC" && $3 == 0 { bad = 1 } END { exit bad }' "$work/symtab" || fail "a function of mlx-cc's program has no size" "$work/symtab"
-    readelf -SW "$work/cc/crash_cpp_stripped" | grep -q ' \.symtab ' && fail "-s left the symbol table in"
+    readelf -SW "$work/cc/crash_cpp_stripped" > "$work/cc/crash_cpp_stripped.sections"
+    grep -q ' \.symtab ' "$work/cc/crash_cpp_stripped.sections" && fail "-s left the symbol table in"
     echo "ok   mlx-cc's linker writes the symbol table (locals first, types, bindings, sizes) and the line table; -s leaves them out"
 fi
 run_cc() { # PROGRAM OUTPUT

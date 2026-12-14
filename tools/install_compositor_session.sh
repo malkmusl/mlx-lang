@@ -112,6 +112,10 @@
 #
 # Installing into system directories asks for sudo when not run as root.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -249,19 +253,19 @@ restore_sound_servers() {
 
 # Whether mlx-audio-libs is installed.
 libpulse_replaced() {
-    dpkg-query -W -f '${Status}' mlx-audio-libs 2> /dev/null | grep -q "ok installed"
+    dpkg-query -W -f '${Status}' mlx-audio-libs 2> /dev/null | to_end grep -q "ok installed"
 }
 
 # Whether mlx-capture-libs is installed.
 libpipewire_replaced() {
-    dpkg-query -W -f '${Status}' mlx-capture-libs 2> /dev/null | grep -q "ok installed"
+    dpkg-query -W -f '${Status}' mlx-capture-libs 2> /dev/null | to_end grep -q "ok installed"
 }
 
 # MLX Capture's client library for every program: the package in place of
 # libpipewire-0.3-0 (libpipewire-0.3-0t64).
 replace_libpipewire() {
     local package
-    package=$(ls "$build"/libpipewire/mlx-capture-libs_*.deb 2> /dev/null | head -n 1)
+    package=$(ls "$build"/libpipewire/mlx-capture-libs_*.deb 2> /dev/null | to_end head -n 1)
     [[ -n "$package" ]] || { echo "install_compositor_session.sh: --replace-libpipewire needs dpkg-deb (to build mlx-capture-libs)" >&2; exit 1; }
     command -v apt-get > /dev/null || { echo "install_compositor_session.sh: --replace-libpipewire needs apt-get" >&2; exit 1; }
     as_owner /var/lib/dpkg apt-get install -y "$repo_root/$package"
@@ -274,7 +278,7 @@ replace_libpipewire() {
 # libpulse0, libpulse-mainloop-glib0 and libasound2-plugins.
 replace_libpulse() {
     local package
-    package=$(ls "$build"/libpulse/mlx-audio-libs_*.deb 2> /dev/null | head -n 1)
+    package=$(ls "$build"/libpulse/mlx-audio-libs_*.deb 2> /dev/null | to_end head -n 1)
     [[ -n "$package" ]] || { echo "install_compositor_session.sh: --replace-libpulse needs dpkg-deb (to build mlx-audio-libs)" >&2; exit 1; }
     command -v apt-get > /dev/null || { echo "install_compositor_session.sh: --replace-libpulse needs apt-get" >&2; exit 1; }
     as_owner /var/lib/dpkg apt-get install -y "$repo_root/$package"

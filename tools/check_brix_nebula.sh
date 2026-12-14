@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Nebula, the painting program (projects/nebula), on brixOS itself: the
+# image is the desktop's (the manner of tools/check_brix_apps.sh: kepler
+# as the screen service, its log on the serial line) with Nebula.app in
+# /system/share/apps, as build.mlx's image ships it. Nebula is started
+# from the launcher by the keyboard (Super, "neb", Enter); then
+#   - it says it draws (on the CPU: QEMU has no Vulkan here);
+#   - its window is on the 1024 x 768 screen: Nebula asks for 1280 x 800,
+#     and the desktop's bounds (xdg_toplevel.configure_bounds: the screen
+#     without its bars) are the most it takes; the compositor's log says
+#     the window's size and place;
+#   - the window shows the canvas with the new image on it (white);
+#   - a stroke dragged over the image with QEMU's mouse paints, and
+#     Ctrl+Z takes it back.
+# Every check that fails is listed; the first does not end the run.
+#
+#   tools/check_brix_nebula.sh [compiler]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+fonts=/usr/share/fonts/truetype/dejavu
+if ! command -v qemu-system-x86_64 > /dev/null; then
+    echo "skip: no qemu-system-x86_64"
+    exit 0
+fi
+if ! command -v python3 > /dev/null; then
+    echo "skip: no python3 for QEMU's monitor"
+    exit 0
+fi
+if [[ ! -f $fonts/DejaVuSansMono.ttf || ! -f $fonts/DejaVuSans.ttf ]]; then
+    echo "skip: no DejaVu fonts in $fonts"
+    exit 0
+fi
+work=$(mktemp -d)
+qemu_pid=
+cleanup() {
+    exec 3>&- 2> /dev/null || true
+    [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
+    [[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"
+}
+trap cleanup EXIT
+fail() { echo "FAIL $1" >&2; [[ -f "$work/serial.txt" ]] && cat -v "$work/serial.txt" | tail -n 30 >&2; exit 1; }
+# A check that failed: said, counted, and the run goes on.
+problems=0
+problem() { echo "FAIL $1"; problems=$((problems + 1)); }
+
+brix=--target=x86_64-brixos
+mkdir -p "$work/bin" "$work/services"
+"$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
+"$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
+"$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
+"$compiler" --quiet $brix projects/init/brixos.mlx -o "$work/impulse"
+"$compiler" --quiet $brix projects/init/tool.mlx -o "$work/impulsectl"
+"$compiler" --quiet $brix projects/desktop/splash/brixos.mlx -o "$work/ignition"
+"$compiler" --quiet $brix projects/desktop/compositor/main.mlx -o "$work/kepler"
+"$compiler" --quiet $brix projects/desktop/launcher/main.mlx -o "$work/launch"
+"$compiler" --quiet $brix projects/desktop/dock/main.mlx -o "$work/orbit"
+"$compiler" --quiet $brix projects/desktop/topbar/main.mlx -o "$work/horizon"
+"$compiler" --quiet $brix projects/nebula/main.mlx -o "$work/nebula"
+keymap=()
+if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
+    "$compiler" --quiet projects/brix/tools/keymap/main.mlx -o "$work/brix-keymap"
+    "$work/brix-keymap" us "$work/us.xkb"
+    keymap=("settings/keyboard/us.xkb=$work/us.xkb")
+fi
+for program in cat echo; do
+    "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
+done
+cp projects/brix/settings/init/services/serial-shell.service "$work/services/"
+# The desktop service as shipped, its log on the serial console
+# (--verbose: windows, their sizes and focus).
+sed -e 's/^exec = kepler$/exec = kepler --verbose/' -e '/^disabled = yes$/d' -e '$a log = console' -e '$a env = MLX_COMPOSITOR_LOG=-' \
+    projects/brix/settings/init/services/desktop.service > "$work/services/desktop.service"
+grep -q '^exec = kepler --verbose$' "$work/services/desktop.service" || fail "desktop.service is not the shipped one"
+entries=()
+for service in "$work"/services/*.service; do entries+=("settings/init/services/$(basename "$service")=$service"); done
+entries+=("share/apps/Nebula.app/app.ini=projects/desktop/apps/Nebula.app/app.ini" "share/apps/Nebula.app/icon.png=projects/desktop/apps/Nebula.app/icon.png")
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "nebula=$work/nebula" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "$work/bin/"
+echo "ok   the kernel, the desktop, nebula and a boot image with Nebula.app build"
+
+# The QEMU monitor on a socket: screen dumps, keys, the mouse.
+monitor() {
+    python3 - "$work/monitor" "$@" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.settimeout(0.3)
+def drain():
+    try:
+        while s.recv(4096): pass
+    except socket.timeout:
+        pass
+drain()
+for command in sys.argv[2:]:
+    s.sendall((command + "\n").encode())
+    time.sleep(0.15)
+    drain()
+PY
+}
+
+rm -f "$work/input"
+mkfifo "$work/input"
+: > "$work/serial.txt"
+qemu-system-x86_64 -m 1G -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot -cpu max -serial stdio \
+    -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+qemu_pid=$!
+exec 3> "$work/input"
+output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
+count_of() { output | grep -c -- "$1" || true; }
+# Waits for a line (x times); the run ends without it.
+wait_for() {
+    local tries=0 want=${2:-1}
+    while (( $(count_of "$1") < want )); do
+        (( tries++ < 900 )) || fail "no \"$1\" (x$want) on the serial line"
+        kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
+        sleep 0.1
+    done
+}
+# The cursor (in the screen's middle when the compositor starts) to a
+# place on the 1024x768 screen: QEMU's mouse moves it by what is asked.
+px=512
+py=384
+pointer() {
+    local steps=() dx dy
+    while (( px != $1 || py != $2 )); do
+        dx=$(( $1 - px ))
+        dy=$(( $2 - py ))
+        (( dx > 40 )) && dx=40
+        (( dx < -40 )) && dx=-40
+        (( dy > 40 )) && dy=40
+        (( dy < -40 )) && dy=-40
+        steps+=("mouse_move $dx $dy")
+        px=$((px + dx))
+        py=$((py + dy))
+    done
+    (( ${#steps[@]} == 0 )) || monitor "${steps[@]}"
+    sleep 0.4
+}
+shot() {
+    monitor "screendump $work/$1.ppm"
+    sleep 0.6
+    [[ -s $work/$1.ppm ]] || fail "QEMU wrote no screen dump $1"
+}
+
+for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor ]] && break; sleep 0.1; done
+wait_for '^impulse: brixOS.s init$'
+wait_for '^launch: orbit$'
+wait_for '^layer: horizon 1024x30 at 0,0 in layer 2$'
+wait_for '^root@brix:[^#]*# '
+sleep 2
+echo "ok   the desktop is up: the compositor, the launcher, the dock and the top bar"
+
+# Nebula from the launcher: Super, the first letters, Enter.
+maps=$(count_of '^map: ')
+shown=$(count_of '^focus: launch$')
+monitor "sendkey meta_l"
+wait_for '^focus: launch$' $((shown + 1))
+sleep 1
+monitor "sendkey n" "sendkey e" "sendkey b" "sendkey ret"
+wait_for 'nebula: drawing on the '
+wait_for '^map: ' $((maps + 1))
+sleep 4
+echo "ok   nebula started from the launcher: $(output | grep -o 'nebula: drawing on the .*' | tail -n 1)"
+
+# The window's size and place as the compositor says them (the last
+# "window: WxH at X,Y" after its map).
+geometry=$(output | awk -v skip="$maps" '/^map: / { seen++ } seen > skip && /^window: [0-9]+x[0-9]+ at -?[0-9]+,-?[0-9]+$/ { last = $0 } END { print last }')
+read -r ww wh wx wy <<< "$(sed -E 's/^window: ([0-9]+)x([0-9]+) at (-?[0-9]+),(-?[0-9]+)$/\1 \2 \3 \4/' <<< "${geometry:-window: 0x0 at 0,0}")"
+if [[ -z $geometry ]]; then
+    problem "the compositor did not say the size of nebula's window"
+elif (( ww > 0 && wh > 0 && wx >= 0 && wy >= 0 && wx + ww <= 1024 && wy + wh <= 768 )); then
+    echo "ok   nebula's window is on the 1024 x 768 screen: ${ww}x${wh} at $wx,$wy (it asks for 1280 x 800)"
+else
+    problem "nebula's window is not on the 1024 x 768 screen: ${ww}x${wh} at $wx,$wy"
+fi
+
+# The canvas: the white image in the window, its middle and its extent.
+shot start
+read -r white cx cy left right <<< "$(python3 - "$work/start.ppm" "$wx" "$wy" "$ww" "$wh" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\n", 3)
+width, height = map(int, parts[1].split())
+pixels = parts[3]
+wx, wy, ww, wh = map(int, sys.argv[2:6])
+x0, y0 = max(wx, 0), max(wy, 0)
+x1, y1 = min(wx + ww, width), min(wy + wh, height)
+count = 0
+sx = sy = 0
+left, right = width, -1
+for y in range(y0, y1):
+    row = y * width * 3
+    for x in range(x0, x1):
+        i = row + x * 3
+        if pixels[i] == 255 and pixels[i + 1] == 255 and pixels[i + 2] == 255:
+            count += 1
+            sx += x
+            sy += y
+            left = min(left, x)
+            right = max(right, x)
+if count == 0:
+    print(0, 0, 0, 0, 0)
+else:
+    print(count, sx // count, sy // count, left, right)
+PY
+)"
+if (( white > 20000 )); then
+    echo "ok   the window shows the canvas with the new image ($white white pixels, its middle at $cx,$cy)"
+else
+    problem "the window does not show the white image ($white white pixels in it)"
+fi
+
+# A stroke over the image's middle, then Ctrl+Z.
+count_dark() {
+    python3 - "$work/$1.ppm" "$cx" "$cy" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\n", 3)
+width, height = map(int, parts[1].split())
+pixels = parts[3]
+cx, cy = int(sys.argv[2]), int(sys.argv[3])
+dark = 0
+for y in range(cy - 3, cy + 4):
+    for x in range(cx - 50, cx + 51):
+        i = (y * width + x) * 3
+        if max(pixels[i], pixels[i + 1], pixels[i + 2]) < 90: dark += 1
+print(dark)
+PY
+}
+if (( white > 20000 )); then
+    before=$(count_dark start)
+    pointer $((cx - 60)) "$cy"
+    monitor "mouse_button 1"
+    pointer $((cx + 60)) "$cy"
+    monitor "mouse_button 0"
+    sleep 1.5
+    shot stroke
+    painted=$(count_dark stroke)
+    if (( painted > before + 60 )); then
+        echo "ok   a stroke dragged over the image paints ($painted dark pixels along it, $before before)"
+    else
+        problem "a stroke dragged over the image does not paint ($painted dark pixels along it, $before before)"
+    fi
+    monitor "sendkey ctrl-z"
+    sleep 1.5
+    shot undone
+    left_over=$(count_dark undone)
+    if (( left_over <= before + 5 )); then
+        echo "ok   Ctrl+Z takes the stroke back ($left_over dark pixels there again)"
+    else
+        problem "Ctrl+Z does not take the stroke back ($left_over dark pixels there, $before before the stroke)"
+    fi
+fi
+
+printf 'impulsectl poweroff\r' >&3
+wait_for '^impulse: poweroff$'
+wait_for '^brixOS: powering off$'
+for (( i = 0; i < 100; i++ )); do kill -0 "$qemu_pid" 2> /dev/null || break; sleep 0.1; done
+kill -0 "$qemu_pid" 2> /dev/null && fail "QEMU did not power off"
+qemu_pid=
+if (( problems > 0 )); then
+    echo "$problems of the checks failed"
+    exit 1
+fi
+echo PASS

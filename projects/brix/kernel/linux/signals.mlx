@@ -3,19 +3,23 @@
 // (SIGINT the interrupt, SIGTSTP suspend, SIGCHLD child, SIGSEGV a
 // fault, SIGUSR1 a user event ...) with the number as its detail, so it
 // comes back as it was sent. What a process does with each (rt_sigaction:
-// the default, ignore, or a handler), which it blocks (rt_sigprocmask),
-// which wait for it (pending), its alternate stack (sigaltstack); a
-// handler runs on a frame as Linux builds it (rt_sigframe: the return
-// address to the restorer, the ucontext with the registers and the
-// mask, the siginfo, the SSE registers), which rt_sigreturn takes back.
+// the default, ignore, or a handler); which a thread blocks
+// (rt_sigprocmask), which wait for it (pending) and its alternate stack
+// (sigaltstack) are the thread's (threads.mlx: LinuxThread, the view each
+// of the methods below that touches them is handed); a handler runs on a
+// frame as Linux builds it (rt_sigframe: the return address to the
+// restorer, the ucontext with the registers and the mask, the siginfo,
+// the SSE registers), which rt_sigreturn takes back.
 const Frame = @import("../frame.mlx").Frame
 const Exception = @import("../frame.mlx").Exception
 const Sse = @import("../frame.mlx").Sse
 const Bytes = @import("../bytes.mlx").Bytes
+const User = @import("../bytes.mlx").User
 const layout = @import("../../layout.mlx")
 const Errno = @import("./errno.mlx").Errno
 const events = @import("../events.mlx")
 const Event = events.Event
+const LinuxThread = @import("./threads.mlx").LinuxThread
 
 // The numbers (Linux's), and what each does by default.
 pub const Signal = struct {
@@ -149,7 +153,9 @@ pub const BLOCK: usize = 0
 pub const UNBLOCK: usize = 1
 pub const SET_MASK: usize = 2
 
-// A process's signals.
+// A process's signals: what it does with each, who sent each, a fault's
+// (what waits for a thread, what it blocks and its alternate stack are its
+// LinuxThread's: `view`).
 pub const Signals = struct {
     // stack_t's flags.
     pub const ON_STACK: usize = 1
@@ -182,15 +188,6 @@ pub const Signals = struct {
     const NO_ACCESS: usize = 2
 
     actions: [Signal.COUNT]Action
-    pending: usize
-    blocked: usize
-    // rt_sigsuspend's mask is in effect: the one before is `kept`, put
-    // back when a handler returns.
-    suspended: bool
-    kept: usize
-    // sigaltstack.
-    stackBase: usize
-    stackSize: usize
     // Who sent each pending signal (the siginfo's pid), and a fault's
     // address.
     senders: [Signal.COUNT]u32
@@ -205,18 +202,12 @@ pub const Signals = struct {
             self.*.senders[k] = 0
             k += 1
         }
-        self.*.pending = 0
-        self.*.blocked = 0
-        self.*.suspended = false
-        self.*.kept = 0
-        self.*.stackBase = 0
-        self.*.stackSize = 0
         self.*.faultAddress = 0
         self.*.forced = 0
     }
 
-    // A fork's child: the actions, the mask and the alternate stack;
-    // nothing pending.
+    // A fork's child: the actions (its thread's view takes the mask and
+    // the alternate stack: LinuxThread.inherit); nothing pending.
     pub fn inherit(self: *Self, parent: *const Self) -> void {
         self.init()
         var k: usize = 0
@@ -224,14 +215,12 @@ pub const Signals = struct {
             self.*.actions[k] = parent.*.actions[k]
             k += 1
         }
-        self.*.blocked = if parent.*.suspended { parent.*.kept } else { parent.*.blocked }
-        self.*.stackBase = parent.*.stackBase
-        self.*.stackSize = parent.*.stackSize
     }
 
-    // execve: handlers back to the default (ignored signals stay
-    // ignored), no alternate stack; the mask and what is pending stay.
-    pub fn exec(self: *Self) -> void {
+    // execve by the thread of `view`: handlers back to the default
+    // (ignored signals stay ignored), no alternate stack; the mask and
+    // what is pending stay.
+    pub fn exec(self: *Self, view: *LinuxThread) -> void {
         var k: usize = 1
         while k < Signal.COUNT {
             const a = &self.*.actions[k]
@@ -241,8 +230,7 @@ pub const Signals = struct {
             a.*.mask = 0
             k += 1
         }
-        self.*.stackBase = 0
-        self.*.stackSize = 0
+        view.exec()
     }
 
     fn ignores(self: *const Self, number: usize) -> bool {
@@ -254,93 +242,94 @@ pub const Signals = struct {
     pub fn ignoredNow(self: *const Self, number: usize) -> bool { return self.ignores(number) }
 
     // Whether the event `kind` sent now would not reach the program (its
-    // signal ignored or blocked).
-    pub fn refuses(self: *const Self, kind: u32) -> bool {
+    // signal ignored, or blocked by the thread of `view`).
+    pub fn refuses(self: *const Self, view: *const LinuxThread, kind: u32) -> bool {
         const number = numberOf(kind, 0)
-        return self.ignores(number) || self.*.blocked & Signal.bit(number) != 0
+        return self.ignores(number) || view.*.blocked & Signal.bit(number) != 0
     }
 
     // Whether delivering `number` stops the process (the default of
     // job control's signals).
     pub fn stopsNow(self: *const Self, number: usize) -> bool { return self.*.actions[number].handler == Action.DEFAULT && Signal.stopsByDefault(number) }
 
-    // The signal a fault raised that is still pending; 0 when none is.
-    pub fn faulted(self: *const Self) -> usize {
-        if self.*.forced == 0 || self.*.pending & Signal.bit(self.*.forced) == 0 { return 0 }
+    // The signal a fault raised that is still pending for the thread of
+    // `view`; 0 when none is.
+    pub fn faulted(self: *const Self, view: *const LinuxThread) -> usize {
+        if self.*.forced == 0 || view.*.pending & Signal.bit(self.*.forced) == 0 { return 0 }
         return self.*.forced
     }
 
-    // `number` sent by `sender` (0: the kernel): pending, unless it is
-    // ignored and not blocked (then it is lost, as on Linux).
-    pub fn post(self: *Self, number: usize, sender: usize) -> void {
+    // `number` sent by `sender` (0: the kernel) to the thread of `view`:
+    // pending, unless it is ignored and not blocked (then it is lost, as
+    // on Linux).
+    pub fn post(self: *Self, view: *LinuxThread, number: usize, sender: usize) -> void {
         if !Signal.valid(number) { return }
         // A continuation drops the stops that wait, a stop the
         // continuation.
-        if number == Signal.CONT { self.*.pending &= ~Signal.stops() }
-        if Signal.stopsByDefault(number) { self.*.pending &= ~Signal.bit(Signal.CONT) }
-        if self.ignores(number) && self.*.blocked & Signal.bit(number) == 0 { return }
-        self.*.pending |= Signal.bit(number)
+        if number == Signal.CONT { view.*.pending &= ~Signal.stops() }
+        if Signal.stopsByDefault(number) { view.*.pending &= ~Signal.bit(Signal.CONT) }
+        if self.ignores(number) && view.*.blocked & Signal.bit(number) == 0 { return }
+        view.*.pending |= Signal.bit(number)
         self.*.senders[number] = @intCast(u32, sender)
     }
 
-    // A fault's signal: it cannot be ignored or blocked (the default
-    // action then: the process ends).
-    pub fn force(self: *Self, number: usize, address: usize) -> void {
+    // A fault's signal, for the thread of `view` that faulted: it cannot
+    // be ignored or blocked (the default action then: the process ends).
+    pub fn force(self: *Self, view: *LinuxThread, number: usize, address: usize) -> void {
         const a = &self.*.actions[number]
-        if a.*.handler == Action.IGNORE || self.*.blocked & Signal.bit(number) != 0 {
+        if a.*.handler == Action.IGNORE || view.*.blocked & Signal.bit(number) != 0 {
             a.*.handler = Action.DEFAULT
-            self.*.blocked &= ~Signal.bit(number)
+            view.*.blocked &= ~Signal.bit(number)
         }
-        self.*.pending |= Signal.bit(number)
+        view.*.pending |= Signal.bit(number)
         self.*.senders[number] = 0
         self.*.faultAddress = address
         self.*.forced = number
     }
 
-    // The signals that can be delivered now.
-    pub fn deliverable(self: *const Self) -> usize { return self.*.pending & ~(self.*.blocked & ~Signal.unblockable()) }
+    // The signals that can be delivered now to the thread of `view`.
+    pub fn deliverable(self: *const Self, view: *const LinuxThread) -> usize { return view.*.pending & ~(view.*.blocked & ~Signal.unblockable()) }
 
-    // The lowest deliverable signal, taken out of what is pending; 0 when
-    // none is.
-    pub fn take(self: *Self) -> usize {
-        const ready = self.deliverable()
+    // The lowest signal the thread of `view` can take, taken out of what
+    // is pending for it; 0 when none is.
+    pub fn take(self: *Self, view: *LinuxThread) -> usize {
+        const ready = self.deliverable(view)
         if ready == 0 { return 0 }
         var number: usize = 1
         while ready & Signal.bit(number) == 0 { number += 1 }
-        self.*.pending &= ~Signal.bit(number)
+        view.*.pending &= ~Signal.bit(number)
         if number == self.*.forced { self.*.forced = 0 }
         return number
     }
 
-    // The lowest pending signal of `set`, taken out; 0 when none is
-    // (rt_sigtimedwait).
-    pub fn takeOf(self: *Self, set: usize) -> usize {
-        const ready = self.*.pending & set
+    // The lowest signal of `set` pending for the thread of `view`, taken
+    // out; 0 when none is (rt_sigtimedwait).
+    pub fn takeOf(self: *Self, view: *LinuxThread, set: usize) -> usize {
+        const ready = view.*.pending & set
         if ready == 0 { return 0 }
         var number: usize = 1
         while ready & Signal.bit(number) == 0 { number += 1 }
-        self.*.pending &= ~Signal.bit(number)
+        view.*.pending &= ~Signal.bit(number)
         return number
     }
 
-    pub fn setMask(self: *Self, mask: usize) -> void { self.*.blocked = mask & ~Signal.unblockable() }
+    // The mask of the thread of `view`.
+    pub fn setMask(self: *Self, view: *LinuxThread, mask: usize) -> void { view.*.blocked = mask & ~Signal.unblockable() }
 
     // rt_sigaction's new action for `number`; an ignored one drops what
-    // is pending of it.
-    pub fn setAction(self: *Self, number: usize, action: Action) -> void {
+    // is pending of it (for the thread of `view`, the process's one).
+    pub fn setAction(self: *Self, view: *LinuxThread, number: usize, action: Action) -> void {
         self.*.actions[number] = action
-        if self.ignores(number) { self.*.pending &= ~Signal.bit(number) }
+        if self.ignores(number) { view.*.pending &= ~Signal.bit(number) }
     }
 
-    // rt_sigsuspend: `mask` until a handler runs.
-    pub fn suspend(self: *Self, mask: usize) -> void {
-        if self.*.suspended { return }
-        self.*.kept = self.*.blocked
-        self.setMask(mask)
-        self.*.suspended = true
+    // rt_sigsuspend by the thread of `view`: `mask` until a handler runs.
+    pub fn suspend(self: *Self, view: *LinuxThread, mask: usize) -> void {
+        if view.*.suspended { return }
+        view.*.kept = view.*.blocked
+        self.setMask(view, mask)
+        view.*.suspended = true
     }
-
-    pub fn onStack(self: *const Self, sp: usize) -> bool { return self.*.stackSize != 0 && sp > self.*.stackBase && sp <= self.*.stackBase + self.*.stackSize }
 
     // Whether `number` has a handler that can run (one with a restorer to
     // return by).
@@ -362,14 +351,14 @@ pub const Signals = struct {
     }
 
     // Where the frame for a handler of `number` goes (its SSE registers
-    // above it: `extent` bytes from there): below the
-    // red zone, or at the top of the alternate stack (SA_ONSTACK, when
+    // above it: `extent` bytes from there): below the red zone, or at the
+    // top of the alternate stack of the thread of `view` (SA_ONSTACK, when
     // not on it yet); 0 when the handler has no restorer.
-    pub fn place(self: *const Self, frame: *const Frame, number: usize) -> usize {
+    pub fn place(self: *const Self, view: *const LinuxThread, frame: *const Frame, number: usize) -> usize {
         const action = self.*.actions[number]
         if action.flags & Action.RESTORER == 0 { return 0 }
         var sp = frame.*.rsp - RED_ZONE
-        if action.flags & Action.ONSTACK != 0 && self.*.stackSize != 0 && !self.onStack(frame.*.rsp) { sp = self.*.stackBase + self.*.stackSize }
+        if action.flags & Action.ONSTACK != 0 && view.*.stackSize != 0 && !view.onStack(frame.*.rsp) { sp = view.*.stackBase + view.*.stackSize }
         const sse = (sp - Sse.SIZE) & ALIGN_64
         return ((sse - FRAME_SIZE) & ALIGN_16) - 8
     }
@@ -379,60 +368,59 @@ pub const Signals = struct {
 
     fn sseOf(base: usize) -> usize { return (base + 8 + FRAME_SIZE + 63) & ALIGN_64 }
 
-    // The handler of `number` runs on return (`frame`: the process's
-    // registers), its frame at `base` (place's, writable).
-    pub fn enter(self: *Self, frame: *Frame, number: usize, base: usize) -> void {
+    // The handler of `number` runs on return (`frame`: the registers of
+    // the thread of `view`), its frame at `base` (place's, writable).
+    pub fn enter(self: *Self, view: *LinuxThread, frame: *Frame, number: usize, base: usize) -> void {
         const action = self.*.actions[number]
         const sse = sseOf(base)
-        const f = Bytes.pointer(base)
-        Bytes.fill(f, FRAME_SIZE, 0)
-        Bytes.write64(f, 0, action.restorer)
+        User.fill(base, FRAME_SIZE, 0)
+        User.write64(base, action.restorer)
         // uc_stack.
-        Bytes.write64(f, UCONTEXT + 16, self.*.stackBase)
-        Bytes.write32(f, UCONTEXT + 24, if self.*.stackSize == 0 { DISABLE } else if self.onStack(base) { ON_STACK } else { 0 })
-        Bytes.write64(f, UCONTEXT + 32, self.*.stackSize)
+        User.write64(base + UCONTEXT + 16, view.*.stackBase)
+        User.write32(base + UCONTEXT + 24, if view.*.stackSize == 0 { DISABLE } else if view.onStack(base) { ON_STACK } else { 0 })
+        User.write64(base + UCONTEXT + 32, view.*.stackSize)
         // The sigcontext: r8 to r15, rdi, rsi, rbp, rbx, rdx, rax, rcx,
         // rsp, rip, eflags, cs gs fs ss, err, trapno, oldmask, cr2, the
         // SSE registers' address.
         const c = SIGCONTEXT
-        Bytes.write64(f, c + 0, frame.*.r8)
-        Bytes.write64(f, c + 8, frame.*.r9)
-        Bytes.write64(f, c + 16, frame.*.r10)
-        Bytes.write64(f, c + 24, frame.*.r11)
-        Bytes.write64(f, c + 32, frame.*.r12)
-        Bytes.write64(f, c + 40, frame.*.r13)
-        Bytes.write64(f, c + 48, frame.*.r14)
-        Bytes.write64(f, c + 56, frame.*.r15)
-        Bytes.write64(f, c + 64, frame.*.rdi)
-        Bytes.write64(f, c + 72, frame.*.rsi)
-        Bytes.write64(f, c + 80, frame.*.rbp)
-        Bytes.write64(f, c + 88, frame.*.rbx)
-        Bytes.write64(f, c + 96, frame.*.rdx)
-        Bytes.write64(f, c + 104, frame.*.rax)
-        Bytes.write64(f, c + 112, frame.*.rcx)
-        Bytes.write64(f, c + 120, frame.*.rsp)
-        Bytes.write64(f, c + 128, frame.*.rip)
-        Bytes.write64(f, c + 136, frame.*.rflags)
-        Bytes.write16(f, c + 144, frame.*.cs)
-        Bytes.write16(f, c + 150, frame.*.ss)
-        Bytes.write64(f, c + 152, frame.*.code)
-        Bytes.write64(f, c + 160, frame.*.vector)
-        const mask = if self.*.suspended { self.*.kept } else { self.*.blocked }
-        Bytes.write64(f, c + 168, mask)
-        Bytes.write64(f, c + 176, self.*.faultAddress)
-        Bytes.write64(f, c + 184, sse)
-        Bytes.write64(f, MASK, mask)
+        User.write64(base + c + 0, frame.*.r8)
+        User.write64(base + c + 8, frame.*.r9)
+        User.write64(base + c + 16, frame.*.r10)
+        User.write64(base + c + 24, frame.*.r11)
+        User.write64(base + c + 32, frame.*.r12)
+        User.write64(base + c + 40, frame.*.r13)
+        User.write64(base + c + 48, frame.*.r14)
+        User.write64(base + c + 56, frame.*.r15)
+        User.write64(base + c + 64, frame.*.rdi)
+        User.write64(base + c + 72, frame.*.rsi)
+        User.write64(base + c + 80, frame.*.rbp)
+        User.write64(base + c + 88, frame.*.rbx)
+        User.write64(base + c + 96, frame.*.rdx)
+        User.write64(base + c + 104, frame.*.rax)
+        User.write64(base + c + 112, frame.*.rcx)
+        User.write64(base + c + 120, frame.*.rsp)
+        User.write64(base + c + 128, frame.*.rip)
+        User.write64(base + c + 136, frame.*.rflags)
+        User.write16(base + c + 144, frame.*.cs)
+        User.write16(base + c + 150, frame.*.ss)
+        User.write64(base + c + 152, frame.*.code)
+        User.write64(base + c + 160, frame.*.vector)
+        const mask = if view.*.suspended { view.*.kept } else { view.*.blocked }
+        User.write64(base + c + 168, mask)
+        User.write64(base + c + 176, self.*.faultAddress)
+        User.write64(base + c + 184, sse)
+        User.write64(base + MASK, mask)
         // The siginfo: signo, errno, code, then the sender's pid (or the
         // fault's address).
-        Bytes.write32(f, INFO, number)
+        User.write32(base + INFO, number)
         const sender = @intCast(usize, self.*.senders[number])
         var code: usize = if sender == 0 { FROM_KERNEL } else { FROM_USER }
         // (The frame is the fault's own: its signal is delivered on the
         // way back from it.)
         if sender == 0 && number == Signal.SEGV && frame.*.vector == Exception.PAGE_FAULT { code = if frame.*.code & Exception.PRESENT == 0 { NOT_MAPPED } else { NO_ACCESS } }
-        Bytes.write32(f, INFO + 8, code)
-        if sender != 0 { Bytes.write32(f, INFO + 16, sender) } else { Bytes.write64(f, INFO + 16, self.*.faultAddress) }
-        Bytes.copy(Bytes.pointer(sse), frame.sse(), Sse.SIZE)
+        User.write32(base + INFO + 8, code)
+        if sender != 0 { User.write32(base + INFO + 16, sender) } else { User.write64(base + INFO + 16, self.*.faultAddress) }
+        User.store(sse, frame.sse(), Sse.SIZE)
         // The handler: (number, siginfo, ucontext), returning to the
         // restorer; the default SSE state, DF and TF clear.
         frame.*.rsp = base
@@ -443,10 +431,10 @@ pub const Signals = struct {
         frame.*.rax = 0
         frame.*.rflags = frame.*.rflags & ~TRAP_DIRECTION
         Sse.reset(frame.sse())
-        self.*.suspended = false
-        var during = self.*.blocked | action.mask
+        view.*.suspended = false
+        var during = view.*.blocked | action.mask
         if action.flags & Action.NODEFER == 0 { during |= Signal.bit(number) }
-        self.setMask(during)
+        self.setMask(view, during)
         if action.flags & Action.RESETHAND != 0 { self.*.actions[number].handler = Action.DEFAULT }
     }
 
@@ -455,40 +443,42 @@ pub const Signals = struct {
     pub fn frameOf(frame: *const Frame) -> usize { return frame.*.rsp - UCONTEXT + 8 }
 
     // The address of the SSE registers the frame at `uc` keeps.
-    pub fn savedSse(uc: usize) -> usize { return Bytes.read64(Bytes.pointer(uc), SIGCONTEXT - UCONTEXT + 184) }
+    pub fn savedSse(uc: usize) -> usize { return User.read64(uc + SIGCONTEXT - UCONTEXT + 184) }
 
-    // rt_sigreturn: the registers, the SSE registers (when `sseReadable`)
-    // and the mask the frame at `uc` (frameOf's, readable) holds.
-    pub fn leave(self: *Self, frame: *Frame, uc: usize, sseReadable: bool) -> void {
-        const f = Bytes.pointer(uc - UCONTEXT)
+    // rt_sigreturn by the thread of `view`: the registers, the SSE
+    // registers (at `sse`, savedSse's, read once by the caller; when
+    // `sseReadable`) and the mask the frame at `uc` (frameOf's, readable)
+    // holds.
+    pub fn leave(self: *Self, view: *LinuxThread, frame: *Frame, uc: usize, sse: usize, sseReadable: bool) -> void {
+        const f = uc - UCONTEXT
         const c = SIGCONTEXT
-        frame.*.r8 = Bytes.read64(f, c + 0)
-        frame.*.r9 = Bytes.read64(f, c + 8)
-        frame.*.r10 = Bytes.read64(f, c + 16)
-        frame.*.r11 = Bytes.read64(f, c + 24)
-        frame.*.r12 = Bytes.read64(f, c + 32)
-        frame.*.r13 = Bytes.read64(f, c + 40)
-        frame.*.r14 = Bytes.read64(f, c + 48)
-        frame.*.r15 = Bytes.read64(f, c + 56)
-        frame.*.rdi = Bytes.read64(f, c + 64)
-        frame.*.rsi = Bytes.read64(f, c + 72)
-        frame.*.rbp = Bytes.read64(f, c + 80)
-        frame.*.rbx = Bytes.read64(f, c + 88)
-        frame.*.rdx = Bytes.read64(f, c + 96)
-        frame.*.rax = Bytes.read64(f, c + 104)
-        frame.*.rcx = Bytes.read64(f, c + 112)
-        frame.*.rsp = Bytes.read64(f, c + 120)
-        frame.*.rip = Bytes.read64(f, c + 128)
-        frame.*.rflags = (Bytes.read64(f, c + 136) & USER_FLAGS) | IF_FLAG
+        frame.*.r8 = User.read64(f + c + 0)
+        frame.*.r9 = User.read64(f + c + 8)
+        frame.*.r10 = User.read64(f + c + 16)
+        frame.*.r11 = User.read64(f + c + 24)
+        frame.*.r12 = User.read64(f + c + 32)
+        frame.*.r13 = User.read64(f + c + 40)
+        frame.*.r14 = User.read64(f + c + 48)
+        frame.*.r15 = User.read64(f + c + 56)
+        frame.*.rdi = User.read64(f + c + 64)
+        frame.*.rsi = User.read64(f + c + 72)
+        frame.*.rbp = User.read64(f + c + 80)
+        frame.*.rbx = User.read64(f + c + 88)
+        frame.*.rdx = User.read64(f + c + 96)
+        frame.*.rax = User.read64(f + c + 104)
+        frame.*.rcx = User.read64(f + c + 112)
+        frame.*.rsp = User.read64(f + c + 120)
+        frame.*.rip = User.read64(f + c + 128)
+        frame.*.rflags = (User.read64(f + c + 136) & USER_FLAGS) | IF_FLAG
         frame.*.cs = layout.Selector.USER_CODE
         frame.*.ss = layout.Selector.USER_DATA
         if sseReadable {
-            Bytes.copy(frame.sse(), Bytes.pointer(Bytes.read64(f, c + 184)), Sse.SIZE)
+            User.fetch(frame.sse(), sse, Sse.SIZE)
             // A MXCSR with reserved bits set would fault in FXRSTOR.
             Bytes.write32(frame.sse(), 24, Bytes.read32(frame.sse(), 24) & 0xFFFF)
         } else {
             Sse.reset(frame.sse())
         }
-        self.setMask(Bytes.read64(f, MASK))
+        self.setMask(view, User.read64(f + MASK))
     }
 }

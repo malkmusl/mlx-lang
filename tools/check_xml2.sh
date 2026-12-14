@@ -33,6 +33,10 @@
 #
 #   tools/check_xml2.sh
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -169,7 +173,7 @@ else
     # declarations the whole unit uses resolved before it instantiates
     # templates).
     for source in xml/parser/XMLDocumentParserLibxml2.cpp xml/XMLErrors.cpp; do
-        bundle=$(grep -l "\"$source\"" "$unified"/*.cpp | head -1)
+        bundle=$(grep -l "\"$source\"" "$unified"/*.cpp | to_end head -1)
         [ -n "$bundle" ] || fail "no unified source has $source"
         unit="wpe-webcore/$(basename "$bundle")"
         log=mlx-out/build/logs/$(echo "$unit" | tr / _).log

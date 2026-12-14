@@ -1,0 +1,341 @@
+// The array lengths in a written type or in an expression that keep it
+// from resolving.
+//
+// `[N]T` takes for N a value known at compile time (spec types.xml,
+// Arrays): a number, a constant of the module, of an aggregate or of the
+// function (a `const` whose initializer is known at compile time), an
+// expression over those. Resolving a type and typing an expression stay
+// quiet about a length they cannot work out (they answer "no type", and
+// callers probe types that need not be any), so a declaration or a
+// statement that fails asks here which of its lengths are at fault and
+// each is said at its place: MLX-E5001 for a length that is not known at
+// compile time, with what each name in it is (a `var`, a parameter, a
+// constant whose initializer runs), MLX-E4001 for one that is known and
+// negative and for an array literal that has another number of elements
+// than its type says. A type with such a length is never given a size by
+// guessing: not that of the initializer, and not none (a binding of no
+// size is one word, and what is written into it goes over the frame;
+// tests/529_array_length_local_constant_runtime.mlx).
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const comptime_module = @import("../comptime.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const comptime_faults = @import("./comptime_faults.mlx")
+const unknown_names = @import("./unknown_names.mlx")
+const mismatch = @import("./mismatch.mlx")
+const literal_fit = @import("./literal_fit.mlx")
+const type_names = @import("./type_names.mlx")
+
+const Buffer = lexer.Buffer
+const NodeStore = ast_store.Store
+const TypeStore = types_module.Store
+const SymbolStore = symbols_module.Store
+const Scope = symbols_module.Scope
+
+// The messages, the lowering's too (driver/pipeline.mlx says them for a
+// length met in a generic function's body, which sema does not read).
+pub const UNKNOWN: []const u8 = "the length of an array must be a compile-time-known integer"
+pub const NEGATIVE: []const u8 = "the length of an array cannot be negative"
+pub const LITERAL: []const u8 = "an array literal has as many elements as its type says"
+pub const TOO_LARGE: []const u8 = "an array this long does not fit in memory (its size is 2^60 bytes or more)"
+pub const NOT_INTEGER: []const u8 = "the length of an array is an integer, and this is "
+pub const SENTINEL: []const u8 = "an array type has no sentinel (`[N:S]T` is no type; a many-item pointer has one, `[*:S]T`)"
+pub const ALIGNMENT_UNKNOWN: []const u8 = "the alignment of a pointer must be a compile-time-known integer"
+pub const ALIGNMENT_POWER: []const u8 = "the alignment of a pointer is a power of two"
+pub const SENTINEL_UNKNOWN: []const u8 = "the sentinel of a pointer must be known at compile time"
+
+// "the length of an array is an integer, and this is `bool`": the words
+// for a length known at compile time that is no integer (a bool, a type,
+// null, an enum's or an error's value, an optional), at `text` (the
+// lowering's too, driver/pipeline.mlx).
+pub fn describeNotInteger(types: *TypeStore, symbols: *SymbolStore, value: comptime_module.Value, text: [*]u8, length: *usize) -> void {
+    literal_fit.put(text, length, NOT_INTEGER)
+    if value.kind == comptime_module.Kind.boolean {
+        literal_fit.put(text, length, "a `bool`")
+    } else if value.kind == comptime_module.Kind.type_value {
+        literal_fit.put(text, length, "a type")
+    } else if value.kind == comptime_module.Kind.null_value {
+        literal_fit.put(text, length, "`null`")
+    } else {
+        literal_fit.put(text, length, "a value of `")
+        type_names.write(types, symbols, value.typeId, text, length, 150)
+        literal_fit.put(text, length, "`")
+        if value.typeId != 0 && value.typeId < types.*.types.*.length && types_module.get(types, value.typeId).*.kind == types_module.Kind.enum_type { literal_fit.put(text, length, " (`@intFromEnum` gives its number)") }
+    }
+}
+
+// Whether a pointer type's alignment (`*align(A) T`) is an integer known
+// at compile time and a power of two, and a many-item pointer's sentinel
+// (`[*:S]T`) is known at compile time (both are parsed into its rhs).
+pub fn qualifiersKnown(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> bool {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.rhs == ast.NONE || node.rhs >= nodes.*.length { return true }
+    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+    if node.tag == ast.Tag.many_pointer_type { return comptime_module.isValid(known) }
+    const alignment = comptime_module.lengthOf(types, known)
+    return alignment.0 && isPowerOfTwo(alignment.1)
+}
+
+fn isPowerOfTwo(value: usize) -> bool { return value != 0 && value & (value - 1) == 0 }
+
+// 1 when a pointer type's alignment or sentinel is none it takes (and
+// says so).
+fn qualifierFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    if qualifiersKnown(source, tokens, nodes, types, symbols, scope, node_index) { return 0 }
+    const node = ast_store.Store.get(nodes, node_index)
+    const start = comptime_faults.firstByte(tokens, nodes, node.rhs, 0)
+    const end = comptime_faults.lastByte(tokens, nodes, node.rhs, 0)
+    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+    if comptime_faults.report(source, path, tokens, nodes, types, symbols, node.rhs, known) { return 1 }
+    if node.tag == ast.Tag.pointer_type && known.kind == comptime_module.Kind.integer {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.alignment_violation, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, ALIGNMENT_POWER), path, source)
+        return 1
+    }
+    if unknown_names.report(source, path, tokens, nodes, types, scope, node.rhs) != 0 { return 1 }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_runtime_dependency, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, if node.tag == ast.Tag.pointer_type { ALIGNMENT_UNKNOWN } else { SENTINEL_UNKNOWN }), path, source)
+    names(source, path, tokens, nodes, types, symbols, scope, node.rhs, 0)
+    return 1
+}
+
+// How many faulty array lengths there are under the type or expression at
+// `node_index`, each one said at its place (0: it fails for another
+// reason, which is the caller's to say).
+pub fn report(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    return walk(source, path, tokens, nodes, types, symbols, scope, node_index, 0)
+}
+
+fn walk(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, depth: usize) -> usize {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 64 { return 0 }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.pointer_type || node.tag == ast.Tag.many_pointer_type {
+        return qualifierFault(source, path, tokens, nodes, types, symbols, scope, node_index) + walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+    }
+    if node.tag == ast.Tag.slice_type || node.tag == ast.Tag.optional_type || node.tag == ast.Tag.nocopy_type || node.tag == ast.Tag.unary_expression || node.tag == ast.Tag.unsafe_expression || node.tag == ast.Tag.field_expression {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+    }
+    if node.tag == ast.Tag.array_type && node.extra != ast.NONE && node.extra < nodes.*.length {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, comptime_faults.firstByte(tokens, nodes, node.extra, 0), comptime_faults.lastByte(tokens, nodes, node.extra, 0), SENTINEL), path, source)
+        return 1 + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.array_type {
+        // (`[_]T` has no length written.)
+        var found: usize = 0
+        if node.lhs != ast.NONE { found = lengthFault(source, path, tokens, nodes, types, symbols, scope, node.lhs) }
+        if found == 0 && node.lhs != ast.NONE { found = sizeFault(source, path, tokens, nodes, types, symbols, scope, node_index) }
+        return found + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.error_union_type || node.tag == ast.Tag.binary_expression || node.tag == ast.Tag.index_expression {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+    }
+    if node.tag == ast.Tag.if_statement {
+        return walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1) + walk(source, path, tokens, nodes, types, symbols, scope, node.extra, depth + 1)
+    }
+    // The chains: a tuple's and a function type's parts (and that one's
+    // result), a call's callee and arguments (a generic type's among
+    // them: `Box([N]u8)`), a builtin's arguments (`@sizeOf([N]u8)`), an
+    // array literal's elements (and its own length and element type).
+    var first = node.lhs
+    var count = node.rhs
+    var found: usize = 0
+    if node.tag == ast.Tag.call_expression {
+        found = walk(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+        first = node.rhs
+        count = node.extra
+    } else if node.tag == ast.Tag.function_type {
+        found = walk(source, path, tokens, nodes, types, symbols, scope, node.extra, depth + 1)
+    } else if node.tag == ast.Tag.array_literal {
+        found = literalFault(source, path, tokens, nodes, types, symbols, scope, node_index) + walk(source, path, tokens, nodes, types, symbols, scope, node.endToken, depth + 1)
+    } else if node.tag != ast.Tag.tuple_type && node.tag != ast.Tag.tuple_literal && node.tag != ast.Tag.builtin_call {
+        return 0
+    }
+    var seen: usize = 0
+    while first != ast.NONE && first < nodes.*.length && seen < count {
+        found += walk(source, path, tokens, nodes, types, symbols, scope, first, depth + 1)
+        first = ast_store.Store.get(nodes, first).next
+        seen += 1
+    }
+    return found
+}
+
+// 1 when the length at `node_index` is none an array takes (and says so),
+// 0 when it is an integer known at compile time and not negative.
+fn lengthFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.integer_literal { return 0 }
+    // (`[_]T`: no length written, the initializer's is taken.)
+    if node.tag == ast.Tag.identifier {
+        const token = lexer.tokenAt(tokens, node.mainToken)
+        if token.length == 1 && source[token.start] == 95 { return 0 }
+    }
+    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node_index, 1000000)
+    if comptime_module.lengthOf(types, known).0 { return 0 }
+    const start = comptime_faults.firstByte(tokens, nodes, node_index, 0)
+    const end = comptime_faults.lastByte(tokens, nodes, node_index, 0)
+    // A value that is wrong (an overflow, a division by zero) is said as
+    // such, not as one that is not known.
+    if comptime_faults.report(source, path, tokens, nodes, types, symbols, node_index, known) { return 1 }
+    if comptime_faults.reportWide(source, path, tokens, nodes, types, symbols, node_index, known) { return 1 }
+    if comptime_module.isInteger(types, known) {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, NEGATIVE), path, source)
+        return 1
+    }
+    if comptime_module.isValid(known) {
+        var bytes: [256]u8 = undefined
+        var text: [*]u8 = undefined
+        unsafe { text = @ptrCast([*]u8, &bytes) }
+        var length: usize = 0
+        describeNotInteger(types, symbols, known, text, &length)
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, bytes[0..length]), path, source)
+        return 1
+    }
+    if known.reason == comptime_module.Reason.quota_exceeded {
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_branch_quota_exceeded, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, "comptime evaluation of this array length exceeded the branch quota"), path, source)
+        return 1
+    }
+    // A name nothing declares is said as one (MLX-E3001, with the closest
+    // name in scope), not as a value that is not known.
+    if unknown_names.report(source, path, tokens, nodes, types, scope, node_index) != 0 { return 1 }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_runtime_dependency, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, UNKNOWN), path, source)
+    names(source, path, tokens, nodes, types, symbols, scope, node_index, 0)
+    return 1
+}
+
+// 1 when the array type at `node_index` has a known length and element
+// type and is too large to have a size (and says so).
+fn sizeFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    const length = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000))
+    if !length.0 { return 0 }
+    const element = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.rhs, 1000000)
+    if element.kind != comptime_module.Kind.type_value || element.typeId == 0 || types_module.arrayFits(types, element.typeId, length.1) { return 0 }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, comptime_faults.firstByte(tokens, nodes, node.lhs, 0), comptime_faults.lastByte(tokens, nodes, node.lhs, 0), TOO_LARGE), path, source)
+    return 1
+}
+
+// An array literal's own length (`[N]T{ ... }`; `[_]T{ ... }` writes
+// none): 1 when it is none an array takes, or the literal has another
+// number of elements ("`[3]u8` takes 3 elements, 2 given", as
+// sema/mismatch.mlx says it of a literal given to a declared array).
+fn literalFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.extra == ast.NONE || node.extra >= nodes.*.length { return 0 }
+    if lengthFault(source, path, tokens, nodes, types, symbols, scope, node.extra) != 0 { return 1 }
+    const known = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.extra, 1000000))
+    if known.0 && known.1 == node.rhs { return 0 }
+    const element = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.endToken, 1000000)
+    if known.0 && element.kind == comptime_module.Kind.type_value && element.typeId != 0 && types_module.arrayFits(types, element.typeId, known.1) {
+        return if mismatch.counted(source, path, tokens, nodes, types, symbols, node_index, types_module.array(types, element.typeId, known.1), node.rhs) { 1 } else { 0 }
+    }
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, comptime_faults.firstByte(tokens, nodes, node.extra, 0), comptime_faults.lastByte(tokens, nodes, node.extra, 0), LITERAL), path, source)
+    return 1
+}
+
+// The help lines for the names in an expression that has to be known at
+// compile time and is not (a builtin's argument).
+pub fn helpNames(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> void {
+    names(source, path, tokens, nodes, types, symbols, scope, node_index, 0)
+}
+
+// A help line for every name in the length that has no value at compile
+// time, saying what the name is. (A name nothing declares is said by
+// sema/unknown_names.mlx.)
+fn names(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, depth: usize) -> void {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 64 { return }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.identifier {
+        const token = lexer.tokenAt(tokens, node.mainToken)
+        if token.length == 0 || token.start + token.length > source.length { return }
+        const found = symbols_module.lookup(scope, namePointer(source, token.start), token.length)
+        if !found.0 { return }
+        const symbol = symbols_module.symbolAt(symbols, found.1)
+        if symbol.*.flags & symbols_module.FLAG_FUNCTION != 0 { return }
+        if symbol.*.comptimeTag != 0 || symbol.*.valueTypeId != 0 { return }
+        if symbol.*.flags & symbols_module.FLAG_PARAMETER != 0 {
+            say(source, path, token.start, token.length, " is a parameter or a capture: its value is not known at compile time")
+        } else if symbol.*.flags & symbols_module.FLAG_CONSTANT == 0 {
+            say(source, path, token.start, token.length, " is a `var`: its value is not known at compile time")
+        } else if symbol.*.typeId != 0 && isFloatType(types, symbol.*.typeId) {
+            say(source, path, token.start, token.length, " is a float: the length of an array is an integer")
+        } else if isWideConstant(source, tokens, nodes, types, symbols, scope, symbol) {
+            say(source, path, token.start, token.length, " is wider than the compiler works out at compile time (-9223372036854775808 to 18446744073709551615)")
+        } else {
+            say(source, path, token.start, token.length, " is a constant whose initializer is not known at compile time")
+        }
+        return
+    }
+    if node.tag == ast.Tag.binary_expression {
+        names(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+        names(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+        return
+    }
+    if node.tag == ast.Tag.unary_expression || node.tag == ast.Tag.unsafe_expression {
+        names(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+        return
+    }
+    // (A builtin's arguments: `@intCast(usize, C & 15)`.)
+    if node.tag == ast.Tag.builtin_call {
+        var at = node.lhs
+        var seen: usize = 0
+        while at != ast.NONE && at < nodes.*.length && seen < node.rhs {
+            names(source, path, tokens, nodes, types, symbols, scope, at, depth + 1)
+            at = ast_store.Store.get(nodes, at).next
+            seen += 1
+        }
+        return
+    }
+    if node.tag == ast.Tag.if_statement {
+        names(source, path, tokens, nodes, types, symbols, scope, node.lhs, depth + 1)
+        names(source, path, tokens, nodes, types, symbols, scope, node.rhs, depth + 1)
+        names(source, path, tokens, nodes, types, symbols, scope, node.extra, depth + 1)
+    }
+}
+
+// Whether a constant has no value at compile time because its value is
+// of an integer type wider than 64 bits and outside what the compiler
+// holds (its initializer evaluates to Reason.wide).
+fn isWideConstant(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, symbol: *symbols_module.Symbol) -> bool {
+    if symbol.*.typeId == 0 || types_module.get(types, symbol.*.typeId).*.kind != types_module.Kind.integer || types_module.get(types, symbol.*.typeId).*.bits <= 64 { return false }
+    if symbol.*.declaration == ast.NONE || symbol.*.declaration >= nodes.*.length { return false }
+    const declaration = ast_store.Store.get(nodes, symbol.*.declaration)
+    if declaration.tag != ast.Tag.constant_declaration || declaration.rhs == ast.NONE { return false }
+    const known = comptime_module.coerce(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, declaration.rhs, 1000000), symbol.*.typeId)
+    return known.kind == comptime_module.Kind.invalid && known.reason == comptime_module.Reason.wide
+}
+
+fn isFloatType(types: *TypeStore, type_id: usize) -> bool {
+    const kind = types_module.get(types, type_id).*.kind
+    return kind == types_module.Kind.float || kind == types_module.Kind.comptime_float_type
+}
+
+fn namePointer(source: []const u8, start: usize) -> [*]const u8 {
+    unsafe {
+        const source_pointer = @ptrCast([*]const u8, source)
+        return @ptrFromInt([*]const u8, @intFromPtr(source_pointer) + start)
+    }
+}
+
+// "help: `<the name>`<what>" at the name.
+fn say(source: []const u8, path: []const u8, start: usize, name_length: usize, what: []const u8) -> void {
+    var text: [200]u8 = undefined
+    var text_length: usize = 0
+    text[text_length] = 96
+    text_length += 1
+    var at = start
+    while at < start + name_length && at < source.length && text_length < 100 {
+        text[text_length] = source[at]
+        text_length += 1
+        at += 1
+    }
+    text[text_length] = 96
+    text_length += 1
+    for byte in what {
+        if text_length < 200 {
+            text[text_length] = byte
+            text_length += 1
+        }
+    }
+    const rendered = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, start, start + name_length, text[0..text_length]), path, source)
+}

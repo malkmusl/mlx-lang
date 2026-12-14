@@ -11,8 +11,14 @@
 #
 # Needs mlx-out/bin/compiler/mlx4 and the WebKit checkout
 # (projects/webkit/upstream). Prints the table; DIR (a temporary directory
-# by default) keeps the translations and `survey.tsv`, a line per unit.
+# by default) keeps the translations, what mlx-cc said of each (NAME.mlx.log)
+# and mlx4 (NAME.mlx.compile.log, with --compile), and `survey.tsv`, a line
+# per unit.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 
 compile=0
@@ -69,8 +75,15 @@ survey_one() {
         externs=$(grep -c '^extern("c") fn ' "$file" || true)
         if [[ $compile == 1 ]]; then
             compiled=no
-            # (A module has no main: that one error is the success.)
-            if ! timeout 300 "$compiler" --quiet "$file" -o /dev/null 2>&1 | grep -v 'unresolved backend symbol' | grep -q 'error:'; then compiled=yes; fi
+            # (A module has no main: that one error is the success, and the
+            # compiler's status says nothing. What it says is kept beside the
+            # translation and asked of the file, not of a pipe: this runs in
+            # the bash that xargs starts, which has no pipefail and none of
+            # this script's functions. A compiler stopped by the time limit
+            # has not said whether it compiles.)
+            local ended=0
+            timeout 300 "$compiler" --quiet "$file" -o /dev/null > "$file.compile.log" 2>&1 || ended=$?
+            if [[ $ended -ne 124 ]] && ! awk '/error:/ && !/unresolved backend symbol/ { found = 1 } END { exit !found }' "$file.compile.log"; then compiled=yes; fi
         fi
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$path" "$lines" "$status" "$functions" "$held" "$marks" "$externs" "$compiled"
@@ -120,5 +133,5 @@ summarize 1
 failed=$(awk -F'\t' '$3 != "ok"' "$out/survey.tsv" | wc -l)
 if [[ $failed -gt 0 ]]; then
     echo "units the translator fails on:"
-    awk -F'\t' '$3 != "ok" { print "  " $1 }' "$out/survey.tsv" | head -40
+    awk -F'\t' '$3 != "ok" { print "  " $1 }' "$out/survey.tsv" | to_end head -40
 fi

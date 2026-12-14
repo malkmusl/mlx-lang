@@ -123,6 +123,10 @@
 #     (--keep: the screenshots and Voyager's log, kept in DIR)
 #     (--voyager: that program checked instead, not built)
 set -uo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -162,7 +166,7 @@ trap '[[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.l
 xkbcli compile-keymap --layout us > "$work/us.xkb"
 
 # The fonts: Liberation (the settings' families), Ahem.
-serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | head -1)
+serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | to_end head -1)
 [[ -n "$serif" ]] || fail "no Liberation fonts (LiberationSerif-Regular.ttf) in /usr/share/fonts"
 cat > "$work/fonts.conf" << EOF
 <?xml version="1.0"?>
@@ -439,8 +443,8 @@ grep -q "^voyager: tab 2 title second$" "$log" && grep -q "^voyager: tab 2 shown
 echo "ok   a target=_blank link opens a new tab, shown"
 grep -q "^voyager: tab 3 url file://.*/projects/voyager/tests/second.html?opened$" "$log" && grep -q "^voyager: tab 3 shown$" "$log" || { cat "$log" >&2; fail "window.open did not open a new tab, shown"; }
 echo "ok   window.open opens a new tab, shown"
-loaded=$(grep -n "^voyager: tab 4 title second$" "$log" | head -1 | cut -d: -f1)
-shown=$(grep -n "^voyager: tab 4 shown$" "$log" | head -1 | cut -d: -f1)
+loaded=$(grep -n "^voyager: tab 4 title second$" "$log" | to_end head -1 | cut -d: -f1)
+shown=$(grep -n "^voyager: tab 4 shown$" "$log" | to_end head -1 | cut -d: -f1)
 [[ -n "$loaded" && -n "$shown" && "$loaded" -lt "$shown" ]] || { cat "$log" >&2; fail "a middle click on the link did not open it in a tab behind that loads while another is shown"; }
 echo "ok   a middle click opens the link in a tab behind, which loads (background tabs keep running)"
 # (A new tab is shown before its page has a title: the empty ones left out.)
@@ -578,13 +582,13 @@ address_script() {
 run_scenario internal "$work/internal.script" "$work/voyager-internal"
 log=$work/voyager.log
 grep -q "^voyager: title About Voyager$" "$log" && grep -q "^voyager: url voyager://about$" "$log" || { cat "$log" >&2; fail "voyager://about was not shown as About Voyager"; }
-voyager_version=$(sed -n 's/^voyager: tab 1 text Version //p' "$log" | head -1)
+voyager_version=$(sed -n 's/^voyager: tab 1 text Version //p' "$log" | to_end head -1)
 [[ $voyager_version =~ ^0\.1\.[0-9]+$ ]] && grep -q "^voyager: tab 1 text WebKit 2.54.1$" "$log" || { cat "$log" >&2; fail "voyager://about does not show Voyager's version and engine"; }
 background=$(pixel_of "$work/about.ppm" $(( page_x0 + 5 )) $(( page_y0 + 5 )))
 [[ $background == f6f6f8 ]] || fail "voyager://about is not on the theme's light background (found #$background)"
 echo "ok   voyager://about: About Voyager, its version ($voyager_version) and engine, in the theme's light colours"
 grep -q "^voyager: url voyager://version$" "$log" && grep -q "^voyager: title Voyager Version$" "$log" || { cat "$log" >&2; fail "about:version did not load voyager://version"; }
-user_agent=$(sed -n 's/^voyager: user agent //p' "$log" | head -1)
+user_agent=$(sed -n 's/^voyager: user agent //p' "$log" | to_end head -1)
 grep -qxF "voyager: tab 1 text User agent	$user_agent" "$log" || { cat "$log" >&2; fail "voyager://version does not show the user agent ($user_agent)"; }
 grep -qx "voyager: tab 1 text Engine	WebKit 2.54.1" "$log" && grep -qxF "voyager: tab 1 text Voyager	$voyager_version" "$log" || { cat "$log" >&2; fail "voyager://version does not show Voyager's ($voyager_version) and the engine's versions"; }
 grep -qxF "voyager: tab 1 text Build	$voyager_version ($(git rev-parse HEAD))" "$log" || { cat "$log" >&2; fail "voyager://version does not show the build $voyager_version of HEAD's commit"; }
@@ -788,7 +792,7 @@ last=$(tail -1 <<< "$lines")
 frames=$(( $(field_of "$last" frames) - $(field_of "$first" frames) ))
 (( $(field_of "$last" paints) == $(field_of "$first" paints) )) || { cat "$log" >&2; fail "the animation painted on the main thread"; }
 rate=${MLX_REFRESH_RATE:-60}
-slowest=$(sed -n "$(( count - 7 )),\$p" <<< "$lines" | awk '{ print $NF }' | sort -n | head -1)
+slowest=$(sed -n "$(( count - 7 )),\$p" <<< "$lines" | awk '{ print $NF }' | sort -n | to_end head -1)
 awk -v fps="$slowest" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.9) }' || { cat "$log" >&2; fail "the compositor thread fell below the frame rate ($slowest frames a second, the display's $rate)"; }
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -1 | cut -d: -f3)
 (( ${raf:-0} >= rate * 9 / 10 )) || { cat "$log" >&2; fail "requestAnimationFrame did not run at the display's rate (${raf:-no} frames a second)"; }
@@ -809,7 +813,7 @@ else
     (( ${drawn:-0} >= rate / 2 )) || { cat "$log" >&2; fail "the WebGL page did not draw at half the display's rate at least (${drawn:-no} frames a second)"; }
     # (The compositor's frames a second in the last counts: each frame
     # drawn composed.)
-    composed=$(tail -3 <<< "$lines" | awk '{ print $NF }' | sort -n | head -1)
+    composed=$(tail -3 <<< "$lines" | awk '{ print $NF }' | sort -n | to_end head -1)
     awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate / 2) }' || { cat "$log" >&2; fail "the WebGL page's frames were not composed ($composed frames a second, $drawn drawn)"; }
     canvas=$(box_of "$work/webgl.ppm" 10a040)
     read -r cx cy cw ch <<< "$canvas"

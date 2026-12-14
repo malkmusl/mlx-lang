@@ -1,0 +1,545 @@
+// Traps: the boot blob's common trap path calls brix_trap with the frame
+// it made. System calls go to the system; a call that waits, or a
+// process that ends, lets the next process run (its registers into the
+// frame). Interrupts: the timer, in user mode, ends the time slice; the
+// serial line's bytes go to the terminal (Ctrl-C: SIGINT to the
+// foreground group). Page faults in a process's regions get their page;
+// its other faults raise their signal (SIGSEGV, SIGILL, ...); the
+// kernel's halt the processor. On the way back to user mode the
+// process's signals are delivered: its handler, or the default action
+// (a process ended: the next one runs; the shell is started again).
+// Every entry takes the kernel lock (smp.mlx): the kernel runs on one
+// processor at a time; but for the end of a time slice on another
+// processor than the first while no process waits for one (the process
+// goes on, nothing of the kernel is touched: 63 busy processors do not
+// queue for the kernel a hundred times a second each to be told so).
+// brix_ap is another processor's entry: it runs the kernel from then
+// on, its time slices by its local APIC's timer.
+const counters = @import("./counters.mlx")
+const cpu = @import("./cpu.mlx")
+const smp = @import("./smp.mlx")
+const memory = @import("./memory.mlx")
+const Bytes = @import("./bytes.mlx").Bytes
+const layout = @import("../layout.mlx")
+const console = @import("./console.mlx")
+const scheduler = @import("./scheduler.mlx")
+const system = @import("./linux/system.mlx")
+const native = @import("./native/calls.mlx")
+const call = @import("./call.mlx")
+const status_module = @import("./status.mlx")
+const shell = @import("./shell.mlx")
+const wait = @import("./wait.mlx")
+const frame_module = @import("./frame.mlx")
+const Frame = frame_module.Frame
+const Exception = frame_module.Exception
+const Process = @import("./process.mlx").Process
+const events = @import("./events.mlx")
+const Event = events.Event
+const Ending = events.Ending
+const terminal = @import("./terminal.mlx")
+const keyboard = @import("./keyboard.mlx")
+const virtio = @import("./virtio.mlx")
+const netdev = @import("./netdev.mlx")
+const usb = @import("./usb.mlx")
+const gpu = @import("./gpu.mlx")
+const modes = @import("./modes.mlx")
+const stack = @import("./net/stack.mlx")
+const Irq = @import("./interrupts.mlx").Irq
+const signals = @import("./linux/signals.mlx")
+const Signal = signals.Signal
+const Signals = signals.Signals
+
+// The kernel stopped by a fault of its own: said once, on the serial line
+// and on the screen, then this processor stays here with interrupts off
+// (the others wait for the kernel, which it keeps). Nothing returns from
+// here, so the processor's arena is emptied first: a full arena is one of
+// the faults (a failed runtime check), and the report must not fail the
+// same way. A second fault while the report is being made only stops.
+var stopped = false // (per run)
+
+fn stop(frame: *const Frame) -> void {
+    if stopped {
+        while true {}
+    }
+    stopped = true
+    smp.resetArena(cpu.Cpu.id())
+    console.showOnScreen()
+    frame.report()
+    console.out.write("brixOS: the kernel stopped (a fault of its own)\n")
+    while true {}
+}
+
+export fn brix_trap(address: usize) -> void {
+    const frame = Frame.at(address)
+    // The system ends on another processor, which keeps the kernel
+    // (smp.stopOthers): this one stops here, asking for nothing.
+    if frame.*.vector == layout.Vector.STOP { smp.stopHere() }
+    // Another processor has everything stand still for a while (a
+    // display's mode is being set: smp.holdOthers): this one stays here,
+    // asking for nothing, until it is let go, and then goes on with what
+    // it was at.
+    if frame.*.vector == layout.Vector.HOLD {
+        smp.holdHere()
+        return
+    }
+    // The kernel's own fault that is no page fault (those may be a
+    // process's page, written by the kernel for a system call: handle
+    // looks) and no interrupt: nothing of the kernel is to be trusted,
+    // not even its lock.
+    if !frame.fromUser() && frame.*.vector < Exception.COUNT && frame.*.vector != Exception.PAGE_FAULT && frame.*.vector != Exception.NMI { stop(frame) }
+    const id = cpu.Cpu.id()
+    // From user mode: nothing of the kernel was under way on this
+    // processor, so what its earlier entries made in its arena (a bump
+    // that is never freed: the buffers and records of the calls it
+    // handled) is let go. Without this every such record stayed, and the
+    // arena's 4 MiB ran out after enough calls or packets: a failed
+    // runtime check in the kernel. (A trap from the kernel itself, an
+    // interrupt while it waits or a page it writes for a call, keeps
+    // what is in use.)
+    if frame.fromUser() { smp.resetArena(id) }
+    // Another processor's time slice is over while no process waits to
+    // run or has an event to take, nothing happened in the kernel since
+    // that could change it (a call, an interrupt: the hint is worked out
+    // again after them) and no wait's deadline has come: the process goes
+    // on, without the kernel's lock, also when that is found out while
+    // this processor waits for it.
+    // (The first processor's tick, the PIT's, is always taken in full:
+    // the devices are looked at and the waits' deadlines found there.)
+    const ownTick = frame.*.vector == layout.Vector.LAPIC_TIMER && id != 0 && frame.fromUser()
+    if ownTick && smp.quietTick() {
+        smp.tickAlone(id)
+        return
+    }
+    // A non-maskable interrupt that met the kernel itself is only taken
+    // note of, without the kernel's lock: it may have met this processor
+    // between taking the lock and writing down that it has it, and to
+    // take it "again" there and let it go would free the kernel under
+    // its holder.
+    if !frame.fromUser() && frame.*.vector == Exception.NMI {
+        nmiMet = true
+        return
+    }
+    if ownTick {
+        if !smp.lockForTick(id) {
+            smp.tickAlone(id)
+            return
+        }
+    } else {
+        smp.lock(id)
+    }
+    // (Whether this entry ends a time slice: what can run is looked at
+    // again on the way out; any other may have made a process ready.)
+    const sliceEnd = frame.fromUser() && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
+    handle(frame)
+    // What the timer's tick found to be done to a display (a mode nobody
+    // confirmed taken back, the GPU's picture brought to where its monitor
+    // is) is made here, once the interrupt itself is over, not inside it,
+    // and never inside another entry of the kernel (modes.mlx); nothing on
+    // nearly every trap.
+    if smp.depth() == 1 { modes.due() }
+    // Back to user mode: the events the process can take now.
+    deliver(frame)
+    // A process another processor could run: an idle one woken. (Not
+    // from an interrupt this processor took in its own idle halt: it
+    // looks for the process itself next, and when it takes it, the entry
+    // it idles in comes by here for a second one.)
+    if !smp.halting() { scheduler.processes().kickIdle() }
+    // What waits to run, for the processors whose slices end meanwhile
+    // (smp.quietTick): worked out again where a slice ended, and where it
+    // said nothing waits (a call or an interrupt may have made a process
+    // ready, or one wait with a deadline); where it says something may,
+    // it stays so until a slice's end looks.
+    if sliceEnd || !smp.mayRunHint() { scheduler.processes().noteQuiet() }
+    smp.unlock()
+}
+
+// Another processor's entry (its number `id`; from the boot blob, on its
+// trap stack below the room for a frame): it takes the kernel, starts
+// its timer and runs the next process that can go on (a frame for it at
+// the top of its trap stack, entered as the trap path returns), idling
+// until there is one.
+export fn brix_ap(id: usize) -> void {
+    smp.lock(id)
+    // (Its page-attribute table as the first processor's: the
+    // framebuffer's write-combining mapping means the same on each.)
+    memory.Device.attributes()
+    smp.joined(id)
+    console.out.write("brixOS: processor ")
+    console.out.decimal(id)
+    console.out.write(" runs\n")
+    smp.startTimer()
+    const top = cpu.BootInfo.perCpu(layout.PerCpu.TRAP_STACK)
+    const frame = Frame.at(top - @sizeOf(Frame))
+    const table = scheduler.processes()
+    smp.at(smp.Waits.IDLE)
+    while true {
+        if table.switchTo(frame) {
+            deliver(frame)
+            // (Another that can run: an idle processor woken for it.)
+            table.kickIdle()
+            // This path's arena allocations go with it (nothing of them
+            // is used from here on).
+            smp.resetArena(id)
+            smp.unlock()
+            cpu.Cpu.resume(@intFromPtr(frame) - frame_module.Sse.SIZE)
+        }
+        smp.rest(id, true)
+        smp.unlock()
+        cpu.Cpu.wait()
+        smp.lock(id)
+        smp.rest(id, false)
+    }
+}
+
+var nmiSaid = false // (per run)
+// A non-maskable interrupt met the kernel itself (brix_trap).
+var nmiMet = false // (per run)
+
+fn handle(frame: *Frame) -> void {
+    const table = scheduler.processes()
+    const p = table.running()
+    // For a processor that waits for the kernel meanwhile (smp.Waits):
+    // what this entry is, and whose. A fault or an interrupt inside an
+    // entry leaves the entry's word; an idle processor's interrupt is
+    // nobody's (the process it ran last may run elsewhere by now).
+    if smp.depth() == 1 {
+        const whose = if smp.halting() { 0 } else { p.*.pid }
+        smp.at((whose << 32) | (if frame.isSystemCall() { smp.Waits.SYSTEM_CALL | (frame.*.rax & 0x7FFFFFFF) } else { frame.*.vector & 0x7FFFFFFF }))
+    }
+    if nmiMet && !nmiSaid {
+        nmiSaid = true
+        console.out.write("brixOS: a non-maskable interrupt (ignored)\n")
+    }
+    if frame.isSystemCall() {
+        counters.all().*.systemCalls += 1
+        const number = frame.*.rax
+        // brixOS's own calls, or Linux's (the translation layer).
+        if native.isNative(number) {
+            after(frame, p, number, native.calls().handle(frame, p))
+        } else {
+            p.noteLinuxCall(number, frame.*.rip, frame.*.rbp)
+            after(frame, p, number, system.system().handle(frame, p))
+        }
+        return
+    }
+    // A page fault in a process's memory (also the kernel's, writing to
+    // a copy-on-write page of the process for a system call).
+    if frame.*.vector == Exception.PAGE_FAULT && p.fault(cpu.Cpu.faultAddress(), frame.*.code & Exception.WRITE != 0) {
+        counters.all().*.pageFaults += 1
+        return
+    }
+    const irq = Irq.of(frame.*.vector)
+    if irq < Irq.COUNT {
+        interrupt(frame, irq)
+        return
+    }
+    // This processor's local APIC timer: its time slice is over.
+    if frame.*.vector == layout.Vector.LAPIC_TIMER {
+        smp.endOfInterrupt()
+        // (One left over from a timer set for a wait's deadline ends no
+        // time slice: smp.disarm.)
+        if smp.staleTick() { return }
+        if frame.fromUser() { next(frame, table.preempt(frame)) }
+        return
+    }
+    // Woken (it idled: its idle loop looks for the process).
+    if frame.*.vector == layout.Vector.WAKE {
+        smp.endOfInterrupt()
+        return
+    }
+    // The GPU's message-signalled interrupt: its driver takes note, the
+    // local APIC is told the interrupt is over (without that it sends no
+    // other of this or a lower priority).
+    if frame.*.vector == layout.Vector.GPU {
+        counters.all().*.deviceInterrupts += 1
+        gpu.interrupted()
+        smp.endOfInterrupt()
+        return
+    }
+    // The network device's (its received frames to the stack) and the USB
+    // controllers' (a keyboard's or mouse's report, a port that changed).
+    if frame.*.vector == layout.Vector.NET {
+        counters.all().*.deviceInterrupts += 1
+        netdev.message()
+        smp.endOfInterrupt()
+        return
+    }
+    if frame.*.vector == layout.Vector.USB {
+        counters.all().*.deviceInterrupts += 1
+        usb.interrupted()
+        smp.endOfInterrupt()
+        return
+    }
+    if frame.*.vector >= Exception.COUNT { return }
+    // A non-maskable interrupt (a board's watchdog or its management
+    // controller): no fault of the code it interrupted. Said once.
+    if frame.*.vector == Exception.NMI {
+        if !nmiSaid {
+            nmiSaid = true
+            console.out.write("brixOS: a non-maskable interrupt (ignored)\n")
+        }
+        return
+    }
+    // A fault of the program: the fault event (its detail the processor's
+    // exception), which its upcall may take, or, in the Linux layer's
+    // view, its signal (SIGSEGV, SIGILL, SIGFPE, ...) for a handler; a
+    // report on the console when it ends the program.
+    if frame.fromUser() {
+        const address = if frame.*.vector == Exception.PAGE_FAULT { cpu.Cpu.faultAddress() } else { frame.*.rip }
+        const number = signals.ofException(frame.*.vector)
+        // A program that takes its events itself: the fault to its upcall
+        // when it claimed that kind. One it did not claim still goes to a
+        // handler the program has in the Linux layer's view (std.crash's
+        // report is installed there: a program that claims other kinds,
+        // the compositor its terminate event, keeps it); with neither, the
+        // kernel's own report and the end.
+        if p.*.events.isClaimed(Event.FAULT) || (p.*.events.native && !p.*.signals.caught(number)) {
+            // A fault in the upcall itself (the crash report failing as it
+            // names frames) runs it again, from its stack's top, twice at
+            // most: the report says the first crash without the names.
+            const again = p.*.events.inUpcall && p.*.events.faultsInUpcall < 2
+            if p.*.events.isClaimed(Event.FAULT) && p.*.events.upcallEntry != 0 && (!p.*.events.inUpcall || again) {
+                if again {
+                    p.*.events.inUpcall = false
+                    p.*.events.faultsInUpcall += 1
+                }
+                p.*.events.faultAddress = address
+                p.*.events.add(events.Record.{ .kind = Event.FAULT, .detail = @intCast(u32, frame.*.vector), .sender = 0, .reserved = @intCast(u32, address & 0xFFFFFFFF) })
+                return
+            }
+            frame.report()
+            end(frame, p, Ending.event(Event.FAULT, @intCast(u32, frame.*.vector)))
+            return
+        }
+        p.*.signals.force(number, address)
+        if p.*.signals.caught(number) { sayFault(frame, p, address) } else { frame.report() }
+        return
+    }
+    stop(frame)
+}
+
+// A program's fault that its own handler takes (std.crash's report, a
+// program's own recovery): a line in the kernel's log (/devices/klog; not
+// on the console, where the program's own output is), so it can be found
+// which process it was and where. (The handler's report may say less, or
+// go where nobody reads it.)
+var faultName: [64]u8 = undefined // (per run)
+
+fn sayFault(frame: *const Frame, p: *Process, address: usize) -> void {
+    const out = console.out
+    const was = console.logOnly(true)
+    out.write("brixOS: process ")
+    out.decimal(@intCast(usize, p.*.pid))
+    const length = p.programLeaf(&faultName, 64)
+    if length != 0 {
+        out.write(" (")
+        out.writeBytes(&faultName, length)
+        out.write(")")
+    }
+    out.write(": ")
+    out.write(Exception.name(frame.*.vector))
+    out.write(" at ")
+    out.hex(frame.*.rip)
+    if frame.*.vector == Exception.PAGE_FAULT {
+        out.write(", address ")
+        out.hex(address)
+    }
+    // (Nowhere a program's code is: a call through a pointer that holds
+    // no function. What called is on its stack.)
+    if frame.*.rip < memory.Page.SIZE && p.prepare(frame.*.rsp, 8) {
+        out.write(", called from ")
+        out.hex(Bytes.read64(Bytes.pointer(frame.*.rsp), 0))
+    }
+    out.write(" (its handler takes it)\n")
+    _ = console.logOnly(was)
+}
+
+// What follows a system call: the process goes on, waits (the next one
+// runs), or ended.
+fn after(frame: *Frame, p: *Process, number: usize, outcome: call.Outcome) -> void {
+    const table = scheduler.processes()
+    match outcome.kind {
+        .done => {},
+        .replaced => {},
+        .blocked => next(frame, table.suspend(frame, outcome.waiting, number)),
+        .yielded => next(frame, table.suspend(frame, wait.Wait.none(), number)),
+        .exited => end(frame, p, Ending.exit(outcome.status)),
+        .ended => next(frame, table.switchTo(frame))
+    }
+}
+
+// The events of the process returning to user mode in `frame`, and of
+// the next ones when it stops or ends. The first process, the shell, is
+// ended only by its faults (it starts again) and never stops.
+fn deliver(frame: *Frame) -> void {
+    const table = scheduler.processes()
+    while frame.fromUser() {
+        const p = table.running()
+        // (A fault that goes to a handler of the Linux layer's view is
+        // delivered there, whatever view the process's other events have:
+        // see handle.)
+        // A fault the program claimed is queued for its upcall even where
+        // its other events are the Linux layer's (std.crash's report).
+        const faultQueued = !p.*.events.native && p.*.events.isClaimed(Event.FAULT) && p.*.events.pending()
+        const goOn = if (p.*.events.native || faultQueued) && p.*.signals.faulted() == 0 { deliverNative(frame, p) } else { deliverLinux(frame, p) }
+        if !goOn {
+            p.*.inCall = false
+            return
+        }
+    }
+}
+
+// A native process's events: a claimed one runs the upcall (it stays
+// queued for events_take), the others their default action. Whether to
+// look again (at this process or the one that runs now).
+fn deliverNative(frame: *Frame, p: *Process) -> bool {
+    const table = scheduler.processes()
+    const index = p.*.events.next()
+    if index == p.*.events.count { return false }
+    const record = p.*.events.queue[index]
+    if p.*.events.isClaimed(record.kind) {
+        // A call the upcall interrupts ends: interrupted.
+        if p.*.inCall {
+            frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted))
+            frame.*.rip += 2
+            p.*.inCall = false
+        }
+        const base = p.*.events.contextAt()
+        if base != 0 && p.prepare(base, events.Events.CONTEXT_SIZE) {
+            p.*.events.enter(frame, base)
+            return false
+        }
+        // No stack for the upcall: the program ends as by a fault.
+        end(frame, p, Ending.event(Event.FAULT, 0))
+        return true
+    }
+    _ = p.*.events.removeAt(index)
+    if record.kind == Event.FAULT {
+        end(frame, p, Ending.event(record.kind, record.detail))
+    } else if Event.ignoredByDefault(record.kind) || p.*.pid == scheduler.Scheduler.FIRST_PID {
+        // Nothing.
+    } else if Event.stops(record.kind) {
+        p.*.inCall = false
+        next(frame, table.stop(frame, record.kind, record.detail))
+    } else {
+        end(frame, p, Ending.event(record.kind, record.detail))
+    }
+    return true
+}
+
+// The Linux layer's view: the lowest signal the process can take now;
+// its handler runs (on an rt_sigframe), or its default action: nothing,
+// the process stops (job control) or ends.
+fn deliverLinux(frame: *Frame, p: *Process) -> bool {
+    const table = scheduler.processes()
+    const fault = p.*.signals.faulted()
+    const number = p.*.signals.take()
+    if number == 0 { return false }
+    const event = signals.eventOf(number)
+    if p.*.signals.caught(number) {
+        const call = frame.*.rax
+        p.*.signals.endCall(frame, number, call == system.Number.PAUSE || call == system.Number.RT_SIGSUSPEND, &p.*.inCall)
+        // A native call says so in its own status.
+        if native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
+        const base = p.*.signals.place(frame, number)
+        if base != 0 && p.prepare(base, Signals.extent(base)) {
+            p.*.signals.enter(frame, number, base)
+            return false
+        }
+        // No room for the frame (or no restorer): the program ends as by
+        // SIGSEGV, with the report its handler could not make.
+        frame.report()
+        const segv = signals.eventOf(Signal.SEGV)
+        end(frame, p, Ending.event(segv.kind, segv.detail))
+    } else if fault == number {
+        end(frame, p, Ending.event(event.kind, event.detail))
+    } else if p.*.pid == scheduler.Scheduler.FIRST_PID || p.*.signals.ignoredNow(number) {
+        // Nothing (the shell neither ends nor stops by a signal).
+    } else if p.*.signals.stopsNow(number) {
+        p.*.inCall = false
+        next(frame, table.stop(frame, event.kind, event.detail))
+    } else {
+        end(frame, p, Ending.event(event.kind, event.detail))
+    }
+    return true
+}
+
+// An interrupt: in the kernel (it waits in the idle loop) only taken
+// note of; in user mode, the running process may give way.
+fn interrupt(frame: *Frame, irq: usize) -> void {
+    if Irq.spurious(irq) { return }
+    const table = scheduler.processes()
+    if irq == Irq.TIMER {
+        Irq.acknowledge(irq)
+        stack.tick()
+        // (A display's mode nobody confirmed in time goes back.)
+        modes.tick()
+        // The network device and the USB controllers looked at on the
+        // tick as well: where they raise no interrupt of their own that is
+        // all they get, and USB's waits (a port's reset, a device's time
+        // to recover) are counted here.
+        netdev.receive()
+        usb.poll()
+        // The GPU's connectors: a look ten times a second, and a piece
+        // of an EDID's reading when one is under way (nothing without a
+        // card whose connectors are known).
+        gpu.tick()
+        if frame.fromUser() { next(frame, table.preempt(frame)) }
+        return
+    }
+    // The network device's (one that raises an interrupt: virtio).
+    if netdev.present() && netdev.irq() == irq && netdev.interrupted() {
+        Irq.acknowledge(irq)
+        return
+    }
+    // A disk's (every disk on the line asked: they may share one).
+    var which: usize = 0
+    var disks = false
+    while which < virtio.count() {
+        if virtio.diskAt(which).*.irq == irq {
+            _ = virtio.diskAt(which).interrupted()
+            disks = true
+        }
+        which += 1
+    }
+    if disks {
+        Irq.acknowledge(irq)
+        return
+    }
+    if irq == Irq.KEYBOARD || irq == Irq.MOUSE {
+        keyboard.ps2().interrupted()
+        Irq.acknowledge(irq)
+        return
+    }
+    if irq == Irq.SERIAL {
+        terminal.serialConsole().receive()
+        Irq.acknowledge(irq)
+        // Ctrl-C, Ctrl-\, Ctrl-Z: their events to the foreground group
+        // (delivered on the way back to user mode; in the idle loop, the
+        // scheduler sends them).
+        if frame.fromUser() { table.terminalSignals() }
+        return
+    }
+    Irq.acknowledge(irq)
+}
+
+// The process `p` ended (`ending`): the next one runs, or the first
+// process (the init, or the shell) starts again when it was that one.
+fn end(frame: *Frame, p: *Process, ending: Ending) -> void {
+    if p.*.pid == scheduler.Scheduler.FIRST_PID {
+        console.out.write("brixOS: the first process ended (")
+        console.out.decimal(if ending.exited { ending.code } else { 128 + signals.numberOf(ending.kind, ending.detail) })
+        console.out.write(")\n")
+        shell.restart(frame)
+        return
+    }
+    const table = scheduler.processes()
+    table.terminate(p, ending)
+    next(frame, table.switchTo(frame))
+}
+
+// After a switch: when no process could run, the first process starts
+// over.
+fn next(frame: *Frame, switched: bool) -> void {
+    if !switched { shell.restart(frame) }
+}

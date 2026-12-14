@@ -655,9 +655,10 @@ displays, /devices/framebuffer1 and on, show the same picture fitted to
 their size: each frame's damage is named to std.displays, which brings
 it for 2 ms of a frame's time at most and the rest while the desktop is
 at rest; tools/check_brix_displays.sh); the keyboard
-(/devices/keyboard) gives PS/2 scancodes, mapped to evdev codes, the
-modifiers followed from the keys (no keymap is sent to clients: they type
-by their own US fallback); the mouse (/devices/mouse) gives PS/2 packets,
+(/devices/keyboard) gives the scancodes of every keyboard, PS/2 and USB,
+as one, mapped to evdev codes by [`scancodes.mlx`](scancodes.mlx) (Pause
+as KEY_PAUSE), the modifiers followed from the keys (no keymap is sent
+to clients: they type by their own US fallback); the mouse (/devices/mouse) gives PS/2 packets,
 turned into pointer motion and buttons. Clients connect over std.wayland's
 brixOS transport (a listener node, /temporary/wayland-mlx, and channels;
 docs/reference/wayland.md); the keymap comes from
@@ -749,8 +750,12 @@ PAM sessions and fish (the files are listed in
 [`tools/lib/mlx_layout.sh`](../../../tools/lib/mlx_layout.sh)), and
 `kepler.desktop` into `/usr/share/wayland-sessions`
 (`--sessions`), where both display managers look; programs from installs
-before that layout (in `/usr/local/bin` or `/usr/bin`) are listed by
-`tools/remove_old_mlx_layout.sh` and removed with `--remove`; `--destdir` stages everything for packaging, `--build-only` only
+before that layout (in `/usr/local/bin` or `/usr/bin`), and those under
+their names from before the rename (`mlx-compositor`, `mlx-settings`,
+their desktop and session entries beside `kepler.desktop` and
+`control.desktop`), are listed by `tools/remove_old_mlx_layout.sh` and
+removed with `--remove`, except what a unit, an impulse service, a
+mkinitcpio hook or a boot entry still starts; `--destdir` stages everything for packaging, `--build-only` only
 builds (into `mlx-out/session`). Then log out and pick "Mlx Compositor":
 in GDM with the gear button once your user is chosen, in SDDM in the
 session menu.

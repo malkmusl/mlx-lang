@@ -23,6 +23,10 @@
 #
 #   tools/check_mlxlibc.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -81,8 +85,8 @@ for which in mlx glibc; do
     ) || status=$?
     [[ $status -eq 0 ]] || fail "the C program on $which exited $status: $(tail -3 "$work/$which.err")"
 done
-cmp -s "$work/mlx.out" "$work/glibc.out" || fail "stdout differs (glibc < > mlx): $(diff "$work/glibc.out" "$work/mlx.out" | head -12)"
-cmp -s "$work/mlx.err" "$work/glibc.err" || fail "stderr differs (glibc < > mlx): $(diff "$work/glibc.err" "$work/mlx.err" | head -12)"
+cmp -s "$work/mlx.out" "$work/glibc.out" || fail "stdout differs (glibc < > mlx): $(diff "$work/glibc.out" "$work/mlx.out" | to_end head -12)"
+cmp -s "$work/mlx.err" "$work/glibc.err" || fail "stderr differs (glibc < > mlx): $(diff "$work/glibc.err" "$work/mlx.err" | to_end head -12)"
 grep -q '^atexit ran$' "$work/mlx.out" || fail "the atexit handler did not run on libmlxc"
 echo "ok   C program: $(wc -l < "$work/mlx.out") lines on libmlxc as on glibc"
 
@@ -105,18 +109,18 @@ for which in reference loader; do
     fi
     [[ $status -eq 0 ]] || fail "the C program ($which) exited $status: $(tail -3 "$work/$which.err")"
 done
-cmp -s "$work/reference.out" "$work/loader.out" || fail "under the loader, stdout differs (glibc < > loader): $(diff "$work/reference.out" "$work/loader.out" | head -12)"
-cmp -s "$work/reference.err" "$work/loader.err" || fail "under the loader, stderr differs: $(diff "$work/reference.err" "$work/loader.err" | head -12)"
+cmp -s "$work/reference.out" "$work/loader.out" || fail "under the loader, stdout differs (glibc < > loader): $(diff "$work/reference.out" "$work/loader.out" | to_end head -12)"
+cmp -s "$work/reference.err" "$work/loader.err" || fail "under the loader, stderr differs: $(diff "$work/reference.err" "$work/loader.err" | to_end head -12)"
 grep -q '^== dlfcn' "$work/loader.out" || fail "the dlfcn section did not run under the loader"
 echo "ok   loader: the glibc-linked program runs under libmlxc.so.1 with no glibc in the process ($(wc -l < "$work/loader.out") lines as glibc's, dlopen of an Mlx plugin, thread-local variables)"
 # The program with libmlxc as its interpreter runs on its own.
 gcc "$work/check.o" -o "$work/check_interp" -Wl,--dynamic-linker="$lib" -pthread
-readelf -l "$work/check_interp" | grep -q "interpreter: $lib" || fail "the relinked program does not name libmlxc.so.1 as interpreter"
+readelf -l "$work/check_interp" | to_end grep -q "interpreter: $lib" || fail "the relinked program does not name libmlxc.so.1 as interpreter"
 mkdir -p "$work/interp"
 status=0
 env -i TZ=UTC LC_ALL=C MLXLIBC_CHECK=present "$work/check_interp" "$work/interp" mlx "$plugin" > "$work/interp.out" 2> "$work/interp.err" || status=$?
 [[ $status -eq 0 ]] || fail "the program with libmlxc as PT_INTERP exited $status: $(tail -3 "$work/interp.err")"
-cmp -s "$work/reference.out" "$work/interp.out" || fail "as PT_INTERP, stdout differs: $(diff "$work/reference.out" "$work/interp.out" | head -12)"
+cmp -s "$work/reference.out" "$work/interp.out" || fail "as PT_INTERP, stdout differs: $(diff "$work/reference.out" "$work/interp.out" | to_end head -12)"
 echo "ok   PT_INTERP: the program linked with libmlxc.so.1 as its interpreter runs on its own"
 # A crash of a program under the loader is reported by std.crash's handler,
 # which the loader installs: the signal, the function (from the program's

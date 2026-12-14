@@ -43,6 +43,10 @@
 #
 #   tools/check_brix_choice.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 code=""
@@ -76,12 +80,18 @@ serial=$work/serial.txt
 fail() { echo "FAIL $1" >&2; [[ -f "$serial" ]] && output | grep -av "^$" | tail -n 30 >&2; exit 1; }
 # (The firmware's console moves its cursor about: those sequences out.)
 output() { sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g' "$serial" | tr '\r' '\n'; }
-said() { output | grep -aqF -- "$1"; }
+said() { output | to_end grep -aqF -- "$1"; }
 
 # One image, and nothing that makes or names a second.
 [[ ! -e tools/brix-native-efi.sh ]] || fail "tools/brix-native-efi.sh is still there: there is one image"
-if grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx 2> /dev/null | grep -v '^tools/check_brix_choice.sh$' | grep -q .; then
-    fail "a file still names a second image or the script that made it: $(grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx | grep -v '^tools/check_brix_choice.sh$' | tr '\n' ' ')"
+# (grep says 1 when no file has them, 2 when it could not read the tree:
+# that is not taken for "none".)
+searched=0
+grep -rIl -e 'BOOTX64-native' -e 'BOOTX64-rehearsal' -e 'brix-native-efi' projects/brix tools docs build.mlx > "$work/second-image" || searched=$?
+(( searched <= 1 )) || fail "grep could not read the tree for the names of a second image (status $searched)"
+awk '$0 != "tools/check_brix_choice.sh"' "$work/second-image" > "$work/second-image.others"
+if [[ -s $work/second-image.others ]]; then
+    fail "a file still names a second image or the script that made it: $(tr '\n' ' ' < "$work/second-image.others")"
 fi
 
 mkdir -p "$work/bin" "$work/esp/EFI/BOOT" "$work/shell"
@@ -141,7 +151,7 @@ for _ in range(1800):
 PY
         keys_pid=$!
     fi
-    while ! output | grep -aq 'gpu: .*this boot: ' || ! output | grep -aq '^brixOS: [0-9]* MiB'; do
+    while ! output | to_end grep -aq 'gpu: .*this boot: ' || ! output | to_end grep -aq '^brixOS: [0-9]* MiB'; do
         (( tries++ < 1800 )) || fail "the kernel did not say this boot's choice"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
@@ -164,13 +174,13 @@ boot() {
     for again in 1 2 3; do
         start "$key"
         [[ -z $key ]] && return 0
-        output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took ' && return 0
+        output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took ' && return 0
         echo "     (the key did not reach the loader at this start: once more)"
     done
     fail "a key tapped from the machine's start until the kernel was there did not reach the loader at three starts"
 }
 # How long the loader looked for a key at the last boot (milliseconds).
-looked() { output | grep -a '^gpu: the loader looked for a key for [0-9]* ms' | head -1 | grep -ao '[0-9][0-9]*' | head -1; }
+looked() { output | grep -a '^gpu: the loader looked for a key for [0-9]* ms' | to_end head -1 | grep -ao '[0-9][0-9]*' | to_end head -1; }
 
 # The firmware's own shell, on a disk with nothing to start but a script
 # of the commands $@, then power off; its output is the serial line's.
@@ -195,7 +205,7 @@ fresh
 boot
 said "gpu: no card of ours to set a mode on; $default" || fail "without a key and with nothing remembered the kernel does not say the default"
 said "brixOS: display: " && fail "the loader says a choice though no key was pressed"
-output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and saw none of F, N, R and A$' || fail "the kernel does not say how long the loader looked for a key"
+output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and saw none of F, N, R and A$' || fail "the kernel does not say how long the loader looked for a key"
 waited=$(looked)
 (( waited >= 250 && waited <= 2000 )) || fail "the loader looked for a key for $waited ms: a few tenths of a second were meant"
 said "no choice of ours" && fail "an empty variable store is said to remember something"
@@ -205,7 +215,7 @@ echo "ok   no key: the monitor's own mode, the default; the loader says nothing,
 boot f
 said "brixOS: display: the firmware's picture is kept (F), remembered" || fail "the loader does not say on the firmware's console what F gave"
 said "this boot: the firmware's picture is kept (F was pressed at this start and is remembered; N sets the monitor's own mode again)" || fail "after F the kernel does not say that the firmware's picture is kept"
-output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took F (written into the machine now)$' || fail "the kernel does not say that the loader took F and wrote it"
+output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took F (written into the machine now)$' || fail "the kernel does not say that the loader took F and wrote it"
 taken=$(looked)
 (( taken <= 400 )) || fail "with a key the loader still looked for $taken ms"
 boot
@@ -214,8 +224,8 @@ said "brixOS: display: " && fail "the loader says a choice at a start without a 
 echo "ok   F: the firmware's picture is kept, the loader says so and found the key after $taken ms; the next start without a key keeps it too"
 have_shell=1
 if shell "dmpstore $variable"; then
-    output | grep -aq "^Variable NV+RT+BS '4E1050E5-03AF-4698-8F99-584A105DF8F3:BrixDisplay' DataSize = 0x01\$" || fail "the firmware's shell does not show the variable as one byte, non-volatile, for boot and run time"
-    output | grep -aq '^  00000000: 46 ' || fail "the variable's byte is not F"
+    output | to_end grep -aq "^Variable NV+RT+BS '4E1050E5-03AF-4698-8F99-584A105DF8F3:BrixDisplay' DataSize = 0x01\$" || fail "the firmware's shell does not show the variable as one byte, non-volatile, for boot and run time"
+    output | to_end grep -aq '^  00000000: 46 ' || fail "the variable's byte is not F"
     echo "ok   the firmware's own shell shows what is remembered: the variable BrixDisplay, one byte, F"
 else
     have_shell=
@@ -226,7 +236,7 @@ fi
 boot r
 said "brixOS: display: the firmware's own mode set again by the card's tables (R), for this start only" || fail "the loader does not say what R gave"
 said "this boot: the firmware's own mode set again by the card's tables (R was pressed at this start and holds for this boot only)" || fail "after R the kernel does not say the rehearsal"
-output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took R$' || fail "the kernel does not say that the loader took R (and wrote nothing)"
+output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took R$' || fail "the kernel does not say that the loader took R (and wrote nothing)"
 boot
 said "this boot: the firmware's picture is kept (F was pressed at an earlier start and is remembered; N sets the monitor's own mode again)" || fail "after R's boot the start is not what was remembered before (F)"
 echo "ok   R: the firmware's own mode set again for that boot; the start after it is F's again, R changed nothing remembered"
@@ -241,12 +251,12 @@ echo "ok   A: the monitor only asked, nothing set: the kernel says so and keeps 
 boot n
 said "brixOS: display: the monitor's own mode (N), remembered" || fail "the loader does not say what N gave"
 said "this boot: the monitor's own mode (N was pressed at this start and is remembered; F while the machine starts keeps the firmware's picture)" || fail "after N the kernel does not say the monitor's own mode"
-output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took N (written into the machine now)$' || fail "the kernel does not say that the loader wrote N"
+output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took N (written into the machine now)$' || fail "the kernel does not say that the loader wrote N"
 boot
 said "this boot: the monitor's own mode (N was pressed at an earlier start and is remembered; F while the machine starts keeps the firmware's picture)" || fail "N is not remembered at the next start"
 boot shift-n
 said "this boot: the monitor's own mode (N was pressed at this start and is remembered; F while the machine starts keeps the firmware's picture)" || fail "N pressed again (with shift) is not taken"
-output | grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took N (the machine held it already: nothing was written)$' || fail "N pressed again is written again, though the machine held it"
+output | to_end grep -aq '^gpu: the loader looked for a key for [0-9]* ms and took N (the machine held it already: nothing was written)$' || fail "N pressed again is written again, though the machine held it"
 echo "ok   N: the monitor's own mode again, remembered at the next start; N once more (the capital) writes nothing"
 
 # A digit (projects/brix/engine_choice.mlx: how far the card's engines go
@@ -286,7 +296,7 @@ if [[ -n $have_shell ]]; then
     said "gpu: what the machine remembers is no choice of ours (1 byte, 0x52): it is passed over; F or N while the machine starts writes it anew" || fail "the kernel does not say that what is remembered is no choice (one byte)"
     boot r
     shell "dmpstore $variable" || fail "the firmware's shell did not run"
-    output | grep -aq '^  00000000: 52 ' || fail "R at a start changed what was remembered, though it was no choice"
+    output | to_end grep -aq '^  00000000: 52 ' || fail "R at a start changed what was remembered, though it was no choice"
     boot f
     said "this boot: the firmware's picture is kept (F was pressed at this start and is remembered; N sets the monitor's own mode again)" || fail "F over something that is no choice is not taken"
     boot
@@ -322,7 +332,7 @@ multiboot() {
     : > "$serial"
     qemu-system-x86_64 -m 256M -cpu max -display none -monitor none -no-reboot -serial stdio -net none -kernel "$work/brix.img" < /dev/null > "$serial" 2>&1 &
     qemu_pid=$!
-    while ! output | grep -aq 'gpu: .*this boot: ' || ! output | grep -aq '^brixOS: [0-9]* MiB'; do
+    while ! output | to_end grep -aq 'gpu: .*this boot: ' || ! output | to_end grep -aq '^brixOS: [0-9]* MiB'; do
         (( tries++ < 1800 )) || fail "the kernel did not say this boot's choice (Multiboot)"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
@@ -333,12 +343,12 @@ multiboot() {
 }
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "$work/bin/"
 multiboot
-output | grep -aq "^gpu: no card of ours to set a mode on; this boot: the monitor's own mode (the default)\$" || fail "under Multiboot the kernel does not say the default without a key's name"
-output | grep -aq "^gpu: there is no card of ours here: nothing of a card's engines is read or written (no loader of ours read the keys)\$" || fail "under Multiboot the kernel does not say that no loader read a digit"
+output | to_end grep -aq "^gpu: no card of ours to set a mode on; this boot: the monitor's own mode (the default)\$" || fail "under Multiboot the kernel does not say the default without a key's name"
+output | to_end grep -aq "^gpu: there is no card of ours here: nothing of a card's engines is read or written (no loader of ours read the keys)\$" || fail "under Multiboot the kernel does not say that no loader read a digit"
 said "the loader looked for a key" && fail "under Multiboot the kernel says that a loader looked for a key"
 printf 'firmware\n' > "$work/gpu"
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "settings/gpu=$work/gpu" "$work/bin/"
 multiboot
-output | grep -aq "^gpu: no card of ours to set a mode on; this boot: the firmware's picture is kept (the image's settings/gpu says so)\$" || fail "under Multiboot the image's word does not count"
+output | to_end grep -aq "^gpu: no card of ours to set a mode on; this boot: the firmware's picture is kept (the image's settings/gpu says so)\$" || fail "under Multiboot the image's word does not count"
 echo "ok   started by a Multiboot loader (no loader of ours, no key): the default, or the image's word"
 echo PASS
