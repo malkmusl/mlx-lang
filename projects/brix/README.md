@@ -1865,7 +1865,10 @@ frame takes ("renderer: the card composed 120 frames: 6.1 ms a frame,
 processor, for good and with a line, where its renderer does not follow
 yet: when the display's size changes (the renderer's buffers are made
 for one size) and while the question whether to keep a display mode is
-on the screen (only the processor's composition draws it). `gpucheck` (projects/brix/tools/gpucheck) runs std.gpu's kernels on the
+on the screen (only the processor's composition draws it). Leaving
+closes the device, so the kernel has the renderer's handles and memory
+back at once and says the context's end then (tests/523 leaves a
+desktop that way). `gpucheck` (projects/brix/tools/gpucheck) runs std.gpu's kernels on the
 machine's card and holds every word against the processor's: a divider
 over the edges of 32 bits, the test pattern, NV12, text, paint, and the
 four the desktop is composed with (blit, the blur, warp, shrink). The
