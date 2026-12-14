@@ -1847,9 +1847,12 @@ the submit run"): a driver whose work is not taken is read out of the
 log. What only the program knows it leaves there itself, by system_note
 (call 86: a line of printable characters, a few a process, said as
 "brixOS: process 41 (kepler) notes: ..."): the compositor's choice
-between the card and the processor ("renderer: the Vulkan device AMD
-Radeon RX 580 (Polaris 10) composes the desktop: its self-test and the
-first frame's check passed ..."), with the self-test's own account when
+between the card and the processor ("renderer: the card composes the
+desktop (AMD Radeon RX 580 (Polaris 10)); first frame 3840x1080: the
+card 41.3 ms, the processor 12.0 ms, the same pixel for pixel ..."; the
+compositor begins on the processor and hands the output to the card
+before its first frame is shown, and the title bars' frame counter says
+which composes), with the self-test's own account when
 that is what failed (the first wrong word, what it was and what the
 processor makes of it, or the step that failed and its answer), why the
 renderer did not start, or how many pixels of the first frame differ
