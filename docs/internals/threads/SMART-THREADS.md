@@ -4103,6 +4103,135 @@ no pool budget (those are step 31).
   unmaps 200 TiB in all and goes on; a single-threaded program's
   addresses are what they were. Medium.
 
+- **K2d as built** (step 13; `process.mlx`, `native/threads.mlx`). A
+  process is marked at its first `thread_create` (`Process.reuses`),
+  and the mark goes with the program (`process_replace` and execve
+  load one with a single thread) and with the process; the child of a
+  branch starts without it, above its parent's highest placed address,
+  and gets none of the ranges given back to its parent (the child of a
+  parent that used its addresses up places no mapping, as before the
+  step).
+  From the mark on, every mapping the kernel places (`memory_map`
+  without flag 1, a memory object's, a device's and a file's pages:
+  `mmapAt`, `mapShared`, `reserve`) is noted by its extent, the mapping
+  and the one page after it that keeps two placed mappings apart, in a
+  table of the process (`placed`). Each unmap (`munmap`, `unreserve`,
+  `thread_exit`'s range) looks at the extents it reached: one with no
+  region left in it goes to a second table (`freed`), made one range
+  with the ranges that touch it. A placement takes the lowest range of
+  `freed` that holds the mapping and its page, and only then the
+  addresses above the last one, as before. Both tables are `Regions`
+  (regions.mlx, unchanged): sorted, in leaf frames, 32,768 records at
+  most, and they go with the process's memory.
+- **When a range is handed out again** is decided under the kernel's
+  lock at the hand-out, and the comment above `Process.threaded` gives
+  the four conditions. (1) All of its placed mapping is unmapped; the
+  regions table is asked, so a part unmapped out of a mapping (std's
+  64 KiB hole below a thread's stack) and a region with no pages
+  (`memory_map`'s flag 4: mlxlibc's guard below a pthread's stack) keep
+  the whole extent out of `freed` while any of the mapping is left, a
+  reservation also when it alone is left, and only the program's own
+  map at the exact address (flag 1) replaces one: step 10's
+  "Remaining". (2) Every processor that ran the space dropped what it
+  had of the range: no `Change` of step 7 lies over it (`changeOver`).
+  (3) No fault on it is in flight that could go wrong: a fault brings
+  an address and is decided against the regions when its processor has
+  the kernel, and a thread that waited for a change makes its access
+  again; a thread that touches memory another thread unmapped finds no
+  mapping or the next one placed there, the program's own race. (4) No
+  kernel path holds a pointer into it: a call that waited is made
+  again from its start, and what the kernel keeps of a program's
+  addresses between entries are numbers it prepares at each use.
+- **Where the plan and the code differ.** The designs put a range into
+  the list "with its item complete" (SMART-RUNTIME 1.8). As built it
+  enters the list at the unmap and is passed by while a change lies
+  over it: the same rule, with no list of ranges for each of a
+  process's eight changes. The rule is needed as written: a memory
+  object's, a device's and a file's mapping write their entries at
+  once, over whatever a change still held there. When the addresses up
+  to the start stack are used up and the range that fits still has a
+  change over it, the kernel completes the change in place
+  (`smp.completeFlush`, as for a write of its own) and does not answer
+  `no_memory` with room there: `mapShared` and `reserve` cannot send
+  their caller to wait and be made again. What a process placed before
+  its first `thread_create` is not noted and is never handed out again
+  (its first heap, the stack it mapped for its first thread): the
+  price of a single-threaded process running none of this. A table
+  without room, or without a frame for a leaf, forgets the range, and
+  its addresses are not handed out again. The test is a tool of its
+  own (`projects/brix/tools/placetest`, `tools/check_brix_places.sh`),
+  not a `threadtest` case, so that steps 11 and 12 could change
+  threadtest beside it. Not in the plan: `system_info` counts the
+  mappings placed at an address given back (its 29th counter, word
+  301; `KernelCounters.placedAgain`; a line of `sysinfo`;
+  `tools/check_brix.sh`'s count is 302), and the spec's `<Threads>`
+  says how mappings are placed. threadtest's `unmap` case (step 7)
+  unmapped a one-page mapping under a reader and then mapped 32 pages,
+  which are now placed where the reader reads; its page is now the
+  first of a mapping of two whose second stays, a hole, which is not
+  handed out.
+- **A single-threaded program sees** one load and a branch in a
+  placement and in an unmap, and its addresses as they were:
+  `placetest single` gets 300 mappings each a page above the one
+  before, whatever was unmapped, and a terabyte 111 times until
+  `no_memory`, and the kernel's count stays 0 (`tools/check_brix_smp.sh`
+  holds it there too). `tools/check_brix_costs.sh`, against the record
+  as it stands: a map 2,403 guest instructions, 4 more than on the
+  commit before the step (bound 2,444), an unmap 3,310, 6 more (bound
+  3,338), a branch 57 more of 333,754, a spawn 71 more of 104,988 (a
+  process's two empty tables set up and released). (P) within
+  `tools/brix_passes.expected`: a system call holds the kernel 4,010
+  cycles at -smp 1, as on the commit before the step, and 12,148 at
+  -smp 4 (bound 12,176).
+- **Run** (2026-12-15, QEMU 8.2.2, TCG, four host processors; all exit
+  0). `tools/check_brix_places.sh` at -smp 1, 4, 16 and 64: `placetest
+  single`'s 3 lines and `placetest`'s 27 at each; 200 TiB mapped and
+  unmapped by two or four threads at once in 2.5 to 4 TiB of
+  addresses; 13,776 to 15,135 mappings placed at an address given back
+  a run; a memory object placed 500 times where a mapping had been,
+  read by a thread that kept its processor and never saw the bytes
+  from before; a page unmapped and an object placed after it 1,500
+  times, 1,068 to 1,372 of them with the page's addresses passed by
+  first because a processor had not answered (none at one processor),
+  and no frame of a page lost under an object; 400 stacks unmapped by
+  their threads' ends and placed again; 33 children that each start a
+  thread, place 520 mappings, unmap every second one and end, after
+  which the machine's free memory is what it was; the addresses used
+  up to the start stack and a mapping unmapped and mapped again at
+  once 300 times at its one place; 0 changes waiting at each, 0 flush
+  interrupts at one processor. Free memory is compared with 64 frames
+  to spare: a fault makes sixteen pages of the test program's own
+  stack or arena, and 11 frames went that way in one run at 64
+  processors. Each rule taken out of a copy of the kernel fails the
+  check: an extent given back while a region is left in it (the hole
+  and the reservation cases, one processor); a range handed out under
+  a change (the frames: 4,227 gone at four processors; the reading
+  thread alone never saw an old byte in QEMU, its processor answers
+  first, which is why the frames are counted); every process marked
+  (`placetest single`'s three); no completing in place (the last case,
+  at four); a process's tables kept at its end (347 frames gone after
+  the children).
+  `tools/check_brix_libc.sh` at 1, 4 and 8 processors with
+  `tests/threads/libc_guard_reuse_brixos.c`: three pthreads live at
+  addresses joined threads' stacks had, 4,500 mappings and 200 stacks
+  come and go around them (3,698 mappings and 199 stacks of them where
+  one had been at one processor, 1,738 and 46 at four, 1,648 and 24 at
+  eight) and none lies over a living thread's guard or stack, a
+  fresh mapping reads zero where another was, a stack overflow faults
+  in the guard with the byte below it as it was, the thread beside it
+  has what it had on its stack, `MAP_FIXED_NOREPLACE` at a guard
+  answers `EEXIST` and `MAP_FIXED` replaces it.
+  `tools/check_brix_threads.sh` at -smp 1, 4, 16 and 64,
+  `tools/check_brix_costs.sh`, `tools/check_brix_passes.sh`,
+  `tools/check_brix_smp.sh` (the count stays 0 where every program has
+  one thread) and `tools/check_brix.sh`.
+- **Remaining.** A range is handed out lowest first, with no regard
+  for which processor's threads had it; step 31's placement may want
+  more. The count of a process's placed and given-back ranges is not
+  said (only the system's count of placements). A program of the
+  Linux view has one thread until step 34, so its addresses are used
+  once.
+
 ### 4.3 Phase B: safe arena and ownership (steps 14 to 19)
 
 **14. L0: the warning channel, ownership conformance, the counts**
