@@ -852,15 +852,18 @@ calling thread, `exit_group` the process;
 `gettid` and `sched_yield` use the native thread calls. The four-thread
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
 files without the kernel's Linux layer; it also runs the pthread section
-of `tools/mlxlibc_check.c` unchanged. Thread names are kept in the
+of `tools/mlxlibc_check.c` unchanged, a C++ pthread ABI fixture, and
+`pthread_exit` versus process-wide `_exit`. Thread names are kept in the
 TCB and the affinity query reports every running processor until K4a
 supplies thread control. A thread CPU-clock query reads process CPU time
 until then. Detach and thread exit atomically choose one stack cleanup
 owner. Concurrent C signal registrations are serialized,
 and a SIGSEGV handler receives the fault address from the brixOS upcall.
 The guard test overflows a pthread's stack and checks both the fault's
-address and the byte immediately below the guard. The remaining X0 work
-is not yet in.
+address and the byte immediately below the guard. The current mlx-cc
+pthread header lacks the priority-inheritance declarations; the libc
+fallback is tested with an explicit C declaration. A guard hole is not
+reserved against later mappings until K2d.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
 

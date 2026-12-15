@@ -4022,6 +4022,39 @@ brixOS runs over the closure's os modules
   and the futex call's own code, which they do not reach. This is what
   the WebKit port's threads wait for. Medium.
 
+- **As built, branch `smart-threads-step10`.** `pthread_create` uses
+  the 64-byte native start record, with the C TCB as its thread pointer
+  and its ID word written and cleared by the kernel. A guard hole
+  separates the usable stack from the alternate signal stack. The
+  brixOS mapping also has room for the entry's 64 KiB mlxlibc stack
+  arena and one C-to-libc export, so a requested 16 KiB stack can start
+  and call libc. Join gives the mapping back; detach and thread exit
+  choose exactly one cleanup owner by an atomic state transition.
+  `gettid`, yield and thread exit use native calls; `exit_group` ends
+  the process.
+- **Waits and compatibility.** `FUTEX_WAIT` and `FUTEX_WAKE` use
+  `memory_wait` and `memory_wake`; relative timeouts become monotonic
+  deadlines and native statuses become errno values. A requeue wakes
+  all source waiters until K3; the comparison in `FUTEX_CMP_REQUEUE`
+  is not atomic with the wake. `PTHREAD_PRIO_INHERIT` selects the plain
+  mutex. Names are in the TCB, affinity reports all online processors,
+  and the thread CPU clock reads process CPU time until K4a. Concurrent
+  C signal registrations are serialized, and the fault upcall supplies
+  SIGSEGV's fault address.
+- **Run.** `check_brix_libc.sh` runs the pthread section of
+  `tools/mlxlibc_check.c`, four C workers with concurrent malloc and
+  madvise and independent file contents, a C++ caller through the C
+  pthread ABI, detach and exit cases, and a stack overflow whose fault
+  is in the guard and whose neighbor is intact. It checks the kernel log
+  for Linux calls. It passes at 1, 4 and 8 processors; the host
+  `check_mlxlibc.sh` passes too. The C++ check does not exercise a C++
+  standard-library `thread`.
+- **Open.** The current mlx-cc `pthread.h` does not declare
+  `pthread_mutexattr_setprotocol` or `PTHREAD_PRIO_INHERIT`, though the
+  libc export is present and the fallback is tested with a declaration
+  in the C fixture. The guard is an unmapped hole; keeping other
+  mappings out of it is K2d's later work.
+
 #### Step 11. K4a: thread control and the thread list
 
 What a raw thread and Observatory need from the kernel before the
