@@ -82,9 +82,10 @@ Commands:
   declaration" after them).
   Without mlx0 the step says skip and the check passes, so a run
   without mlx0 says nothing of it.
-- tools/check_crash_report.sh fails before its own questions about
-  mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
-  install the crash report (std.crash install() first in main).
+- tools/check_crash_report.sh passes the host crash fixtures, then stops
+  before its later mlx-cc checks: projects/brix/tools/display, gpucheck
+  and vkinfo do not install the crash report (std.crash install() first
+  in main).
 
 ## Smart Threads, phase A: steps 1 and 2 (branch threads/m0)
 
@@ -833,6 +834,65 @@ never answers is not named by system_info (it counts what waits).
 thread_yield(id) gives the named thread no preference yet. The kernel's
 Linux layer has no threads (step 34), so a program of the Linux view
 has one thread; mlxlibc's come with step 10.
+
+## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 8 ("As built so far"
+there). Step 7 is on master (#47).
+
+In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
+thread_yield; pages.brixos.mlx delegates, `release` one call);
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+the four lock copies of sql, fontconfig, shaping and collation call it
+through one-`return` wrappers, so the inliner keeps a lock one call;
+sql's `threadId()` on brixOS is thread_self, asked once per thread and
+kept in a threadlocal); `std.thread`
+(`std/src/thread.mlx`, `thread_os.mlx`, `thread_os.brixos.mlx`:
+`spawnRaw`/`spawnRawInto` on an arena of the thread's own, the sizes of
+`Options.arenaSize`, kept pairs, the registry, the block, `current()`,
+`id()`, `RawThread.join`/`joinUntil`/`detach`, `Turns`,
+`parkRecord()`). Neither is imported by
+std.mlx (`@import("std.sync")`, `@import("std.thread")`): the export
+guard is not rekeyed yet. The closure's hook
+(`std/bootstrap/thread_block.mlx`: the header's layout and
+`threadBlock`, null until the first spawn): std.crash's `context` and
+`contextAt` are the calling thread's, and the handler finds the
+faulting thread's block from r14/r15 without the hook, and names the
+thread (`  on thread ID "NAME"`, `Options.name`); brixOS's crash gate
+names `thread_self`. std.sync's parking lot (`Parked`,
+`WaitList`, `park`, `unpark`, `cancel`). Step 6's fixtures start their
+threads with `spawnRawInto` on brixOS (tests/threads/raw_threads.mlx);
+stack_hole_runtime and threadlocal_main_runtime run on brixOS,
+threadlocal_threads is tests/186 through `spawnRaw`. The kernel: a
+fault of a thread while another's upcall runs no longer restarts that
+upcall over its stack (two threads failing at once); the thread yields
+and faults again after it (trap.mlx).
+
+Runs: tools/check_brix, check_brix_smp and check_brix_threads with the
+seam; check_brix_threads -smp 4 with std's two thread tests in brixOS;
+tools/check_std_threads.sh (5 runs, the two new fixtures included);
+tests/345, 372, 375 (and 372 built for brixOS); tools/check_harfbuzz.sh;
+tools/check_brix_threads.sh at -smp 1, 16 and 64; tools/check_profile.sh
+(the two-thread fixture samples both workers).
+(S): the host half passes (lock 50 instructions a pass, 5 fewer than
+recorded; sql-mutex 119, 5 fewer). The brix half was recorded again,
+with the owner's leave (2026-12-15, "später optimieren"): every system
+call costs 7 user cycles more since step 7's kernel (clock 264 to 271,
+wait 231 to 238, large-65536 +14, file and carve-32768 +21), and
+sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
+answered 1 (a recursive lock's owner must be the thread's); with the id
+kept in a threadlocal after the first ask, 114 (recorded).
+
+New tests: sync_park, thread_identity_foreign, files_threads (brixOS),
+thread_churn (200,000 threads twice; 8 s on the host), and the
+worker's own context in crash_full_arena_size's report; host
+(tools/check_std_threads.sh) and brixOS at -smp 1, 4, 16, 64
+(tools/check_brix_threads.sh), tools/check_brix_crash.sh.
+
+Open in step 8: `Options`' other fields; (I). The parser-wide export
+guard remains conservative for programs importing `std.thread`, as the
+language requires; `std.mlx` deliberately imports neither thread module,
+so programs without threads keep export inlining.
 
 ## brixOS kernel
 

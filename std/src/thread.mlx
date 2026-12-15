@@ -1,0 +1,364 @@
+// std.thread, the raw layer (Smart Threads step 8, S1b;
+// docs/internals/threads/SMART-INTERFACE.md 5.2, 9.1 to 9.3,
+// SMART-THREADS.md 3.2): spawnRaw starts a thread on a stack and an arena
+// of its own; RawThread joins or detaches it; current() and id() name the
+// calling thread.
+//
+// A thread's memory is a pair of mappings (SMART-THREADS.md 3.2):
+//
+//   stack mapping:  [ 64 KiB hole | stack: 1 MiB, or Options.stackSize ]
+//   arena mapping:  r14 + 0    the fill word, alone on its cache line
+//                   r14 + 64   the thread block (Block), in a 4 KiB header
+//                   r14 + 4096 values, up to r15
+//                   r15        the thread-local area, a copy of @tlsImage()
+//
+// r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least
+// Options.arenaSize (0: 1 GiB + 8). std never unmaps a pair: an ended
+// thread's pair is kept and taken again by a spawn that asks for the same
+// two sizes, once its exit word reads 0 (the kernel writes 0 there when
+// the thread has ended, and wakes it). The spawner writes nothing into
+// the new arena: the thread writes its own fill word, block and area.
+//
+// A program reaches it as @import("std.thread"): std.mlx does not import
+// it, since the entry calls @arenaSwitch, and a program any of whose
+// modules calls it inlines no export (spec atomics-tls.xml, <Exports>).
+const os = @import("./thread_os.mlx")
+const sync = @import("./sync.mlx")
+const turns_module = @import("./turns.mlx")
+const time = @import("../bootstrap/time.mlx")
+const blocks = @import("../bootstrap/thread_block.mlx")
+
+pub const SpawnError = error { OutOfMemory, TooManyThreads, TooManyRegions }
+
+pub const Turns = struct {
+    state: turns_module.Turns
+
+    pub fn begin(poison: bool) -> Turns {
+        const arena = @arena()
+        var state: turns_module.Turns = undefined
+        turns_module.beginAt(&state, arena.0, poison)
+        return Turns.{ .state = state }
+    }
+
+    pub fn turn(self: *Turns) -> void {
+        turns_module.turnThread(&self.*.state)
+    }
+
+    pub fn used(self: *const Turns) -> usize {
+        return turns_module.used(self.*.state.base)
+    }
+}
+
+pub const Options = struct {
+    name: [16]u8
+    stackSize: usize            // 0: 1 MiB
+    arenaSize: usize            // r15 - r14 the least 2^k + 8 at least this; 0: 1 GiB + 8
+
+    pub fn default() -> Options {
+        var options: Options = undefined
+        var at: usize = 0
+        while at < 16 {
+            options.name[at] = 0
+            at += 1
+        }
+        options.stackSize = 0
+        options.arenaSize = 0
+        return options
+    }
+}
+
+pub const Start = struct {
+    entry: fn(argument: usize) -> void
+    argument: usize
+    arenaBase: usize            // 0: std maps an arena of the thread's own, options.arenaSize long
+    arenaEnd: usize             // with arenaBase: the end (r15); options.arenaSize is not read
+    options: Options
+
+    pub fn default(entry: fn(argument: usize) -> void, argument: usize) -> Start {
+        return Start.{ .entry = entry, .argument = argument, .arenaBase = 0, .arenaEnd = 0, .options = Options.default() }
+    }
+}
+
+// std's per-thread state, at r14 + 64 (std/bootstrap/thread_block.mlx).
+pub const Block = blocks.Block
+
+// What spawnRawInto answers (spawnRaw: the error of each).
+pub const Spawned = enum(u8) { started, outOfMemory, tooManyThreads }
+
+pub const RawThread = struct {
+    key: usize
+
+    // Waits until the thread has ended; its pair is kept for a later
+    // spawn.
+    pub fn join(self: *RawThread) -> void { _ = joinWithin(self.*.key, 0) }
+
+    // As join, until `deadline` (monotonic nanoseconds): whether the
+    // thread ended (when not, it is still to be joined or detached).
+    pub fn joinUntil(self: *RawThread, deadline: u64) -> bool {
+        if deadline == 0 { return joinWithin(self.*.key, 1) }
+        return joinWithin(self.*.key, @intCast(usize, deadline))
+    }
+
+    // The thread goes on alone; its pair is kept when it ends.
+    pub fn detach(self: *RawThread) -> void { @atomicStore(u32, &pairs[self.*.key].state, DETACHED, release) }
+
+    // The thread's native id.
+    pub fn id(self: *const RawThread) -> u32 { return @atomicLoad(u32, &pairs[self.*.key].id, acquire) }
+}
+
+pub const MOST_THREADS: usize = 8192
+pub const HOLE: usize = 65536
+pub const DEFAULT_STACK: usize = 1048576
+pub const DEFAULT_ARENA: usize = 1073741832
+pub const HEADER: usize = blocks.HEADER
+pub const BLOCK_AT: usize = blocks.BLOCK_AT
+const PAGE: usize = 4096
+const LEAST_SHIFT: usize = 16
+const MOST_SHIFT: usize = 46
+
+// A pair's states. A pair is taken again only when it is KEPT or
+// DETACHED and its exit word reads 0.
+const RUNNING: u32 = 1
+const DETACHED: u32 = 2
+const KEPT: u32 = 3
+
+const Pair = struct {
+    stack: usize                // the stack mapping's base (the hole's)
+    stackSize: usize            // past the hole
+    arena: usize                // r14
+    arenaEnd: usize             // r15
+    arenaMapped: usize          // the arena mapping's length (0: the caller's arena)
+    span: usize                 // r15 - r14 of an arena std mapped (0: the caller's)
+    entry: fn(argument: usize) -> void
+    argument: usize
+    exitWord: u32
+    id: u32
+    state: u32
+    reserved: u32
+}
+
+// The registry: entries never move, a key stays its pair's.
+var pairs: [8192]Pair = undefined
+var pairCount: usize = 0
+var registry: u32 = 0
+
+// r15 - r14 for an arena of at least `size` bytes: 0 when none is (above
+// 64 TiB + 8).
+pub fn arenaSpan(size: usize) -> usize {
+    if size == 0 { return DEFAULT_ARENA }
+    var power: usize = 65536
+    var shift = LEAST_SHIFT
+    while shift <= MOST_SHIFT {
+        if power + 8 >= size { return power + 8 }
+        power = power * 2
+        shift += 1
+    }
+    return 0
+}
+
+fn roundUp(value: usize) -> usize { return (value + PAGE - 1) & ~(PAGE - 1) }
+
+// The registry's pair for these sizes: one kept whose thread ended, or a
+// new one mapped. MOST_THREADS: none (`*failed` says why).
+fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
+    sync.lockWord(&registry)
+    var key: usize = 0
+    while key < pairCount {
+        const pair = &pairs[key]
+        const state = @atomicLoad(u32, &pair.*.state, acquire)
+        if (state == KEPT || state == DETACHED) && pair.*.stackSize == stackSize && pair.*.span == span && @atomicLoad(u32, &pair.*.exitWord, acquire) == 0 {
+            @atomicStore(u32, &pair.*.state, RUNNING, release)
+            sync.unlockWord(&registry)
+            return key
+        }
+        key += 1
+    }
+    if pairCount == MOST_THREADS {
+        sync.unlockWord(&registry)
+        failed.* = Spawned.tooManyThreads
+        return MOST_THREADS
+    }
+    const stack = os.map(HOLE + stackSize)
+    if stack == 0 {
+        sync.unlockWord(&registry)
+        failed.* = Spawned.outOfMemory
+        return MOST_THREADS
+    }
+    var arena: usize = 0
+    var mapped: usize = 0
+    if span != 0 {
+        mapped = roundUp(span + @tlsImage().length)
+        arena = os.map(mapped)
+        if arena == 0 {
+            // Nothing ran on the stack: the process's mappings are what
+            // they were.
+            os.unmap(stack, HOLE + stackSize)
+            sync.unlockWord(&registry)
+            failed.* = Spawned.outOfMemory
+            return MOST_THREADS
+        }
+    }
+    os.makeHole(stack, HOLE)
+    key = pairCount
+    const pair = &pairs[key]
+    pair.*.stack = stack
+    pair.*.stackSize = stackSize
+    pair.*.arena = arena
+    pair.*.arenaEnd = if span == 0 { 0 } else { arena + span }
+    pair.*.arenaMapped = mapped
+    pair.*.span = span
+    pair.*.exitWord = 0
+    pair.*.id = 0
+    @atomicStore(u32, &pair.*.state, RUNNING, release)
+    @atomicStore(usize, &pairCount, key + 1, release)
+    sync.unlockWord(&registry)
+    return key
+}
+
+// Starts a thread: Spawned.started and the thread in `into`, or why not
+// (with nothing changed: an arena above 64 TiB + 8 asks the system
+// nothing).
+pub fn spawnRawInto(start: Start, into: *RawThread) -> Spawned {
+    const stackSize = if start.options.stackSize == 0 { DEFAULT_STACK } else { roundUp(start.options.stackSize) }
+    var span: usize = 0
+    if start.arenaBase == 0 {
+        span = arenaSpan(start.options.arenaSize)
+        if span == 0 { return Spawned.outOfMemory }
+    }
+    var failed = Spawned.started
+    const key = takePair(stackSize, span, &failed)
+    if key == MOST_THREADS { return failed }
+    const pair = &pairs[key]
+    // From the first spawn the closure reaches a std thread's block.
+    if blocks.threadBlock == null { blocks.threadBlock = blockAddress }
+    if span == 0 {
+        pair.*.arena = start.arenaBase
+        pair.*.arenaEnd = start.arenaEnd
+    }
+    pair.*.entry = start.entry
+    pair.*.argument = start.argument
+    // The name, in the block before the thread runs (run() leaves it).
+    if span != 0 {
+        unsafe {
+            const block = @ptrFromInt(*Block, pair.*.arena + BLOCK_AT)
+            block.*.name = start.options.name
+        }
+    }
+    // Not 0 until the thread has ended: a join before the kernel writes
+    // the id waits too.
+    @atomicStore(u32, &pair.*.exitWord, 1, release)
+    if !os.start(run, key, pair.*.stack + HOLE + stackSize, pair.*.arena, pair.*.arenaEnd, &pair.*.id, &pair.*.exitWord) {
+        @atomicStore(u32, &pair.*.exitWord, 0, release)
+        @atomicStore(u32, &pair.*.state, KEPT, release)
+        return Spawned.tooManyThreads
+    }
+    into.*.key = key
+    return Spawned.started
+}
+
+pub fn spawnRaw(start: Start) -> SpawnError!RawThread {
+    var thread: RawThread = undefined
+    const spawned = spawnRawInto(start, &thread)
+    if spawned == Spawned.outOfMemory { return SpawnError.OutOfMemory }
+    if spawned == Spawned.tooManyThreads { return SpawnError.TooManyThreads }
+    return thread
+}
+
+// The thread's first steps, on its own stack: its arena, its fill word,
+// its block, its thread-local area; then its entry.
+fn run(key: usize) -> usize {
+    const pair = &pairs[key]
+    enter(pair.*.arena, pair.*.arenaEnd)
+    if pair.*.span != 0 {
+        const base = pair.*.arena
+        const end = pair.*.arenaEnd
+        unsafe {
+            @ptrFromInt(*usize, base).* = base + HEADER
+            const block = @ptrFromInt(*Block, base + BLOCK_AT)
+            block.*.key = key
+            block.*.end = end
+            block.*.stackLow = pair.*.stack + HOLE
+            block.*.stackHigh = pair.*.stack + HOLE + pair.*.stackSize
+            block.*.id = os.selfId()
+            block.*.reserved = 0
+            block.*.contextPointer = 0
+            block.*.contextLength = 0
+            @ptrFromInt(*sync.Parked, base + blocks.PARK_AT).* = sync.Parked.init()
+        }
+        // The whole image, every time: a kept pair holds the last
+        // thread's values.
+        const image = @tlsImage()
+        var at: usize = 0
+        while at < image.length {
+            unsafe { @ptrFromInt(*u8, end + at).* = image[at] }
+            at += 1
+        }
+    }
+    pair.*.entry(pair.*.argument)
+    return 0
+}
+
+// Its own function: one that switches arenas is never inlined and
+// returns with them switched.
+fn enter(base: usize, end: usize) -> void { @arenaSwitch(base, end) }
+
+// Waits for the thread at `key` to end (deadline 0: for ever; 1: not at
+// all), then keeps its pair: whether it ended.
+fn joinWithin(key: usize, deadline: usize) -> bool {
+    const pair = &pairs[key]
+    while true {
+        const seen = @atomicLoad(u32, &pair.*.exitWord, acquire)
+        if seen == 0 { break }
+        if deadline == 1 { return false }
+        var now: usize = 0
+        if deadline != 0 {
+            now = time.monotonicNanoseconds()
+            if now >= deadline { return false }
+        }
+        os.waitExit(&pair.*.exitWord, seen, deadline, now)
+    }
+    @atomicStore(u32, &pair.*.state, KEPT, release)
+    return true
+}
+
+// The calling thread's block: null on a thread std did not start (the
+// main thread, a foreign one): its arena is not in the registry, or its
+// stack is not the registered one.
+pub fn current() -> ?*Block {
+    const arena = @arena()
+    const count = @atomicLoad(usize, &pairCount, acquire)
+    const block = unsafe { @ptrFromInt(*Block, arena.0 + BLOCK_AT) }
+    const key = block.*.key
+    if key >= count { return null }
+    const pair = &pairs[key]
+    if pair.*.arena != arena.0 || pair.*.span == 0 { return null }
+    const frame = @frameAddress()
+    if frame < block.*.stackLow || frame >= block.*.stackHigh { return null }
+    return block
+}
+
+// The calling thread's park record (std.sync's parking lot), in its
+// block: null on a thread std did not start, which keeps one of its own.
+pub fn parkRecord() -> ?*sync.Parked {
+    const block = current()
+    if block == null { return null }
+    return unsafe { @ptrFromInt(*sync.Parked, @intFromPtr(block.?) - BLOCK_AT + blocks.PARK_AT) }
+}
+
+// The hook std/bootstrap/thread_block.mlx gives the closure.
+fn blockAddress() -> usize {
+    const block = current()
+    if block == null { return 0 }
+    return @intFromPtr(block.?)
+}
+
+// The calling thread's native id: from its block, or asked of the system.
+pub fn id() -> u32 {
+    const block = current()
+    if block != null { return block.?.*.id }
+    return os.selfId()
+}
+
+// How many pairs the registry holds (every thread std started that is
+// not on a kept pair).
+pub fn pairsMapped() -> usize { return @atomicLoad(usize, &pairCount, acquire) }

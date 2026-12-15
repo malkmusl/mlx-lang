@@ -381,7 +381,7 @@ Semantics both sides rely on:
   parent that must go on after a task failed asks `handle.wait()` or
   `handle.state()` first and `try`s the `join` only when it is `done`.
 
-### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer S1, `Thread(T)` and `Turns` S3)
+### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer and `Turns` S1, `Thread(T)` S3)
 
 ```mlx
 pub const SpawnError = error { OutOfMemory, TooManyThreads, TooManyRegions }

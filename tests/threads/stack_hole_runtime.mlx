@@ -20,10 +20,16 @@
 // alternate signal stack the thread installs itself (on Linux a clone
 // child has none: std/src/crash_os.mlx sets one for the installing thread
 // only), notes the address and exits the thread; the main thread joins it
-// by CLONE_CHILD_CLEARTID and a futex. Runs on Linux now and on brixOS
-// with step 8 of SMART-THREADS.md. Exits 13.
+// by CLONE_CHILD_CLEARTID and a futex. On brixOS (step 8 of
+// SMART-THREADS.md) the hole is unmapped, the fault comes to the
+// program's upcall (on a stack of its own), which notes the address and
+// ends the thread; thread_create starts it on its arena, and the main
+// thread waits on its exit word. Exits 13.
 const bootstrap = @import("../../std/bootstrap/root.mlx")
+const builtin = @import("builtin")
 const linux = bootstrap.linux
+const brix = @import("../../std/bootstrap/os/brix.mlx")
+const upcalls = @import("../../std/bootstrap/os/upcalls.mlx")
 const thread = linux.thread
 const wide_frame = @import("./support/wide_frame.mlx")
 
@@ -66,9 +72,68 @@ fn onAlternateStack() -> bool {
     return linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&stack), 0) == 0
 }
 
-// The thread's start: its alternate signal stack, its own arena.
+// brixOS: the fault's address, then the thread ends (the upcall with
+// it: the kernel lets the next one run).
+fn onFault(record: upcalls.Record, context: usize) -> void {
+    fault = upcalls.word(context, upcalls.FAULT_ADDRESS)
+    brix.threadExit(0, 0, 0)
+}
+
+var body: fn(usize) -> usize = undefined
+var exitWord: u32 = 0
+var idWord: u32 = 0
+
+export fn stackHoleEntry(argument: usize, unused: usize) -> void {
+    _ = body(argument)
+    brix.threadExit(0, 0, 0)
+}
+
+// brixOS's run: the thread on the stack below `top` and on arena `which`.
+fn runNative(entry: fn(usize) -> usize, top: usize, which: usize) -> isize {
+    body = entry
+    fault = 0
+    exitWord = 1
+    const base = arenas + which * ARENA
+    var record: brix.ThreadStartArena = undefined
+    record.entry = unsafe { @intFromPtr(stackHoleEntry) }
+    record.stack = top
+    record.argument = 7
+    record.second = 0
+    record.threadPointer = 0
+    record.idWord = @intFromPtr(&idWord)
+    record.exitWord = @intFromPtr(&exitWord)
+    record.flags = brix.Threads.DETACHED
+    record.reserved = 0
+    record.arenaBase = base
+    record.arenaEnd = base + ARENA
+    record.priority = 0
+    record.domain = 0
+    record.energy = 0
+    var at: usize = 0
+    while at < 11 {
+        record.reserved2[at] = 0
+        at += 1
+    }
+    const made = brix.threadCreateOnArena(&record)
+    if made <= 0 { return made }
+    while true {
+        const seen = @atomicLoad(u32, &exitWord, acquire)
+        if seen == 0 { break }
+        _ = brix.memoryWait(&exitWord, seen, brix.MemoryWait.FOREVER, 0)
+    }
+    return made
+}
+
+fn start(entry: fn(usize) -> usize, top: usize, which: usize) -> isize {
+    if comptime builtin.os == builtin.Os.brixos { return runNative(entry, top, which) }
+    return run(entry, top)
+}
+
+// The thread's start: its alternate signal stack (Linux), its own arena.
 fn begin(which: usize) -> bool {
-    if !onAlternateStack() { return false }
+    if comptime builtin.os != builtin.Os.brixos {
+        if !onAlternateStack() { return false }
+    }
     const base = arenas + which * ARENA
     unsafe { @ptrFromInt(*usize, base).* = base + 8 }
     @arenaSwitch(base, base + ARENA)
@@ -129,17 +194,27 @@ fn inHole(address: usize) -> bool {
     return address >= region + BELOW && address < region + BELOW + HOLE
 }
 
+fn mapSome(length: usize) -> isize {
+    if comptime builtin.os == builtin.Os.brixos { return brix.map(length) }
+    return linux.syscall6(linux.SYS_mmap, 0, length, 3, 34, 18446744073709551615, 0)
+}
+
 pub fn main() -> u8 {
-    const mapped = linux.syscall6(linux.SYS_mmap, 0, BELOW + HOLE + STACK, 3, 34, 18446744073709551615, 0)
+    const mapped = mapSome(BELOW + HOLE + STACK)
     if mapped < 0 { return 1 }
     region = @intCast(usize, mapped)
-    const arena_mapping = linux.syscall6(linux.SYS_mmap, 0, 2 * ARENA, 3, 34, 18446744073709551615, 0)
+    const arena_mapping = mapSome(2 * ARENA)
     if arena_mapping < 0 { return 2 }
     arenas = @intCast(usize, arena_mapping)
     var at: usize = 0
     while at < BELOW {
         unsafe { @ptrFromInt(*u8, region + at).* = PATTERN }
         at += 1
+    }
+    if comptime builtin.os == builtin.Os.brixos {
+        if brix.unmap(region + BELOW, HOLE) != 0 { return 3 }
+        if !upcalls.handle(brix.Event.FAULT, onFault) { return 4 }
+        return holes()
     }
     if linux.syscall3(linux.SYS_mprotect, region + BELOW, HOLE, 0) != 0 { return 3 }
     var restorer: usize = 0
@@ -150,17 +225,22 @@ pub fn main() -> u8 {
     }
     var action = SignalAction.{ .handler = handler, .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
     if linux.syscall4(linux.SYS_rt_sigaction, linux.SIGSEGV, @intFromPtr(&action), 0, 8) != 0 { return 4 }
+    return holes()
+}
+
+// The two threads, each ending in the hole.
+fn holes() -> u8 {
     const stack_base = region + BELOW + HOLE
 
     // Recursion down the whole stack.
-    if run(recurse, stack_base + STACK) <= 0 { return 5 }
+    if start(recurse, stack_base + STACK, 0) <= 0 { return 5 }
     if !inHole(fault) { return 6 }
     if reached < 16 { return 7 }
     if !patternKept() { return 8 }
 
     // The wide frame, entered from the stack's last page.
     reached = 0
-    if run(widen, stack_base + PAGE) <= 0 { return 9 }
+    if start(widen, stack_base + PAGE, 1) <= 0 { return 9 }
     if !inHole(fault) { return 10 }
     if reached != 0 { return 11 }
     if !patternKept() { return 12 }
