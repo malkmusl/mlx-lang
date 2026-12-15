@@ -49,7 +49,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads; do
+for fixture in crash_two_threads crash_full_arena_thread heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads sync_lock_stress thread_spawn_raw; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -104,6 +104,9 @@ while [[ $run_index -lt $runs ]]; do
 
     run frames 13 MLX_FRAMES=1 "$work/diagnostics_threads"
     run gpu 13 "$work/diagnostics_threads" gpu
+
+    run sync 13 "$work/sync_lock_stress"
+    run spawn 13 "$work/thread_spawn_raw"
 done
 echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
 echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
@@ -111,4 +114,6 @@ echo "ok   16 threads on the heap's large blocks: kept, counted exactly under th
 echo "ok   the keep: a sparse 48 MiB block taken again as resident as a fresh one, a 2 MiB block kept and zeroed ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"
 echo "ok   std.turns on a thread sharing the main arena releases nothing, also when it locates first ($runs runs)"
+echo "ok   std.sync: 8 threads, 800,000 rounds of one Lock, one Once run once ($runs runs)"
+echo "ok   std.thread.spawnRaw: arenas of their own, the sizes asked, kept pairs, 2,000 threads one after the other ($runs runs)"
 echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"

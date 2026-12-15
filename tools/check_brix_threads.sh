@@ -57,8 +57,12 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet --target=x86_64-brixos projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet --target=x86_64-brixos projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo"
-echo "ok   the kernel, threadtest and the image build"
+# std's threads (Smart Threads step 8): std.thread.spawnRaw on thread_create
+# with an arena of its own, std.sync's Lock and Once on memory_wait.
+"$compiler" --quiet --target=x86_64-brixos tests/threads/thread_spawn_raw.mlx -o "$work/spawnraw"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/sync_lock_stress.mlx -o "$work/synclock"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock"
+echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
 # matching $1.
@@ -101,6 +105,9 @@ for n in "${counts[@]}"; do
     printf 'sysinfo\r' >&3
     wait_for '^flushes of spaces on several processors: ' 1 120
     wait_for '^root@brix:[^#]*# $' 3 120
+    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"\r' >&3
+    wait_for '^synclock [0-9]*$' 1 "$limit"
+    wait_for '^root@brix:[^#]*# $' 4 120
     exec 3>&-
     kill "$qemu_pid" 2> /dev/null || true
     wait "$qemu_pid" 2> /dev/null || true
@@ -114,6 +121,8 @@ for n in "${counts[@]}"; do
     (( $(grep -ac '^ok   ' "$work/serial.txt") == 36 )) || fail "-smp $n: threadtest has 36 lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     grep -aq "^threads made until too_many: $(bound "$n")\$" "$work/serial.txt" || fail "-smp $n: a process's bound of threads is not $(bound "$n")"
     ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
+    grep -aq '^synclock 13$' "$work/serial.txt" || fail "-smp $n: std.sync's lock test did not exit 13"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then
@@ -121,6 +130,6 @@ for n in "${counts[@]}"; do
     else
         [[ "$flushes" != *": 0 interrupts,"* ]] || fail "-smp $n: no flush interrupt was taken ($flushes)"
     fi
-    echo "ok   -smp $n: threadtest at $scale% (${flushes#flushes of spaces on several processors: })"
+    echo "ok   -smp $n: threadtest at $scale%, std.thread and std.sync (${flushes#flushes of spaces on several processors: })"
 done
 echo "PASS"
