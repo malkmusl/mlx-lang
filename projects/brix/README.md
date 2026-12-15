@@ -2035,7 +2035,24 @@ context's end says its sums in the log ("gpu: context 0 (process 41)'s
 submits: 812 seen done, they waited 240 ms before the card began them
 (1900 us the longest) and the card ran them 5300 ms (9100 us the
 longest)"), the way down the boot's ("gpu: all programs' submits at this
-boot: ..."). The same part has the clocks the card runs at: once the
+boot: ..."). While the process that has the display (the compositor: the one
+that mapped the display's pixels last) has a context on the card, the
+kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
+process's submits go to the ring at once; the others' go while nothing is
+in flight, one at a time and each context in its turn (the one given the
+ring longest ago first), so the compositor's next submit has one submit of
+another's in front of it at the most; after four of its submits that went
+in front of waiting work one of the others goes first. A submit that
+waits is given at the next look at the ring, which is the card's
+interrupt for the work before it. The log says once when that begins
+("gpu: the ring's order is the kernel's from here: process 41 has the
+display and works on the card; ...") and on the way down what it did
+("gpu: the ring's order at this boot: 5120 submits waited for their turn,
+310 of the display's went in front of waiting work, 0 dropped with their
+contexts"); the record's pending and flying say how many submits are not
+done and how many of them are on the ring. While the compositor does not
+work on the card, submits go to the ring as they come, as before.
+The same part has the clocks the card runs at: once the
 stages are through, the kernel asks the card's controller for its engine
 clock and its memory clock (the two questions Linux's sensors ask; two
 messages to the SMC, once at a boot, each answer waited for a twentieth
