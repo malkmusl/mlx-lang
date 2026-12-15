@@ -440,6 +440,7 @@ fn kindOf(signal: usize) -> u32 {
     if signal == 2 { return brix.Event.INTERRUPT }
     if signal == 3 { return brix.Event.QUIT }
     if signal == 9 { return brix.Event.KILL }
+    if signal == 11 { return brix.Event.FAULT }
     if signal == 13 { return brix.Event.BROKEN }
     if signal == 15 { return brix.Event.TERMINATE }
     if signal == 17 { return brix.Event.CHILD }
@@ -482,64 +483,81 @@ const SIGNALS: usize = 65
 var handlers: [65]usize = undefined // (per run)
 var flagsOf: [65]usize = undefined // (per run)
 var blocked: usize = 0 // (per run)
-var handlersReady: bool = false // (per run)
+var signalOwner: u32 = 0
+var signalDepth: u32 = 0
 
-fn readyHandlers() -> void {
-    if handlersReady { return }
-    var k: usize = 0
-    while k < SIGNALS {
-        handlers[k] = 0
-        flagsOf[k] = 0
-        k += 1
+// An upcall can interrupt sigaction on the thread that holds this lock.
+fn lockSignals() -> void {
+    const self = brix.threadSelf()
+    if @atomicLoad(u32, &signalOwner, acquire) == self {
+        signalDepth += 1
+        return
     }
-    handlersReady = true
+    while true {
+        const acquired = @cmpxchgStrong(u32, &signalOwner, 0, self, acquire, monotonic)
+        if acquired.0 { break }
+        _ = brix.memoryWait(&signalOwner, acquired.1, brix.MemoryWait.FOREVER, 0)
+    }
 }
 
-const CHandler = fn(signal: i32) -> void
+fn unlockSignals() -> void {
+    if signalDepth != 0 {
+        signalDepth -= 1
+        return
+    }
+    @atomicStore(u32, &signalOwner, 0, release)
+    _ = brix.memoryWake(&signalOwner, brix.MemoryWait.FOREVER, 0)
+}
+
 const CAction = fn(signal: i32, info: usize, context: usize) -> void
-const SA_SIGINFO: usize = 4
 
 // An event whose signal has a handler: the handler, with a siginfo of
 // the signal and the sender.
 fn onEvent(record: upcalls.Record, context: usize) -> void {
     const signal = signalOf(record.kind)
     if signal >= SIGNALS { return }
-    const handler = handlers[signal]
+    const handler = @atomicLoad(usize, &handlers[signal], acquire)
     if handler <= 1 { return }
     var info: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
     info[0] = signal
-    info[2] = @intCast(usize, record.sender)
-    if flagsOf[signal] & SA_SIGINFO != 0 {
-        const action = unsafe { @ptrFromInt(CAction, handler) }
-        action(@intCast(i32, signal), @intFromPtr(&info), context)
-    } else {
-        const plain = unsafe { @ptrFromInt(CHandler, handler) }
-        plain(@intCast(i32, signal))
-    }
+    info[2] = if record.kind == brix.Event.FAULT { upcalls.word(context, upcalls.FAULT_ADDRESS) } else { @intCast(usize, record.sender) }
+    // Both handler forms use the C ABI: a one-argument handler ignores
+    // the two additional arguments, so delivery need not lock.
+    const action = unsafe { @ptrFromInt(CAction, handler) }
+    action(@intCast(i32, signal), @intFromPtr(&info), context)
 }
 
 // rt_sigaction: struct sigaction is handler, flags, restorer, mask.
 fn sigaction(signal: usize, action: usize, old: usize) -> isize {
     if signal == 0 || signal >= SIGNALS || signal == 9 || signal == 19 { return EINVAL }
-    readyHandlers()
+    lockSignals()
     if old != 0 {
-        words(old)[0] = handlers[signal]
+        words(old)[0] = @atomicLoad(usize, &handlers[signal], acquire)
         words(old)[1] = flagsOf[signal]
         words(old)[2] = 0
         words(old)[3] = 0
     }
-    if action == 0 { return 0 }
-    handlers[signal] = words(action)[0]
-    flagsOf[signal] = words(action)[1]
-    const kind = kindOf(signal)
-    if handlers[signal] == 0 {
-        upcalls.release(kind)
-    } else if handlers[signal] == 1 {
-        // Ignored: claimed and dropped (the upcall finds no handler).
-        _ = upcalls.handle(kind, onEvent)
-    } else {
-        _ = upcalls.handle(kind, onEvent)
+    if action == 0 {
+        unlockSignals()
+        return 0
     }
+    const previousHandler = @atomicLoad(usize, &handlers[signal], acquire)
+    const previousFlags = flagsOf[signal]
+    const handler = words(action)[0]
+    flagsOf[signal] = words(action)[1]
+    @atomicStore(usize, &handlers[signal], handler, release)
+    const kind = kindOf(signal)
+    if handler == 0 {
+        upcalls.release(kind)
+    } else {
+        if !upcalls.handle(kind, onEvent) {
+            flagsOf[signal] = previousFlags
+            @atomicStore(usize, &handlers[signal], previousHandler, release)
+            unlockSignals()
+            return ENOMEM
+        }
+    }
+    unlockSignals()
     return 0
 }
 

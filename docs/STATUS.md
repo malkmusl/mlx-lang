@@ -848,7 +848,11 @@ usable stack (above the alternate signal stack). `exit` ends the calling thread,
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
 files without the kernel's Linux layer. Thread names are kept in the
 TCB and the affinity query reports every running processor until K4a
-supplies thread control. The remaining X0 work is not yet in.
+supplies thread control. Concurrent C signal registrations are serialized,
+and a SIGSEGV handler receives the fault address from the brixOS upcall.
+The guard test overflows a pthread's stack and checks both the fault's
+address and the byte immediately below the guard. The remaining X0 work
+is not yet in.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
 

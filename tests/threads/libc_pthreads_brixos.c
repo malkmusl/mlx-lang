@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,11 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t barrier;
 static int count;
 static int failures;
+static volatile sig_atomic_t handled;
+
+static void notice(int signal_number) {
+    if (signal_number == SIGUSR1) handled = 1;
+}
 
 static void *worker(void *argument) {
     long id = (long)argument;
@@ -27,6 +33,12 @@ static void *worker(void *argument) {
     if (pthread_setname_np(pthread_self(), "brix-worker") != 0) return (void *)13;
     if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0) return (void *)14;
     if (strcmp(name, "brix-worker") != 0) return (void *)15;
+    struct sigaction action = {0};
+    action.sa_handler = notice;
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 50; i++) {
+        if (sigaction(SIGUSR1, &action, 0) != 0) return (void *)16;
+    }
     pthread_attr_t attributes;
     void *stack;
     size_t stack_size;
@@ -73,6 +85,7 @@ int main(int argc, char **argv) {
         if (pthread_join(threads[i], &result) != 0 || result != 0) failures++;
     }
     if (count != 800 || failures != 0) return 3;
+    if (raise(SIGUSR1) != 0 || !handled) return 8;
     puts("native pthreads ok");
     return 0;
 }
