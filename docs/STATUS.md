@@ -844,7 +844,8 @@ thread_yield; pages.brixos.mlx delegates, `release` one call);
 `std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
 the four lock copies of sql, fontconfig, shaping and collation call it
 through one-`return` wrappers, so the inliner keeps a lock one call;
-sql's `threadId()` on brixOS is thread_self); `std.thread`
+sql's `threadId()` on brixOS is thread_self, asked once per thread and
+kept in a threadlocal); `std.thread`
 (`std/src/thread.mlx`, `thread_os.mlx`, `thread_os.brixos.mlx`:
 `spawnRaw`/`spawnRawInto` on an arena of the thread's own, the sizes of
 `Options.arenaSize`, kept pairs, the registry, the block, `current()`,
@@ -861,8 +862,9 @@ recorded; sql-mutex 119, 5 fewer). The brix half was recorded again,
 with the owner's leave (2026-12-15, "später optimieren"): every system
 call costs 7 user cycles more since step 7's kernel (clock 264 to 271,
 wait 231 to 238, large-65536 +14, file and carve-32768 +21), and
-sql-mutex 105 to 290 since its `threadId()` asks thread_self where it
-answered 1 (a recursive lock's owner must be the thread's).
+sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
+answered 1 (a recursive lock's owner must be the thread's); with the id
+kept in a threadlocal after the first ask, 114 (recorded).
 
 Open in step 8: mlx-profile on every thread, std.crash's arena of its
 own size, the export guard and then std.mlx's imports, `Turns`, the

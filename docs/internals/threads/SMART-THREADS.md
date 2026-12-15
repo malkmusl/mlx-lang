@@ -3241,7 +3241,9 @@ and nobody gets a new or wider translation of that page. No timeout.
     lock word inside another record; the four copies call them through
     wrappers of one `return` each (the inliner takes only those), so a
     lock is still one call; sql's `threadId()` on brixOS is
-    `thread_self`;
+    `thread_self`, asked once per thread and kept in a threadlocal (a
+    mutex's enter is a load: (S) sql-mutex 114 cycles, 290 with a call
+    each time);
   - `std.thread` (`std/src/thread.mlx`, `thread_os.mlx`,
     `thread_os.brixos.mlx`): `spawnRaw` and `spawnRawInto` (the same
     with a `Spawned` status: Mlx cannot inspect an error union, IF 0,
