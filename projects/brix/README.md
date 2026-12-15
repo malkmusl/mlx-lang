@@ -2052,6 +2052,18 @@ display and works on the card; ...") and on the way down what it did
 contexts"); the record's pending and flying say how many submits are not
 done and how many of them are on the ring. While the compositor does not
 work on the card, submits go to the ring as they come, as before.
+A desktop program whose frame the card did not finish in the five seconds
+its canvas waits (std.ui.gpu_canvas) does not keep off the card for the
+rest of its run: its window (std.ui.wayland.panel) waits for the late
+frame to end before it gives back the frame's buffers (a frame the card
+still runs finds them, no fault), closes the device, draws on the
+processor and says when it tries again ("canvas: the device did not
+finish a frame; drawing on the cpu, the device is tried again in 10 s");
+the frame after that wait opens the device anew ("canvas: the device is
+tried again: it draws the program's frames"). A device that fails again
+within a minute waits twice as long (five minutes at the most), and after
+six tries in a row the program stays on the processor ("... from now on
+(the device failed 7 times in a row)").
 The same part has the clocks the card runs at: once the
 stages are through, the kernel asks the card's controller for its engine
 clock and its memory clock (the two questions Linux's sensors ask; two
