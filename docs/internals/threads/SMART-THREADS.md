@@ -3184,18 +3184,14 @@ and nobody gets a new or wider translation of that page. No timeout.
   the same line, byte for byte; the rest identical, (Is).
 - **`spawnRaw` is a plain `fn` here** and an `unsafe fn` from L1;
   before L1 nothing is checked anyway, so this step waits for no rule.
-- **Before the first `@arenaSwitch` in std: the export guard.** C0's
-  guard against inlining an export (`ir/inline.mlx`, keyed on
-  `Loader.parsedArenaSwitch`) is parser-wide: any module that names
-  the builtin, called or not, turns export inlining off for the whole
-  program. The entry above calls `@arenaSwitch` from a std module that
-  `std.mlx` imports, so every program that imports std would lose
-  export inlining. This step keys the guard on what is left, as the
-  frame probe is (a surviving function that holds a live
-  `arena_switch`, `function_dce.switchesArenas`), or on the modules
-  reachable from the program's functions, and adds a check that a
-  program importing std without switching keeps its exports inlined
-  ((Ic) of such a program). Second round of C0's review.
+- **Export guard.** `std.thread` is an explicit module import, not an
+  import of `std.mlx`: only a program that imports `std.thread` parses
+  `@arenaSwitch`, so programs without threads retain export inlining.
+  Programs that do import it keep the parser-wide guard
+  (`Loader.parsedArenaSwitch`), which matches the normative rule that
+  no export in a program with an `@arenaSwitch` module is inlined.
+  Narrowing this conservative gate to surviving switches is a future
+  compiler optimization, not a prerequisite for the raw thread API.
 - **The thread-local area: step 9's edit, which is this step's** (step 9
   landed first, before `std/src/thread.mlx` existed; spec
   `atomics-tls.xml`, `<TLS>`). `spawnRaw`'s arena mapping is
@@ -3260,8 +3256,7 @@ and nobody gets a new or wider translation of that page. No timeout.
     guard is not yet keyed on what is left, and only a program that
     imports `std.thread` loses export inlining. That also keeps the
     question of std's threadlocals out of programs without threads.
-  Not yet: item 6 (`std.crash`), the guard, `Turns`,
-  the parking lot, the hook, the tests `thread_identity_foreign`,
+  Not yet: the parking lot, the hook, the tests `thread_identity_foreign`,
   `files_threads`, `crash_full_arena_size`, `thread_churn` at
   200,000. Tests in: `tests/threads/sync_lock_stress.mlx`,
   `thread_spawn_raw.mlx` (isolation, the seven sizes, 64 TiB + 9

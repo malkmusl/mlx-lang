@@ -869,10 +869,12 @@ sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
 answered 1 (a recursive lock's owner must be the thread's); with the id
 kept in a threadlocal after the first ask, 114 (recorded).
 
-Open in step 8: the export guard and then std.mlx's imports, the parking
-lot, the closure's hook, and the tests the plan lists that are
-not written yet (thread_identity_foreign, files_threads,
-thread_churn at 200,000); (I).
+Open in step 8: the parking lot, the closure's hook, and the tests the
+plan lists that are not written yet (thread_identity_foreign,
+files_threads, thread_churn at 200,000); (I). The parser-wide export
+guard remains conservative for programs importing `std.thread`, as the
+language requires; `std.mlx` deliberately imports neither thread module,
+so programs without threads keep export inlining.
 
 ## brixOS kernel
 
