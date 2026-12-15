@@ -48,11 +48,12 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix projects/coreutils/cat/main.mlx -o "$work/cat"
 "$compiler" --quiet $brix --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init \
     compiler/libc/libc.mlx -o "$work/libmlxc.so.1"
+"$compiler" --quiet $brix tests/threads/libc_futex_brixos.mlx -o "$work/libcfutex"
 # The host's test program, its file in brixOS's /temporary (/tmp is the
 # Linux layer's name for it).
 sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tests/libc.c > "$work/libc.c"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/ctest" "$work/libc.c" 2> "$work/cc.err" || fail "mlx-cc: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -100,8 +101,12 @@ expected two > "$work/direct.expected"
 diff "$work/direct.expected" "$work/direct.out" > "$work/direct.diff" || fail "libmlxc.so.1 PROGRAM prints otherwise (< expected, > brixOS): $(cat "$work/direct.diff")"
 echo "ok   libmlxc.so.1 run as a program (a shared object the kernel loads) maps the C program itself and runs it"
 
+run futex "libcfutex"
+grep -qx 'exit 13' "$work/futex.out" || fail "libc futex wait/wake or timeout failed" "$work/futex.out"
+echo "ok   libc futex waits and wakes on native brixOS, including deadlines and private flags"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

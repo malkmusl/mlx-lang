@@ -835,6 +835,14 @@ thread_yield(id) gives the named thread no preference yet. The kernel's
 Linux layer has no threads (step 34), so a program of the Linux view
 has one thread; mlxlibc's come with step 10.
 
+## Smart Threads, phase A: step 10, X0 (in progress)
+
+mlxlibc's brixOS futex wait and wake use native `memory_wait` and
+`memory_wake`. Relative wait timeouts become monotonic deadlines; native
+statuses become errno values. Private and process-local non-private
+waiters share the same key. Other futex operations still return ENOSYS.
+Native pthread creation and the remaining X0 work are not yet in.
+
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
 
 docs/internals/threads/SMART-THREADS.md 4.2, step 8 ("As built so far"
