@@ -27,6 +27,17 @@
 //     const count = gpucard.look(0, &device, &now, &list, list.length)
 //     if count >= 0 && now.served { ... gpucard.loadPerMille(&before, &now) ... }
 //
+// Behind the work such a kernel gives the submits' times (Times: how long
+// submits waited before the card began them and how long the card ran
+// them, summed and the longest of each, the clocks the card runs at, and a
+// ContextTimes for each context). `lookAll` reads all three parts in one
+// read:
+//
+//     var times: gpucard.Times = undefined
+//     var contexts: [gpucard.MOST_CONTEXTS]gpucard.ContextTimes = undefined
+//     _ = gpucard.lookAll(0, &device, &now, &list, list.length, &times, &contexts, contexts.length)
+//     if times.given { ... times.waited / times.counted, times.engineClock ... }
+//
 // What a context does (memory for the card, its addresses, submits and
 // fences) is served by the kernel at a boot whose card's engines came up
 // as far as programs' address spaces (`Device.computeRings` is 1 then and
@@ -80,6 +91,17 @@ pub const PROCESS_WORK: usize = 48
 pub const MOST_PROCESSES: usize = 16
 // The longest record there is: what `look` reads into.
 pub const MOST_RECORD: usize = WORK_AT + WORK + MOST_PROCESSES * PROCESS_WORK
+
+// The record's third part, the submits' times (Times), which the kernel
+// gives after the last process record: its fixed bytes and a context's
+// record's as this module knows them (the record says its own, and a
+// longer one is read as far as these go), the most contexts a record
+// lists, and the longest record with all three parts: what `lookAll`
+// reads into.
+pub const TIMES: usize = 80
+pub const CONTEXT_TIMES: usize = 64
+pub const MOST_CONTEXTS: usize = 16
+pub const LONGEST_RECORD: usize = MOST_RECORD + TIMES + MOST_CONTEXTS * CONTEXT_TIMES
 
 // The most cards looked for (/devices/gpu0 to gpu7).
 pub const MOST: usize = 8
@@ -271,6 +293,73 @@ pub const ProcessWork = struct {
     flags: u32
 }
 
+// The times' flags (Times.flags): the card's clocks were read.
+pub const TimesFlag = struct {
+    pub const CLOCKS: u32 = 0x1
+}
+
+// A context's flags (ContextTimes.flags): it was lost; its process has
+// the display (its work goes first on the ring); its handles are closed
+// and it waits for its work to end.
+pub const ContextFlag = struct {
+    pub const LOST: u32 = 0x1
+    pub const DISPLAY: u32 = 0x2
+    pub const ENDING: u32 = 0x4
+}
+
+// The submits' times, the record's third part. A submit waited from the
+// moment the kernel took the call to the moment the kernel saw that the
+// card had begun it, and ran from there to the moment the kernel saw it
+// done; both are the kernel's clock at its looks at the card's ring (the
+// card's interrupt, the timer's tick), since the card stamps no time.
+pub const Times = struct {
+    // Whether the record had this part (false: a kernel that serves no
+    // context, or one that does not measure; every other field is 0).
+    given: bool
+    // TimesFlag.
+    flags: u32
+    // The submits seen done since the start, of all contexts; the
+    // nanoseconds they waited and ran, summed; the longest wait and the
+    // longest run of one submit.
+    counted: u64
+    waited: u64
+    ran: u64
+    waitedMost: u64
+    ranMost: u64
+    // The clocks the card runs at, kHz, as the card said them when the
+    // kernel had its engines up (not the ROM's defaults: Device), and the
+    // kernel's clock then (nanoseconds since the start); 0 without
+    // TimesFlag.CLOCKS.
+    engineClock: u32
+    memoryClock: u32
+    clocksAt: u64
+    // The submits taken and not seen done yet, and of them those on the
+    // card's ring now (the others wait in the kernel for their turn).
+    pending: u32
+    flying: u32
+    // How many context records the kernel's record has.
+    contexts: u32
+}
+
+// One context's submits.
+pub const ContextTimes = struct {
+    // The kernel's number of the context (its log's) and the pid of the
+    // process that made it.
+    context: u32
+    process: u32
+    // Its submits taken, and of them those seen done; the nanoseconds
+    // those waited and ran, summed, and the longest of each.
+    submits: u64
+    counted: u64
+    waited: u64
+    ran: u64
+    waitedMost: u64
+    ranMost: u64
+    // ContextFlag; its submits taken and not seen done yet.
+    flags: u32
+    pending: u32
+}
+
 fn get32(bytes: [*]const u8, at: usize) -> u32 {
     return @intCast(u32, @intCast(usize, bytes[at]) | (@intCast(usize, bytes[at + 1]) << 8) | (@intCast(usize, bytes[at + 2]) << 16) | (@intCast(usize, bytes[at + 3]) << 24))
 }
@@ -356,6 +445,74 @@ pub fn decodeWork(bytes: [*]const u8, length: usize, into: *Work, processes: [*]
     }
     return count
 }
+
+// No times: what a record without the third part gives.
+fn noTimes() -> Times { return Times.{ .given = false, .flags = 0, .counted = 0, .waited = 0, .ran = 0, .waitedMost = 0, .ranMost = 0, .engineClock = 0, .memoryClock = 0, .clocksAt = 0, .pending = 0, .flying = 0, .contexts = 0 } }
+
+// The record's third part in `bytes` (`length` of them read, from the
+// record's start) into `into`, and its context records into `contexts`,
+// `capacity` of them at most: how many were read. `into.given` is false
+// (and everything else 0) when the record has no such part: it ends with
+// its second part, or less was read than the part's fixed bytes. The part
+// lies behind the process records the second part counts, and says its
+// own sizes: a longer one of a later kernel is read as far as this one
+// goes. Context records beyond what was read or beyond `capacity` are
+// left out (`into.contexts` still says how many the record has).
+pub fn decodeTimes(bytes: [*]const u8, length: usize, into: *Times, contexts: [*]ContextTimes, capacity: usize) -> usize {
+    into.* = noTimes()
+    if length < WORK_AT + WORK { return 0 }
+    const said = @intCast(usize, get32(bytes, 0))
+    if said < WORK_AT + WORK { return 0 }
+    const have = if said < length { said } else { length }
+    const each = @intCast(usize, get32(bytes, WORK_AT + 80))
+    if each < PROCESS_WORK { return 0 }
+    const base = WORK_AT + WORK + @intCast(usize, get32(bytes, WORK_AT + 76)) * each
+    if base + TIMES > have { return 0 }
+    const own = @intCast(usize, get32(bytes, base))
+    const per = @intCast(usize, get32(bytes, base + 4))
+    if own < TIMES || per < CONTEXT_TIMES { return 0 }
+    into.*.given = true
+    into.*.contexts = get32(bytes, base + 8)
+    into.*.flags = get32(bytes, base + 12)
+    into.*.counted = get64(bytes, base + 16)
+    into.*.waited = get64(bytes, base + 24)
+    into.*.ran = get64(bytes, base + 32)
+    into.*.waitedMost = get64(bytes, base + 40)
+    into.*.ranMost = get64(bytes, base + 48)
+    into.*.engineClock = get32(bytes, base + 56)
+    into.*.memoryClock = get32(bytes, base + 60)
+    into.*.pending = get32(bytes, base + 64)
+    into.*.flying = get32(bytes, base + 68)
+    into.*.clocksAt = get64(bytes, base + 72)
+    var count: usize = 0
+    while count < @intCast(usize, into.*.contexts) && count < capacity {
+        const at = base + own + count * per
+        if at + per > have { break }
+        contexts[count] = ContextTimes.{ .context = get32(bytes, at), .process = get32(bytes, at + 4), .submits = get64(bytes, at + 8), .counted = get64(bytes, at + 16), .waited = get64(bytes, at + 24), .ran = get64(bytes, at + 32), .waitedMost = get64(bytes, at + 40), .ranMost = get64(bytes, at + 48), .flags = get32(bytes, at + 56), .pending = get32(bytes, at + 60) }
+        count += 1
+    }
+    return count
+}
+
+// `count` things in `elapsed` nanoseconds, a second (0 when no time went
+// by): submits a second of two looks' `submits` and `at`.
+pub fn perSecond(count: u64, elapsed: u64) -> u64 {
+    if elapsed == 0 { return 0 }
+    // (A count beyond what the product holds is made small with the time:
+    // the quotient is the same to the unit.)
+    var part = count
+    var whole = elapsed
+    while part >= 0x400000000 {
+        part = part >> 1
+        whole = whole >> 1
+    }
+    if whole == 0 { return 0 }
+    return part * 1000000000 / whole
+}
+
+// `sum` nanoseconds over `count` submits: the mean of one, nanoseconds (0
+// for none).
+pub fn mean(sum: u64, count: u64) -> u64 { return if count == 0 { 0 } else { sum / count } }
 
 // `busy` nanoseconds of work in `elapsed` nanoseconds, in thousandths (0
 // to 1000; 0 when no time went by).
@@ -458,6 +615,25 @@ pub fn look(index: usize, device: *Device, work: *Work, processes: [*]ProcessWor
     const got = brix.read(@intCast(Handle, opened), record[0..MOST_RECORD], 0)
     _ = brix.close(@intCast(Handle, opened))
     if got < 0 { return got }
+    return lookIn(&record, @bitCast(usize, got), device, work, processes, capacity)
+}
+
+// As `look`, and the submits' times with them, all of one moment: the
+// times into `times` (`times.given` false where the kernel gives none),
+// the context records into `contexts` (`contextCapacity` of them at most).
+// The count of process records read, or a Status negated.
+pub fn lookAll(index: usize, device: *Device, work: *Work, processes: [*]ProcessWork, capacity: usize, times: *Times, contexts: [*]ContextTimes, contextCapacity: usize) -> isize {
+    times.* = noTimes()
+    if index >= MOST { return -brix.Status.not_found }
+    var name: [16]u8 = undefined
+    const length = path(index, &name)
+    const opened = brix.open(0, name[0..length], brix.Open.READ, 0)
+    if opened < 0 { return opened }
+    var record: [LONGEST_RECORD]u8 = undefined
+    const got = brix.read(@intCast(Handle, opened), record[0..LONGEST_RECORD], 0)
+    _ = brix.close(@intCast(Handle, opened))
+    if got < 0 { return got }
+    _ = decodeTimes(&record, @bitCast(usize, got), times, contexts, contextCapacity)
     return lookIn(&record, @bitCast(usize, got), device, work, processes, capacity)
 }
 

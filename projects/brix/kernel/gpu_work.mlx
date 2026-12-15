@@ -134,6 +134,27 @@
 // `heat`, once a second while a ring runs), and no fan is read. Making
 // the figures reads no register and nothing of the card's memory: it
 // cannot disturb the card, whoever asks and however often.
+// THE SUBMITS' TIMES (`times`: the record's third part, gpu_record.mlx's
+// Times). For each submit the kernel keeps three moments by its own clock:
+// when it TOOK the call (its arguments checked, before it makes room and
+// copies the streams), when it saw that the card had BEGUN it, and when it
+// saw it DONE. A submit's frame on the ring starts with the switch to its
+// context's address space, which waits for everything in front of it on
+// the ring and ends in a fence of its own (the flush fence, the number
+// before the submit's), and that fence raises the card's interrupt as the
+// submit's own does: so the card has begun a submit's streams where the
+// kernel sees the flush fence passed, and has done them where it sees the
+// submit's fence passed. The submit WAITED from taken to begun (the
+// kernel's own work on it, its turn in the kernel's queue and the card's
+// work in front of it) and RAN from begun to done. The card stamps no
+// time: both moments are the kernel's clock at the look that saw them (the
+// interrupt, the tick, a call that needs room), late by what the
+// interrupt took to reach the handler. Where one look sees both fences
+// passed, the submit is taken to have begun when it was given to the ring
+// or when the work in front of it was seen passed, whichever is later (as
+// the ring's time counts it). The sums, the counts and the longest of each
+// are kept for every context and for the card; a submit that never ends
+// (a ring left down) is in none of them.
 // THE DISPLAY'S PICTURE (`picture`, `pictureAway`): the process that has
 // the display may have the picture the monitor is shown from, as it lies
 // in the card's memory, as a block in one context of its own, so that its
@@ -389,7 +410,22 @@ pub const Context = struct {
     ran: bool
     // How many of its submits were refused (the first SAID_REFUSALS said).
     refusals: usize
+    // Its submits seen done, the nanoseconds they waited before the card
+    // began them and the card ran them, and the longest of each.
+    times: Timed
 }
+
+// Submits' times summed: how many, their waits and runs in nanoseconds,
+// the longest wait and the longest run of one.
+pub const Timed = struct {
+    counted: usize
+    waited: usize
+    ran: usize
+    waitedMost: usize
+    ranMost: usize
+}
+
+const NO_TIMES: Timed = Timed.{ .counted = 0, .waited = 0, .ran = 0, .waitedMost = 0, .ranMost = 0 }
 
 pub const Memory = struct {
     used: bool
@@ -443,6 +479,10 @@ pub const Queued = struct {
     end: usize
     // When it was given to the ring (the clock's nanoseconds).
     given: usize
+    // When the kernel took the call, and when it saw the card had begun
+    // the submit (its flush fence passed; NONE: not seen yet).
+    taken: usize
+    begun: usize
 }
 
 // What each process has: contexts, memory objects, bytes of each kind,
@@ -515,6 +555,16 @@ pub const Work = struct {
     working: bool
     ownFence: usize
     passedAt: usize
+    // The times of all submits seen done; the clocks the card runs at as
+    // it said them once the engines were up (kHz; `clocksKnown` false:
+    // never read), and when; the process that has the display as the
+    // kernel's display side said it last (NONE: none).
+    times: Timed
+    clocksKnown: bool
+    engineClock: usize
+    memoryClock: usize
+    clocksAt: usize
+    display: usize
     // The watchdog: the ring's fence word last looked at, and when it was
     // seen to move (or work began).
     lastDone: usize
@@ -718,6 +768,12 @@ pub fn begin(w: *Work, hands: *const Hands, systemMost: usize) -> void {
     w.*.working = false
     w.*.ownFence = NONE
     w.*.passedAt = 0
+    w.*.times = NO_TIMES
+    w.*.clocksKnown = false
+    w.*.engineClock = 0
+    w.*.memoryClock = 0
+    w.*.clocksAt = 0
+    w.*.display = NONE
     w.*.lastDone = 0
     w.*.movedAt = 0
     w.*.privSeen = 0
@@ -857,6 +913,42 @@ fn tookUntil(w: *const Work, q: *const Queued, at: usize) -> usize {
     const from = if q.*.given > w.*.passedAt { q.*.given } else { w.*.passedAt }
     return if at > from { at - from } else { 0 }
 }
+
+// One more submit's wait and run in `t`.
+fn tally(t: *Timed, waited: usize, run: usize) -> void {
+    t.*.counted += 1
+    t.*.waited += waited
+    t.*.ran += run
+    if waited > t.*.waitedMost { t.*.waitedMost = waited }
+    if run > t.*.ranMost { t.*.ranMost = run }
+}
+
+// Submit `q` seen done at `at` (before `passedAt` is moved to this look):
+// its wait and its run counted to its context and to the card. It began
+// at the look that saw its flush fence passed; when no look before this
+// one did, at the later of when it was given to the ring and when the work
+// in front of it was seen passed.
+fn timed(w: *Work, q: *const Queued, at: usize) -> void {
+    var begun = q.*.begun
+    if begun == NONE { begun = if q.*.given > w.*.passedAt { q.*.given } else { w.*.passedAt } }
+    if begun > at { begun = at }
+    const waited = if begun > q.*.taken { begun - q.*.taken } else { 0 }
+    tally(&w.*.times, waited, at - begun)
+    if w.*.contexts[q.*.context].used { tally(&w.*.contexts[q.*.context].times, waited, at - begun) }
+}
+
+// The clocks the card runs at, as it said them at `at` (kHz): kept for the
+// record. (gpu.mlx reads them once when the engines are up.)
+pub fn clocks(w: *Work, engineKhz: usize, memoryKhz: usize, at: usize) -> void {
+    w.*.clocksKnown = true
+    w.*.engineClock = engineKhz
+    w.*.memoryClock = memoryKhz
+    w.*.clocksAt = at
+}
+
+// The process that has the display now, as the kernel's display side says
+// it (NONE: none).
+pub fn displayIs(w: *Work, process: usize) -> void { w.*.display = process }
 
 // ---- The card's memory for programs.
 
@@ -1225,7 +1317,7 @@ pub fn open(w: *Work, k: usize, process: usize) -> isize {
         }
     }
     w.*.owners[at].contexts += 1
-    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false, .refusals = 0 }
+    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false, .refusals = 0, .times = NO_TIMES }
     if w.*.made == SAID_CONTEXTS {
         say(w, "gpu: more than ")
         decimal(w, SAID_CONTEXTS)
@@ -1257,6 +1349,22 @@ fn ran(w: *Work, k: usize, fence: usize) -> void {
     say(w, " (fence ")
     decimal(w, fence)
     say(w, ")\n")
+}
+
+// "25281 seen done, they waited 1234 ms before the card began them (812
+// us the longest) and the card ran them 204000 ms (15012 us the
+// longest)", and the line's end.
+fn sayTimes(w: *Work, t: *const Timed) -> void {
+    decimal(w, t.*.counted)
+    say(w, " seen done, they waited ")
+    decimal(w, t.*.waited / 1000000)
+    say(w, " ms before the card began them (")
+    decimal(w, t.*.waitedMost / 1000)
+    say(w, " us the longest) and the card ran them ")
+    decimal(w, t.*.ran / 1000000)
+    say(w, " ms (")
+    decimal(w, t.*.ranMost / 1000)
+    say(w, " us the longest)\n")
 }
 
 // Whether context number `k` is in use here: open, or ended by its last
@@ -1391,6 +1499,11 @@ fn finish(w: *Work, k: usize) -> bool {
             decimal(w, x.*.submits)
             say(w, if x.*.submits == 1 { " submit" } else { " submits" })
             say(w, if x.*.lost { ", lost\n" } else { ", all of its work run\n" })
+        }
+        if x.*.times.counted != 0 {
+            sayContext(w, k)
+            say(w, "'s submits: ")
+            sayTimes(w, &x.*.times)
         }
     }
     const o = ownerOf(w, x.*.owner)
@@ -1774,6 +1887,7 @@ fn retire(w: *Work) -> void {
             }
             const owner = if w.*.contexts[q.*.context].used { ownerAt(w, w.*.contexts[q.*.context].owner) } else { NONE }
             if owner != NONE { w.*.owners[owner].busy += tookUntil(w, q, at) }
+            timed(w, q, at)
             w.*.passedAt = at
         }
         ran(w, q.*.context, q.*.fence)
@@ -1781,6 +1895,19 @@ fn retire(w: *Work) -> void {
         w.*.queued -= 1
     }
     if !counting { return }
+    // The oldest still in flight has begun once its flush fence (the one
+    // before its own) is seen passed: the card is past everything in front
+    // of it and in its address space.
+    if w.*.queued > 0 {
+        const q = &w.*.queue[w.*.first]
+        if q.*.begun == NONE && passed(w, q.*.fence - 1) {
+            if !read {
+                at = now(w)
+                read = true
+            }
+            q.*.begun = at
+        }
+    }
     if w.*.ownFence != NONE && passed(w, w.*.ownFence) {
         if !read {
             at = now(w)
@@ -2157,7 +2284,7 @@ fn submitChecked(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: 
     // and the submit's own from here or from the work in front of it.)
     const given = now(w)
     began(w, given)
-    w.*.queue[(w.*.first + w.*.queued) % MOST_QUEUED] = Queued.{ .context = k, .fence = sequence, .start = at, .end = at + bytes, .given = given }
+    w.*.queue[(w.*.first + w.*.queued) % MOST_QUEUED] = Queued.{ .context = k, .fence = sequence, .start = at, .end = at + bytes, .given = given, .taken = started, .begun = NONE }
     w.*.queued += 1
     x.*.head = at + bytes
     x.*.submits += 1
@@ -2434,6 +2561,83 @@ pub fn figures(w: *Work, into: *record.Work, processes: [*]record.ProcessWork) -
     into.*.processes = @intCast(u32, count)
 }
 
+// How many contexts the record's third part lists now: those there are,
+// the most it lists at most.
+pub fn listedContexts(w: *const Work) -> usize {
+    const count = living(w)
+    return if count > record.MOST_CONTEXT_TIMES { record.MOST_CONTEXT_TIMES } else { count }
+}
+
+// The submits context `k` has taken that are not seen done yet.
+fn pendingOf(w: *const Work, k: usize) -> usize {
+    var count: usize = 0
+    var n: usize = 0
+    while n < w.*.queued {
+        if w.*.queue[(w.*.first + n) % MOST_QUEUED].context == k { count += 1 }
+        n += 1
+    }
+    return count
+}
+
+// Whether context `a` is listed before context `b`: the one whose submits
+// took more of the card (waited and ran) first, then the lower number.
+fn timesBefore(w: *const Work, a: usize, b: usize) -> bool {
+    const tookA = w.*.contexts[a].times.waited + w.*.contexts[a].times.ran
+    const tookB = w.*.contexts[b].times.waited + w.*.contexts[b].times.ran
+    if tookA != tookB { return tookA > tookB }
+    return a < b
+}
+
+// The submits' times into `into`, and into `contexts` (room for
+// record.MOST_CONTEXT_TIMES) a record for each context there is, the one
+// whose submits took the most first, as many as `into.contexts` says.
+// `into.given` is false, and nothing else said, when the calls were never
+// served at this boot. As `figures`: nothing here looks at the card, the
+// sums are as the kernel's last look at the ring left them.
+pub fn times(w: *Work, into: *record.Times, contexts: [*]record.ContextTimes) -> void {
+    into.* = record.Times.{ .given = false, .flags = 0, .counted = 0, .waited = 0, .ran = 0, .waitedMost = 0, .ranMost = 0, .engineClock = 0, .memoryClock = 0, .clocksAt = 0, .pending = 0, .flying = 0, .contexts = 0 }
+    if !w.*.serving { return }
+    into.*.given = true
+    into.*.counted = w.*.times.counted
+    into.*.waited = w.*.times.waited
+    into.*.ran = w.*.times.ran
+    into.*.waitedMost = w.*.times.waitedMost
+    into.*.ranMost = w.*.times.ranMost
+    if w.*.clocksKnown {
+        into.*.flags |= record.TimesFlag.CLOCKS
+        into.*.engineClock = @intCast(u32, w.*.engineClock & 0xFFFFFFFF)
+        into.*.memoryClock = @intCast(u32, w.*.memoryClock & 0xFFFFFFFF)
+        into.*.clocksAt = w.*.clocksAt
+    }
+    into.*.pending = @intCast(u32, w.*.queued)
+    into.*.flying = @intCast(u32, w.*.queued)
+    var taken: [MOST_CONTEXTS]bool = undefined
+    var k: usize = 0
+    while k < MOST_CONTEXTS {
+        taken[k] = false
+        k += 1
+    }
+    var shown: usize = 0
+    while shown < record.MOST_CONTEXT_TIMES {
+        var next = NONE
+        k = 0
+        while k < MOST_CONTEXTS {
+            if w.*.contexts[k].used && !taken[k] && (next == NONE || timesBefore(w, k, next)) { next = k }
+            k += 1
+        }
+        if next == NONE { break }
+        taken[next] = true
+        const x = &w.*.contexts[next]
+        var flags: u32 = 0
+        if x.*.lost { flags |= record.ContextFlag.LOST }
+        if w.*.display != NONE && x.*.owner == w.*.display { flags |= record.ContextFlag.DISPLAY }
+        if x.*.ending { flags |= record.ContextFlag.ENDING }
+        contexts[shown] = record.ContextTimes.{ .context = @intCast(u32, next), .process = @intCast(u32, x.*.owner & 0xFFFFFFFF), .submits = x.*.submits, .counted = x.*.times.counted, .waited = x.*.times.waited, .ran = x.*.times.ran, .waitedMost = x.*.times.waitedMost, .ranMost = x.*.times.ranMost, .flags = flags, .pending = @intCast(u32, pendingOf(w, next)) }
+        shown += 1
+    }
+    into.*.contexts = @intCast(u32, shown)
+}
+
 // ---- The way down.
 
 // Before the stages' way down (the processors halted after this): every
@@ -2456,6 +2660,10 @@ pub fn stop(w: *Work) -> void {
         say(w, if w.*.refusedStreams == 1 { " stream refused" } else { " streams refused" })
     }
     say(w, "\n")
+    if w.*.times.counted != 0 {
+        say(w, "gpu: all programs' submits at this boot: ")
+        sayTimes(w, &w.*.times)
+    }
     var k: usize = 0
     while k < MOST_CONTEXTS {
         if w.*.contexts[k].used { lose(w, k, "the system goes down") }
