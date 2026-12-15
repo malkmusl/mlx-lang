@@ -155,6 +155,46 @@
 // the ring's time counts it). The sums, the counts and the longest of each
 // are kept for every context and for the card; a submit that never ends
 // (a ring left down) is in none of them.
+// THE RING'S ORDER (`feed`). The card runs compute ring 0 in the order the
+// work was written to it, so the order is made before that: a submit taken
+// (its streams copied and checked) is given to the ring at once, or WAITS
+// in the kernel until its turn. The kernel orders the work while the
+// process that has the display (the compositor, as the kernel's display
+// side names it: `displayIs`) has a context here; while it has none there
+// is nobody to put first and every submit goes to the ring as it comes, as
+// it always did. While it has one:
+// - a submit of the display's process goes to the ring at once, whatever is
+//   in flight;
+// - a submit of any other process goes only while fewer than OTHERS_FLYING
+//   (1) submits are in flight, so the display's next submit has one submit
+//   of another's in front of it at the most, the one the card runs;
+// - among the others the context that was given the ring longest ago is
+//   next (one submit a turn, a context's own submits in their order), so a
+//   program that submits more than the others does not push them back;
+// - after DISPLAY_TURNS (4) submits of the display's that went in front of
+//   others' waiting work, one of the others goes first, so the others are
+//   never shut out by a compositor that keeps the ring full.
+// What waits is given at every look at the ring (`retire`: the card's
+// interrupt for the fence before, the timer's tick, a call that needs
+// room), so the next submit follows the one that ended by an interrupt's
+// delay, not a tick's. A waiting submit holds its copies in the context's
+// copy area and has no fence of the ring yet: its program's fence becomes
+// readable only when the ring passed the fence it is given then. What
+// waits is never left behind: a context that is lost has its waiting
+// submits dropped (its fences end peer_gone, as its others do); a ring left
+// down loses every context whose work waited; a context that ends waits
+// for its waiting work as for its work in flight; before the picture is
+// taken from a context its waiting submits go first (`pictureAway`); and a
+// submit the ring does not take although nothing is in flight loses its
+// context instead of waiting for ever. A ring that takes no new work for
+// the card's heat is waited for (new submits answer busy meanwhile, as
+// they did), TOO_WARM_NS at the most: then the contexts whose work still
+// waits are lost, so that their programs' waits answer; one stopped for
+// the heat until the next boot loses what waits at once. The
+// watchdog counts waiting work as work: the ring's fence standing still for
+// HANG_NS with work in flight or waiting leaves the ring down. Every wait
+// in this file stays bounded (ROOM_WAIT_NS for room, AWAY_NS for the
+// picture): the order adds none.
 // THE DISPLAY'S PICTURE (`picture`, `pictureAway`): the process that has
 // the display may have the picture the monitor is shown from, as it lies
 // in the card's memory, as a block in one context of its own, so that its
@@ -279,6 +319,15 @@ pub const MOST_MEMORY: usize = 1024
 pub const MOST_MAPPINGS: usize = 2048
 pub const MOST_FENCES: usize = 512
 pub const MOST_QUEUED: usize = 64
+// The submits that wait for their turn at the most, and a context's among
+// them; how many submits of other processes than the display's are in
+// flight at the most while the kernel orders the work; and after how many
+// of the display's submits that went in front of others' waiting work one
+// of the others goes first.
+pub const MOST_WAITING: usize = 64
+pub const WAITING_PER_CONTEXT: usize = 16
+pub const OTHERS_FLYING: usize = 1
+pub const DISPLAY_TURNS: usize = 4
 pub const MOST_STREAMS: usize = 64
 pub const MOST_RANGES: usize = 512
 pub const MOST_OWNERS: usize = 64
@@ -326,6 +375,10 @@ pub const HEAT_FRESH_NS: usize = 3 * compute.WATCH_EVERY
 // How long the ring is waited for to pass the work of the context whose
 // picture is taken away.
 pub const AWAY_NS: usize = 500000000
+// How long work that waits for its turn is kept while the ring takes none
+// for the card's heat (the watchdog does not count that time: nothing is
+// expected to move). After it the contexts that still wait are lost.
+pub const TOO_WARM_NS: usize = 30000000000
 // Why the record lists no compute ring once the ring was left down (the
 // spec's why 4).
 pub const WHY_RING_DOWN: u32 = 4
@@ -413,6 +466,9 @@ pub const Context = struct {
     // Its submits seen done, the nanoseconds they waited before the card
     // began them and the card ran them, and the longest of each.
     times: Timed
+    // The turn at which a submit of its was last given to the ring (0:
+    // never): the lowest goes next among the contexts that wait.
+    served: usize
 }
 
 // Submits' times summed: how many, their waits and runs in nanoseconds,
@@ -468,6 +524,10 @@ pub const Fence = struct {
     done: bool
     gone: bool
     holders: usize
+    // The ticket of the submit it was last given to (0: none): a submit
+    // that waited gives the fence its ring number only when the fence is
+    // still its own.
+    ticket: usize
 }
 
 // A submit in flight on the ring, in the ring's order.
@@ -483,6 +543,23 @@ pub const Queued = struct {
     // the submit (its flush fence passed; NONE: not seen yet).
     taken: usize
     begun: usize
+}
+
+// A submit taken and not yet given to the ring, in the order they came.
+pub const Waiting = struct {
+    context: usize
+    // Its copies' place in the context's copy area, and their words (one
+    // buffer for the card).
+    start: usize
+    end: usize
+    words: usize
+    // When the kernel took the call.
+    taken: usize
+    // The program's fence for it (NONE: none) and its ticket there; its
+    // number among the submits that ever waited.
+    fence: usize
+    ticket: usize
+    serial: usize
 }
 
 // What each process has: contexts, memory objects, bytes of each kind,
@@ -545,6 +622,27 @@ pub const Work = struct {
     queue: [MOST_QUEUED]Queued
     first: usize
     queued: usize
+    // The submits that wait for their turn, in the order they came; the
+    // turns given so far, the display's submits given in front of others'
+    // waiting work since one of those went, the context whose waiting
+    // work goes first whatever the order says (NONE: none; `pictureAway`),
+    // the tickets and serial numbers given; whether the order's beginning
+    // was said; and for the log: the submits that waited, the display's
+    // that went in front of waiting work, the waiting ones dropped.
+    waiting: [MOST_WAITING]Waiting
+    waitingCount: usize
+    turn: usize
+    ahead: usize
+    urgent: usize
+    tickets: usize
+    serials: usize
+    orderSaid: bool
+    // Since when work waits for a ring that takes none for the card's
+    // heat (NONE: none does).
+    warmSince: usize
+    heldBack: usize
+    displayFirst: usize
+    dropped: usize
     // The ring's time: the nanoseconds it had work in flight in the
     // stretches that ended, whether one runs now (`working`) and since
     // when; the newest fence of the kernel's own fills in flight (NONE:
@@ -763,6 +861,17 @@ pub fn begin(w: *Work, hands: *const Hands, systemMost: usize) -> void {
     }
     w.*.first = 0
     w.*.queued = 0
+    w.*.waitingCount = 0
+    w.*.turn = 0
+    w.*.ahead = 0
+    w.*.urgent = NONE
+    w.*.tickets = 0
+    w.*.serials = 0
+    w.*.orderSaid = false
+    w.*.warmSince = NONE
+    w.*.heldBack = 0
+    w.*.displayFirst = 0
+    w.*.dropped = 0
     w.*.busyNs = 0
     w.*.busySince = 0
     w.*.working = false
@@ -1317,7 +1426,7 @@ pub fn open(w: *Work, k: usize, process: usize) -> isize {
         }
     }
     w.*.owners[at].contexts += 1
-    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false, .refusals = 0, .times = NO_TIMES }
+    w.*.contexts[k] = Context.{ .used = true, .owner = process, .space = space, .lost = false, .why = "", .ending = false, .submits = 0, .copies = NONE, .head = 0, .faultsSeen = 0, .told = w.*.made < SAID_CONTEXTS, .ran = false, .refusals = 0, .times = NO_TIMES, .served = 0 }
     if w.*.made == SAID_CONTEXTS {
         say(w, "gpu: more than ")
         decimal(w, SAID_CONTEXTS)
@@ -1397,6 +1506,9 @@ fn lose(w: *Work, k: usize, why: []const u8) -> void {
         if fence.*.used && fence.*.context == k && !fence.*.done { fence.*.gone = true }
         f += 1
     }
+    // (Its submits that wait for their turn are not run: their fences
+    // ended with the others above.)
+    dropWaiting(w, k)
     sayContext(w, k)
     say(w, " lost: ")
     say(w, why)
@@ -1417,8 +1529,23 @@ fn newestOf(w: *Work, k: usize) -> usize {
     return newest
 }
 
+// Whether context `k` has work the kernel has not seen done: a submit in
+// flight, or one that waits for its turn.
+fn hasWork(w: *Work, k: usize) -> bool {
+    if newestOf(w, k) != NONE { return true }
+    var n: usize = 0
+    while n < w.*.waitingCount {
+        if w.*.waiting[n].context == k { return true }
+        n += 1
+    }
+    return false
+}
+
 // Mapping `at` taken out: its pages unmapped from the space, its memory
-// busy until the context's newest work has passed.
+// busy until the context's newest work has passed. (A submit of the
+// context that still waits is given to the ring after this: its flush
+// comes after the unmapping, so it finds no entry here and cannot reach
+// the memory, whoever has it by then.)
 fn unmapAt(w: *Work, at: usize) -> void {
     const g = &w.*.mappings[at]
     const x = contextOf(w, g.*.context)
@@ -1447,7 +1574,7 @@ fn unmapAt(w: *Work, at: usize) -> void {
 fn finish(w: *Work, k: usize) -> bool {
     const x = contextOf(w, k)
     retire(w)
-    if newestOf(w, k) != NONE || (x.*.space != NONE && !spaces.idle(w.*.e, w.*.s, x.*.space)) { return false }
+    if hasWork(w, k) || (x.*.space != NONE && !spaces.idle(w.*.e, w.*.s, x.*.space)) { return false }
     // (The picture it had is nobody's from here: its mapping goes with the
     // others, and a handle of the object that outlives the context maps
     // nothing any more.)
@@ -1625,13 +1752,17 @@ pub fn pictureAway(w: *Work) -> void {
             const k = g.*.context
             const x = contextOf(w, k)
             const started = now(w)
+            // (What the context has waiting goes to the ring first, whatever
+            // the order says, so that all of its work is waited for here.)
+            w.*.urgent = k
             retire(w)
-            while newestOf(w, k) != NONE && !w.*.down && now(w) - started < AWAY_NS {
+            while hasWork(w, k) && !w.*.down && now(w) - started < AWAY_NS {
                 pause(w, 100)
                 ring.entries(w.*.e, w.*.l, ringOf(w))
                 retire(w)
             }
-            if newestOf(w, k) != NONE {
+            w.*.urgent = NONE
+            if hasWork(w, k) {
                 lose(w, k, "the display's picture was taken away while its work ran on")
                 if x.*.space != NONE { _ = spaces.empty(w.*.e, w.*.s, x.*.space) }
             } else if x.*.told {
@@ -1805,7 +1936,7 @@ pub fn fence(w: *Work, k: usize) -> isize {
     var f: usize = 0
     while f < MOST_FENCES {
         if !w.*.fences[f].used {
-            w.*.fences[f] = Fence.{ .used = true, .context = k, .owner = process, .sequence = NONE, .done = false, .gone = false, .holders = 1 }
+            w.*.fences[f] = Fence.{ .used = true, .context = k, .owner = process, .sequence = NONE, .done = false, .gone = false, .holders = 1, .ticket = 0 }
             w.*.owners[owner].fences += 1
             return @intCast(isize, f)
         }
@@ -1920,10 +2051,199 @@ fn retire(w: *Work) -> void {
         if !read { at = now(w) }
         rested(w, at)
     }
+    // What waits for its turn is given now that the ring is known.
+    feed(w)
+}
+
+// ---- The ring's order (the header's THE RING'S ORDER).
+
+// Whether the kernel orders the work now: the process that has the display
+// has a context here that is not lost.
+fn ordering(w: *const Work) -> bool {
+    if w.*.display == NONE { return false }
+    var k: usize = 0
+    while k < MOST_CONTEXTS {
+        if w.*.contexts[k].used && !w.*.contexts[k].lost && w.*.contexts[k].owner == w.*.display { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether context `k` is one of the process that has the display.
+fn ofDisplay(w: *const Work, k: usize) -> bool { return w.*.display != NONE && w.*.contexts[k].used && w.*.contexts[k].owner == w.*.display }
+
+// Whether a submit of another process than the display's waits, the one
+// at `but` of the list not counted.
+fn othersWait(w: *const Work, but: usize) -> bool {
+    var n: usize = 0
+    while n < w.*.waitingCount {
+        if n != but && !ofDisplay(w, w.*.waiting[n].context) { return true }
+        n += 1
+    }
+    return false
+}
+
+// How many submits of context `k` wait.
+fn waitingOf(w: *const Work, k: usize) -> usize {
+    var count: usize = 0
+    var n: usize = 0
+    while n < w.*.waitingCount {
+        if w.*.waiting[n].context == k { count += 1 }
+        n += 1
+    }
+    return count
+}
+
+// The waiting submit at `n` of the list taken out of it, the later ones
+// moved up.
+fn removeWaiting(w: *Work, n: usize) -> void {
+    var k = n
+    while k + 1 < w.*.waitingCount {
+        w.*.waiting[k] = w.*.waiting[k + 1]
+        k += 1
+    }
+    w.*.waitingCount -= 1
+}
+
+// Every waiting submit of context `k` dropped (it is not run).
+fn dropWaiting(w: *Work, k: usize) -> void {
+    var kept: usize = 0
+    var n: usize = 0
+    while n < w.*.waitingCount {
+        if w.*.waiting[n].context != k {
+            if kept != n { w.*.waiting[kept] = w.*.waiting[n] }
+            kept += 1
+        } else {
+            w.*.dropped += 1
+        }
+        n += 1
+    }
+    w.*.waitingCount = kept
+}
+
+// The waiting submit whose turn it is (its place in the list), NONE when
+// none may go now. While the kernel does not order the work: the oldest.
+// While it does: the urgent context's oldest; else the display's oldest,
+// unless it had its DISPLAY_TURNS in front of others that wait; else, with
+// fewer than OTHERS_FLYING in flight, the oldest of the other context
+// that was given the ring longest ago (of two never given it, the one
+// whose submit came first).
+fn nextWaiting(w: *const Work) -> usize {
+    if w.*.waitingCount == 0 { return NONE }
+    if !ordering(w) { return 0 }
+    var shown = NONE
+    var other = NONE
+    var n: usize = 0
+    while n < w.*.waitingCount {
+        const k = w.*.waiting[n].context
+        if k == w.*.urgent { return n }
+        if ofDisplay(w, k) {
+            if shown == NONE { shown = n }
+        } else if other == NONE || w.*.contexts[k].served < w.*.contexts[w.*.waiting[other].context].served {
+            other = n
+        }
+        n += 1
+    }
+    if shown != NONE && (other == NONE || w.*.ahead < DISPLAY_TURNS) { return shown }
+    if other != NONE && w.*.queued < OTHERS_FLYING { return other }
+    return NONE
+}
+
+// Submit `j` given to compute ring 0 behind what is there: its copies run
+// as one buffer in its context's space (the switch and the flush in front,
+// gpu_space.mlx), it is in flight from here, its program's fence (when it
+// is still this submit's) has the ring's number, and its context has had
+// its turn. How it went: Given.went; Given.later when the ring has no room
+// for a frame or as many are in flight as the kernel keeps (both pass with
+// the work in flight); Given.refused when the space or the ring did not
+// take it (the space's work elsewhere not ended, no address space of the
+// card free for it, a ring that takes nothing).
+const Given = enum(u8) { went, later, refused }
+
+fn give(w: *Work, j: *const Waiting) -> Given {
+    const r = ringOf(w)
+    const k = j.*.context
+    const x = contextOf(w, k)
+    if w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS) { return Given.later }
+    const idleBefore = w.*.queued == 0
+    const sequence = spaces.submit(w.*.e, w.*.l, w.*.s, r, x.*.space, COPY_AT + j.*.start, j.*.words, false)
+    if sequence == spaces.NONE { return Given.refused }
+    // (Given now: the ring's time counts from here when it had no work,
+    // and the submit's own from here or from the work in front of it.)
+    const given = now(w)
+    began(w, given)
+    w.*.queue[(w.*.first + w.*.queued) % MOST_QUEUED] = Queued.{ .context = k, .fence = sequence, .start = j.*.start, .end = j.*.end, .given = given, .taken = j.*.taken, .begun = NONE }
+    w.*.queued += 1
+    if idleBefore {
+        w.*.lastDone = fenceWord(w)
+        w.*.movedAt = given
+    }
+    if j.*.fence != NONE && w.*.fences[j.*.fence].used && w.*.fences[j.*.fence].ticket == j.*.ticket { w.*.fences[j.*.fence].sequence = sequence }
+    w.*.turn += 1
+    x.*.served = w.*.turn
+    return Given.went
+}
+
+// The waiting submits given to the ring as far as the order lets them go
+// now (at every look at the ring, and where one is taken). Nothing while
+// the ring is down. A submit there is no room for stays where it is until
+// the next look (room comes with the work that ends; a ring that never
+// makes room is the watchdog's). One the space or the ring refuses stays
+// too while something is in flight (what it waits for ends with that);
+// refused with nothing in flight it has nothing to wait for, and its
+// context is lost with what it has waiting, as is every context that waits
+// on a ring that takes no work any more (not up, hung, or stopped for the
+// card's heat until the next boot). A ring that takes no new work for a
+// while (the temperature's first mark: gpu_compute.mlx's `heat`) is waited
+// for: what waits goes when it takes work again.
+fn feed(w: *Work) -> void {
+    if !w.*.serving || w.*.down { return }
+    const r = ringOf(w)
+    while w.*.waitingCount > 0 {
+        if !r.*.up || r.*.hung || w.*.c.*.stopped {
+            const k = w.*.waiting[0].context
+            lose(w, k, "its submits waited for a ring that takes no work any more")
+            dropWaiting(w, k)
+            continue
+        }
+        if r.*.refused { return }
+        const n = nextWaiting(w)
+        if n == NONE { return }
+        const k = w.*.waiting[n].context
+        const how = give(w, &w.*.waiting[n])
+        if how == Given.later { return }
+        if how == Given.refused {
+            if w.*.queued != 0 || w.*.ownFence != NONE { return }
+            lose(w, k, "the ring did not take its submit though nothing was in flight")
+            dropWaiting(w, k)
+            continue
+        }
+        if ofDisplay(w, k) {
+            if othersWait(w, n) {
+                w.*.ahead += 1
+                w.*.displayFirst += 1
+            }
+        } else {
+            w.*.ahead = 0
+        }
+        removeWaiting(w, n)
+    }
+}
+
+// Whether a submit of context `k` whose copies would lie at `at` cannot
+// be taken now: no room in the copy area, the list of waiting submits or
+// the context's part of it full; and while the kernel does not order the
+// work (the submit goes straight to the ring) older submits still waiting,
+// as many in flight as the kernel keeps, or no room on the ring.
+fn noRoom(w: *Work, k: usize, at: usize, ordered: bool) -> bool {
+    if at == NONE || w.*.waitingCount == MOST_WAITING || waitingOf(w, k) >= WAITING_PER_CONTEXT { return true }
+    if ordered { return false }
+    return w.*.waitingCount != 0 || w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS)
 }
 
 // Where `bytes` of copies fit in context `k`'s copy area now (between its
-// head and its oldest work in flight): their offset, NONE when they do not.
+// head and its oldest work in flight or waiting): their offset, NONE when
+// they do not.
 // The head never comes to rest on the oldest copy in flight: a head equal
 // to it would say the area is empty when it is full, and the next copies
 // would be written over ones the ring has not run (from the middle of a
@@ -1938,6 +2258,13 @@ fn roomFor(w: *Work, k: usize, bytes: usize) -> usize {
             oldest = q.*.start
             break
         }
+        n += 1
+    }
+    // (With none in flight: its oldest that waits, whose copies lie there
+    // until it has run.)
+    n = 0
+    while oldest == NONE && n < w.*.waitingCount {
+        if w.*.waiting[n].context == k { oldest = w.*.waiting[n].start }
         n += 1
     }
     if oldest == NONE {
@@ -2253,16 +2580,26 @@ fn submitChecked(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: 
     if !copyArea(w, k) { return no(w, Status.no_memory, "no memory for the kernel's copy of the streams") }
     // The room: the ring passing the context's older work, a little while.
     const bytes = (total * 4 + COPY_ALIGN - 1) / COPY_ALIGN * COPY_ALIGN
+    const ordered = ordering(w)
+    if ordered && !w.*.orderSaid {
+        w.*.orderSaid = true
+        say(w, "gpu: the ring's order is the kernel's from here: process ")
+        decimal(w, w.*.display)
+        say(w, " has the display and works on the card; its submits go to compute ring 0 first, the others' one at a time, each context in its turn\n")
+    }
+    // (A ring that takes no new work now, the card too warm: said to the
+    // program as it always was, not kept waiting in the kernel.)
+    if ordered && r.*.refused { return no(w, Status.busy, "the ring takes no new work now, the card is too warm (busy)") }
     retire(w)
     var at = roomFor(w, k, bytes)
     const started = now(w)
-    while (at == NONE || w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS)) && now(w) - started < ROOM_WAIT_NS {
+    while noRoom(w, k, at, ordered) && now(w) - started < ROOM_WAIT_NS {
         pause(w, 100)
         ring.entries(w.*.e, w.*.l, r)
         retire(w)
         at = roomFor(w, k, bytes)
     }
-    if at == NONE || w.*.queued == MOST_QUEUED || !ringRoom(w, ring.SPACE_FRAME_WORDS) { return no(w, Status.busy, "the card has not run enough of the earlier work to take more (busy)") }
+    if noRoom(w, k, at, ordered) { return no(w, Status.busy, "the card has not run enough of the earlier work to take more (busy)") }
     // The streams copied and checked, one after the other.
     var place = at
     n = 0
@@ -2277,30 +2614,42 @@ fn submitChecked(w: *Work, k: usize, streams: [*]const Stream, count: usize, f: 
     }
     @fence(seq_cst)
     const x = contextOf(w, k)
-    const idleBefore = w.*.queued == 0
-    const sequence = spaces.submit(w.*.e, w.*.l, w.*.s, r, x.*.space, COPY_AT + at, total, false)
-    if sequence == spaces.NONE { return no(w, Status.busy, "the ring has no room for the submit (busy)") }
-    // (Given now: the ring's time counts from here when it had no work,
-    // and the submit's own from here or from the work in front of it.)
-    const given = now(w)
-    began(w, given)
-    w.*.queue[(w.*.first + w.*.queued) % MOST_QUEUED] = Queued.{ .context = k, .fence = sequence, .start = at, .end = at + bytes, .given = given, .taken = started, .begun = NONE }
-    w.*.queued += 1
+    w.*.serials += 1
+    var job = Waiting.{ .context = k, .start = at, .end = at + bytes, .words = total, .taken = started, .fence = f, .ticket = 0, .serial = w.*.serials }
+    if f != NONE {
+        w.*.tickets += 1
+        job.ticket = w.*.tickets
+        w.*.fences[f].ticket = job.ticket
+    }
+    if !ordered {
+        // The order is the one the submits come in: straight to the ring.
+        if give(w, &job) != Given.went { return no(w, Status.busy, "the ring has no room for the submit (busy)") }
+    } else {
+        // It waits for its turn; its fence has no number of the ring yet.
+        if f != NONE { w.*.fences[f].sequence = NONE }
+        w.*.waiting[w.*.waitingCount] = job
+        w.*.waitingCount += 1
+    }
     x.*.head = at + bytes
     x.*.submits += 1
     w.*.submitted += 1
     const owner = ownerAt(w, x.*.owner)
     if owner != NONE { w.*.owners[owner].submits += 1 }
-    if idleBefore {
-        w.*.lastDone = fenceWord(w)
-        w.*.movedAt = given
-    }
     if f != NONE {
-        w.*.fences[f].sequence = sequence
         w.*.fences[f].done = false
         w.*.fences[f].gone = false
     }
-    return @intCast(isize, x.*.submits)
+    const number = x.*.submits
+    if ordered {
+        feed(w)
+        // (For the log: whether it had to wait.)
+        var n: usize = 0
+        while n < w.*.waitingCount {
+            if w.*.waiting[n].serial == job.serial { w.*.heldBack += 1 }
+            n += 1
+        }
+    }
+    return @intCast(isize, number)
 }
 
 // ---- What the card tells.
@@ -2393,8 +2742,28 @@ pub fn tick(w: *Work) -> void {
     if !w.*.serving || w.*.down { return }
     interrupted(w)
     const r = ringOf(w)
+    // Work that waits while the ring takes none for the card's heat waits
+    // TOO_WARM_NS at the most: a card that does not cool in that time
+    // loses the contexts that wait, and their programs' waits answer.
+    if w.*.waitingCount != 0 && r.*.refused {
+        if w.*.warmSince == NONE {
+            w.*.warmSince = now(w)
+        } else if now(w) - w.*.warmSince >= TOO_WARM_NS {
+            while w.*.waitingCount > 0 {
+                const waited = w.*.waiting[0].context
+                lose(w, waited, "its work waited for a card too warm to take it")
+                dropWaiting(w, waited)
+            }
+            w.*.warmSince = NONE
+        }
+    } else {
+        w.*.warmSince = NONE
+    }
     const word = fenceWord(w)
-    if w.*.queued == 0 || word != w.*.lastDone {
+    // (Work that waits for its turn is work, but not while the ring takes
+    // none for the card's heat: nothing is expected to move then.)
+    const pending = w.*.queued != 0 || (w.*.waitingCount != 0 && !r.*.refused)
+    if !pending || word != w.*.lastDone {
         w.*.lastDone = word
         w.*.movedAt = now(w)
         return
@@ -2446,6 +2815,12 @@ fn leaveDown(w: *Work) -> void {
         const q = &w.*.queue[(w.*.first + n) % MOST_QUEUED]
         lose(w, q.*.context, "its work was behind the work that hung")
         n += 1
+    }
+    // (What waited for its turn will never have it.)
+    while w.*.waitingCount > 0 {
+        const waited = w.*.waiting[0].context
+        lose(w, waited, "its work waited for the ring that hung")
+        dropWaiting(w, waited)
     }
     var k: usize = 0
     while k < MOST_CONTEXTS {
@@ -2576,7 +2951,7 @@ fn pendingOf(w: *const Work, k: usize) -> usize {
         if w.*.queue[(w.*.first + n) % MOST_QUEUED].context == k { count += 1 }
         n += 1
     }
-    return count
+    return count + waitingOf(w, k)
 }
 
 // Whether context `a` is listed before context `b`: the one whose submits
@@ -2609,7 +2984,7 @@ pub fn times(w: *Work, into: *record.Times, contexts: [*]record.ContextTimes) ->
         into.*.memoryClock = @intCast(u32, w.*.memoryClock & 0xFFFFFFFF)
         into.*.clocksAt = w.*.clocksAt
     }
-    into.*.pending = @intCast(u32, w.*.queued)
+    into.*.pending = @intCast(u32, w.*.queued + w.*.waitingCount)
     into.*.flying = @intCast(u32, w.*.queued)
     var taken: [MOST_CONTEXTS]bool = undefined
     var k: usize = 0
@@ -2663,6 +3038,15 @@ pub fn stop(w: *Work) -> void {
     if w.*.times.counted != 0 {
         say(w, "gpu: all programs' submits at this boot: ")
         sayTimes(w, &w.*.times)
+    }
+    if w.*.orderSaid {
+        say(w, "gpu: the ring's order at this boot: ")
+        decimal(w, w.*.heldBack)
+        say(w, if w.*.heldBack == 1 { " submit waited for its turn, " } else { " submits waited for their turn, " })
+        decimal(w, w.*.displayFirst)
+        say(w, " of the display's went in front of waiting work, ")
+        decimal(w, w.*.dropped)
+        say(w, " dropped with their contexts\n")
     }
     var k: usize = 0
     while k < MOST_CONTEXTS {

@@ -1,10 +1,14 @@
-// The thread calls (spec/04-stdlib/os/brix.xml, <Calls> 88 to 94;
-// docs/internals/threads/SMART-THREADS.md, step 7): a new thread in the
-// caller's process, a thread's end, the wait on a word of memory and its
-// wake, the caller's id, a yield, a thread's record. The scheduler keeps
-// the threads (scheduler.mlx: createThread, endThread, wordWait,
-// wordWake); what a call reads of the program's memory it reads once
-// (bytes.mlx's User, SMART-RUNTIME.md 1.7).
+// The thread calls (spec/04-stdlib/os/brix.xml, <Calls> 88 to 99;
+// docs/internals/threads/SMART-THREADS.md, steps 7, 10 and 11): a new
+// thread in the caller's process, a thread's end, the wait on a word of
+// memory, its wake and its requeue, the caller's id, a yield, a thread's
+// record; and a thread's control: the processors it may run on, its
+// name, the thread its process's events go to, suspend and resume, its
+// times, and the list of threads. The scheduler keeps the threads
+// (scheduler.mlx: createThread, endThread, wordWait, wordWake,
+// setAffinity, suspendThread, describeThread); what a call reads of the
+// program's memory it reads once (bytes.mlx's User, SMART-RUNTIME.md
+// 1.7).
 const call = @import("../call.mlx")
 const wait = @import("../wait.mlx")
 const clock = @import("../clock.mlx")
@@ -22,6 +26,8 @@ const User = @import("../bytes.mlx").User
 const objects = @import("./objects.mlx")
 const files = @import("../files.mlx")
 const Status = @import("../status.mlx").Status
+const processors = @import("../processors.mlx")
+const smp = @import("../smp.mlx")
 
 const Outcome = call.Outcome
 const OutcomeKind = call.OutcomeKind
@@ -33,9 +39,11 @@ const OutcomeKind = call.OutcomeKind
 // energy u8 and 11 reserved bytes, which later steps read.
 const START_SIZE: usize = 64
 const START_LONG: usize = 96
-// Its flag: no handle comes back (the thread's id does), and the thread
-// is freed when it ends.
+// Its flags: no handle comes back (the thread's id does), and the thread
+// is freed when it ends; the thread does not run before a thread_set
+// resumes it.
 const DETACHED: usize = 1
+const SUSPENDED: usize = 2
 // A thread pointer that says: the caller's.
 const INHERIT: usize = 0xFFFFFFFFFFFFFFFF
 // memory_wait's and memory_wake's flag for a word several processes
@@ -46,6 +54,37 @@ const SHARED: usize = 1
 const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
 // thread_info's record.
 const INFO_SIZE: usize = 32
+
+// What a thread_set changes and a thread_get reads (the low byte of
+// `what`), and the bit that says the call's first argument is a thread's
+// id, not a handle: std's and the C library's threads are detached and
+// have no handle, and an id and a handle cannot be told apart by their
+// values.
+const What = struct {
+    pub const PRIORITY: usize = 1
+    pub const AFFINITY: usize = 2
+    pub const NAME: usize = 3
+    pub const ENERGY: usize = 4
+    pub const DOMAIN: usize = 5
+    pub const COUNTED: usize = 7
+    pub const EVENT_THREAD: usize = 10
+    pub const SUSPEND: usize = 11
+    pub const RESUME: usize = 12
+    pub const RECORD: usize = 13
+    pub const TIMES: usize = 14
+    pub const WHY: usize = 15
+    pub const ITEM: usize = 0xFF
+    pub const BY_ID: usize = 0x100
+}
+// A set of processors as a program gives it and gets it: a bit a
+// processor, the lowest first.
+const AFFINITY_SIZE: usize = 32
+// thread_get's times: processor time u64 (nanoseconds, with the turn it
+// runs now), cycles in user mode u64 (the time-stamp counter's), when it
+// was made u64 (monotonic nanoseconds), the processor it is on u16 (all
+// ones: none), the one it ran on last u16 (all ones: none yet), reserved
+// u32.
+const TIMES_SIZE: usize = 32
 
 // thread_create: a new thread of `p`, made by its thread `t` (the
 // registers of the call in `frame`): a handle to it, or its id with the
@@ -62,7 +101,7 @@ pub fn create(p: *Process, t: *Thread, frame: *const Frame, address: usize, size
     const idWord = Bytes.read64(&record, 40)
     const exitWord = Bytes.read64(&record, 48)
     const flags = Bytes.read32(&record, 56)
-    if entry == 0 || stack < 16 || stack & 15 != 0 || flags & ~DETACHED != 0 || Bytes.read32(&record, 60) != 0 { return Status.invalid }
+    if entry == 0 || stack < 16 || stack & 15 != 0 || flags & ~(DETACHED | SUSPENDED) != 0 || Bytes.read32(&record, 60) != 0 { return Status.invalid }
     if idWord & 3 != 0 || exitWord & 3 != 0 { return Status.invalid }
     // The word below the stack's top (a zero: the entry runs as a
     // function called, and a return from it faults) and the two words,
@@ -95,6 +134,8 @@ pub fn create(p: *Process, t: *Thread, frame: *const Frame, address: usize, size
     made.*.fsBase = if pointer == INHERIT { t.*.fsBase } else { pointer }
     made.*.exitWord = exitWord
     made.*.detached = detached
+    // (Ready, and passed over until it is resumed.)
+    if flags & SUSPENDED != 0 { _ = table.suspendThread(@intCast(usize, slot)) }
     User.write64(stack - 8, 0)
     if idWord != 0 { User.write32(idWord, @intCast(usize, made.*.id)) }
     if detached { return @intCast(isize, made.*.id) }
@@ -230,4 +271,219 @@ pub fn info(p: *Process, handle: usize, address: usize) -> isize {
     User.write32(address + 24, last)
     User.write32(address + 28, 0)
     return @intCast(isize, state)
+}
+
+// The thread a thread_set or a thread_get of `p`'s thread `t` is about:
+// 0 names the caller; with `byId` an id names a thread of the caller's
+// own process (not_found for any other); else a thread handle does. Its
+// slot, or a Status.
+fn named(p: *Process, t: *Thread, name: usize, byId: bool) -> isize {
+    if name == 0 { return @intCast(isize, t.slot()) }
+    const table = scheduler.processes()
+    var id: u32 = 0
+    if byId {
+        if name >> 32 != 0 { return Status.not_found }
+        id = @intCast(u32, name)
+    } else {
+        const fd = objects.descriptorOf(p, name)
+        if fd < 0 { return Status.invalid_handle }
+        const slot = p.*.files.get(fd).?
+        if slot.*.kind != files.Kind.thread { return Status.wrong_kind }
+        id = @intCast(u32, slot.*.index)
+    }
+    const found = table.threadOf(id)
+    if found == null { return Status.not_found }
+    if byId && table.processOfThread(found.?.slot()) != table.indexOf(p) { return Status.not_found }
+    return @intCast(isize, found.?.slot())
+}
+
+// thread_set: something of a thread of the caller's own process changed
+// (`name`: as `named` reads it; no_right for another process's thread,
+// not_found for one that ended).
+// - affinity: `value` is the address of 32 bytes, a bit a processor: the
+//   thread runs on those from now on (invalid when none of them runs the
+//   kernel). One that is on a processor the set leaves out moves at its
+//   next entry of the kernel; the caller itself before the call returns.
+// - name: `value` is the address of 16 bytes: the name is what stands
+//   before the first zero among the first 15 (a byte that is no printable
+//   ASCII is kept as "?").
+// - event thread: the process's events go to this thread from now on
+//   (`value` 0).
+// - suspend: the thread does not run until it is resumed (`value` 0);
+//   when the call returns it is on no processor (the caller that
+//   suspends itself returns once it is resumed). A wait it is in goes on
+//   and ends as it would; the thread goes on only after the resume.
+//   Suspended twice is suspended once.
+// - resume: it runs again (`value` 0; nothing for one not suspended).
+// - priority, energy, domain, counted: unsupported until the scheduler
+//   has classes and placement (SMART-THREADS.md, step 31).
+pub fn set(outcome: *Outcome, p: *Process, t: *Thread, name: usize, what: usize, value: usize) -> isize {
+    if what & ~(What.ITEM | What.BY_ID) != 0 { return Status.invalid }
+    const item = what & What.ITEM
+    if item == What.PRIORITY || item == What.ENERGY || item == What.DOMAIN || item == What.COUNTED { return Status.unsupported }
+    if item != What.AFFINITY && item != What.NAME && item != What.EVENT_THREAD && item != What.SUSPEND && item != What.RESUME { return Status.invalid }
+    const which = named(p, t, name, what & What.BY_ID != 0)
+    if which < 0 { return which }
+    const slot = @intCast(usize, which)
+    const table = scheduler.processes()
+    if table.processOfThread(slot) != table.indexOf(p) { return Status.no_right }
+    if table.stateOfThread(slot) == ThreadState.ended { return Status.not_found }
+    if item == What.AFFINITY {
+        if !p.prepare(value, AFFINITY_SIZE, false) { return Status.bad_address }
+        // (The set read once: the one that is checked is the one kept.)
+        var bytes: [AFFINITY_SIZE]u8 = undefined
+        User.fetch(&bytes, value, AFFINITY_SIZE)
+        var allowed: processors.Mask = undefined
+        var k: usize = 0
+        while k < processors.WORDS {
+            allowed.words[k] = Bytes.read64(&bytes, k * 8)
+            k += 1
+        }
+        if allowed.within(smp.processors().*.running).0 == 0 { return Status.invalid }
+        // (The caller, on a processor its new set leaves out, gives it
+        // up: it goes on, on one of the set, with the call's 0.)
+        if table.setAffinity(slot, &allowed) { outcome.*.kind = OutcomeKind.yielded }
+        return 0
+    }
+    if item == What.NAME {
+        if !p.prepare(value, Thread.NAME_SIZE, false) { return Status.bad_address }
+        var bytes: [Thread.NAME_SIZE]u8 = undefined
+        User.fetch(&bytes, value, Thread.NAME_SIZE)
+        const record = table.recordOf(slot)
+        var ended = false
+        var k: usize = 0
+        while k < Thread.NAME_SIZE {
+            if k == Thread.NAME_SIZE - 1 || bytes[k] == 0 { ended = true }
+            record.*.name[k] = if ended { 0 } else if bytes[k] < 32 || bytes[k] > 126 { 63 } else { bytes[k] }
+            k += 1
+        }
+        return 0
+    }
+    if value != 0 { return Status.invalid }
+    if item == What.EVENT_THREAD {
+        table.setEventThread(p, slot)
+        return 0
+    }
+    if item == What.RESUME {
+        table.resumeThread(slot)
+        return 0
+    }
+    // (Suspend.) The caller itself gives its processor up; a thread on
+    // another processor is asked to (an interrupt), and the caller asks
+    // again, after whatever else can run here, until that one has left
+    // it: the wait's deadline is long past, so it is a yield that makes
+    // the call again.
+    if slot == t.slot() {
+        _ = table.suspendThread(slot)
+        outcome.*.kind = OutcomeKind.yielded
+        return 0
+    }
+    if !table.suspendThread(slot) {
+        outcome.*.kind = OutcomeKind.blocked
+        outcome.*.waiting = wait.Wait.on(wait.WaitKind.sleep, 0, 1)
+        return wait.BLOCKED
+    }
+    return 0
+}
+
+// thread_get: something of a thread read (`name`: as `named` reads it;
+// a handle may name another process's thread), into `capacity` bytes at
+// `into` where the answer is a record (invalid when it does not fit):
+// the bytes written, or the answer itself.
+// - affinity: 32 bytes, a bit a processor: those of its set that run the
+//   kernel.
+// - name: 16 bytes, zeros after the name.
+// - event thread: the id of the thread its process's events go to (0: a
+//   process that ended has none); nothing is written.
+// - suspend: 1 when it is suspended, 0 else; nothing is written.
+// - record: thread_list's 128 bytes.
+// - times: the 32 bytes above.
+// - priority, energy, domain, counted, why: unsupported until the
+//   scheduler has classes and placement (step 31).
+pub fn get(p: *Process, t: *Thread, name: usize, what: usize, into: usize, capacity: usize) -> isize {
+    if what & ~(What.ITEM | What.BY_ID) != 0 { return Status.invalid }
+    const item = what & What.ITEM
+    if item == What.PRIORITY || item == What.ENERGY || item == What.DOMAIN || item == What.COUNTED || item == What.WHY { return Status.unsupported }
+    if item != What.AFFINITY && item != What.NAME && item != What.EVENT_THREAD && item != What.SUSPEND && item != What.RECORD && item != What.TIMES { return Status.invalid }
+    const which = named(p, t, name, what & What.BY_ID != 0)
+    if which < 0 { return which }
+    const slot = @intCast(usize, which)
+    const table = scheduler.processes()
+    if item == What.EVENT_THREAD { return @intCast(isize, table.eventThreadOf(slot)) }
+    if item == What.SUSPEND { return if table.suspendedThread(slot) { 1 } else { 0 } }
+    var record: [scheduler.Scheduler.RECORD]u8 = undefined
+    const bytes: [*]u8 = &record
+    var size: usize = 0
+    if item == What.AFFINITY {
+        size = AFFINITY_SIZE
+        Bytes.fill(bytes, size, 0)
+        const allowed = &table.recordOf(slot).*.affinity
+        const running = smp.processors().*.running
+        var id: usize = 0
+        while id < running {
+            if allowed.has(id) { record[id / 8] |= @intCast(u8, 1) << @intCast(u3, id % 8) }
+            id += 1
+        }
+    } else if item == What.NAME {
+        size = Thread.NAME_SIZE
+        Bytes.copy(bytes, &table.recordOf(slot).*.name, size)
+    } else if item == What.RECORD {
+        size = scheduler.Scheduler.RECORD
+        table.describeThread(slot, bytes)
+    } else {
+        // (The times: taken from the record, which has them with the
+        // turn the thread runs now.)
+        var whole: [scheduler.Scheduler.RECORD]u8 = undefined
+        const all: [*]u8 = &whole
+        table.describeThread(slot, all)
+        size = TIMES_SIZE
+        Bytes.write64(bytes, 0, Bytes.read64(all, 16))
+        Bytes.write64(bytes, 8, Bytes.read64(all, 120))
+        Bytes.write64(bytes, 16, Bytes.read64(all, 72))
+        Bytes.write16(bytes, 24, Bytes.read16(all, 12))
+        Bytes.write16(bytes, 26, Bytes.read16(all, 14))
+        Bytes.write32(bytes, 28, 0)
+    }
+    if capacity < size { return Status.invalid }
+    if !p.prepare(into, size, true) { return Status.bad_address }
+    User.store(into, bytes, size)
+    return @intCast(isize, size)
+}
+
+// thread_list: the records of the threads of the process `process`
+// names (a process handle), or with 0 of every process the caller may
+// see (its own user's, or all for user 0: process_open's rule), at
+// `records`, `capacity` of them at most (128 bytes each:
+// Scheduler.describeThread): how many there are (more than `capacity`:
+// the list did not fit).
+pub fn list(p: *Process, records: usize, capacity: usize, process: usize) -> isize {
+    const table = scheduler.processes()
+    var index = scheduler.Scheduler.ANY_PROCESS
+    if process != 0 {
+        const fd = objects.descriptorOf(p, process)
+        if fd < 0 { return Status.invalid_handle }
+        const slot = p.*.files.get(fd).?
+        if slot.*.kind != files.Kind.process { return Status.wrong_kind }
+        const named = table.find(slot.*.index)
+        if named == null { return Status.not_found }
+        index = table.indexOf(named.?)
+    }
+    var count: usize = 0
+    var k = table.nextThread(0, index)
+    while k != scheduler.Scheduler.NO_THREAD {
+        const owner = table.ownerOfThread(k)
+        if process != 0 || p.*.user == 0 || owner.*.user == p.*.user {
+            if count < capacity {
+                const at = records + count * scheduler.Scheduler.RECORD
+                if !p.prepare(at, scheduler.Scheduler.RECORD, true) { return Status.bad_address }
+                var record: [scheduler.Scheduler.RECORD]u8 = undefined
+                const bytes: [*]u8 = &record
+                table.describeThread(k, bytes)
+                User.store(at, bytes, scheduler.Scheduler.RECORD)
+            }
+            count += 1
+        }
+        k = table.nextThread(k + 1, index)
+    }
+    return @intCast(isize, count)
 }
