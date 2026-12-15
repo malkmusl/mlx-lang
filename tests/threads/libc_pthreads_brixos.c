@@ -2,17 +2,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t barrier;
 static int count;
 static int failures;
+static int detached_done;
 static volatile sig_atomic_t handled;
 
 static void notice(int signal_number) {
@@ -69,9 +72,26 @@ static void *worker(void *argument) {
     return 0;
 }
 
+static void *detached_worker(void *argument) {
+    (void)argument;
+    pthread_mutex_lock(&lock);
+    detached_done++;
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
+static void *exit_worker(void *argument) {
+    pthread_exit(argument);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     pthread_t threads[4];
     if (argc != 2 || sysconf(_SC_NPROCESSORS_ONLN) != atoi(argv[1])) return 4;
+    struct timespec process_time, thread_time;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process_time) != 0) return 9;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_time) != 0) return 10;
+    if (thread_time.tv_sec < process_time.tv_sec || thread_time.tv_sec > process_time.tv_sec + 1) return 11;
     char name[16];
     if (pthread_setname_np(pthread_self(), "brix-main") != 0) return 5;
     if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0 || strcmp(name, "brix-main") != 0) return 6;
@@ -86,6 +106,22 @@ int main(int argc, char **argv) {
     }
     if (count != 800 || failures != 0) return 3;
     if (raise(SIGUSR1) != 0 || !handled) return 8;
+    pthread_t exited;
+    void *result = 0;
+    if (pthread_create(&exited, 0, exit_worker, (void *)42) != 0) return 12;
+    if (pthread_join(exited, &result) != 0 || result != (void *)42) return 13;
+    for (int i = 0; i < 200; i++) {
+        pthread_t detached;
+        if (pthread_create(&detached, 0, detached_worker, 0) != 0) return 14;
+        if (pthread_detach(detached) != 0) return 15;
+        for (;;) {
+            pthread_mutex_lock(&lock);
+            int finished = detached_done;
+            pthread_mutex_unlock(&lock);
+            if (finished >= i + 1) break;
+            sched_yield();
+        }
+    }
     puts("native pthreads ok");
     return 0;
 }

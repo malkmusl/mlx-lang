@@ -840,7 +840,9 @@ has one thread; mlxlibc's come with step 10.
 mlxlibc's brixOS futex wait and wake use native `memory_wait` and
 `memory_wake`. Relative wait timeouts become monotonic deadlines; native
 statuses become errno values. Private and process-local non-private
-waiters share the same key. Other futex operations still return ENOSYS.
+waiters share the same key. Requeue wakes all source waiters until K3;
+the compare on a compare-requeue is not atomic with the wake. Other
+futex operations still return ENOSYS.
 `pthread_create` starts a native thread with its TCB as thread pointer,
 its ID word cleared and woken at exit, and a hole immediately below its
 usable stack (above the alternate signal stack). `exit` ends the calling thread, `exit_group` the process;
@@ -848,7 +850,9 @@ usable stack (above the alternate signal stack). `exit` ends the calling thread,
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
 files without the kernel's Linux layer. Thread names are kept in the
 TCB and the affinity query reports every running processor until K4a
-supplies thread control. Concurrent C signal registrations are serialized,
+supplies thread control. A thread CPU-clock query reads process CPU time
+until then. Detach and thread exit atomically choose one stack cleanup
+owner. Concurrent C signal registrations are serialized,
 and a SIGSEGV handler receives the fault address from the brixOS upcall.
 The guard test overflows a pthread's stack and checks both the fault's
 address and the byte immediately below the guard. The remaining X0 work
