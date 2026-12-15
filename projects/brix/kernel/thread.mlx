@@ -1,9 +1,9 @@
 // A thread: what a program *does* (its registers, its waits, where it
 // runs), beside the process, which keeps what a program *has* (its
-// space, regions, descriptors, roles, identity, events). Every process has
-// one thread for now (docs/internals/threads/SMART-THREADS.md, step 4: a
-// refactor that changes no behaviour; more threads a process come with
-// step 7). The scheduler's passes read a thread's brief alone: 16 bytes
+// space, regions, descriptors, roles, identity, events). A process has
+// one thread when it starts and makes more with thread_create
+// (docs/internals/threads/SMART-THREADS.md, step 7; native/threads.mlx).
+// The scheduler's passes read a thread's brief alone: 16 bytes
 // in an array of their own, four to a cache line, where a pass touched a
 // whole process record before; a pass opens the record only for a
 // blocked thread whose wait it polls.
@@ -32,26 +32,45 @@ const layout = @import("../layout.mlx")
 const frame_module = @import("./frame.mlx")
 const Frame = frame_module.Frame
 const Bytes = @import("./bytes.mlx").Bytes
+const processors = @import("./processors.mlx")
+const Status = @import("./status.mlx").Status
 
 // ready: it can run; running: on a processor now (no other takes it);
 // blocked: it waits (its brief has the wait's kind and deadline);
-// stopped: its process was stopped by an event (it is ready again when
-// the process goes on); ended: it ended on the processor that runs the
-// kernel, which frees its slot when it leaves it (Scheduler.switchTo);
+// stopped: its process was stopped by an event it took (it is ready
+// again when the process goes on; the process's other threads are
+// passed over meanwhile: Brief.PAUSED); ended: it ended (thread_exit, or
+// its process's end, which may find it on another processor), and the
+// processor that runs it frees its slot when it leaves it
+// (Scheduler.switchTo), or keeps it for the handles it has (Brief.GONE);
 // its process's processor time takes in its own then.
 pub const ThreadState = enum(u8) { free, ready, running, blocked, stopped, ended }
 
 // What the scheduler's passes (scan, runnableBeyond, nearestDeadline,
 // anyToTell, noteQuiet) read of a thread.
 pub const Brief = struct {
+    // Not to run before the change of its space it waits for is complete
+    // (its record's `flush`: it was switched away while it waited).
+    pub const HELD: u8 = 1
     // Its process's first thread (counted apart from Threads.others).
     pub const FIRST: u8 = 2
+    // Its process is stopped: it is passed over until the process goes
+    // on (one that runs on another processor gives way at its next entry
+    // of the kernel).
+    pub const PAUSED: u8 = 4
+    // Ended and left by its processor, its slot kept for the thread
+    // handles that name it (freed when the last one is closed).
+    pub const GONE: u8 = 8
+    // Ended from another processor while it ran (its process ended, or
+    // was replaced): the processor that runs it has not left it yet, and
+    // its process counts it (Process.leaving) until it has.
+    pub const REMOTE: u8 = 16
 
     state: ThreadState
     // What a blocked one waits for (its record's waitingFor.kind; none
     // while it does not wait).
     waiting: wait.WaitKind
-    // HELD 1: not to run before its flush wait is over (step 7). FIRST 2.
+    // HELD, FIRST, PAUSED, GONE, REMOTE.
     flags: u8
     reserved: u8
     // Its process's index in Scheduler.processes.
@@ -94,6 +113,35 @@ pub const Thread = struct {
     // to it when the processor switches away from it (scheduler.charge;
     // the turn it runs now is not in it yet).
     userCycles: usize
+    // The change of its process's space it waits for before it goes back
+    // to user mode (Process.heldNumber: the change's number, 0 for none, and
+    // whom it asked): its processor waits for it without the kernel on
+    // its way out (trap.mlx), and when it is switched away meanwhile its
+    // brief says HELD.
+    flush: usize
+    flushAsked: processors.Mask
+    // Its wait on a word of memory (memory_wait): the word's key (its
+    // space; 0: it is in no bucket) and address, its neighbours in the
+    // bucket (their slots + 1; 0: none), and how the wait ended
+    // (Outcome: decided once, by whoever ends it, and NONE again where
+    // it is handed out).
+    wordKey: usize
+    wordAddress: usize
+    wordNext: u32
+    wordPrev: u32
+    outcome: u8
+    // What its processor is to look at when it next enters the kernel
+    // for it (Notice: it was ended, or its process stopped, from another
+    // processor while it ran): one byte of the record the entry has at
+    // hand, so that an entry that finds nothing pays one load.
+    notice: u8
+    // No handle names it (thread_create's flag 1), and how many do.
+    detached: bool
+    handles: u32
+    // The u32 set to 0 and woken when it ends (0: none), and the value
+    // it ended with (thread_info).
+    exitWord: usize
+    value: usize
 
     // Its slot in the table.
     pub fn slot(self: *const Self) -> usize { return @intCast(usize, self.*.id & Threads.SLOT_MASK) - 1 }
@@ -109,6 +157,26 @@ pub const Thread = struct {
         self.*.lastCpu = layout.Memory.MAX_CPUS
         self.*.cpuTime = 0
         self.*.userCycles = 0
+        self.*.flush = 0
+        self.*.wordKey = 0
+        self.*.wordAddress = 0
+        self.*.wordNext = 0
+        self.*.wordPrev = 0
+        self.*.outcome = Outcome.NONE
+        self.*.notice = 0
+        self.*.detached = true
+        self.*.handles = 0
+        self.*.exitWord = 0
+        self.*.value = 0
+    }
+
+    // What the call a decided wait was in answers (0 or a Status), and
+    // for a call that waited for something else, which an upcall or a
+    // handler ends: interrupted.
+    pub fn callResult(self: *const Self) -> isize {
+        if self.*.outcome == Outcome.WOKEN { return 0 }
+        if self.*.outcome == Outcome.TIMED_OUT { return Status.timed_out }
+        return Status.interrupted
     }
 
     // A new program in it (a spawn's, a replace's): no thread-local
@@ -127,6 +195,50 @@ pub const Thread = struct {
         self.*.context.rax = 0
         Bytes.copy(&self.*.sse, frame.sse(), frame_module.Sse.SIZE)
     }
+}
+
+// What a thread's record tells the processor that runs it (Thread.notice;
+// trap.mlx adds HELD for the entry itself: the thread waits for a change
+// of its space on its way out).
+pub const Notice = struct {
+    pub const ENDED: usize = 1
+    pub const PAUSED: usize = 2
+    pub const HELD: usize = 4
+}
+
+// How a wait on a word ended (Thread.outcome). It is decided once, under
+// the kernel's lock, by whoever ends the wait: a wake, the deadline, an
+// event the process can take, the thread's or the process's end. The
+// first wins, and takes the thread out of its bucket and makes it ready;
+// a wait a wake reached answers 0 whatever comes after.
+pub const Outcome = struct {
+    pub const NONE: u8 = 0
+    pub const WOKEN: u8 = 1
+    pub const TIMED_OUT: u8 = 2
+    pub const INTERRUPTED: u8 = 3
+}
+
+// The threads that wait on words whose key and address hash here, the
+// longest waiting first (their slots + 1; 0: none).
+pub const Bucket = struct {
+    first: u32
+    last: u32
+}
+
+// The table (the scheduler's: Scheduler.make places it), for the
+// descriptors that name threads (files.mlx), which count themselves here.
+var shared: ?*Threads = null
+
+pub fn place(table: *Threads) -> void { shared = table }
+
+// One more handle names the thread `id`; one fewer (an ended thread no
+// processor is on is freed with its last).
+pub fn handleOpened(id: u32) -> void {
+    if shared != null { shared.?.handle(id, true) }
+}
+
+pub fn handleClosed(id: u32) -> void {
+    if shared != null { shared.?.handle(id, false) }
 }
 
 // Built true only for a test kernel (tools/check_brix_passes.sh): a
@@ -154,6 +266,8 @@ pub const Threads = struct {
     pub const GENERATIONS: u32 = 0x40000
     // No thread (a process's thread slot when it has none: a zombie).
     pub const NONE: u32 = 0xFFFFFFFF
+    // The buckets of the words waited on (a power of two).
+    pub const BUCKETS: usize = 256
 
     briefs: [*]Brief
     records: [*]Thread
@@ -166,6 +280,9 @@ pub const Threads = struct {
     kept: usize
     perProcess: usize
     others: usize
+    // The threads that wait on words of memory, by the word's key (its
+    // space) and address.
+    buckets: [BUCKETS]Bucket
 
     // The slots of a table for `processors` running the kernel (one at
     // least), within what an id's slot field holds.
@@ -193,6 +310,56 @@ pub const Threads = struct {
         self.*.perProcess = perProcessFor(processors, capacity)
         self.*.top = 0
         self.*.others = 0
+        self.emptyBuckets()
+    }
+
+    fn emptyBuckets(self: *Self) -> void {
+        var k: usize = 0
+        while k < BUCKETS {
+            self.*.buckets[k] = Bucket.{ .first = 0, .last = 0 }
+            k += 1
+        }
+    }
+
+    fn bucketOf(key: usize, address: usize) -> usize { return ((key >> 12) ^ (address >> 2) ^ (address >> 10)) & (BUCKETS - 1) }
+
+    // The thread in `slot` waits on the word at `address` of the space
+    // `key` from now on: the last of its bucket.
+    pub fn enqueue(self: *Self, slot: usize, key: usize, address: usize) -> void {
+        const t = &self.*.records[slot]
+        const b = &self.*.buckets[bucketOf(key, address)]
+        t.*.wordKey = key
+        t.*.wordAddress = address
+        t.*.wordNext = 0
+        t.*.wordPrev = b.*.last
+        if b.*.last != 0 { self.*.records[@intCast(usize, b.*.last) - 1].wordNext = @intCast(u32, slot + 1) } else { b.*.first = @intCast(u32, slot + 1) }
+        b.*.last = @intCast(u32, slot + 1)
+    }
+
+    // The thread in `slot` out of its bucket (nothing when it is in
+    // none).
+    pub fn dequeue(self: *Self, slot: usize) -> void {
+        const t = &self.*.records[slot]
+        if t.*.wordKey == 0 { return }
+        const b = &self.*.buckets[bucketOf(t.*.wordKey, t.*.wordAddress)]
+        if t.*.wordPrev != 0 { self.*.records[@intCast(usize, t.*.wordPrev) - 1].wordNext = t.*.wordNext } else { b.*.first = t.*.wordNext }
+        if t.*.wordNext != 0 { self.*.records[@intCast(usize, t.*.wordNext) - 1].wordPrev = t.*.wordPrev } else { b.*.last = t.*.wordPrev }
+        t.*.wordKey = 0
+        t.*.wordNext = 0
+        t.*.wordPrev = 0
+    }
+
+    // The first thread (its slot + 1; 0: none) that waits on the word at
+    // `address` of the space `key`, from `from` on in its bucket (0: its
+    // start; else a thread's `wordNext`).
+    pub fn waiter(self: *const Self, key: usize, address: usize, from: u32, start: bool) -> u32 {
+        var at = if start { self.*.buckets[bucketOf(key, address)].first } else { from }
+        while at != 0 {
+            const t = &self.*.records[@intCast(usize, at) - 1]
+            if t.*.wordKey == key && t.*.wordAddress == address { return at }
+            at = t.*.wordNext
+        }
+        return 0
     }
 
     // Every slot free (the ids stay: the generations go on).
@@ -204,6 +371,7 @@ pub const Threads = struct {
         }
         self.*.top = 0
         self.*.others = 0
+        self.emptyBuckets()
     }
 
     // A slot for a thread of the process at `process` (its index), which
@@ -267,6 +435,24 @@ pub const Threads = struct {
         b.*.state = ThreadState.free
         b.*.flags = 0
         while self.*.top > 0 && self.*.briefs[self.*.top - 1].state == ThreadState.free { self.*.top -= 1 }
+    }
+
+    // A handle that names the thread `id` was opened (`opened`) or
+    // closed: an ended thread no processor is on (Brief.GONE) is freed
+    // with its last handle. Nothing for an id no thread in use has.
+    pub fn handle(self: *Self, id: u32, opened: bool) -> void {
+        const at = @intCast(usize, id & SLOT_MASK)
+        if at == 0 || at > self.*.capacity { return }
+        const slot = at - 1
+        const t = &self.*.records[slot]
+        const b = &self.*.briefs[slot]
+        if t.*.id != id || b.*.state == ThreadState.free { return }
+        if opened {
+            t.*.handles += 1
+            return
+        }
+        if t.*.handles > 0 { t.*.handles -= 1 }
+        if t.*.handles == 0 && b.*.state == ThreadState.ended && b.*.flags & Brief.GONE != 0 { self.release(slot) }
     }
 
     // The id the next thread in `slot` gets after `previous` (0: none

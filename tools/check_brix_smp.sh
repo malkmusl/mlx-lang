@@ -6,7 +6,8 @@
 # and its local APIC timer, and run processes beside the first one (the
 # kernel itself on one processor at a time, by its lock): a pipeline's
 # programs, background jobs, a shell restart while others run; sysinfo
-# says how many processors ran programs. (tools/check_brix_smp_many.sh:
+# says how many processors ran programs, and that no flush was asked for
+# (programs with one thread: tools/check_brix_threads.sh has the others). (tools/check_brix_smp_many.sh:
 # 8, 16 and 65 processors, each one busy, and the scheduler's cases.)
 #
 #   tools/check_brix_smp.sh [compiler]
@@ -100,4 +101,10 @@ echo "ok   sysinfo says how long processors waited for the kernel, and behind wh
 grep -aEq '^processors that ran programs: [2-4] of 4; the least [0-9]+\.[0-9]{3} s, the most [0-9]+\.[0-9]{3} s$' "$work/serial.txt" || fail "sysinfo does not say where the programs ran"
 grep -aEq '^processor times: 0:[0-9.]+ s 1:[0-9.]+ s 2:[0-9.]+ s 3:[0-9.]+ s$' "$work/serial.txt" || fail "sysinfo does not say each processor's time"
 echo "ok   sysinfo says each processor's time running programs"
+# Programs with one thread ask no processor to drop its translations
+# (SMART-THREADS.md, step 7: a change of a space waits for the other
+# processors only where threads of its process run on them): no flush
+# interrupt, no change that asked for one, none waiting.
+grep -aq '^flushes of spaces on several processors: 0 interrupts, 0 changes, 0 waiting$' "$work/serial.txt" || fail "programs with one thread caused a flush (or sysinfo does not say the flushes)"
+echo "ok   no flush was asked for: every program here has one thread"
 echo PASS

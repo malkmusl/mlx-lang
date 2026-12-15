@@ -1,0 +1,222 @@
+// The thread calls (spec/04-stdlib/os/brix.xml, <Calls> 88 to 94;
+// docs/internals/threads/SMART-THREADS.md, step 7): a new thread in the
+// caller's process, a thread's end, the wait on a word of memory and its
+// wake, the caller's id, a yield, a thread's record. The scheduler keeps
+// the threads (scheduler.mlx: createThread, endThread, wordWait,
+// wordWake); what a call reads of the program's memory it reads once
+// (bytes.mlx's User, SMART-RUNTIME.md 1.7).
+const call = @import("../call.mlx")
+const wait = @import("../wait.mlx")
+const clock = @import("../clock.mlx")
+const scheduler = @import("../scheduler.mlx")
+const frame_module = @import("../frame.mlx")
+const Frame = frame_module.Frame
+const Sse = frame_module.Sse
+const process = @import("../process.mlx")
+const Process = process.Process
+const thread = @import("../thread.mlx")
+const Thread = thread.Thread
+const ThreadState = thread.ThreadState
+const Bytes = @import("../bytes.mlx").Bytes
+const User = @import("../bytes.mlx").User
+const objects = @import("./objects.mlx")
+const files = @import("../files.mlx")
+const Status = @import("../status.mlx").Status
+
+const Outcome = call.Outcome
+const OutcomeKind = call.OutcomeKind
+
+// thread_create's start record: entry, stack (its top), argument, second,
+// thread pointer (the FS base), id word*, exit word* (u64 each), flags
+// u32, reserved u32; the longer form adds the arena's base and end (r14
+// and r15 at the start; 0: the caller's), priority u16, domain u16,
+// energy u8 and 11 reserved bytes, which later steps read.
+const START_SIZE: usize = 64
+const START_LONG: usize = 96
+// Its flag: no handle comes back (the thread's id does), and the thread
+// is freed when it ends.
+const DETACHED: usize = 1
+// A thread pointer that says: the caller's.
+const INHERIT: usize = 0xFFFFFFFFFFFFFFFF
+// memory_wait's and memory_wake's flag for a word several processes
+// map, keyed by its memory object (the Linux layer's process-shared
+// futexes are its first user: not yet).
+const SHARED: usize = 1
+// A wait without a deadline; a wake of every waiter.
+const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
+// thread_info's record.
+const INFO_SIZE: usize = 32
+
+// thread_create: a new thread of `p`, made by its thread `t` (the
+// registers of the call in `frame`): a handle to it, or its id with the
+// flag DETACHED.
+pub fn create(p: *Process, t: *Thread, frame: *const Frame, address: usize, size: usize) -> isize {
+    if size != START_SIZE && size != START_LONG { return Status.invalid }
+    if !p.prepare(address, size, false) { return Status.bad_address }
+    // (The record read once: what is checked is what is used.)
+    var record: [START_LONG]u8 = undefined
+    User.fetch(&record, address, size)
+    const entry = Bytes.read64(&record, 0)
+    const stack = Bytes.read64(&record, 8)
+    const pointer = Bytes.read64(&record, 32)
+    const idWord = Bytes.read64(&record, 40)
+    const exitWord = Bytes.read64(&record, 48)
+    const flags = Bytes.read32(&record, 56)
+    if entry == 0 || stack < 16 || stack & 15 != 0 || flags & ~DETACHED != 0 || Bytes.read32(&record, 60) != 0 { return Status.invalid }
+    if idWord & 3 != 0 || exitWord & 3 != 0 { return Status.invalid }
+    // The word below the stack's top (a zero: the entry runs as a
+    // function called, and a return from it faults) and the two words,
+    // the caller's memory and writable.
+    if !p.prepare(stack - 8, 8, true) { return Status.bad_address }
+    if idWord != 0 && !p.prepare(idWord, 4, true) { return Status.bad_address }
+    if exitWord != 0 && !p.prepare(exitWord, 4, true) { return Status.bad_address }
+    const detached = flags & DETACHED != 0
+    if !detached && !p.*.files.hasRoom() { return Status.too_many }
+    const table = scheduler.processes()
+    const slot = table.createThread(p)
+    if slot == thread.Threads.NONE { return Status.too_many }
+    const made = table.recordOf(@intCast(usize, slot))
+    // The caller's general registers, but for where it starts: the
+    // entry, on its stack, its two arguments, a result of 0; with the
+    // longer record its arena (r14 and r15 before its first instruction).
+    made.*.context = frame.*
+    made.*.context.rip = entry
+    made.*.context.rsp = stack - 8
+    made.*.context.rdi = Bytes.read64(&record, 16)
+    made.*.context.rsi = Bytes.read64(&record, 24)
+    made.*.context.rax = 0
+    if size == START_LONG {
+        const base = Bytes.read64(&record, 64)
+        const end = Bytes.read64(&record, 72)
+        if base != 0 { made.*.context.r14 = base }
+        if end != 0 { made.*.context.r15 = end }
+    }
+    Sse.reset(&made.*.sse)
+    made.*.fsBase = if pointer == INHERIT { t.*.fsBase } else { pointer }
+    made.*.exitWord = exitWord
+    made.*.detached = detached
+    User.write64(stack - 8, 0)
+    if idWord != 0 { User.write32(idWord, @intCast(usize, made.*.id)) }
+    if detached { return @intCast(isize, made.*.id) }
+    const fd = p.*.files.openObject(files.Kind.thread, @intCast(usize, made.*.id), files.Open.READ_ONLY)
+    // (hasRoom said there is a slot.)
+    if fd < 0 { return @intCast(isize, made.*.id) }
+    thread.handleOpened(made.*.id)
+    return @bitCast(isize, objects.handleOf(p, fd))
+}
+
+// thread_exit: the calling thread `t` of `p` ends with `value`; its exit
+// word is set to 0 and every wait on it woken; the range it names is
+// unmapped (the thread is off it: it runs in the kernel from here on).
+// The process's last thread ends the process as process_exit(value)
+// would.
+pub fn exit(outcome: *Outcome, p: *Process, t: *Thread, value: usize, base: usize, length: usize) -> isize {
+    if p.*.threadCount <= 1 {
+        outcome.*.kind = OutcomeKind.exited
+        outcome.*.status = value
+        return 0
+    }
+    const table = scheduler.processes()
+    const word = t.*.exitWord
+    // (The kernel's write is seen by every thread that reads the word
+    // afterwards: prepare makes the page the process's own first, where
+    // other processors run its threads only once each dropped its older
+    // translation.)
+    if word != 0 && p.prepare(word, 4, true) {
+        User.write32(word, 0)
+        _ = table.wordWake(p, word, FOREVER)
+    }
+    if length != 0 { p.unmapNow(base, length) }
+    table.endThread(p, t, value)
+    outcome.*.kind = OutcomeKind.thread_ended
+    return 0
+}
+
+// memory_wait: the calling thread waits while the u32 at `address` holds
+// `expected`: 0 when a wake reached it, would_block when the word holds
+// another value, timed_out at the deadline (the monotonic clock's
+// nanoseconds; 0: do not wait; all ones: none), interrupted when the
+// process has an event the thread can take. The compare and the wait are
+// one step against every waker (the kernel's lock); the outcome is
+// decided once and handed out once: the call made again after the wait
+// answers what was decided without reading the word again (a waiter that
+// looked again could find it equal once more and sleep with its wake
+// used up).
+pub fn waitWord(outcome: *Outcome, p: *Process, t: *Thread, address: usize, expected: usize, deadline: usize, flags: usize) -> isize {
+    if flags & SHARED != 0 { return Status.unsupported }
+    if flags != 0 || address & 3 != 0 { return Status.invalid }
+    if t.*.outcome != thread.Outcome.NONE {
+        const decided = t.callResult()
+        t.*.outcome = thread.Outcome.NONE
+        return decided
+    }
+    if !p.prepare(address, 4, false) { return Status.bad_address }
+    const table = scheduler.processes()
+    // (An event queued while the thread was on its way into the call is
+    // not waited over: it is given at the end of this entry.)
+    if table.eventFor(p, t) { return Status.interrupted }
+    if User.read32(address) != expected & 0xFFFFFFFF { return Status.would_block }
+    if deadline == 0 { return Status.timed_out }
+    if deadline != FOREVER && clock.system().monotonic() >= deadline { return Status.timed_out }
+    table.wordWait(p, t, address)
+    outcome.*.kind = OutcomeKind.blocked
+    outcome.*.waiting = wait.Wait.on(wait.WaitKind.memory, 0, if deadline == FOREVER { 0 } else { deadline })
+    return wait.BLOCKED
+}
+
+// memory_wake: up to `count` threads that wait on the word at `address`
+// go on, the longest waiting first: how many.
+pub fn wakeWord(p: *Process, address: usize, count: usize, flags: usize) -> isize {
+    if flags & SHARED != 0 { return Status.unsupported }
+    if flags != 0 || address & 3 != 0 { return Status.invalid }
+    return @intCast(isize, scheduler.processes().wordWake(p, address, count))
+}
+
+// thread_yield: the processor to another thread that can run (`id`: a
+// thread of the caller's process, which must be one; 0: any).
+pub fn yield(outcome: *Outcome, p: *Process, id: usize) -> isize {
+    if id != 0 {
+        const table = scheduler.processes()
+        if id >> 32 != 0 { return Status.not_found }
+        const named = table.threadOf(@intCast(u32, id))
+        if named == null || table.processOfThread(named.?.slot()) != table.indexOf(p) || table.stateOfThread(named.?.slot()) == ThreadState.ended { return Status.not_found }
+    }
+    outcome.*.kind = OutcomeKind.yielded
+    return 0
+}
+
+// thread_info: the record of the thread `handle` names (id u32, state
+// u32: 1 ready, 2 running, 3 blocked, 4 stopped, 5 ended; the value it
+// ended with u64; its processor time u64, nanoseconds; the processor it
+// ran on last u32; reserved u32): its state.
+pub fn info(p: *Process, handle: usize, address: usize) -> isize {
+    const fd = objects.descriptorOf(p, handle)
+    if fd < 0 { return Status.invalid_handle }
+    const slot = p.*.files.get(fd).?
+    if slot.*.kind != files.Kind.thread { return Status.wrong_kind }
+    if !p.prepare(address, INFO_SIZE, true) { return Status.bad_address }
+    const table = scheduler.processes()
+    const id = @intCast(u32, slot.*.index)
+    const found = table.threadOf(id)
+    var state: usize = 5
+    var value: usize = 0
+    var time: usize = 0
+    var last: usize = 0xFFFFFFFF
+    if found != null {
+        const t = found.?
+        const at = t.slot()
+        const doing = table.stateOfThread(at)
+        state = if doing == ThreadState.ready { 1 } else if doing == ThreadState.running { 2 } else if doing == ThreadState.blocked { 3 } else if doing == ThreadState.stopped { 4 } else { 5 }
+        if state != 5 && table.pausedThread(at) { state = 4 }
+        value = t.*.value
+        time = table.threadTime(at)
+        if t.*.lastCpu < 0xFFFFFFFF { last = t.*.lastCpu }
+    }
+    User.write32(address, @intCast(usize, id))
+    User.write32(address + 4, state)
+    User.write64(address + 8, value)
+    User.write64(address + 16, time)
+    User.write32(address + 24, last)
+    User.write32(address + 28, 0)
+    return @intCast(isize, state)
+}

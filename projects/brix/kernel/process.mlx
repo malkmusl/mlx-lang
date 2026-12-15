@@ -23,6 +23,8 @@ const User = @import("./bytes.mlx").User
 const Status = @import("./status.mlx").Status
 const regions_module = @import("./regions.mlx")
 const memoryObjects = @import("./memoryobjects.mlx")
+const smp = @import("./smp.mlx")
+const wait = @import("./wait.mlx")
 const Page = memory.Page
 const Space = memory.Space
 
@@ -62,6 +64,51 @@ pub const ROLE_OUTPUT: u32 = 2
 pub const ROLE_ERRORS: u32 = 3
 pub const ROLE_DIRECTORY: u32 = 4
 pub const ROLE_SESSION: u32 = 5
+
+// A change of a process's space that another processor has not
+// answered yet (docs/internals/threads/SMART-RUNTIME.md 1.7): the
+// threads of one process run on several processors at once, and a
+// processor that had the space loaded when its entries were written may
+// hold the translations they had. Until each of them dropped its own
+// (smp.flushed: the change's number, and whom it asked), the frames the
+// change took out are not freed and the pages get no new or wider
+// translation. A process has MOST of them at a time; a change that finds
+// them all taken waits for the oldest first.
+pub const Change = struct {
+    pub const MOST: usize = Page.HELD_SLOTS
+    pub const NONE: u8 = 0
+    // Pages of [from, to) were dropped (an unmap, a drop in place): their
+    // entries are held (memory.Page.held, by this change's slot) and
+    // their frames freed when it is complete.
+    pub const HELD: u8 = 1
+    // Entries were narrowed (a branch: every writable page of the space
+    // copy-on-write). Nothing is held.
+    pub const NARROW: u8 = 2
+    // A copy-on-write break of the page at `from`: the frame before
+    // (`old`) keeps the holder the entry had, so whoever shares it
+    // copies on its next write and an older translation here reads its
+    // bytes as they were; the copy (`fresh`) gets its write bit when the
+    // change is complete.
+    pub const BREAK: u8 = 3
+
+    kind: u8
+    number: usize
+    asked: processors.Mask
+    from: usize
+    to: usize
+    old: usize
+    fresh: usize
+}
+
+// How many changes wait for an answer, in all processes (system_info;
+// the first processor's tick looks through the processes while it is
+// not 0).
+var waiting: usize = 0
+
+// Nothing waits (at the start).
+pub fn armChanges() -> void { waiting = 0 }
+
+pub fn changesWaiting() -> usize { return waiting }
 
 pub const Process = struct {
     pub const STACK_TOP: usize = 0x7FFFFFFFF000
@@ -107,6 +154,15 @@ pub const Process = struct {
     threadCount: usize
     mainThread: u32
     eventThread: u32
+    // It ended while threads of it ran on other processors, which have
+    // its space loaded until they leave them: its memory goes with the
+    // last of them (Scheduler.leaveEnded); and whether its slot is free
+    // then (nobody waits for its end any more).
+    lingers: bool
+    gone: bool
+    // Its threads that were ended from another processor and still run
+    // there (Brief.REMOTE): process_replace waits until there is none.
+    leaving: usize
     // How it ended, once a zombie.
     ending: events_module.Ending
     // A stop or a going on its parent has not taken yet.
@@ -143,6 +199,23 @@ pub const Process = struct {
     // ones that may hold its translations). A single-threaded process's
     // is the processor that runs it (checkLoaded), none while it waits.
     loaded: processors.Mask
+    // The changes of the space that wait for other processors' answers
+    // (Change; kind NONE: a free slot) and how many there are; and, while
+    // a call drops pages, the slot its held entries go by (Change.MOST:
+    // no other processor has the space loaded, the frames are freed at
+    // once) and whether it held one.
+    changes: [Change.MOST]Change
+    changeCount: usize
+    changing: usize
+    changedAny: bool
+    // What the thread this entry of the kernel is for (the one that made
+    // the call or took the fault) has to wait for before it goes back to
+    // user mode: a change's number (0: nothing) and whom it asked. Set by
+    // the change, under the kernel's lock, and taken by the entry itself
+    // (trap.mlx, Scheduler.hold) before any other thread of the process
+    // enters.
+    heldNumber: usize
+    heldAsked: processors.Mask
     entry: usize
     stack: usize
     breakStart: usize
@@ -174,6 +247,9 @@ pub const Process = struct {
         self.*.threadCount = 0
         self.*.mainThread = thread.Threads.NONE
         self.*.eventThread = thread.Threads.NONE
+        self.*.lingers = false
+        self.*.gone = false
+        self.*.leaving = 0
         self.*.ending = events_module.Ending.exit(0)
         self.*.change = events_module.Change.none()
         self.*.events.init()
@@ -189,6 +265,15 @@ pub const Process = struct {
         self.*.group_id = 0
         self.*.space = Space.{ .root = 0 }
         self.*.loaded.clear()
+        var c: usize = 0
+        while c < Change.MOST {
+            self.*.changes[c].kind = Change.NONE
+            c += 1
+        }
+        self.*.changeCount = 0
+        self.*.changing = Change.MOST
+        self.*.changedAny = false
+        self.*.heldNumber = 0
         self.*.breakStart = 0
         self.*.breakEnd = 0
         self.*.mmapNext = MMAP_BASE
@@ -242,6 +327,12 @@ pub const Process = struct {
             self.*.regions.release()
             return false
         }
+        // The parent's writable pages are copy-on-write now: where its
+        // other threads run, their processors drop the translations that
+        // still say writable before the caller goes on or the child runs
+        // (an older one would let a thread write a frame the child
+        // shares).
+        parent.narrowed()
         self.*.space = space
         self.*.group = parent.*.group
         self.*.umask = parent.*.umask
@@ -372,6 +463,7 @@ pub const Process = struct {
     // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
         self.*.regions.release()
+        self.dropChanges()
         if !self.*.space.isValid() { return }
         if cpu.Cpu.pageTables() == self.*.space.root { _ = Space.boot().activate(null) }
         self.*.space.destroy()
@@ -406,6 +498,291 @@ pub const Process = struct {
         }
         self.*.loaded.clear()
         self.*.loaded.set(id)
+    }
+
+    // ---- changes other processors have to answer ----
+
+    // Whether a processor other than this one has the space loaded (a
+    // thread of the process runs there, or ran and its processor has not
+    // left the space yet): a change then waits for it. A process with
+    // one thread, and none that was ended on another processor and is
+    // not left yet, has the one processor that runs it in its set
+    // (checkLoaded holds the kernel to that): no look at the set.
+    pub fn elsewhere(self: *const Self) -> bool {
+        if self.*.threadCount <= 1 && self.*.leaving == 0 { return false }
+        return self.*.loaded.anyBut(smp.currentCpu())
+    }
+
+    // The changes that are complete let go: their held frames freed, a
+    // break's page writable. (Nothing waits, nearly always: one compare.)
+    pub fn reap(self: *Self) -> void {
+        if self.*.changeCount == 0 { return }
+        var k: usize = 0
+        while k < Change.MOST {
+            const c = &self.*.changes[k]
+            if c.*.kind != Change.NONE && smp.flushed(c.*.number, &c.*.asked) { self.finish(k) }
+            k += 1
+        }
+    }
+
+    // The change in slot `k`, complete, let go.
+    fn finish(self: *Self, k: usize) -> void {
+        const c = &self.*.changes[k]
+        if c.*.kind == Change.HELD {
+            self.*.space.reapRange(c.*.from, c.*.to, k)
+        } else if c.*.kind == Change.BREAK {
+            memory.allFrames().free(c.*.old)
+            self.*.space.finishBreak(c.*.from, c.*.fresh)
+        }
+        c.*.kind = Change.NONE
+        self.*.changeCount -= 1
+        waiting -= 1
+    }
+
+    // The change in slot `k` completed in place (the kernel kept until
+    // every processor it asked answered: smp.completeFlush) and let go.
+    fn complete(self: *Self, k: usize) -> void {
+        const c = &self.*.changes[k]
+        if c.*.kind == Change.NONE { return }
+        smp.completeFlush(c.*.number, &c.*.asked)
+        self.finish(k)
+    }
+
+    // Every change forgotten (the space goes, and no processor has it
+    // loaded: its held frames go with its tables, Space.destroy).
+    fn dropChanges(self: *Self) -> void {
+        var k: usize = 0
+        while k < Change.MOST {
+            const c = &self.*.changes[k]
+            if c.*.kind != Change.NONE {
+                if c.*.kind == Change.BREAK { memory.allFrames().free(c.*.old) }
+                c.*.kind = Change.NONE
+                waiting -= 1
+            }
+            k += 1
+        }
+        self.*.changeCount = 0
+        self.*.changing = Change.MOST
+    }
+
+    // A free slot; Change.MOST when every one is taken.
+    fn freeChange(self: *const Self) -> usize {
+        var k: usize = 0
+        while k < Change.MOST && self.*.changes[k].kind != Change.NONE { k += 1 }
+        return k
+    }
+
+    // The oldest change (one there is).
+    fn oldestChange(self: *const Self) -> usize {
+        var oldest: usize = Change.MOST
+        var k: usize = 0
+        while k < Change.MOST {
+            const c = &self.*.changes[k]
+            if c.*.kind != Change.NONE && (oldest == Change.MOST || c.*.number < self.*.changes[oldest].number) { oldest = k }
+            k += 1
+        }
+        return oldest
+    }
+
+    // A free slot made where there is none: the oldest change completed
+    // in place (for a change that cannot wait and be made again).
+    fn roomForChange(self: *Self) -> usize {
+        self.reap()
+        const k = self.freeChange()
+        if k != Change.MOST { return k }
+        const oldest = self.oldestChange()
+        self.complete(oldest)
+        return oldest
+    }
+
+    // The change in slot `k` noted: the processors that have the space
+    // loaded asked (its entries are written), their interrupts sent when
+    // the kernel is let go.
+    fn note(self: *Self, k: usize, kind: u8, from: usize, to: usize, old: usize, fresh: usize) -> void {
+        const c = &self.*.changes[k]
+        c.*.kind = kind
+        c.*.from = from
+        c.*.to = to
+        c.*.old = old
+        c.*.fresh = fresh
+        c.*.number = smp.noteFlush(&self.*.loaded, &c.*.asked)
+        self.*.changeCount += 1
+        waiting += 1
+        // (No other processor after all: it is over.)
+        if c.*.number == 0 { self.finish(k) }
+    }
+
+    // The thread this entry of the kernel is for waits for the change in
+    // slot `k` before it goes back to user mode (heldNumber). One an
+    // entry: a second one finds the first completed in place.
+    fn holdCaller(self: *Self, k: usize) -> void {
+        const c = &self.*.changes[k]
+        if c.*.kind == Change.NONE { return }
+        if self.*.heldNumber != 0 { smp.completeFlush(self.*.heldNumber, &self.*.heldAsked) }
+        self.*.heldNumber = c.*.number
+        self.*.heldAsked = c.*.asked
+    }
+
+    // The change this entry's thread was to wait for completed in place
+    // instead (a fault the kernel itself took on the program's memory).
+    pub fn completeHold(self: *Self) -> void {
+        if self.*.heldNumber == 0 { return }
+        smp.completeFlush(self.*.heldNumber, &self.*.heldAsked)
+        self.*.heldNumber = 0
+        self.reap()
+    }
+
+    // The change a page of [from, to) waits for (the lowest slot);
+    // Change.MOST when none does.
+    fn changeOver(self: *const Self, from: usize, to: usize) -> usize {
+        if self.*.changeCount == 0 { return Change.MOST }
+        var k: usize = 0
+        while k < Change.MOST {
+            const c = &self.*.changes[k]
+            if c.*.kind != Change.NONE && c.*.from < to && from < c.*.to { return k }
+            k += 1
+        }
+        return Change.MOST
+    }
+
+    // A call that drops pages begins: where another processor has the
+    // space loaded the entries it drops are held by a slot of their own
+    // until those processors answered. False when every slot is taken:
+    // the caller waits for the oldest change first and makes the call
+    // again (wait.AGAIN).
+    fn beginChange(self: *Self) -> bool {
+        if self.*.changeCount != 0 { self.reap() }
+        self.*.changing = Change.MOST
+        self.*.changedAny = false
+        if !self.elsewhere() { return true }
+        const k = self.freeChange()
+        if k == Change.MOST {
+            self.holdCaller(self.oldestChange())
+            return false
+        }
+        self.*.changing = k
+        return true
+    }
+
+    // The same for a call that cannot be made again: a slot is made
+    // where there is none.
+    fn beginChangeNow(self: *Self) -> void {
+        self.*.changing = Change.MOST
+        self.*.changedAny = false
+        if self.elsewhere() { self.*.changing = self.roomForChange() }
+    }
+
+    // ... and ends: when an entry of [from, to) was held, the change is
+    // noted, and with `waits` the caller goes back to user mode only
+    // when it is complete (a call that leaves the addresses usable, or
+    // whose pages live on elsewhere: SMART-RUNTIME.md 1.7's table).
+    fn endChange(self: *Self, from: usize, to: usize, waits: bool) -> void {
+        const k = self.*.changing
+        self.*.changing = Change.MOST
+        if k == Change.MOST || !self.*.changedAny { return }
+        self.*.changedAny = false
+        self.note(k, Change.HELD, from, to, 0, 0)
+        if waits { self.holdCaller(k) }
+    }
+
+    // The space's writable pages were narrowed (a branch): the other
+    // processors that have it loaded are asked, and the caller waits for
+    // them (and the child with it: Scheduler.fork).
+    fn narrowed(self: *Self) -> void {
+        if !self.elsewhere() { return }
+        const k = self.roomForChange()
+        self.note(k, Change.NARROW, 0, USER_LIMIT, 0, 0)
+        self.holdCaller(k)
+    }
+
+    // The change the fault at `address` (a write when `write`) has to
+    // wait for: the one that holds the page's entry, or for a write to a
+    // page that is there and not writable a break of it or a narrowing
+    // that is not complete. Change.MOST when none.
+    fn changeAt(self: *const Self, address: usize, write: bool) -> usize {
+        const e = self.*.space.pageEntry(address)
+        if Page.held(e) {
+            const k = Page.heldBy(e)
+            return if self.*.changes[k].kind != Change.NONE { k } else { Change.MOST }
+        }
+        if !write || e & Page.PRESENT == 0 || e & Page.WRITABLE != 0 { return Change.MOST }
+        const page = Page.down(address)
+        var k: usize = 0
+        while k < Change.MOST {
+            const c = &self.*.changes[k]
+            if c.*.kind == Change.NARROW || (c.*.kind == Change.BREAK && c.*.from == page) { return k }
+            k += 1
+        }
+        return Change.MOST
+    }
+
+    // A thread's write to the page at `address`, which is there and
+    // copy-on-write: whether
+    // the access is to be made again (the page is the process's own now;
+    // or it was copied and the thread waits until every other processor
+    // dropped its translation of the frame before, when the copy gets its
+    // write bit; or it waits for room for that change first).
+    fn breakForThread(self: *Self, address: usize, slot: *usize) -> bool {
+        const hold = self.elsewhere()
+        var k: usize = Change.MOST
+        if hold {
+            k = self.freeChange()
+            if k == Change.MOST {
+                self.holdCaller(self.oldestChange())
+                return true
+            }
+        }
+        var old: usize = 0
+        var fresh: usize = 0
+        const made = Space.breakAt(slot, address, hold, &old, &fresh)
+        if made == Space.BREAK_HELD {
+            const page = Page.down(address)
+            self.note(k, Change.BREAK, page, page + Page.SIZE, old, fresh)
+            self.holdCaller(k)
+        }
+        return made != Space.BREAK_NONE
+    }
+
+    // The page at `page`, there and not writable, made the process's own
+    // and writable for a write of the kernel's: a break or a narrowing of
+    // it that is not complete is completed in place, and so is the break
+    // the kernel makes itself (the one place a processor waits for
+    // others while it holds the kernel: the kernel has no stack to wait
+    // on inside a call, and a call that did part of its work cannot be
+    // made again). False when the page is not copy-on-write (the program
+    // may not write it) or memory is out.
+    fn ownForKernel(self: *Self, page: usize) -> bool {
+        if self.*.changeCount != 0 {
+            var k: usize = 0
+            while k < Change.MOST {
+                const c = &self.*.changes[k]
+                if c.*.kind == Change.NARROW || (c.*.kind == Change.BREAK && c.*.from == page) { self.complete(k) }
+                k += 1
+            }
+            if self.*.space.writable(page) { return true }
+        }
+        var old: usize = 0
+        var fresh: usize = 0
+        const made = self.*.space.breakPage(page, self.elsewhere(), &old, &fresh)
+        if made != Space.BREAK_HELD { return made == Space.BREAK_DONE }
+        var asked: processors.Mask = undefined
+        const number = smp.noteFlush(&self.*.loaded, &asked)
+        if number != 0 { smp.completeFlush(number, &asked) }
+        memory.allFrames().free(old)
+        self.*.space.finishBreak(page, fresh)
+        return self.*.space.writable(page)
+    }
+
+    // The page whose entry `e` is held: its change completed in place (a
+    // page the kernel is about to make for a call).
+    fn completeHeld(self: *Self, e: usize) -> void { self.complete(Page.heldBy(e)) }
+
+    // The page at `address` made the process's own and writable when it
+    // is copy-on-write (for a device that is given its frame to write:
+    // gpucalls.mlx's pin), as a write of the kernel's would.
+    pub fn ownPage(self: *Self, address: usize) -> void {
+        const e = self.*.space.pageEntry(address)
+        if e & Page.PRESENT != 0 && e & Page.WRITABLE == 0 && e & Page.COPY_ON_WRITE != 0 { _ = self.ownForKernel(Page.down(address)) }
     }
 
     // ---- regions ----
@@ -445,22 +822,42 @@ pub const Process = struct {
         return self.*.regions.insert(Region.{ .start = start, .end = end, .kind = kind, .object = object })
     }
 
-    // The pages from `from` up to `to` unmapped and freed. More than a
+    // The pages from `from` up to `to` unmapped and freed (within a
+    // change: beginChange; where another processor has the space loaded
+    // their entries are held for it instead). More than a
     // few: the processor forgets the space's pages all at once at the
     // end, not each by an instruction of its own, which a buffer of a
     // frame's size made four thousand of.
     fn giveBack(self: *Self, from: usize, to: usize) -> void {
+        const hold = self.*.changing != Change.MOST
         var page = from
         if to > from && to - from > FORGET_ONE_BY_ONE * Page.SIZE {
             // (Only the tables that are there: an untouched range of any
             // size is a few looks.)
-            if self.*.space.dropRange(from, to) { self.*.space.flush() }
+            if self.*.space.dropRange(from, to, hold, self.*.changing) {
+                self.*.space.flush()
+                if hold { self.*.changedAny = true }
+            }
             return
         }
         while page < to {
-            self.*.space.release(page)
+            if self.*.space.release(page, hold, self.*.changing) && hold { self.*.changedAny = true }
             page += Page.SIZE
         }
+    }
+
+    // Whether [start, end) has a mapping that is not anonymous memory (a
+    // memory object's, a device's: its pages live on when it is
+    // unmapped).
+    fn mapsOther(self: *const Self, start: usize, end: usize) -> bool {
+        var position = self.*.regions.firstFrom(start)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position)
+            if region.*.start >= end { return false }
+            if region.*.kind != RegionKind.ANONYMOUS { return true }
+            position = self.*.regions.next(position)
+        }
+        return false
     }
 
     // [start, end) out of the regions (cutting or splitting them), its
@@ -508,9 +905,26 @@ pub const Process = struct {
     // fault again.)
     pub fn fault(self: *Self, address: usize, write: bool) -> bool {
         if address >= USER_LIMIT { return false }
-        if write && self.*.space.copyOnWrite(address) { return true }
-        const e = self.*.space.pageEntry(address)
-        if e & Page.PRESENT != 0 { return e & Page.USER != 0 && (!write || e & Page.WRITABLE != 0) }
+        // A page with a change that is not complete: the thread waits
+        // for it, and its access is made again then (nobody gets a new
+        // or wider translation of the page before).
+        if self.*.changeCount != 0 {
+            self.reap()
+            const over = self.changeAt(address, write)
+            if over != Change.MOST {
+                self.holdCaller(over)
+                return true
+            }
+        }
+        // (One walk of the tables: the page's entry, and where it is.)
+        const slot = self.*.space.slotOf(address)
+        const e = if slot == null { @intCast(usize, 0) } else { slot.?.* }
+        if e & Page.PRESENT != 0 {
+            if write && e & Page.COPY_ON_WRITE != 0 && self.breakForThread(address, slot.?) { return true }
+            return e & Page.USER != 0 && (!write || e & Page.WRITABLE != 0)
+        }
+        // (A held entry with no change that holds it: there is none.)
+        if e != 0 { return false }
         const end = self.regionEnd(address)
         if end == 0 { return false }
         if !self.*.space.back(address) { return false }
@@ -522,7 +936,9 @@ pub const Process = struct {
         var page = Page.down(address) + Page.SIZE
         var made: usize = 1
         while made < FAULT_AROUND && page < end {
-            if self.*.space.translate(page) != 0 { break }
+            // (Up to a page that is there, or one whose entry is held for
+            // a change: nothing is mapped over that.)
+            if self.*.space.pageEntry(page) != 0 { break }
             if !self.*.space.back(page) { break }
             page += Page.SIZE
             made += 1
@@ -559,8 +975,10 @@ pub const Process = struct {
             // (One walk of the tables a page: this runs at most calls.)
             const e = self.*.space.pageEntry(page)
             if e & Page.PRESENT == 0 {
+                // (A held page: its change is completed in place first.)
+                if e != 0 { self.completeHeld(e) }
                 if !self.inRegion(page) || !self.*.space.back(page) { return false }
-            } else if write && e & Page.WRITABLE == 0 && !self.*.space.copyOnWrite(page) {
+            } else if write && e & Page.WRITABLE == 0 && !self.ownForKernel(page) {
                 return false
             }
             page += Page.SIZE
@@ -606,9 +1024,10 @@ pub const Process = struct {
         while page < made {
             const e = self.*.space.pageEntry(page)
             if e & Page.PRESENT == 0 {
+                if e != 0 { self.completeHeld(e) }
                 if !self.inRegion(page) || !self.*.space.back(page) { return false }
             } else if e & Page.WRITABLE == 0 {
-                if e & Page.COPY_ON_WRITE == 0 || !self.*.space.copyOnWrite(page) { return false }
+                if e & Page.COPY_ON_WRITE == 0 || !self.ownForKernel(page) { return false }
             }
             page += Page.SIZE
         }
@@ -684,18 +1103,36 @@ pub const Process = struct {
         if fixed {
             if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || size > USER_LIMIT - address { return Status.invalid }
             start = address
+            // Pages with a change that is not complete get no new
+            // translation: the caller waits for it first, and makes the
+            // call again.
+            if self.*.changeCount != 0 {
+                self.reap()
+                const over = self.changeOver(start, start + size)
+                if over != Change.MOST {
+                    self.holdCaller(over)
+                    return wait.AGAIN
+                }
+            }
             const position = self.*.regions.firstFrom(start)
             if position != regions_module.NONE && self.*.regions.at(position).*.start < start + size {
                 if keep { return Status.exists }
+                // What is mapped there is dropped and the addresses stay
+                // usable: where other processors run the process, the
+                // caller goes on only when each dropped its translations.
+                if !self.beginChange() { return wait.AGAIN }
                 // Inside one anonymous mapping: its pages there given back
                 // (fresh ones made when touched), the mapping one region
                 // still.
                 const r = self.*.regions.at(position)
                 if r.*.kind == RegionKind.ANONYMOUS && r.*.start <= start && r.*.end >= start + size {
                     self.giveBack(start, start + size)
+                    self.endChange(start, start + size, true)
                     return @bitCast(isize, start)
                 }
-                if !self.removeRange(start, start + size) { return Status.no_memory }
+                const removed = self.removeRange(start, start + size)
+                self.endChange(start, start + size, true)
+                if !removed { return Status.no_memory }
             }
         } else {
             if !self.roomFor(size) { return Status.no_memory }
@@ -730,7 +1167,11 @@ pub const Process = struct {
     pub fn mapPage(self: *Self, address: usize, frame: usize, flags: usize) -> bool { return self.*.space.map(address, frame, flags) }
 
     // [start, end) given up (what reserve gave, its pages let go).
-    pub fn unreserve(self: *Self, start: usize, end: usize) -> void { _ = self.removeRange(start, end) }
+    pub fn unreserve(self: *Self, start: usize, end: usize) -> void {
+        self.beginChangeNow()
+        _ = self.removeRange(start, end)
+        self.endChange(start, end, true)
+    }
 
     // `count` pages of the memory object `m` from its page `first` mapped
     // one after the other at a place of their own, shared (each frame
@@ -748,12 +1189,12 @@ pub const Process = struct {
         while k < count {
             const frame = m.frameOf(first + k)
             if !memory.allFrames().share(frame) {
-                _ = self.removeRange(start, start + size)
+                self.unreserve(start, start + size)
                 return Status.no_memory
             }
             if !self.*.space.map(start + k * Page.SIZE, frame, flags) {
                 memory.allFrames().free(frame)
-                _ = self.removeRange(start, start + size)
+                self.unreserve(start, start + size)
                 return Status.no_memory
             }
             k += 1
@@ -761,15 +1202,55 @@ pub const Process = struct {
         return @bitCast(isize, start)
     }
 
+    // (Anonymous memory's addresses are not usable after it: the caller
+    // goes on at once, and only the frames wait for the other
+    // processors. A memory object's or a device's pages live on: there
+    // the caller waits too.)
     pub fn munmap(self: *Self, address: usize, length: usize) -> isize {
         if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT { return Status.invalid }
-        return if self.removeRange(address, address + Page.up(length)) { @intCast(isize, 0) } else { Status.no_memory }
+        const end = address + Page.up(length)
+        // (Nothing waits and no other processor has the space loaded: as
+        // before threads, the frames freed at once.)
+        if self.*.changeCount == 0 && !self.elsewhere() { return if self.removeRange(address, end) { @intCast(isize, 0) } else { Status.no_memory } }
+        if !self.beginChange() { return wait.AGAIN }
+        const waits = self.*.changing != Change.MOST && self.mapsOther(address, end)
+        const removed = self.removeRange(address, end)
+        self.endChange(address, end, waits)
+        return if removed { @intCast(isize, 0) } else { Status.no_memory }
     }
 
+    // The same for a thread that ends (thread_exit's range, which may
+    // span mappings and the holes between them): it cannot be made
+    // again, and nobody waits; a range that is not the program's is left.
+    pub fn unmapNow(self: *Self, address: usize, length: usize) -> void {
+        if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || length > USER_LIMIT - address { return }
+        const end = address + Page.up(length)
+        self.beginChangeNow()
+        _ = self.removeRange(address, end)
+        self.endChange(address, end, false)
+    }
+
+    // (The break raised over pages with a change that is not complete
+    // waits for it first; the break lowered drops pages whose addresses a
+    // later call makes usable again, so the caller waits for that. Either
+    // may answer wait.AGAIN, as a usize.)
     pub fn brk(self: *Self, wanted: usize) -> usize {
         if wanted < self.*.breakStart || wanted >= MMAP_BASE { return self.*.breakEnd }
         const end = Page.up(wanted)
-        self.giveBack(end, self.*.breakEnd)
+        if end > self.*.breakEnd {
+            if self.*.changeCount != 0 {
+                self.reap()
+                const over = self.changeOver(self.*.breakEnd, end)
+                if over != Change.MOST {
+                    self.holdCaller(over)
+                    return @bitCast(usize, wait.AGAIN)
+                }
+            }
+        } else if end < self.*.breakEnd {
+            if !self.beginChange() { return @bitCast(usize, wait.AGAIN) }
+            self.giveBack(end, self.*.breakEnd)
+            self.endChange(end, self.*.breakEnd, true)
+        }
         self.*.breakEnd = end
         return wanted
     }
@@ -809,6 +1290,30 @@ pub const Process = struct {
                 if segment.address + segment.memorySize > highest { highest = segment.address + segment.memorySize }
             }
             k += 1
+        }
+        // A segment the program may not write (its text, its constants)
+        // is mapped without the write bit, so that a write to it ends the
+        // program as a write to a read-only mapping does: with threads a
+        // stray write would change the code another thread runs
+        // (SMART-THREADS.md, step 7). First every page of such a segment,
+        // then the pages of the writable ones again: a page two segments
+        // share stays writable.
+        var writable = false
+        while true {
+            k = 0
+            while k < elf.headerCount() {
+                var segment: Segment = undefined
+                if elf.segment(k, &segment) && (segment.flags & Segment.WRITE != 0) == writable {
+                    var page = Page.down(segment.address + bias)
+                    while page < segment.address + bias + segment.memorySize {
+                        target.allowWrite(page, writable)
+                        page += Page.SIZE
+                    }
+                }
+                k += 1
+            }
+            if writable { break }
+            writable = true
         }
         return highest
     }
@@ -963,6 +1468,10 @@ pub const Process = struct {
         self.*.breakEnd = self.*.breakStart
         self.*.mmapNext = MMAP_BASE
         self.*.regions.release()
+        // (No other thread of the process is on a processor: a replace
+        // ends them first. What the space before still waited for goes
+        // with it.)
+        self.dropChanges()
         const old = self.*.space
         self.*.space = target
         _ = target.activate(&self.*.loaded)

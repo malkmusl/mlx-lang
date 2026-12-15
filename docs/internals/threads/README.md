@@ -15,7 +15,8 @@ an hour.
   needs it. Written against HEAD 2da0a1d4e.
 - `SMART-INTERFACE.md`: everything the language side and the runtime
   side share, stated once: std's API, the block kinds, the diagnostics,
-  the builtins, the native calls 86 to 101, the memory protocol.
+  the builtins, the native calls 88 to 103 (86 to 101 when the designs
+  were written: the plan's 3.6 #27), the memory protocol.
 - `SMART-LANG.md`: the language and the compiler. The four classes, the
   eight rules, the block kinds, the deadlock rules, what safe code
   cannot write in the first version (V1 to V16) and what stays open.
@@ -37,8 +38,8 @@ twenty-two problems in it; the plan's 4.7 says where each went, its 6.1
 what could not be closed.
 
 The three designs still use older names and an older step order where
-the plan decided otherwise: the plan's 3.6 (#16 to #24 and #26) lists
-what changes in them.
+the plan decided otherwise: the plan's 3.6 (#16 to #24, #26 and #27)
+lists what changes in them.
 
 The early steps do not wait for the open parts. Phase A (native kernel
 threads, raw threads, an arena per thread: steps 1 to 13) needs no rule
