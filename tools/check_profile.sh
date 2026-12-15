@@ -5,6 +5,7 @@
 #     itself and work and main through it;
 #   - the profile file has the header and the functions;
 #   - mlx-codemap hot reads it.
+#   - a two-thread fixture has both worker functions sampled.
 #
 #   tools/check_profile.sh [compiler]
 set -euo pipefail
@@ -23,6 +24,7 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
 "$compiler" --quiet tools/profile/main.mlx -o "$work/mlx-profile"
 "$compiler" --quiet tests/support/profile_busy.mlx -o "$work/busy"
+"$compiler" --quiet tests/support/profile_two_threads.mlx -o "$work/two-threads"
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/mlx-codemap"
 
 "$work/mlx-profile" -o "$work/state/mlx/profiles" --every 2 "$work/busy" > "$work/profile.txt" 2>&1 || fail "mlx-profile failed" "$work/profile.txt"
@@ -31,6 +33,11 @@ first=$(grep -m1 "% itself: " "$work/profile.txt" || true)
 grep -q "% itself: tests/support/profile_busy.mlx:4:spin$" <<< "$(grep -v ' 0% itself' "$work/profile.txt")" || fail "spin is not where the time went" "$work/profile.txt"
 grep -q "% with calls, 0% itself: tests/support/profile_busy.mlx:14:work$" "$work/profile.txt" || fail "work is not seen through spin" "$work/profile.txt"
 echo "ok   mlx-profile names spin, and work and main through it"
+
+"$work/mlx-profile" --wall --every 2 "$work/two-threads" > "$work/threads.txt" 2>&1 || fail "mlx-profile failed on threads" "$work/threads.txt"
+grep -q "tests/support/profile_two_threads.mlx:.*:workerA$" "$work/threads.txt" || fail "workerA was not sampled" "$work/threads.txt"
+grep -q "tests/support/profile_two_threads.mlx:.*:workerB$" "$work/threads.txt" || fail "workerB was not sampled" "$work/threads.txt"
+echo "ok   mlx-profile samples both worker threads"
 
 profile=$(ls "$work"/state/mlx/profiles/busy-*.profile)
 head -1 "$profile" | to_end grep -q "^profile	busy	[0-9]*	[0-9]*	2000	processor$" || fail "the profile's header is wrong" "$profile"

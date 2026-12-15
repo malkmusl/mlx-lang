@@ -856,7 +856,9 @@ guard is not rekeyed yet.
 Runs: tools/check_brix, check_brix_smp and check_brix_threads with the
 seam; check_brix_threads -smp 4 with std's two thread tests in brixOS;
 tools/check_std_threads.sh (5 runs, the two new fixtures included);
-tests/345, 372, 375 (and 372 built for brixOS); tools/check_harfbuzz.sh.
+tests/345, 372, 375 (and 372 built for brixOS); tools/check_harfbuzz.sh;
+tools/check_brix_threads.sh at -smp 1, 16 and 64; tools/check_profile.sh
+(the two-thread fixture samples both workers).
 (S): the host half passes (lock 50 instructions a pass, 5 fewer than
 recorded; sql-mutex 119, 5 fewer). The brix half was recorded again,
 with the owner's leave (2026-12-15, "später optimieren"): every system
@@ -866,12 +868,11 @@ sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
 answered 1 (a recursive lock's owner must be the thread's); with the id
 kept in a threadlocal after the first ask, 114 (recorded).
 
-Open in step 8: mlx-profile on every thread, std.crash's arena of its
-own size, the export guard and then std.mlx's imports, `Turns`, the
+Open in step 8: std.crash's arena of its own size, the export guard and
+then std.mlx's imports, `Turns`, the
 parking lot, the closure's hook, and the tests the plan lists that are
 not written yet (thread_identity_foreign, files_threads,
-crash_full_arena_size, thread_churn at 200,000); check_brix_threads at
-1, 16 and 64 processors with std's tests; (I).
+crash_full_arena_size, thread_churn at 200,000); (I).
 
 ## brixOS kernel
 

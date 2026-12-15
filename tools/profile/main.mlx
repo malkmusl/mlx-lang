@@ -62,6 +62,7 @@ const ADDRESS_SLOTS: usize = 262144
 const MAX_FILES: usize = 64
 const NAMES_SIZE: usize = 8388608
 const MAPS_SIZE: usize = 1048576
+const MAX_THREADS: usize = 1024
 
 // Everything the profiler keeps (big tables, allocated once).
 const Profiler = struct {
@@ -69,6 +70,9 @@ const Profiler = struct {
     // --thread: the thread sampled (its id once found, else 0) and its name.
     thread: usize
     threadName: []const u8
+    sampledThread: usize
+    trackedThreads: [MAX_THREADS]usize
+    trackedCount: usize
     // The functions: their names (in names), samples in them and with what
     // they called; a hash of names to them.
     names: [*]u8
@@ -219,31 +223,9 @@ fn functionOf(profiler: *Profiler, name: [*]const u8, length: usize) -> u32 {
 fn hexValue(byte: u8) -> usize { return @intCast(usize, std.text.hexValue(byte)) }
 
 fn readMaps(profiler: *Profiler) -> void {
-    var path: [64]u8 = undefined
+    var path: [96]u8 = undefined
     const bytes: [*]u8 = &path
-    var length: usize = 0
-    for byte in "/proc/" {
-        bytes[length] = byte
-        length += 1
-    }
-    var digits: [24]u8 = undefined
-    var count: usize = 0
-    var rest = profiler.*.child
-    while rest > 0 || count == 0 {
-        digits[count] = @intCast(u8, 48 + rest % 10)
-        rest /= 10
-        count += 1
-    }
-    while count > 0 {
-        count -= 1
-        bytes[length] = digits[count]
-        length += 1
-    }
-    for byte in "/maps" {
-        bytes[length] = byte
-        length += 1
-    }
-    bytes[length] = 0
+    _ = targetPath(profiler, "/maps", bytes)
     profiler.*.mapsLength = 0
     const file = std.linux.syscall3(std.linux.SYS_open, @intFromPtr(bytes), 0, 0)
     if file < 0 { return }
@@ -570,7 +552,8 @@ fn functionAt(profiler: *Profiler, address: usize) -> u32 {
 fn readWords(profiler: *Profiler, address: usize, into: [*]u64, count: usize) -> bool {
     var local: [2]usize = [2]usize{ @intFromPtr(into), count * 8 }
     var remote: [2]usize = [2]usize{ address, count * 8 }
-    const got = std.linux.syscall6(std.linux.SYS_process_vm_readv, profiler.*.child, @intFromPtr(&local), 1, @intFromPtr(&remote), 1, 0)
+    const target = if profiler.*.sampledThread != 0 { profiler.*.sampledThread } else if profiler.*.thread != 0 { profiler.*.thread } else { profiler.*.child }
+    const got = std.linux.syscall6(std.linux.SYS_process_vm_readv, target, @intFromPtr(&local), 1, @intFromPtr(&remote), 1, 0)
     return got == @intCast(isize, count * 8)
 }
 
@@ -579,7 +562,7 @@ fn readWords(profiler: *Profiler, address: usize, into: [*]u64, count: usize) ->
 // false when its registers cannot be read.
 fn capture(profiler: *Profiler) -> bool {
     var registers: [27]u64 = undefined
-    const target = if profiler.*.thread != 0 { profiler.*.thread } else { profiler.*.child }
+    const target = if profiler.*.sampledThread != 0 { profiler.*.sampledThread } else if profiler.*.thread != 0 { profiler.*.thread } else { profiler.*.child }
     const got = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_GETREGS, target, 0, @intFromPtr(&registers))
     if got != 0 { return false }
     profiler.*.frameCount = 0
@@ -654,7 +637,7 @@ fn procPath(profiler: *Profiler, file: []const u8, into: [*]u8) -> usize {
 fn readProc(profiler: *Profiler, file: []const u8) -> usize {
     var path: [64]u8 = undefined
     const bytes: [*]u8 = &path
-    _ = procPath(profiler, file, bytes)
+    _ = targetPath(profiler, file, bytes)
     const opened = std.linux.syscall3(std.linux.SYS_open, @intFromPtr(bytes), 0, 0)
     if opened < 0 { return 0 }
     const got = std.linux.read(opened, profiler.*.text, 8191)
@@ -690,6 +673,10 @@ fn statusValue(text: [*]const u8, length: usize, label: []const u8) -> usize {
 // What the program took, read while its main thread ends (its memory is
 // still there then, and every thread's times are counted in its stat).
 fn noteEnd(profiler: *Profiler) -> void {
+    const thread = profiler.*.thread
+    const sampledThread = profiler.*.sampledThread
+    profiler.*.thread = 0
+    profiler.*.sampledThread = 0
     var length = readProc(profiler, "/status")
     profiler.*.peakKiB = statusValue(profiler.*.text, length, "VmHWM:")
     profiler.*.endKiB = statusValue(profiler.*.text, length, "VmRSS:")
@@ -712,16 +699,14 @@ fn noteEnd(profiler: *Profiler) -> void {
         at += 1
     }
     profiler.*.endNoted = true
+    profiler.*.thread = thread
+    profiler.*.sampledThread = sampledThread
 }
 
 fn running(profiler: *Profiler) -> bool {
     var path: [96]u8 = undefined
     const bytes: [*]u8 = &path
-    if profiler.*.thread != 0 {
-        _ = threadPath(profiler, profiler.*.thread, "/stat", bytes)
-    } else {
-        _ = procPath(profiler, "/stat", bytes)
-    }
+    _ = targetPath(profiler, "/stat", bytes)
     const file = std.linux.syscall3(std.linux.SYS_open, @intFromPtr(bytes), 0, 0)
     if file < 0 { return false }
     var stat: [512]u8 = undefined
@@ -744,6 +729,78 @@ fn threadPath(profiler: *Profiler, thread: usize, file: []const u8, into: [*]u8)
     }
     into[length] = 0
     return length
+}
+
+fn targetPath(profiler: *Profiler, file: []const u8, into: [*]u8) -> usize {
+    const thread = if profiler.*.sampledThread != 0 { profiler.*.sampledThread } else { profiler.*.thread }
+    if thread != 0 { return threadPath(profiler, thread, file, into) }
+    return procPath(profiler, file, into)
+}
+
+fn trackThread(profiler: *Profiler, thread: usize) -> bool {
+    var at: usize = 0
+    var freeSlot = MAX_THREADS
+    while at < profiler.*.trackedCount {
+        if profiler.*.trackedThreads[at] == thread { return true }
+        if profiler.*.trackedThreads[at] == 0 && freeSlot == MAX_THREADS { freeSlot = at }
+        at += 1
+    }
+    if freeSlot != MAX_THREADS {
+        profiler.*.trackedThreads[freeSlot] = thread
+        return true
+    }
+    if profiler.*.trackedCount == MAX_THREADS { return false }
+    profiler.*.trackedThreads[profiler.*.trackedCount] = thread
+    profiler.*.trackedCount += 1
+    return true
+}
+
+// Adds every thread currently in /proc/PID/task. Threads are seized
+// individually rather than at clone time, so a new thread never blocks
+// the process at its initial ptrace stop.
+fn discoverThreads(profiler: *Profiler) -> usize {
+    var path: [96]u8 = undefined
+    const bytes: [*]u8 = &path
+    _ = procPath(profiler, "/task", bytes)
+    const directory = std.linux.syscall3(std.linux.SYS_open, @intFromPtr(bytes), 65536, 0)
+    if directory < 0 { return 1 }
+    var entries: [4096]u8 = undefined
+    while true {
+        const got = std.linux.syscall3(std.linux.SYS_getdents64, @bitCast(usize, directory), @intFromPtr(&entries), 4096)
+        if got <= 0 { break }
+        var at: usize = 0
+        while at < @bitCast(usize, got) {
+            const record = @intCast(usize, entries[at + 16]) | (@intCast(usize, entries[at + 17]) << 8)
+            var thread: usize = 0
+            var digit = at + 19
+            while entries[digit] >= 48 && entries[digit] <= 57 {
+                thread = thread * 10 + @intCast(usize, entries[digit] - 48)
+                digit += 1
+            }
+            if thread != 0 && entries[digit] == 0 && threadExists(profiler, thread) && !trackThread(profiler, thread) {
+                std.linux.close(directory)
+                return 2
+            }
+            at += record
+        }
+    }
+    std.linux.close(directory)
+    return 0
+}
+
+fn threadExists(profiler: *Profiler, thread: usize) -> bool {
+    var path: [96]u8 = undefined
+    const bytes: [*]u8 = &path
+    _ = threadPath(profiler, thread, "/stat", bytes)
+    const file = std.linux.syscall3(std.linux.SYS_open, @intFromPtr(bytes), 0, 0)
+    if file < 0 { return false }
+    var stat: [512]u8 = undefined
+    const got = std.linux.read(file, &stat, 512)
+    std.linux.close(file)
+    if got <= 0 { return false }
+    var at = @bitCast(usize, got)
+    while at > 0 && stat[at - 1] != 41 { at -= 1 }
+    return at + 1 < @bitCast(usize, got) && stat[at + 1] != 90 && stat[at + 1] != 88
 }
 
 // --thread: the id of the program's thread named `threadName` (its comm),
@@ -793,8 +850,8 @@ fn findThread(profiler: *Profiler) -> usize {
 // stops are let go on (a thread may wait on the main one: a signal stop of
 // the main thread left waiting would hold it). False when the thread is
 // gone (it is looked for again).
-fn sampleThread(profiler: *Profiler, counted: bool, wall: bool, skipped: *usize) -> bool {
-    const thread = profiler.*.thread
+fn sampleThread(profiler: *Profiler, counted: bool, wall: bool, skipped: *usize, monitorMain: bool) -> bool {
+    const thread = if profiler.*.sampledThread != 0 { profiler.*.sampledThread } else { profiler.*.thread }
     const was_running = wall || running(profiler)
     if std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_INTERRUPT, thread, 0, 0) != 0 { return false }
     var pause: [2]usize = [2]usize{ 0, 100000 }
@@ -803,7 +860,8 @@ fn sampleThread(profiler: *Profiler, counted: bool, wall: bool, skipped: *usize)
         const waited = std.linux.syscall4(std.linux.SYS_wait4, thread, @intFromPtr(&status), WALL | std.linux.WNOHANG, 0)
         if waited < 0 { return false }
         if waited == 0 {
-            if !mainGoesOn(profiler) { return false }
+            if !threadExists(profiler, thread) { return false }
+            if monitorMain && !mainGoesOn(profiler) { return false }
             _ = std.linux.syscall2(std.linux.SYS_nanosleep, @intFromPtr(&pause), 0)
             continue
         }
@@ -812,6 +870,11 @@ fn sampleThread(profiler: *Profiler, counted: bool, wall: bool, skipped: *usize)
         const signal = (value >> 8) & 255
         const stop_event = (value >> 16) & 255
         if stop_event == PTRACE_EVENT_STOP && signal == std.linux.SIGTRAP { break }
+        if !monitorMain && thread == profiler.*.child && stop_event == PTRACE_EVENT_EXIT && !profiler.*.endNoted {
+            profiler.*.sampledThread = 0
+            noteEnd(profiler)
+            profiler.*.sampledThread = thread
+        }
         // A signal for the thread: on to it; a stop of the whole program: on.
         const passed_signal = if stop_event != 0 { 0 } else { signal }
         if std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_CONT, thread, 0, passed_signal) != 0 { return false }
@@ -1329,6 +1392,8 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     profiler.*.child = @bitCast(usize, child)
     profiler.*.thread = 0
     profiler.*.threadName = thread_name
+    profiler.*.sampledThread = 0
+    profiler.*.trackedCount = 0
     var first_status: [1]u32 = [1]u32{ 0 }
     const first_wait = std.linux.syscall4(std.linux.SYS_wait4, profiler.*.child, @intFromPtr(&first_status), std.linux.WUNTRACED, 0)
     profiler.*.endNoted = false
@@ -1367,27 +1432,43 @@ pub fn main(arguments: [][*]const u8) -> u8 {
                 if found != 0 && std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_SEIZE, found, 0, 0) == 0 { profiler.*.thread = found }
                 continue
             }
-            if !sampleThread(profiler, std.time.milliseconds() >= counted_from, wall, &skipped) { profiler.*.thread = 0 }
+            if !sampleThread(profiler, std.time.milliseconds() >= counted_from, wall, &skipped, true) { profiler.*.thread = 0 }
         }
     }
-    // (A stop's frames are captured while the program is stopped and
-    // counted once it runs again: naming a new address can take long.)
-    var captured = false
+    // Sample every live thread, including workers that outlive the group
+    // leader. Enumerating task IDs avoids leaving clone-event stops pending.
+    if thread_name.length == 0 {
+        _ = trackThread(profiler, profiler.*.child)
+        if std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_CONT, profiler.*.child, 0, 0) != 0 { return 1 }
+    }
+    var tooManyThreads = false
     while thread_name.length == 0 {
         turns_module.turn(&turns)
-        const resumed = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_CONT, profiler.*.child, 0, 0)
-        if resumed != 0 { break }
-        if captured {
-            countFrames(profiler)
-            captured = false
-        }
         _ = std.linux.syscall2(std.linux.SYS_nanosleep, @intFromPtr(&sleep), 0)
-        const was_running = wall || running(profiler)
-        const stopped = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_INTERRUPT, profiler.*.child, 0, 0)
-        if stopped != 0 { break }
-        if waitFor(profiler, PTRACE_EVENT_STOP) != 1 { break }
-        if std.time.milliseconds() < counted_from { continue }
-        if was_running { captured = capture(profiler) } else { skipped += 1 }
+        if discoverThreads(profiler) == 2 {
+            tooManyThreads = true
+            break
+        }
+        var at: usize = 0
+        var live: usize = 0
+        while at < profiler.*.trackedCount {
+            const thread = profiler.*.trackedThreads[at]
+            if thread != 0 {
+                profiler.*.sampledThread = thread
+                if thread != profiler.*.child { _ = std.linux.syscall4(std.linux.SYS_ptrace, PTRACE_SEIZE, thread, 0, 0) }
+                if !sampleThread(profiler, std.time.milliseconds() >= counted_from, wall, &skipped, false) {
+                    if !threadExists(profiler, thread) { profiler.*.trackedThreads[at] = 0 }
+                }
+                if profiler.*.trackedThreads[at] != 0 { live += 1 }
+            }
+            at += 1
+        }
+        profiler.*.sampledThread = 0
+        if live == 0 { break }
+    }
+    if tooManyThreads {
+        sayError("mlx-profile: too many threads to sample\n")
+        return 1
     }
     // The program's name: its file's.
     const program_path = std.text.cString(arguments[first])

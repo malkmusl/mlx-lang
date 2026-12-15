@@ -3231,7 +3231,7 @@ and nobody gets a new or wider translation of that page. No timeout.
   in its (Is).
 - Large.
 - **As built so far (in progress, branch smart-threads-step8; call
-  numbers read +2, 3.6 #27).** Items 1 to 3 and 5 are in, without the
+  numbers read +2, 3.6 #27).** Items 1 to 5 are in, without the
   parking lot, `Turns`, the closure's hook and `Options`' fields other
   than `name`, `stackSize`, `arenaSize`:
   - the seam (item 1) as written, `pages.release` one `memory_map`
@@ -3253,12 +3253,16 @@ and nobody gets a new or wider translation of that page. No timeout.
     `id()`, `RawThread.join`, `joinUntil`, `detach`, `id`; brixOS's
     entry is one export, `stdThreadEntry`, that calls the thread's
     first steps and `thread_exit`;
+  - `tools/profile/main.mlx` samples every thread listed under
+    `/proc/PID/task`, with per-thread register and stack reads; samples
+    across threads contribute to the same function totals. The
+    `profile_two_threads.mlx` fixture checks both worker functions.
   - **std.mlx imports neither module**: a program reaches them as
     `@import("std.sync")` and `@import("std.thread")`, so the export
     guard is not yet keyed on what is left, and only a program that
     imports `std.thread` loses export inlining. That also keeps the
     question of std's threadlocals out of programs without threads.
-  Not yet: items 4 and 6 (mlx-profile, std.crash), the guard, `Turns`,
+  Not yet: item 6 (`std.crash`), the guard, `Turns`,
   the parking lot, the hook, the tests `thread_identity_foreign`,
   `files_threads`, `crash_full_arena_size`, `thread_churn` at
   200,000. Tests in: `tests/threads/sync_lock_stress.mlx`,
@@ -3266,7 +3270,8 @@ and nobody gets a new or wider translation of that page. No timeout.
   refused with no call, kept pairs, 2,000 threads one after the other
   with a threadlocal at its initial value), on the host
   (`tools/check_std_threads.sh`) and in brixOS at every processor
-  count (`tools/check_brix_threads.sh`).
+  count (`tools/check_brix_threads.sh`); and
+  `tests/support/profile_two_threads.mlx` through `tools/check_profile.sh`.
 
 #### Step 9. L2: `threadlocal`
 
