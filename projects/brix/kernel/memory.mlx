@@ -28,6 +28,21 @@ pub const Page = struct {
     pub const DEVICE: usize = 0x800
     // The frame's address in an entry.
     pub const ADDRESS: usize = 0x000FFFFFFFFFF000
+    // A held entry (SMART-RUNTIME.md 1.7): an entry that was dropped
+    // while another processor may still hold its translation keeps its
+    // frame and flags with the present bit off, and above the address
+    // the slot of the change that waits for those processors
+    // (process.Change; 3 bits). No processor loads a translation from
+    // it, the tables themselves say which frames are held, nothing is
+    // mapped over it (Process.fault and prepare look first), and its
+    // frame is freed when its change is complete (Space.reapRange). An entry that is not present is
+    // otherwise all zero.
+    pub const HELD_SHIFT: u6 = 52
+    pub const HELD_SLOTS: usize = 8
+
+    pub fn held(value: usize) -> bool { return value != 0 && value & PRESENT == 0 }
+    pub fn heldBy(value: usize) -> usize { return (value >> HELD_SHIFT) & (HELD_SLOTS - 1) }
+    fn hold(value: usize, slot: usize) -> usize { return (value & ~PRESENT) | (slot << HELD_SHIFT) }
 
     pub fn down(value: usize) -> usize { return value & ~(SIZE - 1) }
     pub fn up(value: usize) -> usize { return (value + SIZE - 1) & ~(SIZE - 1) }
@@ -530,6 +545,10 @@ pub const Space = struct {
     pub fn map(self: Self, address: usize, frame: usize, flags: usize) -> bool {
         const slot = self.entry(address, true)
         if slot == null { return false }
+        // (Never over a held entry, whose frame outlives a change that
+        // is not complete: who may meet one looks first, Process.fault
+        // at the page and at each page it makes around it, prepare and
+        // prepareRead. A test here was every fault's, sixteen times.)
         slot.?.* = (frame & Page.ADDRESS) | flags | Page.PRESENT
         return true
     }
@@ -554,6 +573,24 @@ pub const Space = struct {
         if e1 & Page.PRESENT == 0 { return 0 }
         const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
         return pt[(address >> 12) & 511]
+    }
+
+    // Where the page table entry of the page at `address` is (null
+    // without its table): pageEntry's walk, for a caller that reads the
+    // entry and may write it (a fault: Process.fault).
+    pub fn slotOf(self: Self, address: usize) -> ?*usize {
+        const view = layout.Memory.KERNEL_VIRTUAL
+        const top: [*]usize = unsafe { @ptrFromInt([*]usize, view + self.root) }
+        const e3 = top[(address >> 39) & 511]
+        if e3 & Page.PRESENT == 0 { return null }
+        const pdpt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e3 & Page.ADDRESS)) }
+        const e2 = pdpt[(address >> 30) & 511]
+        if e2 & Page.PRESENT == 0 { return null }
+        const pd: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e2 & Page.ADDRESS)) }
+        const e1 = pd[(address >> 21) & 511]
+        if e1 & Page.PRESENT == 0 { return null }
+        const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
+        return &pt[(address >> 12) & 511]
     }
 
     // The page table that maps the page at `address`, as the kernel's
@@ -619,6 +656,16 @@ pub const Space = struct {
         return slot.?.* & Page.PRESENT != 0 && slot.?.* & Page.WRITABLE != 0
     }
 
+    // The page at `address`, when it is there, without the write bit
+    // (`writable` false) or with it: a program's segments as their flags
+    // say, set while the space is built and no processor has it loaded
+    // (Process.loadSegments), so nothing is flushed.
+    pub fn allowWrite(self: Self, address: usize, writable: bool) -> void {
+        const slot = self.entry(address, false)
+        if slot == null || slot.?.* & Page.PRESENT == 0 { return }
+        slot.?.* = if writable { slot.?.* | Page.WRITABLE } else { slot.?.* & ~Page.WRITABLE }
+    }
+
     // A fresh zeroed page at `address` (user, writable); false when
     // memory is out.
     pub fn back(self: Self, address: usize) -> bool {
@@ -632,25 +679,34 @@ pub const Space = struct {
     }
 
     // The page at `address` unmapped and its frame freed (when it had
-    // one).
-    pub fn release(self: Self, address: usize) -> void {
-        if self.drop(address) { cpu.Cpu.invalidatePage(address) }
+    // one); with `hold`, its entry held for the change in `slot` instead
+    // (Page.held: other processors have the space loaded).
+    pub fn release(self: Self, address: usize, hold: bool, slot: usize) -> bool {
+        if !self.drop(address, hold, slot) { return false }
+        cpu.Cpu.invalidatePage(address)
+        return true
     }
 
     // The same without the processor told: whether there was a page (the
     // caller then has the processor forget it, or all of the space's:
     // flush).
-    pub fn drop(self: Self, address: usize) -> bool {
+    pub fn drop(self: Self, address: usize, hold: bool, change: usize) -> bool {
         const slot = self.entry(address, false)
         if slot == null || slot.?.* & Page.PRESENT == 0 { return false }
+        if hold {
+            slot.?.* = Page.hold(slot.?.*, change)
+            return true
+        }
         if slot.?.* & Page.DEVICE == 0 { frames.free(slot.?.* & Page.ADDRESS) }
         slot.?.* = 0
         return true
     }
 
     // The pages from `from` up to `to` (page-aligned) unmapped and their
-    // frames freed, the processor not told (the caller flushes): whether
-    // there was one. Only the tables that are there are walked: a missing
+    // frames freed (with `hold`: their entries held for the change in
+    // slot `change`, Page.held), the processor not told (the caller
+    // flushes): whether there was one. Only the tables that are there are
+    // walked: a missing
     // table's span is passed in one look (512 GiB, 1 GiB, 2 MiB), so a
     // range of untouched pages costs a look a missing table, where drop
     // walked the four levels for every page (a mapping of 64 TiB was 2^34
@@ -658,7 +714,7 @@ pub const Space = struct {
     // as pageEntry is. The program's half only: a top entry from 256 on is
     // the kernel's, and an entry of a large page (none in a program's
     // half) is passed over, not read as a table.
-    pub fn dropRange(self: Self, from: usize, to: usize) -> bool {
+    pub fn dropRange(self: Self, from: usize, to: usize, hold: bool, change: usize) -> bool {
         const view = layout.Memory.KERNEL_VIRTUAL
         const top: [*]usize = unsafe { @ptrFromInt([*]usize, view + self.root) }
         const half: usize = @intCast(usize, 256) << 39
@@ -686,13 +742,55 @@ pub const Space = struct {
             const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
             const slot = &pt[(address >> 12) & 511]
             if slot.* & Page.PRESENT != 0 {
-                if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
-                slot.* = 0
+                if hold {
+                    slot.* = Page.hold(slot.*, change)
+                } else {
+                    if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                    slot.* = 0
+                }
                 any = true
             }
             address += Page.SIZE
         }
         return any
+    }
+
+    // The entries from `from` up to `to` that are held for the change in
+    // slot `change` let go: their frames freed, the entries zero (the
+    // change is complete: no processor holds a translation of them). The
+    // walk is dropRange's.
+    pub fn reapRange(self: Self, from: usize, to: usize, change: usize) -> void {
+        const view = layout.Memory.KERNEL_VIRTUAL
+        const top: [*]usize = unsafe { @ptrFromInt([*]usize, view + self.root) }
+        const half: usize = @intCast(usize, 256) << 39
+        const large: usize = 0x80
+        var address = from
+        while address < to && address < half {
+            const e3 = top[(address >> 39) & 511]
+            if e3 & Page.PRESENT == 0 {
+                address = (address | ((@intCast(usize, 1) << 39) - 1)) + 1
+                continue
+            }
+            const pdpt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e3 & Page.ADDRESS)) }
+            const e2 = pdpt[(address >> 30) & 511]
+            if e2 & Page.PRESENT == 0 || e2 & large != 0 {
+                address = (address | ((@intCast(usize, 1) << 30) - 1)) + 1
+                continue
+            }
+            const pd: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e2 & Page.ADDRESS)) }
+            const e1 = pd[(address >> 21) & 511]
+            if e1 & Page.PRESENT == 0 || e1 & large != 0 {
+                address = (address | ((@intCast(usize, 1) << 21) - 1)) + 1
+                continue
+            }
+            const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
+            const slot = &pt[(address >> 12) & 511]
+            if Page.held(slot.*) && Page.heldBy(slot.*) == change {
+                if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                slot.* = 0
+            }
+            address += Page.SIZE
+        }
     }
 
     // `length` bytes from `from` into the space at `address`, pages made as
@@ -830,27 +928,78 @@ pub const Space = struct {
         return true
     }
 
+    // What a write to a copy-on-write page came to (breakPage).
+    pub const BREAK_NONE: usize = 0
+    pub const BREAK_DONE: usize = 1
+    pub const BREAK_HELD: usize = 2
+
     // A write to the copy-on-write page at `address`: the page becomes
     // the space's own (copied when others still hold it) and writable.
     // False when the page is not copy-on-write (or memory is out).
     pub fn copyOnWrite(self: Self, address: usize) -> bool {
+        var old: usize = 0
+        var fresh: usize = 0
+        return self.breakPage(address, false, &old, &fresh) == BREAK_DONE
+    }
+
+    // The same, where other processors may have the space loaded
+    // (`hold`): BREAK_NONE when the page is not copy-on-write (or memory
+    // is out); BREAK_DONE when it is the space's own and writable now (a
+    // frame nobody else holds becomes writable in place: the same frame,
+    // wider, so an older read-only translation of it only faults and the
+    // access is made again); BREAK_HELD when it was copied with `hold`:
+    // the copy (`fresh`) is mapped without the write bit, its
+    // copy-on-write mark kept, and the frame before (`old`) keeps the
+    // holder the entry had. With the entry writable at once a third
+    // thread could write the copy while a second still reads the frame
+    // before through its older translation (SMART-THREADS.md 3.6 #11);
+    // the caller notes the change, and finishBreak sets the bit and the
+    // caller frees `old` when every processor answered it.
+    pub fn breakPage(self: Self, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
         const slot = self.entry(address, false)
-        if slot == null { return false }
-        const value = slot.?.*
-        if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 { return false }
+        if slot == null { return BREAK_NONE }
+        return breakAt(slot.?, address, hold, old, fresh)
+    }
+
+    // The same for the page whose entry is `slot` (slotOf's: a fault has
+    // walked the tables once already).
+    pub fn breakAt(slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
+        const value = slot.*
+        if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 { return BREAK_NONE }
         const frame = value & Page.ADDRESS
         const flags = (value & (Page.SIZE - 1) & ~Page.COPY_ON_WRITE) | Page.WRITABLE
         if frames.holderCount(frame) == 1 {
-            slot.?.* = frame | flags
+            slot.* = frame | flags
         } else {
             const copy = frames.allocate()
-            if copy == 0 { return false }
+            if copy == 0 { return BREAK_NONE }
             Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
-            slot.?.* = copy | flags
+            if hold {
+                slot.* = copy | (value & (Page.SIZE - 1))
+                cpu.Cpu.invalidatePage(address)
+                old.* = frame
+                fresh.* = copy
+                return BREAK_HELD
+            }
+            slot.* = copy | flags
             frames.free(frame)
         }
         cpu.Cpu.invalidatePage(address)
-        return true
+        return BREAK_DONE
+    }
+
+    // The change of a held break is complete: the page at `address` gets
+    // its write bit when it still is the copy `fresh`, copy-on-write and
+    // nobody else's (a branch since may share it: the next write breaks
+    // it again).
+    pub fn finishBreak(self: Self, address: usize, fresh: usize) -> void {
+        const slot = self.entry(address, false)
+        if slot == null { return }
+        const value = slot.?.*
+        if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 || value & Page.ADDRESS != fresh { return }
+        if frames.holderCount(fresh) != 1 { return }
+        slot.?.* = fresh | (value & (Page.SIZE - 1) & ~Page.COPY_ON_WRITE) | Page.WRITABLE
+        cpu.Cpu.invalidatePage(address)
     }
 
     // Every page and table of the lower half freed, the PML4 too.
@@ -877,7 +1026,9 @@ pub const Space = struct {
                                 var l: usize = 0
                                 while l < 512 {
                                     const value = entries(pt)[l]
-                                    if value & Page.PRESENT != 0 && value & Page.DEVICE == 0 { frames.free(value & Page.ADDRESS) }
+                                    // (A held entry's frame too: no processor
+                                    // has the space loaded any more.)
+                                    if value != 0 && value & Page.DEVICE == 0 { frames.free(value & Page.ADDRESS) }
                                     l += 1
                                 }
                                 frames.free(pt)

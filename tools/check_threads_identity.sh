@@ -239,7 +239,7 @@ LIST
     # The brixOS tools of projects/brix/tools that the image and the
     # tools/check_brix*.sh checks build for brixOS.
     local tool
-    for tool in as brixfs costs display events floats gpucalls kinds klogsave logpush logserve native netcalls objects powerask regions signals snapshot sysinfo vkinfo volume; do
+    for tool in as brixfs costs display events floats gpucalls kinds klogsave logpush logserve native netcalls objects powerask regions signals snapshot sysinfo threadtest vkinfo volume; do
         printf 'brix\tbrixos/%s\t--target=x86_64-brixos projects/brix/tools/%s/main.mlx\n' "$tool" "$tool"
     done
     # (The program the cost tool spawns, beside it.)

@@ -38,9 +38,12 @@ const wait = @import("./wait.mlx")
 const frame_module = @import("./frame.mlx")
 const Frame = frame_module.Frame
 const Exception = frame_module.Exception
-const Process = @import("./process.mlx").Process
-const Thread = @import("./thread.mlx").Thread
-const Threads = @import("./thread.mlx").Threads
+const process = @import("./process.mlx")
+const Process = process.Process
+const thread = @import("./thread.mlx")
+const Thread = thread.Thread
+const Threads = thread.Threads
+const clock = @import("./clock.mlx")
 const events = @import("./events.mlx")
 const Event = events.Event
 const Ending = events.Ending
@@ -103,10 +106,22 @@ export fn brix_trap(address: usize) -> void {
     // display's mode is being set: smp.holdOthers): this one stays here,
     // asking for nothing, until it is let go, and then goes on with what
     // it was at.
-    if frame.*.vector == layout.Vector.HOLD {
-        smp.holdHere()
-        if user { smp.backToUser(id) }
-        return
+    // A space this processor has loaded was changed on another one
+    // (smp.noteFlush): it drops its translations and says so, without
+    // the kernel, as for a hold, and goes on with what it was at. (One
+    // look for the two: the vectors from HOLD up are theirs and the
+    // spurious one's.)
+    if frame.*.vector >= layout.Vector.HOLD {
+        if frame.*.vector == layout.Vector.HOLD {
+            smp.holdHere()
+            if user { smp.backToUser(id) }
+            return
+        }
+        if frame.*.vector == layout.Vector.FLUSH {
+            smp.flushHere(id)
+            if user { smp.backToUser(id) }
+            return
+        }
     }
     // The kernel's own fault that is no page fault (those may be a
     // process's page, written by the kernel for a system call: handle
@@ -163,7 +178,12 @@ export fn brix_trap(address: usize) -> void {
     // (Whether this entry ends a time slice: what can run is looked at
     // again on the way out; any other may have made a process ready.)
     const sliceEnd = user && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
-    handle(frame)
+    const notice = handle(frame)
+    // The thread this processor ran was ended meanwhile (its process
+    // ended on another processor, which sent the interrupt that brought
+    // this one here), or its process was stopped: it gives way. (Its
+    // record said so when the entry came: nothing here for any other.)
+    if notice != 0 { gaveWay(frame) }
     // What the timer's tick found to be done to a display (a mode nobody
     // confirmed taken back, the GPU's picture brought to where its monitor
     // is) is made here, once the interrupt itself is over, not inside it,
@@ -187,6 +207,52 @@ export fn brix_trap(address: usize) -> void {
     // (Back to user mode, to the process that runs now: its clock starts
     // with the counter the unlock reads.)
     if user { smp.unlockToUser() } else { smp.unlock() }
+    // A thread that must not go on before a change of its space is
+    // complete (a drop in place, a copy-on-write break, a branch, a fault
+    // on a page whose change waits) is waited for here, the kernel let
+    // go: one interrupt's round trip to the processors that run its
+    // process's other threads.
+    if notice != 0 { held(frame, id) }
+}
+
+// The thread this processor ran, whose record had something to say when
+// the entry came (or which the entry left waiting for a change of its
+// space: nothing here then), gives way when it was ended meanwhile or
+// its process was stopped.
+fn gaveWay(frame: *Frame) -> void {
+    const leaves = scheduler.processes().leaves()
+    if leaves == scheduler.Scheduler.LEAVE_ENDED {
+        next(frame, scheduler.processes().switchTo(frame))
+    } else if leaves == scheduler.Scheduler.LEAVE_PAUSED {
+        next(frame, scheduler.processes().suspend(frame, wait.Wait.none(), 0))
+    }
+}
+
+// Processor `id`, on its way back to user mode in `frame` with the
+// kernel let go, waits until the change its thread waits for is
+// complete: it answers what is asked of itself meanwhile (smp.waitFlush),
+// and no other processor waits for it. After a time slice without an
+// end it takes the kernel again and gives the processor to another
+// thread; its own stays held (its brief), and the scheduler passes it
+// over until the change is complete.
+fn held(frame: *Frame, id: usize) -> void {
+    const table = scheduler.processes()
+    while true {
+        const t = table.threadAt(id)
+        if t.*.flush == 0 { return }
+        if smp.waitFlush(id, t.*.flush, &t.*.flushAsked, clock.system().rate() / 100) {
+            t.*.flush = 0
+            return
+        }
+        const entered = cpu.Cpu.timestamp()
+        smp.leaveUser(id, entered)
+        smp.lockAt(id, entered)
+        smp.holdFor(Hold.INTERRUPT)
+        next(frame, table.suspend(frame, wait.Wait.none(), 0))
+        deliver(frame)
+        table.kickIdle()
+        smp.unlockToUser()
+    }
 }
 
 // Another processor's entry (its number `id`; from the boot blob, on its
@@ -237,7 +303,7 @@ var nmiSaid = false // (per run)
 // A non-maskable interrupt met the kernel itself (brix_trap).
 var nmiMet = false // (per run)
 
-fn handle(frame: *Frame) -> void {
+fn handle(frame: *Frame) -> usize {
     const table = scheduler.processes()
     const now = table.runningPair()
     const p: *Process = now.0
@@ -254,17 +320,30 @@ fn handle(frame: *Frame) -> void {
         nmiSaid = true
         console.out.write("brixOS: a non-maskable interrupt (ignored)\n")
     }
+    // What the thread's record says to the processor that runs it (it was
+    // ended, or its process stopped, from another processor), for
+    // brix_trap, which has it give way; and whether the entry leaves it
+    // waiting for a change of its space. A call or a fault of a thread
+    // that was ended is nobody's any more.
+    // (One byte of the record at hand; an idle processor's is whatever
+    // thread it ran last, which is no entry from user mode.)
+    var notice: usize = @intCast(usize, t.*.notice)
+    if notice != 0 {
+        if !frame.fromUser() {
+            notice = 0
+        } else if notice & thread.Notice.ENDED != 0 && (frame.isSystemCall() || frame.*.vector < Exception.COUNT) {
+            return notice
+        }
+    }
     if frame.isSystemCall() {
         counters.all().*.systemCalls += 1
         const number = frame.*.rax
         // brixOS's own calls, or Linux's (the translation layer).
         if native.isNative(number) {
-            after(frame, p, number, native.calls().handle(frame, p, t))
-        } else {
-            p.noteLinuxCall(number, frame.*.rip, frame.*.rbp)
-            after(frame, p, number, system.system().handle(frame, p, t))
+            return notice | after(frame, p, t, number, native.calls().handle(frame, p, t))
         }
-        return
+        p.noteLinuxCall(number, frame.*.rip, frame.*.rbp)
+        return notice | after(frame, p, t, number, system.system().handle(frame, p, t))
     }
     // A page fault in a process's memory. (Not the kernel's writes for a
     // call: Process.prepare's write flag made those pages the process's
@@ -272,26 +351,40 @@ fn handle(frame: *Frame) -> void {
     // still taken here, and the kernel stops on one this does not make.)
     if frame.*.vector == Exception.PAGE_FAULT && p.fault(cpu.Cpu.faultAddress(), frame.*.code & Exception.WRITE != 0) {
         counters.all().*.pageFaults += 1
-        return
+        // (A page whose change is not complete, or a copy-on-write break
+        // where other processors run the process: the access is made
+        // again once they answered.)
+        if p.*.heldNumber != 0 {
+            if frame.fromUser() {
+                table.hold(p, t)
+                notice |= thread.Notice.HELD
+            } else {
+                // (The kernel's own access, which has no way out to wait
+                // on: the change is completed in place, and the access
+                // made again finds the page.)
+                p.completeHold()
+            }
+        }
+        return notice
     }
     const irq = Irq.of(frame.*.vector)
     if irq < Irq.COUNT {
         interrupt(frame, irq)
-        return
+        return notice
     }
     // This processor's local APIC timer: its time slice is over.
     if frame.*.vector == layout.Vector.LAPIC_TIMER {
         smp.endOfInterrupt()
         // (One left over from a timer set for a wait's deadline ends no
         // time slice: smp.disarm.)
-        if smp.staleTick() { return }
+        if smp.staleTick() { return notice }
         if frame.fromUser() { next(frame, table.preempt(frame)) }
-        return
+        return notice
     }
     // Woken (it idled: its idle loop looks for the process).
     if frame.*.vector == layout.Vector.WAKE {
         smp.endOfInterrupt()
-        return
+        return notice
     }
     // The GPU's message-signalled interrupt: its driver takes note, the
     // local APIC is told the interrupt is over (without that it sends no
@@ -300,7 +393,7 @@ fn handle(frame: *Frame) -> void {
         counters.all().*.deviceInterrupts += 1
         gpu.interrupted()
         smp.endOfInterrupt()
-        return
+        return notice
     }
     // The network device's (its received frames to the stack) and the USB
     // controllers' (a keyboard's or mouse's report, a port that changed).
@@ -308,15 +401,15 @@ fn handle(frame: *Frame) -> void {
         counters.all().*.deviceInterrupts += 1
         netdev.message()
         smp.endOfInterrupt()
-        return
+        return notice
     }
     if frame.*.vector == layout.Vector.USB {
         counters.all().*.deviceInterrupts += 1
         usb.interrupted()
         smp.endOfInterrupt()
-        return
+        return notice
     }
-    if frame.*.vector >= Exception.COUNT { return }
+    if frame.*.vector >= Exception.COUNT { return notice }
     // A non-maskable interrupt (a board's watchdog or its management
     // controller): no fault of the code it interrupted. Said once.
     if frame.*.vector == Exception.NMI {
@@ -324,7 +417,7 @@ fn handle(frame: *Frame) -> void {
             nmiSaid = true
             console.out.write("brixOS: a non-maskable interrupt (ignored)\n")
         }
-        return
+        return notice
     }
     // A fault of the program: the fault event (its detail the processor's
     // exception), which its upcall may take, or, in the Linux layer's
@@ -351,17 +444,18 @@ fn handle(frame: *Frame) -> void {
                 }
                 p.*.events.faultAddress = address
                 p.*.events.add(events.Record.{ .kind = Event.FAULT, .detail = @intCast(u32, frame.*.vector), .sender = 0, .reserved = @intCast(u32, address & 0xFFFFFFFF) })
-                return
+                return notice
             }
             frame.report()
             end(frame, p, Ending.event(Event.FAULT, @intCast(u32, frame.*.vector)))
-            return
+            return notice
         }
         p.*.signals.force(linux_threads.of(t), number, address)
         if p.*.signals.caught(number) { sayFault(frame, p, address) } else { frame.report() }
-        return
+        return notice
     }
     stop(frame)
+    return notice
 }
 
 // A program's fault that its own handler takes (std.crash's report, a
@@ -401,17 +495,26 @@ fn sayFault(frame: *const Frame, p: *Process, address: usize) -> void {
 }
 
 // What follows a system call: the process goes on, waits (the next one
-// runs), or ended.
-fn after(frame: *Frame, p: *Process, number: usize, outcome: call.Outcome) -> void {
+// runs), or ended. A call that changed the space where other processors
+// have it loaded leaves its thread `t` waiting for them on its way out
+// (Notice.HELD, for brix_trap; 0 else).
+fn after(frame: *Frame, p: *Process, t: *Thread, number: usize, outcome: call.Outcome) -> usize {
     const table = scheduler.processes()
+    var held: usize = 0
+    if p.*.heldNumber != 0 {
+        table.hold(p, t)
+        held = thread.Notice.HELD
+    }
     match outcome.kind {
         .done => {},
         .replaced => {},
         .blocked => next(frame, table.suspend(frame, outcome.waiting, number)),
         .yielded => next(frame, table.suspend(frame, wait.Wait.none(), number)),
         .exited => end(frame, p, Ending.exit(outcome.status)),
-        .ended => next(frame, table.switchTo(frame))
+        .ended => next(frame, table.switchTo(frame)),
+        .thread_ended => next(frame, table.switchTo(frame))
     }
+    return held
 }
 
 // The events of the process returning to user mode in `frame`, and of
@@ -448,12 +551,19 @@ fn deliverNative(frame: *Frame, p: *Process, t: *Thread) -> bool {
     const index = p.*.events.next()
     if index == p.*.events.count { return false }
     const record = p.*.events.queue[index]
+    // (A process's events are taken by the thread they go to; any of its
+    // threads takes a fault, its own.)
+    if record.kind != Event.FAULT && @intCast(u32, t.slot()) != p.*.eventThread { return false }
     if p.*.events.isClaimed(record.kind) {
-        // A call the upcall interrupts ends: interrupted.
+        // A call the upcall interrupts ends: interrupted; a wait on a
+        // word that was decided before, with what was decided (0 when a
+        // wake reached it), and the upcall's own waits are new ones.
         if t.*.inCall {
-            frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted))
+            const result = t.callResult()
+            frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
             frame.*.rip += 2
             t.*.inCall = false
+            t.*.outcome = thread.Outcome.NONE
         }
         const base = p.*.events.contextAt()
         if base != 0 && p.prepare(base, events.Events.CONTEXT_SIZE, true) {
@@ -491,6 +601,17 @@ fn deliverLinux(frame: *Frame, p: *Process, t: *Thread) -> bool {
     const event = signals.eventOf(number)
     if p.*.signals.caught(number) {
         const call = frame.*.rax
+        // A wait on a word that a wake or its deadline decided ends with
+        // that, never restarted; one decided interrupted ends as any
+        // call a handler interrupts (made anew when the handler restarts
+        // calls: its outcome is none again).
+        if t.*.inCall && t.*.outcome != thread.Outcome.NONE && t.*.outcome != thread.Outcome.INTERRUPTED {
+            const result = t.callResult()
+            frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
+            frame.*.rip += 2
+            t.*.inCall = false
+        }
+        t.*.outcome = thread.Outcome.NONE
         p.*.signals.endCall(frame, number, call == system.Number.PAUSE || call == system.Number.RT_SIGSUSPEND, &t.*.inCall)
         // A native call says so in its own status.
         if native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
@@ -537,6 +658,9 @@ fn interrupt(frame: *Frame, irq: usize) -> void {
         // of an EDID's reading when one is under way (nothing without a
         // card whose connectors are known).
         gpu.tick()
+        // (The changes of spaces that every processor answered: their
+        // held frames go, whatever their processes do meanwhile.)
+        if process.changesWaiting() != 0 { table.reapChanges() }
         if frame.fromUser() { next(frame, table.preempt(frame)) }
         return
     }
