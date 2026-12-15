@@ -1,0 +1,629 @@
+// Work a kernel writes twice, done once by our Vulkan driver's shader
+// compiler for the RX 580 (projects/brix/vulkan, built for the host):
+// shader_ir.mlx's merging of a list's repeated nodes (`mergeRepeats`) and
+// shader_code.mlx's keeping of a literal's vector register for its list
+// (`inVector`).
+//
+// Kernels of our own that repeat themselves on purpose, compiled to the
+// card's words and run in the interpreter of those words (wave.mlx), every
+// word they write against the processor's, and the instructions of the
+// compiled words counted:
+// - twice in a list: a lane's value written three times (and what is made
+//   of it, again), the wave's value twice, a push constant eight times, a
+//   comparison twice: one instruction each, and one move of the literal
+//   two of them need; what differs in one thing alone stays apart (another
+//   operation on the same operands, another push constant, a selection
+//   with another last value, another literal one bit away);
+// - a buffer's word read, written and read again: two loads (a load is
+//   never taken for an earlier one: the word may have changed), and the
+//   second sees what was stored;
+// - the sides of an if, on the wave's value (a side that does not run
+//   makes nothing) and on a lane's (a side makes its values for its own
+//   lanes): the same expression and the same literal in the then-side, the
+//   else-side and after the if are made three times, and each is right
+//   whichever side ran;
+// - a literal moved before an if and a loop holds inside them and after
+//   them (one move), through every round of a loop whose lanes leave at
+//   different rounds;
+// - a loop's rounds: what a round writes twice is made once a round, and
+//   anew in the next.
+// With an argument, each failing check is printed.
+// Exits 13.
+const std = @import("std")
+const builder = @import("std.spirv.builder")
+const compute = @import("std.spirv.compute")
+const spv = @import("std.spirv.core")
+const shader = @import("../projects/brix/vulkan/shader.mlx")
+const ir = @import("../projects/brix/vulkan/shader_ir.mlx")
+const wave = @import("../projects/brix/vulkan/wave.mlx")
+const decode = @import("../projects/brix/vulkan/decode.mlx")
+const encode = @import("../projects/brix/vulkan/encode.mlx")
+const isa = @import("../projects/brix/vulkan/isa.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: u64) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+var failed: u8 = 0
+var show = false
+
+fn check(number: u8, holds: bool) -> void {
+    if holds { return }
+    if failed == 0 { failed = number }
+    if show {
+        say("check ")
+        sayNumber(@intCast(u64, number))
+        say(" fails\n")
+    }
+}
+
+var seed: u64 = 0x9E3779B97F4A7C15
+
+fn random() -> u32 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return @intCast(u32, seed >> 32)
+}
+
+// ---------------------------------------------------------------------------
+// The card on the host: a descriptor set, a push block, the kernels' input
+// and what they write.
+
+// Four waves of lanes.
+const COUNT: usize = 256
+// The words a lane may write.
+const EACH: usize = 8
+const SET_BASE: u64 = 0x10000
+const PUSH_BASE: u64 = 0x20000
+const INPUT_BASE: u64 = 0x100000
+const OUTPUT_BASE: u64 = 0x200000
+// A word no instruction can carry: it is moved into a register first. And
+// another, one bit apart.
+const BIG: u32 = 1000003
+const OTHER: u32 = 1000003 ^ 0x10000
+// What the output holds where a kernel writes nothing.
+const MARK: u32 = 0xA5A5A5A5
+
+var setWords: [16]u32 = undefined
+var pushBlock: [32]u32 = undefined
+var input: [COUNT]u32 = undefined
+var output: [COUNT * EACH]u32 = undefined
+var expected: [COUNT * EACH]u32 = undefined
+var spirvWords: [8192]u32 = undefined
+var program: [16384]u32 = undefined
+var facts: shader.Facts = undefined
+var memory: wave.Memory = undefined
+var result: wave.Result = undefined
+
+fn two(b: *builder.Builder, kernel: *const compute.Kernel, op: spv.Op, left: u32, right: u32) -> u32 {
+    return builder.binary(b, op, kernel.*.uint, left, right)
+}
+
+// out[(x << shift) + place] = value
+fn write(b: *builder.Builder, kernel: *const compute.Kernel, x: u32, shift: u32, place: u32, value: u32) -> void {
+    const first = two(b, kernel, spv.Op.shiftLeftLogical, x, compute.constant(b, kernel, shift))
+    builder.store(b, compute.element(b, kernel, kernel.*.buffers[1], two(b, kernel, spv.Op.iAdd, first, compute.constant(b, kernel, place))), value)
+}
+
+// (n ^ key) * BIG, the key read from the push constants where it stands.
+fn scrambled(b: *builder.Builder, kernel: *const compute.Kernel, n: u32) -> u32 {
+    return two(b, kernel, spv.Op.iMul, two(b, kernel, spv.Op.bitwiseXor, n, compute.pushWord(b, kernel, 1)), compute.constant(b, kernel, BIG))
+}
+
+// Twice in a list. For lane x with n = in[x], the key of push word 1 and
+// the choice of push word 2:
+//   out[8x + 0] = (n ^ key) + (n & key)
+//   out[8x + 1] = (n ^ key) * BIG
+//   out[8x + 2] = ((n ^ key) * BIG) >> 3
+//   out[8x + 3] = key + 3
+//   out[8x + 4] = ((key + 3) << 1) ^ choice
+//   out[8x + 5] = n > key ? 1 : 3
+//   out[8x + 6] = n > key ? 1 : BIG
+//   out[8x + 7] = n * OTHER
+// each written out in full where it is used.
+fn buildTwice(b: *builder.Builder) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 3, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const inside = builder.binary(b, spv.Op.uLessThan, common.boolean, x, compute.pushWord(b, &common, 0))
+    const merge = compute.openIf(b, inside)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const one = compute.constant(b, &common, 1)
+    const three = compute.constant(b, &common, 3)
+    write(b, &common, x, 3, 0, two(b, &common, spv.Op.iAdd, two(b, &common, spv.Op.bitwiseXor, n, compute.pushWord(b, &common, 1)), two(b, &common, spv.Op.bitwiseAnd, n, compute.pushWord(b, &common, 1))))
+    write(b, &common, x, 3, 1, scrambled(b, &common, n))
+    write(b, &common, x, 3, 2, two(b, &common, spv.Op.shiftRightLogical, scrambled(b, &common, n), three))
+    write(b, &common, x, 3, 3, two(b, &common, spv.Op.iAdd, compute.pushWord(b, &common, 1), three))
+    write(b, &common, x, 3, 4, two(b, &common, spv.Op.bitwiseXor, two(b, &common, spv.Op.shiftLeftLogical, two(b, &common, spv.Op.iAdd, compute.pushWord(b, &common, 1), three), one), compute.pushWord(b, &common, 2)))
+    write(b, &common, x, 3, 5, compute.select(b, common.uint, builder.binary(b, spv.Op.uGreaterThan, common.boolean, n, compute.pushWord(b, &common, 1)), one, three))
+    write(b, &common, x, 3, 6, compute.select(b, common.uint, builder.binary(b, spv.Op.uGreaterThan, common.boolean, n, compute.pushWord(b, &common, 1)), one, compute.constant(b, &common, BIG)))
+    write(b, &common, x, 3, 7, two(b, &common, spv.Op.iMul, n, compute.constant(b, &common, OTHER)))
+    compute.closeIf(b, merge)
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+// A word read, written and read again: a = out[x]; out[x] = a + n;
+// b = out[x]; out[x + COUNT] = a + b.
+fn buildReload(b: *builder.Builder) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 3, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const first = compute.load(b, &common, common.buffers[1], x)
+    builder.store(b, compute.element(b, &common, common.buffers[1], x), two(b, &common, spv.Op.iAdd, first, n))
+    const second = compute.load(b, &common, common.buffers[1], x)
+    builder.store(b, compute.element(b, &common, common.buffers[1], two(b, &common, spv.Op.iAdd, x, compute.pushWord(b, &common, 0))), two(b, &common, spv.Op.iAdd, first, second))
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+// The sides of an if on push word 2 (the wave's value) or, with `varying`,
+// on n's lowest bit (a lane's):
+//   if (condition) out[4x + 0] = (n ^ key) * BIG + 1
+//   else           out[4x + 1] = (n ^ key) * BIG + 2
+//   out[4x + 2] = (n ^ key) * BIG + 5
+fn buildSides(b: *builder.Builder, varying: bool) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 3, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const chosen = if varying { two(b, &common, spv.Op.bitwiseAnd, n, compute.constant(b, &common, 1)) } else { compute.pushWord(b, &common, 2) }
+    const condition = builder.binary(b, spv.Op.iNotEqual, common.boolean, chosen, common.zero)
+    const yes = builder.newId(b)
+    const no = builder.newId(b)
+    const done = builder.newId(b)
+    builder.selectionMerge(b, done)
+    builder.branchConditional(b, condition, yes, no)
+    _ = builder.labelWith(b, yes)
+    write(b, &common, x, 2, 0, two(b, &common, spv.Op.iAdd, scrambled(b, &common, n), compute.constant(b, &common, 1)))
+    builder.branch(b, done)
+    _ = builder.labelWith(b, no)
+    write(b, &common, x, 2, 1, two(b, &common, spv.Op.iAdd, scrambled(b, &common, n), compute.constant(b, &common, 2)))
+    builder.branch(b, done)
+    _ = builder.labelWith(b, done)
+    write(b, &common, x, 2, 2, two(b, &common, spv.Op.iAdd, scrambled(b, &common, n), compute.constant(b, &common, 5)))
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+// A literal from before an if and a loop, used in them and after them:
+//   p = n * BIG
+//   if (n & 1) out[4x + 0] = (n + 1) * BIG
+//   total = p; for (i = 0; i < (n & 7); i += 1) total = total * BIG + i
+//   out[4x + 1] = total
+//   out[4x + 2] = (n + 2) * BIG
+// The loop's lanes leave at different rounds.
+fn buildAround(b: *builder.Builder) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 3, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const pointer = builder.typePointer(b, spv.StorageClass.function, common.uint)
+    const counter = builder.localVariable(b, pointer)
+    const total = builder.localVariable(b, pointer)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const big = compute.constant(b, &common, BIG)
+    const one = compute.constant(b, &common, 1)
+    const p = two(b, &common, spv.Op.iMul, n, big)
+    const odd = builder.binary(b, spv.Op.iNotEqual, common.boolean, two(b, &common, spv.Op.bitwiseAnd, n, one), common.zero)
+    const merge = compute.openIf(b, odd)
+    write(b, &common, x, 2, 0, two(b, &common, spv.Op.iMul, two(b, &common, spv.Op.iAdd, n, one), big))
+    compute.closeIf(b, merge)
+    const rounds = two(b, &common, spv.Op.bitwiseAnd, n, compute.constant(b, &common, 7))
+    builder.store(b, counter, common.zero)
+    builder.store(b, total, p)
+    const header = builder.newId(b)
+    const body = builder.newId(b)
+    const next = builder.newId(b)
+    const after = builder.newId(b)
+    builder.branch(b, header)
+    _ = builder.labelWith(b, header)
+    const i = builder.load(b, common.uint, counter)
+    const going = builder.binary(b, spv.Op.uLessThan, common.boolean, i, rounds)
+    builder.loopMerge(b, after, next)
+    builder.branchConditional(b, going, body, after)
+    _ = builder.labelWith(b, body)
+    builder.store(b, total, two(b, &common, spv.Op.iAdd, two(b, &common, spv.Op.iMul, builder.load(b, common.uint, total), big), i))
+    builder.store(b, counter, two(b, &common, spv.Op.iAdd, i, one))
+    builder.branch(b, next)
+    _ = builder.labelWith(b, next)
+    builder.branch(b, header)
+    _ = builder.labelWith(b, after)
+    write(b, &common, x, 2, 1, builder.load(b, common.uint, total))
+    write(b, &common, x, 2, 2, two(b, &common, spv.Op.iMul, two(b, &common, spv.Op.iAdd, n, compute.constant(b, &common, 2)), big))
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+// A loop's rounds, as many as push word 2 says:
+//   for (i = 0; i < rounds; i += 1) {
+//       sum += (n ^ i) * BIG
+//       difference -= (n ^ i) * BIG
+//   }
+//   out[2x] = sum; out[2x + 1] = difference
+fn buildRounds(b: *builder.Builder) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 3, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const pointer = builder.typePointer(b, spv.StorageClass.function, common.uint)
+    const counter = builder.localVariable(b, pointer)
+    const sum = builder.localVariable(b, pointer)
+    const difference = builder.localVariable(b, pointer)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const big = compute.constant(b, &common, BIG)
+    const rounds = compute.pushWord(b, &common, 2)
+    builder.store(b, counter, common.zero)
+    builder.store(b, sum, common.zero)
+    builder.store(b, difference, common.zero)
+    const header = builder.newId(b)
+    const body = builder.newId(b)
+    const next = builder.newId(b)
+    const after = builder.newId(b)
+    builder.branch(b, header)
+    _ = builder.labelWith(b, header)
+    const i = builder.load(b, common.uint, counter)
+    const going = builder.binary(b, spv.Op.uLessThan, common.boolean, i, rounds)
+    builder.loopMerge(b, after, next)
+    builder.branchConditional(b, going, body, after)
+    _ = builder.labelWith(b, body)
+    builder.store(b, sum, two(b, &common, spv.Op.iAdd, builder.load(b, common.uint, sum), two(b, &common, spv.Op.iMul, two(b, &common, spv.Op.bitwiseXor, n, i), big)))
+    builder.store(b, difference, two(b, &common, spv.Op.iSub, builder.load(b, common.uint, difference), two(b, &common, spv.Op.iMul, two(b, &common, spv.Op.bitwiseXor, n, i), big)))
+    builder.store(b, counter, two(b, &common, spv.Op.iAdd, i, compute.constant(b, &common, 1)))
+    builder.branch(b, next)
+    _ = builder.labelWith(b, next)
+    builder.branch(b, header)
+    _ = builder.labelWith(b, after)
+    write(b, &common, x, 1, 0, builder.load(b, common.uint, sum))
+    write(b, &common, x, 1, 1, builder.load(b, common.uint, difference))
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+const TWICE: u8 = 0
+const RELOAD: u8 = 1
+const SIDES_OF_THE_WAVE: u8 = 2
+const SIDES_OF_A_LANE: u8 = 3
+const AROUND: u8 = 4
+const ROUNDS: u8 = 5
+
+fn compileKernel(which: u8) -> bool {
+    const allocator = std.page_allocator.init()
+    var b: builder.Builder = undefined
+    builder.init(&b, allocator, spv.version(1, 3))
+    if which == TWICE { buildTwice(&b) }
+    if which == RELOAD { buildReload(&b) }
+    if which == SIDES_OF_THE_WAVE { buildSides(&b, false) }
+    if which == SIDES_OF_A_LANE { buildSides(&b, true) }
+    if which == AROUND { buildAround(&b) }
+    if which == ROUNDS { buildRounds(&b) }
+    const count = builder.wordCount(&b)
+    if count > 8192 { return false }
+    unsafe { builder.writeWords(&b, @ptrCast([*]u32, &spirvWords[0])) }
+    builder.deinit(&b)
+    var failure: shader.Failure = undefined
+    if !shader.compile(spirvWords[0..count], allocator, program[0..], &facts, &failure) {
+        if show {
+            say("compile: ")
+            say(shader.failureText(failure.kind))
+            say("\n")
+        }
+        return false
+    }
+    return true
+}
+
+// How many instructions `op` the compiled kernel holds (the words decoded
+// one after the other), those that carry a literal alone with `literal`;
+// NONE when a word is no instruction.
+fn counted(op: isa.Op, literal: bool) -> u32 {
+    var count: u32 = 0
+    var at: usize = 0
+    while at < facts.words {
+        var inst: encode.Inst = undefined
+        const length = decode.decode(program[0..facts.words], at, &inst)
+        if length == 0 { return ir.NONE }
+        if inst.op.format == op.format && inst.op.number == op.number && (!literal || inst.src0 == encode.LITERAL) { count += 1 }
+        at += length
+    }
+    return count
+}
+
+fn instructions(op: isa.Op) -> u32 { return counted(op, false) }
+
+// The moves of a literal into a vector register.
+fn literalMoves() -> u32 { return counted(isa.V_MOV_B32, true) }
+
+// Whether the kernel holds `wanted` of `op`; said when it does not.
+fn holds(what: []const u8, got: u32, wanted: u32) -> bool {
+    if got == wanted { return true }
+    if show {
+        say("  ")
+        say(what)
+        say(": ")
+        sayNumber(@intCast(u64, got))
+        say(", wanted ")
+        sayNumber(@intCast(u64, wanted))
+        say("\n")
+    }
+    return false
+}
+
+// Runs the compiled kernel over the COUNT lanes with push words 1 and 2.
+fn dispatch(key: u32, choice: u32) -> bool {
+    wave.emptyMemory(&memory)
+    setWords[0] = @intCast(u32, INPUT_BASE & 0xFFFFFFFF)
+    setWords[1] = @intCast(u32, INPUT_BASE >> 32)
+    setWords[2] = @intCast(u32, COUNT * 4)
+    setWords[3] = 0
+    setWords[4] = @intCast(u32, OUTPUT_BASE & 0xFFFFFFFF)
+    setWords[5] = @intCast(u32, OUTPUT_BASE >> 32)
+    setWords[6] = @intCast(u32, COUNT * EACH * 4)
+    setWords[7] = 0
+    var k: usize = 8
+    while k < 16 {
+        setWords[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < 32 {
+        pushBlock[k] = 0
+        k += 1
+    }
+    pushBlock[0] = @intCast(u32, COUNT)
+    pushBlock[1] = key
+    pushBlock[2] = choice
+    _ = wave.addRegion(&memory, SET_BASE, setWords[0..], false)
+    _ = wave.addRegion(&memory, PUSH_BASE, pushBlock[0..], false)
+    _ = wave.addRegion(&memory, INPUT_BASE, input[0..], false)
+    _ = wave.addRegion(&memory, OUTPUT_BASE, output[0..], true)
+    var launch: wave.Launch = undefined
+    launch.vgprs = facts.vgprs
+    launch.sgprs = facts.sgprs
+    launch.userCount = facts.userSgprs
+    launch.user[2] = @intCast(u32, SET_BASE & 0xFFFFFFFF)
+    launch.user[3] = @intCast(u32, SET_BASE >> 32)
+    launch.user[4] = @intCast(u32, PUSH_BASE & 0xFFFFFFFF)
+    launch.user[5] = @intCast(u32, PUSH_BASE >> 32)
+    launch.groupIdX = facts.groupIdX
+    launch.groupIdY = facts.groupIdY
+    launch.groupIdZ = facts.groupIdZ
+    launch.localIdComponents = facts.localIdComponents
+    launch.groupSizeX = facts.groupSizeX
+    launch.groupSizeY = facts.groupSizeY
+    launch.groupSizeZ = facts.groupSizeZ
+    launch.rcpError = 0
+    launch.maxSteps = 50000000
+    wave.dispatch(program[0..facts.words], &launch, @intCast(u32, COUNT / 64), 1, 1, &memory, &result)
+    if result.stop != wave.Stop.done && show {
+        say("run stopped: ")
+        sayNumber(@intCast(u64, @intFromEnum(result.stop)))
+        say(" at word ")
+        sayNumber(@intCast(u64, result.pc))
+        say("\n")
+    }
+    return result.stop == wave.Stop.done
+}
+
+// The input: the edges first (0, 1, all bits, the key itself), then words
+// at chance. What is written starts as MARK everywhere, and is expected to
+// stay so where the kernel writes nothing.
+fn fill(key: u32) -> void {
+    var k: usize = 0
+    while k < COUNT {
+        input[k] = random()
+        k += 1
+    }
+    input[0] = 0
+    input[1] = 1
+    input[2] = 0xFFFFFFFF
+    input[3] = key
+    input[4] = key +% 1
+    input[5] = key -% 1
+    k = 0
+    while k < COUNT * EACH {
+        output[k] = MARK
+        expected[k] = MARK
+        k += 1
+    }
+}
+
+fn same() -> bool {
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < COUNT * EACH {
+        if output[k] != expected[k] {
+            if show && wrong < 4 {
+                say("  word ")
+                sayNumber(@intCast(u64, k))
+                say(" is ")
+                sayNumber(@intCast(u64, output[k]))
+                say(", wanted ")
+                sayNumber(@intCast(u64, expected[k]))
+                say("\n")
+            }
+            wrong += 1
+        }
+        k += 1
+    }
+    return wrong == 0
+}
+
+// ---------------------------------------------------------------------------
+// The kernels
+
+fn testTwice() -> void {
+    check(1, compileKernel(TWICE))
+    var round: u32 = 0
+    while round < 3 {
+        const key = if round == 0 { @intCast(u32, 0x12345678) } else if round == 1 { @intCast(u32, 0) } else { @intCast(u32, 0xFFFFFFFD) }
+        const choice = key ^ 0x00C0FFEE
+        fill(key)
+        check(2, dispatch(key, choice))
+        var x: usize = 0
+        while x < COUNT {
+            const n = input[x]
+            expected[x * 8] = (n ^ key) +% (n & key)
+            expected[x * 8 + 1] = (n ^ key) *% BIG
+            expected[x * 8 + 2] = ((n ^ key) *% BIG) >> 3
+            expected[x * 8 + 3] = key +% 3
+            expected[x * 8 + 4] = ((key +% 3) << 1) ^ choice
+            expected[x * 8 + 5] = if n > key { 1 } else { 3 }
+            expected[x * 8 + 6] = if n > key { 1 } else { BIG }
+            expected[x * 8 + 7] = n *% OTHER
+            x += 1
+        }
+        check(3, same())
+        round += 1
+    }
+    // what was written three, two and seven times is made once
+    check(4, holds("v_xor_b32 for n ^ key written three times", instructions(isa.V_XOR_B32), 1))
+    check(5, holds("v_mul_lo_u32 for the product written twice and the other product", instructions(isa.V_MUL_LO_U32), 2))
+    check(6, holds("s_load_dword for the count, the key read eight times and the choice", instructions(isa.S_LOAD_DWORD), 3))
+    check(7, holds("s_add_u32 for key + 3 written twice", instructions(isa.S_ADD_U32), 1))
+    check(8, holds("v_cmp_gt_u32 for n > key written twice", instructions(isa.V_CMP_GT_U32), 1))
+    // BIG once for the product and the selection, and OTHER: a literal's
+    // register is that literal's alone
+    check(9, holds("moves of the two literals", literalMoves(), 2))
+}
+
+fn testReload() -> void {
+    check(10, compileKernel(RELOAD))
+    fill(0)
+    var x: usize = 0
+    while x < COUNT {
+        output[x] = random()
+        expected[x] = output[x] +% input[x]
+        expected[x + COUNT] = output[x] +% output[x] +% input[x]
+        x += 1
+    }
+    check(11, dispatch(0, 0))
+    check(12, same())
+    // the input's word, and the output's word twice
+    check(13, holds("buffer_load_dword", instructions(isa.BUFFER_LOAD_DWORD), 3))
+}
+
+fn testSides(which: u8, first: u8) -> void {
+    check(first, compileKernel(which))
+    const key: u32 = 0x0BADF00D
+    var choice: u32 = 0
+    while choice < 2 {
+        fill(key)
+        check(first + 1, dispatch(key, choice))
+        var x: usize = 0
+        while x < COUNT {
+            const n = input[x]
+            const value = (n ^ key) *% BIG
+            const taken = if which == SIDES_OF_A_LANE { (n & 1) != 0 } else { choice != 0 }
+            if taken {
+                expected[x * 4] = value +% 1
+            } else {
+                expected[x * 4 + 1] = value +% 2
+            }
+            expected[x * 4 + 2] = value +% 5
+            x += 1
+        }
+        check(first + 2, same())
+        choice += 1
+    }
+    // each of the three lists makes its own: a side that did not run, or
+    // ran for other lanes, made nothing for the others
+    check(first + 3, holds("v_xor_b32 in the two sides and after them", instructions(isa.V_XOR_B32), 3))
+    check(first + 4, holds("v_mul_lo_u32 in the two sides and after them", instructions(isa.V_MUL_LO_U32), 3))
+    check(first + 5, holds("moves of the literal in the two sides and after them", literalMoves(), 3))
+}
+
+fn testAround() -> void {
+    check(40, compileKernel(AROUND))
+    fill(7)
+    check(41, dispatch(0, 0))
+    var x: usize = 0
+    while x < COUNT {
+        const n = input[x]
+        if (n & 1) != 0 { expected[x * 4] = (n +% 1) *% BIG }
+        var total = n *% BIG
+        var i: u32 = 0
+        while i < (n & 7) {
+            total = total *% BIG +% i
+            i += 1
+        }
+        expected[x * 4 + 1] = total
+        expected[x * 4 + 2] = (n +% 2) *% BIG
+        x += 1
+    }
+    check(42, same())
+    // moved before the if and the loop, the literal holds in them and after
+    check(43, holds("moves of the literal", literalMoves(), 1))
+    check(44, holds("v_mul_lo_u32", instructions(isa.V_MUL_LO_U32), 4))
+}
+
+fn testRounds() -> void {
+    check(50, compileKernel(ROUNDS))
+    var k: u32 = 0
+    while k < 3 {
+        const rounds: u32 = if k == 0 { 0 } else if k == 1 { 1 } else { 5 }
+        fill(0)
+        check(51, dispatch(0, rounds))
+        var x: usize = 0
+        while x < COUNT {
+            var sum: u32 = 0
+            var i: u32 = 0
+            while i < rounds {
+                sum +%= (input[x] ^ i) *% BIG
+                i += 1
+            }
+            expected[x * 2] = sum
+            expected[x * 2 + 1] = 0 -% sum
+            x += 1
+        }
+        check(52, same())
+        k += 1
+    }
+    // once a round, and anew in the next
+    check(53, holds("v_xor_b32 in the loop", instructions(isa.V_XOR_B32), 1))
+    check(54, holds("v_mul_lo_u32 in the loop", instructions(isa.V_MUL_LO_U32), 1))
+    check(55, holds("moves of the literal in the loop", literalMoves(), 1))
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = arguments.length > 1
+    testTwice()
+    testReload()
+    testSides(SIDES_OF_THE_WAVE, 20)
+    testSides(SIDES_OF_A_LANE, 30)
+    testAround()
+    testRounds()
+    if failed != 0 { return failed }
+    return 13
+}

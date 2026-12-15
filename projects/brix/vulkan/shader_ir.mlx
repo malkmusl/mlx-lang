@@ -16,8 +16,10 @@
 // (32 bits: an integer, or a float's bits) or a boolean; a boolean is a
 // LANE MASK on the card, one bit a lane. A vector or a matrix is split
 // into its components as it is read (a matrix column after column), so
-// that every node is one word. Every value is marked uniform (one value
-// for the wave: a scalar register) or varying (one a lane: a vector
+// that every node is one word. A node that repeats an earlier one of its
+// list (a kernel's builder writes the same expression where it needs it)
+// is merged into it (`mergeRepeats`). Every value is marked uniform (one
+// value for the wave: a scalar register) or varying (one a lane: a vector
 // register) by `markUniform`.
 //
 // READING takes what std.spirv.module validated (its structure) and
@@ -355,6 +357,10 @@ fn place(base: usize) -> usize {
     at += room((MAX_NODES) * @sizeOf(bool))
     valueType = unsafe { @ptrFromInt([*]u32, at) }
     at += room((MAX_IDS) * @sizeOf(u32))
+    reuseNode = unsafe { @ptrFromInt([*]u32, at) }
+    at += room((REUSE_SLOTS) * @sizeOf(u32))
+    reuseList = unsafe { @ptrFromInt([*]u32, at) }
+    at += room((REUSE_SLOTS) * @sizeOf(u32))
     return at
 }
 
@@ -2357,6 +2363,116 @@ fn loop(header: u32, block: *const Block, list: *List) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Work written twice
+
+// A node that reads no buffer is what its kind, its operands and its
+// immediate make, wherever it stands. One that repeats an earlier node of
+// its own list is therefore that node's value (its `alias`) and leaves the
+// list: the same lanes run both, and no operand changes between them (a
+// parameter gets its value where its if or loop begins, joins or goes
+// round, never inside a list). The kernels' builders write such repeats
+// freely: a pixel's place for the load and again for the store, a limit
+// less one at each of a window's taps, a push constant where it is needed.
+//
+// Only within one list. A node in an if's or a loop's own lists is not
+// taken for one after them (a side that did not run made nothing), nor one
+// before them for one inside (it would hold: left for when a kernel shows
+// the need). A load is never merged: between two loads of a word a store,
+// this lane's or another's, may have changed it.
+//
+// The earlier node is looked up by a hash of what it is, in a table of
+// REUSE_SLOTS places, REUSE_TRIES of them from the node's own; a place
+// another node took since is a repeat not found, never a wrong one
+// (`sameWork` compares the nodes themselves).
+
+const REUSE_SLOTS: usize = 4096
+const REUSE_TRIES: u32 = 8
+var reuseNode: [*]u32 = undefined // (per run)
+// The list each place's node stands in, by the list's number.
+var reuseList: [*]u32 = undefined // (per run)
+var listsMerged: u32 = 0
+
+fn repeatable(kind: Kind) -> bool {
+    if kind == Kind.push { return true }
+    const k = @intFromEnum(kind)
+    return k >= @intFromEnum(Kind.add) && k <= @intFromEnum(Kind.umax)
+}
+
+fn sameWork(x: u32, y: u32) -> bool {
+    const a = nodes[x]
+    const b = nodes[y]
+    return a.kind == b.kind && a.sort == b.sort && a.imm == b.imm && find(a.a) == find(b.a) && find(a.b) == find(b.b) && find(a.c) == find(b.c)
+}
+
+fn workSlot(n: u32) -> usize {
+    const x = nodes[n]
+    var h: u32 = (@intCast(u32, @intFromEnum(x.kind)) +% 1) *% 0x9E3779B1
+    h = (h ^ find(x.a)) *% 0x85EBCA6B
+    h = (h ^ find(x.b)) *% 0xC2B2AE35
+    h = (h ^ find(x.c)) *% 0x27D4EB2F
+    h = (h ^ x.imm) *% 0x165667B1
+    return @intCast(usize, h >> 16) % REUSE_SLOTS
+}
+
+fn mergeList(head: u32) -> void {
+    listsMerged += 1
+    const mine = listsMerged
+    var before = NONE
+    var at = head
+    while at != NONE {
+        const item = items[at]
+        var left = false
+        if item.kind == ItemKind.node {
+            const n = item.node
+            if nodes[n].alias == NONE && repeatable(nodes[n].kind) {
+                // From the node's own place on, the places this list has
+                // taken: the node's twin is among them, or the first that
+                // is not this list's is free for the node.
+                const home = workSlot(n)
+                var slot = home
+                var tries: u32 = 0
+                var twin = NONE
+                while tries < REUSE_TRIES && reuseList[slot] == mine && twin == NONE {
+                    if sameWork(reuseNode[slot], n) {
+                        twin = reuseNode[slot]
+                    } else {
+                        slot = (slot + 1) % REUSE_SLOTS
+                        tries += 1
+                    }
+                }
+                // (The twin stands in this list, so an item is before.)
+                if twin != NONE && before != NONE {
+                    nodes[n].alias = twin
+                    items[before].next = item.next
+                    left = true
+                } else {
+                    if tries == REUSE_TRIES { slot = home }
+                    reuseNode[slot] = n
+                    reuseList[slot] = mine
+                }
+            }
+        } else {
+            mergeList(item.first)
+            mergeList(item.second)
+            if item.kind == ItemKind.loop { mergeList(item.third) }
+        }
+        if !left { before = at }
+        at = item.next
+    }
+}
+
+// Every list's repeats merged, from the root down.
+fn mergeRepeats() -> void {
+    var k: usize = 0
+    while k < REUSE_SLOTS {
+        reuseList[k] = 0
+        k += 1
+    }
+    listsMerged = 0
+    mergeList(root)
+}
+
+// ---------------------------------------------------------------------------
 // Uniform and varying
 
 // The values a lane has of its own are varying: the local id, what a
@@ -2576,6 +2692,7 @@ pub fn read(words: []const u32, allocator: module.Allocator) -> bool {
             location += 1
         }
     }
+    mergeRepeats()
     markUniform()
     return failure == Failure.none
 }

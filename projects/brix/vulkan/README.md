@@ -45,6 +45,14 @@ even divisor that needs one, three more operations where the multiplier
 has 33 bits (7, 19, 21, ...); exact for every 32-bit dividend, and no
 float in it. A signed division by a constant is the same on the absolute
 value, with the sign put back.
+What a kernel writes twice is computed once: a node that repeats an
+earlier node of its list (the same operation on the same values; never a
+load, whose word may have changed) is that node (`mergeRepeats`), and a
+literal a VOP3 instruction cannot carry is moved into a vector register
+once for its list and the lists inside it (`inVector`). The builders
+write a pixel's place, a limit less one or a push constant wherever
+they need it; for the warp kernel that was more than a quarter of its
+instructions, for the blit a seventh.
 
 The shader's entry state is the study's own choice for pointers (its
 5.2, the second way out), so the driver must start a dispatch this way:
@@ -320,7 +328,7 @@ needed to build:
 
 ## How the proof works
 
-Four tests, each built for the host by `tests/run_std_modules.sh`:
+Five tests, each built for the host by `tests/run_std_modules.sh`:
 
 - `tests/495_gcn_encoding_runtime.mlx`: an instruction of every format
   the card has (SOP2 to EXP, VOP3 with its modifiers and the carry forms,
@@ -366,6 +374,15 @@ Four tests, each built for the host by `tests/run_std_modules.sh`:
   million spread ones for the kernels' divisors, every quotient and
   remainder against the processor's, with no reciprocal and no float
   conversion among their instructions.
+- `tests/543_gcn_repeated_work_runtime.mlx`: work written twice. Kernels
+  that repeat themselves on purpose, run in the interpreter against the
+  processor with their instructions counted: one instruction for what a
+  list writes two, three and eight times, and what differs in one thing
+  stays apart; a word read, stored and read again is loaded twice; the
+  two sides of an if and what follows it each make their own, on the
+  wave's value (a side that does not run makes nothing) and on a lane's;
+  a literal moved before an if and a loop holds through them; a loop's
+  round makes its values anew.
 
 The interpreter runs the words, not the compiler's records, and refuses
 rather than guesses: what the sources do not say of the card stops a run
