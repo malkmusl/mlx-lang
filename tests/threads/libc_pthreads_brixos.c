@@ -1,0 +1,187 @@
+/* Native brixOS pthreads: independent TLS/errno, mutexes, heap and files. */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAP_FIXED_NOREPLACE 1048576
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_barrier_t barrier;
+static pthread_barrier_t stack_barrier;
+static int count;
+static int failures;
+static int detached_done;
+static volatile sig_atomic_t handled;
+static void *stack_bases[4];
+
+static void notice(int signal_number) {
+    if (signal_number == SIGUSR1) handled = 1;
+}
+
+static void *worker(void *argument) {
+    long id = (long)argument;
+    char path[80];
+    char expected[80];
+    char actual[80];
+    snprintf(path, sizeof(path), "/temporary/libc-thread-%ld", id);
+    snprintf(expected, sizeof(expected), "thread %ld", id);
+    errno = (int)id + 30;
+    pthread_barrier_wait(&barrier);
+    if (errno != (int)id + 30) return (void *)1;
+    char name[16];
+    if (pthread_setname_np(pthread_self(), "brix-worker") != 0) return (void *)13;
+    if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0) return (void *)14;
+    if (strcmp(name, "brix-worker") != 0) return (void *)15;
+    struct sigaction action = {0};
+    action.sa_handler = notice;
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 50; i++) {
+        if (sigaction(SIGUSR1, &action, 0) != 0) return (void *)16;
+    }
+    pthread_attr_t attributes;
+    void *stack;
+    size_t stack_size;
+    if (pthread_getattr_np(pthread_self(), &attributes) != 0) return (void *)10;
+    if (pthread_attr_getstack(&attributes, &stack, &stack_size) != 0) return (void *)11;
+    stack_bases[id] = stack;
+    pthread_barrier_wait(&stack_barrier);
+    pthread_barrier_wait(&stack_barrier);
+    pthread_attr_destroy(&attributes);
+    unsigned char *pages = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return (void *)17;
+    pages[4096] = (unsigned char)(id + 1);
+    for (int i = 0; i < 200; i++) {
+        if (madvise(pages, 4096, MADV_DONTNEED) != 0 || pages[0] != 0) return (void *)18;
+        pages[0] = (unsigned char)(id + 1);
+        char *memory = malloc(4096);
+        if (!memory) return (void *)2;
+        memset(memory, (int)id, 4096);
+        if ((unsigned char)memory[0] != id || (unsigned char)memory[4095] != id) return (void *)3;
+        free(memory);
+        pthread_mutex_lock(&lock);
+        count++;
+        pthread_mutex_unlock(&lock);
+    }
+    pthread_barrier_wait(&barrier);
+    if (pages[0] != id + 1 || pages[4096] != id + 1) return (void *)19;
+    if (munmap(pages, 8192) != 0) return (void *)20;
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0) return (void *)4;
+    int length = (int)strlen(expected);
+    if (write(fd, expected, length) != length) return (void *)5;
+    if (lseek(fd, 0, SEEK_SET) != 0) return (void *)6;
+    if (read(fd, actual, length) != length) return (void *)7;
+    actual[length] = 0;
+    if (strcmp(actual, expected) != 0) return (void *)8;
+    if (close(fd) != 0 || unlink(path) != 0) return (void *)9;
+    return 0;
+}
+
+static void *detached_worker(void *argument) {
+    (void)argument;
+    pthread_mutex_lock(&lock);
+    detached_done++;
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
+static void *exit_worker(void *argument) {
+    pthread_exit(argument);
+    return 0;
+}
+
+static void *exit_group_worker(void *argument) {
+    (void)argument;
+    _exit(47);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    pthread_t threads[4];
+    if (argc == 2 && strcmp(argv[1], "exitgroup") == 0) {
+        if (pthread_create(&threads[0], 0, exit_group_worker, 0) != 0) return 19;
+        for (;;) sched_yield();
+    }
+    if (argc != 2 || sysconf(_SC_NPROCESSORS_ONLN) != atoi(argv[1])) return 4;
+    struct timespec process_time, thread_time;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process_time) != 0) return 9;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_time) != 0) return 10;
+    if (thread_time.tv_sec < process_time.tv_sec || thread_time.tv_sec > process_time.tv_sec + 1) return 11;
+    char name[16];
+    if (pthread_setname_np(pthread_self(), "brix-main") != 0) return 5;
+    if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0 || strcmp(name, "brix-main") != 0) return 6;
+    if (pthread_setname_np(pthread_self(), "0123456789abcdef") != ERANGE) return 7;
+    pthread_mutexattr_t mutex_attributes;
+    pthread_mutex_t priority_mutex;
+    if (pthread_mutexattr_init(&mutex_attributes) != 0) return 20;
+    if (pthread_mutexattr_setprotocol(&mutex_attributes, PTHREAD_PRIO_INHERIT) != 0) return 21;
+    if (pthread_mutex_init(&priority_mutex, &mutex_attributes) != 0) return 22;
+    if (pthread_mutex_lock(&priority_mutex) != 0 || pthread_mutex_unlock(&priority_mutex) != 0) return 23;
+    if (pthread_barrier_init(&stack_barrier, 0, 5) != 0) return 24;
+    if (pthread_barrier_init(&barrier, 0, 4) != 0) return 1;
+    for (long i = 0; i < 4; i++) {
+        if (pthread_create(&threads[i], 0, worker, (void *)i) != 0) return 2;
+    }
+    pthread_barrier_wait(&stack_barrier);
+    for (int i = 0; i < 4; i++) {
+        void *guard = (char *)stack_bases[i] - 4096;
+        errno = 0;
+        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != MAP_FAILED || errno != EEXIST) {
+            failures++;
+            if (mapped != MAP_FAILED) munmap(mapped, 4096);
+        }
+    }
+    pthread_barrier_wait(&stack_barrier);
+    for (int i = 0; i < 4; i++) {
+        void *result = 0;
+        if (pthread_join(threads[i], &result) != 0 || result != 0) failures++;
+        unsigned char resident;
+        if (mincore(stack_bases[i], 4096, &resident) != -1 || errno != ENOMEM) failures++;
+    }
+    for (int i = 0; i < 4; i++) {
+        void *guard = (char *)stack_bases[i] - 4096;
+        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != guard) {
+            failures++;
+            if (mapped != MAP_FAILED) munmap(mapped, 4096);
+        } else if (munmap(mapped, 4096) != 0) {
+            failures++;
+        }
+    }
+    if (count != 800 || failures != 0) return 3;
+    if (raise(SIGUSR1) != 0 || !handled) return 8;
+    pthread_t exited;
+    void *result = 0;
+    if (pthread_create(&exited, 0, exit_worker, (void *)42) != 0) return 12;
+    if (pthread_join(exited, &result) != 0 || result != (void *)42) return 13;
+    pthread_attr_t small;
+    if (pthread_attr_init(&small) != 0 || pthread_attr_setstacksize(&small, 16384) != 0) return 16;
+    if (pthread_create(&exited, &small, exit_worker, (void *)43) != 0) return 17;
+    if (pthread_join(exited, &result) != 0 || result != (void *)43) return 18;
+    pthread_attr_destroy(&small);
+    for (int i = 0; i < 200; i++) {
+        pthread_t detached;
+        if (pthread_create(&detached, 0, detached_worker, 0) != 0) return 14;
+        if (pthread_detach(detached) != 0) return 15;
+        for (;;) {
+            pthread_mutex_lock(&lock);
+            int finished = detached_done;
+            pthread_mutex_unlock(&lock);
+            if (finished >= i + 1) break;
+            sched_yield();
+        }
+    }
+    puts("native pthreads ok");
+    return 0;
+}

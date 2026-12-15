@@ -3992,23 +3992,24 @@ brixOS runs over the closure's os modules
 
 - `compiler/libc/pthread.mlx`: `pthread_create` with the 64-byte
   record (no arena for a C thread; the TCB is the thread pointer).
-  **The stack's guard is a hole**: today the guard is an `mprotect`,
-  which mlxlibc on brixOS answers with 0 and does nothing, so a C
-  thread that overruns its stack would write into the next mapping;
-  X0 maps the stack `GUARD` larger and unmaps the low part, as std
-  does (3.2). The joiner gives a joinable thread's block back, as
-  today.
+  **The stack's guard is reserved**: X0 maps the stack `GUARD` larger
+  and reserves the low page as a region with no pages, as std does
+  (3.2). It cannot be faulted in or reused by a later mapping; explicit
+  `MAP_FIXED` may replace it. The joiner gives a joinable thread's block
+  back, as today.
 - `compiler/libc/sys_calls.brixos.mlx`: futex to
-  `memory_wait`/`memory_wake`; `gettid` mlxlibc's own; `exit` against
-  `exit_group`. `sigaction` takes a lock word of its own around its
+  `memory_wait`/`memory_wake`/`memory_requeue`; `gettid` mlxlibc's own;
+  `exit` against `exit_group`. `sigaction` takes a lock word of its own around its
   handler table and its `upcalls.handle`/`release` calls: it registers
   upcall handlers from whichever pthread calls it, which RT 5.2's rule
   for `upcalls.mlx` (the main thread registers them; E7008) cannot see
   (step 6's review).
-- **What arrives later, and what C code gets until then.** A requeue
-  is a wake of all, and a `PTHREAD_PRIO_INHERIT` mutex is a plain
-  mutex, until K3 (step 18). `sched_getaffinity` answers every running
-  processor (today: one), `pthread_setname_np` keeps the name in the
+- **What arrives later, and what C code gets until then.** Native
+  `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` now wake and move waiters
+  atomically; shared futexes and other futex operations remain
+  unsupported. A `PTHREAD_PRIO_INHERIT` mutex is still a plain mutex
+  until the kernel has priority inheritance. `sched_getaffinity` answers
+  every running processor (today: one), `pthread_setname_np` keeps the name in the
   TCB, and a thread's CPU-time clock answers the process's, until K4a
   (step 11) gives each its call.
 - **Tests**: `tools/mlxlibc_check.c`'s pthread section on brixOS
@@ -4021,6 +4022,42 @@ brixOS runs over the closure's os modules
   `check_brix_libc.sh` unchanged; what changes is `pthread_create`'s
   and the futex call's own code, which they do not reach. This is what
   the WebKit port's threads wait for. Medium.
+
+- **As built, branch `smart-threads-step10`.** `pthread_create` uses
+  the 64-byte native start record, with the C TCB as its thread pointer
+  and its ID word written and cleared by the kernel. A guard hole
+  separates the usable stack from the alternate signal stack. The
+  brixOS mapping also has room for the entry's 64 KiB mlxlibc stack
+  arena and one C-to-libc export, so a requested 16 KiB stack can start
+  and call libc. Join gives the mapping back; detach and thread exit
+  choose exactly one cleanup owner by an atomic state transition.
+  `gettid`, yield and thread exit use native calls; `exit_group` ends
+  the process.
+- **Waits and compatibility.** `FUTEX_WAIT` and `FUTEX_WAKE` use
+  `memory_wait` and `memory_wake`; relative timeouts become monotonic
+  deadlines and native statuses become errno values. `FUTEX_REQUEUE`
+  and `FUTEX_CMP_REQUEUE` call `memory_requeue`, which compares (when
+  requested), wakes and moves waiters atomically under the kernel's
+  wait-queue synchronization. Shared futexes and other futex operations
+  are unsupported. The generated pthread header declares
+  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`, but the
+  protocol still selects a plain mutex. Names are in the TCB, affinity
+  reports all online processors,
+  and the thread CPU clock reads process CPU time until K4a. Concurrent
+  C signal registrations are serialized, and the fault upcall supplies
+  SIGSEGV's fault address.
+- **Run.** `check_brix_libc.sh` runs the pthread section of
+  `tools/mlxlibc_check.c`, four C workers with concurrent malloc and
+  madvise and independent file contents, a C++ caller through the C
+  pthread ABI, detach and exit cases, and a stack overflow whose fault
+  is in the guard and whose neighbor is intact. It checks the kernel log
+  for Linux calls. It passes at 1, 4 and 8 processors; the host
+  `check_mlxlibc.sh` passes too. The C++ check does not exercise a C++
+  standard-library `thread`.
+- **Remaining.** K2d must preserve the reserved guard when it starts
+  reusing unmapped addresses. `MAP_FIXED` can intentionally replace a
+  reservation. The C++ fixture exercises the pthread C ABI, not
+  `std::thread` or the C++ standard library.
 
 #### Step 11. K4a: thread control and the thread list
 

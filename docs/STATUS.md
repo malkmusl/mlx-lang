@@ -835,6 +835,41 @@ thread_yield(id) gives the named thread no preference yet. The kernel's
 Linux layer has no threads (step 34), so a program of the Linux view
 has one thread; mlxlibc's come with step 10.
 
+## Smart Threads, phase A: step 10, X0 (implemented; limitations remain)
+
+mlxlibc's brixOS futex wait and wake use native `memory_wait` and
+`memory_wake`. Relative wait timeouts become monotonic deadlines; native
+statuses become errno values. Private and process-local non-private
+waiters share the same key. `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`
+use native `memory_requeue`; compare, wake and move happen in one kernel
+entry, and the oldest waiters are woken before subsequent ones move.
+Shared futexes and other futex operations remain unsupported.
+`pthread_create` starts a native thread with its TCB as thread pointer,
+its ID word cleared and woken at exit, and an address-space reservation
+immediately below its usable stack (above the alternate signal stack).
+The reserved page cannot be lazily faulted in or covered by
+`MAP_FIXED_NOREPLACE`; an explicit `MAP_FIXED` may replace it. On brixOS
+the stack also allows room for mlxlibc's stack arenas in the entry and an
+export called from C, including when a 16 KiB stack was requested.
+`exit` ends the calling thread, `exit_group` the process;
+`gettid` and `sched_yield` use the native thread calls. The four-thread
+C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
+files without the kernel's Linux layer; it also runs the pthread section
+of `tools/mlxlibc_check.c` unchanged, a C++ pthread ABI fixture, and
+`pthread_exit` versus process-wide `_exit`. Thread names are kept in the
+TCB and the affinity query reports every running processor until K4a
+supplies thread control. A thread CPU-clock query reads process CPU time
+until then. Detach and thread exit atomically choose one stack cleanup
+owner. Concurrent C signal registrations are serialized,
+and a SIGSEGV handler receives the fault address from the brixOS upcall.
+The guard test overflows a pthread's stack and checks both the fault's
+address and the byte immediately below the guard, and the pthread test
+checks that another mapping cannot take the reserved guard. The
+`pthread_mutexattr_setprotocol` declaration and `PTHREAD_PRIO_INHERIT`
+constant come from the generated `compiler/libc/api/pthread.mlx` header;
+the protocol still selects a plain mutex, pending priority inheritance.
+K2d must preserve reserved regions when it later reuses addresses.
+
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
 
 docs/internals/threads/SMART-THREADS.md 4.2, step 8 ("As built so far"
