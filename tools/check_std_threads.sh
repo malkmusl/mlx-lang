@@ -34,6 +34,8 @@
 #   - thread_identity_foreign: current(), parkRecord() and the closure's
 #     hook on the main thread, a std thread and a thread on another's
 #     arena;
+#   - threadlocal_threads: tests/186 through spawnRaw, two threads
+#     counting in their own threadlocal at once, the main's untouched;
 #   - thread_churn (once): 200,000 threads one after the other on one
 #     pair, then 200,000 alternating arenas of 64 KiB and 4 GiB on two;
 #   - diagnostics_threads: two threads ask framesOn at once with
@@ -60,7 +62,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress sync_park thread_spawn_raw thread_identity_foreign thread_churn; do
+for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress sync_park thread_spawn_raw thread_identity_foreign threadlocal_threads thread_churn; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -135,6 +137,7 @@ while [[ $run_index -lt $runs ]]; do
     run spawn 13 "$work/thread_spawn_raw"
     run park 13 "$work/sync_park"
     run identity 13 "$work/thread_identity_foreign"
+    run threadlocal 13 "$work/threadlocal_threads"
 done
 # Once: 400,000 threads take a few seconds.
 run churn 13 "$work/thread_churn"
@@ -150,5 +153,6 @@ echo "ok   std.sync: 8 threads, 800,000 rounds of one Lock, one Once run once ($
 echo "ok   std.thread.spawnRaw: arenas of their own, the sizes asked, kept pairs, 2,000 threads one after the other ($runs runs)"
 echo "ok   std.sync's parking lot: 8 waiters, grants and cancels racing, exactly one of them wins each wait ($runs runs)"
 echo "ok   who a thread is: the main thread and a thread on another's arena foreign, a std thread's block through current() and the closure's hook ($runs runs)"
+echo "ok   two spawnRaw threads count in their own threadlocal at once, the main thread's as it left it ($runs runs)"
 echo "ok   200,000 threads one after the other on one pair, then 200,000 alternating 64 KiB and 4 GiB arenas on two more, each threadlocal fresh"
 echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"
