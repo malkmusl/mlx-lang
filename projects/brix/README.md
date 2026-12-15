@@ -2018,13 +2018,45 @@ the figures on the card that is a table (and tests/502 the bytes,
 tests/540 std.gpucard's reading of them); what the figures are on the
 machine's card only the machine shows.
 
+After that part the record says what the card did with the submits
+(GpuTimes: 80 bytes, then 64 for each context, the one whose submits
+took the most of the card first, 16 at most; std.gpucard's `lookAll` and
+`timesOf` read it): for the card and for each context the submits seen
+done, the time they waited before the card began them and the time the
+card ran them, each as a sum and as the longest one. A submit's wait
+runs from the kernel's clock as the call came in (before the kernel
+waits for room, copies and checks the stream) to the look that saw the
+fence before its own passed, which the card writes as it begins the
+stream's commands; its run from there to the look that saw its own fence
+passed. Both are the kernel's looks (the card's interrupt, the timer's
+tick, a call that needs room), so they are as fine as those: an
+interrupt's delay as a rule, a hundredth of a second at the worst. A
+context's end says its sums in the log ("gpu: context 0 (process 41)'s
+submits: 812 seen done, they waited 240 ms before the card began them
+(1900 us the longest) and the card ran them 5300 ms (9100 us the
+longest)"), the way down the boot's ("gpu: all programs' submits at this
+boot: ..."). The same part has the clocks the card runs at: once the
+stages are through, the kernel asks the card's controller for its engine
+clock and its memory clock (the two questions Linux's sensors ask; two
+messages to the SMC, once at a boot, each answer waited for a twentieth
+of a second at most) and says them beside the ROM's default clocks
+("gpu: the clocks the card runs at now, as its SMC says them: engine
+300.00 MHz, memory 300.00 MHz (the ROM's default clocks: 300.00 and
+300.00 MHz); the kernel sets no clock: the card runs at the clocks the
+firmware left at power-on"). The kernel still sets no clock: the line
+says how fast the card is, and with it whether it would be worth setting
+one.
+
 So at a boot without a digit, and with 7 held, vkinfo says "a device =
 made (its self-test passed) and given back" (the self-test, a doubler
 and a division, runs on the card) and, as the device's last line, what
 the card does ("the card's work = load 3 %, 52 MiB of the card's memory
 and 9 MiB of the system's held by 2 processes, 61 C": the load is the
 ring's time over the clock's while vkinfo listed the device, its own
-self-test in it; no temperature is said where the kernel has none); with
+self-test in it; no temperature is said where the kernel has none), and
+after it the submits ("the card's submits = 58 a second done, each
+waited 310 us and ran 6800 us on average (9100 us the longest run);
+clocks now: engine 300 MHz, memory 300 MHz"); with
 0 held, or where a step did not pass, "not yet: no engine of the card
 takes commands (the system does not start the card's engines for
 programs at this boot)". The
@@ -3452,6 +3484,12 @@ desktop's frames a second while the compositor composes on the card)
 above a table of the processes that hold a context, the busiest first:
 each one's share of the card's time as a bar, the memory it holds of both
 kinds, its submits a second, and "lost" where a context of its was lost.
+Under the submits' card stands what the card did with them ("running 41
+%, each waited 0.29 ms and ran 6.8 ms": the part of the time the card
+ran submits, and the mean wait and run of those done since the last
+look), after the processes a row for each context with its share, mean
+wait, mean run and submits a second (the display's context is marked),
+and the footer ends with the clocks the card runs at.
 The footer says what serves the card: the stage of our own driver
 (compute ring 0 for programs), that the ring hung and is left down until
 the next boot, or why no ring takes programs' work (the record's why).
