@@ -3101,35 +3101,28 @@ and nobody gets a new or wider translation of that page. No timeout.
      bodies gives some runs other room (IF 9.6). The main thread keeps
      `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw` before
      L11 (IF 9.4), and L11 takes the field as it is.
-  6. **`std.crash` and an arena's own size.** It takes the faulting
-     thread's arena from r14 and r15 when r15 - r14 has item 5's shape
-     (`faultArena` and `handlerArena` took exactly 1 GiB + 8,
-     `turns.end(0)`), and the arena's end from r15 where it called
-     `turns.left` and `turns.end` (`std.turns` gets
-     `leftUntil(base, end)`; `left` and `end` stay the main arena's). An
-     arena is full when less than 1 MiB or an eighth of it is left,
-     whichever is less: with 1 MiB alone every failed check on a 64 KiB
-     arena would read as a full arena. That is read from the fault's r14
-     and r15 before the handler places a value. **Off the main arena the
-     handler's own values never go into the faulting arena**: one of
-     less than 1 MiB cannot hold the handler's `ARENA_ROOM`, and a full
-     one has none left. Before its first value the handler moves that
-     arena's fill into the first room that lies wholly below the arena's
-     end: the room `install` keeps in the main arena (on brixOS, where
-     every later mapping lies above the main arena, every thread's arena
-     included), else its scratch's `ARENA_ROOM` (on Linux, where the
-     kernel places the scratch below). Today it moves the fill only for
-     a full arena and only into its scratch, so on brixOS a thread's
-     handler would have had only what its arena had left. When neither
-     room lies below (Linux reused a hole above the thread's arena), the
-     report is `failedWhileNaming`'s line, with the crash's status. This
-     takes no `@arenaSwitch`: std.crash is in the compiler's closure,
-     which takes no new builtin for two compiler generations (6.2,
-     risk 6). The report names the arena's size and, off the main arena,
-     `std.thread.Turns`: "the values' arena is full: 64 MiB of values
-     never given back, a loop that does not release its turns with
-     std.thread.Turns". On the main arena the handler does what it does
-     today, and its line is today's, byte for byte.
+  6. **`std.crash` and an arena's own size.** It recognizes a thread
+     arena from r14 and r15 when their span has item 5's `2^k + 8` shape,
+     and uses r15 as that arena's end (`std.turns.leftUntil(base, end)`;
+     `left` and `end` stay the main arena's). A full arena has less than
+     less than the smaller of 1 MiB and one eighth of the arena's values
+     space left, so a mostly empty 64 KiB arena is not mistaken for full.
+     The 64 MiB fixture checks the reported size and worker frame; its
+     64 KiB mode checks the non-exhaustion diagnostic. The planned
+     `std.thread.Turns` API
+     and report label are still open: `std/src/thread.mlx` does not yet
+     expose it. The main arena's full-size line remains byte for byte
+     unchanged. Before mapping scratch, the handler checks whether the
+     crash context's pages are live, so a scratch mapping cannot make
+     freed context memory appear valid. When a full arena needs room,
+     the handler moves its fill into a 1 MiB room only if that room lies
+     below the arena's actual end: the main arena uses the room reserved
+     by `install`; a thread arena uses scratch when it fits, then the
+     reserved main-arena room when that fits. If neither room fits, the
+     report can fail while naming and falls back to `failedWhileNaming`
+     with the crash's status. Crash-log timestamps are read into mapped
+     scratch, avoiding another arena allocation after a full-arena
+     report. This adds no builtin to std.crash's compiler closure.
 - **Files.** `std/bootstrap/os/wait.brixos.mlx` (new),
   `pages.brixos.mlx`; `std/src/thread.mlx`, `sync.mlx` and their
   directories (new), `std/src/std.mlx`; `std/src/crash.mlx`,
@@ -3163,12 +3156,12 @@ and nobody gets a new or wider translation of that page. No timeout.
   and a second is `OutOfMemory`, the process's mappings after it what
   they were before it), **`crash_full_arena_size`** (a thread on a
   64 MiB arena fills it to its last byte: one report that says
-  "64 MiB of values" and `std.thread.Turns`, exit 132, on brixOS too,
+  "64 MiB of values" and names its worker, exit 132, on brixOS too,
   where the handler's values go into the main arena's room; a thread
   on a 64 KiB arena that fails a bounds check with most of it free is
   reported as a failed check), `crash_full_arena_thread` (its report
-  now names `std.thread.Turns`: its arena is not the main one; on
-  brixOS too), `tools/check_crash_report.sh` and `check_brix_crash.sh`
+  names the worker: its arena is not the main one; on brixOS too),
+  `tools/check_crash_report.sh` and `check_brix_crash.sh`
   with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,
   **`files_threads`** (8 threads each create, write, read back and

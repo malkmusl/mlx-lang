@@ -6,9 +6,11 @@
 #   - crash_two_threads: two threads fail a runtime check at the same
 #     moment; one whole report (one crashed line, one thread's frames),
 #     one line kept in crashes.log, the exit status of the crash (132);
-#   - crash_full_arena_thread: a thread fills an arena of its own and
-#     then fails: one whole report that names the arena as full and the
-#     thread's frames, one line in crashes.log, 132;
+#   - crash_full_arena_thread and crash_full_arena_size: a thread fills
+#     an arena of its own and then fails: one whole report that names the
+#     arena as full (including the std.thread arena's actual size), while
+#     a 64 KiB arena with room left reports a bounds check, not exhaustion;
+#     each has the thread's frames and one line in crashes.log, 132;
 #   - heap_large_threads: 16 threads take and give back large blocks of
 #     std.heap, 10^5 rounds: with the heap told of the threads (it keeps
 #     freed mappings), under MLX_LEAK_CHECK=1 (every block noted, the
@@ -49,7 +51,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads sync_lock_stress thread_spawn_raw; do
+for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads sync_lock_stress thread_spawn_raw; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -78,12 +80,22 @@ while [[ $run_index -lt $runs ]]; do
     second=$(count ':secondFails+0x' "$work/crash.out")
     [[ $((first + second)) -eq 1 ]] || fail "run $run_index: the report does not name one thread's function" "$work/crash.out"
     [[ $(count '^  from tests/threads/crash_two_threads.mlx:[0-9]*:worker+0x' "$work/crash.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the frames" "$work/crash.out"
-    [[ $(count . "$work/state/mlx/crashes.log") -eq $((2 * run_index - 1)) ]] || fail "run $run_index: crashes.log does not have a line a run" "$work/state/mlx/crashes.log"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index - 3)) ]] || fail "run $run_index: crashes.log does not have a line a run" "$work/state/mlx/crashes.log"
 
     run full 132 "$work/crash_full_arena_thread"
     [[ $(count ": crashed: illegal instruction (the values' arena is full" "$work/full.out") -eq 1 ]] || fail "run $run_index: the full arena's report does not say so" "$work/full.out"
     [[ $(count '^  from tests/threads/crash_full_arena_thread.mlx:[0-9]*:worker+0x' "$work/full.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the full arena's frames" "$work/full.out"
-    [[ $(count . "$work/state/mlx/crashes.log") -eq $((2 * run_index)) ]] || fail "run $run_index: crashes.log does not have a line for the full arena" "$work/state/mlx/crashes.log"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index - 2)) ]] || fail "run $run_index: crashes.log does not have a line for the full arena" "$work/state/mlx/crashes.log"
+
+    run full-size 132 "$work/crash_full_arena_size"
+    [[ $(count ": crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the report does not name the thread arena's size" "$work/full-size.out"
+    [[ $(count '^  from tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the sized arena's frames" "$work/full-size.out"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index - 1)) ]] || fail "run $run_index: crashes.log does not have a line for the sized arena" "$work/state/mlx/crashes.log"
+
+    run small-arena 132 "$work/crash_full_arena_size" small
+    [[ $(count ": crashed: illegal instruction (a failed runtime check" "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: a small arena with room left is reported as full" "$work/small-arena.out"
+    [[ $(count '^  at tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: the small arena's worker is not the faulting frame" "$work/small-arena.out"
+    [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index)) ]] || fail "run $run_index: crashes.log does not have a line for the small arena check" "$work/state/mlx/crashes.log"
 
     run heap 13 "$work/heap_large_threads"
     [[ $(count '^heap_large_threads: 16 threads, 100000 rounds, kept [1-9][0-9]* mappings' "$work/heap.out") -eq 1 ]] || fail "run $run_index: the threads' heap says otherwise" "$work/heap.out"
@@ -110,6 +122,7 @@ while [[ $run_index -lt $runs ]]; do
 done
 echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
 echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
+echo "ok   std.thread arena size in a full-arena crash report ($runs runs)"
 echo "ok   16 threads on the heap's large blocks: kept, counted exactly under the leak check, and alone as before ($runs runs)"
 echo "ok   the keep: a sparse 48 MiB block taken again as resident as a fresh one, a 2 MiB block kept and zeroed ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"

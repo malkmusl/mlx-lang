@@ -82,9 +82,10 @@ Commands:
   declaration" after them).
   Without mlx0 the step says skip and the check passes, so a run
   without mlx0 says nothing of it.
-- tools/check_crash_report.sh fails before its own questions about
-  mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
-  install the crash report (std.crash install() first in main).
+- tools/check_crash_report.sh passes the host crash fixtures, then stops
+  before its later mlx-cc checks: projects/brix/tools/display, gpucheck
+  and vkinfo do not install the crash report (std.crash install() first
+  in main).
 
 ## Smart Threads, phase A: steps 1 and 2 (branch threads/m0)
 
@@ -868,11 +869,11 @@ sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
 answered 1 (a recursive lock's owner must be the thread's); with the id
 kept in a threadlocal after the first ask, 114 (recorded).
 
-Open in step 8: std.crash's arena of its own size, the export guard and
-then std.mlx's imports, `Turns`, the
+Open in step 8: the export guard and then std.mlx's imports,
+`std.thread.Turns`, the
 parking lot, the closure's hook, and the tests the plan lists that are
 not written yet (thread_identity_foreign, files_threads,
-crash_full_arena_size, thread_churn at 200,000); (I).
+thread_churn at 200,000); (I).
 
 ## brixOS kernel
 

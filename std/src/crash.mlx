@@ -211,6 +211,7 @@ var reportFrameCount: usize = 0
 var reportFirstFrame: usize = 0
 var reportNext: usize = 0
 var reportStatus: usize = 0
+var reportName: [64]u8 = undefined
 var reportArena: usize = 0
 var reportRoom: usize = 0
 // The scratch memory and /proc/self/maps read into it: the run that
@@ -338,6 +339,9 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     const rip = registers[RIP_OFFSET / 8]
     const rsp = registers[RSP_OFFSET / 8]
     const rbp = registers[RBP_OFFSET / 8]
+    const context_text = contextPointer
+    const context_length = if contextLength > CONTEXT_SHOWN { CONTEXT_SHOWN } else { contextLength }
+    const has_context = context_text != 0 && context_length > 0 && pageMapped(context_text) && pageMapped(context_text + context_length - 1)
     var fault: usize = 0
     if info != 0 { fault = wordsAt(info)[SI_ADDR_OFFSET / 8] }
     // A plugin export may have released the arena used by install().
@@ -354,13 +358,19 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     // Before any value of the handler's own: a full arena is the crash
     // (the faulting thread's).
     const arena = faultArena(registers)
+    const arena_end = if arena != 0 && arena != arenaBase { registers[R15_OFFSET / 8] } else { turns.end(arena) }
     var arena_full = false
-    const room = if arenaRoom != 0 && arena == arenaBase { arenaRoom } else { mapped + SCRATCH_SIZE }
-    if arena != 0 && turns.left(arena) < ARENA_ROOM {
+    const scratch_room = mapped + SCRATCH_SIZE
+    const room = if arena == arenaBase { arenaRoom } else if scratch_room + ARENA_ROOM <= arena_end { scratch_room } else if arenaRoom != 0 && arenaRoom + ARENA_ROOM <= arena_end { arenaRoom } else { scratch_room }
+    const arena_size = if arena != 0 && arena_end > arena + 8 { arena_end - arena - 8 } else { 0 }
+    const full_limit = if arena_size / 8 < ARENA_ROOM { arena_size / 8 } else { ARENA_ROOM }
+    if arena != 0 && turns.leftUntil(arena, arena_end) < full_limit {
         arena_full = true
-        if room + ARENA_ROOM <= turns.end(arena) { turns.moveFill(arena, room) }
+        if room + ARENA_ROOM <= arena_end {
+            turns.moveFill(arena, room)
+        }
     }
-    const own = handlerArena(arena, room)
+    const own = handlerArena(arena, room, arena_end)
     reportArena = own
     reportRoom = if own == arena { room } else { 0 }
     var scratch: [*]u8 = undefined
@@ -377,14 +387,13 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     reportRecord = @intFromPtr(record)
 
     // The program's name (the dock uses this too).
-    var name: [64]u8 = undefined
-    const name_into: [*]u8 = &name
+    const name_into: [*]u8 = &reportName
     const name_length = diagnostics.processName(name_into, 64)
     if name_length == 0 {
         put(message, &message_length, "mlx")
         put(record, &record_length, "mlx")
     } else {
-        const name_bytes: [*]const u8 = &name
+        const name_bytes: [*]const u8 = &reportName
         putBytes(message, &message_length, name_bytes, name_length)
         putBytes(record, &record_length, name_bytes, name_length)
     }
@@ -406,7 +415,9 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     if failed_text != 0 {
         unsafe { putBytes(message, &message_length, @ptrFromInt([*]const u8, failed_text), failed_length) }
     } else if signal == 4 && arena_full {
-        put(message, &message_length, "illegal instruction (the values' arena is full: 1 GiB of values never given back, a loop that does not release its turns with std.turns)")
+        put(message, &message_length, "illegal instruction (the values' arena is full: ")
+        putArenaSize(message, &message_length, arena_end - arena - 8)
+        put(message, &message_length, " of values never given back, a loop that does not release its turns with std.turns)")
     } else if signal == 4 {
         put(message, &message_length, "illegal instruction (a failed runtime check: an index out of range, an unsigned subtraction below zero, an overflow)")
     } else if signal == 11 && info != 0 && wordsAt(info)[1] & 4294967295 == SI_KERNEL && registers[TRAP_OFFSET / 8] != TRAP_PAGE_FAULT {
@@ -456,9 +467,6 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     // record, on a line of its own on stderr. The text is read only when
     // its pages are still there (a program may have pointed at memory it
     // gave back since).
-    const context_text = contextPointer
-    const context_length = if contextLength > CONTEXT_SHOWN { CONTEXT_SHOWN } else { contextLength }
-    const has_context = context_text != 0 && context_length > 0 && pageMapped(context_text) && pageMapped(context_text + context_length - 1)
     if has_context {
         put(record, &record_length, ", while ")
         putBytes(record, &record_length, bytesAt(context_text), context_length)
@@ -562,16 +570,48 @@ fn storeAt(address: usize) -> void {
     unsafe { @ptrFromInt(*usize, address).* = 1 }
 }
 
+fn putArenaSize(out: [*]u8, length: *usize, bytes: usize) -> void {
+    if bytes % 1073741824 == 0 {
+        putNumber(out, length, bytes / 1073741824)
+        put(out, length, " GiB")
+    } else if bytes % 1048576 == 0 {
+        putNumber(out, length, bytes / 1048576)
+        put(out, length, " MiB")
+    } else if bytes % 1024 == 0 {
+        putNumber(out, length, bytes / 1024)
+        put(out, length, " KiB")
+    } else {
+        putNumber(out, length, bytes)
+        put(out, length, " bytes")
+    }
+}
+
 // The arena the faulting thread's values were going to: the one its r14
 // and r15 held (the start, a page whose first word is the fill, past it;
 // the end, an arena's length further), else the one found at install (a
 // C thread's registers, a plugin's arena of its own call).
 fn faultArena(registers: [*]const usize) -> usize {
     const start = registers[R14_OFFSET / 8]
-    if start == arenaBase || start < 4096 || start & 4095 != 0 { return arenaBase }
-    // (turns.end(0): an arena's length.)
-    if registers[R15_OFFSET / 8] -% start != turns.end(0) || !pageMapped(start) { return arenaBase }
-    if turns.fillWord(start).* < start + 8 { return arenaBase }
+    if start == arenaBase || start < 4096 || start & 4095 != 0 {
+        return arenaBase
+    }
+    const end = registers[R15_OFFSET / 8]
+    if end <= start {
+        return arenaBase
+    }
+    const span = end - start
+    if span < 65544 || span > 70368744177672 {
+        return arenaBase
+    }
+    const values = span - 8
+    if values & (values - 1) != 0 {
+        return arenaBase
+    }
+    if !pageMapped(start) {
+        return arenaBase
+    }
+    const fill = turns.fillWord(start).*
+    if fill < start + 8 { return arenaBase }
     return start
 }
 
@@ -580,10 +620,10 @@ fn faultArena(registers: [*]const usize) -> usize {
 // keeps them: a value placed now lies in it, or in the room its fill was
 // moved to), or the one found at install (a linked program's export
 // reloads it).
-fn handlerArena(arena: usize, room: usize) -> usize {
+fn handlerArena(arena: usize, room: usize, end: usize) -> usize {
     if arena == 0 || arena == arenaBase { return arenaBase }
     const here = placedNow()
-    if here -% arena < turns.end(0) || here -% room < ARENA_ROOM { return arena }
+    if here -% arena < end - arena || here -% room < ARENA_ROOM { return arena }
     return arenaBase
 }
 
