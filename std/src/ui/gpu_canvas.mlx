@@ -7,6 +7,13 @@
 // Commands and glyph quads go to one upload buffer, images (the icons,
 // uploaded once and remembered by address) and the fonts' glyph atlases
 // (uploaded again when std.truetype adds glyphs) to another, the heap.
+//
+// The commands and quads of a frame are recorded in the processor's memory
+// and copied to the upload buffer when the frame is painted; the frame
+// painted before is kept beside them. std.ui.gpu_canvas_change holds the
+// two against each other and says what of the picture a frame changed, and
+// paintPart draws that part alone: a frame that changed a clock's digits
+// costs the device those, and a frame that changed nothing costs nothing.
 const std = @import("std")
 const vk = @import("std.vulkan")
 const loader = @import("std.vulkan.loader")
@@ -14,6 +21,7 @@ const png = @import("std.png")
 const tt = @import("std.truetype")
 const gpu = @import("std.gpu")
 const shaders = @import("std.gpu.shaders")
+const change_module = @import("std.ui.gpu_canvas_change")
 
 const Allocator = std.allocator.Allocator
 
@@ -30,6 +38,8 @@ const MAX_TILES: usize = 65536
 const MAX_TILE_COLUMNS: usize = 512
 const DATA_WORDS: usize = MAX_COMMANDS * COMMAND_WORDS + QUAD_WORDS + TILE_WORDS
 const TILES_BASE: usize = MAX_COMMANDS * COMMAND_WORDS + QUAD_WORDS
+// The words a frame is recorded in: the commands, then the quads.
+const RECORD_WORDS: usize = MAX_COMMANDS * COMMAND_WORDS + QUAD_WORDS
 // The heap: atlases first (ATLASES of at most ATLAS_BYTES), then images.
 pub const ATLASES: usize = 4
 pub const ATLAS_BYTES: usize = 1048576
@@ -87,6 +97,29 @@ pub const Device = struct {
     // R8G8B8A8 targets (Android's) keep red and blue the other way round in
     // a word than the desktop's ARGB buffers.
     swapRedBlue: bool
+    // The frame being recorded (`words`: its commands, then its quads, as
+    // the upload buffer takes them when it is painted) and the frame
+    // painted before it (`last`: `lastCommands` commands and `lastQuads`
+    // words of quads for a picture of lastWidth x lastHeight), both in the
+    // processor's memory: what a frame changed is found by holding them
+    // against each other (std.ui.gpu_canvas_change), for which the upload
+    // buffer, slow to read on some devices, is not read. `hasLast`: there
+    // is such a frame (not before the first, not after one the device did
+    // not take).
+    words: [*]u32
+    last: [*]u32
+    lastCommands: usize
+    lastQuads: usize
+    lastWidth: u32
+    lastHeight: u32
+    lastSwap: bool
+    hasLast: bool
+    // Counted up when the images are forgotten: a frame painted from
+    // images uploaded anew may show other pixels where the one before
+    // showed an image, whatever its commands say (`lastEpoch`: the count
+    // the frame painted before was painted at).
+    imageEpoch: u32
+    lastEpoch: u32
 }
 
 fn contextOf(device: *Device) -> *gpu.Context {
@@ -100,6 +133,10 @@ fn kernelOf(device: *Device) -> *gpu.Kernel {
 pub fn dataOf(device: *Device) -> [*]u32 {
     unsafe { return @ptrFromInt([*]u32, device.*.data.address) }
 }
+
+// Where the frame being recorded is written (the commands, then the
+// quads, at the places they have in the upload buffer).
+pub fn recordedOf(device: *Device) -> [*]u32 { return device.*.words }
 
 pub fn imageAt(device: *Device, index: usize) -> *Image {
     unsafe { return @ptrFromInt(*Image, @intFromPtr(device) + @offsetOf(Device, "images") + index * @sizeOf(Image)) }
@@ -132,6 +169,14 @@ fn allocateDevice(allocator: Allocator) -> ?*Device {
     device.*.heap.buffer = 0
     device.*.heap.memory = 0
     device.*.heap.address = 0
+    device.*.lastCommands = 0
+    device.*.lastQuads = 0
+    device.*.lastWidth = 0
+    device.*.lastHeight = 0
+    device.*.lastSwap = false
+    device.*.hasLast = false
+    device.*.imageEpoch = 0
+    device.*.lastEpoch = 0
     const boxes = allocator.alloc(MAX_COMMANDS * 16, 16)
     const quad_first = allocator.alloc(MAX_COMMANDS * 4, 16)
     const quad_count = allocator.alloc(MAX_COMMANDS * 4, 16)
@@ -139,7 +184,22 @@ fn allocateDevice(allocator: Allocator) -> ?*Device {
     const tile_counts = allocator.alloc(MAX_TILES * 4, 16)
     const column_first = allocator.alloc(MAX_TILE_COLUMNS * 4, 16)
     const column_last = allocator.alloc(MAX_TILE_COLUMNS * 4, 16)
-    if boxes == null || quad_first == null || quad_count == null || quad_spans == null || tile_counts == null || column_first == null || column_last == null { return null }
+    const words = allocator.alloc(RECORD_WORDS * 4, 16)
+    const last = allocator.alloc(RECORD_WORDS * 4, 16)
+    if boxes == null || quad_first == null || quad_count == null || quad_spans == null || tile_counts == null || column_first == null || column_last == null || words == null || last == null {
+        // (What there was memory for goes back.)
+        if boxes != null { allocator.free(boxes.?, MAX_COMMANDS * 16, 16) }
+        if quad_first != null { allocator.free(quad_first.?, MAX_COMMANDS * 4, 16) }
+        if quad_count != null { allocator.free(quad_count.?, MAX_COMMANDS * 4, 16) }
+        if quad_spans != null { allocator.free(quad_spans.?, QUADS * 8, 16) }
+        if tile_counts != null { allocator.free(tile_counts.?, MAX_TILES * 4, 16) }
+        if column_first != null { allocator.free(column_first.?, MAX_TILE_COLUMNS * 4, 16) }
+        if column_last != null { allocator.free(column_last.?, MAX_TILE_COLUMNS * 4, 16) }
+        if words != null { allocator.free(words.?, RECORD_WORDS * 4, 16) }
+        if last != null { allocator.free(last.?, RECORD_WORDS * 4, 16) }
+        allocator.free(memory.?, @sizeOf(Device), 16)
+        return null
+    }
     unsafe {
         device.*.boxes = @ptrCast([*]i32, boxes.?)
         device.*.quadFirst = @ptrCast([*]u32, quad_first.?)
@@ -148,12 +208,29 @@ fn allocateDevice(allocator: Allocator) -> ?*Device {
         device.*.tileCounts = @ptrCast([*]u32, tile_counts.?)
         device.*.columnFirst = @ptrCast([*]u32, column_first.?)
         device.*.columnLast = @ptrCast([*]u32, column_last.?)
+        device.*.words = @ptrCast([*]u32, words.?)
+        device.*.last = @ptrCast([*]u32, last.?)
     }
     return device
 }
 
+// The device record and what allocateDevice made with it. (A program
+// that leaves its device over a late frame and takes it again later does
+// this each time: the lists are given back, not left behind.)
 fn freeDevice(device: *Device) -> void {
-    unsafe { device.*.allocator.free(@ptrCast([*]u8, device), @sizeOf(Device), 16) }
+    const allocator = device.*.allocator
+    unsafe {
+        allocator.free(@ptrCast([*]u8, device.*.boxes), MAX_COMMANDS * 16, 16)
+        allocator.free(@ptrCast([*]u8, device.*.quadFirst), MAX_COMMANDS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.quadCount), MAX_COMMANDS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.quadSpans), QUADS * 8, 16)
+        allocator.free(@ptrCast([*]u8, device.*.tileCounts), MAX_TILES * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.columnFirst), MAX_TILE_COLUMNS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.columnLast), MAX_TILE_COLUMNS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.words), RECORD_WORDS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device.*.last), RECORD_WORDS * 4, 16)
+        allocator.free(@ptrCast([*]u8, device), @sizeOf(Device), 16)
+    }
 }
 
 // Whether finishOpen stopped at the buffers (the device has no memory
@@ -187,7 +264,10 @@ pub fn open(arguments: [][*]const u8, allocator: Allocator) -> ?*Device {
     if created == null { return failed("no memory for the tiles") }
     const device = created.?
     var own = false
-    if !openDevice(contextOf(device), arguments, allocator, &own) { return failed(noDevice()) }
+    if !openDevice(contextOf(device), arguments, allocator, &own) {
+        freeDevice(device)
+        return failed(noDevice())
+    }
     device.*.own = own
     if !finishOpen(device) {
         // (The device goes again: what it holds of a card is others'.)
@@ -473,6 +553,7 @@ pub fn begin(device: *Device, width: u32, height: u32) -> void {
 pub fn forgetImages(device: *Device) -> void {
     device.*.imageCount = 0
     device.*.heapUsed = ATLASES * ATLAS_BYTES
+    device.*.imageEpoch +%= 1
 }
 
 // A new command's words (zeroed), or null when the list is full.
@@ -481,7 +562,7 @@ pub fn command(device: *Device, kind: u32, x: i32, y: i32, width: i32, height: i
         device.*.overflow = true
         return null
     }
-    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, device.*.data.address + device.*.commandCount * COMMAND_WORDS * 4) }
+    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, @intFromPtr(device.*.words) + device.*.commandCount * COMMAND_WORDS * 4) }
     var index: usize = 0
     while index < COMMAND_WORDS {
         words[index] = 0
@@ -656,20 +737,101 @@ fn tile(device: *Device) -> u32 {
 // or the frame did not fit (the caller draws it on the CPU instead).
 pub fn paint(device: *Device, target: vk.Buffer, offset: u32, stride: u32) -> bool {
     if !record(device, target, offset, stride) { return false }
-    return gpu.submit(contextOf(device))
+    return submitted(device)
+}
+
+// paint for the part of the picture `part` names alone (what
+// std.ui.gpu_canvas_change found changed, with what the target is behind
+// by): the rest of the target is left as it is. A part that is nothing
+// asks nothing of the GPU.
+pub fn paintPart(device: *Device, target: vk.Buffer, offset: u32, stride: u32, part: *const change_module.Change) -> bool {
+    if change_module.isNone(part) {
+        if device.*.overflow { return false }
+        kept(device)
+        return true
+    }
+    if !recordPart(device, target, offset, stride, part) { return false }
+    return submitted(device)
+}
+
+// The frame recorded goes to the GPU, which is waited for. A frame it did
+// not take leaves no frame to hold the next one against.
+fn submitted(device: *Device) -> bool {
+    if gpu.submit(contextOf(device)) { return true }
+    device.*.hasLast = false
+    return false
 }
 
 // paint without the submit: more dispatches can follow in the same frame
 // (a panel's scene), then gpu.submit.
 pub fn record(device: *Device, target: vk.Buffer, offset: u32, stride: u32) -> bool {
+    const all = change_module.whole()
+    return recordPart(device, target, offset, stride, &all)
+}
+
+// The frame recorded is the frame painted last from now on: the next
+// frame's change is its change against this one.
+fn kept(device: *Device) -> void {
+    const recorded = device.*.words
+    device.*.words = device.*.last
+    device.*.last = recorded
+    device.*.lastCommands = device.*.commandCount
+    device.*.lastQuads = device.*.quadsUsed
+    device.*.lastWidth = device.*.width
+    device.*.lastHeight = device.*.height
+    device.*.lastSwap = device.*.swapRedBlue
+    device.*.lastEpoch = device.*.imageEpoch
+    device.*.hasLast = true
+    // (Nothing is recorded in the other list yet: a second paint without a
+    // begin draws nothing.)
+    device.*.commandCount = 0
+    device.*.quadsUsed = 0
+}
+
+// record for a part of the picture (see paintPart): one dispatch for each
+// of its rectangles, or one for the whole picture.
+pub fn recordPart(device: *Device, target: vk.Buffer, offset: u32, stride: u32, part: *const change_module.Change) -> bool {
+    device.*.hasLast = false
     if device.*.overflow { return false }
     const context_record = contextOf(device)
     if !gpu.begin(context_record) { return false }
+    // The frame's commands and quads, where the shader reads them.
+    unsafe {
+        std.mem.copy(@ptrFromInt([*]u8, device.*.data.address), @ptrCast([*]const u8, device.*.words), device.*.commandCount * COMMAND_WORDS * 4)
+        std.mem.copy(@ptrFromInt([*]u8, device.*.data.address + MAX_COMMANDS * COMMAND_WORDS * 4), @ptrFromInt([*]const u8, @intFromPtr(device.*.words) + MAX_COMMANDS * COMMAND_WORDS * 4), device.*.quadsUsed * 4)
+    }
     var buffers: [3]vk.Buffer = [3]vk.Buffer{ target, device.*.data.buffer, device.*.heap.buffer }
     const tile_columns = tile(device)
-    const push = shaders.Paint.{ .width = device.*.width, .height = device.*.height, .targetOffset = offset, .targetStride = stride, .commandOffset = 0, .commandCount = @intCast(u32, device.*.commandCount), .tileColumns = tile_columns, .tileOffset = @intCast(u32, TILES_BASE) }
-    unsafe {
-        if !gpu.dispatch(context_record, kernelOf(device), &buffers, &push, gpu.groups(device.*.width, shaders.GROUP_SIZE), gpu.groups(device.*.height, shaders.GROUP_SIZE)) { return false }
+    var push = shaders.Paint.{ .width = device.*.width, .height = device.*.height, .targetOffset = offset, .targetStride = stride, .commandOffset = 0, .commandCount = @intCast(u32, device.*.commandCount), .tileColumns = tile_columns, .tileOffset = @intCast(u32, TILES_BASE), .originX = 0, .originY = 0 }
+    if part.*.all {
+        unsafe {
+            if !gpu.dispatch(context_record, kernelOf(device), &buffers, &push, gpu.groups(device.*.width, shaders.GROUP_SIZE), gpu.groups(device.*.height, shaders.GROUP_SIZE)) { return false }
+        }
+    } else {
+        var index: usize = 0
+        while index < part.*.count {
+            const rect = change_module.rectOf(part, index)
+            // (Within the picture, whatever the caller gave.)
+            var left = rect[0]
+            var top = rect[1]
+            var right = rect[0] + rect[2]
+            var bottom = rect[1] + rect[3]
+            if left < 0 { left = 0 }
+            if top < 0 { top = 0 }
+            if right > @intCast(i32, device.*.width) { right = @intCast(i32, device.*.width) }
+            if bottom > @intCast(i32, device.*.height) { bottom = @intCast(i32, device.*.height) }
+            if right > left && bottom > top {
+                push.originX = @intCast(u32, left)
+                push.originY = @intCast(u32, top)
+                push.width = @intCast(u32, right)
+                push.height = @intCast(u32, bottom)
+                unsafe {
+                    if !gpu.dispatch(context_record, kernelOf(device), &buffers, &push, gpu.groups(@intCast(u32, right - left), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, bottom - top), shaders.GROUP_SIZE)) { return false }
+                }
+            }
+            index += 1
+        }
     }
+    kept(device)
     return true
 }

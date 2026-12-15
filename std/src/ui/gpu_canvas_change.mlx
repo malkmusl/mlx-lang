@@ -1,0 +1,386 @@
+// std.ui.gpu_canvas_change: what a frame recorded on a std.ui.gpu_canvas
+// changed of the picture, found from the commands alone, before the device
+// is asked for anything.
+//
+// A program's draw records its whole picture every frame. Most frames
+// change little of it (a clock's digits, the row under the pointer) or
+// nothing at all, and a frame painted whole costs the device the whole
+// window, a copy of it out of the device's memory, and the compositor the
+// same again. So the frame recorded is held against the frame painted
+// before it (both in the processor's memory: gpu_canvas keeps them), and
+// what comes out is a few rectangles: the device paints those, the program
+// copies those, and the compositor is told those. No rectangle: the
+// picture is the one shown, and nothing is done at all.
+//
+// WHY THE RECTANGLES HOLD ALL THAT CHANGED
+// A pixel of the picture is made by the commands whose box holds it, in
+// their order, and by nothing else (std/src/gpu/shaders.mlx's Paint: a
+// command draws inside its box). The two frames' commands are paired in
+// order, a command with one that is the same word for word (and, for a
+// run of text, quad for quad). Every command left without a pair, of the
+// old frame or of the new one, gives its box to the change. A pixel in
+// none of those boxes is covered by paired commands only, the same ones in
+// the same order in both frames: it is the same pixel. Which commands are
+// paired does not matter for that, only that the pairs keep the order; a
+// poorer pairing names more of the picture, never less.
+//
+// What the commands do not say is held apart: a picture of another size,
+// images loaded again (their pixels may be others at the same place in
+// the heap), a frame that did not fit the device's lists, no frame before
+// to hold against. Then all of it changed.
+const std = @import("std")
+const shaders = @import("std.gpu.shaders")
+const gpu_canvas = @import("std.ui.gpu_canvas")
+
+// The most rectangles a change has: each is a dispatch for the device and
+// a damage request for the compositor. More are joined, those first whose
+// joining adds the fewest pixels.
+pub const RECTS: usize = 8
+
+pub const Change = struct {
+    // All of the picture.
+    all: bool
+    // Else `count` rectangles (x, y, width, height each), none empty, none
+    // overlapping another. None: nothing changed.
+    count: usize
+    rects: [32]i32
+}
+
+pub fn none() -> Change {
+    var change: Change = undefined
+    change.all = false
+    change.count = 0
+    return change
+}
+
+pub fn whole() -> Change {
+    var change: Change = undefined
+    change.all = true
+    change.count = 0
+    return change
+}
+
+pub fn isNone(change: *const Change) -> bool { return !change.*.all && change.*.count == 0 }
+
+fn rectsOf(change: *Change) -> [*]i32 {
+    unsafe { return @ptrFromInt([*]i32, @intFromPtr(change) + @offsetOf(Change, "rects")) }
+}
+
+fn rectsRead(change: *const Change) -> [*]const i32 {
+    unsafe { return @ptrFromInt([*]const i32, @intFromPtr(change) + @offsetOf(Change, "rects")) }
+}
+
+// Rectangle `index` of a change that is not all of the picture: x, y,
+// width, height.
+pub fn rectOf(change: *const Change, index: usize) -> [*]const i32 {
+    unsafe { return @ptrFromInt([*]const i32, @intFromPtr(change) + @offsetOf(Change, "rects") + index * 16) }
+}
+
+fn removeRect(change: *Change, index: usize) -> void {
+    const rects = rectsOf(change)
+    const last = change.*.count - 1
+    var word: usize = 0
+    while word < 4 {
+        rects[index * 4 + word] = rects[last * 4 + word]
+        word += 1
+    }
+    change.*.count = last
+}
+
+fn pixels(width: i32, height: i32) -> i64 { return @intCast(i64, width) * @intCast(i64, height) }
+
+// The rectangle (x, y, width, height) changed too. It is joined with
+// every rectangle it overlaps (their box, and with what that box overlaps
+// then), so that none overlaps another; and when there is no room for one
+// more, with the rectangle whose box with it holds the fewest pixels that
+// neither of them held.
+pub fn add(change: *Change, x: i32, y: i32, width: i32, height: i32) -> void {
+    if change.*.all || width <= 0 || height <= 0 { return }
+    var left = x
+    var top = y
+    var right = x + width
+    var bottom = y + height
+    const rects = rectsOf(change)
+    while true {
+        var joined = true
+        while joined {
+            joined = false
+            var index: usize = 0
+            while index < change.*.count {
+                const other_left = rects[index * 4]
+                const other_top = rects[index * 4 + 1]
+                const other_right = other_left + rects[index * 4 + 2]
+                const other_bottom = other_top + rects[index * 4 + 3]
+                if left < other_right && other_left < right && top < other_bottom && other_top < bottom {
+                    if other_left < left { left = other_left }
+                    if other_top < top { top = other_top }
+                    if other_right > right { right = other_right }
+                    if other_bottom > bottom { bottom = other_bottom }
+                    removeRect(change, index)
+                    joined = true
+                } else {
+                    index += 1
+                }
+            }
+        }
+        if change.*.count < RECTS { break }
+        // No room: the one that costs the least to join (the box of the
+        // two can overlap others, which the loop above then joins too).
+        var best: usize = 0
+        var best_cost: i64 = -1
+        var index: usize = 0
+        while index < change.*.count {
+            const other_left = rects[index * 4]
+            const other_top = rects[index * 4 + 1]
+            const other_right = other_left + rects[index * 4 + 2]
+            const other_bottom = other_top + rects[index * 4 + 3]
+            const box_left = if other_left < left { other_left } else { left }
+            const box_top = if other_top < top { other_top } else { top }
+            const box_right = if other_right > right { other_right } else { right }
+            const box_bottom = if other_bottom > bottom { other_bottom } else { bottom }
+            const cost = pixels(box_right - box_left, box_bottom - box_top) - pixels(right - left, bottom - top) - pixels(rects[index * 4 + 2], rects[index * 4 + 3])
+            if best_cost < 0 || cost < best_cost {
+                best_cost = cost
+                best = index
+            }
+            index += 1
+        }
+        const other_left = rects[best * 4]
+        const other_top = rects[best * 4 + 1]
+        const other_right = other_left + rects[best * 4 + 2]
+        const other_bottom = other_top + rects[best * 4 + 3]
+        if other_left < left { left = other_left }
+        if other_top < top { top = other_top }
+        if other_right > right { right = other_right }
+        if other_bottom > bottom { bottom = other_bottom }
+        removeRect(change, best)
+    }
+    const at = change.*.count * 4
+    rects[at] = left
+    rects[at + 1] = top
+    rects[at + 2] = right - left
+    rects[at + 3] = bottom - top
+    change.*.count += 1
+}
+
+// The part of (x, y, width, height) that lies in a width x height picture
+// changed too.
+pub fn addWithin(change: *Change, x: i32, y: i32, width: i32, height: i32, picture_width: i32, picture_height: i32) -> void {
+    var left = x
+    var top = y
+    var right = x + width
+    var bottom = y + height
+    if left < 0 { left = 0 }
+    if top < 0 { top = 0 }
+    if right > picture_width { right = picture_width }
+    if bottom > picture_height { bottom = picture_height }
+    add(change, left, top, right - left, bottom - top)
+}
+
+// What `other` holds changed too.
+pub fn join(change: *Change, other: *const Change) -> void {
+    if change.*.all { return }
+    if other.*.all {
+        change.*.all = true
+        change.*.count = 0
+        return
+    }
+    const rects = rectsRead(other)
+    var index: usize = 0
+    while index < other.*.count {
+        add(change, rects[index * 4], rects[index * 4 + 1], rects[index * 4 + 2], rects[index * 4 + 3])
+        index += 1
+    }
+}
+
+// `change` becomes what `other` is.
+pub fn set(change: *Change, other: *const Change) -> void {
+    change.*.all = other.*.all
+    change.*.count = other.*.count
+    const to = rectsOf(change)
+    const from = rectsRead(other)
+    var word: usize = 0
+    while word < other.*.count * 4 {
+        to[word] = from[word]
+        word += 1
+    }
+}
+
+// The one rectangle that holds all of a change in a width x height
+// picture, into `box` (x, y, width, height); an empty one for no change.
+pub fn boxOf(change: *const Change, width: i32, height: i32, box: *[4]i32) -> void {
+    box.* = [4]i32{ 0, 0, 0, 0 }
+    if change.*.all {
+        box.*[2] = width
+        box.*[3] = height
+        return
+    }
+    if change.*.count == 0 { return }
+    const rects = rectsRead(change)
+    var left = rects[0]
+    var top = rects[1]
+    var right = left + rects[2]
+    var bottom = top + rects[3]
+    var index: usize = 1
+    while index < change.*.count {
+        if rects[index * 4] < left { left = rects[index * 4] }
+        if rects[index * 4 + 1] < top { top = rects[index * 4 + 1] }
+        if rects[index * 4] + rects[index * 4 + 2] > right { right = rects[index * 4] + rects[index * 4 + 2] }
+        if rects[index * 4 + 1] + rects[index * 4 + 3] > bottom { bottom = rects[index * 4 + 1] + rects[index * 4 + 3] }
+        index += 1
+    }
+    box.*[0] = left
+    box.*[1] = top
+    box.*[2] = right - left
+    box.*[3] = bottom - top
+}
+
+// How many pixels of a width x height picture a change holds.
+pub fn pixelsOf(change: *const Change, width: usize, height: usize) -> usize {
+    if change.*.all { return width * height }
+    const rects = rectsRead(change)
+    var sum: usize = 0
+    var index: usize = 0
+    while index < change.*.count {
+        sum += @intCast(usize, rects[index * 4 + 2]) * @intCast(usize, rects[index * 4 + 3])
+        index += 1
+    }
+    return sum
+}
+
+// ---------------------------------------------------------------------------
+// Two frames' commands held against each other
+
+// How far ahead a command without its like is looked for in the other
+// frame (a command that came or went moves the ones after it by one; a
+// row of a list by the few commands a row is).
+const LOOK: usize = 24
+
+// Whether command `a` of the frame whose words are `a_words` is command
+// `b` of the frame at `b_words`: every word, but for a run of text not
+// where its quads lie among the words (that moves with the runs before
+// it) and instead the quads themselves.
+fn sameCommand(a_words: [*]const u32, a: usize, b_words: [*]const u32, b: usize) -> bool {
+    const one = a * gpu_canvas.COMMAND_WORDS
+    const two = b * gpu_canvas.COMMAND_WORDS
+    const kind = a_words[one]
+    if kind != b_words[two] { return false }
+    const glyphs = kind == shaders.PAINT_GLYPHS
+    var word: usize = 1
+    while word < gpu_canvas.COMMAND_WORDS {
+        if a_words[one + word] != b_words[two + word] && !(glyphs && word == 8) { return false }
+        word += 1
+    }
+    if !glyphs { return true }
+    const quads_one = @intCast(usize, a_words[one + 8])
+    const quads_two = @intCast(usize, b_words[two + 8])
+    const count = @intCast(usize, a_words[one + 9]) * 4
+    word = 0
+    while word < count {
+        if a_words[quads_one + word] != b_words[quads_two + word] { return false }
+        word += 1
+    }
+    return true
+}
+
+// Commands `from` up to `to` of the frame at `words` gave their boxes.
+fn addBoxes(change: *Change, words: [*]const u32, from: usize, to: usize, width: i32, height: i32) -> void {
+    var index = from
+    while index < to && !change.*.all {
+        const at = index * gpu_canvas.COMMAND_WORDS
+        addWithin(change, @bitCast(i32, words[at + 1]), @bitCast(i32, words[at + 2]), @bitCast(i32, words[at + 3]), @bitCast(i32, words[at + 4]), width, height)
+        // (One box of the whole picture: no more to find.)
+        if change.*.count == 1 && change.*.rects[0] == 0 && change.*.rects[1] == 0 && change.*.rects[2] == width && change.*.rects[3] == height {
+            change.*.all = true
+            change.*.count = 0
+        }
+        index += 1
+    }
+}
+
+// What the frame recorded on `device` since its `begin` changes of the
+// picture the frame painted before it left, into `change`. All of it when
+// there is no such frame to hold against (the first one, another size,
+// images loaded again, a frame that did not fit).
+pub fn of(device: *const gpu_canvas.Device, change: *Change) -> void {
+    change.* = none()
+    if !device.*.hasLast || device.*.overflow || device.*.lastWidth != device.*.width || device.*.lastHeight != device.*.height || device.*.lastSwap != device.*.swapRedBlue || device.*.lastEpoch != device.*.imageEpoch {
+        change.*.all = true
+        return
+    }
+    const old: [*]const u32 = device.*.last
+    const new: [*]const u32 = device.*.words
+    const old_count = device.*.lastCommands
+    const new_count = device.*.commandCount
+    const width = @intCast(i32, device.*.width)
+    const height = @intCast(i32, device.*.height)
+    var i: usize = 0
+    var j: usize = 0
+    while i < old_count && j < new_count && !change.*.all {
+        if sameCommand(old, i, new, j) {
+            i += 1
+            j += 1
+            continue
+        }
+        // The nearest command ahead, in either frame, that pairs with the
+        // one here in the other: what lies before it came or went.
+        var ahead: usize = 1
+        var found: u8 = 0
+        while ahead <= LOOK && found == 0 {
+            if i + ahead < old_count && sameCommand(old, i + ahead, new, j) {
+                found = 1
+            } else if j + ahead < new_count && sameCommand(old, i, new, j + ahead) {
+                found = 2
+            } else {
+                ahead += 1
+            }
+        }
+        if found == 1 {
+            addBoxes(change, old, i, i + ahead, width, height)
+            i += ahead
+        } else if found == 2 {
+            addBoxes(change, new, j, j + ahead, width, height)
+            j += ahead
+        } else {
+            addBoxes(change, old, i, i + 1, width, height)
+            addBoxes(change, new, j, j + 1, width, height)
+            i += 1
+            j += 1
+        }
+    }
+    addBoxes(change, old, i, old_count, width, height)
+    addBoxes(change, new, j, new_count, width, height)
+}
+
+// ---------------------------------------------------------------------------
+// Two buffers the frames go into in turn
+
+// A program gives the compositor its frames in two buffers, and the
+// compositor may hold the one it shows until the next is given: the frames
+// then go into the two in turn. A buffer holds the picture of the frame
+// painted into it last, so it is behind the picture shown by what every
+// frame given since changed. `behind` is that for each of the two (the
+// first of two changes; all of the picture for a buffer that holds no
+// frame yet).
+
+// The two buffers are new: neither holds a frame.
+pub fn forget(behind: [*]Change) -> void {
+    behind[0] = whole()
+    behind[1] = whole()
+}
+
+// What has to be painted into buffer `slot` for it to hold the frame
+// recorded, into `part`: what the frame changed and what the buffer is
+// behind by.
+pub fn toPaint(behind: [*]const Change, slot: usize, change: *const Change, part: *Change) -> void {
+    set(part, &behind[slot])
+    join(part, change)
+}
+
+// The frame was painted into buffer `slot` and given to the compositor:
+// that buffer holds the picture, and the other one is behind by what this
+// frame changed too.
+pub fn painted(behind: [*]Change, slot: usize, change: *const Change) -> void {
+    behind[slot] = none()
+    join(&behind[1 - slot], change)
+}
