@@ -501,8 +501,8 @@ that takes one. Full flags and record layouts: IF 8, RT 1.2.
 | 93 | `thread_yield` | `id` or 0 | 0 | K2 |
 | 94 | `thread_info` | thread handle, `into*` (32 bytes) | the state | K2 |
 | 95 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | K3 |
-| 96 | `thread_set` | handle or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
-| 97 | `thread_get` | handle or 0, `what`, `into*`, `capacity` | bytes | K4a (as 94; the record and the times) |
+| 96 | `thread_set` | handle, id (with `what \| 0x100`) or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
+| 97 | `thread_get` | handle, id (with `what \| 0x100`) or 0, `what`, `into*`, `capacity` | bytes, or the answer | K4a (as 96, read; the record and the times) |
 | 98 | `system_topology` | `into*`, `capacity` | bytes | K4b |
 | 99 | `thread_list` | `records*`, `capacity`, process handle or 0 | count (128-byte records) | K4a (the accounting beyond the times: K4b) |
 | 100 | `thread_trace` | `capacity` | a memory handle (a ring of switch records) | O2 |
@@ -828,7 +828,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 8 | S1b | untyped `std.sync`, `std.thread`: raw threads, an arena per thread of the size it asks for (`Options.arenaSize`); the profiler samples every thread | C0, S1a, K2 (for brixOS) | large | yes, with H2's rule (3.6 #5) and 3.6 #25 |
 | 9 | L2 | `threadlocal` | C0 | medium | yes |
 | 10 | X0 | C and C++ threads: mlxlibc's pthreads on the native calls | K2, S1a | medium | yes |
-| 11 | K4a | thread control: affinity, names, times, the thread list (calls 94, 95, 97) | K2 | medium | yes |
+| 11 | K4a | thread control: affinity, names, times, the thread list (calls 96, 97, 99 as built) | K2 | medium | yes |
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
@@ -4085,6 +4085,121 @@ no pool budget (those are step 31).
   raw program's threads with their names. (P).
 - **A single-threaded program sees** nothing: its set is every
   processor; (P). Medium.
+
+- **As built** (on a98d5cce4, 2026-12-15; the calls' numbers, which the
+  text above writes two too low: 3.1's table has them). **The calls are
+  96 `thread_set`, 97 `thread_get` and 99 `thread_list`**; 98,
+  `system_topology`, is kept and answers `unsupported` until step 31.
+  `what` is priority 1, affinity 2, name 3, energy 4, domain 5, counted
+  7, event thread 10, suspend 11, resume 12, record 13, times 14, why
+  15, as IF 8 has them. **One bit is new: `what | 0x100` says the first
+  argument is a thread's id, not a handle** (a thread of the caller's
+  own process: `not_found` for any other id). std's and mlxlibc's
+  threads are detached and have no handle, and an id and a handle
+  cannot be told apart by their values; 0 names the calling thread
+  either way.
+- **`thread_set`** changes only a thread of the caller's own process
+  (`no_right` for a handle to another's, `not_found` for one that
+  ended). *Affinity*: the address of 32 bytes, a bit a processor;
+  `invalid` when none of them runs the kernel. A thread on a processor
+  its new set leaves out moves at its next entry of the kernel, which
+  an interrupt brings about; the caller itself gives its processor up
+  and is on one of the set when the call returns. *Name*: the address
+  of 16 bytes, of which the first 15 up to a zero are kept; a byte that
+  is no printable ASCII is kept as "?". *Event thread* (value 0): the
+  process's events go to the thread from now on; the Linux view's
+  signals that waited for the old one go with them, but a fault's own.
+  *Suspend* (value 0): when the call returns the thread is on no
+  processor (the caller makes the call again until a thread that ran
+  elsewhere has left its processor); a wait it is in goes on and ends
+  as it would, and the thread goes on only after the resume; a thread
+  that suspends itself returns once it is resumed; twice is once.
+  *Resume* (value 0). **A kill resumes the thread a process's events go
+  to**, so a suspended process still ends. Priority, energy, domain and
+  counted answer `unsupported`.
+- **A new thread** may run on every processor and has no name;
+  `thread_create`'s flag 2 makes it suspended. `process_branch` gives
+  the child's first thread the caller's name and set;
+  `process_replace` keeps the set and takes the name and a suspension
+  away.
+- **`thread_get`** reads the same of any thread a handle names (an id:
+  the caller's process only): the affinity as the set's processors
+  that run the kernel (32 bytes), the name (16 bytes), the id of the
+  thread the process's events go to, whether it is suspended, the
+  record (the list's 128 bytes), and the times. **The times are one
+  32-byte record**, not RT's pairs a processor: processor time in
+  nanoseconds with the turn it runs now, cycles in user mode, when it
+  was made, the processor it is on and the one it ran on last (u16
+  each). The kernel keeps one sum a thread until step 31 splits it.
+  Priority, energy, domain, counted and why answer `unsupported`.
+- **`thread_list`** writes a 128-byte record a thread and answers how
+  many there are; with 0 for the process it lists every thread of every
+  process the caller may see (its own user's; all for user 0), and a
+  thread that ended and is kept for a handle is listed as ended. **The
+  record as built**: id, pid, state (1 ready, 2 running, 3 blocked, 4
+  stopped, 5 ended), the processor it is on and the last one (all ones:
+  none), processor time, flags at byte 39 (1 held until a change of its
+  space is complete, 2 suspended, 4 its process's events go to it, 8
+  its process's first thread), when it was made at 72, the name at 80,
+  what a blocked one waits for at 96 (the kernel's kind of wait: 11 a
+  time, 12 handles, 14 a word of memory) with the word's address or
+  the first handle at 104, how many running processors it may use and
+  the lowest of them at 112 and 114, and **its cycles in user mode at
+  120**, in bytes the design left reserved. The class, the levels, the
+  counts of switches and waits and their times are 0 until step 31.
+- **The scheduler.** A thread whose set leaves out a processor that
+  runs the kernel has `Brief.PINNED`, and the table counts such threads
+  (`Threads.pinned`): while the count is 0, as in every system whose
+  programs set no affinity, no pass reads a set and no path is longer.
+  `scan` takes a marked thread only when its set has the scanning
+  processor; an idle processor of the set is woken for it
+  (`smp.wakeIn`), and where none idles a time slice's end on one of the
+  set takes it. A suspended thread has `Brief.SUSPENDED` and is passed
+  over like a paused one. A thread that must leave a processor from
+  another one gets `Notice.AWAY` and an interrupt.
+- **Programs.** `sysinfo threads [PID]` prints the list, a line a
+  thread (its name, state and what it waits for, the processor, the
+  times, the set it is held to, suspended, first thread, takes the
+  events). `std.thread` has `CpuSet`, `setAffinity`, `affinity`,
+  `setName`, `name` and `times`; **`times()` answers one `Times`** (run
+  time, user cycles, the processor), not IF 5.2's slice of pairs, for
+  the reason above. A thread `spawnRaw` starts with a name tells the
+  system once, at its start. mlxlibc on brixOS: `sched_setaffinity`,
+  `sched_getaffinity`, the pthread functions over them, `sched_getcpu`,
+  `pthread_setname_np`, `pthread_getname_np`, prctl's `PR_SET_NAME`
+  and `PR_GET_NAME`, and `CLOCK_THREAD_CPUTIME_ID` ask the kernel; the
+  process's id names the thread that takes its events (its first), as
+  Linux's names its first thread; `pthread_getcpuclockid` is new on
+  both systems and gives Linux's number of a thread's clock, which
+  brixOS's `clock_gettime` reads the same way. `sched.h` and
+  `pthread.h` declare `cpu_set_t`, its macros and the functions through
+  mlx-cheaders (`compiler/libc/api/sched.mlx`, `pthread.mlx`); mlx-cc's
+  own `sched.h` is `sched-base.h` under a wrapper, as `pthread.h` is.
+- **Run.** `tools/check_brix_threads.sh` at 1, 4, 16 and 64 processors:
+  threadtest's 19 new lines (a thread held to each processor in turn
+  and nowhere else, one on every processor at once, three on one, a
+  running thread moved, the caller moved, a branch; a set of none
+  `invalid`; names, the record and the list; a thread made suspended,
+  suspended while it runs and in a wait, itself, a kill to a suspended
+  process; the event thread; the times), `sysinfo threads` saying the
+  program's three named threads, and std.thread's
+  `tests/threads/thread_control.mlx`. `tools/check_brix_libc.sh` at 1,
+  4 and 8: `tests/threads/libc_thread_control_brixos.c`, and the list
+  with a C program's threads by the names it gave them. The host:
+  `tools/check_std_threads.sh`, `tools/check_mlxlibc.sh` (the clock's
+  number and the set against glibc's), `tools/check_cc.sh`. (P),
+  `tools/check_brix_passes.sh`, within the recorded bounds: a system
+  call holds the kernel 4,010 cycles at one processor before the step
+  and after it (the 35 above the recorded 3,975 came with step 10's
+  kernel), and 12,153 at four against 12,115 before (bound 12,176).
+  `tools/check_brix_fetch.sh` with the calls' reads listed, and
+  `memory_requeue`'s two, which step 10 had left out of the list.
+- **Remaining.** Priority, energy, domain, counted, why and
+  `system_topology`, and the record's accounting, are step 31's. A
+  thread's times are one sum, not a pair a processor. A name is ASCII:
+  mlxlibc's `pthread_setname_np` with other bytes reads back "?" for
+  each. mlxlibc names another thread only when it started it, or it is
+  the first thread.
 
 #### Steps 12 and 13. K2c, K2d
 
