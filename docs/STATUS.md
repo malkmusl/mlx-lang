@@ -834,6 +834,43 @@ thread_yield(id) gives the named thread no preference yet. The kernel's
 Linux layer has no threads (step 34), so a program of the Linux view
 has one thread; mlxlibc's come with step 10.
 
+## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 8 ("As built so far"
+there). Step 7 is on master (#47).
+
+In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
+thread_yield; pages.brixos.mlx delegates, `release` one call);
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+the four lock copies of sql, fontconfig, shaping and collation call it
+through one-`return` wrappers, so the inliner keeps a lock one call;
+sql's `threadId()` on brixOS is thread_self); `std.thread`
+(`std/src/thread.mlx`, `thread_os.mlx`, `thread_os.brixos.mlx`:
+`spawnRaw`/`spawnRawInto` on an arena of the thread's own, the sizes of
+`Options.arenaSize`, kept pairs, the registry, the block, `current()`,
+`id()`, `RawThread.join`/`joinUntil`/`detach`). Neither is imported by
+std.mlx (`@import("std.sync")`, `@import("std.thread")`): the export
+guard is not rekeyed yet.
+
+Runs: tools/check_brix, check_brix_smp and check_brix_threads with the
+seam; check_brix_threads -smp 4 with std's two thread tests in brixOS;
+tools/check_std_threads.sh (5 runs, the two new fixtures included);
+tests/345, 372, 375 (and 372 built for brixOS); tools/check_harfbuzz.sh.
+(S): the host half passes (lock 50 instructions a pass, 5 fewer than
+recorded; sql-mutex 119, 5 fewer). The brix half was recorded again,
+with the owner's leave (2026-12-15, "später optimieren"): every system
+call costs 7 user cycles more since step 7's kernel (clock 264 to 271,
+wait 231 to 238, large-65536 +14, file and carve-32768 +21), and
+sql-mutex 105 to 290 since its `threadId()` asks thread_self where it
+answered 1 (a recursive lock's owner must be the thread's).
+
+Open in step 8: mlx-profile on every thread, std.crash's arena of its
+own size, the export guard and then std.mlx's imports, `Turns`, the
+parking lot, the closure's hook, and the tests the plan lists that are
+not written yet (thread_identity_foreign, files_threads,
+crash_full_arena_size, thread_churn at 200,000); check_brix_threads at
+1, 16 and 64 processors with std's tests; (I).
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an

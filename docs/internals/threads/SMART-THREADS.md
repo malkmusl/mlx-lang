@@ -3230,6 +3230,41 @@ and nobody gets a new or wider translation of that page. No timeout.
   so a program that names none keeps `_start` as it is; and says which
   in its (Is).
 - Large.
+- **As built so far (in progress, branch smart-threads-step8; call
+  numbers read +2, 3.6 #27).** Items 1 to 3 and 5 are in, without the
+  parking lot, `Turns`, the closure's hook and `Options`' fields other
+  than `name`, `stackSize`, `arenaSize`:
+  - the seam (item 1) as written, `pages.release` one `memory_map`
+    with `FIXED`;
+  - `std.sync` (`std/src/sync.mlx`): `wait`, `wake`, `yield`, `Lock`,
+    `Once.callFn`, and `tryLockWord`, `lockWord`, `unlockWord` for a
+    lock word inside another record; the four copies call them through
+    wrappers of one `return` each (the inliner takes only those), so a
+    lock is still one call; sql's `threadId()` on brixOS is
+    `thread_self`;
+  - `std.thread` (`std/src/thread.mlx`, `thread_os.mlx`,
+    `thread_os.brixos.mlx`): `spawnRaw` and `spawnRawInto` (the same
+    with a `Spawned` status: Mlx cannot inspect an error union, IF 0,
+    and the tests need the cause), the registry of 8,192 pairs, kept
+    pairs taken again by the same two sizes once the exit word is 0,
+    `Block` at r14 + 64, `current()` (registry and stack bounds),
+    `id()`, `RawThread.join`, `joinUntil`, `detach`, `id`; brixOS's
+    entry is one export, `stdThreadEntry`, that calls the thread's
+    first steps and `thread_exit`;
+  - **std.mlx imports neither module**: a program reaches them as
+    `@import("std.sync")` and `@import("std.thread")`, so the export
+    guard is not yet keyed on what is left, and only a program that
+    imports `std.thread` loses export inlining. That also keeps the
+    question of std's threadlocals out of programs without threads.
+  Not yet: items 4 and 6 (mlx-profile, std.crash), the guard, `Turns`,
+  the parking lot, the hook, the tests `thread_identity_foreign`,
+  `files_threads`, `crash_full_arena_size`, `thread_churn` at
+  200,000. Tests in: `tests/threads/sync_lock_stress.mlx`,
+  `thread_spawn_raw.mlx` (isolation, the seven sizes, 64 TiB + 9
+  refused with no call, kept pairs, 2,000 threads one after the other
+  with a threadlocal at its initial value), on the host
+  (`tools/check_std_threads.sh`) and in brixOS at every processor
+  count (`tools/check_brix_threads.sh`).
 
 #### Step 9. L2: `threadlocal`
 
