@@ -2051,7 +2051,11 @@ display and works on the card; ...") and on the way down what it did
 310 of the display's went in front of waiting work, 0 dropped with their
 contexts"); the record's pending and flying say how many submits are not
 done and how many of them are on the ring. While the compositor does not
-work on the card, submits go to the ring as they come, as before.
+work on the card, submits go to the ring as they come, as before. A
+submit that waits while the ring takes no work for the card's heat is
+kept thirty seconds; a card still too warm then loses the contexts that
+wait ("... lost: its work waited for a card too warm to take it"), so
+that their programs' waits answer.
 A desktop program whose frame the card did not finish in the five seconds
 its canvas waits (std.ui.gpu_canvas) does not keep off the card for the
 rest of its run: its window (std.ui.wayland.panel) waits for the late
