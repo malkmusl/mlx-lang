@@ -23,6 +23,10 @@ static void *worker(void *argument) {
     errno = (int)id + 30;
     pthread_barrier_wait(&barrier);
     if (errno != (int)id + 30) return (void *)1;
+    char name[16];
+    if (pthread_setname_np(pthread_self(), "brix-worker") != 0) return (void *)13;
+    if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0) return (void *)14;
+    if (strcmp(name, "brix-worker") != 0) return (void *)15;
     pthread_attr_t attributes;
     void *stack;
     size_t stack_size;
@@ -53,8 +57,13 @@ static void *worker(void *argument) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     pthread_t threads[4];
+    if (argc != 2 || sysconf(_SC_NPROCESSORS_ONLN) != atoi(argv[1])) return 4;
+    char name[16];
+    if (pthread_setname_np(pthread_self(), "brix-main") != 0) return 5;
+    if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0 || strcmp(name, "brix-main") != 0) return 6;
+    if (pthread_setname_np(pthread_self(), "0123456789abcdef") != ERANGE) return 7;
     if (pthread_barrier_init(&barrier, 0, 4) != 0) return 1;
     for (long i = 0; i < 4; i++) {
         if (pthread_create(&threads[i], 0, worker, (void *)i) != 0) return 2;

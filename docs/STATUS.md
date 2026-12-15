@@ -846,8 +846,9 @@ its ID word cleared and woken at exit, and a hole immediately below its
 usable stack (above the alternate signal stack). `exit` ends the calling thread, `exit_group` the process;
 `gettid` and `sched_yield` use the native thread calls. The four-thread
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
-files without the kernel's Linux layer. The remaining X0 work is not
-yet in.
+files without the kernel's Linux layer. Thread names are kept in the
+TCB and the affinity query reports every running processor until K4a
+supplies thread control. The remaining X0 work is not yet in.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
 

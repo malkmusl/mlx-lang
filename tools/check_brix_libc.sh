@@ -107,7 +107,7 @@ run futex "libcfutex"
 grep -qx 'exit 13' "$work/futex.out" || fail "libc futex wait/wake or timeout failed" "$work/futex.out"
 echo "ok   libc futex waits and wakes on native brixOS, including deadlines and private flags"
 
-run pthread "cpthread"
+run pthread "cpthread ${BRIX_LIBC_SMP:-1}"
 grep -qx 'native pthreads ok' "$work/pthread.out" && grep -qx 'exit 0' "$work/pthread.out" || fail "native pthreads" "$work/pthread.out"
 echo "ok   native pthreads: four threads, errno, mutexes, heap and files"
 
