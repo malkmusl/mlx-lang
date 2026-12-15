@@ -62,7 +62,8 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos tests/threads/thread_spawn_raw.mlx -o "$work/spawnraw"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/sync_lock_stress.mlx -o "$work/synclock"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/crash_full_arena_size.mlx -o "$work/crashfull"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/thread_turns.mlx -o "$work/threadturns"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -106,10 +107,11 @@ for n in "${counts[@]}"; do
     printf 'sysinfo\r' >&3
     wait_for '^flushes of spaces on several processors: ' 1 120
     wait_for '^root@brix:[^#]*# $' 3 120
-    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"\r' >&3
+    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"; threadturns; echo "threadturns $?"\r' >&3
     wait_for '^synclock [0-9]*$' 1 "$limit"
     wait_for '^crashfull 132$' 1 "$limit"
     wait_for '^crashsmall 132$' 1 "$limit"
+    wait_for '^threadturns 13$' 1 "$limit"
     wait_for '^root@brix:[^#]*# $' 4 120
     exec 3>&-
     kill "$qemu_pid" 2> /dev/null || true
@@ -127,8 +129,10 @@ for n in "${counts[@]}"; do
     grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
     grep -aq '^synclock 13$' "$work/serial.txt" || fail "-smp $n: std.sync's lock test did not exit 13"
     grep -aq "^crashfull: crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/serial.txt" || fail "-smp $n: std.crash did not report the thread arena's size"
+    grep -aq 'never given back, a loop that does not release its turns with std.thread.Turns)' "$work/serial.txt" || fail "-smp $n: std.crash did not identify thread Turns"
     grep -aq '^  from tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/serial.txt" || fail "-smp $n: std.crash did not name the thread's entry"
     grep -aq '^crashfull: crashed: illegal instruction (a failed runtime check' "$work/serial.txt" || fail "-smp $n: std.crash reported a small arena with room left as full"
+    grep -aq '^thread_turns: main and worker turns release only their own arenas$' "$work/serial.txt" || fail "-smp $n: std.thread.Turns did not isolate turns by arena"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then

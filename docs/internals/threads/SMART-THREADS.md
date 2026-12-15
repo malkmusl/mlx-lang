@@ -3104,14 +3104,16 @@ and nobody gets a new or wider translation of that page. No timeout.
   6. **`std.crash` and an arena's own size.** It recognizes a thread
      arena from r14 and r15 when their span has item 5's `2^k + 8` shape,
      and uses r15 as that arena's end (`std.turns.leftUntil(base, end)`;
-     `left` and `end` stay the main arena's). A full arena has less than
-     less than the smaller of 1 MiB and one eighth of the arena's values
-     space left, so a mostly empty 64 KiB arena is not mistaken for full.
-     The 64 MiB fixture checks the reported size and worker frame; its
-     64 KiB mode checks the non-exhaustion diagnostic. The planned
-     `std.thread.Turns` API
-     and report label are still open: `std/src/thread.mlx` does not yet
-     expose it. The main arena's full-size line remains byte for byte
+     `left` and `end` stay the main arena's). The handler treats an arena
+     as full when less than the smaller of 1 MiB and one eighth of its
+     values space remains, so a mostly empty 64 KiB arena is not mistaken
+     for full. The 64 MiB fixture checks the reported size and worker
+     frame; its 64 KiB mode checks the non-exhaustion diagnostic. The
+     `std.thread.Turns` API (`begin`, `turn`, `used`) records the current
+     `@arena()` and its fill, so a thread releases only its own arena.
+     Its plain struct remains unsealed and non-local until L3 supplies
+     those markers. A thread-arena report names `std.thread.Turns`; the
+     main arena's full-size line remains byte for byte
      unchanged. Before mapping scratch, the handler checks whether the
      crash context's pages are live, so a scratch mapping cannot make
      freed context memory appear valid. When a full arena needs room,
@@ -3131,7 +3133,8 @@ and nobody gets a new or wider translation of that page. No timeout.
   `shaping/memory.mlx`, `unicode/collation.mlx`; `tools/profile/main.mlx`,
   `tools/codemap/profiles.mlx`; `codemap.layers`;
   `tools/check_crash_report.sh`, `check_brix_crash.sh`,
-  `check_std_threads.sh`.
+  `check_std_threads.sh`; `tests/threads/crash_full_arena_size.mlx` and
+  `thread_turns.mlx`.
 - **Tests**, host and brixOS (QEMU set): `sync_lock_stress`,
   `sync_once`, `thread_arena_isolation` (each thread fills and turns
   its own arena, poison on; the others' values intact),
@@ -3161,6 +3164,8 @@ and nobody gets a new or wider translation of that page. No timeout.
   on a 64 KiB arena that fails a bounds check with most of it free is
   reported as a failed check), `crash_full_arena_thread` (its report
   names the worker: its arena is not the main one; on brixOS too),
+  `thread_turns` (the main thread and a worker turn their own arena
+  without affecting the other's live values),
   `tools/check_crash_report.sh` and `check_brix_crash.sh`
   with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,

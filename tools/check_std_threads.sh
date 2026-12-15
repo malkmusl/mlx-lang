@@ -27,6 +27,8 @@
 #     thread's arena releases nothing; the main thread's turns release;
 #     and so when the thread is the first to locate the arena
 #     (thread_turns_raw child-first);
+#   - thread_turns: std.thread.Turns releases only the calling thread's
+#     arena, on both the main thread and a std.thread worker;
 #   - diagnostics_threads: two threads ask framesOn at once with
 #     MLX_FRAMES=1, and both are answered true; two threads note GPU
 #     devices of two names while a third reads the record under gpuLock,
@@ -51,7 +53,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw diagnostics_threads sync_lock_stress thread_spawn_raw; do
+for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress thread_spawn_raw; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -84,11 +86,13 @@ while [[ $run_index -lt $runs ]]; do
 
     run full 132 "$work/crash_full_arena_thread"
     [[ $(count ": crashed: illegal instruction (the values' arena is full" "$work/full.out") -eq 1 ]] || fail "run $run_index: the full arena's report does not say so" "$work/full.out"
+    [[ $(count "never given back, a loop that does not release its turns with std.thread.Turns)" "$work/full.out") -eq 1 ]] || fail "run $run_index: the thread arena's report does not name std.thread.Turns" "$work/full.out"
     [[ $(count '^  from tests/threads/crash_full_arena_thread.mlx:[0-9]*:worker+0x' "$work/full.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the full arena's frames" "$work/full.out"
     [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index - 2)) ]] || fail "run $run_index: crashes.log does not have a line for the full arena" "$work/state/mlx/crashes.log"
 
     run full-size 132 "$work/crash_full_arena_size"
     [[ $(count ": crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the report does not name the thread arena's size" "$work/full-size.out"
+    [[ $(count "never given back, a loop that does not release its turns with std.thread.Turns)" "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the sized arena's report does not name std.thread.Turns" "$work/full-size.out"
     [[ $(count '^  from tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the thread's entry is not among the sized arena's frames" "$work/full-size.out"
     [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index - 1)) ]] || fail "run $run_index: crashes.log does not have a line for the sized arena" "$work/state/mlx/crashes.log"
 
@@ -113,6 +117,8 @@ while [[ $run_index -lt $runs ]]; do
 
     run turns 13 "$work/thread_turns_raw"
     run turns-child 13 "$work/thread_turns_raw" child-first
+    run thread-turns 13 "$work/thread_turns"
+    [[ $(count '^thread_turns: main and worker turns release only their own arenas$' "$work/thread-turns.out") -eq 1 ]] || fail "run $run_index: std.thread.Turns released another thread's arena" "$work/thread-turns.out"
 
     run frames 13 MLX_FRAMES=1 "$work/diagnostics_threads"
     run gpu 13 "$work/diagnostics_threads" gpu
@@ -127,6 +133,7 @@ echo "ok   16 threads on the heap's large blocks: kept, counted exactly under th
 echo "ok   the keep: a sparse 48 MiB block taken again as resident as a fresh one, a 2 MiB block kept and zeroed ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"
 echo "ok   std.turns on a thread sharing the main arena releases nothing, also when it locates first ($runs runs)"
+echo "ok   std.thread.Turns releases only the calling thread's arena ($runs runs)"
 echo "ok   std.sync: 8 threads, 800,000 rounds of one Lock, one Once run once ($runs runs)"
 echo "ok   std.thread.spawnRaw: arenas of their own, the sizes asked, kept pairs, 2,000 threads one after the other ($runs runs)"
 echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"
