@@ -1904,9 +1904,22 @@ digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
 spec/04-stdlib/os/brix.xml, GpuDevices), and says so in one line ("gpu:
 programs' work on compute ring 0: 7936 MiB of the card's memory and ...
-MiB of the system's for programs, address spaces 1 to 7, streams checked
-and copied"); the card's record (/devices/gpu0) lists compute ring 0
-from then on, and not before or at any other boot. A program opens
+MiB of the system's for programs, the card's address spaces 1 to 7
+shared by 64 contexts at the most, streams checked and copied"); the
+card's record (/devices/gpu0) lists compute ring 0
+from then on, and not before or at any other boot. The card runs work in
+one of its numbered address spaces, of which seven are handed out; a
+context's address space is its own directory and tables, and needs one of
+those numbers only while its work runs. So an eighth program is not
+refused (gpu_space.mlx, THE CARD'S NUMBERS, LENT): the first seven
+contexts run under their own numbers as before, and a later one is lent
+the number of the space that submitted longest ago and whose work has
+ended, with the very register writes a context's end makes (the number's
+base register back to the GART's table, flushed); the log says it in the
+context's first line ("gpu: context 7 (process 20): its first work ran
+on compute ring 0, in address space 8 under the card's number 1"). While
+every number's space has work on the ring, a submit of a context without
+a number waits as it waits for room. A program opens
 /devices/gpu0 (its owner is the
 person logged in at the seat, and root) and gets memory of the card
 (beyond the part the processor reaches, cleared by the card) or of the
