@@ -15,6 +15,7 @@
 #     each such call: "linux call: PROGRAM ...").
 #
 #   tools/check_brix_libc.sh [compiler]
+# BRIX_LIBC_SMP selects the QEMU processor count (default 1).
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -60,7 +61,7 @@ echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it,
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
-qemu-system-x86_64 -m 256M -display none -monitor none -no-reboot -cpu max \
+qemu-system-x86_64 -m 256M -smp "${BRIX_LIBC_SMP:-1}" -display none -monitor none -no-reboot -cpu max \
     -serial stdio -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/input"

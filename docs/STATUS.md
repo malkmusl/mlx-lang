@@ -842,8 +842,8 @@ mlxlibc's brixOS futex wait and wake use native `memory_wait` and
 statuses become errno values. Private and process-local non-private
 waiters share the same key. Other futex operations still return ENOSYS.
 `pthread_create` starts a native thread with its TCB as thread pointer,
-its ID word cleared and woken at exit, and a hole below its stack
-mapping. `exit` ends the calling thread, `exit_group` the process;
+its ID word cleared and woken at exit, and a hole immediately below its
+usable stack (above the alternate signal stack). `exit` ends the calling thread, `exit_group` the process;
 `gettid` and `sched_yield` use the native thread calls. The four-thread
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
 files without the kernel's Linux layer. The remaining X0 work is not

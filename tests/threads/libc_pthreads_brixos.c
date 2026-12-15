@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -22,6 +23,14 @@ static void *worker(void *argument) {
     errno = (int)id + 30;
     pthread_barrier_wait(&barrier);
     if (errno != (int)id + 30) return (void *)1;
+    pthread_attr_t attributes;
+    void *stack;
+    size_t stack_size;
+    unsigned char resident;
+    if (pthread_getattr_np(pthread_self(), &attributes) != 0) return (void *)10;
+    if (pthread_attr_getstack(&attributes, &stack, &stack_size) != 0) return (void *)11;
+    if (mincore((char *)stack - 4096, 4096, &resident) != -1 || errno != ENOMEM) return (void *)12;
+    pthread_attr_destroy(&attributes);
     for (int i = 0; i < 200; i++) {
         char *memory = malloc(4096);
         if (!memory) return (void *)2;
