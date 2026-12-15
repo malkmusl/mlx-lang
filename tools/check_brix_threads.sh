@@ -59,7 +59,8 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 # std's threads (Smart Threads step 8): std.thread.spawnRaw on thread_create
 # with an arena of its own, std.sync's Lock, Once and parking lot on
-# memory_wait, who a thread is, 8 threads' files in /temporary.
+# memory_wait, who a thread is, 8 threads' files in /temporary, 200,000
+# threads one after the other; and step 6's fixtures on spawnRaw.
 "$compiler" --quiet --target=x86_64-brixos tests/threads/thread_spawn_raw.mlx -o "$work/spawnraw"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/sync_lock_stress.mlx -o "$work/synclock"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/crash_full_arena_size.mlx -o "$work/crashfull"
@@ -67,7 +68,19 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos tests/threads/sync_park.mlx -o "$work/syncpark"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/thread_identity_foreign.mlx -o "$work/identity"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/files_threads.mlx -o "$work/filesthreads"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/thread_churn.mlx -o "$work/threadchurn"
+# Step 6's fixtures (raw_threads.mlx: std.thread.spawnRaw on brixOS).
+"$compiler" --quiet --target=x86_64-brixos tests/threads/crash_two_threads.mlx -o "$work/crashtwo"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/crash_full_arena_thread.mlx -o "$work/crashthread"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/heap_large_threads.mlx -o "$work/heaplarge"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/tinypage_threads.mlx -o "$work/tinypage"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/diagnostics_threads.mlx -o "$work/diagthreads"
+# Threadlocals: tests/186 through spawnRaw, the main thread's area.
+"$compiler" --quiet --target=x86_64-brixos tests/threads/threadlocal_threads.mlx -o "$work/tlthreads"
+"$compiler" --quiet --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$work/tlmain"
+# C0's stack over a hole: the fault in the hole, through the upcall.
+"$compiler" --quiet --target=x86_64-brixos tests/threads/stack_hole_runtime.mlx -o "$work/stackhole"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -111,13 +124,23 @@ for n in "${counts[@]}"; do
     printf 'sysinfo\r' >&3
     wait_for '^flushes of spaces on several processors: ' 1 120
     wait_for '^root@brix:[^#]*# $' 3 120
-    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"; threadturns; echo "threadturns $?"; syncpark; echo "syncpark $?"; identity; echo "identity $?"; filesthreads; echo "filesthreads $?"\r' >&3
+    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"; threadturns; echo "threadturns $?"; syncpark; echo "syncpark $?"; identity; echo "identity $?"; filesthreads; echo "filesthreads $?"; threadchurn; echo "threadchurn $?"\r' >&3
     wait_for '^synclock [0-9]*$' 1 "$limit"
     wait_for '^crashfull 132$' 1 "$limit"
     wait_for '^crashsmall 132$' 1 "$limit"
     wait_for '^threadturns [0-9]*$' 1 "$limit"
     wait_for '^filesthreads [0-9]*$' 1 "$limit"
+    wait_for '^threadchurn [0-9]*$' 1 "$limit"
     wait_for '^root@brix:[^#]*# $' 4 120
+    printf 'crashtwo; echo "crashtwo $?"; crashthread; echo "crashthread $?"; heaplarge; echo "heaplarge $?"; heaplarge single; echo "heapalone $?"; tinypage; echo "tinypage $?"; tinypage alone; echo "tinyalone $?"; MLX_FRAMES=1 diagthreads; echo "diagframes $?"; diagthreads gpu; echo "diaggpu $?"; tlthreads; echo "tlthreads $?"; tlmain; echo "tlmain $?"; stackhole; echo "stackhole $?"\r' >&3
+    wait_for '^crashtwo [0-9]*$' 1 "$limit"
+    wait_for '^crashthread [0-9]*$' 1 "$limit"
+    wait_for '^heaplarge [0-9]*$' 1 "$limit"
+    wait_for '^heapalone [0-9]*$' 1 "$limit"
+    wait_for '^tinyalone [0-9]*$' 1 "$limit"
+    wait_for '^diaggpu [0-9]*$' 1 "$limit"
+    wait_for '^stackhole [0-9]*$' 1 "$limit"
+    wait_for '^root@brix:[^#]*# $' 5 120
     exec 3>&-
     kill "$qemu_pid" 2> /dev/null || true
     wait "$qemu_pid" 2> /dev/null || true
@@ -139,10 +162,28 @@ for n in "${counts[@]}"; do
     grep -aq '^crashfull: crashed: illegal instruction (a failed runtime check' "$work/serial.txt" || fail "-smp $n: std.crash reported a small arena with room left as full"
     grep -aq '^thread_turns: main and worker turns release only their own arenas$' "$work/serial.txt" || fail "-smp $n: std.thread.Turns did not isolate turns by arena"
     grep -aq '^  while reading tests/threads/worker.data:7$' "$work/serial.txt" || fail "-smp $n: std.crash did not say the worker's own context"
+    (( $(grep -ac '^  on thread [1-9][0-9]* "filler"$' "$work/serial.txt") == 2 )) || fail "-smp $n: std.crash did not name the thread in both reports"
     grep -aq '^threadturns 13$' "$work/serial.txt" || fail "-smp $n: std.thread.Turns' test did not exit 13"
     grep -aq '^syncpark 13$' "$work/serial.txt" || fail "-smp $n: std.sync's parking lot test did not exit 13"
     grep -aq '^identity 13$' "$work/serial.txt" || fail "-smp $n: the thread identity test did not exit 13"
     grep -aq '^filesthreads 13$' "$work/serial.txt" || fail "-smp $n: 8 threads' files did not read back, or a handle was left"
+    grep -aq '^threadchurn 13$' "$work/serial.txt" || fail "-smp $n: 200,000 threads one after the other mapped more pairs, or a threadlocal was not fresh"
+    grep -aq '^crashtwo 132$' "$work/serial.txt" || fail "-smp $n: two threads failing at once did not end the program with 132"
+    (( $(grep -ac '^crashtwo: crashed: illegal instruction' "$work/serial.txt") == 1 )) || fail "-smp $n: two threads failing at once did not make one report"
+    (( $(grep -acE ':(first|second)Fails\+0x' "$work/serial.txt") == 1 )) || fail "-smp $n: the report of two failing threads does not name one thread's function"
+    grep -aq '^  from tests/threads/crash_two_threads.mlx:[0-9]*:worker+0x' "$work/serial.txt" || fail "-smp $n: the failing thread's entry is not among the frames"
+    grep -aq '^crashthread 132$' "$work/serial.txt" || fail "-smp $n: a thread filling its own arena did not end the program with 132"
+    grep -aq "^crashthread: crashed: illegal instruction (the values' arena is full" "$work/serial.txt" || fail "-smp $n: the full arena's report does not say so"
+    grep -aq '^  from tests/threads/crash_full_arena_thread.mlx:[0-9]*:worker+0x' "$work/serial.txt" || fail "-smp $n: the full arena's thread entry is not among the frames"
+    grep -aq '^heaplarge 13$' "$work/serial.txt" || fail "-smp $n: 16 threads on the heap's large blocks did not exit 13"
+    grep -aq '^heapalone 13$' "$work/serial.txt" || fail "-smp $n: the heap's large blocks on the main thread alone did not exit 13"
+    grep -aq '^tinypage 13$' "$work/serial.txt" || fail "-smp $n: 8 threads on the tiny pages did not exit 13"
+    grep -aq '^tinyalone 13$' "$work/serial.txt" || fail "-smp $n: the tiny pages on the main thread alone did not exit 13"
+    grep -aq '^diagframes 13$' "$work/serial.txt" || fail "-smp $n: framesOn asked by two threads at once did not answer both"
+    grep -aq '^diaggpu 13$' "$work/serial.txt" || fail "-smp $n: a GPU name was read half written"
+    grep -aq '^tlthreads 13$' "$work/serial.txt" || fail "-smp $n: two spawnRaw threads did not count in threadlocals of their own"
+    grep -aq '^tlmain 13$' "$work/serial.txt" || fail "-smp $n: the main thread's threadlocals were not as the image, or not one per arena"
+    grep -aq '^stackhole 13$' "$work/serial.txt" || fail "-smp $n: a thread's stack ran past its hole, or its fault was not the hole's"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then
@@ -150,6 +191,6 @@ for n in "${counts[@]}"; do
     else
         [[ "$flushes" != *": 0 interrupts,"* ]] || fail "-smp $n: no flush interrupt was taken ($flushes)"
     fi
-    echo "ok   -smp $n: threadtest at $scale%, std.thread and std.sync (${flushes#flushes of spaces on several processors: })"
+    echo "ok   -smp $n: threadtest at $scale%, std.thread, std.sync and step 6's fixtures (${flushes#flushes of spaces on several processors: })"
 done
 echo "PASS"

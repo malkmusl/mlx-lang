@@ -3133,8 +3133,14 @@ and nobody gets a new or wider translation of that page. No timeout.
   `shaping/memory.mlx`, `unicode/collation.mlx`; `tools/profile/main.mlx`,
   `tools/codemap/profiles.mlx`; `codemap.layers`;
   `tools/check_crash_report.sh`, `check_brix_crash.sh`,
-  `check_std_threads.sh`; `tests/threads/crash_full_arena_size.mlx` and
-  `thread_turns.mlx`.
+  `check_std_threads.sh`, `check_brix_threads.sh`;
+  `std/bootstrap/thread_block.mlx` (new), `std/src/crash_os.brixos.mlx`;
+  `tests/threads/crash_full_arena_size.mlx`, `thread_turns.mlx`,
+  `sync_park.mlx`, `thread_identity_foreign.mlx`, `files_threads.mlx`,
+  `thread_churn.mlx`, `threadlocal_threads.mlx` (new), `raw_threads.mlx`
+  and the step 6 fixtures that used Linux calls of their own,
+  `stack_hole_runtime.mlx`, `threadlocal_main_runtime.mlx`;
+  `projects/brix/kernel/trap.mlx`.
 - **Tests**, host and brixOS (QEMU set): `sync_lock_stress`,
   `sync_once`, `thread_arena_isolation` (each thread fills and turns
   its own arena, poison on; the others' values intact),
@@ -3225,9 +3231,8 @@ and nobody gets a new or wider translation of that page. No timeout.
   in its (Is).
 - Large.
 - **As built so far (in progress, branch smart-threads-step8; call
-  numbers read +2, 3.6 #27).** Items 1 to 5 are in, without the
-  parking lot, `Turns`, the closure's hook and `Options`' fields other
-  than `name`, `stackSize`, `arenaSize`:
+  numbers read +2, 3.6 #27).** Items 1 to 5 are in, without
+  `Options`' fields other than `name`, `stackSize`, `arenaSize`:
   - the seam (item 1) as written, `pages.release` one `memory_map`
     with `FIXED`;
   - `std.sync` (`std/src/sync.mlx`): `wait`, `wake`, `yield`, `Lock`,
@@ -3256,9 +3261,73 @@ and nobody gets a new or wider translation of that page. No timeout.
     guard is not yet keyed on what is left, and only a program that
     imports `std.thread` loses export inlining. That also keeps the
     question of std's threadlocals out of programs without threads.
-  Not yet: the parking lot, the hook, the tests `thread_identity_foreign`,
-  `files_threads`, `crash_full_arena_size`, `thread_churn` at
-  200,000. Tests in: `tests/threads/sync_lock_stress.mlx`,
+  - `std.thread.Turns`: a loop's turns on the calling thread's arena
+    (r14), never the main one's.
+  - **The closure's hook** (`std/bootstrap/thread_block.mlx`, 3.2):
+    the header's layout (`Block` at r14 + 64, the park record at
+    r14 + 192, the crash context's text at r14 + 1024, values from
+    r14 + 4096) and `threadBlock: ?fn() -> usize`, null until
+    `std.thread`'s first spawn sets it; `current()` there is one load
+    and a branch, 0 on a foreign thread. std.crash's `context` and
+    `contextAt` write to the calling std thread's block (words 5 and
+    6, the text in its header), the globals otherwise; the handler does
+    not call the hook (it may run on an upcall's or a signal's stack):
+    `faultBlock` takes the fault's r14 and r15, checks a 2^k + 8 span,
+    a mapped r14, `Block.end` = r15 and rsp inside the block's stack,
+    and reads that thread's context. On brixOS the crash gate's thread
+    id is `thread_self` (it was 1). A std thread's report names it,
+    after the context line: `  on thread ID "NAME"` (the block's id
+    and `Options.name`, which `spawnRawInto` writes to the block's
+    `name` before the thread runs; the quoted part only with a name);
+    the main thread's report is as it was.
+  - **The parking lot** (`std.sync`, 2.6): `Parked` (a park word, the
+    list, links, the object waited on), `WaitList` (a lock word and a
+    queue: `link`, `grantFirst`, `empty`), `park`, `unpark`, `cancel`.
+    A waiter links its record under the list's lock as `WAITING` and
+    sleeps on its park word; `grantFirst` unlinks the first record
+    still waiting and moves it to `GRANTED` (a cancelled one is
+    skipped), and the waker calls `unpark` after the list's unlock;
+    `cancel` moves `WAITING` to `CANCELLED` and wakes, and the waiter
+    unlinks itself unless a grant did. `std.thread.parkRecord()` is the
+    calling std thread's record in its header, null on a foreign one.
+  - `raw_threads.mlx` (step 6's fixtures) starts its threads with
+    `spawnRawInto` on brixOS, each on an arena of its own, its id word
+    cleared when its entry returns; `yield`, `mapped` and `mapArena`
+    are its own, so `crash_two_threads`, `crash_full_arena_thread`,
+    `heap_large_threads`, `tinypage_threads` (without the count of
+    pages kept: brixOS has no residency to read) and
+    `diagnostics_threads` run on both systems.
+  - `stack_hole_runtime` on brixOS: the hole unmapped, the fault to
+    the program's upcall (`upcalls.handle`), which notes the address
+    and ends the thread; `thread_create`'s long record starts the
+    thread on its arena. `threadlocal_main_runtime` maps its second
+    arena with `memory_map` there; `threadlocal_threads.mlx` is
+    `tests/186` through `spawnRaw`, on both systems.
+  - **The kernel's upcall under two faults** (found by
+    `crash_two_threads` on brixOS): a fault of another thread while
+    one thread's upcall ran was taken for a fault in the upcall
+    itself, and the upcall started again from its stack's top,
+    over the first thread's report (which then faulted naming
+    frames). Now only the upcall's own thread runs it again; another
+    thread gives its processor up (`preempt`) and makes the faulting
+    instruction again when it runs next, after the upcall (whose
+    report ends the process meanwhile); a trap's (vectors 1, 3, 4)
+    is not made again (`projects/brix/kernel/trap.mlx`).
+  Not yet: `Options`' other fields. Tests in:
+  `tests/threads/sync_park.mlx` (8 waiters, 300 rounds each, grants
+  from the main thread and cancels from another racing: each wait ends
+  once, granted, cancelled or taken from a token, and the counts add
+  up), `thread_identity_foreign.mlx` (the main thread and a thread on
+  another's arena are foreign, the hook null before the first spawn, a
+  std thread's block through both `current()`s), `files_threads.mlx`
+  (brixOS: 8 threads, 100 files of 1,500 bytes each in `/temporary`,
+  read back exactly, the lowest free handle slot the same after),
+  `thread_churn.mlx` (200,000 default threads on one pair, then
+  200,000 alternating 64 KiB and 4 GiB arenas on two more, each
+  threadlocal fresh: 8 s on the host), `crash_full_arena_size.mlx`
+  (also the worker's own `contextAt` line in its report while the main
+  thread says another), `thread_turns.mlx`,
+  `tests/threads/sync_lock_stress.mlx`,
   `thread_spawn_raw.mlx` (isolation, the seven sizes, 64 TiB + 9
   refused with no call, kept pairs, 2,000 threads one after the other
   with a threadlocal at its initial value), on the host

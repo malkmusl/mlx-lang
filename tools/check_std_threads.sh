@@ -109,6 +109,8 @@ while [[ $run_index -lt $runs ]]; do
     [[ $(count ": crashed: illegal instruction (a failed runtime check" "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: a small arena with room left is reported as full" "$work/small-arena.out"
     [[ $(count '^  at tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: the small arena's worker is not the faulting frame" "$work/small-arena.out"
     [[ $(sed -n 2p "$work/small-arena.out") == "  while reading tests/threads/worker.data:7" ]] || fail "run $run_index: the report does not say the worker's own context" "$work/small-arena.out"
+    [[ $(sed -n 3p "$work/small-arena.out") =~ ^\ \ on\ thread\ [1-9][0-9]*\ \"filler\"$ ]] || fail "run $run_index: the report does not name the thread" "$work/small-arena.out"
+    [[ $(count '^  on thread [1-9][0-9]* "filler"$' "$work/full-size.out") -eq 1 ]] || fail "run $run_index: the full arena's report does not name the thread" "$work/full-size.out"
     [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index)) ]] || fail "run $run_index: crashes.log does not have a line for the small arena check" "$work/state/mlx/crashes.log"
 
     run heap 13 "$work/heap_large_threads"
