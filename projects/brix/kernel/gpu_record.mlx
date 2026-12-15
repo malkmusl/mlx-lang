@@ -7,25 +7,37 @@
 // on both; std.gpucard reads it. Nothing is imported here: the kernel and
 // host programs build this file alike.
 //
-// The record has two parts. The first RECORD bytes say what the card is
+// The record has three parts. The first RECORD bytes say what the card is
 // (`Facts`). A kernel that serves programs' contexts on the card puts the
 // card's work now after them (`Work`: how long compute ring 0 had work in
 // flight, the memory programs hold, the temperature where the kernel has
 // it, and a record for each process that holds a context, the busiest
-// first), and the first word is then the length of both. A task manager
-// reads the node twice and takes the difference of `busy` over the
-// difference of `at` for the card's load.
+// first), and the first word is then the length of all there is. A task
+// manager reads the node twice and takes the difference of `busy` over the
+// difference of `at` for the card's load. After the process records such a
+// kernel puts the submits' times (`Times`: how long submits waited before
+// the card began them and how long the card ran them, summed and the
+// longest, the clocks the card runs at, and a record for each context),
+// which says its own sizes so that it can grow; a reader finds it behind
+// the process records the second part counts.
 
 // The first part's bytes, and the record's first word where it has no
 // second part: a later kernel's record may be longer (its new fields
 // after these), and a program reads what it knows of it.
 pub const RECORD: usize = 136
 // The second part: its fixed bytes, a process's record's, how many
-// processes it lists at most, and the longest record there is.
+// processes it lists at most, and the longest record of the first two
+// parts.
 pub const WORK: usize = 96
 pub const PROCESS_WORK: usize = 48
 pub const MOST_PROCESSES: usize = 16
 pub const MOST: usize = RECORD + WORK + MOST_PROCESSES * PROCESS_WORK
+// The third part: its fixed bytes, a context's record's, how many contexts
+// it lists at most, and the longest record with it.
+pub const TIMES: usize = 80
+pub const CONTEXT_TIMES: usize = 64
+pub const MOST_CONTEXT_TIMES: usize = 16
+pub const LONGEST: usize = MOST + TIMES + MOST_CONTEXT_TIMES * CONTEXT_TIMES
 
 // The flags.
 pub const Flag = struct {
@@ -168,6 +180,76 @@ pub const ProcessWork = struct {
     flags: u32
 }
 
+// The times' flags: the two clocks were read from the card at this boot
+// (`engineClock`, `memoryClock` and `clocksAt` say something).
+pub const TimesFlag = struct {
+    pub const CLOCKS: u32 = 0x1
+}
+
+// A context's flags: it was lost; its process has the display (its work
+// goes first on the ring); its last handle went and it waits for its work
+// to end.
+pub const ContextFlag = struct {
+    pub const LOST: u32 = 0x1
+    pub const DISPLAY: u32 = 0x2
+    pub const ENDING: u32 = 0x4
+}
+
+// The submits' times, the record's third part. A submit WAITED from the
+// moment the kernel took the call to the moment the kernel saw that the
+// card had begun it (the card past everything in front of it on the ring
+// and switched to the context's address space), and RAN from there to the
+// moment the kernel saw its fence passed. Both are the kernel's clock at
+// its looks at the ring (the card's interrupt, which each of the two
+// moments raises, the timer's tick, a call that needs room): the card
+// gives no time of its own.
+pub const Times = struct {
+    // Whether the record has this part; nothing below is said without it.
+    given: bool
+    // TimesFlag.
+    flags: u32
+    // The submits seen done since the start (those the sums count), the
+    // nanoseconds they waited and ran in all, and the longest wait and the
+    // longest run of one submit.
+    counted: usize
+    waited: usize
+    ran: usize
+    waitedMost: usize
+    ranMost: usize
+    // The clocks the card runs at as the card itself said them (not the
+    // ROM's table: `Facts`), kHz, and when they were read (nanoseconds
+    // since the start); 0 without TimesFlag.CLOCKS.
+    engineClock: u32
+    memoryClock: u32
+    clocksAt: usize
+    // The submits taken and not seen done yet, and of them those on the
+    // ring now (the others wait in the kernel for their turn).
+    pending: u32
+    flying: u32
+    // How many context records follow.
+    contexts: u32
+}
+
+// One context's submits.
+pub const ContextTimes = struct {
+    // The kernel's number of the context (as its log names it) and the pid
+    // of the process that made it.
+    context: u32
+    process: u32
+    // Its submits taken, and of them those seen done (which the sums
+    // count); the nanoseconds those waited and ran, and the longest of
+    // each.
+    submits: usize
+    counted: usize
+    waited: usize
+    ran: usize
+    waitedMost: usize
+    ranMost: usize
+    // ContextFlag; its submits taken and not seen done yet.
+    flags: u32
+    pending: u32
+}
+
 fn put32(into: [*]u8, at: usize, value: usize) -> void {
     into[at] = @intCast(u8, value & 0xFF)
     into[at + 1] = @intCast(u8, (value >> 8) & 0xFF)
@@ -308,6 +390,89 @@ pub fn encodeWith(facts: *const Facts, work: *const Work, processes: [*]const Pr
 pub fn readWith(facts: *const Facts, work: *const Work, processes: [*]const ProcessWork, offset: usize, into: [*]u8, capacity: usize) -> usize {
     var record: [MOST]u8 = undefined
     const bytes = encodeWith(facts, work, processes, &record)
+    if offset >= bytes { return 0 }
+    var count = bytes - offset
+    if count > capacity { count = capacity }
+    var k: usize = 0
+    while k < count {
+        into[k] = record[offset + k]
+        k += 1
+    }
+    return count
+}
+
+// How many context records a record of `times` lists.
+fn listedContexts(times: *const Times) -> usize {
+    const said = @intCast(usize, times.*.contexts)
+    return if said > MOST_CONTEXT_TIMES { MOST_CONTEXT_TIMES } else { said }
+}
+
+// The whole record's bytes with `work` and `times`: the third part only
+// where the second is.
+pub fn lengthAll(work: *const Work, times: *const Times) -> usize {
+    if !work.*.served || !times.*.given { return length(work) }
+    return length(work) + TIMES + listedContexts(times) * CONTEXT_TIMES
+}
+
+// The record's third part of `times` and the first of `contexts` it lists,
+// from byte `base` of `into`: its bytes.
+fn putTimes(times: *const Times, contexts: [*]const ContextTimes, into: [*]u8, base: usize) -> usize {
+    const count = listedContexts(times)
+    const bytes = TIMES + count * CONTEXT_TIMES
+    var k: usize = 0
+    while k < bytes {
+        into[base + k] = 0
+        k += 1
+    }
+    put32(into, base, TIMES)
+    put32(into, base + 4, CONTEXT_TIMES)
+    put32(into, base + 8, count)
+    put32(into, base + 12, @intCast(usize, times.*.flags))
+    put64(into, base + 16, times.*.counted)
+    put64(into, base + 24, times.*.waited)
+    put64(into, base + 32, times.*.ran)
+    put64(into, base + 40, times.*.waitedMost)
+    put64(into, base + 48, times.*.ranMost)
+    put32(into, base + 56, @intCast(usize, times.*.engineClock))
+    put32(into, base + 60, @intCast(usize, times.*.memoryClock))
+    put32(into, base + 64, @intCast(usize, times.*.pending))
+    put32(into, base + 68, @intCast(usize, times.*.flying))
+    put64(into, base + 72, times.*.clocksAt)
+    var n: usize = 0
+    while n < count {
+        const at = base + TIMES + n * CONTEXT_TIMES
+        const c = &contexts[n]
+        put32(into, at, @intCast(usize, c.*.context))
+        put32(into, at + 4, @intCast(usize, c.*.process))
+        put64(into, at + 8, c.*.submits)
+        put64(into, at + 16, c.*.counted)
+        put64(into, at + 24, c.*.waited)
+        put64(into, at + 32, c.*.ran)
+        put64(into, at + 40, c.*.waitedMost)
+        put64(into, at + 48, c.*.ranMost)
+        put32(into, at + 56, @intCast(usize, c.*.flags))
+        put32(into, at + 60, @intCast(usize, c.*.pending))
+        n += 1
+    }
+    return bytes
+}
+
+// The whole record of `facts` with `work`, its processes, and `times` with
+// its contexts into `into` (LONGEST bytes at most): its bytes, which its
+// first word says too.
+pub fn encodeAll(facts: *const Facts, work: *const Work, processes: [*]const ProcessWork, times: *const Times, contexts: [*]const ContextTimes, into: [*]u8) -> usize {
+    var bytes = encodeWith(facts, work, processes, into)
+    if !work.*.served || !times.*.given { return bytes }
+    bytes += putTimes(times, contexts, into, bytes)
+    put32(into, 0, bytes)
+    return bytes
+}
+
+// A read of the node as `readWith` gives it, of the record with all three
+// parts.
+pub fn readAll(facts: *const Facts, work: *const Work, processes: [*]const ProcessWork, times: *const Times, contexts: [*]const ContextTimes, offset: usize, into: [*]u8, capacity: usize) -> usize {
+    var record: [LONGEST]u8 = undefined
+    const bytes = encodeAll(facts, work, processes, times, contexts, &record)
     if offset >= bytes { return 0 }
     var count = bytes - offset
     if count > capacity { count = capacity }
