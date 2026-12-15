@@ -1,0 +1,553 @@
+// The division by a constant of our Vulkan driver's shader compiler for
+// the RX 580 (projects/brix/vulkan/shader_ir.mlx: planDivision and what
+// udivide and sdivide make of a constant divisor), built for the host.
+//
+// The compiler multiplies by the divisor's fixed-point reciprocal and
+// shifts instead of running the reciprocal sequence it keeps for a divisor
+// it does not know. Held here:
+// - the plan of each divisor: the forms and multipliers the books give
+//   (255 and 13, the divisors of std.gpu's kernels, and 3, 7, 14, 641, a
+//   divisor above 2^31), and each plan worked out with the processor's
+//   64-bit product against the processor's division at the multiples of
+//   the divisor and the numbers below them. A plan's quotient never falls
+//   as the dividend rises, so being right at both sides of every multiple
+//   is being right at every 32-bit dividend: that is done in full for 13,
+//   255 and every divisor with at most 2^20 multiples, and for the smaller
+//   ones at the first and last 2^16 multiples (a multiplier's error grows
+//   with the dividend: the last ones are where it would show first) and
+//   about 2^18 between, evenly apart;
+// - the compiled form: kernels that divide a buffer's words by constants
+//   (SPIR-V's UDiv and UMod, and SDiv and SRem with their signs), compiled
+//   to the card's words and run in the interpreter of those words
+//   (wave.mlx), every quotient and remainder against the processor's: the
+//   kernels' divisors (255, 13, and the powers of two 16, 256 and 65536
+//   they shift by) and a spread of others (small ones, even ones, ones
+//   that need the 33-bit multiplier, primes near 2^16 and 2^31, the
+//   factors of 2^32 + 1, 2^31 and above, 2^32 - 1, and some at chance),
+//   over the edge dividends (0, 1, each divisor and its neighbours, its
+//   last multiple and its neighbours, the powers of two and their
+//   neighbours, 2^32 - 1) and over spread dividends (of every size at
+//   chance, and a walk over the whole range): two million for 255 and 13,
+//   32768 for each of the others, signed and unsigned;
+// - that the compiled kernels hold no reciprocal and no float conversion
+//   (the card's v_rcp_f32 is not the host's: the study's 11.14), and one
+//   v_mul_hi_u32 for each division that multiplies.
+// With an argument, each failing check is printed.
+// Exits 13.
+const std = @import("std")
+const builder = @import("std.spirv.builder")
+const compute = @import("std.spirv.compute")
+const spv = @import("std.spirv.core")
+const shader = @import("../projects/brix/vulkan/shader.mlx")
+const ir = @import("../projects/brix/vulkan/shader_ir.mlx")
+const wave = @import("../projects/brix/vulkan/wave.mlx")
+const decode = @import("../projects/brix/vulkan/decode.mlx")
+const encode = @import("../projects/brix/vulkan/encode.mlx")
+const isa = @import("../projects/brix/vulkan/isa.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: u64) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+var failed: u8 = 0
+var show = false
+
+fn check(number: u8, holds: bool) -> void {
+    if holds { return }
+    if failed == 0 { failed = number }
+    if show {
+        say("check ")
+        sayNumber(@intCast(u64, number))
+        say(" fails\n")
+    }
+}
+
+var seed: u64 = 0x9E3779B97F4A7C15
+
+fn random() -> u32 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return @intCast(u32, seed >> 32)
+}
+
+// ---------------------------------------------------------------------------
+// The plans
+
+// What the nodes divideByConstant emits for `plan` compute, with the
+// processor's 64-bit product for the card's v_mul_hi_u32.
+fn planQuotient(plan: *const ir.Division, d: u32, n: u32) -> u32 {
+    if plan.*.form == ir.DivisionForm.compare { return if n >= d { 1 } else { 0 } }
+    const m = @intCast(u64, plan.*.multiplier)
+    if plan.*.form == ir.DivisionForm.added {
+        const high = @intCast(u32, (@intCast(u64, n) * m) >> 32)
+        return (high +% ((n -% high) >> 1)) >> plan.*.after
+    }
+    const dividend = if plan.*.form == ir.DivisionForm.shifted { n >> plan.*.before } else { n }
+    return @intCast(u32, (@intCast(u64, dividend) * m) >> 32) >> plan.*.after
+}
+
+fn planIs(d: u32, form: ir.DivisionForm, multiplier: u32, before: u32, after: u32) -> bool {
+    var plan: ir.Division = undefined
+    ir.planDivision(d, &plan)
+    return plan.form == form && plan.multiplier == multiplier && plan.before == before && plan.after == after
+}
+
+// A plan that multiplies and shifts (the kernels' divisors' form) at every
+// multiple of d and the number below it.
+fn multiplierHolds(d: u32, multiplier: u32, after: u32) -> bool {
+    const divisor = @intCast(u64, d)
+    const m = @intCast(u64, multiplier)
+    const shift = @intCast(u64, 32 + after)
+    const last = @intCast(u64, 0xFFFFFFFF / d)
+    var n: u64 = 0
+    var q: u64 = 0
+    while q <= last {
+        if ((n * m) >> shift) != q { return false }
+        if q != 0 && (((n - 1) * m) >> shift) != q - 1 { return false }
+        q += 1
+        n += divisor
+    }
+    return true
+}
+
+// The plan of `d` at the multiples of d and the numbers below them: all
+// of them when `d` is one of the kernels' or has at most 2^20, else the
+// first and the last 2^16 and about 2^18 between, evenly apart.
+fn planHolds(d: u32) -> bool {
+    var plan: ir.Division = undefined
+    ir.planDivision(d, &plan)
+    const last = 0xFFFFFFFF / d
+    if planQuotient(&plan, d, 0xFFFFFFFF) != last { return false }
+    if (d == 13 || d == 255) && plan.form == ir.DivisionForm.multiply { return multiplierHolds(d, plan.multiplier, plan.after) }
+    const all = last <= 0x100000
+    const step = last / 0x40000 + 1
+    var q: u32 = 0
+    while true {
+        if planQuotient(&plan, d, q * d) != q || (q != 0 && planQuotient(&plan, d, q * d - 1) != q - 1) {
+            if show {
+                say("  the plan of ")
+                sayNumber(@intCast(u64, d))
+                say(" is wrong at its multiple ")
+                sayNumber(@intCast(u64, q))
+                say("\n")
+            }
+            return false
+        }
+        if q == last { break }
+        if all || q < 0x10000 || last - q <= 0x10000 {
+            q += 1
+        } else if last - q <= 0x10000 + step {
+            q = last - 0x10000
+        } else {
+            q += step
+        }
+    }
+    return true
+}
+
+// The divisors the kernels of std.gpu divide by that are no power of two
+// (std/src/gpu/shaders.mlx, paint_shader.mlx, warp_shader.mlx: a colour
+// scaled by a coverage or an alpha, and the blur's window of 13 pixels).
+const KERNEL_DIVISORS = [_]u32{ 255, 13 }
+
+// The spread of others: small ones, even ones, ones whose multiplier has
+// 33 bits (7, 19, 21, 27, 31, 37, ...), primes near 2^16 and 2^31, the
+// factors of 2^32 + 1 (641 and 6700417), 2^31 - 1, a divisor with every
+// form's edge, 2^31 + 1 and above.
+const OTHER_DIVISORS = [_]u32{ 3, 5, 6, 7, 9, 10, 11, 12, 14, 15, 17, 19, 21, 25, 27, 28, 31, 37, 100, 127, 641, 1000, 1023, 1025, 65521, 65535, 65537, 1000003, 6700417, 16777215, 715827883, 1431655765, 2147483629, 2147483646, 2147483647, 2147483649, 2863311531, 4294967291, 4294967294, 4294967295 }
+
+fn testPlans() -> void {
+    // the books' numbers (Hacker's Delight, table 10-2; GCC's for 14)
+    check(1, planIs(255, ir.DivisionForm.multiply, 0x80808081, 0, 7))
+    check(2, planIs(13, ir.DivisionForm.multiply, 0x4EC4EC4F, 0, 2))
+    check(3, planIs(3, ir.DivisionForm.multiply, 0xAAAAAAAB, 0, 1))
+    check(4, planIs(7, ir.DivisionForm.added, 0x24924925, 0, 2))
+    check(5, planIs(14, ir.DivisionForm.shifted, 0x92492493, 1, 2))
+    check(6, planIs(641, ir.DivisionForm.multiply, 0x00663D81, 0, 0))
+    check(7, planIs(2147483649, ir.DivisionForm.compare, 0, 0, 0))
+    var k: usize = 0
+    while k < KERNEL_DIVISORS.length {
+        check(8, planHolds(KERNEL_DIVISORS[k]))
+        k += 1
+    }
+    k = 0
+    while k < OTHER_DIVISORS.length {
+        check(9, planHolds(OTHER_DIVISORS[k]))
+        k += 1
+    }
+    // and divisors at chance, of every size
+    k = 0
+    while k < 64 {
+        var d = random() >> @intCast(u32, random() % 30)
+        if d < 3 { d = 3 }
+        if (d & (d - 1)) != 0 { check(10, planHolds(d)) }
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The card on the host: a descriptor set, a push block, the dividends and
+// the answers.
+
+const BATCH: usize = 4096
+const MOST: usize = 8
+const SET_BASE: u64 = 0x10000
+const PUSH_BASE: u64 = 0x20000
+const DIVIDEND_BASE: u64 = 0x100000
+const ANSWER_BASE: u64 = 0x200000
+
+var setWords: [16]u32 = undefined
+var pushBlock: [32]u32 = undefined
+var dividends: [BATCH]u32 = undefined
+var answers: [BATCH * MOST * 2]u32 = undefined
+var spirvWords: [8192]u32 = undefined
+var program: [16384]u32 = undefined
+var facts: shader.Facts = undefined
+var memory: wave.Memory = undefined
+var result: wave.Result = undefined
+
+// A kernel of our own: buffer 0 holds dividends, buffer 1 gets for each
+// and for each of `divisors` (constants of the module) the quotient and
+// the remainder, unsigned or (SPIR-V's SDiv and SRem) signed.
+fn buildDivider(b: *builder.Builder, divisors: []const u32, signed: bool) -> void {
+    var common: compute.Kernel = undefined
+    compute.declare(b, &common, 1, 2, false)
+    const main = builder.function(b, common.voidType, spv.FUNCTION_CONTROL_NONE, common.functionType)
+    _ = builder.label(b)
+    const id = builder.load(b, common.uvec3, common.globalId)
+    const x = builder.compositeExtract(b, common.uint, id, 0)
+    const count = compute.pushWord(b, &common, 0)
+    const inside = builder.binary(b, spv.Op.uLessThan, common.boolean, x, count)
+    const merge = compute.openIf(b, inside)
+    const n = compute.load(b, &common, common.buffers[0], x)
+    const out = builder.binary(b, spv.Op.iMul, common.uint, x, compute.constant(b, &common, @intCast(u32, MOST * 2)))
+    var k: usize = 0
+    while k < divisors.length {
+        var quotient: u32 = 0
+        var remainder: u32 = 0
+        if signed {
+            const sn = builder.unary(b, spv.Op.bitcast, common.int, n)
+            const d = builder.constant(b, common.int, divisors[k])
+            quotient = builder.unary(b, spv.Op.bitcast, common.uint, builder.binary(b, spv.Op.sDiv, common.int, sn, d))
+            remainder = builder.unary(b, spv.Op.bitcast, common.uint, builder.binary(b, spv.Op.sRem, common.int, sn, d))
+        } else {
+            const d = compute.constant(b, &common, divisors[k])
+            quotient = builder.binary(b, spv.Op.uDiv, common.uint, n, d)
+            remainder = builder.binary(b, spv.Op.uMod, common.uint, n, d)
+        }
+        builder.store(b, compute.element(b, &common, common.buffers[1], builder.binary(b, spv.Op.iAdd, common.uint, out, compute.constant(b, &common, @intCast(u32, k * 2)))), quotient)
+        builder.store(b, compute.element(b, &common, common.buffers[1], builder.binary(b, spv.Op.iAdd, common.uint, out, compute.constant(b, &common, @intCast(u32, k * 2 + 1)))), remainder)
+        k += 1
+    }
+    compute.closeIf(b, merge)
+    builder.returnVoid(b)
+    builder.functionEnd(b)
+    compute.finish(b, &common, main, 64, 1)
+}
+
+fn compileDivider(divisors: []const u32, signed: bool) -> bool {
+    const allocator = std.page_allocator.init()
+    var b: builder.Builder = undefined
+    builder.init(&b, allocator, spv.version(1, 3))
+    buildDivider(&b, divisors, signed)
+    const count = builder.wordCount(&b)
+    if count > 8192 { return false }
+    unsafe { builder.writeWords(&b, @ptrCast([*]u32, &spirvWords[0])) }
+    builder.deinit(&b)
+    var failure: shader.Failure = undefined
+    if !shader.compile(spirvWords[0..count], allocator, program[0..], &facts, &failure) {
+        if show {
+            say("compile: ")
+            say(shader.failureText(failure.kind))
+            say("\n")
+        }
+        return false
+    }
+    return true
+}
+
+// How many instructions `op` the compiled kernel holds (the words decoded
+// one after the other); NONE when a word is no instruction.
+fn instructions(op: isa.Op) -> u32 {
+    var count: u32 = 0
+    var at: usize = 0
+    while at < facts.words {
+        var inst: encode.Inst = undefined
+        const length = decode.decode(program[0..facts.words], at, &inst)
+        if length == 0 { return ir.NONE }
+        if inst.op.format == op.format && inst.op.number == op.number { count += 1 }
+        at += length
+    }
+    return count
+}
+
+// Runs the compiled kernel over the first `count` dividends.
+fn dispatch(count: usize) -> bool {
+    wave.emptyMemory(&memory)
+    setWords[0] = @intCast(u32, DIVIDEND_BASE & 0xFFFFFFFF)
+    setWords[1] = @intCast(u32, DIVIDEND_BASE >> 32)
+    setWords[2] = @intCast(u32, BATCH * 4)
+    setWords[3] = 0
+    setWords[4] = @intCast(u32, ANSWER_BASE & 0xFFFFFFFF)
+    setWords[5] = @intCast(u32, ANSWER_BASE >> 32)
+    setWords[6] = @intCast(u32, BATCH * MOST * 2 * 4)
+    setWords[7] = 0
+    var k: usize = 8
+    while k < 16 {
+        setWords[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < 32 {
+        pushBlock[k] = 0
+        k += 1
+    }
+    pushBlock[0] = @intCast(u32, count)
+    _ = wave.addRegion(&memory, SET_BASE, setWords[0..], false)
+    _ = wave.addRegion(&memory, PUSH_BASE, pushBlock[0..], false)
+    _ = wave.addRegion(&memory, DIVIDEND_BASE, dividends[0..], false)
+    _ = wave.addRegion(&memory, ANSWER_BASE, answers[0..], true)
+    var launch: wave.Launch = undefined
+    launch.vgprs = facts.vgprs
+    launch.sgprs = facts.sgprs
+    launch.userCount = facts.userSgprs
+    launch.user[2] = @intCast(u32, SET_BASE & 0xFFFFFFFF)
+    launch.user[3] = @intCast(u32, SET_BASE >> 32)
+    launch.user[4] = @intCast(u32, PUSH_BASE & 0xFFFFFFFF)
+    launch.user[5] = @intCast(u32, PUSH_BASE >> 32)
+    launch.groupIdX = facts.groupIdX
+    launch.groupIdY = facts.groupIdY
+    launch.groupIdZ = facts.groupIdZ
+    launch.localIdComponents = facts.localIdComponents
+    launch.groupSizeX = facts.groupSizeX
+    launch.groupSizeY = facts.groupSizeY
+    launch.groupSizeZ = facts.groupSizeZ
+    launch.rcpError = 0
+    launch.maxSteps = 50000000
+    wave.dispatch(program[0..facts.words], &launch, @intCast(u32, (count + 63) / 64), 1, 1, &memory, &result)
+    if result.stop != wave.Stop.done && show {
+        say("run stopped: ")
+        sayNumber(@intCast(u64, @intFromEnum(result.stop)))
+        say(" at word ")
+        sayNumber(@intCast(u64, result.pc))
+        say("\n")
+    }
+    return result.stop == wave.Stop.done
+}
+
+// The processor's signed division; INT_MIN / -1 is the one quotient that
+// does not fit (the card's wraps to INT_MIN, its remainder is 0).
+fn signedQuotient(n: i32, d: i32) -> i32 {
+    if n == -2147483648 && d == -1 { return n }
+    return n / d
+}
+
+fn signedRemainder(n: i32, d: i32) -> i32 {
+    if d == -1 { return 0 }
+    return n % d
+}
+
+// Runs the first `count` dividends and holds every answer.
+fn answersHold(divisors: []const u32, signed: bool, count: usize) -> bool {
+    if !dispatch(count) { return false }
+    var x: usize = 0
+    while x < count {
+        const n = dividends[x]
+        var k: usize = 0
+        while k < divisors.length {
+            const d = divisors[k]
+            var quotient = n / d
+            var remainder = n % d
+            if signed {
+                quotient = @bitCast(u32, signedQuotient(@bitCast(i32, n), @bitCast(i32, d)))
+                remainder = @bitCast(u32, signedRemainder(@bitCast(i32, n), @bitCast(i32, d)))
+            }
+            if answers[x * MOST * 2 + k * 2] != quotient || answers[x * MOST * 2 + k * 2 + 1] != remainder {
+                if show {
+                    sayNumber(@intCast(u64, n))
+                    say(" by ")
+                    sayNumber(@intCast(u64, d))
+                    say(if signed { " (signed)" } else { "" })
+                    say(": ")
+                    sayNumber(@intCast(u64, answers[x * MOST * 2 + k * 2]))
+                    say(" and ")
+                    sayNumber(@intCast(u64, answers[x * MOST * 2 + k * 2 + 1]))
+                    say(", the processor's ")
+                    sayNumber(@intCast(u64, quotient))
+                    say(" and ")
+                    sayNumber(@intCast(u64, remainder))
+                    say("\n")
+                }
+                return false
+            }
+            k += 1
+        }
+        x += 1
+    }
+    return true
+}
+
+var edgeCount: usize = 0
+
+fn edge(n: u32) -> void {
+    if edgeCount < BATCH {
+        dividends[edgeCount] = n
+        edgeCount += 1
+    }
+}
+
+// A value and its two neighbours.
+fn edges(n: u32) -> void {
+    edge(n -% 1)
+    edge(n)
+    edge(n +% 1)
+}
+
+// The edge dividends of a kernel's divisors into the batch: 0, 1 and 2^32
+// - 1 (the neighbours of 0), each power of two and its neighbours, and for
+// each divisor itself, its double, a multiple in the middle and its last
+// multiple, each with its neighbours; signed, the same about the
+// divisor's absolute value, and all of them negated.
+fn fillEdges(divisors: []const u32, signed: bool) -> void {
+    edgeCount = 0
+    edges(0)
+    var bit: u32 = 0
+    while bit < 32 {
+        edges(@intCast(u32, 1) << bit)
+        bit += 1
+    }
+    var k: usize = 0
+    while k < divisors.length {
+        var d = divisors[k]
+        if signed && (d >> 31) != 0 { d = 0 -% d }
+        const last = 0xFFFFFFFF / d
+        edges(d)
+        edges(d *% 2)
+        edges(d *% (last / 2))
+        edges(d *% (last / 3 + 1))
+        edges(d *% last)
+        edges(d *% (last - 1))
+        // (signed: the last multiple below 2^31 too)
+        edges(d *% (0x7FFFFFFF / d))
+        k += 1
+    }
+    if signed {
+        const positive = edgeCount
+        var e: usize = 0
+        while e < positive {
+            edge(0 -% dividends[e])
+            e += 1
+        }
+    }
+}
+
+var walk: u32 = 0
+
+// A batch of spread dividends: half of every size at chance, half a walk
+// over the whole range (steps of 2^32 divided by the golden ratio, which
+// come near every value in time).
+fn fillSpread() -> void {
+    var x: usize = 0
+    while x < BATCH {
+        if (x & 1) == 0 {
+            dividends[x] = random() >> @intCast(u32, random() % 32)
+        } else {
+            walk +%= 0x9E3779B1
+            dividends[x] = walk
+        }
+        x += 1
+    }
+}
+
+// One kernel of at most MOST divisors: compiled, its instructions looked
+// at, run over the edges and over `batches` batches of spread dividends.
+fn testKernel(divisors: []const u32, signed: bool, batches: usize) -> void {
+    check(20, compileDivider(divisors, signed))
+    // no reciprocal, no conversion to or from a float; a product's high
+    // half for each division that multiplies (a quotient and a remainder
+    // each ask for one until the compiler finds them to be the same)
+    check(21, instructions(isa.V_RCP_F32) == 0 && instructions(isa.V_CVT_F32_U32) == 0 && instructions(isa.V_CVT_U32_F32) == 0)
+    var multiplying: u32 = 0
+    var k: usize = 0
+    while k < divisors.length {
+        var d = divisors[k]
+        if signed && (d >> 31) != 0 { d = 0 -% d }
+        if (d & (d - 1)) != 0 && d <= 0x80000000 { multiplying += 1 }
+        k += 1
+    }
+    const products = instructions(isa.V_MUL_HI_U32)
+    check(22, products >= multiplying && products <= multiplying * 2)
+    fillEdges(divisors, signed)
+    check(23, edgeCount > 100 && edgeCount < BATCH)
+    check(24, answersHold(divisors, signed, edgeCount))
+    var batch: usize = 0
+    while batch < batches {
+        fillSpread()
+        if !answersHold(divisors, signed, BATCH) {
+            check(25, false)
+            return
+        }
+        batch += 1
+    }
+}
+
+// The kernels' two divisors alone (the spread dividends are theirs), then
+// with the powers of two the kernels shift by, and their neighbours.
+const KERNEL_PAIR = [_]u32{ 255, 13 }
+const KERNEL_SET = [_]u32{ 255, 13, 16, 256, 65536, 254, 12, 14 }
+// What the kernels divide by signed (256, in the paint kernel's sampling
+// of an image), and the same divisors signed and negative.
+const SIGNED_SET = [_]u32{ 256, 0xFFFFFF00, 255, 0xFFFFFF01, 13, 0xFFFFFFF3, 7, 0xFFFFFFF9 }
+const SIGNED_EDGE_SET = [_]u32{ 1, 0xFFFFFFFF, 2, 0xFFFFFFFE, 3, 0x7FFFFFFF, 0x80000000, 0x80000001 }
+// The powers of two and 1: shifts and masks.
+const SHIFT_SET = [_]u32{ 1, 2, 4, 1024, 0x40000000, 0x80000000, 3, 0xFFFFFFFD }
+
+fn testCompiled() -> void {
+    // two million spread dividends for the kernels' own divisors
+    testKernel(KERNEL_PAIR[0..], false, 512)
+    testKernel(KERNEL_SET[0..], false, 8)
+    testKernel(SIGNED_SET[0..], true, 8)
+    testKernel(SIGNED_EDGE_SET[0..], true, 8)
+    testKernel(SHIFT_SET[0..], false, 8)
+    // the others, eight a kernel
+    var first: usize = 0
+    while first < OTHER_DIVISORS.length {
+        var end = first + MOST
+        if end > OTHER_DIVISORS.length { end = OTHER_DIVISORS.length }
+        testKernel(OTHER_DIVISORS[first..end], false, 8)
+        first = end
+    }
+    // and divisors at chance, of every size
+    var round: u32 = 0
+    while round < 6 {
+        var chance: [8]u32 = undefined
+        var k: usize = 0
+        while k < MOST {
+            chance[k] = random() >> @intCast(u32, random() % 31)
+            if chance[k] == 0 { chance[k] = 1 }
+            k += 1
+        }
+        testKernel(chance[0..], false, 4)
+        round += 1
+    }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = arguments.length > 1
+    testPlans()
+    testCompiled()
+    if failed != 0 { return failed }
+    return 13
+}
