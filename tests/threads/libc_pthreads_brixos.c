@@ -11,6 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/* mlx-cc's current pthread.h does not yet declare this libc export. */
+extern int pthread_mutexattr_setprotocol(pthread_mutexattr_t *, int);
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t barrier;
 static int count;
@@ -95,8 +98,18 @@ static void *exit_worker(void *argument) {
     return 0;
 }
 
+static void *exit_group_worker(void *argument) {
+    (void)argument;
+    _exit(47);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     pthread_t threads[4];
+    if (argc == 2 && strcmp(argv[1], "exitgroup") == 0) {
+        if (pthread_create(&threads[0], 0, exit_group_worker, 0) != 0) return 19;
+        for (;;) sched_yield();
+    }
     if (argc != 2 || sysconf(_SC_NPROCESSORS_ONLN) != atoi(argv[1])) return 4;
     struct timespec process_time, thread_time;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process_time) != 0) return 9;
@@ -106,6 +119,12 @@ int main(int argc, char **argv) {
     if (pthread_setname_np(pthread_self(), "brix-main") != 0) return 5;
     if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0 || strcmp(name, "brix-main") != 0) return 6;
     if (pthread_setname_np(pthread_self(), "0123456789abcdef") != ERANGE) return 7;
+    pthread_mutexattr_t mutex_attributes;
+    pthread_mutex_t priority_mutex;
+    if (pthread_mutexattr_init(&mutex_attributes) != 0) return 20;
+    if (pthread_mutexattr_setprotocol(&mutex_attributes, 1) != 0) return 21;
+    if (pthread_mutex_init(&priority_mutex, &mutex_attributes) != 0) return 22;
+    if (pthread_mutex_lock(&priority_mutex) != 0 || pthread_mutex_unlock(&priority_mutex) != 0) return 23;
     if (pthread_barrier_init(&barrier, 0, 4) != 0) return 1;
     for (long i = 0; i < 4; i++) {
         if (pthread_create(&threads[i], 0, worker, (void *)i) != 0) return 2;
