@@ -11,11 +11,11 @@
 #include <time.h>
 #include <unistd.h>
 
-/* mlx-cc's current pthread.h does not yet declare this libc export. */
-extern int pthread_mutexattr_setprotocol(pthread_mutexattr_t *, int);
+#define MAP_FIXED_NOREPLACE 1048576
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t barrier;
+static pthread_barrier_t stack_barrier;
 static int count;
 static int failures;
 static int detached_done;
@@ -49,11 +49,11 @@ static void *worker(void *argument) {
     pthread_attr_t attributes;
     void *stack;
     size_t stack_size;
-    unsigned char resident;
     if (pthread_getattr_np(pthread_self(), &attributes) != 0) return (void *)10;
     if (pthread_attr_getstack(&attributes, &stack, &stack_size) != 0) return (void *)11;
     stack_bases[id] = stack;
-    if (mincore((char *)stack - 4096, 4096, &resident) != -1 || errno != ENOMEM) return (void *)12;
+    pthread_barrier_wait(&stack_barrier);
+    pthread_barrier_wait(&stack_barrier);
     pthread_attr_destroy(&attributes);
     unsigned char *pages = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pages == MAP_FAILED) return (void *)17;
@@ -122,18 +122,42 @@ int main(int argc, char **argv) {
     pthread_mutexattr_t mutex_attributes;
     pthread_mutex_t priority_mutex;
     if (pthread_mutexattr_init(&mutex_attributes) != 0) return 20;
-    if (pthread_mutexattr_setprotocol(&mutex_attributes, 1) != 0) return 21;
+    if (pthread_mutexattr_setprotocol(&mutex_attributes, PTHREAD_PRIO_INHERIT) != 0) return 21;
     if (pthread_mutex_init(&priority_mutex, &mutex_attributes) != 0) return 22;
     if (pthread_mutex_lock(&priority_mutex) != 0 || pthread_mutex_unlock(&priority_mutex) != 0) return 23;
+    if (pthread_barrier_init(&stack_barrier, 0, 5) != 0) return 24;
     if (pthread_barrier_init(&barrier, 0, 4) != 0) return 1;
     for (long i = 0; i < 4; i++) {
         if (pthread_create(&threads[i], 0, worker, (void *)i) != 0) return 2;
     }
+    pthread_barrier_wait(&stack_barrier);
+    for (int i = 0; i < 4; i++) {
+        void *guard = (char *)stack_bases[i] - 4096;
+        errno = 0;
+        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != MAP_FAILED || errno != EEXIST) {
+            failures++;
+            if (mapped != MAP_FAILED) munmap(mapped, 4096);
+        }
+    }
+    pthread_barrier_wait(&stack_barrier);
     for (int i = 0; i < 4; i++) {
         void *result = 0;
         if (pthread_join(threads[i], &result) != 0 || result != 0) failures++;
         unsigned char resident;
         if (mincore(stack_bases[i], 4096, &resident) != -1 || errno != ENOMEM) failures++;
+    }
+    for (int i = 0; i < 4; i++) {
+        void *guard = (char *)stack_bases[i] - 4096;
+        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != guard) {
+            failures++;
+            if (mapped != MAP_FAILED) munmap(mapped, 4096);
+        } else if (munmap(mapped, 4096) != 0) {
+            failures++;
+        }
     }
     if (count != 800 || failures != 0) return 3;
     if (raise(SIGUSR1) != 0 || !handled) return 8;

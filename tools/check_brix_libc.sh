@@ -50,12 +50,13 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init \
     compiler/libc/libc.mlx -o "$work/libmlxc.so.1"
 "$compiler" --quiet $brix tests/threads/libc_futex_brixos.mlx -o "$work/libcfutex"
+"$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx
 # The host's test program, its file in brixOS's /temporary (/tmp is the
 # Linux layer's name for it).
 sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tests/libc.c > "$work/libc.c"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/ctest" "$work/libc.c" 2> "$work/cc.err" || fail "mlx-cc: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthread" tests/threads/libc_pthreads_brixos.c 2> "$work/cc.err" || fail "mlx-cc pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$cc" -nostdlib++ --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppthread" tests/threads/libc_pthreads_brixos.cpp 2> "$work/cc.err" || fail "mlx-cc C++ pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthread" tests/threads/libc_pthreads_brixos.c 2> "$work/cc.err" || fail "mlx-cc pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" -nostdlib++ --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppthread" tests/threads/libc_pthreads_brixos.cpp 2> "$work/cc.err" || fail "mlx-cc C++ pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
@@ -63,7 +64,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
     awk '/^static pthread_mutex_t counter_lock / {copy=1} /^static volatile sig_atomic_t signaled/ {copy=0} copy {print}' tools/mlxlibc_check.c
     printf 'int main(void) { check_pthread(); return 0; }\n'
 } > "$work/pthread-check.c"
-"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 

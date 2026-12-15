@@ -1,7 +1,5 @@
-extern "C" {
 #include <pthread.h>
 #include <stdio.h>
-}
 
 struct Task {
     int value;
@@ -14,6 +12,10 @@ static void *run(void *argument) {
 }
 
 int main() {
+    pthread_mutexattr_t attributes;
+    if (pthread_mutexattr_init(&attributes) != 0) return 4;
+    if (pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) != 0) return 5;
+    if (pthread_mutexattr_destroy(&attributes) != 0) return 6;
     Task tasks[2] = {{10}, {20}};
     pthread_t threads[2];
     for (int i = 0; i < 2; i++) {

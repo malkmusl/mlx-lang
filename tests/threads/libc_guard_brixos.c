@@ -46,7 +46,9 @@ int main(void) {
     if (pthread_attr_setstacksize(&attributes, 524288) != 0) return 3;
     if (pthread_create(&thread, &attributes, worker, 0) != 0) return 4;
     if (pthread_join(thread, &result) != 0) return 5;
-    if (result != (void *)1 || !in_guard || !neighbor_intact) return 6;
+    if (result != (void *)1) return 6;
+    if (!in_guard) return 7;
+    if (!neighbor_intact) return 8;
     puts("pthread stack guard ok");
     return 0;
 }
