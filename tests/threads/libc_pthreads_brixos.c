@@ -17,6 +17,7 @@ static int count;
 static int failures;
 static int detached_done;
 static volatile sig_atomic_t handled;
+static void *stack_bases[4];
 
 static void notice(int signal_number) {
     if (signal_number == SIGUSR1) handled = 1;
@@ -48,9 +49,15 @@ static void *worker(void *argument) {
     unsigned char resident;
     if (pthread_getattr_np(pthread_self(), &attributes) != 0) return (void *)10;
     if (pthread_attr_getstack(&attributes, &stack, &stack_size) != 0) return (void *)11;
+    stack_bases[id] = stack;
     if (mincore((char *)stack - 4096, 4096, &resident) != -1 || errno != ENOMEM) return (void *)12;
     pthread_attr_destroy(&attributes);
+    unsigned char *pages = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return (void *)17;
+    pages[4096] = (unsigned char)(id + 1);
     for (int i = 0; i < 200; i++) {
+        if (madvise(pages, 4096, MADV_DONTNEED) != 0 || pages[0] != 0) return (void *)18;
+        pages[0] = (unsigned char)(id + 1);
         char *memory = malloc(4096);
         if (!memory) return (void *)2;
         memset(memory, (int)id, 4096);
@@ -60,6 +67,9 @@ static void *worker(void *argument) {
         count++;
         pthread_mutex_unlock(&lock);
     }
+    pthread_barrier_wait(&barrier);
+    if (pages[0] != id + 1 || pages[4096] != id + 1) return (void *)19;
+    if (munmap(pages, 8192) != 0) return (void *)20;
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
     if (fd < 0) return (void *)4;
     int length = (int)strlen(expected);
@@ -103,6 +113,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) {
         void *result = 0;
         if (pthread_join(threads[i], &result) != 0 || result != 0) failures++;
+        unsigned char resident;
+        if (mincore(stack_bases[i], 4096, &resident) != -1 || errno != ENOMEM) failures++;
     }
     if (count != 800 || failures != 0) return 3;
     if (raise(SIGUSR1) != 0 || !handled) return 8;
@@ -110,6 +122,11 @@ int main(int argc, char **argv) {
     void *result = 0;
     if (pthread_create(&exited, 0, exit_worker, (void *)42) != 0) return 12;
     if (pthread_join(exited, &result) != 0 || result != (void *)42) return 13;
+    pthread_attr_t small;
+    if (pthread_attr_init(&small) != 0 || pthread_attr_setstacksize(&small, 16384) != 0) return 16;
+    if (pthread_create(&exited, &small, exit_worker, (void *)43) != 0) return 17;
+    if (pthread_join(exited, &result) != 0 || result != (void *)43) return 18;
+    pthread_attr_destroy(&small);
     for (int i = 0; i < 200; i++) {
         pthread_t detached;
         if (pthread_create(&detached, 0, detached_worker, 0) != 0) return 14;

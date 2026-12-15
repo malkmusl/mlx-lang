@@ -845,10 +845,14 @@ the compare on a compare-requeue is not atomic with the wake. Other
 futex operations still return ENOSYS.
 `pthread_create` starts a native thread with its TCB as thread pointer,
 its ID word cleared and woken at exit, and a hole immediately below its
-usable stack (above the alternate signal stack). `exit` ends the calling thread, `exit_group` the process;
+usable stack (above the alternate signal stack). On brixOS the stack also
+allows room for mlxlibc's stack arenas in the entry and an export called
+from C, including when a 16 KiB stack was requested. `exit` ends the
+calling thread, `exit_group` the process;
 `gettid` and `sched_yield` use the native thread calls. The four-thread
 C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
-files without the kernel's Linux layer. Thread names are kept in the
+files without the kernel's Linux layer; it also runs the pthread section
+of `tools/mlxlibc_check.c` unchanged. Thread names are kept in the
 TCB and the affinity query reports every running processor until K4a
 supplies thread control. A thread CPU-clock query reads process CPU time
 until then. Detach and thread exit atomically choose one stack cleanup

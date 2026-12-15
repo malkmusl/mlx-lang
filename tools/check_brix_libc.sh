@@ -56,7 +56,14 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/ctest" "$work/libc.c" 2> "$work/cc.err" || fail "mlx-cc: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthread" tests/threads/libc_pthreads_brixos.c 2> "$work/cc.err" || fail "mlx-cc pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard"
+{
+    printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
+    printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
+    awk '/^static pthread_mutex_t counter_lock / {copy=1} /^static volatile sig_atomic_t signaled/ {copy=0} copy {print}' tools/mlxlibc_check.c
+    printf 'int main(void) { check_pthread(); return 0; }\n'
+} > "$work/pthread-check.c"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cpthreadcheck=$work/cpthreadcheck"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -112,12 +119,17 @@ run pthread "cpthread ${BRIX_LIBC_SMP:-1}"
 grep -qx 'native pthreads ok' "$work/pthread.out" && grep -qx 'exit 0' "$work/pthread.out" || fail "native pthreads" "$work/pthread.out"
 echo "ok   native pthreads: four threads, errno, mutexes, heap and files"
 
+run pthreadcheck "cpthreadcheck"
+printf '== pthread\n20006 20026426 7 0\n9 1\n7 7 100\nserial 1\n0 1 0 1 | 0 0 1 0 | 1\nexit 0\n' > "$work/pthreadcheck.expected"
+diff "$work/pthreadcheck.expected" "$work/pthreadcheck.out" > "$work/pthreadcheck.diff" || fail "pthread comparison differs: $(cat "$work/pthreadcheck.diff")" "$work/pthreadcheck.out"
+echo "ok   mlxlibc_check.c pthread section matches the host"
+
 run guard "cguard"
 grep -qx 'pthread stack guard ok' "$work/guard.out" && grep -qx 'exit 0' "$work/guard.out" || fail "pthread stack overflow and guard" "$work/guard.out"
 echo "ok   a pthread stack overflow faults in its guard without writing below it"
 
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cpthreadcheck) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 
