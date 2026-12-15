@@ -34,8 +34,17 @@ is refused with the opcode and the word where it stands (no floats in
 SPIR-V yet, no switch, no break, no function calls, no spilling, no
 boolean of a loop's header read after the loop).
 Division and remainder by a variable are Mesa's reciprocal sequence
-(nir_lower_idiv.c's emit_udiv and emit_idiv), by a constant power of two a
-shift or a mask.
+(nir_lower_idiv.c's emit_udiv and emit_idiv, about nineteen operations
+with a float reciprocal in them), by a constant power of two a shift or a
+mask, and by any other constant the high half of a product with the
+divisor's fixed-point reciprocal and a shift (`planDivision`, after
+Granlund and Montgomery's "Division by Invariant Integers using
+Multiplication"): v_mul_hi_u32 and one shift for most divisors (255 is
+0x80808081 and 7 places, 13 is 0x4EC4EC4F and 2), a shift before it for an
+even divisor that needs one, three more operations where the multiplier
+has 33 bits (7, 19, 21, ...); exact for every 32-bit dividend, and no
+float in it. A signed division by a constant is the same on the absolute
+value, with the sign put back.
 
 The shader's entry state is the study's own choice for pointers (its
 5.2, the second way out), so the driver must start a dispatch this way:
@@ -311,7 +320,7 @@ needed to build:
 
 ## How the proof works
 
-Three tests, each built for the host by `tests/run_std_modules.sh`:
+Four tests, each built for the host by `tests/run_std_modules.sh`:
 
 - `tests/495_gcn_encoding_runtime.mlx`: an instruction of every format
   the card has (SOP2 to EXP, VOP3 with its modifiers and the carry forms,
@@ -346,6 +355,17 @@ Three tests, each built for the host by `tests/run_std_modules.sh`:
   comparisons on a lane's values and on the wave's, and an if on a lane's
   value whose two sides give the wave's values; and the wait states the
   compiler's pass inserts.
+- `tests/542_gcn_constant_division_runtime.mlx`: the division by a
+  constant. Each divisor's plan (the multiplier, the shifts, the form)
+  against the books' numbers and, worked out with the processor's 64-bit
+  product, against the processor's division at both sides of the
+  divisor's multiples (all of them for 255 and 13, the kernels' divisors:
+  a quotient that never falls and is right there is right at every
+  dividend); then kernels that divide by constants, signed and unsigned,
+  compiled and run in the interpreter over the edge dividends and two
+  million spread ones for the kernels' divisors, every quotient and
+  remainder against the processor's, with no reciprocal and no float
+  conversion among their instructions.
 
 The interpreter runs the words, not the compiler's records, and refuses
 rather than guesses: what the sources do not say of the card stops a run
