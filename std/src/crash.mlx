@@ -78,6 +78,7 @@ const diagnostics = @import("./diagnostics.mlx")
 const leaks = @import("./leaks.mlx")
 const turns = @import("./turns.mlx")
 const demangle = @import("./demangle.mlx")
+const blocks = @import("../bootstrap/thread_block.mlx")
 
 const EINTR: isize = -4
 // The handler's own stack: a stack overflow is one of the crashes to
@@ -131,11 +132,12 @@ var arenaRoom: usize = 0
 // What the program said it was doing (context): the text's address and
 // length, read when a crash comes, and the buffer contextAt() puts its
 // text together in. A context longer than this much is cut in the report.
-// The process's: a thread that says its own overwrites another's (the
-// handler reads both words once and checks the pages they point at, so a
-// mixed pair reads at most another text of the program's, cut at
-// CONTEXT_SHOWN); a context of each thread's comes with std.thread's
-// thread block (step 8).
+// The process's, for the main thread and every thread std did not start
+// (a thread that says its own overwrites another's: the handler reads both
+// words once and checks the pages they point at, so a mixed pair reads at
+// most another text of the program's, cut at CONTEXT_SHOWN). A std
+// thread's are in its block (std/bootstrap/thread_block.mlx), reached
+// through the hook, and its contextAt() text in its arena's header.
 var contextPointer: usize = 0
 var contextLength: usize = 0
 const CONTEXT_SHOWN: usize = 600
@@ -177,8 +179,8 @@ var entered: usize = 0
 // alone) and tries again, for the report's end, which ends the process,
 // or for describeReturn to let go, which wakes the sleepers only when
 // GATE_WAITING was set. Only the reporting thread's own fault is a fault
-// while naming. (A thread's id: gettid on Linux, below 2^31; 1 on brixOS
-// until its threads, step 8.)
+// while naming. (A thread's id: gettid on Linux, below 2^31; thread_self on
+// brixOS.)
 var reportingThread: u32 = 0
 const GATE_WAITING: u32 = 0x80000000
 
@@ -339,8 +341,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     const rip = registers[RIP_OFFSET / 8]
     const rsp = registers[RSP_OFFSET / 8]
     const rbp = registers[RBP_OFFSET / 8]
-    const context_text = contextPointer
-    const context_length = if contextLength > CONTEXT_SHOWN { CONTEXT_SHOWN } else { contextLength }
+    const block = faultBlock(registers)
+    // Block's words: key, end, stackLow, stackHigh, id, contextPointer, contextLength.
+    const said_text = if block != 0 { wordsAt(block)[5] } else { contextPointer }
+    const said_length = if block != 0 { wordsAt(block)[6] } else { contextLength }
+    const context_text = said_text
+    const context_length = if said_length > CONTEXT_SHOWN { CONTEXT_SHOWN } else { said_length }
     const has_context = context_text != 0 && context_length > 0 && pageMapped(context_text) && pageMapped(context_text + context_length - 1)
     var fault: usize = 0
     if info != 0 { fault = wordsAt(info)[SI_ADDR_OFFSET / 8] }
@@ -616,6 +622,25 @@ fn faultArena(registers: [*]const usize) -> usize {
     return start
 }
 
+// The faulting thread's block when std started it: its r14 has a std
+// arena's shape (faultArena's), the block there names r15 as its end and
+// its stack holds rsp. 0 otherwise (the main thread, a raw thread on
+// another's arena, a C thread, a plugin's call).
+fn faultBlock(registers: [*]const usize) -> usize {
+    const start = registers[R14_OFFSET / 8]
+    const end = registers[R15_OFFSET / 8]
+    if start == arenaBase || start < 4096 || start & 4095 != 0 || end <= start { return 0 }
+    const span = end - start
+    if span < 65544 || span > 70368744177672 { return 0 }
+    const values = span - 8
+    if values & (values - 1) != 0 || !pageMapped(start) { return 0 }
+    const block = start + blocks.BLOCK_AT
+    const words = wordsAt(block)
+    const rsp = registers[RSP_OFFSET / 8]
+    if words[1] != end || rsp < words[2] || rsp >= words[3] { return 0 }
+    return block
+}
+
 // The arena the handler's own values go to: the faulting thread's (the
 // kernel keeps r14 and r15 for the handler, and a static program's export
 // keeps them: a value placed now lies in it, or in the room its fill was
@@ -702,8 +727,22 @@ fn failedWhileNaming(signal: i32, rip: usize) -> void {
 // literal, or a buffer the program keeps; contextAt() keeps one). "" is
 // no context. Costs a few stores; a loop may say each turn's work.
 pub fn context(text: []const u8) -> void {
-    contextPointer = if text.length == 0 { 0 } else { @intFromPtr(text.pointer) }
-    contextLength = text.length
+    say(if text.length == 0 { 0 } else { @intFromPtr(text.pointer) }, text.length)
+}
+
+// The calling thread's context words: its block's on a std thread.
+fn say(text: usize, length: usize) -> void {
+    const block = blocks.current()
+    if block == 0 {
+        contextPointer = text
+        contextLength = length
+        return
+    }
+    unsafe {
+        const own = @ptrFromInt(*blocks.Block, block)
+        own.*.contextPointer = text
+        own.*.contextLength = length
+    }
 }
 
 // context() for "WHAT PATH" or "WHAT PATH:LINE" (line 0: no line), put
@@ -711,7 +750,11 @@ pub fn context(text: []const u8) -> void {
 // the line of the declaration they read, the build runner the step it is
 // at. A long path is cut to the buffer.
 pub fn contextAt(what: []const u8, path: []const u8, line: usize) -> void {
-    const buffer: [*]u8 = &contextBuffer
+    const block = blocks.current()
+    var buffer: [*]u8 = &contextBuffer
+    if block != 0 {
+        unsafe { buffer = @ptrFromInt([*]u8, block - blocks.BLOCK_AT + blocks.CONTEXT_AT) }
+    }
     var length: usize = 0
     appendCut(buffer, &length, what)
     if path.length > 0 {
@@ -722,8 +765,7 @@ pub fn contextAt(what: []const u8, path: []const u8, line: usize) -> void {
         appendCut(buffer, &length, ":")
         if length < CONTEXT_SIZE { length = text_module.appendUnsigned(buffer, length, CONTEXT_SIZE, line) }
     }
-    contextPointer = @intFromPtr(buffer)
-    contextLength = length
+    say(@intFromPtr(buffer), length)
 }
 
 fn appendCut(buffer: [*]u8, length: *usize, text: []const u8) -> void {

@@ -9,7 +9,8 @@
 #   - crash_full_arena_thread and crash_full_arena_size: a thread fills
 #     an arena of its own and then fails: one whole report that names the
 #     arena as full (including the std.thread arena's actual size), while
-#     a 64 KiB arena with room left reports a bounds check, not exhaustion;
+#     a 64 KiB arena with room left reports a bounds check, not exhaustion,
+#     and says the worker's own context, not the main thread's;
 #     each has the thread's frames and one line in crashes.log, 132;
 #   - heap_large_threads: 16 threads take and give back large blocks of
 #     std.heap, 10^5 rounds: with the heap told of the threads (it keeps
@@ -29,6 +30,12 @@
 #     (thread_turns_raw child-first);
 #   - thread_turns: std.thread.Turns releases only the calling thread's
 #     arena, on both the main thread and a std.thread worker;
+#   - sync_park: std.sync's parking lot, grants and cancels racing;
+#   - thread_identity_foreign: current(), parkRecord() and the closure's
+#     hook on the main thread, a std thread and a thread on another's
+#     arena;
+#   - thread_churn (once): 200,000 threads one after the other on one
+#     pair, then 200,000 alternating arenas of 64 KiB and 4 GiB on two;
 #   - diagnostics_threads: two threads ask framesOn at once with
 #     MLX_FRAMES=1, and both are answered true; two threads note GPU
 #     devices of two names while a third reads the record under gpuLock,
@@ -53,7 +60,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress thread_spawn_raw; do
+for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress sync_park thread_spawn_raw thread_identity_foreign thread_churn; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -99,6 +106,7 @@ while [[ $run_index -lt $runs ]]; do
     run small-arena 132 "$work/crash_full_arena_size" small
     [[ $(count ": crashed: illegal instruction (a failed runtime check" "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: a small arena with room left is reported as full" "$work/small-arena.out"
     [[ $(count '^  at tests/threads/crash_full_arena_size.mlx:[0-9]*:worker+0x' "$work/small-arena.out") -eq 1 ]] || fail "run $run_index: the small arena's worker is not the faulting frame" "$work/small-arena.out"
+    [[ $(sed -n 2p "$work/small-arena.out") == "  while reading tests/threads/worker.data:7" ]] || fail "run $run_index: the report does not say the worker's own context" "$work/small-arena.out"
     [[ $(count . "$work/state/mlx/crashes.log") -eq $((4 * run_index)) ]] || fail "run $run_index: crashes.log does not have a line for the small arena check" "$work/state/mlx/crashes.log"
 
     run heap 13 "$work/heap_large_threads"
@@ -125,7 +133,11 @@ while [[ $run_index -lt $runs ]]; do
 
     run sync 13 "$work/sync_lock_stress"
     run spawn 13 "$work/thread_spawn_raw"
+    run park 13 "$work/sync_park"
+    run identity 13 "$work/thread_identity_foreign"
 done
+# Once: 400,000 threads take a few seconds.
+run churn 13 "$work/thread_churn"
 echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
 echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
 echo "ok   std.thread arena size in a full-arena crash report ($runs runs)"
@@ -136,4 +148,7 @@ echo "ok   std.turns on a thread sharing the main arena releases nothing, also w
 echo "ok   std.thread.Turns releases only the calling thread's arena ($runs runs)"
 echo "ok   std.sync: 8 threads, 800,000 rounds of one Lock, one Once run once ($runs runs)"
 echo "ok   std.thread.spawnRaw: arenas of their own, the sizes asked, kept pairs, 2,000 threads one after the other ($runs runs)"
+echo "ok   std.sync's parking lot: 8 waiters, grants and cancels racing, exactly one of them wins each wait ($runs runs)"
+echo "ok   who a thread is: the main thread and a thread on another's arena foreign, a std thread's block through current() and the closure's hook ($runs runs)"
+echo "ok   200,000 threads one after the other on one pair, then 200,000 alternating 64 KiB and 4 GiB arenas on two more, each threadlocal fresh"
 echo "ok   std.diagnostics: framesOn asked by two threads at once answers both; the GPU record read whole under gpuLock ($runs runs)"

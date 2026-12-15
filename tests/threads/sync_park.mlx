@@ -1,0 +1,125 @@
+// std.sync's parking lot (Smart Threads step 8; SMART-RUNTIME.md 2.6): 8
+// std threads wait on one list, each in its block's park record, 300
+// times; the main thread grants and a canceller thread cancels at the
+// same time. Exactly one of a grant and a cancel wins each wait: every
+// grant went to a waiter or is a token, and every cancel that won is a
+// wait that returned CANCELLED. Exits 13.
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+
+const WAITERS: usize = 8
+const ROUNDS: usize = 300
+
+var list: sync.WaitList = sync.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 }
+var tokens: usize = 0
+var records: [8]usize = undefined
+var ready: usize = 0
+var finished: usize = 0
+var granted: usize = 0
+var taken: usize = 0
+var cancelledWaits: usize = 0
+var cancels: usize = 0
+var grants: usize = 0
+var broken: usize = 0
+
+fn waiter(index: usize) -> void {
+    const own = thread.parkRecord()
+    if own == null {
+        _ = @atomicRmw(usize, &broken, add, 1, acq_rel)
+        _ = @atomicRmw(usize, &finished, add, 1, acq_rel)
+        return
+    }
+    const record = own.?
+    @atomicStore(usize, &records[index], @intFromPtr(record), release)
+    _ = @atomicRmw(usize, &ready, add, 1, acq_rel)
+    var round: usize = 0
+    while round < ROUNDS {
+        list.lock()
+        if tokens > 0 {
+            tokens -= 1
+            list.unlock()
+            _ = @atomicRmw(usize, &taken, add, 1, acq_rel)
+        } else {
+            list.link(record, index)
+            list.unlock()
+            const state = sync.park(&list, record)
+            if state == sync.GRANTED {
+                _ = @atomicRmw(usize, &granted, add, 1, acq_rel)
+            } else if state == sync.CANCELLED {
+                _ = @atomicRmw(usize, &cancelledWaits, add, 1, acq_rel)
+            } else {
+                _ = @atomicRmw(usize, &broken, add, 1, acq_rel)
+            }
+            if record.*.list != 0 { _ = @atomicRmw(usize, &broken, add, 1, acq_rel) }
+        }
+        round += 1
+    }
+    _ = @atomicRmw(usize, &finished, add, 1, acq_rel)
+}
+
+fn canceller(unused: usize) -> void {
+    while @atomicLoad(usize, &ready, acquire) < WAITERS && @atomicLoad(usize, &finished, acquire) < WAITERS { sync.yield() }
+    var turn: usize = 0
+    while @atomicLoad(usize, &finished, acquire) < WAITERS {
+        // Every third turn: a cancel races the grants.
+        if turn % 3 == 0 {
+            var index: usize = 0
+            while index < WAITERS {
+                const address = @atomicLoad(usize, &records[index], acquire)
+                if address != 0 {
+                    const record = unsafe { @ptrFromInt(*sync.Parked, address) }
+                    if sync.cancel(record) { _ = @atomicRmw(usize, &cancels, add, 1, acq_rel) }
+                }
+                index += 1
+            }
+        }
+        sync.yield()
+        turn += 1
+    }
+}
+
+fn spawn(entry: fn(argument: usize) -> void, argument: usize, into: *thread.RawThread) -> bool {
+    return thread.spawnRawInto(thread.Start.default(entry, argument), into) == thread.Spawned.started
+}
+
+pub fn main() -> u8 {
+    if thread.parkRecord() != null { return 1 }
+    var index: usize = 0
+    while index < WAITERS {
+        records[index] = 0
+        index += 1
+    }
+    var workers: [8]thread.RawThread = undefined
+    index = 0
+    while index < WAITERS {
+        if !spawn(waiter, index, &workers[index]) { return 2 }
+        index += 1
+    }
+    var cancelling: thread.RawThread = undefined
+    if !spawn(canceller, 0, &cancelling) { return 3 }
+    while @atomicLoad(usize, &finished, acquire) < WAITERS {
+        list.lock()
+        const record = list.grantFirst()
+        if record == 0 { tokens += 1 }
+        list.unlock()
+        sync.unpark(record)
+        grants += 1
+        if grants % 4 == 0 { sync.yield() }
+    }
+    index = 0
+    while index < WAITERS {
+        workers[index].join()
+        index += 1
+    }
+    cancelling.join()
+    if broken != 0 { return 4 }
+    if granted + cancelledWaits + taken != WAITERS * ROUNDS { return 5 }
+    // A grant went to a waiter or became a token; never lost to a cancel.
+    if granted + taken + tokens != grants { return 6 }
+    if cancels != cancelledWaits { return 7 }
+    list.lock()
+    const empty = list.empty()
+    list.unlock()
+    if !empty { return 8 }
+    return 13
+}
