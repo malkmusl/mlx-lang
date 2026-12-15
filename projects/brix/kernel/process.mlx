@@ -105,10 +105,20 @@ pub const Change = struct {
 // not 0).
 var waiting: usize = 0
 
-// Nothing waits (at the start).
-pub fn armChanges() -> void { waiting = 0 }
+// How many mappings were placed at addresses given back, in all
+// processes since the boot (system_info; Process.place: 0 while no
+// process has had a second thread).
+var placedAgain: usize = 0
+
+// Nothing waits, and no mapping was placed again (at the start).
+pub fn armChanges() -> void {
+    waiting = 0
+    placedAgain = 0
+}
 
 pub fn changesWaiting() -> usize { return waiting }
+
+pub fn placedAgainCount() -> usize { return placedAgain }
 
 pub const Process = struct {
     pub const STACK_TOP: usize = 0x7FFFFFFFF000
@@ -230,6 +240,17 @@ pub const Process = struct {
     // Its mappings (regions.mlx: sorted, in frames of their own; at most
     // regions.MOST).
     regions: Regions
+    // Whether it has had a second thread (the first thread_create sets
+    // it; a new program, load, starts without). From then on the
+    // addresses of a mapping the kernel placed are handed out again once
+    // the program unmapped all of it ("addresses handed out again",
+    // below): `placed` holds the mappings placed since and not given
+    // back whole, each with the page left after it, and `freed` the
+    // ranges given back, joined where they touch. Both are empty, with
+    // no frame, in a process that never had a second thread.
+    reuses: bool
+    placed: Regions
+    freed: Regions
     files: files.Descriptors
     // The roles its handles play (the start block's: input, output,
     // errors, the session, ...), each a role and the descriptor that
@@ -278,6 +299,9 @@ pub const Process = struct {
         self.*.breakEnd = 0
         self.*.mmapNext = MMAP_BASE
         self.*.regions.init()
+        self.*.reuses = false
+        self.*.placed.init()
+        self.*.freed.init()
         self.*.files.init()
         self.defaultRoles()
     }
@@ -463,6 +487,7 @@ pub const Process = struct {
     // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
         self.*.regions.release()
+        self.forgetPlaces()
         self.dropChanges()
         if !self.*.space.isValid() { return }
         if cpu.Cpu.pageTables() == self.*.space.root { _ = Space.boot().activate(null) }
@@ -1090,6 +1115,230 @@ pub const Process = struct {
         return false
     }
 
+    // ---- addresses handed out again (SMART-THREADS.md, step 13) ----
+    //
+    // mmapAt, reserve and mapShared give a mapping the next address
+    // above the last one placed (mmapNext) and none twice, so a process
+    // has 112 TiB of placed addresses in its life. A process with one
+    // thread keeps that: nothing here runs for it (`reuses` is false:
+    // one load and a branch in a placement and in an unmap), its
+    // addresses are what they were, and a use after an unmap faults
+    // there for good. A process that has had a second thread would run
+    // out (64 workers that each map and unmap a megabyte a thousand
+    // times a second have 30 minutes: SMART-RUNTIME.md 1.8), so from
+    // its first thread_create on:
+    //
+    //  - every mapping the kernel places is noted in `placed` by its
+    //    extent: the mapping and the one page left after it, which is
+    //    what keeps two placed mappings apart;
+    //  - an unmap looks at the extents it reached (giveBackPlaced): one
+    //    with no region left inside goes to `freed`, joined with the
+    //    ranges that touch it;
+    //  - a placement looks through `freed` first (fromFreed) and goes
+    //    above the last one only when nothing there fits.
+    //
+    // When a range may be handed out again. The kernel has one lock, and
+    // all of this is decided while it is held, at the hand-out:
+    //
+    //  1. All of its placed mapping is unmapped. A part unmapped out of
+    //     one is not a range of its own: the hole std leaves below a
+    //     thread's stack stays the stack's while the stack is mapped.
+    //     A region with no pages (RegionKind.RESERVED: the guard mlxlibc
+    //     reserves under a pthread's stack) is a region like the others
+    //     and keeps its extent out of `freed` until the program unmaps
+    //     it; only the program's own map at that exact address replaces
+    //     it (mmapAt's `fixed`), as before this step.
+    //  2. Every processor that ran the space has dropped what it had of
+    //     the range. An unmap made while another processor has the
+    //     space loaded holds the entries it drops under a change
+    //     (Change.HELD) until each of those processors answered; only
+    //     then are the frames freed and the entries cleared (reap,
+    //     finish). A range a change still lies over is passed by, so no
+    //     page gets a new translation while an older one may survive:
+    //     SMART-RUNTIME.md 1.7's rule, kept for the address as it is for
+    //     the frame. An unmap that found no other processor on the
+    //     space freed at once, and this processor forgot the pages
+    //     itself (giveBack).
+    //  3. No fault on it is in flight that could go wrong. A fault
+    //     brings its address and nothing else; it is decided when its
+    //     processor has the kernel, against the regions as they are
+    //     then, and a thread that waited for a change makes its access
+    //     again and is decided anew. A thread that touches memory
+    //     another thread unmapped finds no mapping, or the next one
+    //     placed there: the program's own race, as on any system that
+    //     hands addresses out again.
+    //  4. No kernel path holds a pointer into it. The kernel keeps no
+    //     stack inside a call: a call that waited is made again from its
+    //     start and prepares its memory again. What it keeps of a
+    //     program's addresses from one entry to the next (a thread's
+    //     exit word, the word of a wait, an upcall's stack) are numbers,
+    //     prepared at each use. A device's or a memory object's frames
+    //     are held by their own counts, not by where they were mapped.
+    //
+    // Nothing is lost when a table here has no room (regions.MOST, or
+    // no frame for a leaf): the range is forgotten and its addresses
+    // are not handed out again.
+
+    // The process has a second thread now (thread_create): the mappings
+    // the kernel places from here on give their addresses back.
+    pub fn threaded(self: *Self) -> void { self.*.reuses = true }
+
+    // The placements noted and the ranges given back forgotten (the
+    // space goes, or another program takes the process and starts with
+    // one thread).
+    fn forgetPlaces(self: *Self) -> void {
+        if !self.*.reuses { return }
+        self.*.reuses = false
+        self.*.placed.release()
+        self.*.freed.release()
+    }
+
+    // Where a mapping of `size` bytes (whole pages) goes in a process
+    // that has had a second thread, its region (`kind`, `object`) made
+    // there: the lowest range given back that holds it and the page
+    // after it; else above the last one placed, as mmapAt places one;
+    // and when the addresses up to the stack are used up, a range given
+    // back that a change still lies over, the change completed in place
+    // (not every path that comes here can send its caller to wait and
+    // make the call again, and what would be left to answer is
+    // no_memory with room there). The start, or Status.no_memory.
+    fn place(self: *Self, size: usize, kind: usize, object: usize) -> isize {
+        if size > MMAP_END - MMAP_BASE { return Status.no_memory }
+        var again = true
+        var start = self.fromFreed(size, false)
+        if start == 0 {
+            start = self.aboveLast(size)
+            again = start == 0
+            if again { start = self.fromFreed(size, true) }
+            if start == 0 { return Status.no_memory }
+        }
+        const end = start + size
+        if !self.addRegion(start, end, kind, object) {
+            // (Cut out of the ranges given back and not mapped: back
+            // there.)
+            if again { self.addFreed(start, end + Page.SIZE) }
+            return Status.no_memory
+        }
+        if again { placedAgain += 1 } else { self.*.mmapNext = end + Page.SIZE }
+        // (With no room to note it, its addresses are not handed out
+        // again.)
+        _ = self.*.placed.insert(Region.{ .start = start, .end = end + Page.SIZE, .kind = RegionKind.ANONYMOUS, .object = 0 })
+        return @bitCast(isize, start)
+    }
+
+    // The next place above the last mapping placed for `size` bytes
+    // (mmapAt's loop: past a region the program put there itself, and a
+    // page); 0 when it would reach the start stack.
+    fn aboveLast(self: *const Self, size: usize) -> usize {
+        var start = self.*.mmapNext
+        while start < MMAP_END && size <= MMAP_END - start {
+            const position = self.*.regions.firstFrom(start)
+            if position == regions_module.NONE { return start }
+            const region = self.*.regions.at(position)
+            if region.*.start >= start + size { return start }
+            if region.*.end > MMAP_END - Page.SIZE { return 0 }
+            start = region.*.end + Page.SIZE
+        }
+        return 0
+    }
+
+    // The lowest place among the ranges given back for a mapping of
+    // `size` bytes and the page after it, cut out of them: where no
+    // region is (the program may have put a map of its own into a range
+    // given back: past it and a page, as above the last) and no change
+    // waits (rule 2: past the change's pages), or with `complete` each
+    // such change completed in place. 0 when there is none.
+    fn fromFreed(self: *Self, size: usize, complete: bool) -> usize {
+        if self.*.freed.count == 0 { return 0 }
+        if self.*.changeCount != 0 { self.reap() }
+        const need = size + Page.SIZE
+        var position = self.*.freed.firstFrom(0)
+        while position != regions_module.NONE {
+            const range = self.*.freed.at(position).*
+            var at = range.start
+            while at < range.end && need <= range.end - at {
+                const next = self.*.regions.firstFrom(at)
+                if next != regions_module.NONE {
+                    const region = self.*.regions.at(next)
+                    if region.*.start < at + size {
+                        at = region.*.end + Page.SIZE
+                        continue
+                    }
+                }
+                const over = self.changeOver(at, at + size)
+                if over != Change.MOST {
+                    if complete { self.complete(over) } else { at = self.*.changes[over].to }
+                    continue
+                }
+                self.cutFreed(position, at, at + need)
+                return at
+            }
+            position = self.*.freed.next(position)
+        }
+        return 0
+    }
+
+    // [from, to) out of the range given back at `position`, which holds
+    // it. (Out of its middle, the part above becomes a range of its
+    // own; with no room for one more it is forgotten.)
+    fn cutFreed(self: *Self, position: usize, from: usize, to: usize) -> void {
+        const range = self.*.freed.at(position)
+        const end = range.*.end
+        if from == range.*.start {
+            if to == end { self.*.freed.removeAt(position) } else { self.*.freed.moveStart(position, to) }
+            return
+        }
+        range.*.end = from
+        if to != end { _ = self.*.freed.insert(Region.{ .start = to, .end = end, .kind = RegionKind.ANONYMOUS, .object = 0 }) }
+    }
+
+    // [start, end) given back (an extent no region is left in): one
+    // range with the range that ends at its start and with the one that
+    // starts at its end, where there are such.
+    fn addFreed(self: *Self, start: usize, end: usize) -> void {
+        // (The first range that ends at or above `start`: the one below
+        // that touches it, or the next above.)
+        const near = self.*.freed.firstFrom(start - 1)
+        if near != regions_module.NONE {
+            const range = self.*.freed.at(near)
+            if range.*.end == start {
+                range.*.end = end
+                const above = self.*.freed.next(near)
+                if above != regions_module.NONE && self.*.freed.at(above).*.start == end {
+                    range.*.end = self.*.freed.at(above).*.end
+                    self.*.freed.removeAt(above)
+                }
+                return
+            }
+            if range.*.start == end {
+                self.*.freed.moveStart(near, start)
+                return
+            }
+        }
+        _ = self.*.freed.insert(Region.{ .start = start, .end = end, .kind = RegionKind.ANONYMOUS, .object = 0 })
+    }
+
+    // [from, to) went out of the regions (an unmap, in a process that
+    // has had a second thread): each placed mapping it reached that has
+    // no region left in its extent is given back whole. One with a
+    // region left keeps all of its extent (rule 1: what was unmapped is
+    // its hole).
+    fn giveBackPlaced(self: *Self, from: usize, to: usize) -> void {
+        var position = self.*.placed.firstFrom(from)
+        while position != regions_module.NONE {
+            const extent = self.*.placed.at(position).*
+            if extent.start >= to { return }
+            const left = self.*.regions.firstFrom(extent.start)
+            if left != regions_module.NONE && self.*.regions.at(left).*.start < extent.end {
+                position = self.*.placed.next(position)
+                continue
+            }
+            self.*.placed.removeAt(position)
+            self.addFreed(extent.start, extent.end)
+            position = self.*.placed.firstFrom(extent.end)
+        }
+    }
+
     // ---- system calls on memory ----
 
     // `keep`: a fixed place that is (partly) mapped already stays as it
@@ -1136,6 +1385,9 @@ pub const Process = struct {
                 if !removed { return Status.no_memory }
             }
         } else {
+            // (A process that has had a second thread: among the
+            // addresses given back first.)
+            if self.*.reuses { return self.place(size, RegionKind.ANONYMOUS, 0) }
             start = self.*.mmapNext
             while true {
                 if start >= MMAP_END || size > MMAP_END - start { return Status.no_memory }
@@ -1152,7 +1404,12 @@ pub const Process = struct {
                 start = region.*.end + Page.SIZE
             }
         }
-        if !self.addRegion(start, start + size, RegionKind.ANONYMOUS, 0) { return Status.no_memory }
+        if !self.addRegion(start, start + size, RegionKind.ANONYMOUS, 0) {
+            // (What was mapped there is gone and nothing took its
+            // place.)
+            if self.*.reuses { self.giveBackPlaced(start, start + size) }
+            return Status.no_memory
+        }
         return @bitCast(isize, start)
     }
 
@@ -1186,6 +1443,7 @@ pub const Process = struct {
                 }
                 if !self.addRegion(address, end, RegionKind.RESERVED, 0) {
                     self.endChange(address, end, true)
+                    if self.*.reuses { self.giveBackPlaced(address, end) }
                     return Status.no_memory
                 }
                 self.endChange(address, end, true)
@@ -1200,6 +1458,7 @@ pub const Process = struct {
     // the caller with mapPage): the start, or a Status.
     pub fn reserve(self: *Self, size: usize) -> isize {
         if size == 0 { return Status.invalid }
+        if self.*.reuses { return self.place(size, RegionKind.RESERVED, 0) }
         if !self.roomFor(size) { return Status.no_memory }
         const start = self.*.mmapNext
         if !self.addRegion(start, start + size, RegionKind.RESERVED, 0) { return Status.no_memory }
@@ -1224,6 +1483,7 @@ pub const Process = struct {
         self.beginChangeNow()
         _ = self.removeRange(start, end)
         self.endChange(start, end, true)
+        if self.*.reuses { self.giveBackPlaced(start, end) }
     }
 
     // `count` pages of the memory object `m` from its page `first` mapped
@@ -1232,11 +1492,19 @@ pub const Process = struct {
     // Status. The region records the object's serial number.
     pub fn mapShared(self: *Self, m: *const memoryObjects.MemoryObject, first: usize, count: usize, writable: bool) -> isize {
         if count == 0 { return Status.invalid }
-        if count > (MMAP_END - MMAP_BASE) / Page.SIZE || !self.roomFor(count * Page.SIZE) { return Status.no_memory }
-        const start = self.*.mmapNext
+        if count > (MMAP_END - MMAP_BASE) / Page.SIZE { return Status.no_memory }
         const size = count * Page.SIZE
-        if !self.addRegion(start, start + size, RegionKind.SHARED, m.*.serial) { return Status.no_memory }
-        self.*.mmapNext += size + Page.SIZE
+        var start: usize = 0
+        if self.*.reuses {
+            const found = self.place(size, RegionKind.SHARED, m.*.serial)
+            if found < 0 { return found }
+            start = @bitCast(usize, found)
+        } else {
+            if !self.roomFor(size) { return Status.no_memory }
+            start = self.*.mmapNext
+            if !self.addRegion(start, start + size, RegionKind.SHARED, m.*.serial) { return Status.no_memory }
+            self.*.mmapNext += size + Page.SIZE
+        }
         const flags = Page.PRESENT | Page.USER | Page.SHARED | (if writable { Page.WRITABLE } else { 0 })
         var k: usize = 0
         while k < count {
@@ -1257,18 +1525,25 @@ pub const Process = struct {
 
     // (Anonymous memory's addresses are not usable after it: the caller
     // goes on at once, and only the frames wait for the other
-    // processors. A memory object's or a device's pages live on: there
-    // the caller waits too.)
+    // processors; where its addresses are handed out again, in a
+    // process that has had a second thread, they are passed by until
+    // those processors answered (fromFreed). A memory object's or a
+    // device's pages live on: there the caller waits too.)
     pub fn munmap(self: *Self, address: usize, length: usize) -> isize {
         if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT { return Status.invalid }
         const end = address + Page.up(length)
         // (Nothing waits and no other processor has the space loaded: as
         // before threads, the frames freed at once.)
-        if self.*.changeCount == 0 && !self.elsewhere() { return if self.removeRange(address, end) { @intCast(isize, 0) } else { Status.no_memory } }
+        if self.*.changeCount == 0 && !self.elsewhere() {
+            const whole = self.removeRange(address, end)
+            if self.*.reuses { self.giveBackPlaced(address, end) }
+            return if whole { @intCast(isize, 0) } else { Status.no_memory }
+        }
         if !self.beginChange() { return wait.AGAIN }
         const waits = self.*.changing != Change.MOST && self.mapsOther(address, end)
         const removed = self.removeRange(address, end)
         self.endChange(address, end, waits)
+        if self.*.reuses { self.giveBackPlaced(address, end) }
         return if removed { @intCast(isize, 0) } else { Status.no_memory }
     }
 
@@ -1281,6 +1556,7 @@ pub const Process = struct {
         self.beginChangeNow()
         _ = self.removeRange(address, end)
         self.endChange(address, end, false)
+        if self.*.reuses { self.giveBackPlaced(address, end) }
     }
 
     // (The break raised over pages with a change that is not complete
@@ -1521,6 +1797,9 @@ pub const Process = struct {
         self.*.breakEnd = self.*.breakStart
         self.*.mmapNext = MMAP_BASE
         self.*.regions.release()
+        // (The new program has one thread: it is placed as a process
+        // that never had a second, from MMAP_BASE up.)
+        self.forgetPlaces()
         // (No other thread of the process is on a processor: a replace
         // ends them first. What the space before still waited for goes
         // with it.)
