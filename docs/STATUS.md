@@ -929,6 +929,91 @@ guard remains conservative for programs importing `std.thread`, as the
 language requires; `std.mlx` deliberately imports neither thread module,
 so programs without threads keep export inlining.
 
+## Smart Threads, phase A: step 11, K4a (thread control and the thread list)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 11 (its "As built"
+says the calls as they are; where it and the designs differ, it wins).
+
+- The calls are 96 `thread_set`, 97 `thread_get` and 99 `thread_list`
+  (98, `system_topology`, answers `unsupported` until step 31):
+  native/threads.mlx, native/calls.mlx, spec/04-stdlib/os/brix.xml,
+  std/bootstrap/os/brix.mlx (`ThreadControl`, `ProcessorSet`,
+  `ThreadName`, `ThreadTimes`, `ThreadRecord` and the functions). A
+  thread is named by a handle, by its id with `what | 0x100` (a thread
+  of the caller's own process; std's and mlxlibc's threads have no
+  handle), or by 0 for the caller. thread_set: the set of processors
+  (32 bytes; `invalid` when none of them runs), the name (15 bytes of
+  printable ASCII), the thread the process's events go to, suspend
+  (synchronous: the thread is on no processor when the call returns)
+  and resume; thread_create's flag 2 makes a thread suspended; a kill
+  resumes the thread that takes a process's events. thread_get: the
+  same read, the 128-byte record, and the times as one 32-byte record
+  (processor time, cycles in user mode, when it was made, the processor
+  it is on and the last one). thread_list: a record a thread of one
+  process, or of every process the caller may see. Priority, energy,
+  domain, counted and why answer `unsupported`.
+- The scheduler (scheduler.mlx, thread.mlx, smp.mlx, processors.mlx):
+  `Brief.PINNED` for a thread whose set leaves out a running processor
+  and the table's count of them (no pass reads a set while it is 0),
+  `Brief.SUSPENDED`, `Notice.AWAY` for a thread that must leave its
+  processor from another one; scan takes a held thread only on a
+  processor of its set, an idle processor of the set is woken for it,
+  and a time slice's end on one of the set takes it where none idles.
+- `sysinfo threads [PID]` (projects/brix/tools/sysinfo): a line a
+  thread with its name, state, what it waits for, processor, times,
+  the set it is held to, and whether it is suspended, the first thread
+  or the one that takes the events.
+- std.thread (`std/src/thread.mlx`, `thread_os.mlx`,
+  `thread_os.brixos.mlx`): `CpuSet`, `setAffinity`, `affinity`,
+  `setName`, `name`, `times` (one `Times`: run time, user cycles, the
+  processor); on Linux through sched_setaffinity, prctl and the
+  thread's clock. A thread started with `Options.name` has the name in
+  the system's list.
+- mlxlibc on brixOS (`compiler/libc/sys_calls.brixos.mlx`,
+  `pthread.mlx`): sched_setaffinity, sched_getaffinity,
+  pthread_setaffinity_np, pthread_getaffinity_np, sched_getcpu,
+  pthread_setname_np, pthread_getname_np, prctl's PR_SET_NAME and
+  PR_GET_NAME and CLOCK_THREAD_CPUTIME_ID ask the kernel, where step 10
+  answered from the TCB and the process. `pthread_getcpuclockid` is new
+  on both systems. `sched.h` and `pthread.h` declare `cpu_set_t`, the
+  CPU_ macros and the functions through mlx-cheaders
+  (`compiler/libc/api/sched.mlx`, `pthread.mlx`); mlx-cc's `sched.h` is
+  `sched-base.h` under a wrapper.
+
+Runs (2026-12-15, all exit 0): `./mlx build brix`, `./mlx build
+kepler`; tools/check_brix_threads.sh at -smp 1, 4, 16 and 64
+(threadtest's 19 new lines of pin, name, suspend, events and times;
+`threadtest shown` with `sysinfo threads PID` and `sysinfo threads`
+saying the three named threads, one held to the last processor and
+suspended; tests/threads/thread_control.mlx; "0 waiting" at each, 0
+flush interrupts at one processor); tools/check_brix_libc.sh at 1, 4
+and 8 processors (tests/threads/libc_thread_control_brixos.c prints
+sets, threads, names, clocks; `threadtest clist` lists a C program's
+"c-main", "c-worker-0" and "c-worker-1"; no call of the Linux layer);
+tools/check_std_threads.sh (5 runs); tools/check_mlxlibc.sh (15,826
+ctypes comparisons, the thread clock's number and the set against
+glibc's); tools/check_cc.sh; tools/check_brix.sh,
+tools/check_brix_smp.sh, tools/check_brix_costs.sh;
+tools/check_brix_fetch.sh (the three calls' reads listed, and
+memory_requeue's two, which step 10 had left out);
+tests/threads/thread_table.mlx (13). (P), tools/check_brix_passes.sh,
+within tools/brix_passes.expected, not recorded again: a system call
+holds the kernel 4,010 cycles at -smp 1 with the step and without it
+(measured on a98d5cce4 the same day; the recorded 3,975 is older than
+step 10), 12,153 against 12,115 at -smp 4 (bound 12,176); the code
+graph's audit holds with goesOn and goesNoted among what the passes
+reach.
+
+Remains: priority, energy, domain, counted, why, `system_topology`
+and the record's accounting beyond the times (step 31); the times a
+processor (one sum a thread until then); a name is ASCII only;
+mlxlibc names or holds another thread only when it started it or it is
+the first thread. projects/brix/tools/gpucalls still probes call 95
+as "the number after the last": 95 is memory_requeue since step 10 and
+answers `unsupported` there only because of a flag bit in a register
+the probe leaves as it was; a number past the plan's table (104) is
+what it means.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an

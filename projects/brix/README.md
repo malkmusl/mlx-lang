@@ -301,6 +301,24 @@ not write are mapped without the write bit. projects/brix/tools/
 threadtest runs the cases with 1, 4, 16 and 64 processors
 (tools/check_brix_threads.sh).
 
+A thread is controlled and looked at with three more calls (96, 97 and
+99; step 11 of the same plan): thread_set gives a thread of the
+caller's process the set of processors it may run on (the scheduler
+takes it on those alone; a thread on another one moves at once), a name
+of 15 bytes, the process's events, or suspends and resumes it;
+thread_get reads the same, a thread's record and its times; thread_list
+gives a 128-byte record for every thread of a process, or of every
+process the caller may see. A thread is named by a handle, by its id
+(with 0x100 in `what`: the detached threads of std and of the C library
+have no handle), or by 0 for the caller. While no program holds a
+thread to a set the scheduler reads no set. `sysinfo threads [PID]`
+prints the list:
+
+    threads: 3
+    process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events
+    process 221 thread 26419203 "raw-worker-0": blocked on a word at 0x410990, last on processor 0, 0.000 s, 219142 cycles in user mode
+    process 221 thread 978948 "raw-worker-1": blocked on a word at 0x410990, last on processor 0, 0.000 s, 12304 cycles in user mode, held to processor 3, suspended
+
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
 the processors running the kernel, the uptime, and the kernel's counts
@@ -1886,9 +1904,22 @@ digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
 spec/04-stdlib/os/brix.xml, GpuDevices), and says so in one line ("gpu:
 programs' work on compute ring 0: 7936 MiB of the card's memory and ...
-MiB of the system's for programs, address spaces 1 to 7, streams checked
-and copied"); the card's record (/devices/gpu0) lists compute ring 0
-from then on, and not before or at any other boot. A program opens
+MiB of the system's for programs, the card's address spaces 1 to 7
+shared by 64 contexts at the most, streams checked and copied"); the
+card's record (/devices/gpu0) lists compute ring 0
+from then on, and not before or at any other boot. The card runs work in
+one of its numbered address spaces, of which seven are handed out; a
+context's address space is its own directory and tables, and needs one of
+those numbers only while its work runs. So an eighth program is not
+refused (gpu_space.mlx, THE CARD'S NUMBERS, LENT): the first seven
+contexts run under their own numbers as before, and a later one is lent
+the number of the space that submitted longest ago and whose work has
+ended, with the very register writes a context's end makes (the number's
+base register back to the GART's table, flushed); the log says it in the
+context's first line ("gpu: context 7 (process 20): its first work ran
+on compute ring 0, in address space 8 under the card's number 1"). While
+every number's space has work on the ring, a submit of a context without
+a number waits as it waits for room. A program opens
 /devices/gpu0 (its owner is the
 person logged in at the seat, and root) and gets memory of the card
 (beyond the part the processor reaches, cleared by the card) or of the

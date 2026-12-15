@@ -21,6 +21,7 @@ const wl = @import("std.wayland")
 const canvas_module = @import("std.ui.canvas")
 const ui_app = @import("std.ui.app")
 const gpu_canvas = @import("std.ui.gpu_canvas")
+const gpu_canvas_change = @import("std.ui.gpu_canvas_change")
 const gpu_upload = @import("std.ui.gpu_upload")
 const gpu = @import("std.gpu")
 const vk = @import("std.vulkan")
@@ -273,6 +274,17 @@ pub const Panel = struct {
     keptSlot: isize
     stale: [8]i32
     staleAll: [2]bool
+    // The same for the frames the GPU draws, whose pixels the program does
+    // not read: what a frame changed is found from its commands
+    // (std.ui.gpu_canvas_change), and `behind` is what each slot's buffer
+    // is behind the picture by, painted with the change when the next
+    // frame goes into it.
+    behind: [2]gpu_canvas_change.Change
+    // A frame that changed nothing is given to nobody, so no frame
+    // callback paces the one after it: when its draw asked for another
+    // frame, that one is drawn no sooner than this (milliseconds; 0: any
+    // time).
+    restUntil: usize
     // MLX_FRAMES_SAY: each frame is said in a line on the errors, under
     // this name (the layer's namespace, the window's app id).
     saysFrames: bool
@@ -881,6 +893,7 @@ pub fn connect(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, wi
     panel.*.keepsFrames = false
     panel.*.kept = false
     panel.*.keptSlot = -1
+    panel.*.restUntil = 0
     panel.*.second = false
     const says = std.process.environmentFrom(std.process.environmentEntries(arguments), "MLX_FRAMES_SAY")
     panel.*.saysFrames = says != null && says.?.length > 0 && says.?.pointer[0] != 48
@@ -1258,8 +1271,17 @@ fn fitBuffers(panel: *Panel) -> bool {
     return true
 }
 
+// How long a frame that changed nothing and asked for another one keeps
+// the next from being drawn: a frame of the screen's, as the compositor's
+// frame callback would.
+const REST_MILLISECONDS: usize = 16
+
 fn redraw(panel: *Panel) -> void {
     if !panel.*.hasSurface || !panel.*.configured || panel.*.framePending || !panel.*.dirty || panel.*.width == 0 || panel.*.height == 0 { return }
+    if panel.*.restUntil != 0 {
+        if milliseconds() < panel.*.restUntil { return }
+        panel.*.restUntil = 0
+    }
     // A panel that left its device over a frame tries it again when the
     // wait is over (this frame is the device's then, in new buffers).
     if panel.*.frames == FRAMES_CPU { panel_frames_module.tryGpuAgain(panel) }
@@ -1281,6 +1303,9 @@ fn redraw(panel: *Panel) -> void {
     _ = diagnostics.frameBegin()
     defer diagnostics.frameEnd()
     const begun = if panel.*.saysFrames { std.time.monotonicNanoseconds() } else { 0 }
+    // What a frame the GPU draws changed (all of it until found).
+    var drawn = gpu_canvas_change.whole()
+    var forced = false
     if panel.*.frames == FRAMES_CPU {
         // (A client that keeps its frames finds the last one in the canvas.)
         panel_damage_module.bringUp(panel, slot)
@@ -1298,19 +1323,48 @@ fn redraw(panel: *Panel) -> void {
         const target = panel_frames_module.targetOf(panel, slot)
         var painted = false
         if panel.*.scene != 0 {
+            // (What the scene draws is not in the commands: all of it.)
             var scene: Scene = unsafe { @ptrFromInt(Scene, panel.*.scene) }
             const context = gpu_canvas.context(device)
             painted = gpu_canvas.record(device, target.*.buffer, 0, @intCast(u32, width)) && scene(panel.*.context, context, target.*.buffer, @intCast(u32, width), @intCast(u32, height)) && gpu.submit(context)
+            if painted && panel.*.frames == FRAMES_SHM_COPY { gpu_upload.copyBytes(slotAddress(panel, slot), target.*.address, width * height * 4) }
         } else {
-            painted = gpu_canvas.paint(device, target.*.buffer, 0, @intCast(u32, width))
+            // What the frame changed against the one painted before it,
+            // which is the one the compositor was given last (every
+            // frame painted is given); all of it while the buffers hold
+            // no frame of this canvas.
+            if panel.*.keptSlot >= 0 { gpu_canvas_change.of(device, &drawn) }
+            if gpu_canvas_change.isNone(&drawn) {
+                if !panel.*.owesCommit {
+                    // The picture is the one shown: nothing for the GPU
+                    // to paint, nothing to copy, nothing to give the
+                    // compositor. A draw that asked for another frame
+                    // gets it after a frame's time.
+                    panel.*.shownFrames += 1
+                    if panel.*.dirty { panel.*.restUntil = milliseconds() + REST_MILLISECONDS }
+                    if panel.*.saysFrames {
+                        const no_part: [4]i32 = [4]i32{ 0, 0, 0, 0 }
+                        panel_damage_module.say(panel, (std.time.monotonicNanoseconds() - begun) / 1000, panel_damage_module.NOTHING, &no_part)
+                    }
+                    return
+                }
+                // (An acknowledged configure wants its commit: a pixel's
+                // damage.)
+                gpu_canvas_change.add(&drawn, 0, 0, 1, 1)
+                forced = true
+            }
+            // That, and what this slot's buffer is behind by, is painted
+            // and (where the GPU paints into a buffer of its own) copied
+            // into the slot.
+            var part_drawn: gpu_canvas_change.Change = undefined
+            gpu_canvas_change.toPaint(panel_damage_module.behindOf(panel), slot, &drawn, &part_drawn)
+            painted = gpu_canvas.paintPart(device, target.*.buffer, 0, @intCast(u32, width), &part_drawn)
+            if painted && panel.*.frames == FRAMES_SHM_COPY { gpu_upload.copyPart(slotAddress(panel, slot), target.*.address, width, height, &part_drawn) }
         }
         if !painted {
             panel_frames_module.leaveGpu(panel)
             panel.*.dirty = true
             return
-        }
-        if panel.*.frames == FRAMES_SHM_COPY {
-            gpu_upload.copyBytes(slotAddress(panel, slot), target.*.address, width * height * 4)
         }
     }
     // What of the frame the compositor is told changed (panel_damage.mlx):
@@ -1319,7 +1373,12 @@ fn redraw(panel: *Panel) -> void {
     // configure waits for its commit.
     var change = panel_damage_module.ALL
     var part: [4]i32 = [4]i32{ 0, 0, @intCast(i32, width), @intCast(i32, height) }
-    if panel.*.frames == FRAMES_CPU { change = panel_damage_module.changed(panel, slot, &part) }
+    if panel.*.frames == FRAMES_CPU {
+        change = panel_damage_module.changed(panel, slot, &part)
+    } else if !drawn.all {
+        change = if forced { panel_damage_module.SAME } else { panel_damage_module.PART }
+        gpu_canvas_change.boxOf(&drawn, @intCast(i32, width), @intCast(i32, height), &part)
+    }
     if panel.*.saysFrames { panel_damage_module.say(panel, (std.time.monotonicNanoseconds() - begun) / 1000, change, &part) }
     if change == panel_damage_module.NOTHING {
         if !panel.*.owesCommit { return }
@@ -1341,10 +1400,25 @@ fn redraw(panel: *Panel) -> void {
             panel.*.surface.damage(panel.*.damageRects[rect * 4], panel.*.damageRects[rect * 4 + 1], panel.*.damageRects[rect * 4 + 2], panel.*.damageRects[rect * 4 + 3])
             rect += 1
         }
-    } else {
+    } else if panel.*.frames == FRAMES_CPU {
         panel.*.surface.damage(part[0], part[1], part[2], part[3])
+    } else {
+        // Each rectangle the frame's commands changed.
+        var rect: usize = 0
+        while rect < drawn.count {
+            const one = gpu_canvas_change.rectOf(&drawn, rect)
+            panel.*.surface.damage(one[0], one[1], one[2], one[3])
+            rect += 1
+        }
     }
-    if panel.*.frames == FRAMES_CPU { panel_damage_module.given(panel, slot, change, &part) }
+    if panel.*.frames == FRAMES_CPU {
+        panel_damage_module.given(panel, slot, change, &part)
+    } else {
+        // The slot's buffer holds the picture; the other is behind by
+        // this frame's change too.
+        gpu_canvas_change.painted(panel_damage_module.behindOf(panel), slot, &drawn)
+        panel.*.keptSlot = @intCast(isize, slot)
+    }
     const callback = panel.*.surface.frame()
     callback.setHandler(onFrame, contextOf(panel))
     panel.*.framePending = true
@@ -1432,6 +1506,14 @@ pub fn run(panel: *Panel) -> !void {
             const now = milliseconds()
             if panel.*.nextTick == 0 { panel.*.nextTick = now + panel.*.tickInterval }
             const until = if panel.*.nextTick > now { @intCast(isize, panel.*.nextTick - now) } else { 0 }
+            if timeout < 0 || until < timeout { timeout = until }
+        }
+        // A frame that changed nothing asked for another: drawn when its
+        // rest is over (redraw), which the wait below must not outlast.
+        if panel.*.restUntil != 0 {
+            const now = milliseconds()
+            var until: isize = 0
+            if panel.*.restUntil > now { until = @intCast(isize, panel.*.restUntil - now) } else { panel.*.restUntil = 0 }
             if timeout < 0 || until < timeout { timeout = until }
         }
         timeout = appearance_module.due(appearanceOf(panel), timeout)
