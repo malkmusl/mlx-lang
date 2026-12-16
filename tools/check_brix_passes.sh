@@ -98,7 +98,14 @@
 # mark: else the queue's count answers and no brief is read); the polled
 # waits, each asked once, when an entry of the kernel that may have ended
 # one came since they were last asked (poll; the restless ones, a timer's
-# or a fence's, at every pass); the deadline heap's top while its time
+# or a fence's, whenever the polled waits are asked: by every pass that
+# looks for work for a processor with none, and by scan with a thread at
+# hand only once every thread that was ready at the last asking has been
+# taken and two ticks have come, so that a switch to a thread at hand
+# walks none of them; a walk begins with the newest wait and stops when
+# its pass has the ready threads it looks for, and goes to the end once
+# two ticks came since every wait was asked); the deadline heap's top
+# while its time
 # has come (expire); and, for an event a running thread has to take, the
 # threads the processors are on, while one was queued since the last
 # look (anyTold). A thread that waits on a word is on no line: a pass
