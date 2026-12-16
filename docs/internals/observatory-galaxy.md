@@ -447,7 +447,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   about one axis, the root's. Its files are the stars: depth first from
   the folders at the top (the most used of each folder first), cut into
   equal shares on four logarithmic spiral arms (three under 1 200
-  files, two under 200; pitch 0.14, so the arms almost run into each other; a galaxy of
+  files, two under 200; pitch 0.12, the arms so wide that they run into each other and the spiral is barely seen; a galaxy of
   under 200 files winds loosely, pitch 0.44, as a dozen bodies set beside
   the turn before throw each other out) that start evenly round the root, so
   a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
