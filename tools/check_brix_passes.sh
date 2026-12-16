@@ -90,27 +90,44 @@
 # took them from 238 to 0, and a kernel whose reads prepared no page
 # took 28 and passed while they were only said.
 #
-# What an entries figure is: each pass reads the threads' briefs
-# (projects/brix/kernel/thread.mlx: 16 bytes a thread, all a pass reads
-# of one, up to the table's top) and each lookup the process table, at one
-# place, in its loop, an entry a round, and counts the rounds its loop
-# ran (projects/brix/kernel/scheduler.mlx's find says how). Before the
-# figures are taken, this script holds that with the code graph
-# (tools/codemap): each of the five passes reads Threads.briefs at one
-# place, as const b = &self.*.threads.briefs[k], and opens no other
-# entry than its round's thread's: its process as
-# &self.*.processes[b.*.process], its record as
-# &self.*.threads.records[k] and its Linux view as &self.*.views[k] (for
-# a blocked thread whose wait it polls, or a running one whose events it
-# looks at); each of the five lookups reads Scheduler.processes at one
+# What an entries figure is. Since step 12 of the plan a pass goes over
+# no table: it walks the lines the thread table keeps
+# (projects/brix/kernel/thread.mlx): the ready queue from its head, up to
+# the first thread its processor may take (scan) or until enough are
+# found (runnableBeyond, noteQuiet, and only while a queued thread has a
+# mark: else the queue's count answers and no brief is read); the polled
+# waits, each asked once, when an entry of the kernel that may have ended
+# one came since they were last asked (poll; the restless ones, a timer's
+# or a fence's, at every pass); the deadline heap's top while its time
+# has come (expire); and, for an event a running thread has to take, the
+# threads the processors are on, while one was queued since the last
+# look (anyTold). A thread that waits on a word is on no line: a pass
+# reads nothing of it, however many there are. Each of those six walks
+# reads the threads' briefs (16 bytes a thread, all a walk reads of one
+# it does not open) and each lookup the process table, at one place, in
+# its loop, an entry a round, and counts the rounds its loop ran
+# (projects/brix/kernel/scheduler.mlx's find says how; rouse adds the
+# rounds of expire and poll to the pass under way). Before the figures
+# are taken, this script holds that with the code graph (tools/codemap):
+# each of the six walks (scan, runnableBeyond, noteQuiet, expire, poll,
+# anyTold) reads Threads.briefs at one place, as
+# const b = &self.*.threads.briefs[k], and opens no other entry than its
+# round's thread's: its process as &self.*.processes[b.*.process], its
+# record as &self.*.threads.records[k] and its Linux view as
+# &self.*.views[k] (for a blocked thread whose wait it polls, or a
+# running one whose events it looks at); nearestDeadline (the heap's
+# top, which the table says), anyToTell and rouse read none of the four
+# themselves; each of the five lookups reads Scheduler.processes at one
 # place, as &self.*.processes[k], and not the thread table or the views;
 # no other function of scheduler.mlx that a pass calls reads any of the
-# four; outside scheduler.mlx only native/processes.mlx's list and open
-# read the process table (process_list, process_open: system calls no
-# pass reaches), only thread.mlx (the table's own take, release and
-# clear) the briefs and the records, and nothing Scheduler.views (the
-# Linux layer reads its views through linux/threads.mlx); a reader more
-# is refused until it is looked at and added here.
+# four (what a walk needs of its round's thread it hands on: goes,
+# goesOn, goesNoted, readied); outside scheduler.mlx only
+# native/processes.mlx's list and open read the process table
+# (process_list, process_open: system calls no pass reaches), only
+# thread.mlx (the table's own: take, release, clear, the lines, the heap
+# and the audit) the briefs and the records, and nothing Scheduler.views
+# (the Linux layer reads its views through linux/threads.mlx); a reader
+# more is refused until it is looked at and added here.
 # So a loop that runs a round more counts it, and a pass that reads an
 # entry or the table a second time is refused. (Measured while the passes
 # read the process table, before step 4: nearestDeadline over capacity +
@@ -313,6 +330,10 @@ codemap() { "$work/mlx-codemap" -C "$repo_root" "$@"; }
 scheduler_file=projects/brix/kernel/scheduler.mlx
 thread_file=projects/brix/kernel/thread.mlx
 passes="scan runnableBeyond nearestDeadline noteQuiet anyToTell"
+# (The walks: the passes that read briefs themselves and the three they
+# share; the plain ones read no table.)
+walks="scan runnableBeyond noteQuiet expire poll anyTold"
+plain="nearestDeadline anyToTell rouse"
 lookups="find child changed hasChild groupLives"
 codemap outline "$scheduler_file" | awk '$2 == "function" { print $1, $3 }' > "$work/functions"
 codemap refs "$scheduler_file:Scheduler.processes" > "$work/table-refs"
@@ -343,7 +364,14 @@ reads "$work/view-refs" "$work/view-reads"
 # not followed by $3. said: the line of its first such read.
 count() { awk -F '\t' -v n="$2" -v at="${3:-}" '$1 == n && (at == "" || index($2, at) != 1)' "$1" | wc -l; }
 said() { awk -F '\t' -v n="$2" -v at="${3:-}" '$1 == n && (at == "" || index($2, at) != 1) { print $3; exit }' "$1"; }
-for name in $passes; do
+for name in $walks $plain $lookups; do
+    grep -q " $name\$" "$work/functions" || fail "no Scheduler.$name in $scheduler_file (mlx-codemap outline): this check names the passes' functions"
+done
+for name in $plain; do
+    [[ $(count "$work/brief-reads" "$name") -eq 0 && $(count "$work/table-reads" "$name") -eq 0 && $(count "$work/record-reads" "$name") -eq 0 && $(count "$work/view-reads" "$name") -eq 0 ]] \
+        || fail "Scheduler.$name reads the thread table, the process table or the Linux views itself: it walks nothing, and counts no round"
+done
+for name in $walks; do
     [[ $(count "$work/brief-reads" "$name") -eq 1 ]] || fail "Scheduler.$name reads the briefs at $(count "$work/brief-reads" "$name") places (mlx-codemap refs of Threads.briefs): a pass reads them at one, in its loop, so that the rounds it counts are the briefs it read"
     awk -F '\t' -v n="$name" '$1 == n' "$work/brief-reads" | to_end grep -q 'const b = &self\.\*\.threads\.briefs\[k\]' \
         || fail "Scheduler.$name reads the briefs as \"$(said "$work/brief-reads" "$name")\", not as one brief a round (const b = &self.*.threads.briefs[k])"
@@ -373,7 +401,7 @@ while [[ -n "${todo// /}" ]]; do
             [[ "$reached" == *" $callee "* ]] && continue
             reached="$reached$callee "
             next="$next $callee"
-            if [[ "$readers" == *" $callee "* && " $lookups " != *" $callee "* ]]; then
+            if [[ "$readers" == *" $callee "* && " $lookups $walks " != *" $callee "* ]]; then
                 fail "a pass calls Scheduler.$callee (through Scheduler.$name), which reads the process or the thread table, or the Linux views, itself: its entries count for no pass"
             fi
         done
@@ -389,7 +417,7 @@ others=$(cat "$work/brief-refs" "$work/record-refs" | awk -v s="$scheduler_file:
 [[ -z "$others" ]] || fail "the thread table's briefs or records are read outside scheduler.mlx and thread.mlx ($others): whether a pass reaches them is to be looked at, and this check told"
 views=$(awk -v s="$scheduler_file:" '/^projects\// && / read: / && index($0, s) != 1 { sub(/:.*/, ""); print }' "$work/view-refs" | sort -u | tr '\n' ' ')
 [[ -z "$views" ]] || fail "Scheduler.views is read outside scheduler.mlx ($views): the Linux layer reads its views through linux/threads.mlx"
-echo "ok   the code graph: the five passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
+echo "ok   the code graph: the six walks of the passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; nearestDeadline, anyToTell and rouse read no table; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # Waits (up to $2 s, 600 by default) until the output has a line matching
 # $1; fails at once when the kernel stopped by a fault of its own (it
