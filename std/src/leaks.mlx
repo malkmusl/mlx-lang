@@ -57,6 +57,17 @@
 // (kind: 0 a buffer, 1 exported as a dma-buf, 2 another process's
 // dma-buf, 3 this process's memory).
 //
+// A live watcher's memory bit (std.live's MEMORY) starts the watching at
+// that moment instead (watchFromNow): the blocks the program took before
+// are unknown to the debug allocator, so their frees go through and are
+// counted (fromBeforeCount), not said as invalid frees. While the bit is
+// on, each snapshot goes into the live segment as well, and each block
+// noted into its allocation ring with its place (the return address in
+// the first function along its stack that is not an allocator's,
+// named in the segment); off, nothing more is recorded, and the debug
+// allocator, which cannot be taken from under the blocks it handed out,
+// stays and passes the calls through.
+//
 // The functions are named as crashes name them (path:line:function), the
 // allocators' own left out. `mapped` is what a block takes: its tiny pages
 // for a small one (std.tinypage_allocator, 64 bytes each), whole pages for
@@ -68,6 +79,7 @@
 const debug_allocator = @import("../bootstrap/debug_allocator.mlx")
 const fs = @import("../bootstrap/fs.mlx")
 const host = @import("../bootstrap/os/host.mlx")
+const mem = @import("../bootstrap/mem.mlx")
 const pages = @import("../bootstrap/os/pages.mlx")
 const page_allocator = @import("../bootstrap/page_allocator.mlx")
 const text_module = @import("../bootstrap/text.mlx")
@@ -75,6 +87,7 @@ const tinypage_allocator = @import("../bootstrap/tinypage_allocator.mlx")
 const turns = @import("./turns.mlx")
 const diagnostics = @import("./diagnostics.mlx")
 const heap = @import("./heap.mlx")
+const live = @import("./live.mlx")
 
 const debug = debug_allocator
 
@@ -103,6 +116,11 @@ var describer: ?debug.Describe = null
 // waited for): a snapshot from afterNote or tick that finds it held is
 // skipped, the one being written says the same.
 var writing: u32 = 0
+// Whether blocks are recorded: from the watch on, until a live watcher's
+// memory bit turns off (never under MLX_LEAK_CHECK, which watches from
+// the start).
+var recording: bool = false
+var fromStart: bool = false
 
 pub fn describeWith(describe: debug.Describe) -> void {
     describer = describe
@@ -122,27 +140,39 @@ pub fn watch() -> bool {
         const file = host.open(&path, 525377, 420)
         if file >= 0 { output = @bitCast(usize, file) }
     }
-    if !start(output) && output != 2 { _ = host.close(@bitCast(isize, output)) }
+    if !start(output, false) && output != 2 { _ = host.close(@bitCast(isize, output)) }
+    fromStart = true
     return true
 }
 
 // Watches it whatever the environment says (tests).
 pub fn watchAlways() -> void {
-    if watching != WATCHING { _ = start(2) }
+    if watching != WATCHING { _ = start(2, false) }
 }
 
-// Sets the watching up, writing to `output`; false when another thread
-// did (this one waits until it is done).
-fn start(output: usize) -> bool {
+// Watches from now on (a live watcher's memory bit): the heap's blocks
+// from before, freed, are counted as such (fromBeforeCount); true when
+// watching.
+pub fn watchFromNow() -> bool {
+    if watching != WATCHING { _ = start(2, true) }
+    return watching == WATCHING
+}
+
+// Sets the watching up, writing to `output`, `from_now` with the blocks
+// before unknown; false when another thread did (this one waits until it
+// is done).
+fn start(output: usize, from_now: bool) -> bool {
     if !@cmpxchgStrong(u32, &watching, 0, 1, acquire, monotonic).0 {
         while @atomicLoad(u32, &watching, acquire) != WATCHING { pages.yield() }
         return false
     }
     // The pages watched, and the heap's blocks through the debug
     // allocator over it (std.heap.allocator() hands it out from now on).
-    debug.init(&state, heap.raw())
+    debug.init(&state, heap.rawUnwatched())
+    state.passUnknown = from_now
     state.describe = describer
     state.output = output
+    recording = true
     prepareSnapshots()
     if buffers != 0 { state.after = afterNote }
     arena = turns.locate()
@@ -291,6 +321,142 @@ pub fn freeCount() -> usize {
     return count
 }
 
+// The frees and resizes of the heap's blocks from before watchFromNow.
+pub fn fromBeforeCount() -> usize {
+    if watching != WATCHING { return 0 }
+    debug.lock(&state)
+    const count = state.fromBefore
+    debug.unlock(&state)
+    return count
+}
+
+// ---------------------------------------------------------------------------
+// std.live's memory bit (std.crash.install has std.live tell these: this
+// module is imported by it, and std.live imports neither)
+
+// The bit turned on or off, at a check point (no allocator lock held, so
+// the watch may be set up here). On: watched from now (a watch already
+// there goes on), a snapshot at once from the main thread. Off: nothing
+// more recorded, the debug allocator stays; under MLX_LEAK_CHECK it is
+// never off. Told on again while on (a forked child), it keeps what is.
+pub fn turnMemory(on: bool) -> void {
+    if on {
+        if recording || !watchFromNow() { return }
+        state.paused = false
+        recording = true
+        if onMainThread() { snapshotUnlessHeld() }
+    } else if watching == WATCHING && !fromStart {
+        recording = false
+        state.paused = true
+    }
+}
+
+// Each look of std.live while the bit is on: a snapshot when a second
+// went by, from the main thread.
+pub fn lookTick() -> void {
+    if watching != WATCHING || !recording || buffers == 0 || !onMainThread() { return }
+    if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
+    snapshotUnlessHeld()
+}
+
+// Whether this is the main thread (its frame within 64 MiB of the one
+// std.turns noted for it: 0 until the main thread has located the arena,
+// std.crash's install at its start).
+fn onMainThread() -> bool {
+    const frame = @frameAddress()
+    const main = turns.mainFrame()
+    return main != 0 && frame + 67108864 >= main && frame <= main + 67108864
+}
+
+// The places of the blocks in the live segment: a stack's hash, the
+// return address it is named by (0: being named, or none named), in pairs
+// of words; the segment they were named in (a forked child's own starts
+// with none).
+const PLACE_TABLE_SLOTS: usize = 16384
+var placeTable: usize = 0
+var placesBase: usize = 0
+var placing: u32 = 0
+
+fn lockPlaces() -> void {
+    while !@cmpxchgStrong(u32, &placing, 0, 1, acquire, monotonic).0 { pages.yield() }
+}
+
+fn unlockPlaces() -> void {
+    @atomicStore(u32, &placing, 0, release)
+}
+
+fn nowNs() -> usize {
+    var seconds: isize = 0
+    var nanoseconds: isize = 0
+    if !host.clock(host.MONOTONIC, &seconds, &nanoseconds) || seconds < 0 { return 0 }
+    return @bitCast(usize, seconds) * 1000000000 + @bitCast(usize, nanoseconds)
+}
+
+// A block noted, into the live segment's allocation ring (when there is
+// a segment), with its place.
+fn noteLive(address: usize, length: usize, freed: bool) -> void {
+    const base = live.address()
+    if base == 0 || length == 0 || placeTable == 0 { return }
+    var frames: [12]usize = undefined
+    if !debug.framesOf(&state, address, &frames) { return }
+    live.putAllocation(nowNs(), diagnostics.frameCurrent(), placeOf(base, &frames), length, freed)
+}
+
+// The place of a stack: found in the table, else named (once per stack).
+fn placeOf(base: usize, frames: [*]const usize) -> usize {
+    var key = stackHash(frames)
+    if key == 0 { key = 1 }
+    const table = words(placeTable)
+    const mask = PLACE_TABLE_SLOTS - 1
+    lockPlaces()
+    if placesBase != base {
+        var at: usize = 0
+        while at < PLACE_TABLE_SLOTS * 2 {
+            table[at] = 0
+            at += 1
+        }
+        placesBase = base
+    }
+    var slot = key & mask
+    var probes: usize = 0
+    while table[slot * 2] != 0 {
+        if table[slot * 2] == key || probes == PLACE_TABLE_SLOTS {
+            const place = if probes == PLACE_TABLE_SLOTS { 0 } else { table[slot * 2 + 1] }
+            unlockPlaces()
+            return place
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    table[slot * 2] = key
+    table[slot * 2 + 1] = 0
+    unlockPlaces()
+    const place = namePlace(frames)
+    lockPlaces()
+    if placesBase == base && table[slot * 2] == key { table[slot * 2 + 1] = place }
+    unlockPlaces()
+    return place
+}
+
+// The first return address along the stack with a name that is not an
+// allocator's, named in the segment (0: none).
+fn namePlace(frames: [*]const usize) -> usize {
+    hold()
+    var place: usize = 0
+    var depth: usize = 0
+    while depth < DEPTH && frames[depth] != 0 && place == 0 {
+        var start: usize = 0
+        const named = nameOf(frames[depth], &start)
+        if named > 0 {
+            place = frames[depth]
+            live.putName(place, bytes(buffers + NAME_TEXT_AT + start)[0..named])
+        }
+        depth += 1
+    }
+    letGo()
+    return place
+}
+
 // ---------------------------------------------------------------------------
 // Snapshots
 
@@ -341,22 +507,26 @@ fn halves(address: usize) -> [*]u32 {
 }
 
 // The snapshot's path, and the memory to make it in.
+// (Without a runtime directory there is no file: the snapshots go into
+// the live segment alone.)
 fn prepareSnapshots() -> void {
     const path: [*]u8 = &snapshotPath
     var length = diagnostics.runtimeDirectory(path, "memory")
-    if length == 0 || length > 400 { return }
-    diagnostics.put(path, &length, "/")
-    var name: [128]u8 = undefined
-    const name_bytes: [*]u8 = &name
-    const name_length = diagnostics.programName(name_bytes, 128)
-    diagnostics.putBytes(path, &length, name_bytes, name_length)
-    diagnostics.put(path, &length, "-")
-    diagnostics.putNumber(path, &length, host.processId())
-    diagnostics.put(path, &length, ".memory")
-    path[length] = 0
-    snapshotLength = length
+    if length != 0 && length <= 400 {
+        diagnostics.put(path, &length, "/")
+        var name: [128]u8 = undefined
+        const name_bytes: [*]u8 = &name
+        const name_length = diagnostics.programName(name_bytes, 128)
+        diagnostics.putBytes(path, &length, name_bytes, name_length)
+        diagnostics.put(path, &length, "-")
+        diagnostics.putNumber(path, &length, host.processId())
+        diagnostics.put(path, &length, ".memory")
+        path[length] = 0
+        snapshotLength = length
+    }
     const mapping = pages.map(BUFFERS_SIZE, false)
     if mapping == 0 { return }
+    placeTable = pages.map(PLACE_TABLE_SLOTS * 16, false)
     buffers = mapping
     const keys = words(buffers + NAMES_AT)
     var slot: usize = 0
@@ -380,14 +550,12 @@ pub fn tick() -> void {
 // thread (the others share its value arena). (`lastSnapshot` and
 // `gpuChanges` are read whole outside the lock: a stale one only skips a
 // snapshot, or tries one the lock then decides.)
-fn afterNote(watched: usize) -> void {
+fn afterNote(watched: usize, address: usize, length: usize, freed: bool) -> void {
+    if !recording { return }
+    noteLive(address, length, freed)
     const noted = @atomicRmw(usize, &events, add, 1, monotonic) + 1
     if noted % CHECK_EVERY != 0 { return }
-    // (The main thread's frame, as std.turns noted it: 0 until the main
-    // thread has located the arena, std.crash's install at its start.)
-    const frame = @frameAddress()
-    const main = turns.mainFrame()
-    if main == 0 || frame + 67108864 < main || frame > main + 67108864 { return }
+    if !onMainThread() { return }
     if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
     snapshotUnlessHeld()
 }
@@ -446,10 +614,16 @@ fn nameOf(address: usize, start: *usize) -> usize {
         var described: usize = 0
         if describer != null { describer.?(address, bytes(buffers + NAME_TEXT_AT + nameUsed), &described) }
         while length < described && text[nameUsed + length] != 43 && text[nameUsed + length] != 32 { length += 1 }
-        // The allocators' own frames are no news, nor std.gpu's.
+        // The allocators' own frames are no news (std.heap's, which hands
+        // its calls over while watched, among them), nor std.gpu's.
         var at: usize = 0
         while at + 14 <= length {
             if text_module.same(text[nameUsed + at..nameUsed + at + 14], "allocator.mlx:") { length = 0 }
+            at += 1
+        }
+        at = 0
+        while at + 17 <= length {
+            if text_module.same(text[nameUsed + at..nameUsed + at + 17], "std/src/heap.mlx:") { length = 0 }
             at += 1
         }
         at = 0
@@ -468,7 +642,7 @@ fn nameOf(address: usize, start: *usize) -> usize {
 // Writes the program's memory as it is now (see the top), with `writing`
 // held.
 fn snapshotHeld() -> void {
-    if watching != WATCHING || buffers == 0 || snapshotLength == 0 { return }
+    if watching != WATCHING || buffers == 0 { return }
     lastSnapshot = diagnostics.now()
     const out = bytes(buffers)
     const blocks_out = bytes(buffers + BLOCKS_AT)
@@ -753,19 +927,34 @@ fn residentKiB() -> usize {
     return pages * 4
 }
 
-// PATH.part: the header and places, the blocks, the mappings; then renamed
-// into place.
+// The header and places, the blocks, the mappings, one after the other
+// (the blocks and the mappings' lines moved down behind the header): into
+// PATH.part, then renamed into place, and into the live segment while it
+// records.
 fn writeSnapshot(out: [*]u8, length: usize, blocks_out: [*]u8, blocks_length: usize) -> void {
-    const path: [*]u8 = &snapshotPath
-    var part = snapshotLength + 1
-    diagnostics.putBytes(path, &part, path, snapshotLength)
-    diagnostics.put(path, &part, ".part")
-    path[part] = 0
-    const descriptor = host.open(path + snapshotLength + 1, 577, 420)
-    if descriptor < 0 { return }
-    var wrote = host.write(descriptor, @intFromPtr(out), length)
-    wrote = host.write(descriptor, @intFromPtr(blocks_out), blocks_length)
-    // The mappings, as map lines.
+    mem.copy(out + length, blocks_out, blocks_length)
+    var total = length + blocks_length
+    total += mapLines(out + total)
+    if snapshotLength != 0 {
+        const path: [*]u8 = &snapshotPath
+        var part = snapshotLength + 1
+        diagnostics.putBytes(path, &part, path, snapshotLength)
+        diagnostics.put(path, &part, ".part")
+        path[part] = 0
+        const descriptor = host.open(path + snapshotLength + 1, 577, 420)
+        if descriptor >= 0 {
+            _ = host.write(descriptor, @intFromPtr(out), total)
+            _ = host.close(descriptor)
+            _ = host.renameAt(host.AT_FDCWD, path + snapshotLength + 1, host.AT_FDCWD, path, 0)
+        }
+    }
+    if recording { live.putSnapshot(out, total) }
+}
+
+// The mappings, as map lines, moved to `into` (below them in the
+// buffers); their length.
+fn mapLines(into: [*]u8) -> usize {
+    var lines_length: usize = 0
     const maps = bytes(buffers + MAPS_AT)
     // (brixOS has no list of mappings: none are written.)
     const maps_file = host.open("/proc/self/maps".pointer, 0, 0)
@@ -778,7 +967,6 @@ fn writeSnapshot(out: [*]u8, length: usize, blocks_out: [*]u8, blocks_length: us
         }
         _ = host.close(maps_file)
         const lines = bytes(buffers + MAPS_AT + MAPS_SIZE / 2)
-        var lines_length: usize = 0
         var start: usize = 0
         while start < got && lines_length + 4200 < MAPS_SIZE / 2 {
             var end = start
@@ -813,10 +1001,9 @@ fn writeSnapshot(out: [*]u8, length: usize, blocks_out: [*]u8, blocks_length: us
             diagnostics.put(lines, &lines_length, "\n")
             start = end + 1
         }
-        wrote = host.write(descriptor, @intFromPtr(lines), lines_length)
+        mem.copy(into, lines, lines_length)
     }
-    _ = host.close(descriptor)
-    _ = host.renameAt(host.AT_FDCWD, path + snapshotLength + 1, host.AT_FDCWD, path, 0)
+    return lines_length
 }
 
 // Writes a snapshot now (tests; a program about to end).

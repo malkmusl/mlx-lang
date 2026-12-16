@@ -33,9 +33,10 @@ pub const Allocator = allocator_module.Allocator
 // Names a return address (path:line:name+0xOFFSET) into `out`.
 pub const Describe = fn(address: usize, out: [*]u8, length: *usize) -> void
 // Called after a block was noted handed out or given back, outside the
-// lock, with the state's address (std.leaks writes its snapshots from
-// there).
-pub const After = fn(state: usize) -> void
+// lock, with the state's address, the block's and its length, and whether
+// it was given back (std.leaks writes its snapshots and the live
+// segment's allocations from there).
+pub const After = fn(state: usize, address: usize, length: usize, freed: bool) -> void
 
 pub const STACK_DEPTH: usize = 12
 // Frees remembered after the block went (to tell a double free).
@@ -73,6 +74,15 @@ pub const DebugAllocator = struct {
     // Watching the page allocator (no child): frees of addresses mapped
     // before it started are let through.
     watching: bool
+    // Put over an allocator that handed out blocks before (std.heap's,
+    // watched from a moment on: std.leaks.watchFromNow): a free or resize
+    // of a block it never saw goes to the child as it is, counted in
+    // `fromBefore`, not said as an invalid free.
+    passUnknown: bool
+    fromBefore: usize
+    // Paused: blocks handed out are not noted (their frees, if they come,
+    // are blocks it never saw); those noted before are still followed.
+    paused: bool
     lock: u32
     // Open addressing on the address: record index + 1 (0: empty).
     slots: [*]u32
@@ -105,6 +115,9 @@ pub const DebugAllocator = struct {
 pub fn init(state: *DebugAllocator, child: Allocator) -> void {
     state.*.child = child
     state.*.watching = false
+    state.*.passUnknown = false
+    state.*.fromBefore = 0
+    state.*.paused = false
     state.*.lock = 0
     state.*.slotCapacity = 0
     state.*.used = 0
@@ -333,9 +346,20 @@ pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignmen
 // address never handed out (said on stderr). Watching the page allocator,
 // an address mapped before the watch began goes back as it is.
 pub fn noteFree(state: *DebugAllocator, address: usize, length: usize, alignment: usize) -> usize {
+    return noteFreeOf(state, address, length, alignment, false)
+}
+
+// noteFree; `of_child`: a block of the child's (the interface's free),
+// which passUnknown lets through as one from before.
+fn noteFreeOf(state: *DebugAllocator, address: usize, length: usize, alignment: usize, of_child: bool) -> usize {
     acquire(state)
     const slot = find(state, address)
     if slot >= state.*.slotCapacity {
+        if of_child && state.*.passUnknown {
+            state.*.fromBefore += 1
+            release(state)
+            return length
+        }
         if state.*.watching {
             release(state)
             return length
@@ -408,7 +432,8 @@ fn copyFrames(into: [*]usize, from: [*]const usize) -> void {
     }
 }
 
-// A block that grew or shrank in place.
+// A block that grew or shrank in place (one it never saw, with
+// passUnknown: counted as from before).
 pub fn noteResize(state: *DebugAllocator, address: usize, new_length: usize) -> void {
     acquire(state)
     const slot = find(state, address)
@@ -419,8 +444,25 @@ pub fn noteResize(state: *DebugAllocator, address: usize, new_length: usize) -> 
             if state.*.liveBytes > state.*.peakBytes { state.*.peakBytes = state.*.liveBytes }
             record.*.length = new_length
         }
+    } else if state.*.passUnknown {
+        state.*.fromBefore += 1
     }
     release(state)
+}
+
+// The functions that asked for the block at `address` (noted, live or
+// freed and still remembered) copied into `into`; false when it has none.
+pub fn framesOf(state: *DebugAllocator, address: usize, into: [*]usize) -> bool {
+    acquire(state)
+    const slot = find(state, address)
+    if slot >= state.*.slotCapacity {
+        release(state)
+        return false
+    }
+    const record = &state.*.records[@intCast(usize, state.*.slots[slot]) - 1]
+    unsafe { copyFrames(into, @ptrCast([*]const usize, &record.*.allocated)) }
+    release(state)
+    return true
 }
 
 // A block meant to stay until the program ends (a cache's, the program's
@@ -450,8 +492,9 @@ fn watchedAlloc(address: usize, length: usize, alignment: usize) -> void {
     const watcher = pageWatcher
     if watcher == 0 { return }
     const state = stateAt(watcher)
+    if state.*.paused { return }
     noteAlloc(state, address, length, alignment)
-    if state.*.after != null { state.*.after.?(watcher) }
+    if state.*.after != null { state.*.after.?(watcher, address, length, false) }
 }
 
 fn watchedFree(address: usize, length: usize, alignment: usize) -> usize {
@@ -459,7 +502,7 @@ fn watchedFree(address: usize, length: usize, alignment: usize) -> usize {
     if watcher == 0 { return length }
     const state = stateAt(watcher)
     const freed = noteFree(state, address, length, alignment)
-    if state.*.after != null { state.*.after.?(watcher) }
+    if state.*.after != null { state.*.after.?(watcher, address, freed, true) }
     return freed
 }
 
@@ -491,9 +534,9 @@ fn stateOf(context: *anyopaque) -> *DebugAllocator {
 fn debugAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
     const state = stateOf(context)
     const block = state.*.child.rawAlloc(length, alignment)
-    if block != null {
+    if block != null && !state.*.paused {
         noteAlloc(state, @intFromPtr(block.?), length, alignment)
-        if state.*.after != null { state.*.after.?(@intFromPtr(state)) }
+        if state.*.after != null { state.*.after.?(@intFromPtr(state), @intFromPtr(block.?), length, false) }
     }
     return block
 }
@@ -516,11 +559,11 @@ fn debugRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usiz
 
 fn debugFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
     const state = stateOf(context)
-    const allocated = noteFree(state, @intFromPtr(memory), length, alignment)
+    const allocated = noteFreeOf(state, @intFromPtr(memory), length, alignment, true)
     if allocated == 0 { return }
     if state.*.poison { mem.set(memory, POISON, allocated) }
     state.*.child.rawFree(memory, allocated, alignment)
-    if state.*.after != null { state.*.after.?(@intFromPtr(state)) }
+    if state.*.after != null { state.*.after.?(@intFromPtr(state), @intFromPtr(memory), allocated, true) }
 }
 
 pub fn interface(state: *DebugAllocator) -> Allocator {
@@ -758,9 +801,13 @@ fn putFrames(state: *DebugAllocator, text: [*]u8, length: *usize, frames: [*]con
 }
 
 // Whether a named frame is an allocator's own (a file ending in
-// "allocator.mlx").
+// "allocator.mlx", or std.heap's, which hands its calls over while
+// watched).
 fn isAllocator(text: [*]u8, from: usize, to: usize) -> bool {
-    const needle = "allocator.mlx:"
+    return contains(text, from, to, "allocator.mlx:") || contains(text, from, to, "std/src/heap.mlx:")
+}
+
+fn contains(text: [*]u8, from: usize, to: usize, needle: []const u8) -> bool {
     var at = from
     while at + needle.length <= to {
         var same = true

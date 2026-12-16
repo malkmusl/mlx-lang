@@ -15,7 +15,11 @@
 # check points (the functions the program spent its time in), sleeps the
 # signal cuts short still sleep their time, the bit off adds none; and a
 # forked child of a program started with MLX_PROFILE=1 samples into its own
-# segment.
+# segment. Then memory: a watcher's MEMORY bit starts std.leaks from that
+# moment, through the heap's allocator kept before it; the blocks from
+# before are counted, not said as invalid frees; the blocks taken after
+# are in the segment's snapshot and allocation ring with the function
+# that asked; and without the bit nothing is seen and nothing said.
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
@@ -73,5 +77,20 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program's profile exited $status"
     sed 's/^/     /' "$work/profile.out" "$work"/profile_fork.out 2>/dev/null || true
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" memory > "$work/memory.out" 2>&1 || status=$?
+if [[ $status -eq 13 && -s "$work/memory.out" ]]; then status=1; fi
+if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" memory_unwatched > "$work/memory_unwatched.out" 2>&1 || status=$?
+    if [[ $status -eq 13 && -s "$work/memory_unwatched.out" ]]; then status=2; fi
+fi
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: memory from the moment of watching"
+else
+    echo "FAIL live: live_program's memory exited $status (1, 2: it said something)"
+    sed 's/^/     /' "$work/memory.out" "$work"/memory_unwatched.out 2>/dev/null || true
     exit 1
 fi
