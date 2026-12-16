@@ -176,7 +176,12 @@ for n in "${counts[@]}"; do
     (( n == 1 )) || grep -aq "^brixOS: smp: $n processors listed, $n running\$" "$work/serial.txt" || fail "-smp $n: the other processors did not start"
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
-    (( $(grep -ac '^ok   ' "$work/serial.txt") == 57 )) || fail "-smp $n: threadtest has 57 lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    (( $(grep -ac '^ok   ' "$work/serial.txt") == 62 )) || fail "-smp $n: threadtest has 62 lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    # (Step 12: with every thread slot parked on a word, the scheduler's
+    # passes visit no more entries a kernel entry than with none, and
+    # the kernel's audit of its thread table finds nothing.)
+    grep -aq '^ok   parked: the passes visit no more entries a kernel entry than with none$' "$work/serial.txt" || fail "-smp $n: threadtest did not say what the passes visit with every thread slot parked"
+    grep -aq '^ok   parked: a branch could make no thread more (every slot is taken)$' "$work/serial.txt" || fail "-smp $n: threadtest did not fill the thread table with parked threads"
     # sysinfo's list of the program's threads, said twice (the program's
     # own, then every thread): the first thread, which waits for sysinfo
     # (or is on its way there); one parked on a word; one parked,
