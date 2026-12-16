@@ -113,6 +113,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         spans.registers = words + count * 4
         spans.branches = words + count * 5
         spans.calls = words + count * 6
+        spans.kinds = words + count * 7
     }
     var index: usize = 0
     while index < count {
@@ -120,6 +121,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         scores[index] = 0
         widths[index] = lir.NONE
         spans.loops[index] = lir.NONE
+        spans.kinds[index] = KIND_UNSEEN
         index += 1
     }
     weighLoops(ir, allocator, weights, spans.loops, count)
@@ -128,6 +130,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         countCalls(ir, spans.calls, count)
     }
     scoreSlots(ir, weights, scores, widths, count)
+    if valueHomeCapacity != 0 && floatHomes { markFloatSlots(ir, spans.kinds, count) }
     const given = assign(ir, scores, widths, spans, count)
     allocator.free(weight_memory.?, count * 8, 8)
     allocator.free(score_memory.?, count * 8, 8)
@@ -141,7 +144,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
 // branch goes back to (NONE: none), the candidates in the order they
 // are given registers, the register each was given, and a function's
 // branches back.
-const SPAN_ARRAYS: usize = 7
+const SPAN_ARRAYS: usize = 8
 const Spans = struct {
     firsts: [*]usize,
     lasts: [*]usize,
@@ -151,7 +154,15 @@ const Spans = struct {
     branches: [*]usize,
     // (valueHomes: countCalls.)
     calls: [*]usize,
+    // (floatHomes: markFloatSlots.)
+    kinds: [*]usize,
 }
+// A slot's kinds entry: not yet loaded or stored, loaded and stored as
+// a float of 32 or 64 bits only (the entry is the bits), or otherwise.
+const KIND_UNSEEN: usize = 0
+const KIND_OTHER: usize = 1
+// (markFloatSlots: a store that agrees with any.)
+const KIND_ANY: usize = 2
 // The best scored candidates of a function that may have a register
 // (the others are used too little to matter).
 const CANDIDATE_LIMIT: usize = 512
@@ -272,11 +283,11 @@ fn isValue(widths: [*]usize, value: usize, count: usize) -> bool {
 }
 
 // A float value of one register (an f32 or f64; not a comparison's,
-// which fcmp types by its operands).
+// which fcmp types by its operands), a parameter's too.
 fn isFloatValue(ir: *lir.Lir, value: usize) -> bool {
     const inst = lir.instAt(ir, value)
     const op = inst.*.opcode
-    if op == lir.Opcode.param || op == lir.Opcode.alloca || op == lir.Opcode.label || op == lir.Opcode.dead || op == lir.Opcode.fcmp || op == lir.Opcode.icmp ||
+    if op == lir.Opcode.alloca || op == lir.Opcode.label || op == lir.Opcode.dead || op == lir.Opcode.fcmp || op == lir.Opcode.icmp ||
         op == lir.Opcode.cmpxchg || op == lir.Opcode.tuple_literal || op == lir.Opcode.frame_local { return false }
     return region_loads.floatBits(inst.*.typeId) != 0
 }
@@ -297,6 +308,46 @@ fn countCalls(ir: *lir.Lir, calls: [*]usize, count: usize) -> void {
         if writesFloatRegisters(lir.instAt(ir, index).*.opcode) { seen += 1 }
         index += 1
     }
+}
+
+// kinds[slot] (floatHomes): the bits of the float every load of the slot
+// reads and every store writes, when they agree (KIND_OTHER when not).
+// Such a local may live in a float register (valueHome's table, on the
+// alloca) instead of the general ones.
+fn markFloatSlots(ir: *lir.Lir, kinds: [*]usize, count: usize) -> void {
+    var index: usize = 0
+    while index < count {
+        const inst = lir.instAt(ir, index)
+        const op = inst.*.opcode
+        if (op == lir.Opcode.load || op == lir.Opcode.store) && isSlot(ir, inst.*.arg0, count) {
+            var bits: usize = 0
+            if op == lir.Opcode.load {
+                bits = region_loads.floatBits(inst.*.typeId)
+            } else if inst.*.arg1 < count {
+                const stored = lir.instAt(ir, inst.*.arg1)
+                bits = region_loads.floatBits(stored.*.typeId)
+                // (A constant's bits suit a float of either width: a
+                // local set to 0 where it is declared.)
+                if stored.*.opcode == lir.Opcode.const_i { bits = KIND_ANY }
+            }
+            const slot = inst.*.arg0
+            if bits == KIND_ANY {
+                // (Agrees with the others.)
+            } else if bits == 0 {
+                kinds[slot] = KIND_OTHER
+            } else if kinds[slot] == KIND_UNSEEN {
+                kinds[slot] = bits
+            } else if kinds[slot] != bits {
+                kinds[slot] = KIND_OTHER
+            }
+        }
+        index += 1
+    }
+}
+
+fn isFloatSlot(ir: *lir.Lir, spans: Spans, value: usize, count: usize) -> bool {
+    if valueHomeCapacity == 0 || !floatHomes || !isSlot(ir, value, count) { return false }
+    return spans.kinds[value] == 32 || spans.kinds[value] == 64
 }
 
 fn isParameter(ir: *lir.Lir, value: usize, count: usize) -> bool {
@@ -428,9 +479,12 @@ fn assign(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans, count:
 }
 
 fn isCandidate(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, index: usize, count: usize) -> bool {
-    if isSlot(ir, index, count) { return scores[index] != lir.NONE && scores[index] > 1 && lir.registerHome(ir, index) == 0 }
+    if isSlot(ir, index, count) { return scores[index] != lir.NONE && scores[index] > 1 && lir.registerHome(ir, index) == 0 && valueHome(ir, index) == 0 }
     if isValue(widths, index, count) { return scores[index] > 1 && valueHome(ir, index) == 0 }
-    return parameterHomes && isParameter(ir, index, count) && scores[index] != lir.NONE && scores[index] > 1 && lir.parameterHome(ir, index) == 0
+    // (A float parameter's general register would go unused: the
+    // backend keeps it in its slot, or its float register as a value.)
+    return parameterHomes && isParameter(ir, index, count) && scores[index] != lir.NONE && scores[index] > 1 && lir.parameterHome(ir, index) == 0 &&
+        region_loads.floatBits(lir.instAt(ir, index).*.typeId) == 0
 }
 
 // Whether candidate `a` goes before `b`: the higher score, then the
@@ -528,13 +582,23 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
         const candidate = spans.order[at]
         var register: usize = 1
         var last_register = registerCount
-        if widths[candidate] == CROSS_FLOAT && candidate < count {
-            // A float register, if no call in the span writes it.
+        const float_slot = isFloatSlot(ir, spans, candidate, count)
+        if (widths[candidate] == CROSS_FLOAT && candidate < count) || float_slot {
+            // A float register, if no call in the span writes it (else a
+            // float local takes a general one).
             register = FLOAT_HOME_BASE + 1
             last_register = FLOAT_HOME_BASE + FLOAT_REGISTERS
             const first = spans.firsts[candidate]
             const last = spans.lasts[candidate]
             if last >= count || first + 1 >= count || (last > first + 1 && spans.calls[last] != spans.calls[first + 1]) { register = last_register + 1 }
+            while register <= last_register {
+                if fits(spans, at, register) { break }
+                register += 1
+            }
+            if register > last_register && float_slot {
+                register = 1
+                last_register = registerCount
+            }
         }
         while register <= last_register {
             if fits(spans, at, register) { break }
@@ -542,7 +606,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
         }
         if register <= last_register {
             spans.registers[candidate] = register
-            if isValue(widths, candidate, count) {
+            if isValue(widths, candidate, count) || register > FLOAT_HOME_BASE {
                 valueHomeTable[candidate] = @intCast(u8, register)
                 given += 1
                 at += 1
