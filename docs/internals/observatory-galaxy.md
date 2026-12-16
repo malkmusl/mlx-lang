@@ -1,14 +1,15 @@
 # Observatory: the Galactic Architecture update
 
-Status: **G0 (investigation and baseline)**. No production code is changed
-in this phase. This page records how the map works today, what limits it
-at the scale of this repository, the plan for phases G1 to G9, the test
-strategy, and how the baseline is measured.
+Status: **implemented on the CPU (G1, G2, G5 to G8; G3 without the worker
+thread), checked by `galaxy_check` and measured (section 7); G4 (GPU
+compute) and the thread parts of G3 are not done.** Sections 1 and 2
+record the map as it was before (G0); section 4.1 says what each phase
+became and what is left; section 8 is the galaxy as it is now.
 
 The feature belongs to MLX Observatory
 ([`projects/observatory/README.md`](../../projects/observatory/README.md)).
 Thread Knowledge (Smart Thread ownership, arenas, synchronisation) is a
-separate, later update; this one only leaves room for it (section 9).
+separate, later update; this one leaves it out (section 5).
 
 ## 1. The map as it is
 
@@ -123,7 +124,7 @@ The target is this repository: about 3 573 files, 136 458 declarations,
 
 | # | Finding | Where | Consequence |
 |---|---|---|---|
-| F1 | `collectEdges` stops after `MAX_EDGES` **raw references**, before folding duplicates | `graph.mlx:875` | With ~3.09 M uses only the first ~1.05 M are considered: about two thirds of the uses never reach the layout or the relation counts that depend on edges. Silent truncation of the semantic index. |
+| F1 | `collectEdges` stopped after `MAX_EDGES` (1 048 576) **eligible** references, before folding duplicates | `graph.mlx:875` | The cap counted only the uses that become edges (between two nodes of the graph, not within one declaration), not all 3.09 M uses: measured, 1 028 074 eligible uses against the cap of 1 048 576, so nothing was dropped yet, but the repository was at 98 % of it and the next growth would have cut silently. (G0 first read this as two thirds of the uses lost; that was wrong.) Fixed in G1: the edge arrays grow, `galaxy_check` recounts. |
 | F2 | `addNode` returns `NONE` past `MAX_NODES`, `addName` stores an empty name past `NAMES` | `graph.mlx:244`, `:230` | Not hit today (nodes ≈ 3.6 k files + folders + 136 k declarations + members < 524 k), but silent. |
 | F3 | `MAX_PRIMITIVES` 131 072 per frame | `scene.mlx:20` | The overview of the whole repository can need more (spheres + tree lines + import lines + glows); what comes last is dropped. |
 | F4 | `project` and `buildScene` touch every node every frame | `map_view.mlx:72`, `:111` | O(N) CPU per frame regardless of what is visible; no hierarchical culling, no LOD. |
@@ -133,8 +134,8 @@ The target is this repository: about 3 573 files, 136 458 declarations,
 | F8 | Reload is a full rebuild without position carry-over | `navigation.mlx:117` | No continuity guarantee when the tree changes (a new file renumbers every node after it). |
 | F9 | One upload of all primitives per frame | `scene.mlx:450` | CPU-to-GPU traffic grows with the scene, not with what changed. |
 
-F1 is a correctness bug independent of the galaxy and is fixed first, in
-G1, with a test (section 6).
+F1 was a latent limit independent of the galaxy; it is fixed in G1, with
+a check (section 6).
 
 ## 3. Target model
 
@@ -248,17 +249,52 @@ path kept (lavapipe and `MLX_CANVAS=cpu` must still draw), every existing
 Observatory check passing, no decorative points that could be taken for
 declarations.
 
+### 4.1 What each phase became
+
+The plan's files were folded together where that was simpler:
+`galaxy.mlx` holds the cut, masses, equilibrium, rotors and transitions
+(the plan's `physics.mlx`, `orbits.mlx`, `lod.mlx`); `octree.mlx` is the
+Barnes–Hut tree; the drawing is in `map_view.mlx`.
+
+| Phase | Done | Not done (yet) |
+|---|---|---|
+| G1 | Edge arrays grow (no cap); dropped nodes and names counted (`droppedNodes`, `droppedNames`) and checked; stable node keys (hash of the parent's key, kind and name); subsystem cut from mass share and coupling, with hubs (below); generated modules detected from the data and normalised to 4·√mass | |
+| G2 | Galaxies in a deterministic softened equilibrium pulled by their bridges (damping, step cap, adaptive step, energy stop, ≤ 600 steps); orbital decoration as composed rotors (root, galaxies, arms about their galaxy, planets about their file), an isometry at every `t`; controls: pause, speed, gravity, orbits, damping, reset, freeze subsystem, static | Velocity Verlet: the integrator is damped semi-implicit Euler |
+| G3 | Octree with Barnes–Hut (θ 0.7, softened) for the repulsion of folders and files in `relax` | One octree for the whole graph, not per subsystem; no worker thread and no double buffering (threads are left out of this update); no adaptive-rate simulation (the equilibrium is computed once per reading, the decoration is O(rotors) per frame) |
+| G4 | | GPU compute for forces and the decoration, persistent GPU buffers, GPU culling: not started. The CPU per-frame cost now follows what is visible (section 7.3) |
+| G5 | LOD 0–4 from the camera; hierarchical culling over the depth-first order (a subtree behind the camera or off the screen is skipped whole); subtrees too small to see drawn as their root (threshold by quality); aggregated bridges between galaxies; declarations fade in by size | Hysteresis and cross-fades between LOD levels; impostors at mass centres (a collapsed subtree is drawn as its root node) |
+| G6 | Galaxy cores lit, black holes (dark, ringed), nebula haze per galaxy (from its real extent), orbital trails for planets of files, filaments, depth brightness, quality presets (low, medium, high) | Optional lensing; labels by distance are the existing ones |
+| G7 | Free flight (Ctrl+arrows, Ctrl+Page Up/Down), orbit (as before), focus declaration (Enter), module (Alt+M), subsystem (Alt+G), tracking (the camera follows its focus as the galaxy turns), overview (Home), search-to-location and history (as before) | |
+| G8 | A reading again is matched by stable key: everything starts from where it rested, new nodes emerge, changed ones (what they use) are lit, removed ones fade where they were; the counts are in the note | The packing is recomputed, not incremental: adding one file can move unrelated nodes (14 units on `projects/observatory`, `galaxy_check --evolve`). No Git-history mode; `remember` and `beginTransition` are where it would hook in |
+| G9 | `galaxy_check` on the repository and the numbers of section 7.3 | Measurements on an RX 580; this page's numbers are from a cloud VM with lavapipe |
+
 ## 5. Room for Thread Knowledge (later update)
 
-Edges get a **relation layer** next to `RELATION_CALL/USE/IMPORT`: an
-open set of layer ids, each with its own weight in the force model and
-its own style in the renderer, defaulting to off. The future thread
-layers (ownership, isolation boundary, arena, arena switch, shared
-memory, synchronisation, borrow/lifetime, inter-thread messages) plug in
-there and must come from the compiler's metadata, not from guesses. This
-update defines the layer interface only and adds no thread semantics.
+Threads are still in progress, so this update leaves them out entirely:
+no thread semantics, no layer interface yet. The place for them stays
+the edges' relation (next to `RELATION_CALL/USE/IMPORT`): an open set of
+layer ids, each with its own weight in the equilibrium (where the
+bridges pull today) and its own style in the drawing, off by default.
+The thread layers (ownership, isolation boundary, arena, arena switch,
+shared memory, synchronisation, borrow/lifetime, inter-thread messages)
+are to come from the compiler's metadata, not from guesses.
 
 ## 6. Test strategy
+
+What exists: `projects/observatory/galaxy_check.mlx` (run by
+`tools/check_observatory.sh` on its test tree, on a copy with a file
+added, and with `MLX_GALAXY_REPO=1` on the repository) checks edge
+completeness against an independent recount, distinct ordered edges, no
+dropped nodes or names, every node in exactly one galaxy, galaxy spheres
+apart, bridges equal to the uses between galaxies, generated masses
+normalised, bit-identical equilibrium on a second build, Barnes–Hut
+against the exact sum, an hour of motion (every node stays at its
+distance from its rotor's pivot; reset draws the equilibrium), an
+unchanged reading with nothing new, changed or gone, and a file added
+that emerges. The GPU/CPU picture comparison runs with
+`MLX_CODEMAP_STILL=1` (the galaxy at rest, so both runs draw the same).
+The plan as written in G0 follows; the synthetic-tree cut test and the
+"no unrelated node moves" bound are not in it yet.
 
 - **Unit-level (Mlx test programs under `projects/observatory`, run by
   `tools/check_observatory.sh`):**
@@ -309,22 +345,86 @@ lavapipe numbers are recorded but are not the target.
 
 ### 7.3 Measured numbers
 
-Not yet measured. The cloud container this phase was written in has no
-`mlx-out/bin/compiler/mlx4`, and the bootstrap chain fails at the current
-sources (`zig-out/bin/mlx0` cannot build `compiler/selfhost/main.mlx`:
-stage-0 lacks builtins used in `std/bootstrap/tinypage_allocator.mlx`
-and `std/bootstrap/general_purpose_allocator.mlx`). The numbers are
-taken on a machine with a built toolchain before G1 starts, and entered
-here:
+Taken on a cloud VM (no GPU: Vulkan through lavapipe, which rasterises
+on the same CPU and so also slows the CPU-side numbers), the repository
+at this branch: 3 595 files, 558 756 symbols, 3 105 773 uses.
 
-| Measure | Value |
-|---|---|
-| index build (ms) | |
-| graph build without relax (ms) | |
-| relax, 36 rounds (ms) | |
-| nodes / edges / raw refs dropped by F1 | |
-| frame: project + buildScene (ms) | |
-| frame: sort + bin + upload (ms) | |
-| frame: GPU (ms) | |
-| primitives per overview frame; `full` set? | |
-| peak RSS (MiB) | |
+Build (`galaxy_check .`, headless, the same code as the app):
+
+| Measure | Before (G0 code) | After |
+|---|---|---|
+| index build (ms) | 3 092 | 3 104 |
+| graph: tree and edges (ms) | | 333 |
+| graph: galaxy prepare (keys, order, masses, cut, bridges) (ms) | | 219 |
+| graph: sizes (ms) | | 657 |
+| graph: relax, 36 rounds (ms) | 1 240 (2 218 with the tree) | 2 117 (Barnes–Hut repulsion added) |
+| graph: arrange (equilibrium, rotors) (ms) | | 62 |
+| graph build in all (ms) | 2 218 | 3 388 |
+| nodes / edges / eligible uses | 204 029 / 597 874 / 1 026 644 | 204 381 / 598 953 / 1 028 639 (none dropped) |
+| peak RSS, index + graph + checks (MiB) | 1 031 | 1 127 |
+| galaxies / generated modules / cores / black holes / bridges / rotors | | 57 / 33 / 53 / 46 / 190 / 5 746 |
+| Barnes–Hut vs exact (mean, share off by > 10 %) | | 1.4 %, 0.7 % |
+
+Frames (the app on the repository under `tools/wayland-test-host`, a
+demo script flying from the universe into `std/src`, the Vulkan
+subsystem, one file and back to a subsystem; `MLX_CODEMAP_FRAMES=1`;
+1 180 × 760, GPU path on lavapipe). CPU side per frame, median / 95th
+percentile, in ms:
+
+| Level | motion | projection and culling | scene | CPU in all | primitives | nodes placed |
+|---|---|---|---|---|---|---|
+| LOD 0 (universe) | 1.2 / 1.8 | 6.2 / 8.3 | 7.1 / 10.1 | 15.3 / 21.9 | 17 088 | 35 353 of 204 330 |
+| LOD 1 (a galaxy) | 1.3 / 2.0 | 4.6 / 6.8 | 4.4 / 6.8 | 11.1 / 15.9 | 7 203 | 21 667 |
+| LOD 2 (modules) | 1.3 / 1.7 | 2.9 / 3.7 | 3.9 / 4.9 | 9.0 / 11.1 | 10 874 | 10 864 |
+| LOD 3 (a file) | 1.3 / 2.2 | 2.7 / 3.3 | 3.0 / 7.2 | 8.1 / 14.6 | 8 149 | 9 013 |
+
+With the culling but the scene's loops still over all 204 k nodes, the
+universe took 19.3 ms median; walking only the placed nodes made it
+15.3. There is no frame baseline of the G0 code (it was not measured
+before the change). `scene.full` was not reached (at most ~17 600 of
+131 072 primitives).
+
+Not measured here: the GPU's time per frame (lavapipe is not the
+target), compositor FPS (the test host is not a compositor), and
+3840 × 1080: the test host passes bounds, but the app keeps its own
+window size (1 180 × 760). The CPU side does not depend on the
+resolution; the 60 FPS goal at 3840 × 1080 on an RX 580 is to be
+checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
+
+## 8. The galaxy as it is now
+
+- **Subsystems** are cut top-down from the root: a folder holding at
+  least 6 % of the mass splits into its children when at least two of
+  them hold 0.8 % each, the uses between its children are under 40 % of
+  the uses inside it, and its small children are few (at most 16, under
+  30 % of it). A folder of at least 12 % with more small children than
+  that becomes a **hub**: its substantial children are satellite
+  galaxies (laid out outside it, orbiting it), its small ones its core.
+  On this repository: 57 galaxies, among them `std/src` (hub; satellites
+  `shaping`, `sql`, `truetype`, `ui`, `unicode`, `wayland`, `vulkan.mlx`),
+  `compiler/libc` (hub; `freetype`, `glib`, `harfbuzz`, `icu`, `pulse`,
+  `soup`, `vulkan`), `compiler/cc`, `compiler/selfhost`,
+  `projects/brix/kernel`, `projects/desktop`, `projects/nebula`,
+  `projects/webkit`, `tests`, `docs`. No name decides any of it.
+- **Generated modules** (≥ 160 declarations, ≥ 75 % constants, fields or
+  members, < 0.5 uses out per declaration): 33, among them the Vulkan
+  and SPIR-V headers; laid out as rings, weighing 4·√ of what they hold.
+- **Spiral arms**: a galaxy folder with three or more children packs
+  them on two or three logarithmic spiral arms around its heaviest child
+  (the core); arms turn about the galaxy's axis, inner faster.
+- **Cores and black holes**: a galaxy's most used declaration is its core
+  (lit); a declaration used from at least 400 others is a black hole
+  (dark, ringed): `Allocator`, `String`, `Rect`, `VkStructureType`, ...
+- **Bridges** are the uses between two galaxies, summed; they pull the
+  galaxies together in the equilibrium (logarithmically) and are drawn
+  as filaments from afar.
+- **Motion** is decoration over the equilibrium: `drawn = P + M·(x − E)`
+  per rotor, the matrices composed top-down each frame; nothing it does
+  changes what is connected or where anything rests.
+- **Keys**: Alt+G subsystem, Alt+M module, Enter declaration, Home
+  overview, Ctrl+arrows and Ctrl+Page Up/Down free flight, Alt+P pause,
+  Alt+T static, Alt+Z reset, Alt+F freeze the selection's subsystem,
+  Alt+O trails, Alt+N bridges, Alt+Q quality, Alt+[ and Alt+] speed. The
+  sidebar's Galaxy section has the same switches, steppers for speed,
+  orbits, gravity and damping, and shows the level of detail and how
+  many nodes were drawn and skipped.

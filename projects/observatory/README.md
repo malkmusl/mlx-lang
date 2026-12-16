@@ -233,8 +233,41 @@ how many times. The edges pull on the layout for a few dozen rounds:
 - A spring holds each node near where it was packed, so the order stays
   readable, and sibling groups are kept from overlapping.
 
-The Galactic Architecture update (subsystems as galaxies, scalable
-physics, semantic level of detail) is planned in
+- Folders and files also push each other apart (a Barnes–Hut octree), so
+  crowded groups open up.
+
+On top of that the map is a galaxy, found from the code's own structure
+(never from names):
+
+- **Subsystems are galaxies.** A heavy folder whose children are weakly
+  coupled splits into them; one with many small files keeps those as its
+  core and sends its big children out as satellite galaxies (`std/src`,
+  `compiler/libc`). Each galaxy's folders and files lie on spiral arms
+  around its heaviest part.
+- **Generated modules** (thousands of constants that use little: the
+  Vulkan and SPIR-V headers, tables) are rings, weighing the square root
+  of what they hold, so they show without dominating.
+- **Cores and black holes.** The most used declaration of a galaxy is its
+  lit core; one used from hundreds of places is a black hole, dark and
+  ringed.
+- **Bridges.** The uses between two galaxies pull them together and are
+  drawn as filaments from afar.
+- **Motion.** The universe, each galaxy, its arms and every file's
+  declarations turn slowly. The motion is pure decoration over where
+  everything rests: it never changes what is connected, and Alt+T (Static)
+  stops it at rest. Alt+P pauses, Alt+Z resets, Alt+F freezes the
+  selection's subsystem, Alt+[ and Alt+] change the speed, Alt+O trails,
+  Alt+N bridges, Alt+Q quality; the sidebar's **Galaxy** section has the
+  same, with steppers for speed, orbits, gravity and damping and the
+  level of detail.
+- **Flying.** Alt+G flies to the selection's subsystem, Alt+M to its
+  module, Enter to it; Ctrl+arrows fly freely; the camera follows what it
+  flew to as it turns. Far away, what is too small to see is drawn as one
+  sphere; what is behind or off the screen is not touched.
+- **Reading again** (Ctrl+R) starts from where everything was: new
+  declarations emerge, changed ones light up, removed ones fade out.
+
+How it works, the checks (`galaxy_check`) and the numbers:
 [`docs/internals/observatory-galaxy.md`](../../docs/internals/observatory-galaxy.md).
 
 ## Findings
