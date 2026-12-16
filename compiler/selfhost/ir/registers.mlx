@@ -18,6 +18,7 @@ const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const lir = @import("./lir.mlx")
 const escape = @import("./escape.mlx")
 const operands = @import("./operands.mlx")
+const region_loads = @import("./region_loads.mlx")
 
 pub const REGISTERS: usize = 3
 // How many a client's functions may use (mlx-cc's C and C++ code, with
@@ -31,15 +32,65 @@ pub var narrowLocals: bool = false
 // is used, then lives in one for the whole function (the backend keeps
 // a float or multiword one in its slot as before).
 pub var parameterHomes: bool = false
+// Whether an instruction's single-word integer value read in another
+// block than its own (a value the backend's register cache, which keeps
+// a block's values, cannot hold) competes for them too: it then lives in
+// its register from where it is made to its last read (valueHome; the
+// backend writes it there instead of a frame slot).
+pub var valueHomes: bool = false
+// valueHome's table: the register (1..registerCount) per instruction of
+// the LIR registers.run last ran on (valueHomeLir), 0 for none.
+var valueHomeTable: [*]u8 = undefined
+var valueHomeCapacity: usize = 0
+var valueHomeLir: usize = 0
+var valueHomeAllocator: allocator_module.Allocator = undefined
+// Marks a value read outside its block in run's widths array (no slot's
+// width code is this); a float one, CROSS_FLOAT.
+const CROSS_BLOCK: usize = 1000
+const CROSS_FLOAT: usize = 1001
+// With floatHomes, a float value read outside its block whose span has
+// no call in it (nothing writes a float register but a call) may have
+// one of FLOAT_REGISTERS float registers (x86_64: xmm8..xmm15), numbered
+// FLOAT_HOME_BASE + 1 and up in valueHome's table.
+pub var floatHomes: bool = false
+pub const FLOAT_HOME_BASE: usize = 16
+pub const FLOAT_REGISTERS: usize = 8
 const OPERAND_CAPACITY: usize = 64
 const LOOP_WEIGHT: usize = 8
 const WEIGHT_LIMIT: usize = 1073741824
 // No escape.SHARE_* bits are all of these (scoreSlots' answers per opcode).
 const SHARES_UNSEEN: u8 = 255
 
+// The register an instruction's value lives in (valueHomes), 0: none.
+pub fn valueHome(ir: *lir.Lir, index: usize) -> usize {
+    if valueHomeCapacity == 0 || valueHomeLir != @intFromPtr(ir) || index >= valueHomeCapacity { return 0 }
+    return @intCast(usize, valueHomeTable[index])
+}
+
+fn resetValueHomes(ir: *lir.Lir, allocator: allocator_module.Allocator, count: usize) -> void {
+    if valueHomeCapacity != 0 {
+        valueHomeAllocator.free(valueHomeTable, valueHomeCapacity, 1)
+        valueHomeCapacity = 0
+    }
+    valueHomeLir = 0
+    if !valueHomes { return }
+    const memory = allocator.alloc(count, 1)
+    if memory == null { return }
+    valueHomeTable = memory.?
+    valueHomeCapacity = count
+    valueHomeAllocator = allocator
+    valueHomeLir = @intFromPtr(ir)
+    var index: usize = 0
+    while index < count {
+        valueHomeTable[index] = 0
+        index += 1
+    }
+}
+
 // How many slots were given a register.
 pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
     const count = lir.instCount(ir)
+    resetValueHomes(ir, allocator, count)
     if count == 0 { return 0 }
     const weight_memory = allocator.alloc(count * 8, 8)
     const score_memory = allocator.alloc(count * 8, 8)
@@ -61,6 +112,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         spans.order = words + count * 3
         spans.registers = words + count * 4
         spans.branches = words + count * 5
+        spans.calls = words + count * 6
     }
     var index: usize = 0
     while index < count {
@@ -71,6 +123,10 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         index += 1
     }
     weighLoops(ir, allocator, weights, spans.loops, count)
+    if valueHomeCapacity != 0 {
+        markCrossBlockValues(ir, widths, spans.order, count)
+        countCalls(ir, spans.calls, count)
+    }
     scoreSlots(ir, weights, scores, widths, count)
     const given = assign(ir, scores, widths, spans, count)
     allocator.free(weight_memory.?, count * 8, 8)
@@ -85,7 +141,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
 // branch goes back to (NONE: none), the candidates in the order they
 // are given registers, the register each was given, and a function's
 // branches back.
-const SPAN_ARRAYS: usize = 6
+const SPAN_ARRAYS: usize = 7
 const Spans = struct {
     firsts: [*]usize,
     lasts: [*]usize,
@@ -93,6 +149,8 @@ const Spans = struct {
     order: [*]usize,
     registers: [*]usize,
     branches: [*]usize,
+    // (valueHomes: countCalls.)
+    calls: [*]usize,
 }
 // The best scored candidates of a function that may have a register
 // (the others are used too little to matter).
@@ -164,6 +222,83 @@ fn scoreAccess(scores: [*]usize, widths: [*]usize, slot: usize, code: usize, is_
     scores[slot] = scores[slot] + weight
 }
 
+// The values (valueHomes) read in another block than their own:
+// widths[value] = CROSS_BLOCK. `blocks` is scratch (each instruction's
+// block number).
+fn markCrossBlockValues(ir: *lir.Lir, widths: [*]usize, blocks: [*]usize, count: usize) -> void {
+    var buffer: [OPERAND_CAPACITY]usize = undefined
+    var number: usize = 0
+    var index: usize = 0
+    while index < count {
+        if lir.instAt(ir, index).*.opcode == lir.Opcode.label { number += 1 }
+        blocks[index] = number
+        index += 1
+    }
+    index = 0
+    while index < count {
+        const inst = lir.instAt(ir, index)
+        const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
+        var at: usize = 0
+        while at < read && at < OPERAND_CAPACITY {
+            const value = buffer[at]
+            if value < count && blocks[value] != blocks[index] && widths[value] == lir.NONE {
+                if isWordValue(ir, value) {
+                    widths[value] = CROSS_BLOCK
+                } else if floatHomes && isFloatValue(ir, value) {
+                    widths[value] = CROSS_FLOAT
+                }
+            }
+            at += 1
+        }
+        index += 1
+    }
+}
+
+// An instruction whose value is one integer word the backend keeps in a
+// register as it is (not a constant or an address it makes again where
+// it is read, nor a parameter or a slot, which have their own homes).
+fn isWordValue(ir: *lir.Lir, value: usize) -> bool {
+    const inst = lir.instAt(ir, value)
+    const op = inst.*.opcode
+    if op == lir.Opcode.param || op == lir.Opcode.alloca || op == lir.Opcode.const_i || op == lir.Opcode.const_f || op == lir.Opcode.frame_local ||
+        op == lir.Opcode.label || op == lir.Opcode.dead || op == lir.Opcode.fcmp || op == lir.Opcode.func_sym || op == lir.Opcode.global_address ||
+        op == lir.Opcode.string_literal || op == lir.Opcode.builtin_sym || op == lir.Opcode.addr || op == lir.Opcode.tls_address ||
+        op == lir.Opcode.cmpxchg || op == lir.Opcode.tuple_literal { return false }
+    return region_loads.isWordType(inst.*.typeId)
+}
+
+fn isValue(widths: [*]usize, value: usize, count: usize) -> bool {
+    return value < count && (widths[value] == CROSS_BLOCK || widths[value] == CROSS_FLOAT)
+}
+
+// A float value of one register (an f32 or f64; not a comparison's,
+// which fcmp types by its operands).
+fn isFloatValue(ir: *lir.Lir, value: usize) -> bool {
+    const inst = lir.instAt(ir, value)
+    const op = inst.*.opcode
+    if op == lir.Opcode.param || op == lir.Opcode.alloca || op == lir.Opcode.label || op == lir.Opcode.dead || op == lir.Opcode.fcmp || op == lir.Opcode.icmp ||
+        op == lir.Opcode.cmpxchg || op == lir.Opcode.tuple_literal || op == lir.Opcode.frame_local { return false }
+    return region_loads.floatBits(inst.*.typeId) != 0
+}
+
+// Whether an instruction may write the float registers: a call, a system
+// call, a client's external instruction (an asm text), a thread's start.
+fn writesFloatRegisters(op: lir.Opcode) -> bool {
+    return op == lir.Opcode.call || op == lir.Opcode.direct_call || op == lir.Opcode.syscall || op == lir.Opcode.external ||
+        op == lir.Opcode.external_value || op == lir.Opcode.clone_thread
+}
+
+// calls[i]: how many instructions before i write the float registers.
+fn countCalls(ir: *lir.Lir, calls: [*]usize, count: usize) -> void {
+    var seen: usize = 0
+    var index: usize = 0
+    while index < count {
+        calls[index] = seen
+        if writesFloatRegisters(lir.instAt(ir, index).*.opcode) { seen += 1 }
+        index += 1
+    }
+}
+
 fn isParameter(ir: *lir.Lir, value: usize, count: usize) -> bool {
     if value == lir.NONE || value >= count { return false }
     return lir.instAt(ir, value).*.opcode == lir.Opcode.param
@@ -183,12 +318,14 @@ fn scoreSlots(ir: *lir.Lir, weights: [*]usize, scores: [*]usize, widths: [*]usiz
     while index < count {
         const inst = lir.instAt(ir, index)
         const op = inst.*.opcode
-        if parameterHomes {
-            // Every read of a parameter's value counts.
+        if parameterHomes || valueHomeCapacity != 0 {
+            // Every read of a parameter's value counts, and of a value
+            // read outside its block.
             const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
             var at: usize = 0
             while at < read && at < OPERAND_CAPACITY {
-                if isParameter(ir, buffer[at], count) { scores[buffer[at]] = scores[buffer[at]] + weights[index] }
+                const value = buffer[at]
+                if (parameterHomes && isParameter(ir, value, count)) || isValue(widths, value, count) { scores[value] = scores[value] + weights[index] }
                 at += 1
             }
         }
@@ -290,8 +427,9 @@ fn assign(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans, count:
     return given
 }
 
-fn isCandidate(ir: *lir.Lir, scores: [*]usize, index: usize, count: usize) -> bool {
+fn isCandidate(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, index: usize, count: usize) -> bool {
     if isSlot(ir, index, count) { return scores[index] != lir.NONE && scores[index] > 1 && lir.registerHome(ir, index) == 0 }
+    if isValue(widths, index, count) { return scores[index] > 1 && valueHome(ir, index) == 0 }
     return parameterHomes && isParameter(ir, index, count) && scores[index] != lir.NONE && scores[index] > 1 && lir.parameterHome(ir, index) == 0
 }
 
@@ -309,7 +447,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
     var candidates: usize = 0
     var index = start + 1
     while index < end {
-        if isCandidate(ir, scores, index, count) {
+        if isCandidate(ir, scores, widths, index, count) {
             spans.order[candidates] = index
             candidates += 1
         }
@@ -344,6 +482,8 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
         spans.registers[candidate] = 0
         spans.firsts[candidate] = if isParameter(ir, candidate, count) { start } else { lir.NONE }
         spans.lasts[candidate] = start
+        // (A value's span starts where it is made.)
+        if isValue(widths, candidate, count) { touch(spans, candidate, candidate) }
         at += 1
     }
     // Their accesses, and the function's branches back.
@@ -353,7 +493,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
         const inst = lir.instAt(ir, index)
         const op = inst.*.opcode
         if (op == lir.Opcode.load || op == lir.Opcode.store) && inst.*.arg0 > start && inst.*.arg0 < end && spans.registers[inst.*.arg0] == 0 { touch(spans, inst.*.arg0, index) }
-        if parameterHomes {
+        if parameterHomes || valueHomeCapacity != 0 {
             const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
             var operand: usize = 0
             while operand < read && operand < OPERAND_CAPACITY {
@@ -387,12 +527,27 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
     while at < candidates {
         const candidate = spans.order[at]
         var register: usize = 1
-        while register <= registerCount {
+        var last_register = registerCount
+        if widths[candidate] == CROSS_FLOAT && candidate < count {
+            // A float register, if no call in the span writes it.
+            register = FLOAT_HOME_BASE + 1
+            last_register = FLOAT_HOME_BASE + FLOAT_REGISTERS
+            const first = spans.firsts[candidate]
+            const last = spans.lasts[candidate]
+            if last >= count || first + 1 >= count || (last > first + 1 && spans.calls[last] != spans.calls[first + 1]) { register = last_register + 1 }
+        }
+        while register <= last_register {
             if fits(spans, at, register) { break }
             register += 1
         }
-        if register <= registerCount {
+        if register <= last_register {
             spans.registers[candidate] = register
+            if isValue(widths, candidate, count) {
+                valueHomeTable[candidate] = @intCast(u8, register)
+                given += 1
+                at += 1
+                continue
+            }
             const slot = lir.instAt(ir, candidate)
             var code = lir.WIDTH_WORD
             if isSlot(ir, candidate, count) && widths[candidate] != lir.NONE { code = widths[candidate] }

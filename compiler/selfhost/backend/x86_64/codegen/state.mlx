@@ -4,6 +4,7 @@ const encoder = @import("../encoder.mlx")
 const target = @import("../target.mlx")
 const lir_module = @import("../../../ir/lir.mlx")
 const operands = @import("../../../ir/operands.mlx")
+const registers = @import("../../../ir/registers.mlx")
 const type_store = @import("../../../sema/types/store.mlx")
 
 const BLOCK_LABEL_STRIDE: usize = 32
@@ -154,6 +155,10 @@ pub const State = struct {
     // nextClobber: the next instruction at or after it that writes the
     // cache registers (instCount when none).
     cacheEpochs: [*]usize
+    // A value with a register of its own (registers.valueHome) is in it
+    // once its instruction ran: homeEpochs stamped with the function's
+    // epoch from then on (settleHome).
+    homeEpochs: [*]usize
     cacheAt: [*]u8
     cacheOwners: [*]usize
     blockEnds: [*]usize
@@ -257,6 +262,7 @@ pub const State = struct {
             state.*.deathHead = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.deathNext = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.cacheEpochs = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
+            state.*.homeEpochs = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.cacheAt = alloc.alloc(state.*.slotCapacity, 1).?
             state.*.cacheOwners = @ptrCast([*]usize, alloc.alloc(ALL_CACHE_COUNT * @sizeOf(usize), @alignOf(usize)).?)
             state.*.blockEnds = @ptrCast([*]usize, alloc.alloc((state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize)).?)
@@ -380,6 +386,7 @@ pub const State = struct {
             state.*.frameAddressEpochs[index] = 0
             state.*.lazyEpochs[index] = lir_module.NONE
             state.*.cacheEpochs[index] = lir_module.NONE
+            state.*.homeEpochs[index] = lir_module.NONE
             state.*.liveMarks[index] = 0
             state.*.deathHead[index] = lir_module.NONE
             state.*.deathNext[index] = lir_module.NONE
@@ -562,6 +569,7 @@ pub const State = struct {
             state.*.allocator.free(@ptrCast([*]u8, state.*.deathHead), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.deathNext), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.cacheEpochs), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
+            state.*.allocator.free(@ptrCast([*]u8, state.*.homeEpochs), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(state.*.cacheAt, state.*.slotCapacity, 1)
             state.*.allocator.free(@ptrCast([*]u8, state.*.cacheOwners), ALL_CACHE_COUNT * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.blockEnds), (state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize))
@@ -601,6 +609,12 @@ pub const State = struct {
     pub fn allocateOp(state: *Self, vreg: usize) -> i32 {
         if Self.isLazy(state, vreg) { return Self.materialize(state, vreg) }
         if Self.inCache(state, vreg) { return Self.materializeCached(state, vreg) }
+        if Self.isFloatHomed(state, vreg) {
+            if state.*.slotEpochs[vreg] == state.*.slotEpoch { return state.*.vregSlots[vreg] }
+            const slot = Self.allocateSlot(state, vreg)
+            encoder.emitMovMemXmm(state.*.enc, slot, Self.floatHome(state, vreg), Self.floatBits(state, lir_module.getInst(state.*.lir, vreg).typeId))
+            return slot
+        }
         if Self.isHomedParameter(state, vreg) { return Self.materializeHomedParameter(state, vreg) }
         return Self.allocateSlot(state, vreg)
     }
@@ -608,13 +622,69 @@ pub const State = struct {
     // A parameter kept in a callee-saved register for the function
     // (lir.parameterHome): one integer word (a float or multiword
     // parameter stays in its slot, whatever the pass gave it).
+    // (Or a value in its register of its own, valueHome, once it is
+    // there.)
     pub fn isHomedParameter(state: *Self, vreg: usize) -> bool {
-        if vreg >= state.*.slotCapacity || lir_module.parameterHome(state.*.lir, vreg) == 0 { return false }
+        if vreg >= state.*.slotCapacity { return false }
+        if lir_module.parameterHome(state.*.lir, vreg) == 0 { return state.*.homeEpochs[vreg] == state.*.slotEpoch && Self.valueHome(state, vreg) != 0 }
         return Self.deferrable(state, vreg)
     }
 
     pub fn parameterRegister(state: *Self, vreg: usize) -> target.Register {
-        return Self.homeRegister(lir_module.parameterHome(state.*.lir, vreg))
+        const home = lir_module.parameterHome(state.*.lir, vreg)
+        if home != 0 { return Self.homeRegister(home) }
+        return Self.homeRegister(Self.valueHome(state, vreg))
+    }
+
+    // The register (lir.registerHome's numbering) the value of the
+    // instruction at `index` lives in for its whole span
+    // (registers.valueHome), 0 for none: one integer word.
+    pub fn valueHome(state: *Self, index: usize) -> usize {
+        if index >= state.*.slotCapacity { return 0 }
+        const home = registers.valueHome(state.*.lir, index)
+        if home == 0 || home > registers.FLOAT_HOME_BASE || !Self.deferrable(state, index) { return 0 }
+        return home
+    }
+
+    // The float register (xmm8..xmm15) a float value lives in for its
+    // whole span (registers.floatHomes: no call in it), 0 for none.
+    pub fn floatHome(state: *Self, index: usize) -> usize {
+        if index >= state.*.slotCapacity { return 0 }
+        const home = registers.valueHome(state.*.lir, index)
+        if home <= registers.FLOAT_HOME_BASE || home > registers.FLOAT_HOME_BASE + registers.FLOAT_REGISTERS { return 0 }
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if !Self.isFloatValue(state, instruction) || Self.typeWordCount(state, instruction.typeId) != 1 { return 0 }
+        return home - registers.FLOAT_HOME_BASE - 1 + 8
+    }
+
+    // A float value in its float register (floatHome), from where it is
+    // made on.
+    pub fn isFloatHomed(state: *Self, vreg: usize) -> bool {
+        return vreg < state.*.slotCapacity && state.*.homeEpochs[vreg] == state.*.slotEpoch && Self.floatHome(state, vreg) != 0
+    }
+
+    // After the instruction at `index` is emitted: its value goes to its
+    // register of its own (valueHome) from wherever the emitter left it,
+    // unless it was made there; it is read from there from now on.
+    pub fn settleHome(state: *Self, index: usize) -> void {
+        const float_home = Self.floatHome(state, index)
+        if float_home != 0 {
+            if state.*.homeEpochs[index] == state.*.slotEpoch { return }
+            // (Left in its slot.)
+            encoder.emitMovXmmMem(state.*.enc, float_home, Self.allocateOp(state, index), Self.floatBits(state, lir_module.getInst(state.*.lir, index).typeId))
+            state.*.homeEpochs[index] = state.*.slotEpoch
+            return
+        }
+        const home = Self.valueHome(state, index)
+        if home == 0 || state.*.homeEpochs[index] == state.*.slotEpoch || state.*.fusedGep == index { return }
+        Self.loadOp(state, Self.homeRegister(home), index)
+        state.*.homeEpochs[index] = state.*.slotEpoch
+        // (A lazy load's register may change; the copy does not.)
+        if Self.isLazy(state, index) { state.*.lazyEpochs[index] = lir_module.NONE }
+    }
+
+    fn markHome(state: *Self, index: usize) -> void {
+        state.*.homeEpochs[index] = state.*.slotEpoch
     }
 
     // Its slot, written from the register once (the value never changes).
@@ -644,6 +714,17 @@ pub const State = struct {
         return cacheXmm(@intCast(usize, state.*.cacheAt[vreg]))
     }
 
+    // The float register a cached or homed float value is in.
+    pub fn floatRegisterOf(state: *Self, vreg: usize) -> usize {
+        if Self.isFloatCached(state, vreg) { return Self.cachedXmm(state, vreg) }
+        return Self.floatHome(state, vreg)
+    }
+
+    // A float value read from a register, cached or homed.
+    pub fn inFloatRegister(state: *Self, vreg: usize) -> bool {
+        return Self.isFloatCached(state, vreg) || Self.isFloatHomed(state, vreg)
+    }
+
     pub fn cachedRegister(state: *Self, vreg: usize) -> target.Register {
         return cacheRegister(@intCast(usize, state.*.cacheAt[vreg]))
     }
@@ -652,7 +733,7 @@ pub const State = struct {
     // register: one integer word, read, and read last in its block before
     // the next instruction that writes the registers.
     fn cacheable(state: *Self, index: usize) -> bool {
-        if index >= state.*.slotCapacity || !Self.deferrable(state, index) { return false }
+        if index >= state.*.slotCapacity || !Self.deferrable(state, index) || Self.valueHome(state, index) != 0 { return false }
         const last = state.*.lastUse[index]
         if last == lir_module.NONE || last > state.*.blockEnds[index] { return false }
         const clobber = state.*.nextClobber[index + 1]
@@ -689,7 +770,7 @@ pub const State = struct {
         if index >= state.*.slotCapacity { return false }
         const instruction = lir_module.getInst(state.*.lir, index)
         if !Self.isFloatValue(state, instruction) || Self.typeWordCount(state, instruction.typeId) != 1 { return false }
-        if state.*.slotEpochs[index] == state.*.slotEpoch { return false }
+        if state.*.slotEpochs[index] == state.*.slotEpoch || Self.floatHome(state, index) != 0 { return false }
         const last = state.*.lastUse[index]
         if last == lir_module.NONE || last > state.*.blockEnds[index] { return false }
         return state.*.nextClobber[index + 1] > last
@@ -716,6 +797,12 @@ pub const State = struct {
     // result in: a free one of the cache when the result can live there,
     // else xmm0 (stored to the slot by storeFloatResult).
     pub fn floatResultRegister(state: *Self, index: usize) -> usize {
+        const home = Self.floatHome(state, index)
+        if home != 0 {
+            // (Read from there from now on: the instruction writes it.)
+            state.*.homeEpochs[index] = state.*.slotEpoch
+            return home
+        }
         const at = Self.takeFloatCacheRegister(state, index)
         if at == ALL_CACHE_COUNT { return 0 }
         return cacheXmm(at)
@@ -737,6 +824,7 @@ pub const State = struct {
     // register of the cache taken for it.
     pub fn storeFloatResult(state: *Self, index: usize, xmm: usize, bits: usize) -> void {
         if Self.isFloatCached(state, index) && Self.cachedXmm(state, index) == xmm { return }
+        if Self.isFloatHomed(state, index) && Self.floatHome(state, index) == xmm { return }
         encoder.emitMovMemXmm(state.*.enc, Self.allocateOp(state, index), xmm, bits)
     }
 
@@ -745,6 +833,7 @@ pub const State = struct {
     // loaded with it.
     pub fn floatOperand(state: *Self, vreg: usize, scratch: usize, bits: usize) -> usize {
         if Self.isFloatCached(state, vreg) { return Self.cachedXmm(state, vreg) }
+        if Self.isFloatHomed(state, vreg) { return Self.floatHome(state, vreg) }
         const slot = Self.allocateOp(state, vreg)
         const held = encoder.heldXmm(state.*.enc, slot, bits)
         if held < 16 { return held }
@@ -754,8 +843,8 @@ pub const State = struct {
 
     // Operand `vreg` into float register `xmm`.
     pub fn loadFloat(state: *Self, xmm: usize, vreg: usize, bits: usize) -> void {
-        if Self.isFloatCached(state, vreg) {
-            const held = Self.cachedXmm(state, vreg)
+        if Self.isFloatCached(state, vreg) || Self.isFloatHomed(state, vreg) {
+            const held = Self.floatRegisterOf(state, vreg)
             if held != xmm { encoder.emitMovXmmXmm(state.*.enc, xmm, held) }
             return
         }
@@ -818,6 +907,8 @@ pub const State = struct {
     // would not stay in rax for the next instruction), else rax. The
     // result is stored with storeResult.
     pub fn resultRegister(state: *Self, index: usize) -> target.Register {
+        const home = Self.valueHome(state, index)
+        if home != 0 { return Self.homeRegister(home) }
         if Self.canRetainNext(state, index) { return target.Register.rax }
         const at = Self.takeCacheRegister(state, index)
         if at == CACHE_COUNT { return target.Register.rax }
@@ -825,6 +916,11 @@ pub const State = struct {
     }
 
     pub fn storeResult(state: *Self, index: usize, register: target.Register) -> void {
+        const home = Self.valueHome(state, index)
+        if home != 0 && register == Self.homeRegister(home) {
+            Self.markHome(state, index)
+            return
+        }
         if register == target.Register.rax { Self.storeRaxResult(state, index) }
     }
 
@@ -1034,7 +1130,16 @@ pub const State = struct {
             state.*.lazyPendingCount = 0
             return
         }
-        if Self.isBlockEnd(opcode) { Self.spillLazy(state, index, 0) }
+        if Self.isBlockEnd(opcode) {
+            Self.spillLazy(state, index, 0)
+            return
+        }
+        // A value made in its own register (valueHome): the lazy loads of
+        // that register go to their slots first, also those the
+        // instruction itself reads (its result may be written before its
+        // operands are read).
+        const value_home = Self.valueHome(state, index)
+        if value_home != 0 { Self.spillLazy(state, index - 1, value_home) }
     }
 
     // Before the instruction at `index`: at a block's end, the cached
@@ -1155,8 +1260,8 @@ pub const State = struct {
             encoder.emitMovRegReg(state.*.enc, destination, Self.cachedRegister(state, vreg))
             return
         }
-        if Self.isFloatCached(state, vreg) {
-            encoder.emitMovGpXmm(state.*.enc, destination, Self.cachedXmm(state, vreg), 64)
+        if Self.isFloatCached(state, vreg) || Self.isFloatHomed(state, vreg) {
+            encoder.emitMovGpXmm(state.*.enc, destination, Self.floatRegisterOf(state, vreg), 64)
             return
         }
         if Self.isHomedParameter(state, vreg) {
@@ -1199,6 +1304,12 @@ pub const State = struct {
     }
 
     pub fn storeImmediateResult(state: *Self, index: usize, value: i64) -> void {
+        const home = Self.valueHome(state, index)
+        if home != 0 {
+            encoder.emitMovRegImm64(state.*.enc, Self.homeRegister(home), value)
+            Self.markHome(state, index)
+            return
+        }
         if Self.canRetainNext(state, index) {
             state.*.pendingImmediateVreg = index
             state.*.pendingImmediateValue = value
@@ -1215,6 +1326,12 @@ pub const State = struct {
     }
 
     pub fn storeRaxResult(state: *Self, index: usize) -> void {
+        const home = Self.valueHome(state, index)
+        if home != 0 {
+            encoder.emitMovRegReg(state.*.enc, Self.homeRegister(home), target.Register.rax)
+            Self.markHome(state, index)
+            return
+        }
         if Self.canRetainNext(state, index) {
             state.*.pendingRaxVreg = index
             state.*.deferredSpillCount += 1
@@ -1404,8 +1521,11 @@ pub const State = struct {
     }
 
     // Which of them the function from `label_index` keeps locals in.
+    // (And reserves the float registers it keeps values in:
+    // encoder.reserveXmm.)
     pub fn functionRegisters(state: *Self, label_index: usize) -> usize {
         var mask: usize = 0
+        var floats: usize = 0
         var index = label_index + 1
         const total = lir_module.instCount(state.*.lir)
         while index < total {
@@ -1413,9 +1533,14 @@ pub const State = struct {
             if instruction.opcode == lir_module.Opcode.label && instruction.arg0 != lir_module.NONE { break }
             const home = lir_module.registerHome(state.*.lir, index)
             if home != 0 { mask = mask | Self.homeBit(home) }
-            if Self.isHomedParameter(state, index) { mask = mask | Self.homeBit(lir_module.parameterHome(state.*.lir, index)) }
+            if lir_module.parameterHome(state.*.lir, index) != 0 && Self.isHomedParameter(state, index) { mask = mask | Self.homeBit(lir_module.parameterHome(state.*.lir, index)) }
+            const value_home = Self.valueHome(state, index)
+            if value_home != 0 { mask = mask | Self.homeBit(value_home) }
+            const float_home = Self.floatHome(state, index)
+            if float_home != 0 { floats = floats | (@intCast(usize, 1) << @intCast(u6, float_home - 8)) }
             index += 1
         }
+        encoder.reserveXmm(state.*.enc, floats)
         return mask
     }
 
