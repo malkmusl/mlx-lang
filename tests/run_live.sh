@@ -170,16 +170,38 @@ fi
 
 rm -rf -- "$work/state/mlx/live"
 status=0
-pid=$(MLX_FRAMES=1 MLX_PROFILE=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" crash 2> "$work/crash.err") || status=$?
+pid=$(MLX_FRAMES=1 MLX_PROFILE=1 MLX_LEAK_CHECK=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" crash 2> "$work/crash.err") || status=$?
 frames_file=$(ls "$backup/$pid"-*.frames 2> /dev/null | head -1 || true)
 profile=$(ls "$backup/$pid"-*.profile 2> /dev/null | head -1 || true)
 drawn=$( [[ -n "$frames_file" ]] && head -1 "$frames_file" | cut -f5 || echo 0)
 samples=$( [[ -n "$profile" ]] && head -1 "$profile" | cut -f4 || echo 0)
-if [[ $status -eq 139 && "$drawn" == 15 && "$samples" -ge 60 ]] \
+memory_file=$(ls "$backup/$pid"-*.memory 2> /dev/null | head -1 || true)
+# (13: the segment, mapped by the parent, said CRASHED.)
+if [[ $status -eq 13 && "$drawn" == 15 && "$samples" -ge 60 && -n "$memory_file" ]] \
     && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spin$" "$profile"; then
-    echo "ok   live: a crash leaves the frames and the samples up to it"
+    echo "ok   live: a crash leaves the frames, the samples up to it and the memory; the segment says CRASHED"
 else
-    echo "FAIL live: live_program crash exited $status: ${drawn:-no} frames, ${samples:-no} samples in its files"
+    echo "FAIL live: live_program crash exited $status: ${drawn:-no} frames, ${samples:-no} samples, memory ${memory_file:-none} in its files"
     sed 's/^/     /' "$work/crash.err" | head -20
+    exit 1
+fi
+
+# A state directory whose path is long (2500 bytes): the backup files are
+# written whole or not at all, nothing past their paths' room, and the
+# program runs on as it would.
+long="$work/long"
+while [[ ${#long} -lt 2500 ]]; do long+="/$(printf 'd%.0s' $(seq 200))"; done
+mkdir -p "$long"
+status=0
+MLX_FRAMES=1 XDG_STATE_HOME="$long" XDG_RUNTIME_DIR="$work/run" "$work/live_program" frames_file > /dev/null 2> "$work/long_frames.err" || status=$?
+if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 XDG_STATE_HOME="$long" XDG_RUNTIME_DIR="$work/run" "$work/live_program" profile_file > /dev/null 2> "$work/long_profile.err" || status=$?
+fi
+stray=$(find "$long" -type f ! -regex '.*/[0-9]*-[0-9]*\.\(frames\|profile\)' 2> /dev/null | wc -l)
+if [[ $status -eq 13 && ! -s "$work/long_frames.err" && ! -s "$work/long_profile.err" && $stray -eq 0 ]]; then
+    echo "ok   live: a long state directory: no backup past its path's room, the program unharmed"
+else
+    echo "FAIL live: with a state directory of ${#long} bytes: exit $status, $stray stray files"
+    sed 's/^/     /' "$work/long_frames.err" "$work/long_profile.err" | head -20
     exit 1
 fi

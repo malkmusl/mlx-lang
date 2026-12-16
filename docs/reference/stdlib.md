@@ -812,7 +812,9 @@ start (at most 4096 functions; the ring's 10 s are not the limit), and
 rewrites the file each second of the live clock (written beside it,
 renamed into place). `live.onFlush(writer)` gives a writer of these files
 (the frames', the memory's, the profile's); `live.end()` (a panel's
-`framesFlush`) has each write now and says the state `ENDED`; std.crash's
+`framesFlush`, `leaks.finish()` at a service's or a loop's end) has each
+write now and says the state `ENDED`; a path longer than
+`diagnostics.LIVE_PATH` (2000 bytes) has no file; std.crash's
 handler, after its report, has them write what they have without an
 allocation or a lock waited for (the memory only when no thread holds a
 lock its snapshot takes; else its last, at most a second old, stays).
