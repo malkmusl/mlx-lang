@@ -103,6 +103,10 @@ pub const State = struct {
     // reads it (lastUse, the index of its last reader); lazyPending lists
     // the current block's lazy loads.
     lastUse: [*]usize
+    // Per value, its reads other than as the address of a load or a
+    // store (an 8-byte alloca read only so is not materialized: its
+    // loads and stores address its slot from rbp).
+    valueReads: [*]usize
     lazyEpochs: [*]usize
     lazyPending: [*]usize
     lazyPendingCount: usize
@@ -251,6 +255,7 @@ pub const State = struct {
             state.*.frameAddressEpochs = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.frameAddressOffsets = @ptrCast([*]i32, alloc.alloc(state.*.slotCapacity * @sizeOf(i32), @alignOf(i32)).?)
             state.*.lastUse = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
+            state.*.valueReads = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.lazyEpochs = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.lazyPending = @ptrCast([*]usize, alloc.alloc(LAZY_PENDING * @sizeOf(usize), @alignOf(usize)).?)
             state.*.freeSlots = @ptrCast([*]i32, alloc.alloc(state.*.slotCapacity * state.*.componentStride * @sizeOf(i32), @alignOf(i32)).?)
@@ -399,11 +404,36 @@ pub const State = struct {
         var index: usize = 0
         while index < state.*.slotCapacity {
             state.*.lastUse[index] = lir_module.NONE
+            state.*.valueReads[index] = 0
             index += 1
         }
         index = 0
         while index < count {
-            operands.visit(state.*.lir, index, lir_module.getInst(state.*.lir, index), state.*.lastUse, count, operands.LAST)
+            const instruction = lir_module.getInst(state.*.lir, index)
+            operands.visit(state.*.lir, index, instruction, state.*.lastUse, count, operands.LAST)
+            operands.visit(state.*.lir, index, instruction, state.*.valueReads, count, operands.COUNT)
+            if (instruction.opcode == lir_module.Opcode.load || (instruction.opcode == lir_module.Opcode.store && instruction.arg1 != instruction.arg0)) && instruction.arg0 < count {
+                state.*.valueReads[instruction.arg0] -= 1
+            }
+            index += 1
+        }
+        // A gep left to its loads and stores (deferredAddress) reads its
+        // base where they are.
+        index = 0
+        while index < count {
+            if Self.deferredAddress(state, index) {
+                const base = lir_module.getInst(state.*.lir, index).arg0
+                if state.*.lastUse[base] == lir_module.NONE || state.*.lastUse[base] < state.*.lastUse[index] {
+                    // A base in a register the function's allocation gave
+                    // it (ir/registers.mlx) is not kept past its last
+                    // reader there: the gep is made after all.
+                    if Self.allocatedRegister(state, base) {
+                        state.*.valueReads[index] = 1
+                    } else {
+                        state.*.lastUse[base] = state.*.lastUse[index]
+                    }
+                }
+            }
             index += 1
         }
     }
@@ -570,6 +600,7 @@ pub const State = struct {
             state.*.allocator.free(@ptrCast([*]u8, state.*.frameAddressEpochs), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.frameAddressOffsets), state.*.slotCapacity * @sizeOf(i32), @alignOf(i32))
             state.*.allocator.free(@ptrCast([*]u8, state.*.lastUse), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
+            state.*.allocator.free(@ptrCast([*]u8, state.*.valueReads), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.lazyEpochs), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.lazyPending), LAZY_PENDING * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.freeSlots), state.*.slotCapacity * state.*.componentStride * @sizeOf(i32), @alignOf(i32))
@@ -1034,7 +1065,11 @@ pub const State = struct {
         // (Lazy constants may come between them: Memory.addressesNext.)
         if (instruction.opcode == lir_module.Opcode.load || instruction.opcode == lir_module.Opcode.store) && instruction.arg0 < index {
             const previous = lir_module.getInst(state.*.lir, instruction.arg0)
-            if previous.opcode == lir_module.Opcode.gep && state.*.lastUse[instruction.arg0] == index { Self.releaseOperands(state, instruction.arg0, previous, instruction.arg0) }
+            if previous.opcode == lir_module.Opcode.gep && state.*.lastUse[instruction.arg0] == index {
+                Self.releaseOperands(state, instruction.arg0, previous, instruction.arg0)
+                // (A deferred one's base lives to here.)
+                Self.releaseOperands(state, instruction.arg0, previous, index)
+            }
         }
         // The values a loop kept alive to this branch.
         var dying = if index < state.*.slotCapacity { state.*.deathHead[index] } else { lir_module.NONE }
@@ -1131,6 +1166,40 @@ pub const State = struct {
     }
 
     // A lazy constant's value.
+    // A gep of a constant offset read only as the address of loads and
+    // stores: it makes no code, each of them addresses [base + offset]
+    // (Memory.emitGep, Memory.deferAddress), its base live to the last.
+    pub fn deferredAddress(state: *Self, vreg: usize) -> bool {
+        if vreg >= state.*.slotCapacity || state.*.valueReads[vreg] != 0 || state.*.lastUse[vreg] == lir_module.NONE { return false }
+        const instruction = lir_module.getInst(state.*.lir, vreg)
+        if instruction.opcode != lir_module.Opcode.gep || instruction.arg0 >= lir_module.instCount(state.*.lir) { return false }
+        return Self.staticOffset(state, instruction).0
+    }
+
+    // Whether `vreg` lives in a register given it for its span by the
+    // allocation before code is made (a parameter's or a value's home, a
+    // load of a local kept in a register, a value made in the register of
+    // the local stored to next).
+    fn allocatedRegister(state: *Self, vreg: usize) -> bool {
+        if lir_module.parameterHome(state.*.lir, vreg) != 0 || registers.valueHome(state.*.lir, vreg) != 0 { return true }
+        const instruction = lir_module.getInst(state.*.lir, vreg)
+        if instruction.opcode == lir_module.Opcode.load && lir_module.registerHome(state.*.lir, instruction.arg0) != 0 { return true }
+        return Self.forwardTarget(state, vreg) != 0
+    }
+
+    // A gep's offset when its index is a constant (or it has none).
+    pub fn staticOffset(state: *Self, instruction: lir_module.Inst) -> (bool, i32) {
+        if instruction.arg2 == 0 { return -> (true, 0) }
+        if instruction.arg2 > 2147483647 || instruction.arg1 >= lir_module.instCount(state.*.lir) { return -> (false, 0) }
+        const index = lir_module.getInst(state.*.lir, instruction.arg1)
+        if index.opcode != lir_module.Opcode.const_i { return -> (false, 0) }
+        const value = @bitCast(i64, @intCast(u64, index.arg0))
+        if value < -2147483648 || value > 2147483647 { return -> (false, 0) }
+        const offset = value * @intCast(i64, instruction.arg2)
+        if offset < -2147483648 || offset > 2147483647 { return -> (false, 0) }
+        return -> (true, @intCast(i32, offset))
+    }
+
     pub fn constantValue(state: *Self, vreg: usize) -> (bool, i64) {
         if !Self.isLazy(state, vreg) || Self.lazyHome(state, vreg) != 0 || Self.isLazyPlace(state, vreg) { return -> (false, 0) }
         return -> (true, Self.lazyConstant(state, vreg))
@@ -1174,10 +1243,16 @@ pub const State = struct {
         state.*.lazyValueCount += 1
     }
 
+    // Whether deferRegisterLoad leaves the load at `index` lazy, `before`
+    // more left so first.
+    pub fn canDeferRegisterLoad(state: *Self, index: usize, before: usize) -> bool {
+        return state.*.lazyPendingCount + before < LAZY_PENDING && Self.deferrable(state, index)
+    }
+
     // A whole-word load of a local kept in a register: true when it is
     // left lazy.
     pub fn deferRegisterLoad(state: *Self, index: usize) -> bool {
-        if state.*.lazyPendingCount >= LAZY_PENDING || !Self.deferrable(state, index) { return false }
+        if !Self.canDeferRegisterLoad(state, index, 0) { return false }
         state.*.lazyEpochs[index] = state.*.slotEpoch
         state.*.lazyPending[state.*.lazyPendingCount] = index
         state.*.lazyPendingCount += 1
@@ -1404,6 +1479,9 @@ pub const State = struct {
         const result = lir_module.getInst(state.*.lir, index)
         if Self.isFloatType(state, result.typeId) || Self.typeWordCount(state, result.typeId) != 1 { return false }
         if result.flags & lir_module.FLAG_RETAIN_NEXT == 0 || next_index >= state.*.slotCapacity { return false }
+        // (Read later too: the base of a gep left to its loads and
+        // stores, deferredAddress.)
+        if state.*.lastUse[index] != lir_module.NONE && state.*.lastUse[index] > next_index { return false }
         const next = lir_module.getInst(state.*.lir, next_index)
         return Self.supportedConsumer(state, next) && Self.instructionUses(state, next, index)
     }
