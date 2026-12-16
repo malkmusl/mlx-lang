@@ -8,7 +8,8 @@
 // function gives its most used such slots, a use inside a loop counting
 // LOOP_WEIGHT times per loop around it, one of REGISTERS registers each
 // (x86_64: rbx, r12, r13; aarch64: x19, x20, x21), marked on the slot's
-// alloca (flag bits 4 and 5; lir.registerHome reads them). Callees keep
+// alloca (flag bits 4 and 5; lir.registerHome reads them); locals whose
+// live spans do not meet share one (assign). Callees keep
 // these registers as the ABI asks, so a local held in one lives through
 // calls; the backend saves the ones a function uses in its prologue and
 // restores them on return. A backend that does not look keeps such slots
@@ -43,30 +44,63 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
     const weight_memory = allocator.alloc(count * 8, 8)
     const score_memory = allocator.alloc(count * 8, 8)
     const width_memory = allocator.alloc(count * 8, 8)
-    if weight_memory == null || score_memory == null || width_memory == null { return 0 }
+    const span_memory = allocator.alloc(count * 8 * SPAN_ARRAYS, 8)
+    if weight_memory == null || score_memory == null || width_memory == null || span_memory == null { return 0 }
     var weights: [*]usize = undefined
     var scores: [*]usize = undefined
     var widths: [*]usize = undefined
+    var spans: Spans = undefined
     unsafe {
         weights = @ptrCast([*]usize, weight_memory.?)
         scores = @ptrCast([*]usize, score_memory.?)
         widths = @ptrCast([*]usize, width_memory.?)
+        const words = @ptrCast([*]usize, span_memory.?)
+        spans.firsts = words
+        spans.lasts = words + count
+        spans.loops = words + count * 2
+        spans.order = words + count * 3
+        spans.registers = words + count * 4
+        spans.branches = words + count * 5
     }
     var index: usize = 0
     while index < count {
         weights[index] = 1
         scores[index] = 0
         widths[index] = lir.NONE
+        spans.loops[index] = lir.NONE
         index += 1
     }
-    weighLoops(ir, allocator, weights, count)
+    weighLoops(ir, allocator, weights, spans.loops, count)
     scoreSlots(ir, weights, scores, widths, count)
-    const given = assign(ir, scores, widths, count)
+    const given = assign(ir, scores, widths, spans, count)
     allocator.free(weight_memory.?, count * 8, 8)
     allocator.free(score_memory.?, count * 8, 8)
     allocator.free(width_memory.?, count * 8, 8)
+    allocator.free(span_memory.?, count * 8 * SPAN_ARRAYS, 8)
     return given
 }
+
+// Per instruction (assign's scratch): a candidate's first and last
+// access (its live span once loops are counted), the block label a
+// branch goes back to (NONE: none), the candidates in the order they
+// are given registers, the register each was given, and a function's
+// branches back.
+const SPAN_ARRAYS: usize = 6
+const Spans = struct {
+    firsts: [*]usize,
+    lasts: [*]usize,
+    loops: [*]usize,
+    order: [*]usize,
+    registers: [*]usize,
+    branches: [*]usize,
+}
+// The best scored candidates of a function that may have a register
+// (the others are used too little to matter).
+const CANDIDATE_LIMIT: usize = 512
+// A function with more candidates times loops than this gives each
+// register to one local, as if every span were the whole function (the
+// spans would cost more to work out than they save).
+const SPAN_WORK_LIMIT: usize = 4000000
 
 fn isSlot(ir: *lir.Lir, value: usize, count: usize) -> bool {
     if value == lir.NONE || value >= count { return false }
@@ -183,7 +217,7 @@ fn scoreSlots(ir: *lir.Lir, weights: [*]usize, scores: [*]usize, widths: [*]usiz
 
 // Every instruction between a block's label and a branch back to it
 // weighs LOOP_WEIGHT times more.
-fn weighLoops(ir: *lir.Lir, allocator: allocator_module.Allocator, weights: [*]usize, count: usize) -> void {
+fn weighLoops(ir: *lir.Lir, allocator: allocator_module.Allocator, weights: [*]usize, loops: [*]usize, count: usize) -> void {
     var blocks: usize = 0
     var index: usize = 0
     while index < count {
@@ -211,20 +245,21 @@ fn weighLoops(ir: *lir.Lir, allocator: allocator_module.Allocator, weights: [*]u
     while index < count {
         const inst = lir.instAt(ir, index)
         if inst.*.opcode == lir.Opcode.br {
-            weighLoop(labels, blocks, weights, inst.*.arg0, index)
+            weighLoop(labels, blocks, weights, loops, inst.*.arg0, index)
         } else if inst.*.opcode == lir.Opcode.condbr || inst.*.opcode == lir.Opcode.icmp_br {
-            weighLoop(labels, blocks, weights, inst.*.arg1, index)
-            weighLoop(labels, blocks, weights, inst.*.arg2, index)
+            weighLoop(labels, blocks, weights, loops, inst.*.arg1, index)
+            weighLoop(labels, blocks, weights, loops, inst.*.arg2, index)
         }
         index += 1
     }
     allocator.free(memory.?, blocks * 8, 8)
 }
 
-fn weighLoop(labels: [*]usize, blocks: usize, weights: [*]usize, target_block: usize, branch: usize) -> void {
+fn weighLoop(labels: [*]usize, blocks: usize, weights: [*]usize, loops: [*]usize, target_block: usize, branch: usize) -> void {
     if target_block >= blocks { return }
     const target = labels[target_block]
     if target == lir.NONE || target >= branch { return }
+    if loops[branch] == lir.NONE || target < loops[branch] { loops[branch] = target }
     var index = target
     while index <= branch {
         if weights[index] < WEIGHT_LIMIT { weights[index] = weights[index] * LOOP_WEIGHT }
@@ -232,9 +267,14 @@ fn weighLoop(labels: [*]usize, blocks: usize, weights: [*]usize, target_block: u
     }
 }
 
-// In each function, the REGISTERS best scored slots (used at least twice)
-// get a register each.
-fn assign(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, count: usize) -> usize {
+// In each function, the best scored slots (used at least twice) get a
+// register each, best first: one whose locals so far live apart from
+// this one's span (from its first access to its last, widened to every
+// loop that span reaches into: a value written there may be read on the
+// next pass). No branch reaches into a span from outside it but forward
+// to its first access, so two locals whose spans do not meet never hold
+// a value at the same time, and one register serves both.
+fn assign(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans, count: usize) -> usize {
     var given: usize = 0
     var start: usize = 0
     while start < count {
@@ -244,31 +284,166 @@ fn assign(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, count: usize) -> usi
         }
         var end = start + 1
         while end < count && !isFunctionLabel(lir.instAt(ir, end)) { end += 1 }
-        var register: usize = 1
-        while register <= registerCount {
-            var best: usize = lir.NONE
-            var best_score: usize = 1
-            var index = start + 1
-            while index < end {
-                if isSlot(ir, index, count) && scores[index] != lir.NONE && scores[index] > best_score && lir.registerHome(ir, index) == 0 {
-                    best = index
-                    best_score = scores[index]
-                }
-                if parameterHomes && isParameter(ir, index, count) && scores[index] > best_score && lir.parameterHome(ir, index) == 0 {
-                    best = index
-                    best_score = scores[index]
-                }
-                index += 1
-            }
-            if best == lir.NONE { break }
-            const slot = lir.instAt(ir, best)
-            var code = lir.WIDTH_WORD
-            if isSlot(ir, best, count) && widths[best] != lir.NONE { code = widths[best] }
-            slot.*.flags = slot.*.flags | @intCast(u8, register * 16 + code * 2)
-            given += 1
-            register += 1
-        }
+        given += assignFunction(ir, scores, widths, spans, start, end, count)
         start = end
     }
     return given
+}
+
+fn isCandidate(ir: *lir.Lir, scores: [*]usize, index: usize, count: usize) -> bool {
+    if isSlot(ir, index, count) { return scores[index] != lir.NONE && scores[index] > 1 && lir.registerHome(ir, index) == 0 }
+    return parameterHomes && isParameter(ir, index, count) && scores[index] != lir.NONE && scores[index] > 1 && lir.parameterHome(ir, index) == 0
+}
+
+// Whether candidate `a` goes before `b`: the higher score, then the
+// earlier.
+fn before(scores: [*]usize, a: usize, b: usize) -> bool {
+    if scores[a] != scores[b] { return scores[a] > scores[b] }
+    return a < b
+}
+
+fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans, start: usize, end: usize, count: usize) -> usize {
+    var buffer: [OPERAND_CAPACITY]usize = undefined
+    // The candidates, best first (a shell sort: no allocation), the
+    // CANDIDATE_LIMIT best kept.
+    var candidates: usize = 0
+    var index = start + 1
+    while index < end {
+        if isCandidate(ir, scores, index, count) {
+            spans.order[candidates] = index
+            candidates += 1
+        }
+        index += 1
+    }
+    if candidates == 0 { return 0 }
+    var gap = candidates / 2
+    while gap > 0 {
+        var i = gap
+        while i < candidates {
+            const value = spans.order[i]
+            var j = i
+            while j >= gap && before(scores, value, spans.order[j - gap]) {
+                spans.order[j] = spans.order[j - gap]
+                j -= gap
+            }
+            spans.order[j] = value
+            i += 1
+        }
+        gap = gap / 2
+    }
+    if candidates > CANDIDATE_LIMIT { candidates = CANDIDATE_LIMIT }
+    index = start + 1
+    while index < end {
+        spans.registers[index] = lir.NONE
+        index += 1
+    }
+    var at: usize = 0
+    while at < candidates {
+        const candidate = spans.order[at]
+        // (lir.NONE in registers until one is given: a candidate kept.)
+        spans.registers[candidate] = 0
+        spans.firsts[candidate] = if isParameter(ir, candidate, count) { start } else { lir.NONE }
+        spans.lasts[candidate] = start
+        at += 1
+    }
+    // Their accesses, and the function's branches back.
+    var loop_count: usize = 0
+    index = start + 1
+    while index < end {
+        const inst = lir.instAt(ir, index)
+        const op = inst.*.opcode
+        if (op == lir.Opcode.load || op == lir.Opcode.store) && inst.*.arg0 > start && inst.*.arg0 < end && spans.registers[inst.*.arg0] == 0 { touch(spans, inst.*.arg0, index) }
+        if parameterHomes {
+            const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
+            var operand: usize = 0
+            while operand < read && operand < OPERAND_CAPACITY {
+                const value = buffer[operand]
+                if value > start && value < end && spans.registers[value] == 0 { touch(spans, value, index) }
+                operand += 1
+            }
+        }
+        if spans.loops[index] != lir.NONE {
+            spans.branches[loop_count] = index
+            loop_count += 1
+        }
+        index += 1
+    }
+    const whole = loop_count > 0 && candidates * loop_count > SPAN_WORK_LIMIT
+    // Each span widened to the loops it reaches into.
+    at = 0
+    while at < candidates {
+        const candidate = spans.order[at]
+        if spans.firsts[candidate] == lir.NONE { spans.firsts[candidate] = start }
+        if whole {
+            spans.firsts[candidate] = start
+            spans.lasts[candidate] = end
+        } else if loop_count > 0 {
+            widen(spans, candidate, loop_count)
+        }
+        at += 1
+    }
+    var given: usize = 0
+    at = 0
+    while at < candidates {
+        const candidate = spans.order[at]
+        var register: usize = 1
+        while register <= registerCount {
+            if fits(spans, at, register) { break }
+            register += 1
+        }
+        if register <= registerCount {
+            spans.registers[candidate] = register
+            const slot = lir.instAt(ir, candidate)
+            var code = lir.WIDTH_WORD
+            if isSlot(ir, candidate, count) && widths[candidate] != lir.NONE { code = widths[candidate] }
+            slot.*.flags = slot.*.flags | @intCast(u8, register * 16 + code * 2)
+            given += 1
+        }
+        at += 1
+    }
+    return given
+}
+
+fn touch(spans: Spans, value: usize, index: usize) -> void {
+    if spans.firsts[value] == lir.NONE || index < spans.firsts[value] { spans.firsts[value] = index }
+    if index > spans.lasts[value] { spans.lasts[value] = index }
+}
+
+// `candidate`'s span widened to every loop of the function (a branch
+// back to a label, spans.branches) it meets, again after each widening.
+fn widen(spans: Spans, candidate: usize, loop_count: usize) -> void {
+    var changed = true
+    while changed {
+        changed = false
+        var at: usize = 0
+        while at < loop_count {
+            const branch = spans.branches[at]
+            const target = spans.loops[branch]
+            if spans.firsts[candidate] <= branch && spans.lasts[candidate] >= target {
+                if target < spans.firsts[candidate] {
+                    spans.firsts[candidate] = target
+                    changed = true
+                }
+                if branch > spans.lasts[candidate] {
+                    spans.lasts[candidate] = branch
+                    changed = true
+                }
+            }
+            at += 1
+        }
+    }
+}
+
+// Whether register `register` is free over the span of the candidate at
+// `at` in the order: no candidate before it given that register has a
+// span that meets it.
+fn fits(spans: Spans, at: usize, register: usize) -> bool {
+    const candidate = spans.order[at]
+    var other: usize = 0
+    while other < at {
+        const placed = spans.order[other]
+        if spans.registers[placed] == register && spans.firsts[placed] <= spans.lasts[candidate] && spans.firsts[candidate] <= spans.lasts[placed] { return false }
+        other += 1
+    }
+    return true
 }

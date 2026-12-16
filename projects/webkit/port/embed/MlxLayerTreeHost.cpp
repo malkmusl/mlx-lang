@@ -1749,8 +1749,12 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
         }
         damage = WTF::move(m_frameDamage);
         m_frameDamage = { };
-        if (trace)
-            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied)\n", (MonotonicTime::now() - started).milliseconds(), damage.size());
+        if (trace) {
+            IntRect bounds;
+            for (auto& rect : damage)
+                bounds.unite(rect);
+            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        }
         return true;
     }
     int copyWidth = std::min(width, m_frameSize.width());
