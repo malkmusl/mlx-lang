@@ -1,0 +1,1494 @@
+// The map as a galaxy (docs/internals/observatory-galaxy.md): the
+// subsystems of the code base found from its structure (never by name),
+// each laid out as a galaxy of its own, kept apart and pulled toward the
+// subsystems it depends on; and on top of where everything rests (the
+// equilibrium, the same bits for the same index) a motion that is a pure
+// function of time: the universe turns slowly, each galaxy about its own
+// axis, its arms a little faster inside than outside, the declarations of
+// each file about it. The motion never changes what is connected to what
+// and never drifts: it rotates, so every node stays on its orbit.
+//
+//   prepare(graph)   after the edges, before the sizes: stable keys, the
+//                    order of the tree (DFS), masses, generated modules,
+//                    the subsystems (the cut), cores, black holes, bridges
+//   arrange(graph)   after the layout: the galaxies apart, the rotors
+//   step(graph, ms)  each frame: the time and every rotor's frame
+//   drawnPoint(...)  where a resting point is drawn now
+const std = @import("std")
+const math = @import("std.math")
+const index_module = @import("../../tools/codemap/index.mlx")
+const m = @import("./math3d.mlx")
+const graph_module = @import("./graph.mlx")
+
+const Graph = graph_module.Graph
+const Node = graph_module.Node
+const NONE = graph_module.NONE
+const DIRECTORY = graph_module.DIRECTORY
+const FILE = graph_module.FILE
+const DECLARATION = graph_module.DECLARATION
+pub const Allocator = std.allocator.Allocator
+
+// What a node is in the galaxy (flags).
+pub const GALAXY: u8 = 1
+// Above the cut: a folder split into galaxies (the root too).
+pub const ABOVE: u8 = 2
+// A generated module: many constants that use little (Vulkan, SPIR-V,
+// tables), laid out as a ring, its weight normalised.
+pub const GENERATED: u8 = 4
+// The most used declaration of its galaxy (its core lit).
+pub const CORE: u8 = 8
+// A declaration used from very many places (a black hole).
+pub const BLACK_HOLE: u8 = 16
+// Its children turn about it (the root, galaxies, arms, files).
+pub const ROTOR: u8 = 32
+// A galaxy's direct child (a member of its arms: turns differentially).
+pub const ARM: u8 = 64
+// A heavy folder whose substantial children are galaxies of their own
+// (its satellites, outside it, orbiting it) and whose many small ones
+// stay in it (its core): std/src, compiler/libc.
+pub const HUB: u8 = 128
+
+pub const MAX_GALAXIES: usize = 192
+pub const MAX_ROTORS: usize = 65536
+const MAX_BRIDGES: usize = 18432
+
+// The cut (tunable, not names): a folder holding at least SPLIT_SHARE of
+// the whole is split into its children when they are weakly coupled (of
+// the uses between its children's subtrees and within them, less than
+// COUPLING_LIMIT between) and at least two of them are substantial
+// (MIN_SHARE); small children become dwarf galaxies, at most DWARFS of
+// them, and together under LOOSE_SHARE of the folder. A folder holding
+// HUB_SHARE of the whole with more small children than that becomes a
+// hub instead.
+pub const SPLIT_SHARE: f64 = 0.06
+pub const MIN_SHARE: f64 = 0.008
+pub const COUPLING_LIMIT: f64 = 0.4
+pub const DWARFS: usize = 16
+pub const LOOSE_SHARE: f64 = 0.3
+pub const HUB_SHARE: f64 = 0.12
+// A module is generated when it holds at least GENERATED_LEAST
+// declarations, GENERATED_SHARE of them constants or members, and uses
+// less than GENERATED_USES per declaration.
+pub const GENERATED_LEAST: u32 = 160
+pub const GENERATED_SHARE: f64 = 0.75
+pub const GENERATED_USES: f64 = 0.5
+// A black hole: used from at least BLACK_HOLE_USERS other nodes.
+pub const BLACK_HOLE_USERS: u32 = 400
+// A core: used at least CORE_USES times.
+pub const CORE_USES: f64 = 24.0
+
+// Quality of the picture.
+pub const QUALITY_LOW: u8 = 0
+pub const QUALITY_MEDIUM: u8 = 1
+pub const QUALITY_HIGH: u8 = 2
+
+pub const Galaxy = struct {
+    allocator: Allocator
+    // Per node.
+    flags: [*]u8
+    galaxyOf: [*]u32
+    // The nearest rotor above (strictly; NONE for the root) and the
+    // node's own rotor (NONE: not one).
+    rotorAbove: [*]u32
+    ownRotor: [*]u32
+    // The weight of what is under it (generated modules normalised), and
+    // the uses of it (from other nodes) and of what is under it.
+    mass: [*]f64
+    usesIn: [*]f64
+    pullUnder: [*]f64
+    usersIn: [*]u32
+    // The tree depth first: the order, each node's place in it, the end
+    // of each node's subtree in it (exclusive).
+    dfs: [*]u32
+    dfsAt: [*]u32
+    subtreeEnd: [*]u32
+    // The galaxies (nodes) and their resting middles and radii.
+    galaxies: [*]u32
+    galaxyCount: usize
+    galaxyX: [*]f64
+    galaxyY: [*]f64
+    galaxyZ: [*]f64
+    galaxyRadius: [*]f64
+    // Between subsystems: galaxy pairs, the uses between them.
+    bridgeA: [*]u32
+    bridgeB: [*]u32
+    bridgeUses: [*]u64
+    bridgeCount: usize
+    bridgeMatrix: [*]u64
+    // The rotors (in tree order: each after the one above it): their
+    // node, the rotor above, axis, speed (radians a second), angle now,
+    // the frame now (the drawn pivot, the 3x3 matrix).
+    rotorNode: [*]u32
+    rotorParent: [*]u32
+    axisX: [*]f64
+    axisY: [*]f64
+    axisZ: [*]f64
+    omega: [*]f64
+    angle: [*]f64
+    pivotX: [*]f64
+    pivotY: [*]f64
+    pivotZ: [*]f64
+    matrix: [*]f64
+    rotorCount: usize
+    // The controls.
+    paused: bool
+    staticMode: bool
+    speed: f64
+    orbit: f64
+    damping: f64
+    attraction: f64
+    frozen: u32
+    quality: u8
+    trails: bool
+    bridges: bool
+    tracking: bool
+    lastClock: usize
+    seconds: f64
+    // The level of detail drawn last (0 universe ... 4 declarations), and
+    // how many nodes were placed, drawn, skipped by the culling.
+    lod: u8
+    placed: usize
+    culled: usize
+    collapsed: usize
+    // The last equilibrium: how many steps it took, its energy left.
+    steps: usize
+    energy: f64
+    // A change of the index: where nodes were (resting) before it, which
+    // are new, which changed, since when (ms) it shows.
+    fromX: [*]f64
+    fromY: [*]f64
+    fromZ: [*]f64
+    born: [*]u8
+    transitionStart: usize
+    transitionActive: bool
+    transitionProgress: f64
+    // What was there and is no more: where, how big, its color.
+    ghostX: [*]f64
+    ghostY: [*]f64
+    ghostZ: [*]f64
+    ghostRadius: [*]f64
+    ghostColor: [*]u32
+    ghostCount: usize
+    // The previous build's resting places by key (open addressing).
+    tableKeys: [*]u64
+    tableX: [*]f64
+    tableY: [*]f64
+    tableZ: [*]f64
+    tableRadius: [*]f64
+    tableColor: [*]u32
+    tableSignature: [*]u64
+    tableSeen: [*]u8
+    tableUsed: bool
+    // Per node: a signature of what it uses (for "changed").
+    signature: [*]u64
+    // Scratch (per node).
+    countA: [*]u32
+    countB: [*]u32
+    scratchF: [*]f64
+}
+
+const TABLE: usize = 1048576
+const MAX_GHOSTS: usize = 8192
+
+fn bytes(allocator: Allocator, count: usize) -> [*]u8 { return allocator.alloc(count, 16).? }
+
+fn floats(allocator: Allocator, count: usize) -> [*]f64 {
+    unsafe { return @ptrCast([*]f64, bytes(allocator, count * 8)) }
+}
+
+fn words(allocator: Allocator, count: usize) -> [*]u32 {
+    unsafe { return @ptrCast([*]u32, bytes(allocator, count * 4)) }
+}
+
+fn longs(allocator: Allocator, count: usize) -> [*]u64 {
+    unsafe { return @ptrCast([*]u64, bytes(allocator, count * 8)) }
+}
+
+pub fn init(galaxy: *Galaxy, allocator: Allocator) -> void {
+    const nodes = graph_module.MAX_NODES
+    galaxy.*.allocator = allocator
+    galaxy.*.flags = bytes(allocator, nodes)
+    galaxy.*.galaxyOf = words(allocator, nodes)
+    galaxy.*.rotorAbove = words(allocator, nodes)
+    galaxy.*.ownRotor = words(allocator, nodes)
+    galaxy.*.mass = floats(allocator, nodes)
+    galaxy.*.usesIn = floats(allocator, nodes)
+    galaxy.*.pullUnder = floats(allocator, nodes)
+    galaxy.*.usersIn = words(allocator, nodes)
+    galaxy.*.dfs = words(allocator, nodes)
+    galaxy.*.dfsAt = words(allocator, nodes)
+    galaxy.*.subtreeEnd = words(allocator, nodes)
+    galaxy.*.galaxies = words(allocator, MAX_GALAXIES)
+    galaxy.*.galaxyX = floats(allocator, MAX_GALAXIES)
+    galaxy.*.galaxyY = floats(allocator, MAX_GALAXIES)
+    galaxy.*.galaxyZ = floats(allocator, MAX_GALAXIES)
+    galaxy.*.galaxyRadius = floats(allocator, MAX_GALAXIES)
+    galaxy.*.bridgeA = words(allocator, MAX_BRIDGES)
+    galaxy.*.bridgeB = words(allocator, MAX_BRIDGES)
+    galaxy.*.bridgeUses = longs(allocator, MAX_BRIDGES)
+    galaxy.*.bridgeMatrix = longs(allocator, MAX_GALAXIES * MAX_GALAXIES)
+    galaxy.*.rotorNode = words(allocator, MAX_ROTORS)
+    galaxy.*.rotorParent = words(allocator, MAX_ROTORS)
+    galaxy.*.axisX = floats(allocator, MAX_ROTORS)
+    galaxy.*.axisY = floats(allocator, MAX_ROTORS)
+    galaxy.*.axisZ = floats(allocator, MAX_ROTORS)
+    galaxy.*.omega = floats(allocator, MAX_ROTORS)
+    galaxy.*.angle = floats(allocator, MAX_ROTORS)
+    galaxy.*.pivotX = floats(allocator, MAX_ROTORS)
+    galaxy.*.pivotY = floats(allocator, MAX_ROTORS)
+    galaxy.*.pivotZ = floats(allocator, MAX_ROTORS)
+    galaxy.*.matrix = floats(allocator, MAX_ROTORS * 9)
+    galaxy.*.fromX = floats(allocator, nodes)
+    galaxy.*.fromY = floats(allocator, nodes)
+    galaxy.*.fromZ = floats(allocator, nodes)
+    galaxy.*.born = bytes(allocator, nodes)
+    galaxy.*.ghostX = floats(allocator, MAX_GHOSTS)
+    galaxy.*.ghostY = floats(allocator, MAX_GHOSTS)
+    galaxy.*.ghostZ = floats(allocator, MAX_GHOSTS)
+    galaxy.*.ghostRadius = floats(allocator, MAX_GHOSTS)
+    galaxy.*.ghostColor = words(allocator, MAX_GHOSTS)
+    galaxy.*.tableKeys = longs(allocator, TABLE)
+    galaxy.*.tableX = floats(allocator, TABLE)
+    galaxy.*.tableY = floats(allocator, TABLE)
+    galaxy.*.tableZ = floats(allocator, TABLE)
+    galaxy.*.tableRadius = floats(allocator, TABLE)
+    galaxy.*.tableColor = words(allocator, TABLE)
+    galaxy.*.tableSignature = longs(allocator, TABLE)
+    galaxy.*.tableSeen = bytes(allocator, TABLE)
+    galaxy.*.signature = longs(allocator, nodes)
+    galaxy.*.countA = words(allocator, nodes)
+    galaxy.*.countB = words(allocator, nodes)
+    galaxy.*.scratchF = floats(allocator, nodes)
+    galaxy.*.galaxyCount = 0
+    galaxy.*.bridgeCount = 0
+    galaxy.*.rotorCount = 0
+    galaxy.*.paused = false
+    galaxy.*.staticMode = false
+    galaxy.*.speed = 1.0
+    galaxy.*.orbit = 1.0
+    galaxy.*.damping = 0.82
+    galaxy.*.attraction = 1.0
+    galaxy.*.frozen = NONE
+    galaxy.*.quality = QUALITY_MEDIUM
+    galaxy.*.trails = true
+    galaxy.*.bridges = true
+    galaxy.*.tracking = true
+    galaxy.*.lastClock = 0
+    galaxy.*.seconds = 0.0
+    galaxy.*.lod = 0
+    galaxy.*.placed = 0
+    galaxy.*.culled = 0
+    galaxy.*.collapsed = 0
+    galaxy.*.steps = 0
+    galaxy.*.energy = 0.0
+    galaxy.*.transitionStart = 0
+    galaxy.*.transitionActive = false
+    galaxy.*.transitionProgress = 1.0
+    galaxy.*.ghostCount = 0
+    galaxy.*.tableUsed = false
+}
+
+fn nodeAt(graph: *Graph, node: u32) -> *Node { return graph_module.nodeAt(graph, node) }
+
+fn toFloat(value: usize) -> f64 { return m.toFloat(@intCast(i64, value)) }
+
+pub fn flagsOf(graph: *Graph, node: u32) -> u8 {
+    if node == NONE { return 0 }
+    return graph.*.galaxy.flags[@intCast(usize, node)]
+}
+
+pub fn has(graph: *Graph, node: u32, flag: u8) -> bool { return flagsOf(graph, node) & flag != 0 }
+
+// A galaxy of its own inside a hub (laid out outside it, not in it).
+pub fn isSatellite(graph: *Graph, node: u32) -> bool {
+    if node == NONE || !has(graph, node, GALAXY) { return false }
+    return has(graph, nodeAt(graph, node).*.parent, HUB)
+}
+
+// The galaxy a node is in (NONE above the cut).
+pub fn galaxyOfNode(graph: *Graph, node: u32) -> u32 {
+    if node == NONE { return NONE }
+    return graph.*.galaxy.galaxyOf[@intCast(usize, node)]
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+
+fn mixKey(key: u64, value: u64) -> u64 {
+    var x = (key ^ value) *% 1099511628211
+    x = x ^ (x >> 29)
+    x = x *% 11400714819323198485
+    return x ^ (x >> 32)
+}
+
+fn keyOfName(parent_key: u64, kind: u8, name: []const u8) -> u64 {
+    var key = mixKey(parent_key, @intCast(u64, kind) + 7)
+    for byte in name { key = (key ^ @intCast(u64, byte)) *% 1099511628211 }
+    return mixKey(key, @intCast(u64, name.length))
+}
+
+// Each node's key, from its parent's, its kind and its name: the same in
+// every build of the same tree (nodes are numbered anew; keys are not).
+// Siblings of the same name and kind (overloads, tests) are told apart by
+// how many came before.
+fn computeKeys(graph: *Graph) -> void {
+    var at: usize = 0
+    while at < graph.*.count {
+        const node = @intCast(u32, at)
+        const record = nodeAt(graph, node)
+        const parent_key: u64 = if record.*.parent == NONE { 1469598103934665603 } else { nodeAt(graph, record.*.parent).*.key }
+        const kind: u8 = if record.*.kind == DECLARATION { 16 + record.*.symbolKind } else { record.*.kind }
+        record.*.key = keyOfName(parent_key, kind, graph_module.nameOf(graph, node))
+        at += 1
+    }
+    // Same keys among siblings: the later ones counted on.
+    at = 0
+    while at < graph.*.count {
+        const record = nodeAt(graph, @intCast(u32, at))
+        var child = record.*.firstChild
+        while child != NONE {
+            var same: u64 = 0
+            var before = record.*.firstChild
+            while before != child && same < 64 {
+                if nodeAt(graph, before).*.key == nodeAt(graph, child).*.key { same += 1 }
+                before = nodeAt(graph, before).*.nextSibling
+            }
+            if same > 0 { nodeAt(graph, child).*.key = mixKey(nodeAt(graph, child).*.key, same) }
+            child = nodeAt(graph, child).*.nextSibling
+            if record.*.childCount > 256 { child = NONE }
+        }
+        at += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The order of the tree
+
+fn computeOrder(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const stack = graph.*.scratch
+    var top: usize = 0
+    var position: usize = 0
+    stack[0] = graph.*.root
+    top = 1
+    // Preorder: a node, then its children (pushed backwards).
+    while top > 0 {
+        top -= 1
+        const node = stack[top]
+        galaxy.*.dfs[position] = node
+        galaxy.*.dfsAt[@intCast(usize, node)] = @intCast(u32, position)
+        position += 1
+        const record = nodeAt(graph, node)
+        var count: usize = 0
+        var child = record.*.firstChild
+        while child != NONE {
+            count += 1
+            child = nodeAt(graph, child).*.nextSibling
+        }
+        // Pushed in reverse: the first child comes out first.
+        var place = top + count
+        top = place
+        child = record.*.firstChild
+        while child != NONE {
+            place -= 1
+            stack[place] = child
+            child = nodeAt(graph, child).*.nextSibling
+        }
+    }
+    // A subtree ends where the next node outside it begins: backwards,
+    // each node's end is the largest of its children's (or itself + 1).
+    var at = position
+    while at > 0 {
+        at -= 1
+        galaxy.*.subtreeEnd[at] = @intCast(u32, at + 1)
+    }
+    at = position
+    while at > 0 {
+        at -= 1
+        const node = galaxy.*.dfs[at]
+        const parent = nodeAt(graph, node).*.parent
+        if parent != NONE {
+            const up = @intCast(usize, galaxy.*.dfsAt[@intCast(usize, parent)])
+            if galaxy.*.subtreeEnd[at] > galaxy.*.subtreeEnd[up] { galaxy.*.subtreeEnd[up] = galaxy.*.subtreeEnd[at] }
+        }
+    }
+}
+
+// Whether `node` is in the subtree of `ancestor` (itself included).
+pub fn within(graph: *Graph, node: u32, ancestor: u32) -> bool {
+    const galaxy = &graph.*.galaxy
+    const at = galaxy.*.dfsAt[@intCast(usize, node)]
+    const start = galaxy.*.dfsAt[@intCast(usize, ancestor)]
+    return at >= start && at < galaxy.*.subtreeEnd[@intCast(usize, start)]
+}
+
+// ---------------------------------------------------------------------------
+// Masses, generated modules, uses
+
+fn isConstantLike(kind: u8) -> bool {
+    return kind == index_module.CONST || kind == index_module.MEMBER || kind == index_module.FIELD
+}
+
+fn computeMasses(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const count = graph.*.count
+    var at: usize = 0
+    while at < count {
+        galaxy.*.flags[at] = 0
+        galaxy.*.galaxyOf[at] = NONE
+        galaxy.*.mass[at] = 0.0
+        galaxy.*.usesIn[at] = 0.0
+        galaxy.*.pullUnder[at] = 0.0
+        galaxy.*.usersIn[at] = 0
+        galaxy.*.signature[at] = 0
+        at += 1
+    }
+    // Uses into each node (and users: distinct nodes), uses out of each
+    // (into the signature: what it uses, for "changed").
+    var edge: usize = 0
+    while edge < graph.*.edgeCount {
+        const from = @intCast(usize, graph.*.edgeFrom[edge])
+        const to = @intCast(usize, graph.*.edgeTo[edge])
+        const weight = toFloat(@intCast(usize, graph.*.edgeWeight[edge]))
+        galaxy.*.usesIn[to] = galaxy.*.usesIn[to] + weight
+        galaxy.*.usersIn[to] += 1
+        galaxy.*.signature[from] = mixKey(galaxy.*.signature[from], (nodeAt(graph, graph.*.edgeTo[edge]).*.key << 8) +% @intCast(u64, graph.*.edgeWeight[edge]))
+        edge += 1
+    }
+    // Generated modules: per file, its declarations, how many are
+    // constants or members, the uses out of them. Children follow their
+    // parents in the node order, so backwards each node's totals are
+    // complete before its parent takes them.
+    const declarations = galaxy.*.countA
+    const constants = galaxy.*.countB
+    at = 0
+    while at < count {
+        declarations[at] = 0
+        constants[at] = 0
+        at += 1
+    }
+    const out_uses = galaxy.*.scratchF
+    at = 0
+    while at < count {
+        out_uses[at] = 0.0
+        at += 1
+    }
+    edge = 0
+    while edge < graph.*.edgeCount {
+        const from = @intCast(usize, graph.*.edgeFrom[edge])
+        out_uses[from] = out_uses[from] + toFloat(@intCast(usize, graph.*.edgeWeight[edge]))
+        edge += 1
+    }
+    at = count
+    while at > 1 {
+        at -= 1
+        const record = nodeAt(graph, @intCast(u32, at))
+        if record.*.kind == DECLARATION {
+            declarations[at] += 1
+            if isConstantLike(record.*.symbolKind) { constants[at] += 1 }
+        }
+        const parent = record.*.parent
+        if parent != NONE && record.*.kind == DECLARATION {
+            const up = @intCast(usize, parent)
+            declarations[up] += declarations[at]
+            constants[up] += constants[at]
+            out_uses[up] = out_uses[up] + out_uses[at]
+        }
+    }
+    at = 0
+    while at < count {
+        const record = nodeAt(graph, @intCast(u32, at))
+        if record.*.kind == FILE && declarations[at] >= GENERATED_LEAST {
+            const total = toFloat(@intCast(usize, declarations[at]))
+            if toFloat(@intCast(usize, constants[at])) >= total * GENERATED_SHARE && out_uses[at] < total * GENERATED_USES {
+                galaxy.*.flags[at] = galaxy.*.flags[at] | GENERATED
+            }
+        }
+        at += 1
+    }
+    // The masses, bottom up: a declaration weighs 1; a generated module
+    // the square root of what it holds (thousands of constants weigh like
+    // a module, not like a subsystem); the rest is summed.
+    at = count
+    while at > 0 {
+        at -= 1
+        const record = nodeAt(graph, @intCast(u32, at))
+        if record.*.kind == DECLARATION { galaxy.*.mass[at] = galaxy.*.mass[at] + 1.0 }
+        if galaxy.*.flags[at] & GENERATED != 0 { galaxy.*.mass[at] = 4.0 * math.sqrt(galaxy.*.mass[at]) }
+        galaxy.*.pullUnder[at] = galaxy.*.pullUnder[at] + galaxy.*.usesIn[at]
+        const parent = record.*.parent
+        if parent != NONE {
+            const up = @intCast(usize, parent)
+            galaxy.*.mass[up] = galaxy.*.mass[up] + galaxy.*.mass[at]
+            galaxy.*.pullUnder[up] = galaxy.*.pullUnder[up] + galaxy.*.pullUnder[at]
+        }
+    }
+    // A node with nothing under it weighs something still.
+    at = 0
+    while at < count {
+        if galaxy.*.mass[at] < 1.0 { galaxy.*.mass[at] = 1.0 }
+        at += 1
+    }
+}
+
+// How much a node weighs in the layout's forces: 1, less inside a
+// generated module (its declarations share its normalised weight).
+pub fn leafWeight(graph: *Graph, node: u32) -> f64 {
+    const record = nodeAt(graph, node)
+    if record.*.kind != DECLARATION { return 1.0 }
+    var current = record.*.parent
+    while current != NONE && nodeAt(graph, current).*.kind == DECLARATION { current = nodeAt(graph, current).*.parent }
+    if current != NONE && has(graph, current, GENERATED) {
+        const held = toFloat(@intCast(usize, nodeAt(graph, current).*.childCount))
+        return 1.0 / math.sqrt(math.max(held, 1.0))
+    }
+    return 1.0
+}
+
+// ---------------------------------------------------------------------------
+// The cut: which folders are galaxies
+
+// The child of `parent` (in its subtree, by DFS) that holds `node`;
+// `children` are parent's children sorted by their place in the order.
+fn childHolding(graph: *Graph, children: [*]u32, count: usize, node: u32) -> usize {
+    const galaxy = &graph.*.galaxy
+    const at = galaxy.*.dfsAt[@intCast(usize, node)]
+    var low: usize = 0
+    var high = count
+    while high - low > 1 {
+        const middle = (low + high) / 2
+        if galaxy.*.dfsAt[@intCast(usize, children[middle])] <= at { low = middle } else { high = middle }
+    }
+    return low
+}
+
+// Of the uses inside `folder` between its children's subtrees and within
+// them: the share between (0: none crosses, 1: all do).
+pub fn couplingOf(graph: *Graph, folder: u32) -> f64 {
+    const galaxy = &graph.*.galaxy
+    // Its children, in the order already (preorder visits them in turn).
+    const list = galaxy.*.countA
+    var count: usize = 0
+    var child = nodeAt(graph, folder).*.firstChild
+    while child != NONE {
+        list[count] = child
+        count += 1
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    if count < 2 { return 1.0 }
+    var between: f64 = 0.0
+    var inside: f64 = 0.0
+    var edge: usize = 0
+    while edge < graph.*.edgeCount {
+        const from = graph.*.edgeFrom[edge]
+        const to = graph.*.edgeTo[edge]
+        if from != folder && to != folder && within(graph, from, folder) && within(graph, to, folder) {
+            const weight = toFloat(@intCast(usize, graph.*.edgeWeight[edge]))
+            if childHolding(graph, list, count, from) == childHolding(graph, list, count, to) { inside = inside + weight } else { between = between + weight }
+        }
+        edge += 1
+    }
+    if between + inside <= 0.0 { return 0.0 }
+    return between / (between + inside)
+}
+
+fn addGalaxy(graph: *Graph, node: u32) -> void {
+    const galaxy = &graph.*.galaxy
+    if galaxy.*.galaxyCount >= MAX_GALAXIES { return }
+    galaxy.*.galaxies[galaxy.*.galaxyCount] = node
+    galaxy.*.galaxyCount += 1
+    galaxy.*.flags[@intCast(usize, node)] = galaxy.*.flags[@intCast(usize, node)] | GALAXY
+}
+
+// Whether `folder` splits into galaxies (see SPLIT_SHARE): KEEP, SPLIT,
+// or HUB (its substantial children split off, the small ones kept).
+const KEEP: u8 = 0
+const SPLIT: u8 = 1
+const HUBBED: u8 = 2
+
+fn splits(graph: *Graph, folder: u32, total: f64, pending: usize) -> u8 {
+    const galaxy = &graph.*.galaxy
+    const record = nodeAt(graph, folder)
+    if record.*.kind != DIRECTORY || record.*.childCount < 2 { return KEEP }
+    const own = galaxy.*.mass[@intCast(usize, folder)]
+    if own < total * SPLIT_SHARE { return KEEP }
+    var substantial: usize = 0
+    var small: usize = 0
+    var loose: f64 = 0.0
+    var child = record.*.firstChild
+    while child != NONE {
+        const weight = galaxy.*.mass[@intCast(usize, child)]
+        if weight >= total * MIN_SHARE { substantial += 1 } else {
+            small += 1
+            loose = loose + weight
+        }
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    if substantial < 2 { return KEEP }
+    const dwarfed = small > DWARFS || loose > own * LOOSE_SHARE
+    if dwarfed && own < total * HUB_SHARE { return KEEP }
+    const added = if dwarfed { substantial + 1 } else { substantial + small }
+    if galaxy.*.galaxyCount + pending + added > MAX_GALAXIES { return KEEP }
+    if couplingOf(graph, folder) >= COUPLING_LIMIT { return KEEP }
+    return if dwarfed { HUBBED } else { SPLIT }
+}
+
+fn cut(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    galaxy.*.galaxyCount = 0
+    const root = graph.*.root
+    const total = galaxy.*.mass[@intCast(usize, root)]
+    galaxy.*.flags[@intCast(usize, root)] = galaxy.*.flags[@intCast(usize, root)] | ABOVE
+    // A queue of candidates, in tree order (the root's children first).
+    const queue = graph.*.scratch
+    var head: usize = 0
+    var tail: usize = 0
+    var child = nodeAt(graph, root).*.firstChild
+    while child != NONE {
+        queue[tail] = child
+        tail += 1
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    while head < tail {
+        const node = queue[head]
+        head += 1
+        // A hub's satellites do not split further.
+        const parent = nodeAt(graph, node).*.parent
+        const verdict = if has(graph, parent, HUB) { KEEP } else { splits(graph, node, total, tail - head) }
+        if verdict == SPLIT {
+            galaxy.*.flags[@intCast(usize, node)] = galaxy.*.flags[@intCast(usize, node)] | ABOVE
+            var below = nodeAt(graph, node).*.firstChild
+            while below != NONE {
+                queue[tail] = below
+                tail += 1
+                below = nodeAt(graph, below).*.nextSibling
+            }
+        } else if verdict == HUBBED {
+            addGalaxy(graph, node)
+            galaxy.*.flags[@intCast(usize, node)] = galaxy.*.flags[@intCast(usize, node)] | HUB
+            var below = nodeAt(graph, node).*.firstChild
+            while below != NONE {
+                if galaxy.*.mass[@intCast(usize, below)] >= total * MIN_SHARE {
+                    queue[tail] = below
+                    tail += 1
+                }
+                below = nodeAt(graph, below).*.nextSibling
+            }
+        } else {
+            addGalaxy(graph, node)
+        }
+    }
+    // Sorted by place in the tree (the order is the queue's, by level).
+    var at: usize = 1
+    while at < galaxy.*.galaxyCount {
+        const value = galaxy.*.galaxies[at]
+        var place = at
+        while place > 0 && galaxy.*.dfsAt[@intCast(usize, galaxy.*.galaxies[place - 1])] > galaxy.*.dfsAt[@intCast(usize, value)] {
+            galaxy.*.galaxies[place] = galaxy.*.galaxies[place - 1]
+            place -= 1
+        }
+        galaxy.*.galaxies[place] = value
+        at += 1
+    }
+    // Each node's galaxy: down from each galaxy, by its DFS range (a hub
+    // first, its satellites after it, over it); its direct children are
+    // its arms (a hub's satellites are not).
+    var index: usize = 0
+    while index < galaxy.*.galaxyCount {
+        const node = galaxy.*.galaxies[index]
+        const start = @intCast(usize, galaxy.*.dfsAt[@intCast(usize, node)])
+        const end = @intCast(usize, galaxy.*.subtreeEnd[start])
+        var position = start
+        while position < end {
+            const below = galaxy.*.dfs[position]
+            galaxy.*.galaxyOf[@intCast(usize, below)] = node
+            if nodeAt(graph, below).*.parent == node && galaxy.*.flags[@intCast(usize, below)] & GALAXY == 0 { galaxy.*.flags[@intCast(usize, below)] = galaxy.*.flags[@intCast(usize, below)] | ARM }
+            position += 1
+        }
+        index += 1
+    }
+}
+
+// The index of a galaxy node among the galaxies (NONE: none).
+pub fn galaxyIndex(graph: *Graph, node: u32) -> u32 {
+    const galaxy = &graph.*.galaxy
+    var low: usize = 0
+    var high = galaxy.*.galaxyCount
+    if node == NONE { return NONE }
+    const at = galaxy.*.dfsAt[@intCast(usize, node)]
+    while low < high {
+        const middle = (low + high) / 2
+        const there = galaxy.*.dfsAt[@intCast(usize, galaxy.*.galaxies[middle])]
+        if there == at { return @intCast(u32, middle) }
+        if there < at { low = middle + 1 } else { high = middle }
+    }
+    return NONE
+}
+
+// ---------------------------------------------------------------------------
+// Cores, black holes, bridges
+
+fn markCenters(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    // Per galaxy its most used declaration, when used enough.
+    var index: usize = 0
+    while index < galaxy.*.galaxyCount {
+        const node = galaxy.*.galaxies[index]
+        const start = @intCast(usize, galaxy.*.dfsAt[@intCast(usize, node)])
+        const end = @intCast(usize, galaxy.*.subtreeEnd[start])
+        var best = NONE
+        var best_uses: f64 = CORE_USES
+        var position = start
+        while position < end {
+            const below = galaxy.*.dfs[position]
+            if nodeAt(graph, below).*.kind == DECLARATION && galaxy.*.usesIn[@intCast(usize, below)] > best_uses {
+                best = below
+                best_uses = galaxy.*.usesIn[@intCast(usize, below)]
+            }
+            position += 1
+        }
+        if best != NONE { galaxy.*.flags[@intCast(usize, best)] = galaxy.*.flags[@intCast(usize, best)] | CORE }
+        index += 1
+    }
+    var at: usize = 0
+    while at < graph.*.count {
+        if galaxy.*.usersIn[at] >= BLACK_HOLE_USERS && nodeAt(graph, @intCast(u32, at)).*.kind == DECLARATION { galaxy.*.flags[at] = galaxy.*.flags[at] | BLACK_HOLE }
+        at += 1
+    }
+}
+
+// The uses between galaxies, summed per pair (only real edges: an edge
+// whose ends are in two galaxies).
+fn collectBridges(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const n = galaxy.*.galaxyCount
+    var at: usize = 0
+    while at < n * n {
+        galaxy.*.bridgeMatrix[at] = 0
+        at += 1
+    }
+    var edge: usize = 0
+    while edge < graph.*.edgeCount {
+        const a = galaxyIndex(graph, galaxy.*.galaxyOf[@intCast(usize, graph.*.edgeFrom[edge])])
+        const b = galaxyIndex(graph, galaxy.*.galaxyOf[@intCast(usize, graph.*.edgeTo[edge])])
+        if a != NONE && b != NONE && a != b {
+            const low = if a < b { a } else { b }
+            const high = if a < b { b } else { a }
+            const cell = @intCast(usize, low) * n + @intCast(usize, high)
+            galaxy.*.bridgeMatrix[cell] = galaxy.*.bridgeMatrix[cell] + @intCast(u64, graph.*.edgeWeight[edge])
+        }
+        edge += 1
+    }
+    galaxy.*.bridgeCount = 0
+    var a: usize = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            const uses = galaxy.*.bridgeMatrix[a * n + b]
+            if uses > 0 && galaxy.*.bridgeCount < MAX_BRIDGES {
+                galaxy.*.bridgeA[galaxy.*.bridgeCount] = @intCast(u32, a)
+                galaxy.*.bridgeB[galaxy.*.bridgeCount] = @intCast(u32, b)
+                galaxy.*.bridgeUses[galaxy.*.bridgeCount] = uses
+                galaxy.*.bridgeCount += 1
+            }
+            b += 1
+        }
+        a += 1
+    }
+}
+
+pub fn prepare(graph: *Graph) -> void {
+    computeKeys(graph)
+    computeOrder(graph)
+    computeMasses(graph)
+    cut(graph)
+    markCenters(graph)
+    collectBridges(graph)
+}
+
+// ---------------------------------------------------------------------------
+// The universe: the galaxies apart, pulled by their bridges
+
+fn middleX(graph: *Graph, node: u32) -> f64 { return nodeAt(graph, node).*.x + nodeAt(graph, node).*.centerX }
+fn middleY(graph: *Graph, node: u32) -> f64 { return nodeAt(graph, node).*.y + nodeAt(graph, node).*.centerY }
+fn middleZ(graph: *Graph, node: u32) -> f64 { return nodeAt(graph, node).*.z + nodeAt(graph, node).*.centerZ }
+
+// Moves every node of the subtree of `node` (absolute places) by d.
+fn shiftSubtree(graph: *Graph, node: u32, dx: f64, dy: f64, dz: f64) -> void {
+    const galaxy = &graph.*.galaxy
+    const start = @intCast(usize, galaxy.*.dfsAt[@intCast(usize, node)])
+    const end = @intCast(usize, galaxy.*.subtreeEnd[start])
+    var position = start
+    while position < end {
+        const record = nodeAt(graph, galaxy.*.dfs[position])
+        record.*.x = record.*.x + dx
+        record.*.y = record.*.y + dy
+        record.*.z = record.*.z + dz
+        position += 1
+    }
+}
+
+// Where the galaxies rest: from where the tree packed them (always: the
+// same index gives the same bits; a change is shown as a transition from
+// the old places, not by starting from them), each kept clear of the others by a quarter of
+// their radii, pulled toward the galaxies its bridges lead to (the more
+// uses, the harder, as a logarithm), held near the middle; softened
+// forces, damping, a cap on the step and a step that shrinks with the
+// largest force; until it rests (or 600 steps). Deterministic: a fixed
+// order, no randomness.
+fn equilibrium(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const n = galaxy.*.galaxyCount
+    if n == 0 { return }
+    const px = galaxy.*.galaxyX
+    const py = galaxy.*.galaxyY
+    const pz = galaxy.*.galaxyZ
+    const radius = galaxy.*.galaxyRadius
+    const vx = graph.*.forceX
+    const vy = graph.*.forceY
+    const vz = graph.*.forceZ
+    const ax = graph.*.moveX
+    const ay = graph.*.moveY
+    const az = graph.*.moveZ
+    var largest_bridge: f64 = 1.0
+    var bridge: usize = 0
+    while bridge < galaxy.*.bridgeCount {
+        const uses = toFloat(@intCast(usize, galaxy.*.bridgeUses[bridge]))
+        if uses > largest_bridge { largest_bridge = uses }
+        bridge += 1
+    }
+    const bridge_scale = 1.0 / math.ln(1.0 + largest_bridge)
+    var mean_radius: f64 = 0.0
+    var at: usize = 0
+    while at < n {
+        vx[at] = 0.0
+        vy[at] = 0.0
+        vz[at] = 0.0
+        mean_radius = mean_radius + radius[at]
+        at += 1
+    }
+    mean_radius = mean_radius / toFloat(n)
+    var step: usize = 0
+    var energy: f64 = 0.0
+    while step < 600 {
+        at = 0
+        while at < n {
+            // Held toward the middle (weakly).
+            ax[at] = px[at] * -0.002
+            ay[at] = py[at] * -0.002
+            az[at] = pz[at] * -0.002
+            at += 1
+        }
+        var a: usize = 0
+        while a < n {
+            var b = a + 1
+            while b < n {
+                const dx = px[b] - px[a]
+                const dy = py[b] - py[a]
+                const dz = pz[b] - pz[a]
+                const soft = mean_radius * 0.25
+                const distance = math.sqrt(dx * dx + dy * dy + dz * dz + soft * soft * 0.0001)
+                const clear = (radius[a] + radius[b]) * 1.25 + 2.0
+                var push: f64 = 0.0
+                if distance < clear {
+                    push = (clear - distance) * 0.5
+                } else {
+                    // Softened repulsion, falling with the square.
+                    push = radius[a] * radius[b] * 0.08 / (distance * distance / mean_radius + soft)
+                    const uses = galaxy.*.bridgeMatrix[a * n + b]
+                    if uses > 0 {
+                        // The bridge pulls them toward touching.
+                        push = push - galaxy.*.attraction * 0.04 * math.ln(1.0 + toFloat(@intCast(usize, uses))) * bridge_scale * (distance - clear)
+                    }
+                }
+                const ux = dx / distance
+                const uy = dy / distance
+                const uz = dz / distance
+                const share_a = radius[b] / (radius[a] + radius[b])
+                const share_b = radius[a] / (radius[a] + radius[b])
+                ax[a] = ax[a] - ux * push * share_a
+                ay[a] = ay[a] - uy * push * share_a
+                az[a] = az[a] - uz * push * share_a
+                ax[b] = ax[b] + ux * push * share_b
+                ay[b] = ay[b] + uy * push * share_b
+                az[b] = az[b] + uz * push * share_b
+                b += 1
+            }
+            a += 1
+        }
+        // The step: no galaxy moves more than a tenth of its radius.
+        var largest: f64 = 0.000001
+        at = 0
+        while at < n {
+            const pull = math.sqrt(ax[at] * ax[at] + ay[at] * ay[at] + az[at] * az[at]) / math.max(radius[at], 0.5)
+            if pull > largest { largest = pull }
+            at += 1
+        }
+        const dt = math.min(1.0, 0.1 / largest)
+        energy = 0.0
+        at = 0
+        while at < n {
+            vx[at] = (vx[at] + ax[at] * dt) * galaxy.*.damping
+            vy[at] = (vy[at] + ay[at] * dt) * galaxy.*.damping
+            vz[at] = (vz[at] + az[at] * dt) * galaxy.*.damping
+            const speed = math.sqrt(vx[at] * vx[at] + vy[at] * vy[at] + vz[at] * vz[at])
+            const most = radius[at] * 0.1 + 0.1
+            if speed > most {
+                vx[at] = vx[at] * most / speed
+                vy[at] = vy[at] * most / speed
+                vz[at] = vz[at] * most / speed
+            }
+            px[at] = px[at] + vx[at]
+            py[at] = py[at] + vy[at]
+            pz[at] = pz[at] + vz[at]
+            energy = energy + (vx[at] * vx[at] + vy[at] * vy[at] + vz[at] * vz[at]) / (radius[at] * radius[at] + 1.0)
+            at += 1
+        }
+        step += 1
+        if step > 40 && energy < 0.0000001 * toFloat(n) { break }
+    }
+    galaxy.*.steps = step
+    galaxy.*.energy = energy
+}
+
+// A node above the cut: in the middle of what it holds, its sphere around
+// all of it (absolute places; its children are done before it).
+fn encloseAbove(graph: *Graph, node: u32) -> void {
+    const record = nodeAt(graph, node)
+    var count: f64 = 0.0
+    var sx: f64 = 0.0
+    var sy: f64 = 0.0
+    var sz: f64 = 0.0
+    var child = record.*.firstChild
+    while child != NONE {
+        sx = sx + middleX(graph, child)
+        sy = sy + middleY(graph, child)
+        sz = sz + middleZ(graph, child)
+        count = count + 1.0
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    if count == 0.0 { return }
+    if node != graph.*.root {
+        record.*.x = sx / count
+        record.*.y = sy / count
+        record.*.z = sz / count
+    }
+    var middle = m.vec(sx / count, sy / count, sz / count)
+    var reach: f64 = 0.0
+    child = record.*.firstChild
+    while child != NONE {
+        const d = m.length(m.sub(m.vec(middleX(graph, child), middleY(graph, child), middleZ(graph, child)), middle)) + nodeAt(graph, child).*.extent
+        if d > reach { reach = d }
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    // And every galaxy below it (a hub's satellites are outside the hub).
+    const galaxy = &graph.*.galaxy
+    var index: usize = 0
+    while index < galaxy.*.galaxyCount {
+        const held = galaxy.*.galaxies[index]
+        if isSatellite(graph, held) && within(graph, held, node) {
+            const d = m.length(m.sub(m.vec(middleX(graph, held), middleY(graph, held), middleZ(graph, held)), middle)) + nodeAt(graph, held).*.extent
+            if d > reach { reach = d }
+        }
+        index += 1
+    }
+    record.*.centerX = middle.x - record.*.x
+    record.*.centerY = middle.y - record.*.y
+    record.*.centerZ = middle.z - record.*.z
+    record.*.extent = math.max(reach, record.*.radius)
+}
+
+// After the layout (absolute places): the galaxies to where they rest,
+// what is above them in their middle, the rotors.
+pub fn arrange(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const n = galaxy.*.galaxyCount
+    var at: usize = 0
+    while at < n {
+        const node = galaxy.*.galaxies[at]
+        galaxy.*.galaxyX[at] = middleX(graph, node)
+        galaxy.*.galaxyY[at] = middleY(graph, node)
+        galaxy.*.galaxyZ[at] = middleZ(graph, node)
+        galaxy.*.galaxyRadius[at] = nodeAt(graph, node).*.extent
+        at += 1
+    }
+    equilibrium(graph)
+    // Around the origin (the root's place).
+    var mx: f64 = 0.0
+    var my: f64 = 0.0
+    var mz: f64 = 0.0
+    var weight: f64 = 0.0
+    at = 0
+    while at < n {
+        const w = galaxy.*.galaxyRadius[at]
+        mx = mx + galaxy.*.galaxyX[at] * w
+        my = my + galaxy.*.galaxyY[at] * w
+        mz = mz + galaxy.*.galaxyZ[at] * w
+        weight = weight + w
+        at += 1
+    }
+    if weight > 0.0 {
+        mx = mx / weight
+        my = my / weight
+        mz = mz / weight
+    } else {
+        mx = 0.0
+        my = 0.0
+        mz = 0.0
+    }
+    at = 0
+    while at < n {
+        const node = galaxy.*.galaxies[at]
+        shiftSubtree(graph, node, galaxy.*.galaxyX[at] - mx - middleX(graph, node), galaxy.*.galaxyY[at] - my - middleY(graph, node), galaxy.*.galaxyZ[at] - mz - middleZ(graph, node))
+        at += 1
+    }
+    // Above the cut, bottom up (backwards in the order).
+    var position = graph.*.count
+    while position > 0 {
+        position -= 1
+        const node = galaxy.*.dfs[position]
+        if galaxy.*.flags[@intCast(usize, node)] & ABOVE != 0 { encloseAbove(graph, node) }
+    }
+    makeRotors(graph)
+}
+
+// ---------------------------------------------------------------------------
+// The motion
+
+fn turnAxis(key: u64) -> m.Vec {
+    // The disc's normal of layout.mlx's turn of a node with this key.
+    const tilt = (unitOf(key >> 24) - 0.5) * 2.4
+    const spin = unitOf(key) * math.tau
+    // (0, 1, 0) tilted about x, then spun about y (layout.turned).
+    const ty = math.cos(tilt)
+    const tz = math.sin(tilt)
+    return m.vec(tz * math.sin(spin), ty, tz * math.cos(spin))
+}
+
+pub fn unitOf(value: u64) -> f64 { return m.toFloat(@intCast(i64, value & 16777215)) / 16777216.0 }
+
+fn addRotor(graph: *Graph, node: u32, parent: u32, axis: m.Vec, omega: f64) -> u32 {
+    const galaxy = &graph.*.galaxy
+    if galaxy.*.rotorCount >= MAX_ROTORS { return NONE }
+    const rotor = galaxy.*.rotorCount
+    galaxy.*.rotorCount += 1
+    galaxy.*.rotorNode[rotor] = node
+    galaxy.*.rotorParent[rotor] = parent
+    galaxy.*.axisX[rotor] = axis.x
+    galaxy.*.axisY[rotor] = axis.y
+    galaxy.*.axisZ[rotor] = axis.z
+    galaxy.*.omega[rotor] = omega
+    galaxy.*.angle[rotor] = 0.0
+    galaxy.*.ownRotor[@intCast(usize, node)] = @intCast(u32, rotor)
+    galaxy.*.flags[@intCast(usize, node)] = galaxy.*.flags[@intCast(usize, node)] | ROTOR
+    return @intCast(u32, rotor)
+}
+
+// The rotors, in tree order: the root (the universe, once in 20 minutes),
+// each galaxy (once in 3 to 6 minutes, the heavier slower), its arms
+// (differentially: inner ones faster, about the galaxy's axis) and each
+// file (its declarations about it, once in 40 s to 2 min).
+fn makeRotors(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    galaxy.*.rotorCount = 0
+    var at: usize = 0
+    while at < graph.*.count {
+        galaxy.*.ownRotor[at] = NONE
+        galaxy.*.rotorAbove[at] = NONE
+        at += 1
+    }
+    var position: usize = 0
+    while position < graph.*.count {
+        const node = galaxy.*.dfs[position]
+        const index = @intCast(usize, node)
+        const record = nodeAt(graph, node)
+        // The rotor above: the parent's own, else the parent's above.
+        var above = NONE
+        if record.*.parent != NONE {
+            const parent = @intCast(usize, record.*.parent)
+            above = if galaxy.*.ownRotor[parent] != NONE { galaxy.*.ownRotor[parent] } else { galaxy.*.rotorAbove[parent] }
+        }
+        galaxy.*.rotorAbove[index] = above
+        const flags = galaxy.*.flags[index]
+        if node == graph.*.root {
+            _ = addRotor(graph, node, NONE, m.vec(0.0, 1.0, 0.0), math.tau / 1200.0)
+        } else if flags & GALAXY != 0 {
+            const heavy = math.ln(1.0 + galaxy.*.mass[index] / 500.0)
+            _ = addRotor(graph, node, above, turnAxis(record.*.key), math.tau / (180.0 * (1.0 + 0.4 * heavy)))
+        } else if flags & ARM != 0 {
+            // About the galaxy's axis, through the galaxy's node.
+            const center = galaxy.*.galaxyOf[index]
+            const out = m.length(m.sub(m.vec(record.*.x, record.*.y, record.*.z), m.vec(nodeAt(graph, center).*.x, nodeAt(graph, center).*.y, nodeAt(graph, center).*.z)))
+            const reach = math.max(nodeAt(graph, center).*.extent, 1.0)
+            // (A file among the arms: its declarations ride along.)
+            _ = addRotor(graph, node, above, turnAxis(nodeAt(graph, center).*.key), math.tau / 240.0 * reach / (reach + out * 2.0))
+        } else if record.*.kind == FILE {
+            const held = toFloat(@intCast(usize, record.*.childCount))
+            _ = addRotor(graph, node, above, turnAxis(record.*.key), math.tau / (40.0 * (1.0 + 0.3 * math.ln(1.0 + held))))
+        }
+        position += 1
+    }
+    frame(graph)
+}
+
+// Each rotor's frame now: the pivot where it is drawn and its matrix
+// (the one above it times its own turn; parents come first).
+pub fn frame(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    const still = galaxy.*.staticMode
+    var rotor: usize = 0
+    while rotor < galaxy.*.rotorCount {
+        const node = galaxy.*.rotorNode[rotor]
+        const record = nodeAt(graph, node)
+        const angle = if still { 0.0 } else { galaxy.*.angle[rotor] }
+        // Rodrigues: the turn by `angle` about the axis.
+        const kx = galaxy.*.axisX[rotor]
+        const ky = galaxy.*.axisY[rotor]
+        const kz = galaxy.*.axisZ[rotor]
+        const c = math.cos(angle)
+        const s = math.sin(angle)
+        const t = 1.0 - c
+        var own: [9]f64 = undefined
+        own[0] = c + kx * kx * t
+        own[1] = kx * ky * t - kz * s
+        own[2] = kx * kz * t + ky * s
+        own[3] = ky * kx * t + kz * s
+        own[4] = c + ky * ky * t
+        own[5] = ky * kz * t - kx * s
+        own[6] = kz * kx * t - ky * s
+        own[7] = kz * ky * t + kx * s
+        own[8] = c + kz * kz * t
+        const base = rotor * 9
+        const parent = galaxy.*.rotorParent[rotor]
+        if parent == NONE {
+            galaxy.*.pivotX[rotor] = record.*.x
+            galaxy.*.pivotY[rotor] = record.*.y
+            galaxy.*.pivotZ[rotor] = record.*.z
+            var k: usize = 0
+            while k < 9 {
+                galaxy.*.matrix[base + k] = own[k]
+                k += 1
+            }
+        } else {
+            const up = @intCast(usize, parent)
+            const pbase = up * 9
+            const pn = nodeAt(graph, galaxy.*.rotorNode[up])
+            // The pivot: where the parent's frame puts this node.
+            const dx = record.*.x - pn.*.x
+            const dy = record.*.y - pn.*.y
+            const dz = record.*.z - pn.*.z
+            const pm = galaxy.*.matrix
+            // An arm goes round its galaxy's middle (the parent's pivot):
+            // its offset turned too; anything else turns about itself.
+            var ox = dx
+            var oy = dy
+            var oz = dz
+            if galaxy.*.flags[@intCast(usize, node)] & ARM != 0 {
+                ox = own[0] * dx + own[1] * dy + own[2] * dz
+                oy = own[3] * dx + own[4] * dy + own[5] * dz
+                oz = own[6] * dx + own[7] * dy + own[8] * dz
+            }
+            galaxy.*.pivotX[rotor] = galaxy.*.pivotX[up] + pm[pbase] * ox + pm[pbase + 1] * oy + pm[pbase + 2] * oz
+            galaxy.*.pivotY[rotor] = galaxy.*.pivotY[up] + pm[pbase + 3] * ox + pm[pbase + 4] * oy + pm[pbase + 5] * oz
+            galaxy.*.pivotZ[rotor] = galaxy.*.pivotZ[up] + pm[pbase + 6] * ox + pm[pbase + 7] * oy + pm[pbase + 8] * oz
+            var row: usize = 0
+            while row < 3 {
+                var column: usize = 0
+                while column < 3 {
+                    galaxy.*.matrix[base + row * 3 + column] = pm[pbase + row * 3] * own[column] + pm[pbase + row * 3 + 1] * own[3 + column] + pm[pbase + row * 3 + 2] * own[6 + column]
+                    column += 1
+                }
+                row += 1
+            }
+        }
+        rotor += 1
+    }
+}
+
+// Time goes on (by `now`, ms): each rotor's angle, unless paused, in
+// static mode or in the frozen galaxy; speed scales all of it, orbit the
+// files' and arms'. True when something moved (another frame is due).
+pub fn step(graph: *Graph, now: usize) -> bool {
+    const galaxy = &graph.*.galaxy
+    var elapsed: f64 = 0.0
+    if galaxy.*.lastClock != 0 && now > galaxy.*.lastClock { elapsed = toFloat(now - galaxy.*.lastClock) / 1000.0 }
+    galaxy.*.lastClock = now
+    // A long pause (a hidden window) is not caught up.
+    if elapsed > 0.25 { elapsed = 0.25 }
+    const moving = !galaxy.*.paused && !galaxy.*.staticMode && galaxy.*.speed > 0.0
+    if moving && elapsed > 0.0 {
+        galaxy.*.seconds = galaxy.*.seconds + elapsed * galaxy.*.speed
+        var rotor: usize = 0
+        while rotor < galaxy.*.rotorCount {
+            const node = galaxy.*.rotorNode[rotor]
+            const index = @intCast(usize, node)
+            const frozen = galaxy.*.frozen != NONE && (galaxy.*.galaxyOf[index] == galaxy.*.frozen)
+            if !frozen {
+                const flags = galaxy.*.flags[index]
+                const local = flags & GALAXY == 0 && node != graph.*.root
+                const rate = if local { galaxy.*.orbit } else { 1.0 }
+                var turned = galaxy.*.angle[rotor] + galaxy.*.omega[rotor] * elapsed * galaxy.*.speed * rate
+                if turned > math.tau { turned = turned - math.tau }
+                galaxy.*.angle[rotor] = turned
+            }
+            rotor += 1
+        }
+    }
+    frame(graph)
+    return moving
+}
+
+// Back to rest: every angle 0 (the equilibrium drawn as it is).
+pub fn resetMotion(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    var rotor: usize = 0
+    while rotor < galaxy.*.rotorCount {
+        galaxy.*.angle[rotor] = 0.0
+        rotor += 1
+    }
+    galaxy.*.seconds = 0.0
+    frame(graph)
+}
+
+// Where the resting point p (in the frame of `rotor`'s node) is drawn.
+fn through(galaxy: *Galaxy, graph: *Graph, rotor: u32, p: m.Vec) -> m.Vec {
+    if rotor == NONE { return p }
+    const at = @intCast(usize, rotor)
+    const pivot = nodeAt(graph, galaxy.*.rotorNode[at])
+    const dx = p.x - pivot.*.x
+    const dy = p.y - pivot.*.y
+    const dz = p.z - pivot.*.z
+    const base = at * 9
+    const r = galaxy.*.matrix
+    return m.vec(galaxy.*.pivotX[at] + r[base] * dx + r[base + 1] * dy + r[base + 2] * dz, galaxy.*.pivotY[at] + r[base + 3] * dx + r[base + 4] * dy + r[base + 5] * dz, galaxy.*.pivotZ[at] + r[base + 6] * dx + r[base + 7] * dy + r[base + 8] * dz)
+}
+
+// Where a node is resting now (during a change, on its way there).
+pub fn restingOf(graph: *Graph, node: u32) -> m.Vec {
+    const galaxy = &graph.*.galaxy
+    const record = nodeAt(graph, node)
+    var p = m.vec(record.*.x, record.*.y, record.*.z)
+    if galaxy.*.transitionActive {
+        const index = @intCast(usize, node)
+        p = m.mix(m.vec(galaxy.*.fromX[index], galaxy.*.fromY[index], galaxy.*.fromZ[index]), p, galaxy.*.transitionProgress)
+    }
+    return p
+}
+
+// Where a node is drawn now.
+pub fn drawnOf(graph: *Graph, node: u32) -> m.Vec {
+    const galaxy = &graph.*.galaxy
+    // A node with its own rotor is that rotor's pivot (an arm's goes
+    // round its galaxy; the rest is where the frame above puts it).
+    const own = galaxy.*.ownRotor[@intCast(usize, node)]
+    if own != NONE && !galaxy.*.transitionActive {
+        const at = @intCast(usize, own)
+        return m.vec(galaxy.*.pivotX[at], galaxy.*.pivotY[at], galaxy.*.pivotZ[at])
+    }
+    return through(galaxy, graph, galaxy.*.rotorAbove[@intCast(usize, node)], restingOf(graph, node))
+}
+
+// Where the middle of a node's sphere is drawn now (its children turn
+// with its own rotor).
+pub fn drawnMiddleOf(graph: *Graph, node: u32) -> m.Vec {
+    const galaxy = &graph.*.galaxy
+    const record = nodeAt(graph, node)
+    const index = @intCast(usize, node)
+    const rotor = if galaxy.*.ownRotor[index] != NONE { galaxy.*.ownRotor[index] } else { galaxy.*.rotorAbove[index] }
+    const resting = restingOf(graph, node)
+    return through(galaxy, graph, rotor, m.vec(resting.x + record.*.centerX, resting.y + record.*.centerY, resting.z + record.*.centerZ))
+}
+
+// Where node's resting place was `ago` seconds of motion before now (an
+// orbital trail's tail): its rotor above turned back by that much.
+pub fn drawnBefore(graph: *Graph, node: u32, ago: f64) -> m.Vec {
+    const galaxy = &graph.*.galaxy
+    const rotor = galaxy.*.rotorAbove[@intCast(usize, node)]
+    if rotor == NONE || galaxy.*.staticMode { return drawnOf(graph, node) }
+    const at = @intCast(usize, rotor)
+    const record = nodeAt(graph, galaxy.*.rotorNode[at])
+    // The node's offset from the rotor's pivot, turned back about the
+    // rotor's own axis, then through the rotor's frame now.
+    const resting = restingOf(graph, node)
+    const back = -galaxy.*.omega[at] * ago * galaxy.*.orbit
+    const kx = galaxy.*.axisX[at]
+    const ky = galaxy.*.axisY[at]
+    const kz = galaxy.*.axisZ[at]
+    const vx = resting.x - record.*.x
+    const vy = resting.y - record.*.y
+    const vz = resting.z - record.*.z
+    const c = math.cos(back)
+    const s = math.sin(back)
+    const dot = kx * vx + ky * vy + kz * vz
+    const rx = vx * c + (ky * vz - kz * vy) * s + kx * dot * (1.0 - c)
+    const ry = vy * c + (kz * vx - kx * vz) * s + ky * dot * (1.0 - c)
+    const rz = vz * c + (kx * vy - ky * vx) * s + kz * dot * (1.0 - c)
+    return through(galaxy, graph, rotor, m.vec(record.*.x + rx, record.*.y + ry, record.*.z + rz))
+}
+
+// ---------------------------------------------------------------------------
+// Changes of the index: where nodes were, which are new, which went
+
+const NONE64: u64 = 18446744073709551615
+
+fn slotOf(key: u64) -> usize { return @intCast(usize, mixKey(key, 77) & @intCast(u64, TABLE - 1)) }
+
+// The slot of `key` in the table, NONE64: not there.
+fn find(galaxy: *Galaxy, key: u64) -> u64 {
+    var slot = slotOf(key)
+    var probes: usize = 0
+    while probes < 64 {
+        if galaxy.*.tableKeys[slot] == 0 { return NONE64 }
+        if galaxy.*.tableKeys[slot] == key { return @intCast(u64, slot) }
+        slot = (slot + 1) & (TABLE - 1)
+        probes += 1
+    }
+    return NONE64
+}
+
+// Before the index is read again: where every node rests now, by key.
+pub fn remember(graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    var slot: usize = 0
+    while slot < TABLE {
+        galaxy.*.tableKeys[slot] = 0
+        galaxy.*.tableSeen[slot] = 0
+        slot += 1
+    }
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = nodeAt(graph, @intCast(u32, at))
+        var key = record.*.key
+        if key == 0 { key = 1 }
+        var place = slotOf(key)
+        var probes: usize = 0
+        while galaxy.*.tableKeys[place] != 0 && galaxy.*.tableKeys[place] != key && probes < 64 {
+            place = (place + 1) & (TABLE - 1)
+            probes += 1
+        }
+        if probes < 64 {
+            const now = restingOf(graph, @intCast(u32, at))
+            galaxy.*.tableKeys[place] = key
+            galaxy.*.tableX[place] = now.x
+            galaxy.*.tableY[place] = now.y
+            galaxy.*.tableZ[place] = now.z
+            galaxy.*.tableRadius[place] = record.*.radius
+            galaxy.*.tableColor[place] = record.*.color
+            galaxy.*.tableSignature[place] = galaxy.*.signature[at]
+        }
+        at += 1
+    }
+    galaxy.*.tableUsed = true
+}
+
+// After the index was read again (and arranged): each node starts where
+// it was (a new one where its parent was: it emerges in its system), the
+// ones whose uses changed are marked, those gone fade out where they were.
+// Returns how many are new, and through `changed` how many changed.
+pub fn beginTransition(graph: *Graph, now: usize, changed: *usize) -> usize {
+    const galaxy = &graph.*.galaxy
+    changed.* = 0
+    if !galaxy.*.tableUsed { return 0 }
+    var fresh: usize = 0
+    var position: usize = 0
+    while position < graph.*.count {
+        const node = galaxy.*.dfs[position]
+        const index = @intCast(usize, node)
+        const record = nodeAt(graph, node)
+        var key = record.*.key
+        if key == 0 { key = 1 }
+        const slot = find(galaxy, key)
+        galaxy.*.born[index] = 0
+        if slot != NONE64 {
+            const place = @intCast(usize, slot)
+            galaxy.*.tableSeen[place] = 1
+            galaxy.*.fromX[index] = galaxy.*.tableX[place]
+            galaxy.*.fromY[index] = galaxy.*.tableY[place]
+            galaxy.*.fromZ[index] = galaxy.*.tableZ[place]
+            if galaxy.*.tableSignature[place] != galaxy.*.signature[index] && record.*.kind == DECLARATION {
+                galaxy.*.born[index] = 2
+                changed.* += 1
+            }
+        } else {
+            // New: from where its parent was (parents come first).
+            const parent = record.*.parent
+            if parent != NONE {
+                const up = @intCast(usize, parent)
+                galaxy.*.fromX[index] = galaxy.*.fromX[up]
+                galaxy.*.fromY[index] = galaxy.*.fromY[up]
+                galaxy.*.fromZ[index] = galaxy.*.fromZ[up]
+            } else {
+                galaxy.*.fromX[index] = record.*.x
+                galaxy.*.fromY[index] = record.*.y
+                galaxy.*.fromZ[index] = record.*.z
+            }
+            galaxy.*.born[index] = 1
+            fresh += 1
+        }
+        position += 1
+    }
+    // What was there and is no more.
+    galaxy.*.ghostCount = 0
+    var slot: usize = 0
+    while slot < TABLE {
+        if galaxy.*.tableKeys[slot] != 0 && galaxy.*.tableSeen[slot] == 0 && galaxy.*.ghostCount < MAX_GHOSTS {
+            const ghost = galaxy.*.ghostCount
+            galaxy.*.ghostX[ghost] = galaxy.*.tableX[slot]
+            galaxy.*.ghostY[ghost] = galaxy.*.tableY[slot]
+            galaxy.*.ghostZ[ghost] = galaxy.*.tableZ[slot]
+            galaxy.*.ghostRadius[ghost] = galaxy.*.tableRadius[slot]
+            galaxy.*.ghostColor[ghost] = galaxy.*.tableColor[slot]
+            galaxy.*.ghostCount += 1
+        }
+        slot += 1
+    }
+    galaxy.*.transitionStart = now
+    galaxy.*.transitionActive = true
+    galaxy.*.transitionProgress = 0.0
+    return fresh
+}
+
+// The change's course (1.4 s, eased); false once it is over.
+pub fn advanceTransition(graph: *Graph, now: usize) -> bool {
+    const galaxy = &graph.*.galaxy
+    if !galaxy.*.transitionActive { return false }
+    const t = if now > galaxy.*.transitionStart { toFloat(now - galaxy.*.transitionStart) / 1400.0 } else { 0.0 }
+    if t >= 1.0 {
+        galaxy.*.transitionActive = false
+        galaxy.*.transitionProgress = 1.0
+        galaxy.*.ghostCount = 0
+        return false
+    }
+    galaxy.*.transitionProgress = m.ease(t)
+    return true
+}
+
+// How far a new node has come in (0-1); 1 for the others.
+pub fn emergence(graph: *Graph, node: u32) -> f64 {
+    const galaxy = &graph.*.galaxy
+    if !galaxy.*.transitionActive { return 1.0 }
+    if galaxy.*.born[@intCast(usize, node)] == 1 { return galaxy.*.transitionProgress }
+    return 1.0
+}
+
+// Whether a node changed with the last reading (lit for a while).
+pub fn changedNow(graph: *Graph, node: u32) -> bool {
+    const galaxy = &graph.*.galaxy
+    return galaxy.*.transitionActive && galaxy.*.born[@intCast(usize, node)] == 2
+}
+
+// ---------------------------------------------------------------------------
+// Checks (galaxy_check.mlx): a sum of every resting place's bits.
+
+pub fn checksum(graph: *Graph) -> u64 {
+    var sum: u64 = 1469598103934665603
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = nodeAt(graph, @intCast(u32, at))
+        sum = mixKey(sum, @bitCast(u64, record.*.x))
+        sum = mixKey(sum, @bitCast(u64, record.*.y))
+        sum = mixKey(sum, @bitCast(u64, record.*.z))
+        at += 1
+    }
+    return sum
+}

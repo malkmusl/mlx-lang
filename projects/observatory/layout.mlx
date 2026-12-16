@@ -8,6 +8,8 @@ const math = @import("std.math")
 const aggregates = @import("../../tools/codemap/aggregates.mlx")
 const m = @import("./math3d.mlx")
 const graph_module = @import("./graph.mlx")
+const galaxy_module = @import("./galaxy.mlx")
+const octree_module = @import("./octree.mlx")
 
 const Graph = graph_module.Graph
 const Node = graph_module.Node
@@ -22,18 +24,10 @@ fn isContainer(kind: u8) -> bool { return graph_module.isContainer(kind) }
 
 fn countOf(value: u32) -> f64 { return m.toFloat(@intCast(i64, value)) }
 
-fn hash(value: u32) -> u32 {
-    var x = (value *% 2654435761) +% 1013904223
-    x = x ^ (x >> 15)
-    x = x *% 2246822519
-    x = x ^ (x >> 13)
-    return x
-}
-
-fn unit(value: u32) -> f64 { return m.toFloat(@intCast(i64, value & 16777215)) / 16777216.0 }
-
 // A node's own turn (so groups do not all line up): tilted about x, spun
-// about y.
+// about y; from its key, so a node keeps its turn when others come or go
+// (galaxy.turnAxis is the same turn of (0, 1, 0): a galaxy's disc and a
+// file's orbits turn about it).
 const Turn = struct {
     spinCos: f64
     spinSin: f64
@@ -41,9 +35,10 @@ const Turn = struct {
     tiltSin: f64
 }
 
-fn turnOf(node: u32) -> Turn {
-    const spin = unit(hash(node)) * math.tau
-    const tilt = (unit(hash(node + 7919)) - 0.5) * 2.4
+fn turnOf(graph: *Graph, node: u32) -> Turn {
+    const key = nodeAt(graph, node).*.key
+    const spin = galaxy_module.unitOf(key) * math.tau
+    const tilt = (galaxy_module.unitOf(key >> 24) - 0.5) * 2.4
     return Turn.{ .spinCos = math.cos(spin), .spinSin = math.sin(spin), .tiltCos = math.cos(tilt), .tiltSin = math.sin(tilt) }
 }
 
@@ -64,11 +59,17 @@ fn spread(at: usize, before: f64, share: f64) -> m.Vec {
     return m.vec(ring * math.cos(angle), z, ring * math.sin(angle))
 }
 
-// The node's children into scratch, the biggest first; how many.
+// The node's children into scratch, the biggest first; how many (a hub's
+// satellites left out: they are placed outside it, see placeSatellites).
 fn gatherChildren(graph: *Graph, node: u32) -> usize {
     var count: usize = 0
+    const hub = galaxy_module.has(graph, node, galaxy_module.HUB)
     var child = nodeAt(graph, node).*.firstChild
     while child != NONE {
+        if hub && galaxy_module.has(graph, child, galaxy_module.GALAXY) {
+            child = nodeAt(graph, child).*.nextSibling
+            continue
+        }
         const size = nodeAt(graph, child).*.extent
         var place = count
         while place > 0 && nodeAt(graph, graph.*.scratch[place - 1]).*.extent < size {
@@ -155,7 +156,7 @@ fn packShell(graph: *Graph, node: u32, count: usize) -> void {
     const packed_shell = 0.8 * math.sqrt(area)
     if packed_shell > shell { shell = packed_shell }
     record.*.shell = shell
-    const turn = turnOf(node)
+    const turn = turnOf(graph, node)
     var before: f64 = 0.0
     at = 0
     while at < count {
@@ -195,7 +196,7 @@ fn clearOfNode(dx: f64, dy: f64, dz: f64, ox: f64, oy: f64, oz: f64, clear: f64,
 // placed against them how close it may come.
 fn packClose(graph: *Graph, node: u32, count: usize) -> void {
     const record = nodeAt(graph, node)
-    const turn = turnOf(node)
+    const turn = turnOf(graph, node)
     const tries: usize = 64
     var try_x: [64]f64 = undefined
     var try_y: [64]f64 = undefined
@@ -292,6 +293,121 @@ fn packClose(graph: *Graph, node: u32, count: usize) -> void {
     enclose(graph, node, count)
 }
 
+// A galaxy's children (its arms' members): the most used at its middle
+// (the core), the others out along two or three logarithmic spiral arms in
+// its disc, the more used further in, each where it touches none placed
+// before; the disc turned by the galaxy's own turn.
+fn packSpiral(graph: *Graph, node: u32, count: usize) -> void {
+    const record = nodeAt(graph, node)
+    const galaxy = &graph.*.galaxy
+    const pull = galaxy.*.pullUnder
+    // The most used first (the scratch list came biggest first).
+    var at: usize = 1
+    while at < count {
+        const value = graph.*.scratch[at]
+        var place = at
+        while place > 0 && pull[@intCast(usize, graph.*.scratch[place - 1])] < pull[@intCast(usize, value)] {
+            graph.*.scratch[place] = graph.*.scratch[place - 1]
+            place -= 1
+        }
+        graph.*.scratch[place] = value
+        at += 1
+    }
+    const turn = turnOf(graph, node)
+    // The places in the disc (unturned), in the anchors (free until the
+    // uses pull).
+    const px = graph.*.anchorX
+    const py = graph.*.anchorY
+    const pz = graph.*.anchorZ
+    const core = nodeAt(graph, graph.*.scratch[0]).*.extent
+    px[0] = 0.0
+    py[0] = 0.0
+    pz[0] = 0.0
+    placeAt(graph, 0, turned(turn, m.vec(0.0, 0.0, 0.0)))
+    const arms: usize = if count > 48 { 3 } else { 2 }
+    var reach: [3]f64 = undefined
+    var arm: usize = 0
+    while arm < 3 {
+        reach[arm] = core
+        arm += 1
+    }
+    const inner = math.max(core, 1.0)
+    at = 1
+    while at < count {
+        const below = nodeAt(graph, graph.*.scratch[at])
+        const size = below.*.extent
+        arm = (at - 1) % arms
+        var r = reach[arm] + size * 0.5 + 0.4
+        var x: f64 = 0.0
+        var y: f64 = 0.0
+        var z: f64 = 0.0
+        var tries: usize = 0
+        while tries < 4000 {
+            // r = inner e^(b (angle - start)): the angle grows with ln r.
+            const angle = m.toFloat(@intCast(i64, arm)) * math.tau / m.toFloat(@intCast(i64, arms)) + math.ln(r / inner) / 0.32
+            x = r * math.cos(angle)
+            z = r * math.sin(angle)
+            y = (galaxy_module.unitOf(below.*.key >> 8) - 0.5) * size * 0.5
+            var clear = true
+            var other: usize = 0
+            while other < at && clear {
+                const dx = x - px[other]
+                const dy = y - py[other]
+                const dz = z - pz[other]
+                const apart = size + nodeAt(graph, graph.*.scratch[other]).*.extent + gapOf(size, nodeAt(graph, graph.*.scratch[other]).*.extent)
+                if dx * dx + dy * dy + dz * dz < apart * apart { clear = false }
+                other += 1
+            }
+            if clear { break }
+            r = r + math.max(size * 0.12, 0.15)
+            tries += 1
+        }
+        px[at] = x
+        py[at] = y
+        pz[at] = z
+        reach[arm] = r
+        placeAt(graph, at, turned(turn, m.vec(x, y, z)))
+        at += 1
+    }
+    record.*.shell = 0.0
+    enclose(graph, node, count)
+}
+
+// A generated module's declarations (thousands of constants): on rings in
+// one plane around it, in their order, ring after ring outwards, like a
+// planet's rings; the plane turned by the module's turn.
+fn packRing(graph: *Graph, node: u32, count: usize) -> void {
+    const record = nodeAt(graph, node)
+    var largest: f64 = 0.0
+    var at: usize = 0
+    while at < count {
+        const size = nodeAt(graph, graph.*.scratch[at]).*.extent
+        if size > largest { largest = size }
+        at += 1
+    }
+    const room = largest * 2.0 + 0.25
+    var radius = record.*.radius + largest + 0.8
+    const turn = turnOf(graph, node)
+    var ring: usize = 0
+    at = 0
+    while at < count {
+        var capacity = @intCast(usize, m.toInt(math.tau * radius / room))
+        if capacity < 6 { capacity = 6 }
+        const here = if count - at < capacity { count - at } else { capacity }
+        var slot: usize = 0
+        while slot < here {
+            const angle = math.tau * m.toFloat(@intCast(i64, slot)) / m.toFloat(@intCast(i64, here)) + m.toFloat(@intCast(i64, ring)) * 0.37
+            placeAt(graph, at + slot, turned(turn, m.vec(radius * math.cos(angle), 0.0, radius * math.sin(angle))))
+            slot += 1
+        }
+        at += here
+        radius = radius + room
+        ring += 1
+    }
+    record.*.shell = radius
+    enclose(graph, node, count)
+}
+
 pub fn sizes(graph: *Graph) -> void {
     // Children come after their parents: backwards, a node's children are
     // done before it.
@@ -315,18 +431,24 @@ pub fn sizes(graph: *Graph) -> void {
         // vectors that took are temporaries.
         const where = aggregates.mark(graph.*.arena)
         const count = gatherChildren(graph, node)
+        const flags = galaxy_module.flagsOf(graph, node)
         if count == 0 {
             record.*.shell = 0.0
             record.*.extent = record.*.radius
             record.*.centerX = 0.0
             record.*.centerY = 0.0
             record.*.centerZ = 0.0
+        } else if flags & galaxy_module.GALAXY != 0 && record.*.kind == DIRECTORY && count >= 3 {
+            packSpiral(graph, node, count)
+        } else if flags & galaxy_module.GENERATED != 0 {
+            packRing(graph, node, count)
         } else if count <= 48 && record.*.kind != DECLARATION {
             packClose(graph, node, count)
         } else {
             packShell(graph, node, count)
         }
         aggregates.reset(graph.*.arena, where)
+        if flags & galaxy_module.HUB != 0 { placeSatellites(graph, node) }
         // Totals up.
         if record.*.parent != NONE {
             const above = nodeAt(graph, record.*.parent)
@@ -335,6 +457,36 @@ pub fn sizes(graph: *Graph) -> void {
                 above.*.declarations += record.*.declarations
             }
         }
+    }
+}
+
+// A hub's satellites round it, in its disc, just outside its sphere (the
+// galaxies' equilibrium takes them on from there).
+fn placeSatellites(graph: *Graph, hub: u32) -> void {
+    const record = nodeAt(graph, hub)
+    var count: usize = 0
+    var child = record.*.firstChild
+    while child != NONE {
+        if galaxy_module.has(graph, child, galaxy_module.GALAXY) { count += 1 }
+        child = nodeAt(graph, child).*.nextSibling
+    }
+    if count == 0 { return }
+    const turn = turnOf(graph, hub)
+    var index: usize = 0
+    child = record.*.firstChild
+    while child != NONE {
+        const satellite = nodeAt(graph, child)
+        if galaxy_module.has(graph, child, galaxy_module.GALAXY) {
+            const angle = math.tau * m.toFloat(@intCast(i64, index)) / m.toFloat(@intCast(i64, count))
+            const reach = record.*.extent + satellite.*.extent * 1.2 + 2.0
+            const flat = m.vec(math.cos(angle) * reach, 0.0, math.sin(angle) * reach)
+            const out = turned(turn, flat)
+            satellite.*.x = record.*.centerX + out.x - satellite.*.centerX
+            satellite.*.y = record.*.centerY + out.y - satellite.*.centerY
+            satellite.*.z = record.*.centerZ + out.z - satellite.*.centerZ
+            index += 1
+        }
+        child = satellite.*.nextSibling
     }
 }
 
@@ -378,7 +530,7 @@ pub fn relax(graph: *Graph, rounds: usize) -> void {
         anchor_y[at] = record.*.y
         anchor_z[at] = record.*.z
         parents[at] = record.*.parent
-        mass[at] = 1.0
+        mass[at] = galaxy_module.leafWeight(graph, @intCast(u32, at))
         at += 1
     }
     at = count
@@ -435,6 +587,9 @@ pub fn relax(graph: *Graph, rounds: usize) -> void {
             }
             edge += 1
         }
+        // Crowding: folders and files push each other apart (Barnes-Hut,
+        // softened; each weighs the root of what it holds).
+        repel(graph, absolute_x, absolute_y, absolute_z, force_x, force_y, force_z)
         // Summed up the tree (children after parents: backwards).
         at = count
         while at > 1 {
@@ -496,6 +651,64 @@ pub fn relax(graph: *Graph, rounds: usize) -> void {
         const children = gatherChildren(graph, node)
         if children > 0 { enclose(graph, node, children) }
         aggregates.reset(graph.*.arena, where)
+    }
+}
+
+// The repulsion between folders and files (not the root, not
+// declarations) for one round of relax, added to the forces: each pushes
+// the others away, as the square root of what they hold over their
+// softened distance squared, through an octree (O(n log n)).
+pub var repulsion: f64 = 0.6
+var crowd: octree_module.Octree = undefined
+var crowdReady: bool = false
+var crowdNodes: [*]u32 = undefined
+var crowdX: [*]f64 = undefined
+var crowdY: [*]f64 = undefined
+var crowdZ: [*]f64 = undefined
+var crowdMass: [*]f64 = undefined
+
+fn repel(graph: *Graph, absolute_x: [*]f64, absolute_y: [*]f64, absolute_z: [*]f64, force_x: [*]f64, force_y: [*]f64, force_z: [*]f64) -> void {
+    if repulsion <= 0.0 { return }
+    const limit: usize = 65536
+    if !crowdReady {
+        octree_module.init(&crowd, graph.*.allocator, limit)
+        unsafe {
+            crowdNodes = @ptrCast([*]u32, graph.*.allocator.alloc(limit * 4, 16).?)
+            crowdX = @ptrCast([*]f64, graph.*.allocator.alloc(limit * 8, 16).?)
+            crowdY = @ptrCast([*]f64, graph.*.allocator.alloc(limit * 8, 16).?)
+            crowdZ = @ptrCast([*]f64, graph.*.allocator.alloc(limit * 8, 16).?)
+            crowdMass = @ptrCast([*]f64, graph.*.allocator.alloc(limit * 8, 16).?)
+        }
+        crowdReady = true
+    }
+    var count: usize = 0
+    var at: usize = 1
+    while at < graph.*.count && count < limit {
+        const record = nodeAt(graph, @intCast(u32, at))
+        if record.*.kind != DECLARATION {
+            crowdNodes[count] = @intCast(u32, at)
+            crowdX[count] = absolute_x[at] + record.*.centerX
+            crowdY[count] = absolute_y[at] + record.*.centerY
+            crowdZ[count] = absolute_z[at] + record.*.centerZ
+            crowdMass[count] = math.sqrt(graph.*.galaxy.mass[at])
+            count += 1
+        }
+        at += 1
+    }
+    octree_module.build(&crowd, crowdX, crowdY, crowdZ, crowdMass, count)
+    var point: usize = 0
+    while point < count {
+        var fx: f64 = 0.0
+        var fy: f64 = 0.0
+        var fz: f64 = 0.0
+        const node = @intCast(usize, crowdNodes[point])
+        const soft = nodeAt(graph, crowdNodes[point]).*.extent + 1.0
+        octree_module.force(&crowd, point, 0.7, soft, &fx, &fy, &fz)
+        const weight = repulsion * crowdMass[point] * soft
+        force_x[node] = force_x[node] + fx * weight
+        force_y[node] = force_y[node] + fy * weight
+        force_z[node] = force_z[node] + fz * weight
+        point += 1
     }
 }
 

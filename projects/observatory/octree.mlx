@@ -1,0 +1,311 @@
+// Barnes-Hut on an octree: the softened repulsion of many weighted points
+// on each other in O(n log n) instead of O(n^2). A cell far enough away
+// (its size over its distance below theta) acts as one point at its
+// centre of mass. The layout (layout.mlx) uses it to keep files and
+// folders from crowding; galaxy_check.mlx compares it with the exact sum.
+//
+//     octree.build(&tree, xs, ys, zs, masses, count)
+//     octree.force(&tree, i, theta, softening, &fx, &fy, &fz)
+//
+// The force on point i is the sum over the others j of
+// m_j (p_i - p_j) / (|p_i - p_j|^2 + softening^2)^(3/2): pointing away
+// from them (times m_i, which the caller applies).
+const std = @import("std")
+const math = @import("std.math")
+
+pub const Allocator = std.allocator.Allocator
+pub const NONE: u32 = 4294967295
+// Deeper than this, points share their cell (equal places).
+const MAX_DEPTH: u32 = 32
+
+pub const Octree = struct {
+    allocator: Allocator
+    capacity: usize
+    pointCapacity: usize
+    // Per cell: its middle and half size, its mass and centre of mass,
+    // its eight children (NONE: none), its first point (a leaf; NONE: an
+    // inner cell) and its depth.
+    middleX: [*]f64
+    middleY: [*]f64
+    middleZ: [*]f64
+    half: [*]f64
+    mass: [*]f64
+    massX: [*]f64
+    massY: [*]f64
+    massZ: [*]f64
+    children: [*]u32
+    first: [*]u32
+    depth: [*]u32
+    cells: usize
+    // The points (the caller's arrays) and, per point, the next in its
+    // leaf.
+    xs: [*]f64
+    ys: [*]f64
+    zs: [*]f64
+    ms: [*]f64
+    next: [*]u32
+    count: usize
+    // Scratch: a stack of cells.
+    stack: [*]u32
+    // How many interactions the last force took (for the checks).
+    visits: usize
+}
+
+fn floats(allocator: Allocator, count: usize) -> [*]f64 {
+    unsafe { return @ptrCast([*]f64, allocator.alloc(count * 8, 16).?) }
+}
+
+fn words(allocator: Allocator, count: usize) -> [*]u32 {
+    unsafe { return @ptrCast([*]u32, allocator.alloc(count * 4, 16).?) }
+}
+
+// Room for `points` points (and twice as many cells, then more as asked).
+pub fn init(tree: *Octree, allocator: Allocator, points: usize) -> void {
+    tree.*.allocator = allocator
+    tree.*.pointCapacity = points
+    tree.*.capacity = points * 4 + 64
+    const cells = tree.*.capacity
+    tree.*.middleX = floats(allocator, cells)
+    tree.*.middleY = floats(allocator, cells)
+    tree.*.middleZ = floats(allocator, cells)
+    tree.*.half = floats(allocator, cells)
+    tree.*.mass = floats(allocator, cells)
+    tree.*.massX = floats(allocator, cells)
+    tree.*.massY = floats(allocator, cells)
+    tree.*.massZ = floats(allocator, cells)
+    tree.*.children = words(allocator, cells * 8)
+    tree.*.first = words(allocator, cells)
+    tree.*.depth = words(allocator, cells)
+    tree.*.next = words(allocator, points)
+    tree.*.stack = words(allocator, cells)
+    tree.*.cells = 0
+    tree.*.count = 0
+    tree.*.visits = 0
+}
+
+fn newCell(tree: *Octree, x: f64, y: f64, z: f64, half: f64, depth: u32) -> u32 {
+    if tree.*.cells >= tree.*.capacity { return NONE }
+    const cell = tree.*.cells
+    tree.*.cells += 1
+    tree.*.middleX[cell] = x
+    tree.*.middleY[cell] = y
+    tree.*.middleZ[cell] = z
+    tree.*.half[cell] = half
+    tree.*.mass[cell] = 0.0
+    tree.*.massX[cell] = 0.0
+    tree.*.massY[cell] = 0.0
+    tree.*.massZ[cell] = 0.0
+    tree.*.first[cell] = NONE
+    tree.*.depth[cell] = depth
+    var k: usize = 0
+    while k < 8 {
+        tree.*.children[cell * 8 + k] = NONE
+        k += 1
+    }
+    return @intCast(u32, cell)
+}
+
+fn octantOf(tree: *Octree, cell: usize, point: usize) -> usize {
+    var octant: usize = 0
+    if tree.*.xs[point] >= tree.*.middleX[cell] { octant += 1 }
+    if tree.*.ys[point] >= tree.*.middleY[cell] { octant += 2 }
+    if tree.*.zs[point] >= tree.*.middleZ[cell] { octant += 4 }
+    return octant
+}
+
+// The child cell of `cell` in `octant`, made when missing.
+fn childOf(tree: *Octree, cell: usize, octant: usize) -> u32 {
+    const there = tree.*.children[cell * 8 + octant]
+    if there != NONE { return there }
+    const quarter = tree.*.half[cell] * 0.5
+    const x = tree.*.middleX[cell] + (if octant & 1 != 0 { quarter } else { -quarter })
+    const y = tree.*.middleY[cell] + (if octant & 2 != 0 { quarter } else { -quarter })
+    const z = tree.*.middleZ[cell] + (if octant & 4 != 0 { quarter } else { -quarter })
+    const made = newCell(tree, x, y, z, quarter, tree.*.depth[cell] + 1)
+    tree.*.children[cell * 8 + octant] = made
+    return made
+}
+
+// Puts a point into the tree from cell `start` down: into an empty cell
+// (mass 0) as its leaf; into a leaf, which then splits (its points go one
+// level down; at the deepest they share it); through an inner cell (mass
+// -1 until the masses are summed) to the child of its octant.
+fn insertInto(tree: *Octree, start: usize, point: usize) -> void {
+    var cell = start
+    while true {
+        if tree.*.first[cell] == NONE && tree.*.mass[cell] == 0.0 {
+            tree.*.first[cell] = @intCast(u32, point)
+            tree.*.next[point] = NONE
+            tree.*.mass[cell] = 1.0
+            return
+        }
+        if tree.*.first[cell] != NONE {
+            if tree.*.depth[cell] >= MAX_DEPTH {
+                tree.*.next[point] = tree.*.first[cell]
+                tree.*.first[cell] = @intCast(u32, point)
+                return
+            }
+            const held = @intCast(usize, tree.*.first[cell])
+            tree.*.first[cell] = NONE
+            tree.*.mass[cell] = -1.0
+            var moved = held
+            while true {
+                const after = tree.*.next[moved]
+                const below = childOf(tree, cell, octantOf(tree, cell, moved))
+                if below == NONE { return }
+                insertInto(tree, @intCast(usize, below), moved)
+                if after == NONE { break }
+                moved = @intCast(usize, after)
+            }
+        }
+        const below = childOf(tree, cell, octantOf(tree, cell, point))
+        if below == NONE { return }
+        cell = @intCast(usize, below)
+    }
+}
+
+// Builds the tree over `count` points (at most the room init gave).
+pub fn build(tree: *Octree, xs: [*]f64, ys: [*]f64, zs: [*]f64, ms: [*]f64, count: usize) -> void {
+    tree.*.xs = xs
+    tree.*.ys = ys
+    tree.*.zs = zs
+    tree.*.ms = ms
+    tree.*.count = if count > tree.*.pointCapacity { tree.*.pointCapacity } else { count }
+    tree.*.cells = 0
+    if tree.*.count == 0 { return }
+    var low_x = xs[0]
+    var low_y = ys[0]
+    var low_z = zs[0]
+    var high_x = xs[0]
+    var high_y = ys[0]
+    var high_z = zs[0]
+    var at: usize = 1
+    while at < tree.*.count {
+        low_x = math.min(low_x, xs[at])
+        low_y = math.min(low_y, ys[at])
+        low_z = math.min(low_z, zs[at])
+        high_x = math.max(high_x, xs[at])
+        high_y = math.max(high_y, ys[at])
+        high_z = math.max(high_z, zs[at])
+        at += 1
+    }
+    const half = math.max(math.max(high_x - low_x, high_y - low_y), math.max(high_z - low_z, 0.000001)) * 0.5 + 0.000001
+    _ = newCell(tree, (low_x + high_x) * 0.5, (low_y + high_y) * 0.5, (low_z + high_z) * 0.5, half, 0)
+    at = 0
+    while at < tree.*.count {
+        insertInto(tree, 0, at)
+        at += 1
+    }
+    // The masses, children before parents (cells are made after their
+    // parents: backwards).
+    var cell = tree.*.cells
+    while cell > 0 {
+        cell -= 1
+        var mass: f64 = 0.0
+        var sx: f64 = 0.0
+        var sy: f64 = 0.0
+        var sz: f64 = 0.0
+        if tree.*.first[cell] != NONE {
+            var point = tree.*.first[cell]
+            while point != NONE {
+                const p = @intCast(usize, point)
+                mass = mass + ms[p]
+                sx = sx + xs[p] * ms[p]
+                sy = sy + ys[p] * ms[p]
+                sz = sz + zs[p] * ms[p]
+                point = tree.*.next[p]
+            }
+        } else {
+            var k: usize = 0
+            while k < 8 {
+                const child = tree.*.children[cell * 8 + k]
+                if child != NONE {
+                    const c = @intCast(usize, child)
+                    mass = mass + tree.*.mass[c]
+                    sx = sx + tree.*.massX[c] * tree.*.mass[c]
+                    sy = sy + tree.*.massY[c] * tree.*.mass[c]
+                    sz = sz + tree.*.massZ[c] * tree.*.mass[c]
+                }
+                k += 1
+            }
+        }
+        tree.*.mass[cell] = mass
+        if mass > 0.0 {
+            tree.*.massX[cell] = sx / mass
+            tree.*.massY[cell] = sy / mass
+            tree.*.massZ[cell] = sz / mass
+        } else {
+            tree.*.massX[cell] = tree.*.middleX[cell]
+            tree.*.massY[cell] = tree.*.middleY[cell]
+            tree.*.massZ[cell] = tree.*.middleZ[cell]
+        }
+    }
+}
+
+fn add(x: f64, y: f64, z: f64, mass: f64, softening: f64, fx: *f64, fy: *f64, fz: *f64) -> void {
+    const r2 = x * x + y * y + z * z + softening * softening
+    const inverse = 1.0 / (r2 * math.sqrt(r2))
+    fx.* = fx.* + x * mass * inverse
+    fy.* = fy.* + y * mass * inverse
+    fz.* = fz.* + z * mass * inverse
+}
+
+// The repulsion on point `point` (without its own mass).
+pub fn force(tree: *Octree, point: usize, theta: f64, softening: f64, fx: *f64, fy: *f64, fz: *f64) -> void {
+    fx.* = 0.0
+    fy.* = 0.0
+    fz.* = 0.0
+    tree.*.visits = 0
+    if tree.*.cells == 0 { return }
+    const px = tree.*.xs[point]
+    const py = tree.*.ys[point]
+    const pz = tree.*.zs[point]
+    var top: usize = 1
+    tree.*.stack[0] = 0
+    while top > 0 {
+        top -= 1
+        const cell = @intCast(usize, tree.*.stack[top])
+        if tree.*.first[cell] != NONE {
+            var other = tree.*.first[cell]
+            while other != NONE {
+                const o = @intCast(usize, other)
+                if o != point {
+                    add(px - tree.*.xs[o], py - tree.*.ys[o], pz - tree.*.zs[o], tree.*.ms[o], softening, fx, fy, fz)
+                    tree.*.visits += 1
+                }
+                other = tree.*.next[o]
+            }
+        } else {
+            const dx = px - tree.*.massX[cell]
+            const dy = py - tree.*.massY[cell]
+            const dz = pz - tree.*.massZ[cell]
+            const distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if tree.*.half[cell] * 2.0 < theta * distance {
+                add(dx, dy, dz, tree.*.mass[cell], softening, fx, fy, fz)
+                tree.*.visits += 1
+            } else {
+                var k: usize = 0
+                while k < 8 {
+                    const child = tree.*.children[cell * 8 + k]
+                    if child != NONE && top < tree.*.capacity {
+                        tree.*.stack[top] = child
+                        top += 1
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+}
+
+// The same sum, exactly (every pair): for the checks.
+pub fn exact(tree: *Octree, point: usize, softening: f64, fx: *f64, fy: *f64, fz: *f64) -> void {
+    fx.* = 0.0
+    fy.* = 0.0
+    fz.* = 0.0
+    var other: usize = 0
+    while other < tree.*.count {
+        if other != point { add(tree.*.xs[point] - tree.*.xs[other], tree.*.ys[point] - tree.*.ys[other], tree.*.zs[point] - tree.*.zs[other], tree.*.ms[other], softening, fx, fy, fz) }
+        other += 1
+    }
+}
