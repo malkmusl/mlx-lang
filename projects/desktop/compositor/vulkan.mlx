@@ -108,8 +108,21 @@ pub const Renderer = struct {
     // Zero copy: the slots are buffers of the GPU's that the monitor scans
     // out itself (kms.importScanout).
     scanout: bool
-    // Device memory: the background, the palette rows (focus, frame) and
-    // the cursors.
+    // The background, the palette rows (focus, frame) and the cursors:
+    // filled by the processor (fillStatic) in buffers it can write, which
+    // on brixOS are system memory the card reads over the bus. So each
+    // has a copy in the card's own memory (`...Card`, `staticOnCard`),
+    // taken by the first frame after a fill (`staticStale`), and the
+    // frames read that.
+    backgroundCard: *gpu.Buffer
+    paletteCard: *gpu.Buffer
+    arrowCard: *gpu.Buffer
+    staticOnCard: bool
+    staticStale: bool
+    // An opaque blit inside a toplevel's rounded corners is split when
+    // the rows its corners do not touch have at least this many pixels
+    // (blit): those go the kernel's short way.
+    plainFrom: usize
     background: *gpu.Buffer
     palette: *gpu.Buffer
     arrow: *gpu.Buffer
@@ -229,7 +242,18 @@ fn rendererOf(compositor: *Compositor) -> *Renderer {
 
 // The pixels the renderer draws from and does not change: the background,
 // the frame colours, the cursors (premultiplied: transparent pixels are 0).
+// What the frames read the background, the palette and the cursors from.
+fn backgroundOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.backgroundCard.*.buffer } else { renderer.*.background.*.buffer } }
+fn paletteOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.paletteCard.*.buffer } else { renderer.*.palette.*.buffer } }
+fn arrowOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.arrowCard.*.buffer } else { renderer.*.arrow.*.buffer } }
+
+// From how many pixels on the plain rows of an opaque blit inside rounded
+// corners get a dispatch of their own (two dispatches more for a pixel
+// that costs a fraction: it pays for a window, not for a button).
+const PLAIN_PIXELS: usize = 65536
+
 fn fillStatic(compositor: *Compositor, renderer: *Renderer) -> void {
+    renderer.*.staticStale = true
     const width = compositor.*.width
     const height = compositor.*.height
     var pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.background.*.address) }
@@ -338,6 +362,9 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
         renderer.*.background = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.palette = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.arrow = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.backgroundCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.paletteCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.arrowCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.blurPass = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
         renderer.*.blurMask = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
         renderer.*.blurFirst = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
@@ -431,6 +458,10 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
         gpu.close(context)
         return giveUp("no memory in Vulkan for the cursors")
     }
+    // Their copies in the card's memory; without them (no room) the
+    // frames read what the processor filled, as before.
+    renderer.*.staticOnCard = gpu.createDeviceBuffer(context, renderer.*.backgroundCard, renderer.*.background.*.size) && gpu.createDeviceBuffer(context, renderer.*.paletteCard, renderer.*.palette.*.size) && gpu.createDeviceBuffer(context, renderer.*.arrowCard, renderer.*.arrow.*.size)
+    renderer.*.plainFrom = PLAIN_PIXELS
     fillStatic(compositor, renderer)
 
     // Blur: without it (no memory, no pipeline) blurred surfaces are drawn
@@ -1117,6 +1148,29 @@ fn blit(compositor: *Compositor, renderer: *Renderer, source: vk.Buffer, source_
     if renderer.*.failed || width <= 0 || height <= 0 { return }
     const part = ui.intersect(ui.rect(x, y, width, height), renderer.*.clip)
     if ui.isEmpty(part) { return }
+    const flags = renderer.*.maskFlags | (if opaque { shaders.FLAG_OPAQUE } else { 0 })
+    // An opaque source inside a toplevel's rounded corners: in the rows
+    // the corners do not touch every pixel within the shape's columns is
+    // covered in full (what covers goes by too), so those rows are a
+    // plain copy, the kernel's short way, and the rows above and below
+    // them go as before.
+    if flags == (shaders.FLAG_OPAQUE | shaders.FLAG_CLIP_CORNERS) {
+        const shape = renderer.*.maskA
+        const plain = ui.intersect(part, ui.rect(shape.x, shape.y + shape.top, shape.width, shape.height - shape.top - shape.bottom))
+        if plain.x == part.x && plain.width == part.width && @intCast(usize, plain.width) * @intCast(usize, plain.height) >= renderer.*.plainFrom {
+            blitPart(renderer, source, source_offset, stride, x, y, ui.rect(part.x, part.y, part.width, plain.y - part.y), flags)
+            blitPart(renderer, source, source_offset, stride, x, y, plain, shaders.FLAG_OPAQUE)
+            blitPart(renderer, source, source_offset, stride, x, y, ui.rect(part.x, ui.bottom(plain), part.width, ui.bottom(part) - ui.bottom(plain)), flags)
+            return
+        }
+    }
+    blitPart(renderer, source, source_offset, stride, x, y, part, flags)
+}
+
+// One dispatch of the blit kernel: the part `part` (output coordinates)
+// of a source whose first pixel (at `source_offset`) lands at (x, y).
+fn blitPart(renderer: *Renderer, source: vk.Buffer, source_offset: u32, stride: u32, x: i32, y: i32, part: ui.Rect, flags: u32) -> void {
+    if renderer.*.failed || ui.isEmpty(part) { return }
     const first = source_offset + @intCast(u32, part.y - y) * stride + @intCast(u32, part.x - x)
     var buffers: [2]vk.Buffer = [2]vk.Buffer{ source, renderer.*.target }
     // Output coordinates into the target's (the scratch buffer's are
@@ -1125,7 +1179,7 @@ fn blit(compositor: *Compositor, renderer: *Renderer, source: vk.Buffer, source_
     const oy = renderer.*.originY
     const a = renderer.*.maskA
     const b = renderer.*.maskB
-    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, part.width), .sourceHeight = @intCast(u32, part.height), .sourceStride = stride, .sourceOffset = first, .targetWidth = renderer.*.targetWidth, .targetHeight = renderer.*.targetHeight, .targetX = @bitCast(u32, part.x - ox), .targetY = @bitCast(u32, part.y - oy), .flags = renderer.*.maskFlags | (if opaque { shaders.FLAG_OPAQUE } else { 0 }), .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .shapeAX = @bitCast(u32, a.x - ox), .shapeAY = @bitCast(u32, a.y - oy), .shapeAWidth = @bitCast(u32, a.width), .shapeAHeight = @bitCast(u32, a.height), .shapeATop = @bitCast(u32, a.top), .shapeABottom = @bitCast(u32, a.bottom), .shapeBX = @bitCast(u32, b.x - ox), .shapeBY = @bitCast(u32, b.y - oy), .shapeBWidth = @bitCast(u32, b.width), .shapeBHeight = @bitCast(u32, b.height), .shapeBTop = @bitCast(u32, b.top), .shapeBBottom = @bitCast(u32, b.bottom) }
+    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, part.width), .sourceHeight = @intCast(u32, part.height), .sourceStride = stride, .sourceOffset = first, .targetWidth = renderer.*.targetWidth, .targetHeight = renderer.*.targetHeight, .targetX = @bitCast(u32, part.x - ox), .targetY = @bitCast(u32, part.y - oy), .flags = flags, .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .shapeAX = @bitCast(u32, a.x - ox), .shapeAY = @bitCast(u32, a.y - oy), .shapeAWidth = @bitCast(u32, a.width), .shapeAHeight = @bitCast(u32, a.height), .shapeATop = @bitCast(u32, a.top), .shapeABottom = @bitCast(u32, a.bottom), .shapeBX = @bitCast(u32, b.x - ox), .shapeBY = @bitCast(u32, b.y - oy), .shapeBWidth = @bitCast(u32, b.width), .shapeBHeight = @bitCast(u32, b.height), .shapeBTop = @bitCast(u32, b.top), .shapeBBottom = @bitCast(u32, b.bottom) }
     const groups_x = gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE)
     const groups_y = gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)
     unsafe {
@@ -1144,14 +1198,14 @@ fn fill(compositor: *Compositor, renderer: *Renderer, x: i32, y: i32, width: i32
     // A palette row is long enough for anything on screen.
     const longest = @intCast(i32, renderer.*.paletteWidth)
     const clipped = if width > longest { longest } else { width }
-    blit(compositor, renderer, renderer.*.palette.*.buffer, row * renderer.*.paletteWidth, 0, clipped, height, x, y, true)
+    blit(compositor, renderer, paletteOf(renderer), row * renderer.*.paletteWidth, 0, clipped, height, x, y, true)
 }
 
 // A palette row blended over the frame by its alpha (the snap preview).
 fn fillTranslucent(compositor: *Compositor, renderer: *Renderer, x: i32, y: i32, width: i32, height: i32, row: u32) -> void {
     const longest = @intCast(i32, renderer.*.paletteWidth)
     const clipped = if width > longest { longest } else { width }
-    blit(compositor, renderer, renderer.*.palette.*.buffer, row * renderer.*.paletteWidth, 0, clipped, height, x, y, false)
+    blit(compositor, renderer, paletteOf(renderer), row * renderer.*.paletteWidth, 0, clipped, height, x, y, false)
 }
 
 // Where the dragged window would snap (scene.snapShape), as scene.mlx
@@ -1201,7 +1255,7 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *const 
         const start = if outer.x < 0 { 0 } else { outer.x }
         const longest = @intCast(i32, renderer.*.paletteWidth) - start
         const span = if outer.width > longest { longest } else { outer.width }
-        if span > 0 { blit(compositor, renderer, renderer.*.palette.*.buffer, PRISM_ROW * renderer.*.paletteWidth + @intCast(u32, start), 0, span, scene.PRISM_LINE, start, outer.y, true) }
+        if span > 0 { blit(compositor, renderer, paletteOf(renderer), PRISM_ROW * renderer.*.paletteWidth + @intCast(u32, start), 0, span, scene.PRISM_LINE, start, outer.y, true) }
         renderer.*.maskFlags = 0
     }
     drawTitleButtons(compositor, renderer, surface, focused)
@@ -1789,6 +1843,14 @@ fn composeFrame(compositor: *Compositor, slot: usize) -> bool {
         return true
     }
     if !gpu.begin(context) { return false }
+    // What the processor filled anew (the first frame, a new look) is
+    // taken into the card's memory before anything reads it.
+    const taking = renderer.*.staticOnCard && renderer.*.staticStale
+    if taking {
+        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
+        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
+        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
+    }
     if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
     if !ui.isEmpty(clip) {
         renderer.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
@@ -1812,7 +1874,7 @@ fn composeFrame(compositor: *Compositor, slot: usize) -> bool {
         index += 1
     } else {
         index = 0
-        blit(compositor, renderer, renderer.*.background.*.buffer, 0, @intCast(u32, compositor.*.width), width, height, 0, 0, true)
+        blit(compositor, renderer, backgroundOf(renderer), 0, @intCast(u32, compositor.*.width), width, height, 0, 0, true)
     }
     while index < compositor.*.stack.length {
         const address = state.listAt(compositor.*.stack, index)
@@ -1846,7 +1908,7 @@ fn composeFrame(compositor: *Compositor, slot: usize) -> bool {
         } else if !compositor.*.cursorHidden {
             const cursor = scene.cursorKind(compositor)
             const size = cursors.CURSOR_SIZE
-            blit(compositor, renderer, renderer.*.arrow.*.buffer, cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
+            blit(compositor, renderer, arrowOf(renderer), cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
         }
     }
     if renderer.*.failed { return false }
@@ -1892,6 +1954,7 @@ fn composeFrame(compositor: *Compositor, slot: usize) -> bool {
     const submitted = state.microseconds()
     if !gpu.submit(context) { return false }
     renderer.*.whole[slot] = true
+    if taking { renderer.*.staticStale = false }
     if capture_base != 0 {
         compositor.*.captureFrame = capture_base + @intCast(usize, renderer.*.offset) * 4
         compositor.*.captureFrameStride = @intCast(usize, renderer.*.stride) * 4
