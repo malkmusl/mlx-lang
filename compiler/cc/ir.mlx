@@ -563,6 +563,10 @@ fn storeValue(address: usize, value: usize, ty: usize) -> void {
         if !types.emptyClass(ty) { copyBytes(address, value, @intCast(usize, types.size(ty))) }
         return
     }
+    if k == types.WIDE {
+        copyBytes(address, value, @intCast(usize, types.size(ty)))
+        return
+    }
     storeWidth(address, value, @intCast(usize, types.size(ty)))
 }
 
@@ -714,9 +718,181 @@ fn checkType(ty: usize) -> bool {
     if ty == 0 { return true }
     const k = types.kind(ty)
     if k == types.LDOUBLE { return refuse(R_LONG_DOUBLE) }
-    if k == types.WIDE { return refuse(R_WIDE) }
+    if k == types.WIDE { return isWide128(ty) || refuse(R_WIDE) }
     if types.isBitPrecise(ty) && types.isInteger(ty) { return refuse(R_BIT_PRECISE) }
     return true
+}
+
+// ---------------------------------------------------------------------------
+// Wide integers: a 128-bit one (__int128, _BitInt(128)) is the address of
+// its 16 bytes, as a struct's value is (typing gives every operation that
+// makes one a temporary, its returnBuffer); each operation reads the two
+// words, works on them with the LIR's 64-bit operations and stores the
+// result's two words in its temporary, which the optimizer then reads
+// through. Wider or narrower ones, division, shifts by a count not known,
+// conversions with floats and wide constants are the stack machine's
+// (its runtime calls).
+
+fn isWide128(ty: usize) -> bool { return types.kind(ty) == types.WIDE && types.at(ty).*.bits == 128 && types.size(ty) == 16 }
+
+fn isWideType(ty: usize) -> bool { return ty != 0 && types.kind(ty) == types.WIDE }
+
+// The constant shift count of a wide shift, or -1.
+fn wideShiftCount(n: usize) -> i64 {
+    var x = n
+    while ast.kindOf(x) == ast.CAST { x = ast.node(x).*.lhs }
+    if ast.kindOf(x) != ast.NUM || isWideType(ast.typeOf(x)) { return -1 }
+    const count = ast.node(x).*.value
+    if count < 0 || count >= 128 { return -1 }
+    return count
+}
+
+// Whether the node's wide part (if any) is one the lowering does.
+fn checkWide(n: usize) -> bool {
+    const node = ast.node(n)
+    const k = node.*.kind
+    const ty = node.*.ty
+    if k == ast.NUM { return !isWideType(ty) }
+    if k == ast.CAST || k == ast.BITCAST {
+        const from = ast.typeOf(node.*.lhs)
+        if isWideType(ty) && (isFloat(from) || types.kind(from) == types.LDOUBLE) { return false }
+        if isWideType(from) && (isFloat(ty) || types.kind(ty) == types.LDOUBLE) { return false }
+        if k == ast.BITCAST && (isWideType(ty) || isWideType(from)) { return false }
+        return true
+    }
+    if k == ast.DIV || k == ast.MOD { return !isWideType(ty) && !isWideType(ast.typeOf(node.*.lhs)) }
+    if (k == ast.SHL || k == ast.SHR) && isWideType(ty) { return wideShiftCount(node.*.rhs) >= 0 }
+    if k == ast.SWITCH { return !isWideType(ast.typeOf(node.*.cond)) }
+    if k == ast.MEMBER && types.member(node.*.member).*.bitWidth > 0 { return !isWideType(ty) }
+    if k == ast.ATOMIC || k == ast.BITOP { return !isWideType(ty) && (node.*.lhs == 0 || !isWideType(ast.typeOf(node.*.lhs))) }
+    return true
+}
+
+// The temporary node `n`'s wide result goes in.
+fn wideTemporary(n: usize) -> usize {
+    const o = ast.node(n).*.returnBuffer
+    if o == 0 { ast.errorAt(n, "internal error: a wide integer result without a place") }
+    return localAddress(o)
+}
+
+fn wideLow(value: usize) -> usize { return loadWidth(value, tU64, 8, false) }
+
+fn wideHigh(value: usize) -> usize { return loadWidth(offsetBy(value, 8), tU64, 8, false) }
+
+// The wide value `low`, `high` in node `n`'s temporary.
+fn wideMake(n: usize, low: usize, high: usize) -> usize {
+    const place = wideTemporary(n)
+    storeWidth(place, low, 8)
+    storeWidth(offsetBy(place, 8), high, 8)
+    return place
+}
+
+fn word(opcode: lir.Opcode, a: usize, b: usize) -> usize { return emit(opcode, tU64, a, b, lir.NONE) }
+
+fn wordCompare(predicate: lir.CmpPredicate, a: usize, b: usize) -> usize {
+    return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(predicate)), a, b))
+}
+
+// The sign word of `value` (all its bits copies of bit 63).
+fn signWord(value: usize) -> usize { return emit(lir.Opcode.shr, tI64, value, constant(tI64, 63), lir.NONE) }
+
+// A wide value made of a narrower one (canonical 64-bit), or another wide.
+fn wideFrom(n: usize, value: usize, from: usize, to: usize) -> usize {
+    if isWideType(from) {
+        if types.compatible(from, to) || ast.node(n).*.returnBuffer == 0 { return value }
+        return wideMake(n, wideLow(value), wideHigh(value))
+    }
+    const signed = types.isInteger(from) && !types.isUnsigned(from) && types.kind(from) != types.BOOL
+    return wideMake(n, value, if signed { signWord(value) } else { zero() })
+}
+
+// Whether the wide `value` is not 0.
+fn wideNonZero(value: usize) -> usize {
+    return wordCompare(lir.CmpPredicate.ne, word(lir.Opcode.bit_or, wideLow(value), wideHigh(value)), zero())
+}
+
+fn wideComparison(k: u8, signed: bool, lhs: usize, rhs: usize) -> usize {
+    const al = wideLow(lhs)
+    const ah = wideHigh(lhs)
+    const bl = wideLow(rhs)
+    const bh = wideHigh(rhs)
+    if k == ast.EQ || k == ast.NE {
+        const differ = word(lir.Opcode.bit_or, word(lir.Opcode.bit_xor, al, bl), word(lir.Opcode.bit_xor, ah, bh))
+        return wordCompare(if k == ast.EQ { lir.CmpPredicate.eq } else { lir.CmpPredicate.ne }, differ, zero())
+    }
+    // The high words decide (signed for a signed type) unless equal; then
+    // the low ones, unsigned.
+    const below = wordCompare(if signed { lir.CmpPredicate.lt } else { lir.CmpPredicate.ult }, ah, bh)
+    const same = wordCompare(lir.CmpPredicate.eq, ah, bh)
+    const low = wordCompare(if k == ast.LT { lir.CmpPredicate.ult } else { lir.CmpPredicate.ule }, al, bl)
+    return comparison(word(lir.Opcode.bit_or, below, word(lir.Opcode.bit_and, same, low)))
+}
+
+fn mulHigh(a: usize, b: usize) -> usize {
+    const start = lir.addExtra(ir(), a)
+    const second = lir.addExtra(ir(), b)
+    return emit(lir.Opcode.external_value, tU64, irgen.EXT_MULHIGH, start, 2)
+}
+
+// `value` shifted left (`left`) or right by the constant `count`.
+fn wideShift(n: usize, value: usize, count: i64, left: bool, signed: bool) -> usize {
+    const lo = wideLow(value)
+    const hi = wideHigh(value)
+    if count == 0 { return wideMake(n, lo, hi) }
+    const c = constant(tI64, count % 64)
+    const back = constant(tI64, 64 - count % 64)
+    if left {
+        if count >= 64 { return wideMake(n, zero(), if count == 64 { lo } else { word(lir.Opcode.shl, lo, c) }) }
+        const high = word(lir.Opcode.bit_or, word(lir.Opcode.shl, hi, c), word(lir.Opcode.shr, lo, back))
+        return wideMake(n, word(lir.Opcode.shl, lo, c), high)
+    }
+    const shiftType = if signed { tI64 } else { tU64 }
+    if count >= 64 {
+        const rest = if signed { signWord(hi) } else { zero() }
+        return wideMake(n, if count == 64 { hi } else { emit(lir.Opcode.shr, shiftType, hi, c, lir.NONE) }, rest)
+    }
+    const low = word(lir.Opcode.bit_or, word(lir.Opcode.shr, lo, c), word(lir.Opcode.shl, hi, back))
+    return wideMake(n, low, emit(lir.Opcode.shr, shiftType, hi, c, lir.NONE))
+}
+
+fn wideBinary(n: usize) -> usize {
+    const node = ast.node(n)
+    const k = node.*.kind
+    const lty = ast.typeOf(node.*.lhs)
+    const signed = !types.isUnsigned(lty)
+    if k == ast.SHL || k == ast.SHR {
+        const count = wideShiftCount(node.*.rhs)
+        const value = expression(node.*.lhs)
+        return wideShift(n, value, count, k == ast.SHL, signed)
+    }
+    // (The right operand first, as the stack machine evaluates them.)
+    const rhs = expression(node.*.rhs)
+    const lhs = expression(node.*.lhs)
+    if k == ast.EQ || k == ast.NE || k == ast.LT || k == ast.LE { return wideComparison(k, signed, lhs, rhs) }
+    const al = wideLow(lhs)
+    const ah = wideHigh(lhs)
+    const bl = wideLow(rhs)
+    const bh = wideHigh(rhs)
+    if k == ast.BITAND { return wideMake(n, word(lir.Opcode.bit_and, al, bl), word(lir.Opcode.bit_and, ah, bh)) }
+    if k == ast.BITOR { return wideMake(n, word(lir.Opcode.bit_or, al, bl), word(lir.Opcode.bit_or, ah, bh)) }
+    if k == ast.BITXOR { return wideMake(n, word(lir.Opcode.bit_xor, al, bl), word(lir.Opcode.bit_xor, ah, bh)) }
+    if k == ast.ADD {
+        const low = word(lir.Opcode.add, al, bl)
+        const carry = wordCompare(lir.CmpPredicate.ult, low, al)
+        return wideMake(n, low, word(lir.Opcode.add, word(lir.Opcode.add, ah, bh), carry))
+    }
+    if k == ast.SUB {
+        const borrow = wordCompare(lir.CmpPredicate.ult, al, bl)
+        return wideMake(n, word(lir.Opcode.sub, al, bl), word(lir.Opcode.sub, word(lir.Opcode.sub, ah, bh), borrow))
+    }
+    if k == ast.MUL {
+        // The low 128 bits: a0*b0 and its high word, plus a1*b0 + a0*b1
+        // (the same for signed operands).
+        const high = word(lir.Opcode.add, mulHigh(al, bl), word(lir.Opcode.add, word(lir.Opcode.mul, ah, bl), word(lir.Opcode.mul, al, bh)))
+        return wideMake(n, word(lir.Opcode.mul, al, bl), high)
+    }
+    ast.errorAt(n, "invalid operands to a wide integer operation")
+    return lir.NONE
 }
 
 fn checkList(first: usize) -> bool {
@@ -827,6 +1003,7 @@ fn check(n: usize) -> bool {
     const node = ast.node(n)
     const k = node.*.kind
     if !checkType(node.*.ty) { return false }
+    if !checkWide(n) { return refuse(R_WIDE) }
     if k == ast.NULL_EXPR || k == ast.NUM || k == ast.JUMP { return true }
     if k == ast.VAR {
         if !checkType(ast.obj(node.*.variable).*.ty) { return false }
@@ -1163,6 +1340,8 @@ fn address(n: usize) -> usize {
     }
     if k == ast.FUNCALL && node.*.returnBuffer != 0 { return expression(n) }
     if (k == ast.ASSIGN || k == ast.COND || k == ast.STMT_EXPR) && isStructLike(node.*.ty) { return expression(n) }
+    // (A wide integer's value is the address of its words.)
+    if isWideType(node.*.ty) { return expression(n) }
     if k == ast.CAST && isStructLike(node.*.ty) { return address(node.*.lhs) }
     ast.errorAt(n, base.join("not an lvalue: node kind ", base.decimal(@intCast(u64, k))))
     return lir.NONE
@@ -1170,6 +1349,7 @@ fn address(n: usize) -> usize {
 
 // Sets the flags of "the value of `ty` is zero": a bool value.
 fn isZero(value: usize, ty: usize) -> usize {
+    if isWideType(ty) { return wordCompare(lir.CmpPredicate.eq, word(lir.Opcode.bit_or, wideLow(value), wideHigh(value)), zero()) }
     if isFloat(ty) {
         const fzero = emit(lir.Opcode.bitcast, tyOf(ty), zero(), lir.NONE, lir.NONE)
         return comparison(emit(lir.Opcode.fcmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, fzero))
@@ -1205,6 +1385,7 @@ fn comparison(value: usize) -> usize {
 }
 
 fn isNonZero(value: usize, ty: usize) -> usize {
+    if isWideType(ty) { return wideNonZero(value) }
     if isFloat(ty) {
         const fzero = emit(lir.Opcode.bitcast, tyOf(ty), zero(), lir.NONE, lir.NONE)
         return comparison(emit(lir.Opcode.fcmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.ne)), value, fzero))
@@ -1225,7 +1406,7 @@ fn truthValue(value: usize, ty: usize) -> usize {
 fn truth(n: usize) -> usize {
     const value = expression(n)
     const ty = ast.typeOf(n)
-    if isFloat(ty) { return isNonZero(value, ty) }
+    if isFloat(ty) || isWideType(ty) { return isNonZero(value, ty) }
     return value
 }
 
@@ -1345,6 +1526,7 @@ fn binary(n: usize) -> usize {
     const k = node.*.kind
     const lty = ast.typeOf(node.*.lhs)
     if isFloat(lty) { return floatBinary(n) }
+    if isWideType(lty) { return wideBinary(n) }
     const scaled = pointerAdd(n)
     if scaled.0 { return scaled.1 }
     const rhs = expression(node.*.rhs)
@@ -1514,6 +1696,12 @@ fn negate(n: usize) -> usize {
     const node = ast.node(n)
     const ty = node.*.ty
     const value = expression(node.*.lhs)
+    if isWideType(ty) {
+        // 0 - value: the high word borrows when the low one is not 0.
+        const lo = wideLow(value)
+        const borrow = wordCompare(lir.CmpPredicate.ne, lo, zero())
+        return wideMake(n, word(lir.Opcode.sub, zero(), lo), word(lir.Opcode.sub, word(lir.Opcode.sub, zero(), wideHigh(value)), borrow))
+    }
     if isFloat(ty) {
         const sign: i64 = if types.kind(ty) == types.DOUBLE { -9223372036854775807 - 1 } else { 2147483648 }
         const bits = emit(lir.Opcode.bitcast, tU64, value, lir.NONE, lir.NONE)
@@ -2780,7 +2968,16 @@ pub fn expression(n: usize) -> usize {
     }
     if k == ast.CAST {
         const value = expression(node.*.lhs)
-        return cast(value, ast.typeOf(node.*.lhs), node.*.ty)
+        const from = ast.typeOf(node.*.lhs)
+        if isWideType(node.*.ty) { return wideFrom(n, value, from, node.*.ty) }
+        if isWideType(from) {
+            const tk = types.kind(node.*.ty)
+            if tk == types.VOID { return lir.NONE }
+            if tk == types.BOOL { return wideNonZero(value) }
+            // An integer or a pointer: the low word, made canonical.
+            return canonical(wideLow(value), node.*.ty)
+        }
+        return cast(value, from, node.*.ty)
     }
     if k == ast.MEMZERO && node.*.variable == 0 {
         // `value` bytes zeroed at the address `lhs`.
@@ -2805,6 +3002,10 @@ pub fn expression(n: usize) -> usize {
     if k == ast.NOT { return isZero(expression(node.*.lhs), ast.typeOf(node.*.lhs)) }
     if k == ast.BITNOT {
         const value = expression(node.*.lhs)
+        if isWideType(node.*.ty) {
+            const ones = constant(tI64, -1)
+            return wideMake(n, word(lir.Opcode.bit_xor, wideLow(value), ones), word(lir.Opcode.bit_xor, wideHigh(value), ones))
+        }
         return canonical(emit(lir.Opcode.bit_xor, tyOf(node.*.ty), value, constant(tI64, -1), lir.NONE), node.*.ty)
     }
     if k == ast.LOGAND || k == ast.LOGOR { return logical(n) }
