@@ -3,7 +3,9 @@
 # tests/support/live_program.mlx makes its live segment, writes frames,
 # samples, allocations, a snapshot and names into it and reads them back
 # with a reader as a watcher would; it laps the frame ring and checks that
-# a fresh reader starts at the oldest frame still there, never one torn.
+# a fresh reader starts at the oldest frame still there, never one torn;
+# it maps the segment again from its descriptor (a high one), read-only
+# and writable, as a watcher does (live_read.map).
 # Then std.live's check points, on a clock 100 times as fast
 # (MLX_LIVE_TEST_CLOCK): the segment made after a second alive, the
 # watcher's bits turning toggles on and (without a heartbeat) off, a forked
@@ -46,7 +48,7 @@ backup="$work/state/mlx/live/live_program"
 status=0
 "$work/live_program" > "$work/live.out" 2>&1 || status=$?
 if [[ $status -eq 13 ]]; then
-    echo "ok   live: segment written and read back, ring lapped"
+    echo "ok   live: segment written and read back, ring lapped, mapped again from its descriptor"
 else
     echo "FAIL live: live_program exited $status"
     sed 's/^/     /' "$work/live.out"

@@ -753,8 +753,9 @@ allocator, and are not watched.
 `live_os.brixos.mlx`) that a watcher maps to see the program as it runs.
 `live.create(program)` makes it once per process (a branch, whose pid is
 not the header's, lets its parent's go and makes its own);
-`live.address()`, `live.size()` and `live.descriptor()` (the memfd or the
-handle, -1 without one) are what a watcher is given. The program writes
+`live.address()`, `live.size()` and `live.descriptor()` (the memfd, moved
+to a descriptor of 512 or more out of the program's low ones, or the
+handle; -1 without one) are what a watcher is given. The program writes
 frames (`putFrame`), samples of its main thread (`putSample`, safe in a
 signal handler), allocations and frees (`putAllocation`), std.leaks'
 snapshot text (`putSnapshot`, into the older of two buffers) and the
@@ -764,7 +765,11 @@ says its state with `setState` (`RUNNING`, `ENDED`, `CRASHED`). Without a
 segment each of these is nothing. Pages nobody wrote take no memory, so
 the segment's 26 MiB cost one mapping until something is recorded.
 
-`std.live_read` is the watcher's side: `attach(&reader, base, size)`
+`std.live_read` is the watcher's side: `map(descriptor, writable)` maps
+a program's segment from what names it (its memfd's descriptor, handed
+over or opened as `/proc/PID/fd/N`; its memory object's handle on brixOS:
+`live_os.mapExisting`), read-only or writable for the control word and
+the heartbeat, and `unmap` lets it go; `attach(&reader, base, size)`
 checks the magic and the version; `nextFrame`, `nextSample` and
 `nextAllocation` give the entries since the reader last looked;
 `snapshot` the newest complete memory snapshot, `nameOf` a return
