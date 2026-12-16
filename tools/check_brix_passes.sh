@@ -221,6 +221,11 @@
 # step that records again lowers a bound but never raises it (a step's
 # records had raised the -smp 1 call's from step 1's 4,130 to 4,186). A
 # raise is the plan's decision, written into the file by hand with it.
+# (One so far, with step 12: the -smp 1 interrupt's bound, 10,522 to
+# 11,400, the recorded median and 1%. A tick's switch keeps the ready
+# queue and the lines of the waits, which a round over the table did
+# not have to; the file's last line and SMART-THREADS.md's "K2c as
+# built" say what was measured.)
 # --runs N runs the phases 0 to N - 1 (5; a run takes about 22 s at -smp 1
 # and 35 s at -smp 4).
 #

@@ -4218,6 +4218,111 @@ no pool budget (those are step 31).
   unmaps 200 TiB in all and goes on; a single-threaded program's
   addresses are what they were. Medium.
 
+- **K2c as built** (step 12; `thread.mlx`, `scheduler.mlx`,
+  `wait.mlx`). The thread table keeps what the passes walk, and its
+  writers (`Threads.become`, `block`, `mark`, `unmark`, `reflag`,
+  `release`, `use`, `setPinned`, `again`) are the only code that links
+  or unlinks a thread, each under the kernel's one lock. There are
+  three lines through the records (`next`, `prev`, `Brief.line`): the
+  ready queue (`Line.READY`), the polled waits (`Line.POLLED`) and the
+  restless waits (`Line.RESTLESS`: what they wait for can come without
+  an entry of the kernel); a binary heap of the threads blocked with a
+  deadline (`heapAt`); and counts: each line's, `marked` (queued
+  threads that are held until a change of their space is complete or
+  held to a set of processors), `running`, `alone`, `timed` and
+  `worded`. A thread that waits on a word is on no line. `scan` takes
+  from the queue's head the first thread its processor may run (the
+  head itself while `marked` is 0), `nearestDeadline` reads the heap's
+  top, `expire` takes from the heap what is due, `runnableBeyond` and
+  `noteQuiet` ask the waits and then answer from the counts (they walk
+  the queue only while a queued thread is held), and `anyToTell` walks
+  nothing.
+  The queue's rules stand as the comment at the head of `thread.mlx`
+  (a thread is in the queue exactly when it is ready, not running and
+  not passed over; who links and unlinks; a wake against a timeout, an
+  end while queued, a change of processors while queued, which keeps
+  the thread's place so that step 11's sets and suspend hold) and as
+  one function, `Threads.check`, which returns 0 or the broken rule
+  and the slot. `tests/threads/thread_table.mlx` calls it after every
+  step of a model's random runs, and `system_info` gives its answer
+  for a running kernel.
+- **Where the plan and the code differ** (K2c; the code wins).
+  (1) "Walked only after something pollable changed" is a count:
+  system calls and `wait.moved()`, which an interrupt, a fault and a
+  change of the display move (`wait.changed`); a call that changes
+  nothing a polled wait waits for is taken out again (`wait.calm`:
+  clock_read, memory_wait, memory_wake, memory_requeue, thread_self,
+  a yield). The polled line is walked only when the count differs from
+  the last walk's; the restless line at every look that asks.
+  (2) Not in the plan: a look asks no polled wait while its processor
+  has another thread at hand. `scan` asks when the queue holds no
+  thread but the one that gave way, when a queued thread is held
+  (`marked`), and otherwise once the threads queued at the last ask
+  have had their turn and two ticks have passed since a whole walk
+  (`STALE`); it asks the newest wait first and stops when it has what
+  it looks for, and a walk cut short is made again by the next look
+  that asks.
+  An idle processor's passes ask as before. So with every processor
+  busy a polled wait that can go is found up to two ticks later than
+  by the round over the table, which asked every blocked thread it
+  passed; without this a scan asked every polled wait after any
+  system call, and `-smp 1`'s scan visited 16.11 entries a pass
+  against the 9.68 recorded. (3) The thread that gave way (a yield, a
+  time slice's end) goes behind the threads roused by the same look
+  (`Threads.again`, `switchFrom`), so a wait that ended runs before
+  the thread that gave way comes round again. (4) "To-tell counts" is
+  one flag (`telling`), set where an event is queued and by the first
+  processor's tick; while it is set `anyTold` looks at the threads the
+  processors are on, and nothing else. (5) `system_info` has eight
+  more counters (words 302 to 309; 37 counters, 310 words in all):
+  the table's slots and threads, the three lines' and the heap's
+  counts, the threads waiting on words, and `Threads.check`'s answer;
+  std's `KernelCounters`, `sysinfo` (a line "thread table: ...") and
+  the spec's call 52 have the same 37. (6) The test is a `threadtest`
+  case, `parked`, in `tools/check_brix_threads.sh`: it measures the
+  passes' entries a kernel entry (2,000 rounds of a yield and a
+  refused close, so switches are in it), then parks threads of its own
+  and of up to 12 branched processes on words until `thread_create`
+  refuses, and measures again. It holds the second figure
+  to twice the first and one entry, not to the same number: the
+  branches and their channels are new polled waits. It also holds
+  the kernel's audit of the table at 0 with every slot taken.
+- **(P) with K2c**, recorded again (981c8156a; five runs at each
+  count). `-smp 1`: `scan` visits 7.58 entries a pass (9.68 before),
+  the deadline pass 0.13 (4.56), the to-tell pass 0.00 (3.79); a
+  fault holds the kernel 9,031 cycles (9,191), an idle take 5,181
+  (5,326), a system call 4,009 (4,010 before the step; the bound
+  stays 4,015, the older record's). `-smp 4`: a system call 8,416 (12,055), a fault 9,716
+  (14,456), the quiet tick's pass 0.04 entries (20.66), the pass for
+  an idle processor 18.84 (20.63: the polled waits it asks and their
+  lookups), and, without a bound, `scan` 9.84 (22.46), an interrupt
+  6,504 (11,130), an idle take 3,671 (15,201). **One bound is raised
+  by hand, the plan's decision of 4.0, made here:** `-smp 1`'s
+  interrupt holds the kernel 11,287 cycles against 10,417 recorded
+  (bound 10,522, now 11,400). A tick's switch from a thread that gave
+  way took 4,678 to 4,935 instructions with the round (two kernels
+  with counters built in, 662 such switches a run, never committed)
+  and takes 5,917: its scan 3,017 against 2,167 (2.58 polled waits
+  asked where the round asked 2.04, an ask about 1,000, the round
+  stopping at the first ready thread in slot order; and the heap, the
+  change count and the queue's order), 213 to make the thread that
+  gave way ready and queued, and 1,563 against 1,425 after the scan.
+  "A switch O(1)"
+  holds in the entries visited, not in a shorter switch at one
+  processor with four waits. Asking nothing at a tick until two ticks
+  have passed would bring the figure under the old bound and was left
+  out: it adds a tick to every wake at one busy processor.
+- **Run** (K2c; 2026-12-16, QEMU 8.2.2, TCG; all exit 0):
+  `./mlx build brix`, `./mlx build kepler`;
+  `tests/threads/thread_table.mlx` (exit 13); `tools/check_brix_threads.sh`
+  at -smp 1, 4, 16 and 64 (62 lines each, `parked`'s five among them,
+  "0 waiting"); `tools/check_brix.sh` (310 words);
+  `tools/check_brix_passes.sh --record`, then the check against the
+  file. Remains: the queue is one, under the kernel's lock (steps 27
+  and 31); a polled wait is still asked, not told (the handles a
+  thread waits on are looked up at each ask); the tick's switch at
+  one processor (above); the two figures `parked` prints are in no
+  kept log (the check deletes its serial log).
 - **K2d as built** (step 13; `process.mlx`, `native/threads.mlx`). A
   process is marked at its first `thread_create` (`Process.reuses`),
   and the mark goes with the program (`process_replace` and execve

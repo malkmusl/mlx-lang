@@ -1098,6 +1098,68 @@ answers `unsupported` there only because of a flag bit in a register
 the probe leaves as it was; a number past the plan's table (104) is
 what it means.
 
+## Smart Threads, phase A: step 12, K2c (the ready queue, the waits' lines, the deadline heap)
+
+docs/internals/threads/SMART-THREADS.md 4.2, steps 12 and 13 (its "K2c
+as built" says the queue as it is; where it and the plan differ, it
+wins).
+
+- The thread table (projects/brix/kernel/thread.mlx) keeps a ready
+  queue (one FIFO through the thread records), a line of the polled
+  waits and one of the restless waits, a heap of the deadlines, and the
+  counts the passes answer from; its writers are the only code that
+  links a thread, under the kernel's lock. The rules are the comment at
+  the head of the file and `Threads.check`, one function that holds
+  them against the whole table (tests/threads/thread_table.mlx calls it
+  after every step of a model's random runs; `system_info` gives its
+  answer for a running kernel). A thread whose processors change while
+  it is queued keeps its place; a suspend takes it off, a resume puts
+  it at the tail (step 11's rules, unchanged).
+- The scheduler (scheduler.mlx, wait.mlx, trap.mlx, display.mlx,
+  native/calls.mlx, native/objects.mlx): `scan` takes the queue's
+  head; the deadline pass reads the heap's top; the polled waits are
+  asked only when a count of what could have changed them moved, and
+  only by a look that has no other thread at hand, or two ticks after
+  the last whole walk; the thread that gave way goes behind the
+  threads the same look roused.
+- `system_info` (native/system.mlx, std/bootstrap/os/brix.mlx,
+  spec/04-stdlib/os/brix.xml, projects/brix/tools/sysinfo): 37
+  counters, 310 words; the eight new ones are the table's slots and
+  threads, the lines' and the heap's counts, the threads waiting on
+  words and the audit's answer. `sysinfo` prints them as "thread
+  table: ...".
+- The plan's test is threadtest's `parked` case
+  (projects/brix/tools/threadtest, tools/check_brix_threads.sh): every
+  free thread slot parked on a word, by the program and up to 12
+  branched processes; the passes' entries a kernel entry are held to
+  twice those with none parked and one entry, and the audit to 0.
+- Found by the step: the file tree's path walk called itself for each
+  link and ran off the kernel's stack; it follows links in a loop
+  (projects/brix/kernel/vfs.mlx, a commit of its own).
+
+Runs (2026-12-16, all exit 0): `./mlx build brix`, `./mlx build
+kepler`; tests/threads/thread_table.mlx (exit 13);
+tools/check_brix_threads.sh at -smp 1, 4, 16 and 64 (62 lines each, "0
+waiting"); tools/check_brix.sh ("system info words, with the counters
+310"); tools/check_brix_passes.sh --record on 981c8156a, then the check
+against the file. (P), recorded again: at -smp 1 `scan` visits 7.58
+entries a pass (9.68), the deadline pass 0.13 (4.56), the to-tell pass
+0.00 (3.79), a fault holds the kernel 9,031 cycles (9,191), a system
+call 4,009 (bound 4,015); at -smp 4 a system call 8,416 (12,055), a
+fault 9,716 (14,456), the quiet tick's pass 0.04 entries (20.66).
+
+Remains: at -smp 1 an interrupt holds the kernel 11,287 cycles where
+10,417 were recorded, and its bound in tools/brix_passes.expected was
+raised by hand from 10,522 to 11,400 (a tick's switch keeps the queue
+and asks about half a polled wait more than the round did; the plan's
+"(P) with K2c" has the measurement): the one figure that went up, and
+the owner's to accept or to send back. The figures `parked` prints
+(entries a kernel entry with none and with every slot parked) are in
+no kept log: the check deletes its serial log, and only its verdict
+at the four processor counts is known. One queue under the kernel's
+lock until steps 27 and 31; a polled wait is still asked at a look,
+not told.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
