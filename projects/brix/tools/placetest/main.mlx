@@ -41,13 +41,19 @@
 //   stale     a thread reads a page and keeps its processor; the page's
 //             mapping is unmapped and a memory object mapped: when it is
 //             placed there, the thread reads the object's bytes, never
-//             the page's from before
+//             the page's from before, and the page's frame is freed (an
+//             object placed there too soon would take its entry's place)
 //   exits     threads that end and name their own stack to be unmapped
 //             (thread_exit's range): the next stack is placed where one
 //             was
 //   whole     200 TiB mapped and unmapped in all, by every thread at
 //             once, each mapping written at both ends and read back: no
 //             no_memory, no mapping over another, pages zero
+//   ended     children that each start a thread, place 520 mappings,
+//             unmap half of them and end: the kernel's memory for the
+//             places noted and the ranges given back goes with the
+//             process (the machine's free memory is what it was after
+//             32 of them, where each would leave eight frames)
 //   usedup    the addresses used up to the start stack by mappings kept:
 //             a mapping unmapped and mapped again at once still finds
 //             its place, the one that is left
@@ -75,6 +81,12 @@ const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
 const MS: usize = 1000000
 // The mappings a case keeps at a time.
 const KEPT: usize = 256
+// The mappings a child of `ended` places.
+const SPOTS: usize = 520
+// The frames the machine may have fewer free for this program's own
+// sake between two looks: a fault makes sixteen pages of its stack or
+// its arena at a time, and four such are allowed.
+const SLACK: usize = 64
 
 var failures: usize = 0 // (per run)
 var scale: usize = 100 // (per run)
@@ -103,6 +115,7 @@ var wholeGo: u32 = 0 // (per run)
 var ran: u32 = 0 // (per run)
 var kept: [KEPT]usize = undefined // (per run)
 var keptSize: [KEPT]usize = undefined // (per run)
+var spots: [SPOTS]usize = undefined // (per run)
 
 fn out() -> u32 { return brix.handleFor(brix.Role.OUTPUT) }
 
@@ -209,6 +222,13 @@ fn placedAgain() -> usize {
     var c: brix.KernelCounters = undefined
     if !counters(&c) { return 0 }
     return c.placedAgain
+}
+
+// The machine's free memory, in bytes.
+fn freeMemory() -> usize {
+    var info: brix.SystemInfo = undefined
+    if brix.systemInfo(&info) < 0 { return 0 }
+    return info.free
 }
 
 // A thread in the slot `slot` on its own stack there, running
@@ -646,13 +666,26 @@ fn stale() -> void {
     var old: usize = 0
     var wrong: usize = 0
     var there: usize = 0
+    var passed: usize = 0
+    var before: usize = 0
+    // The lowest and the highest address the rounds' mappings had.
+    var low: usize = FOREVER
+    var high: usize = 0
     var k: usize = 0
     while k < rounds {
+        // (The machine's free memory after the first rounds, with nothing
+        // waiting.)
+        if k == 8 {
+            _ = settled()
+            before = freeMemory()
+        }
         const page = mapped(size)
         if page == 0 {
             wrong += 1
             break
         }
+        if page < low { low = page }
+        if page + size > high { high = page + size }
         const mine = 0x51000000 + @intCast(u32, k)
         poke(page, mine)
         // The thread reads the page: its processor remembers where it
@@ -674,11 +707,14 @@ fn stale() -> void {
                 break
             }
             placed = @bitCast(usize, got)
+            if placed < low { low = placed }
+            if placed + size > high { high = placed + size }
             if placed == page { break }
             _ = brix.unmap(placed, size)
             placed = 0
             tries += 1
         }
+        if tries != 0 { passed += 1 }
         if placed == page {
             there += 1
             @atomicStore(u32, &lookTurn, @intCast(u32, 2 * k + 2), release)
@@ -692,9 +728,24 @@ fn stale() -> void {
     @atomicStore(u32, &lookTurn, 0xFFFFFFFF, release)
     if !join(slot, 20000) { wrong += 1 }
     _ = brix.close(handle)
+    // The page's frame is kept until every processor answered, and the
+    // kernel's entry for it with it: an object's page written there
+    // before would take the entry's place, and the frame would never be
+    // freed, one a round. So the machine's free memory is what it was,
+    // but for the tables of addresses first touched since (one for
+    // every 2 MiB the rounds' mappings lay in, and eight above them)
+    // and for what this program's own stack and arena took (SLACK).
+    _ = settled()
+    const after = freeMemory()
+    const lost = if before > after { (before - after) / PAGE } else { @intCast(usize, 0) }
+    const span = if high > low { high - low } else { @intCast(usize, 0) }
     line("rounds the object was placed where the page had been", there)
+    line("rounds the page's addresses were passed by first", passed)
+    line("frames fewer free after the rounds", lost)
+    line("KiB of addresses the rounds' mappings lay in", span / KIB)
     result("stale: a thread never reads a page's bytes where an object was placed after it", old == 0 && wrong == 0, old * 1000000 + wrong)
     result("stale: the object was placed where the page had been", there * 2 >= rounds, there)
+    result("stale: no frame of a page is lost under an object placed after it", rounds <= 8 || (before != 0 && lost <= span / (512 * PAGE) + 8 + SLACK), lost)
 }
 
 // ---- exits ----
@@ -896,6 +947,91 @@ fn usedUp() -> void {
     result("usedup: with them unmapped there is room again", after != 0, 0)
 }
 
+// ---- ended ----
+
+// A child that has a second thread, places SPOTS mappings of a page
+// (the first written), unmaps every second one and ends with the rest
+// mapped: the kernel then holds a few hundred places noted and as many
+// ranges given back for it, in three frames and a directory each. Its
+// exit status once it ended (0: it did all of that).
+fn placer() -> usize {
+    const child = brix.branch()
+    if child < 0 { return 100 }
+    if child == 0 {
+        const slot = CREW - 2
+        if start(unsafe { @intFromPtr(leaver) }, 0, 0, slot) < 0 { brix.exit(1) }
+        if !join(slot, 20000) { brix.exit(2) }
+        var held: usize = 0
+        while held < SPOTS {
+            const at = mapped(PAGE)
+            if at == 0 { brix.exit(3) }
+            spots[held] = at
+            held += 1
+        }
+        poke(spots[0], 0x0E0D0000)
+        var k: usize = 0
+        while k < SPOTS {
+            if brix.unmap(spots[k], PAGE) != 0 { brix.exit(4) }
+            k += 2
+        }
+        // (One more, at an address given back, once no processor has
+        // an answer left to give: the child's own first mapping's.)
+        _ = settled()
+        const again = mapped(PAGE)
+        if again == 0 || again != spots[0] { brix.exit(5) }
+        brix.exit(0)
+    }
+    const handle = @intCast(u32, child)
+    var change: brix.Change = undefined
+    while true {
+        var one: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(one[0..1], FOREVER)
+        if brix.change(handle, &change) < 0 { continue }
+        if change.what == brix.Change.EXITED || change.what == brix.Change.ENDED { break }
+    }
+    _ = brix.close(handle)
+    return if change.what == brix.Change.EXITED { @intCast(usize, change.value) } else { 1000 + @intCast(usize, change.value) }
+}
+
+fn endedChildren() -> void {
+    const rounds = 32 * scale / 100 + 1
+    var wrong: usize = 0
+    var seen: usize = 0
+    // (The first ones bring the kernel's tables to the size they keep.)
+    var k: usize = 0
+    while k < 8 {
+        seen = placer()
+        if seen != 0 { wrong += 1 }
+        k += 1
+    }
+    const before = freeMemory()
+    k = 0
+    while k < rounds {
+        const status = placer()
+        if status != 0 {
+            wrong += 1
+            seen = status
+        }
+        k += 1
+    }
+    // (A process's memory goes with the last processor that has its
+    // space loaded: the last child's may take a moment. Eight frames a
+    // child would stay were its places and ranges not given up.)
+    var lost: usize = 0
+    var tries: usize = 0
+    while tries < 200 {
+        const after = freeMemory()
+        lost = if before > after { (before - after) / PAGE } else { @intCast(usize, 0) }
+        if lost <= SLACK { break }
+        sleep(10)
+        tries += 1
+    }
+    line("children that placed mappings with a thread and ended", rounds)
+    line("frames fewer free after them", lost)
+    result("ended: each child started a thread, placed and unmapped mappings and got an address again", wrong == 0, seen)
+    result("ended: the machine's free memory is what it was before them", before != 0 && lost <= SLACK, lost)
+}
+
 // ---- counts ----
 
 fn counted(before: usize) -> void {
@@ -967,6 +1103,10 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if runs(only, "stale") { stale() }
     if runs(only, "exits") { exits() }
     if runs(only, "whole") { whole() }
+    // (Before the addresses are used up: a child starts above its
+    // parent's highest placed address and gets none of its parent's
+    // ranges given back.)
+    if runs(only, "ended") { endedChildren() }
     if runs(only, "usedup") { usedUp() }
     counted(before)
     @atomicStore(u32, &quit, 1, release)

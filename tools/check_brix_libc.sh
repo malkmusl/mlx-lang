@@ -19,7 +19,15 @@
 #     of pthread_setname_np and prctl, a thread's clock, all on
 #     thread_set and thread_get; and the system's list of threads
 #     (thread_list, "sysinfo threads") shows the C program's threads
-#     with the names it gave them.
+#     with the names it gave them;
+#   - a pthread's guard after the addresses of unmapped mappings were
+#     handed out again many times (Smart Threads step 13,
+#     tests/threads/libc_guard_reuse_brixos.c): three threads live at
+#     addresses joined threads' stacks had, 4500 mappings and 200 stacks
+#     come and go around them and none lies over a living thread's guard
+#     or stack, a fresh mapping reads zero where another was, a stack
+#     overflow still faults in the guard and writes nothing below it,
+#     and only the program's own MAP_FIXED at a guard replaces it.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1).
@@ -68,6 +76,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" -nostdlib++ --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppthread" tests/threads/libc_pthreads_brixos.cpp 2> "$work/cc.err" || fail "mlx-cc C++ pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cthreadctl" tests/threads/libc_thread_control_brixos.c 2> "$work/cc.err" || fail "mlx-cc thread control test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -75,7 +84,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
     printf 'int main(void) { check_pthread(); return 0; }\n'
 } > "$work/pthread-check.c"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -164,8 +173,14 @@ run guard "cguard"
 grep -qx 'pthread stack guard ok' "$work/guard.out" && grep -qx 'exit 0' "$work/guard.out" || fail "pthread stack overflow and guard" "$work/guard.out"
 echo "ok   a pthread stack overflow faults in its guard without writing below it"
 
+run guardreuse "cguardreuse"
+grep -qx 'pthread guards after reuse ok' "$work/guardreuse.out" && grep -qx 'exit 0' "$work/guardreuse.out" || fail "a pthread's guard after its process's addresses were handed out again" "$work/guardreuse.out"
+grep -qE '^mappings placed where one had been: [1-9][0-9]* of 4500$' "$work/guardreuse.out" || fail "no mapping was placed where one had been" "$work/guardreuse.out"
+grep -qE '^stacks placed where one had been: [1-9][0-9]* of 200$' "$work/guardreuse.out" || fail "no stack was placed where one had been" "$work/guardreuse.out"
+echo "ok   after heavy reuse of addresses ($(sed -n 's/^mappings placed where one had been: //p' "$work/guardreuse.out") mappings, $(sed -n 's/^stacks placed where one had been: //p' "$work/guardreuse.out") stacks where one had been) a pthread stack overflow still faults in its guard, the thread beside it is intact, and MAP_FIXED alone replaces a guard"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

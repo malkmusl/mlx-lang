@@ -301,6 +301,25 @@ not write are mapped without the write bit. projects/brix/tools/
 threadtest runs the cases with 1, 4, 16 and 64 processors
 (tools/check_brix_threads.sh).
 
+A process that has had a second thread gets a mapping's addresses again
+(process.mlx: `placed` and `freed`; step 13 of the same plan). When the
+whole of a mapping the kernel placed is unmapped, its range and the page
+after it are given back, and the next placement takes the lowest range
+given back that fits before it takes the addresses above the last one.
+A range is handed out only when every processor that ran the space has
+answered the change over it and no region is left in it: a hole a
+program cut out of a mapping and a reservation with no pages (the guard
+below a thread's stack) stay their mapping's until all of it is
+unmapped, and only a map at the exact address replaces a reservation.
+With the addresses used up, a change over the range that fits is
+completed in place. A process with one thread gets every address once,
+as before, and runs one branch more for it. system_info counts the
+mappings placed at an address given back (`sysinfo`: "mappings placed
+at addresses given back"); projects/brix/tools/placetest maps and
+unmaps 200 TiB with threads and holds a single-threaded program's
+addresses to what they were, with 1, 4, 16 and 64 processors
+(tools/check_brix_places.sh).
+
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
 caller's process the set of processors it may run on (the scheduler

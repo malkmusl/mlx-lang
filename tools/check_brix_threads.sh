@@ -60,7 +60,14 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-fail() { echo "FAIL $1" >&2; output | cat -v | tail -n 60 >&2 || true; exit 1; }
+# A failure says which cases a program reported first: the last 60 lines
+# alone are often those of the programs that ran after it.
+fail() {
+    echo "FAIL $1" >&2
+    output | grep -a '^FAIL ' | cat -v >&2 || true
+    output | cat -v | tail -n 60 >&2 || true
+    exit 1
+}
 # The serial output with the line editor's redraws taken out.
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
