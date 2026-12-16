@@ -64,15 +64,27 @@ pub var enabled: bool = true
 // device that is not the CPU, for galaxies of 1024 bodies and more.
 pub var gpuMode: u8 = 2
 // What a frame may spend on the simulation (ns).
-pub var budgetNs: usize = 4000000
+pub var budgetNs: usize = 6000000
+// The most a frame may spend, however far behind (ns), and this frame's.
+const BUDGET_MOST: usize = 45000000
+pub var frameBudgetNs: usize = 0
+// What a simulated second costs (ns, smoothed), the work on the step
+// under way so far, the last frame (ms).
+var costPerSecond: f64 = 0.0
+var stepNs: usize = 0
+var countedFrom: u64 = 0
+var lastTick: usize = 0
 
 const TIME_RIM: f64 = 240.0
 const TIME_PLANET: f64 = 30.0
 // A declaration's hold on what it is in: a spring as quick as this.
 const TIME_HOLD: f64 = 15.0
-const STEPS_PER_ORBIT: f64 = 40.0
+const STEPS_PER_ORBIT: f64 = 20.0
+// The quickest a body's springs may swing it: radians per step (the
+// leapfrog is stable to 2).
+const STIFFEST: f64 = 0.5
 const SOFTENING: f64 = 0.35
-const THETA: f64 = 0.7
+pub var THETA: f64 = 0.75
 const BOND: f64 = 0.6
 const HALO: f64 = 1.5
 const ANNIHILATE: f64 = 0.6
@@ -94,6 +106,10 @@ var restCenterY: [*]f64 = undefined
 var restCenterZ: [*]f64 = undefined
 var restExtent: [*]f64 = undefined
 var mass: [*]f64 = undefined
+// What each body weighs against its springs: its mass, or more when its
+// springs together are so stiff that a step would overshoot them (a
+// declaration holding hundreds of members: it moves with them).
+var inertia: [*]f64 = undefined
 // Where the simulation has each body, and had it before this step (what is
 // drawn, the node's x, y, z, is on the way between).
 var simX: [*]f64 = undefined
@@ -128,6 +144,14 @@ var doneNow: [MAX_GALAXIES]bool = undefined
 const NO_GALAXY: usize = 1000000
 var current: usize = NO_GALAXY
 var sliceAt: usize = 0
+// Its walk done (gravity.walkBoth) and its expansions down the tree; the
+// work the last whole walk took (to say how far along this one is).
+var walked: bool = false
+var walkWork: usize = 1
+// Which galaxy the tree is of, and how many steps since it was built.
+const REBUILD: usize = 8
+var treeFor: usize = NO_GALAXY
+var treeAge: usize = 0
 // The tides on each galaxy: the pull at its middle and its gradient (a
 // 3x3 per galaxy), the other galaxies' matter less their antimatter.
 var tidePull: [MAX_GALAXIES * 3]f64 = undefined
@@ -137,6 +161,8 @@ var bondA: [*]u32 = undefined
 var bondB: [*]u32 = undefined
 var bondRest: [*]f64 = undefined
 var bondK: [*]f64 = undefined
+// Whether a bond is a hold (a: what holds, b: what is held).
+var bondHold: [*]u8 = undefined
 var bondFirst: [MAX_GALAXIES + 1]usize = undefined
 // The trees and their points.
 var field: gravity_module.Field = undefined
@@ -164,6 +190,9 @@ pub var stepped: usize = 0
 pub var tickNs: usize = 0
 pub var annihilations: usize = 0
 pub var steps: usize = 0
+// The time simulated so far (ms, all galaxies' steps of the one most
+// stepped; for the trace).
+pub var simulatedMs: usize = 0
 pub var onGpu: usize = 0
 // Where the time goes (ns): the trees, the gravity, the bonds, enclosing.
 pub var treeNs: usize = 0
@@ -204,6 +233,7 @@ fn room(graph: *Graph) -> void {
         restCenterZ = floats(capacity)
         restExtent = floats(capacity)
         mass = floats(capacity)
+        inertia = floats(capacity)
         simX = floats(capacity)
         simY = floats(capacity)
         simZ = floats(capacity)
@@ -275,6 +305,8 @@ pub fn prepare(graph: *Graph) -> void {
     const galaxy = &graph.*.galaxy
     const n = galaxy.*.galaxyCount
     owner = galaxy.*.allocator
+    treeFor = NO_GALAXY
+    treeAge = 0
     // Bodies by galaxy (in the tree's order: parents before children).
     first[0] = 0
     var g: usize = 0
@@ -482,9 +514,36 @@ fn prepareBonds(graph: *Graph) -> void {
         bondB = words(bondCapacity)
         bondRest = floats(bondCapacity)
         bondK = floats(bondCapacity)
+        unsafe { bondHold = @ptrCast([*]u8, owner.alloc(bondCapacity, 16).?) }
     }
     collectBonds(graph, &counts, true)
     bondCount = total
+    // What holds others weighs against their holds at least so much that
+    // they together swing it at most STIFFEST radians per step (an enum
+    // of hundreds of members moves with them); against everything else,
+    // and as what is held, a body weighs its mass.
+    var at: usize = 0
+    while at < graph.*.count {
+        inertia[at] = 0.0
+        at += 1
+    }
+    var b: usize = 0
+    while b < total {
+        if bondHold[b] != 0 { inertia[@intCast(usize, bondA[b])] = inertia[@intCast(usize, bondA[b])] + bondK[b] }
+        b += 1
+    }
+    at = 0
+    while at < graph.*.count {
+        const g_of = graph.*.galaxy.galaxyOf[at]
+        var step: f64 = math.min(TIME_PLANET, TIME_RIM) / STEPS_PER_ORBIT
+        if g_of != NONE {
+            const which = galaxy_module.galaxyIndex(graph, g_of)
+            if which != NONE { step = stepMax[@intCast(usize, which)] }
+        }
+        // k / I <= (STIFFEST / dt)^2
+        inertia[at] = math.max(math.abs(mass[at]), inertia[at] * step * step / (STIFFEST * STIFFEST))
+        at += 1
+    }
 }
 
 // Counts the bonds per galaxy (fill: false) or puts them in their place
@@ -498,7 +557,7 @@ fn collectBonds(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool) -> void
         const a = graph.*.edgeFrom[edge]
         const b = graph.*.edgeTo[edge]
         // (About the galaxy's own rate, by the uses.)
-        bond(graph, counts, fill, a, b, BOND * omega * omega * math.ln(1.0 + toFloat(@intCast(usize, graph.*.edgeWeight[edge]))))
+        bond(graph, counts, fill, a, b, BOND * omega * omega * math.ln(1.0 + toFloat(@intCast(usize, graph.*.edgeWeight[edge]))), false)
         edge += 1
     }
     var g: usize = 0
@@ -510,7 +569,7 @@ fn collectBonds(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool) -> void
             const parent = nodeAt(graph, body).*.parent
             if mass[index] > 0.0 && nodeAt(graph, body).*.kind == DECLARATION && parent != NONE && mass[@intCast(usize, parent)] > 0.0 {
                 // (A force: the parent feels the child's pull back.)
-                bond(graph, counts, fill, parent, body, planet * planet * mass[index])
+                bond(graph, counts, fill, parent, body, planet * planet * mass[index], true)
             }
             slot += 1
         }
@@ -518,7 +577,7 @@ fn collectBonds(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool) -> void
     }
 }
 
-fn bond(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool, a: u32, b: u32, k: f64) -> void {
+fn bond(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool, a: u32, b: u32, k: f64, hold: bool) -> void {
     const galaxy = &graph.*.galaxy
     const ia = @intCast(usize, a)
     const ib = @intCast(usize, b)
@@ -536,6 +595,7 @@ fn bond(graph: *Graph, counts: *[MAX_GALAXIES]usize, fill: bool, a: u32, b: u32,
     const dz = restZ[ib] - restZ[ia]
     bondRest[slot] = math.sqrt(dx * dx + dy * dy + dz * dz)
     bondK[slot] = k
+    bondHold[slot] = if hold { 1 } else { 0 }
 }
 
 // The other galaxies' pull at each galaxy's middle and its gradient.
@@ -608,8 +668,26 @@ fn gather(g: usize) -> void {
         at += 1
     }
     const started = std.time.monotonicNanoseconds()
-    gravity_module.build(&field, gxs, gys, gzs, gms, count)
+    // The tree built anew for another galaxy, other bodies or every
+    // REBUILD steps; in between the same tree refitted to where they are.
+    if treeFor != g || field.count != count || treeAge >= REBUILD {
+        gravity_module.build(&field, gxs, gys, gzs, gms, count)
+        treeFor = g
+        treeAge = 0
+    } else {
+        gravity_module.refit(&field, gxs, gys, gzs, gms)
+        treeAge += 1
+    }
     treeNs += std.time.monotonicNanoseconds() - started
+}
+
+// The gravity of the whole tree, at once (no budget).
+fn walkAll() -> void {
+    const started = std.time.monotonicNanoseconds()
+    gravity_module.startBoth(&field)
+    _ = gravity_module.walkBoth(&field, THETA, SOFTENING, 18446744073709551615)
+    gravity_module.downBoth(&field)
+    gravityNs += std.time.monotonicNanoseconds() - started
 }
 
 // On a GPU: gravity of every body of g at once, exactly (signed weights:
@@ -644,7 +722,7 @@ fn gravityOnGpu(g: usize) -> bool {
 // with the tides and the halo.
 fn forces(g: usize, from: usize, to: usize) -> void {
     const started = std.time.monotonicNanoseconds()
-    gravity_module.evaluate(&field, THETA, SOFTENING, from, to)
+    gravity_module.evaluateBoth(&field, from, to)
     const units = gravity[g]
     const begin = first[g]
     var leaf = from
@@ -710,7 +788,7 @@ fn pullBonds(g: usize) -> void {
         const length = math.sqrt(dx * dx + dy * dy + dz * dz)
         if length > 0.000001 {
             const pull = bondK[bond] * (length - bondRest[bond]) / length
-            const ia = 1.0 / math.abs(mass[a])
+            const ia = if bondHold[bond] != 0 { 1.0 / inertia[a] } else { 1.0 / math.abs(mass[a]) }
             const ib = 1.0 / math.abs(mass[b])
             ax[a] = ax[a] + dx * pull * ia
             ay[a] = ay[a] + dy * pull * ia
@@ -728,13 +806,53 @@ fn pullBonds(g: usize) -> void {
 fn accelerate(graph: *Graph, g: usize) -> void {
     if first[g + 1] == first[g] { return }
     gather(g)
-    if !(wantGpu(first[g + 1] - first[g]) && gravityOnGpu(g)) { forces(g, 0, field.leafCount) }
+    if !(wantGpu(first[g + 1] - first[g]) && gravityOnGpu(g)) {
+        walkAll()
+        forces(g, 0, field.leafCount)
+    }
     pullBonds(g)
 }
 
 fn annihilate(index: usize) -> void {
     if flash[index] < 0.5 { annihilations += 1 }
     flash[index] = 1.0
+}
+
+// The mass (matter less antimatter) of a galaxy within each of RINGS
+// rings round its middle, out to twice its reach, summed outward: what a
+// body there goes round.
+const RINGS: usize = 256
+var ringMass: [RINGS]f64 = undefined
+
+fn weighRings(graph: *Graph, g: usize) -> void {
+    var ring: usize = 0
+    while ring < RINGS {
+        ringMass[ring] = 0.0
+        ring += 1
+    }
+    var slot = first[g]
+    while slot < first[g + 1] {
+        const index = @intCast(usize, bodies[slot])
+        const d = m.length(m.vec(simX[index] - middleX[g], simY[index] - middleY[g], simZ[index] - middleZ[g]))
+        const at = m.toFloat(@intCast(i64, RINGS)) * d / (2.0 * reach[g])
+        ring = if at >= m.toFloat(@intCast(i64, RINGS - 1)) { RINGS - 1 } else { @intCast(usize, m.toInt(at)) }
+        ringMass[ring] = ringMass[ring] + mass[index]
+        slot += 1
+    }
+    ring = 1
+    while ring < RINGS {
+        ringMass[ring] = ringMass[ring] + ringMass[ring - 1]
+        ring += 1
+    }
+}
+
+// The mass within r of g's middle (its rings weighed).
+fn enclosedAt(g: usize, r: f64) -> f64 {
+    const at = m.toFloat(@intCast(i64, RINGS)) * r / (2.0 * reach[g])
+    if at >= m.toFloat(@intCast(i64, RINGS)) { return ringMass[RINGS - 1] }
+    const ring = @intCast(usize, m.toInt(at))
+    const below = if ring > 0 { ringMass[ring - 1] } else { 0.0 }
+    return below + (ringMass[ring] - below) * (at - m.toFloat(@intCast(i64, ring)))
 }
 
 // The first velocities: each body on a circular orbit about what it is in
@@ -744,6 +862,7 @@ fn orbits(graph: *Graph) -> void {
     var g: usize = 0
     while g < galaxy.*.galaxyCount {
         const normal = m.vec(normalX[g], normalY[g], normalZ[g])
+        weighRings(graph, g)
         var slot = first[g]
         while slot < first[g + 1] {
             const body = bodies[slot]
@@ -782,7 +901,13 @@ fn orbits(graph: *Graph) -> void {
             if r > 0.000001 && mass[index] > 0.0 {
                 const inward = -m.dot(m.vec(ax[index] - cax, ay[index] - cay, az[index] - caz), m.scale(rel, 1.0 / r))
                 if inward > 0.0 {
-                    const speed = math.min(math.sqrt(inward * r), speedMax[g])
+                    var speed = math.min(math.sqrt(inward * r), speedMax[g])
+                    if parent == NONE || mass[@intCast(usize, parent)] == 0.0 {
+                        // Round the middle: no faster than round the mass
+                        // within its distance (a near neighbour's pull, on
+                        // a tight arm, is not what it orbits).
+                        speed = math.min(speed, math.sqrt(gravity[g] * math.max(enclosedAt(g, r), 0.0) / r))
+                    }
                     const along = m.normalize(m.cross(normal, rel))
                     vx[index] = cvx + along.x * speed
                     vy[index] = cvy + along.y * speed
@@ -824,6 +949,7 @@ fn begin(g: usize, dt: f64) -> void {
     }
     stepDt[g] = dt
     moveOf[g] = moved
+    if g == 0 { simulatedMs += @intCast(usize, m.toInt(dt * 1000.0)) }
 }
 
 // The second half (kick) once every acceleration is new.
@@ -882,6 +1008,21 @@ fn show(graph: *Graph, g: usize, along: f64) -> void {
     }
 }
 
+// Grows the sphere (middle, radius) to take in (other, size) too.
+fn takeIn(middle: *m.Vec, radius: *f64, other: m.Vec, size: f64) -> void {
+    const apart = m.sub(other, middle.*)
+    const distance = m.length(apart)
+    if distance + size <= radius.* { return }
+    if radius.* + distance <= size || distance < 0.000001 {
+        middle.* = other
+        radius.* = math.max(size, radius.*)
+        return
+    }
+    const grown = (radius.* + distance + size) * 0.5
+    middle.* = m.add(middle.*, m.scale(apart, (grown - radius.*) / distance))
+    radius.* = grown
+}
+
 // One whole step of g by dt (for the checks and a CPU with time to spare).
 fn advance(graph: *Graph, g: usize, dt: f64) -> void {
     begin(g, dt)
@@ -923,12 +1064,41 @@ fn enclose(graph: *Graph, g: usize) -> void {
             child = below.*.nextSibling
         }
         if count == 0.0 { continue }
+        if galaxy_module.single && mass[index] == 0.0 {
+            // A folder of the one galaxy (at its middle): the sphere round
+            // what it holds, grown to take in each (near the least).
+            var middle = m.vec(record.*.x, record.*.y, record.*.z)
+            var radius = record.*.radius
+            var first_one = true
+            child = record.*.firstChild
+            while child != NONE {
+                const below = nodeAt(graph, child)
+                if !galaxy_module.has(graph, child, galaxy_module.GALAXY) {
+                    const own = if below.*.firstChild != NONE && galaxy.*.galaxyOf[@intCast(usize, child)] == node { below.*.extent - room_more } else { below.*.extent }
+                    const at_child = m.vec(below.*.x + below.*.centerX, below.*.y + below.*.centerY, below.*.z + below.*.centerZ)
+                    if first_one && own >= radius {
+                        middle = at_child
+                        radius = own
+                    } else {
+                        takeIn(&middle, &radius, at_child, own)
+                    }
+                    first_one = false
+                }
+                child = below.*.nextSibling
+            }
+            record.*.centerX = middle.x - record.*.x
+            record.*.centerY = middle.y - record.*.y
+            record.*.centerZ = middle.z - record.*.z
+            record.*.extent = radius + room_more
+            continue
+        }
         var middle = m.vec(sx / count, sy / count, sz / count)
         if mass[index] != 0.0 {
             // Round itself and what goes round it.
             middle = m.mix(middle, m.vec(record.*.x, record.*.y, record.*.z), 0.5)
-        } else {
-            // A folder: where what it holds is.
+        } else if !galaxy_module.single {
+            // A folder: where what it holds is (in the one galaxy the
+            // folders and the root stay at its middle).
             record.*.x = middle.x
             record.*.y = middle.y
             record.*.z = middle.z
@@ -938,7 +1108,10 @@ fn enclose(graph: *Graph, g: usize) -> void {
         while child != NONE {
             const below = nodeAt(graph, child)
             if !galaxy_module.has(graph, child, galaxy_module.GALAXY) {
-                const d = m.length(m.sub(m.vec(below.*.x + below.*.centerX, below.*.y + below.*.centerY, below.*.z + below.*.centerZ), middle)) + below.*.extent
+                // (A container enclosed here has the room for the way
+                // already: once is enough, not once per level.)
+                const own = if below.*.firstChild != NONE && galaxy.*.galaxyOf[@intCast(usize, child)] == node { below.*.extent - room_more } else { below.*.extent }
+                const d = m.length(m.sub(m.vec(below.*.x + below.*.centerX, below.*.y + below.*.centerY, below.*.z + below.*.centerZ), middle)) + own
                 if d > most { most = d }
             }
             child = below.*.nextSibling
@@ -953,6 +1126,10 @@ fn enclose(graph: *Graph, g: usize) -> void {
 // Back to rest: every body where it rests, the first velocities again.
 pub fn reset(graph: *Graph) -> void {
     if !readyFor(graph) { return }
+    // (The tree anew too: the same start, the same steps, bit for bit.)
+    treeFor = NO_GALAXY
+    treeAge = 0
+    current = NO_GALAXY
     var at: usize = 0
     while at < graph.*.count {
         const record = nodeAt(graph, @intCast(u32, at))
@@ -1054,8 +1231,19 @@ pub fn tick(graph: *Graph, now: usize, seen: [*]u8) -> bool {
         doneNow[g] = false
         g += 1
     }
+    // This frame's budget: what keeps the simulation at the speed asked
+    // (its cost per simulated second, measured, times the time since the
+    // last frame), at least budgetNs, at most BUDGET_MOST.
+    const period: usize = if lastTick > 0 && now > lastTick { now - lastTick } else { 16 }
+    lastTick = now
+    var allowed = budgetNs
+    if costPerSecond > 0.0 {
+        const wanted = costPerSecond * toFloat(if period < 250 { period } else { 250 }) / 1000.0 * galaxy.*.speed * 1.15
+        if wanted > toFloat(allowed) { allowed = @intCast(usize, m.toInt(math.min(wanted, toFloat(BUDGET_MOST)))) }
+    }
+    frameBudgetNs = allowed
     var moved = false
-    while std.time.monotonicNanoseconds() - started < budgetNs {
+    while std.time.monotonicNanoseconds() - started < allowed {
         if current == NO_GALAXY {
             const due = next(graph, seen)
             if due == NO_GALAXY { break }
@@ -1070,28 +1258,53 @@ pub fn tick(graph: *Graph, now: usize, seen: [*]u8) -> bool {
             gather(due)
             current = due
             sliceAt = 0
-            if wantGpu(first[due + 1] - first[due]) && gravityOnGpu(due) { sliceAt = field.leafCount }
+            walked = false
+            gravity_module.startBoth(&field)
+            if wantGpu(first[due + 1] - first[due]) && gravityOnGpu(due) {
+                sliceAt = field.leafCount
+                walked = true
+            }
         }
-        // A slice of the forces (as many bodies as the budget allows,
-        // eight groups at a time).
+        // A slice of the walk (cells meeting cells, as much as the budget
+        // allows), then of the forces (eight groups at a time).
+        while !walked && std.time.monotonicNanoseconds() - started < allowed {
+            const slice_started = std.time.monotonicNanoseconds()
+            if gravity_module.walkBoth(&field, THETA, SOFTENING, 20000) {
+                gravity_module.downBoth(&field)
+                walkWork = if field.work > 0 { field.work } else { 1 }
+                walked = true
+            }
+            gravityNs += std.time.monotonicNanoseconds() - slice_started
+        }
         const end = field.leafCount
-        while sliceAt < end && std.time.monotonicNanoseconds() - started < budgetNs {
+        while walked && sliceAt < end && std.time.monotonicNanoseconds() - started < allowed {
             const to = if sliceAt + 8 < end { sliceAt + 8 } else { end }
             forces(current, sliceAt, to)
             sliceAt = to
         }
         moved = true
-        if sliceAt >= end {
+        if walked && sliceAt >= end {
             pullBonds(current)
             finish(current)
             show(graph, current, 1.0)
+            // What a simulated second of it cost (smoothed).
+            stepNs += std.time.monotonicNanoseconds() - (if countedFrom > started { countedFrom } else { started })
+            if stepDt[current] > 0.0 {
+                const cost = toFloat(stepNs) / stepDt[current]
+                costPerSecond = if costPerSecond > 0.0 { costPerSecond * 0.7 + cost * 0.3 } else { cost }
+            }
+            stepNs = 0
+            countedFrom = std.time.monotonicNanoseconds()
             stepped += 1
             current = NO_GALAXY
         }
     }
     // The galaxy still on its way: drawn as far along as its forces are.
     if current != NO_GALAXY {
-        show(graph, current, toFloat(sliceAt) / toFloat(field.leafCount))
+        // (The walk is most of the work: 90 % of the way, the rest the
+        // forces.)
+        const walking = if walked { 1.0 } else { math.min(toFloat(field.work) / toFloat(walkWork), 1.0) }
+        show(graph, current, walking * 0.9 + 0.1 * toFloat(sliceAt) / toFloat(if field.leafCount > 0 { field.leafCount } else { 1 }))
     }
     if moved {
         atRest = false
@@ -1099,6 +1312,11 @@ pub fn tick(graph: *Graph, now: usize, seen: [*]u8) -> bool {
         galaxy_module.frame(graph)
     }
     tickNs = std.time.monotonicNanoseconds() - started
+    if current != NO_GALAXY {
+        const from = if countedFrom > started { countedFrom } else { started }
+        stepNs += std.time.monotonicNanoseconds() - from
+    }
+    countedFrom = 0
     return true
 }
 
@@ -1151,6 +1369,92 @@ pub fn spread(graph: *Graph, g: usize, matter_mean: *f64, anti_mean: *f64, bound
 
 // For the checks: interactions point by point and with far cells so far,
 // and the leaves (groups) of the last tree.
+// For the checks: galaxy g's gravity by the walk against the exact sum
+// over every body, at `samples` bodies spread over it: the mean deviation
+// (relative to the exact field's size) and the share off by over 10 %.
+pub var groupWalk: bool = false
+
+// For the profile: the walk, the expansions down, the evaluation (ns).
+pub fn timeParts(g: usize, walk: *usize, down: *usize, evaluate: *usize) -> void {
+    gather(g)
+    var t = std.time.monotonicNanoseconds()
+    gravity_module.startBoth(&field)
+    _ = gravity_module.walkBoth(&field, THETA, SOFTENING, 18446744073709551615)
+    walk.* = @intCast(usize, std.time.monotonicNanoseconds() - t)
+    t = std.time.monotonicNanoseconds()
+    gravity_module.downBoth(&field)
+    down.* = @intCast(usize, std.time.monotonicNanoseconds() - t)
+    t = std.time.monotonicNanoseconds()
+    forces(g, 0, field.leafCount)
+    evaluate.* = @intCast(usize, std.time.monotonicNanoseconds() - t)
+}
+pub fn accuracy(g: usize, samples: usize, mean: *f64, off: *f64) -> void {
+    gather(g)
+    field.pairs = 0
+    if groupWalk {
+        gravity_module.evaluate(&field, THETA, SOFTENING, 0, field.leafCount)
+    } else {
+        walkAll()
+        gravity_module.evaluateBoth(&field, 0, field.leafCount)
+    }
+    const count = field.count
+    const stride = if count > samples { count / samples } else { 1 }
+    var total: f64 = 0.0
+    var wrong: f64 = 0.0
+    var seen: f64 = 0.0
+    var at: usize = 0
+    while at < count {
+        var ex: f64 = 0.0
+        var ey: f64 = 0.0
+        var ez: f64 = 0.0
+        gravity_module.exactAt(&field, at, SOFTENING, &ex, &ey, &ez)
+        const size = math.sqrt(ex * ex + ey * ey + ez * ez)
+        if size > 0.0 {
+            const dx = field.fx[at] - ex
+            const dy = field.fy[at] - ey
+            const dz = field.fz[at] - ez
+            const deviation = math.sqrt(dx * dx + dy * dy + dz * dz) / size
+            total = total + deviation
+            if deviation > 0.1 { wrong = wrong + 1.0 }
+            seen = seen + 1.0
+        }
+        at += stride
+    }
+    mean.* = if seen > 0.0 { total / seen } else { 0.0 }
+    off.* = if seen > 0.0 { wrong / seen } else { 0.0 }
+}
+
+// For the checks: galaxy g's speed cap, its step's farthest move, how
+// many bodies go at over half the cap, and the farthest from its middle.
+pub var fastest: [8]u32 = undefined
+pub var fastestCount: usize = 0
+pub fn massOf(node: u32) -> f64 { return mass[@intCast(usize, node)] }
+pub fn speeds(g: usize, cap: *f64, move: *f64, fast: *usize, farthest: *f64) -> void {
+    fastestCount = 0
+    cap.* = speedMax[g]
+    move.* = moveOf[g]
+    var count: usize = 0
+    var most: f64 = 0.0
+    var slot = first[g]
+    while slot < first[g + 1] {
+        const index = @intCast(usize, bodies[slot])
+        const speed = math.sqrt(vx[index] * vx[index] + vy[index] * vy[index] + vz[index] * vz[index])
+        if speed > speedMax[g] * 0.5 {
+            count += 1
+            if fastestCount < 8 {
+                fastest[fastestCount] = bodies[slot]
+                fastestCount += 1
+            }
+        }
+        const dx = simX[index] - middleX[g]
+        const dz = simZ[index] - middleZ[g]
+        most = math.max(most, math.sqrt(dx * dx + dz * dz))
+        slot += 1
+    }
+    fast.* = count
+    farthest.* = most
+}
+
 pub fn pairsSoFar() -> usize { return field.pairs }
 pub fn farSoFar() -> usize { return field.far }
 pub fn bodiesOf(g: usize) -> usize { return first[g + 1] - first[g] }

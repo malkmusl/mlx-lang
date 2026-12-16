@@ -262,7 +262,7 @@ Barnes–Hut tree; the drawing is in `map_view.mlx`.
 |---|---|---|
 | G1 | Edge arrays grow (no cap); dropped nodes and names counted (`droppedNodes`, `droppedNames`) and checked; stable node keys (hash of the parent's key, kind and name); subsystem cut from mass share and coupling, with hubs (below); generated modules detected from the data and normalised to 4·√mass | |
 | G2 | Galaxies in a deterministic softened equilibrium pulled by their bridges (damping, step cap, adaptive step, energy stop, ≤ 600 steps); from there a live N-body simulation of every file and declaration (`physics.mlx`, section 8): mass by use, dead code as antimatter, uses and belonging as springs, leapfrog integration; the orbital rotors remain as decoration when it is off; controls: pause, speed, gravity, orbits, damping, reset, freeze subsystem, static | The equilibrium's integrator is damped semi-implicit Euler (the simulation's is leapfrog) |
-| G3 | Octree with Barnes–Hut (θ 0.7, softened) for the repulsion of folders and files in `relax`; per galaxy and per kind (matter, antimatter) for the simulation's gravity; adaptive-rate simulation: one galaxy at a time, its forces sliced over frames within a budget, those in view first | No worker thread and no double buffering (threads are left out of this update); on the CPU a big galaxy steps slower than real time (section 8) |
+| G3 | Octree with Barnes–Hut (θ 0.6, softened) for the repulsion of folders and files in `relax`; per galaxy and per kind (matter, antimatter) for the simulation's gravity, walked as a dual tree; adaptive-rate simulation: one galaxy at a time, its forces sliced over frames within a budget, those in view first | No worker thread and no double buffering (threads are left out of this update); real time on the CPU needs the frame time for a step of 0.34 s per 1.5 s simulated (section 8) |
 | G4 | PLACE kernel (`galaxy_shader.mlx`, run by `galaxy_place.mlx`): every node through its rotor's frame to the screen, with the culling decisions (behind, off screen, out, collapsed) as flags that the CPU's depth-first walk reads; persistent device buffers, nodes uploaded only when the layout changed (`layoutVersion`), rotor frames only when they moved, nothing dispatched when nothing changed. The choice CPU or GPU is made per level of detail from running means of both (the other side probed every 90 frames, one-time costs left out), so a slow device never makes a frame slower. REPEL kernel (`galaxy_gpu.mlx`): exact softened all-pairs repulsion for `relax`, opt-in (`MLX_GALAXY_GPU_RELAX=1`) because floating-point results of another device would change the layout from machine to machine. BIN kernel (`scene_shader.mlx`, four passes without atomics: coarse per 8×8 tiles, counts, a scan within a budget, fine lists): the scene's per-tile lists are built on the GPU and read there; by default only on a device that is not a CPU (`MLX_SCENE_BIN`) | Forces of the springs and of the pull to the parent stay on the CPU (relax is not bound by repulsion: section 7.3); measurements on a real GPU |
 | G5 | LOD 0–4 from the camera; hierarchical culling over the depth-first order (a subtree behind the camera or off the screen is skipped whole); subtrees too small to see drawn as their root (threshold by quality); aggregated bridges between galaxies; declarations fade in by size | Hysteresis and cross-fades between LOD levels; impostors at mass centres (a collapsed subtree is drawn as its root node) |
 | G6 | Galaxy cores lit (blue-white), black holes (dark, ringed), the disc's haze per galaxy at its slant (from its real extent), files drawn as stars and declarations as points on their orbits, orbital trails for planets of files, filaments, depth brightness, quality presets (low, medium, high); labels by distance (only galaxies from afar, then their arms) | Optional lensing |
@@ -447,14 +447,18 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   about one axis, the root's. Its files are the stars: depth first from
   the folders at the top (the most used of each folder first), cut into
   equal shares on four logarithmic spiral arms (three under 1 200
-  files, two under 200; pitch 0.44) that start evenly round the root, so
+  files, two under 200; pitch 0.20, so the arms lie close; a galaxy of
+  under 200 files winds loosely, pitch 0.44, as a dozen bodies set beside
+  the turn before throw each other out) that start evenly round the root, so
   a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
   an arm or more than one and small ones share one, and each folder is
   one stretch. The arms grow together, each by its share at a time; a
   star goes where it touches none placed before (a grid of cells finds
   those near it), a little to the side of its arm's line by its key, and
   the arms are laid twice, the second time spaced so that each reaches
-  as far out as the longest did (a thin arm is a sparse one). Every
+  as far out as the longest did (a thin arm is a sparse one), from the
+  edge of a core a fifth as wide as the first time's arms reached: the
+  middle is not crowded, the arms do not run out as far. Every
   folder below the root rests at the middle, its sphere round what it
   holds; the files at the top are stars close round the root. `relax`
   leaves the folders where they are, a star by at most 30 % of its size.
@@ -462,7 +466,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   have no haze of their own (each would be a disc round much of the
   galaxy). The physics then has one galaxy of all bodies, no tides.
   Measured on this repository: 3 600 files on four arms of 900, about
-  1.8 turns, laid out in 170 ms.
+  three turns, laid out in 170 ms.
 - **The whole codebase in full detail**: `MLX_GALAXY_FULL=1` (or the
   demo's `full on`) draws every node, none collapsed, the smallest at
   least 0.6 pixels; the demo's `camera PITCH DISTANCE` looks at the
@@ -544,11 +548,17 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   like, matter and antimatter repel, so dead code is driven out of what
   is used into the galaxy's halo (held beyond 1.5 radii and slowed
   there); where it still meets matter it annihilates (a white flash, the
-  code stays). Gravity is the softened sum over every pair (`gravity.mlx`:
+  code stays). Gravity is the softened sum over every pair: every body
+  pulls on every other (`gravity.mlx`, a dual tree walk as in falcON:
   one octree of buckets of 16, each cell with its matter and its
-  antimatter apart so no sum mixes signs; walked once per bucket, not
-  per body, at θ 0.7, the far cells summed as a field and its gradient
-  at the bucket's middle, the near buckets body by body; on a GPU device the
+  antimatter apart so no sum mixes signs, each with its monopole and
+  quadrupole; the walk goes over pairs of cells, mutually, at θ 0.75: a
+  far pair adds each cell's pull to the other's local expansion to the
+  second order (19 numbers per cell), a near pair of buckets is summed
+  body by body both ways; the expansions are passed down the tree and
+  evaluated at each body. Within 2 % (mean) of the exact sum. A galaxy
+  of up to 512 bodies is summed exactly. The tree is built anew every
+  eighth step and refit, its cells' sizes and moments, in between; on a GPU device the
   REPEL kernel's exact sum with signed weights for galaxies of 1 024
   bodies and more); the other galaxies act as tides (their matter less
   their antimatter at their middles, linearised about the galaxy's
@@ -560,10 +570,17 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   planets. Each galaxy has its own G: its rim turns once in about four
   minutes, no planet in under 30 s. The start is the equilibrium with
   each body on a circular orbit about what it is in, in the disc
-  (`v² = r·a`); only the start is deterministic. Leapfrog (kick, drift,
-  kick), a step at most 0.75 s, speeds capped. Live, one galaxy steps at
-  a time: its trees are built, its forces computed a slice per frame
-  within a budget of 4 ms (those in view first, then round robin), and
+  (`v² = r·a`; round the middle no faster than round the mass within its
+  distance, weighed in 256 rings, so a near neighbour on a tight arm
+  does not fling it out); only the start is deterministic. Leapfrog
+  (kick, drift, kick), a step at most 1.5 s, speeds capped; a body that
+  holds many (an enum of 900 members) is as heavy for its springs as
+  they need so it swings at most half a radian a step. Live, one galaxy
+  steps at a time: its tree is walked a slice per frame (the walk, then
+  the expansions down, then the forces of eight buckets at a time)
+  within a budget that keeps the simulation at the speed asked (what a
+  simulated second cost, times the frame's period: at least 6 ms, at
+  most 45 ms; those in view first, then round robin), and
   until they are done it is drawn on its way from where it was to where
   it goes; then its folders, files and declarations are put round what
   they hold again. Only the galaxies that moved go up to the GPU
@@ -576,16 +593,15 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   within 1.25 radii of its galaxy, the antimatter further out than it
   started, the same run twice the same bits.
   Measured on this repository (cloud VM, lavapipe, so the CPU path):
-  204 323 bodies, 43 404 of them antimatter (21 %), 665 685 bonds;
-  preparing 1.4 s (once per reading, on the first frame); a step of
-  every galaxy 0.9 s, so on this CPU the whole universe moves about four
-  times slower than real time while a galaxy alone in view moves in
-  real time; after a simulated minute 99.5 % of the matter within 1.25
-  radii (the least bound galaxy 89 %), the antimatter's mean distance
-  from its galaxy's middle from 0.56 to 0.77 radii, 4 440
-  annihilations. Frames of the look demo: the simulation 7 ms (4 ms of
-  it the force budget), the projection 6.6 ms against 4.7 ms without it
-  (the moved galaxies uploaded again).
+  204 460 bodies, 43 405 of them antimatter (21 %), 758 944 bonds, in
+  one galaxy; preparing 0.6 s (once per reading); a step of the whole
+  galaxy 0.34 s (it was 0.8 s with the walk per bucket: the walk 0.22 s,
+  the expansions down 5 ms, the forces 21 ms), so with steps of 1.5 s
+  the whole universe moves in real time on a CPU that has the frame's
+  time for it; here, where lavapipe draws a frame in 100 to 140 ms, 26
+  s are simulated in 30 s. Gravity against the exact sum: 1.5 % (mean),
+  1.4 % of the bodies off by over 10 %. After a simulated minute all of
+  the matter within 1.25 radii, 2 869 annihilations.
 - **Keys**: Alt+G subsystem, Alt+M module, Enter declaration, Home
   overview, Ctrl+arrows and Ctrl+Page Up/Down free flight, Alt+P pause,
   Alt+T static, Alt+Z reset, Alt+F freeze the selection's subsystem,
