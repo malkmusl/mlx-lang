@@ -20,6 +20,16 @@
 // kernel gives it (gpu_memory with PICTURE), mapped to read and write at
 // a card address of the device's like any block, counted to no heap, not
 // zeroed (it is the screen), never mapped for the processor.
+//
+// A program's own pages (VK_EXT_external_memory_host, on a device that
+// enabled it): an allocation with ImportMemoryHostPointerInfoEXT chained
+// allocates nothing either: the system holds the pages at the pointer for
+// the card while the memory lives (gpu_memory_of: pages the program may
+// write, whole pages) and they are mapped at a card address like any
+// block. A buffer bound to it is the program's memory as the card reads
+// and writes it: a window's frame painted where the compositor reads it,
+// with no copy between. It is counted to no heap and not zeroed, and
+// vkMapMemory answers with the program's own pointer.
 const vk = @import("std.vulkan")
 const gpucard = @import("std.gpucard")
 const picture = @import("std.gpu.picture")
@@ -34,8 +44,11 @@ pub const MemoryObject = struct {
     // The size asked for (the block is whole pages).
     size: u64
     mapped: bool
-    // The display's picture, not memory of a heap.
+    // The display's picture or the program's own pages, not memory of a
+    // heap.
     imported: bool
+    // The program's own pages: where they are in its memory (0: none).
+    host: usize
 }
 
 pub const BufferObject = struct {
@@ -87,6 +100,68 @@ fn asksPicture(next: ?*const anyopaque) -> bool {
     return false
 }
 
+// The pointer of a chained ImportMemoryHostPointerInfoEXT that names a
+// host allocation (0: none chained).
+fn hostPointer(next: ?*const anyopaque) -> usize {
+    var at = next
+    while at != null {
+        const chained: *const Chained = unsafe { @ptrCast(*const Chained, at.?) }
+        if chained.*.sType == vk.StructureType.importMemoryHostPointerInfoExt {
+            const import: *const vk.ImportMemoryHostPointerInfoEXT = unsafe { @ptrCast(*const vk.ImportMemoryHostPointerInfoEXT, at.?) }
+            if import.*.handleType == vk.EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && import.*.pHostPointer != null { return @intFromPtr(import.*.pHostPointer.?) }
+        }
+        at = chained.*.pNext
+    }
+    return 0
+}
+
+// The memory types a program's own pages can be: those of the system's
+// memory that the processor maps (they are both).
+pub fn hostTypes(owner: *const DeviceObject) -> u32 {
+    var bits: u32 = 0
+    var index: u32 = 0
+    while index < owner.*.memory.memoryTypeCount && index < 32 {
+        const heap = owner.*.memory.memoryTypes[index].heapIndex
+        const local = (owner.*.memory.memoryHeaps[heap].flags & vk.MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0
+        const visible = (owner.*.memory.memoryTypes[index].propertyFlags & vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0
+        if !local && visible { bits |= @intCast(u32, 1) << @intCast(u5, index) }
+        index += 1
+    }
+    return bits
+}
+
+// vkGetMemoryHostPointerPropertiesEXT: the types for a host allocation.
+pub fn getMemoryHostPointerProperties(handle: vk.Device, kind: vk.ExternalMemoryHandleTypeFlagBits, pointer: *const anyopaque, into: *vk.MemoryHostPointerPropertiesEXT) -> vk.Result {
+    into.*.memoryTypeBits = 0
+    if kind != vk.EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT { return vk.Result.errorInvalidExternalHandle }
+    into.*.memoryTypeBits = hostTypes(device.deviceOf(handle))
+    return vk.Result.success
+}
+
+// The program's own pages at `address` as a memory object: `size` their
+// bytes (whole pages, as the pointer is on one).
+fn importHost(owner: *DeviceObject, info: *const vk.MemoryAllocateInfo, address: usize, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DeviceMemory) -> vk.Result {
+    if (owner.*.extensions & device.EXTENSION_HOST_MEMORY) == 0 { return vk.Result.errorInvalidExternalHandle }
+    if (hostTypes(owner) >> @intCast(u5, info.*.memoryTypeIndex)) & 1 == 0 { return vk.Result.errorInvalidExternalHandle }
+    const size = @intCast(usize, info.*.allocationSize)
+    if address % device.PAGE != 0 || size % device.PAGE != 0 { return vk.Result.errorInvalidExternalHandle }
+    const record = device.allocate(callbacks, @sizeOf(MemoryObject), vk.SystemAllocationScope.object)
+    if record == 0 { return vk.Result.errorOutOfHostMemory }
+    const made = memoryOf(record)
+    if !device.hostBlock(owner, address, size, gpucard.Access.READ | gpucard.Access.WRITE, &made.*.block) {
+        device.release(callbacks, record, @sizeOf(MemoryObject))
+        return vk.Result.errorInvalidExternalHandle
+    }
+    made.*.typeIndex = info.*.memoryTypeIndex
+    made.*.heapIndex = owner.*.memory.memoryTypes[info.*.memoryTypeIndex].heapIndex
+    made.*.size = info.*.allocationSize
+    made.*.mapped = false
+    made.*.imported = true
+    made.*.host = address
+    into.* = record
+    return vk.Result.success
+}
+
 // The display's picture as a memory object: `size` its bytes.
 fn importPicture(owner: *DeviceObject, info: *const vk.MemoryAllocateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DeviceMemory) -> vk.Result {
     if (owner.*.extensions & device.EXTENSION_DISPLAY_PICTURE) == 0 { return vk.Result.errorInvalidExternalHandle }
@@ -102,6 +177,7 @@ fn importPicture(owner: *DeviceObject, info: *const vk.MemoryAllocateInfo, callb
     made.*.size = info.*.allocationSize
     made.*.mapped = false
     made.*.imported = true
+    made.*.host = 0
     into.* = address
     return vk.Result.success
 }
@@ -112,6 +188,8 @@ pub fn allocateMemory(handle: vk.Device, info: *const vk.MemoryAllocateInfo, cal
     if owner.*.lost { return vk.Result.errorDeviceLost }
     if info.*.memoryTypeIndex >= owner.*.memory.memoryTypeCount || info.*.allocationSize == 0 { return vk.Result.errorOutOfDeviceMemory }
     if asksPicture(info.*.pNext) { return importPicture(owner, info, callbacks, into) }
+    const host = hostPointer(info.*.pNext)
+    if host != 0 { return importHost(owner, info, host, callbacks, into) }
     const heap = owner.*.memory.memoryTypes[info.*.memoryTypeIndex].heapIndex
     const size = info.*.allocationSize
     const pages = (size + @intCast(u64, device.PAGE) - 1) / @intCast(u64, device.PAGE) * @intCast(u64, device.PAGE)
@@ -129,6 +207,7 @@ pub fn allocateMemory(handle: vk.Device, info: *const vk.MemoryAllocateInfo, cal
     made.*.size = size
     made.*.mapped = false
     made.*.imported = false
+    made.*.host = 0
     owner.*.heapUsed[heap] += pages
     into.* = address
     return vk.Result.success
@@ -147,6 +226,13 @@ pub fn mapMemory(handle: vk.Device, memory: vk.DeviceMemory, offset: vk.DeviceSi
     const owner = device.deviceOf(handle)
     const made = memoryOf(memory)
     into.* = null
+    if made.*.host != 0 {
+        // (The program's own pages: its own pointer to them.)
+        if made.*.mapped || offset >= made.*.size || (size != vk.WHOLE_SIZE && (size == 0 || size > made.*.size - offset)) { return vk.Result.errorMemoryMapFailed }
+        made.*.mapped = true
+        into.* = unsafe { @ptrFromInt(*anyopaque, made.*.host + @intCast(usize, offset)) }
+        return vk.Result.success
+    }
     const properties = owner.*.memory.memoryTypes[made.*.typeIndex].propertyFlags
     if (properties & vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 || made.*.imported || made.*.mapped || offset >= made.*.size { return vk.Result.errorMemoryMapFailed }
     if size != vk.WHOLE_SIZE && (size == 0 || size > made.*.size - offset) { return vk.Result.errorMemoryMapFailed }
@@ -161,7 +247,9 @@ pub fn unmapMemory(handle: vk.Device, memory: vk.DeviceMemory) -> void { memoryO
 
 pub fn createBuffer(handle: vk.Device, info: *const vk.BufferCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.Buffer) -> vk.Result {
     into.* = 0
-    // No sparse buffer (the feature is false), no external memory.
+    // No sparse buffer (the feature is false). (A buffer made for the
+    // program's own pages, ExternalMemoryBufferCreateInfo chained, is a
+    // buffer like any other: what its memory is, the allocation says.)
     if info.*.size == 0 || info.*.flags != 0 { return vk.Result.errorOutOfDeviceMemory }
     const address = device.allocate(callbacks, @sizeOf(BufferObject), vk.SystemAllocationScope.object)
     if address == 0 { return vk.Result.errorOutOfHostMemory }
