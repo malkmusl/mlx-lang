@@ -1,0 +1,317 @@
+// std.live: a program's live segment, the shared memory a watcher (synapse,
+// MLX Observatory, the checks) maps to see the program as it runs: its
+// frames, a profile of its main thread, its allocations, its memory as
+// std.leaks writes it, and the names of the functions those mention. The
+// watcher turns what is recorded on and off with the control word; the
+// program says its state (running, ended, crashed). std.live_read reads a
+// segment (another process's, given its descriptor or handle, mapped).
+//
+// The segment is one shared memory object (memfd on Linux, a memory
+// object on brixOS: live_os.mlx), made once per process by create() and
+// never resized. Its pages are taken only as they are written, so a
+// program that is not watched pays one mapping and nothing more. Layout,
+// all little-endian 8-byte words (the offsets below, which std.live_read
+// shares):
+//
+//     header      magic "MLXL", version, pid, start (seconds since the
+//                 epoch), state, control, heartbeat, the program's name's
+//                 length; the name (64 bytes); the rings' heads (how many
+//                 entries were ever claimed), the names' text used
+//     frames      7200 entries (a minute at 120 Hz) of 4 words: sequence,
+//                 number, start (ns), CPU ns | GPU ns << 32 (each held
+//                 to 32 bits: 4.29 s)
+//     samples     2000 entries (10 s at 200 Hz) of 36 words: sequence,
+//                 time (ns), frame, depth, 32 return addresses
+//     allocations 65536 entries of 5 words: sequence, time (ns), frame,
+//                 place, bytes | freed << 63
+//     snapshots   two buffers, each a page of sequence and length, then
+//                 std.leaks' BUFFERS_SIZE bytes of its snapshot text
+//     names       an open-addressed table of 16384 return addresses and
+//                 as many values (offset << 16 | length) into 1 MiB of
+//                 text (path:line:function)
+//
+// A ring's writer claims an entry by adding to its head, clears the
+// entry's sequence word, writes its fields and then its sequence (the head
+// value once it is written: the index + 1) with a release store. A reader
+// expects the index it is at: it takes an entry only when the sequence
+// word reads that index + 1 both before and after its fields (so never one
+// torn by a writer that lapped it), and jumps to head - capacity when the
+// ring went round past it. (The fields are plain loads and stores between
+// the sequence's: x86_64 keeps stores in order, and loads.)
+//
+// No import of the std root: this module is in the compiler's own import
+// closure (std.crash and std.leaks feed it), which mlx0 and the previous
+// canonical compiler still build (tools/check_bootstrap.sh).
+const host = @import("../bootstrap/os/host.mlx")
+const mem = @import("../bootstrap/mem.mlx")
+const os = @import("./live_os.mlx")
+
+pub const VERSION: u32 = 1
+// "MLXL" as a little-endian word.
+pub const MAGIC: u32 = 0x4C584C4D
+
+// The control word's bits: what the watcher wants recorded.
+pub const FRAMES: u32 = 1
+pub const PROFILE: u32 = 2
+pub const MEMORY: u32 = 4
+
+// The program's states.
+pub const RUNNING: u32 = 1
+pub const ENDED: u32 = 2
+pub const CRASHED: u32 = 3
+
+// The header's words (byte offsets).
+pub const MAGIC_AT: usize = 0
+pub const VERSION_AT: usize = 8
+pub const PID_AT: usize = 16
+pub const START_AT: usize = 24
+pub const STATE_AT: usize = 32
+pub const CONTROL_AT: usize = 40
+pub const HEARTBEAT_AT: usize = 48
+pub const PROGRAM_LENGTH_AT: usize = 56
+pub const PROGRAM_AT: usize = 64
+pub const PROGRAM_SIZE: usize = 64
+pub const FRAME_HEAD_AT: usize = 128
+pub const SAMPLE_HEAD_AT: usize = 136
+pub const ALLOCATION_HEAD_AT: usize = 144
+pub const NAME_TEXT_USED_AT: usize = 152
+pub const HEADER_SIZE: usize = 256
+
+pub const FRAME_SLOTS: usize = 7200
+pub const FRAME_SIZE: usize = 32
+pub const FRAMES_AT: usize = HEADER_SIZE
+
+pub const RETURNS: usize = 32
+pub const SAMPLE_SLOTS: usize = 2000
+pub const SAMPLE_SIZE: usize = 32 + RETURNS * 8
+pub const SAMPLES_AT: usize = FRAMES_AT + FRAME_SLOTS * FRAME_SIZE
+
+pub const ALLOCATION_SLOTS: usize = 65536
+pub const ALLOCATION_SIZE: usize = 40
+pub const ALLOCATIONS_AT: usize = SAMPLES_AT + SAMPLE_SLOTS * SAMPLE_SIZE
+// The freed flag, in the bytes word.
+pub const FREED: usize = 9223372036854775808
+
+// std.leaks' BUFFERS_SIZE (its own, not imported: std.leaks will feed this
+// module, and mlx0 analyzes no import cycle).
+pub const SNAPSHOT_SIZE: usize = 11337728
+// Each buffer: its sequence word, its length word, the rest of that page
+// unused, then the text from the next page.
+pub const SNAPSHOT_TEXT_AT: usize = 4096
+pub const SNAPSHOT_STRIDE: usize = SNAPSHOT_TEXT_AT + SNAPSHOT_SIZE
+pub const SNAPSHOTS_AT: usize = (ALLOCATIONS_AT + ALLOCATION_SLOTS * ALLOCATION_SIZE + 4095) & 18446744073709547520
+
+pub const NAME_SLOTS: usize = 16384
+pub const NAME_TEXT: usize = 1048576
+pub const NAMES_AT: usize = SNAPSHOTS_AT + 2 * SNAPSHOT_STRIDE
+pub const NAME_VALUES_AT: usize = NAMES_AT + NAME_SLOTS * 8
+pub const NAME_TEXT_AT: usize = NAME_VALUES_AT + NAME_SLOTS * 8
+// A name is at most this long (its length is 16 bits of its value).
+pub const NAME_LONGEST: usize = 65535
+
+pub const SIZE: usize = NAME_TEXT_AT + NAME_TEXT
+
+// The segment this process made (0: none yet), and what names it.
+var segment: usize = 0
+var segmentDescriptor: isize = -1
+
+fn word(address: usize) -> *usize {
+    unsafe { return @ptrFromInt(*usize, address) }
+}
+
+fn words(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+// Makes the segment for `program` (its name, the first 64 bytes kept),
+// once per process: true when there is one. A segment made by another
+// process (this is a branch of it: the pid in its header is not this
+// one's) is let go, not written into, and a new one made.
+pub fn create(program: []const u8) -> bool {
+    const pid = host.processId()
+    if segment != 0 {
+        if word(segment + PID_AT).* == pid { return true }
+        os.dropSegment(segment, SIZE, segmentDescriptor)
+        @atomicStore(usize, &segment, 0, release)
+        segmentDescriptor = -1
+    }
+    var descriptor: isize = -1
+    const base = os.makeSegment(SIZE, &descriptor)
+    if base == 0 { return false }
+    var seconds: isize = 0
+    var nanoseconds: isize = 0
+    if !host.clock(host.REALTIME, &seconds, &nanoseconds) { seconds = 0 }
+    word(base + VERSION_AT).* = @intCast(usize, VERSION)
+    word(base + PID_AT).* = pid
+    word(base + START_AT).* = @bitCast(usize, seconds)
+    word(base + STATE_AT).* = @intCast(usize, RUNNING)
+    const length = if program.length < PROGRAM_SIZE { program.length } else { PROGRAM_SIZE }
+    mem.copy(bytesAt(base + PROGRAM_AT), program.pointer, length)
+    word(base + PROGRAM_LENGTH_AT).* = length
+    // The magic last: a reader never sees a header half written.
+    @atomicStore(usize, word(base + MAGIC_AT), @intCast(usize, MAGIC), release)
+    segmentDescriptor = descriptor
+    @atomicStore(usize, &segment, base, release)
+    return true
+}
+
+// The segment's address (0: none), its size (0: none), and its descriptor
+// on Linux or handle on brixOS (-1: none), for handing to a watcher.
+pub fn address() -> usize { return segment }
+
+pub fn size() -> usize { return if segment == 0 { 0 } else { SIZE } }
+
+pub fn descriptor() -> isize { return segmentDescriptor }
+
+// What the watcher wants recorded (FRAMES, PROFILE, MEMORY): 0 without a
+// segment.
+pub fn wanted() -> u32 {
+    const base = segment
+    if base == 0 { return 0 }
+    return @intCast(u32, @atomicLoad(usize, word(base + CONTROL_AT), acquire) & 4294967295)
+}
+
+// Says the program's state (RUNNING, ENDED, CRASHED).
+pub fn setState(state: u32) -> void {
+    const base = segment
+    if base == 0 { return }
+    @atomicStore(usize, word(base + STATE_AT), @intCast(usize, state), release)
+}
+
+// Claims the next entry of a ring: its address, its sequence cleared (a
+// reader that was about to take what was there before sees it is gone).
+fn claim(base: usize, head_at: usize, ring_at: usize, slots: usize, entry_size: usize, sequence: *usize) -> usize {
+    const index = @atomicRmw(usize, word(base + head_at), add, 1, monotonic)
+    const entry = base + ring_at + (index % slots) * entry_size
+    @atomicStore(usize, word(entry), 0, release)
+    sequence.* = index + 1
+    return entry
+}
+
+fn held(value: usize) -> usize { return if value > 4294967295 { 4294967295 } else { value } }
+
+// A frame: its number, when it started, the CPU's and the GPU's time.
+pub fn putFrame(number: usize, start_ns: usize, cpu_ns: usize, gpu_ns: usize) -> void {
+    const base = segment
+    if base == 0 { return }
+    var sequence: usize = 0
+    const entry = claim(base, FRAME_HEAD_AT, FRAMES_AT, FRAME_SLOTS, FRAME_SIZE, &sequence)
+    const fields = words(entry)
+    fields[1] = number
+    fields[2] = start_ns
+    fields[3] = held(cpu_ns) | (held(gpu_ns) << 32)
+    @atomicStore(usize, word(entry), sequence, release)
+}
+
+// A sample of the main thread: when, in which frame, and the return
+// addresses of its stack (the first 32 of `depth`). Safe in a signal
+// handler: it only adds to the head and stores words.
+pub fn putSample(time_ns: usize, frame: usize, returns: [*]const usize, depth: usize) -> void {
+    const base = segment
+    if base == 0 { return }
+    var sequence: usize = 0
+    const entry = claim(base, SAMPLE_HEAD_AT, SAMPLES_AT, SAMPLE_SLOTS, SAMPLE_SIZE, &sequence)
+    const fields = words(entry)
+    const kept = if depth < RETURNS { depth } else { RETURNS }
+    fields[1] = time_ns
+    fields[2] = frame
+    fields[3] = kept
+    var at: usize = 0
+    while at < kept {
+        fields[4 + at] = returns[at]
+        at += 1
+    }
+    @atomicStore(usize, word(entry), sequence, release)
+}
+
+// A block allocated or freed: when, in which frame, its place (as
+// std.leaks numbers them) and its size. From any thread.
+pub fn putAllocation(time_ns: usize, frame: usize, place: usize, bytes: usize, freed: bool) -> void {
+    const base = segment
+    if base == 0 { return }
+    var sequence: usize = 0
+    const entry = claim(base, ALLOCATION_HEAD_AT, ALLOCATIONS_AT, ALLOCATION_SLOTS, ALLOCATION_SIZE, &sequence)
+    const fields = words(entry)
+    fields[1] = time_ns
+    fields[2] = frame
+    fields[3] = place
+    fields[4] = (bytes & (FREED - 1)) | (if freed { FREED } else { 0 })
+    @atomicStore(usize, word(entry), sequence, release)
+}
+
+// The memory as std.leaks wrote it (its snapshot text, cut at
+// SNAPSHOT_SIZE), into the older of the two buffers: its sequence cleared
+// first and set last, one more than the newer's, so a reader takes the
+// newest complete one. From one thread at a time (the main thread's
+// snapshots).
+pub fn putSnapshot(bytes: [*]const u8, length: usize) -> void {
+    const base = segment
+    if base == 0 { return }
+    const first = base + SNAPSHOTS_AT
+    const second = first + SNAPSHOT_STRIDE
+    const first_sequence = @atomicLoad(usize, word(first), acquire)
+    const second_sequence = @atomicLoad(usize, word(second), acquire)
+    const target = if first_sequence <= second_sequence { first } else { second }
+    const next = (if first_sequence > second_sequence { first_sequence } else { second_sequence }) + 1
+    @atomicStore(usize, word(target), 0, release)
+    const kept = if length < SNAPSHOT_SIZE { length } else { SNAPSHOT_SIZE }
+    mem.copy(bytesAt(target + SNAPSHOT_TEXT_AT), bytes, kept)
+    word(target + 8).* = kept
+    @atomicStore(usize, word(target), next, release)
+}
+
+// The slot a return address hashes to in the names' table.
+pub fn nameSlot(address: usize) -> usize { return (address >> 3) & (NAME_SLOTS - 1) }
+
+// Names a return address (path:line:function) for the watcher, which then
+// needs not the program's file. Its text first, then its value, the
+// address taken last; an address named twice keeps its first name; a full
+// table or text names no more.
+pub fn putName(address: usize, name: []const u8) -> void {
+    const base = segment
+    if base == 0 || address == 0 { return }
+    const length = if name.length < NAME_LONGEST { name.length } else { NAME_LONGEST }
+    const keys = words(base + NAMES_AT)
+    const values = words(base + NAME_VALUES_AT)
+    var slot = nameSlot(address)
+    var probes: usize = 0
+    while probes < NAME_SLOTS {
+        const key = @atomicLoad(usize, &keys[slot], acquire)
+        if key == address { return }
+        if key == 0 {
+            const start = @atomicRmw(usize, word(base + NAME_TEXT_USED_AT), add, length, monotonic)
+            if start + length > NAME_TEXT { return }
+            if @cmpxchgStrong(usize, &keys[slot], 0, address, acq_rel, acquire).0 {
+                mem.copy(bytesAt(base + NAME_TEXT_AT + start), name.pointer, length)
+                @atomicStore(usize, &values[slot], (start << 16) | length, release)
+                return
+            }
+            // Another thread took the slot first: look again from it.
+            if @atomicLoad(usize, &keys[slot], acquire) == address { return }
+        }
+        slot = (slot + 1) & (NAME_SLOTS - 1)
+        probes += 1
+    }
+}
+
+// Whether a return address has a name in the segment (or is being given
+// one), so it is described only once.
+pub fn named(address: usize) -> bool {
+    const base = segment
+    if base == 0 || address == 0 { return false }
+    const keys = words(base + NAMES_AT)
+    var slot = nameSlot(address)
+    var probes: usize = 0
+    while probes < NAME_SLOTS {
+        const key = @atomicLoad(usize, &keys[slot], acquire)
+        if key == address { return true }
+        if key == 0 { return false }
+        slot = (slot + 1) & (NAME_SLOTS - 1)
+        probes += 1
+    }
+    return false
+}

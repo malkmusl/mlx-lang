@@ -742,6 +742,54 @@ synapse, resonance, nexus, mlx-console and ignition call these.
 The compositor's modules are images of their own with their own page
 allocator, and are not watched.
 
+#### Live observation: `std.live` and `std.live_read`
+
+`std.live` gives a program a live segment: one shared memory object
+(memfd on Linux, a memory object on brixOS; `live_os.mlx` and
+`live_os.brixos.mlx`) that a watcher maps to see the program as it runs.
+`live.create(program)` makes it once per process (a branch, whose pid is
+not the header's, lets its parent's go and makes its own);
+`live.address()`, `live.size()` and `live.descriptor()` (the memfd or the
+handle, -1 without one) are what a watcher is given. The program writes
+frames (`putFrame`), samples of its main thread (`putSample`, safe in a
+signal handler), allocations and frees (`putAllocation`), std.leaks'
+snapshot text (`putSnapshot`, into the older of two buffers) and the
+names of return addresses (`putName`, `named`); it reads what the watcher
+wants recorded with `live.wanted()` (`FRAMES`, `PROFILE`, `MEMORY`) and
+says its state with `setState` (`RUNNING`, `ENDED`, `CRASHED`). Without a
+segment each of these is nothing. Pages nobody wrote take no memory, so
+the segment's 26 MiB cost one mapping until something is recorded.
+
+`std.live_read` is the watcher's side: `attach(&reader, base, size)`
+checks the magic and the version; `nextFrame`, `nextSample` and
+`nextAllocation` give the entries since the reader last looked;
+`snapshot` the newest complete memory snapshot, `nameOf` a return
+address's name; `setWanted` sets the control word, `heartbeat` bumps the
+watcher's heartbeat, `state`, `pid` and `program` read the header.
+
+The layout (little-endian 8-byte words; the offsets are `std.live`'s
+constants, which `std.live_read` shares):
+
+| Part | At | Contents |
+| --- | --- | --- |
+| header | 0 | magic `MLXL` (0x4C584C4D), version 1, pid, start (seconds since the epoch), state, control, heartbeat, the name's length; the program's name (64 bytes, at 64); the heads of the frame, sample and allocation rings (at 128, 136, 144), the names' text used (152) |
+| frames | 256 | 7200 × 32 bytes (a minute at 120 Hz): sequence, number, start ns, CPU ns \| GPU ns << 32 (each held to 32 bits) |
+| samples | `SAMPLES_AT` | 2000 × 288 bytes (10 s at 200 Hz): sequence, time ns, frame, depth, 32 return addresses |
+| allocations | `ALLOCATIONS_AT` | 65536 × 40 bytes: sequence, time ns, frame, place, bytes \| freed << 63 |
+| snapshots | `SNAPSHOTS_AT` | two buffers: a page with the sequence and length, then std.leaks' `BUFFERS_SIZE` bytes of text |
+| names | `NAMES_AT` | 16384 addresses, 16384 values (offset << 16 \| length), 1 MiB of text |
+
+A ring's head counts the entries ever claimed. A writer claims one by
+adding to the head, clears its sequence word, writes its fields and then
+its sequence (the index + 1) with a release store. A reader takes the
+entry at the index it expects only when the sequence reads index + 1
+before and after its fields, so it never returns a torn entry; when the
+writer lapped it, it jumps to head − capacity, the oldest entry still
+there. A snapshot is written into the buffer with the lower sequence,
+cleared first and set last to one more than the other's.
+`tests/run_live.sh` (`tests/support/live_program.mlx`) writes each kind,
+reads it back, laps the frame ring and sets the control word.
+
 #### Tiny pages: `std.tinypage_allocator`
 
 Most programs take `std.page_allocator.init()` for every block, and a

@@ -1,0 +1,221 @@
+// std.live_read: reading a program's live segment (std.live has its
+// layout), as a watcher does once it has mapped another process's segment
+// (synapse, MLX Observatory, the checks): the frames, samples and
+// allocations since it last looked, the newest memory snapshot, the names
+// of return addresses; and, the watcher's side of the header, the control
+// word it sets and the heartbeat it bumps. Only std.live's layout is
+// shared, never its writer's state: the segment read is whatever is at
+// `base`.
+//
+// A reader follows each ring at its own pace. Entries are taken in order;
+// one is taken only when its sequence word reads the index expected both
+// before and after its fields, so a writer that laps the reader never
+// hands it a torn entry: the reader jumps to the oldest entry still there
+// (head - capacity) and goes on from it.
+//
+// No import of the std root (it is std.live's companion, in the same
+// closure).
+const live = @import("./live.mlx")
+
+// Where a reader is: the segment, and how far it read each ring (entries
+// ever written, as the heads count them).
+pub const Reader = struct {
+    base: usize
+    size: usize
+    frameAt: u64
+    sampleAt: u64
+    allocationAt: u64
+}
+
+pub const Frame = struct {
+    number: usize
+    start_ns: usize
+    cpu_ns: usize
+    gpu_ns: usize
+}
+
+pub const Sample = struct {
+    time_ns: usize
+    frame: usize
+    depth: usize
+    returns: [32]usize
+}
+
+pub const Allocation = struct {
+    time_ns: usize
+    frame: usize
+    place: usize
+    bytes: usize
+    freed: bool
+}
+
+fn word(address: usize) -> *usize {
+    unsafe { return @ptrFromInt(*usize, address) }
+}
+
+fn words(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+// Attaches a reader to the segment mapped at `base` (`size` bytes): false
+// when it is not a live segment of this version. The reader starts at the
+// oldest entry each ring still has.
+pub fn attach(reader: *Reader, base: usize, size: usize) -> bool {
+    if base == 0 || size < live.HEADER_SIZE { return false }
+    if @atomicLoad(usize, word(base + live.MAGIC_AT), acquire) != @intCast(usize, live.MAGIC) { return false }
+    if word(base + live.VERSION_AT).* != @intCast(usize, live.VERSION) || size < live.SIZE { return false }
+    reader.*.base = base
+    reader.*.size = size
+    reader.*.frameAt = 0
+    reader.*.sampleAt = 0
+    reader.*.allocationAt = 0
+    return true
+}
+
+// The next entry of a ring after `at`: its `count` fields (the words after
+// its sequence) into `into`, `at` moved past it; false when there is none
+// yet (or the one next is still being written).
+fn take(base: usize, at: *u64, head_at: usize, ring_at: usize, slots: usize, entry_size: usize, into: [*]usize, count: usize) -> bool {
+    while true {
+        const head = @atomicLoad(usize, word(base + head_at), acquire)
+        var index = @intCast(usize, at.*)
+        if head <= index { return false }
+        // Lapped: what was at `index` is gone, the oldest still there is
+        // head - slots.
+        if head - index > slots { index = head - slots }
+        const entry = base + ring_at + (index % slots) * entry_size
+        const expected = index + 1
+        const before = @atomicLoad(usize, word(entry), acquire)
+        if before == expected {
+            const fields = words(entry)
+            var field: usize = 0
+            while field < count {
+                into[field] = fields[1 + field]
+                field += 1
+            }
+            if @atomicLoad(usize, word(entry), acquire) == expected {
+                at.* = @intCast(u64, expected)
+                return true
+            }
+            // Rewritten while it was read: the writer lapped; look again.
+        } else if before == 0 || before < expected {
+            // Claimed and being written (the writer that claimed it has
+            // not finished): later, unless the ring went round meanwhile.
+            if @atomicLoad(usize, word(base + head_at), acquire) - index <= slots {
+                at.* = @intCast(u64, index)
+                return false
+            }
+        }
+        // Written over by a later round: the head says where to go on.
+        at.* = @intCast(u64, index)
+    }
+    return false
+}
+
+pub fn nextFrame(reader: *Reader, frame: *Frame) -> bool {
+    var fields: [3]usize = undefined
+    if !take(reader.*.base, &reader.*.frameAt, live.FRAME_HEAD_AT, live.FRAMES_AT, live.FRAME_SLOTS, live.FRAME_SIZE, &fields, 3) { return false }
+    frame.*.number = fields[0]
+    frame.*.start_ns = fields[1]
+    frame.*.cpu_ns = fields[2] & 4294967295
+    frame.*.gpu_ns = fields[2] >> 32
+    return true
+}
+
+pub fn nextSample(reader: *Reader, sample: *Sample) -> bool {
+    var fields: [35]usize = undefined
+    if !take(reader.*.base, &reader.*.sampleAt, live.SAMPLE_HEAD_AT, live.SAMPLES_AT, live.SAMPLE_SLOTS, live.SAMPLE_SIZE, &fields, 35) { return false }
+    sample.*.time_ns = fields[0]
+    sample.*.frame = fields[1]
+    const depth = if fields[2] < live.RETURNS { fields[2] } else { live.RETURNS }
+    sample.*.depth = depth
+    var at: usize = 0
+    while at < depth {
+        sample.*.returns[at] = fields[3 + at]
+        at += 1
+    }
+    return true
+}
+
+pub fn nextAllocation(reader: *Reader, allocation: *Allocation) -> bool {
+    var fields: [4]usize = undefined
+    if !take(reader.*.base, &reader.*.allocationAt, live.ALLOCATION_HEAD_AT, live.ALLOCATIONS_AT, live.ALLOCATION_SLOTS, live.ALLOCATION_SIZE, &fields, 4) { return false }
+    allocation.*.time_ns = fields[0]
+    allocation.*.frame = fields[1]
+    allocation.*.place = fields[2]
+    allocation.*.bytes = fields[3] & (live.FREED - 1)
+    allocation.*.freed = (fields[3] & live.FREED) != 0
+    return true
+}
+
+// The newest complete memory snapshot (std.leaks' text); empty when there
+// is none yet. It stays as it is until the program has written two more
+// (about two seconds).
+pub fn snapshot(reader: *Reader) -> []const u8 {
+    const first = reader.*.base + live.SNAPSHOTS_AT
+    const second = first + live.SNAPSHOT_STRIDE
+    const first_sequence = @atomicLoad(usize, word(first), acquire)
+    const second_sequence = @atomicLoad(usize, word(second), acquire)
+    const newest = if first_sequence >= second_sequence { first } else { second }
+    if first_sequence == 0 && second_sequence == 0 { return bytesAt(first)[0..0] }
+    var length = word(newest + 8).*
+    if length > live.SNAPSHOT_SIZE { length = live.SNAPSHOT_SIZE }
+    return bytesAt(newest + live.SNAPSHOT_TEXT_AT)[0..length]
+}
+
+// The name the program gave a return address (path:line:function); empty
+// when it gave none (yet).
+pub fn nameOf(reader: *Reader, address: usize) -> []const u8 {
+    const base = reader.*.base
+    const text = bytesAt(base + live.NAME_TEXT_AT)
+    if address == 0 { return text[0..0] }
+    const keys = words(base + live.NAMES_AT)
+    const values = words(base + live.NAME_VALUES_AT)
+    var slot = live.nameSlot(address)
+    var probes: usize = 0
+    while probes < live.NAME_SLOTS {
+        const key = @atomicLoad(usize, &keys[slot], acquire)
+        if key == 0 { return text[0..0] }
+        if key == address {
+            const value = @atomicLoad(usize, &values[slot], acquire)
+            const start = value >> 16
+            const length = value & 65535
+            if value == 0 || start + length > live.NAME_TEXT { return text[0..0] }
+            return text[start..start + length]
+        }
+        slot = (slot + 1) & (live.NAME_SLOTS - 1)
+        probes += 1
+    }
+    return text[0..0]
+}
+
+// The watcher's side: what it wants recorded (std.live's FRAMES, PROFILE,
+// MEMORY), and its heartbeat, bumped while it watches (the program stops
+// recording when it has not moved for a while).
+pub fn setWanted(reader: *Reader, bits: u32) -> void {
+    @atomicStore(usize, word(reader.*.base + live.CONTROL_AT), @intCast(usize, bits), release)
+}
+
+pub fn heartbeat(reader: *Reader) -> void {
+    const ignored = @atomicRmw(usize, word(reader.*.base + live.HEARTBEAT_AT), add, 1, release)
+}
+
+// The program's state (std.live's RUNNING, ENDED, CRASHED), its pid and
+// its name.
+pub fn state(reader: *Reader) -> u32 {
+    return @intCast(u32, @atomicLoad(usize, word(reader.*.base + live.STATE_AT), acquire) & 4294967295)
+}
+
+pub fn pid(reader: *Reader) -> u32 {
+    return @intCast(u32, word(reader.*.base + live.PID_AT).* & 4294967295)
+}
+
+pub fn program(reader: *Reader) -> []const u8 {
+    var length = word(reader.*.base + live.PROGRAM_LENGTH_AT).*
+    if length > live.PROGRAM_SIZE { length = live.PROGRAM_SIZE }
+    return bytesAt(reader.*.base + live.PROGRAM_AT)[0..length]
+}
