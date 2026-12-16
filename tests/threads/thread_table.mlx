@@ -35,7 +35,18 @@
 //   is 0 the scheduler looks at no set; and what the scheduler asks of a
 //   set (processors.Mask: how many of the processors that run the
 //   kernel are in it and the lowest, whether two sets meet, the lowest
-//   common processor but one).
+//   common processor but one);
+// - what the passes walk (step 12): the ready queue has a thread exactly
+//   while it is ready and not passed over, in the order the threads
+//   became ready, a thread a processor may not take yet (held, or held
+//   to other processors) keeping its place; the polled waits have the
+//   blocked threads that wait on no word, the restless ones apart; the
+//   deadline heap has the blocked threads with a deadline, the soonest
+//   on top; the counts (marked, running, alone) follow. Each is held
+//   against a model of its own after every step of a long random run of
+//   the table's transitions, with the table's own audit (Threads.check,
+//   which a running kernel answers through system_info), and the audit
+//   is shown to find a table that was broken on purpose.
 // Run by tools/check_brix_passes.sh. Exits 13.
 //
 //   mlx-out/bin/compiler/mlx4 tests/threads/thread_table.mlx -o /tmp/t && /tmp/t; echo $?
@@ -45,6 +56,9 @@ const Threads = thread.Threads
 const Thread = thread.Thread
 const Brief = thread.Brief
 const ThreadState = thread.ThreadState
+const Line = thread.Line
+const Broken = thread.Broken
+const WaitKind = @import("../../projects/brix/kernel/wait.mlx").WaitKind
 const Mask = @import("../../projects/brix/kernel/processors.mlx").Mask
 
 fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
@@ -84,18 +98,27 @@ fn processesFor(processors: usize) -> usize { return 16 + 2 * (processors - 1) }
 // The table's room: the most slots there are (an id's slot field).
 var briefs: [Threads.MOST]Brief = undefined // (per run)
 var records: [Threads.MOST]Thread = undefined // (per run)
+var heap: [Threads.MOST]u32 = undefined // (per run)
 
 // A table for `processors`, zeroed as the kernel's frames are (every slot
-// free, no id given yet).
+// free, on no line, no id given yet).
 fn fresh(table: *Threads, processors: usize) -> void {
     const slots = Threads.slotsFor(processors)
     var k: usize = 0
     while k < slots {
         briefs[k].state = ThreadState.free
+        briefs[k].waiting = WaitKind.none
+        briefs[k].flags = 0
+        briefs[k].line = Line.NONE
+        briefs[k].deadline = 0
         records[k].id = 0
+        records[k].next = 0
+        records[k].prev = 0
+        records[k].heapAt = 0
+        records[k].wordKey = 0
         k += 1
     }
-    table.init(&briefs, &records, slots, processesFor(processors), processors)
+    table.init(&briefs, &records, &heap, slots, processesFor(processors), processors)
 }
 
 // The slots and a process's bound at `processors`.
@@ -230,7 +253,7 @@ fn ending() -> void {
         if slot != Threads.NONE {
             taken += 1
             expect("another thread's brief: not FIRST", @intCast(usize, briefs[@intCast(usize, slot)].flags & Brief.FIRST), 0)
-            briefs[@intCast(usize, slot)].state = ThreadState.ended
+            table.become(@intCast(usize, slot), ThreadState.ended)
             table.release(@intCast(usize, slot))
         }
         n += 1
@@ -268,7 +291,7 @@ fn pinning() -> void {
     table.setPinned(main, false)
     expect("one let free again, twice", table.pinned, 1)
     expect("its brief keeps FIRST", @intCast(usize, briefs[main].flags), @intCast(usize, Brief.FIRST))
-    briefs[other].state = ThreadState.ended
+    table.become(other, ThreadState.ended)
     table.release(other)
     expect("a held thread let go gives its mark back", table.pinned, 0)
     table.release(main)
@@ -304,6 +327,420 @@ fn pinning() -> void {
     expect("the lowest but the asking one", idle.firstIn(&set, 3).1, 70)
 }
 
+// The ready queue's threads from its head, into `into`: how many.
+fn queued(table: *const Threads, into: *[64]usize) -> usize {
+    var count: usize = 0
+    var at = table.*.lines[Line.READY].first
+    while at != 0 && count < 64 {
+        into.*[count] = @intCast(usize, at) - 1
+        count += 1
+        at = records[@intCast(usize, at) - 1].next
+    }
+    return count
+}
+
+// The ready queue is the first `count` of `wanted` (slots, from the
+// head).
+fn queueIs(what: []const u8, table: *const Threads, wanted: [5]usize, count: usize) -> void {
+    var got: [64]usize = undefined
+    const found = queued(table, &got)
+    expect(what, found, count)
+    var k: usize = 0
+    while k < found && k < count {
+        expect(what, got[k], wanted[k])
+        k += 1
+    }
+    expect("the table's audit", table.check(), 0)
+}
+
+// The ready queue, the polled waits, the heap and the counts, step by
+// step.
+fn lines() -> void {
+    var table: Threads = undefined
+    fresh(&table, 4)
+    expect("an empty table's audit", table.check(), 0)
+    // Five threads of one process: ready, in the queue as they came.
+    var k: usize = 0
+    while k < 5 {
+        _ = table.take(0, k == 0, k)
+        k += 1
+    }
+    queueIs("new threads in their order", &table, [5]usize{ 0, 1, 2, 3, 4 }, 5)
+    // A processor takes the head: it runs, and is in no queue; a time
+    // slice's end puts it at the tail.
+    table.become(0, ThreadState.running)
+    expect("one thread runs", table.running, 1)
+    queueIs("the head taken", &table, [5]usize{ 1, 2, 3, 4, 0 }, 4)
+    table.become(0, ThreadState.ready)
+    expect("none runs", table.running, 0)
+    queueIs("a slice's end: at the tail", &table, [5]usize{ 1, 2, 3, 4, 0 }, 5)
+    // A thread held to other processors keeps its place and is counted:
+    // the next behind it is the one to take.
+    table.setPinned(1, true)
+    expect("a queued thread with a mark", table.marked, 1)
+    queueIs("a held thread keeps its place", &table, [5]usize{ 1, 2, 3, 4, 0 }, 5)
+    table.become(2, ThreadState.running)
+    queueIs("the one behind it taken", &table, [5]usize{ 1, 3, 4, 0, 0 }, 4)
+    // A thread suspended leaves the queue (it goes on without another
+    // process: its own resumes it) and joins it at the tail when it is
+    // resumed.
+    table.mark(3, Brief.SUSPENDED)
+    expect("a suspended thread goes on by its process", table.alone, 1)
+    queueIs("a suspended thread is out", &table, [5]usize{ 1, 4, 0, 0, 0 }, 3)
+    table.unmark(3, Brief.SUSPENDED)
+    expect("resumed", table.alone, 0)
+    queueIs("a resumed thread at the tail", &table, [5]usize{ 1, 4, 0, 3, 0 }, 4)
+    // Its process stopped: every thread passed over; going on, they join
+    // again. A thread suspended in a stopped process counts for nothing.
+    table.mark(4, Brief.SUSPENDED)
+    table.mark(1, Brief.PAUSED)
+    table.mark(4, Brief.PAUSED)
+    table.mark(0, Brief.PAUSED)
+    table.mark(3, Brief.PAUSED)
+    expect("a stopped process's suspended thread waits for another", table.alone, 0)
+    expect("no queued thread with a mark", table.marked, 0)
+    queueIs("a stopped process: none queued", &table, [5]usize{ 0, 0, 0, 0, 0 }, 0)
+    table.unmark(1, Brief.PAUSED)
+    table.unmark(4, Brief.PAUSED)
+    table.unmark(0, Brief.PAUSED)
+    table.unmark(3, Brief.PAUSED)
+    expect("the held one counted again", table.marked, 1)
+    expect("the suspended one goes on by its process again", table.alone, 1)
+    queueIs("going on: in the order they were let go", &table, [5]usize{ 1, 0, 3, 0, 0 }, 3)
+    table.unmark(4, Brief.SUSPENDED)
+    table.setPinned(1, false)
+    expect("no mark left", table.marked, 0)
+    queueIs("all but the running one", &table, [5]usize{ 1, 0, 3, 4, 0 }, 4)
+    // Waits: on handles (polled), on a timer's handle (restless), on a
+    // word (on no line) with a deadline, a sleep; the soonest deadline
+    // on the heap's top.
+    table.become(1, ThreadState.running)
+    table.block(1, WaitKind.handles, 0, false)
+    table.become(0, ThreadState.running)
+    table.block(0, WaitKind.handles, 900, true)
+    table.become(3, ThreadState.running)
+    table.enqueue(3, 0x5000, 0x1000)
+    table.block(3, WaitKind.memory, 700, false)
+    table.become(4, ThreadState.running)
+    table.block(4, WaitKind.child, 0, false)
+    expect("the polled waits", table.lines[Line.POLLED].count, 2)
+    expect("the restless waits", table.lines[Line.RESTLESS].count, 1)
+    expect("the waits with a deadline", table.timed, 2)
+    expect("the soonest deadline", @intCast(usize, table.soonest()), 700)
+    expect("none due before it", @intCast(usize, table.due(699)), 0)
+    expect("the word's wait due at its time", @intCast(usize, table.due(700)), 4)
+    // (Handles, a word: they end by themselves; a wait for a child does
+    // not.)
+    expect("the waits that end without another process", table.alone, 3)
+    queueIs("every other thread waits", &table, [5]usize{ 0, 0, 0, 0, 0 }, 0)
+    // The deadline's thread ready: out of the heap, the next on top.
+    table.dequeue(3)
+    table.become(3, ThreadState.ready)
+    expect("the next deadline", @intCast(usize, table.soonest()), 900)
+    expect("one wait with a deadline left", table.timed, 1)
+    queueIs("the wait that ended", &table, [5]usize{ 3, 0, 0, 0, 0 }, 1)
+    // A thread that waits is ended with its process: off every line.
+    table.become(0, ThreadState.ended)
+    table.become(4, ThreadState.ended)
+    expect("no deadline left", @intCast(usize, table.soonest()), 0)
+    expect("the restless waits after an end", table.lines[Line.RESTLESS].count, 0)
+    expect("the polled waits after an end", table.lines[Line.POLLED].count, 1)
+    expect("the audit after the ends", table.check(), 0)
+    // A ready thread let go (a process that never ran): out of the queue.
+    table.release(3)
+    queueIs("a ready thread let go", &table, [5]usize{ 0, 0, 0, 0, 0 }, 0)
+    table.release(0)
+    table.release(4)
+    table.release(1)
+    table.become(2, ThreadState.ended)
+    table.release(2)
+    expect("nothing left: top", table.top, 0)
+    expect("nothing left: running", table.running, 0)
+    expect("nothing left: alone", table.alone, 0)
+    expect("nothing left: the audit", table.check(), 0)
+
+    // The audit finds a table that is not as its rules say: a ready
+    // thread that is in no queue, a count that is off, a heap out of
+    // order.
+    _ = table.take(0, true, 0)
+    _ = table.take(0, false, 1)
+    briefs[1].line = Line.NONE
+    expect("a ready thread off the queue is found", table.check() >> 16, Broken.LINE)
+    briefs[1].line = Line.READY
+    table.running += 1
+    expect("a wrong count is found", table.check() >> 16, Broken.RUNNING)
+    table.running -= 1
+    table.lines[Line.READY].last = 1
+    expect("a queue's wrong end is found", table.check() >> 16, Broken.LINKS)
+    table.lines[Line.READY].last = 2
+    table.become(0, ThreadState.running)
+    table.block(0, WaitKind.sleep, 500, false)
+    table.become(1, ThreadState.running)
+    table.block(1, WaitKind.sleep, 600, false)
+    briefs[0].deadline = 800
+    expect("a heap out of order is found", table.check() >> 16, Broken.ORDER)
+    briefs[0].deadline = 500
+    expect("the table whole again", table.check(), 0)
+}
+
+// A random number below `bound` (a linear congruential generator: the
+// same run every time).
+var seed: u64 = 0x2545F4914F6CDD1D // (per run)
+
+fn random(bound: usize) -> usize {
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    return @intCast(usize, (seed >> 33) % @intCast(u64, bound))
+}
+
+// The model the random run holds the table against: each slot's state,
+// marks, wait and deadline, and the ready queue's order.
+const SLOTS: usize = 48
+var modelState: [SLOTS]ThreadState = undefined // (per run)
+var modelFlags: [SLOTS]u8 = undefined // (per run)
+var modelKind: [SLOTS]WaitKind = undefined // (per run)
+var modelDeadline: [SLOTS]usize = undefined // (per run)
+var modelRestless: [SLOTS]bool = undefined // (per run)
+var modelQueue: [SLOTS]usize = undefined // (per run)
+var modelQueued: usize = 0 // (per run)
+
+fn modelIn(slot: usize) -> bool {
+    var k: usize = 0
+    while k < modelQueued {
+        if modelQueue[k] == slot { return true }
+        k += 1
+    }
+    return false
+}
+
+fn modelLeave(slot: usize) -> void {
+    var k: usize = 0
+    while k < modelQueued {
+        if modelQueue[k] == slot {
+            while k + 1 < modelQueued {
+                modelQueue[k] = modelQueue[k + 1]
+                k += 1
+            }
+            modelQueued -= 1
+            return
+        }
+        k += 1
+    }
+}
+
+// The model's queue after a change of `slot`: it is in it exactly when
+// it is ready and not passed over, a thread that joins at the tail, one
+// that stays where it was.
+fn modelSettle(slot: usize) -> void {
+    const belongs = modelState[slot] == ThreadState.ready && modelFlags[slot] & Brief.OUT == 0
+    if belongs && !modelIn(slot) {
+        modelQueue[modelQueued] = slot
+        modelQueued += 1
+    }
+    if !belongs { modelLeave(slot) }
+}
+
+// The model's state for `slot` (never ready to ready: a thread that is
+// made ready again goes to the tail).
+fn modelBecome(slot: usize, state: ThreadState) -> void {
+    modelLeave(slot)
+    modelState[slot] = state
+    modelKind[slot] = WaitKind.none
+    modelDeadline[slot] = 0
+    modelSettle(slot)
+}
+
+// The table against the model: the queue's order, the lines' counts,
+// the heap's top, the counts, the audit.
+fn agree(step: usize) -> void {
+    var got: [64]usize = undefined
+    const count = queued(&tableUnderTest, &got)
+    var wrong = count != modelQueued
+    var k: usize = 0
+    while k < count && !wrong {
+        if got[k] != modelQueue[k] { wrong = true }
+        k += 1
+    }
+    var polled: usize = 0
+    var restless: usize = 0
+    var running: usize = 0
+    var marked: usize = 0
+    var alone: usize = 0
+    var timed: usize = 0
+    var soonest: usize = 0
+    k = 0
+    while k < SLOTS {
+        const state = modelState[k]
+        if state == ThreadState.running { running += 1 }
+        if state == ThreadState.ready && modelFlags[k] & Brief.OUT == 0 && modelFlags[k] & Brief.HOLDS != 0 { marked += 1 }
+        if state == ThreadState.ready && modelFlags[k] & Brief.OUT == Brief.SUSPENDED { alone += 1 }
+        if state == ThreadState.blocked {
+            if modelKind[k] != WaitKind.memory {
+                if modelRestless[k] { restless += 1 } else { polled += 1 }
+            }
+            if modelDeadline[k] != 0 {
+                timed += 1
+                if soonest == 0 || modelDeadline[k] < soonest { soonest = modelDeadline[k] }
+            }
+            if modelDeadline[k] != 0 || modelKind[k] == WaitKind.handles || modelKind[k] == WaitKind.memory || modelKind[k] == WaitKind.pause { alone += 1 }
+        }
+        k += 1
+    }
+    const audit = tableUnderTest.check()
+    if wrong || audit != 0 || polled != tableUnderTest.lines[Line.POLLED].count || restless != tableUnderTest.lines[Line.RESTLESS].count || running != tableUnderTest.running || marked != tableUnderTest.marked || alone != tableUnderTest.alone || timed != tableUnderTest.timed || soonest != @intCast(usize, tableUnderTest.soonest()) {
+        if failures < 5 {
+            say("FAIL the table against its model at step ")
+            number(step)
+            say(": audit ")
+            number(audit)
+            say(", queue ")
+            number(count)
+            say(" (model ")
+            number(modelQueued)
+            say("), polled ")
+            number(tableUnderTest.lines[Line.POLLED].count)
+            say(" (")
+            number(polled)
+            say("), alone ")
+            number(tableUnderTest.alone)
+            say(" (")
+            number(alone)
+            say("), marked ")
+            number(tableUnderTest.marked)
+            say(" (")
+            number(marked)
+            say("), soonest ")
+            number(@intCast(usize, tableUnderTest.soonest()))
+            say(" (")
+            number(soonest)
+            say(")\n")
+        }
+        failures += 1
+    }
+}
+
+var tableUnderTest: Threads = undefined // (per run)
+
+// A long random run of everything the scheduler does to a thread: taken,
+// run, a slice's end, a wait of each kind with and without a deadline, a
+// wait's end, the marks set and taken away in every state, ended, let go.
+// After every step the table is as the model says and its audit finds
+// nothing. (`lasting`: the waits are long and seldom ended, so that the
+// heap is deep and threads leave it from its middle, by a wake or an
+// end, as often as from its top.)
+fn randomRun(steps: usize, lasting: bool) -> void {
+    const table = &tableUnderTest
+    fresh(table, 4)
+    var k: usize = 0
+    while k < SLOTS {
+        modelState[k] = ThreadState.free
+        modelFlags[k] = 0
+        modelKind[k] = WaitKind.none
+        modelDeadline[k] = 0
+        modelRestless[k] = false
+        k += 1
+    }
+    modelQueued = 0
+    var now: usize = 1000
+    var step: usize = 0
+    while step < steps {
+        const slot = random(SLOTS)
+        const what = random(16)
+        const state = modelState[slot]
+        now += random(4)
+        if state == ThreadState.free {
+            // A first thread takes its process's slot: the model's slot
+            // is the table's.
+            if what < 6 && table.take(slot, true, 0) == @intCast(u32, slot) {
+                modelFlags[slot] = 0
+                modelBecome(slot, ThreadState.ready)
+            } else if briefs[slot].state != ThreadState.free {
+                // (Taken elsewhere: cannot be, the slot was free.)
+                failures += 1
+            }
+        } else if what == 0 {
+            // (Its end: off every line, out of its word's bucket; let go
+            // at once or at a later step.)
+            table.dequeue(slot)
+            table.become(slot, ThreadState.ended)
+            modelBecome(slot, ThreadState.ended)
+        } else if what == 1 && (state == ThreadState.ended || state == ThreadState.ready) {
+            table.dequeue(slot)
+            table.release(slot)
+            modelLeave(slot)
+            modelState[slot] = ThreadState.free
+            modelFlags[slot] = 0
+        } else if what == 2 || what == 3 {
+            const mark = if random(4) == 0 { Brief.HELD } else if random(3) == 0 { Brief.PINNED } else if random(2) == 0 { Brief.PAUSED } else { Brief.SUSPENDED }
+            if what == 2 {
+                table.mark(slot, mark)
+                modelFlags[slot] |= mark
+            } else {
+                table.unmark(slot, mark)
+                modelFlags[slot] &= ~mark
+            }
+            if state != ThreadState.free { modelSettle(slot) }
+        } else if state == ThreadState.ready && what < 9 {
+            // (Taken by a processor: only one the queue has, as scan
+            // takes it.)
+            if modelFlags[slot] & Brief.OUT == 0 {
+                table.become(slot, ThreadState.running)
+                modelBecome(slot, ThreadState.running)
+            }
+        } else if state == ThreadState.running && what < 8 {
+            table.become(slot, ThreadState.ready)
+            modelBecome(slot, ThreadState.ready)
+        } else if state == ThreadState.running && what < 10 {
+            table.become(slot, ThreadState.stopped)
+            modelBecome(slot, ThreadState.stopped)
+        } else if state == ThreadState.running {
+            const kinds = [_]WaitKind{ WaitKind.handles, WaitKind.memory, WaitKind.child, WaitKind.sleep, WaitKind.pause, WaitKind.pipe_read }
+            const kind = kinds[random(6)]
+            const deadline = if lasting && random(8) != 0 { now + 1 + random(100000) } else if kind == WaitKind.sleep || random(3) == 0 { now + 1 + random(500) } else { 0 }
+            const restless = kind == WaitKind.handles && random(3) == 0
+            if kind == WaitKind.memory { table.enqueue(slot, 0x7000 + 0x1000 * random(3), 0x1000 + 4 * random(40)) }
+            table.block(slot, kind, deadline, restless)
+            modelLeave(slot)
+            modelState[slot] = ThreadState.blocked
+            modelKind[slot] = kind
+            modelDeadline[slot] = deadline
+            modelRestless[slot] = restless
+        } else if (state == ThreadState.blocked || state == ThreadState.stopped) && (!lasting || what >= 14) {
+            // (A wait's end, a wake, a deadline; a stopped one going on.)
+            table.dequeue(slot)
+            table.become(slot, ThreadState.ready)
+            modelBecome(slot, ThreadState.ready)
+        }
+        // The deadlines that have come, as a pass ends them: the heap's
+        // top again and again, each the soonest the model has.
+        if random(8) == 0 {
+            while true {
+                const due = table.due(now)
+                if due == 0 { break }
+                const d = @intCast(usize, due) - 1
+                var sooner = false
+                var j: usize = 0
+                while j < SLOTS {
+                    if modelState[j] == ThreadState.blocked && modelDeadline[j] != 0 && modelDeadline[j] < modelDeadline[d] { sooner = true }
+                    j += 1
+                }
+                if sooner || modelState[d] != ThreadState.blocked || modelDeadline[d] == 0 || modelDeadline[d] > now { failures += 1 }
+                table.dequeue(d)
+                table.become(d, ThreadState.ready)
+                modelBecome(d, ThreadState.ready)
+            }
+            var late = false
+            var j: usize = 0
+            while j < SLOTS {
+                if modelState[j] == ThreadState.blocked && modelDeadline[j] != 0 && modelDeadline[j] <= now { late = true }
+                j += 1
+            }
+            if late { failures += 1 }
+        }
+        agree(step)
+        step += 1
+    }
+}
+
 pub fn main() -> u8 {
     if comptime @sizeOf(Brief) != 16 { @compileError("thread.Brief is 16 bytes") }
     sizes(1, 256, 128)
@@ -324,7 +761,10 @@ pub fn main() -> u8 {
     order()
     ending()
     pinning()
+    lines()
+    randomRun(120000, false)
+    randomRun(120000, true)
     if failures != 0 { return 1 }
-    say("ok   the thread table's bounds and ids\n")
+    say("ok   the thread table's bounds and ids, its ready queue, polled waits and deadline heap\n")
     return 13
 }
