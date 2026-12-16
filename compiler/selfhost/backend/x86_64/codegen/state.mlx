@@ -17,6 +17,15 @@ const LAZY_PENDING: usize = 32
 // instead of their frame slots (State.cacheResult): no emitter but a
 // call's, a memory copy's or an external instruction's writes them.
 const CACHE_COUNT: usize = 5
+// After them in the cache, the float registers a block's float values are
+// kept in the same way (xmm2..xmm7: xmm0 and xmm1 are the emitters'
+// scratch, xmm8..xmm15 the encoder's copies of slots, encoder.heldXmm).
+// Nothing but a call writes them, and a float value read by a call is not
+// kept in one (floatCacheable).
+const FLOAT_CACHE_COUNT: usize = 6
+const ALL_CACHE_COUNT: usize = CACHE_COUNT + FLOAT_CACHE_COUNT
+
+pub fn cacheXmm(at: usize) -> usize { return at - CACHE_COUNT + 2 }
 
 pub fn cacheRegister(at: usize) -> target.Register {
     if at == 0 { return target.Register.rsi }
@@ -249,7 +258,7 @@ pub const State = struct {
             state.*.deathNext = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.cacheEpochs = @ptrCast([*]usize, alloc.alloc(state.*.slotCapacity * @sizeOf(usize), @alignOf(usize)).?)
             state.*.cacheAt = alloc.alloc(state.*.slotCapacity, 1).?
-            state.*.cacheOwners = @ptrCast([*]usize, alloc.alloc(CACHE_COUNT * @sizeOf(usize), @alignOf(usize)).?)
+            state.*.cacheOwners = @ptrCast([*]usize, alloc.alloc(ALL_CACHE_COUNT * @sizeOf(usize), @alignOf(usize)).?)
             state.*.blockEnds = @ptrCast([*]usize, alloc.alloc((state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize)).?)
             state.*.nextClobber = @ptrCast([*]usize, alloc.alloc((state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize)).?)
             state.*.cachedValueCount = 0
@@ -396,7 +405,7 @@ pub const State = struct {
     fn initializeBlocks(state: *Self) -> void {
         const count = lir_module.instCount(state.*.lir)
         var at: usize = 0
-        while at < CACHE_COUNT {
+        while at < ALL_CACHE_COUNT {
             state.*.cacheOwners[at] = lir_module.NONE
             at += 1
         }
@@ -406,9 +415,47 @@ pub const State = struct {
         while index > 0 {
             index -= 1
             const opcode = lir_module.getInst(state.*.lir, index).opcode
-            state.*.blockEnds[index] = if Self.isBlockEnd(opcode) { index } else { state.*.blockEnds[index + 1] }
+            state.*.blockEnds[index] = if Self.isBlockEnd(opcode) && !Self.continuesBlock(state, index) { index } else { state.*.blockEnds[index + 1] }
             state.*.nextClobber[index] = if Self.clobbersCache(opcode) { index } else { state.*.nextClobber[index + 1] }
         }
+    }
+
+    // Whether the block end at `index` lets the cache through: a block
+    // label reached only from the code right before it (falling through,
+    // or the branch just before it, which then goes nowhere else on that
+    // path), or such a branch. The registers hold on that path what they
+    // held before, so blockEnds runs on to the block after it: its values
+    // stay in their registers (findBranchTargets counts the branches to
+    // each label).
+    fn continuesBlock(state: *Self, index: usize) -> bool {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if instruction.opcode == lir_module.Opcode.label { return Self.joinsPrevious(state, index) }
+        if instruction.opcode != lir_module.Opcode.br && instruction.opcode != lir_module.Opcode.condbr && instruction.opcode != lir_module.Opcode.icmp_br { return false }
+        var next = index + 1
+        const count = lir_module.instCount(state.*.lir)
+        while next < count && lir_module.getInst(state.*.lir, next).opcode == lir_module.Opcode.dead { next += 1 }
+        return next < count && lir_module.getInst(state.*.lir, next).opcode == lir_module.Opcode.label && Self.joinsPrevious(state, next)
+    }
+
+    fn joinsPrevious(state: *Self, index: usize) -> bool {
+        const label = lir_module.getInst(state.*.lir, index)
+        if label.arg0 != lir_module.NONE || label.arg1 == lir_module.NONE || label.arg1 >= state.*.blockLabelCapacity { return false }
+        var previous = index
+        while previous > 0 && lir_module.getInst(state.*.lir, previous - 1).opcode == lir_module.Opcode.dead { previous -= 1 }
+        if previous == 0 { return false }
+        const before = lir_module.getInst(state.*.lir, previous - 1)
+        const references = state.*.branchedTo[label.arg1]
+        if before.opcode == lir_module.Opcode.br { return references == 1 && before.arg0 == label.arg1 }
+        if before.opcode == lir_module.Opcode.condbr || before.opcode == lir_module.Opcode.icmp_br {
+            return references == 1 && (before.arg1 == label.arg1 || before.arg2 == label.arg1)
+        }
+        // Fallen into from an instruction that is no block end.
+        return references == 0 && !Self.isBlockEnd(before.opcode)
+    }
+
+    // A block end the cache stops at (continuesBlock).
+    fn endsBlock(state: *Self, index: usize) -> bool {
+        return state.*.blockEnds[index] == index
     }
 
     fn isBlockEnd(opcode: lir_module.Opcode) -> bool {
@@ -448,8 +495,10 @@ pub const State = struct {
         }
     }
 
+    // (Counted, up to 255: continuesBlock asks for the labels branched to
+    // once.)
     fn markBranchTarget(state: *Self, block: usize) -> void {
-        if block < state.*.blockLabelCapacity { state.*.branchedTo[block] = 1 }
+        if block < state.*.blockLabelCapacity && state.*.branchedTo[block] < 255 { state.*.branchedTo[block] += 1 }
     }
 
     pub fn isBranchedTo(state: *Self, block: usize) -> bool {
@@ -514,7 +563,7 @@ pub const State = struct {
             state.*.allocator.free(@ptrCast([*]u8, state.*.deathNext), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.cacheEpochs), state.*.slotCapacity * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(state.*.cacheAt, state.*.slotCapacity, 1)
-            state.*.allocator.free(@ptrCast([*]u8, state.*.cacheOwners), CACHE_COUNT * @sizeOf(usize), @alignOf(usize))
+            state.*.allocator.free(@ptrCast([*]u8, state.*.cacheOwners), ALL_CACHE_COUNT * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.blockEnds), (state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.nextClobber), (state.*.slotCapacity + 1) * @sizeOf(usize), @alignOf(usize))
             state.*.allocator.free(@ptrCast([*]u8, state.*.blockLabelLengths), state.*.blockLabelCapacity * @sizeOf(usize), @alignOf(usize))
@@ -551,7 +600,7 @@ pub const State = struct {
     // through it is put there first.
     pub fn allocateOp(state: *Self, vreg: usize) -> i32 {
         if Self.isLazy(state, vreg) { return Self.materialize(state, vreg) }
-        if Self.isCached(state, vreg) { return Self.materializeCached(state, vreg) }
+        if Self.inCache(state, vreg) { return Self.materializeCached(state, vreg) }
         if Self.isHomedParameter(state, vreg) { return Self.materializeHomedParameter(state, vreg) }
         return Self.allocateSlot(state, vreg)
     }
@@ -578,7 +627,21 @@ pub const State = struct {
 
     // The register cache (cacheRegister).
     pub fn isCached(state: *Self, vreg: usize) -> bool {
+        return Self.inCache(state, vreg) && @intCast(usize, state.*.cacheAt[vreg]) < CACHE_COUNT
+    }
+
+    // In a register of the cache, general or float.
+    fn inCache(state: *Self, vreg: usize) -> bool {
         return vreg < state.*.slotCapacity && state.*.cacheEpochs[vreg] == state.*.slotEpoch && state.*.cacheOwners[@intCast(usize, state.*.cacheAt[vreg])] == vreg
+    }
+
+    // A float value kept in one of xmm2..xmm7 (FLOAT_CACHE_COUNT).
+    pub fn isFloatCached(state: *Self, vreg: usize) -> bool {
+        return Self.inCache(state, vreg) && @intCast(usize, state.*.cacheAt[vreg]) >= CACHE_COUNT
+    }
+
+    pub fn cachedXmm(state: *Self, vreg: usize) -> usize {
+        return cacheXmm(@intCast(usize, state.*.cacheAt[vreg]))
     }
 
     pub fn cachedRegister(state: *Self, vreg: usize) -> target.Register {
@@ -604,13 +667,99 @@ pub const State = struct {
     // A free cache register (one whose value was read last before the
     // instruction at `index`), or CACHE_COUNT.
     fn freeCacheRegister(state: *Self, index: usize) -> usize {
-        var at: usize = 0
-        while at < CACHE_COUNT {
+        return Self.freeRegisterIn(state, index, 0, CACHE_COUNT)
+    }
+
+    // The same among the registers first..end of the cache (end: none).
+    fn freeRegisterIn(state: *Self, index: usize, first: usize, end: usize) -> usize {
+        var at: usize = first
+        while at < end {
             const owner = state.*.cacheOwners[at]
             if owner == lir_module.NONE || state.*.lastUse[owner] < index { return at }
             at += 1
         }
-        return CACHE_COUNT
+        return end
+    }
+
+    // Whether the float value of the instruction at `index` can live in a
+    // float register of the cache: read, read last in its block, and
+    // before the next instruction that writes the registers (a call reads
+    // its float arguments from xmm0..xmm7 as it loads them, so not by one).
+    fn floatCacheable(state: *Self, index: usize) -> bool {
+        if index >= state.*.slotCapacity { return false }
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if !Self.isFloatValue(state, instruction) || Self.typeWordCount(state, instruction.typeId) != 1 { return false }
+        if state.*.slotEpochs[index] == state.*.slotEpoch { return false }
+        const last = state.*.lastUse[index]
+        if last == lir_module.NONE || last > state.*.blockEnds[index] { return false }
+        return state.*.nextClobber[index + 1] > last
+    }
+
+    fn takeFloatCacheRegister(state: *Self, index: usize) -> usize {
+        if !Self.floatCacheable(state, index) { return ALL_CACHE_COUNT }
+        const at = Self.freeRegisterIn(state, index, CACHE_COUNT, ALL_CACHE_COUNT)
+        if at == ALL_CACHE_COUNT { return ALL_CACHE_COUNT }
+        Self.ownCacheRegister(state, index, at)
+        return at
+    }
+
+    fn ownCacheRegister(state: *Self, index: usize, at: usize) -> void {
+        const previous = state.*.cacheOwners[at]
+        if previous != lir_module.NONE { state.*.cacheEpochs[previous] = lir_module.NONE }
+        state.*.cacheOwners[at] = index
+        state.*.cacheEpochs[index] = state.*.slotEpoch
+        state.*.cacheAt[index] = @intCast(u8, at)
+        state.*.cachedValueCount += 1
+    }
+
+    // The float register the instruction at `index` computes its float
+    // result in: a free one of the cache when the result can live there,
+    // else xmm0 (stored to the slot by storeFloatResult).
+    pub fn floatResultRegister(state: *Self, index: usize) -> usize {
+        const at = Self.takeFloatCacheRegister(state, index)
+        if at == ALL_CACHE_COUNT { return 0 }
+        return cacheXmm(at)
+    }
+
+    // The float operand's register when the instruction at `index` reads
+    // it last and its result can take it over (the operation done in
+    // place); 16 otherwise.
+    pub fn takeFloatOperand(state: *Self, index: usize, operand: usize) -> usize {
+        if !Self.isFloatCached(state, operand) || state.*.lastUse[operand] != index { return 16 }
+        if !Self.floatCacheable(state, index) { return 16 }
+        const at = @intCast(usize, state.*.cacheAt[operand])
+        state.*.cacheEpochs[operand] = lir_module.NONE
+        Self.ownCacheRegister(state, index, at)
+        return cacheXmm(at)
+    }
+
+    // After the result is in `xmm`: to its slot unless it is in the
+    // register of the cache taken for it.
+    pub fn storeFloatResult(state: *Self, index: usize, xmm: usize, bits: usize) -> void {
+        if Self.isFloatCached(state, index) && Self.cachedXmm(state, index) == xmm { return }
+        encoder.emitMovMemXmm(state.*.enc, Self.allocateOp(state, index), xmm, bits)
+    }
+
+    // The float register holding operand `vreg` of `bits`: its register of
+    // the cache, a copy of its slot (encoder.heldXmm), else `scratch`
+    // loaded with it.
+    pub fn floatOperand(state: *Self, vreg: usize, scratch: usize, bits: usize) -> usize {
+        if Self.isFloatCached(state, vreg) { return Self.cachedXmm(state, vreg) }
+        const slot = Self.allocateOp(state, vreg)
+        const held = encoder.heldXmm(state.*.enc, slot, bits)
+        if held < 16 { return held }
+        encoder.emitMovXmmMem(state.*.enc, scratch, slot, bits)
+        return scratch
+    }
+
+    // Operand `vreg` into float register `xmm`.
+    pub fn loadFloat(state: *Self, xmm: usize, vreg: usize, bits: usize) -> void {
+        if Self.isFloatCached(state, vreg) {
+            const held = Self.cachedXmm(state, vreg)
+            if held != xmm { encoder.emitMovXmmXmm(state.*.enc, xmm, held) }
+            return
+        }
+        encoder.emitMovXmmMem(state.*.enc, xmm, Self.allocateOp(state, vreg), bits)
     }
 
     // The value of the instruction at `index` is in rax: true when it was
@@ -640,6 +789,11 @@ pub const State = struct {
     fn materializeCached(state: *Self, vreg: usize) -> i32 {
         if state.*.slotEpochs[vreg] == state.*.slotEpoch { return state.*.vregSlots[vreg] }
         const slot = Self.allocateSlot(state, vreg)
+        const at = @intCast(usize, state.*.cacheAt[vreg])
+        if at >= CACHE_COUNT {
+            encoder.emitMovMemXmm(state.*.enc, slot, cacheXmm(at), Self.floatBits(state, lir_module.getInst(state.*.lir, vreg).typeId))
+            return slot
+        }
         encoder.emitMovMemReg(state.*.enc, slot, Self.cachedRegister(state, vreg))
         return slot
     }
@@ -684,7 +838,7 @@ pub const State = struct {
     // `drop` none stays cached.
     fn spillCache(state: *Self, index: usize, including: bool, drop: bool) -> void {
         var at: usize = 0
-        while at < CACHE_COUNT {
+        while at < ALL_CACHE_COUNT {
             const owner = state.*.cacheOwners[at]
             if owner != lir_module.NONE {
                 const last = state.*.lastUse[owner]
@@ -891,12 +1045,15 @@ pub const State = struct {
     fn settleCache(state: *Self, index: usize, instruction: lir_module.Inst) -> void {
         const opcode = instruction.opcode
         if opcode == lir_module.Opcode.label {
-            Self.spillCache(state, index, false, true)
+            if Self.endsBlock(state, index) { Self.spillCache(state, index, false, true) }
             return
         }
-        if index > 0 && Self.isBlockEnd(lir_module.getInst(state.*.lir, index - 1).opcode) { Self.spillCache(state, index, false, true) }
+        if index > 0 && Self.endsBlock(state, index - 1) { Self.spillCache(state, index, false, true) }
         if Self.isBlockEnd(opcode) {
-            Self.spillCache(state, index, false, false)
+            // (A branch the cache goes on past: what it holds is read
+            // before the block it continues in ends, never on the other
+            // path.)
+            if Self.endsBlock(state, index) { Self.spillCache(state, index, false, false) }
         } else if opcode == lir_module.Opcode.call || opcode == lir_module.Opcode.direct_call {
             // The arguments are read from their registers (Calls.loadRegisterArguments,
             // a parallel move); the cache is dropped once the call is made
@@ -996,6 +1153,10 @@ pub const State = struct {
     pub fn loadOp(state: *Self, destination: target.Register, vreg: usize) -> void {
         if Self.isCached(state, vreg) {
             encoder.emitMovRegReg(state.*.enc, destination, Self.cachedRegister(state, vreg))
+            return
+        }
+        if Self.isFloatCached(state, vreg) {
+            encoder.emitMovGpXmm(state.*.enc, destination, Self.cachedXmm(state, vreg), 64)
             return
         }
         if Self.isHomedParameter(state, vreg) {

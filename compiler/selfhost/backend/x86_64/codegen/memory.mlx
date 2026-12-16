@@ -64,6 +64,21 @@ pub const Memory = struct {
 
     fn emitConstant(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         const value = @bitCast(i64, @intCast(u64, instruction.arg0))
+        if state_module.State.isFloatValue(state, instruction) {
+            // A float kept in a register of the cache: xorps for 0, else
+            // its bits through rax.
+            const xmm = state_module.State.floatResultRegister(state, index)
+            if xmm != 0 {
+                const bits = state_module.State.floatBits(state, instruction.typeId)
+                if value == 0 {
+                    encoder.emitZeroXmm(state.*.enc, xmm)
+                } else {
+                    encoder.emitMovRegImm64(state.*.enc, target.Register.rax, value)
+                    encoder.emitMovXmmGp(state.*.enc, xmm, target.Register.rax, bits)
+                }
+                return
+            }
+        }
         if state_module.State.deferConstant(state, index, value) { return }
         state_module.State.storeImmediateResult(state, index, value)
     }
@@ -423,6 +438,14 @@ pub const Memory = struct {
         return lir_module.getInst(state.*.lir, state.*.fusedGep).arg2
     }
 
+    // The float register a store of `width` bytes writes its value from:
+    // the value's register of the cache (State.isFloatCached), else 16.
+    fn floatStoreRegister(state: *state_module.State, value: usize, width: usize) -> usize {
+        if !state_module.State.isFloatCached(state, value) { return 16 }
+        if width != 0 && state_module.State.floatBits(state, lir_module.getInst(state.*.lir, value).typeId) != width * 8 { return 16 }
+        return state_module.State.cachedXmm(state, value)
+    }
+
     fn emitStore(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         if state.*.storeDone == index { return }
         if instruction.arg0 == state.*.fusedGep && instruction.arg0 != lir_module.NONE {
@@ -440,6 +463,19 @@ pub const Memory = struct {
                 scaled = registers.1
             } else if !place.0 {
                 base = Self.fusedBase(state, target.Register.rcx)
+            }
+            const float_source = Self.floatStoreRegister(state, instruction.arg1, width)
+            if float_source != 16 {
+                const bits = width * 8
+                if state.*.fusedScaled {
+                    encoder.emitXmmStoreIndexed(state.*.enc, base, scaled, Self.fusedScale(state), float_source, bits)
+                } else if place.0 {
+                    encoder.emitXmmStoreDisplaced(state.*.enc, target.Register.rbp, place.1, float_source, bits)
+                } else {
+                    encoder.emitXmmStoreDisplaced(state.*.enc, base, state.*.fusedOffset, float_source, bits)
+                }
+                state.*.fusedGep = lir_module.NONE
+                return
             }
             var source = target.Register.rax
             var stores_immediate = false
@@ -490,6 +526,11 @@ pub const Memory = struct {
             // Into a word slot of the frame: mov [rbp + slot], rax.
             state_module.State.dropPending(state, instruction.arg0)
             const width = if instruction.arg2 == lir_module.NONE { 8 } else { instruction.arg2 }
+            const float_source = Self.floatStoreRegister(state, instruction.arg1, if width == 8 { 0 } else { width })
+            if float_source != 16 && (width == 8 || width == 4) {
+                encoder.emitMovMemXmm(state.*.enc, frame.1, float_source, state_module.State.floatBits(state, lir_module.getInst(state.*.lir, instruction.arg1).typeId))
+                return
+            }
             if width == 8 {
                 const held = state_module.State.lazyRegister(state, instruction.arg1)
                 if held.0 {
@@ -527,6 +568,11 @@ pub const Memory = struct {
         var pointer = target.Register.rcx
         const pointerHeld = state_module.State.lazyRegister(state, instruction.arg0)
         if pointerHeld.0 { pointer = pointerHeld.1 } else { state_module.State.loadOp(state, target.Register.rcx, instruction.arg0) }
+        const float_source = Self.floatStoreRegister(state, instruction.arg1, width)
+        if float_source != 16 {
+            encoder.emitXmmStorePointer(state.*.enc, pointer, float_source, width * 8)
+            return
+        }
         const held = state_module.State.lazyRegister(state, instruction.arg1)
         if held.0 {
             encoder.emitStorePointer(state.*.enc, pointer, held.1, width)
@@ -542,11 +588,29 @@ pub const Memory = struct {
     }
 
     // Into the result's register (State.resultRegister).
+    // The float register of the cache a load of `width` bytes makes its
+    // float value in (State.floatResultRegister), else 0: loaded as an
+    // integer word.
+    fn floatLoadRegister(state: *state_module.State, index: usize, width: usize) -> usize {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if !state_module.State.isFloatValue(state, instruction) { return 0 }
+        // (A word of the frame or a register holds a float of either width
+        // in its low bytes: width 0.)
+        if width != 0 && state_module.State.floatBits(state, instruction.typeId) != width * 8 { return 0 }
+        return state_module.State.floatResultRegister(state, index)
+    }
+
     fn emitLoad(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         if instruction.arg0 == state.*.fusedGep && instruction.arg0 != lir_module.NONE {
             const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
             if state.*.fusedScaled {
                 const registers = Self.fusedScaledRegisters(state, target.Register.rax, target.Register.rcx)
+                const xmm = Self.floatLoadRegister(state, index, width)
+                if xmm != 0 {
+                    encoder.emitXmmLoadIndexed(state.*.enc, xmm, registers.0, registers.1, Self.fusedScale(state), width * 8)
+                    state.*.fusedGep = lir_module.NONE
+                    return
+                }
                 const destination = state_module.State.resultRegister(state, index)
                 encoder.emitLoadIndexed(state.*.enc, destination, registers.0, registers.1, Self.fusedScale(state), width, instruction.arg2 == 1)
                 state.*.fusedGep = lir_module.NONE
@@ -562,6 +626,12 @@ pub const Memory = struct {
                 base = Self.fusedBase(state, target.Register.rax)
                 offset = state.*.fusedOffset
             }
+            const xmm = Self.floatLoadRegister(state, index, width)
+            if xmm != 0 {
+                encoder.emitXmmLoadDisplaced(state.*.enc, xmm, base, offset, width * 8)
+                state.*.fusedGep = lir_module.NONE
+                return
+            }
             const destination = state_module.State.resultRegister(state, index)
             encoder.emitLoadDisplaced(state.*.enc, destination, base, offset, width, instruction.arg2 == 1)
             state.*.fusedGep = lir_module.NONE
@@ -572,6 +642,11 @@ pub const Memory = struct {
         if home != 0 {
             // Read from the register where it is used, if that can wait.
             if state_module.State.deferRegisterLoad(state, index) { return }
+            const xmm = Self.floatLoadRegister(state, index, 0)
+            if xmm != 0 {
+                encoder.emitMovXmmGp(state.*.enc, xmm, state_module.State.homeRegister(home), 64)
+                return
+            }
             const destination = state_module.State.resultRegister(state, index)
             encoder.emitMovRegReg(state.*.enc, destination, state_module.State.homeRegister(home))
             state_module.State.storeResult(state, index, destination)
@@ -579,6 +654,14 @@ pub const Memory = struct {
         }
         const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
         const frame = state_module.State.frameAddress(state, instruction.arg0)
+        if frame.0 && (width == 8 || width == 4) {
+            const xmm = Self.floatLoadRegister(state, index, if width == 8 { 0 } else { width })
+            if xmm != 0 {
+                state_module.State.dropPending(state, instruction.arg0)
+                encoder.emitMovXmmMem(state.*.enc, xmm, frame.1, state_module.State.floatBits(state, instruction.typeId))
+                return
+            }
+        }
         if frame.0 && width == 8 {
             // From a word slot of the frame: mov rax, [rbp + slot].
             state_module.State.dropPending(state, instruction.arg0)
@@ -601,6 +684,11 @@ pub const Memory = struct {
         if !held.0 {
             state_module.State.loadOp(state, target.Register.rax, instruction.arg0)
             pointer = target.Register.rax
+        }
+        const xmm = Self.floatLoadRegister(state, index, width)
+        if xmm != 0 {
+            encoder.emitXmmLoadPointer(state.*.enc, xmm, pointer, width * 8)
+            return
         }
         const destination = state_module.State.resultRegister(state, index)
         if instruction.arg2 == 1 {
@@ -784,34 +872,44 @@ pub const Memory = struct {
             Self.emitCopy(state, index, instruction)
             return
         }
-        const source = state_module.State.allocateOp(state, instruction.arg0)
-        const destination = state_module.State.allocateOp(state, index)
         if source_float && target_float {
             const source_bits = state_module.State.floatBits(state, instruction.arg1)
             const target_bits = state_module.State.floatBits(state, instruction.typeId)
-            encoder.emitMovXmmMem(state.*.enc, 0, source, source_bits)
-            if source_bits != target_bits { encoder.emitFloatConvert(state.*.enc, 0, 0, source_bits) }
-            encoder.emitMovMemXmm(state.*.enc, destination, 0, target_bits)
+            const source = state_module.State.floatOperand(state, instruction.arg0, 0, source_bits)
+            const destination = state_module.State.floatResultRegister(state, index)
+            if source_bits != target_bits {
+                encoder.emitFloatConvert(state.*.enc, destination, source, source_bits)
+            } else if destination != source {
+                encoder.emitMovXmmXmm(state.*.enc, destination, source)
+            }
+            state_module.State.storeFloatResult(state, index, destination, target_bits)
             return
         }
         if !source_float && target_float {
+            const bits = state_module.State.floatBits(state, instruction.typeId)
             state_module.State.loadOp(state, target.Register.rax, instruction.arg0)
+            const destination = state_module.State.floatResultRegister(state, index)
             if state_module.State.isUnsigned64(state, instruction.arg1) {
-                encoder.emitUnsignedToFloat(state.*.enc, state_module.State.floatBits(state, instruction.typeId))
+                encoder.emitUnsignedToFloat(state.*.enc, bits)
+                if destination != 0 { encoder.emitMovXmmXmm(state.*.enc, destination, 0) }
             } else {
-                encoder.emitIntToFloat(state.*.enc, 0, target.Register.rax, state_module.State.floatBits(state, instruction.typeId))
+                // (cvtsi2ss writes the low part only: from a zeroed register
+                // it waits on nothing before.)
+                encoder.emitZeroXmm(state.*.enc, destination)
+                encoder.emitIntToFloat(state.*.enc, destination, target.Register.rax, bits)
             }
-            encoder.emitMovMemXmm(state.*.enc, destination, 0, state_module.State.floatBits(state, instruction.typeId))
+            state_module.State.storeFloatResult(state, index, destination, bits)
             return
         }
         if source_float && !target_float {
-            encoder.emitMovXmmMem(state.*.enc, 0, source, state_module.State.floatBits(state, instruction.arg1))
+            const bits = state_module.State.floatBits(state, instruction.arg1)
             if state_module.State.isUnsigned64(state, instruction.typeId) {
-                encoder.emitFloatToUnsigned(state.*.enc, state_module.State.floatBits(state, instruction.arg1))
+                state_module.State.loadFloat(state, 0, instruction.arg0, bits)
+                encoder.emitFloatToUnsigned(state.*.enc, bits)
             } else {
-                encoder.emitFloatToInt(state.*.enc, target.Register.rax, 0, state_module.State.floatBits(state, instruction.arg1))
+                encoder.emitFloatToInt(state.*.enc, target.Register.rax, state_module.State.floatOperand(state, instruction.arg0, 0, bits), bits)
             }
-            encoder.emitMovMemReg(state.*.enc, destination, target.Register.rax)
+            state_module.State.storeRaxResult(state, index)
             return
         }
     }
