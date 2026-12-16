@@ -462,9 +462,11 @@ for name in ('start', 'selected', 'group'):
     compute = load(f'{sys.argv[1]}/gpu-compute/{name}.ppm')
     gpu = load(f'{sys.argv[1]}/gpu/{name}.ppm')
     assert len(compute) == len(gpu), name
-    # (PLACE's f32 against the CPU's f64: well under a pixel.)
+    # (PLACE's f32 against the CPU's f64: well under a pixel. A planet
+    # just at the size where it starts to show can show in one and not the
+    # other: at most 1 pixel in 2 000 may differ.)
     off = sum(1 for at in range(0, len(gpu), 3) if max(abs(gpu[at + k] - compute[at + k]) for k in range(3)) > 24)
-    assert off == 0, (name, off)
+    assert off * 3 * 2000 < len(gpu), (name, off)
 PY
 echo "ok   codemap: placed and binned on the GPU, the same"
 

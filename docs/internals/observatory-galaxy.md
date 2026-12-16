@@ -264,7 +264,7 @@ Barnes–Hut tree; the drawing is in `map_view.mlx`.
 | G3 | Octree with Barnes–Hut (θ 0.7, softened) for the repulsion of folders and files in `relax` | One octree for the whole graph, not per subsystem; no worker thread and no double buffering (threads are left out of this update); no adaptive-rate simulation (the equilibrium is computed once per reading, the decoration is O(rotors) per frame) |
 | G4 | PLACE kernel (`galaxy_shader.mlx`, run by `galaxy_place.mlx`): every node through its rotor's frame to the screen, with the culling decisions (behind, off screen, out, collapsed) as flags that the CPU's depth-first walk reads; persistent device buffers, nodes uploaded only when the layout changed (`layoutVersion`), rotor frames only when they moved, nothing dispatched when nothing changed. The choice CPU or GPU is made per level of detail from running means of both (the other side probed every 90 frames, one-time costs left out), so a slow device never makes a frame slower. REPEL kernel (`galaxy_gpu.mlx`): exact softened all-pairs repulsion for `relax`, opt-in (`MLX_GALAXY_GPU_RELAX=1`) because floating-point results of another device would change the layout from machine to machine. BIN kernel (`scene_shader.mlx`, four passes without atomics: coarse per 8×8 tiles, counts, a scan within a budget, fine lists): the scene's per-tile lists are built on the GPU and read there; by default only on a device that is not a CPU (`MLX_SCENE_BIN`) | Forces of the springs and of the pull to the parent stay on the CPU (relax is not bound by repulsion: section 7.3); measurements on a real GPU |
 | G5 | LOD 0–4 from the camera; hierarchical culling over the depth-first order (a subtree behind the camera or off the screen is skipped whole); subtrees too small to see drawn as their root (threshold by quality); aggregated bridges between galaxies; declarations fade in by size | Hysteresis and cross-fades between LOD levels; impostors at mass centres (a collapsed subtree is drawn as its root node) |
-| G6 | Galaxy cores lit, black holes (dark, ringed), nebula haze per galaxy (from its real extent), orbital trails for planets of files, filaments, depth brightness, quality presets (low, medium, high) | Optional lensing; labels by distance are the existing ones |
+| G6 | Galaxy cores lit (blue-white), black holes (dark, ringed), the disc's haze per galaxy at its slant (from its real extent), files drawn as stars and declarations as points on their orbits, orbital trails for planets of files, filaments, depth brightness, quality presets (low, medium, high); labels by distance (only galaxies from afar, then their arms) | Optional lensing |
 | G7 | Free flight (Ctrl+arrows, Ctrl+Page Up/Down), orbit (as before), focus declaration (Enter), module (Alt+M), subsystem (Alt+G), tracking (the camera follows its focus as the galaxy turns), overview (Home), search-to-location and history (as before) | |
 | G8 | A reading again is matched by stable key: everything starts from where it rested, new nodes emerge, changed ones (what they use) are lit, removed ones fade where they were; the counts are in the note | The packing is recomputed, not incremental: adding one file can move unrelated nodes (14 units on `projects/observatory`, `galaxy_check --evolve`). No Git-history mode; `remember` and `beginTransition` are where it would hook in |
 | G9 | `galaxy_check` on the repository and the numbers of section 7.3 | Measurements on an RX 580; this page's numbers are from a cloud VM with lavapipe |
@@ -422,6 +422,15 @@ on the GPU only on a device that is not a CPU. At LOD 3 the default
 chooses the CPU for the placement (1.4 against 2.8 ms): few nodes are
 placed there, and the dispatch costs more than it saves.
 
+The galaxy as discs (section 8) on the same machine: the graph build
+is about as long as before (`sizes` 150 instead of 535 ms, `relax`
+about 2.2 instead of 1.9 s, as it keeps the nodes in their discs), the
+equilibrium rests after about 1 050 steps. At LOD 0 more is placed
+(about 99 k nodes: the planets show as points from further away) but
+fewer primitives are drawn (13.5 k: a folder in a galaxy is a haze, not
+a sphere); the CPU side is 19.6 ms median (with motion, PLACE on the
+GPU).
+
 Not measured here: the GPU's time per frame (lavapipe is not the
 target), compositor FPS (the test host is not a compositor), and
 3840 × 1080: the test host passes bounds, but the app keeps its own
@@ -450,6 +459,25 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
 - **Spiral arms**: a galaxy folder with three or more children packs
   them on two or three logarithmic spiral arms around its heaviest child
   (the core); arms turn about the galaxy's axis, inner faster.
+- **One disc**: everything in a galaxy lies in its plane. Its folders
+  take the galaxy's turn and pack flat (a folder of more than 48 a
+  spiral of its own); a file is a star with its declarations on rings
+  around it, in the disc (its orbits, each ring as roomy as its biggest
+  planet needs); `relax` moves a node in a galaxy only within the disc,
+  an arm's member by at most 8 % of its parent's room and a planet by
+  4 %, so the uses do not undo the arms.
+- **The universe is a sheet**: the galaxies' equilibrium holds them
+  toward one plane and keeps them at least 1.6 times their radii summed
+  plus 60 % of the mean radius apart; every galaxy's step and speed
+  are measured against at least half the mean radius, so small ones get
+  to where they rest. The first view looks down on the sheet at a slant.
+- **Drawn as a galaxy**: from afar a galaxy is its disc's haze (an
+  ellipse at its slant), a blue-white core and its stars; inside a
+  galaxy a folder is a haze, a file a point in a soft light, a
+  declaration a point (the 3D spheres come back at level 4). The tree's
+  and the imports' lines show from level 2 on; of the filaments between
+  galaxies only each galaxy's strongest; from afar only the galaxies are
+  named, at level 1 their arms too.
 - **Cores and black holes**: a galaxy's most used declaration is its core
   (lit); a declaration used from at least 400 others is a black hole
   (dark, ringed): `Allocator`, `String`, `Rect`, `VkStructureType`, ...

@@ -242,8 +242,13 @@ On top of that the map is a galaxy, found from the code's own structure
 - **Subsystems are galaxies.** A heavy folder whose children are weakly
   coupled splits into them; one with many small files keeps those as its
   core and sends its big children out as satellite galaxies (`std/src`,
-  `compiler/libc`). Each galaxy's folders and files lie on spiral arms
-  around its heaviest part.
+  `compiler/libc`). Each galaxy is a flat disc: its folders and files
+  lie on spiral arms around its heaviest part, every file a star with
+  its declarations on orbits around it, a blue-white core in the
+  middle. The galaxies lie apart in one sheet, seen from above at a
+  slant; from afar only they are named and only their strongest
+  filaments drawn, the tree's and the imports' lines show inside a
+  galaxy.
 - **Generated modules** (thousands of constants that use little: the
   Vulkan and SPIR-V headers, tables) are rings, weighing the square root
   of what they hold, so they show without dominating.
