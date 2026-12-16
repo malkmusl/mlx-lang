@@ -160,6 +160,23 @@ grep -q "^lib/helper.mlx:4:8: function greet (crashed here 1x)$" "$work/crashes.
     && grep -q "^   from _start+0x58$" "$work/crashes.txt" \
     || fail "the command line did not put the kept crash on greet and main" "$work/crashes.txt"
 echo "ok   the command line: mlx-codemap -C TREE crashes"
+# The galaxy (projects/observatory/galaxy_check.mlx, headless): its model
+# and motion checked on the tree, then on a copy of it with a file added
+# (it emerges, nothing is lost; how far the rest moved is printed in
+# evolve.txt, the packing is not yet incremental). MLX_GALAXY_REPO=1
+# checks the whole repository too (half a minute).
+"$compiler" --quiet projects/observatory/galaxy_check.mlx -o "$work/galaxy-check"
+"$work/galaxy-check" "$tree" > "$work/galaxy.txt" 2>&1 || fail "the galaxy: its checks on the tree" "$work/galaxy.txt"
+echo "ok   the galaxy: model, determinism, Barnes-Hut and an hour of motion on the tree"
+cp -r "$tree" "$work/evolve"
+"$work/galaxy-check" "$work/evolve" --evolve app/evolved.mlx > "$work/evolve.txt" 2>&1 || fail "the galaxy: a file added" "$work/evolve.txt"
+grep -q "^evolve_new_nodes [2-9]" "$work/evolve.txt" || fail "the galaxy: the new file and its function should be new" "$work/evolve.txt"
+grep -q "^evolve_gone 0$" "$work/evolve.txt" || fail "the galaxy: nothing should be gone" "$work/evolve.txt"
+echo "ok   the galaxy: a file added emerges from where everything was"
+if [[ -n "${MLX_GALAXY_REPO:-}" ]]; then
+    "$work/galaxy-check" "$repo_root" > "$work/galaxy-repo.txt" 2>&1 || fail "the galaxy: its checks on the repository" "$work/galaxy-repo.txt"
+    echo "ok   the galaxy: its checks on the repository"
+fi
 # The program app, built (from the repository: std is there) with its
 # symbol table, and what it reaches.
 mkdir -p "$work/bin"
@@ -346,7 +363,7 @@ run() {
     for _ in $(seq 1 50); do [[ -S "$runtime/host-codemap" ]] && break; sleep 0.1; done
     local status=0
     env -i PATH="$PATH" HOME="$work" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-codemap \
-        VK_DRIVER_FILES="$manifest" MLX_CANVAS="$canvas" MLX_CODEMAP_TRACE=1 MLX_CODEMAP_BINARIES="$work/bin" LANG=de_DE.UTF-8 \
+        VK_DRIVER_FILES="$manifest" MLX_CANVAS="$canvas" MLX_CODEMAP_TRACE=1 MLX_CODEMAP_STILL=1 MLX_CODEMAP_BINARIES="$work/bin" LANG=de_DE.UTF-8 \
         timeout 60 "$work/mlx-observatory" "$tree" --diff HEAD~1 > "$shots/app.log" 2>&1 || status=$?
     wait "$host_pid" || fail "codemap ($name): the test host failed" "$shots/host.log"
     rm -rf -- "$runtime"
