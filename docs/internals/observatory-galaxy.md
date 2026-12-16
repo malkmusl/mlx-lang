@@ -447,7 +447,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   about one axis, the root's. Its files are the stars: depth first from
   the folders at the top (the most used of each folder first), cut into
   equal shares on four logarithmic spiral arms (three under 1 200
-  files, two under 200; pitch 0.17, so the arms lie close; a galaxy of
+  files, two under 200; pitch 0.14, so the arms almost run into each other; a galaxy of
   under 200 files winds loosely, pitch 0.44, as a dozen bodies set beside
   the turn before throw each other out) that start evenly round the root, so
   a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
@@ -590,8 +590,10 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   turn the galaxy as decoration); `MLX_GALAXY_PHYSICS_GPU=0|1` never or
   always uses the GPU's exact sum. Checked by `galaxy_check`: after a
   simulated minute no body lost (no NaN), at least 95 % of the matter
-  within 1.25 radii of its galaxy, the antimatter further out than it
-  started, the same run twice the same bits.
+  within 1.25 radii of its galaxy, the antimatter pulled outward more
+  than the matter (its mean pull along the way out; in this repository
+  80 times the matter's) and no further in than it started, the same
+  run twice the same bits.
   Measured on this repository (cloud VM, lavapipe, so the CPU path):
   204 460 bodies, 43 405 of them antimatter (21 %), 758 944 bonds, in
   one galaxy; preparing 0.6 s (once per reading); a step of the whole
