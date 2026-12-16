@@ -8,9 +8,10 @@
 # (MLX_LIVE_TEST_CLOCK): the segment made after a second alive, the
 # watcher's bits turning toggles on and (without a heartbeat) off, a forked
 # child's own segment (with the page a child sees zeroed, and without it,
-# as on brixOS); and MLX_PROFILE turning the profile on from the
-# start; and std.diagnostics' frames, which a watcher's FRAMES bit turns on
-# and off, into the segment, a later GPU time as a second entry. Last the
+# as on brixOS); and MLX_PROFILE making the segment at once and turning
+# the profile on from the start; a loop's turns and frames reaching check
+# points; and std.diagnostics' frames, which a watcher's FRAMES bit turns
+# on and off, into the segment, a later GPU time as a second entry. Last the
 # main thread's sampler: a watcher's PROFILE bit gives samples named at the
 # check points (the functions the program spent its time in), sleeps the
 # signal cuts short still sleep their time, the bit off adds none; and a
@@ -65,6 +66,19 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program's check points exited $status"
     sed 's/^/     /' "$work/checkpoints.out" "$work"/branch.out "$work"/flags.out 2>/dev/null || true
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 "$work/live_program" turns_reach > "$work/turns_reach.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" frames_reach > "$work/frames_reach.out" 2>&1 || status=$?
+fi
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: a loop's turns and frames are check points"
+else
+    echo "FAIL live: live_program turns_reach / frames_reach exited $status"
+    sed 's/^/     /' "$work/turns_reach.out" "$work"/frames_reach.out 2>/dev/null || true
     exit 1
 fi
 
