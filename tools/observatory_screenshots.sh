@@ -87,7 +87,7 @@ dropped_line=$(grep -n "const ignored = " "$dropped_file" | to_end head -1 | cut
 # start from the same view).
 cat > "$work/tour.demo" <<DEMO
 settle
-spin 220
+spin -220
 record tour1 24 100
 spin 0
 search drawSidebar

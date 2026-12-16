@@ -81,6 +81,10 @@ How the compiler itself works, normatively and concretely:
   `std.page_allocator` sites, what replaces each (`std.heap`, the generic
   containers), the Observatory baseline before the conversion, and the
   idiom
+- [`internals/observatory-galaxy.md`](internals/observatory-galaxy.md) —
+  the Galactic Architecture update of MLX Observatory: how the map is
+  built, laid out and drawn today, its limits at full scale, the plan
+  (G0 to G9), the test strategy and the baseline
 
 ## Architecture notes
 
