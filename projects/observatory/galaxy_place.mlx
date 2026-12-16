@@ -1,0 +1,327 @@
+// The galaxy's nodes placed on the GPU (G4): galaxy_shader.mlx's PLACE
+// over every node, for map_view.project to read instead of working it out
+// (galaxy_gpu.mlx has the device). The CPU does the same in map_view and
+// is the fallback: without a device, during a change of the index (a
+// transition), when anything here fails, and when it is faster (wanted).
+//
+// What goes up: the nodes' resting places once per arrangement
+// (galaxy.layoutVersion), only the words that changed (a host copy says
+// which); the rotors' frames each frame, again only what changed (none in
+// static mode); the camera as push constants. When nothing changed at all
+// the last results stand and nothing is dispatched.
+const std = @import("std")
+const vk = @import("std.vulkan")
+const gpu = @import("std.gpu")
+const galaxy_gpu = @import("./galaxy_gpu.mlx")
+const shader = @import("./galaxy_shader.mlx")
+const graph_module = @import("./graph.mlx")
+const m = @import("./math3d.mlx")
+
+const Graph = graph_module.Graph
+const NONE = graph_module.NONE
+const Allocator = std.allocator.Allocator
+
+// MLX_GALAXY_GPU=1: always the GPU (to measure it). Else whichever of the
+// two placed the nodes faster lately, at this level of detail (wanted).
+pub var always: bool = false
+var placeKernel: gpu.Kernel = undefined
+var placeReady: bool = false
+// The device it was made on (galaxy_gpu.generation).
+var madeFor: usize = 0
+
+var nodes: gpu.Buffer = undefined
+var nodeCapacity: usize = 0
+var rotors: gpu.Buffer = undefined
+var rotorCapacity: usize = 0
+var out: gpu.Buffer = undefined
+var outCapacity: usize = 0
+
+// What the buffers hold (host copies): which graph, which arrangement.
+var shadowNodes: [*]u32 = undefined
+var shadowRotors: [*]u32 = undefined
+var nodeGraph: usize = 0
+var nodeVersion: usize = 0
+var lastPush: shader.Place = undefined
+var haveResults: bool = false
+
+// The last projection's costs: the words that went up, whether it was
+// dispatched, how long the GPU took (ns, submit to done).
+pub var uploadedWords: usize = 0
+pub var dispatched: bool = false
+// Whether it was an ordinary frame: no kernel made, no nodes uploaded
+// (what once costs much is not what placing costs).
+pub var ordinary: bool = false
+pub var gpuNs: usize = 0
+
+// What placing the nodes cost lately (ns, a running mean), by level of
+// detail, on the CPU and on the GPU; 0 not yet measured. A device that
+// is the CPU (lavapipe) places every node, the CPU's walk only those it
+// reaches: zoomed in, that is fewer than the GPU's whole pass costs.
+var cpuCost: [5]usize = [5]usize{ 0, 0, 0, 0, 0 }
+var gpuCost: [5]usize = [5]usize{ 0, 0, 0, 0, 0 }
+var frames: usize = 0
+// Every so many frames the slower one is tried again (things change).
+const PROBE: usize = 90
+
+// Whether the GPU should place this frame's nodes (at `lod`, last frame's).
+pub fn wanted(lod: u8) -> bool {
+    if !galaxy_gpu.available() { return false }
+    if always { return true }
+    const level = @intCast(usize, if lod > 4 { 4 } else { lod })
+    frames += 1
+    if gpuCost[level] == 0 { return true }
+    if cpuCost[level] == 0 { return false }
+    const faster = gpuCost[level] <= cpuCost[level]
+    if frames % PROBE == 0 { return !faster }
+    return faster
+}
+
+// What placing cost this frame, where it ran (on the GPU only an ordinary
+// frame counts).
+pub fn measured(lod: u8, on_gpu: bool, ns: usize) -> void {
+    if on_gpu && !ordinary { return }
+    const level = @intCast(usize, if lod > 4 { 4 } else { lod })
+    const cost = if ns == 0 { 1 } else { ns }
+    if on_gpu {
+        gpuCost[level] = if gpuCost[level] == 0 { cost } else { (gpuCost[level] * 7 + cost) / 8 }
+    } else {
+        cpuCost[level] = if cpuCost[level] == 0 { cost } else { (cpuCost[level] * 7 + cost) / 8 }
+    }
+}
+
+// Room for `count` nodes and `rotor_count` rotors (and the identity).
+fn room(count: usize, rotor_count: usize) -> bool {
+    if count > nodeCapacity {
+        const capacity = count + count / 4 + 1024
+        if !galaxy_gpu.fit(&nodes, nodeCapacity, capacity * shader.NODE_WORDS, true) { return galaxy_gpu.fail() }
+        if !galaxy_gpu.fit(&out, outCapacity, capacity * shader.OUT_WORDS, false) { return galaxy_gpu.fail() }
+        const memory = galaxy_gpu.allocator().alloc(capacity * shader.NODE_WORDS * 4, 16)
+        if memory == null { return galaxy_gpu.fail() }
+        shadowNodes = galaxy_gpu.give(memory)
+        nodeCapacity = capacity
+        outCapacity = capacity
+        nodeGraph = 0
+        haveResults = false
+    }
+    if rotor_count + 1 > rotorCapacity {
+        const capacity = rotor_count + rotor_count / 4 + 64
+        if !galaxy_gpu.fit(&rotors, rotorCapacity, capacity * shader.ROTOR_WORDS, true) { return galaxy_gpu.fail() }
+        const memory = galaxy_gpu.allocator().alloc(capacity * shader.ROTOR_WORDS * 4, 16)
+        if memory == null { return galaxy_gpu.fail() }
+        shadowRotors = galaxy_gpu.give(memory)
+        // (Nothing is known to be there yet: every word goes up.)
+        var at: usize = 0
+        while at < capacity * shader.ROTOR_WORDS {
+            shadowRotors[at] = 4294967295
+            at += 1
+        }
+        rotorCapacity = capacity
+        haveResults = false
+    }
+    return true
+}
+
+// Word `at` of a buffer and its host copy: written when it changed; 1 then.
+fn put(target: [*]u32, copy: [*]u32, at: usize, value: u32) -> usize {
+    if copy[at] == value { return 0 }
+    copy[at] = value
+    target[at] = value
+    return 1
+}
+
+fn bits(value: f64) -> u32 { return shader.bitsOf(value) }
+
+// The nodes' resting places, in their rotors' resting frames.
+fn uploadNodes(graph: *Graph) -> usize {
+    const galaxy = &graph.*.galaxy
+    const count = graph.*.count
+    const identity = @intCast(u32, galaxy.*.rotorCount)
+    const target = galaxy_gpu.mapped(&nodes)
+    const fresh = nodeGraph != @intFromPtr(graph)
+    if fresh {
+        // (Another graph: its words all go up, whatever the copy says.)
+        var at: usize = 0
+        while at < count * shader.NODE_WORDS {
+            shadowNodes[at] = 4294967295
+            at += 1
+        }
+    }
+    var changed: usize = 0
+    var node: usize = 0
+    while node < count {
+        const record = graph_module.nodeAt(graph, @intCast(u32, node))
+        const own = galaxy.*.ownRotor[node]
+        const above = galaxy.*.rotorAbove[node]
+        const base = node * shader.NODE_WORDS
+        // Drawn: an own rotor's pivot, else through the rotor above.
+        var draw_rotor = identity
+        var dx: f64 = 0.0
+        var dy: f64 = 0.0
+        var dz: f64 = 0.0
+        if own != NONE {
+            draw_rotor = own
+        } else if above != NONE {
+            draw_rotor = above
+            const pivot = graph_module.nodeAt(graph, galaxy.*.rotorNode[@intCast(usize, above)])
+            dx = record.*.x - pivot.*.x
+            dy = record.*.y - pivot.*.y
+            dz = record.*.z - pivot.*.z
+        } else {
+            dx = record.*.x
+            dy = record.*.y
+            dz = record.*.z
+        }
+        // The middle: through its own rotor, else the one above.
+        const middle = if own != NONE { own } else { above }
+        var middle_rotor = identity
+        var mx = record.*.x + record.*.centerX
+        var my = record.*.y + record.*.centerY
+        var mz = record.*.z + record.*.centerZ
+        if middle != NONE {
+            middle_rotor = middle
+            const pivot = graph_module.nodeAt(graph, galaxy.*.rotorNode[@intCast(usize, middle)])
+            mx = mx - pivot.*.x
+            my = my - pivot.*.y
+            mz = mz - pivot.*.z
+        }
+        const group = node != @intCast(usize, graph.*.root) && record.*.firstChild != NONE
+        changed += put(target, shadowNodes, base, draw_rotor)
+        changed += put(target, shadowNodes, base + 1, bits(dx))
+        changed += put(target, shadowNodes, base + 2, bits(dy))
+        changed += put(target, shadowNodes, base + 3, bits(dz))
+        changed += put(target, shadowNodes, base + 4, middle_rotor)
+        changed += put(target, shadowNodes, base + 5, bits(mx))
+        changed += put(target, shadowNodes, base + 6, bits(my))
+        changed += put(target, shadowNodes, base + 7, bits(mz))
+        changed += put(target, shadowNodes, base + 8, bits(record.*.radius))
+        changed += put(target, shadowNodes, base + 9, bits(record.*.extent))
+        changed += put(target, shadowNodes, base + 10, if group { shader.GROUP } else { 0 })
+        node += 1
+    }
+    nodeGraph = @intFromPtr(graph)
+    nodeVersion = galaxy.*.layoutVersion
+    return changed
+}
+
+// The rotors' frames now, their pivots less the eye (in f64, then f32);
+// after them the identity.
+fn uploadRotors(graph: *Graph, eye: m.Vec) -> usize {
+    const galaxy = &graph.*.galaxy
+    const count = galaxy.*.rotorCount
+    const target = galaxy_gpu.mapped(&rotors)
+    var changed: usize = 0
+    var rotor: usize = 0
+    while rotor < count {
+        const base = rotor * shader.ROTOR_WORDS
+        changed += put(target, shadowRotors, base, bits(galaxy.*.pivotX[rotor] - eye.x))
+        changed += put(target, shadowRotors, base + 1, bits(galaxy.*.pivotY[rotor] - eye.y))
+        changed += put(target, shadowRotors, base + 2, bits(galaxy.*.pivotZ[rotor] - eye.z))
+        var at: usize = 0
+        while at < 9 {
+            changed += put(target, shadowRotors, base + 3 + at, bits(galaxy.*.matrix[rotor * 9 + at]))
+            at += 1
+        }
+        rotor += 1
+    }
+    const base = count * shader.ROTOR_WORDS
+    changed += put(target, shadowRotors, base, bits(-eye.x))
+    changed += put(target, shadowRotors, base + 1, bits(-eye.y))
+    changed += put(target, shadowRotors, base + 2, bits(-eye.z))
+    var at: usize = 0
+    while at < 9 {
+        const one = at == 0 || at == 4 || at == 8
+        changed += put(target, shadowRotors, base + 3 + at, bits(if one { 1.0 } else { 0.0 }))
+        at += 1
+    }
+    return changed
+}
+
+fn samePush(a: *const shader.Place, b: *const shader.Place) -> bool {
+    var left: [*]const u32 = undefined
+    var right: [*]const u32 = undefined
+    unsafe {
+        left = @ptrCast([*]const u32, a)
+        right = @ptrCast([*]const u32, b)
+    }
+    var at: usize = 0
+    while at < @intCast(usize, shader.PLACE_PUSH_WORDS) {
+        if left[at] != right[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+// Places every node for `camera` on the GPU (results: OUT_WORDS per node,
+// see galaxy_shader.mlx). False when the CPU must do it.
+pub fn place(graph: *Graph, camera: *m.Camera, collapse_px: f64) -> bool {
+    dispatched = false
+    uploadedWords = 0
+    ordinary = false
+    if !galaxy_gpu.available() { return false }
+    // Another device: what was made on the old one is forgotten.
+    if madeFor != galaxy_gpu.generation {
+        madeFor = galaxy_gpu.generation
+        placeReady = false
+        nodeCapacity = 0
+        rotorCapacity = 0
+        outCapacity = 0
+        nodeGraph = 0
+        haveResults = false
+    }
+    const galaxy = &graph.*.galaxy
+    if galaxy.*.transitionActive { return false }
+    const count = graph.*.count
+    if count == 0 { return false }
+    var first = false
+    if !placeReady {
+        if !galaxy_gpu.makeKernel(&placeKernel, shader.PLACE, 3, shader.PLACE_PUSH_WORDS) { return galaxy_gpu.fail() }
+        placeReady = true
+        first = true
+    }
+    if !room(count, galaxy.*.rotorCount) { return false }
+    var changed: usize = 0
+    if nodeGraph != @intFromPtr(graph) || nodeVersion != galaxy.*.layoutVersion {
+        changed += uploadNodes(graph)
+        first = true
+    }
+    ordinary = !first
+    changed += uploadRotors(graph, camera.*.eye)
+    uploadedWords = changed
+    const push = shader.Place.{
+        .count = @intCast(u32, count),
+        .rotors = @intCast(u32, galaxy.*.rotorCount),
+        .forwardX = bits(camera.*.forward.x),
+        .forwardY = bits(camera.*.forward.y),
+        .forwardZ = bits(camera.*.forward.z),
+        .rightX = bits(camera.*.right.x),
+        .rightY = bits(camera.*.right.y),
+        .rightZ = bits(camera.*.right.z),
+        .upX = bits(camera.*.up.x),
+        .upY = bits(camera.*.up.y),
+        .upZ = bits(camera.*.up.z),
+        .focal = bits(camera.*.focal),
+        .centerX = bits(camera.*.centerX),
+        .centerY = bits(camera.*.centerY),
+        .collapse = bits(collapse_px),
+    }
+    // Nothing changed: the last results stand.
+    if changed == 0 && haveResults && samePush(&push, &lastPush) { return true }
+    const started = std.time.monotonicNanoseconds()
+    if !gpu.begin(galaxy_gpu.contextOf()) { return galaxy_gpu.fail() }
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ nodes.buffer, rotors.buffer, out.buffer }
+    var good = false
+    unsafe { good = gpu.dispatch(galaxy_gpu.contextOf(), &placeKernel, &buffers, &push, gpu.groups(@intCast(u32, count), shader.GROUP_SIZE), 1) }
+    if !good || !gpu.submit(galaxy_gpu.contextOf()) {
+        haveResults = false
+        return galaxy_gpu.fail()
+    }
+    gpuNs = @intCast(usize, std.time.monotonicNanoseconds() - started)
+    lastPush = push
+    haveResults = true
+    dispatched = true
+    return true
+}
+
+// The last place's results: OUT_WORDS per node.
+pub fn results() -> [*]u32 { return galaxy_gpu.mapped(&out) }
+

@@ -266,6 +266,15 @@ On top of that the map is a galaxy, found from the code's own structure
   sphere; what is behind or off the screen is not touched.
 - **Reading again** (Ctrl+R) starts from where everything was: new
   declarations emerge, changed ones light up, removed ones fade out.
+- **On the GPU.** With a Vulkan device, compute kernels place every node
+  on the screen (with the decisions what is behind, off the screen or
+  too small), and on a real GPU also sort the scene into its tiles; the
+  faster of CPU and GPU is chosen per level of detail as it runs, and
+  nothing is uploaded when nothing moved. `MLX_GALAXY_GPU=0` keeps it all
+  on the CPU, `=1` places on the GPU always; `MLX_SCENE_BIN=gpu|cpu`
+  chooses where the tiles are sorted; `MLX_GALAXY_GPU_RELAX=1` also
+  computes the layout's repulsion on the GPU (off by default: another
+  device's rounding would move the layout from machine to machine).
 
 How it works, the checks (`galaxy_check`) and the numbers:
 [`docs/internals/observatory-galaxy.md`](../../docs/internals/observatory-galaxy.md).

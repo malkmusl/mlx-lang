@@ -1,8 +1,9 @@
 # Observatory: the Galactic Architecture update
 
-Status: **implemented on the CPU (G1, G2, G5 to G8; G3 without the worker
-thread), checked by `galaxy_check` and measured (section 7); G4 (GPU
-compute) and the thread parts of G3 are not done.** Sections 1 and 2
+Status: **implemented (G1, G2, G4 to G8; G3 without the worker thread),
+checked by `galaxy_check` and measured (section 7); the thread parts of
+G3 are not done.** G4 runs the placement, the softened repulsion and the
+scene's tile binning as compute kernels, each checked against the CPU. Sections 1 and 2
 record the map as it was before (G0); section 4.1 says what each phase
 became and what is left; section 8 is the galaxy as it is now.
 
@@ -237,7 +238,7 @@ and a review before the next.
 | G1 | fix F1/F2 (no silent caps: grow or report), subsystem cut, stable keys, mass normalisation, generated-module detection | `graph.mlx`, `galaxy.mlx`* (hierarchy), codemap check |
 | G2 | equilibrium solver with springs, softened repulsion, hierarchical gravity, damping, adaptive step; orbital decoration; simulation controls (pause, speed, gravity, orbit speed, damping, reset, freeze subsystem, static mode) | `physics.mlx`*, `orbits.mlx`*, `layout.mlx`, sidebar controls |
 | G3 | octree + Barnes–Hut per subsystem, cluster-level and adaptive-rate simulation; layout and simulation on a worker thread (`std.thread`) with double-buffered positions | `octree.mlx`*, `physics.mlx` |
-| G4 | compute kernels for force accumulation and the decoration transform; persistent GPU buffers, upload only changed ranges; GPU frustum culling and per-tile binning | `physics_shader.mlx`*, `scene.mlx`, `scene_shader.mlx` |
+| G4 | compute kernels for force accumulation and the decoration transform; persistent GPU buffers, upload only changed ranges; GPU frustum culling and per-tile binning | `physics_shader.mlx`* (became `galaxy_shader.mlx`*, `galaxy_gpu.mlx`*, `galaxy_place.mlx`*), `scene.mlx`, `scene_shader.mlx` |
 | G5 | LOD 0 to 4, hysteresis, cross-fades, aggregated bridges | `lod.mlx`*, `map_view.mlx` |
 | G6 | core illumination, halos, density nebulae (from real node density only), orbital trails, filaments, depth brightness, distance-dependent labels, optional lensing, quality presets | `scene_shader.mlx`, `map_view.mlx` |
 | G7 | free flight, orbit, focus declaration/module/subsystem, tracking, overview, search-to-location with the existing history | `navigation.mlx`, `input.mlx` |
@@ -261,7 +262,7 @@ Barnes–Hut tree; the drawing is in `map_view.mlx`.
 | G1 | Edge arrays grow (no cap); dropped nodes and names counted (`droppedNodes`, `droppedNames`) and checked; stable node keys (hash of the parent's key, kind and name); subsystem cut from mass share and coupling, with hubs (below); generated modules detected from the data and normalised to 4·√mass | |
 | G2 | Galaxies in a deterministic softened equilibrium pulled by their bridges (damping, step cap, adaptive step, energy stop, ≤ 600 steps); orbital decoration as composed rotors (root, galaxies, arms about their galaxy, planets about their file), an isometry at every `t`; controls: pause, speed, gravity, orbits, damping, reset, freeze subsystem, static | Velocity Verlet: the integrator is damped semi-implicit Euler |
 | G3 | Octree with Barnes–Hut (θ 0.7, softened) for the repulsion of folders and files in `relax` | One octree for the whole graph, not per subsystem; no worker thread and no double buffering (threads are left out of this update); no adaptive-rate simulation (the equilibrium is computed once per reading, the decoration is O(rotors) per frame) |
-| G4 | | GPU compute for forces and the decoration, persistent GPU buffers, GPU culling: not started. The CPU per-frame cost now follows what is visible (section 7.3) |
+| G4 | PLACE kernel (`galaxy_shader.mlx`, run by `galaxy_place.mlx`): every node through its rotor's frame to the screen, with the culling decisions (behind, off screen, out, collapsed) as flags that the CPU's depth-first walk reads; persistent device buffers, nodes uploaded only when the layout changed (`layoutVersion`), rotor frames only when they moved, nothing dispatched when nothing changed. The choice CPU or GPU is made per level of detail from running means of both (the other side probed every 90 frames, one-time costs left out), so a slow device never makes a frame slower. REPEL kernel (`galaxy_gpu.mlx`): exact softened all-pairs repulsion for `relax`, opt-in (`MLX_GALAXY_GPU_RELAX=1`) because floating-point results of another device would change the layout from machine to machine. BIN kernel (`scene_shader.mlx`, four passes without atomics: coarse per 8×8 tiles, counts, a scan within a budget, fine lists): the scene's per-tile lists are built on the GPU and read there; by default only on a device that is not a CPU (`MLX_SCENE_BIN`) | Forces of the springs and of the pull to the parent stay on the CPU (relax is not bound by repulsion: section 7.3); measurements on a real GPU |
 | G5 | LOD 0–4 from the camera; hierarchical culling over the depth-first order (a subtree behind the camera or off the screen is skipped whole); subtrees too small to see drawn as their root (threshold by quality); aggregated bridges between galaxies; declarations fade in by size | Hysteresis and cross-fades between LOD levels; impostors at mass centres (a collapsed subtree is drawn as its root node) |
 | G6 | Galaxy cores lit, black holes (dark, ringed), nebula haze per galaxy (from its real extent), orbital trails for planets of files, filaments, depth brightness, quality presets (low, medium, high) | Optional lensing; labels by distance are the existing ones |
 | G7 | Free flight (Ctrl+arrows, Ctrl+Page Up/Down), orbit (as before), focus declaration (Enter), module (Alt+M), subsystem (Alt+G), tracking (the camera follows its focus as the galaxy turns), overview (Home), search-to-location and history (as before) | |
@@ -293,6 +294,17 @@ distance from its rotor's pivot; reset draws the equilibrium), an
 unchanged reading with nothing new, changed or gone, and a file added
 that emerges. The GPU/CPU picture comparison runs with
 `MLX_CODEMAP_STILL=1` (the galaxy at rest, so both runs draw the same).
+On a Vulkan device (lavapipe in the check, where `MLX_GALAXY_NEED_GPU=1`
+makes a missing device a failure) `galaxy_check` also compares PLACE
+with the CPU for four cameras on a galaxy in motion (at most 0.04 % of
+nodes decided otherwise, positions within 0.05 px), checks that nothing
+is uploaded or dispatched when nothing changed and that a step of motion
+uploads only the rotor frames, compares REPEL with the exact sum in
+double precision, renders a crowded scene binned on the CPU and on the
+GPU and requires the same pixels, and builds the layout with REPEL twice
+(bit-identical). `check_observatory.sh` runs the app once more with
+everything on the GPU (`gpu-compute`: `MLX_GALAXY_GPU=1
+MLX_SCENE_BIN=gpu`) and compares its picture with the GPU run.
 The plan as written in G0 follows; the synthetic-tree cut test and the
 "no unrelated node moves" bound are not in it yet.
 
@@ -384,6 +396,32 @@ universe took 19.3 ms median; walking only the placed nodes made it
 before the change). `scene.full` was not reached (at most ~17 600 of
 131 072 primitives).
 
+G4 on the same machine (`galaxy_check .` and the demo script; the
+GPU is lavapipe, so the GPU's work runs on the same CPU cores):
+
+| Measure | Value |
+|---|---|
+| PLACE vs CPU: nodes decided otherwise, worst position | 0, 0.000 px |
+| PLACE, all 204 k nodes: GPU in all / on the device / CPU | 1.9 / 1.3 / 32.0 ms |
+| REPEL, 4 046 points: mean error, GPU / CPU Barnes–Hut | 0.003 ‰, 8.3 / 17.8 ms |
+| relax with REPEL / on the CPU | 1 969 / 2 021 ms |
+| BIN: pixels differing from the CPU's binning | 0 |
+
+Frames at LOD 0, CPU side, median, in ms:
+
+| Configuration | projection and culling | scene in all | of it binning | CPU in all |
+|---|---|---|---|---|
+| CPU only (`MLX_GALAXY_GPU=0`) | 6.1 | 14.3 | 11.1 (stays on the CPU) | 25.4 |
+| default (PLACE chosen, binning on the CPU on a CPU device) | 3.5 | 12.3 | 11.1 | 23.4 |
+| everything on the GPU (`MLX_GALAXY_GPU=1 MLX_SCENE_BIN=gpu`) | 3.5 | 12.2 | 2.0 | 14.2 |
+
+On lavapipe the binning on the "GPU" competes with the rasteriser for
+the same cores, so the whole frame period is longer with it (151.6 against
+134.6 ms) although the CPU side is shorter; that is why the default bins
+on the GPU only on a device that is not a CPU. At LOD 3 the default
+chooses the CPU for the placement (1.4 against 2.8 ms): few nodes are
+placed there, and the dispatch costs more than it saves.
+
 Not measured here: the GPU's time per frame (lavapipe is not the
 target), compositor FPS (the test host is not a compositor), and
 3840 × 1080: the test host passes bounds, but the app keeps its own
@@ -428,3 +466,12 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   sidebar's Galaxy section has the same switches, steppers for speed,
   orbits, gravity and damping, and shows the level of detail and how
   many nodes were drawn and skipped.
+- **GPU compute** (G4): `MLX_GALAXY_GPU=0` keeps everything on the CPU,
+  `=1` places on the GPU at every level (otherwise the faster side is
+  chosen per level); `MLX_SCENE_BIN=gpu|cpu` overrides where the tiles
+  are binned; `MLX_GALAXY_GPU_RELAX=1` computes the layout's repulsion on
+  the GPU. `MLX_CODEMAP_FRAMES=1` logs per frame `frame sim project scene
+  raster total prims placed culled collapsed lod gpu words device bin
+  binned period` (`gpu` 1 when placed on the GPU, `words` uploaded,
+  `device` the PLACE time on the device, `bin` the binning time, `binned`
+  1 when binned on the GPU, `period` the time since the frame before).

@@ -56,7 +56,24 @@ pub const Scene = struct {
     kernel: gpu.Kernel
     buffer: gpu.Buffer
     bufferBytes: usize
+    // What sorting, binning and copying the last frame's primitives up
+    // took (ns; render).
+    binNs: usize
+    // Binning on the GPU (scene_shader.mlx's BIN): its kernel and the bins
+    // (device memory); whether it is used (binMode: BIN_AUTO, a GPU's but
+    // not a CPU device's; BIN_GPU; BIN_CPU) and was last frame.
+    binReady: bool
+    binKernel: gpu.Kernel
+    bins: gpu.Buffer
+    binsBytes: usize
+    binMode: u8
+    binnedOnGpu: bool
 }
+
+pub const BIN_AUTO: u8 = 0
+pub const BIN_GPU: u8 = 1
+pub const BIN_CPU: u8 = 2
+
 
 fn allocateWords(allocator: Allocator, count: usize) -> [*]u32 {
     const memory = allocator.alloc(count * 4, 16)
@@ -88,6 +105,11 @@ pub fn init(scene: *Scene, allocator: Allocator) -> void {
     scene.*.ready = false
     scene.*.failed = false
     scene.*.bufferBytes = 0
+    scene.*.binNs = 0
+    scene.*.binReady = false
+    scene.*.binsBytes = 0
+    scene.*.binMode = BIN_AUTO
+    scene.*.binnedOnGpu = false
     scene.*.viewWidth = 0
     scene.*.viewHeight = 0
 }
@@ -411,11 +433,38 @@ fn prepare(scene: *Scene, context: *gpu.Context) -> bool {
     if scene.*.failed { return false }
     var code: [*]u32 = undefined
     const words = shader.words(scene.*.allocator, &code)
-    if words == 0 || !gpu.createKernel(context, kernelOf(scene), code, words, 2, shader.PUSH_WORDS) {
+    if words == 0 || !gpu.createKernel(context, kernelOf(scene), code, words, 3, shader.PUSH_WORDS) {
         scene.*.failed = true
         return false
     }
     scene.*.ready = true
+    // BIN when wanted (else it is never made).
+    if scene.*.binMode == BIN_GPU || (scene.*.binMode == BIN_AUTO && context.*.deviceType != vk.PhysicalDeviceType.cpu) {
+        var bin_code: [*]u32 = undefined
+        const bin_words = shader.wordsOf(shader.BIN, scene.*.allocator, &bin_code)
+        scene.*.binReady = bin_words != 0 && gpu.createKernel(context, binKernelOf(scene), bin_code, bin_words, 2, shader.BIN_PUSH_WORDS)
+    }
+    return true
+}
+
+fn binKernelOf(scene: *Scene) -> *gpu.Kernel {
+    unsafe { return @ptrFromInt(*gpu.Kernel, @intFromPtr(scene) + @offsetOf(Scene, "binKernel")) }
+}
+
+fn binsOf(scene: *Scene) -> *gpu.Buffer {
+    unsafe { return @ptrFromInt(*gpu.Buffer, @intFromPtr(scene) + @offsetOf(Scene, "bins")) }
+}
+
+// The bins (device memory) of at least `bytes`; false without.
+fn fitBins(scene: *Scene, context: *gpu.Context, bytes: usize) -> bool {
+    if scene.*.binsBytes >= bytes { return true }
+    if scene.*.binsBytes > 0 {
+        gpu.destroyBuffer(context, binsOf(scene))
+        scene.*.binsBytes = 0
+    }
+    const size = bytes + bytes / 4
+    if !gpu.createDeviceBuffer(context, binsOf(scene), size) { return false }
+    scene.*.binsBytes = size
     return true
 }
 
@@ -457,6 +506,14 @@ pub fn render(scene: *Scene, context: *gpu.Context, target: vk.Buffer, width: u3
     if scene.*.viewX + view_width > @intCast(i32, width) { view_width = @intCast(i32, width) - scene.*.viewX }
     if scene.*.viewY + view_height > @intCast(i32, height) { view_height = @intCast(i32, height) - scene.*.viewY }
     if view_width <= 0 || view_height <= 0 { return true }
+    const binning = std.time.monotonicNanoseconds()
+    scene.*.binnedOnGpu = false
+    if scene.*.binReady {
+        // (A failed dispatch fails the frame, as the one below would.)
+        if renderBinned(scene, context, target, width, @intCast(u32, view_width), @intCast(u32, view_height), binning) { return scene.*.binnedOnGpu }
+        // (No room for the bins: the CPU bins, from now on.)
+        scene.*.binReady = false
+    }
     bin(scene)
     const tiles = @intCast(usize, scene.*.tilesX * scene.*.tilesY)
     const index_offset = tiles * 2
@@ -480,6 +537,7 @@ pub fn render(scene: *Scene, context: *gpu.Context, target: vk.Buffer, width: u3
         data[prim_offset + at] = scene.*.words[at]
         at += 1
     }
+    scene.*.binNs = @intCast(usize, std.time.monotonicNanoseconds() - binning)
     const push = shader.Push.{
         .viewX = @intCast(u32, scene.*.viewX),
         .viewY = @intCast(u32, scene.*.viewY),
@@ -491,11 +549,104 @@ pub fn render(scene: *Scene, context: *gpu.Context, target: vk.Buffer, width: u3
         .indexOffset = @intCast(u32, index_offset),
         .primOffset = @intCast(u32, prim_offset),
         .flags = 0,
+        .headerOffset = 0,
     }
-    var buffers: [2]vk.Buffer = [2]vk.Buffer{ target, bufferOf(scene).*.buffer }
+    // (The lists are in the data, after the headers.)
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ target, bufferOf(scene).*.buffer, bufferOf(scene).*.buffer }
     unsafe {
         return gpu.dispatch(context, kernelOf(scene), &buffers, &push, gpu.groups(@intCast(u32, view_width), 16), gpu.groups(@intCast(u32, view_height), 16))
     }
+}
+
+// render with the GPU binning (scene_shader.mlx's BIN): the primitives
+// sorted here, their order and boxes up with them; BIN's passes, then
+// the scene, all in the frame (binnedOnGpu: whether they were recorded).
+// False when the bins found no memory.
+fn renderBinned(scene: *Scene, context: *gpu.Context, target: vk.Buffer, width: u32, view_width: u32, view_height: u32, started: usize) -> bool {
+    sort(scene)
+    const count = scene.*.count
+    const tiles_x = @intCast(usize, scene.*.tilesX)
+    const tiles_y = @intCast(usize, scene.*.tilesY)
+    const tiles = tiles_x * tiles_y
+    const block = @intCast(usize, shader.SUPER)
+    const blocks_x = (tiles_x + block - 1) / block
+    const blocks_y = (tiles_y + block - 1) / block
+    const blocks = blocks_x * blocks_y
+    // A block keeps every primitive (up to 65536); the tiles' lists are
+    // as many words as the CPU's (MAX_INDICES).
+    var coarse_capacity = if count > 0 { count } else { 1 }
+    if coarse_capacity > 65536 { coarse_capacity = 65536 }
+    const coarse_base = blocks
+    const header_base = coarse_base + blocks * coarse_capacity
+    const list_base = header_base + tiles * 2
+    const bin_words = list_base + MAX_INDICES
+    if !fitBins(scene, context, bin_words * 4) { return false }
+    const order_offset: usize = 0
+    const box_offset = count
+    const prim_offset = box_offset + count * 4
+    const words = prim_offset + count * WORDS
+    if !fit(scene, context, words * 4) { return false }
+    const data: [*]u32 = unsafe { @ptrFromInt([*]u32, bufferOf(scene).*.address) }
+    var at: usize = 0
+    while at < count {
+        data[order_offset + at] = scene.*.order[at]
+        at += 1
+    }
+    at = 0
+    while at < count * 4 {
+        data[box_offset + at] = @bitCast(u32, scene.*.boxes[at])
+        at += 1
+    }
+    at = 0
+    while at < count * WORDS {
+        data[prim_offset + at] = scene.*.words[at]
+        at += 1
+    }
+    scene.*.binNs = @intCast(usize, std.time.monotonicNanoseconds() - started)
+    var push = shader.Bin.{
+        .pass = shader.COARSE,
+        .tilesX = @intCast(u32, tiles_x),
+        .tilesY = @intCast(u32, tiles_y),
+        .blocksX = @intCast(u32, blocks_x),
+        .blocksY = @intCast(u32, blocks_y),
+        .count = @intCast(u32, count),
+        .orderOffset = @intCast(u32, order_offset),
+        .primOffset = @intCast(u32, prim_offset),
+        .boxOffset = @intCast(u32, box_offset),
+        .coarseCapacity = @intCast(u32, coarse_capacity),
+        .budget = @intCast(u32, MAX_INDICES),
+        .coarseBase = @intCast(u32, coarse_base),
+        .headerBase = @intCast(u32, header_base),
+        .listBase = @intCast(u32, list_base),
+        .unused = 0,
+        .unused2 = 0,
+    }
+    var bin_buffers: [2]vk.Buffer = [2]vk.Buffer{ bufferOf(scene).*.buffer, binsOf(scene).*.buffer }
+    var good = false
+    unsafe { good = gpu.dispatch(context, binKernelOf(scene), &bin_buffers, &push, gpu.groups(@intCast(u32, blocks), shader.BIN_GROUP), 1) }
+    push.pass = shader.FINE_COUNT
+    unsafe { good = good && gpu.dispatch(context, binKernelOf(scene), &bin_buffers, &push, gpu.groups(@intCast(u32, tiles), shader.BIN_GROUP), 1) }
+    push.pass = shader.SCAN
+    unsafe { good = good && gpu.dispatch(context, binKernelOf(scene), &bin_buffers, &push, 1, 1) }
+    push.pass = shader.FINE
+    unsafe { good = good && gpu.dispatch(context, binKernelOf(scene), &bin_buffers, &push, gpu.groups(@intCast(u32, tiles), shader.BIN_GROUP), 1) }
+    const scene_push = shader.Push.{
+        .viewX = @intCast(u32, scene.*.viewX),
+        .viewY = @intCast(u32, scene.*.viewY),
+        .viewWidth = view_width,
+        .viewHeight = view_height,
+        .targetOffset = 0,
+        .targetStride = width,
+        .tilesX = @intCast(u32, tiles_x),
+        .indexOffset = 0,
+        .primOffset = @intCast(u32, prim_offset),
+        .flags = shader.REVERSED,
+        .headerOffset = @intCast(u32, header_base),
+    }
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ target, bufferOf(scene).*.buffer, binsOf(scene).*.buffer }
+    unsafe { good = good && gpu.dispatch(context, kernelOf(scene), &buffers, &scene_push, gpu.groups(view_width, 16), gpu.groups(view_height, 16)) }
+    scene.*.binnedOnGpu = good
+    return true
 }
 
 // ---------------------------------------------------------------------------
