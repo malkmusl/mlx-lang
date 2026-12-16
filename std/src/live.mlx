@@ -21,7 +21,9 @@
 //                 number, start (ns), CPU ns | GPU ns << 32 (each held
 //                 to 32 bits: 4.29 s)
 //     samples     2000 entries (10 s at 200 Hz) of 36 words: sequence,
-//                 time (ns), frame, depth, 32 return addresses
+//                 time (ns, the monotonic clock's), frame, depth, 32
+//                 return addresses (the first where the thread was, plus
+//                 one: live_sampler.mlx)
 //     allocations 65536 entries of 5 words: sequence, time (ns), frame,
 //                 place, bytes | freed << 63
 //     snapshots   two buffers, each a page of sequence and length, then
@@ -57,7 +59,9 @@
 // stood still for 10 s, and those of the flags the program was started
 // with, std.crash.install's: MLX_FRAMES, MLX_LEAK_CHECK, MLX_PROFILE) are
 // compared with what the producers were told, and each one whose bit
-// changed is told (onChange). MLX_LIVE_TEST_CLOCK=N makes the clock go N
+// changed is told (onChange); the return addresses of the samples since
+// the last look that have no name yet get one, through std.crash's
+// describer (describeWith). MLX_LIVE_TEST_CLOCK=N makes the clock go N
 // times as fast (tests).
 //
 // No import of the std root: this module is in the compiler's own import
@@ -417,6 +421,20 @@ var toggleOn: [16]bool = undefined
 // The program's name, for the segment (the last part of its file's path).
 var nameBuffer: [4096]u8 = undefined
 
+// Names a return address (path:line:name+0xOFFSET) into `out`: std.crash's
+// describeReturn, as std.debug_allocator's Describe (not imported: it
+// imports the page allocator, which imports this module).
+pub const Describe = fn(address: usize, out: [*]u8, length: *usize) -> void
+// Given once, by crash.install (std.crash imports this module, so this
+// one does not import it back).
+var describer: ?Describe = null
+// The segment whose samples were named, and the samples named so far (the
+// sample ring's head as it was); a name's room.
+var namedBase: usize = 0
+var namedSamples: usize = 0
+var nameRoom: [8192]u8 = undefined
+var nameReturns: [32]usize = undefined
+
 fn monotonic() -> usize {
     var seconds: isize = 0
     var nanoseconds: isize = 0
@@ -511,6 +529,9 @@ fn look(now: usize) -> void {
     // A segment that is not this process's (a branch's copy of its
     // parent's, where no page is zeroed in the child) is let go of now.
     const pid = host.processId()
+    // A forked child (the pid the last look found is its parent's): the
+    // timers and threads its producers started are not its own.
+    const forked = ownPid != pid
     ownPid = pid
     const foreign = segment != 0 && word(segment + PID_AT).* != pid
     if foreign || (writable() == 0 && now - started >= ALIVE_NS / speed && now >= retryAt) {
@@ -530,24 +551,79 @@ fn look(now: usize) -> void {
     }
     const bits = watcher | @atomicLoad(u32, &flagBits, acquire)
     @atomicStore(u32, &seen, bits, release)
-    tell(bits)
+    tell(bits, forked)
+    nameSamples()
 }
 
-// Each toggle whose bit is not as it was last told, told.
-fn tell(bits: u32) -> void {
+// Each toggle whose bit is not as it was last told, told; in a forked
+// child (`again`), each one that is on, told so again (std.live's sampler
+// makes the child's own timer: a toggle told on while it is on does
+// nothing more).
+fn tell(bits: u32, again: bool) -> void {
     const claimed = @atomicLoad(usize, &toggleClaims, acquire)
     var slot: usize = 0
     while slot < claimed && slot < TOGGLES {
         const function = @atomicLoad(usize, &toggleFunctions[slot], acquire)
         if function != 0 {
             const on = (bits & toggleBits[slot]) != 0
-            if on != toggleOn[slot] {
+            if on != toggleOn[slot] || (again && on) {
                 toggleOn[slot] = on
                 unsafe { @ptrFromInt(Toggle, function)(on) }
             }
         }
         slot += 1
     }
+}
+
+// How the samples' return addresses are named (std.crash.install gives
+// its describeReturn).
+pub fn describeWith(describe: Describe) -> void { describer = describe }
+
+// Names the return addresses of the samples since the last look that the
+// segment has no name for: the describer's text up to the offset
+// (path:line:function). An entry still being written stops this until the
+// next look; one a lapping writer took is passed.
+fn nameSamples() -> void {
+    const base = writable()
+    if base == 0 || describer == null { return }
+    if base != namedBase {
+        namedBase = base
+        namedSamples = 0
+    }
+    const head = @atomicLoad(usize, word(base + SAMPLE_HEAD_AT), acquire)
+    if head - namedSamples > SAMPLE_SLOTS { namedSamples = head - SAMPLE_SLOTS }
+    while namedSamples < head {
+        const fields = words(base + SAMPLES_AT + (namedSamples % SAMPLE_SLOTS) * SAMPLE_SIZE)
+        const sequence = @atomicLoad(usize, &fields[0], acquire)
+        if sequence == 0 { return }
+        if sequence == namedSamples + 1 {
+            const depth = if fields[3] < RETURNS { fields[3] } else { RETURNS }
+            var at: usize = 0
+            while at < depth {
+                nameReturns[at] = fields[4 + at]
+                at += 1
+            }
+            // The fields' loads stay before the second check.
+            @fence(acquire)
+            if @atomicLoad(usize, &fields[0], acquire) == sequence {
+                at = 0
+                while at < depth {
+                    nameReturn(nameReturns[at])
+                    at += 1
+                }
+            }
+        }
+        namedSamples += 1
+    }
+}
+
+fn nameReturn(address: usize) -> void {
+    if address == 0 || named(address) { return }
+    var described: usize = 0
+    describer.?(address, &nameRoom, &described)
+    var length: usize = 0
+    while length < described && length < 8192 && nameRoom[length] != 43 && nameRoom[length] != 32 { length += 1 }
+    if length > 0 { putName(address, nameRoom[0..length]) }
 }
 
 // The program was started to record `bits` (std.crash.install, from the
@@ -575,8 +651,9 @@ pub fn on(bit: u32) -> bool {
 // thread that runs it: never from a signal handler or brixOS's upcall,
 // and with no allocator's lock held (the heap's check points come once it
 // let go of its lock), so it may take memory from the heap. Told at the next
-// check point when the bit is on already. At most 16 toggles; more are not
-// told.
+// check point when the bit is on already, and in a forked child, on again
+// when it is on (its timers and threads are its parent's): a toggle told
+// on while on keeps what it has. At most 16 toggles; more are not told.
 pub fn onChange(bit: u32, turn: Toggle) -> void {
     const slot = @atomicRmw(usize, &toggleClaims, add, 1, acq_rel)
     if slot >= TOGGLES { return }

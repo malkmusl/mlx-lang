@@ -23,6 +23,16 @@
 // keepFrame folds into the first; with the bit off, 10 more frames add
 // nothing to the ring.
 //
+// Mode `profile` (run with MLX_LIVE_TEST_CLOCK=100): a watcher's PROFILE
+// bit starts the main thread's sampler; 300 ms in `spin` (busy) and 300
+// ms in `rest` (asleep, a sleep the samples interrupt) give 80 samples or
+// more, at least 40 % with `spin` among their names and 40 % with `rest`
+// (the names given at the check points); a 100 ms sleep with the sampler
+// running still sleeps 100 ms, std.time's and std.linux's; with the bit
+// off, 200 ms add no sample. Mode `profile_fork` (with MLX_PROFILE=1 as
+// well): a forked child, whose parent's timer it does not inherit, samples
+// into its own segment after its first check point.
+//
 // Exits 13 when all hold, else the number of the check that failed.
 const std = @import("std")
 const crash = @import("std.crash")
@@ -344,6 +354,132 @@ fn frames() -> u8 {
     return 13
 }
 
+// The watcher of mode `profile`, whose heartbeat the loops keep up.
+var watcher: live_read.Reader = undefined
+
+fn sampleHead(base: usize) -> usize {
+    unsafe { return @atomicLoad(usize, @ptrFromInt(*usize, base + live.SAMPLE_HEAD_AT), acquire) }
+}
+
+// Busy for `duration_ns`, check points and heartbeats on the way.
+fn spin(duration_ns: usize) -> void {
+    const until = realNs() + duration_ns
+    while realNs() < until {
+        live_read.heartbeat(&watcher)
+        live.checkPoint()
+    }
+}
+
+// Asleep for `duration_ns`, 20 ms at a time, check points and heartbeats
+// in between.
+fn rest(duration_ns: usize) -> void {
+    const until = realNs() + duration_ns
+    while realNs() < until {
+        live_read.heartbeat(&watcher)
+        live.checkPoint()
+        _ = std.time.sleepNanoseconds(20000000)
+    }
+}
+
+fn endsWith(text: []const u8, end: []const u8) -> bool {
+    return text.length >= end.length && same(text[text.length - end.length..text.length], end)
+}
+
+fn startsWith(text: []const u8, start: []const u8) -> bool {
+    return text.length >= start.length && same(text[0..start.length], start)
+}
+
+// Whether a sample has a return address named `path:LINE:function` (this
+// file's `function`).
+fn sampled(reader: *live_read.Reader, sample: *live_read.Sample, function: []const u8) -> bool {
+    var at: usize = 0
+    while at < sample.*.depth {
+        const name = live_read.nameOf(reader, sample.*.returns[at])
+        if startsWith(name, "tests/support/live_program.mlx:") && endsWith(name, function) && name[name.length - function.length - 1] == 58 { return true }
+        at += 1
+    }
+    return false
+}
+
+fn profile() -> u8 {
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 90 }
+    var sample: live_read.Sample = undefined
+    if live.on(live.PROFILE) || live_read.nextSample(&watcher, &sample) { return 91 }
+    live_read.setWanted(&watcher, live.PROFILE)
+    live_read.heartbeat(&watcher)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if !live.on(live.PROFILE) { return 92 }
+    // Samples from here on.
+    while live_read.nextSample(&watcher, &sample) { }
+    spin(300000000)
+    rest(300000000)
+    // The names of the last samples' new return addresses.
+    live.wake()
+    live.checkPoint()
+    var total: usize = 0
+    var in_spin: usize = 0
+    var in_rest: usize = 0
+    while live_read.nextSample(&watcher, &sample) {
+        total += 1
+        if sampled(&watcher, &sample, "spin") { in_spin += 1 }
+        if sampled(&watcher, &sample, "rest") { in_rest += 1 }
+    }
+    if total < 80 { return 93 }
+    if in_spin * 10 < total * 4 { return 94 }
+    if in_rest * 10 < total * 4 { return 95 }
+    // A sleep the sampler interrupts sleeps its whole time.
+    var before = realNs()
+    _ = std.time.sleepNanoseconds(100000000)
+    if realNs() - before < 100000000 { return 96 }
+    before = realNs()
+    std.linux.sleepMilliseconds(100)
+    if realNs() - before < 100000000 { return 97 }
+    // Off: no sample in 200 ms.
+    live_read.setWanted(&watcher, 0)
+    live_read.heartbeat(&watcher)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if live.on(live.PROFILE) { return 98 }
+    const head = sampleHead(base)
+    spin(200000000)
+    if sampleHead(base) != head { return 99 }
+    return 13
+}
+
+// MLX_PROFILE=1: the parent samples, and so does a forked child, into its
+// own segment once it has one.
+fn profileFork() -> u8 {
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 100 }
+    spin(50000000)
+    if sampleHead(base) == 0 { return 101 }
+    const parent = live_read.pid(&watcher)
+    const child = std.linux.process.fork()
+    if child < 0 { return 102 }
+    if child == 0 {
+        var code: usize = 13
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        // (Its segment may be mapped where its parent's was.)
+        const own = live.address()
+        var mine: live_read.Reader = undefined
+        if own == 0 || !live_read.attach(&mine, own, live.size()) || live_read.pid(&mine) == parent { code = 103 }
+        if code == 13 {
+            spin(100000000)
+            if sampleHead(own) < 5 { code = 104 }
+        }
+        std.linux.exitGroup(code)
+    }
+    var status: usize = 0
+    if std.linux.process.waitProcess(child, &status, 0) != child { return 105 }
+    const code = std.linux.process.exitStatus(status)
+    if code != 13 { return @intCast(u8, code) }
+    return 13
+}
+
 fn named(argument: [*]const u8, name: []const u8) -> bool {
     var at: usize = 0
     while at < name.length {
@@ -358,5 +494,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "branch") { return checkpoints(false) }
     if arguments.length > 1 && named(arguments[1], "flags") { return flags() }
     if arguments.length > 1 && named(arguments[1], "frames") { return frames() }
+    if arguments.length > 1 && named(arguments[1], "profile") { return profile() }
+    if arguments.length > 1 && named(arguments[1], "profile_fork") { return profileFork() }
     return checks()
 }

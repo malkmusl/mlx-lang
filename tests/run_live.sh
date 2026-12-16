@@ -10,7 +10,12 @@
 # child's own segment (with the page a child sees zeroed, and without it,
 # as on brixOS); and MLX_PROFILE turning the profile on from the
 # start; and std.diagnostics' frames, which a watcher's FRAMES bit turns on
-# and off, into the segment, a later GPU time as a second entry.
+# and off, into the segment, a later GPU time as a second entry. Last the
+# main thread's sampler: a watcher's PROFILE bit gives samples named at the
+# check points (the functions the program spent its time in), sleeps the
+# signal cuts short still sleep their time, the bit off adds none; and a
+# forked child of a program started with MLX_PROFILE=1 samples into its own
+# segment.
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
@@ -55,5 +60,18 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program frames exited $status"
     sed 's/^/     /' "$work/frames.out"
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 "$work/live_program" profile > "$work/profile.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" profile_fork > "$work/profile_fork.out" 2>&1 || status=$?
+fi
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: profile"
+else
+    echo "FAIL live: live_program's profile exited $status"
+    sed 's/^/     /' "$work/profile.out" "$work"/profile_fork.out 2>/dev/null || true
     exit 1
 fi
