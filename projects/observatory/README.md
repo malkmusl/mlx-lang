@@ -233,6 +233,10 @@ how many times. The edges pull on the layout for a few dozen rounds:
 - A spring holds each node near where it was packed, so the order stays
   readable, and sibling groups are kept from overlapping.
 
+The Galactic Architecture update (subsystems as galaxies, scalable
+physics, semantic level of detail) is planned in
+[`docs/internals/observatory-galaxy.md`](../../docs/internals/observatory-galaxy.md).
+
 ## Findings
 
 The sidebar's *Findings* section opens lists in the panel. The members of
