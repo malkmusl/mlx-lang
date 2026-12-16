@@ -7,6 +7,7 @@
 # kernel itself on one processor at a time, by its lock): a pipeline's
 # programs, background jobs, a shell restart while others run; sysinfo
 # says how many processors ran programs, and that no flush was asked for
+# and no address handed out a second time
 # (programs with one thread: tools/check_brix_threads.sh has the others). (tools/check_brix_smp_many.sh:
 # 8, 16 and 65 processors, each one busy, and the scheduler's cases.)
 #
@@ -107,4 +108,8 @@ echo "ok   sysinfo says each processor's time running programs"
 # interrupt, no change that asked for one, none waiting.
 grep -aq '^flushes of spaces on several processors: 0 interrupts, 0 changes, 0 waiting$' "$work/serial.txt" || fail "programs with one thread caused a flush (or sysinfo does not say the flushes)"
 echo "ok   no flush was asked for: every program here has one thread"
+# ... and none of them gets an address a second time (step 13: only a
+# process that has had a second thread does; tools/check_brix_places.sh).
+grep -aq '^mappings placed at addresses given back: 0$' "$work/serial.txt" || fail "a program with one thread was placed at an address given back (or sysinfo does not say the count)"
+echo "ok   no mapping was placed at an address given back: every program here has one thread"
 echo PASS

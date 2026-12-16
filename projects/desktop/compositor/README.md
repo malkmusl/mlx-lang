@@ -148,7 +148,11 @@ frame's way into the output's memory:
 perf: 60 fps (60 frames in 1003 ms), a frame takes 6337 us on average: composing 4379 us (uploading 0, GPU 0, copying out 0), to the screen 1958 us; 7027 us at most
 ```
 
-`composing` is the renderer's work (in brackets its parts with Vulkan),
+`composing` is the renderer's work (in brackets its parts with Vulkan;
+on brixOS `waiting` is how long a frame's submit stood before the card
+began it, and `composed N of 1000 pixels`, last in the brackets, how much
+of the output the frames composed: what changed, 1000 when every frame
+was all of it),
 `to the screen` the copy of the composed rows into a dumb buffer or, on
 brixOS, into the framebuffer; what is left of a frame's time is the
 bookkeeping around the two. The line comes with the first frame a second
@@ -1179,6 +1183,17 @@ as a dma-buf and imported with `VK_EXT_external_memory_dma_buf`, the
 shader stepping rows by the buffer's pitch). A client buffer is therefore
 kept until the client commits the next one, then released. The result is
 pixel-identical to the CPU renderer.
+
+A frame is composed in the part of the output that changed (the scene's
+damage for the frame's buffer, see "Drawing only what changed") and
+nowhere else: the buffer keeps the frame before, every dispatch is cut to
+that part before it is recorded, and one with nothing in it is not
+recorded at all. A blur made out of the frame has all it reads in that
+part (the damage takes a touched blur in whole while this renderer
+composes, which keeps none). Where an XRGB surface covers the part,
+nothing under it is drawn. A frame with nothing to compose, write or copy
+out asks the card nothing. Frames that draw a window scaled (growing open,
+the previews) and the first frame into a buffer are composed whole.
 
 Drivers that cannot import the output or that shared memory (RADV and the
 other amdgpu drivers import only anonymous host memory, not the memfd

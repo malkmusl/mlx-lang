@@ -301,6 +301,25 @@ not write are mapped without the write bit. projects/brix/tools/
 threadtest runs the cases with 1, 4, 16 and 64 processors
 (tools/check_brix_threads.sh).
 
+A process that has had a second thread gets a mapping's addresses again
+(process.mlx: `placed` and `freed`; step 13 of the same plan). When the
+whole of a mapping the kernel placed is unmapped, its range and the page
+after it are given back, and the next placement takes the lowest range
+given back that fits before it takes the addresses above the last one.
+A range is handed out only when every processor that ran the space has
+answered the change over it and no region is left in it: a hole a
+program cut out of a mapping and a reservation with no pages (the guard
+below a thread's stack) stay their mapping's until all of it is
+unmapped, and only a map at the exact address replaces a reservation.
+With the addresses used up, a change over the range that fits is
+completed in place. A process with one thread gets every address once,
+as before, and runs one branch more for it. system_info counts the
+mappings placed at an address given back (`sysinfo`: "mappings placed
+at addresses given back"); projects/brix/tools/placetest maps and
+unmaps 200 TiB with threads and holds a single-threaded program's
+addresses to what they were, with 1, 4, 16 and 64 processors
+(tools/check_brix_places.sh).
+
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
 caller's process the set of processors it may run on (the scheduler
@@ -1713,7 +1732,7 @@ gpu_engines.mlx, gpu_smc_sdma.mlx, gpu_compute.mlx, gpu_graphics.mlx and
 gpu_first_space.mlx, after the study of the kernel's part of that, its
 section 8, worked out from Linux 6.6's amdgpu).
 
-They come up at every boot by themselves, all seven stages, once the
+They come up at every boot by themselves, all eight stages, once the
 system runs. The kernel's start only reads the card (S0, below). The
 init asks the kernel for the stages when its boot splash is on the
 screen and before it starts the first service (the native call
@@ -1728,15 +1747,20 @@ boot with a digit; the sum over the picture's memory is not taken (on
 the RX 580 it takes 2.8 s a look for a picture of 3840x1080, and the
 picture is the splash's by then, which says nothing of a step). The
 machine stands still for the stages' time, about ten seconds on the RX
-580 by the steps' own times at a boot with 7 held: the splash says
+580 by the steps' own times at a boot with 7 held (stage 8's steps come
+on top; their lines say their own times): the splash says
 "Starting the graphics card" and does not move, then goes on. The
 kernel's log has a line before the steps ("gpu: the system asks for the
 card's engines: the stages run now as at a boot with a digit, ...") and
-one after them ("gpu: the card's engines for the system: up to stage 7
-of 7, programs' work is served; the machine stood still for 9480 ms"),
+one after them ("gpu: the card's engines for the system: up to stage 8
+of 8, programs' work is served; the machine stood still for ... ms"),
 and the init's says what the kernel answered ("impulse: the graphics
-card's engines: brought up, stage 7, programs' work on the card is
-served; the machine stood still for 9480 ms"). A step that fails is
+card's engines: brought up, stage 8, programs' work on the card is
+served; the machine stood still for ... ms"). Where stage 8 does not
+raise the engine clock (its step refused or failed, below), programs'
+work is served all the same and the line says so ("up to stage 7 of 8
+(the engine clock was not raised: the step's line is above), programs'
+work is served at the clocks the firmware left"). A step that fails is
 caught and said as at a boot with a digit; the init goes on whatever the
 answer, and the desktop composes on the processor then. The stages run
 once a boot: a second request answers how they stand and runs nothing.
@@ -1760,7 +1784,7 @@ Info.STAGE):
   back. (At a boot without a digit a card that a start before this one
   left running is halted there as well, as at any boot that goes beyond
   stage 0.)
-- 1 to 7: that stage while the kernel starts, before the first program,
+- 1 to 8: that stage while the kernel starts, before the first program,
   with every line on the screen and the picture's memory summed around
   each step: for looking at a stage step by step, and for a machine that
   stands still in the request (the last line on the screen is then the
@@ -1898,7 +1922,37 @@ Info.STAGE):
   fault), and a third shows the ring went on. The address space is given
   back afterwards; if a program in it did not end, it is emptied and kept
   until the machine stops instead. This is what the Vulkan driver's
-  programs run in (kernel/gpu_space.mlx).
+  programs run in (kernel/gpu_space.mlx). A boot with 7 held brings the
+  card up for programs and sets no clock: the engine clock stays as the
+  firmware left it.
+- 8: stage 8, the engine clock raised from the level the firmware left
+  (kernel/gpu_power.mlx, after Linux 6.6's powerplay for this card, its
+  sequence and the meaning of its messages; the code is ours). The levels
+  are the card's own: "gpu: step P1" reads the PowerPlay table from the
+  card's ROM, has the ROM's own tables work out the voltages the table
+  leaves to the chip, the dividers of every level and the memory
+  arbiter's timings, and changes nothing of the card's. "gpu: step P2"
+  writes the SMC its table and the arbiter's timings, each read back,
+  and switches the SMC's power management on with engine levels and
+  voltage control alone, the boot level alone enabled; the memory clock
+  is not set (the arbiter's table is the one part of the memory side the
+  SMC cannot do without). "gpu: step P3" enables the highest level alone
+  and reads the clock back from the SMC ("the engine clock raised: ...
+  MHz before, ... MHz now (level ... of the card's table, alone enabled,
+  at ... mV set by the SMC)"). Every message's answer is checked. On a
+  refusal, an answer that does not come or a read-back that does not
+  match, the line says which step failed and the card goes back to what
+  it was before the stage: the SMC's power management off as Linux
+  switches it off, the arbiter on its first set, the SMC's words and the
+  registers as they were. The SMC's fan and thermal control is not
+  switched on; the kernel guards the heat instead with the temperature
+  it reads once a second anyway: at 80 C or more (5 C under the table's
+  target where that is lower) the boot level alone is enabled again,
+  10 C under that the highest again, and the step's line says so. The
+  clocks' line (clocksNow) says what the SMC runs at before and after.
+  When the machine restarts or powers off, the stage is undone first
+  ("gpu: the engine clock on the way down"). tests/543 holds the levels,
+  the sequence, every refusal undone and the guard on a made-up table.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
@@ -2133,7 +2187,7 @@ table.
 The rings are stopped again when the machine restarts or powers off.
 
 On the machine: start it without a key and look in the kernel's log
-for "gpu: the card's engines for the system: up to stage 7 of 7,
+for "gpu: the card's engines for the system: up to stage 8 of 8,
 programs' work is served; the machine stood still for ... ms", with
 every step's line before it ("gpu: step V1: address space 1 (directory
 at ...) ... an unmapped write faulted as it should (page 0x12345, a
@@ -2142,16 +2196,17 @@ memory not summed"). If a step fails, its line says why, and the log
 shows the card's state; the steps before it stay up. If the machine
 stands still with the splash on the screen and does not go on, switch it
 off and hold 0 at the next start: nothing of the stages runs then. The
-log of a boot that stood still is lost with it; hold 7 instead to have
+log of a boot that stood still is lost with it; hold 8 instead to have
 every step's line on the screen: the step after the last line is where
-it stands.
+it stands. If it is stage 8 that troubles the machine, hold 7: the card
+comes up for programs and its clocks stay as the firmware left them.
 
 F keeps every stage at 0, at a boot without a digit too: nothing is
 started later there. One line says which stage a boot goes to, when and
-why ("gpu: this boot: the card's engines up to stage 7, a program's
-address space, once the system asks for them (no digit was pressed; 0
-held while the machine starts leaves them only read, 1 to 7 runs that
-stage at once with its lines on the screen)", or "gpu: this boot: the
+why ("gpu: this boot: the card's engines up to stage 8, the engine
+clock raised, once the system asks for them (no digit was pressed; 0
+held while the machine starts leaves them only read, 1 to 8 runs that
+stage at once with its lines on the screen, and 7 sets no clock)", or "gpu: this boot: the
 card's engines up to stage 2, the interrupt ring (2 was pressed at this
 start and holds for this boot only)"). Each
 step has one line that says whether it worked; a step that fails puts

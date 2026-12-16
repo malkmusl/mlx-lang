@@ -225,10 +225,32 @@ composed on the card and read back into the frame that goes to
 THE DESKTOP'S PROGRAMS draw on the card the same way: each offers the
 driver before its first window, std.ui's canvas (std.ui.gpu_canvas)
 opens a device of its own (a context on the card, the self-test run
-once more), records a frame's commands, has the card paint them into a
-buffer in the system's memory and copies the frame from there into the
-window's shared memory (the panel's "gpu, copied into shared memory":
-the device shares no memory with the compositor yet). A program's log
+once more), records a frame's commands and has the card paint them
+straight into the window's shared memory, where the compositor reads
+the frame (the panel's "gpu, into shared memory"): the driver takes the
+window's two buffers, pages of the program's own, as memory
+(VK_EXT_external_memory_host; the kernel holds the pages for the card
+while the memory lives, gpu_memory_of, which takes pages the caller may
+write). The panel first has the card paint the canvas's test picture
+into a shared page and holds it against the processor's; a card that
+paints another picture there, or a window whose pages the system does
+not take, has the card paint into a buffer in the system's memory and
+copies the frame from there ("gpu, copied into shared memory"), and the
+program's log says why (`MLX_VULKAN_NO_HOST_IMPORT=1` keeps one
+program's frames copied). A frame holds its commands against those of the
+frame painted before: one that changed nothing asks nothing of the card
+and gives the compositor nothing, one that changed a part has that part
+alone painted (and named to the compositor as its damage). The
+compositor still copies a client's frame into memory of its own (its
+renderer's upload): it maps a client's pool to be read
+(projects/desktop/compositor/shell.mlx), and the kernel holds for the
+card only pages the caller may write (gpucalls.mlx's pin: the card may
+write what it is given), so the renderer's import of a pool is refused
+and it uploads as before. What is missing for that copy to go: a
+gpu_memory_of that holds pages the caller may only read (a flag of the
+call; the pin without the write test and without making a shared page
+the caller's own; gpu_map refusing WRITE on such an object), and the
+driver asking for it when the hold to write is refused. A program's log
 says which device draws, `canvas: AMD Radeon RX 580 (Polaris 10)`, or
 why it draws on the processor: `no card` (QEMU; a boot below the stage
 that serves programs says the record's reason), the self-test with its
@@ -243,11 +265,16 @@ finish (the wait's five seconds) closes the program's device, and the
 program draws on the processor from then on and says so. What a program
 holds of the system's memory for the card: 24.6 MiB for the canvas (its
 lists and tiles, 4.6 MiB; four glyph atlases and the images, 20 MiB)
-and its window's frame twice (a 1200x800 window: 3.8 MiB each).
+and its window's frame twice (a 1200x800 window: 3.8 MiB each; the
+window's own pages count as the buffers in the system's memory did).
 `tests/540_canvas_card_runtime.mlx` runs this path over the kernel's
 code and the card's model: frames of a window against the processor's
 canvas pixel for pixel, the kernel's counts from frame to frame, two
-programs at once, a hang in a frame, the reasons.
+programs at once, frames that change nothing or a part, frames painted
+into the window's own pages, a hang in a frame, the reasons;
+`tests/518_gpu_calls_driver_runtime.mlx` the driver's side of the
+program's own pages (what is taken, what is refused, what is given
+back).
 
 The proof: `tests/508_vulkan_host_card_runtime.mlx` (the host card: the
 calls, streams built by hand word for word as the study's 4.2 and 4.3

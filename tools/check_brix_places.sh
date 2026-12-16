@@ -24,7 +24,9 @@
 #     reads a page's bytes where an object was placed after it; stacks
 #     unmapped by their threads' ends; 200 TiB mapped and unmapped in
 #     all by several threads at once; the addresses used up to the
-#     start stack and a mapping that still finds its place.
+#     start stack and a mapping that still finds its place; children
+#     that start a thread, place mappings and end with ranges given
+#     back, after which the machine's free memory is what it was.
 #
 # What is checked is results and counts, never times: every line of the
 # tool, the kernel's count of mappings placed at addresses given back (0
@@ -111,14 +113,15 @@ for n in "${counts[@]}"; do
     output > "$work/serial.text"
     mv "$work/serial.text" "$work/serial.txt"
     (( n == 1 )) || grep -aq "^brixOS: smp: $n processors listed, $n running\$" "$work/serial.txt" || fail "-smp $n: the other processors did not start"
-    ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: placetest says a case failed"
+    # (With the lines of the failed cases and what the tool counted.)
+    ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: placetest says a case failed: $(grep -aE '^FAIL |^[a-zA-Z][^:]*: [0-9]+$' "$work/serial.txt" | grep -av '^placetest' | tr '\n' ';')"
     (( $(grep -ac '^placetest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: placetest did not end with 0 failures both times"
     # The run with one thread, then the run with threads.
     sed -n '/^placetest single$/,/^placetest: [0-9]* failures$/p' "$work/serial.txt" > "$work/single.txt"
     sed '1,/^placetest: [0-9]* failures$/d' "$work/serial.txt" | sed -n '/^placetest$/,/^placetest: [0-9]* failures$/p' > "$work/threaded.txt"
     (( $(grep -ac '^ok   ' "$work/single.txt") == 3 )) || fail "-smp $n: placetest single has 3 lines to say, and said $(grep -ac '^ok   ' "$work/single.txt")"
     grep -aq '^terabytes mapped and unmapped until no_memory: 111$' "$work/single.txt" || fail "-smp $n: a process with one thread did not use its 112 TiB of placed addresses up"
-    (( $(grep -ac '^ok   ' "$work/threaded.txt") == 24 )) || fail "-smp $n: placetest has 24 lines to say, and said $(grep -ac '^ok   ' "$work/threaded.txt")"
+    (( $(grep -ac '^ok   ' "$work/threaded.txt") == 27 )) || fail "-smp $n: placetest has 27 lines to say, and said $(grep -ac '^ok   ' "$work/threaded.txt")"
     if (( scale >= 100 )); then
         mapped=$(sed -n 's/^TiB mapped and unmapped: //p' "$work/threaded.txt")
         (( mapped >= 200 )) || fail "-smp $n: $mapped TiB were mapped and unmapped, not 200"
