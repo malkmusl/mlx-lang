@@ -258,14 +258,21 @@ On top of that the map is a galaxy, found from the code's own structure
   ringed.
 - **Bridges.** The uses between two galaxies pull them together and are
   drawn as filaments from afar.
-- **Motion.** The universe, each galaxy, its arms and every file's
-  declarations turn slowly. The motion is pure decoration over where
-  everything rests: it never changes what is connected, and Alt+T (Static)
-  stops it at rest. Alt+P pauses, Alt+Z resets, Alt+F freezes the
-  selection's subsystem, Alt+[ and Alt+] change the speed, Alt+O trails,
-  Alt+N bridges, Alt+Q quality; the sidebar's **Galaxy** section has the
-  same, with steppers for speed, orbits, gravity and damping and the
-  level of detail.
+- **Simulated, not drawn.** Every file and declaration is a body with
+  mass, and every one pulls on every other in its galaxy, live: the more
+  a declaration is used, the heavier it is; a file weighs what its
+  declarations weigh. Dead code (used by nothing) is antimatter: it is
+  pushed out of what is used into the galaxy's halo and flashes where it
+  meets matter. Uses are springs between what uses and what is used, and
+  every declaration is held by its file, so stars keep their planets.
+  The galaxies start on circular orbits from where everything rests and
+  evolve from there (`physics.mlx`; `MLX_GALAXY_PHYSICS=0` turns it off,
+  the galaxies then only turn as decoration). Alt+T (Static) puts
+  everything back at rest and holds it, Alt+P pauses, Alt+Z resets,
+  Alt+F freezes the selection's subsystem, Alt+[ and Alt+] change the
+  speed, Alt+O trails, Alt+N bridges, Alt+Q quality; the sidebar's
+  **Galaxy** section has the same, with steppers for speed, orbits,
+  gravity and damping and the level of detail.
 - **Flying.** Alt+G flies to the selection's subsystem, Alt+M to its
   module, Enter to it; Ctrl+arrows fly freely; the camera follows what it
   flew to as it turns. Far away, what is too small to see is drawn as one
