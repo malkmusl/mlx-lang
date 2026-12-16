@@ -2281,6 +2281,8 @@ fn inlineCandidate(n: usize) -> usize {
 // given the slot's type and sign to extend by).
 const PLACEHOLDERS: usize = 16
 var placeholderStart: usize = 0 // (per run)
+// The width of the place each placeholder's slot was promoted from.
+var slotWidths: [PLACEHOLDERS]usize = undefined // (per run)
 pub var promotedPlaces: u64 = 0 // (per run)
 // MLX_CC_PROMOTE=0: no promotion of places.
 pub var promoting = true // (per run)
@@ -2506,10 +2508,17 @@ fn promotePlaces() -> void {
     // placeholders; the frame_locals dead, the loads and stores to the
     // slots, the copies' loads and the constants given the slots' form.
     var taken: usize = 0
+    var free: usize = 0
     g = 0
-    while g < groupCount && taken < PLACEHOLDERS {
+    while g < groupCount && free < PLACEHOLDERS {
         if groupWord(groups, g, G_OK) != 0 {
-            const slot = placeholderStart + taken
+            // (The next placeholder still dead: a later round's slots
+            // after the ones taken, or in the place of one forwarded.)
+            while free < PLACEHOLDERS && lir.getInst(program, placeholderStart + free).opcode != lir.Opcode.dead { free += 1 }
+            if free == PLACEHOLDERS { break }
+            const slot = placeholderStart + free
+            slotWidths[free] = groupWord(groups, g, G_WIDTH)
+            free += 1
             var alloca = lir.initInst(lir.Opcode.alloca, groupWord(groups, g, G_TYPE))
             alloca.arg0 = lir.NONE
             alloca.arg1 = lir.NONE
@@ -2564,6 +2573,235 @@ fn promotePlaces() -> void {
         if g3 != 0 && groupWord(groups, g3 - 1, G_SLOT) != 0 { lir.setInst(program, i, lir.initInst(lir.Opcode.dead, lir.NONE)) }
         i += 1
     }
+}
+
+// Words of the frame that only ever hold one place's address: an
+// inlined lambda's captures by reference (its closure a place of the
+// frame, or a promoted slot), the `this` of a call inlined on a local.
+// Each load of one is that address, and its stores go; the place, its
+// address no longer stored, may then be promoted (promotePlaces again).
+// Whether any went.
+fn forwardSlotAddresses() -> bool {
+    const program = ir()
+    const count = lir.instCount(program)
+    var any = false
+    var rounds: usize = 0
+    while rounds < 8 {
+        rounds += 1
+        if !forwardAddressRound(program, count) { break }
+        any = true
+    }
+    return any
+}
+
+const ADDRESS_CANDIDATES: usize = 64
+// A frame access's bytes when its width is unknown.
+const UNKNOWN_WIDTH: i64 = 1 << 20
+
+// Where address `a` points in the frame: the byte from rbp (negative
+// below it) of a frame_local's place or a constant gep from one, and the
+// frame_local.
+fn framePosition(program: *lir.Lir, a: usize, count: usize) -> (bool, i64, usize) {
+    if a >= count { return -> (false, 0, 0) }
+    const inst = lir.getInst(program, a)
+    if inst.opcode == lir.Opcode.frame_local { return -> (true, 0 - @bitCast(i64, inst.arg0), a) }
+    if inst.opcode != lir.Opcode.gep || inst.arg0 >= count { return -> (false, 0, 0) }
+    const place = lir.getInst(program, inst.arg0)
+    if place.opcode != lir.Opcode.frame_local { return -> (false, 0, 0) }
+    var offset: i64 = 0
+    if inst.arg2 != 0 {
+        if inst.arg2 > 2147483647 || inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.const_i { return -> (false, 0, 0) }
+        const index = @bitCast(i64, lir.getInst(program, inst.arg1).arg0)
+        if index < -2147483648 || index > 2147483647 { return -> (false, 0, 0) }
+        offset = index * @intCast(i64, inst.arg2)
+    }
+    return -> (true, 0 - @bitCast(i64, place.arg0) + offset, inst.arg0)
+}
+
+fn accessWidth(inst: lir.Inst) -> i64 {
+    const width = if inst.opcode == lir.Opcode.load { inst.arg1 } else { inst.arg2 }
+    if width == lir.NONE || width > 64 { return UNKNOWN_WIDTH }
+    return @intCast(i64, width)
+}
+
+fn isWordSlot(program: *lir.Lir, a: usize, count: usize) -> bool {
+    if a >= count { return false }
+    const inst = lir.getInst(program, a)
+    if inst.opcode != lir.Opcode.alloca || inst.arg0 != lir.NONE { return false }
+    if a >= placeholderStart && a < placeholderStart + PLACEHOLDERS { return slotWidths[a - placeholderStart] == 8 }
+    return true
+}
+
+fn forwardAddressRound(program: *lir.Lir, count: usize) -> bool {
+    const mark = base.scratchMark()
+    // The candidates: per one, whether a slot (1) or a frame word (0),
+    // the slot or the word's byte from rbp, the place stored (offset,
+    // bytes), whether it holds.
+    var kinds: [ADDRESS_CANDIDATES]usize = undefined
+    var keys: [ADDRESS_CANDIDATES]i64 = undefined
+    var offsets: [ADDRESS_CANDIDATES]usize = undefined
+    var sizes: [ADDRESS_CANDIDATES]usize = undefined
+    var holds: [ADDRESS_CANDIDATES]bool = undefined
+    var candidates: usize = 0
+    var i: usize = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.store && inst.arg1 < count && lir.getInst(program, inst.arg1).opcode == lir.Opcode.frame_local {
+            var kind: usize = 2
+            var key: i64 = 0
+            if isWordSlot(program, inst.arg0, count) {
+                if inst.arg2 == lir.NONE || inst.arg2 == 8 {
+                    kind = 1
+                    key = @intCast(i64, inst.arg0)
+                }
+            } else if inst.arg2 == 8 {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 && lir.getInst(program, position.2).arg1 != lir.NONE {
+                    kind = 0
+                    key = position.1
+                }
+            }
+            if kind != 2 {
+                const value = lir.getInst(program, inst.arg1)
+                var c: usize = 0
+                while c < candidates && (kinds[c] != kind || keys[c] != key) { c += 1 }
+                if c == candidates && candidates < ADDRESS_CANDIDATES {
+                    kinds[c] = kind
+                    keys[c] = key
+                    offsets[c] = value.arg0
+                    sizes[c] = value.arg1
+                    holds[c] = true
+                    candidates += 1
+                } else if c < candidates && (offsets[c] != value.arg0 || sizes[c] != value.arg1) {
+                    holds[c] = false
+                }
+            }
+        }
+        i += 1
+    }
+    if candidates == 0 { return false }
+    // Every value's uses; how many as a load's or store's address; per
+    // frame_local, its uses by constant geps used only as addresses.
+    const uses = base.scratch(count * 8)
+    const addressUses = base.scratch(count * 8)
+    const gepUses = base.scratch(count * 8)
+    unsafe {
+        const table = @ptrFromInt([*]usize, uses)
+        i = 0
+        while i < count {
+            operands.visit(program, i, lir.getInst(program, i), table, count, operands.COUNT)
+            i += 1
+        }
+    }
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if (inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store) && inst.arg0 < count { base.putWord(addressUses + inst.arg0 * 8, base.getWord(addressUses + inst.arg0 * 8) + 1) }
+        i += 1
+    }
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.gep && base.getWord(uses + i * 8) == base.getWord(addressUses + i * 8) {
+            const position = framePosition(program, i, count)
+            if position.0 { base.putWord(gepUses + position.2 * 8, base.getWord(gepUses + position.2 * 8) + 1) }
+        }
+        i += 1
+    }
+    // The accesses: a slot's by its loads and stores only, every one of
+    // a word; a frame word's by loads and stores of exactly it; neither
+    // storing anything but the place.
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.frame_local && base.getWord(uses + i * 8) != base.getWord(addressUses + i * 8) + base.getWord(gepUses + i * 8) {
+            // A place handed on: none of its words holds.
+            const low = 0 - @bitCast(i64, inst.arg0)
+            const high = if inst.arg1 == lir.NONE { if low < 0 { @intCast(i64, 0) } else { low + UNKNOWN_WIDTH } } else { low + @intCast(i64, inst.arg1) }
+            var c: usize = 0
+            while c < candidates {
+                if kinds[c] == 0 && low < keys[c] + 8 && keys[c] < high { holds[c] = false }
+                c += 1
+            }
+        } else if inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store {
+            const width = accessWidth(inst)
+            if isWordSlot(program, inst.arg0, count) {
+                var c: usize = 0
+                while c < candidates {
+                    if kinds[c] == 1 && keys[c] == @intCast(i64, inst.arg0) {
+                        if width != 8 && width != UNKNOWN_WIDTH { holds[c] = false }
+                        if inst.opcode == lir.Opcode.store && (inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.frame_local || lir.getInst(program, inst.arg1).arg0 != offsets[c] || lir.getInst(program, inst.arg1).arg1 != sizes[c]) { holds[c] = false }
+                    }
+                    c += 1
+                }
+            } else {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 {
+                    var c: usize = 0
+                    while c < candidates {
+                        if kinds[c] == 0 && position.1 < keys[c] + 8 && keys[c] < position.1 + width {
+                            if position.1 != keys[c] || width != 8 { holds[c] = false }
+                            if inst.opcode == lir.Opcode.store && (inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.frame_local || lir.getInst(program, inst.arg1).arg0 != offsets[c] || lir.getInst(program, inst.arg1).arg1 != sizes[c]) { holds[c] = false }
+                        }
+                        c += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    var c: usize = 0
+    var held: usize = 0
+    while c < candidates {
+        if kinds[c] == 1 && holds[c] {
+            const slot = @intCast(usize, keys[c])
+            if base.getWord(uses + slot * 8) != base.getWord(addressUses + slot * 8) { holds[c] = false }
+        }
+        if holds[c] { held += 1 }
+        c += 1
+    }
+    base.releaseScratch(mark)
+    if held == 0 { return false }
+    // The loads become the place's address, the stores and slots go.
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store {
+            var kind: usize = 2
+            var key: i64 = 0
+            if isWordSlot(program, inst.arg0, count) {
+                kind = 1
+                key = @intCast(i64, inst.arg0)
+            } else {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 {
+                    kind = 0
+                    key = position.1
+                }
+            }
+            if kind != 2 {
+                c = 0
+                while c < candidates && !(holds[c] && kinds[c] == kind && keys[c] == key) { c += 1 }
+                if c < candidates {
+                    if inst.opcode == lir.Opcode.load {
+                        var place = lir.initInst(lir.Opcode.frame_local, tU64)
+                        place.arg0 = offsets[c]
+                        place.arg1 = sizes[c]
+                        lir.setInst(program, i, place)
+                    } else {
+                        lir.setInst(program, i, lir.initInst(lir.Opcode.dead, lir.NONE))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    c = 0
+    while c < candidates {
+        if holds[c] && kinds[c] == 1 { lir.setInst(program, @intCast(usize, keys[c]), lir.initInst(lir.Opcode.dead, lir.NONE)) }
+        c += 1
+    }
+    return true
 }
 
 fn traceRefusal(f: *ast.Obj, why: []const u8) -> void {
@@ -3395,6 +3633,11 @@ pub fn genFunction(fn_obj: usize) -> bool {
         }
     }
     promotePlaces()
+    var again: usize = 0
+    while again < 4 && forwardSlotAddresses() {
+        promotePlaces()
+        again += 1
+    }
     if trace { dump(fn_obj, ir(), "places promoted") }
     // (The inlined bodies' places below the function's own locals.)
     ast.obj(fn_obj).*.stackSize = types.alignTo(ast.obj(fn_obj).*.stackSize, 16)
