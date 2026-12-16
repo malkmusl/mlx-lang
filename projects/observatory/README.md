@@ -258,6 +258,12 @@ On top of that the map is a galaxy, found from the code's own structure
   ringed.
 - **Bridges.** The uses between two galaxies pull them together and are
   drawn as filaments from afar.
+- **One galaxy.** The repository is one spiral galaxy with its root at
+  the middle: the files are its stars, folder by folder along four
+  arms, everything turning about one axis. `MLX_GALAXY_MANY=1` shows the
+  subsystems as galaxies of their own instead. `MLX_GALAXY_FULL=1` draws
+  everything in full detail (the demo's `full on`, `camera` and `tile`
+  render it as a poster of tiles).
 - **Simulated, not drawn.** Every file and declaration is a body with
   mass, and every one pulls on every other in its galaxy, live: the more
   a declaration is used, the heavier it is; a file weighs what its

@@ -441,6 +441,38 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
 
 ## 8. The galaxy as it is now
 
+- **One galaxy, the root at its middle** (the default; `galaxy.single`,
+  `MLX_GALAXY_MANY=1` for the subsystems below as galaxies of their
+  own). The whole repository is one disc in the plane y = 0 that turns
+  about one axis, the root's. Its files are the stars: depth first from
+  the folders at the top (the most used of each folder first), cut into
+  equal shares on four logarithmic spiral arms (three under 1 200
+  files, two under 200; pitch 0.44) that start evenly round the root, so
+  a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
+  an arm or more than one and small ones share one, and each folder is
+  one stretch. The arms grow together, each by its share at a time; a
+  star goes where it touches none placed before (a grid of cells finds
+  those near it), a little to the side of its arm's line by its key, and
+  the arms are laid twice, the second time spaced so that each reaches
+  as far out as the longest did (a thin arm is a sparse one). Every
+  folder below the root rests at the middle, its sphere round what it
+  holds; the files at the top are stars close round the root. `relax`
+  leaves the folders where they are, a star by at most 30 % of its size.
+  The core's light and the disc's haze are at the root, the folders
+  have no haze of their own (each would be a disc round much of the
+  galaxy). The physics then has one galaxy of all bodies, no tides.
+  Measured on this repository: 3 600 files on four arms of 900, about
+  1.8 turns, laid out in 170 ms.
+- **The whole codebase in full detail**: `MLX_GALAXY_FULL=1` (or the
+  demo's `full on`) draws every node, none collapsed, the smallest at
+  least 0.6 pixels; the demo's `camera PITCH DISTANCE` looks at the
+  root's middle from PITCH (thousandths of a radian, 1450 from above)
+  and DISTANCE (thousandths of its radius), and `tile K I J` draws the
+  tile in column I, row J of a picture K views wide and high (the
+  background is the whole picture's, so the tiles join without seams).
+  A scene holds up to 524 288 primitives. The poster of this repository:
+  64 tiles of 1 920 × 1 080, 15 360 × 8 640 pixels, 204 000 nodes, in
+  30 s.
 - **Subsystems** are cut top-down from the root: a folder holding at
   least 6 % of the mass splits into its children when at least two of
   them hold 0.8 % each, the uses between its children are under 40 % of
@@ -512,8 +544,11 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   like, matter and antimatter repel, so dead code is driven out of what
   is used into the galaxy's halo (held beyond 1.5 radii and slowed
   there); where it still meets matter it annihilates (a white flash, the
-  code stays). Gravity is the softened sum over every pair (Barnes–Hut,
-  one octree per kind so no cell mixes signs, θ 1.0; on a GPU device the
+  code stays). Gravity is the softened sum over every pair (`gravity.mlx`:
+  one octree of buckets of 16, each cell with its matter and its
+  antimatter apart so no sum mixes signs; walked once per bucket, not
+  per body, at θ 0.7, the far cells summed as a field and its gradient
+  at the bucket's middle, the near buckets body by body; on a GPU device the
   REPEL kernel's exact sum with signed weights for galaxies of 1 024
   bodies and more); the other galaxies act as tides (their matter less
   their antimatter at their middles, linearised about the galaxy's
