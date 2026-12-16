@@ -325,7 +325,7 @@ var scratchMark: usize = 0 // (per run)
 pub var inlining = true // (per run)
 const INLINE_COST: usize = 48
 const INLINE_ALWAYS_COST: usize = 600
-const INLINE_DEPTH: usize = 4
+const INLINE_DEPTH: usize = 6
 const INLINE_BUDGET: usize = 20000
 var inlineDepth: usize = 0 // (per run)
 var inlineBudget: usize = 0 // (per run) nodes inlined into the function being lowered
@@ -863,7 +863,14 @@ fn check(n: usize) -> bool {
             const x = if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & PARAMETER == 0 { addressedLocal(rhs) } else { 0 }
             if x != 0 {
                 if !checkType(ast.obj(x).*.ty) { return false }
-                if ast.obj(x).*.storedAt == 0 && localFlag(t) & ALIAS_STORE == 0 {
+                if ast.obj(x).*.storedAt == 0 && localFlag(t) & (ALIAS_STORE | INLINED_PLACE) == 0 {
+                    // (x is written through tmp, so x keeps storage of its
+                    // own: an alias itself (`bytes = data` of an inlined
+                    // pointer parameter, then `bytes++`) it is no more, and
+                    // it becomes none later.)
+                    if hasLocalInfo(x) {
+                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
+                    }
                     setLocalFlag(t, ALIAS_STORE)
                     base.put8(localKinds + localIndex(t), LOCAL_ALIAS)
                     base.putWord(localValues + localIndex(t) * 8, x)
@@ -877,7 +884,10 @@ fn check(n: usize) -> bool {
             // temporary): tmp an alias of what `this` is bound to, settled
             // when the body's parameters are bound (inlineCall).
             const copied = pointerCopied(rhs)
-            if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & PARAMETER == 0 && localFlag(t) & ALIAS_STORE == 0 && copied != 0 {
+            // (Not a local given a place of the frame at an earlier site
+            // of its body: localValues holds that place's offset, which an
+            // alias's value would overwrite.)
+            if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & (PARAMETER | ALIAS_STORE | INLINED_PLACE) == 0 && copied != 0 {
                 const p = copied
                 if localFlag(p) & PARAMETER != 0 && localFlag(p) & INLINED != 0 && types.kind(ast.obj(p).*.ty) == types.PTR && ast.obj(t).*.storedAt == 0 {
                     setLocalFlag(t, ALIAS_STORE | ALIAS_OF_POINTER)
@@ -1156,7 +1166,28 @@ fn isZero(value: usize, ty: usize) -> usize {
         const fzero = emit(lir.Opcode.bitcast, tyOf(ty), zero(), lir.NONE, lir.NONE)
         return comparison(emit(lir.Opcode.fcmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, fzero))
     }
+    // `!(a < b)`, `!!x`: the comparison turned round, not compared again.
+    if value != lir.NONE && value < lir.instCount(ir()) {
+        const inst = lir.getInst(ir(), value)
+        if inst.opcode == lir.Opcode.icmp {
+            const turned = invertedPredicate(@enumFromInt(lir.CmpPredicate, @intCast(u8, inst.arg0)))
+            return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(turned)), inst.arg1, inst.arg2))
+        }
+    }
     return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, zero()))
+}
+
+fn invertedPredicate(p: lir.CmpPredicate) -> lir.CmpPredicate {
+    if p == lir.CmpPredicate.eq { return lir.CmpPredicate.ne }
+    if p == lir.CmpPredicate.ne { return lir.CmpPredicate.eq }
+    if p == lir.CmpPredicate.lt { return lir.CmpPredicate.ge }
+    if p == lir.CmpPredicate.ge { return lir.CmpPredicate.lt }
+    if p == lir.CmpPredicate.le { return lir.CmpPredicate.gt }
+    if p == lir.CmpPredicate.gt { return lir.CmpPredicate.le }
+    if p == lir.CmpPredicate.ult { return lir.CmpPredicate.uge }
+    if p == lir.CmpPredicate.uge { return lir.CmpPredicate.ult }
+    if p == lir.CmpPredicate.ule { return lir.CmpPredicate.ugt }
+    return lir.CmpPredicate.ule
 }
 
 // A comparison's result, 0 or 1: canonical for anything.
@@ -1185,7 +1216,12 @@ fn truth(n: usize) -> usize {
 fn cast(value: usize, from: usize, to: usize) -> usize {
     const tk = types.kind(to)
     if tk == types.VOID { return lir.NONE }
-    if tk == types.BOOL { return isNonZero(value, from) }
+    if tk == types.BOOL {
+        // (A bool is 0 or 1 already: C++'s `!!`, a bool returned as one,
+        // a bool argument.)
+        if types.kind(from) == types.BOOL { return value }
+        return isNonZero(value, from)
+    }
     const fromFloat = isFloat(from)
     const toFloat = isFloat(to)
     if !fromFloat && !toFloat { return canonical(value, to) }
@@ -1840,7 +1876,12 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     if k == ast.BITOP && node.*.value == builtins.ALLOCA { return limit + 1 }
     if k == ast.FUNCALL && isSetjmpCall(n) { return limit + 1 }
     if k == ast.GOTO && node.*.lhs != 0 { return limit + 1 }
-    var total: usize = 1
+    // What lowers to no instruction of its own costs nothing: a name, a
+    // number, an address, a member's offset, a cast, the joints of
+    // expressions. (C++'s small accessors are mostly such nodes around a
+    // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
+    // of them operations.)
+    var total: usize = if inlineFree(k) { 0 } else { 1 }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 && total <= limit {
@@ -1870,6 +1911,10 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     if total > limit { return total }
     total += inlineCost(node.*.inc, limit)
     return total
+}
+
+fn inlineFree(k: u8) -> bool {
+    return k == ast.VAR || k == ast.NUM || k == ast.CAST || k == ast.ADDR || k == ast.MEMBER || k == ast.COMMA || k == ast.EXPR_STMT
 }
 
 // Whether `ty` and `other` are the same for the purposes of a value
