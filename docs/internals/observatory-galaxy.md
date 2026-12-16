@@ -446,10 +446,19 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   own). The whole repository is one disc in the plane y = 0 that turns
   about one axis, the root's. Its files are the stars: depth first from
   the folders at the top (the most used of each folder first), cut into
-  equal shares on four logarithmic spiral arms (three under 1 200
-  files, two under 200; pitch 0.12, the arms so wide that they run into each other and the spiral is barely seen; a galaxy of
-  under 200 files winds loosely, pitch 0.44, as a dozen bodies set beside
-  the turn before throw each other out) that start evenly round the root, so
+  equal shares on four arms (three under 1 200 files, two under 200)
+  that start evenly round the root. **The arms are made by the
+  rotation**: laid out as straight spokes, each star is turned by how
+  far the disc turns at its distance in a time T, w(r) T with w(r) =
+  sqrt(G M(<r) / r³), M(<r) the files' mass within r (their
+  declarations and uses, weighed where a first laying put them). The
+  core turns faster than the rim, so a spoke becomes a trailing spiral,
+  wound tight at the core and open at the rim; T is chosen so that the
+  core has gone two turns more than the rim. The arms are so wide that
+  they run into each other and the spiral is barely seen. The physics
+  turns the disc on the same way, so the arms keep winding. A galaxy of
+  under 200 files is a loose logarithmic spiral (pitch 0.44), as a dozen
+  bodies set beside the turn before throw each other out. So
   a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
   an arm or more than one and small ones share one, and each folder is
   one stretch. The arms grow together, each by its share at a time; a
@@ -467,8 +476,8 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   The core's light and the disc's haze are at the root, the folders
   have no haze of their own (each would be a disc round much of the
   galaxy). The physics then has one galaxy of all bodies, no tides.
-  Measured on this repository: 3 600 files on four arms of 900, about
-  two turns from the core, laid out in 170 ms.
+  Measured on this repository: 3 600 files on four arms of 900, the
+  core two turns ahead of the rim, laid out in 170 ms.
 - **The whole codebase in full detail**: `MLX_GALAXY_FULL=1` (or the
   demo's `full on`) draws every node, none collapsed, the smallest at
   least 0.6 pixels; the demo's `camera PITCH DISTANCE` looks at the
