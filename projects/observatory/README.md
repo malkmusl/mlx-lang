@@ -233,6 +233,71 @@ how many times. The edges pull on the layout for a few dozen rounds:
 - A spring holds each node near where it was packed, so the order stays
   readable, and sibling groups are kept from overlapping.
 
+- Folders and files also push each other apart (a Barnes–Hut octree), so
+  crowded groups open up.
+
+On top of that the map is a galaxy, found from the code's own structure
+(never from names):
+
+- **Subsystems are galaxies.** A heavy folder whose children are weakly
+  coupled splits into them; one with many small files keeps those as its
+  core and sends its big children out as satellite galaxies (`std/src`,
+  `compiler/libc`). Each galaxy is a flat disc: its folders and files
+  lie on spiral arms around its heaviest part, every file a star with
+  its declarations on orbits around it, a blue-white core in the
+  middle. The galaxies lie apart in one plane, seen from above at a
+  slant; the more two use each other (against all they use of other
+  galaxies), the closer they are; from afar only they are named and only their strongest
+  filaments drawn, the tree's and the imports' lines show inside a
+  galaxy.
+- **Generated modules** (thousands of constants that use little: the
+  Vulkan and SPIR-V headers, tables) are rings, weighing the square root
+  of what they hold, so they show without dominating.
+- **Cores and black holes.** The most used declaration of a galaxy is its
+  lit core; one used from hundreds of places is a black hole, dark and
+  ringed.
+- **Bridges.** The uses between two galaxies pull them together and are
+  drawn as filaments from afar.
+- **One galaxy.** The repository is one spiral galaxy with its root at
+  the middle: the files are its stars, folder by folder along four
+  arms, everything turning about one axis. `MLX_GALAXY_MANY=1` shows the
+  subsystems as galaxies of their own instead. `MLX_GALAXY_FULL=1` draws
+  everything in full detail (the demo's `full on`, `camera` and `tile`
+  render it as a poster of tiles).
+- **Simulated, not drawn.** Every file and declaration is a body with
+  mass, and every one pulls on every other in its galaxy, live: the more
+  a declaration is used, the heavier it is; a file weighs what its
+  declarations weigh. Dead code (used by nothing) is antimatter: it is
+  pushed out of what is used into the galaxy's halo and flashes where it
+  meets matter. Uses are springs between what uses and what is used, and
+  every declaration is held by its file, so stars keep their planets.
+  The galaxies start on circular orbits from where everything rests and
+  evolve from there (`physics.mlx`; `MLX_GALAXY_PHYSICS=0` turns it off,
+  the galaxies then only turn as decoration). Alt+T (Static) puts
+  everything back at rest and holds it, Alt+P pauses, Alt+Z resets,
+  Alt+F freezes the selection's subsystem, Alt+[ and Alt+] change the
+  speed, Alt+O trails, Alt+N bridges, Alt+Q quality; the sidebar's
+  **Galaxy** section has the same, with steppers for speed, orbits,
+  gravity and damping and the level of detail.
+- **Flying.** Alt+G flies to the selection's subsystem, Alt+M to its
+  module, Enter to it; Ctrl+arrows fly freely; the camera follows what it
+  flew to as it turns. Far away, what is too small to see is drawn as one
+  sphere; what is behind or off the screen is not touched.
+- **Reading again** (Ctrl+R) starts from where everything was: new
+  declarations emerge, changed ones light up, removed ones fade out.
+- **On the GPU.** With a Vulkan device, compute kernels place every node
+  on the screen (with the decisions what is behind, off the screen or
+  too small), and on a real GPU also sort the scene into its tiles; the
+  faster of CPU and GPU is chosen per level of detail as it runs, and
+  nothing is uploaded when nothing moved. `MLX_GALAXY_GPU=0` keeps it all
+  on the CPU, `=1` places on the GPU always; `MLX_SCENE_BIN=gpu|cpu`
+  chooses where the tiles are sorted; `MLX_GALAXY_GPU_RELAX=1` also
+  computes the layout's repulsion on the GPU (off by default: another
+  device's rounding would move the layout from machine to machine).
+
+How it works, the checks (`galaxy_check`) and the numbers:
+[`docs/internals/observatory-galaxy.md`](../../docs/internals/observatory-galaxy.md).
+
 ## Findings
 
 The sidebar's *Findings* section opens lists in the panel. The members of

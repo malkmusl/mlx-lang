@@ -17,7 +17,7 @@
 #    of the six on no handle and on a made-up one invalid_handle, on a
 #    handle that is no context wrong_kind; the system's request for the
 #    card's engines (87) is init's alone, no_right from a program whether
-#    it looks or asks; the number after the last (88) unsupported
+#    it looks or asks; the number after the last (95) unsupported
 #    (gpucalls, a probe built here);
 # 4. the desktop as shipped: the compositor looks for the card's device
 #    through the driver and std.gpu, says it found none, and draws on the
@@ -156,11 +156,11 @@ wait_for '^probed 0$'
 for want in 'gpucalls: cards 0' 'gpucalls: describe gpu0 -6' 'gpucalls: look gpu0 -6' 'gpucalls: open gpu0 -6' \
     'gpucalls: no handle: -1 -1 -1 -1 -1 -1' 'gpucalls: made-up handle: -1 -1 -1 -1 -1 -1' \
     "gpucalls: a node's handle: -2 -2 -2 -2 -2 -2" 'gpucalls: graphics look -3' 'gpucalls: graphics bring -3' \
-    'gpucalls: call 88 -18'; do
+    'gpucalls: call 95 -18'; do
     output | to_end grep -aqx -- "$want" || fail "the probe of the calls does not say \"$want\""
 done
 stop
-echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 87 (the system's request for the card's engines) is init's alone, no_right from a program; 88 unsupported"
+echo "ok   the calls 80 to 85 without a card: no card, no context (not_found); invalid_handle on no handle and a made-up one, wrong_kind on a node's handle; 87 (the system's request for the card's engines) is init's alone, no_right from a program; 95 unsupported"
 
 # ---- 4. the desktop ----
 if [[ ! -f $fonts/DejaVuSansMono.ttf || ! -f $fonts/DejaVuSans.ttf ]]; then

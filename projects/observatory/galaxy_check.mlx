@@ -1,0 +1,1177 @@
+// The map as a galaxy without a window: reads ROOT's code as the app
+// does, builds the graph, its galaxy and layout, checks them and says how
+// long each step took (the baseline and the checks of the Galactic
+// Architecture update, docs/internals/observatory-galaxy.md).
+//
+//     mlx4 projects/observatory/galaxy_check.mlx -o galaxy-check
+//     ./galaxy-check ROOT                 checks, numbers, the galaxies
+//     ./galaxy-check ROOT --evolve FILE   then FILE (under ROOT) is written
+//                                         with a new function, the index
+//                                         read again: what came, what went,
+//                                         what moved
+//
+// Prints "ok ..." per check passed, "FAIL ..." per check failed (exit 1),
+// then "name value" lines.
+const std = @import("std")
+const math = @import("std.math")
+const index_module = @import("../../tools/codemap/index.mlx")
+const out_module = @import("../../tools/codemap/out.mlx")
+const graph_module = @import("./graph.mlx")
+const galaxy_module = @import("./galaxy.mlx")
+const octree_module = @import("./octree.mlx")
+const galaxy_gpu = @import("./galaxy_gpu.mlx")
+const galaxy_place = @import("./galaxy_place.mlx")
+const galaxy_shader = @import("./galaxy_shader.mlx")
+const scene_module = @import("./scene.mlx")
+const gpu = @import("std.gpu")
+const vk = @import("std.vulkan")
+const m = @import("./math3d.mlx")
+const physics = @import("./physics.mlx")
+
+const Graph = graph_module.Graph
+const NONE = graph_module.NONE
+
+var failures: usize = 0
+
+fn now() -> usize { return std.time.milliseconds() }
+
+fn say(out: *out_module.Out, label: []const u8, value: usize) -> void {
+    out_module.text(out, label)
+    out_module.text(out, " ")
+    out_module.number(out, value)
+    out_module.line(out)
+}
+
+// A float as a number with three decimals.
+fn sayFloat(out: *out_module.Out, label: []const u8, value: f64) -> void {
+    out_module.text(out, label)
+    out_module.text(out, " ")
+    var v = value
+    if v < 0.0 {
+        out_module.text(out, "-")
+        v = -v
+    }
+    const whole = @intCast(usize, m.toInt(v))
+    out_module.number(out, whole)
+    out_module.text(out, ".")
+    const fraction = @intCast(usize, m.toInt((v - m.toFloat(@intCast(i64, whole))) * 1000.0))
+    if fraction < 100 { out_module.text(out, "0") }
+    if fraction < 10 { out_module.text(out, "0") }
+    out_module.number(out, fraction)
+    out_module.line(out)
+}
+
+fn check(out: *out_module.Out, passed: bool, what: []const u8) -> void {
+    out_module.text(out, if passed { "ok   " } else { "FAIL " })
+    out_module.text(out, what)
+    out_module.line(out)
+    if !passed { failures += 1 }
+}
+
+fn node(graph: *Graph, at: u32) -> *graph_module.Node { return graph_module.nodeAt(graph, at) }
+
+fn pathOfNode(graph: *Graph, at: u32, into: [*]u8) -> usize {
+    // Folders up to the root, as a path.
+    var chain: [64]u32 = undefined
+    var depth: usize = 0
+    var current = at
+    while current != NONE && current != graph.*.root && depth < 64 {
+        chain[depth] = current
+        depth += 1
+        current = node(graph, current).*.parent
+    }
+    var length: usize = 0
+    while depth > 0 {
+        depth -= 1
+        const name = graph_module.nameOf(graph, chain[depth])
+        for byte in name {
+            if length < 1000 {
+                into[length] = byte
+                length += 1
+            }
+        }
+        if depth > 0 && length < 1000 {
+            into[length] = 47
+            length += 1
+        }
+    }
+    return length
+}
+
+// ---------------------------------------------------------------------------
+// The checks
+
+// Every eligible use is an edge's weight; nothing dropped.
+fn checkEdges(out: *out_module.Out, graph: *Graph) -> void {
+    var eligible: usize = 0
+    var ref: usize = 0
+    while ref < graph.*.index.*.refCount {
+        if graph_module.edgeOf(graph, ref) != graph_module.NONE64 { eligible += 1 }
+        ref += 1
+    }
+    var summed: usize = 0
+    var at: usize = 0
+    var sorted = true
+    while at < graph.*.edgeCount {
+        summed += @intCast(usize, graph.*.edgeWeight[at])
+        if at > 0 {
+            const before = (@intCast(u64, graph.*.edgeFrom[at - 1]) << 32) | @intCast(u64, graph.*.edgeTo[at - 1])
+            const here = (@intCast(u64, graph.*.edgeFrom[at]) << 32) | @intCast(u64, graph.*.edgeTo[at])
+            if before >= here { sorted = false }
+        }
+        at += 1
+    }
+    check(out, summed == eligible && graph.*.edgeUses == eligible, "edges: every eligible use counted (none dropped)")
+    check(out, sorted, "edges: distinct pairs, in order")
+    check(out, graph.*.droppedNodes == 0 && graph.*.droppedNames == 0, "graph: no node or name left out")
+}
+
+// Every node below the cut is in exactly one galaxy, the one above it.
+fn checkHierarchy(out: *out_module.Out, graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    var good = galaxy.*.galaxyCount > 0
+    var at: usize = 0
+    while at < graph.*.count {
+        const id = @intCast(u32, at)
+        const flags = galaxy.*.flags[at]
+        const holder = galaxy.*.galaxyOf[at]
+        if flags & galaxy_module.ABOVE != 0 {
+            if holder != NONE { good = false }
+        } else {
+            if holder == NONE { good = false } else if !galaxy_module.within(graph, id, holder) { good = false }
+            if flags & galaxy_module.GALAXY != 0 && holder != id { good = false }
+        }
+        at += 1
+    }
+    check(out, good, "hierarchy: every node in one galaxy (or above the cut)")
+    // The galaxies' spheres apart.
+    var apart = true
+    var a: usize = 0
+    while a < galaxy.*.galaxyCount {
+        var b = a + 1
+        while b < galaxy.*.galaxyCount {
+            const na = node(graph, galaxy.*.galaxies[a])
+            const nb = node(graph, galaxy.*.galaxies[b])
+            const d = m.length(m.sub(m.vec(na.*.x + na.*.centerX, na.*.y + na.*.centerY, na.*.z + na.*.centerZ), m.vec(nb.*.x + nb.*.centerX, nb.*.y + nb.*.centerY, nb.*.z + nb.*.centerZ)))
+            if d < (na.*.extent + nb.*.extent) * 0.999 { apart = false }
+            b += 1
+        }
+        a += 1
+    }
+    check(out, apart, "galaxies: their spheres do not overlap")
+    // Bridges: the uses between galaxies, from the edges again.
+    var between: u64 = 0
+    var edge: usize = 0
+    while edge < graph.*.edgeCount {
+        const ga = galaxy.*.galaxyOf[@intCast(usize, graph.*.edgeFrom[edge])]
+        const gb = galaxy.*.galaxyOf[@intCast(usize, graph.*.edgeTo[edge])]
+        if ga != NONE && gb != NONE && ga != gb { between += @intCast(u64, graph.*.edgeWeight[edge]) }
+        edge += 1
+    }
+    var bridged: u64 = 0
+    var bridge: usize = 0
+    while bridge < galaxy.*.bridgeCount {
+        bridged += galaxy.*.bridgeUses[bridge]
+        bridge += 1
+    }
+    check(out, between == bridged, "bridges: exactly the uses between galaxies")
+    // A generated module weighs at most 4 sqrt(n).
+    var normalised = true
+    at = 0
+    while at < graph.*.count {
+        if galaxy.*.flags[at] & galaxy_module.GENERATED != 0 {
+            // What its declarations weigh, summed; the module weighs 4 sqrt of it.
+            var held: f64 = 0.0
+            var child: usize = at + 1
+            while child < graph.*.count {
+                if node(graph, @intCast(u32, child)).*.parent == @intCast(u32, at) { held = held + galaxy.*.mass[child] }
+                child += 1
+            }
+            if math.abs(galaxy.*.mass[at] - 4.0 * math.sqrt(held)) > 0.001 || held < galaxy.*.mass[at] { normalised = false }
+        }
+        at += 1
+    }
+    check(out, normalised, "masses: generated modules normalised")
+}
+
+// Barnes-Hut against the exact sum on where the nodes rest.
+fn checkOctree(out: *out_module.Out, graph: *Graph) -> void {
+    const allocator = graph.*.allocator
+    const limit: usize = 8192
+    var tree: octree_module.Octree = undefined
+    octree_module.init(&tree, allocator, limit)
+    var xs: [*]f64 = undefined
+    var ys: [*]f64 = undefined
+    var zs: [*]f64 = undefined
+    var ms: [*]f64 = undefined
+    unsafe {
+        xs = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        ys = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        zs = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        ms = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+    }
+    var count: usize = 0
+    var at: usize = 1
+    while at < graph.*.count && count < limit {
+        const record = node(graph, @intCast(u32, at))
+        // (What relax pushes apart, where it rests: the files, and the
+        // folders but in the one galaxy, where they all rest at its middle.)
+        if record.*.kind == graph_module.FILE || (record.*.kind == graph_module.DIRECTORY && !galaxy_module.single) {
+            const resting = galaxy_module.restingOf(graph, @intCast(u32, at))
+            xs[count] = resting.x
+            ys[count] = resting.y
+            zs[count] = resting.z
+            ms[count] = math.sqrt(graph.*.galaxy.mass[at])
+            count += 1
+        }
+        at += 1
+    }
+    octree_module.build(&tree, xs, ys, zs, ms, count)
+    var worst: f64 = 0.0
+    var total: f64 = 0.0
+    var samples: f64 = 0.0
+    var off: f64 = 0.0
+    var visits: usize = 0
+    var point: usize = 0
+    const stride = if count > 400 { count / 400 } else { 1 }
+    while point < count {
+        var fx: f64 = 0.0
+        var fy: f64 = 0.0
+        var fz: f64 = 0.0
+        var ex: f64 = 0.0
+        var ey: f64 = 0.0
+        var ez: f64 = 0.0
+        octree_module.force(&tree, point, 0.6, 1.0, &fx, &fy, &fz)
+        visits += tree.visits
+        octree_module.exact(&tree, point, 1.0, &ex, &ey, &ez)
+        const size = math.sqrt(ex * ex + ey * ey + ez * ez)
+        if size > 0.0 {
+            const deviation = math.sqrt((fx - ex) * (fx - ex) + (fy - ey) * (fy - ey) + (fz - ez) * (fz - ez)) / size
+            if deviation > worst { worst = deviation }
+            if deviation > 0.1 { off = off + 1.0 }
+            total = total + deviation
+            samples = samples + 1.0
+        }
+        point += stride
+    }
+    const mean = if samples > 0.0 { total / samples } else { 0.0 }
+    // (The worst point is where the pushes nearly cancel: a small sum, a
+    // large share of it wrong. So: the mean, and how many are off by 10 %.)
+    const share_off = if samples > 0.0 { off / samples } else { 0.0 }
+    // (A share needs points to be one of: with fewer than 64, as in a
+    // small tree's one galaxy, one point off is 6 % of them.)
+    check(out, count < 64 || (mean < 0.03 && share_off < 0.05), "Barnes-Hut: within 3 % (mean) of the exact repulsion, under 5 % of points off by 10 %")
+    sayFloat(out, "octree_share_off_10pct", share_off)
+    say(out, "octree_points", count)
+    say(out, "octree_cells", tree.cells)
+    sayFloat(out, "octree_mean_error", mean)
+    sayFloat(out, "octree_worst_error", worst)
+    say(out, "octree_visits_per_point", if samples > 0.0 { visits / @intCast(usize, m.toInt(samples)) } else { 0 })
+}
+
+// The motion over an hour (quarter-second steps, the longest step): rotations keep every
+// node's distance to its galaxy's middle; reset draws the rest exactly.
+fn checkMotion(out: *out_module.Out, graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    var clock: usize = 1000
+    galaxy_module.resetMotion(graph)
+    galaxy.*.lastClock = 0
+    _ = galaxy_module.step(graph, clock)
+    // Every 7th node, every 5 minutes: drawn about its rotor's pivot at
+    // the distance it rests from the rotor's node (the turns are
+    // isometries, also after 14400 composed steps); an arm's pivot stays
+    // as far from its galaxy's as it rests.
+    var worst: f64 = 0.0
+    var steps: usize = 0
+    while steps < 14400 {
+        clock += 250
+        _ = galaxy_module.step(graph, clock)
+        if steps % 1200 == 0 {
+            var at: usize = 0
+            while at < graph.*.count {
+                const id = @intCast(u32, at)
+                const rotor = galaxy.*.rotorAbove[at]
+                if rotor != NONE {
+                    const r = @intCast(usize, rotor)
+                    const pivot = m.vec(galaxy.*.pivotX[r], galaxy.*.pivotY[r], galaxy.*.pivotZ[r])
+                    const center = galaxy.*.rotorNode[r]
+                    const rest = m.vec(node(graph, id).*.x, node(graph, id).*.y, node(graph, id).*.z)
+                    const rest_center = m.vec(node(graph, center).*.x, node(graph, center).*.y, node(graph, center).*.z)
+                    const drawn = galaxy_module.drawnOf(graph, id)
+                    const moved = math.abs(m.length(m.sub(drawn, pivot)) - m.length(m.sub(rest, rest_center)))
+                    if moved > worst { worst = moved }
+                    // The rotor's node is drawn at the pivot.
+                    const off = m.length(m.sub(galaxy_module.drawnOf(graph, center), pivot))
+                    if off > worst { worst = off }
+                }
+                at += 7
+            }
+        }
+        steps += 1
+    }
+    check(out, galaxy.*.seconds > 3000.0, "motion: an hour of steps advances the clock")
+    check(out, worst < 0.0001, "motion: an hour of it keeps every node on its orbit")
+    sayFloat(out, "motion_worst_drift_e6", worst * 1000000.0)
+    sayFloat(out, "motion_seconds", galaxy.*.seconds)
+    galaxy_module.resetMotion(graph)
+    var exact = true
+    var at: usize = 0
+    while at < graph.*.count {
+        const drawn = galaxy_module.drawnOf(graph, @intCast(u32, at))
+        const record = node(graph, @intCast(u32, at))
+        if math.abs(drawn.x - record.*.x) + math.abs(drawn.y - record.*.y) + math.abs(drawn.z - record.*.z) > 0.000001 { exact = false }
+        at += 1
+    }
+    check(out, exact, "motion: reset draws the equilibrium")
+}
+
+fn listGalaxies(out: *out_module.Out, graph: *Graph) -> void {
+    const galaxy = &graph.*.galaxy
+    var path: [1024]u8 = undefined
+    const bytes: [*]u8 = &path
+    var at: usize = 0
+    while at < galaxy.*.galaxyCount {
+        const id = galaxy.*.galaxies[at]
+        const length = pathOfNode(graph, id, bytes)
+        out_module.text(out, "galaxy ")
+        out_module.text(out, bytes[0..length])
+        out_module.text(out, " mass ")
+        out_module.number(out, @intCast(usize, m.toInt(galaxy.*.mass[@intCast(usize, id)])))
+        out_module.text(out, " radius ")
+        out_module.number(out, @intCast(usize, m.toInt(node(graph, id).*.extent)))
+        out_module.line(out)
+        at += 1
+    }
+    var generated: usize = 0
+    var cores: usize = 0
+    var holes: usize = 0
+    at = 0
+    while at < graph.*.count {
+        const flags = galaxy.*.flags[at]
+        if flags & galaxy_module.GENERATED != 0 {
+            generated += 1
+            const length = pathOfNode(graph, @intCast(u32, at), bytes)
+            out_module.text(out, "generated ")
+            out_module.text(out, bytes[0..length])
+            out_module.line(out)
+        }
+        if flags & galaxy_module.CORE != 0 { cores += 1 }
+        if flags & galaxy_module.BLACK_HOLE != 0 {
+            holes += 1
+            const length = pathOfNode(graph, @intCast(u32, at), bytes)
+            out_module.text(out, "black_hole ")
+            out_module.text(out, bytes[0..length])
+            out_module.text(out, " users ")
+            out_module.number(out, @intCast(usize, galaxy.*.usersIn[at]))
+            out_module.line(out)
+        }
+        at += 1
+    }
+    // Why a heavy galaxy did not split: its children against the cut's
+    // thresholds (galaxy.mlx, SPLIT_SHARE and after).
+    const total = galaxy.*.mass[@intCast(usize, graph.*.root)]
+    at = 0
+    while at < galaxy.*.galaxyCount {
+        const id = galaxy.*.galaxies[at]
+        const own = galaxy.*.mass[@intCast(usize, id)]
+        if own >= total * galaxy_module.SPLIT_SHARE {
+            var substantial: usize = 0
+            var small: usize = 0
+            var loose: f64 = 0.0
+            var child = node(graph, id).*.firstChild
+            while child != NONE {
+                const weight = galaxy.*.mass[@intCast(usize, child)]
+                if weight >= total * galaxy_module.MIN_SHARE { substantial += 1 } else {
+                    small += 1
+                    loose = loose + weight
+                }
+                child = node(graph, child).*.nextSibling
+            }
+            const length = pathOfNode(graph, id, bytes)
+            out_module.text(out, "heavy ")
+            out_module.text(out, bytes[0..length])
+            out_module.text(out, " share_permille ")
+            out_module.number(out, @intCast(usize, m.toInt(own / total * 1000.0)))
+            out_module.text(out, " substantial ")
+            out_module.number(out, substantial)
+            out_module.text(out, " small ")
+            out_module.number(out, small)
+            out_module.text(out, " loose_permille ")
+            out_module.number(out, @intCast(usize, m.toInt(loose / own * 1000.0)))
+            out_module.text(out, " coupling_permille ")
+            out_module.number(out, @intCast(usize, m.toInt(galaxy_module.couplingOf(graph, id) * 1000.0)))
+            out_module.line(out)
+        }
+        at += 1
+    }
+    say(out, "galaxies", galaxy.*.galaxyCount)
+    say(out, "generated_modules", generated)
+    say(out, "cores", cores)
+    say(out, "black_holes", holes)
+    say(out, "bridges", galaxy.*.bridgeCount)
+    say(out, "rotors", galaxy.*.rotorCount)
+    say(out, "equilibrium_steps", galaxy.*.steps)
+    sayFloat(out, "equilibrium_energy_e6", galaxy.*.energy * 1000000.0)
+}
+
+// ---------------------------------------------------------------------------
+// The GPU (G4): galaxy_shader.mlx's kernels against the CPU.
+
+// What map_view.project decides of a node, worked out on the CPU (f64) as
+// the PLACE kernel does it; its screen place into `seen` (x, y, depth,
+// radius).
+fn cpuFlags(graph: *Graph, camera: *m.Camera, collapse_px: f64, at: u32, seen: [*]f64) -> u32 {
+    const record = node(graph, at)
+    const width = camera.*.centerX * 2.0
+    const height = camera.*.centerY * 2.0
+    const drawn = m.sub(galaxy_module.drawnOf(graph, at), camera.*.eye)
+    const depth = m.dot(drawn, camera.*.forward)
+    const factor = camera.*.focal / math.max(depth, 0.05)
+    const sx = camera.*.centerX + m.dot(drawn, camera.*.right) * factor
+    const sy = camera.*.centerY - m.dot(drawn, camera.*.up) * factor
+    const radius = record.*.radius * factor
+    seen[0] = sx
+    seen[1] = sy
+    seen[2] = depth
+    seen[3] = radius
+    var flags: u32 = 0
+    if depth < 0.05 { flags = flags | galaxy_shader.BEHIND }
+    const room = radius * 3.0 + 12.0
+    if sx + room < 0.0 || sx - room > width || sy + room < 0.0 || sy - room > height { flags = flags | galaxy_shader.OFF_SCREEN }
+    const group = at != graph.*.root && record.*.firstChild != NONE
+    if group {
+        const middle = m.sub(galaxy_module.drawnMiddleOf(graph, at), camera.*.eye)
+        const middle_depth = m.dot(middle, camera.*.forward)
+        const extent = record.*.extent
+        if middle_depth + extent < 0.05 {
+            flags = flags | galaxy_shader.OUT
+        } else if middle_depth - extent > 0.05 {
+            const middle_factor = camera.*.focal / middle_depth
+            const mx = camera.*.centerX + m.dot(middle, camera.*.right) * middle_factor
+            const my = camera.*.centerY - m.dot(middle, camera.*.up) * middle_factor
+            const reach = extent * middle_factor
+            if mx + reach < 0.0 || mx - reach > width || my + reach < 0.0 || my - reach > height { flags = flags | galaxy_shader.OUT }
+            if reach < collapse_px { flags = flags | galaxy_shader.COLLAPSE }
+        }
+    }
+    return flags
+}
+
+// One camera: the GPU's places and decisions against the CPU's. How many
+// nodes were decided otherwise; the worst distance (pixels) of a node on
+// the screen into `worst`.
+fn comparePlaces(graph: *Graph, camera: *m.Camera, worst: *f64) -> usize {
+    const collapse_px: f64 = 1.6
+    worst.* = 0.0
+    if !galaxy_place.place(graph, camera, collapse_px) { return graph.*.count }
+    const results = galaxy_place.results()
+    var differ: usize = 0
+    var seen: [4]f64 = undefined
+    var at: usize = 0
+    while at < graph.*.count {
+        const flags = cpuFlags(graph, camera, collapse_px, @intCast(u32, at), &seen)
+        const base = at * galaxy_shader.OUT_WORDS
+        if results[base + 4] != flags { differ += 1 }
+        if flags & (galaxy_shader.BEHIND | galaxy_shader.OFF_SCREEN) == 0 {
+            const dx = galaxy_shader.floatOf(results[base]) - seen[0]
+            const dy = galaxy_shader.floatOf(results[base + 1]) - seen[1]
+            const dr = galaxy_shader.floatOf(results[base + 3]) - seen[3]
+            const off = math.max(math.sqrt(dx * dx + dy * dy), math.abs(dr))
+            if off > worst.* { worst.* = off }
+        }
+        at += 1
+    }
+    return differ
+}
+
+fn aim(camera: *m.Camera, target: m.Vec, distance: f64, yaw: f64, pitch: f64) -> void {
+    camera.*.target = target
+    camera.*.distance = distance
+    camera.*.yaw = yaw
+    camera.*.pitch = pitch
+    camera.*.focal = 600.0
+    camera.*.centerX = 590.0
+    camera.*.centerY = 380.0
+    m.update(camera)
+}
+
+fn checkGpu(out: *out_module.Out, graph: *Graph, index: *index_module.Index, root: []const u8, arguments: [][*]const u8) -> void {
+    const need = std.process.environment(arguments, "MLX_GALAXY_NEED_GPU") != null
+    if !galaxy_gpu.openHeadless(arguments) {
+        check(out, !need, "gpu: a Vulkan device opens (MLX_GALAXY_NEED_GPU)")
+        out_module.text(out, "gpu none")
+        out_module.line(out)
+        return
+    }
+    out_module.text(out, "gpu_device ")
+    const name = galaxy_gpu.deviceName()
+    var length: usize = 0
+    while name[length] != 0 { length += 1 }
+    out_module.text(out, name[0..length])
+    out_module.line(out)
+    const galaxy = &graph.*.galaxy
+    // In motion: a few seconds turned.
+    galaxy.*.staticMode = false
+    galaxy.*.paused = false
+    var clock: usize = 1000
+    var turn: usize = 0
+    while turn < 40 {
+        _ = galaxy_module.step(graph, clock)
+        clock += 250
+        turn += 1
+    }
+    // The universe, a galaxy, a file, a declaration.
+    var camera: m.Camera = undefined
+    var differ: usize = 0
+    var worst: f64 = 0.0
+    var pose_worst: f64 = 0.0
+    const whole = node(graph, graph.*.root)
+    aim(&camera, galaxy_module.drawnMiddleOf(graph, graph.*.root), whole.*.extent * 2.2, 0.6, 0.35)
+    differ += comparePlaces(graph, &camera, &pose_worst)
+    worst = math.max(worst, pose_worst)
+    if galaxy.*.galaxyCount > 0 {
+        const first = galaxy.*.galaxies[0]
+        aim(&camera, galaxy_module.drawnMiddleOf(graph, first), node(graph, first).*.extent * 1.5, 2.1, 0.2)
+        differ += comparePlaces(graph, &camera, &pose_worst)
+        worst = math.max(worst, pose_worst)
+    }
+    var file = NONE
+    var declaration = NONE
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = node(graph, @intCast(u32, at))
+        if file == NONE && record.*.kind == graph_module.FILE && record.*.childCount >= 3 { file = @intCast(u32, at) }
+        if file != NONE && declaration == NONE && record.*.parent == file { declaration = @intCast(u32, at) }
+        at += 1
+    }
+    if file != NONE {
+        aim(&camera, galaxy_module.drawnOf(graph, file), 20.0, -0.8, 0.5)
+        differ += comparePlaces(graph, &camera, &pose_worst)
+        worst = math.max(worst, pose_worst)
+    }
+    if declaration != NONE {
+        aim(&camera, galaxy_module.drawnOf(graph, declaration), 4.0, 0.3, -0.2)
+        differ += comparePlaces(graph, &camera, &pose_worst)
+        worst = math.max(worst, pose_worst)
+    }
+    // (A node right on a border may go either way in f32: a handful.)
+    check(out, differ * 10000 <= graph.*.count * 4 + 4, "gpu: PLACE decides as the CPU (culled, collapsed, behind, off the screen) for 4 cameras")
+    check(out, worst < 0.05, "gpu: PLACE puts what is on the screen within 0.05 px of the CPU")
+    say(out, "gpu_place_decided_otherwise", differ)
+    sayFloat(out, "gpu_place_worst_px", worst)
+    // Nothing changed: nothing goes up, nothing is dispatched.
+    _ = galaxy_place.place(graph, &camera, 1.6)
+    check(out, !galaxy_place.dispatched && galaxy_place.uploadedWords == 0, "gpu: nothing changed, nothing uploaded or dispatched")
+    // A step of motion: only the rotors go up.
+    _ = galaxy_module.step(graph, clock)
+    clock += 250
+    var started = std.time.monotonicNanoseconds()
+    _ = galaxy_place.place(graph, &camera, 1.6)
+    const place_ns = @intCast(usize, std.time.monotonicNanoseconds() - started)
+    const rotor_words = (galaxy.*.rotorCount + 1) * galaxy_shader.ROTOR_WORDS
+    check(out, galaxy_place.dispatched && galaxy_place.uploadedWords > 0 && galaxy_place.uploadedWords <= rotor_words, "gpu: a step of motion uploads only the rotors")
+    say(out, "gpu_place_uploaded_words", galaxy_place.uploadedWords)
+    say(out, "gpu_place_us", place_ns / 1000)
+    say(out, "gpu_place_device_us", galaxy_place.gpuNs / 1000)
+    // The same on the CPU (every node, as PLACE does).
+    var seen: [4]f64 = undefined
+    started = std.time.monotonicNanoseconds()
+    at = 0
+    while at < graph.*.count {
+        _ = cpuFlags(graph, &camera, 1.6, @intCast(u32, at), &seen)
+        at += 1
+    }
+    say(out, "cpu_place_all_us", @intCast(usize, std.time.monotonicNanoseconds() - started) / 1000)
+    galaxy_module.resetMotion(graph)
+    checkRepel(out, graph)
+    checkBinning(out)
+    // The layout's repulsion on the GPU: the same on the same device.
+    galaxy_gpu.relax = true
+    graph_module.build(graph, index, root)
+    const gpu_relax_ms = graph.*.msRelax
+    const once = galaxy_module.checksum(graph)
+    graph_module.build(graph, index, root)
+    check(out, galaxy_module.checksum(graph) == once && !galaxy_gpu.disabled, "gpu: the layout with REPEL is the same twice on one device (bit for bit)")
+    say(out, "gpu_relax_ms", gpu_relax_ms)
+    galaxy_gpu.relax = false
+    graph_module.build(graph, index, root)
+}
+
+// The scene binned on the GPU (scene_shader.mlx's BIN) draws what the
+// CPU's bins draw: spheres, glows and lines in many tiles, some far
+// outside the view, many on top of each other, 2000 in a few tiles.
+var binScenes: [2]scene_module.Scene = undefined
+var binTargets: [2]gpu.Buffer = undefined
+
+fn checkBinning(out: *out_module.Out) -> void {
+    const context = galaxy_gpu.contextOf()
+    const width: u32 = 333
+    const height: u32 = 211
+    const allocator = std.heap.allocator()
+    var drawn: [2]bool = [2]bool{ false, false }
+    var way: usize = 0
+    while way < 2 {
+        const scene = &binScenes[way]
+        scene_module.init(scene, allocator)
+        scene.*.binMode = if way == 0 { scene_module.BIN_CPU } else { scene_module.BIN_GPU }
+        scene_module.begin(scene, 0, 0, @intCast(i32, width), @intCast(i32, height))
+        // (The same pseudo-random primitives both ways.)
+        var seed: u64 = 12345
+        var at: usize = 0
+        while at < 600 {
+            seed = seed * 6364136223846793005 + 1442695040888963407
+            const a = m.toFloat(@intCast(i64, (seed >> 33) % 420)) - 40.0
+            const b = m.toFloat(@intCast(i64, (seed >> 13) % 300)) - 40.0
+            const c = m.toFloat(@intCast(i64, (seed >> 23) % 420)) - 40.0
+            const d = m.toFloat(@intCast(i64, (seed >> 43) % 300)) - 40.0
+            const depth = m.toFloat(@intCast(i64, (seed >> 7) % 1000))
+            const color = @intCast(u32, (seed >> 20) & 16777215) | 3204448256
+            const kind = at % 3
+            if kind == 0 { scene_module.sphere(scene, a, b, 2.0 + m.toFloat(@intCast(i64, at % 17)), color, depth) }
+            if kind == 1 { scene_module.glow(scene, a, b, 6.0 + m.toFloat(@intCast(i64, at % 40)), color, depth) }
+            if kind == 2 { scene_module.line(scene, a, b, c, d, 1.0 + m.toFloat(@intCast(i64, at % 3)), color, color ^ 65280, depth) }
+            at += 1
+        }
+        // A crowd in a few tiles: more than a tile's list ever held in a
+        // fixed slot (2000).
+        at = 0
+        while at < 2000 {
+            const x = 40.0 + m.toFloat(@intCast(i64, at % 13))
+            const y = 40.0 + m.toFloat(@intCast(i64, at % 7))
+            scene_module.sphere(scene, x, y, 3.0, 4282400896 + @intCast(u32, at * 7919 % 65536), m.toFloat(@intCast(i64, at)))
+            at += 1
+        }
+        if !gpu.createReadbackBuffer(context, &binTargets[way], @intCast(u64, width * height * 4)) { break }
+        const pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, binTargets[way].address) }
+        var pixel: usize = 0
+        while pixel < @intCast(usize, width * height) {
+            pixels[pixel] = 0
+            pixel += 1
+        }
+        if gpu.begin(context) && scene_module.render(scene, context, binTargets[way].buffer, width, height) && gpu.submit(context) { drawn[way] = true }
+        way += 1
+    }
+    var differ: usize = 0
+    if drawn[0] && drawn[1] {
+        const cpu: [*]u32 = unsafe { @ptrFromInt([*]u32, binTargets[0].address) }
+        const binned: [*]u32 = unsafe { @ptrFromInt([*]u32, binTargets[1].address) }
+        var pixel: usize = 0
+        while pixel < @intCast(usize, width * height) {
+            if cpu[pixel] != binned[pixel] { differ += 1 }
+            pixel += 1
+        }
+    }
+    check(out, drawn[0] && drawn[1] && binScenes[1].binnedOnGpu, "gpu: the scene binned on the CPU and with BIN, drawn")
+    check(out, differ == 0, "gpu: BIN's tiles draw what the CPU's bins draw (pixel for pixel)")
+    say(out, "gpu_bin_pixels_differ", differ)
+}
+
+// REPEL against the exact sum on the CPU (f64), for every point or a
+// sample of them.
+fn checkRepel(out: *out_module.Out, graph: *Graph) -> void {
+    const allocator = graph.*.allocator
+    const limit: usize = 65536
+    var xs: [*]f64 = undefined
+    var ys: [*]f64 = undefined
+    var zs: [*]f64 = undefined
+    var ws: [*]f64 = undefined
+    var ss: [*]f64 = undefined
+    var fx: [*]f64 = undefined
+    var fy: [*]f64 = undefined
+    var fz: [*]f64 = undefined
+    unsafe {
+        xs = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        ys = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        zs = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        ws = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        ss = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        fx = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        fy = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+        fz = @ptrCast([*]f64, allocator.alloc(limit * 8, 16).?)
+    }
+    var count: usize = 0
+    var at: usize = 1
+    while at < graph.*.count && count < limit {
+        const record = node(graph, @intCast(u32, at))
+        if record.*.kind != graph_module.DECLARATION {
+            xs[count] = record.*.x + record.*.centerX
+            ys[count] = record.*.y + record.*.centerY
+            zs[count] = record.*.z + record.*.centerZ
+            ws[count] = math.sqrt(graph.*.galaxy.mass[at])
+            ss[count] = record.*.extent + 1.0
+            count += 1
+        }
+        at += 1
+    }
+    // (Once to make the kernel and the buffers, then timed.)
+    _ = galaxy_gpu.repel(xs, ys, zs, ws, ss, count, fx, fy, fz)
+    var started = std.time.monotonicNanoseconds()
+    const ran = galaxy_gpu.repel(xs, ys, zs, ws, ss, count, fx, fy, fz)
+    const gpu_us = @intCast(usize, std.time.monotonicNanoseconds() - started) / 1000
+    var total: f64 = 0.0
+    var samples: f64 = 0.0
+    var off: f64 = 0.0
+    var worst: f64 = 0.0
+    const stride = if count > 600 { count / 600 } else { 1 }
+    var point: usize = 0
+    while ran && point < count {
+        var ex: f64 = 0.0
+        var ey: f64 = 0.0
+        var ez: f64 = 0.0
+        var other: usize = 0
+        while other < count {
+            const dx = xs[point] - xs[other]
+            const dy = ys[point] - ys[other]
+            const dz = zs[point] - zs[other]
+            const r2 = dx * dx + dy * dy + dz * dz + ss[point] * ss[point]
+            const scale = ws[other] / (r2 * math.sqrt(r2))
+            ex = ex + dx * scale
+            ey = ey + dy * scale
+            ez = ez + dz * scale
+            other += 1
+        }
+        const size = math.sqrt(ex * ex + ey * ey + ez * ez)
+        if size > 0.0 {
+            const deviation = math.sqrt((fx[point] - ex) * (fx[point] - ex) + (fy[point] - ey) * (fy[point] - ey) + (fz[point] - ez) * (fz[point] - ez)) / size
+            total = total + deviation
+            samples = samples + 1.0
+            if deviation > 0.01 { off = off + 1.0 }
+            if deviation > worst { worst = deviation }
+        }
+        point += stride
+    }
+    const mean = if samples > 0.0 { total / samples } else { 0.0 }
+    const share_off = if samples > 0.0 { off / samples } else { 0.0 }
+    // (f32 sums of thousands of pushes; where they nearly cancel, more of
+    // the small rest is rounding: the mean, and how many are off by 1 %.)
+    check(out, ran && mean < 0.001 && share_off < 0.01, "gpu: REPEL within 0.1 % (mean) of the exact sum, under 1 % of points off by 1 %")
+    say(out, "gpu_repel_points", count)
+    sayFloat(out, "gpu_repel_mean_error_permille", mean * 1000.0)
+    sayFloat(out, "gpu_repel_share_off_1pct", share_off)
+    sayFloat(out, "gpu_repel_worst_error", worst)
+    say(out, "gpu_repel_us", gpu_us)
+    // The CPU's octree over the same points (what relax does each round).
+    var tree: octree_module.Octree = undefined
+    octree_module.init(&tree, allocator, limit)
+    started = std.time.monotonicNanoseconds()
+    octree_module.build(&tree, xs, ys, zs, ws, count)
+    point = 0
+    while point < count {
+        var ox: f64 = 0.0
+        var oy: f64 = 0.0
+        var oz: f64 = 0.0
+        octree_module.force(&tree, point, 0.6, ss[point], &ox, &oy, &oz)
+        point += 1
+    }
+    say(out, "cpu_octree_repel_us", @intCast(usize, std.time.monotonicNanoseconds() - started) / 1000)
+}
+
+fn signed(out: *out_module.Out, value: f64) -> void {
+    out_module.text(out, " ")
+    var v = value * 100.0
+    if v < 0.0 {
+        out_module.text(out, "-")
+        v = -v
+    }
+    out_module.number(out, @intCast(usize, m.toInt(v)))
+}
+
+// Every body's place, bit for bit (a sum that changes with any of them).
+fn positionSum(graph: *Graph) -> f64 {
+    var sum: f64 = 0.0
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = node(graph, @intCast(u32, at))
+        const weight = m.toFloat(@intCast(i64, at % 977 + 1))
+        sum = sum + (record.*.x * 3.0 + record.*.y * 5.0 + record.*.z * 7.0) * weight
+        at += 1
+    }
+    return sum
+}
+
+// The galaxies simulated (physics.mlx): no body lost (no NaN, the matter
+// bound), the antimatter driven out, the same run twice the same bits.
+fn checkPhysics(out: *out_module.Out, graph: *Graph, index: *index_module.Index, root: []const u8) -> void {
+    const mode = physics.gpuMode
+    physics.gpuMode = 0
+    graph_module.build(graph, index, root)
+    var started = std.time.monotonicNanoseconds()
+    physics.prepare(graph)
+    say(out, "physics_prepare_us", @intCast(usize, std.time.monotonicNanoseconds() - started) / 1000)
+    say(out, "physics_bodies", physics.bodyCount)
+    say(out, "physics_antimatter", physics.antiCount)
+    say(out, "physics_bonds", physics.bondCount)
+    // Antimatter's mean distance from its galaxy's middle, before.
+    var g: usize = 0
+    var anti_before: f64 = 0.0
+    var anti_galaxies: f64 = 0.0
+    var matter_mean: f64 = 0.0
+    var anti_mean: f64 = 0.0
+    var bound: f64 = 0.0
+    while g < graph.*.galaxy.galaxyCount {
+        physics.spread(graph, g, &matter_mean, &anti_mean, &bound)
+        if anti_mean > 0.0 {
+            anti_before = anti_before + anti_mean / physics.reachOf(g)
+            anti_galaxies = anti_galaxies + 1.0
+        }
+        g += 1
+    }
+    // Every body pulls on every other: the walk's field against the
+    // exact sum over all bodies, in the biggest galaxy.
+    var biggest: usize = 0
+    g = 0
+    while g < graph.*.galaxy.galaxyCount {
+        if physics.bodiesOf(g) > physics.bodiesOf(biggest) { biggest = g }
+        g += 1
+    }
+    var field_mean: f64 = 0.0
+    var field_off: f64 = 0.0
+    physics.accuracy(biggest, 200, &field_mean, &field_off)
+    // (The group walk before it: 2.5 % and 5.6 % at its theta of 0.7.)
+    check(out, field_mean < 0.025 && field_off < 0.06, "gravity: every body on every other, within 2.5 % (mean) of the exact sum, under 6 % off by 10 %")
+    sayFloat(out, "gravity_mean_error", field_mean)
+    sayFloat(out, "gravity_share_off_10pct", field_off)
+    const steps: usize = 120
+    out_module.flush(out)
+    started = std.time.monotonicNanoseconds()
+    physics.run(graph, 5, 0.0)
+    say(out, "physics_first_steps_us", @intCast(usize, std.time.monotonicNanoseconds() - started) / 5000)
+    out_module.flush(out)
+    started = std.time.monotonicNanoseconds()
+    physics.run(graph, steps, 0.5)
+    const run_ns = @intCast(usize, std.time.monotonicNanoseconds() - started)
+    say(out, "physics_full_step_us", run_ns / steps / 1000)
+    say(out, "physics_annihilations", physics.annihilations)
+    // No NaN, matter kept, antimatter out.
+    var finite = true
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = node(graph, @intCast(u32, at))
+        if record.*.x != record.*.x || record.*.y != record.*.y || record.*.z != record.*.z || record.*.extent != record.*.extent { finite = false }
+        at += 1
+    }
+    var anti_after: f64 = 0.0
+    var bound_least: f64 = 1.0
+    var bound_sum: f64 = 0.0
+    var weighed: f64 = 0.0
+    g = 0
+    while g < graph.*.galaxy.galaxyCount {
+        physics.spread(graph, g, &matter_mean, &anti_mean, &bound)
+        if anti_mean > 0.0 { anti_after = anti_after + anti_mean / physics.reachOf(g) }
+        const bodies = m.toFloat(@intCast(i64, physics.bodiesOf(g)))
+        bound_sum = bound_sum + bound * bodies
+        weighed = weighed + bodies
+        if bound < bound_least { bound_least = bound }
+        g += 1
+    }
+    const bound_share = if weighed > 0.0 { bound_sum / weighed } else { 1.0 }
+    sayFloat(out, "physics_matter_bound", bound_share)
+    sayFloat(out, "physics_matter_bound_least", bound_least)
+    sayFloat(out, "physics_antimatter_reach_before", if anti_galaxies > 0.0 { anti_before / anti_galaxies } else { 0.0 })
+    sayFloat(out, "physics_antimatter_reach_after", if anti_galaxies > 0.0 { anti_after / anti_galaxies } else { 0.0 })
+    // Driven out: the antimatter's mean pull along the way out above
+    // the matter's, in every galaxy with antimatter (a minute moves a
+    // big galaxy's halo too little to measure its distance by).
+    var driven_out = true
+    var pull_matter: f64 = 0.0
+    var pull_anti: f64 = 0.0
+    g = 0
+    while g < graph.*.galaxy.galaxyCount {
+        var pm: f64 = 0.0
+        var pa: f64 = 0.0
+        physics.radialPull(graph, g, &pm, &pa)
+        physics.spread(graph, g, &matter_mean, &anti_mean, &bound)
+        if anti_mean > 0.0 {
+            if pa <= pm { driven_out = false }
+            pull_matter = pull_matter + pm
+            pull_anti = pull_anti + pa
+        }
+        g += 1
+    }
+    sayFloat(out, "physics_pull_out_matter_micro", pull_matter * 1000000.0)
+    sayFloat(out, "physics_pull_out_antimatter_micro", pull_anti * 1000000.0)
+    check(out, finite, "physics: every body still somewhere (no NaN) after a minute")
+    check(out, bound_share >= 0.95, "physics: 95 % of the matter within 1.25 radii of its galaxy after a minute")
+    check(out, anti_galaxies == 0.0 || (driven_out && anti_after >= anti_before - 0.002), "physics: antimatter driven outward (pulled out more than the matter, no further in)")
+    // The same start, the same run: the same bits.
+    graph_module.build(graph, index, root)
+    physics.prepare(graph)
+    physics.run(graph, 20, 0.5)
+    const once = positionSum(graph)
+    graph_module.build(graph, index, root)
+    physics.prepare(graph)
+    physics.run(graph, 20, 0.5)
+    check(out, positionSum(graph) == once, "physics: the same run twice, the same places (bit for bit)")
+    physics.gpuMode = mode
+    graph_module.build(graph, index, root)
+}
+
+// MLX_GALAXY_DUMP: "node X Y Z KIND GALAXY EXTENT RADIUS PARENT" per node
+// (GALAXY the galaxy's index, or -1).
+fn dumpNodes(out: *out_module.Out, graph: *Graph) -> void {
+    var at: usize = 0
+    while at < graph.*.count {
+        const record = node(graph, @intCast(u32, at))
+        out_module.text(out, "node")
+        signed(out, record.*.x)
+        signed(out, record.*.y)
+        signed(out, record.*.z)
+        out_module.text(out, " ")
+        out_module.number(out, @intCast(usize, record.*.kind))
+        const center = galaxy_module.galaxyOfNode(graph, @intCast(u32, at))
+        if center == NONE { out_module.text(out, " -1") } else {
+            out_module.text(out, " ")
+            out_module.number(out, @intCast(usize, galaxy_module.galaxyIndex(graph, center)))
+        }
+        signed(out, record.*.extent)
+        signed(out, record.*.radius)
+        out_module.text(out, " ")
+        if record.*.parent == NONE { out_module.text(out, "-1") } else { out_module.number(out, @intCast(usize, record.*.parent)) }
+        out_module.line(out)
+        at += 1
+    }
+    // "middle I X Y Z RADIUS" per galaxy, "bridge A B USES" per bridge.
+    const galaxy = &graph.*.galaxy
+    at = 0
+    while at < galaxy.*.galaxyCount {
+        const id = galaxy.*.galaxies[at]
+        out_module.text(out, "middle ")
+        out_module.number(out, at)
+        signed(out, node(graph, id).*.x + node(graph, id).*.centerX)
+        signed(out, node(graph, id).*.y + node(graph, id).*.centerY)
+        signed(out, node(graph, id).*.z + node(graph, id).*.centerZ)
+        signed(out, node(graph, id).*.extent)
+        out_module.line(out)
+        at += 1
+    }
+    at = 0
+    while at < galaxy.*.bridgeCount {
+        out_module.text(out, "bridge ")
+        out_module.number(out, @intCast(usize, galaxy.*.bridgeA[at]))
+        out_module.text(out, " ")
+        out_module.number(out, @intCast(usize, galaxy.*.bridgeB[at]))
+        out_module.text(out, " ")
+        out_module.number(out, @intCast(usize, galaxy.*.bridgeUses[at]))
+        out_module.line(out)
+        at += 1
+    }
+    listGalaxies(out, graph)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if std.process.count(arguments) < 2 { return 2 }
+    const root_argument = std.process.argument(arguments, 1)
+    const root = root_argument.pointer[0..root_argument.length]
+    const out = out_module.create(1, 1048576)
+    const allocator = std.heap.allocator()
+    var started = now()
+    const index = index_module.create(root)
+    index_module.addTree(index, root)
+    index_module.build(index)
+    say(out, "index_ms", now() - started)
+    say(out, "files", index.*.fileCount)
+    say(out, "symbols", index.*.symbolCount)
+    say(out, "refs", index.*.refCount)
+    var graph: Graph = undefined
+    graph_module.init(&graph, allocator)
+    started = now()
+    graph_module.build(&graph, index, root)
+    say(out, "graph_ms", now() - started)
+    say(out, "graph_tree_edges_ms", graph.msTree)
+    say(out, "graph_prepare_ms", graph.msPrepare)
+    say(out, "graph_sizes_ms", graph.msSizes)
+    say(out, "graph_relax_ms", graph.msRelax)
+    say(out, "graph_arrange_ms", graph.msArrange)
+    if std.process.environment(arguments, "MLX_GRAVITY_EXPERIMENT") != null {
+        physics.gpuMode = 0
+        physics.prepare(&graph)
+        var w: usize = 0
+        var d: usize = 0
+        var v: usize = 0
+        physics.timeParts(0, &w, &d, &v)
+        say(out, "walk_us", w / 1000)
+        say(out, "down_us", d / 1000)
+        say(out, "forces_us", v / 1000)
+        say(out, "far_pairs", physics.farSoFar())
+        out_module.flush(out)
+        if std.process.environment(arguments, "MLX_GRAVITY_PARTS") != null { return 0 }
+        if std.process.environment(arguments, "MLX_GRAVITY_SPEEDS") != null {
+            var round: usize = 0
+            while round < 6 {
+                var cap: f64 = 0.0
+                var move: f64 = 0.0
+                var fast: usize = 0
+                var farthest: f64 = 0.0
+                physics.speeds(0, &cap, &move, &fast, &farthest)
+                say(out, "round", round)
+                sayFloat(out, "  cap", cap)
+                sayFloat(out, "  move", move)
+                say(out, "  fast", fast)
+                sayFloat(out, "  farthest", farthest)
+                sayFloat(out, "  reach", physics.reachOf(0))
+                var k: usize = 0
+                while k < physics.fastestCount {
+                    const who = physics.fastest[k]
+                    out_module.text(out, "  fast_body ")
+                    out_module.text(out, graph_module.pathOf(&graph, who))
+                    out_module.text(out, "/")
+                    out_module.text(out, graph_module.nameOf(&graph, who))
+                    out_module.text(out, "\n")
+                    sayFloat(out, "    mass", physics.massOf(who))
+                    say(out, "    bonds_children", @intCast(usize, node(&graph, who).*.childCount))
+                    k += 1
+                }
+                out_module.flush(out)
+                physics.run(&graph, 2, 1.5)
+                round += 1
+            }
+            return 0
+        }
+        const thetas = [5]f64{ 0.5, 0.6, 0.7, 0.8, 1.0 }
+        var t: usize = 0
+        while t < 5 {
+            physics.THETA = thetas[t]
+            var way: usize = 0
+            while way < 2 {
+                physics.groupWalk = way == 1
+                var e_mean: f64 = 0.0
+                var e_off: f64 = 0.0
+                const t0 = std.time.monotonicNanoseconds()
+                physics.accuracy(0, 300, &e_mean, &e_off)
+                say(out, if way == 1 { "group_theta_x100" } else { "dual_theta_x100" }, @intCast(usize, m.toInt(thetas[t] * 100.0)))
+                sayFloat(out, "  mean", e_mean)
+                sayFloat(out, "  off", e_off)
+                say(out, "  pairs_per_body", physics.pairsSoFar() / physics.bodiesOf(0))
+                say(out, "  ms_incl_exact", @intCast(usize, std.time.monotonicNanoseconds() - t0) / 1000000)
+                way += 1
+            }
+            t += 1
+        }
+        out_module.flush(out)
+        return 0
+    }
+    if std.process.environment(arguments, "MLX_GALAXY_DUMP") != null {
+        // Every node's resting place (hundredths), kind, galaxy and size:
+        // to look at the layout from outside (no checks). With
+        // MLX_GALAXY_SIMULATE: after a minute simulated (physics.mlx).
+        if std.process.environment(arguments, "MLX_GALAXY_PHYSICS_PROFILE") != null {
+            // A few steps, for mlx-profile; the bodies per galaxy.
+            physics.gpuMode = 0
+            physics.run(&graph, 4, 0.1)
+            say(out, "tree_us", physics.treeNs / 4000)
+            say(out, "gravity_us", physics.gravityNs / 4000)
+            say(out, "bond_us", physics.bondNs / 4000)
+            say(out, "enclose_us", physics.encloseNs / 4000)
+            say(out, "pairs_per_body", physics.pairsSoFar() / 5 / physics.bodyCount)
+            say(out, "far_cells_per_group_x100", physics.farSoFar() * 100 / 5 / (physics.bodyCount / 16))
+            var g: usize = 0
+            while g < graph.galaxy.galaxyCount {
+                say(out, "galaxy_bodies", physics.bodiesOf(g))
+                g += 1
+            }
+            out_module.flush(out)
+            return 0
+        }
+        if std.process.environment(arguments, "MLX_GALAXY_SIMULATE") != null {
+            physics.gpuMode = 0
+            physics.run(&graph, 120, 0.5)
+            say(out, "annihilations", physics.annihilations)
+        }
+        dumpNodes(out, &graph)
+        out_module.flush(out)
+        return 0
+    }
+    const first = galaxy_module.checksum(&graph)
+    say(out, "nodes", graph.count)
+    say(out, "edges", graph.edgeCount)
+    say(out, "edge_uses", graph.edgeUses)
+    checkEdges(out, &graph)
+    checkHierarchy(out, &graph)
+    // The same index again: the same bits.
+    graph_module.build(&graph, index, root)
+    check(out, galaxy_module.checksum(&graph) == first, "layout: the same index gives the same equilibrium (bit for bit)")
+    checkOctree(out, &graph)
+    started = now()
+    checkMotion(out, &graph)
+    say(out, "motion_check_ms", now() - started)
+    started = now()
+    checkGpu(out, &graph, index, root, arguments)
+    say(out, "gpu_check_ms", now() - started)
+    started = now()
+    checkPhysics(out, &graph, index, root)
+    say(out, "physics_check_ms", now() - started)
+    // Reading again without a change: nothing new, nothing gone.
+    galaxy_module.remember(&graph)
+    graph_module.build(&graph, index, root)
+    var changed: usize = 0
+    const fresh = galaxy_module.beginTransition(&graph, 1, &changed)
+    check(out, fresh == 0 && changed == 0 && graph.galaxy.ghostCount == 0, "transition: the same index, nothing new, changed or gone")
+    if std.process.count(arguments) >= 4 {
+        // --evolve FILE: a new function in FILE, the index read again.
+        const file_argument = std.process.argument(arguments, 3)
+        var path: [1024]u8 = undefined
+        var length: usize = 0
+        for byte in root {
+            path[length] = byte
+            length += 1
+        }
+        path[length] = 47
+        length += 1
+        var at: usize = 0
+        while at < file_argument.length && length < 1000 {
+            path[length] = file_argument.pointer[at]
+            length += 1
+            at += 1
+        }
+        path[length] = 0
+        var file = std.fs.open(unsafe { @ptrFromInt([*]const u8, 0) }, 0, 0)
+        unsafe { file = std.fs.open(@ptrCast([*]const u8, &path), 577, 420) }
+        const text = "// Written by galaxy-check --evolve.\npub fn evolved(value: usize) -> usize { return value + 1 }\n"
+        var written = false
+        if std.fs.isValid(file) {
+            unsafe { written = std.fs.writeAllBytes(file, @ptrCast([*]const u8, text.pointer), text.length) }
+            _ = std.fs.close(file)
+        }
+        check(out, written, "evolve: the new file written")
+        galaxy_module.remember(&graph)
+        const before_galaxies = graph.galaxy.galaxyCount
+        index_module.reset(index, root)
+        index_module.addTree(index, root)
+        index_module.build(index)
+        graph_module.build(&graph, index, root)
+        var evolved_changed: usize = 0
+        const evolved = galaxy_module.beginTransition(&graph, 1, &evolved_changed)
+        // How far the nodes that were there already moved (resting), the
+        // most, outside the new file's galaxy and inside it.
+        var file_node = NONE
+        at = 0
+        while at < graph.count {
+            if graph.galaxy.born[at] == 1 && node(&graph, @intCast(u32, at)).*.kind == graph_module.FILE { file_node = @intCast(u32, at) }
+            at += 1
+        }
+        const home = galaxy_module.galaxyOfNode(&graph, file_node)
+        var outside: f64 = 0.0
+        var inside: f64 = 0.0
+        at = 0
+        while at < graph.count {
+            if graph.galaxy.born[at] != 1 {
+                const record = node(&graph, @intCast(u32, at))
+                const moved = m.length(m.sub(m.vec(record.*.x, record.*.y, record.*.z), m.vec(graph.galaxy.fromX[at], graph.galaxy.fromY[at], graph.galaxy.fromZ[at])))
+                if graph.galaxy.galaxyOf[at] == home { inside = math.max(inside, moved) } else { outside = math.max(outside, moved) }
+            }
+            at += 1
+        }
+        check(out, file_node != NONE && evolved >= 2, "evolve: the new file and its function emerge")
+        say(out, "evolve_new_nodes", evolved)
+        say(out, "evolve_changed", evolved_changed)
+        say(out, "evolve_gone", graph.galaxy.ghostCount)
+        say(out, "evolve_galaxies_before", before_galaxies)
+        say(out, "evolve_galaxies_after", graph.galaxy.galaxyCount)
+        sayFloat(out, "evolve_moved_outside_its_galaxy", outside)
+        sayFloat(out, "evolve_moved_inside_its_galaxy", inside)
+    }
+    listGalaxies(out, &graph)
+    say(out, "failures", failures)
+    out_module.flush(out)
+    return if failures == 0 { 0 } else { 1 }
+}

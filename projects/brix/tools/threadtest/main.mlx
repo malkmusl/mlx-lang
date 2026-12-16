@@ -1,0 +1,978 @@
+// threadtest: the kernel's threads, its waits on words of memory and its
+// flushes of a space that runs on several processors
+// (docs/internals/threads/SMART-THREADS.md, step 7), for
+// tools/check_brix_threads.sh, which runs it with 1, 4, 16 and 64
+// processors. Raw calls only (std.os.brix), so that it fails on the
+// kernel and not on std: threads made with thread_create on stacks it
+// maps itself, joined on their exit words; no heap, the tables static.
+// The threads share the program's value arena (its bump is one atomic
+// add) and keep nothing thread-local.
+//
+// What it runs, a line each ("ok NAME", or "FAIL NAME" and what was
+// seen), then "threadtest: N failures":
+//
+//   limits    threads until thread_create answers too_many (the count is
+//             said: the script holds it against the kernel's bound), a
+//             new process still starts there, every one joined; then
+//             1,000 rounds of a thread made and joined
+//   pingpong  two threads hand a word back and forth
+//   timed     a wait's deadline, a wait that finds another value, a wake
+//   handle    a thread made with a handle: its kind, its record while
+//             it waits and once it ended, a wait for its end, its slot
+//             free again when the handle is closed
+//   unmap     a thread reads a page another unmaps: it faults, and never
+//             reads a frame that was handed out again
+//   fixedmap  a page dropped in place (memory_map at its address) while
+//             another thread writes it: no write is lost
+//   cow       a page shared copy on write is written by one thread, then
+//             by a second, which sets a flag: a third never reads the
+//             value before after the flag
+//   exitcow   a thread's exit word on a page shared copy on write: the
+//             join is not left asleep
+//   twofault  two threads touch the same fresh pages at once
+//   killjoin  kill, an interrupt and a claimed event reach a process
+//             whose first thread joins a thread that never ends
+//   fetch     calls made while another thread flips what they read: a
+//             path, a wait's items, a spawn's handles
+//   exit      process_exit from a thread while eight others spin
+//   replace   process_replace from a process with threads, by its first
+//             thread and by another
+//   stop      a process with threads stops and goes on
+//   counts    no change of a space waits for an answer at the end
+//
+// An argument that is a number scales the long loops (a percentage;
+// 100 without one), and a case's name after it runs that case alone.
+// "quit" and "replaced" are what its own children run: they end at once
+// (0, 44).
+const std = @import("std")
+const brix = std.os.brix
+
+const PAGE: usize = 4096
+const STACK: usize = 65536
+// The threads it has room for (stacks, words): more than a process may
+// have with 256 processors.
+const CREW: usize = 600
+const FIXED: usize = 1
+const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
+const MS: usize = 1000000
+
+var failures: usize = 0 // (per run)
+var scale: usize = 100 // (per run)
+// The threads' stacks (one mapping, a slot each) and exit words (the id
+// while the thread lives, 0 once it ended).
+var stacks: usize = 0 // (per run)
+var words: [CREW]u32 = undefined // (per run)
+// What the cases share with their threads.
+var gate: u32 = 0 // (per run)
+var arrived: u32 = 0 // (per run)
+var ball: u32 = 0 // (per run)
+var turn: u32 = 0 // (per run)
+var ack: u32 = 0 // (per run)
+var flag: u32 = 0 // (per run)
+var go: u32 = 0 // (per run)
+var bad: u32 = 0 // (per run)
+var done: u32 = 0 // (per run)
+var reading: u32 = 0 // (per run)
+var counts: [8]u32 = undefined // (per run)
+// The pages two threads touch at once (twofault).
+var fresh: usize = 0 // (per run)
+var sums: [CREW]u32 = undefined // (per run)
+// The upcall: the thread whose fault is expected, the faults and the
+// claimed events it saw.
+var readerId: u32 = 0 // (per run)
+var faults: u32 = 0 // (per run)
+var userEvents: u32 = 0 // (per run)
+var upcallStack: usize = 0 // (per run)
+// The path a thread flips while it is opened, and the handles a spawn
+// is given.
+var flipped: [64]u8 = undefined // (per run)
+var given: [3]u32 = undefined // (per run)
+var items: [2]brix.WaitItem = undefined // (per run)
+var program: u32 = 0 // (per run)
+
+fn out() -> u32 { return brix.handleFor(brix.Role.OUTPUT) }
+
+fn say(text: []const u8) -> void { _ = brix.write(out(), text, brix.STREAM) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn line(text: []const u8, value: usize) -> void {
+    say(text)
+    say(": ")
+    number(value)
+    say("\n")
+}
+
+// A case's line: ok, or FAIL with what was seen.
+fn result(name: []const u8, good: bool, seen: usize) -> void {
+    if good {
+        say("ok   ")
+        say(name)
+        say("\n")
+        return
+    }
+    failures += 1
+    say("FAIL ")
+    say(name)
+    say(" (")
+    number(seen)
+    say(")\n")
+}
+
+fn now() -> usize { return brix.clock(brix.Clock.MONOTONIC) }
+
+// Nothing for `ms` milliseconds.
+fn sleep(ms: usize) -> void {
+    var none: [1]brix.WaitItem = undefined
+    _ = brix.wait(none[0..0], now() + ms * MS)
+}
+
+// A turn of a wait that spins: the processor's pause, and every few
+// turns the processor to another thread (with one processor the other
+// thread runs only then, or at the slice's end).
+fn turnOf(spins: *usize) -> void {
+    spins.* += 1
+    if spins.* & 7 == 0 { _ = brix.threadYield(0) } else { @pause() }
+}
+
+fn until(word: *u32, value: u32) -> void {
+    var spins: usize = 0
+    while @atomicLoad(u32, word, acquire) != value { turnOf(&spins) }
+}
+
+fn peek(address: usize) -> u32 {
+    const at = unsafe { @ptrFromInt(*volatile u32, address) }
+    return at.*
+}
+
+fn poke(address: usize, value: u32) -> void {
+    const at = unsafe { @ptrFromInt(*volatile u32, address) }
+    at.* = value
+}
+
+fn pokeByte(address: usize, value: u8) -> void {
+    const at = unsafe { @ptrFromInt(*volatile u8, address) }
+    at.* = value
+}
+
+// A thread in the slot `slot` that runs entry(argument, second): its id,
+// or a status negated. Its exit word is words[slot].
+fn start(entry: usize, argument: usize, second: usize, slot: usize) -> isize {
+    @atomicStore(u32, &words[slot], 1, release)
+    var record: brix.ThreadStart = undefined
+    record.entry = entry
+    record.stack = stacks + (slot + 1) * STACK
+    record.argument = argument
+    record.second = second
+    record.threadPointer = 0
+    record.idWord = @intFromPtr(&words[slot])
+    record.exitWord = @intFromPtr(&words[slot])
+    record.flags = brix.Threads.DETACHED
+    record.reserved = 0
+    return brix.threadCreate(&record)
+}
+
+// Waits until the thread in `slot` has ended: for up to `ms`
+// milliseconds (0: without end); whether it has.
+fn join(slot: usize, ms: usize) -> bool {
+    const word = &words[slot]
+    const deadline = if ms == 0 { FOREVER } else { now() + ms * MS }
+    while true {
+        const seen = @atomicLoad(u32, word, acquire)
+        if seen == 0 { return true }
+        if brix.memoryWait(word, seen, deadline, 0) == -brix.Status.timed_out { return @atomicLoad(u32, word, acquire) == 0 }
+    }
+    return false
+}
+
+// How the child `child` (a handle) ended, the handle closed: its exit
+// code, or 1000 and the kind of the event that ended it.
+fn ended(child: isize) -> usize {
+    const handle = @intCast(u32, child)
+    var change: brix.Change = undefined
+    while true {
+        var one: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(one[0..1], FOREVER)
+        if brix.change(handle, &change) < 0 { continue }
+        if change.what == brix.Change.EXITED || change.what == brix.Change.ENDED { break }
+    }
+    _ = brix.close(handle)
+    return if change.what == brix.Change.EXITED { @intCast(usize, change.value) } else { 1000 + @intCast(usize, change.value) }
+}
+
+// The next change of the child `child`: what it is (brix.Change's).
+fn changed(child: isize) -> usize {
+    const handle = @intCast(u32, child)
+    var change: brix.Change = undefined
+    var tries: usize = 0
+    while true {
+        var one: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED | brix.State.CHANGED, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(one[0..1], FOREVER)
+        if brix.change(handle, &change) >= 0 { break }
+        // (Nothing to take, over and over: the child is gone.)
+        tries += 1
+        if tries > 2000 { return 999 }
+        sleep(1)
+    }
+    return @intCast(usize, change.what)
+}
+
+// ---- the upcall: a fault of the thread that is to fault ends that
+// thread; a claimed event is counted ----
+
+export fn onUpcall(context: usize) -> void {
+    var records: [4]brix.EventRecord = undefined
+    const taken = brix.take(records[0..4])
+    var k: usize = 0
+    while k < @bitCast(usize, taken) {
+        if records[k].kind == brix.Event.FAULT {
+            if brix.threadSelf() != @atomicLoad(u32, &readerId, acquire) {
+                say("threadtest: a fault nobody expected\n")
+                brix.exit(99)
+            }
+            _ = @atomicRmw(u32, &faults, add, 1, acq_rel)
+            brix.threadExit(77, 0, 0)
+        }
+        if records[k].kind == brix.Event.USER { _ = @atomicRmw(u32, &userEvents, add, 1, acq_rel) }
+        k += 1
+    }
+    brix.upcallReturn(context)
+}
+
+fn entryOf(which: usize) -> usize {
+    return unsafe {
+        if which == 0 { @intFromPtr(parked) } else if which == 1 { @intFromPtr(adder) } else if which == 2 { @intFromPtr(ponger) } else if which == 3 { @intFromPtr(waker) } else if which == 4 { @intFromPtr(reader) } else if which == 5 { @intFromPtr(writer) } else if which == 6 { @intFromPtr(watcher) } else if which == 7 { @intFromPtr(second) } else if which == 8 { @intFromPtr(toucher) } else if which == 9 { @intFromPtr(never) } else if which == 10 { @intFromPtr(flipper) } else if which == 11 { @intFromPtr(spinner) } else if which == 12 { @intFromPtr(leaver) } else if which == 13 { @intFromPtr(replacer) } else { @intFromPtr(counter) }
+    }
+}
+
+// ---- limits ----
+
+export fn parked(index: usize, unused: usize) -> void {
+    _ = @atomicRmw(u32, &arrived, add, 1, acq_rel)
+    while @atomicLoad(u32, &gate, acquire) == 0 { _ = brix.memoryWait(&gate, 0, FOREVER, 0) }
+    brix.threadExit(index, 0, 0)
+}
+
+export fn adder(index: usize, value: usize) -> void {
+    @atomicStore(u32, &sums[index % CREW], @intCast(u32, value & 0xFFFFFFFF), release)
+    brix.threadExit(0, 0, 0)
+}
+
+fn limits() -> void {
+    @atomicStore(u32, &gate, 0, release)
+    @atomicStore(u32, &arrived, 0, release)
+    var made: usize = 0
+    var last: isize = 0
+    while made < CREW {
+        last = start(entryOf(0), made, 0, made)
+        if last < 0 { break }
+        made += 1
+    }
+    line("threads made until too_many", made)
+    result("limits: the bound answers too_many", last == -brix.Status.too_many, @bitCast(usize, -last))
+    // A new process still starts: its first thread has a slot kept.
+    const child = brix.branch()
+    if child == 0 { brix.exit(21) }
+    result("limits: a process starts at the bound", child > 0 && ended(child) == 21, @bitCast(usize, child))
+    until(&arrived, @intCast(u32, made))
+    @atomicStore(u32, &gate, 1, release)
+    _ = brix.memoryWake(&gate, FOREVER, 0)
+    var k: usize = 0
+    var joined: usize = 0
+    while k < made {
+        if join(k, 20000) { joined += 1 }
+        k += 1
+    }
+    result("limits: every thread joined", joined == made, joined)
+    // A thread made and joined, over and over, in one slot.
+    const rounds = 1000 * scale / 100
+    var wrong: usize = 0
+    k = 0
+    while k < rounds {
+        if start(entryOf(1), 3, k + 7, 3) < 0 || !join(3, 20000) || @atomicLoad(u32, &sums[3], acquire) != @intCast(u32, k + 7) { wrong += 1 }
+        k += 1
+    }
+    result("limits: rounds of a thread made and joined", wrong == 0, wrong)
+}
+
+// ---- pingpong ----
+
+// The thread `side` (0 or 1) takes the ball when it is its turn (the
+// ball's parity) and hands it on, `rounds` times.
+export fn ponger(side: usize, rounds: usize) -> void {
+    var k: usize = 0
+    while k < rounds {
+        const mine = @intCast(u32, 2 * k + side)
+        while true {
+            const seen = @atomicLoad(u32, &ball, acquire)
+            if seen == mine { break }
+            _ = brix.memoryWait(&ball, seen, FOREVER, 0)
+        }
+        @atomicStore(u32, &ball, mine + 1, release)
+        _ = brix.memoryWake(&ball, FOREVER, 0)
+        k += 1
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn pingpong() -> void {
+    const rounds = 2000 * scale / 100
+    @atomicStore(u32, &ball, 0, release)
+    const first = start(entryOf(2), 0, rounds, 0)
+    const other = start(entryOf(2), 1, rounds, 1)
+    const both = first > 0 && other > 0 && join(0, 60000) && join(1, 60000)
+    result("pingpong: the ball went back and forth", both && @atomicLoad(u32, &ball, acquire) == @intCast(u32, 2 * rounds), @intCast(usize, @atomicLoad(u32, &ball, acquire)))
+}
+
+// ---- timed ----
+
+export fn waker(ms: usize, unused: usize) -> void {
+    sleep(ms)
+    @atomicStore(u32, &flag, 1, release)
+    _ = brix.memoryWake(&flag, 1, 0)
+    brix.threadExit(0, 0, 0)
+}
+
+fn timed() -> void {
+    @atomicStore(u32, &flag, 0, release)
+    const began = now()
+    const late = brix.memoryWait(&flag, 0, began + 30 * MS, 0)
+    result("timed: a wait ends at its deadline", late == -brix.Status.timed_out && now() - began >= 30 * MS, @bitCast(usize, -late))
+    result("timed: a deadline of 0 does not wait", brix.memoryWait(&flag, 0, 0, 0) == -brix.Status.timed_out, 0)
+    result("timed: another value is would_block", brix.memoryWait(&flag, 5, FOREVER, 0) == -brix.Status.would_block, 0)
+    result("timed: a word not aligned is invalid", brix.memoryWait(unsafe { @ptrFromInt(*const u32, @intFromPtr(&flag) + 1) }, 0, 0, 0) == -brix.Status.invalid, 0)
+    result("timed: a shared word is unsupported", brix.memoryWait(&flag, 0, 0, brix.MemoryWait.SHARED) == -brix.Status.unsupported, 0)
+    result("timed: a wake of nobody wakes 0", brix.memoryWake(&flag, FOREVER, 0) == 0, 0)
+    const made = start(entryOf(3), 20, 0, 0)
+    var woken: isize = 0
+    while @atomicLoad(u32, &flag, acquire) == 0 { woken = brix.memoryWait(&flag, 0, now() + 5000 * MS, 0) }
+    result("timed: a wake ends a wait", made > 0 && (woken == 0 || woken == -brix.Status.would_block) && join(0, 20000), @bitCast(usize, -woken))
+    result("timed: the caller has an id", brix.threadSelf() != 0 && brix.threadYield(brix.threadSelf()) == 0 && brix.threadYield(0x3FFFFFFF) == -brix.Status.not_found, 0)
+}
+
+// ---- handle ----
+
+// A thread with a handle (no flag) in slot 0 that runs parked(value):
+// the handle, or a status negated.
+fn startHeld(value: usize) -> isize {
+    @atomicStore(u32, &words[0], 1, release)
+    var record: brix.ThreadStart = undefined
+    record.entry = entryOf(0)
+    record.stack = stacks + STACK
+    record.argument = value
+    record.second = 0
+    record.threadPointer = 0
+    record.idWord = @intFromPtr(&words[0])
+    record.exitWord = @intFromPtr(&words[0])
+    record.flags = 0
+    record.reserved = 0
+    return brix.threadCreate(&record)
+}
+
+fn handles() -> void {
+    @atomicStore(u32, &gate, 0, release)
+    @atomicStore(u32, &arrived, 0, release)
+    const made = startHeld(55)
+    if made <= 0 {
+        result("handle: a thread with a handle", false, @bitCast(usize, -made))
+        return
+    }
+    const handle = @intCast(u32, made)
+    var about: brix.Info = undefined
+    _ = brix.info(handle, &about)
+    result("handle: its kind is thread", about.kind == brix.Kind.THREAD && about.state & brix.State.ENDED == 0, @intCast(usize, about.kind))
+    until(&arrived, 1)
+    // (Parked on the gate by now, or about to be.)
+    sleep(20)
+    var record: brix.ThreadInfo = undefined
+    var state = brix.threadInfo(handle, &record)
+    result("handle: its record while it waits", state == @intCast(isize, brix.Threads.BLOCKED) && record.id == @atomicLoad(u32, &words[0], acquire) && record.value == 0, @bitCast(usize, state))
+    var one: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+    result("handle: a wait for its end times out while it lives", brix.wait(one[0..1], now() + 10 * MS) == -brix.Status.timed_out, 0)
+    @atomicStore(u32, &gate, 1, release)
+    _ = brix.memoryWake(&gate, FOREVER, 0)
+    const waited = brix.wait(one[0..1], now() + 20000 * MS)
+    state = brix.threadInfo(handle, &record)
+    result("handle: a wait sees its end, and its record its value", waited == 1 && state == @intCast(isize, brix.Threads.ENDED) && record.value == 55 && @atomicLoad(u32, &words[0], acquire) == 0, @bitCast(usize, state))
+    result("handle: closed", brix.close(handle) == 0 && brix.threadInfo(handle, &record) == -brix.Status.invalid_handle && brix.threadInfo(out(), &record) == -brix.Status.wrong_kind, 0)
+    // Ended threads kept for their handles give their slots back when
+    // the handles are closed: more rounds than the kernel has slots.
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < 5000 * scale / 100 {
+        const again = startHeld(k)
+        if again <= 0 {
+            wrong += 1
+        } else {
+            var item: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = @intCast(u32, again), .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+            if brix.wait(item[0..1], now() + 20000 * MS) != 1 { wrong += 1 }
+            if brix.close(@intCast(u32, again)) != 0 { wrong += 1 }
+        }
+        k += 1
+    }
+    result("handle: rounds of a thread with a handle", wrong == 0, wrong)
+}
+
+// ---- unmap ----
+
+// Reads the page at `page` until the read faults (the upcall ends the
+// thread) or gives another value than `pattern` (counted).
+export fn reader(page: usize, pattern: usize) -> void {
+    @atomicStore(u32, &readerId, brix.threadSelf(), release)
+    @atomicStore(u32, &reading, 1, release)
+    while true {
+        if peek(page) != @intCast(u32, pattern) {
+            _ = @atomicRmw(u32, &bad, add, 1, acq_rel)
+            break
+        }
+    }
+    brix.threadExit(1, 0, 0)
+}
+
+fn unmapped() -> void {
+    const rounds = 200 * scale / 100
+    @atomicStore(u32, &bad, 0, release)
+    @atomicStore(u32, &faults, 0, release)
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        const page = @bitCast(usize, brix.map(PAGE))
+        const pattern = 0x5A000000 + k
+        poke(page, @intCast(u32, pattern))
+        @atomicStore(u32, &reading, 0, release)
+        if start(entryOf(4), page, pattern, 0) < 0 { wrong += 1 }
+        until(&reading, 1)
+        _ = brix.unmap(page, PAGE)
+        // Frames taken and written at once: the page's own would be
+        // among them, were it free while the reader still has it.
+        const more = @bitCast(usize, brix.map(32 * PAGE))
+        var n: usize = 0
+        while n < 32 {
+            poke(more + n * PAGE, 0xA5A5A5A5)
+            n += 1
+        }
+        if !join(0, 20000) { wrong += 1 }
+        _ = brix.unmap(more, 32 * PAGE)
+        k += 1
+    }
+    @atomicStore(u32, &readerId, 0, release)
+    result("unmap: the reader never read a frame handed out again", @atomicLoad(u32, &bad, acquire) == 0 && wrong == 0, @intCast(usize, @atomicLoad(u32, &bad, acquire)) + wrong)
+    result("unmap: the reader faulted each time", @intCast(usize, @atomicLoad(u32, &faults, acquire)) == rounds, @intCast(usize, @atomicLoad(u32, &faults, acquire)))
+}
+
+// ---- fixedmap ----
+
+// Writes its round's number into the page at `page` when it is told to
+// (turn), and says that it did (ack).
+export fn writer(page: usize, rounds: usize) -> void {
+    var k: usize = 1
+    while k <= rounds {
+        until(&turn, @intCast(u32, k))
+        poke(page, @intCast(u32, k))
+        @atomicStore(u32, &ack, @intCast(u32, k), release)
+        k += 1
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn fixedmap() -> void {
+    const rounds = 100000 * scale / 100
+    const page = @bitCast(usize, brix.map(PAGE))
+    poke(page, 0xFFFFFFFF)
+    @atomicStore(u32, &turn, 0, release)
+    @atomicStore(u32, &ack, 0, release)
+    const made = start(entryOf(5), page, rounds, 0)
+    var lost: usize = 0
+    var k: usize = 1
+    while k <= rounds {
+        // The page dropped in place: given anew, zeroed, when touched.
+        if brix.call3(brix.MEMORY_MAP, page, PAGE, FIXED) != @bitCast(isize, page) { lost += 1 }
+        if peek(page) != 0 { lost += 1 }
+        @atomicStore(u32, &turn, @intCast(u32, k), release)
+        until(&ack, @intCast(u32, k))
+        if peek(page) != @intCast(u32, k) { lost += 1 }
+        k += 1
+    }
+    result("fixedmap: no write lost over a page dropped in place", made > 0 && lost == 0 && join(0, 20000), lost)
+    _ = brix.unmap(page, PAGE)
+}
+
+// ---- cow ----
+
+// Reads the flag, then the page at `page`: `old` after the flag was set
+// is counted. Until it is told to stop.
+export fn watcher(page: usize, old: usize) -> void {
+    @atomicStore(u32, &reading, 1, release)
+    while @atomicLoad(u32, &done, acquire) == 0 {
+        const set = @atomicLoad(u32, &flag, acquire)
+        const seen = peek(page)
+        if set == 1 && seen == @intCast(u32, old) { _ = @atomicRmw(u32, &bad, add, 1, acq_rel) }
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+// Writes `value` into the page at `page` once it is told to, then sets
+// the flag.
+export fn second(page: usize, value: usize) -> void {
+    until(&go, 1)
+    poke(page, @intCast(u32, value))
+    @atomicStore(u32, &flag, 1, release)
+    brix.threadExit(0, 0, 0)
+}
+
+// A child that holds what it shares with its parent until it is killed.
+fn holder() -> isize {
+    const child = brix.branch()
+    if child == 0 {
+        while true { sleep(1000) }
+    }
+    return child
+}
+
+fn cow() -> void {
+    const rounds = 100 * scale / 100
+    const page = @bitCast(usize, brix.map(PAGE))
+    @atomicStore(u32, &bad, 0, release)
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        const old = 0x01000000 + k
+        poke(page, @intCast(u32, old))
+        @atomicStore(u32, &flag, 0, release)
+        @atomicStore(u32, &go, 0, release)
+        @atomicStore(u32, &done, 0, release)
+        @atomicStore(u32, &reading, 0, release)
+        // The page shared copy on write with a child from here on.
+        const child = holder()
+        if child <= 0 { wrong += 1 }
+        if start(entryOf(6), page, old, 0) < 0 || start(entryOf(7), page, 0x02000000 + k, 1) < 0 { wrong += 1 }
+        until(&reading, 1)
+        // This thread's write breaks the sharing: the page is copied.
+        poke(page + 8, 1)
+        @atomicStore(u32, &go, 1, release)
+        if !join(1, 20000) { wrong += 1 }
+        var spins: usize = 0
+        while spins < 200 { turnOf(&spins) }
+        @atomicStore(u32, &done, 1, release)
+        if !join(0, 20000) { wrong += 1 }
+        if peek(page) != @intCast(u32, 0x02000000 + k) || peek(page + 8) != 1 { wrong += 1 }
+        _ = brix.sendEvent(@intCast(u32, child), brix.Event.KILL)
+        _ = ended(child)
+        k += 1
+    }
+    result("cow: the value before is never read after the flag", @atomicLoad(u32, &bad, acquire) == 0 && wrong == 0, @intCast(usize, @atomicLoad(u32, &bad, acquire)) + wrong)
+    _ = brix.unmap(page, PAGE)
+}
+
+// ---- exitcow ----
+
+fn exitcow() -> void {
+    const rounds = 100 * scale / 100
+    // The exit word alone on a page of its own.
+    const page = @bitCast(usize, brix.map(PAGE))
+    const word = unsafe { @ptrFromInt(*u32, page) }
+    var lost: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        @atomicStore(u32, &gate, 0, release)
+        @atomicStore(u32, &arrived, 0, release)
+        var record: brix.ThreadStart = undefined
+        record.entry = entryOf(0)
+        record.stack = stacks + STACK
+        record.argument = 0
+        record.second = 0
+        record.threadPointer = 0
+        record.idWord = page
+        record.exitWord = page
+        record.flags = brix.Threads.DETACHED
+        record.reserved = 0
+        if brix.threadCreate(&record) < 0 { lost += 1 }
+        until(&arrived, 1)
+        // The page (the thread's id on it) shared with a child now.
+        const child = holder()
+        @atomicStore(u32, &gate, 1, release)
+        _ = brix.memoryWake(&gate, FOREVER, 0)
+        // The join: it looks at the word for a while without a call (so
+        // that this thread is on a processor when the other ends), then
+        // waits on it.
+        var spins: usize = 0
+        while @atomicLoad(u32, word, acquire) != 0 && spins < 2000 { turnOf(&spins) }
+        const deadline = now() + 5000 * MS
+        while true {
+            const seen = @atomicLoad(u32, word, acquire)
+            if seen == 0 { break }
+            if brix.memoryWait(word, seen, deadline, 0) == -brix.Status.timed_out {
+                if @atomicLoad(u32, word, acquire) != 0 { lost += 1 }
+                break
+            }
+        }
+        _ = brix.sendEvent(@intCast(u32, child), brix.Event.KILL)
+        _ = ended(child)
+        k += 1
+    }
+    result("exitcow: the join saw the exit word on a shared page", lost == 0, lost)
+    _ = brix.unmap(page, PAGE)
+}
+
+// ---- twofault ----
+
+// Writes its byte into each of `pages` pages from the shared base, once
+// the gate is open.
+export fn toucher(which: usize, pages: usize) -> void {
+    _ = @atomicRmw(u32, &arrived, add, 1, acq_rel)
+    until(&gate, 1)
+    const base = @atomicLoad(usize, &fresh, acquire)
+    var k: usize = 0
+    while k < pages {
+        pokeByte(base + k * PAGE + which, @intCast(u8, 0x11 * (which + 1)))
+        k += 1
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn twofault() -> void {
+    const pages: usize = 512
+    const rounds = 20 * scale / 100
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        const base = @bitCast(usize, brix.map(pages * PAGE))
+        @atomicStore(u32, &gate, 0, release)
+        @atomicStore(u32, &arrived, 0, release)
+        @atomicStore(usize, &fresh, base, release)
+        if start(entryOf(8), 0, pages, 0) < 0 || start(entryOf(8), 1, pages, 1) < 0 { wrong += 1 }
+        until(&arrived, 2)
+        @atomicStore(u32, &gate, 1, release)
+        if !join(0, 20000) || !join(1, 20000) { wrong += 1 }
+        var n: usize = 0
+        while n < pages {
+            if peek(base + n * PAGE) & 0xFFFF != 0x2211 { wrong += 1 }
+            n += 1
+        }
+        _ = brix.unmap(base, pages * PAGE)
+        k += 1
+    }
+    result("twofault: two threads on the same fresh pages", wrong == 0, wrong)
+}
+
+// ---- killjoin ----
+
+export fn never(unused: usize, other: usize) -> void {
+    while true { _ = brix.memoryWait(&go, 0, FOREVER, 0) }
+}
+
+// A child whose first thread joins a thread that never ends; with
+// `claims`, it takes user events itself, and ends with 42 when its join
+// was interrupted by one its upcall ran for.
+fn joiner(claims: bool) -> isize {
+    const child = brix.branch()
+    if child != 0 { return child }
+    @atomicStore(u32, &go, 0, release)
+    @atomicStore(u32, &userEvents, 0, release)
+    if claims {
+        _ = brix.claim(brix.Event.bit(brix.Event.FAULT) | brix.Event.bit(brix.Event.USER))
+        _ = brix.route(brix.Event.bit(brix.Event.FAULT) | brix.Event.bit(brix.Event.USER))
+    }
+    if start(entryOf(9), 0, 0, 0) < 0 { brix.exit(50) }
+    const word = &words[0]
+    while true {
+        const seen = @atomicLoad(u32, word, acquire)
+        if seen == 0 { brix.exit(51) }
+        const waited = brix.memoryWait(word, seen, FOREVER, 0)
+        if waited == -brix.Status.interrupted { brix.exit(if @atomicLoad(u32, &userEvents, acquire) == 1 { 42 } else { 43 }) }
+    }
+    return 0
+}
+
+fn killjoin() -> void {
+    var child = joiner(false)
+    sleep(100)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.KILL)
+    var how = ended(child)
+    result("killjoin: kill ends a process whose first thread joins", how == 1000 + @intCast(usize, brix.Event.KILL), how)
+    child = joiner(false)
+    sleep(100)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.INTERRUPT)
+    how = ended(child)
+    result("killjoin: an interrupt ends it", how == 1000 + @intCast(usize, brix.Event.INTERRUPT), how)
+    child = joiner(true)
+    sleep(100)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.USER)
+    how = ended(child)
+    result("killjoin: a claimed event interrupts the join", how == 42, how)
+}
+
+// ---- fetch ----
+
+// Flips what the calls of `fetch` read, until it is told to stop.
+export fn flipper(unused: usize, other: usize) -> void {
+    var seed: usize = 0x2545F4914F6CDD1D
+    while @atomicLoad(u32, &done, acquire) == 0 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        const at = seed % 27
+        const name = "/system/programs/threadtest"
+        pokeByte(@intFromPtr(&flipped) + at, if seed & 0x100 != 0 { name[at] } else { @intCast(u8, (seed >> 16) & 0xFF) })
+        poke(@intFromPtr(&items[0]), if seed & 0x200 != 0 { out() } else { @intCast(u32, (seed >> 24) & 0xFFFF) })
+        poke(@intFromPtr(&given[seed % 3]), if seed & 0x400 != 0 { out() } else { 0 })
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn fetch() -> void {
+    const name = "/system/programs/threadtest"
+    var k: usize = 0
+    while k < name.length {
+        flipped[k] = name[k]
+        k += 1
+    }
+    given[0] = out()
+    given[1] = out()
+    given[2] = out()
+    items[0] = brix.WaitItem.{ .handle = out(), .want = brix.State.WRITABLE, .seen = 0, .reserved = 0 }
+    items[1] = brix.WaitItem.{ .handle = out(), .want = brix.State.WRITABLE, .seen = 0, .reserved = 0 }
+    @atomicStore(u32, &done, 0, release)
+    const made = start(entryOf(10), 0, 0, 0)
+    var odd: usize = 0
+    const rounds = 3000 * scale / 100
+    k = 0
+    while k < rounds {
+        // A path: a handle, or a status.
+        const opened = brix.open(0, flipped[0..name.length], brix.Open.READ, 0)
+        if opened > 0 { _ = brix.close(@intCast(u32, opened)) } else if opened == 0 || opened < -64 { odd += 1 }
+        // A wait's items: a count, or a status.
+        const waited = brix.wait(items[0..2], 0)
+        if waited > 2 || waited < -64 { odd += 1 }
+        k += 1
+    }
+    // A spawn's handles: a child, or a status.
+    var arguments: [3]usize = [3]usize{ @intFromPtr("threadtest"), @intFromPtr("quit"), 0 }
+    var environment: [1]usize = [1]usize{ 0 }
+    const begin = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = 0, .count = 0 }
+    k = 0
+    while k < 100 * scale / 100 {
+        const child = brix.spawn(program, &begin, given[0..3])
+        if child > 0 {
+            if ended(child) != 0 { odd += 1 }
+        } else if child == 0 || child < -64 {
+            odd += 1
+        }
+        k += 1
+    }
+    @atomicStore(u32, &done, 1, release)
+    result("fetch: calls beside a thread that flips what they read", made > 0 && odd == 0 && join(0, 20000), odd)
+}
+
+// ---- exit ----
+
+export fn spinner(unused: usize, other: usize) -> void {
+    while true { @pause() }
+}
+
+export fn leaver(code: usize, ms: usize) -> void {
+    sleep(ms)
+    brix.exit(code)
+}
+
+fn exits() -> void {
+    const child = brix.branch()
+    if child == 0 {
+        var k: usize = 0
+        while k < 8 {
+            if start(entryOf(11), 0, 0, k) < 0 { brix.exit(50) }
+            k += 1
+        }
+        if start(entryOf(12), 33, 30, 8) < 0 { brix.exit(50) }
+        _ = join(8, 0)
+        brix.exit(51)
+    }
+    const how = ended(child)
+    result("exit: process_exit from a thread while eight others spin", how == 33, how)
+}
+
+// ---- replace ----
+
+export fn replacer(unused: usize, other: usize) -> void {
+    sleep(20)
+    replaceNow()
+    brix.exit(52)
+}
+
+fn replaceNow() -> void {
+    var arguments: [3]usize = [3]usize{ @intFromPtr("threadtest"), @intFromPtr("replaced"), 0 }
+    var environment: [1]usize = [1]usize{ 0 }
+    const begin = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = 0, .count = 0 }
+    _ = brix.replace(program, &begin)
+}
+
+// A child with two threads that spin and two that wait; then the
+// program is replaced, by the first thread or (`other`) by a fifth.
+fn replaced(other: bool) -> usize {
+    const child = brix.branch()
+    if child == 0 {
+        @atomicStore(u32, &gate, 0, release)
+        if start(entryOf(11), 0, 0, 0) < 0 || start(entryOf(11), 0, 0, 1) < 0 || start(entryOf(0), 2, 0, 2) < 0 || start(entryOf(0), 3, 0, 3) < 0 { brix.exit(50) }
+        if other {
+            if start(entryOf(13), 0, 0, 4) < 0 { brix.exit(50) }
+            while true { @pause() }
+        }
+        sleep(20)
+        replaceNow()
+        brix.exit(52)
+    }
+    return ended(child)
+}
+
+fn replaces() -> void {
+    var how = replaced(false)
+    result("replace: by the first thread of a process with threads", how == 44, how)
+    how = replaced(true)
+    result("replace: by another thread, the first one spinning", how == 44, how)
+}
+
+// ---- stop ----
+
+export fn counter(which: usize, unused: usize) -> void {
+    var spins: usize = 0
+    while true {
+        _ = @atomicRmw(u32, &counts[which], add, 1, acq_rel)
+        turnOf(&spins)
+    }
+}
+
+fn stops() -> void {
+    const child = brix.branch()
+    if child == 0 {
+        // (The upcall runs for the user event, and takes it and a fault
+        // alone: a stop is the kernel's to act on.)
+        _ = brix.claim(brix.Event.bit(brix.Event.FAULT) | brix.Event.bit(brix.Event.USER))
+        _ = brix.route(brix.Event.bit(brix.Event.FAULT) | brix.Event.bit(brix.Event.USER))
+        @atomicStore(u32, &userEvents, 0, release)
+        var k: usize = 0
+        while k < 3 {
+            @atomicStore(u32, &counts[k], 0, release)
+            if start(entryOf(14), k, 0, k) < 0 { brix.exit(50) }
+            k += 1
+        }
+        while @atomicLoad(u32, &userEvents, acquire) == 0 { sleep(5) }
+        var before: [3]u32 = undefined
+        k = 0
+        while k < 3 {
+            before[k] = @atomicLoad(u32, &counts[k], acquire)
+            k += 1
+        }
+        sleep(200)
+        k = 0
+        while k < 3 {
+            if @atomicLoad(u32, &counts[k], acquire) == before[k] { brix.exit(46) }
+            k += 1
+        }
+        brix.exit(45)
+    }
+    sleep(100)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.SUSPEND)
+    const stopped = changed(child)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.RESUME)
+    const went = changed(child)
+    _ = brix.sendEvent(@intCast(u32, child), brix.Event.USER)
+    const how = ended(child)
+    result("stop: a process with threads stops", stopped == @intCast(usize, brix.Change.STOPPED), stopped)
+    result("stop: and goes on", went == @intCast(usize, brix.Change.WENT_ON), went)
+    result("stop: its threads run again", how == 45, how)
+}
+
+// ---- counts ----
+
+fn counted() -> void {
+    var c: brix.KernelCounters = undefined
+    var tries: usize = 0
+    var have: isize = 0
+    while tries < 200 {
+        have = brix.kernelCounters(&c)
+        if have < 28 || c.changesWaiting == 0 { break }
+        sleep(10)
+        tries += 1
+    }
+    line("flush interrupts", c.flushInterrupts)
+    line("changes that asked another processor", c.flushChanges)
+    result("counts: no change of a space waits for an answer", have >= 28 && c.changesWaiting == 0, c.changesWaiting)
+}
+
+// Whether the case `name` runs (`only`: the one case asked for; none:
+// all of them).
+fn runs(only: []const u8, name: []const u8) -> bool {
+    if only.length == 0 { return true }
+    if only.length != name.length { return false }
+    var k: usize = 0
+    while k < name.length {
+        if only[k] != name[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn numberOf(text: []const u8) -> usize {
+    var value: usize = 0
+    var k: usize = 0
+    while k < text.length && text[k] >= 48 && text[k] <= 57 {
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    var only: []const u8 = ""
+    if arguments.length > 1 {
+        const first = std.string.asSlice(std.process.argument(arguments, 1))
+        if first.length == 4 && first[0] == 113 { return 0 }
+        if first.length == 8 && first[0] == 114 { return 44 }
+        const asked = numberOf(first)
+        if asked != 0 { scale = asked }
+        if arguments.length > 2 { only = std.string.asSlice(std.process.argument(arguments, 2)) }
+    }
+    say("threadtest\n")
+    stacks = @bitCast(usize, brix.map(CREW * STACK))
+    upcallStack = @bitCast(usize, brix.map(16 * PAGE))
+    const opened = brix.open(0, "/system/programs/threadtest", brix.Open.READ, 0)
+    if @bitCast(isize, stacks) < 0 || @bitCast(isize, upcallStack) < 0 || opened <= 0 {
+        say("threadtest: no memory for the stacks, or no program to start\n")
+        return 1
+    }
+    program = @intCast(u32, opened)
+    // A fault goes to the upcall, which ends the thread that is to
+    // fault (unmap's reader); the other events stay the Linux layer's.
+    _ = brix.claim(brix.Event.bit(brix.Event.FAULT))
+    _ = brix.upcall(unsafe { @intFromPtr(onUpcall) }, upcallStack, 16 * PAGE)
+    if runs(only, "limits") { limits() }
+    if runs(only, "pingpong") { pingpong() }
+    if runs(only, "timed") { timed() }
+    if runs(only, "handle") { handles() }
+    if runs(only, "unmap") { unmapped() }
+    if runs(only, "fixedmap") { fixedmap() }
+    if runs(only, "cow") { cow() }
+    if runs(only, "exitcow") { exitcow() }
+    if runs(only, "twofault") { twofault() }
+    if runs(only, "killjoin") { killjoin() }
+    if runs(only, "fetch") { fetch() }
+    if runs(only, "exit") { exits() }
+    if runs(only, "replace") { replaces() }
+    if runs(only, "stop") { stops() }
+    counted()
+    say("threadtest: ")
+    number(failures)
+    say(" failures\n")
+    return if failures == 0 { 0 } else { 1 }
+}

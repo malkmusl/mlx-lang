@@ -484,32 +484,34 @@ summary, and 3.6 lists what this document changes in it.
 
 ### 3.1 The kernel's native calls
 
-Numbers are `NATIVE_BASE (0x4000) + n`; 0 to 85 are taken at HEAD
-(`native/calls.mlx`, `GPU_FENCE = 85`). Results are a value or a negated
-Status. An id names a thread of the caller's own process in every call
+Numbers are `NATIVE_BASE (0x4000) + n`; 0 to 85 were taken at HEAD
+(`native/calls.mlx`, `GPU_FENCE = 85`), and 86 and 87 since
+(`system_note`, `system_graphics`): **the thread calls are 88 to 103**,
+each two above what the designs wrote (3.6 #27; this table has the
+numbers as built). Results are a value or a negated Status. An id names a thread of the caller's own process in every call
 that takes one. Full flags and record layouts: IF 8, RT 1.2.
 
 | n | Call | Arguments | Result | Step |
 |---|---|---|---|---|
-| 86 | `thread_create` | `start*`, `size` (64 or 96) | a thread handle, or with flag 1 the id | K2 (flags suspended 2: K4a; counted 4: K4b) |
-| 87 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | K2 |
-| 88 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted` | K2 (owner 2, wide 4, alertable 16: K3; idle 8: K4b; shared 1: X1) |
-| 89 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3) |
-| 90 | `thread_self` | — | the id: `(slot + 1) \| generation << 12`, never 0 | K2 |
-| 91 | `thread_yield` | `id` or 0 | 0 | K2 |
-| 92 | `thread_info` | thread handle, `into*` (32 bytes) | the state | K2 |
-| 93 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | K3 |
-| 94 | `thread_set` | handle or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
-| 95 | `thread_get` | handle or 0, `what`, `into*`, `capacity` | bytes | K4a (as 94; the record and the times) |
-| 96 | `system_topology` | `into*`, `capacity` | bytes | K4b |
-| 97 | `thread_list` | `records*`, `capacity`, process handle or 0 | count (128-byte records) | K4a (the accounting beyond the times: K4b) |
-| 98 | `thread_trace` | `capacity` | a memory handle (a ring of switch records) | O2 |
-| 99 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found` | K3 |
-| 100 | `clock_info` | `into*`, `capacity` | bytes | K2b |
-| 101 | `pool_watch` | `block*` (32 bytes) | 0 | K4b |
+| 88 | `thread_create` | `start*`, `size` (64 or 96) | a thread handle, or with flag 1 the id | K2 (flags suspended 2: K4a; counted 4: K4b) |
+| 89 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | K2 |
+| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted` | K2 (owner 2, wide 4, alertable 16: K3; idle 8: K4b; shared 1: X1) |
+| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3) |
+| 92 | `thread_self` | — | the id: `(slot + 1) \| generation << 12`, never 0 | K2 |
+| 93 | `thread_yield` | `id` or 0 | 0 | K2 |
+| 94 | `thread_info` | thread handle, `into*` (32 bytes) | the state | K2 |
+| 95 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | K3 |
+| 96 | `thread_set` | handle or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
+| 97 | `thread_get` | handle or 0, `what`, `into*`, `capacity` | bytes | K4a (as 94; the record and the times) |
+| 98 | `system_topology` | `into*`, `capacity` | bytes | K4b |
+| 99 | `thread_list` | `records*`, `capacity`, process handle or 0 | count (128-byte records) | K4a (the accounting beyond the times: K4b) |
+| 100 | `thread_trace` | `capacity` | a memory handle (a ring of switch records) | O2 |
+| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found` | K3 |
+| 102 | `clock_info` | `into*`, `capacity` | bytes | K2b |
+| 103 | `pool_watch` | `block*` (32 bytes) | 0 | K4b |
 | 16 | `memory_map` (exists) | no new flag | — | K2: with flag 1 over mapped pages it returns only when every processor that runs the process dropped its translations |
 
-The start record of call 86: entry u64, stack top u64, argument u64,
+The start record of call 88: entry u64, stack top u64, argument u64,
 second u64, thread pointer u64 (the FS base, for C; 0 for std), id
 word* u64, exit word* u64, flags u32, reserved u32 (64 bytes); the
 96-byte form adds arena base u64 and end u64 (**the thread starts with
@@ -666,6 +668,7 @@ contains an `@arenaSwitch`.
 | 24 | K2c | brings the ready queue (one FIFO); K4b splits it by class | with every slot parked, a `scan` over the briefs still visited them all at each switch | RT 1.6 |
 | 25 | A thread's arena size (the owner: is 1 GiB enough for games and large programs on 64 processors?) | **`std.thread.Options.arenaSize`**, in step 8: r15 - r14 is the least 2^k + 8, k from 16 to 46, that is at least the ask (the 8 is the fill word); so 64 KiB + 8 at least, 64 TiB + 8 at most, 0 today's 1 GiB + 8. Above the most, or where the kernel (K2a's `Process.roomFor`) or Linux finds no room, `spawnRaw` answers `OutOfMemory` and the process's mappings are what they were. The pair cache is kept by stack size and arena size; a spawn takes only a pair of its own two. Pool workers and task scopes take no size, and a thread of another size that joins tasks or runs `parallel_*` bodies gives some runs other room (IF 9.6); the main thread keeps `_start`'s (L13, later); aarch64 waits for L11. std.crash names the arena's own size, and its handler's values leave a thread's arena | powers of two keep the cache's bound (pairs never grow by coming and going) with 31 arena sizes, and rounding up costs addresses, not memory; 64 TiB is the largest power of two the 112 TiB of placed addresses hold; a pair of another size given to an ask keeps a large reservation from the next large ask (two of 64 TiB do not fit) or does not hold it; a task runs on the arena of whichever thread takes it (a worker, a joiner, the spawner inline), so a pool's or a scope's size would hold on the workers only, and a task cannot have an arena of its own, since r14 names the thread's block and r15 its thread-local area | IF 5.2, 9.1, 9.2, 9.3, 9.6; RT 3.1, 3.2, 7.3; LANG 11 |
 | 26 | Where K5b goes | **step 27**, right after the pool (S3), in phase C. It needs K2c and K3, not K4b: K5b gives step 12's ready queue and deadline heap a lock each, and K4b (step 31) splits the queue by class under that lock and places threads without the one lock. `thread_create`, `thread_exit`, `thread_alert`, waits with the flag `owner` or `alertable` and calls with `shared` stay under the big lock; `thread_exit` for good, which replaces RT 1.6 on that point: it frees a slot and changes the space, and a pool retires a worker only after a second parked. The rest of RT 1.6's K5, per-processor queues with stealing in the kernel, and RT 7.1's MWAIT idle are **K5c**, later, after K4b; frames by domain stay K5a. Gate G4 stands before step 27 | the owner (2026-12-04): for games and large programs on 64 processors the one lock, a whole TLB a flush and interrupts sent one by one are the limit; stealing between processors' queues goes by distance, which needs K4b's topology | IF 10, RT 1.6, RT 7.1 |
+| 27 | The thread calls' numbers | **88 to 103**: `thread_create` 88, `thread_exit` 89, `memory_wait` 90, `memory_wake` 91, `thread_self` 92, `thread_yield` 93, `thread_info` 94, and so on to `pool_watch` 103. Where a design or a step of this plan writes call n for n from 86 to 101, read n + 2 | 86 and 87 were taken on master after the designs were written against 2da0a1d4e (`system_note`, 9062209f1; `system_graphics`, 5f6771ba0: both in `spec/04-stdlib/os/brix.xml` and `std/bootstrap/os/brix.mlx`); what exists is not renumbered (the owner, at step 7) | this document's 3.1, IF 8 (the tables have the new numbers); RT 1.2 and every other mention keep the old ones |
 
 Everything else stands as SMART-INTERFACE.md states it.
 
@@ -2930,6 +2933,114 @@ and nobody gets a new or wider translation of that page. No timeout.
   the pages of a segment without PF_W are made without the write bit,
   so that a write to them ends the program as a write to a read-only
   mapping does.
+- **As built** (on 09152beb, 2026-12-14; branch redesigned-spoon,
+  moved onto e533e75b7 the day after). What was settled on the way:
+  1. **The numbers.** The calls are 88 to 94 (3.6 #27): 86 and 87 were
+     taken since.
+  2. **The text first.** `Process.loadSegments` clears the write bit of
+     every page of a segment without PF_W, then sets it again for the
+     pages of the writable ones (a page two segments share stays
+     writable). mlx4's programs have a text segment (R E) and a data
+     segment (RW), a page apart.
+  3. **A held entry names its change.** Above the frame's address it
+     carries the slot of the change that holds it (3 bits). Two changes
+     of one process whose ranges overlap would else free each other's
+     frames: a later one can be complete before an earlier one (each
+     asks the processors that had the space loaded when it was made),
+     and a walk of its range would free what the earlier one still
+     holds.
+  4. **`Space.map` does not refuse a held entry.** Who may meet one
+     looks first: `Process.fault` at the page (`Space.slotOf`, one walk
+     of the tables where there were up to three) and at each page it
+     makes around it, `prepare` and `prepareRead`. A test in `map` was
+     every fault's, sixteen times.
+  5. **Who is asked.** `Process.elsewhere`: a process with one thread
+     and none that was ended from another processor and is not left yet
+     asks nobody without a look at its set (`checkLoaded` holds the
+     kernel to that); else the set less this processor
+     (`processors.Mask.anyBut`, written out: `firstBut` was some 140
+     instructions a change).
+  6. **The interrupts** go where the kernel is let go (`smp.letGo`), as
+     planned; an entry looks at one word that says whether a flush is
+     asked of any processor (`flushAsked`) before its own.
+  7. **The hold** is the process's for the length of the entry
+     (`heldNumber`, `heldAsked`: set by the change, taken by trap.mlx's
+     `after` and the fault path into the thread), then the thread's
+     (`flush`). `brix_trap` waits after the unlock (`held`: a hundredth
+     of a second at most, then the kernel again and the processor to
+     another thread, the brief HELD). One hold an entry: a second
+     completes the first in place.
+  8. **Calls that wait first** answer `wait.AGAIN` inside the kernel:
+     the frame goes back to the SYSCALL and the thread waits for the
+     change on its way out. An exact-address map over pages of a change
+     that is not complete, the break raised over them, and any change
+     that finds all 8 slots taken (it waits for the oldest). A fault
+     with 8 waiting waits the same way. What cannot be made again (an
+     unreserve, `thread_exit`'s range, a branch's narrowing) completes
+     the oldest in place.
+  9. **A thread ended or stopped from another processor** says so in a
+     byte of its record (`notice`), which the entry has at hand: an
+     entry that finds nothing pays one load, not a call. Its brief says
+     REMOTE and its process counts it (`leaving`) until its processor
+     left it; `process_replace` waits on that count (WaitKind.alone),
+     not on a walk of the table, which a pass may not make.
+  10. **A process's end with threads elsewhere**: its descriptors go at
+      once, its space with the last processor that has it loaded
+      (`lingers`: `leaveEnded` asks `elsewhere`), and its slot is not
+      another's before (`gone`).
+  11. **Found by threadtest at -smp 16** and fixed: an idle processor
+      remembers the slot of the thread it ran last. When that slot was
+      another thread's by then, and that thread was ended from a third
+      processor while it ran, the idle one freed it at its next look
+      for work (`leaveEnded`), and `process_replace` went on and freed
+      the space under the processor that still ran on it ("the loaded
+      set of process ..." and a fault of the kernel's own). A processor
+      now knows whether it is on its thread (`Current.on`). Before this
+      step only the processor that ran a thread ended it.
+  12. **Events.** A thread that is not the one the process's events go
+      to takes only a fault. `events_take` hands out any queued record,
+      as before: a program that polls it can take a stop before the
+      kernel acts on it (threadtest's stop case routes what its upcall
+      takes).
+  13. **Not read yet**: the longer start record's priority, domain and
+      energy (K4b); `memory_wait`'s flags but 1 (`unsupported`) are
+      `invalid` until their steps; `thread_yield(id)` checks the id
+      (`not_found`) and yields to whoever is next (the scan is round
+      robin until K2c); the waiters of a word are woken the longest
+      waiting first (priority order: K3). `system_info` counts the
+      changes that wait, not which processor has not answered.
+  14. **`process_replace`** looks at the program and the start block
+      before it ends the other threads: a replace that cannot begin
+      leaves them.
+  15. **The counters**: `system_info` has three more words (28): flush
+      interrupts taken, changes that asked another processor, changes
+      waiting. sysinfo says them; `check_brix_smp.sh` holds them at 0
+      for programs with one thread.
+- **Measured** (QEMU 8.2.2, TCG): `tools/check_brix_threads.sh`, 36
+  lines a run, at `-smp 1` (0 flush interrupts, 0 changes), `4`, `16`
+  and `64` (about 100,000 changes each, the 100,000 drops in place; 0
+  waiting at the end): 1 min 42 s for the four on a host with two
+  processors. (P) against the record as it stands, nothing recorded
+  again: `-smp 1` a system call 3,975 to 4,004 cycles (bound 4,015), a
+  fault 9,191 to 9,041, an interrupt 10,417 to 10,385, an idle take
+  5,326 to 5,127; `-smp 4` a system call 12,055 to 12,109 (bound
+  12,176), a fault 14,456 to 14,328. The plan's "one load where it
+  takes the lock; nothing else" did not hold: an entry pays 34
+  instructions (`check_brix_costs.sh`: umask 2,249 to 2,283), for the
+  word at the take (7), the interrupts noted at the unlock (4), the
+  thread's byte and what brix_trap does with it (10), whether the call
+  left its thread waiting (7), the thread calls' place in the dispatch
+  (3) and 3 more. That is 0.7% of the mean call and 1.5% of the
+  cheapest, so **`tools/brix_costs.expected` is recorded again and its
+  bounds rose** for umask, memory_region (+34), a map (+35) and an
+  unmap (+93: it asks whether another processor has the space loaded);
+  a fault, fault-cow, the reads, a branch and a spawn are at or below
+  their old bounds. The owner accepted it (2026-12-15, decision 5.1):
+  1.5% is fine to begin with, and the entry is made cheaper later.
+- **Run and open**: docs/STATUS.md, "Smart Threads, phase A: step 7".
+  `tools/check_brix_all.sh` passes but for `check_brix_build`, which
+  fails on 09152beb too, and `check_brixfs_fuse`, which this machine
+  cannot run; (I) and (S) were not run.
 
 #### Step 8. S1b: untyped `std.sync`, `std.thread`, an arena per thread
 
@@ -2990,35 +3101,30 @@ and nobody gets a new or wider translation of that page. No timeout.
      bodies gives some runs other room (IF 9.6). The main thread keeps
      `_start`'s 1 GiB + 8 (L13, later); aarch64 has no `spawnRaw` before
      L11 (IF 9.4), and L11 takes the field as it is.
-  6. **`std.crash` and an arena's own size.** It takes the faulting
-     thread's arena from r14 and r15 when r15 - r14 has item 5's shape
-     (`faultArena` and `handlerArena` took exactly 1 GiB + 8,
-     `turns.end(0)`), and the arena's end from r15 where it called
-     `turns.left` and `turns.end` (`std.turns` gets
-     `leftUntil(base, end)`; `left` and `end` stay the main arena's). An
-     arena is full when less than 1 MiB or an eighth of it is left,
-     whichever is less: with 1 MiB alone every failed check on a 64 KiB
-     arena would read as a full arena. That is read from the fault's r14
-     and r15 before the handler places a value. **Off the main arena the
-     handler's own values never go into the faulting arena**: one of
-     less than 1 MiB cannot hold the handler's `ARENA_ROOM`, and a full
-     one has none left. Before its first value the handler moves that
-     arena's fill into the first room that lies wholly below the arena's
-     end: the room `install` keeps in the main arena (on brixOS, where
-     every later mapping lies above the main arena, every thread's arena
-     included), else its scratch's `ARENA_ROOM` (on Linux, where the
-     kernel places the scratch below). Today it moves the fill only for
-     a full arena and only into its scratch, so on brixOS a thread's
-     handler would have had only what its arena had left. When neither
-     room lies below (Linux reused a hole above the thread's arena), the
-     report is `failedWhileNaming`'s line, with the crash's status. This
-     takes no `@arenaSwitch`: std.crash is in the compiler's closure,
-     which takes no new builtin for two compiler generations (6.2,
-     risk 6). The report names the arena's size and, off the main arena,
-     `std.thread.Turns`: "the values' arena is full: 64 MiB of values
-     never given back, a loop that does not release its turns with
-     std.thread.Turns". On the main arena the handler does what it does
-     today, and its line is today's, byte for byte.
+  6. **`std.crash` and an arena's own size.** It recognizes a thread
+     arena from r14 and r15 when their span has item 5's `2^k + 8` shape,
+     and uses r15 as that arena's end (`std.turns.leftUntil(base, end)`;
+     `left` and `end` stay the main arena's). The handler treats an arena
+     as full when less than the smaller of 1 MiB and one eighth of its
+     values space remains, so a mostly empty 64 KiB arena is not mistaken
+     for full. The 64 MiB fixture checks the reported size and worker
+     frame; its 64 KiB mode checks the non-exhaustion diagnostic. The
+     `std.thread.Turns` API (`begin`, `turn`, `used`) records the current
+     `@arena()` and its fill, so a thread releases only its own arena.
+     Its plain struct remains unsealed and non-local until L3 supplies
+     those markers. A thread-arena report names `std.thread.Turns`; the
+     main arena's full-size line remains byte for byte
+     unchanged. Before mapping scratch, the handler checks whether the
+     crash context's pages are live, so a scratch mapping cannot make
+     freed context memory appear valid. When a full arena needs room,
+     the handler moves its fill into a 1 MiB room only if that room lies
+     below the arena's actual end: the main arena uses the room reserved
+     by `install`; a thread arena uses scratch when it fits, then the
+     reserved main-arena room when that fits. If neither room fits, the
+     report can fail while naming and falls back to `failedWhileNaming`
+     with the crash's status. Crash-log timestamps are read into mapped
+     scratch, avoiding another arena allocation after a full-arena
+     report. This adds no builtin to std.crash's compiler closure.
 - **Files.** `std/bootstrap/os/wait.brixos.mlx` (new),
   `pages.brixos.mlx`; `std/src/thread.mlx`, `sync.mlx` and their
   directories (new), `std/src/std.mlx`; `std/src/crash.mlx`,
@@ -3027,7 +3133,14 @@ and nobody gets a new or wider translation of that page. No timeout.
   `shaping/memory.mlx`, `unicode/collation.mlx`; `tools/profile/main.mlx`,
   `tools/codemap/profiles.mlx`; `codemap.layers`;
   `tools/check_crash_report.sh`, `check_brix_crash.sh`,
-  `check_std_threads.sh`.
+  `check_std_threads.sh`, `check_brix_threads.sh`;
+  `std/bootstrap/thread_block.mlx` (new), `std/src/crash_os.brixos.mlx`;
+  `tests/threads/crash_full_arena_size.mlx`, `thread_turns.mlx`,
+  `sync_park.mlx`, `thread_identity_foreign.mlx`, `files_threads.mlx`,
+  `thread_churn.mlx`, `threadlocal_threads.mlx` (new), `raw_threads.mlx`
+  and the step 6 fixtures that used Linux calls of their own,
+  `stack_hole_runtime.mlx`, `threadlocal_main_runtime.mlx`;
+  `projects/brix/kernel/trap.mlx`.
 - **Tests**, host and brixOS (QEMU set): `sync_lock_stress`,
   `sync_once`, `thread_arena_isolation` (each thread fills and turns
   its own arena, poison on; the others' values intact),
@@ -3052,12 +3165,14 @@ and nobody gets a new or wider translation of that page. No timeout.
   and a second is `OutOfMemory`, the process's mappings after it what
   they were before it), **`crash_full_arena_size`** (a thread on a
   64 MiB arena fills it to its last byte: one report that says
-  "64 MiB of values" and `std.thread.Turns`, exit 132, on brixOS too,
+  "64 MiB of values" and names its worker, exit 132, on brixOS too,
   where the handler's values go into the main arena's room; a thread
   on a 64 KiB arena that fails a bounds check with most of it free is
   reported as a failed check), `crash_full_arena_thread` (its report
-  now names `std.thread.Turns`: its arena is not the main one; on
-  brixOS too), `tools/check_crash_report.sh` and `check_brix_crash.sh`
+  names the worker: its arena is not the main one; on brixOS too),
+  `thread_turns` (the main thread and a worker turn their own arena
+  without affecting the other's live values),
+  `tools/check_crash_report.sh` and `check_brix_crash.sh`
   with a full main arena's whole line, today's,
   step 6's four fixtures through `spawnRaw` on brixOS,
   **`files_threads`** (8 threads each create, write, read back and
@@ -3075,18 +3190,14 @@ and nobody gets a new or wider translation of that page. No timeout.
   the same line, byte for byte; the rest identical, (Is).
 - **`spawnRaw` is a plain `fn` here** and an `unsafe fn` from L1;
   before L1 nothing is checked anyway, so this step waits for no rule.
-- **Before the first `@arenaSwitch` in std: the export guard.** C0's
-  guard against inlining an export (`ir/inline.mlx`, keyed on
-  `Loader.parsedArenaSwitch`) is parser-wide: any module that names
-  the builtin, called or not, turns export inlining off for the whole
-  program. The entry above calls `@arenaSwitch` from a std module that
-  `std.mlx` imports, so every program that imports std would lose
-  export inlining. This step keys the guard on what is left, as the
-  frame probe is (a surviving function that holds a live
-  `arena_switch`, `function_dce.switchesArenas`), or on the modules
-  reachable from the program's functions, and adds a check that a
-  program importing std without switching keeps its exports inlined
-  ((Ic) of such a program). Second round of C0's review.
+- **Export guard.** `std.thread` is an explicit module import, not an
+  import of `std.mlx`: only a program that imports `std.thread` parses
+  `@arenaSwitch`, so programs without threads retain export inlining.
+  Programs that do import it keep the parser-wide guard
+  (`Loader.parsedArenaSwitch`), which matches the normative rule that
+  no export in a program with an `@arenaSwitch` module is inlined.
+  Narrowing this conservative gate to surviving switches is a future
+  compiler optimization, not a prerequisite for the raw thread API.
 - **The thread-local area: step 9's edit, which is this step's** (step 9
   landed first, before `std/src/thread.mlx` existed; spec
   `atomics-tls.xml`, `<TLS>`). `spawnRaw`'s arena mapping is
@@ -3119,6 +3230,110 @@ and nobody gets a new or wider translation of that page. No timeout.
   so a program that names none keeps `_start` as it is; and says which
   in its (Is).
 - Large.
+- **As built so far (in progress, branch smart-threads-step8; call
+  numbers read +2, 3.6 #27).** Items 1 to 5 are in, without
+  `Options`' fields other than `name`, `stackSize`, `arenaSize`:
+  - the seam (item 1) as written, `pages.release` one `memory_map`
+    with `FIXED`;
+  - `std.sync` (`std/src/sync.mlx`): `wait`, `wake`, `yield`, `Lock`,
+    `Once.callFn`, and `tryLockWord`, `lockWord`, `unlockWord` for a
+    lock word inside another record; the four copies call them through
+    wrappers of one `return` each (the inliner takes only those), so a
+    lock is still one call; sql's `threadId()` on brixOS is
+    `thread_self`, asked once per thread and kept in a threadlocal (a
+    mutex's enter is a load: (S) sql-mutex 114 cycles, 290 with a call
+    each time);
+  - `std.thread` (`std/src/thread.mlx`, `thread_os.mlx`,
+    `thread_os.brixos.mlx`): `spawnRaw` and `spawnRawInto` (the same
+    with a `Spawned` status: Mlx cannot inspect an error union, IF 0,
+    and the tests need the cause), the registry of 8,192 pairs, kept
+    pairs taken again by the same two sizes once the exit word is 0,
+    `Block` at r14 + 64, `current()` (registry and stack bounds),
+    `id()`, `RawThread.join`, `joinUntil`, `detach`, `id`; brixOS's
+    entry is one export, `stdThreadEntry`, that calls the thread's
+    first steps and `thread_exit`;
+  - `tools/profile/main.mlx` samples every thread listed under
+    `/proc/PID/task`, with per-thread register and stack reads; samples
+    across threads contribute to the same function totals. The
+    `profile_two_threads.mlx` fixture checks both worker functions.
+  - **std.mlx imports neither module**: a program reaches them as
+    `@import("std.sync")` and `@import("std.thread")`, so the export
+    guard is not yet keyed on what is left, and only a program that
+    imports `std.thread` loses export inlining. That also keeps the
+    question of std's threadlocals out of programs without threads.
+  - `std.thread.Turns`: a loop's turns on the calling thread's arena
+    (r14), never the main one's.
+  - **The closure's hook** (`std/bootstrap/thread_block.mlx`, 3.2):
+    the header's layout (`Block` at r14 + 64, the park record at
+    r14 + 192, the crash context's text at r14 + 1024, values from
+    r14 + 4096) and `threadBlock: ?fn() -> usize`, null until
+    `std.thread`'s first spawn sets it; `current()` there is one load
+    and a branch, 0 on a foreign thread. std.crash's `context` and
+    `contextAt` write to the calling std thread's block (words 5 and
+    6, the text in its header), the globals otherwise; the handler does
+    not call the hook (it may run on an upcall's or a signal's stack):
+    `faultBlock` takes the fault's r14 and r15, checks a 2^k + 8 span,
+    a mapped r14, `Block.end` = r15 and rsp inside the block's stack,
+    and reads that thread's context. On brixOS the crash gate's thread
+    id is `thread_self` (it was 1). A std thread's report names it,
+    after the context line: `  on thread ID "NAME"` (the block's id
+    and `Options.name`, which `spawnRawInto` writes to the block's
+    `name` before the thread runs; the quoted part only with a name);
+    the main thread's report is as it was.
+  - **The parking lot** (`std.sync`, 2.6): `Parked` (a park word, the
+    list, links, the object waited on), `WaitList` (a lock word and a
+    queue: `link`, `grantFirst`, `empty`), `park`, `unpark`, `cancel`.
+    A waiter links its record under the list's lock as `WAITING` and
+    sleeps on its park word; `grantFirst` unlinks the first record
+    still waiting and moves it to `GRANTED` (a cancelled one is
+    skipped), and the waker calls `unpark` after the list's unlock;
+    `cancel` moves `WAITING` to `CANCELLED` and wakes, and the waiter
+    unlinks itself unless a grant did. `std.thread.parkRecord()` is the
+    calling std thread's record in its header, null on a foreign one.
+  - `raw_threads.mlx` (step 6's fixtures) starts its threads with
+    `spawnRawInto` on brixOS, each on an arena of its own, its id word
+    cleared when its entry returns; `yield`, `mapped` and `mapArena`
+    are its own, so `crash_two_threads`, `crash_full_arena_thread`,
+    `heap_large_threads`, `tinypage_threads` (without the count of
+    pages kept: brixOS has no residency to read) and
+    `diagnostics_threads` run on both systems.
+  - `stack_hole_runtime` on brixOS: the hole unmapped, the fault to
+    the program's upcall (`upcalls.handle`), which notes the address
+    and ends the thread; `thread_create`'s long record starts the
+    thread on its arena. `threadlocal_main_runtime` maps its second
+    arena with `memory_map` there; `threadlocal_threads.mlx` is
+    `tests/186` through `spawnRaw`, on both systems.
+  - **The kernel's upcall under two faults** (found by
+    `crash_two_threads` on brixOS): a fault of another thread while
+    one thread's upcall ran was taken for a fault in the upcall
+    itself, and the upcall started again from its stack's top,
+    over the first thread's report (which then faulted naming
+    frames). Now only the upcall's own thread runs it again; another
+    thread gives its processor up (`preempt`) and makes the faulting
+    instruction again when it runs next, after the upcall (whose
+    report ends the process meanwhile); a trap's (vectors 1, 3, 4)
+    is not made again (`projects/brix/kernel/trap.mlx`).
+  Not yet: `Options`' other fields. Tests in:
+  `tests/threads/sync_park.mlx` (8 waiters, 300 rounds each, grants
+  from the main thread and cancels from another racing: each wait ends
+  once, granted, cancelled or taken from a token, and the counts add
+  up), `thread_identity_foreign.mlx` (the main thread and a thread on
+  another's arena are foreign, the hook null before the first spawn, a
+  std thread's block through both `current()`s), `files_threads.mlx`
+  (brixOS: 8 threads, 100 files of 1,500 bytes each in `/temporary`,
+  read back exactly, the lowest free handle slot the same after),
+  `thread_churn.mlx` (200,000 default threads on one pair, then
+  200,000 alternating 64 KiB and 4 GiB arenas on two more, each
+  threadlocal fresh: 8 s on the host), `crash_full_arena_size.mlx`
+  (also the worker's own `contextAt` line in its report while the main
+  thread says another), `thread_turns.mlx`,
+  `tests/threads/sync_lock_stress.mlx`,
+  `thread_spawn_raw.mlx` (isolation, the seven sizes, 64 TiB + 9
+  refused with no call, kept pairs, 2,000 threads one after the other
+  with a threadlocal at its initial value), on the host
+  (`tools/check_std_threads.sh`) and in brixOS at every processor
+  count (`tools/check_brix_threads.sh`); and
+  `tests/support/profile_two_threads.mlx` through `tools/check_profile.sh`.
 
 #### Step 9. L2: `threadlocal`
 
@@ -3777,23 +3992,24 @@ brixOS runs over the closure's os modules
 
 - `compiler/libc/pthread.mlx`: `pthread_create` with the 64-byte
   record (no arena for a C thread; the TCB is the thread pointer).
-  **The stack's guard is a hole**: today the guard is an `mprotect`,
-  which mlxlibc on brixOS answers with 0 and does nothing, so a C
-  thread that overruns its stack would write into the next mapping;
-  X0 maps the stack `GUARD` larger and unmaps the low part, as std
-  does (3.2). The joiner gives a joinable thread's block back, as
-  today.
+  **The stack's guard is reserved**: X0 maps the stack `GUARD` larger
+  and reserves the low page as a region with no pages, as std does
+  (3.2). It cannot be faulted in or reused by a later mapping; explicit
+  `MAP_FIXED` may replace it. The joiner gives a joinable thread's block
+  back, as today.
 - `compiler/libc/sys_calls.brixos.mlx`: futex to
-  `memory_wait`/`memory_wake`; `gettid` mlxlibc's own; `exit` against
-  `exit_group`. `sigaction` takes a lock word of its own around its
+  `memory_wait`/`memory_wake`/`memory_requeue`; `gettid` mlxlibc's own;
+  `exit` against `exit_group`. `sigaction` takes a lock word of its own around its
   handler table and its `upcalls.handle`/`release` calls: it registers
   upcall handlers from whichever pthread calls it, which RT 5.2's rule
   for `upcalls.mlx` (the main thread registers them; E7008) cannot see
   (step 6's review).
-- **What arrives later, and what C code gets until then.** A requeue
-  is a wake of all, and a `PTHREAD_PRIO_INHERIT` mutex is a plain
-  mutex, until K3 (step 18). `sched_getaffinity` answers every running
-  processor (today: one), `pthread_setname_np` keeps the name in the
+- **What arrives later, and what C code gets until then.** Native
+  `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` now wake and move waiters
+  atomically; shared futexes and other futex operations remain
+  unsupported. A `PTHREAD_PRIO_INHERIT` mutex is still a plain mutex
+  until the kernel has priority inheritance. `sched_getaffinity` answers
+  every running processor (today: one), `pthread_setname_np` keeps the name in the
   TCB, and a thread's CPU-time clock answers the process's, until K4a
   (step 11) gives each its call.
 - **Tests**: `tools/mlxlibc_check.c`'s pthread section on brixOS
@@ -3806,6 +4022,42 @@ brixOS runs over the closure's os modules
   `check_brix_libc.sh` unchanged; what changes is `pthread_create`'s
   and the futex call's own code, which they do not reach. This is what
   the WebKit port's threads wait for. Medium.
+
+- **As built, branch `smart-threads-step10`.** `pthread_create` uses
+  the 64-byte native start record, with the C TCB as its thread pointer
+  and its ID word written and cleared by the kernel. A guard hole
+  separates the usable stack from the alternate signal stack. The
+  brixOS mapping also has room for the entry's 64 KiB mlxlibc stack
+  arena and one C-to-libc export, so a requested 16 KiB stack can start
+  and call libc. Join gives the mapping back; detach and thread exit
+  choose exactly one cleanup owner by an atomic state transition.
+  `gettid`, yield and thread exit use native calls; `exit_group` ends
+  the process.
+- **Waits and compatibility.** `FUTEX_WAIT` and `FUTEX_WAKE` use
+  `memory_wait` and `memory_wake`; relative timeouts become monotonic
+  deadlines and native statuses become errno values. `FUTEX_REQUEUE`
+  and `FUTEX_CMP_REQUEUE` call `memory_requeue`, which compares (when
+  requested), wakes and moves waiters atomically under the kernel's
+  wait-queue synchronization. Shared futexes and other futex operations
+  are unsupported. The generated pthread header declares
+  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`, but the
+  protocol still selects a plain mutex. Names are in the TCB, affinity
+  reports all online processors,
+  and the thread CPU clock reads process CPU time until K4a. Concurrent
+  C signal registrations are serialized, and the fault upcall supplies
+  SIGSEGV's fault address.
+- **Run.** `check_brix_libc.sh` runs the pthread section of
+  `tools/mlxlibc_check.c`, four C workers with concurrent malloc and
+  madvise and independent file contents, a C++ caller through the C
+  pthread ABI, detach and exit cases, and a stack overflow whose fault
+  is in the guard and whose neighbor is intact. It checks the kernel log
+  for Linux calls. It passes at 1, 4 and 8 processors; the host
+  `check_mlxlibc.sh` passes too. The C++ check does not exercise a C++
+  standard-library `thread`.
+- **Remaining.** K2d must preserve the reserved guard when it starts
+  reusing unmapped addresses. `MAP_FIXED` can intentionally replace a
+  reservation. The C++ fixture exercises the pthread C ABI, not
+  `std::thread` or the C++ standard library.
 
 #### Step 11. K4a: thread control and the thread list
 

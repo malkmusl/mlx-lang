@@ -279,6 +279,28 @@ projects/brix/tools/regions maps 20,000 regions and cuts them at random
 on a machine whose memory was filled and emptied once, fills the table,
 and holds 40 memory objects at once (tools/check_brix_regions.sh).
 
+A process runs several threads (kernel/thread.mlx, native/threads.mlx;
+spec calls 88 to 94, docs/internals/threads/SMART-THREADS.md step 7):
+thread_create makes one on a stack the program gives, thread_exit ends
+one (the last ends the process), and memory_wait and memory_wake are the
+wait on a word of the program's own memory that its locks and joins are
+built on (256 buckets by space and address; a wait's outcome is decided
+once, by a wake, its deadline or an event the process can take). The
+threads of a process run on several processors at once, so a change
+that drops or narrows pages of its space reaches every processor that
+has the space loaded before the frame, or the page, is used again
+(smp.mlx: Vector.FLUSH and an epoch each processor answers; memory.mlx:
+held entries; process.mlx: `Change`, eight a process): an unmap keeps
+its frames until every one answered; a page dropped in place, a
+copy-on-write break and a branch hold the calling thread on its way out
+of the kernel, the kernel let go; a write of the kernel's own completes
+the change in place. Nothing gives up after a time, and system_info
+counts what waits. A program with one thread asks nobody: its changes
+free their frames at once, as before. A program's segments that it may
+not write are mapped without the write bit. projects/brix/tools/
+threadtest runs the cases with 1, 4, 16 and 64 processors
+(tools/check_brix_threads.sh).
+
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
 the processors running the kernel, the uptime, and the kernel's counts
@@ -2932,8 +2954,10 @@ The pieces:
     pages made on first touch: page faults, or the kernel preparing a
     range it is handed, for writing where it writes), its `Descriptors`,
     its pid, parent and group, its state (`ProcessState`: alive,
-    stopped, a zombie), its threads (one for now: `mainThread`,
-    `eventThread`), the set of processors with its tables loaded. A
+    stopped, a zombie), its threads (`threadCount`, `mainThread`,
+    `eventThread`), the set of processors with its tables loaded, and
+    the changes of its space that wait for other processors (`Change`:
+    held pages, a narrowing, a copy-on-write break). A
     fault on a page that is there and allows the access (another
     thread's processor made it first) is answered as made, and the
     access made again.
@@ -2958,7 +2982,8 @@ The pieces:
     process's slot when that is free, else the lowest free slot, as any
     other thread; ids (slot + 1) | generation << 12; a brief marks a
     process's first thread, so a thread let go gives back what it
-    counted; docs/internals/threads/SMART-THREADS.md step 4).
+    counted; docs/internals/threads/SMART-THREADS.md step 4), and the
+    buckets of the threads that wait on words of memory (step 7).
   - scheduler.mlx: `Scheduler`, the table of processes and the thread
     table beside it, made once in contiguous frames: fork (the
     pages shared copy-on-write, `Space.clone`), the end of a process (a zombie

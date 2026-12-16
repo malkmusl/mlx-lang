@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MLX Observatory (projects/observatory) end to end, on a small tree of its own:
-#   - the scene shader passes std.spirv.module;
+#   - the scene's and the galaxy's shaders pass std.spirv.module;
 #   - the command line (the same binary with a command) answers, also
 #     with the workarounds, the kept crashes, the programs and what they
 #     reach, machine code, cycles, layers and the history (with git), and
@@ -10,7 +10,8 @@
 #     connects to (the function is called from the other file); Escape
 #     clears; a click on a group in the sidebar selects the group, one on
 #     its check box leaves it out and the camera flies to what is shown;
-#   - drawn alike on the GPU (lavapipe) and on the CPU (MLX_CANVAS=cpu);
+#   - drawn alike on the GPU (lavapipe) and on the CPU (MLX_CANVAS=cpu),
+#     and with the nodes placed and the tiles binned by the GPU (G4);
 #   - Memory under Findings reads a program's memory as std.leaks writes
 #     it: its places on the tree's functions, its blocks and the holes.
 # The app runs under tools/wayland-test-host; MLX_CODEMAP_TRACE makes it
@@ -39,8 +40,8 @@ xkbcli compile-keymap --layout us > "$work/us.xkb"
 
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-"$work/check-shader" || fail "the scene shader is not valid SPIR-V"
-echo "ok   the scene shader passes std.spirv.module"
+"$work/check-shader" || fail "a shader is not valid SPIR-V"
+echo "ok   the shaders (SCENE, BIN, PLACE, REPEL) pass std.spirv.module"
 
 # The tree: two groups, main calling a documented function of the other.
 tree="$work/tree"
@@ -160,6 +161,25 @@ grep -q "^lib/helper.mlx:4:8: function greet (crashed here 1x)$" "$work/crashes.
     && grep -q "^   from _start+0x58$" "$work/crashes.txt" \
     || fail "the command line did not put the kept crash on greet and main" "$work/crashes.txt"
 echo "ok   the command line: mlx-codemap -C TREE crashes"
+# The galaxy (projects/observatory/galaxy_check.mlx, headless): its model
+# and motion checked on the tree, then on a copy of it with a file added
+# (it emerges, nothing is lost; how far the rest moved is printed in
+# evolve.txt, the packing is not yet incremental). MLX_GALAXY_REPO=1
+# checks the whole repository too (half a minute).
+"$compiler" --quiet projects/observatory/galaxy_check.mlx -o "$work/galaxy-check"
+VK_DRIVER_FILES="$manifest" MLX_GALAXY_NEED_GPU=1 "$work/galaxy-check" "$tree" > "$work/galaxy.txt" 2>&1 || fail "the galaxy: its checks on the tree" "$work/galaxy.txt"
+echo "ok   the galaxy: model, determinism, Barnes-Hut and an hour of motion on the tree"
+grep -q "^ok   gpu: BIN's tiles draw what the CPU's bins draw" "$work/galaxy.txt" || fail "the galaxy: its GPU checks did not run" "$work/galaxy.txt"
+echo "ok   the galaxy on the GPU (lavapipe): PLACE, REPEL and BIN against the CPU"
+cp -r "$tree" "$work/evolve"
+"$work/galaxy-check" "$work/evolve" --evolve app/evolved.mlx > "$work/evolve.txt" 2>&1 || fail "the galaxy: a file added" "$work/evolve.txt"
+grep -q "^evolve_new_nodes [2-9]" "$work/evolve.txt" || fail "the galaxy: the new file and its function should be new" "$work/evolve.txt"
+grep -q "^evolve_gone 0$" "$work/evolve.txt" || fail "the galaxy: nothing should be gone" "$work/evolve.txt"
+echo "ok   the galaxy: a file added emerges from where everything was"
+if [[ -n "${MLX_GALAXY_REPO:-}" ]]; then
+    VK_DRIVER_FILES="$manifest" "$work/galaxy-check" "$repo_root" > "$work/galaxy-repo.txt" 2>&1 || fail "the galaxy: its checks on the repository" "$work/galaxy-repo.txt"
+    echo "ok   the galaxy: its checks on the repository"
+fi
 # The program app, built (from the repository: std is there) with its
 # symbol table, and what it reaches.
 mkdir -p "$work/bin"
@@ -332,10 +352,11 @@ close
 SCRIPT
 
 # Runs the scenario as $1 (the screenshots go to $work/$1), drawing with
-# MLX_CANVAS=$2.
+# MLX_CANVAS=$2, with the variables in $3 (VARIABLE=value ...) too.
 run() {
     local name=$1
     local canvas=$2
+    local extra=${3:-}
     local shots="$work/$name"
     mkdir -p "$shots"
     sed "s|SHOTS|$shots|g" "$work/app.script" > "$shots/app.script"
@@ -346,7 +367,7 @@ run() {
     for _ in $(seq 1 50); do [[ -S "$runtime/host-codemap" ]] && break; sleep 0.1; done
     local status=0
     env -i PATH="$PATH" HOME="$work" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-codemap \
-        VK_DRIVER_FILES="$manifest" MLX_CANVAS="$canvas" MLX_CODEMAP_TRACE=1 MLX_CODEMAP_BINARIES="$work/bin" LANG=de_DE.UTF-8 \
+        VK_DRIVER_FILES="$manifest" MLX_CANVAS="$canvas" MLX_CODEMAP_TRACE=1 MLX_CODEMAP_STILL=1 MLX_CODEMAP_BINARIES="$work/bin" LANG=de_DE.UTF-8 $extra \
         timeout 60 "$work/mlx-observatory" "$tree" --diff HEAD~1 > "$shots/app.log" 2>&1 || status=$?
     wait "$host_pid" || fail "codemap ($name): the test host failed" "$shots/host.log"
     rm -rf -- "$runtime"
@@ -425,6 +446,29 @@ for name in ('start', 'selected', 'group'):
     assert off * 3 * 200 < len(gpu), (name, off)
 PY
 echo "ok   codemap: the same on the GPU and the CPU"
+# G4 on lavapipe, where the app would leave it to the CPU: the nodes
+# placed (galaxy_shader.mlx's PLACE) and the tiles binned (scene_shader.mlx's
+# BIN) by the GPU draw what the GPU run above drew.
+run gpu-compute "" "MLX_GALAXY_GPU=1 MLX_SCENE_BIN=gpu"
+grep -q "^codemap: the GPU places the galaxy$" "$work/gpu-compute/app.log" && grep -q "^codemap: the GPU bins the scene$" "$work/gpu-compute/app.log" \
+    || fail "codemap (gpu-compute): the GPU did not place the nodes and bin the scene" "$work/gpu-compute/app.log"
+python3 - "$work" <<'PY' || fail "codemap: placed and binned on the GPU, it is drawn differently"
+import sys
+def load(path):
+    data = open(path, 'rb').read()
+    header, size, depth, pixels = data.split(b'\n', 3)
+    return pixels
+for name in ('start', 'selected', 'group'):
+    compute = load(f'{sys.argv[1]}/gpu-compute/{name}.ppm')
+    gpu = load(f'{sys.argv[1]}/gpu/{name}.ppm')
+    assert len(compute) == len(gpu), name
+    # (PLACE's f32 against the CPU's f64: well under a pixel. A planet
+    # just at the size where it starts to show can show in one and not the
+    # other: at most 1 pixel in 2 000 may differ.)
+    off = sum(1 for at in range(0, len(gpu), 3) if max(abs(gpu[at + k] - compute[at + k]) for k in range(3)) > 24)
+    assert off * 3 * 2000 < len(gpu), (name, off)
+PY
+echo "ok   codemap: placed and binned on the GPU, the same"
 
 # The demo mode (tools/observatory_screenshots.sh makes the README's pictures
 # with it): the app plays a script and writes its own frames, a shot and a

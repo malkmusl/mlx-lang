@@ -82,9 +82,10 @@ Commands:
   declaration" after them).
   Without mlx0 the step says skip and the check passes, so a run
   without mlx0 says nothing of it.
-- tools/check_crash_report.sh fails before its own questions about
-  mlx-cc's symbol table: projects/brix/tools/display and vkinfo do not
-  install the crash report (std.crash install() first in main).
+- tools/check_crash_report.sh passes the host crash fixtures, then stops
+  before its later mlx-cc checks: projects/brix/tools/display, gpucheck
+  and vkinfo do not install the crash report (std.crash install() first
+  in main).
 
 ## Smart Threads, phase A: steps 1 and 2 (branch threads/m0)
 
@@ -705,6 +706,228 @@ findings, 23 fixed and 2 left open.
   of 38: check_brix_shape failed both tries, the race above);
   mlx-codemap layers 0, cycles 39, nothing unresolved in the 19 files
   round 2 changes.
+
+## Smart Threads, phase A: step 7, K2 (branch redesigned-spoon)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 7 (its "As built"
+says what was settled on the way). The step with which a second thread
+exists: a process runs several threads on several processors, they wait
+on words of memory, and a change of a space reaches every processor
+that has it loaded before a frame, or a page, is used again.
+
+- The calls are 88 to 94 (thread_create, thread_exit, memory_wait,
+  memory_wake, thread_self, thread_yield, thread_info), each two above
+  what the designs write: 86 and 87 were taken on master since
+  (system_note, system_graphics; the plan's 3.6 #27, its 3.1 and
+  SMART-INTERFACE.md 8 have the numbers as built). native/threads.mlx
+  (new), the handle kind thread (12), spec/04-stdlib/os/brix.xml (the
+  calls, `<Threads>`, the rules of events and processes),
+  std/bootstrap/os/brix.mlx (the bindings).
+- Flushes (smp.mlx, memory.mlx, process.mlx, trap.mlx): Vector.FLUSH
+  (0xF4), an epoch and each processor's answer (on the interrupt before
+  the lock is asked for, in the wait for the kernel and once after it
+  has it, in a hold, in a flush wait); held entries (a dropped entry
+  keeps its frame with the present bit off, and the slot of its
+  change); a process's changes (`Change`, eight: held pages, a
+  narrowing, a copy-on-write break whose copy gets its write bit when
+  the change is complete); the thread held on its way out without the
+  kernel (trap.mlx's `held`), passed over by the scheduler when it was
+  switched away meanwhile; a write of the kernel's own completes a
+  change in place; a call on memory that must wait first is made again
+  (wait.AGAIN). Nothing gives up after a time.
+- Threads (thread.mlx, scheduler.mlx): createThread, endThread,
+  endOthers (process_replace and execve end the other threads first and
+  wait until none is on a processor); a process's end with threads on
+  other processors (they are sent an interrupt and leave; its memory
+  goes with the last processor that has its space loaded); a stop
+  passes every thread over; the waits on words (256 buckets by space
+  and address, the outcome decided once); an event sent decides the
+  word wait of the thread the process's events go to.
+- A program's text is not writable (the open point of review round 2 of
+  steps 5 and 9): the pages of a segment without PF_W are mapped
+  without the write bit.
+- Found by the step's own test and fixed: an idle processor remembered
+  the slot of the thread it ran last; when that slot was another
+  thread's by then, ended from a third processor while it ran, the idle
+  one freed it at its next look for work, and process_replace freed the
+  space under the processor that still ran on it (at -smp 16: "the
+  loaded set of process ..." and a fault of the kernel's own). A
+  processor now knows whether it is on its thread (Current.on).
+- projects/brix/tools/threadtest (new, raw std.os.brix calls) and
+  tools/check_brix_threads.sh (new), 36 lines a run at -smp 1, 4, 16
+  and 64: threads until too_many (127, 149, 239, 255: the table's
+  bounds) and a process that still starts there, 1,000 threads made and
+  joined, a word handed back and forth, a deadline, a thread with a
+  handle; a page unmapped under a reader (it faults, and never reads a
+  frame handed out again), 100,000 drops in place under a writer (no
+  write lost), a copy-on-write page written by two threads beside a
+  reader, an exit word on a shared page, two threads on the same fresh
+  pages; kill, an interrupt and a claimed event to a process whose
+  first thread joins; calls beside a thread that flips what they read;
+  process_exit from a thread while eight spin, process_replace by the
+  first thread and by another, a stop and its end. At -smp 1: 0 flush
+  interrupts, 0 changes; at 4, 16 and 64 about 100,000 changes each, 0
+  waiting at the end. 1 min 42 s for the four on two host processors.
+- (P), tools/check_brix_passes.sh, against the record as it stands
+  (nothing recorded again): -smp 1 a system call 3,975 to 4,004 cycles
+  (bound 4,015), a fault 9,191 to 9,041, an interrupt 10,417 to 10,385,
+  an idle take 5,326 to 5,127; -smp 4 a system call 12,055 to 12,109
+  (bound 12,176), a fault 14,456 to 14,328. A fault walks the tables
+  once where it walked them up to three times, and the waits that end
+  without another process are a set, not eleven compares.
+- **tools/brix_costs.expected is recorded again and bounds rose**, the
+  first step to raise one: an entry of the kernel pays 34 instructions
+  for threads (umask 2,249 to 2,283, memory_region 2,572 to 2,606, a
+  map 2,384 to 2,419, an unmap 3,211 to 3,304), 1.5% of the cheapest
+  call and above the 1% each was held to; a fault, fault-cow, the
+  reads, a branch and a spawn are at or below their old bounds. The
+  plan's "one load where it takes the lock; nothing else" did not hold
+  (its "As built" says what the 34 are). The owner accepted it
+  (2026-12-15, decision 5.1): 1.5% is fine to begin with, and the
+  entry is made cheaper later.
+- tools/brix_fetch.audit: the seven places the thread calls prepare the
+  program's memory, and their dispatcher. tools/check_brix_smp.sh holds
+  the flush counters at 0 for programs with one thread.
+  system_info has three more words (28): tools/check_brix.sh's count
+  is 301. Two places held 87 to be the last call and say now what
+  follows it: tools/check_brix_vulkan.sh's probe of "the number after
+  the last" (95) and tests/540's look at the spec.
+- Run, on this step's last kernel (QEMU 8.2.2, TCG, two host
+  processors): tools/check_brix_all.sh, 38 of its 40 checks pass: the
+  39 of tools/brix_checks.expected and check_brix_threads, recorded
+  there now, but two. check_brix_build fails as it does on 09152beb
+  without this step (`brix/gpucheck` built from the archive's files:
+  "tests/497_gcn_compiler_runtime.mlx: module graph could not be
+  loaded"), and check_brixfs_fuse did not run (no /dev/fuse on the
+  machine). In the full pass check_brix_fetch passed on its second run
+  (the audit lacked the dispatcher's line, added meanwhile); eight ran
+  by name afterwards: check_brix_libc once mlx-cc was built,
+  check_brix_vulkan once its probe was moved, and apps, console,
+  desktop, choice, displays and efi once the machine had the fonts and
+  OVMF they need. tests/run_threads.sh; tools/check_bootstrap.sh (mlx0
+  not built: that part skipped); tests/run_std_modules.sh: 145 pass
+  and three fail as on 09152beb (tests/487: check 130, tests/502: check
+  4, tests/517 does not compile). The compiler built from this tree is
+  byte for byte the one built from 09152beb with the same version
+  module, and mlx4 for brixOS has the same loaded segments.
+  mlx-codemap layers 0 against the rules, cycles 39 as at the base,
+  unresolved in the touched files only names of the kinds the base has
+  (members reached through PerProcessor, the atomics' words); `diff
+  HEAD`: 377 added, 136 changed, 0 removed in 25 files.
+- Moved onto e533e75b7 (2026-12-15). Master's 51 files since 09152beb
+  are none of this step's; its compiler folds constant shifts and
+  divisions, and mlxlibc, mlx-cc and std.crash changed. With the
+  compiler built from there (its fixed point, 1,951,968 bytes) these
+  ran again and pass: check_brix_costs (the same figures: umask 2,283),
+  (P) (-smp 1 a system call 4,004 cycles and a fault 9,039; -smp 4
+  12,110 and 14,334), check_brix_threads at 1, 4, 16 and 64,
+  check_brix_smp, check_brix, check_brix_crash, check_brix_libc and
+  check_brix_fetch. The rest of the list was not run again there.
+
+Open: (I) and (S) were not run (the list's 700 programs and the
+user-mode counts take hours on this machine); neither were the numbered
+runtime tests, `./mlx build android` and the aarch64 encoder's check
+(the step changes nothing of the compiler). The 34 instructions an
+entry pays are to be taken down again (the owner accepted the raised
+bounds of tools/brix_costs.expected until then). A processor that
+never answers is not named by system_info (it counts what waits).
+thread_yield(id) gives the named thread no preference yet. The kernel's
+Linux layer has no threads (step 34), so a program of the Linux view
+has one thread; mlxlibc's come with step 10.
+
+## Smart Threads, phase A: step 10, X0 (implemented; limitations remain)
+
+mlxlibc's brixOS futex wait and wake use native `memory_wait` and
+`memory_wake`. Relative wait timeouts become monotonic deadlines; native
+statuses become errno values. Private and process-local non-private
+waiters share the same key. `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`
+use native `memory_requeue`; compare, wake and move happen in one kernel
+entry, and the oldest waiters are woken before subsequent ones move.
+Shared futexes and other futex operations remain unsupported.
+`pthread_create` starts a native thread with its TCB as thread pointer,
+its ID word cleared and woken at exit, and an address-space reservation
+immediately below its usable stack (above the alternate signal stack).
+The reserved page cannot be lazily faulted in or covered by
+`MAP_FIXED_NOREPLACE`; an explicit `MAP_FIXED` may replace it. On brixOS
+the stack also allows room for mlxlibc's stack arenas in the entry and an
+export called from C, including when a 16 KiB stack was requested.
+`exit` ends the calling thread, `exit_group` the process;
+`gettid` and `sched_yield` use the native thread calls. The four-thread
+C fixture in `check_brix_libc.sh` exercises errno, mutexes, heap and
+files without the kernel's Linux layer; it also runs the pthread section
+of `tools/mlxlibc_check.c` unchanged, a C++ pthread ABI fixture, and
+`pthread_exit` versus process-wide `_exit`. Thread names are kept in the
+TCB and the affinity query reports every running processor until K4a
+supplies thread control. A thread CPU-clock query reads process CPU time
+until then. Detach and thread exit atomically choose one stack cleanup
+owner. Concurrent C signal registrations are serialized,
+and a SIGSEGV handler receives the fault address from the brixOS upcall.
+The guard test overflows a pthread's stack and checks both the fault's
+address and the byte immediately below the guard, and the pthread test
+checks that another mapping cannot take the reserved guard. The
+`pthread_mutexattr_setprotocol` declaration and `PTHREAD_PRIO_INHERIT`
+constant come from the generated `compiler/libc/api/pthread.mlx` header;
+the protocol still selects a plain mutex, pending priority inheritance.
+K2d must preserve reserved regions when it later reuses addresses.
+
+## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
+
+docs/internals/threads/SMART-THREADS.md 4.2, step 8 ("As built so far"
+there). Step 7 is on master (#47).
+
+In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
+thread_yield; pages.brixos.mlx delegates, `release` one call);
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+the four lock copies of sql, fontconfig, shaping and collation call it
+through one-`return` wrappers, so the inliner keeps a lock one call;
+sql's `threadId()` on brixOS is thread_self, asked once per thread and
+kept in a threadlocal); `std.thread`
+(`std/src/thread.mlx`, `thread_os.mlx`, `thread_os.brixos.mlx`:
+`spawnRaw`/`spawnRawInto` on an arena of the thread's own, the sizes of
+`Options.arenaSize`, kept pairs, the registry, the block, `current()`,
+`id()`, `RawThread.join`/`joinUntil`/`detach`, `Turns`,
+`parkRecord()`). Neither is imported by
+std.mlx (`@import("std.sync")`, `@import("std.thread")`): the export
+guard is not rekeyed yet. The closure's hook
+(`std/bootstrap/thread_block.mlx`: the header's layout and
+`threadBlock`, null until the first spawn): std.crash's `context` and
+`contextAt` are the calling thread's, and the handler finds the
+faulting thread's block from r14/r15 without the hook, and names the
+thread (`  on thread ID "NAME"`, `Options.name`); brixOS's crash gate
+names `thread_self`. std.sync's parking lot (`Parked`,
+`WaitList`, `park`, `unpark`, `cancel`). Step 6's fixtures start their
+threads with `spawnRawInto` on brixOS (tests/threads/raw_threads.mlx);
+stack_hole_runtime and threadlocal_main_runtime run on brixOS,
+threadlocal_threads is tests/186 through `spawnRaw`. The kernel: a
+fault of a thread while another's upcall runs no longer restarts that
+upcall over its stack (two threads failing at once); the thread yields
+and faults again after it (trap.mlx).
+
+Runs: tools/check_brix, check_brix_smp and check_brix_threads with the
+seam; check_brix_threads -smp 4 with std's two thread tests in brixOS;
+tools/check_std_threads.sh (5 runs, the two new fixtures included);
+tests/345, 372, 375 (and 372 built for brixOS); tools/check_harfbuzz.sh;
+tools/check_brix_threads.sh at -smp 1, 16 and 64; tools/check_profile.sh
+(the two-thread fixture samples both workers).
+(S): the host half passes (lock 50 instructions a pass, 5 fewer than
+recorded; sql-mutex 119, 5 fewer). The brix half was recorded again,
+with the owner's leave (2026-12-15, "später optimieren"): every system
+call costs 7 user cycles more since step 7's kernel (clock 264 to 271,
+wait 231 to 238, large-65536 +14, file and carve-32768 +21), and
+sql-mutex 105 to 290 since its `threadId()` asked thread_self where it
+answered 1 (a recursive lock's owner must be the thread's); with the id
+kept in a threadlocal after the first ask, 114 (recorded).
+
+New tests: sync_park, thread_identity_foreign, files_threads (brixOS),
+thread_churn (200,000 threads twice; 8 s on the host), and the
+worker's own context in crash_full_arena_size's report; host
+(tools/check_std_threads.sh) and brixOS at -smp 1, 4, 16, 64
+(tools/check_brix_threads.sh), tools/check_brix_crash.sh.
+
+Open in step 8: `Options`' other fields; (I). The parser-wide export
+guard remains conservative for programs importing `std.thread`, as the
+language requires; `std.mlx` deliberately imports neither thread module,
+so programs without threads keep export inlining.
 
 ## brixOS kernel
 

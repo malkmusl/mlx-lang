@@ -3,9 +3,10 @@
 // slice is over (the timer's interrupt in user mode); then the next one
 // that can go on runs (round robin over the thread table's slots). When
 // none can, the processor halts until an interrupt (the timer, the
-// serial line, a wake-up). Every process has one thread for now
-// (docs/internals/threads/SMART-THREADS.md, step 4): a process is alive,
-// stopped or a zombie, and its thread's brief says whether it is ready,
+// serial line, a wake-up). A process starts with one thread and makes
+// more (docs/internals/threads/SMART-THREADS.md, step 7: createThread,
+// endThread, the waits on words of memory): a process is alive, stopped
+// or a zombie, and each of its threads' briefs says whether it is ready,
 // runs or waits. The table has room for more
 // processes the more processors run the kernel (Scheduler.LEAST, and
 // PER_PROCESSOR for each further one), made in frames of its own when
@@ -56,6 +57,11 @@ pub const Current = struct {
     process: usize
     t: *Thread
     p: *Process
+    // Whether the processor is on that thread (it runs it, or is in the
+    // kernel for it), from where it took it until it leaves it
+    // (switchTo). An idle processor is on none: the slot it ran last may
+    // be another thread's by now, which runs, and ends, elsewhere.
+    on: bool
 }
 
 pub const Scheduler = struct {
@@ -114,7 +120,7 @@ pub const Scheduler = struct {
             k += 1
         }
         self.*.threads.clear()
-        self.*.current.fill(Current.{ .thread = 0, .process = 0, .t = &self.*.threads.records[0], .p = &self.*.processes[0] })
+        self.*.current.fill(Current.{ .thread = 0, .process = 0, .t = &self.*.threads.records[0], .p = &self.*.processes[0], .on = false })
         self.*.startedAt.fill(0)
         self.*.enteredPid.fill(0)
         // (The cycles before go to nobody: those of processes no table
@@ -152,6 +158,7 @@ pub const Scheduler = struct {
         self.*.threads.init(unsafe { @ptrFromInt([*]Brief, base + briefs) }, unsafe { @ptrFromInt([*]Thread, base + records) }, slots, count, smp.processors().*.running)
         self.*.views = unsafe { @ptrFromInt([*]LinuxThread, base + views) }
         linux_threads.place(base + views)
+        thread.place(&self.*.threads)
         return true
     }
 
@@ -194,7 +201,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < self.*.capacity {
             const p = &self.*.processes[k]
-            if p.*.state == ProcessState.alive && self.mainStateOf(p) == ThreadState.running && @intCast(usize, p.*.mainThread) != self.*.current.at(smp.currentCpu()).*.thread {
+            if (p.*.state == ProcessState.alive && self.runsElsewhere(p)) || (p.*.state != ProcessState.free && p.*.lingers) {
                 survivors += 1
             } else if p.*.state != ProcessState.free {
                 p.*.files.closeAll()
@@ -227,10 +234,65 @@ pub const Scheduler = struct {
 
     // `p`'s threads let go at once (it never ran, or every process goes).
     fn dropThreads(self: *Self, p: *Process) -> void {
-        if p.*.mainThread != thread.Threads.NONE { self.*.threads.release(@intCast(usize, p.*.mainThread)) }
+        const index = self.indexOf(p)
+        // (Every slot that names it: an ended thread kept for a handle
+        // another process holds goes too, before the process's slot is
+        // another's.)
+        var k: usize = self.*.threads.top
+        while k > 0 {
+            k -= 1
+            const b = &self.*.threads.briefs[k]
+            if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index {
+                self.*.threads.dequeue(k)
+                self.*.threads.release(k)
+            }
+        }
         p.*.threadCount = 0
         p.*.mainThread = thread.Threads.NONE
         p.*.eventThread = thread.Threads.NONE
+    }
+
+    // The index of `p` in the table.
+    pub fn indexOf(self: *const Self, p: *const Process) -> usize { return (@intFromPtr(p) - @intFromPtr(self.*.processes)) / @sizeOf(Process) }
+
+    // Whether a thread of `p` runs on a processor other than this one.
+    fn runsElsewhere(self: *Self, p: *const Process) -> bool {
+        const index = self.indexOf(p)
+        const mine = self.*.current.at(smp.currentCpu()).*.thread
+        const top = self.*.threads.top
+        var k: usize = 0
+        while k < top {
+            const b = &self.*.threads.briefs[k]
+            if b.*.state == ThreadState.running && @intCast(usize, b.*.process) == index && k != mine { return true }
+            k += 1
+        }
+        return false
+    }
+
+    // The processor that runs the thread in `slot` (another than this
+    // one) enters the kernel soon: an interrupt (its thread was ended, or
+    // its process stopped, and it gives way there).
+    fn poke(self: *Self, slot: usize) -> void {
+        const running = smp.processors().*.running
+        const me = smp.currentCpu()
+        var id: usize = 0
+        while id < running {
+            if id != me && self.*.current.at(id).*.on && self.*.current.at(id).*.thread == slot { smp.poke(id) }
+            id += 1
+        }
+    }
+
+    // The slot of the zombie `p` free (its end was taken, or nobody
+    // waits for it); while threads of it still run on other processors,
+    // only noted: the last of them to leave frees it (leaveEnded).
+    pub fn free(self: *Self, p: *Process) -> void {
+        if p.*.lingers {
+            p.*.gone = true
+            p.*.parentPid = 0
+            return
+        }
+        self.dropThreads(p)
+        p.*.state = ProcessState.free
     }
 
     // A process made that never ran given back (a branch or a spawn that
@@ -311,6 +373,7 @@ pub const Scheduler = struct {
         at.*.process = @intCast(usize, self.*.threads.briefs[slot].process)
         at.*.t = &self.*.threads.records[slot]
         at.*.p = &self.*.processes[at.*.process]
+        at.*.on = true
         self.*.enteredPid.at(id).* = p.*.pid
         self.*.threads.briefs[slot].state = ThreadState.running
     }
@@ -336,45 +399,120 @@ pub const Scheduler = struct {
         const first = self.mainThreadOf(child)
         first.forkFrom(caller, frame)
         linux_threads.of(first).inherit(linux_threads.of(caller))
+        // Where other processors run the parent's threads, the child does
+        // not run before each dropped the translations that still say
+        // writable (Process.narrowed): it is ready with the caller's wait.
+        if parent.*.heldNumber != 0 {
+            first.*.flush = parent.*.heldNumber
+            first.*.flushAsked = parent.*.heldAsked
+            self.*.threads.briefs[@intCast(usize, child.*.mainThread)].flags |= Brief.HELD
+        }
         return child.*.pid
     }
 
-    // `p`'s threads end (a zombie has none): each is freed by the
-    // processor that leaves it (switchTo; one thread a process: the one
-    // this processor runs, which ends it).
-    fn endThreads(self: *Self, p: *Process) -> void {
-        if p.*.mainThread != thread.Threads.NONE { self.*.threads.briefs[@intCast(usize, p.*.mainThread)].state = thread.ThreadState.ended }
+    // `p`'s threads end (a zombie has none): one that waits or is ready
+    // is gone at once; one on a processor is freed by that processor when
+    // it leaves it (switchTo), this one's own in this entry, another's
+    // when the interrupt sent to it brings it into the kernel. Whether a
+    // thread of it is on another processor still (which has its space
+    // loaded until then).
+    fn endThreads(self: *Self, p: *Process) -> bool {
+        const index = self.indexOf(p)
+        const mine = self.*.current.at(smp.currentCpu()).*.thread
+        var elsewhere = false
+        var k: usize = self.*.threads.top
+        while k > 0 {
+            k -= 1
+            const b = &self.*.threads.briefs[k]
+            if b.*.state == ThreadState.free || @intCast(usize, b.*.process) != index { continue }
+            if b.*.state == ThreadState.ended {
+                // (Ended before: its processor has not left it yet, or it
+                // is kept for its handles.)
+                if b.*.flags & Brief.GONE == 0 && k != mine { elsewhere = true }
+                continue
+            }
+            self.*.threads.dequeue(k)
+            if b.*.state == ThreadState.running {
+                b.*.state = ThreadState.ended
+                if k != mine {
+                    elsewhere = true
+                    b.*.flags |= Brief.REMOTE
+                    self.*.threads.records[k].notice |= @intCast(u8, thread.Notice.ENDED)
+                    p.*.leaving += 1
+                    self.poke(k)
+                }
+            } else {
+                b.*.state = ThreadState.ended
+                self.left(k)
+            }
+        }
         p.*.threadCount = 0
         p.*.mainThread = thread.Threads.NONE
         p.*.eventThread = thread.Threads.NONE
+        return elsewhere
     }
 
-    // The thread processor `id` left, freed when it ended (endThreads):
-    // its processor time goes to its process's (a zombie's is all there).
-    fn leaveEnded(self: *Self, id: usize) -> void {
-        const slot = self.*.current.at(id).*.thread
+    // The ended thread in `slot` is on no processor any more: its
+    // processor time goes to its process's, and its slot is free, or
+    // kept for the handles that name it (Brief.GONE: threadClosed).
+    fn left(self: *Self, slot: usize) -> void {
         const b = &self.*.threads.briefs[slot]
-        if b.*.state != thread.ThreadState.ended { return }
-        self.*.processes[b.*.process].cpuTime += self.*.threads.records[slot].cpuTime
-        self.*.threads.release(slot)
+        const t = &self.*.threads.records[slot]
+        self.*.processes[b.*.process].cpuTime += t.*.cpuTime
+        t.*.cpuTime = 0
+        if t.*.handles == 0 {
+            self.*.threads.release(slot)
+        } else {
+            b.*.flags |= Brief.GONE
+        }
     }
 
-    // `p` ends (`ending`): its memory and descriptors go, its threads
-    // end, its children are nobody's, its parent hears of it (and takes
-    // its end), or it is gone at once when it has none.
+    // The thread processor `id` left, freed when it ended (endThreads,
+    // endThread): its processor time goes to its process's (a zombie's is
+    // all there). The memory of a process that ended while its threads
+    // ran on other processors goes with the last of them to leave: by
+    // then no processor has its space loaded, so nothing of it survives
+    // anywhere.
+    fn leaveEnded(self: *Self, id: usize) -> void {
+        // (Only the thread it is on: an idle processor that comes by here
+        // again has left its own long ago, and the slot it remembers may
+        // be a thread that was ended while it runs on another processor,
+        // which is that processor's to leave.)
+        const at = self.*.current.at(id)
+        if !at.*.on { return }
+        at.*.on = false
+        const slot = at.*.thread
+        const b = &self.*.threads.briefs[slot]
+        if b.*.state != thread.ThreadState.ended || b.*.flags & Brief.GONE != 0 { return }
+        const p = &self.*.processes[b.*.process]
+        if b.*.flags & Brief.REMOTE != 0 && p.*.leaving > 0 { p.*.leaving -= 1 }
+        self.left(slot)
+        if p.*.lingers && !p.elsewhere() {
+            p.*.lingers = false
+            p.releaseMemory()
+            if p.*.gone {
+                p.*.gone = false
+                self.free(p)
+            }
+        }
+    }
+
+    // `p` ends (`ending`): its descriptors go, its threads end, its
+    // memory goes (with the last processor that runs a thread of it,
+    // when one still does), its children are nobody's, its parent hears
+    // of it (and takes its end), or it is gone at once when it has none.
     pub fn terminate(self: *Self, p: *Process, ending: events.Ending) -> void {
         p.*.files.closeAll()
         p.releaseNodes()
-        p.releaseMemory()
         p.*.ending = ending
         p.*.state = ProcessState.zombie
-        self.endThreads(p)
+        if self.endThreads(p) { p.*.lingers = true } else { p.releaseMemory() }
         var k: usize = 0
         while k < self.*.capacity {
             const child = &self.*.processes[k]
             if child.*.state != ProcessState.free && child.*.parentPid == p.*.pid {
                 child.*.parentPid = 0
-                if child.*.state == ProcessState.zombie { child.*.state = ProcessState.free }
+                if child.*.state == ProcessState.zombie { self.free(child) }
             }
             k += 1
         }
@@ -386,7 +524,253 @@ pub const Scheduler = struct {
                 return
             }
         }
-        p.*.state = ProcessState.free
+        self.free(p)
+    }
+
+    // ---- threads (native/threads.mlx) ----
+
+    // A new thread of `p` (not its first), ready, its record fresh: its
+    // slot, or Threads.NONE at a bound of the table or of the process.
+    // The caller gives it its registers before it lets the kernel go.
+    pub fn createThread(self: *Self, p: *Process) -> u32 {
+        const slot = self.*.threads.take(self.indexOf(p), false, p.*.threadCount)
+        if slot == thread.Threads.NONE { return slot }
+        self.*.threads.records[@intCast(usize, slot)].init()
+        self.*.views[@intCast(usize, slot)].init()
+        p.*.threadCount += 1
+        return slot
+    }
+
+    // The thread in `slot` (its record and its brief's state), when the
+    // id `id` names a thread there that is in use; null else.
+    pub fn threadOf(self: *Self, id: u32) -> ?*Thread {
+        const slot = @intCast(usize, id & thread.Threads.SLOT_MASK)
+        if slot == 0 || slot > self.*.threads.capacity { return null }
+        const t = &self.*.threads.records[slot - 1]
+        if t.*.id != id || self.*.threads.briefs[slot - 1].state == ThreadState.free { return null }
+        return t
+    }
+
+    // The record of the thread in `slot` (one in use).
+    pub fn recordOf(self: *Self, slot: usize) -> *Thread { return &self.*.threads.records[slot] }
+
+    pub fn stateOfThread(self: *const Self, slot: usize) -> ThreadState { return self.*.threads.briefs[slot].state }
+
+    pub fn processOfThread(self: *const Self, slot: usize) -> usize { return @intCast(usize, self.*.threads.briefs[slot].process) }
+
+    // The running thread `t` of `p`, not its last, ends with `value`
+    // (thread_exit; its exit word is written by the caller): its
+    // processor frees it when it leaves it (the call's outcome: ended).
+    // The thread that took the process's events hands them on to the
+    // live thread in the lowest slot.
+    pub fn endThread(self: *Self, p: *Process, t: *Thread, value: usize) -> void {
+        const slot = t.slot()
+        t.*.value = value
+        t.*.outcome = thread.Outcome.NONE
+        self.*.threads.briefs[slot].state = ThreadState.ended
+        p.*.threadCount -= 1
+        if @intCast(usize, p.*.events.upcallThread) == slot {
+            p.*.events.upcallThread = thread.Threads.NONE
+            p.*.events.faultsInUpcall = 0
+        }
+        if @intCast(usize, p.*.mainThread) != slot && @intCast(usize, p.*.eventThread) != slot { return }
+        const index = self.indexOf(p)
+        const top = self.*.threads.top
+        var k: usize = 0
+        while k < top {
+            const b = &self.*.threads.briefs[k]
+            if b.*.state != ThreadState.free && b.*.state != ThreadState.ended && @intCast(usize, b.*.process) == index { break }
+            k += 1
+        }
+        if k == top { return }
+        if @intCast(usize, p.*.mainThread) == slot { p.*.mainThread = @intCast(u32, k) }
+        if @intCast(usize, p.*.eventThread) == slot {
+            p.*.eventThread = @intCast(u32, k)
+            // (What is queued is brought to it as an event sent is.)
+            self.tell(p)
+        }
+    }
+
+    // Every thread of `p` but the running `t` ends (process_replace:
+    // the caller becomes the process's first thread): whether none of
+    // them is on a processor any more (the caller waits, WaitKind.alone,
+    // and makes its call again until then).
+    pub fn endOthers(self: *Self, p: *Process, t: *Thread) -> bool {
+        const index = self.indexOf(p)
+        const mine = t.slot()
+        var k: usize = self.*.threads.top
+        while k > 0 {
+            k -= 1
+            const b = &self.*.threads.briefs[k]
+            // (One ended before is its processor's to leave, counted
+            // already, or kept for its handles.)
+            if k == mine || b.*.state == ThreadState.free || b.*.state == ThreadState.ended || @intCast(usize, b.*.process) != index { continue }
+            self.*.threads.dequeue(k)
+            p.*.threadCount -= 1
+            if b.*.state == ThreadState.running {
+                b.*.state = ThreadState.ended
+                b.*.flags |= Brief.REMOTE
+                self.*.threads.records[k].notice |= @intCast(u8, thread.Notice.ENDED)
+                p.*.leaving += 1
+                self.poke(k)
+            } else {
+                b.*.state = ThreadState.ended
+                self.left(k)
+            }
+        }
+        if @intCast(usize, p.*.events.upcallThread) != mine { p.*.events.upcallThread = thread.Threads.NONE }
+        p.*.mainThread = @intCast(u32, mine)
+        p.*.eventThread = @intCast(u32, mine)
+        // (The caller is the process's first thread from now on: what it
+        // counted as another thread is given back.)
+        const own = &self.*.threads.briefs[mine]
+        if own.*.flags & Brief.FIRST == 0 {
+            own.*.flags |= Brief.FIRST
+            if self.*.threads.others > 0 { self.*.threads.others -= 1 }
+        }
+        return p.*.leaving == 0
+    }
+
+    // Whether the thread in `slot` is passed over because its process is
+    // stopped.
+    pub fn pausedThread(self: *const Self, slot: usize) -> bool { return self.*.threads.briefs[slot].flags & Brief.PAUSED != 0 }
+
+    // The outcome of the word wait of `t` settled (it has none yet): the
+    // thread leaves its bucket. (For a pass, which reads no table but its
+    // round's entries: the thread is made ready by the pass that sees its
+    // outcome, canGo.)
+    fn settle(self: *Self, t: *Thread, outcome: u8) -> void {
+        t.*.outcome = outcome
+        self.*.threads.dequeue(t.slot())
+    }
+
+    // The outcome of the word wait of the thread in `slot` decided
+    // (once): it leaves its bucket and is ready. False when the wait was
+    // decided before, or the thread waits on no word.
+    pub fn decide(self: *Self, slot: usize, outcome: u8) -> bool {
+        const t = &self.*.threads.records[slot]
+        if t.*.wordKey == 0 || t.*.outcome != thread.Outcome.NONE { return false }
+        self.settle(t, outcome)
+        const b = &self.*.threads.briefs[slot]
+        if b.*.state == ThreadState.blocked {
+            b.*.state = ThreadState.ready
+            b.*.waiting = WaitKind.none
+            b.*.deadline = 0
+            t.*.waitingFor = wait.Wait.none()
+        }
+        return true
+    }
+
+    // The running thread `t` of `p` waits on the word at `address` from
+    // now on (memory_wait found it equal: the compare and this are one
+    // step, under the kernel's lock, against every waker).
+    pub fn wordWait(self: *Self, p: *const Process, t: *Thread, address: usize) -> void {
+        t.*.outcome = thread.Outcome.NONE
+        self.*.threads.enqueue(t.slot(), p.*.space.root, address)
+    }
+
+    // Up to `count` threads that wait on the word at `address` of `p`'s
+    // space woken, the longest waiting first: how many.
+    pub fn wordWake(self: *Self, p: *const Process, address: usize, count: usize) -> usize {
+        const key = p.*.space.root
+        var woken: usize = 0
+        var at = self.*.threads.waiter(key, address, 0, true)
+        while at != 0 && woken < count {
+            const slot = @intCast(usize, at) - 1
+            const following = self.*.threads.records[slot].wordNext
+            if self.decide(slot, thread.Outcome.WOKEN) { woken += 1 }
+            at = self.*.threads.waiter(key, address, following, false)
+        }
+        return woken
+    }
+
+    // In one kernel entry, wake source waiters first and move the next
+    // oldest ones to the destination word.
+    pub fn wordRequeue(self: *Self, p: *const Process, source: usize, destination: usize, wakeCount: usize, requeueCount: usize) usize {
+        const key = p.*.space.root
+        var woken: usize = 0
+        var moved: usize = 0
+        var at = self.*.threads.waiter(key, source, 0, true)
+        while at != 0 && (woken < wakeCount || moved < requeueCount) {
+            const slot = @intCast(usize, at) - 1
+            const following = self.*.threads.records[slot].wordNext
+            if woken < wakeCount {
+                if self.decide(slot, thread.Outcome.WOKEN) { woken += 1 }
+            } else {
+                self.*.threads.dequeue(slot)
+                self.*.threads.enqueue(slot, key, destination)
+                moved += 1
+            }
+            at = self.*.threads.waiter(key, source, following, false)
+        }
+        return woken + moved
+    }
+
+    // Whether `t`, a thread of `p`, has an event to take now (the test a
+    // wait makes before it begins: a word wait on the thread the
+    // process's events go to answers interrupted at once).
+    pub fn eventFor(self: *Self, p: *Process, t: *const Thread) -> bool { return toTell(p, &self.*.views[t.slot()], t.slot()) }
+
+    // An event was queued for `q` (or a thread became the one its events
+    // go to): when that thread waits on a word, and the process can take
+    // the event now, the wait is decided interrupted and the thread is
+    // ready, exactly as a wake does it. (Every other wait is polled:
+    // canGo's first line.)
+    fn tell(self: *Self, q: *Process) -> void {
+        if q.*.eventThread == thread.Threads.NONE { return }
+        const slot = @intCast(usize, q.*.eventThread)
+        const b = &self.*.threads.briefs[slot]
+        if b.*.state == ThreadState.blocked && b.*.waiting == WaitKind.memory && toTell(q, &self.*.views[slot], slot) { _ = self.decide(slot, thread.Outcome.INTERRUPTED) }
+    }
+
+    // The thread `t` of `p`, which this entry of the kernel is for (it
+    // made the call or took the fault), waits for the change of its
+    // space the entry asked it to (Process.heldNumber): its processor on
+    // its way out (trap.mlx), without the kernel.
+    pub fn hold(self: *Self, p: *Process, t: *Thread) -> void {
+        t.*.flush = p.*.heldNumber
+        t.*.flushAsked = p.*.heldAsked
+        p.*.heldNumber = 0
+    }
+
+    // Processor `id`'s current thread (read by that processor itself,
+    // with or without the kernel: nobody else sets it).
+    pub fn threadAt(self: *Self, id: usize) -> *Thread { return self.*.current.items[id].t }
+
+    // What became of the thread this processor runs while it was in user
+    // mode: LEAVE_ENDED when it was ended (its process ended on another
+    // processor), LEAVE_PAUSED when its process was stopped; 0 else.
+    pub const LEAVE_ENDED: usize = 1
+    pub const LEAVE_PAUSED: usize = 2
+
+    pub fn leaves(self: *Self) -> usize {
+        const b = &self.*.threads.briefs[self.*.current.items[smp.currentCpu()].thread]
+        if b.*.state == ThreadState.ended { return LEAVE_ENDED }
+        if b.*.flags & Brief.PAUSED != 0 && b.*.state == ThreadState.running { return LEAVE_PAUSED }
+        return 0
+    }
+
+    // Whether the held thread `t` (its brief `b`: ready, HELD or PAUSED)
+    // can run now: its process is not stopped, and the change it waits
+    // for is complete (it is held no more). (It reads no table: a pass
+    // hands it its round's entries.)
+    fn goes(t: *Thread, b: *Brief) -> bool {
+        if b.*.flags & Brief.PAUSED != 0 { return false }
+        if !smp.flushed(t.*.flush, &t.*.flushAsked) { return false }
+        t.*.flush = 0
+        b.*.flags &= ~Brief.HELD
+        return true
+    }
+
+    // The complete changes of every process let go (the first
+    // processor's tick, while any waits: process.changesWaiting).
+    pub fn reapChanges(self: *Self) -> void {
+        var k: usize = 0
+        while k < self.*.capacity {
+            const p = &self.*.processes[k]
+            if p.*.state != ProcessState.free && p.*.changeCount != 0 { p.reap() }
+            k += 1
+        }
     }
 
     // A child of `p` that ended (a zombie) among those `pid` names (-1
@@ -436,10 +820,32 @@ pub const Scheduler = struct {
         const b = &self.*.threads.briefs[slot]
         const p = &self.*.processes[b.*.process]
         const t = &self.*.threads.records[slot]
+        // (Ended meanwhile, its process's end on another processor: it
+        // only gives way.)
+        if b.*.state == ThreadState.ended { return self.switchTo(frame) }
         t.*.context = frame.*
         Bytes.copy(&t.*.sse, frame.sse(), Sse.SIZE)
         p.*.state = ProcessState.stopped
         b.*.state = ThreadState.stopped
+        if t.*.flush != 0 { b.*.flags |= Brief.HELD }
+        // Its other threads are passed over from now on; one that runs
+        // on another processor gives way at its next entry of the
+        // kernel, which an interrupt brings about.
+        if p.*.threadCount > 1 {
+            const top = self.*.threads.top
+            var k: usize = 0
+            while k < top {
+                const other = &self.*.threads.briefs[k]
+                if k != slot && other.*.state != ThreadState.free && other.*.state != ThreadState.ended && other.*.process == b.*.process {
+                    other.*.flags |= Brief.PAUSED
+                    if other.*.state == ThreadState.running {
+                        self.*.threads.records[k].notice |= @intCast(u8, thread.Notice.PAUSED)
+                        self.poke(k)
+                    }
+                }
+                k += 1
+            }
+        }
         p.*.change = events.Change.{ .what = events.Change.STOPPED, .kind = kind, .detail = detail }
         self.tellParent(p)
         return self.switchTo(frame)
@@ -456,7 +862,27 @@ pub const Scheduler = struct {
     // A stopped `q` alive again, its thread ready (where it stopped).
     fn goOn(self: *Self, q: *Process) -> void {
         q.*.state = ProcessState.alive
-        self.*.threads.briefs[@intCast(usize, q.*.mainThread)].state = ThreadState.ready
+        if q.*.threadCount == 1 {
+            const only = &self.*.threads.briefs[@intCast(usize, q.*.mainThread)]
+            only.*.state = ThreadState.ready
+            only.*.flags &= ~Brief.PAUSED
+            return
+        }
+        const unpaused: u8 = ~@intCast(u8, thread.Notice.PAUSED)
+        // (The thread that took the stop is ready again; the others are
+        // passed over no more.)
+        const index = self.indexOf(q)
+        const top = self.*.threads.top
+        var k: usize = 0
+        while k < top {
+            const b = &self.*.threads.briefs[k]
+            if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index {
+                b.*.flags &= ~Brief.PAUSED
+                self.*.threads.records[k].notice &= unpaused
+                if b.*.state == ThreadState.stopped { b.*.state = ThreadState.ready }
+            }
+            k += 1
+        }
     }
 
     // The child event to the parent of `p`, when it has one.
@@ -478,6 +904,7 @@ pub const Scheduler = struct {
         const number = linux_signals.numberOf(kind, detail)
         if !q.*.events.native && q.*.events.isClaimed(Event.FAULT) && q.*.events.upcallEntry != 0 && linux_signals.isFaultLike(number) && !q.*.signals.caught(number) {
             q.*.events.add(events.Record.{ .kind = Event.FAULT, .detail = linux_signals.numbered(number), .sender = @intCast(u32, sender), .reserved = 0 })
+            self.tell(q)
             return
         }
         if q.*.events.native {
@@ -488,6 +915,8 @@ pub const Scheduler = struct {
         }
         if kind == Event.RESUME { self.resume(q) }
         if kind == Event.KILL && q.*.state == ProcessState.stopped { self.goOn(q) }
+        // (The thread it is for may wait on a word, which nobody polls.)
+        self.tell(q)
     }
 
     fn alive(q: *const Process) -> bool { return q.*.state == ProcessState.alive || q.*.state == ProcessState.stopped }
@@ -583,10 +1012,22 @@ pub const Scheduler = struct {
     // holds now (a deadline that passed is told by timedOut), or an event
     // or a signal can be given to it.
     fn canGo(self: *Self, p: *Process, t: *Thread, view: *const LinuxThread) -> bool {
-        if toTell(p, view) { return true }
         const w = t.*.waitingFor
+        // (A wait on a word ends where its outcome is decided: a wake, an
+        // event sent, an end. A pass finds only that its deadline passed,
+        // or an event that was queued without `send`, and settles it; the
+        // word's kind is looked at where a wait ends and at the end of
+        // the kinds below, so that the other waits pay nothing for it.)
+        if toTellThread(p, view, t) {
+            if w.kind == WaitKind.memory && t.*.outcome == thread.Outcome.NONE { self.settle(t, thread.Outcome.INTERRUPTED) }
+            return true
+        }
         if w.deadline != 0 && self.*.moment >= w.deadline {
-            t.*.timedOut = true
+            if w.kind != WaitKind.memory {
+                t.*.timedOut = true
+            } else if t.*.outcome == thread.Outcome.NONE {
+                self.settle(t, thread.Outcome.TIMED_OUT)
+            }
             return true
         }
         if w.kind == WaitKind.none { return true }
@@ -602,15 +1043,31 @@ pub const Scheduler = struct {
         if w.kind == WaitKind.pipe_write { return pipe.table().at(@bitCast(usize, w.target)).writable() }
         if w.kind == WaitKind.poll { return terminal.serialConsole().pending() || pipe.table().*.events + sockets.sockets().*.events != @bitCast(usize, w.target) }
         if w.kind == WaitKind.socket { return sockets.sockets().generationOf(@bitCast(usize, w.target)) != w.options }
+        // (Settled by a pass that only counts, or decided: it goes.)
+        if w.kind == WaitKind.memory { return t.*.outcome != thread.Outcome.NONE }
+        // (process_replace's caller: no other thread of the process is
+        // on a processor any more.)
+        if w.kind == WaitKind.alone { return p.*.leaving == 0 }
         return false
     }
 
     // Whether the wait of the blocked thread `b` can end without another
     // process (the terminal, the clock; a signal from the terminal).
     fn wakesAlone(b: *const Brief) -> bool {
-        const kind = b.*.waiting
-        return b.*.deadline != 0 || kind == WaitKind.terminal || kind == WaitKind.session_control || kind == WaitKind.keyboard || kind == WaitKind.mouse || kind == WaitKind.poll || kind == WaitKind.pause || kind == WaitKind.handles || kind == WaitKind.socket
+        // (A thread in a word wait counts as able to go on alone, as a
+        // pause does: a program whose threads all wait for each other
+        // leaves the system idle, and Ctrl-C or kill ends it; counted as
+        // waiting for another, it would have the first process started
+        // over, SMART-THREADS.md 3.6 #19. So does one that waits for its
+        // process's other threads to leave their processors. The kinds
+        // as a set, one look: a compare each was up to eleven a blocked
+        // thread a pass.)
+        return b.*.deadline != 0 || (ALONE >> @intCast(u5, @intFromEnum(b.*.waiting))) & 1 != 0
     }
+
+    // The waits that can end without another process (wakesAlone), a bit
+    // a kind.
+    const ALONE: u32 = (1 << @intFromEnum(WaitKind.terminal)) | (1 << @intFromEnum(WaitKind.session_control)) | (1 << @intFromEnum(WaitKind.keyboard)) | (1 << @intFromEnum(WaitKind.mouse)) | (1 << @intFromEnum(WaitKind.poll)) | (1 << @intFromEnum(WaitKind.pause)) | (1 << @intFromEnum(WaitKind.handles)) | (1 << @intFromEnum(WaitKind.socket)) | (1 << @intFromEnum(WaitKind.memory)) | (1 << @intFromEnum(WaitKind.alone))
 
     // The running thread stops here (its registers are in `frame`):
     // blocked on `w` (at its SYSCALL, to make the call again; its brief
@@ -620,8 +1077,14 @@ pub const Scheduler = struct {
         const slot = self.*.current.items[smp.currentCpu()].thread
         const t = &self.*.threads.records[slot]
         const b = &self.*.threads.briefs[slot]
+        // (Ended meanwhile, its process's end on another processor: it
+        // only gives way, and is freed as this processor leaves it.)
+        if b.*.state == ThreadState.ended { return self.switchTo(frame) }
         t.*.context = frame.*
         Bytes.copy(&t.*.sse, frame.sse(), Sse.SIZE)
+        // (Switched away while it waits for a change of its space: it is
+        // passed over until the change is complete.)
+        if t.*.flush != 0 { b.*.flags |= Brief.HELD }
         if w.kind == WaitKind.none {
             b.*.state = ThreadState.ready
         } else {
@@ -699,8 +1162,13 @@ pub const Scheduler = struct {
             // by now: a running one is on another processor.)
             if b.*.state == ThreadState.running { elsewhere = true }
             if b.*.state == ThreadState.ready {
-                counters.pass(Pass.SCAN, step, before)
-                return -> (true, k, anyAlone, elsewhere)
+                if b.*.flags & (Brief.HELD | Brief.PAUSED) == 0 || goes(&self.*.threads.records[k], b) {
+                    counters.pass(Pass.SCAN, step, before)
+                    return -> (true, k, anyAlone, elsewhere)
+                }
+                // (Held until a change of its space is complete: it goes
+                // on by itself.)
+                if b.*.flags & Brief.PAUSED == 0 { anyAlone = true }
             }
             step += 1
         }
@@ -720,7 +1188,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
+            if (b.*.state == ThreadState.ready && (b.*.flags & (Brief.HELD | Brief.PAUSED) == 0 || goes(&self.*.threads.records[k], b))) || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.RUNNABLE, k + 1, before)
@@ -802,14 +1270,14 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.ready || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
+            if (b.*.state == ThreadState.ready && (b.*.flags & (Brief.HELD | Brief.PAUSED) == 0 || goes(&self.*.threads.records[k], b))) || (b.*.state == ThreadState.blocked && self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k])) {
                 count += 1
                 if count > coming {
                     counters.pass(Pass.QUIET, k + 1, before)
                     smp.noteChange()
                     return
                 }
-            } else if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k]) {
+            } else if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k], k) {
                 counters.pass(Pass.QUIET, k + 1, before)
                 smp.noteChange()
                 return
@@ -830,7 +1298,7 @@ pub const Scheduler = struct {
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k]) {
+            if b.*.state == ThreadState.running && toTell(&self.*.processes[b.*.process], &self.*.views[k], k) {
                 counters.pass(Pass.TELL, k + 1, before)
                 return true
             }
@@ -840,14 +1308,22 @@ pub const Scheduler = struct {
         return false
     }
 
-    // Whether `p` has an event or a signal to be given on its way back
-    // from the kernel, as trap.mlx's deliver takes them: an event in its
-    // own queue when it takes its events itself, or when it claimed the
-    // fault alone (std.crash's report: an abort or a fault's signal sent
-    // to it waits there as a fault, `send`); else a signal of the Linux
-    // layer's view of the thread (`view`).
-    fn toTell(p: *Process, view: *const LinuxThread) -> bool {
-        if (p.*.events.native || p.*.events.isClaimed(Event.FAULT)) && p.*.events.pending() { return true }
+    // Whether `p` has an event or a signal to be given to its thread in
+    // `slot` on its way back from the kernel, as trap.mlx's deliver takes
+    // them: an event in the process's own queue when it takes its events
+    // itself, or when it claimed the fault alone (std.crash's report: an
+    // abort or a fault's signal sent to it waits there as a fault,
+    // `send`), which is for the thread its events go to; else a signal of
+    // the Linux layer's view of the thread (`view`).
+    fn toTell(p: *Process, view: *const LinuxThread, slot: usize) -> bool {
+        if (p.*.events.native || p.*.events.isClaimed(Event.FAULT)) && p.*.events.pending() && @intCast(usize, p.*.eventThread) == slot { return true }
+        return !p.*.events.native && p.*.signals.deliverable(view) != 0
+    }
+
+    // The same for the thread `t` (its slot worked out only where an
+    // event waits: canGo asks this of every blocked thread a pass).
+    fn toTellThread(p: *Process, view: *const LinuxThread, t: *const Thread) -> bool {
+        if (p.*.events.native || p.*.events.isClaimed(Event.FAULT)) && p.*.events.pending() && p.*.eventThread == (t.*.id & thread.Threads.SLOT_MASK) - 1 { return true }
         return !p.*.events.native && p.*.signals.deliverable(view) != 0
     }
 
@@ -860,17 +1336,32 @@ pub const Scheduler = struct {
         return total
     }
 
-    // `p`'s processor time: its ended threads', its thread's, and the
-    // turn it runs now (when it runs).
+    // `p`'s processor time: its ended threads', its threads', and the
+    // turns they run now.
     pub fn cpuTimeOf(self: *Self, p: *const Process) -> usize {
         var total = p.*.cpuTime
         if p.*.mainThread == thread.Threads.NONE { return total }
-        total += self.mainThreadOf(p).*.cpuTime
-        if self.mainStateOf(p) != ThreadState.running { return total }
+        if p.*.threadCount == 1 { return total + self.threadTime(@intCast(usize, p.*.mainThread)) }
+        const index = self.indexOf(p)
+        const top = self.*.threads.top
+        var k: usize = 0
+        while k < top {
+            const b = &self.*.threads.briefs[k]
+            if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index { total += self.threadTime(k) }
+            k += 1
+        }
+        return total
+    }
+
+    // The processor time of the thread in `slot`, with the turn it runs
+    // now (when it runs).
+    pub fn threadTime(self: *Self, slot: usize) -> usize {
+        var total = self.*.threads.records[slot].cpuTime
+        if self.*.threads.briefs[slot].state != ThreadState.running { return total }
         var id: usize = 0
         const running = smp.processors().*.running
         while id < running {
-            if self.*.startedAt.at(id).* != 0 && self.*.current.at(id).*.thread == @intCast(usize, p.*.mainThread) {
+            if self.*.startedAt.at(id).* != 0 && self.*.current.at(id).*.thread == slot {
                 const now = clock.system().monotonic()
                 if now > self.*.startedAt.at(id).* { total += now - self.*.startedAt.at(id).* }
             }
@@ -904,6 +1395,7 @@ pub const Scheduler = struct {
                 at.*.process = @intCast(usize, b.*.process)
                 at.*.t = t
                 at.*.p = p
+                at.*.on = true
                 self.*.enteredPid.at(id).* = p.*.pid
                 self.*.startedAt.at(id).* = clock.system().monotonic()
                 b.*.state = ThreadState.running

@@ -8,9 +8,8 @@
 // events and the one upcall, sockets on streams and listeners.
 //
 // What brixOS has no counterpart for answers as Linux answers a call it
-// lacks (ENOSYS) or an operation it refuses (EPERM, EOPNOTSUPP); threads
-// are among them (a process runs one: clone with CLONE_THREAD is ENOSYS,
-// a futex wait never has to wait for another thread).
+// lacks (ENOSYS) or an operation it refuses (EPERM, EOPNOTSUPP);
+// clone with CLONE_THREAD is not yet implemented here.
 const brix = @import("../../std/bootstrap/os/brix.mlx")
 const host = @import("../../std/bootstrap/os/host.mlx")
 const pages = @import("../../std/bootstrap/os/pages.mlx")
@@ -441,6 +440,7 @@ fn kindOf(signal: usize) -> u32 {
     if signal == 2 { return brix.Event.INTERRUPT }
     if signal == 3 { return brix.Event.QUIT }
     if signal == 9 { return brix.Event.KILL }
+    if signal == 11 { return brix.Event.FAULT }
     if signal == 13 { return brix.Event.BROKEN }
     if signal == 15 { return brix.Event.TERMINATE }
     if signal == 17 { return brix.Event.CHILD }
@@ -483,64 +483,81 @@ const SIGNALS: usize = 65
 var handlers: [65]usize = undefined // (per run)
 var flagsOf: [65]usize = undefined // (per run)
 var blocked: usize = 0 // (per run)
-var handlersReady: bool = false // (per run)
+var signalOwner: u32 = 0
+var signalDepth: u32 = 0
 
-fn readyHandlers() -> void {
-    if handlersReady { return }
-    var k: usize = 0
-    while k < SIGNALS {
-        handlers[k] = 0
-        flagsOf[k] = 0
-        k += 1
+// An upcall can interrupt sigaction on the thread that holds this lock.
+fn lockSignals() -> void {
+    const self = brix.threadSelf()
+    if @atomicLoad(u32, &signalOwner, acquire) == self {
+        signalDepth += 1
+        return
     }
-    handlersReady = true
+    while true {
+        const acquired = @cmpxchgStrong(u32, &signalOwner, 0, self, acquire, monotonic)
+        if acquired.0 { break }
+        _ = brix.memoryWait(&signalOwner, acquired.1, brix.MemoryWait.FOREVER, 0)
+    }
 }
 
-const CHandler = fn(signal: i32) -> void
+fn unlockSignals() -> void {
+    if signalDepth != 0 {
+        signalDepth -= 1
+        return
+    }
+    @atomicStore(u32, &signalOwner, 0, release)
+    _ = brix.memoryWake(&signalOwner, brix.MemoryWait.FOREVER, 0)
+}
+
 const CAction = fn(signal: i32, info: usize, context: usize) -> void
-const SA_SIGINFO: usize = 4
 
 // An event whose signal has a handler: the handler, with a siginfo of
 // the signal and the sender.
 fn onEvent(record: upcalls.Record, context: usize) -> void {
     const signal = signalOf(record.kind)
     if signal >= SIGNALS { return }
-    const handler = handlers[signal]
+    const handler = @atomicLoad(usize, &handlers[signal], acquire)
     if handler <= 1 { return }
     var info: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
     info[0] = signal
-    info[2] = @intCast(usize, record.sender)
-    if flagsOf[signal] & SA_SIGINFO != 0 {
-        const action = unsafe { @ptrFromInt(CAction, handler) }
-        action(@intCast(i32, signal), @intFromPtr(&info), context)
-    } else {
-        const plain = unsafe { @ptrFromInt(CHandler, handler) }
-        plain(@intCast(i32, signal))
-    }
+    info[2] = if record.kind == brix.Event.FAULT { upcalls.word(context, upcalls.FAULT_ADDRESS) } else { @intCast(usize, record.sender) }
+    // Both handler forms use the C ABI: a one-argument handler ignores
+    // the two additional arguments, so delivery need not lock.
+    const action = unsafe { @ptrFromInt(CAction, handler) }
+    action(@intCast(i32, signal), @intFromPtr(&info), context)
 }
 
 // rt_sigaction: struct sigaction is handler, flags, restorer, mask.
 fn sigaction(signal: usize, action: usize, old: usize) -> isize {
     if signal == 0 || signal >= SIGNALS || signal == 9 || signal == 19 { return EINVAL }
-    readyHandlers()
+    lockSignals()
     if old != 0 {
-        words(old)[0] = handlers[signal]
+        words(old)[0] = @atomicLoad(usize, &handlers[signal], acquire)
         words(old)[1] = flagsOf[signal]
         words(old)[2] = 0
         words(old)[3] = 0
     }
-    if action == 0 { return 0 }
-    handlers[signal] = words(action)[0]
-    flagsOf[signal] = words(action)[1]
-    const kind = kindOf(signal)
-    if handlers[signal] == 0 {
-        upcalls.release(kind)
-    } else if handlers[signal] == 1 {
-        // Ignored: claimed and dropped (the upcall finds no handler).
-        _ = upcalls.handle(kind, onEvent)
-    } else {
-        _ = upcalls.handle(kind, onEvent)
+    if action == 0 {
+        unlockSignals()
+        return 0
     }
+    const previousHandler = @atomicLoad(usize, &handlers[signal], acquire)
+    const previousFlags = flagsOf[signal]
+    const handler = words(action)[0]
+    flagsOf[signal] = words(action)[1]
+    @atomicStore(usize, &handlers[signal], handler, release)
+    const kind = kindOf(signal)
+    if handler == 0 {
+        upcalls.release(kind)
+    } else {
+        if !upcalls.handle(kind, onEvent) {
+            flagsOf[signal] = previousFlags
+            @atomicStore(usize, &handlers[signal], previousHandler, release)
+            unlockSignals()
+            return ENOMEM
+        }
+    }
+    unlockSignals()
     return 0
 }
 
@@ -593,6 +610,15 @@ fn sysinfo(into: usize) -> isize {
 }
 
 fn clockGet(which: usize, into: usize) -> isize {
+    if which == 2 || which == 3 {
+        var record: brix.ProcessRecord = undefined
+        var none: [1]u8 = undefined
+        const status = brix.processSelf(&record, none[0..0])
+        if status < 0 { return host.asErrno(status) }
+        words(into)[0] = @intCast(usize, record.cpuTime / 1000000000)
+        words(into)[1] = @intCast(usize, record.cpuTime % 1000000000)
+        return 0
+    }
     var seconds: isize = 0
     var nanoseconds: isize = 0
     if !host.clock(if which == 0 { host.REALTIME } else { host.MONOTONIC }, &seconds, &nanoseconds) { return EINVAL }
@@ -604,6 +630,44 @@ fn clockGet(which: usize, into: usize) -> isize {
 fn nanosleep(request: usize) -> isize {
     const duration = words(request)[0] * 1000000000 + words(request)[1]
     return if host.sleep(duration) { 0 } else { EINTR }
+}
+
+// FUTEX_WAIT takes a relative timespec; memory_wait takes an absolute
+// monotonic deadline. Requeue's optional comparison is done in the same
+// kernel entry as waking and moving waiters.
+fn futex(address: usize, operation: usize, value: usize, timeout: usize, destination: usize, comparison: usize) -> isize {
+    if operation & ~@intCast(usize, 128) == 0 {
+        var deadline = brix.MemoryWait.FOREVER
+        if timeout != 0 {
+            const seconds = words(timeout)[0]
+            const nanoseconds = words(timeout)[1]
+            if signed(seconds) < 0 || nanoseconds >= 1000000000 { return EINVAL }
+            const now = brix.clock(brix.Clock.MONOTONIC)
+            const latest: usize = brix.MemoryWait.FOREVER - 1
+            if seconds > (latest - now) / 1000000000 {
+                deadline = latest
+            } else {
+                const duration = seconds * 1000000000
+                deadline = if nanoseconds > latest - now - duration { latest } else { now + duration + nanoseconds }
+            }
+        }
+        return host.asErrno(brix.call4(brix.MEMORY_WAIT, address, value & 0xFFFFFFFF, deadline, 0))
+    }
+    if operation & ~@intCast(usize, 128) == 1 {
+        return host.asErrno(brix.call3(brix.MEMORY_WAKE, address, value & 0xFFFFFFFF, 0))
+    }
+    if operation & ~@intCast(usize, 128) == 3 || operation & ~@intCast(usize, 128) == 4 {
+        const flags = if operation & ~@intCast(usize, 128) == 4 { brix.MemoryRequeue.COMPARE } else { 0 }
+        return host.asErrno(brix.memoryRequeue(
+            unsafe { @ptrFromInt(*const u32, address) },
+            unsafe { @ptrFromInt(*const u32, destination) },
+            value & 0xFFFFFFFF,
+            timeout & 0xFFFFFFFF,
+            @intCast(u32, comparison & 0xFFFFFFFF),
+            flags,
+        ))
+    }
+    return ENOSYS
 }
 
 const RLIM_INFINITY: usize = 18446744073709551615
@@ -739,7 +803,8 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 25 { return ENOMEM }
     if number == 12 { return if a1 == 0 { 0 } else { ENOMEM } }
     // The process.
-    if number == 39 || number == 186 { return @intCast(isize, @intCast(usize, self_().pid)) }
+    if number == 39 { return @intCast(isize, @intCast(usize, self_().pid)) }
+    if number == 186 { return @intCast(isize, @intCast(usize, brix.threadSelf())) }
     if number == 110 { return @intCast(isize, @intCast(usize, self_().parent)) }
     if number == 102 || number == 107 || number == 104 || number == 108 { return @intCast(isize, @intCast(usize, self_().user)) }
     if number == 105 { return host.asErrno(brix.setIdentity(a1, a1)) }
@@ -752,7 +817,11 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         if number == 112 { _ = brix.joinGroup(0, 0) }
         return @intCast(isize, @intCast(usize, self_().pid))
     }
-    if number == 60 || number == 231 {
+    if number == 60 {
+        brix.threadExit(a1, 0, 0)
+        return 0
+    }
+    if number == 231 {
         brix.exit(a1)
         return 0
     }
@@ -792,21 +861,23 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return signed(brix.clock(brix.Clock.MONOTONIC) / 10000000)
     }
     if number == 157 || number == 218 || number == 273 || number == 334 { return if number == 218 { @intCast(isize, @intCast(usize, self_().pid)) } else { 0 } }
-    if number == 24 { return 0 }
+    if number == 24 { return host.asErrno(brix.threadYield(0)) }
     if number == 203 || number == 142 || number == 144 { return 0 }
     if number == 204 {
-        if a2 >= 8 {
-            put64(a3, 1)
-            return 8
+        const count = brix.processorCount()
+        const size = ((count + 63) / 64) * 8
+        if a2 < size { return EINVAL }
+        zero(a3, size)
+        var index: usize = 0
+        while index < count {
+            bytes(a3)[index / 8] |= @intCast(u8, 1) << @intCast(u3, index % 8)
+            index += 1
         }
-        return EINVAL
+        return @intCast(isize, size)
     }
     if number == 143 || number == 145 || number == 146 || number == 147 { return 0 }
     if number == 202 {
-        // A futex: no other thread waits or wakes (one thread a process).
-        const operation = a2 & 127
-        if operation == 0 { return if bytes(a1)[0] != @intCast(u8, a3 & 0xFF) || unsafe { @ptrFromInt(*u32, a1) }.* != @intCast(u32, a3 & 0xFFFFFFFF) { EAGAIN } else { ETIMEDOUT } }
-        return 0
+        return futex(a1, a2, a3, a4, a5, a6)
     }
     // Time.
     if number == 228 { return clockGet(a1, a2) }

@@ -410,6 +410,10 @@ fn take(id: usize, tick: bool, entered: usize) -> bool {
         // (The holder wants every other processor still: this one is,
         // while it waits here; it says so once for each such time.)
         if seen == Waits.HOLDING { heldWaiting(id) }
+        // (A flush asked of this processor is answered while it waits,
+        // its interrupts off: the one that changed a space may wait for
+        // it, under the kernel's lock or without it.)
+        if @atomicLoad(usize, &flushAsked, monotonic) != 0 { answer(id) }
         // (A time slice's end that need not be told after all.)
         if tick && quietTick() { return false }
         if since == 0 {
@@ -429,6 +433,16 @@ fn take(id: usize, tick: bool, entered: usize) -> bool {
     }
     lockDepth = 1
     current = id
+    // A flush asked of this processor while it was on its way here is
+    // answered before the kernel does anything: a system call enters
+    // with interrupts off and may find the kernel free without one turn
+    // of the loop above, and the kernel then reads and writes the
+    // program's memory through the program's addresses, which must not
+    // be the translations a change of the space left behind
+    // (SMART-RUNTIME.md 1.7). One load of one word, which says whether
+    // a flush is asked of any processor: none is, while no process runs
+    // threads on several.
+    if flushAsked != 0 { answer(id) }
     var start = entered
     if since != 0 {
         const counter = cpu.Cpu.timestamp()
@@ -484,6 +498,17 @@ fn letGo(user: bool) -> void {
     all.*.heldCycles[heldFor] += now - heldSince
     all.*.holds[heldFor] += 1
     if user { userClock.items[current].since = now }
+    // (The flush interrupts this hold noted go once the kernel is let
+    // go: nobody waits behind the lock for an interrupt-command write a
+    // processor. The set is this hold's alone until then.)
+    if flushNoted {
+        var to: Mask = flushTo
+        flushNoted = false
+        flushTo.clear()
+        @atomicStore(usize, &kernel.owner, 0, release)
+        sendFlush(&to)
+        return
+    }
     @atomicStore(usize, &kernel.owner, 0, release)
 }
 
@@ -1245,6 +1270,14 @@ pub fn wake(id: usize) -> void {
     send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.WAKE))
 }
 
+// Processor `id` brought into the kernel (the same interrupt, with
+// nothing noted of it: it runs a thread that was ended, or whose process
+// stopped, and gives way where it enters).
+pub fn poke(id: usize) -> void {
+    if !found.usable || apic.at(id).* == NO_ID { return }
+    send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.WAKE))
+}
+
 // How many processors stopped at the system's end (stopHere).
 var stopped: usize = 0 // (per run)
 
@@ -1382,7 +1415,183 @@ pub fn holdHere() -> void {
         heldSay(cpu.Cpu.id(), number)
         const most = HOLD_MOST * clock.system().rate()
         const began = cpu.Cpu.timestamp()
-        while @atomicLoad(usize, &holdOn, monotonic) == number && cpu.Cpu.timestamp() - began < most { cpu.Cpu.relax() }
+        const id = cpu.Cpu.id()
+        while @atomicLoad(usize, &holdOn, monotonic) == number && cpu.Cpu.timestamp() - began < most {
+            // (A flush asked of it is answered while it stands still.)
+            answer(id)
+            cpu.Cpu.relax()
+        }
     }
     endOfInterrupt()
 }
+
+// ---- A space on several processors: flushes without a timeout
+// (docs/internals/threads/SMART-RUNTIME.md 1.7). The threads of one
+// process run on several processors at once, so a change that removes
+// or narrows mappings must reach every processor that may hold an old
+// translation before the frame, or the page, is used again.
+//
+// A change, made under the kernel's lock: the entries are written, then
+// the epoch is counted on (`noteFlush`: the change's number), then each
+// processor that has the space loaded, but the one that changes it, is
+// asked (its `wanted`) and sent Vector.FLUSH once the kernel is let go
+// (letGo). A processor answers (`answer`) by taking its `wanted`,
+// reading the epoch, writing CR3 with its own value and storing what it
+// read in its `at`: on the interrupt (trap.mlx, before the lock is asked
+// for), in every turn of the wait for the kernel and once more right
+// after it has it (take), while it is held (holdHere) and while it waits
+// for a flush itself (waitFlush). The change is complete when every
+// processor asked has an `at` of its number or more: each took a
+// request set after the count, read the epoch after that, and dropped
+// its translations after the entries were written (the stores of one
+// processor reach memory in their order). Completeness is read without
+// the lock; nothing gives up.
+
+// The count of changes.
+var flushEpoch: usize = 0
+// How many processors a flush is asked of and have not taken it (their
+// `wanted`): what an entry of the kernel looks at, one word for all of
+// them, before it looks at its own.
+var flushAsked: usize = 0
+// Each processor's: whether a flush is asked of it, the epoch it read at
+// its last answer, and how many flush interrupts it took; on a cache
+// line of its own.
+const Flush = struct {
+    wanted: usize
+    at: usize
+    taken: usize
+    rest: [5]usize
+}
+
+var flushes: PerProcessor(Flush) = undefined // (per run)
+// What the hold of the kernel that is on noted to send when it ends:
+// whether anything, and to which processors. (The holder's alone.)
+var flushNoted = false
+var flushTo: Mask = undefined // (per run)
+// How many changes asked another processor (system_info).
+var flushChanges: usize = 0
+
+// Nothing asked, nothing answered (at the start, before another
+// processor runs).
+pub fn armFlush() -> void {
+    flushes.fill(Flush.{ .wanted = 0, .at = 0, .taken = 0, .rest = [5]usize{ 0, 0, 0, 0, 0 } })
+    flushTo.clear()
+    flushNoted = false
+    flushAsked = 0
+}
+
+// Processor `id` answers a flush asked of it, when one is.
+pub fn answer(id: usize) -> void {
+    if @atomicLoad(usize, &flushes.items[id].wanted, monotonic) != 0 { answerNow(id) }
+}
+
+fn answerNow(id: usize) -> void {
+    const f = &flushes.items[id]
+    if @atomicRmw(usize, &f.*.wanted, xchg, 0, acquire) != 0 { _ = @atomicRmw(usize, &flushAsked, sub, 1, release) }
+    const epoch = @atomicLoad(usize, &flushEpoch, acquire)
+    cpu.Cpu.usePageTables(cpu.Cpu.pageTables())
+    @atomicStore(usize, &f.*.at, epoch, release)
+}
+
+// Vector.FLUSH came to processor `id` (taken before the kernel is asked
+// for, as a hold is): it answers, and the interrupt is over.
+pub fn flushHere(id: usize) -> void {
+    flushes.items[id].taken += 1
+    answer(id)
+    endOfInterrupt()
+}
+
+// A space was changed (its entries are written) by the processor that
+// holds the kernel: the processors of `loaded` but this one are asked to
+// drop their translations, and noted for their interrupts when the
+// kernel is let go. The change's number, and in `asked` whom it waits
+// for; 0 when no other processor has the space loaded (nothing was
+// asked: the change is over).
+pub fn noteFlush(loaded: *const Mask, asked: *Mask) -> usize {
+    asked.* = loaded.*
+    asked.unset(current)
+    if asked.isEmpty() { return 0 }
+    const number = @atomicLoad(usize, &flushEpoch, monotonic) + 1
+    @atomicStore(usize, &flushEpoch, number, release)
+    var id: usize = 0
+    while id < found.running {
+        if asked.has(id) {
+            if @atomicRmw(usize, &flushes.items[id].wanted, xchg, 1, release) == 0 { _ = @atomicRmw(usize, &flushAsked, add, 1, release) }
+            flushTo.set(id)
+        }
+        id += 1
+    }
+    flushNoted = true
+    flushChanges += 1
+    return number
+}
+
+// Whether every processor of `asked` answered the change `number`.
+pub fn flushed(number: usize, asked: *const Mask) -> bool {
+    var id: usize = 0
+    while id < found.running {
+        if asked.has(id) && @atomicLoad(usize, &flushes.items[id].at, acquire) < number { return false }
+        id += 1
+    }
+    return true
+}
+
+// Vector.FLUSH to each processor of `to`.
+fn sendFlush(to: *const Mask) -> void {
+    if !found.usable { return }
+    var id: usize = 0
+    while id < found.running {
+        if to.has(id) && apic.at(id).* != NO_ID { send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.FLUSH)) }
+        id += 1
+    }
+}
+
+// The change `number` completed in place, by the processor that holds
+// the kernel: the interrupts noted go now, and it waits, the kernel
+// kept, until every processor of `asked` answered. The one place a
+// processor waits for others while it holds the kernel: for a write of
+// the kernel's own to a page whose change is not complete. It ends:
+// every processor asked is in user mode with its interrupts on, or
+// waits for this very lock, or stands still for a hold or waits for a
+// flush of its own, and each of those answers without the kernel; none
+// is halted (it would be on the boot tables, in no space's set).
+pub fn completeFlush(number: usize, asked: *const Mask) -> void {
+    if flushNoted {
+        sendFlush(&flushTo)
+        flushNoted = false
+        flushTo.clear()
+    }
+    while !flushed(number, asked) { cpu.Cpu.relax() }
+}
+
+// Processor `id`, which let the kernel go, waits for the change `number`
+// to be complete, for `most` of the counter's cycles at most: it answers
+// what is asked of itself meanwhile and looks at what the kernel's
+// holder is at, as a wait for the kernel does (a hold, the system's
+// end). Whether the change is complete.
+pub fn waitFlush(id: usize, number: usize, asked: *const Mask, most: usize) -> bool {
+    const began = cpu.Cpu.timestamp()
+    while !flushed(number, asked) {
+        answer(id)
+        const seen = @atomicLoad(usize, &kernel.work, monotonic)
+        if seen == Waits.ENDING && @atomicLoad(usize, &kernel.owner, monotonic) != 0 { stopHere() }
+        if seen == Waits.HOLDING { heldWaiting(id) }
+        if cpu.Cpu.timestamp() - began > most { return false }
+        cpu.Cpu.relax()
+    }
+    return true
+}
+
+// How many flush interrupts the processors took, and how many changes
+// asked another processor (system_info).
+pub fn flushInterrupts() -> usize {
+    var total: usize = 0
+    var id: usize = 0
+    while id < found.running {
+        total += flushes.items[id].taken
+        id += 1
+    }
+    return total
+}
+
+pub fn flushChangeCount() -> usize { return flushChanges }

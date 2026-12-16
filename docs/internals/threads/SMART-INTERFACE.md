@@ -381,7 +381,7 @@ Semantics both sides rely on:
   parent that must go on after a task failed asks `handle.wait()` or
   `handle.state()` first and `try`s the `join` only when it is `done`.
 
-### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer S1, `Thread(T)` and `Turns` S3)
+### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer and `Turns` S1, `Thread(T)` S3)
 
 ```mlx
 pub const SpawnError = error { OutOfMemory, TooManyThreads, TooManyRegions }
@@ -584,7 +584,11 @@ address in task X's arena".
 The kernel's side is SMART-RUNTIME's, and this table is the one statement
 of the calls that both documents cite; SMART-RUNTIME 1.2 adds only the
 byte layouts of the larger records (95-98, 101) and the reasons. Numbers are `NATIVE_BASE (0x4000) +
-n`; 86 is the next free one at HEAD. The handle kind **thread** (12) has
+n`; 86 was the next free one at the HEAD the designs were written
+against, and 86 and 87 were taken since (`system_note`,
+`system_graphics`): the thread calls are 88 to 103, and this table has
+those numbers (SMART-THREADS.md 3.6 #27; where the text below or
+SMART-RUNTIME names a call from 86 to 101, read two more). The handle kind **thread** (12) has
 the state `ended` (0x8). 86-92 are THREADS.md 4.1's; "[+]" marks what
 SMART-RUNTIME adds, and a zero field or flag gives THREADS.md's
 behaviour. Results are a value (zero or more) or a negated Status. **The
@@ -600,22 +604,22 @@ handle.
 
 | n | Call | Arguments | Result | Notes, statuses |
 |---|---|---|---|---|
-| 86 | `thread_create` | `start*`, `size` | a thread handle, or the id with flag 1 | the 64-byte record: entry, stack, argument, second, thread pointer (FS base, for C), id word*, exit word*, flags u32, reserved u32. [+] size 96 adds: arena base and end (**r14 and r15 at the start**; 0: the caller's), priority u16 (class << 8 \| level; all ones: the caller's), domain u16, energy u8, 11 reserved. Flags: detached 1, [+] suspended 2, [+] counted 4 (a pool's thread). `too_many` at the table's or the process's bound, and for a counted thread beyond the pool's grant (101) |
-| 87 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | [+] the range (0: none), which may span several mappings and the holes between them, is unmapped once the thread is off it |
-| 88 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic), `flags` | 0 | `would_block` (the word differs), `timed_out`, `interrupted` (**an event the process can take now, brought to its event thread where it is sent, or pending when the call is made**: kill, interrupt, terminate, a stop, a claimed event's upcall, a signal of the Linux view; [+] a `thread_alert`, only with flag 16). [+] the outcome is decided once and handed out once: a wait a wake or a hand-over reached returns 0 whatever comes after, and the next call is a new wait (SMART-RUNTIME 1.3). Flags: shared 1 (`unsupported` until X1 keys such words by the object's serial number); [+] owner 2 (priority inheritance; `owner_gone`, 28, new; `not_found` when a private word names another process's thread); [+] wide 4 (a u64); [+] idle 8 (a park); [+] **alertable 16** (a `thread_alert` may end it; without it none does, and std's own waits never set it) |
-| 89 | `memory_wake` | `address`, `count`, `flags` | the number woken | [+] highest priority first, the longest waiting among equals; [+] hand over 2: the word is set to the first woken thread's id, with bit 31 when others still wait, before any of them runs; **with no waiter it is set to 0** (the lock is free) and the result is 0 |
-| 90 | `thread_self` | — | the native id | `(slot + 1) \| generation << 12`: 30 bits, never 0 |
-| 91 | `thread_yield` | `id` | 0 | [+] id: that thread of the process first; 0: any; `not_found` for another process's thread |
-| 92 | `thread_info` | thread handle, `into*` | the state | THREADS.md's 32-byte record |
-| 93 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | flags: check 4 (`would_block` unless the word at `from` is `expected`), shared 1 |
-| 94 | `thread_set` | thread handle or 0, `what`, `value` | 0 | what: priority 1, affinity 2 (the address of 32 bytes), name 3, energy 4, domain 5, counted 7, event thread 10, suspend 11, resume 12. `no_right` for the real-time class without user 0; `invalid` for an affinity that names no running processor |
-| 95 | `thread_get` | thread handle or 0, `what`, `into*`, `capacity` | bytes | as 94, read; and record 13, times 14, why 15. (No Linux tid here: the kernel's Linux layer and mlxlibc each keep their own, SMART-RUNTIME 4.3, 4.4) |
-| 96 | `system_topology` | `into*`, `capacity` | bytes | a 64-byte header, a 32-byte record a processor, a 32-byte record a domain, the distances |
-| 97 | `thread_list` | `records*`, `capacity`, process handle or 0 | count | a 128-byte record a thread |
-| 98 | `thread_trace` | `capacity` | a memory handle | a ring of 32-byte switch records, at most 1 MiB |
-| 99 | `thread_alert` | `id`, `word*`, `ticket` | 0 or `not_found` (no such thread, or a thread of another process) | **when the u32 at `word` is not `ticket` now: nothing.** Else: an alertable wait of that thread whose outcome is undecided ends `interrupted`; a thread that is in none keeps the alert (one a thread), and the word is compared again at each alertable call it makes: equal, that call returns `interrupted` at once; different, the alert is dropped. Alertable are `wait`, a read, write, receive or accept that waits, a sleep, and `memory_wait` with flag 16 |
-| 100 | `clock_info` | `into*`, `capacity` | bytes | source u32 (1: the time-stamp counter), shift u32, scale u64, boot counter u64, boot seconds u64, hertz u64; constant while the system runs. With `@cycles()` the monotonic clock needs no call |
-| 101 | `pool_watch` | `block*` | 0 | the process's 32-byte pool block (SMART-RUNTIME 1.2, 2.5): the pool word (four u16: active, blocked, target, flags), which **std alone writes**, and three words **the kernel alone writes**: the **spare word** (a count; std reads it and parks on it), **grant** (how many counted threads the process may have: its share of the system's budget of 8 x processors, at most 2 x processors) and **kernel blocked** (its counted threads in a wait that is no idle park). When active - kernel blocked < target with WORK set, the kernel adds one to the spare word (one atomic add) and wakes a waiter of it. Address 0 ends the watch |
+| 88 | `thread_create` | `start*`, `size` | a thread handle, or the id with flag 1 | the 64-byte record: entry, stack, argument, second, thread pointer (FS base, for C), id word*, exit word*, flags u32, reserved u32. [+] size 96 adds: arena base and end (**r14 and r15 at the start**; 0: the caller's), priority u16 (class << 8 \| level; all ones: the caller's), domain u16, energy u8, 11 reserved. Flags: detached 1, [+] suspended 2, [+] counted 4 (a pool's thread). `too_many` at the table's or the process's bound, and for a counted thread beyond the pool's grant (101) |
+| 89 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | [+] the range (0: none), which may span several mappings and the holes between them, is unmapped once the thread is off it |
+| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic), `flags` | 0 | `would_block` (the word differs), `timed_out`, `interrupted` (**an event the process can take now, brought to its event thread where it is sent, or pending when the call is made**: kill, interrupt, terminate, a stop, a claimed event's upcall, a signal of the Linux view; [+] a `thread_alert`, only with flag 16). [+] the outcome is decided once and handed out once: a wait a wake or a hand-over reached returns 0 whatever comes after, and the next call is a new wait (SMART-RUNTIME 1.3). Flags: shared 1 (`unsupported` until X1 keys such words by the object's serial number); [+] owner 2 (priority inheritance; `owner_gone`, 28, new; `not_found` when a private word names another process's thread); [+] wide 4 (a u64); [+] idle 8 (a park); [+] **alertable 16** (a `thread_alert` may end it; without it none does, and std's own waits never set it) |
+| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | [+] highest priority first, the longest waiting among equals; [+] hand over 2: the word is set to the first woken thread's id, with bit 31 when others still wait, before any of them runs; **with no waiter it is set to 0** (the lock is free) and the result is 0 |
+| 92 | `thread_self` | — | the native id | `(slot + 1) \| generation << 12`: 30 bits, never 0 |
+| 93 | `thread_yield` | `id` | 0 | [+] id: that thread of the process first; 0: any; `not_found` for another process's thread |
+| 94 | `thread_info` | thread handle, `into*` | the state | THREADS.md's 32-byte record |
+| 95 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | flags: check 4 (`would_block` unless the word at `from` is `expected`), shared 1 |
+| 96 | `thread_set` | thread handle or 0, `what`, `value` | 0 | what: priority 1, affinity 2 (the address of 32 bytes), name 3, energy 4, domain 5, counted 7, event thread 10, suspend 11, resume 12. `no_right` for the real-time class without user 0; `invalid` for an affinity that names no running processor |
+| 97 | `thread_get` | thread handle or 0, `what`, `into*`, `capacity` | bytes | as 94, read; and record 13, times 14, why 15. (No Linux tid here: the kernel's Linux layer and mlxlibc each keep their own, SMART-RUNTIME 4.3, 4.4) |
+| 98 | `system_topology` | `into*`, `capacity` | bytes | a 64-byte header, a 32-byte record a processor, a 32-byte record a domain, the distances |
+| 99 | `thread_list` | `records*`, `capacity`, process handle or 0 | count | a 128-byte record a thread |
+| 100 | `thread_trace` | `capacity` | a memory handle | a ring of 32-byte switch records, at most 1 MiB |
+| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0 or `not_found` (no such thread, or a thread of another process) | **when the u32 at `word` is not `ticket` now: nothing.** Else: an alertable wait of that thread whose outcome is undecided ends `interrupted`; a thread that is in none keeps the alert (one a thread), and the word is compared again at each alertable call it makes: equal, that call returns `interrupted` at once; different, the alert is dropped. Alertable are `wait`, a read, write, receive or accept that waits, a sleep, and `memory_wait` with flag 16 |
+| 102 | `clock_info` | `into*`, `capacity` | bytes | source u32 (1: the time-stamp counter), shift u32, scale u64, boot counter u64, boot seconds u64, hertz u64; constant while the system runs. With `@cycles()` the monotonic clock needs no call |
+| 103 | `pool_watch` | `block*` | 0 | the process's 32-byte pool block (SMART-RUNTIME 1.2, 2.5): the pool word (four u16: active, blocked, target, flags), which **std alone writes**, and three words **the kernel alone writes**: the **spare word** (a count; std reads it and parks on it), **grant** (how many counted threads the process may have: its share of the system's budget of 8 x processors, at most 2 x processors) and **kernel blocked** (its counted threads in a wait that is no idle park). When active - kernel blocked < target with WORK set, the kernel adds one to the spare word (one atomic add) and wakes a waiter of it. Address 0 ends the watch |
 | 16 | `memory_map` (exists) | — | — | **no new flag.** With flag 1 (an exact address) over pages that are mapped, the pages are dropped and given anew, zeroed, when touched, as today: that is the discard. [+] **The call returns only when every processor that runs the process has dropped its translations of them** (SMART-RUNTIME 1.7): the program goes on using those addresses. The same holds for every call that drops present pages and leaves their addresses usable (the Linux layer's `mmap(MAP_FIXED)`, the break lowered). [+] Inside one anonymous mapping the region table is not cut by it. Round 2's flag 4 is retired |
 
 ## 9. Protocols
