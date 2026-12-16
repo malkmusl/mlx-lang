@@ -4,6 +4,11 @@
 # samples, allocations, a snapshot and names into it and reads them back
 # with a reader as a watcher would; it laps the frame ring and checks that
 # a fresh reader starts at the oldest frame still there, never one torn.
+# Then std.live's check points, on a clock 100 times as fast
+# (MLX_LIVE_TEST_CLOCK): the segment made after a second alive, the
+# watcher's bits turning toggles on and (without a heartbeat) off, a forked
+# child's own segment; and MLX_PROFILE turning the profile on from the
+# start.
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
@@ -22,5 +27,18 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program exited $status"
     sed 's/^/     /' "$work/live.out"
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 "$work/live_program" checkpoints > "$work/checkpoints.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" flags > "$work/flags.out" 2>&1 || status=$?
+fi
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: created after a second, toggled by the control word and the flags"
+else
+    echo "FAIL live: live_program's check points exited $status"
+    sed 's/^/     /' "$work/checkpoints.out" "$work"/flags.out 2>/dev/null || true
     exit 1
 fi

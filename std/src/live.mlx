@@ -47,11 +47,24 @@
 // to pay for: 65536 allocations while one thread stands between two
 // stores).
 //
+// The segment is made, and what it asks for switched on and off, at the
+// program's check points (checkPoint: a frame's end, a turn of std.events,
+// the page allocator mapping pages): before the program has lived a second
+// they do nothing but compare the clock with the next time due; at the
+// first after it, the segment is made; from then on, every 100 ms, the
+// bits wanted (the control word's, dropped when the watcher's heartbeat
+// stood still for 10 s, and those of the flags the program was started
+// with, std.crash.install's: MLX_FRAMES, MLX_LEAK_CHECK, MLX_PROFILE) are
+// compared with what the producers were told, and each one whose bit
+// changed is told (onChange). MLX_LIVE_TEST_CLOCK=N makes the clock go N
+// times as fast (tests).
+//
 // No import of the std root: this module is in the compiler's own import
 // closure (std.crash and std.leaks feed it), which mlx0 and the previous
 // canonical compiler still build (tools/check_bootstrap.sh).
 const host = @import("../bootstrap/os/host.mlx")
 const mem = @import("../bootstrap/mem.mlx")
+const pages = @import("../bootstrap/os/pages.mlx")
 const os = @import("./live_os.mlx")
 
 pub const VERSION: u32 = 1
@@ -119,9 +132,15 @@ pub const NAME_LONGEST: usize = 65535
 
 pub const SIZE: usize = NAME_TEXT_AT + NAME_TEXT
 
-// The segment this process made (0: none yet), and what names it.
+// The segment this process made (0: none yet), and what names it. A
+// forked child has its parent's mapping here until its next check point
+// lets it go.
 var segment: usize = 0
 var segmentDescriptor: isize = -1
+// The page (live_os.clearedInChild, 0: none) whose first word is the
+// segment the writers write into: zeroed in a forked child, which so
+// writes nothing into its parent's segment.
+var writersPage: usize = 0
 
 fn word(address: usize) -> *usize {
     unsafe { return @ptrFromInt(*usize, address) }
@@ -135,6 +154,14 @@ fn bytesAt(address: usize) -> [*]u8 {
     unsafe { return @ptrFromInt([*]u8, address) }
 }
 
+// The segment to write into: 0 when there is none, or this is a forked
+// child that has not made its own yet.
+fn writable() -> usize {
+    const page = writersPage
+    if page == 0 { return segment }
+    return @atomicLoad(usize, word(page), acquire)
+}
+
 // Makes the segment for `program` (its name, the first 64 bytes kept),
 // once per process: true when there is one. A segment made by another
 // process (this is a branch of it: the pid in its header is not this
@@ -142,12 +169,14 @@ fn bytesAt(address: usize) -> [*]u8 {
 pub fn create(program: []const u8) -> bool {
     const pid = host.processId()
     if segment != 0 {
-        if word(segment + PID_AT).* == pid { return true }
+        if writable() == segment && word(segment + PID_AT).* == pid { return true }
         const old = segment
+        if writersPage != 0 { @atomicStore(usize, word(writersPage), 0, release) }
         @atomicStore(usize, &segment, 0, release)
         os.dropSegment(old, SIZE, segmentDescriptor)
         segmentDescriptor = -1
     }
+    if writersPage == 0 { writersPage = os.clearedInChild() }
     var descriptor: isize = -1
     const base = os.makeSegment(SIZE, &descriptor)
     if base == 0 { return false }
@@ -165,28 +194,29 @@ pub fn create(program: []const u8) -> bool {
     @atomicStore(usize, word(base + MAGIC_AT), @intCast(usize, MAGIC), release)
     segmentDescriptor = descriptor
     @atomicStore(usize, &segment, base, release)
+    if writersPage != 0 { @atomicStore(usize, word(writersPage), base, release) }
     return true
 }
 
 // The segment's address (0: none), its size (0: none), and its descriptor
 // on Linux or handle on brixOS (-1: none), for handing to a watcher.
-pub fn address() -> usize { return segment }
+pub fn address() -> usize { return writable() }
 
-pub fn size() -> usize { return if segment == 0 { 0 } else { SIZE } }
+pub fn size() -> usize { return if writable() == 0 { 0 } else { SIZE } }
 
-pub fn descriptor() -> isize { return segmentDescriptor }
+pub fn descriptor() -> isize { return if writable() == 0 { -1 } else { segmentDescriptor } }
 
 // What the watcher wants recorded (FRAMES, PROFILE, MEMORY): 0 without a
 // segment.
 pub fn wanted() -> u32 {
-    const base = segment
+    const base = writable()
     if base == 0 { return 0 }
     return @intCast(u32, @atomicLoad(usize, word(base + CONTROL_AT), acquire) & 4294967295)
 }
 
 // Says the program's state (RUNNING, ENDED, CRASHED).
 pub fn setState(state: u32) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 { return }
     @atomicStore(usize, word(base + STATE_AT), @intCast(usize, state), release)
 }
@@ -207,7 +237,7 @@ fn held(value: usize) -> usize { return if value > 4294967295 { 4294967295 } els
 
 // A frame: its number, when it started, the CPU's and the GPU's time.
 pub fn putFrame(number: usize, start_ns: usize, cpu_ns: usize, gpu_ns: usize) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 { return }
     var sequence: usize = 0
     const entry = claim(base, FRAME_HEAD_AT, FRAMES_AT, FRAME_SLOTS, FRAME_SIZE, &sequence)
@@ -222,7 +252,7 @@ pub fn putFrame(number: usize, start_ns: usize, cpu_ns: usize, gpu_ns: usize) ->
 // addresses of its stack (the first 32 of `depth`). Safe in a signal
 // handler: it only adds to the head and stores words.
 pub fn putSample(time_ns: usize, frame: usize, returns: [*]const usize, depth: usize) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 { return }
     var sequence: usize = 0
     const entry = claim(base, SAMPLE_HEAD_AT, SAMPLES_AT, SAMPLE_SLOTS, SAMPLE_SIZE, &sequence)
@@ -242,7 +272,7 @@ pub fn putSample(time_ns: usize, frame: usize, returns: [*]const usize, depth: u
 // A block allocated or freed: when, in which frame, its place (as
 // std.leaks numbers them) and its size. From any thread.
 pub fn putAllocation(time_ns: usize, frame: usize, place: usize, bytes: usize, freed: bool) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 { return }
     var sequence: usize = 0
     const entry = claim(base, ALLOCATION_HEAD_AT, ALLOCATIONS_AT, ALLOCATION_SLOTS, ALLOCATION_SIZE, &sequence)
@@ -260,7 +290,7 @@ pub fn putAllocation(time_ns: usize, frame: usize, place: usize, bytes: usize, f
 // newest complete one. From one thread at a time (the main thread's
 // snapshots).
 pub fn putSnapshot(bytes: [*]const u8, length: usize) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 { return }
     const first = base + SNAPSHOTS_AT
     const second = first + SNAPSHOT_STRIDE
@@ -285,7 +315,7 @@ pub fn nameSlot(address: usize) -> usize { return (address >> 3) & (NAME_SLOTS -
 // address taken last; an address named twice keeps its first name; a full
 // table or text names no more.
 pub fn putName(address: usize, name: []const u8) -> void {
-    const base = segment
+    const base = writable()
     if base == 0 || address == 0 { return }
     const length = if name.length < NAME_LONGEST { name.length } else { NAME_LONGEST }
     const keys = words(base + NAMES_AT)
@@ -314,7 +344,7 @@ pub fn putName(address: usize, name: []const u8) -> void {
 // Whether a return address has a name in the segment (or is being given
 // one), so it is described only once.
 pub fn named(address: usize) -> bool {
-    const base = segment
+    const base = writable()
     if base == 0 || address == 0 { return false }
     const keys = words(base + NAMES_AT)
     var slot = nameSlot(address)
@@ -327,4 +357,204 @@ pub fn named(address: usize) -> bool {
         probes += 1
     }
     return false
+}
+
+// ---------------------------------------------------------------------------
+// Check points: the segment made after a second alive, the producers told
+// what to record.
+
+// A producer's toggle: told true when its bit turns on, false when off.
+pub const Toggle = fn(on: bool) -> void
+
+// How often a check point looks, how long the program lives before its
+// segment is made, how long a watcher's bits last without a heartbeat,
+// and when a segment that could not be made is tried again (ns, on the
+// live clock).
+const PERIOD_NS: usize = 100000000
+const ALIVE_NS: usize = 1000000000
+const HEARTBEAT_NS: usize = 10000000000
+const RETRY_NS: usize = 10000000000
+
+// The monotonic clock when std.live first looked (0: not yet), and
+// MLX_LIVE_TEST_CLOCK's speed-up (1 without it): the live clock is the
+// monotonic one's time since then, times that.
+var started: usize = 0
+var speed: usize = 1
+// The monotonic clock's time of the next look; a check point before it
+// does nothing else. Read without a lock: a thread that reads an old value
+// looks early, and finds `looking` taken or looks once more.
+var due: usize = 0
+// 1 while a check point looks (on one thread; another, or one in a
+// toggle, passes).
+var looking: u32 = 0
+// The bits of the flags the program was started with (never dropped), and
+// the bits on as the toggles were last told.
+var flagBits: u32 = 0
+var seen: u32 = 0
+// The control word and heartbeat last seen, and when either last moved.
+var lastWanted: u32 = 0
+var lastBeat: usize = 0
+var movedAt: usize = 0
+// No new try to make the segment before this (after one failed).
+var retryAt: usize = 0
+
+// The toggles (onChange), each with its bit and whether it was last told
+// on; a slot is claimed by adding to `toggleClaims`, and taken into
+// account once its function word is set.
+const TOGGLES: usize = 16
+var toggleClaims: usize = 0
+var toggleFunctions: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+var toggleBits: [16]u32 = undefined
+var toggleOn: [16]bool = undefined
+
+// The program's name, for the segment (the last part of its file's path).
+var nameBuffer: [4096]u8 = undefined
+
+fn monotonic() -> usize {
+    var seconds: isize = 0
+    var nanoseconds: isize = 0
+    if !host.clock(host.MONOTONIC, &seconds, &nanoseconds) || seconds < 0 { return 0 }
+    return @bitCast(usize, seconds) * 1000000000 + @bitCast(usize, nanoseconds)
+}
+
+// MLX_LIVE_TEST_CLOCK's number (1 when it is not set, or not a number).
+fn testClock() -> usize {
+    const ENVIRON_SIZE: usize = 258048
+    const scratch = pages.map(ENVIRON_SIZE, false)
+    if scratch == 0 { return 1 }
+    const text = bytesAt(scratch)
+    const length = host.environmentText(text, ENVIRON_SIZE)
+    const name = "MLX_LIVE_TEST_CLOCK="
+    var value: usize = 0
+    var entry: usize = 0
+    while entry < length {
+        var at: usize = 0
+        while at < name.length && entry + at < length && text[entry + at] == name[at] { at += 1 }
+        if at == name.length {
+            var digit = entry + at
+            while digit < length && text[digit] >= 48 && text[digit] <= 57 && value < 1000000 {
+                value = value * 10 + @intCast(usize, text[digit] - 48)
+                digit += 1
+            }
+            break
+        }
+        while entry < length && text[entry] != 0 { entry += 1 }
+        entry += 1
+    }
+    pages.unmap(scratch, ENVIRON_SIZE)
+    return if value == 0 { 1 } else { value }
+}
+
+// The program's name: its file's, else the one the system keeps.
+fn programName() -> []const u8 {
+    const into: [*]u8 = &nameBuffer
+    const length = host.executablePath(into, 4096)
+    if length == 0 || length >= 4096 { return into[0..host.processName(into, 64)] }
+    var start = length
+    while start > 0 && into[start - 1] != 47 { start -= 1 }
+    return into[start..length]
+}
+
+// The first look: the clock starts.
+fn begin(now: usize) -> void {
+    speed = testClock()
+    movedAt = now
+    @atomicStore(usize, &started, now, release)
+}
+
+// The live clock: nanoseconds since std.live first looked (sped up by
+// MLX_LIVE_TEST_CLOCK); 0 before.
+pub fn aliveNs() -> usize {
+    const start = @atomicLoad(usize, &started, acquire)
+    if start == 0 { return 0 }
+    const now = monotonic()
+    return if now > start { (now - start) * speed } else { 0 }
+}
+
+// A check point: from the frame's end, a turn of std.events, the page
+// allocator mapping pages (on any thread). Before the time due it reads
+// the clock and compares, nothing else; when due, it makes the segment
+// once the program has lived a second, and tells the toggles what changed.
+pub fn checkPoint() -> void {
+    const now = monotonic()
+    if now < due || now == 0 { return }
+    if !@cmpxchgStrong(u32, &looking, 0, 1, acquire, monotonic).0 { return }
+    look(now)
+    @atomicStore(u32, &looking, 0, release)
+}
+
+fn look(now: usize) -> void {
+    if started == 0 { begin(now) }
+    due = now + PERIOD_NS / speed
+    if writable() == 0 && now - started >= ALIVE_NS / speed && now >= retryAt {
+        if !create(programName()) { retryAt = now + RETRY_NS / speed }
+    }
+    // The watcher's bits, unless its heartbeat stood still too long (a
+    // change of the bits counts as a beat: it is the watcher's doing).
+    var watcher = wanted()
+    const base = writable()
+    const beat = if base == 0 { 0 } else { @atomicLoad(usize, word(base + HEARTBEAT_AT), acquire) }
+    if beat != lastBeat || watcher != lastWanted {
+        lastBeat = beat
+        lastWanted = watcher
+        movedAt = now
+    } else if now - movedAt >= HEARTBEAT_NS / speed {
+        watcher = 0
+    }
+    const bits = watcher | @atomicLoad(u32, &flagBits, acquire)
+    @atomicStore(u32, &seen, bits, release)
+    tell(bits)
+}
+
+// Each toggle whose bit is not as it was last told, told.
+fn tell(bits: u32) -> void {
+    const claimed = @atomicLoad(usize, &toggleClaims, acquire)
+    var slot: usize = 0
+    while slot < claimed && slot < TOGGLES {
+        const function = @atomicLoad(usize, &toggleFunctions[slot], acquire)
+        if function != 0 {
+            const on = (bits & toggleBits[slot]) != 0
+            if on != toggleOn[slot] {
+                toggleOn[slot] = on
+                unsafe { @ptrFromInt(Toggle, function)(on) }
+            }
+        }
+        slot += 1
+    }
+}
+
+// The program was started to record `bits` (std.crash.install, from the
+// flags): on from the first check point, never dropped. The live clock
+// starts here if it has not.
+pub fn startedBy(bits: u32) -> void {
+    _ = @atomicRmw(u32, &flagBits, or, bits, acq_rel)
+    if @cmpxchgStrong(u32, &looking, 0, 1, acquire, monotonic).0 {
+        if started == 0 {
+            const now = monotonic()
+            if now != 0 { begin(now) }
+        }
+        @atomicStore(u32, &looking, 0, release)
+    }
+    due = 0
+}
+
+// Whether a producer runs: its bit is on (a flag's from the start, a
+// watcher's from the check point that saw it).
+pub fn on(bit: u32) -> bool {
+    return ((@atomicLoad(u32, &seen, acquire) | @atomicLoad(u32, &flagBits, acquire)) & bit) != 0
+}
+
+// `turn` is told when `bit` turns on or off, at a check point, on the
+// thread that runs it: never from a signal handler, but possibly where the
+// page allocator maps pages for the heap (under the heap's lock) or in
+// brixOS's upcall, so it takes no memory from the heap (it maps what it
+// needs) and waits for no lock. Told at the next check point when the bit
+// is on already. At most 16 toggles; more are not told.
+pub fn onChange(bit: u32, turn: Toggle) -> void {
+    const slot = @atomicRmw(usize, &toggleClaims, add, 1, acq_rel)
+    if slot >= TOGGLES { return }
+    toggleBits[slot] = bit
+    toggleOn[slot] = false
+    @atomicStore(usize, &toggleFunctions[slot], @intFromPtr(turn), release)
+    due = 0
 }
