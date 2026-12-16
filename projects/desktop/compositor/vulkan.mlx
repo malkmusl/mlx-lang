@@ -119,6 +119,11 @@ pub const Renderer = struct {
     arrowCard: *gpu.Buffer
     staticOnCard: bool
     staticStale: bool
+    // While a title bar is drawn piece by piece: its piece of the frame,
+    // and whether anything of it was drawn outside that (a button or the
+    // title of a window narrower than they are): such a bar is not kept.
+    barBox: ui.Rect
+    barOutside: bool
     // An opaque blit inside a toplevel's rounded corners is split when
     // the rows its corners do not touch have at least this many pixels
     // (blit): those go the kernel's short way.
@@ -1026,6 +1031,53 @@ pub fn releaseSurface(compositor: *Compositor, surface: *Surface) -> void {
     releaseStaging(compositor, surface)
     releaseScaled(compositor, surface)
     releaseBlur(compositor, surface)
+    releaseBar(compositor, surface)
+}
+
+// The toplevel's buffer for its title bar (drawDecoration).
+fn releaseBar(compositor: *Compositor, surface: *Surface) -> void {
+    surface.*.barKept = false
+    if surface.*.barCard == 0 || compositor.*.renderer == 0 { return }
+    const renderer = rendererOf(compositor)
+    const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+    gpu.destroyBuffer(renderer.*.context, kept)
+    unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.barCard), @sizeOf(gpu.Buffer)) }
+    surface.*.barCard = 0
+    surface.*.barCardSize = 0
+}
+
+// The toplevel's buffer on the card with room for `size` bytes of its
+// title bar's piece (made, or made anew larger); 0 when the card gives
+// none.
+fn barBuffer(compositor: *Compositor, renderer: *Renderer, surface: *Surface, size: usize) -> usize {
+    if surface.*.barCard != 0 && surface.*.barCardSize < size { releaseBar(compositor, surface) }
+    if surface.*.barCard == 0 {
+        const address = record(compositor, @sizeOf(gpu.Buffer))
+        const fresh: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, address) }
+        if !gpu.createDeviceBuffer(renderer.*.context, fresh, size) {
+            gpu.destroyBuffer(renderer.*.context, fresh)
+            unsafe { state.release(compositor, @ptrFromInt([*]u8, address), @sizeOf(gpu.Buffer)) }
+            return 0
+        }
+        surface.*.barCard = address
+        surface.*.barCardSize = size
+    }
+    return surface.*.barCard
+}
+
+// Copies the part `part` of the frame being composed (output coordinates)
+// into `target`, a picture of the rectangle `whole` with its rows
+// whole.width pixels apart: what a later frame draws back with blit, as
+// an opaque source. (The blit kernel's short way: a frame's pixels have
+// alpha 255 already.)
+fn keepPart(renderer: *Renderer, target: vk.Buffer, whole: ui.Rect, part: ui.Rect) -> void {
+    if renderer.*.failed || ui.isEmpty(part) { return }
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ renderer.*.target, target }
+    const first = renderer.*.offset + @intCast(u32, part.y) * renderer.*.stride + @intCast(u32, part.x)
+    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, part.width), .sourceHeight = @intCast(u32, part.height), .sourceStride = renderer.*.stride, .sourceOffset = first, .targetWidth = @intCast(u32, whole.width), .targetHeight = @intCast(u32, whole.height), .targetX = @bitCast(u32, part.x - whole.x), .targetY = @bitCast(u32, part.y - whole.y), .flags = shaders.FLAG_OPAQUE, .targetOffset = 0, .targetStride = @intCast(u32, whole.width), .shapeAX = 0, .shapeAY = 0, .shapeAWidth = 0, .shapeAHeight = 0, .shapeATop = 0, .shapeABottom = 0, .shapeBX = 0, .shapeBY = 0, .shapeBWidth = 0, .shapeBHeight = 0, .shapeBTop = 0, .shapeBBottom = 0 }
+    unsafe {
+        if !gpu.dispatch(renderer.*.context, renderer.*.blit, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
+    }
 }
 
 // The surface's buffer for the blurred picture behind it (blurBehind).
@@ -1220,22 +1272,55 @@ fn drawSnapPreview(compositor: *Compositor, renderer: *Renderer) -> void {
     renderer.*.maskFlags = 0
 }
 
+// Whether `inner` (empty: yes) lies inside `outer`.
+fn within(outer: ui.Rect, inner: ui.Rect) -> bool {
+    return ui.isEmpty(inner) || (inner.x >= outer.x && inner.y >= outer.y && ui.right(inner) <= ui.right(outer) && ui.bottom(inner) <= ui.bottom(outer))
+}
+
 // The frame and title bar (rounded, scene.outerShape) as scene.mlx draws
 // them: what is behind the bar blurred, then the same four pieces, each
 // pixel at the frame's coverage (FLAG_RING) and the title bars' opacity,
 // then the buttons and the title.
-fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *const Surface, focused: bool) -> void {
-    blurTitle(compositor, renderer, surface)
+//
+// All of that but the frame's three thin pieces lies in the piece that
+// holds the title bar (scene.barPiece), and costs a blur and a dispatch
+// for every button, symbol stroke and the title. So the piece is kept as
+// a frame drew it, in a buffer of the toplevel's on the card
+// (Surface.barCard): a frame that draws all of the piece that is on the
+// output copies it there, and while the scene says that drawing it now
+// would give the same (scene.barKept: the same piece, focus, button under
+// the pointer and title, and nothing behind it changed) a frame draws its
+// part of the piece from there, one dispatch.
+fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surface, focused: bool) -> void {
     const row: u32 = if focused { 0 } else { 1 }
     const outer = scene.outerShape(surface)
     const inner = scene.contentShape(surface)
     var pieces: [4]ui.Rect = undefined
     scene.ringPieces(&outer, &inner, &pieces)
+    const bar = ui.rect(pieces[0].x, pieces[0].y, pieces[0].width, pieces[0].height)
+    const on_output = ui.intersect(bar, scene.outputRect(compositor))
+    // (Not of a window drawn flat into the scratch buffer, to be bent.)
+    const keeps = !renderer.*.offscreen && scene.titleHeight(surface) > 0 && !ui.isEmpty(on_output)
+    const kept = keeps && scene.barKept(compositor, surface)
+    const drawn = !ui.isEmpty(ui.intersect(on_output, renderer.*.clip))
+    if kept {
+        if drawn {
+            const from: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+            renderer.*.maskFlags = 0
+            blit(compositor, renderer, from.*.buffer, 0, @intCast(u32, bar.width), bar.width, bar.height, bar.x, bar.y, true)
+            compositor.*.barsKept += 1
+        }
+    } else {
+        renderer.*.barBox = ui.rect(bar.x, bar.y, bar.width, bar.height)
+        renderer.*.barOutside = !within(bar, scene.titleBlurBounds(surface))
+        blurTitle(compositor, renderer, surface)
+        if drawn && keeps { compositor.*.barsDrawn += 1 }
+    }
     renderer.*.maskFlags = shaders.FLAG_RING
     renderer.*.maskA = outer
     renderer.*.maskB = inner
     const translucent = scene.titleTranslucent(compositor)
-    var index: usize = 0
+    var index: usize = if kept { 1 } else { 0 }
     while index < 4 {
         const piece = pieces[index]
         if translucent {
@@ -1246,6 +1331,7 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *const 
         index += 1
     }
     renderer.*.maskFlags = 0
+    if kept { return }
     if focused && scene.titleHeight(surface) > 0 {
         // The prism line: the gradient row from the bar's column on, cut
         // by the bar's rounded corners.
@@ -1260,6 +1346,14 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *const 
     }
     drawTitleButtons(compositor, renderer, surface, focused)
     drawTitle(compositor, renderer, surface, focused)
+    // Kept, when this frame drew all of the piece that is on the output.
+    const clip = renderer.*.clip
+    if !keeps || renderer.*.failed || renderer.*.barOutside || !within(clip, on_output) { return }
+    const own = barBuffer(compositor, renderer, surface, @intCast(usize, bar.width) * @intCast(usize, bar.height) * 4)
+    if own == 0 { return }
+    const buffer: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, own) }
+    keepPart(renderer, buffer.*.buffer, bar, on_output)
+    if !renderer.*.failed { scene.barMade(compositor, surface) }
 }
 
 // The title bar's buttons as scene.mlx draws them: circles (a square
@@ -1276,6 +1370,8 @@ fn drawTitleButtons(compositor: *Compositor, renderer: *Renderer, surface: *cons
             const kind = scene.titleButtonKind(surface, left, index)
             const shape = scene.titleButtonShape(surface, left, index)
             const lit = kind == hovered
+            // (Its chip, and its symbol's nine pixels square in the chip.)
+            if !within(renderer.*.barBox, ui.rect(shape.x, shape.y, shape.width, shape.height)) || !within(renderer.*.barBox, ui.rect(shape.x + (shape.width - 9) / 2, shape.y + (shape.height - 9) / 2, 9, 9)) { renderer.*.barOutside = true }
             if lit {
                 renderer.*.maskFlags = shaders.FLAG_CLIP_CORNERS
                 renderer.*.maskA = shape
@@ -1305,6 +1401,8 @@ fn drawTitle(compositor: *Compositor, renderer: *Renderer, surface: *const Surfa
     // nothing of the bar.)
     if ui.isEmpty(ui.intersect(ui.rect(scene.titleX(surface), scene.titleY(surface), scene.titleWidth(surface), scene.TITLE_HEIGHT), renderer.*.clip)) { return }
     if !scene.layoutTitle(compositor, surface) { return }
+    const run = compositor.*.run
+    if run.*.count != 0 && !within(renderer.*.barBox, ui.rect(scene.titleTextX(surface) + run.*.left, scene.titleTextY(surface) + run.*.top, run.*.right - run.*.left, run.*.bottom - run.*.top)) { renderer.*.barOutside = true }
     const width = renderer.*.targetWidth
     const height = renderer.*.targetHeight
     if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, scene.titleTextX(surface) - renderer.*.originX, scene.titleTextY(surface) - renderer.*.originY, scene.titleInk(compositor, focused), clipInTarget(renderer)) {
