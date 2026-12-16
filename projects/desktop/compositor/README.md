@@ -152,7 +152,9 @@ perf: 60 fps (60 frames in 1003 ms), a frame takes 6337 us on average: composing
 on brixOS `waiting` is how long a frame's submit stood before the card
 began it, and `composed N of 1000 pixels`, last in the brackets, how much
 of the output the frames composed: what changed, 1000 when every frame
-was all of it),
+was all of it, and after it `blurs N made M kept`: the blurs behind
+surfaces the frames made anew and those they took from what the card
+keeps of them),
 `to the screen` the copy of the composed rows into a dumb buffer or, on
 brixOS, into the framebuffer; what is left of a frame's time is the
 bookkeeping around the two. The line comes with the first frame a second
