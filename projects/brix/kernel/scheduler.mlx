@@ -112,6 +112,22 @@ pub const Scheduler = struct {
     // waits were last walked: `rouse` walks them again only once it is
     // another.
     polledAt: usize
+    // How many more threads `scan` takes off the ready queue before it
+    // asks the polled waits again though a thread is at hand: the
+    // queue's length when they were last asked, so that every thread
+    // that was ready then has had its turn first (what a round over the
+    // table's slots gave a blocked thread: one look a round). And how
+    // many ticks of the first processor came since every polled wait
+    // was asked (a walk that stops at the first wait it finds over asks
+    // the newest waits only): after two, a hundredth of a second in
+    // full, the next walk asks every one, and a processor with a thread
+    // at hand makes that walk once its turns are taken. (A processor
+    // with no thread to take asks at once, as do the passes that look
+    // for work for an idle processor: `rouse`. So a wait that is over
+    // is seen at once where a processor is free, and within two ticks
+    // and the queue's turns where every processor is busy.)
+    turns: usize
+    ticks: usize
     // An event or a signal was queued, or a process's events went to
     // another thread, and no look since found that no running thread
     // has one to take (anyTold): while it is false, as nearly always,
@@ -149,6 +165,8 @@ pub const Scheduler = struct {
         }
         self.*.nextPid = FIRST_PID
         self.*.polledAt = 0
+        self.*.turns = 0
+        self.*.ticks = STALE
         self.*.telling = true
         terminal.serialConsole().*.foreground = FIRST_PID
     }
@@ -1345,8 +1363,10 @@ pub const Scheduler = struct {
         if t.*.flush != 0 { self.*.threads.mark(slot, Brief.HELD) }
         if w.kind == WaitKind.none {
             // (At the ready queue's tail: every thread that was ready
-            // before it runs first.)
+            // before it runs first, and so does one whose wait this
+            // look finds over: `scan` puts it behind those.)
             self.*.threads.become(slot, ThreadState.ready)
+            return self.switchFrom(frame, slot + 1)
         } else {
             t.*.context.rip -= 2
             t.*.context.rax = number
@@ -1413,30 +1433,67 @@ pub const Scheduler = struct {
         return any
     }
 
-    // The waits that are over ended, as far as a pass finds them: the
+    // (`enough` for a pass that asks every wait there is to ask.)
+    const EVERY: usize = 0xFFFFFFFFFFFFFFFF
+
+    // The waits that are over ended, as far as a pass needs them: the
     // threads are ready, and at the ready queue's tail unless they are
     // passed over. Three looks, none over the table:
-    // - the deadline heap's top while its time has come (`moment`);
+    // - the deadline heap's top while its time has come (`moment`), at
+    //   every pass;
+    // and, when the pass asks the polled waits (`ask`: a pass that looks
+    // for work for a processor with none; `scan` with a thread at hand
+    // only when their turn has come, `turns` and `ticks`), until the
+    // ready queue has more than `enough` threads (what the pass looks
+    // for: the round over the table's slots stopped at the first thread
+    // it could run, too),
     // - the restless waits, each asked whether what it waits for holds
-    //   (canGo), at every pass: nothing tells the kernel when it does;
-    // - the other polled waits, asked only when an entry of the kernel
-    //   that may have changed what one of them waits for came since
-    //   they were last asked (wait.mlx's change count, which the
-    //   kernel's count of system calls is part of).
+    //   (canGo): nothing tells the kernel when it does;
+    // - the other polled waits, when an entry of the kernel that may
+    //   have changed what one of them waits for came since every one
+    //   was asked (wait.mlx's change count, which the kernel's count of
+    //   system calls is part of).
+    // A walk begins with the wait that began last (a pipe's other end,
+    // the thread that just gave the processor up for an answer: the one
+    // most likely over), so a walk that stops early leaves the oldest
+    // waits unasked: once two ticks came since every wait was asked,
+    // the walk goes to the end whatever the pass needs, and a walk that
+    // stopped is made again from its start by the next pass that asks.
     // The rounds of the three loops count as entries of the pass under
     // way (counters.looked), with the process entries canGo's lookups
     // read. A thread that waits on a word is in none of them: its wait
     // ends where it is decided (decide), or here by its deadline.
-    fn rouse(self: *Self) -> void {
+    fn rouse(self: *Self, ask: bool, enough: usize) -> void {
         var rounds: usize = 0
         if self.*.threads.timed != 0 { rounds += self.expire() }
-        if self.*.threads.lines[Line.RESTLESS].count != 0 { rounds += self.poll(Line.RESTLESS) }
-        const stamp = counters.all().*.systemCalls +% wait.moved()
-        if stamp != self.*.polledAt {
-            // (Noted first: what a walk itself changes is walked for
-            // again.)
-            self.*.polledAt = stamp
-            if self.*.threads.lines[Line.POLLED].count != 0 { rounds += self.poll(Line.POLLED) }
+        if ask {
+            const limit = if self.*.ticks >= STALE { EVERY } else { enough }
+            var whole = true
+            if self.*.threads.lines[Line.RESTLESS].count != 0 {
+                const asked = self.poll(Line.RESTLESS, limit)
+                rounds += asked.0
+                whole = asked.1
+            }
+            const stamp = counters.all().*.systemCalls +% wait.moved()
+            if stamp != self.*.polledAt {
+                // (Noted first: what a walk itself changes is walked for
+                // again.)
+                self.*.polledAt = stamp
+                if self.*.threads.lines[Line.POLLED].count != 0 {
+                    const asked = self.poll(Line.POLLED, limit)
+                    rounds += asked.0
+                    if !asked.1 {
+                        // (Not every one was asked: the next pass that
+                        // asks walks them again.)
+                        whole = false
+                        self.*.polledAt = stamp -% 1
+                    }
+                }
+            }
+            // (Asked: every thread that is ready now runs before `scan`
+            // asks again with one at hand.)
+            self.*.turns = self.*.threads.lines[Line.READY].count
+            if whole { self.*.ticks = 0 }
         }
         if rounds != 0 { counters.looked(rounds) }
     }
@@ -1463,20 +1520,22 @@ pub const Scheduler = struct {
         return rounds
     }
 
-    // The polled waits on `line` asked, each once: those that are over
-    // are ready; how many were asked.
-    fn poll(self: *Self, line: u8) -> usize {
+    // The polled waits on `line` asked, each once, from the one that
+    // began last, while the ready queue has no more than `enough`
+    // threads: those that are over are ready; (how many were asked,
+    // whether every one was).
+    fn poll(self: *Self, line: u8, enough: usize) -> (usize, bool) {
         var rounds: usize = 0
-        var at = self.*.threads.lines[@intCast(usize, line)].first
-        while at != 0 {
+        var at = self.*.threads.lines[@intCast(usize, line)].last
+        while at != 0 && self.*.threads.lines[Line.READY].count <= enough {
             const k = @intCast(usize, at) - 1
             const b = &self.*.threads.briefs[k]
             // (Its neighbour first: a thread made ready leaves the line.)
-            at = self.*.threads.records[k].next
+            at = self.*.threads.records[k].prev
             rounds += 1
             if self.canGo(&self.*.processes[b.*.process], &self.*.threads.records[k], &self.*.views[k]) { self.readied(k, &self.*.threads.records[k]) }
         }
-        return rounds
+        return -> (rounds, at == 0)
     }
 
     // The next thread that can go on into `frame` (its registers, its
@@ -1496,14 +1555,32 @@ pub const Scheduler = struct {
     // processors than this one, keeps its place and the next is looked
     // at, so that no thread behind it waits for it and it is the first
     // again for the next processor that looks.
+    // A switch to a thread that is at hand walks nothing but the heap's
+    // top: the polled waits are asked when the queue has no thread for
+    // this processor but the one that just gave way (`gave`: its slot
+    // and one, 0 when the processor's thread waits, stopped or ended),
+    // when a queued thread has a mark (whether this processor may take
+    // one is not known without a walk), and, with a thread at hand,
+    // once every thread that was ready when they were last asked has
+    // been taken and two ticks have come since every wait was asked
+    // (`turns`, `ticks`). One more ready thread is all this processor
+    // needs, so the walk stops at the first wait it finds over (the
+    // round over the table's slots ran the first thread it found, and
+    // asked only the blocked ones on its way). A thread whose
+    // wait this pass finds over joins the queue before the one that
+    // gave way: that one was the last to run.
     // (Each pass counts the rounds its loops ran, the briefs it read,
     // and, through canGo, the process entries its lookups read:
     // counters.begin, pass, looked. One read of the briefs, in the loop:
     // find's note.)
-    fn scan(self: *Self, id: usize) -> (bool, usize, bool, bool) {
+    fn scan(self: *Self, id: usize, gave: usize) -> (bool, usize, bool, bool) {
         const before = counters.begin(Pass.SCAN)
         self.*.moment = clock.system().monotonic()
-        self.rouse()
+        const had = self.*.threads.lines[Line.READY].count
+        // (With a marked thread queued the count does not say whether
+        // this processor has one to take: every wait is asked.)
+        self.rouse(self.*.threads.queuedBeside(gave) == 0 || self.*.threads.marked != 0 || (self.*.turns == 0 && self.*.ticks >= STALE), if self.*.threads.marked != 0 { EVERY } else { had })
+        if gave != 0 && self.*.threads.lines[Line.READY].count != had { self.*.threads.again(gave - 1) }
         var rounds: usize = 0
         var at = self.*.threads.lines[Line.READY].first
         while at != 0 {
@@ -1511,6 +1588,7 @@ pub const Scheduler = struct {
             const b = &self.*.threads.briefs[k]
             rounds += 1
             if b.*.flags & Brief.MARKS == 0 || self.goesOn(k, &self.*.threads.records[k], b, id) {
+                if self.*.turns != 0 { self.*.turns -= 1 }
                 counters.pass(Pass.SCAN, rounds, before)
                 return -> (true, k, true, true)
             }
@@ -1535,7 +1613,10 @@ pub const Scheduler = struct {
     pub fn runnableBeyond(self: *Self, coming: usize) -> bool {
         const before = counters.begin(Pass.RUNNABLE)
         self.*.moment = clock.system().monotonic()
-        self.rouse()
+        // (More than `coming` in the queue is all that is asked for:
+        // the waits are asked until there are, every one while a queued
+        // thread has a mark and the count does not answer.)
+        self.rouse(true, if self.*.threads.marked != 0 { EVERY } else { coming })
         var rounds: usize = 0
         var found = false
         if self.*.threads.lines[Line.READY].count > coming {
@@ -1624,8 +1705,8 @@ pub const Scheduler = struct {
     pub fn noteQuiet(self: *Self) -> void {
         const before = counters.begin(Pass.QUIET)
         self.*.moment = clock.system().monotonic()
-        self.rouse()
         const coming = smp.wakingCount()
+        self.rouse(true, if self.*.threads.marked != 0 { EVERY } else { coming })
         var rounds: usize = 0
         var waits = self.*.threads.lines[Line.READY].count > coming
         // (A thread held to a set of processors waits to run: found by
@@ -1705,8 +1786,19 @@ pub const Scheduler = struct {
     }
 
     // The first processor's tick: the running threads are looked at for
-    // an event to take once more, whatever was said (anyTold).
-    pub fn ticked(self: *Self) -> void { self.*.telling = true }
+    // an event to take once more, whatever was said (anyTold), and a
+    // processor with a thread at hand may ask the polled waits again
+    // (scan).
+    pub fn ticked(self: *Self) -> void {
+        self.*.telling = true
+        if self.*.ticks < STALE { self.*.ticks += 1 }
+    }
+
+    // The ticks after which every polled wait is asked again, by a walk
+    // that would stop early and by a processor with a thread at hand
+    // (rouse, scan): two, so that a whole tick's time has passed since
+    // every one was asked.
+    const STALE: usize = 2
 
     // Whether `p` has an event or a signal to be given to its thread in
     // `slot` on its way back from the kernel, as trap.mlx's deliver takes
@@ -1770,7 +1862,13 @@ pub const Scheduler = struct {
         return total
     }
 
-    pub fn switchTo(self: *Self, frame: *Frame) -> bool {
+    pub fn switchTo(self: *Self, frame: *Frame) -> bool { return self.switchFrom(frame, 0) }
+
+    // The same, for a processor whose thread gave way and is ready
+    // (`gave`: its slot and one; 0: none did): the first look puts it
+    // behind the threads whose wait it finds over (scan).
+    fn switchFrom(self: *Self, frame: *Frame, gave: usize) -> bool {
+        var gaveWay = gave
         // An idle processor stays in this loop (in the kernel, where the
         // aggregate arena is a bump) for as long as nothing runs: each
         // round's aggregates are released, or the arena would run out.
@@ -1783,7 +1881,8 @@ pub const Scheduler = struct {
             self.charge(id)
             self.leaveEnded(id)
             self.terminalSignals()
-            const next = self.scan(id)
+            const next = self.scan(id, gaveWay)
+            gaveWay = 0
             if next.0 {
                 const slot = next.1
                 const b = &self.*.threads.briefs[slot]
