@@ -447,7 +447,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   about one axis, the root's. Its files are the stars: depth first from
   the folders at the top (the most used of each folder first), cut into
   equal shares on four logarithmic spiral arms (three under 1 200
-  files, two under 200; pitch 0.20, so the arms lie close; a galaxy of
+  files, two under 200; pitch 0.17, so the arms lie close; a galaxy of
   under 200 files winds loosely, pitch 0.44, as a dozen bodies set beside
   the turn before throw each other out) that start evenly round the root, so
   a big folder (`projects`, `tests`, `compiler`) spans a long stretch of
@@ -457,7 +457,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   those near it), a little to the side of its arm's line by its key, and
   the arms are laid twice, the second time spaced so that each reaches
   as far out as the longest did (a thin arm is a sparse one), from the
-  edge of a core a fifth as wide as the first time's arms reached: the
+  edge of a core a seventh as wide as the first time's arms reached: the
   middle is not crowded, the arms do not run out as far. Every
   folder below the root rests at the middle, its sphere round what it
   holds; the files at the top are stars close round the root. `relax`
@@ -466,7 +466,7 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   have no haze of their own (each would be a disc round much of the
   galaxy). The physics then has one galaxy of all bodies, no tides.
   Measured on this repository: 3 600 files on four arms of 900, about
-  three turns, laid out in 170 ms.
+  two turns from the core, laid out in 170 ms.
 - **The whole codebase in full detail**: `MLX_GALAXY_FULL=1` (or the
   demo's `full on`) draws every node, none collapsed, the smallest at
   least 0.6 pixels; the demo's `camera PITCH DISTANCE` looks at the
