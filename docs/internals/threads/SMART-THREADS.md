@@ -884,6 +884,7 @@ K5b (27), L12a (28) and O1 (29) do not wait for each other.
 | 2 | the numbers of HEAD and the three checks | — |
 | 8 (with 3 to 7) | native kernel threads, raw threads, an arena per thread, real locks in std; crash reports name the thread, the profiler samples every thread | nothing yet: raw threads are `unsafe` territory |
 | 11 | thread-local variables; C and C++ threads (WebKit's); affinity, names, times and a list of any process's threads | the same |
+| 13 (phase A closed, 2026-12-16) | a ready queue and counts: passes that do not visit every thread, and none a thread parked on a word; placed addresses handed out again in a process that has had a second thread | the same |
 | 19 | owners, borrows, the classes, typed locks | ownership (no copy, one drop); no concurrency in safe code yet |
 | 21 | tasks and `parallel_*` that run serially | the capture and class rules for tasks; nothing runs concurrently |
 | 22 | Safe Threads | the guarantee of section 2 for Safe Threads (R5 is an error for them from this step) |
@@ -4156,7 +4157,12 @@ no pool budget (those are step 31).
   (`smp.wakeIn`), and where none idles a time slice's end on one of the
   set takes it. A suspended thread has `Brief.SUSPENDED` and is passed
   over like a paused one. A thread that must leave a processor from
-  another one gets `Notice.AWAY` and an interrupt.
+  another one gets `Notice.AWAY` and an interrupt. (Since step 12 the
+  marks are written by the thread table's own functions, which keep
+  the ready queue by them: a ready thread that is suspended or paused
+  is off the queue, one held to a set keeps its place in it and is
+  counted in `Threads.marked`, and `scan` looks at a set only for a
+  queued thread that has the mark: "K2c as built" below.)
 - **Programs.** `sysinfo threads [PID]` prints the list, a line a
   thread (its name, state and what it waits for, the processor, the
   times, the set it is held to, suspended, first thread, takes the
@@ -4451,6 +4457,47 @@ no pool budget (those are step 31).
   said (only the system's count of placements). A program of the
   Linux view has one thread until step 34, so its addresses are used
   once.
+- **Steps 11 to 13 checked together; phase A closed** (2026-12-16, on
+  441e7bc21, which has the three steps; QEMU 8.2.2, TCG, four host
+  processors). The three were built side by
+  side in one night, so their kernel changes were read once as one
+  diff (a98d5cce4..441e7bc21: `thread.mlx`, `scheduler.mlx`,
+  `wait.mlx`, `process.mlx`, `processors.mlx`, `smp.mlx`, `trap.mlx`,
+  `native/`) for what only shows where they meet: a thread made ready
+  twice or lost from the queue (a wake against a timeout, a suspend
+  against a wake, an end while queued, a change of processors while
+  queued or running elsewhere); a set that leaves a thread nowhere to
+  run; suspend of oneself or of a thread inside the kernel;
+  `thread_get` and `thread_list` against a record being freed or
+  another identity's threads; the heap after a deadline moved or a
+  thread died; the polled waits not walked when they must be; an
+  address handed out before every processor dropped it, or over a
+  guard. **No fault was found and no code was changed**; the "As
+  built" paragraphs of steps 11, 12 and 13 above say the code as it
+  is. Then, each once and all exit 0: `./mlx build brix`, `./mlx build
+  kepler`; `tools/check_brix.sh`; `tools/check_brix_smp.sh`;
+  `tools/check_brix_threads.sh` at -smp 1, 4, 16 and 64 (62 lines
+  each, "0 waiting"); `tools/check_brix_libc.sh` at one processor and
+  once at four; `tools/check_brix_places.sh` at -smp 1, 4, 16 and 64
+  (13,776 to 15,133 mappings placed at addresses given back, "0
+  waiting"); (P), `tools/check_brix_passes.sh`, every bounded figure
+  at the value "(P) with K2c" records; `tools/check_brix_costs.sh` (a
+  map 2,403 guest instructions, an unmap 3,310, as step 13 measured
+  them); `tests/threads/thread_table.mlx` and
+  `tests/threads/thread_control.mlx` on the host (exit 13 each).
+  **Where this plan's text and the code as built disagree, the code
+  and its "As built" paragraphs win**: the calls' numbers (96, 97, 99;
+  "Delivers" of step 11 writes them two too low), K2c's test (twice
+  the figure with none and one entry, not the same figure) and its
+  "(P): fewer" (one bound, -smp 1's interrupt hold, was raised by
+  hand and waits for the owner's word), and K2d's list of ranges (a
+  range enters it at the unmap and is passed by under a change).
+  docs/STATUS.md, "Smart Threads: phase A closed", has what each
+  hazard is held by, the runs, and every limitation the three steps
+  leave. The base set of 4.0 beyond these checks ((I), (S), the
+  bootstrap check, the android build, `tools/check_brix_all.sh` as a
+  whole) was not run for the closing, and nothing of steps 11 to 13
+  has run on real hardware.
 
 ### 4.3 Phase B: safe arena and ownership (steps 14 to 19)
 

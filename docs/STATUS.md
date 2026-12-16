@@ -1092,11 +1092,9 @@ Remains: priority, energy, domain, counted, why, `system_topology`
 and the record's accounting beyond the times (step 31); the times a
 processor (one sum a thread until then); a name is ASCII only;
 mlxlibc names or holds another thread only when it started it or it is
-the first thread. projects/brix/tools/gpucalls still probes call 95
-as "the number after the last": 95 is memory_requeue since step 10 and
-answers `unsupported` there only because of a flag bit in a register
-the probe leaves as it was; a number past the plan's table (104) is
-what it means.
+the first thread. (projects/brix/tools/gpucalls probed call 95 as "the
+number after the last" when this was written; since 5e6157d72 it
+probes a number far past the table, 1000.)
 
 ## Smart Threads, phase A: step 12, K2c (the ready queue, the waits' lines, the deadline heap)
 
@@ -1159,6 +1157,202 @@ no kept log: the check deletes its serial log, and only its verdict
 at the four processor counts is known. One queue under the kernel's
 lock until steps 27 and 31; a polled wait is still asked at a look,
 not told.
+
+## Smart Threads: phase A closed
+
+docs/internals/threads/SMART-THREADS.md 4.1 and 4.2: steps 1 to 13 are
+built and on one branch, and steps 11, 12 and 13, built in one night by
+several hands, were read and run once together on 441e7bc21
+(2026-12-16). No fault was found and no code was changed for the
+closing. Where the plan's text and the code as built disagree, the code
+and the steps' "As built" paragraphs win: the calls are 96, 97 and 99
+where step 11's "Delivers" writes 94, 95 and 97; K2c's test holds the
+passes' entries with every slot parked to twice those with none and one
+entry, not to the same number, and one bound of (P) went up where the
+plan says "fewer"; K2d notes a range at the unmap and passes it by
+while a change lies over it, where the designs list it "with its item
+complete".
+
+What the system has, in the words of the plan's table "What exists
+after which step" (its rows for this phase ended at 11; the row for 13
+is new there):
+
+- after 2: the numbers of HEAD and the three checks;
+- after 8 (with 3 to 7): native kernel threads, raw threads, an arena
+  per thread, real locks in std; crash reports name the thread, the
+  profiler samples every thread;
+- after 11: thread-local variables; C and C++ threads (WebKit's);
+  affinity, names, times and a list of any process's threads;
+- after 13: a ready queue and counts, so that no pass visits every
+  thread and none visits a thread parked on a word; placed addresses
+  handed out again in a process that has had a second thread.
+
+Promised to safe code: nothing yet; raw threads are `unsafe` territory.
+There are no priority classes, no placement by topology, no hand-over
+and no lock but the kernel's one: phases B to D.
+
+What was read (the kernel's thread.mlx, scheduler.mlx, wait.mlx,
+process.mlx, processors.mlx, smp.mlx, trap.mlx and native/threads.mlx,
+calls.mlx, objects.mlx and system.mlx as a98d5cce4..441e7bc21 changed
+them), hazard by hazard, and what holds each:
+
+- A thread made ready twice or lost from the ready queue. A brief's
+  state, deadline and its marks HELD, PAUSED, PINNED and SUSPENDED are
+  written by `Threads`' own functions alone (the scheduler writes only
+  FIRST, GONE and REMOTE), every one under the kernel's lock. A wake
+  and a timeout: whoever is first writes the outcome and takes the
+  thread out of its bucket and the heap in one hold, and the other
+  finds no bucket (`decide`) or no place in the heap (`expire`). A
+  suspend and a wake: a wait that ends on a suspended thread leaves it
+  ready and off the queue, and the resume queues it once. An end while
+  queued: `become` ended and `release` unlink before the state changes.
+  A change of processors while queued keeps the place and moves only
+  `marked`; one made to a thread that runs elsewhere reaches it at its
+  next entry from user mode (`Notice.AWAY`, set under the lock and
+  read once the entry has the lock: a processor that waited for the
+  lock meanwhile reads it in that same entry, and any other is brought
+  in by the interrupt sent to it).
+- A set of processors that leaves a thread nowhere to run: thread_set
+  answers `invalid` unless the set has a processor that runs the
+  kernel, and a thread held to busy processors is found by a time
+  slice's end on one of them (`pinnedWaits`, and `noteQuiet` and the
+  idle loop keep the ticks taken in full while such a thread waits).
+- Suspend of oneself, or of a thread inside the kernel: the caller
+  marks itself and yields, off the queue until the resume; no other
+  thread is inside the kernel while the caller holds its lock, and one
+  that waits for the lock or for a change of its space gives way at
+  that entry or its next one.
+- thread_get and thread_list against a record being freed, or another
+  identity's threads: both run under the lock; a process's slot is
+  never another's while a thread slot names it (`dropThreads` frees
+  the ended threads kept for handles too), so the user a listed
+  thread is shown by is its own process's; an id names only the
+  caller's process, a handle any thread it was given for.
+- The deadline heap after a deadline moved or a thread died: a
+  deadline is set by `block` alone, on the thread its processor
+  leaves, and cleared by `become`; every way out of the blocked state
+  (`become`, `block`, `release`) goes through `takeOut`, which takes
+  the thread out of the heap first.
+- The polled waits not walked when they must be: every entry that can
+  change what one waits for moves the count (a system call that is not
+  calm, a device's interrupt, the first processor's tick, which is
+  never a quiet one, the scheduler's own changes), a walk cut short is
+  made again, and two ticks after the last whole walk every wait is
+  asked whatever the look needs. With every processor busy a wait that
+  is over is found up to two ticks late: the step's own decision,
+  listed below.
+- An address handed out again before every processor dropped it, or
+  over a reserved guard: `fromFreed` passes by a range a change lies
+  over and any region in it, and an extent is given back only when no
+  region is left in it, a reservation among them.
+- Steps 11 and 13 with the queue: a thread held for a change of its
+  space, held to a set or suspended is on or off the queue by the same
+  functions as every other, and `Threads.check` counts them.
+
+What was run (2026-12-16, on 441e7bc21; QEMU 8.2.2, TCG, four host
+processors; each once, all exit 0):
+
+- `./mlx build brix`, `./mlx build kepler`.
+- tools/check_brix.sh: PASS, its 35 lines, system_info's 310 words
+  among them.
+- tools/check_brix_smp.sh (-smp 4): PASS; no flush asked for and no
+  mapping placed at an address given back where every program has one
+  thread.
+- tools/check_brix_threads.sh at -smp 1, 4, 16 and 64: threadtest at
+  100% at each (62 lines, `parked`'s five and step 11's 19 among
+  them), `sysinfo threads`, std.thread and std.sync; 0 flush
+  interrupts at one processor, 100,672, 100,705 and 101,095 at 4, 16
+  and 64; "0 waiting" at each.
+- tools/check_brix_libc.sh at one processor, the script's own count
+  (3,140 of 4,500 mappings and 199 of 200 stacks where one had been),
+  and once at four (`BRIX_LIBC_SMP=4`: 1,735 and 29): the C library's
+  thread control, the list with a C program's threads, the guards
+  after heavy reuse of addresses, no call of the Linux layer.
+- tools/check_brix_places.sh at -smp 1, 4, 16 and 64: `placetest
+  single` and `placetest` at 100% at each; 13,776, 14,709, 15,131 and
+  15,133 mappings placed at addresses given back; 0 frames fewer free
+  after the 33 children; "0 waiting" at each.
+- (P), tools/check_brix_passes.sh: every bounded figure at the value
+  step 12 recorded. -smp 1: a system call holds the kernel 4,009
+  cycles (bound 4,015), a fault 9,031 (9,122), an interrupt 11,287
+  (11,400, the bound step 12 raised by hand), an idle take 5,181;
+  `scan` visits 7.58 entries a pass (7.66), the deadline pass 0.13.
+  -smp 4: a system call 8,416 (8,501), a fault 9,716 (9,814), the pass
+  for an idle processor 18.84 entries (19.03), the quiet tick's 0.04
+  (0.05). Its audit on the code graph and
+  tests/threads/thread_table.mlx are part of it.
+- tools/check_brix_costs.sh: a map 2,403 guest instructions, an unmap
+  3,310, a branch 333,956, a spawn 105,204, each at or below its bound.
+- The host tests the three steps added or changed:
+  tests/threads/thread_table.mlx (exit 13) and
+  tests/threads/thread_control.mlx built for the host (exit 13); the
+  two C fixtures run in tools/check_brix_libc.sh above.
+- `mlx-codemap layers`: 0 imports against the rules.
+
+What the three steps still leave (their "Remains" and "Remaining"
+paragraphs, as they stand after the closing):
+
+- Step 11. Priority, energy, domain, counted, why, `system_topology`
+  and the record's accounting beyond the times answer `unsupported` or
+  0 until step 31.
+- Step 11. A thread's times are one sum, not a pair a processor.
+- Step 11. A name is ASCII: any other byte reads back "?".
+- Step 11. mlxlibc names or holds another thread only when it started
+  it, or it is the first thread.
+- Step 12. At -smp 1 an interrupt holds the kernel 11,287 cycles where
+  10,417 were recorded before the step; the bound in
+  tools/brix_passes.expected was raised by hand from 10,522 to 11,400.
+  The owner has neither accepted it nor sent it back.
+- Step 12. "A switch O(1)" holds in the entries visited, not in a
+  shorter switch: a tick's switch at one processor is about 1,000 to
+  1,200 instructions longer than with the round over the table. The
+  kernels with counters built in that gave those figures were never
+  committed.
+- Step 12. With every processor busy, a polled wait that is over (a
+  pipe, a channel, a socket, the keyboard, a timer's handle) is found
+  up to two ticks and the queue's turns later than before the step.
+  The latency was not measured.
+- Step 12. The `parked` test holds the passes' entries with every slot
+  parked to twice those with none and one entry, not to the same
+  number, and the two figures it prints are in no kept log.
+- Step 12. One queue and one heap under the kernel's one lock (steps
+  27 and 31); a polled wait is asked at a look, not told by its object
+  (step 27).
+- Step 13. A range is handed out lowest first, with no regard for the
+  processor its threads run on (step 31).
+- Step 13. What a process placed before its first thread_create is
+  never handed out again.
+- Step 13. A process's two tables hold 32,768 ranges each; one that is
+  full, or has no frame for a leaf, forgets a range, whose addresses
+  are then used once. How many ranges a process holds is not said,
+  only the system's count of placements.
+- Step 13. The rule against a range handed out under a change is held
+  by a count of frames: the reading thread never saw an old byte in
+  QEMU even with the rule taken out.
+- Step 13. A program of the Linux view has one thread until step 34
+  and gets every address once.
+- Seen at the closing, in none of the three paragraphs: a call of
+  system_info that asks for the counters runs `Threads.check` over
+  every slot under the kernel's lock (`sysinfo` and the tests ask for
+  them; a call for the first 273 words does not); a thread handle
+  another process holds names nothing once the thread's process is
+  let go, and after 262,144 starts in that slot it would name the
+  thread that has the id then (3.6 #14, step 7's).
+- Not run for the closing: (I) and (S), tools/check_bootstrap.sh,
+  `./mlx build android`, tools/check_std_threads.sh,
+  tools/check_mlxlibc.sh, tools/check_cc.sh, tools/check_brix_fetch.sh,
+  tools/check_brix_regions.sh and tools/check_brix_all.sh as a whole
+  (4.0's base set beyond the seven checks above).
+
+**None of steps 11 to 13 has run on real hardware.** Every figure
+above is QEMU's, on TCG; the machine's last boot whose logs are at hand
+(2026-12-14) is older than the three steps. On the
+machine: `sysinfo` prints "thread table: N threads in M slots; ...
+its rules hold" (where it says "its rules are broken" instead, what
+follows is `Threads.check`'s answer, system_info's word 309) and
+"mappings placed at addresses given back: N"; `sysinfo threads` lists
+every thread the caller may see, a line a thread; `threadtest` and
+`placetest` are the checks' programs.
 
 ## brixOS kernel
 
