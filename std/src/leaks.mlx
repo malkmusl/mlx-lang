@@ -386,12 +386,18 @@ fn onMainThread() -> bool {
 
 // The places of the blocks in the live segment: a stack's hash, the
 // return address it is named by (0: being named, or none named), in pairs
-// of words; the segment they were named in (a forked child's own starts
-// with none).
+// of words, read and claimed without a lock (a key is claimed with a
+// compare-exchange from 0, its place stored once named); the segment they
+// were named in (a forked child's own starts with none: cleared under
+// `placing`).
 const PLACE_TABLE_SLOTS: usize = 16384
 var placeTable: usize = 0
 var placesBase: usize = 0
 var placing: u32 = 0
+// The time put on the allocations (monotonic ns): read once every
+// CHECK_EVERY blocks noted, not for each (a clock read per block tripled
+// what a block costs watched).
+var eventTime: usize = 0
 
 fn lockPlaces() -> void {
     while !@cmpxchgStrong(u32, &placing, 0, 1, acquire, monotonic).0 { pages.yield() }
@@ -408,48 +414,63 @@ fn nowNs() -> usize {
     return @bitCast(usize, seconds) * 1000000000 + @bitCast(usize, nanoseconds)
 }
 
-// A block noted, into the live segment's allocation ring (when there is
-// a segment), with its place.
-fn noteLive(address: usize, length: usize, freed: bool) -> void {
+// A block noted (`stack`: the hash of the functions that asked, as the
+// debug allocator gave it), into the live segment's allocation ring
+// (when there is a segment), with its place.
+fn noteLive(address: usize, length: usize, freed: bool, stack: usize) -> void {
     const base = live.address()
-    if base == 0 || length == 0 || placeTable == 0 { return }
-    var frames: [12]usize = undefined
-    if !debug.framesOf(&state, address, &frames) { return }
-    live.putAllocation(nowNs(), diagnostics.frameCurrent(), placeOf(base, &frames), length, freed)
+    if base == 0 || length == 0 || placeTable == 0 || stack == 0 { return }
+    if @atomicLoad(usize, &eventTime, monotonic) == 0 { @atomicStore(usize, &eventTime, nowNs(), monotonic) }
+    live.putAllocation(@atomicLoad(usize, &eventTime, monotonic), diagnostics.frameCurrent(), placeOf(base, stack, address), length, freed)
 }
 
-// The place of a stack: found in the table, else named (once per stack).
-fn placeOf(base: usize, frames: [*]const usize) -> usize {
-    var key = stackHash(frames)
-    if key == 0 { key = 1 }
+// The place of a stack (`key`: its hash, debug.stackHash): found in the
+// table, else named (once per stack, by the thread that claimed its key,
+// from the stack of the block at `address`).
+fn placeOf(base: usize, key: usize, address: usize) -> usize {
     const table = words(placeTable)
     const mask = PLACE_TABLE_SLOTS - 1
-    lockPlaces()
-    if placesBase != base {
-        var at: usize = 0
-        while at < PLACE_TABLE_SLOTS * 2 {
-            table[at] = 0
-            at += 1
+    if @atomicLoad(usize, &placesBase, acquire) != base {
+        lockPlaces()
+        if placesBase != base {
+            var at: usize = 0
+            while at < PLACE_TABLE_SLOTS * 2 {
+                table[at] = 0
+                at += 1
+            }
+            @atomicStore(usize, &placesBase, base, release)
         }
-        placesBase = base
+        unlockPlaces()
     }
     var slot = key & mask
     var probes: usize = 0
-    while table[slot * 2] != 0 {
-        if table[slot * 2] == key || probes == PLACE_TABLE_SLOTS {
-            const place = if probes == PLACE_TABLE_SLOTS { 0 } else { table[slot * 2 + 1] }
-            unlockPlaces()
-            return place
+    while probes < PLACE_TABLE_SLOTS {
+        const held = @atomicLoad(usize, &table[slot * 2], acquire)
+        if held == key { return @atomicLoad(usize, &table[slot * 2 + 1], acquire) }
+        if held == 0 {
+            if @cmpxchgStrong(usize, &table[slot * 2], 0, key, acq_rel, acquire).0 {
+                const place = namePlaceOf(address)
+                @atomicStore(usize, &table[slot * 2 + 1], place, release)
+                return place
+            }
+            // Another thread claimed the slot first: its key may be this.
+            if @atomicLoad(usize, &table[slot * 2], acquire) == key { return @atomicLoad(usize, &table[slot * 2 + 1], acquire) }
         }
         slot = (slot + 1) & mask
         probes += 1
     }
-    table[slot * 2] = key
-    table[slot * 2 + 1] = 0
-    unlockPlaces()
-    const place = namePlace(frames)
+    return 0
+}
+
+// The stack the block at `address` was allocated at, named (namePlace):
+// once per stack, so its words are copied into this module's, under
+// `placing` (not an array in the frame of each block noted).
+var placeFrames: [12]usize = undefined
+
+fn namePlaceOf(address: usize) -> usize {
     lockPlaces()
-    if placesBase == base && table[slot * 2] == key { table[slot * 2 + 1] = place }
+    var place: usize = 0
+    if debug.framesOf(&state, address, &placeFrames) { place = namePlace(&placeFrames) }
     unlockPlaces()
     return place
 }
@@ -508,6 +529,8 @@ var snapshotPath: [8200]u8 = undefined
 var snapshotLength: usize = 0
 var snapshotPid: usize = 0
 var lastSnapshot: usize = 0
+// The monotonic clock at the last snapshot (ns), which afterNote compares.
+var snapshotNs: usize = 0
 var events: usize = 0
 var nameUsed: usize = 0
 // The GPU's allocations and frees at the last snapshot.
@@ -557,13 +580,18 @@ pub fn tick() -> void {
 // thread (the others share its value arena). (`lastSnapshot` and
 // `gpuChanges` are read whole outside the lock: a stale one only skips a
 // snapshot, or tries one the lock then decides.)
-fn afterNote(watched: usize, address: usize, length: usize, freed: bool) -> void {
+fn afterNote(watched: usize, address: usize, length: usize, freed: bool, stack: usize) -> void {
     if !recording { return }
-    noteLive(address, length, freed)
     const noted = @atomicRmw(usize, &events, add, 1, monotonic) + 1
+    noteLive(address, length, freed, stack)
     if noted % CHECK_EVERY != 0 { return }
-    if !onMainThread() { return }
-    if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
+    // One look at the clock every CHECK_EVERY blocks: the allocations'
+    // time, and whether a second went by since the last snapshot.
+    const main = onMainThread()
+    if !main && live.address() == 0 { return }
+    const now = nowNs()
+    @atomicStore(usize, &eventTime, now, monotonic)
+    if !main || now < snapshotNs + 1000000000 * SNAPSHOT_EVERY { return }
     snapshotUnlessHeld()
 }
 
@@ -588,16 +616,6 @@ fn putHex(into: [*]u8, length: *usize, value: usize) -> void {
         if shift == 0 { break }
         shift -= 4
     }
-}
-
-fn stackHash(frames: [*]const usize) -> usize {
-    var value: usize = 1469598103934665603
-    var at: usize = 0
-    while at < DEPTH {
-        value = (value ^ frames[at]) *% 1099511628211
-        at += 1
-    }
-    return value
 }
 
 // The name (path:line:function) of the function a return address is in,
@@ -651,6 +669,7 @@ fn nameOf(address: usize, start: *usize) -> usize {
 fn snapshotHeld() -> void {
     if watching != WATCHING || buffers == 0 { return }
     lastSnapshot = diagnostics.now()
+    snapshotNs = nowNs()
     const out = bytes(buffers)
     const blocks_out = bytes(buffers + BLOCKS_AT)
     const tables = buffers + TABLES_AT
@@ -679,7 +698,7 @@ fn snapshotHeld() -> void {
         if debug.isLive(record) {
             const frames: [*]const usize = &record.*.allocated
             // Its place: the blocks allocated along the same functions.
-            var at = stackHash(frames) & (PLACE_SLOTS - 1)
+            var at = debug.stackHash(frames) & (PLACE_SLOTS - 1)
             var place = PLACES
             while slots[at] != 0 && place == PLACES {
                 const candidate = @intCast(usize, slots[at]) - 1
