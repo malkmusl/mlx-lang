@@ -156,8 +156,12 @@ it, and a running service cannot be looked at without restarting it.
   pid is gone).
 - `List() -> a(ussbt)`: pid, program, app id, still running, start time.
 - `Watch(u pid) -> h`: the segment's descriptor, if the policy allows the
-  caller (default: same identity; a permission `live.watch` per app in
-  ipc.conf like the others).
+  caller. **Default: the same user** (the uid synapse records per
+  connection; on brixOS the identity behind it): a user sees all of their
+  own programs. Programs of another identity (the compositor or services
+  running as the system) only with an explicit grant in ipc.conf, the
+  permission `live.watch` for the watching app (e.g. Observatory), as the
+  other permissions are granted.
 - Signals `Registered(u, s)` and `Ended(u)` so Observatory's list updates
   without polling.
 - The bus never reads the segment.
@@ -200,6 +204,8 @@ it, and a running service cannot be looked at without restarting it.
 - Transport over MLXIPC (synapse).
 - The data kept per program on disk as a backup.
 - Frame timer live, beside profile, leaks, memory, fragmentation.
+- Who may watch whom: the same user by default; other identities only with
+  `live.watch` granted in ipc.conf.
 
 ## Calls made here (to check)
 
