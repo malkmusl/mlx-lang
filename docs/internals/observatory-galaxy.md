@@ -46,7 +46,12 @@ M ms" (`buildMilliseconds`).
   (`files`, `declarations`, `uses`), the packed sphere (`radius`,
   `shell`, `extent`, `center*`) and the position (`x`, `y`, `z`).
 - Node kinds: `DIRECTORY`, `FILE`, `DECLARATION`; declarations nest
-  (struct members under their struct).
+  (struct members and an enum's values under their type). A file's own
+  constants and variables go under the function or type of the file
+  that uses them most (the first of equals; through the constants that
+  use them; `findOwners`), so they orbit it as its moons and the
+  hierarchy holds; only those no function or type of their file uses
+  stay the file's own planets. In this repository 29 500 of them.
 - The "groups" are the root's children, i.e. the top folders
   (`compiler`, `std`, `projects`, `tools`, `tests`, ...). Colors come from
   the group index (`groupColor`) and the symbol kind (`kindColor`).
