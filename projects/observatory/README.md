@@ -245,8 +245,9 @@ On top of that the map is a galaxy, found from the code's own structure
   `compiler/libc`). Each galaxy is a flat disc: its folders and files
   lie on spiral arms around its heaviest part, every file a star with
   its declarations on orbits around it, a blue-white core in the
-  middle. The galaxies lie apart in one sheet, seen from above at a
-  slant; from afar only they are named and only their strongest
+  middle. The galaxies lie apart in one plane, seen from above at a
+  slant; the more two use each other (against all they use of other
+  galaxies), the closer they are; from afar only they are named and only their strongest
   filaments drawn, the tree's and the imports' lines show inside a
   galaxy.
 - **Generated modules** (thousands of constants that use little: the

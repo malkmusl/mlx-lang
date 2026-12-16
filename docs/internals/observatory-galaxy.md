@@ -466,11 +466,28 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   planet needs); `relax` moves a node in a galaxy only within the disc,
   an arm's member by at most 8 % of its parent's room and a planet by
   4 %, so the uses do not undo the arms.
-- **The universe is a sheet**: the galaxies' equilibrium holds them
-  toward one plane and keeps them at least 1.6 times their radii summed
-  plus 60 % of the mean radius apart; every galaxy's step and speed
-  are measured against at least half the mean radius, so small ones get
-  to where they rest. The first view looks down on the sheet at a slant.
+- **The universe is a plane, weighted by coupling**: the galaxies'
+  equilibrium moves them in one plane only (each a little above or
+  below it by its key), so seen from above none covers another. A
+  bridge pulls by its coupling, `uses(A, B) / √(U_A · U_B)` with `U` all
+  bridge uses of a galaxy (1: they use only each other), not by its
+  count of uses: what every galaxy uses (`std`) is no well that all
+  fall into (by count, `std/src` and `std/bootstrap` were the strongest
+  partner of 25 of the 57 galaxies and pulled them into one pile). The
+  gap kept between two galaxies shrinks with their coupling, from 1.75
+  times their radii summed plus 60 % of the mean radius (uncoupled) to
+  1.15 times (coupling 1), so coupled galaxies are neighbours
+  (`harfbuzz` and `shaping`, `glib` and `soup`, `freetype` and
+  `truetype`, `tests` and the kernel). Every galaxy's step and speed are
+  measured against at least half the mean radius, so small ones get to
+  where they rest (before, they stayed where the tree had put them).
+  Discs tilt at most ±34° out of the plane. The root's sphere is round
+  the box the galaxies fill; the first view looks down on the plane at
+  a slant. Measured on this repository (`MLX_GALAXY_DUMP=1
+  galaxy_check .`): heights spread 15 against 934 and 1 122 across, no
+  galaxy covering another from above (41 of 57 before), 19 of 57 with
+  their most coupled partner among their three nearest (6 before); the
+  rest are tied to none strongly.
 - **Drawn as a galaxy**: from afar a galaxy is its disc's haze (an
   ellipse at its slant), a blue-white core and its stars; inside a
   galaxy a folder is a haze, a file a point in a soft light, a
