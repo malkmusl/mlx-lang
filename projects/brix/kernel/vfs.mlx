@@ -1032,11 +1032,11 @@ pub const Vfs = struct {
 
     // The node `path` names, from `base` when it is relative, symbolic
     // links followed (the last component's too); -errno.
-    pub fn resolve(self: *Self, base: usize, path: [*]const u8) -> isize { return self.walk(base, path, textLength(path), true, 0) }
+    pub fn resolve(self: *Self, base: usize, path: [*]const u8) -> isize { return self.walk(base, path, textLength(path), true) }
 
     // The same, a link as the last component is that link (lstat,
     // readlink).
-    pub fn resolveLink(self: *Self, base: usize, path: [*]const u8) -> isize { return self.walk(base, path, textLength(path), false, 0) }
+    pub fn resolveLink(self: *Self, base: usize, path: [*]const u8) -> isize { return self.walk(base, path, textLength(path), false) }
 
     fn textLength(text: [*]const u8) -> usize {
         var k: usize = 0
@@ -1048,29 +1048,78 @@ pub const Vfs = struct {
     // starts with '/'): every component a directory's entry, links in the
     // middle followed, the last one when `followLast` or a '/' follows
     // it; -errno.
-    fn walk(self: *Self, base: usize, path: [*]const u8, end: usize, followLast: bool, depth: usize) -> isize {
-        var at: usize = if end > 0 && path[0] == 47 { ROOT } else { base }
+    //
+    // A link is followed in this loop, not by a call of the walk from
+    // itself: its target and what is left of the path become the path
+    // walked, in a page of their own (the page of the link before it is
+    // given back then), from the link's directory or, for a target that
+    // starts with '/', the root. So the walk's stack is as deep for a
+    // loop of links, which ends at MAX_LINKS, as for a path with none.
+    // (A walk that called itself for each link took 5 KiB of the
+    // processor's trap stack a link, and a loop of links went past the
+    // stack's 256 KiB: into the page below it, which for the second
+    // processor is the page directory that maps its local APIC.)
+    fn walk(self: *Self, base: usize, path: [*]const u8, end: usize, followLast: bool) -> isize {
+        var text: [*]const u8 = path
+        var length: usize = end
+        // The frame that holds `text` once a link was followed.
+        var page: usize = 0
+        var links: usize = 0
+        var at: usize = if length > 0 && text[0] == 47 { ROOT } else { base }
+        var found: isize = 0
         var k: usize = 0
         while true {
-            while k < end && path[k] == 47 { k += 1 }
-            if k >= end { break }
+            while k < length && text[k] == 47 { k += 1 }
+            if k >= length {
+                found = @intCast(isize, at)
+                break
+            }
             const start = k
-            while k < end && path[k] != 47 { k += 1 }
-            if !self.node(at).*.isDirectory() { return Status.not_directory }
-            if !self.permits(at, EXECUTE) { return Status.denied }
-            const next = self.lookup(at, unsafe { @ptrFromInt([*]const u8, @intFromPtr(path) + start) }, k - start)
-            if next == NONE { return Status.not_found }
-            if self.node(next).*.isLink() && (followLast || k < end) { return self.follow(at, next, path, k, end, followLast, depth) }
-            at = next
+            while k < length && text[k] != 47 { k += 1 }
+            if !self.node(at).*.isDirectory() {
+                found = Status.not_directory
+                break
+            }
+            if !self.permits(at, EXECUTE) {
+                found = Status.denied
+                break
+            }
+            const next = self.lookup(at, unsafe { @ptrFromInt([*]const u8, @intFromPtr(text) + start) }, k - start)
+            if next == NONE {
+                found = Status.not_found
+                break
+            }
+            if !(self.node(next).*.isLink() && (followLast || k < length)) {
+                at = next
+                continue
+            }
+            if links >= MAX_LINKS {
+                found = Status.link_loop
+                break
+            }
+            links += 1
+            const joined = self.follow(next, text, k, length)
+            if joined < 0 {
+                found = joined
+                break
+            }
+            // (The rest of the path was copied out of the page before
+            // this one: it can go.)
+            if page != 0 { memory.allFrames().free(page) }
+            page = @bitCast(usize, joined)
+            length = self.node(next).*.size + length - k
+            text = Bytes.pointer(layout.Memory.virtual(page))
+            k = 0
+            if text[0] == 47 { at = ROOT }
         }
-        return @intCast(isize, at)
+        if page != 0 { memory.allFrames().free(page) }
+        return found
     }
 
-    // The walk on through the link `link` of `directory`: its target, then
-    // what is left of the path (path[from..end]), as one path in a page
-    // of its own.
-    fn follow(self: *Self, directory: usize, link: usize, path: [*]const u8, from: usize, end: usize, followLast: bool, depth: usize) -> isize {
-        if depth >= MAX_LINKS { return Status.link_loop }
+    // The path a walk goes on with through the link `link`: its target,
+    // then what is left of the path (path[from..end]), as one path in a
+    // frame of its own, which is the caller's to free; -errno.
+    fn follow(self: *Self, link: usize, path: [*]const u8, from: usize, end: usize) -> isize {
         self.ready(link)
         const size = self.node(link).*.size
         if size == 0 { return Status.not_found }
@@ -1080,9 +1129,7 @@ pub const Vfs = struct {
         const joined = Bytes.pointer(layout.Memory.virtual(frame))
         _ = self.read(link, 0, joined, size)
         Bytes.copy(unsafe { @ptrFromInt([*]u8, @intFromPtr(joined) + size) }, unsafe { @ptrFromInt([*]const u8, @intFromPtr(path) + from) }, end - from)
-        const found = self.walk(directory, joined, size + end - from, followLast, depth + 1)
-        memory.allFrames().free(frame)
-        return found
+        return @intCast(isize, frame)
     }
 
     // The directory that would hold the last component of `path` (its
@@ -1095,7 +1142,7 @@ pub const Vfs = struct {
         name.* = path[start..end]
         if end - start > NAME_MAX { return Status.name_too_long }
         // The directory part, as a path of its own.
-        const at = self.walk(base, path, start, true, 0)
+        const at = self.walk(base, path, start, true)
         if at < 0 { return at }
         if !self.node(@bitCast(usize, at)).*.isDirectory() { return Status.not_directory }
         return at
