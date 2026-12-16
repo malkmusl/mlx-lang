@@ -182,7 +182,10 @@
 # tools/gpu_registers_generate.py from Linux's headers and Mesa's register
 # database at fixed tags, and held against them by tests/519 and 520): in
 # gpu_engines.mlx, gpu_smc_sdma.mlx, gpu_compute.mlx, gpu_graphics.mlx,
-# gpu_first_space.mlx and tests/support/engine_card.mlx a register, field
+# gpu_first_space.mlx, gpu_power.mlx (stage 8: its registers; its other
+# numbers, the SMC's messages and tables and the ROM's, are held by
+# tests/543 against a second writing) and tests/support/engine_card.mlx a
+# register, field
 # or enum value is `const NAME: usize = module.NAME`, and a golden table's
 # register is `module.NAME`. This reads those modules for the numbers and
 # holds what the generator cannot: that each such constant names the
@@ -2382,7 +2385,7 @@ def header_number(module, enum, name):
         return block_masks[module].get(name + "_MASK")
     return block_regs[module].get("mm" + name)
 
-moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx")
+moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx", "gpu_power.mlx")
 del ALIASES[:]
 for name in moved_files:
     constants(open(os.path.join(here, name)).read())
