@@ -323,26 +323,113 @@ fn forwardLocalLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: us
 // A load of what a load before it in the block read, with no store, call
 // or other barrier between them (the same address value, width and
 // signedness): a copy of the first (an object's vtable pointer read for
-// two virtual calls, a member read twice).
+// two virtual calls, a member read twice). And a load of what a store
+// right before it wrote there, of its width: the value stored (extended
+// as the load would, when narrow), as a std::optional made empty and
+// tested at once. The places of the frame are one address per block,
+// whichever frame_local names them.
 fn forwardLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: usize) -> usize {
     zeroPair(values, epochs, count)
+    // What the block knows of fields and places (addressPosition): their
+    // base, offset, width and the load or store that read or wrote them.
+    // A store forgets what may overlap it: a field of another base, or of
+    // its own base where the bytes meet.
+    var known_bases: [KNOWN_PLACES]usize = undefined
+    var known_offsets: [KNOWN_PLACES]i64 = undefined
+    var known_widths: [KNOWN_PLACES]i64 = undefined
+    var known_sources: [KNOWN_PLACES]usize = undefined
+    var known: usize = 0
     var current_epoch: usize = 1
     var forwarded: usize = 0
     var index: usize = 0
     while index < count {
         const inst = lir.getInst(ir, index)
         if (isBarrier(inst.opcode) && !copiesIntoFreshStorage(ir, inst, count)) || inst.opcode == lir.Opcode.store { current_epoch += 1 }
-        if inst.opcode == lir.Opcode.load && inst.arg0 != lir.NONE && inst.arg0 < count {
+        if isBarrier(inst.opcode) && !copiesIntoFreshStorage(ir, inst, count) { known = 0 }
+        if inst.opcode == lir.Opcode.store && inst.arg0 != lir.NONE && inst.arg0 < count && inst.arg1 != lir.NONE && inst.arg1 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if !position.0 {
+                known = 0
+                values[inst.arg0] = index
+                epochs[inst.arg0] = current_epoch
+            } else {
+                const width = accessBytes(inst.arg2)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < known {
+                    const apart = known_bases[at] == position.1 && (known_offsets[at] + known_widths[at] <= position.2 || position.2 + width <= known_offsets[at])
+                    if apart {
+                        known_bases[kept] = known_bases[at]
+                        known_offsets[kept] = known_offsets[at]
+                        known_widths[kept] = known_widths[at]
+                        known_sources[kept] = known_sources[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                known = kept
+                if known == KNOWN_PLACES { known -= 1 }
+                known_bases[known] = position.1
+                known_offsets[known] = position.2
+                known_widths[known] = width
+                known_sources[known] = index
+                known += 1
+            }
+        } else if inst.opcode == lir.Opcode.load && inst.arg0 != lir.NONE && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 {
+                const width = accessBytes(inst.arg1)
+                var at: usize = 0
+                var replaced = false
+                while at < known && !replaced {
+                    if known_bases[at] == position.1 && known_offsets[at] == position.2 && known_widths[at] == width {
+                        const earlier = lir.getInst(ir, known_sources[at])
+                        if earlier.opcode == lir.Opcode.load && earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
+                            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+                            replacement.arg0 = known_sources[at]
+                            lir.setInst(ir, index, replacement)
+                            replaced = true
+                        } else if earlier.opcode == lir.Opcode.store {
+                            const replacement = storedValue(ir, earlier, inst)
+                            if replacement.opcode != lir.Opcode.dead {
+                                lir.setInst(ir, index, replacement)
+                                replaced = true
+                            }
+                        }
+                    }
+                    at += 1
+                }
+                if replaced {
+                    forwarded += 1
+                } else if known < KNOWN_PLACES {
+                    known_bases[known] = position.1
+                    known_offsets[known] = position.2
+                    known_widths[known] = width
+                    known_sources[known] = index
+                    known += 1
+                }
+                index += 1
+                continue
+            }
             const address = inst.arg0
             if epochs[address] == current_epoch {
                 const earlier = lir.getInst(ir, values[address])
-                if earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
+                if earlier.opcode == lir.Opcode.load && earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
                     var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
                     replacement.arg0 = values[address]
                     lir.setInst(ir, index, replacement)
                     forwarded += 1
                     index += 1
                     continue
+                }
+                if earlier.opcode == lir.Opcode.store {
+                    const replacement = storedValue(ir, earlier, inst)
+                    if replacement.opcode != lir.Opcode.dead {
+                        lir.setInst(ir, index, replacement)
+                        forwarded += 1
+                        index += 1
+                        continue
+                    }
                 }
             }
             values[address] = index
@@ -351,6 +438,54 @@ fn forwardLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: usize) 
         index += 1
     }
     return forwarded
+}
+
+const KNOWN_PLACES: usize = 32
+
+fn accessBytes(width: usize) -> i64 {
+    if width == lir.NONE { return 8 }
+    return @intCast(i64, width)
+}
+
+// An address as a base and a byte offset from it: the frame (lir.NONE)
+// and rbp's offset for a frame_local or a constant gep from one, the
+// base value and the constant for another gep.
+fn addressPosition(ir: *lir.Lir, address: usize) -> (bool, usize, i64) {
+    const inst = lir.getInst(ir, address)
+    if inst.opcode == lir.Opcode.frame_local { return -> (true, lir.NONE, 0 - @bitCast(i64, inst.arg0)) }
+    if inst.opcode != lir.Opcode.gep || inst.arg0 == lir.NONE { return -> (false, 0, 0) }
+    const count = lir.instCount(ir)
+    if inst.arg0 >= count { return -> (false, 0, 0) }
+    const offset = constantGepOffset(ir, inst, count)
+    if !offset.0 { return -> (false, 0, 0) }
+    const place = lir.getInst(ir, inst.arg0)
+    if place.opcode == lir.Opcode.frame_local { return -> (true, lir.NONE, 0 - @bitCast(i64, place.arg0) + offset.1) }
+    return -> (true, inst.arg0, offset.1)
+}
+
+// What `load` reads from where `store` just wrote: the value, extended
+// as the load extends when narrower than a word; dead when the widths
+// differ or a float would be read as an integer or the other way.
+fn storedValue(ir: *lir.Lir, store: lir.Inst, load: lir.Inst) -> lir.Inst {
+    const none = lir.initInst(lir.Opcode.dead, lir.NONE)
+    const stored = if store.arg2 == lir.NONE { @intCast(usize, 8) } else { store.arg2 }
+    const loaded = if load.arg1 == lir.NONE { @intCast(usize, 8) } else { load.arg1 }
+    if stored != loaded || stored == 0 || stored > 8 { return none }
+    const value = lir.getInst(ir, store.arg1)
+    const value_float = region_loads.floatBits(value.typeId) != 0
+    const load_float = region_loads.floatBits(load.typeId) != 0
+    if value_float != load_float { return none }
+    if loaded == 8 || load_float {
+        if load_float && region_loads.floatBits(value.typeId) != region_loads.floatBits(load.typeId) { return none }
+        var copy = lir.initInst(lir.Opcode.copy, load.typeId)
+        copy.arg0 = store.arg1
+        return copy
+    }
+    var extend = lir.initInst(lir.Opcode.extend, load.typeId)
+    extend.arg0 = store.arg1
+    extend.arg1 = loaded * 8
+    extend.arg2 = if load.arg2 == 1 { @intCast(usize, 1) } else { 0 }
+    return extend
 }
 
 // The upper bits of a value matter to few of its readers: the operators
@@ -785,6 +920,12 @@ fn extendsAlready(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
     if source.opcode == lir.Opcode.load && source.arg1 != lir.NONE && source.arg1 * 8 == inst.arg1 {
         const signed_load = source.arg2 == 1
         return signed_load == (inst.arg2 == 1)
+    }
+    // A mask that leaves no bit at or above the width's top one (`flags &
+    // 8` of a u16): the value is already its extension, either way.
+    if source.opcode == lir.Opcode.bit_and && inst.arg1 > 0 && inst.arg1 < 64 {
+        const mask = if isConstant(ir, source.arg1, count) { constantValue(ir, source.arg1) } else if isConstant(ir, source.arg0, count) { constantValue(ir, source.arg0) } else { @intCast(usize, 0) }
+        return mask != 0 && (mask >> @intCast(u6, inst.arg1 - 1)) == 0
     }
     return false
 }
