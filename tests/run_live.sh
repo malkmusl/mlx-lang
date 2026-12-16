@@ -19,7 +19,9 @@
 # moment, through the heap's allocator kept before it; the blocks from
 # before are counted, not said as invalid frees; the blocks taken after
 # are in the segment's snapshot and allocation ring with the function
-# that asked; and without the bit nothing is seen and nothing said.
+# that asked; and without the bit nothing is seen and nothing said. The
+# bit on, off and on again while the heap and the pages hand the same
+# addresses out again: no double free said, the blocks given back.
 # Last the backup files in $XDG_STATE_HOME/mlx/live/live_program: of 12
 # runs with MLX_FRAMES the newest 10 kept, which `mlx-codemap frames`
 # lists; a profile with MLX_PROFILE=1 naming `spin`, which `mlx-codemap
@@ -105,6 +107,17 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program's memory exited $status (1, 2: it said something; 3: no .memory backup)"
     sed 's/^/     /' "$work/memory.out" "$work"/memory_unwatched.out 2>/dev/null || true
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" memory_again > "$work/memory_again.out" 2>&1 || status=$?
+if [[ $status -eq 13 && -s "$work/memory_again.out" ]]; then status=1; fi
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: memory on, off and on again: addresses handed out again are no double free, and go back"
+else
+    echo "FAIL live: live_program's memory_again exited $status (1: it said something)"
+    sed 's/^/     /' "$work/memory_again.out"
     exit 1
 fi
 
