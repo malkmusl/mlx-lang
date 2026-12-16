@@ -1,0 +1,2095 @@
+// Stage 8 of the kernel's way to a card that takes commands: the engine
+// clock raised from the level the firmware left.
+//
+// A Polaris 10 leaves its firmware at the boot clock of its ROM (300 MHz on
+// the RX 580 these stages were made on) and stays there until a driver
+// hands its controller, the SMC, a table of levels and switches the SMC's
+// power management on. There is no message that sets one clock: Linux 6.6's
+// powerplay (smu7_hwmgr.c, polaris10_smumgr.c, process_pptables_v1_0.c,
+// ppatomctrl.c) builds the table, sends it, enables DPM and then names the
+// levels the SMC may use. This file does the same in three steps, each with
+// one line in the log:
+//
+// P1 changes nothing of the card's state. The levels come from the
+//    card's own PowerPlay table in its ROM (engine clocks with an index
+//    into a table of voltages, memory clocks, the link's levels, the
+//    limits), the rails' controls from its voltage objects, its pins from
+//    its pin table. A voltage the table names by a leakage id is worked out
+//    by the ROM's own GetVoltageInfo table for this chip, the PLL's words
+//    of each clock by its ComputeMemoryEnginePLL table, as Linux has both
+//    done (the two tables are the card's own code and read what they need
+//    of it). Of the card itself the step reads the link's speed and width
+//    and the kind of its memory; the link's index word, which that takes,
+//    is put back. No value of any table is in this file. The step refuses
+//    a table it does not hold whole: a format it does not know, levels
+//    that do not rise, a voltage above the card's own hard limit.
+// P2 switches the SMC's power management on with Linux's sequence
+//    (smu7_enable_dpm_tasks) as Linux runs it with engine levels and SMC
+//    voltage control alone (its feature mask 0x41): the registers, the
+//    memory arbiter's second set made the one in use, the SMC's table and
+//    the arbiter's timings written into the SMC's RAM and read back, then
+//    the messages, each waited for and each answer held against the SMC's
+//    yes. The card stays at its boot level: the SMC is told at once that
+//    it may use that level alone (PPSMC_MSG_SCLKDPM_SetEnabledMask), and
+//    the clock is read back.
+// P3 enables the highest level alone (PPSMC_MSG_SCLKDPM_SetEnabledMask, as
+//    Linux's "force highest" does) and reads the clock back from the SMC.
+//
+// The memory clock stays. The one part of the memory's side that cannot be
+// left out is the arbiter's timing: the memory controller's arbiter is
+// timed in periods of the engine clock, so the SMC needs, for every engine
+// level, the timings to program when it switches to it. They are computed
+// by the ROM's DynamicMemorySettings table, which writes them into the
+// arbiter's first register set; so, as Linux does, the second set is given
+// the running timings and made the one in use first. The per-level timings
+// of the memory itself (Linux's atomctrl_set_ac_timing_ai), which only a
+// change of the memory clock uses, are not written.
+//
+// What Linux does and this file does not, each because brixOS never
+// switches it on: memory levels switched (MCLK DPM), the link's speed
+// switched (PCIe DPM: PPSMC_MSG_PCIeDPM_Disable is sent, as Linux sends it
+// with that feature off), ULV, deep sleep (PPSMC_MSG_MASTER_DeepSleep_OFF,
+// Linux's branch with that feature off), power containment with its fuses,
+// its BAPM matrices and the SMC's power estimate (CAC), the di/dt
+// settings of the graphics block, dynamic spread spectrum, the clock
+// stretcher, AVFS, the EDC controller (PPSMC_MSG_DisableEDCController,
+// Linux's branch for a card without an EDC table), the levels of the video
+// blocks (their counts are 0), and the SMC's fan and thermal control.
+// One thing of the clock stretcher is kept, because it sets a voltage:
+// on a card made for it, Linux asks the ROM for a leakage voltage at 50
+// MHz above a level's clock where the card's table switches the stretcher
+// off for that level; so does P1.
+//
+// HEAT. Since the SMC's fan and thermal control is not switched on, the
+// fan stays in the mode the firmware left and a guard in the kernel holds:
+// `guard` runs from the timer's tick with the temperature the watch of
+// gpu_compute.mlx reads once a second, and at LIMIT degrees or more it
+// has the SMC enable the boot level alone; RESUME degrees below it raises
+// again. LIMIT is 80 C: 5 C below the mark where the watch stops giving
+// the rings new work, so the clock goes down before work is refused, and
+// 10 C or more below the target operating temperature a card of this
+// family names in its table (lower still where a card names less). In the
+// tick nothing is waited for: a message is sent only when the SMC has
+// answered its last one, and its answer is looked at a second later.
+//
+// THE WAY BACK. Every register and every word of the SMC's RAM a step
+// writes is kept first. On a refusal, no answer or a read-back that does
+// not match, the way back runs at once: Linux's own way down for what was
+// switched on (the two enable bits off, PPSMC_MSG_DPM_Disable and
+// _Voltage_Cntl_Disable, the voting clients cleared, _ResetToDefaults, the
+// arbiter back on its first set), then the SMC's tables and the registers
+// as they were, last first; the line says which step failed. An SMC that
+// gave no answer is sent nothing more. The same way runs before the
+// machine restarts or powers off (`down`), and first of all at a start
+// that finds the SMC's voltage controller already on (a start before this
+// one that did not come down).
+//
+// The numbers are Linux 6.6's (smu7_ppsmc.h, smu74.h, smu74_discrete.h,
+// smu7.h, pptable_v1_0.h, atombios.h, hwmgr.h); the registers are
+// ../registers' modules. The card: gpu_engines.mlx's `Hands`, the ROM's
+// interpreter (atom.mlx) with hands that write. The host test:
+// tests/543_gpu_engines_power_runtime.mlx.
+const engines = @import("./gpu_engines.mlx")
+const loaded = @import("./gpu_smc_sdma.mlx")
+const atom = @import("./atom.mlx")
+const smu_7_1_3 = @import("../registers/smu_7_1_3.mlx")
+const gmc_8_1 = @import("../registers/gmc_8_1.mlx")
+const bif_5_0 = @import("../registers/bif_5_0.mlx")
+
+// The stage's number.
+pub const STAGE: usize = 8
+
+// ---- The SMC's messages (smu7_ppsmc.h).
+pub const PPSMC_HasDisplay: usize = 0x5E
+pub const PPSMC_MSG_ResetToDefaults: usize = 0x84
+pub const PPSMC_MSG_Voltage_Cntl_Enable: usize = 0x109
+pub const PPSMC_MSG_Voltage_Cntl_Disable: usize = 0x135
+pub const PPSMC_MSG_PCIeDPM_Disable: usize = 0x13D
+pub const PPSMC_MSG_SCLKDPM_SetEnabledMask: usize = 0x145
+pub const PPSMC_MSG_EnableVRHotGPIOInterrupt: usize = 0x14A
+pub const PPSMC_MSG_DPM_Enable: usize = 0x14E
+pub const PPSMC_MSG_DPM_Disable: usize = 0x14F
+pub const PPSMC_MSG_MASTER_DeepSleep_OFF: usize = 0x190
+pub const PPSMC_MSG_UseNewGPIOScheme: usize = 0x277
+pub const PPSMC_MSG_DisableEDCController: usize = 0x317
+pub const PPSMC_Result_UnknownCmd: usize = 0xFE
+
+// ---- The registers (the generated modules' numbers), the SMC's words by
+// their index, the link's by the PCIE index.
+pub const ixGENERAL_PWRMGT: usize = smu_7_1_3.ixGENERAL_PWRMGT
+pub const GENERAL_PWRMGT__GLOBAL_PWRMGT_EN: usize = smu_7_1_3.GENERAL_PWRMGT__GLOBAL_PWRMGT_EN
+pub const GENERAL_PWRMGT__VOLT_PWRMGT_EN: usize = smu_7_1_3.GENERAL_PWRMGT__VOLT_PWRMGT_EN
+pub const ixSCLK_PWRMGT_CNTL: usize = smu_7_1_3.ixSCLK_PWRMGT_CNTL
+pub const SCLK_PWRMGT_CNTL__SCLK_PWRMGT_OFF: usize = smu_7_1_3.SCLK_PWRMGT_CNTL__SCLK_PWRMGT_OFF
+pub const SCLK_PWRMGT_CNTL__RESET_BUSY_CNT: usize = smu_7_1_3.SCLK_PWRMGT_CNTL__RESET_BUSY_CNT
+pub const SCLK_PWRMGT_CNTL__RESET_SCLK_CNT: usize = smu_7_1_3.SCLK_PWRMGT_CNTL__RESET_SCLK_CNT
+pub const SCLK_PWRMGT_CNTL__DYNAMIC_PM_EN: usize = smu_7_1_3.SCLK_PWRMGT_CNTL__DYNAMIC_PM_EN
+pub const ixCG_DISPLAY_GAP_CNTL: usize = smu_7_1_3.ixCG_DISPLAY_GAP_CNTL
+pub const CG_DISPLAY_GAP_CNTL__DISP_GAP: usize = smu_7_1_3.CG_DISPLAY_GAP_CNTL__DISP_GAP
+pub const CG_DISPLAY_GAP_CNTL__DISP_GAP_MCHG: usize = smu_7_1_3.CG_DISPLAY_GAP_CNTL__DISP_GAP_MCHG
+pub const ixCG_FREQ_TRAN_VOTING_0: usize = smu_7_1_3.ixCG_FREQ_TRAN_VOTING_0
+pub const ixCG_STATIC_SCREEN_PARAMETER: usize = smu_7_1_3.ixCG_STATIC_SCREEN_PARAMETER
+pub const CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD: usize = smu_7_1_3.CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD
+pub const CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD_UNIT: usize = smu_7_1_3.CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD_UNIT
+pub const ixFEATURE_STATUS: usize = smu_7_1_3.ixFEATURE_STATUS
+pub const FEATURE_STATUS__VOLTAGE_CONTROLLER_ON: usize = smu_7_1_3.FEATURE_STATUS__VOLTAGE_CONTROLLER_ON
+pub const ixSMC_SCRATCH9: usize = smu_7_1_3.ixSMC_SCRATCH9
+pub const GPIOPAD_A: usize = smu_7_1_3.GPIOPAD_A
+// (smu7.h's, which the register headers do not have.)
+pub const ixPWR_SVI2_PLANE1_LOAD: usize = 0xC0200280
+pub const PWR_SVI2_PLANE1_LOAD__PSI1: usize = 0x20
+pub const PWR_SVI2_PLANE1_LOAD__PSI0_EN: usize = 0x40
+pub const MC_SEQ_MISC0: usize = gmc_8_1.MC_SEQ_MISC0
+pub const MC_ARB_DRAM_TIMING: usize = gmc_8_1.MC_ARB_DRAM_TIMING
+pub const MC_ARB_DRAM_TIMING_1: usize = gmc_8_1.MC_ARB_DRAM_TIMING_1
+pub const MC_ARB_DRAM_TIMING2: usize = gmc_8_1.MC_ARB_DRAM_TIMING2
+pub const MC_ARB_DRAM_TIMING2_1: usize = gmc_8_1.MC_ARB_DRAM_TIMING2_1
+pub const MC_ARB_BURST_TIME: usize = gmc_8_1.MC_ARB_BURST_TIME
+pub const MC_ARB_BURST_TIME__STATE0: usize = gmc_8_1.MC_ARB_BURST_TIME__STATE0
+pub const MC_ARB_BURST_TIME__STATE1: usize = gmc_8_1.MC_ARB_BURST_TIME__STATE1
+pub const MC_CG_CONFIG: usize = gmc_8_1.MC_CG_CONFIG
+pub const MC_ARB_CG: usize = gmc_8_1.MC_ARB_CG
+pub const MC_ARB_CG__CG_ARB_REQ: usize = gmc_8_1.MC_ARB_CG__CG_ARB_REQ
+pub const PCIE_INDEX: usize = bif_5_0.PCIE_INDEX
+pub const PCIE_DATA: usize = bif_5_0.PCIE_DATA
+pub const ixPCIE_LC_SPEED_CNTL: usize = bif_5_0.ixPCIE_LC_SPEED_CNTL
+pub const PCIE_LC_SPEED_CNTL__LC_CURRENT_DATA_RATE: usize = bif_5_0.PCIE_LC_SPEED_CNTL__LC_CURRENT_DATA_RATE
+pub const ixPCIE_LC_LINK_WIDTH_CNTL: usize = bif_5_0.ixPCIE_LC_LINK_WIDTH_CNTL
+pub const PCIE_LC_LINK_WIDTH_CNTL__LC_LINK_WIDTH_RD: usize = bif_5_0.PCIE_LC_LINK_WIDTH_CNTL__LC_LINK_WIDTH_RD
+pub const ixSWRST_COMMAND_1: usize = bif_5_0.ixSWRST_COMMAND_1
+pub const SWRST_COMMAND_1__RESETLC: usize = bif_5_0.SWRST_COMMAND_1__RESETLC
+
+// ---- Linux's values (smu7_dyn_defaults.h, smu7_hwmgr.h, smu7.h, nid.h).
+pub const VOTING_CLIENTS = [_]usize{ 0x3FFFC102, 0x000400, 0xC00080, 0xC00200, 0xC01680, 0xC00033, 0xC00033, 0x3FFFC000 }
+pub const STATIC_SCREEN_THRESHOLD: usize = 0x00C8
+pub const DISPLAY_GAP_VBLANK: usize = 1
+pub const DISPLAY_GAP_IGNORE: usize = 3
+pub const MC_CG_ARB_FREQ_F0: usize = 0x0A
+pub const MC_CG_ARB_FREQ_F1: usize = 0x0B
+pub const MC_SEQ_MISC0_GDDR5_MASK: usize = 0xF0000000
+pub const MC_SEQ_MISC0_GDDR5_VALUE: usize = 5
+pub const VOLTAGE_CHANGE_TIMEOUT: usize = 0x1000
+pub const SMU7_VCE_SCLK_HANDSHAKE_DISABLE: usize = 0x00020000
+pub const SMU7_UNUSED_GPIO_PIN: usize = 0x7F
+pub const TARGET_ACTIVITY: usize = 30
+pub const DOWN_HYST: usize = 100
+pub const VOLTAGE_SCALE: usize = 4
+pub const VDDCI_SHIFT: usize = 15
+pub const PHASES_SHIFT: usize = 30
+pub const VDDC_VDDCI_DELTA: usize = 200
+pub const PCIE_SPC: usize = 20
+pub const SYSTEMFLAG_GPIO_DC: usize = 1
+pub const SYSTEMFLAG_GDDR5: usize = 4
+pub const VR_SVI2_PLANE_1: usize = 1
+pub const VR_SVI2_PLANE_2: usize = 2
+pub const VR_SMIO_PATTERN_1: usize = 3
+pub const VR_SMIO_PATTERN_2: usize = 4
+pub const VR_STATIC_VOLTAGE: usize = 5
+pub const VRCONF_VDDCI_SHIFT: usize = 16
+pub const VRCONF_MVDD_SHIFT: usize = 24
+
+// ---- The SMC's RAM (smu74.h's SMU74_Firmware_Header and
+// SMU74_SoftRegisters, by field).
+pub const Header__DpmTable: usize = loaded.SMU74_Firmware_Header__DpmTable
+pub const Header__SoftRegisters: usize = loaded.SMU74_Firmware_Header__SoftRegisters
+pub const Header__mcArbDramTimingTable: usize = 72
+pub const Soft__VoltageChangeTimeout: usize = 44
+pub const Soft__HandshakeDisables: usize = 48
+pub const Soft__AllowMvddSwitch: usize = 112
+
+// SMU74_Discrete_DpmTable (smu74_discrete.h), by field; the SMC reads its
+// numbers most significant byte first.
+pub const Dpm = struct {
+    pub const BYTES: usize = 1884
+    pub const SystemFlags: usize = 108
+    pub const VRConfig: usize = 112
+    pub const SmioMask1: usize = 116
+    pub const SmioMask2: usize = 120
+    pub const SmioTable1: usize = 124
+    pub const SmioTable2: usize = 140
+    pub const MvddLevelCount: usize = 156
+    pub const BapmVddcVidHiSidd: usize = 160
+    pub const BapmVddcVidLoSidd: usize = 176
+    pub const BapmVddcVidHiSidd2: usize = 192
+    pub const GraphicsDpmLevelCount: usize = 208
+    pub const MemoryDpmLevelCount: usize = 209
+    pub const LinkLevelCount: usize = 210
+    pub const ThermOutGpio: usize = 216
+    pub const ThermOutPolarity: usize = 217
+    pub const ThermOutMode: usize = 218
+    pub const VRHotLevel: usize = 220
+    pub const SharedRails: usize = 222
+    pub const GraphicsLevel: usize = 236
+    pub const MemoryACPILevel: usize = 684
+    pub const MemoryLevel: usize = 708
+    pub const LinkLevel: usize = 804
+    pub const ACPILevel: usize = 932
+    pub const Ulv__BifSclkDfs: usize = 1408
+    pub const SclkStepSize: usize = 1444
+    pub const Smio: usize = 1448
+    pub const GraphicsBootLevel: usize = 1580
+    pub const GraphicsVoltageChangeEnable: usize = 1581
+    pub const GraphicsThermThrottleEnable: usize = 1582
+    pub const GraphicsInterval: usize = 1583
+    pub const VoltageInterval: usize = 1584
+    pub const ThermalInterval: usize = 1585
+    pub const TemperatureLimitHigh: usize = 1586
+    pub const TemperatureLimitLow: usize = 1588
+    pub const MemoryBootLevel: usize = 1590
+    pub const MemoryVoltageChangeEnable: usize = 1591
+    pub const BootMVdd: usize = 1592
+    pub const MemoryInterval: usize = 1594
+    pub const MemoryThermThrottleEnable: usize = 1595
+    pub const PCIeBootLinkLevel: usize = 1600
+    pub const PCIeGenInterval: usize = 1601
+    pub const VRHotGpio: usize = 1605
+    pub const AcDcGpio: usize = 1606
+    pub const ThermGpio: usize = 1607
+    pub const DefaultTdp: usize = 1612
+    pub const TargetTdp: usize = 1614
+    pub const TemperatureLimitEdge: usize = 1680
+    pub const TemperatureLimitHotspot: usize = 1682
+    pub const BootVddc: usize = 1684
+    pub const BootVddci: usize = 1686
+    pub const CurrSclkPllRange: usize = 1760
+    pub const SclkFcwRangeTable: usize = 1764
+}
+
+// SMU74_Discrete_GraphicsLevel (56 bytes), SMU_SclkSetting (24),
+// SMU74_Discrete_MemoryLevel (24), SMU74_Discrete_LinkLevel (16),
+// SMU74_Discrete_ACPILevel, SMIO_Pattern (4), a range's entry (8), an entry
+// of SMU74_Discrete_MCArbDramTimingTable (12; eight engine levels by four
+// memory levels).
+pub const Level = struct {
+    pub const BYTES: usize = 56
+    pub const MinVoltage: usize = 0
+    pub const pcieDpmLevel: usize = 4
+    pub const ActivityLevel: usize = 6
+    pub const EnabledForActivity: usize = 26
+    pub const EnabledForThrottle: usize = 27
+    pub const UpHyst: usize = 28
+    pub const DownHyst: usize = 29
+    pub const SclkSetting: usize = 32
+}
+
+pub const Setting = struct {
+    pub const SclkFrequency: usize = 0
+    pub const Fcw_int: usize = 4
+    pub const Fcw_frac: usize = 6
+    pub const Pcc_fcw_int: usize = 8
+    pub const PllRange: usize = 10
+    pub const SSc_En: usize = 11
+    pub const Sclk_slew_rate: usize = 12
+    pub const Pcc_up_slew_rate: usize = 14
+    pub const Pcc_down_slew_rate: usize = 16
+    pub const Fcw1_int: usize = 18
+    pub const Fcw1_frac: usize = 20
+    pub const Sclk_ss_slew_rate: usize = 22
+}
+
+pub const Memory = struct {
+    pub const BYTES: usize = 24
+    pub const MinVoltage: usize = 0
+    pub const MinMvdd: usize = 4
+    pub const MclkFrequency: usize = 8
+    pub const EnabledForThrottle: usize = 13
+    pub const EnabledForActivity: usize = 14
+    pub const UpHyst: usize = 16
+    pub const DownHyst: usize = 17
+    pub const ActivityLevel: usize = 20
+    pub const DisplayWatermark: usize = 22
+}
+
+pub const Link = struct {
+    pub const BYTES: usize = 16
+    pub const PcieGenSpeed: usize = 0
+    pub const PcieLaneCount: usize = 1
+    pub const EnabledForActivity: usize = 2
+    pub const SPC: usize = 3
+    pub const DownThreshold: usize = 4
+    pub const UpThreshold: usize = 8
+    pub const BifSclkDfs: usize = 12
+}
+
+pub const Acpi = struct {
+    pub const MinVoltage: usize = 4
+    pub const SclkSetting: usize = 24
+}
+
+pub const Arb = struct {
+    pub const BYTES: usize = 384
+    pub const ENTRY: usize = 12
+    pub const McArbDramTiming: usize = 0
+    pub const McArbDramTiming2: usize = 4
+    pub const McArbBurstTime: usize = 8
+}
+
+// ---- The ROM's tables (atombios.h's lists, by place) and their fields.
+pub const Data = struct {
+    pub const FirmwareInfo: usize = 4
+    pub const SMU_Info: usize = 8
+    pub const GPIO_Pin_LUT: usize = 12
+    pub const PowerPlayInfo: usize = 15
+    pub const VoltageObjectInfo: usize = 32
+}
+
+pub const Command = struct {
+    pub const ComputeMemoryEnginePLL: usize = 60
+    pub const DynamicMemorySettings: usize = 63
+    pub const GetVoltageInfo: usize = 80
+}
+
+// ATOM_FIRMWARE_INFO_V2_2.
+pub const Firmware = struct {
+    pub const BYTES: usize = 94
+    pub const ulDefaultEngineClock: usize = 8
+    pub const ulDefaultMemoryClock: usize = 12
+    pub const usBootUpVDDCVoltage: usize = 46
+    pub const usBootUpVDDCIVoltage: usize = 78
+    pub const usBootUpMVDDCVoltage: usize = 92
+}
+
+// ATOM_Tonga_POWERPLAYTABLE and the tables it points to (pptable_v1_0.h).
+pub const Play = struct {
+    pub const ucTableRevision: usize = 4
+    pub const ulPlatformCaps: usize = 19
+    pub const usMclkDependencyTableOffset: usize = 43
+    pub const usSclkDependencyTableOffset: usize = 45
+    pub const usVddcLookupTableOffset: usize = 47
+    pub const usPowerTuneTableOffset: usize = 57
+    pub const usHardLimitTableOffset: usize = 59
+    pub const usPCIETableOffset: usize = 61
+    pub const usGPIOTableOffset: usize = 63
+    pub const BYTES: usize = 65
+    pub const REVISION: usize = 7
+    pub const CAP_VDDGFX_CONTROL: usize = 0x1
+    pub const CAP_HARDWAREDC: usize = 0x20
+    pub const CAP_MVDD_CONTROL: usize = 0x1000
+    pub const CAP_VDDCI_CONTROL: usize = 0x8000
+    pub const CAP_COMBINE_PCC_WITH_THERMAL: usize = 0x1000000
+    // A table's entries begin after its revision and its count.
+    pub const ENTRIES: usize = 2
+    // ATOM_Polaris_SCLK_Dependency_Record (15 bytes; the older record of
+    // revision 0 has 11 and the same first fields).
+    pub const SCLK_RECORD: usize = 15
+    pub const SCLK_RECORD_0: usize = 11
+    pub const Sclk__ucVddInd: usize = 0
+    pub const Sclk__ulSclk: usize = 3
+    // (Bit 7: the clock stretcher is off for this level.)
+    pub const Sclk__ucCKSVOffsetandDisable: usize = 10
+    pub const SCLK_CKS_OFF: usize = 0x80
+    // ATOM_Tonga_MCLK_Dependency_Record.
+    pub const MCLK_RECORD: usize = 13
+    pub const Mclk__ucVddcInd: usize = 0
+    pub const Mclk__usVddci: usize = 1
+    pub const Mclk__usMvdd: usize = 5
+    pub const Mclk__ulMclk: usize = 7
+    // ATOM_Tonga_Voltage_Lookup_Record.
+    pub const LOOKUP_RECORD: usize = 8
+    pub const Lookup__usVdd: usize = 0
+    pub const Lookup__usCACLow: usize = 2
+    pub const Lookup__usCACMid: usize = 4
+    pub const Lookup__usCACHigh: usize = 6
+    // ATOM_Tonga_Hard_Limit_Record.
+    pub const Limit__ulSCLKLimit: usize = 0
+    pub const Limit__usVddcLimit: usize = 8
+    // ATOM_Polaris_PowerTune_Table (the hot spot's limit from revision 4).
+    pub const Tune__usTDP: usize = 1
+    pub const Tune__usTjMax: usize = 17
+    pub const Tune__usClockStretchAmount: usize = 25
+    pub const Tune__usTemperatureLimitHotspot: usize = 27
+    pub const TUNE_POLARIS: usize = 4
+    // ATOM_Polaris10_PCIE_Record (revision 1 on).
+    pub const PCIE_RECORD: usize = 8
+    pub const Pcie__ucPCIEGenSpeed: usize = 0
+    pub const Pcie__usPCIELaneWidth: usize = 1
+    pub const Pcie__ulPCIE_Sclk: usize = 4
+    // ATOM_Tonga_GPIO_Table.
+    pub const Gpio__ucVRHotTriggeredSclkDpmIndex: usize = 1
+}
+
+// A voltage named by a leakage id (ATOM_VIRTUAL_VOLTAGE_ID0 and the seven
+// after it), the request for it, the largest it may be (mV, Linux's check).
+pub const ATOM_VIRTUAL_VOLTAGE_ID0: usize = 0xFF01
+pub const LEAKAGE_IDS: usize = 8
+pub const ATOM_GET_VOLTAGE_EVV_VOLTAGE: usize = 9
+pub const EVV_MOST: usize = 2000
+// How far above a level's clock the voltage is asked for where the clock
+// stretcher is off for it (units of 10 kHz: smu7_get_evv_voltages).
+pub const STRETCH_MARGIN: usize = 5000
+// ATOM_VOLTAGE_OBJECT_INFO_V3_1: the objects after the header, each with
+// its type, its mode and its size; a GPIO object's table.
+pub const VOLTAGE_TYPE_VDDC: usize = 1
+pub const VOLTAGE_TYPE_MVDDC: usize = 2
+pub const VOLTAGE_TYPE_VDDCI: usize = 4
+pub const VOLTAGE_TYPE_VDDGFX: usize = 5
+pub const VOLTAGE_OBJ_GPIO_LUT: usize = 0
+pub const VOLTAGE_OBJ_SVID2: usize = 7
+pub const Object__usSize: usize = 2
+pub const Object__ucGpioEntryNum: usize = 5
+pub const Object__ulGpioMaskVal: usize = 8
+pub const Object__asVolGpioLut: usize = 12
+pub const LUT_ENTRY: usize = 6
+pub const Lut__ulVoltageId: usize = 0
+pub const Lut__usVoltageValue: usize = 4
+// ATOM_GPIO_PIN_LUT's entries (4 bytes: the bit's place at 2, the pin's id
+// at 3) and the three pins Linux looks for.
+pub const PIN_ENTRY: usize = 4
+pub const Pin__ucGpioPinBitShift: usize = 2
+pub const Pin__ucGPIO_ID: usize = 3
+pub const PP_AC_DC_SWITCH_GPIO_PINID: usize = 60
+pub const VDDC_VRHOT_GPIO_PINID: usize = 61
+pub const THERMAL_INT_OUTPUT_GPIO_PINID: usize = 65
+// ATOM_SMU_INFO_V2_1: how many ranges, the shared rail, the ranges (12
+// bytes each).
+pub const Smu__ucSclkEntryNum: usize = 4
+pub const Smu__ucSharePowerSource: usize = 6
+pub const Smu__asSclkFcwRangeEntry: usize = 8
+pub const RANGE_ENTRY: usize = 12
+pub const RANGES: usize = 8
+// The flags of a table's request (atombios.h): the PLL's words for an
+// engine clock, a divider of the bus clock, the arbiter's timings.
+pub const COMPUTE_GPUCLK_INPUT_FLAG_SCLK: usize = 1
+pub const COMPUTE_ENGINE_PLL_PARAM: usize = 2
+pub const SET_CLOCK_FREQ_MASK: usize = 0x00FFFFFF
+
+// ---- Ours.
+// How many levels the SMC's table takes (SMU74_MAX_LEVELS_GRAPHICS,
+// _MEMORY, _LINK, _VDDC, SMU_MAX_SMIO_LEVELS).
+pub const LEVELS: usize = 8
+pub const MEMORY_LEVELS: usize = 4
+pub const LINKS: usize = 8
+pub const VOLTAGES: usize = 16
+pub const SMIO: usize = 4
+// The guard's limit and how far below it the clock is raised again
+// (degrees; the file's head says why).
+pub const LIMIT: usize = 80
+pub const RESUME: usize = 10
+pub const TARGET_MARGIN: usize = 5
+// A clock read back is the level's when it is within a hundredth of it
+// (the PLL's fraction), and how often it is asked for after the level was
+// enabled, 10 ms apart (the SMC brings the voltage up first).
+pub const CLOCK_ASKS: usize = 50
+pub const CLOCK_PAUSE: usize = 10000
+// The words of a table's request, the registers a step may keep.
+pub const PARAMS: usize = 16
+pub const KEPT: usize = 64
+pub const TABLE_WORDS: usize = (Dpm.BYTES - Dpm.SystemFlags) / 4
+pub const ARB_WORDS: usize = Arb.BYTES / 4
+pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
+
+// How a rail is set.
+pub const Control = enum(u8) { none, gpio, svid2 }
+
+// How the card's engine clock stands.
+pub const State = enum(u8) {
+    // As the firmware left it: nothing of this stage is on.
+    firmware,
+    // The SMC's power management on, the boot level alone enabled.
+    low,
+    // The highest level alone enabled.
+    raised
+}
+
+// The ROM's interpreter with the card's ROM open (null: none) and the card
+// as a table's run reaches it, with hands that write.
+pub const Tables = struct {
+    machine: ?*atom.Atom
+    hands: atom.Hands
+}
+
+// What stage 8 read, did and keeps.
+pub const Power = struct {
+    tables: Tables
+    rom: []const u8
+    p1: engines.Outcome
+    p2: engines.Outcome
+    p3: engines.Outcome
+    // The stage runs: the timer's tick leaves the SMC's index alone.
+    busy: bool
+    // A byte beyond the ROM was asked for.
+    short: bool
+    // The step in work, for the line of one that fails; a value for it.
+    at: []const u8
+    value: usize
+    // P1: the PowerPlay table's revision and capabilities; the engine
+    // levels (clocks in units of 10 kHz, their voltage's index, mV), the
+    // memory's, the voltages with their three load lines.
+    revision: usize
+    caps: usize
+    sclkCount: usize
+    sclk: [LEVELS]usize
+    sclkIndex: [LEVELS]usize
+    sclkVddc: [LEVELS]usize
+    // The card is made for the clock stretcher (its amount is not 0), and
+    // the levels its table switches the stretcher off for.
+    stretch: usize
+    sclkUnstretched: [LEVELS]bool
+    mclkCount: usize
+    mclk: [MEMORY_LEVELS]usize
+    mclkVddc: [MEMORY_LEVELS]usize
+    mclkVddci: [MEMORY_LEVELS]usize
+    mclkMvdd: [MEMORY_LEVELS]usize
+    lookupCount: usize
+    lookupVdd: [VOLTAGES]usize
+    cacLow: [VOLTAGES]usize
+    cacMid: [VOLTAGES]usize
+    cacHigh: [VOLTAGES]usize
+    // How many voltages the ROM's table worked out from the chip.
+    worked: usize
+    // The power the card is made for (W), its target operating
+    // temperature and its hot spot's limit (C), its hard limits.
+    tdp: usize
+    target: usize
+    hotspot: usize
+    limitSclk: usize
+    limitVddc: usize
+    // The link: its levels (speed, lanes as the SMC counts them), the last
+    // one the link as it runs now; the bus clock of each and its divider.
+    linkCount: usize
+    linkSpeed: [LINKS + 1]usize
+    linkLanes: [LINKS + 1]usize
+    busClock: [LINKS + 1]usize
+    busDivider: [LINKS + 1]usize
+    hotLevel: usize
+    // The boot state (the ROM's firmware information).
+    bootSclk: usize
+    bootMclk: usize
+    bootVddc: usize
+    bootVddci: usize
+    bootMvdd: usize
+    bootLevel: usize
+    memoryBootLevel: usize
+    // The rails: how VDDCI and MVDD are set, their tables (mV, the pins'
+    // pattern, the pins' mask).
+    vddciControl: Control
+    vddciCount: usize
+    vddciValue: [LEVELS]usize
+    vddciSmio: [LEVELS]usize
+    vddciMask: usize
+    mvddControl: Control
+    mvddCount: usize
+    mvddValue: [LEVELS]usize
+    mvddSmio: [LEVELS]usize
+    mvddMask: usize
+    // The pins (their bit's place; NONE: the card has none).
+    hotPin: usize
+    powerPin: usize
+    thermalPin: usize
+    gddr5: bool
+    // The PLL's words of each engine level and of the boot clock (the
+    // five words after the clock of the table's answer).
+    pll: [(LEVELS + 1) * 5]usize
+    // How many of the ROM's tables ran; how the one that did not ended.
+    runs: usize
+    runEnd: atom.End
+    // P2: the SMC's places, the tables as they are sent, the words they
+    // covered before, the registers written with what each held.
+    dpmTable: usize
+    softRegisters: usize
+    arbTable: usize
+    table: [Dpm.BYTES]u8
+    arb: [Arb.BYTES]u8
+    oldTable: [TABLE_WORDS]usize
+    oldArb: [ARB_WORDS]usize
+    tableWritten: bool
+    arbWritten: bool
+    keptKind: [KEPT]usize
+    keptAt: [KEPT]usize
+    keptValue: [KEPT]usize
+    keptCount: usize
+    full: bool
+    // The messages: how many were sent, the last one and its answer, an
+    // SMC that gave no answer.
+    told: usize
+    lastMessage: usize
+    lastAnswer: usize
+    silent: bool
+    // The arbiter's second set is the one in use; a start before this one
+    // had left the SMC's power management on; the SMC's firmware does not
+    // know the new pin scheme it was asked for.
+    switched: bool
+    wasOn: bool
+    oldScheme: bool
+    // The SMC said yes to this stage's message that switches its voltage
+    // control on, and to the one that switches its engine levels on: the
+    // way back switches each off again whatever the SMC's status says.
+    voltageOn: bool
+    levelsOn: bool
+    // P3 and the guard: the level raised to, how the clock stands, the
+    // clock before and as last read back (units of 10 kHz), the limit; the
+    // reading last acted on, the message in the air (0: none; 1: down; 2:
+    // up), how often the clock went down and up, how often the SMC did not
+    // take the guard's message, how often the guard said that it asks for
+    // a level (the first three times each way).
+    top: usize
+    state: State
+    before: usize
+    after: usize
+    limit: usize
+    seen: usize
+    pending: usize
+    downs: usize
+    ups: usize
+    deaf: usize
+    saidDown: usize
+    saidUp: usize
+    hot: bool
+}
+
+// What a kept word is: a register, a word of the SMC's, one of the link's.
+const KEPT_REGISTER: usize = 0
+const KEPT_SMC: usize = 1
+const KEPT_PCIE: usize = 2
+
+// ---- Reaching the card.
+
+fn rd(e: *engines.Engines, number: usize) -> usize { return engines.registerRead(e, number) }
+
+fn wr(e: *engines.Engines, number: usize, value: usize) -> void { engines.registerWrite(e, number, value) }
+
+fn say(e: *engines.Engines, text: []const u8) -> void {
+    const write = e.*.hands.say
+    write(text)
+}
+
+fn now(e: *engines.Engines) -> usize {
+    const clock = e.*.hands.now
+    return clock()
+}
+
+fn pause(e: *engines.Engines, microseconds: usize) -> void {
+    const wait = e.*.hands.pause
+    wait(microseconds)
+}
+
+fn field(mask: usize, value: usize) -> usize {
+    var shift: usize = 0
+    while shift < 32 && (mask >> @intCast(u6, shift)) & 1 == 0 { shift += 1 }
+    return (value << @intCast(u6, shift)) & mask
+}
+
+fn get(value: usize, mask: usize) -> usize {
+    var shift: usize = 0
+    while shift < 32 && (mask >> @intCast(u6, shift)) & 1 == 0 { shift += 1 }
+    return (value & mask) >> @intCast(u6, shift)
+}
+
+// A word of the SMC's by its index (vi_smc_rreg, vi_smc_wreg), one of the
+// link's by the PCIE index (vi_pcie_rreg, vi_pcie_wreg).
+fn smcRead(e: *engines.Engines, address: usize) -> usize {
+    wr(e, engines.SMC_IND_INDEX_11, address)
+    return rd(e, engines.SMC_IND_DATA_11)
+}
+
+fn smcWrite(e: *engines.Engines, address: usize, value: usize) -> void {
+    wr(e, engines.SMC_IND_INDEX_11, address)
+    wr(e, engines.SMC_IND_DATA_11, value)
+}
+
+fn pcieRead(e: *engines.Engines, address: usize) -> usize {
+    wr(e, PCIE_INDEX, address)
+    _ = rd(e, PCIE_INDEX)
+    return rd(e, PCIE_DATA)
+}
+
+fn pcieWrite(e: *engines.Engines, address: usize, value: usize) -> void {
+    wr(e, PCIE_INDEX, address)
+    _ = rd(e, PCIE_INDEX)
+    wr(e, PCIE_DATA, value)
+    _ = rd(e, PCIE_DATA)
+}
+
+fn readKind(e: *engines.Engines, kind: usize, at: usize) -> usize {
+    if kind == KEPT_SMC { return smcRead(e, at) }
+    if kind == KEPT_PCIE { return pcieRead(e, at) }
+    return rd(e, at)
+}
+
+fn writeKind(e: *engines.Engines, kind: usize, at: usize, value: usize) -> void {
+    if kind == KEPT_SMC {
+        smcWrite(e, at, value)
+    } else if kind == KEPT_PCIE {
+        pcieWrite(e, at, value)
+    } else {
+        wr(e, at, value)
+    }
+}
+
+// A word written by a step: what it held kept first (the way back).
+fn put(e: *engines.Engines, p: *Power, kind: usize, at: usize, value: usize) -> void {
+    if p.*.keptCount >= KEPT {
+        p.*.full = true
+    } else {
+        p.*.keptKind[p.*.keptCount] = kind
+        p.*.keptAt[p.*.keptCount] = at
+        p.*.keptValue[p.*.keptCount] = readKind(e, kind, at)
+        p.*.keptCount += 1
+    }
+    writeKind(e, kind, at, value)
+}
+
+// A field of a word written so (Linux's PHM_WRITE_..._FIELD: read, then
+// written whole).
+fn putField(e: *engines.Engines, p: *Power, kind: usize, at: usize, mask: usize, value: usize) -> void { put(e, p, kind, at, (readKind(e, kind, at) & ~mask) | field(mask, value)) }
+
+// The words the steps wrote put back as they were, last first; how many.
+fn putBack(e: *engines.Engines, p: *Power) -> usize {
+    const count = p.*.keptCount
+    while p.*.keptCount > 0 {
+        p.*.keptCount -= 1
+        writeKind(e, p.*.keptKind[p.*.keptCount], p.*.keptAt[p.*.keptCount], p.*.keptValue[p.*.keptCount])
+    }
+    return count
+}
+
+// The SMC's answer register not 0, a million looks at most (Linux's
+// PHM_WAIT_FIELD_UNEQUAL).
+fn answered(e: *engines.Engines) -> bool {
+    var k: usize = 0
+    while k < loaded.AMD_MAX_USEC_TIMEOUT {
+        if rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP != 0 { return true }
+        pause(e, 1)
+        k += 1
+    }
+    return false
+}
+
+// A message with its parameter (smu7_send_msg_to_smc_with_parameter): the
+// earlier answer waited for, the parameter, the answer cleared, the
+// message, its answer waited for. Whether the SMC said yes; an SMC that
+// gave no answer is marked, and nothing more is sent to it.
+fn tell(e: *engines.Engines, p: *Power, number: usize, parameter: usize) -> bool {
+    p.*.lastMessage = number
+    p.*.lastAnswer = 0
+    if p.*.silent { return false }
+    if !answered(e) {
+        p.*.silent = true
+        return false
+    }
+    wr(e, loaded.SMC_MSG_ARG_0, parameter)
+    wr(e, loaded.SMC_RESP_0, 0)
+    wr(e, loaded.SMC_MESSAGE_0, number)
+    p.*.told += 1
+    if !answered(e) {
+        p.*.silent = true
+        return false
+    }
+    p.*.lastAnswer = rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP
+    return p.*.lastAnswer == loaded.PPSMC_Result_OK
+}
+
+// The engine clock the SMC says it runs at, in units of 10 kHz (0: no
+// answer in a twentieth of a second, or not its yes).
+fn clockNow(e: *engines.Engines) -> usize {
+    var k: usize = 0
+    while k < loaded.CLOCK_LOOKS && rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP == 0 {
+        pause(e, 1)
+        k += 1
+    }
+    if k == loaded.CLOCK_LOOKS { return 0 }
+    wr(e, loaded.SMC_RESP_0, 0)
+    wr(e, loaded.SMC_MESSAGE_0, loaded.PPSMC_MSG_API_GetSclkFrequency)
+    k = 0
+    while k < loaded.CLOCK_LOOKS && rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP == 0 {
+        pause(e, 1)
+        k += 1
+    }
+    if rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP != loaded.PPSMC_Result_OK { return 0 }
+    return rd(e, loaded.SMC_MSG_ARG_0)
+}
+
+// ---- The log's words.
+
+fn decimal(e: *engines.Engines, value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(e, digits[at..20])
+}
+
+fn hex(e: *engines.Engines, value: usize) -> void {
+    var digits: usize = 1
+    while digits < 16 && (value >> @intCast(u6, digits * 4)) != 0 { digits += 1 }
+    var text: [18]u8 = undefined
+    text[0] = 48
+    text[1] = 120
+    var k: usize = 0
+    while k < digits {
+        const digit = (value >> @intCast(u6, (digits - 1 - k) * 4)) & 15
+        text[2 + k] = @intCast(u8, if digit < 10 { 48 + digit } else { 87 + digit })
+        k += 1
+    }
+    say(e, text[0..2 + digits])
+}
+
+fn num(e: *engines.Engines, label: []const u8, value: usize) -> void {
+    say(e, label)
+    decimal(e, value)
+}
+
+fn word(e: *engines.Engines, label: []const u8, value: usize) -> void {
+    say(e, label)
+    hex(e, value)
+}
+
+// " 1340.00 MHz" of a clock in units of 10 kHz, after its label.
+fn megahertz(e: *engines.Engines, label: []const u8, tens: usize) -> void {
+    say(e, label)
+    say(e, " ")
+    decimal(e, tens / 100)
+    say(e, ".")
+    if tens % 100 < 10 { say(e, "0") }
+    decimal(e, tens % 100)
+    say(e, " MHz")
+}
+
+fn took(e: *engines.Engines) -> void {
+    num(e, " (", (now(e) - e.*.began) / 1000000)
+    say(e, " ms)\n")
+}
+
+fn controlName(control: Control) -> []const u8 {
+    if control == Control.gpio { return "by pins" }
+    if control == Control.svid2 { return "by SVI2" }
+    return "fixed"
+}
+
+// ---- The ROM's bytes (0, and marked, beyond it).
+
+fn byte(p: *Power, at: usize) -> usize {
+    if at >= p.*.rom.length {
+        p.*.short = true
+        return 0
+    }
+    return @intCast(usize, p.*.rom[at])
+}
+
+fn two(p: *Power, at: usize) -> usize { return byte(p, at) | (byte(p, at + 1) << 8) }
+
+fn four(p: *Power, at: usize) -> usize { return two(p, at) | (two(p, at + 2) << 16) }
+
+// One of the ROM's command tables run with `params` as its request.
+// Whether it ran to its end; how it ended otherwise is kept.
+fn runTable(p: *Power, table: usize, params: []u32) -> bool {
+    const machine = p.*.tables.machine.?
+    const limits = atom.Limits.usual()
+    var result: atom.Result = undefined
+    const done = machine.run(&p.*.tables.hands, table, params, &limits, &result)
+    p.*.runs += 1
+    if !done { p.*.runEnd = result.end }
+    return done
+}
+
+fn clear(params: *[PARAMS]u32) -> void {
+    var k: usize = 0
+    while k < PARAMS {
+        params.*[k] = 0
+        k += 1
+    }
+}
+
+// ---- P1: the card's own tables read.
+
+// The record anew (nothing tried yet), with the ROM's interpreter.
+pub fn begin(p: *Power, tables: *const Tables) -> void {
+    p.*.tables = tables.*
+    p.*.rom = ""
+    p.*.p1 = engines.Outcome.not_tried
+    p.*.p2 = engines.Outcome.not_tried
+    p.*.p3 = engines.Outcome.not_tried
+    p.*.busy = false
+    p.*.short = false
+    p.*.at = ""
+    p.*.value = 0
+    p.*.sclkCount = 0
+    p.*.mclkCount = 0
+    p.*.lookupCount = 0
+    p.*.worked = 0
+    p.*.linkCount = 0
+    p.*.runs = 0
+    p.*.runEnd = atom.End.done
+    p.*.tableWritten = false
+    p.*.arbWritten = false
+    p.*.keptCount = 0
+    p.*.full = false
+    p.*.told = 0
+    p.*.lastMessage = 0
+    p.*.lastAnswer = 0
+    p.*.silent = false
+    p.*.switched = false
+    p.*.wasOn = false
+    p.*.oldScheme = false
+    p.*.voltageOn = false
+    p.*.levelsOn = false
+    p.*.saidDown = 0
+    p.*.saidUp = 0
+    p.*.top = 0
+    p.*.bootLevel = 0
+    p.*.memoryBootLevel = 0
+    p.*.state = State.firmware
+    p.*.before = 0
+    p.*.after = 0
+    p.*.limit = LIMIT
+    p.*.seen = 0
+    p.*.pending = 0
+    p.*.downs = 0
+    p.*.ups = 0
+    p.*.deaf = 0
+    p.*.hot = false
+}
+
+// Whether the card's voltage objects have one of `kind` set in `mode`
+// (atomctrl_is_voltage_controlled_by_gpio_v3); where it begins (0: none).
+fn voltageObject(p: *Power, kind: usize, mode: usize) -> usize {
+    const machine = p.*.tables.machine.?
+    const table = machine.dataTable(Data.VoltageObjectInfo)
+    if table == 0 { return 0 }
+    const size = two(p, table)
+    var at: usize = 4
+    while at + 4 <= size {
+        const length = two(p, table + at + Object__usSize)
+        if length < 4 { return 0 }
+        if byte(p, table + at) == kind && byte(p, table + at + 1) == mode { return table + at }
+        at += length
+    }
+    return 0
+}
+
+// How a rail is set: by the pins' table first, then by SVI2, as Linux
+// asks (smu7_init_dpm_defaults).
+fn controlOf(p: *Power, kind: usize) -> Control {
+    if voltageObject(p, kind, VOLTAGE_OBJ_GPIO_LUT) != 0 { return Control.gpio }
+    if voltageObject(p, kind, VOLTAGE_OBJ_SVID2) != 0 { return Control.svid2 }
+    return Control.none
+}
+
+// A rail's table of the pins (atomctrl_get_voltage_table_v3): its
+// voltages, each with its pattern, and the pins' mask; how many.
+fn pinTable(p: *Power, kind: usize, values: *[LEVELS]usize, patterns: *[LEVELS]usize, mask: *usize) -> usize {
+    const object = voltageObject(p, kind, VOLTAGE_OBJ_GPIO_LUT)
+    if object == 0 { return 0 }
+    var count = byte(p, object + Object__ucGpioEntryNum)
+    if count > LEVELS { count = LEVELS }
+    mask.* = four(p, object + Object__ulGpioMaskVal)
+    var k: usize = 0
+    while k < count {
+        const entry = object + Object__asVolGpioLut + k * LUT_ENTRY
+        patterns.*[k] = four(p, entry + Lut__ulVoltageId)
+        values.*[k] = two(p, entry + Lut__usVoltageValue)
+        k += 1
+    }
+    return count
+}
+
+// A pin's bit (atomctrl_get_pp_assign_pin): NONE when the card has none.
+fn pinOf(p: *Power, id: usize) -> usize {
+    const machine = p.*.tables.machine.?
+    const table = machine.dataTable(Data.GPIO_Pin_LUT)
+    if table == 0 { return NONE }
+    const size = two(p, table)
+    var at: usize = 4
+    while at + PIN_ENTRY <= size {
+        if byte(p, table + at + Pin__ucGPIO_ID) == id { return byte(p, table + at + Pin__ucGpioPinBitShift) }
+        at += PIN_ENTRY
+    }
+    return NONE
+}
+
+// The lanes of a link's width as the SMC counts them
+// (encode_pcie_lane_width), and of a count as the link's register has it.
+fn lanesCode(lanes: usize) -> usize {
+    if lanes >= 16 { return 6 }
+    if lanes >= 12 { return 5 }
+    if lanes >= 8 { return 4 }
+    if lanes >= 4 { return 3 }
+    return lanes
+}
+
+// The PowerPlay table and what it points to, the boot state, the rails and
+// the pins. Why it is not taken ("": it is).
+fn tablesRead(e: *engines.Engines, p: *Power) -> []const u8 {
+    if p.*.tables.machine == null { return "the card's ROM is not open" }
+    const machine = p.*.tables.machine.?
+    p.*.rom = machine.*.rom
+    if !machine.has(Command.ComputeMemoryEnginePLL) || !machine.has(Command.DynamicMemorySettings) || !machine.has(Command.GetVoltageInfo) { return "the ROM lacks one of the three tables the levels are worked out with" }
+    // The boot state.
+    const info = machine.dataTable(Data.FirmwareInfo)
+    if info == 0 || two(p, info) < Firmware.BYTES { return "the ROM's firmware information does not hold the boot voltages" }
+    p.*.bootSclk = four(p, info + Firmware.ulDefaultEngineClock)
+    p.*.bootMclk = four(p, info + Firmware.ulDefaultMemoryClock)
+    p.*.bootVddc = two(p, info + Firmware.usBootUpVDDCVoltage)
+    p.*.bootVddci = two(p, info + Firmware.usBootUpVDDCIVoltage)
+    p.*.bootMvdd = two(p, info + Firmware.usBootUpMVDDCVoltage)
+    // The PowerPlay table.
+    const play = machine.dataTable(Data.PowerPlayInfo)
+    if play == 0 || two(p, play) < Play.BYTES { return "the ROM has no PowerPlay table" }
+    const size = two(p, play)
+    p.*.revision = byte(p, play + Play.ucTableRevision)
+    if p.*.revision < Play.REVISION { return "the PowerPlay table is of a revision before 7" }
+    p.*.caps = four(p, play + Play.ulPlatformCaps)
+    const sclkTable = two(p, play + Play.usSclkDependencyTableOffset)
+    const mclkTable = two(p, play + Play.usMclkDependencyTableOffset)
+    const lookupTable = two(p, play + Play.usVddcLookupTableOffset)
+    const tuneTable = two(p, play + Play.usPowerTuneTableOffset)
+    const limitTable = two(p, play + Play.usHardLimitTableOffset)
+    const pcieTable = two(p, play + Play.usPCIETableOffset)
+    const gpioTable = two(p, play + Play.usGPIOTableOffset)
+    if sclkTable == 0 || mclkTable == 0 || lookupTable == 0 || tuneTable == 0 || limitTable == 0 || pcieTable == 0 { return "the PowerPlay table lacks one of its tables" }
+    if sclkTable >= size || mclkTable >= size || lookupTable >= size || tuneTable >= size || limitTable >= size || pcieTable >= size || gpioTable >= size { return "one of the PowerPlay table's tables lies beyond it" }
+    // The voltages.
+    p.*.lookupCount = byte(p, play + lookupTable + 1)
+    if p.*.lookupCount == 0 || p.*.lookupCount > VOLTAGES { return "the table of voltages is empty or has more than 16" }
+    var k: usize = 0
+    while k < p.*.lookupCount {
+        const record = play + lookupTable + Play.ENTRIES + k * Play.LOOKUP_RECORD
+        p.*.lookupVdd[k] = two(p, record + Play.Lookup__usVdd)
+        p.*.cacLow[k] = two(p, record + Play.Lookup__usCACLow)
+        p.*.cacMid[k] = two(p, record + Play.Lookup__usCACMid)
+        p.*.cacHigh[k] = two(p, record + Play.Lookup__usCACHigh)
+        k += 1
+    }
+    // The engine's levels.
+    const sclkRecord = if byte(p, play + sclkTable) == 0 { Play.SCLK_RECORD_0 } else { Play.SCLK_RECORD }
+    p.*.sclkCount = byte(p, play + sclkTable + 1)
+    if p.*.sclkCount < 2 || p.*.sclkCount > LEVELS { return "the engine has fewer than 2 levels or more than 8" }
+    k = 0
+    while k < p.*.sclkCount {
+        const record = play + sclkTable + Play.ENTRIES + k * sclkRecord
+        p.*.sclkIndex[k] = byte(p, record + Play.Sclk__ucVddInd)
+        p.*.sclk[k] = four(p, record + Play.Sclk__ulSclk)
+        p.*.sclkUnstretched[k] = byte(p, record + Play.Sclk__ucCKSVOffsetandDisable) & Play.SCLK_CKS_OFF != 0
+        if p.*.sclkIndex[k] >= p.*.lookupCount { return "an engine level names a voltage the table does not have" }
+        if p.*.sclk[k] == 0 || (k > 0 && p.*.sclk[k] <= p.*.sclk[k - 1]) { return "the engine's levels do not rise" }
+        k += 1
+    }
+    // The memory's levels.
+    p.*.mclkCount = byte(p, play + mclkTable + 1)
+    if p.*.mclkCount == 0 || p.*.mclkCount > MEMORY_LEVELS { return "the memory has no level or more than 4" }
+    k = 0
+    while k < p.*.mclkCount {
+        const record = play + mclkTable + Play.ENTRIES + k * Play.MCLK_RECORD
+        const index = byte(p, record + Play.Mclk__ucVddcInd)
+        if index >= p.*.lookupCount { return "a memory level names a voltage the table does not have" }
+        // (Its voltage's index for now; the voltage once they are worked
+        // out.)
+        p.*.mclkVddc[k] = index
+        p.*.mclkVddci[k] = two(p, record + Play.Mclk__usVddci)
+        p.*.mclkMvdd[k] = two(p, record + Play.Mclk__usMvdd)
+        p.*.mclk[k] = four(p, record + Play.Mclk__ulMclk)
+        if p.*.mclk[k] == 0 || (k > 0 && p.*.mclk[k] <= p.*.mclk[k - 1]) { return "the memory's levels do not rise" }
+        k += 1
+    }
+    if p.*.bootSclk == 0 || p.*.bootSclk > p.*.sclk[p.*.sclkCount - 1] || p.*.bootMclk == 0 || p.*.bootMclk > p.*.mclk[p.*.mclkCount - 1] { return "the boot clocks are not within the levels" }
+    // What the card is made for, its limits.
+    p.*.tdp = two(p, play + tuneTable + Play.Tune__usTDP)
+    p.*.target = two(p, play + tuneTable + Play.Tune__usTjMax)
+    p.*.stretch = two(p, play + tuneTable + Play.Tune__usClockStretchAmount)
+    p.*.hotspot = if byte(p, play + tuneTable) >= Play.TUNE_POLARIS { two(p, play + tuneTable + Play.Tune__usTemperatureLimitHotspot) } else { 0 }
+    if p.*.target < 40 || p.*.target > 255 { return "the target operating temperature is not one" }
+    if byte(p, play + limitTable + 1) == 0 { return "the table of hard limits is empty" }
+    p.*.limitSclk = four(p, play + limitTable + Play.ENTRIES + Play.Limit__ulSCLKLimit)
+    p.*.limitVddc = two(p, play + limitTable + Play.ENTRIES + Play.Limit__usVddcLimit)
+    p.*.hotLevel = if gpioTable != 0 { byte(p, play + gpioTable + Play.Gpio__ucVRHotTriggeredSclkDpmIndex) } else { 0 }
+    // The link: its levels from the table (smu7_setup_default_pcie_table:
+    // the first entry is not a level, eight entries at most, one more
+    // level kept for the link as it is), none faster or wider than the
+    // link runs now.
+    const speedNow = get(pcieRead(e, ixPCIE_LC_SPEED_CNTL), PCIE_LC_SPEED_CNTL__LC_CURRENT_DATA_RATE)
+    const lanesNow = get(pcieRead(e, ixPCIE_LC_LINK_WIDTH_CNTL), PCIE_LC_LINK_WIDTH_CNTL__LC_LINK_WIDTH_RD)
+    if byte(p, play + pcieTable) == 0 { return "the link's table is of the format before Polaris" }
+    var entries = byte(p, play + pcieTable + 1)
+    if entries > LINKS { entries = LINKS }
+    if entries < 2 { return "the link's table has fewer than 2 entries" }
+    p.*.linkCount = entries - 1
+    k = 0
+    while k < entries {
+        const record = play + pcieTable + Play.ENTRIES + k * Play.PCIE_RECORD
+        p.*.busClock[k] = four(p, record + Play.Pcie__ulPCIE_Sclk)
+        if k > 0 {
+            const speed = byte(p, record + Play.Pcie__ucPCIEGenSpeed)
+            const lanes = lanesCode(byte(p, record + Play.Pcie__usPCIELaneWidth))
+            p.*.linkSpeed[k - 1] = if speed < speedNow { speed } else { speedNow }
+            p.*.linkLanes[k - 1] = if lanes < lanesNow { lanes } else { lanesNow }
+        }
+        k += 1
+    }
+    p.*.linkSpeed[p.*.linkCount] = speedNow
+    p.*.linkLanes[p.*.linkCount] = lanesNow
+    // The rails.
+    if voltageObject(p, VOLTAGE_TYPE_VDDC, VOLTAGE_OBJ_SVID2) == 0 { return "the card's VDDC is not set by SVI2" }
+    if p.*.caps & Play.CAP_VDDGFX_CONTROL != 0 && voltageObject(p, VOLTAGE_TYPE_VDDGFX, VOLTAGE_OBJ_SVID2) != 0 { return "the card has a rail of its own for VDDGFX" }
+    p.*.vddciControl = if p.*.caps & Play.CAP_VDDCI_CONTROL != 0 { controlOf(p, VOLTAGE_TYPE_VDDCI) } else { Control.none }
+    p.*.mvddControl = if p.*.caps & Play.CAP_MVDD_CONTROL != 0 { controlOf(p, VOLTAGE_TYPE_MVDDC) } else { Control.none }
+    p.*.vddciCount = 0
+    p.*.vddciMask = 0
+    p.*.mvddCount = 0
+    p.*.mvddMask = 0
+    if p.*.vddciControl == Control.gpio { p.*.vddciCount = pinTable(p, VOLTAGE_TYPE_VDDCI, &p.*.vddciValue, &p.*.vddciSmio, &p.*.vddciMask) }
+    if p.*.mvddControl == Control.gpio { p.*.mvddCount = pinTable(p, VOLTAGE_TYPE_MVDDC, &p.*.mvddValue, &p.*.mvddSmio, &p.*.mvddMask) }
+    // (By SVI2 a rail's table is the memory levels' own voltages, each
+    // once: phm_get_svi2_vddci_voltage_table and its twin.)
+    k = 0
+    while k < p.*.mclkCount {
+        if p.*.vddciControl == Control.svid2 && (p.*.vddciCount == 0 || p.*.vddciValue[p.*.vddciCount - 1] != p.*.mclkVddci[k]) {
+            p.*.vddciValue[p.*.vddciCount] = p.*.mclkVddci[k]
+            p.*.vddciSmio[p.*.vddciCount] = 0
+            p.*.vddciCount += 1
+        }
+        if p.*.mvddControl == Control.svid2 && (p.*.mvddCount == 0 || p.*.mvddValue[p.*.mvddCount - 1] != p.*.mclkMvdd[k]) {
+            p.*.mvddValue[p.*.mvddCount] = p.*.mclkMvdd[k]
+            p.*.mvddSmio[p.*.mvddCount] = 0
+            p.*.mvddCount += 1
+        }
+        k += 1
+    }
+    if p.*.vddciControl != Control.none && p.*.vddciCount == 0 { return "VDDCI is set by the SMC but has no table" }
+    if p.*.mvddControl != Control.none && p.*.mvddCount == 0 { return "MVDD is set by the SMC but has no table" }
+    // The pins, the memory's kind.
+    p.*.hotPin = pinOf(p, VDDC_VRHOT_GPIO_PINID)
+    p.*.powerPin = pinOf(p, PP_AC_DC_SWITCH_GPIO_PINID)
+    p.*.thermalPin = pinOf(p, THERMAL_INT_OUTPUT_GPIO_PINID)
+    p.*.gddr5 = get(rd(e, MC_SEQ_MISC0), MC_SEQ_MISC0_GDDR5_MASK) == MC_SEQ_MISC0_GDDR5_VALUE
+    if machine.dataTable(Data.SMU_Info) == 0 { return "the ROM has no table of the PLL's ranges" }
+    if p.*.short { return "one of the ROM's tables ends beyond the ROM" }
+    return ""
+}
+
+// The voltages the table names by a leakage id worked out by the ROM's
+// GetVoltageInfo for this chip at the first engine level that uses each
+// (smu7_get_evv_voltages, atomctrl_get_voltage_evv_on_sclk_ai: the answer
+// is in hundredths of a mV), then every level's voltage taken from the
+// table. Linux takes any voltage below 2 V; here one above the VDDC of
+// the card's own hard limit record is refused as well, where that record
+// names a voltage: these tables are read by code no card has run yet, and
+// a voltage read from the wrong place must not reach the regulator. Why
+// not ("": done).
+fn voltagesWorked(p: *Power) -> []const u8 {
+    var id: usize = 0
+    while id < LEAKAGE_IDS {
+        const named = ATOM_VIRTUAL_VOLTAGE_ID0 + id
+        var level: usize = 0
+        while level < p.*.sclkCount && p.*.lookupVdd[p.*.sclkIndex[level]] != named { level += 1 }
+        if level < p.*.sclkCount {
+            var params: [PARAMS]u32 = undefined
+            clear(&params)
+            params[0] = @intCast(u32, VOLTAGE_TYPE_VDDC | (ATOM_GET_VOLTAGE_EVV_VOLTAGE << 8) | (named << 16))
+            // (Above the level's clock where the stretcher is off for it,
+            // on a card made for the stretcher; never for the first level.)
+            const margin = if p.*.stretch != 0 && level != 0 && p.*.sclkUnstretched[level] { STRETCH_MARGIN } else { 0 }
+            params[1] = @intCast(u32, p.*.sclk[level] + margin)
+            p.*.value = named
+            if !runTable(p, Command.GetVoltageInfo, params[0..]) { return "the ROM's GetVoltageInfo did not run to its end for a leakage voltage" }
+            const voltage = @intCast(usize, params[0]) / 100
+            if voltage == 0 || voltage >= EVV_MOST { return "the ROM's GetVoltageInfo gave no voltage for a leakage id" }
+            var k: usize = 0
+            while k < p.*.lookupCount {
+                if p.*.lookupVdd[k] == named { p.*.lookupVdd[k] = voltage }
+                k += 1
+            }
+            p.*.worked += 1
+        }
+        id += 1
+    }
+    var k: usize = 0
+    while k < p.*.sclkCount {
+        p.*.sclkVddc[k] = p.*.lookupVdd[p.*.sclkIndex[k]]
+        p.*.value = p.*.sclkVddc[k]
+        if p.*.sclkVddc[k] <= VDDC_VDDCI_DELTA || p.*.sclkVddc[k] >= EVV_MOST { return "an engine level's voltage is none" }
+        if p.*.limitVddc != 0 && p.*.sclkVddc[k] > p.*.limitVddc { return "an engine level's voltage is above the card's own hard limit" }
+        k += 1
+    }
+    k = 0
+    while k < p.*.mclkCount {
+        p.*.mclkVddc[k] = p.*.lookupVdd[p.*.mclkVddc[k]]
+        p.*.value = p.*.mclkVddc[k]
+        if p.*.mclkVddc[k] <= VDDC_VDDCI_DELTA || p.*.mclkVddc[k] >= EVV_MOST { return "a memory level's voltage is none" }
+        if p.*.limitVddc != 0 && p.*.mclkVddc[k] > p.*.limitVddc { return "a memory level's voltage is above the card's own hard limit" }
+        k += 1
+    }
+    if p.*.limitSclk != 0 && p.*.sclk[p.*.sclkCount - 1] > p.*.limitSclk {
+        p.*.value = p.*.limitSclk
+        return "the highest engine level is above the card's own hard limit"
+    }
+    // The table of voltages in rising order (smu7_sort_lookup_table), for
+    // the load lines the SMC is given.
+    var a: usize = 1
+    while a < p.*.lookupCount {
+        var b = a
+        while b > 0 && p.*.lookupVdd[b] < p.*.lookupVdd[b - 1] {
+            const vdd = p.*.lookupVdd[b]
+            const low = p.*.cacLow[b]
+            const mid = p.*.cacMid[b]
+            const high = p.*.cacHigh[b]
+            p.*.lookupVdd[b] = p.*.lookupVdd[b - 1]
+            p.*.cacLow[b] = p.*.cacLow[b - 1]
+            p.*.cacMid[b] = p.*.cacMid[b - 1]
+            p.*.cacHigh[b] = p.*.cacHigh[b - 1]
+            p.*.lookupVdd[b - 1] = vdd
+            p.*.cacLow[b - 1] = low
+            p.*.cacMid[b - 1] = mid
+            p.*.cacHigh[b - 1] = high
+            b -= 1
+        }
+        a += 1
+    }
+    return ""
+}
+
+// The PLL's words of every engine level and of the boot clock, and the bus
+// clock's divider of every link level, by the ROM's
+// ComputeMemoryEnginePLL (atomctrl_get_engine_pll_dividers_ai and
+// atomctrl_get_dfs_pll_dividers_vi). Why not ("": done).
+fn clocksWorked(p: *Power) -> []const u8 {
+    var k: usize = 0
+    while k <= p.*.sclkCount {
+        const clock = if k < p.*.sclkCount { p.*.sclk[k] } else { p.*.bootSclk }
+        var params: [PARAMS]u32 = undefined
+        clear(&params)
+        params[0] = @intCast(u32, (clock & SET_CLOCK_FREQ_MASK) | (COMPUTE_GPUCLK_INPUT_FLAG_SCLK << 24))
+        p.*.value = clock
+        if !runTable(p, Command.ComputeMemoryEnginePLL, params[0..]) { return "the ROM's ComputeMemoryEnginePLL did not run to its end for an engine clock" }
+        var w: usize = 0
+        while w < 5 {
+            p.*.pll[k * 5 + w] = @intCast(usize, params[1 + w])
+            w += 1
+        }
+        if p.*.pll[k * 5] == 0 { return "the ROM's ComputeMemoryEnginePLL gave no words for an engine clock" }
+        k += 1
+    }
+    k = 0
+    while k <= p.*.linkCount {
+        var params: [PARAMS]u32 = undefined
+        clear(&params)
+        params[0] = @intCast(u32, p.*.busClock[k] & SET_CLOCK_FREQ_MASK)
+        p.*.value = p.*.busClock[k]
+        if !runTable(p, Command.ComputeMemoryEnginePLL, params[0..]) { return "the ROM's ComputeMemoryEnginePLL did not run to its end for a bus clock" }
+        p.*.busDivider[k] = @intCast(usize, params[0]) >> 24
+        k += 1
+    }
+    return ""
+}
+
+// ---- P2: the SMC's table made.
+
+fn b8(p: *Power, at: usize, value: usize) -> void { p.*.table[at] = @intCast(u8, value & 0xFF) }
+
+fn b16(p: *Power, at: usize, value: usize) -> void {
+    b8(p, at, value >> 8)
+    b8(p, at + 1, value)
+}
+
+fn b32(p: *Power, at: usize, value: usize) -> void {
+    b16(p, at, value >> 16)
+    b16(p, at + 2, value)
+}
+
+// The voltage the SMC's table of VDDCI has at or above `voltage`
+// (phm_find_closest_vddci: the highest when none is).
+fn closestVddci(p: *Power, voltage: usize) -> usize {
+    var k: usize = 0
+    while k < p.*.vddciCount {
+        if p.*.vddciValue[k] >= voltage { return p.*.vddciValue[k] }
+        k += 1
+    }
+    return p.*.vddciValue[p.*.vddciCount - 1]
+}
+
+// The word of voltages of the first level at or above `clock`
+// (polaris10_get_dependency_volt_by_clk): VDDC in quarters of a mV, VDDCI
+// above it (the boot's where the SMC does not set it, the level's own, or
+// the table's nearest to 200 mV below VDDC), one phase; MVDD in `mvdd`.
+fn voltageOf(p: *Power, memory: bool, clock: usize, mvdd: *usize) -> usize {
+    const count = if memory { p.*.mclkCount } else { p.*.sclkCount }
+    var k: usize = 0
+    while k + 1 < count && (if memory { p.*.mclk[k] } else { p.*.sclk[k] }) < clock { k += 1 }
+    const vddc = if memory { p.*.mclkVddc[k] } else { p.*.sclkVddc[k] }
+    const own = if memory { p.*.mclkVddci[k] } else { 0 }
+    var vddci = p.*.bootVddci
+    if p.*.vddciControl != Control.none { vddci = if own != 0 { own } else { closestVddci(p, vddc - VDDC_VDDCI_DELTA) } }
+    mvdd.* = 0
+    if p.*.mvddControl == Control.none {
+        mvdd.* = p.*.bootMvdd * VOLTAGE_SCALE
+    } else if memory && p.*.mclkMvdd[k] != 0 {
+        mvdd.* = p.*.mclkMvdd[k] * VOLTAGE_SCALE
+    }
+    return (vddc * VOLTAGE_SCALE) | ((vddci * VOLTAGE_SCALE) << @intCast(u6, VDDCI_SHIFT)) | (@intCast(usize, 1) << @intCast(u6, PHASES_SHIFT))
+}
+
+// An SMU_SclkSetting at `at` (polaris10_calculate_sclk_params): the clock
+// and the words the ROM's table gave for it.
+fn settingAt(p: *Power, at: usize, clock: usize, which: usize) -> void {
+    const w = which * 5
+    b32(p, at + Setting.SclkFrequency, clock)
+    b16(p, at + Setting.Fcw_frac, p.*.pll[w] & 0xFFFF)
+    b16(p, at + Setting.Fcw_int, p.*.pll[w] >> 16)
+    b8(p, at + Setting.PllRange, p.*.pll[w + 1] >> 16)
+    b8(p, at + Setting.SSc_En, p.*.pll[w + 1] >> 24)
+    b16(p, at + Setting.Fcw1_frac, p.*.pll[w + 2] & 0xFFFF)
+    b16(p, at + Setting.Fcw1_int, p.*.pll[w + 2] >> 16)
+    b16(p, at + Setting.Pcc_fcw_int, p.*.pll[w + 3] >> 16)
+    b16(p, at + Setting.Sclk_ss_slew_rate, p.*.pll[w + 4] & 0xFFFF)
+    b16(p, at + Setting.Pcc_up_slew_rate, p.*.pll[w + 4] >> 16)
+    b16(p, at + Setting.Sclk_slew_rate, 0x400)
+    b16(p, at + Setting.Pcc_down_slew_rate, 0xFFFF)
+}
+
+// A load line's voltage as the SMC counts it (convert_to_vid).
+fn vid(voltage: usize) -> usize {
+    if voltage * VOLTAGE_SCALE > 6200 { return 0 }
+    return (6200 - voltage * VOLTAGE_SCALE) / 25
+}
+
+// The SMC's table as polaris10_init_smc_table fills it, less what the
+// file's head leaves out.
+fn tableMade(e: *engines.Engines, p: *Power) -> void {
+    var k: usize = 0
+    while k < Dpm.BYTES {
+        p.*.table[k] = 0
+        k += 1
+    }
+    const machine = p.*.tables.machine.?
+    var mvdd: usize = 0
+    // The rails' tables of pins, the load lines.
+    if p.*.vddciControl == Control.gpio {
+        k = 0
+        while k < p.*.vddciCount && k < SMIO {
+            b16(p, Dpm.SmioTable1 + 4 * k, p.*.vddciValue[k] * VOLTAGE_SCALE)
+            b8(p, Dpm.SmioTable1 + 4 * k + 2, k)
+            b32(p, Dpm.Smio + 4 * k, p.*.vddciSmio[k])
+            k += 1
+        }
+        b32(p, Dpm.SmioMask1, p.*.vddciMask)
+    }
+    if p.*.mvddControl == Control.gpio {
+        k = 0
+        while k < p.*.mvddCount && k < SMIO {
+            b16(p, Dpm.SmioTable2 + 4 * k, p.*.mvddValue[k] * VOLTAGE_SCALE)
+            b8(p, Dpm.SmioTable2 + 4 * k + 2, k)
+            const pattern = (if p.*.vddciControl == Control.gpio && k < p.*.vddciCount { p.*.vddciSmio[k] } else { 0 }) | p.*.mvddSmio[k]
+            b32(p, Dpm.Smio + 4 * k, pattern)
+            k += 1
+        }
+        b32(p, Dpm.SmioMask2, p.*.mvddMask)
+        b32(p, Dpm.MvddLevelCount, if p.*.mvddCount < SMIO { p.*.mvddCount } else { SMIO })
+    }
+    k = 0
+    while k < p.*.lookupCount {
+        b8(p, Dpm.BapmVddcVidLoSidd + k, vid(p.*.cacLow[k]))
+        b8(p, Dpm.BapmVddcVidHiSidd + k, vid(p.*.cacMid[k]))
+        b8(p, Dpm.BapmVddcVidHiSidd2 + k, vid(p.*.cacHigh[k]))
+        k += 1
+    }
+    // The flags: the memory's kind, a card that tells mains from battery
+    // by a pin.
+    const battery = p.*.caps & Play.CAP_HARDWAREDC != 0 && p.*.powerPin != NONE
+    b32(p, Dpm.SystemFlags, (if p.*.gddr5 { SYSTEMFLAG_GDDR5 } else { 0 }) | (if battery { SYSTEMFLAG_GPIO_DC } else { 0 }))
+    // The link's levels; the bus clock's dividers (the first is ULV's).
+    k = 0
+    while k <= p.*.linkCount {
+        const at = Dpm.LinkLevel + k * Link.BYTES
+        b8(p, at + Link.PcieGenSpeed, p.*.linkSpeed[k])
+        b8(p, at + Link.PcieLaneCount, p.*.linkLanes[k])
+        b8(p, at + Link.EnabledForActivity, 1)
+        b8(p, at + Link.SPC, PCIE_SPC)
+        b32(p, at + Link.DownThreshold, 5)
+        b32(p, at + Link.UpThreshold, 30)
+        if k == 0 {
+            b16(p, Dpm.Ulv__BifSclkDfs, p.*.busDivider[0])
+        } else {
+            b16(p, Dpm.LinkLevel + (k - 1) * Link.BYTES + Link.BifSclkDfs, p.*.busDivider[k])
+        }
+        k += 1
+    }
+    b8(p, Dpm.LinkLevelCount, p.*.linkCount)
+    // The engine's levels: only the first enabled, as Linux's table has
+    // them before a state is asked for.
+    k = 0
+    while k < p.*.sclkCount {
+        const at = Dpm.GraphicsLevel + k * Level.BYTES
+        b32(p, at + Level.MinVoltage, voltageOf(p, false, p.*.sclk[k], &mvdd))
+        b8(p, at + Level.pcieDpmLevel, if k < p.*.linkCount - 1 { k } else { p.*.linkCount - 1 })
+        b16(p, at + Level.ActivityLevel, TARGET_ACTIVITY)
+        b8(p, at + Level.EnabledForActivity, if k == 0 { 1 } else { 0 })
+        b8(p, at + Level.EnabledForThrottle, 1)
+        b8(p, at + Level.UpHyst, 0)
+        b8(p, at + Level.DownHyst, DOWN_HYST)
+        settingAt(p, at + Level.SclkSetting, p.*.sclk[k], k)
+        k += 1
+    }
+    b8(p, Dpm.GraphicsDpmLevelCount, p.*.sclkCount)
+    // The PLL's ranges (polaris10_get_sclk_range_table).
+    const ranges = machine.dataTable(Data.SMU_Info)
+    var count = byte(p, ranges + Smu__ucSclkEntryNum)
+    if count > RANGES { count = RANGES }
+    k = 0
+    while k < count {
+        const entry = ranges + Smu__asSclkFcwRangeEntry + k * RANGE_ENTRY
+        const at = Dpm.SclkFcwRangeTable + 8 * k
+        b8(p, at, byte(p, entry + 4))
+        b8(p, at + 1, byte(p, entry + 5))
+        b16(p, at + 2, two(p, entry + 6))
+        b16(p, at + 4, two(p, entry + 8))
+        b16(p, at + 6, two(p, entry + 10))
+        k += 1
+    }
+    if engines.kickerP20(e.*.card.device, e.*.card.revision) || engines.kickerP30(e.*.card.device, e.*.card.revision) { b8(p, Dpm.SharedRails, byte(p, ranges + Smu__ucSharePowerSource)) }
+    // The memory's levels (never switched: the memory clock stays; the
+    // hysteresis is Linux's for a memory 256 bits wide).
+    k = 0
+    while k < p.*.mclkCount {
+        const at = Dpm.MemoryLevel + k * Memory.BYTES
+        b32(p, at + Memory.MinVoltage, voltageOf(p, true, p.*.mclk[k], &mvdd))
+        b32(p, at + Memory.MinMvdd, mvdd)
+        b32(p, at + Memory.MclkFrequency, p.*.mclk[k])
+        b8(p, at + Memory.EnabledForThrottle, 1)
+        b8(p, at + Memory.EnabledForActivity, if k == 0 { 1 } else { 0 })
+        b8(p, at + Memory.UpHyst, 10)
+        b8(p, at + Memory.DownHyst, 60)
+        b16(p, at + Memory.ActivityLevel, 25)
+        b8(p, at + Memory.DisplayWatermark, if k == p.*.mclkCount - 1 { 1 } else { 0 })
+        k += 1
+    }
+    b8(p, Dpm.MemoryDpmLevelCount, p.*.mclkCount)
+    // The level of a card that is switched off by ACPI: the boot clocks.
+    b32(p, Dpm.ACPILevel + Acpi.MinVoltage, voltageOf(p, false, p.*.bootSclk, &mvdd))
+    settingAt(p, Dpm.ACPILevel + Acpi.SclkSetting, p.*.bootSclk, p.*.sclkCount)
+    b32(p, Dpm.MemoryACPILevel + Memory.MclkFrequency, p.*.bootMclk)
+    b32(p, Dpm.MemoryACPILevel + Memory.MinVoltage, voltageOf(p, true, p.*.bootMclk, &mvdd))
+    b32(p, Dpm.MemoryACPILevel + Memory.MinMvdd, if p.*.mvddControl != Control.none { p.*.mvddValue[0] } else { 0 })
+    b8(p, Dpm.MemoryACPILevel + Memory.DownHyst, DOWN_HYST)
+    b16(p, Dpm.MemoryACPILevel + Memory.ActivityLevel, TARGET_ACTIVITY)
+    // The boot level (the first at or above the boot clock) and voltages.
+    b8(p, Dpm.GraphicsBootLevel, p.*.bootLevel)
+    b8(p, Dpm.MemoryBootLevel, p.*.memoryBootLevel)
+    b16(p, Dpm.BootVddc, p.*.bootVddc * VOLTAGE_SCALE)
+    b16(p, Dpm.BootVddci, p.*.bootVddci * VOLTAGE_SCALE)
+    b16(p, Dpm.BootMVdd, p.*.bootMvdd * VOLTAGE_SCALE)
+    // What the card is made for.
+    b16(p, Dpm.DefaultTdp, p.*.tdp * 128)
+    b16(p, Dpm.TargetTdp, p.*.tdp * 128)
+    b16(p, Dpm.TemperatureLimitEdge, p.*.target * 256)
+    b16(p, Dpm.TemperatureLimitHotspot, p.*.hotspot * 256)
+    b16(p, Dpm.TemperatureLimitHigh, p.*.target * 256)
+    b16(p, Dpm.TemperatureLimitLow, (p.*.target - 1) * 256)
+    // The rest as Linux sets it.
+    b32(p, Dpm.CurrSclkPllRange, 0xFF)
+    b8(p, Dpm.GraphicsVoltageChangeEnable, 1)
+    b8(p, Dpm.GraphicsThermThrottleEnable, 1)
+    b8(p, Dpm.GraphicsInterval, 1)
+    b8(p, Dpm.VoltageInterval, 1)
+    b8(p, Dpm.ThermalInterval, 1)
+    b8(p, Dpm.MemoryVoltageChangeEnable, 1)
+    b8(p, Dpm.MemoryInterval, 1)
+    b8(p, Dpm.MemoryThermThrottleEnable, 1)
+    b8(p, Dpm.PCIeBootLinkLevel, p.*.linkCount)
+    b8(p, Dpm.PCIeGenInterval, 1)
+    b8(p, Dpm.ThermGpio, 17)
+    b32(p, Dpm.SclkStepSize, 0x4000)
+    // How the rails are set (polaris10_populate_vr_config).
+    var config = VR_SVI2_PLANE_1
+    var plane = VR_STATIC_VOLTAGE
+    if p.*.vddciControl == Control.svid2 { plane = VR_SVI2_PLANE_2 }
+    if p.*.vddciControl == Control.gpio { plane = VR_SMIO_PATTERN_1 }
+    config |= plane << @intCast(u6, VRCONF_VDDCI_SHIFT)
+    var memory = VR_STATIC_VOLTAGE
+    if p.*.mvddControl == Control.svid2 && plane != VR_SVI2_PLANE_2 { memory = VR_SVI2_PLANE_2 }
+    if p.*.mvddControl == Control.gpio { memory = VR_SMIO_PATTERN_2 }
+    config |= memory << @intCast(u6, VRCONF_MVDD_SHIFT)
+    b32(p, Dpm.VRConfig, config)
+    // The pins.
+    b8(p, Dpm.VRHotGpio, if p.*.hotPin != NONE { p.*.hotPin } else { SMU7_UNUSED_GPIO_PIN })
+    if p.*.hotPin != NONE { b8(p, Dpm.VRHotLevel, p.*.hotLevel) }
+    b8(p, Dpm.AcDcGpio, if p.*.powerPin != NONE { p.*.powerPin } else { SMU7_UNUSED_GPIO_PIN })
+    if p.*.thermalPin != NONE {
+        b8(p, Dpm.ThermOutGpio, p.*.thermalPin)
+        b8(p, Dpm.ThermOutPolarity, if rd(e, GPIOPAD_A) & (@intCast(usize, 1) << @intCast(u6, p.*.thermalPin & 31)) == 0 { 1 } else { 0 })
+        b8(p, Dpm.ThermOutMode, if p.*.hotPin != NONE && p.*.caps & Play.CAP_COMBINE_PCC_WITH_THERMAL != 0 { 2 } else { 1 })
+    } else {
+        b8(p, Dpm.ThermOutGpio, 17)
+        b8(p, Dpm.ThermOutPolarity, 1)
+        b8(p, Dpm.ThermOutMode, 0)
+    }
+}
+
+// The memory arbiter's timings copied from one of its two register sets
+// to the other, which is then the one asked for
+// (smu7_copy_and_switch_arb_sets).
+fn arbiterTo(e: *engines.Engines, p: *Power, second: bool) -> void {
+    const timing = rd(e, if second { MC_ARB_DRAM_TIMING } else { MC_ARB_DRAM_TIMING_1 })
+    const timing2 = rd(e, if second { MC_ARB_DRAM_TIMING2 } else { MC_ARB_DRAM_TIMING2_1 })
+    const burst = get(rd(e, MC_ARB_BURST_TIME), if second { MC_ARB_BURST_TIME__STATE0 } else { MC_ARB_BURST_TIME__STATE1 })
+    put(e, p, KEPT_REGISTER, if second { MC_ARB_DRAM_TIMING_1 } else { MC_ARB_DRAM_TIMING }, timing)
+    put(e, p, KEPT_REGISTER, if second { MC_ARB_DRAM_TIMING2_1 } else { MC_ARB_DRAM_TIMING2 }, timing2)
+    putField(e, p, KEPT_REGISTER, MC_ARB_BURST_TIME, if second { MC_ARB_BURST_TIME__STATE1 } else { MC_ARB_BURST_TIME__STATE0 }, burst)
+    put(e, p, KEPT_REGISTER, MC_CG_CONFIG, rd(e, MC_CG_CONFIG) | 0xF)
+    putField(e, p, KEPT_REGISTER, MC_ARB_CG, MC_ARB_CG__CG_ARB_REQ, if second { MC_CG_ARB_FREQ_F1 } else { MC_CG_ARB_FREQ_F0 })
+    p.*.switched = second
+}
+
+// The arbiter's timings of every engine level with every memory level, by
+// the ROM's DynamicMemorySettings, which writes them into the first
+// register set (polaris10_program_memory_timing_parameters, without the
+// memory's own timings). Why not ("": done).
+fn arbiterMade(e: *engines.Engines, p: *Power) -> []const u8 {
+    var k: usize = 0
+    while k < Arb.BYTES {
+        p.*.arb[k] = 0
+        k += 1
+    }
+    var i: usize = 0
+    while i < p.*.sclkCount {
+        var j: usize = 0
+        while j < p.*.mclkCount {
+            var params: [PARAMS]u32 = undefined
+            clear(&params)
+            params[0] = @intCast(u32, (p.*.sclk[i] & SET_CLOCK_FREQ_MASK) | (COMPUTE_ENGINE_PLL_PARAM << 24))
+            params[1] = @intCast(u32, p.*.mclk[j] & SET_CLOCK_FREQ_MASK)
+            p.*.value = p.*.sclk[i]
+            if !runTable(p, Command.DynamicMemorySettings, params[0..]) { return "the ROM's DynamicMemorySettings did not run to its end" }
+            const at = (i * MEMORY_LEVELS + j) * Arb.ENTRY
+            const timing = rd(e, MC_ARB_DRAM_TIMING)
+            const timing2 = rd(e, MC_ARB_DRAM_TIMING2)
+            p.*.arb[at + Arb.McArbDramTiming] = @intCast(u8, (timing >> 24) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming + 1] = @intCast(u8, (timing >> 16) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming + 2] = @intCast(u8, (timing >> 8) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming + 3] = @intCast(u8, timing & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming2] = @intCast(u8, (timing2 >> 24) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming2 + 1] = @intCast(u8, (timing2 >> 16) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming2 + 2] = @intCast(u8, (timing2 >> 8) & 0xFF)
+            p.*.arb[at + Arb.McArbDramTiming2 + 3] = @intCast(u8, timing2 & 0xFF)
+            p.*.arb[at + Arb.McArbBurstTime] = @intCast(u8, get(rd(e, MC_ARB_BURST_TIME), MC_ARB_BURST_TIME__STATE0) & 0xFF)
+            j += 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Bytes into the SMC's RAM as smu7_copy_bytes_to_smc writes them (a word
+// at a time, the first byte the most significant), every word they cover
+// kept in `old` first and read back afterwards. The word that did not
+// keep what it was given (NONE: all did).
+fn upload(e: *engines.Engines, address: usize, bytes: []const u8, old: []usize) -> usize {
+    const words = bytes.length / 4
+    var k: usize = 0
+    while k < words {
+        old[k] = smcRead(e, address + 4 * k)
+        k += 1
+    }
+    k = 0
+    while k < words {
+        const data = (@intCast(usize, bytes[4 * k]) << 24) | (@intCast(usize, bytes[4 * k + 1]) << 16) | (@intCast(usize, bytes[4 * k + 2]) << 8) | @intCast(usize, bytes[4 * k + 3])
+        smcWrite(e, address + 4 * k, data)
+        k += 1
+    }
+    k = 0
+    while k < words {
+        const data = (@intCast(usize, bytes[4 * k]) << 24) | (@intCast(usize, bytes[4 * k + 1]) << 16) | (@intCast(usize, bytes[4 * k + 2]) << 8) | @intCast(usize, bytes[4 * k + 3])
+        if smcRead(e, address + 4 * k) != data { return k }
+        k += 1
+    }
+    return NONE
+}
+
+fn restore(e: *engines.Engines, address: usize, old: []const usize) -> void {
+    var k = old.length
+    while k > 0 {
+        k -= 1
+        smcWrite(e, address + 4 * k, old[k])
+    }
+}
+
+// Whether a place the SMC's header names lies in its RAM with `bytes`
+// after it.
+fn inRam(address: usize, bytes: usize) -> bool { return address >= loaded.SMU7_FIRMWARE_HEADER_LOCATION && address & 3 == 0 && address + bytes < loaded.SMC_RAM_END }
+
+// The memory arbiter back on its first register set
+// (smu7_force_switch_to_arbf0): the second set's timings, which are the
+// ones the memory ran with when this stage began, copied into the first,
+// and only then the first asked for.
+fn arbiterFirst(e: *engines.Engines, p: *Power) -> void {
+    wr(e, MC_ARB_DRAM_TIMING, rd(e, MC_ARB_DRAM_TIMING_1))
+    wr(e, MC_ARB_DRAM_TIMING2, rd(e, MC_ARB_DRAM_TIMING2_1))
+    const burst = get(rd(e, MC_ARB_BURST_TIME), MC_ARB_BURST_TIME__STATE1)
+    wr(e, MC_ARB_BURST_TIME, (rd(e, MC_ARB_BURST_TIME) & ~MC_ARB_BURST_TIME__STATE0) | field(MC_ARB_BURST_TIME__STATE0, burst))
+    wr(e, MC_CG_CONFIG, rd(e, MC_CG_CONFIG) | 0xF)
+    wr(e, MC_ARB_CG, (rd(e, MC_ARB_CG) & ~MC_ARB_CG__CG_ARB_REQ) | field(MC_ARB_CG__CG_ARB_REQ, MC_CG_ARB_FREQ_F0))
+    p.*.switched = false
+}
+
+// Linux's way down for what the SMC had switched on (smu7_disable_dpm_tasks
+// with smu7_stop_dpm, smu7_clear_voting_clients, smu7_reset_to_default and
+// smu7_force_switch_to_arbf0): written straight, nothing kept, since it is
+// itself the way back.
+fn stop(e: *engines.Engines, p: *Power) -> void {
+    smcWrite(e, ixGENERAL_PWRMGT, smcRead(e, ixGENERAL_PWRMGT) & ~GENERAL_PWRMGT__GLOBAL_PWRMGT_EN)
+    smcWrite(e, ixSCLK_PWRMGT_CNTL, smcRead(e, ixSCLK_PWRMGT_CNTL) & ~SCLK_PWRMGT_CNTL__DYNAMIC_PM_EN)
+    // (Linux sends the two where the SMC's status says its voltage
+    // controller is on; here also where this stage's own message switched
+    // either on, whatever the status says.)
+    const on = smcRead(e, ixFEATURE_STATUS) & FEATURE_STATUS__VOLTAGE_CONTROLLER_ON != 0
+    if on || p.*.levelsOn { _ = tell(e, p, PPSMC_MSG_DPM_Disable, 0) }
+    if on || p.*.voltageOn { _ = tell(e, p, PPSMC_MSG_Voltage_Cntl_Disable, 0) }
+    p.*.levelsOn = false
+    p.*.voltageOn = false
+    smcWrite(e, ixSCLK_PWRMGT_CNTL, smcRead(e, ixSCLK_PWRMGT_CNTL) | SCLK_PWRMGT_CNTL__RESET_SCLK_CNT | SCLK_PWRMGT_CNTL__RESET_BUSY_CNT)
+    var k: usize = 0
+    while k < VOTING_CLIENTS.length {
+        smcWrite(e, ixCG_FREQ_TRAN_VOTING_0 + 4 * k, 0)
+        k += 1
+    }
+    _ = tell(e, p, PPSMC_MSG_ResetToDefaults, 0)
+    if (smcRead(e, ixSMC_SCRATCH9) & 0xFF00) >> 8 == MC_CG_ARB_FREQ_F1 || p.*.switched { arbiterFirst(e, p) }
+}
+
+// The way back: the SMC's power management off where anything of it was
+// asked for, then its tables and the registers as they were. Said in the
+// words that end a step's line.
+fn back(e: *engines.Engines, p: *Power, asked: bool) -> void {
+    const told = p.*.told
+    const arbiter = !asked && p.*.switched
+    if asked {
+        stop(e, p)
+    } else if arbiter {
+        // (A step that failed before any message: the arbiter is on its
+        // second set and the first holds timings the ROM's table worked
+        // out for another clock. The first set is given the running
+        // timings before it is asked for; the registers as they were
+        // follow.)
+        arbiterFirst(e, p)
+    }
+    var words: usize = 0
+    if p.*.arbWritten {
+        restore(e, p.*.arbTable, p.*.oldArb[0..ARB_WORDS])
+        words += ARB_WORDS
+    }
+    if p.*.tableWritten {
+        restore(e, p.*.dpmTable + Dpm.SystemFlags, p.*.oldTable[0..TABLE_WORDS])
+        words += TABLE_WORDS
+    }
+    p.*.arbWritten = false
+    p.*.tableWritten = false
+    const registers = putBack(e, p)
+    p.*.state = State.firmware
+    say(e, "; the way back")
+    if asked {
+        say(e, ": the SMC's power management off as Linux switches it off")
+        if p.*.silent {
+            say(e, " by its registers (the SMC gave no answer: nothing more was sent to it)")
+        } else {
+            num(e, " (", p.*.told - told)
+            say(e, " messages)")
+        }
+        say(e, ", the memory arbiter on its first set,")
+    } else if arbiter {
+        say(e, ": the memory arbiter on its first set,")
+    } else {
+        say(e, ":")
+    }
+    num(e, " ", words)
+    num(e, " words of the SMC's tables and ", registers)
+    say(e, " registers as they were")
+    if p.*.full { say(e, " (more registers were written than are kept: the first 64 are back)") }
+    const clock = if p.*.silent { 0 } else { clockNow(e) }
+    if clock != 0 {
+        megahertz(e, "; the engine clock is", clock)
+    } else {
+        say(e, "; the SMC does not say its engine clock")
+    }
+}
+
+// A step that did not pass: its line with the step in work, the reason
+// and the way back.
+fn failed(e: *engines.Engines, p: *Power, step: []const u8, why: []const u8, asked: bool) -> void {
+    say(e, "gpu: step ")
+    say(e, step)
+    say(e, " failed at: ")
+    say(e, p.*.at)
+    say(e, ": ")
+    say(e, why)
+    if p.*.lastMessage != 0 {
+        word(e, " (the last message ", p.*.lastMessage)
+        if p.*.silent {
+            say(e, ": no answer in a second")
+        } else {
+            word(e, ", answered ", p.*.lastAnswer)
+            say(e, "; 1 is the SMC's yes")
+        }
+        say(e, ")")
+    }
+    word(e, " (value ", p.*.value)
+    if p.*.runEnd != atom.End.done {
+        say(e, "; the ROM's table ")
+        say(e, atom.endName(p.*.runEnd))
+    }
+    say(e, ")")
+    back(e, p, asked)
+    took(e)
+}
+
+// P2's writes and messages (smu7_enable_dpm_tasks in its order). Why not
+// ("": done); `asked`: something of the SMC's power management was asked
+// for, so the way back switches it off.
+fn switchOn(e: *engines.Engines, l: *loaded.Loaded, p: *Power, asked: *bool) -> []const u8 {
+    // A start before this one that did not come down.
+    p.*.at = "the SMC's state looked at"
+    if smcRead(e, ixFEATURE_STATUS) & FEATURE_STATUS__VOLTAGE_CONTROLLER_ON != 0 {
+        p.*.wasOn = true
+        stop(e, p)
+        if p.*.silent { return "the SMC's power management was on from a start before this one and the SMC gives no answer" }
+        if smcRead(e, ixFEATURE_STATUS) & FEATURE_STATUS__VOLTAGE_CONTROLLER_ON != 0 { return "the SMC's power management was on from a start before this one and does not go off" }
+    }
+    // The SMC's places.
+    p.*.at = "the SMC's header read"
+    p.*.dpmTable = smcRead(e, loaded.SMU7_FIRMWARE_HEADER_LOCATION + Header__DpmTable)
+    p.*.softRegisters = smcRead(e, loaded.SMU7_FIRMWARE_HEADER_LOCATION + Header__SoftRegisters)
+    p.*.arbTable = smcRead(e, loaded.SMU7_FIRMWARE_HEADER_LOCATION + Header__mcArbDramTimingTable)
+    p.*.value = p.*.dpmTable
+    if !inRam(p.*.dpmTable, Dpm.BYTES) || !inRam(p.*.softRegisters, 128) || !inRam(p.*.arbTable, Arb.BYTES) { return "a table of the SMC's is not in its RAM" }
+    if l.*.softRegisters != 0 && l.*.softRegisters != p.*.softRegisters { return "the SMC's soft registers are not where step F2 read them" }
+    // The registers before any message.
+    p.*.at = "the power management's registers written"
+    putField(e, p, KEPT_SMC, ixGENERAL_PWRMGT, GENERAL_PWRMGT__VOLT_PWRMGT_EN, 1)
+    putField(e, p, KEPT_SMC, ixCG_STATIC_SCREEN_PARAMETER, CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD_UNIT, 0)
+    putField(e, p, KEPT_SMC, ixCG_STATIC_SCREEN_PARAMETER, CG_STATIC_SCREEN_PARAMETER__STATIC_SCREEN_THRESHOLD, STATIC_SCREEN_THRESHOLD)
+    const gap = smcRead(e, ixCG_DISPLAY_GAP_CNTL) & ~(CG_DISPLAY_GAP_CNTL__DISP_GAP | CG_DISPLAY_GAP_CNTL__DISP_GAP_MCHG)
+    put(e, p, KEPT_SMC, ixCG_DISPLAY_GAP_CNTL, gap | field(CG_DISPLAY_GAP_CNTL__DISP_GAP, DISPLAY_GAP_IGNORE) | field(CG_DISPLAY_GAP_CNTL__DISP_GAP_MCHG, DISPLAY_GAP_VBLANK))
+    put(e, p, KEPT_SMC, ixSCLK_PWRMGT_CNTL, smcRead(e, ixSCLK_PWRMGT_CNTL) & ~(SCLK_PWRMGT_CNTL__RESET_SCLK_CNT | SCLK_PWRMGT_CNTL__RESET_BUSY_CNT))
+    var k: usize = 0
+    while k < VOTING_CLIENTS.length {
+        put(e, p, KEPT_SMC, ixCG_FREQ_TRAN_VOTING_0 + 4 * k, VOTING_CLIENTS[k])
+        k += 1
+    }
+    // The arbiter on its second set, its timings worked out in the first.
+    p.*.at = "the memory arbiter's timings worked out"
+    put(e, p, KEPT_REGISTER, MC_ARB_DRAM_TIMING, rd(e, MC_ARB_DRAM_TIMING))
+    put(e, p, KEPT_REGISTER, MC_ARB_DRAM_TIMING2, rd(e, MC_ARB_DRAM_TIMING2))
+    put(e, p, KEPT_REGISTER, MC_ARB_BURST_TIME, rd(e, MC_ARB_BURST_TIME))
+    arbiterTo(e, p, true)
+    const arbiter = arbiterMade(e, p)
+    if arbiter.length != 0 { return arbiter }
+    // The tables into the SMC's RAM.
+    p.*.at = "the SMC's table written and read back"
+    tableMade(e, p)
+    if p.*.short { return "one of the ROM's tables ends beyond the ROM" }
+    if p.*.mvddControl == Control.gpio || (p.*.mvddControl == Control.svid2 && p.*.vddciControl != Control.svid2) { put(e, p, KEPT_SMC, p.*.softRegisters + Soft__AllowMvddSwitch, 1) }
+    p.*.arbWritten = true
+    var bad = upload(e, p.*.arbTable, p.*.arb[0..Arb.BYTES], p.*.oldArb[0..ARB_WORDS])
+    if bad != NONE {
+        p.*.value = p.*.arbTable + 4 * bad
+        return "a word of the arbiter's timings did not stay in the SMC's RAM"
+    }
+    p.*.tableWritten = true
+    bad = upload(e, p.*.dpmTable + Dpm.SystemFlags, p.*.table[Dpm.SystemFlags..Dpm.BYTES], p.*.oldTable[0..TABLE_WORDS])
+    if bad != NONE {
+        p.*.value = Dpm.SystemFlags + 4 * bad
+        return "a word of the SMC's table did not stay in its RAM (its place in the table is the value)"
+    }
+    p.*.value = 0
+    // The messages.
+    asked.* = true
+    if p.*.caps & Play.CAP_HARDWAREDC != 0 && p.*.powerPin != NONE {
+        // (Linux asks whether the firmware knows the new scheme; one that
+        // does not is no failure.)
+        p.*.at = "the SMC asked for the new pin scheme (PPSMC_MSG_UseNewGPIOScheme)"
+        if !tell(e, p, PPSMC_MSG_UseNewGPIOScheme, 0) {
+            if p.*.lastAnswer != PPSMC_Result_UnknownCmd { return "the SMC did not say yes" }
+            p.*.oldScheme = true
+        }
+    }
+    if p.*.hotPin != NONE {
+        p.*.at = "the regulator's hot pin made an interrupt of the SMC's (PPSMC_MSG_EnableVRHotGPIOInterrupt)"
+        if !tell(e, p, PPSMC_MSG_EnableVRHotGPIOInterrupt, 0) { return "the SMC did not say yes" }
+    }
+    p.*.at = "the SMC told there is a display (PPSMC_HasDisplay)"
+    if !tell(e, p, PPSMC_HasDisplay, 0) { return "the SMC did not say yes" }
+    p.*.at = "the EDC controller off (PPSMC_MSG_DisableEDCController)"
+    if !tell(e, p, PPSMC_MSG_DisableEDCController, 0) { return "the SMC did not say yes" }
+    putField(e, p, KEPT_SMC, ixSCLK_PWRMGT_CNTL, SCLK_PWRMGT_CNTL__SCLK_PWRMGT_OFF, 0)
+    putField(e, p, KEPT_SMC, ixPWR_SVI2_PLANE1_LOAD, PWR_SVI2_PLANE1_LOAD__PSI1, 0)
+    putField(e, p, KEPT_SMC, ixPWR_SVI2_PLANE1_LOAD, PWR_SVI2_PLANE1_LOAD__PSI0_EN, 0)
+    p.*.at = "the SMC's voltage control on (PPSMC_MSG_Voltage_Cntl_Enable)"
+    if !tell(e, p, PPSMC_MSG_Voltage_Cntl_Enable, 0) { return "the SMC did not say yes" }
+    p.*.voltageOn = true
+    p.*.at = "deep sleep off (PPSMC_MSG_MASTER_DeepSleep_OFF)"
+    if !tell(e, p, PPSMC_MSG_MASTER_DeepSleep_OFF, 0) { return "the SMC did not say yes" }
+    // smu7_start_dpm.
+    putField(e, p, KEPT_SMC, ixGENERAL_PWRMGT, GENERAL_PWRMGT__GLOBAL_PWRMGT_EN, 1)
+    putField(e, p, KEPT_SMC, ixSCLK_PWRMGT_CNTL, SCLK_PWRMGT_CNTL__DYNAMIC_PM_EN, 1)
+    put(e, p, KEPT_SMC, p.*.softRegisters + Soft__VoltageChangeTimeout, VOLTAGE_CHANGE_TIMEOUT)
+    putField(e, p, KEPT_PCIE, ixSWRST_COMMAND_1, SWRST_COMMAND_1__RESETLC, 0)
+    put(e, p, KEPT_SMC, p.*.softRegisters + Soft__HandshakeDisables, smcRead(e, p.*.softRegisters + Soft__HandshakeDisables) | SMU7_VCE_SCLK_HANDSHAKE_DISABLE)
+    p.*.at = "the SMC's power management on (PPSMC_MSG_DPM_Enable)"
+    if !tell(e, p, PPSMC_MSG_DPM_Enable, 0) { return "the SMC did not say yes" }
+    p.*.levelsOn = true
+    p.*.at = "the link's levels off (PPSMC_MSG_PCIeDPM_Disable)"
+    if !tell(e, p, PPSMC_MSG_PCIeDPM_Disable, 0) { return "the SMC did not say yes" }
+    p.*.at = "the SMC's state looked at after its power management was switched on"
+    p.*.value = smcRead(e, ixFEATURE_STATUS)
+    if p.*.value & FEATURE_STATUS__VOLTAGE_CONTROLLER_ON == 0 { return "the SMC does not say that its voltage controller is on (the value is its feature status)" }
+    if p.*.full { return "more registers were written than the way back keeps" }
+    p.*.lastMessage = 0
+    p.*.value = 0
+    return ""
+}
+
+// Whether a clock read back is the level's.
+fn near(clock: usize, level: usize) -> bool {
+    const apart = if clock > level { clock - level } else { level - clock }
+    return apart * 100 <= level
+}
+
+// One level alone enabled, and the clock read back until it is that
+// level's. Why not ("": it is).
+fn enable(e: *engines.Engines, p: *Power, level: usize) -> []const u8 {
+    if !tell(e, p, PPSMC_MSG_SCLKDPM_SetEnabledMask, @intCast(usize, 1) << @intCast(u6, level)) { return "the SMC did not say yes" }
+    var k: usize = 0
+    while k < CLOCK_ASKS {
+        pause(e, CLOCK_PAUSE)
+        p.*.after = clockNow(e)
+        p.*.value = p.*.after
+        if p.*.after == 0 { return "the SMC, asked for its engine clock, gave no answer or not its yes" }
+        if near(p.*.after, p.*.sclk[level]) { return "" }
+        k += 1
+    }
+    return "the engine clock the SMC says after half a second is not the level's (the value, in units of 10 kHz)"
+}
+
+// ---- The stage.
+
+// Stage 8, where this boot goes that far and every stage before it
+// passed. Whether the engine clock is raised or waits for the guard to
+// raise it.
+pub fn run(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> bool {
+    if e.*.stage < STAGE || p.*.p1 != engines.Outcome.not_tried { return false }
+    e.*.began = now(e)
+    p.*.busy = true
+    // The two index words the steps reach the SMC and the link by are left
+    // as they were found (written only where a step moved them).
+    const index = rd(e, engines.SMC_IND_INDEX_11)
+    const link = rd(e, PCIE_INDEX)
+    const done = steps(e, l, p)
+    if rd(e, engines.SMC_IND_INDEX_11) != index { wr(e, engines.SMC_IND_INDEX_11, index) }
+    if rd(e, PCIE_INDEX) != link { wr(e, PCIE_INDEX, link) }
+    p.*.busy = false
+    return done
+}
+
+fn steps(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> bool {
+    // P1.
+    p.*.at = "the card's tables read"
+    var why = tablesRead(e, p)
+    if why.length == 0 {
+        p.*.at = "the levels' voltages worked out"
+        why = voltagesWorked(p)
+    }
+    if why.length == 0 {
+        p.*.at = "the PLL's words worked out"
+        why = clocksWorked(p)
+    }
+    if why.length != 0 {
+        p.*.p1 = engines.Outcome.refused
+        say(e, "gpu: step P1 refused at: ")
+        say(e, p.*.at)
+        say(e, ": ")
+        say(e, why)
+        word(e, " (value ", p.*.value)
+        if p.*.runEnd != atom.End.done {
+            say(e, "; the ROM's table ")
+            say(e, atom.endName(p.*.runEnd))
+        }
+        say(e, "); this step changed nothing of the card's: the engine clock stays as the firmware left it")
+        took(e)
+        return false
+    }
+    p.*.p1 = engines.Outcome.passed
+    p.*.value = 0
+    p.*.top = p.*.sclkCount - 1
+    while p.*.bootLevel + 1 < p.*.sclkCount && p.*.sclk[p.*.bootLevel] < p.*.bootSclk { p.*.bootLevel += 1 }
+    while p.*.memoryBootLevel + 1 < p.*.mclkCount && p.*.mclk[p.*.memoryBootLevel] < p.*.bootMclk { p.*.memoryBootLevel += 1 }
+    p.*.limit = if p.*.target < LIMIT + TARGET_MARGIN { p.*.target - TARGET_MARGIN } else { LIMIT }
+    num(e, "gpu: step P1: the card's own PowerPlay table (revision ", p.*.revision)
+    num(e, "): ", p.*.sclkCount)
+    megahertz(e, " engine levels,", p.*.sclk[0])
+    num(e, " at ", p.*.sclkVddc[0])
+    megahertz(e, " mV to", p.*.sclk[p.*.top])
+    num(e, " at ", p.*.sclkVddc[p.*.top])
+    num(e, " mV (", p.*.worked)
+    num(e, " voltages worked out for this chip by the ROM's own table; the card's hard limit: ", p.*.limitVddc)
+    num(e, " mV); ", p.*.mclkCount)
+    megahertz(e, " memory levels up to", p.*.mclk[p.*.mclkCount - 1])
+    megahertz(e, ", not switched; the boot state:", p.*.bootSclk)
+    megahertz(e, " and", p.*.bootMclk)
+    num(e, " at ", p.*.bootVddc)
+    say(e, " mV; VDDC by SVI2, VDDCI ")
+    say(e, controlName(p.*.vddciControl))
+    say(e, ", MVDD ")
+    say(e, controlName(p.*.mvddControl))
+    num(e, "; the link: ", p.*.linkCount)
+    num(e, " levels, running at speed ", p.*.linkSpeed[p.*.linkCount] + 1)
+    num(e, "; made for ", p.*.tdp)
+    num(e, " W, target operating temperature ", p.*.target)
+    num(e, " C; ", p.*.runs)
+    say(e, " runs of the ROM's tables; nothing of the card's changed")
+    took(e)
+    // P2.
+    e.*.began = now(e)
+    const before = loaded.temperature(e)
+    var clocks: loaded.Clocks = undefined
+    _ = loaded.clocksNow(e, l, &clocks)
+    p.*.before = clocks.engine / 10
+    var asked = false
+    why = switchOn(e, l, p, &asked)
+    if why.length == 0 {
+        // From its power management on, the SMC chooses among the levels
+        // it may use; it is told at once that it may use the boot level
+        // alone (the message Linux names the levels with once a state is
+        // set), and the clock is read back.
+        p.*.at = "the boot level alone enabled (PPSMC_MSG_SCLKDPM_SetEnabledMask)"
+        why = enable(e, p, p.*.bootLevel)
+    }
+    if why.length != 0 {
+        p.*.p2 = engines.Outcome.failed
+        failed(e, p, "P2", why, asked)
+        return false
+    }
+    p.*.p2 = engines.Outcome.passed
+    p.*.state = State.low
+    say(e, "gpu: step P2: the SMC's power management on as Linux 6.6 switches it on with engine levels and SMC voltage control alone")
+    if p.*.wasOn { say(e, " (it was on from a start before this one and was switched off first)") }
+    num(e, ": its table (", TABLE_WORDS)
+    num(e, " words) and the memory arbiter's timings (", ARB_WORDS)
+    num(e, " words) written and read back, ", p.*.keptCount)
+    num(e, " registers written, ", p.*.told)
+    say(e, if p.*.oldScheme { " messages each answered with its yes but the one for the new pin scheme, which this SMC does not know (no failure, as under Linux)" } else { " messages each answered with its yes" })
+    megahertz(e, "; the voltage controller is on, the arbiter on its second set; only the boot level is enabled: engine", p.*.after)
+    num(e, "; ", before)
+    num(e, " C before, ", loaded.temperature(e))
+    say(e, " C after")
+    took(e)
+    // P3.
+    e.*.began = now(e)
+    const warm = loaded.temperature(e)
+    say(e, "gpu: step P3: ")
+    if warm + RESUME > p.*.limit {
+        p.*.p3 = engines.Outcome.passed
+        p.*.hot = true
+        num(e, "the engine clock is not raised yet: the card is at ", warm)
+        num(e, " C, and the kernel's guard raises it only below ", p.*.limit - RESUME + 1)
+        say(e, " C")
+    } else {
+        p.*.at = "the highest level alone enabled (PPSMC_MSG_SCLKDPM_SetEnabledMask)"
+        why = enable(e, p, p.*.top)
+        if why.length != 0 {
+            p.*.p3 = engines.Outcome.failed
+            failed(e, p, "P3", why, true)
+            return false
+        }
+        p.*.p3 = engines.Outcome.passed
+        p.*.state = State.raised
+        l.*.raisedTo = p.*.sclk[p.*.top]
+        megahertz(e, "the engine clock raised:", p.*.before)
+        megahertz(e, " before,", p.*.after)
+        num(e, " now (level ", p.*.top)
+        num(e, " of the card's table, alone enabled, at ", p.*.sclkVddc[p.*.top])
+        num(e, " mV set by the SMC), the memory clock as before; ", warm)
+        num(e, " C before, ", loaded.temperature(e))
+        say(e, " C after")
+    }
+    num(e, "; heat: the kernel's guard holds (the SMC's fan and thermal control is not switched on, the fan stays as the firmware left it): at ", p.*.limit)
+    num(e, " C or more the boot level alone is enabled again, below ", p.*.limit - RESUME + 1)
+    say(e, " C the highest, looked at once a second; 7 held while the machine starts leaves the clock as the firmware left it")
+    took(e)
+    return true
+}
+
+// ---- The guard (from the timer's tick: nothing is waited for).
+
+// The guard's turn with the watch's last reading (when it was read, the
+// degrees). Whether the clock's level changed.
+pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, degrees: usize) -> bool {
+    if p.*.busy || p.*.p3 != engines.Outcome.passed || p.*.state == State.firmware || read == 0 || read == p.*.seen { return false }
+    p.*.seen = read
+    const answer = rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP
+    var changed = false
+    if p.*.pending != 0 {
+        const down = p.*.pending == 1
+        p.*.pending = 0
+        if answer == loaded.PPSMC_Result_OK {
+            p.*.state = if down { State.low } else { State.raised }
+            l.*.raisedTo = if down { 0 } else { p.*.sclk[p.*.top] }
+            if down { p.*.downs += 1 } else { p.*.ups += 1 }
+            changed = true
+        } else {
+            p.*.deaf += 1
+            if p.*.deaf == 1 {
+                say(e, "gpu: the guard on the engine clock: the SMC did not take the level asked of it (")
+                if answer == 0 {
+                    say(e, "no answer in a second")
+                } else {
+                    word(e, "it answered ", answer)
+                }
+                say(e, "); it is asked again while the reading calls for it, and the watch's marks at 85 and 95 C hold as before\n")
+            }
+        }
+    }
+    if answer == 0 { return changed }
+    const down = p.*.state == State.raised && degrees >= p.*.limit
+    const up = p.*.state == State.low && degrees + RESUME <= p.*.limit
+    if !down && !up { return changed }
+    wr(e, loaded.SMC_MSG_ARG_0, @intCast(usize, 1) << @intCast(u6, if down { p.*.bootLevel } else { p.*.top }))
+    wr(e, loaded.SMC_RESP_0, 0)
+    wr(e, loaded.SMC_MESSAGE_0, PPSMC_MSG_SCLKDPM_SetEnabledMask)
+    p.*.pending = if down { 1 } else { 2 }
+    if (down && p.*.saidDown < 3) || (up && p.*.saidUp < 3) {
+        if down { p.*.saidDown += 1 } else { p.*.saidUp += 1 }
+        num(e, "gpu: the guard on the engine clock: ", degrees)
+        if down {
+            num(e, " C, the limit is ", p.*.limit)
+            megahertz(e, " C: the boot level alone is enabled again,", p.*.sclk[p.*.bootLevel])
+        } else {
+            megahertz(e, " C: the highest level alone is enabled again,", p.*.sclk[p.*.top])
+        }
+        say(e, " (said the first three times)\n")
+    }
+    return changed
+}
+
+// The engine clock as the stage and the guard last set it, kHz (0: not
+// set by this stage).
+pub fn clock(p: *const Power) -> usize {
+    if p.*.state == State.raised { return p.*.sclk[p.*.top] * 10 }
+    if p.*.state == State.low { return p.*.sclk[p.*.bootLevel] * 10 }
+    return 0
+}
+
+// Whether the stage runs now (the tick then leaves the SMC's index alone).
+pub fn working(p: *const Power) -> bool { return p.*.busy }
+
+// ---- The way down (before the machine restarts or powers off): the
+// card back as the firmware left it, with the way back's line.
+pub fn down(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> void {
+    if p.*.p2 != engines.Outcome.passed || p.*.state == State.firmware { return }
+    e.*.began = now(e)
+    p.*.busy = true
+    p.*.pending = 0
+    p.*.lastMessage = 0
+    const index = rd(e, engines.SMC_IND_INDEX_11)
+    const link = rd(e, PCIE_INDEX)
+    num(e, "gpu: the engine clock on the way down (it went down ", p.*.downs)
+    num(e, " times and up ", p.*.ups)
+    say(e, " times by the guard)")
+    back(e, p, true)
+    l.*.raisedTo = 0
+    took(e)
+    if rd(e, engines.SMC_IND_INDEX_11) != index { wr(e, engines.SMC_IND_INDEX_11, index) }
+    if rd(e, PCIE_INDEX) != link { wr(e, PCIE_INDEX, link) }
+    p.*.busy = false
+}
