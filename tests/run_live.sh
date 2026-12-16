@@ -9,7 +9,8 @@
 # watcher's bits turning toggles on and (without a heartbeat) off, a forked
 # child's own segment (with the page a child sees zeroed, and without it,
 # as on brixOS); and MLX_PROFILE turning the profile on from the
-# start.
+# start; and std.diagnostics' frames, which a watcher's FRAMES bit turns on
+# and off, into the segment, a later GPU time as a second entry.
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
@@ -44,5 +45,15 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program's check points exited $status"
     sed 's/^/     /' "$work/checkpoints.out" "$work"/branch.out "$work"/flags.out 2>/dev/null || true
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" frames > "$work/frames.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: frames"
+else
+    echo "FAIL live: live_program frames exited $status"
+    sed 's/^/     /' "$work/frames.out"
     exit 1
 fi

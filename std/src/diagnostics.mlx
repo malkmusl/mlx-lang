@@ -692,30 +692,66 @@ pub fn framesOn() -> bool {
     return state == FRAMES_ON
 }
 
-// framesOn's first look: the file's path and the timeline's memory when
-// MLX_FRAMES asks for them; FRAMES_ON or FRAMES_OFF.
+// framesOn's first look: MLX_FRAMES turns frames on from the start.
 fn lookAtFrames() -> usize {
     var value: [8]u8 = undefined
     const length = environmentValue("MLX_FRAMES", &value, 8)
     if length == 0 || (length == 1 && value[0] == 48) { return FRAMES_OFF }
-    const path: [*]u8 = &framesPath
-    var at = runtimeDirectory(path, "frames")
-    if at == 0 || at > 400 { return FRAMES_OFF }
-    put(path, &at, "/")
-    var name: [128]u8 = undefined
-    const name_length = programName(&name, 128)
-    putBytes(path, &at, &name, name_length)
-    put(path, &at, "-")
-    putNumber(path, &at, host.processId())
-    put(path, &at, ".frames")
-    path[at] = 0
-    framesPathLength = at
-    framesMemory = pages.map(FRAMES * FRAME_WORDS * 8 + FRAMES_TEXT, false)
+    return setUpFrames()
+}
+
+// The timeline's memory and, when a directory can be made, the file's path;
+// FRAMES_ON, or FRAMES_OFF when there is no memory. Without a path the
+// frames only go into the live segment.
+fn setUpFrames() -> usize {
+    if framesMemory == 0 {
+        const path: [*]u8 = &framesPath
+        var at = runtimeDirectory(path, "frames")
+        if at != 0 && at <= 400 {
+            put(path, &at, "/")
+            var name: [128]u8 = undefined
+            const name_length = programName(&name, 128)
+            putBytes(path, &at, &name, name_length)
+            put(path, &at, "-")
+            putNumber(path, &at, host.processId())
+            put(path, &at, ".frames")
+            path[at] = 0
+            framesPathLength = at
+        }
+        framesMemory = pages.map(FRAMES * FRAME_WORDS * 8 + FRAMES_TEXT, false)
+    }
     return if framesMemory == 0 { FRAMES_OFF } else { FRAMES_ON }
 }
 
+// Recording frames turned on or off at run time (std.live's FRAMES bit: a
+// watcher's, or MLX_FRAMES's). Told at a check point, on its thread, with
+// no allocator lock held. Frames drawn so far are kept; off, frameBegin
+// begins nothing and the ring of the segment gets nothing.
+pub fn framesWanted(on: bool) -> void {
+    // MLX_FRAMES's own look first (it may be what is on).
+    _ = framesOn()
+    while true {
+        const state = @atomicLoad(usize, &framesState, acquire)
+        if state == FRAMES_LOOKING {
+            pages.yield()
+        } else if on == (state == FRAMES_ON) {
+            return
+        } else if @cmpxchgStrong(usize, &framesState, state, FRAMES_LOOKING, acquire, monotonic).0 {
+            @atomicStore(usize, &framesState, if on { setUpFrames() } else { FRAMES_OFF }, release)
+            return
+        }
+    }
+}
+
+// Whether frameBegin told std.live what it wants to be told.
+var framesToggled: bool = false
+
 // A frame begins: its serial (from 1).
 pub fn frameBegin() -> usize {
+    if !framesToggled {
+        framesToggled = true
+        live.onChange(live.FRAMES, framesWanted)
+    }
     if !framesOn() { return 0 }
     frameStarted = monotonicAt(host.MONOTONIC)
     if frameCount == 0 { frameFirst = frameStarted }
@@ -733,10 +769,13 @@ pub fn frameBegin() -> usize {
 // second went by. Recorded or not, a check point of std.live's.
 pub fn frameEnd() -> void {
     live.checkPoint()
-    if framesState != 1 || frameCount == 0 { return }
+    // (frameStarted is 0 when this frame began before frames were on.)
+    if framesState != 1 || frameCount == 0 || frameStarted == 0 { return }
     const words = frameWords()
     const at = (frameCount % FRAMES) * FRAME_WORDS
     words[at + 2] = monotonicAt(host.MONOTONIC) - frameStarted
+    live.putFrame(frameCount, words[at + 1], words[at + 2], words[at + 3])
+    frameStarted = 0
     if frameCount == 1 { framesStartup = sinceStart() }
     const seconds = now()
     if frameCount == 10 || seconds >= framesWritten + 1 {
@@ -758,7 +797,12 @@ pub fn frameGpu(serial: usize, nanoseconds: usize) -> void {
     if framesState != 1 || serial == 0 || serial > frameCount || frameCount - serial >= FRAMES { return }
     const words = frameWords()
     const at = (serial % FRAMES) * FRAME_WORDS
-    if words[at] == serial { words[at + 3] += nanoseconds }
+    if words[at] == serial {
+        words[at + 3] += nanoseconds
+        // The frame again with its GPU time: a reader keeps the latest
+        // entry of a number (live_read.keepFrame).
+        live.putFrame(serial, words[at + 1], words[at + 2], words[at + 3])
+    }
 }
 
 // Nanoseconds since the process started (/proc/self/stat's start time, in
@@ -787,6 +831,7 @@ fn sinceStart() -> usize {
 }
 
 fn writeFrames() -> void {
+    if framesPathLength == 0 { return }
     const out = bytesAt(framesMemory + FRAMES * FRAME_WORDS * 8)
     var length: usize = 0
     put(out, &length, "frames\t")
