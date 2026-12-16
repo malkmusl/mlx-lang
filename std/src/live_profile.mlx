@@ -1,0 +1,257 @@
+// std.live_profile: the main thread's profile as a backup file. While
+// std.live's PROFILE bit is on (a watcher's, or MLX_PROFILE=1), each look
+// of std.live's (its check points, every 100 ms) counts the samples the
+// segment got since the last, once their return addresses are named:
+// per named function (path:line:function) the samples it was in itself
+// (the first return address's) and with what it called (every function
+// along the stack once). Each second of the live clock, and at the
+// program's end and its crash (std.live's flush), the counts since the run
+// began are written as a profile in mlx-profile's format, through
+// std.diagnostics (openProfileAt, profileLine, closeProfile: written
+// beside its place and renamed into it), to
+// $XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.profile.
+//
+// The sample ring holds 10 s; the counts go on past it in a table mapped
+// the first time (1.1 MiB of address space, pages taken as written): at
+// most 4096 functions (their names, 512 KiB of text, copied from the
+// segment's) and 16384 return addresses remembered for them; a function
+// past those is not counted, the samples go on being counted. Nothing
+// grows per sample. A forked child (its segment of its own) counts anew,
+// into a file of its own.
+//
+// No import of the std root (std.crash, in the compiler's import closure,
+// gives std.live this module's tick and flush).
+const diagnostics = @import("./diagnostics.mlx")
+const host = @import("../bootstrap/os/host.mlx")
+const live = @import("./live.mlx")
+const mem = @import("../bootstrap/mem.mlx")
+const pages = @import("../bootstrap/os/pages.mlx")
+const sampler = @import("./live_sampler.mlx")
+
+// The table: per function slot its name's hash (0: free), its text's
+// start and length, self and total; per return address slot the address
+// (0: free) and its function slot + 1; then the names' text.
+const FUNCTION_SLOTS: usize = 8192
+const MOST_FUNCTIONS: usize = 4096
+const FUNCTION_WORDS: usize = 5
+const ADDRESS_SLOTS: usize = 16384
+const ADDRESSES_AT: usize = FUNCTION_SLOTS * FUNCTION_WORDS * 8
+const TEXT_AT: usize = ADDRESSES_AT + ADDRESS_SLOTS * 16
+const TEXT_SIZE: usize = 524288
+const TABLE_SIZE: usize = TEXT_AT + TEXT_SIZE
+// How far an address or a name is looked for from its slot.
+const PROBES: usize = 64
+// A second of the live clock (ns).
+const SECOND_NS: usize = 1000000000
+
+// The table (0: none yet), and the segment and process its counts are of.
+var table: usize = 0
+var countedBase: usize = 0
+var countedPid: usize = 0
+// The samples counted: the next one's index in the ring (its head as it
+// was), how many, the functions and the text used.
+var consumed: usize = 0
+var samples: usize = 0
+var functions: usize = 0
+var textUsed: usize = 0
+// When the file was last written (the live clock, ns; 0: not yet).
+var writtenAt: usize = 0
+// A sample's return addresses, and the functions it counted in.
+var returns: [32]usize = undefined
+var seen: [32]usize = undefined
+// The file being written, its path and the program's name (here, not in
+// the arena: the crash handler writes too).
+var file: diagnostics.ProfileFile = undefined
+var path: [4096]u8 = undefined
+var program: [128]u8 = undefined
+
+fn words(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+// A fresh table for the segment `base` of process `pid`: what was counted
+// is gone (a forked child's run is its own).
+fn reset(base: usize, pid: usize) -> bool {
+    if table != 0 { pages.unmap(table, TABLE_SIZE) }
+    table = pages.map(TABLE_SIZE, false)
+    countedBase = base
+    countedPid = pid
+    consumed = 0
+    samples = 0
+    functions = 0
+    textUsed = 0
+    writtenAt = 0
+    return table != 0
+}
+
+fn hashOf(name: []const u8) -> usize {
+    var hash: usize = 14695981039346656037
+    for byte in name {
+        hash = (hash ^ @intCast(usize, byte)) *% 1099511628211
+    }
+    return hash | 1
+}
+
+fn sameText(at: usize, name: []const u8) -> bool {
+    const text = bytesAt(table + TEXT_AT + at)
+    var index: usize = 0
+    while index < name.length {
+        if text[index] != name[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The function slot + 1 of `name`, added when new (0: no room).
+fn functionFor(name: []const u8) -> usize {
+    const hash = hashOf(name)
+    const slots = words(table)
+    var slot = (hash >> 7) & (FUNCTION_SLOTS - 1)
+    var probes: usize = 0
+    while probes < PROBES {
+        const at = slot * FUNCTION_WORDS
+        if slots[at] == 0 {
+            if functions >= MOST_FUNCTIONS || textUsed + name.length > TEXT_SIZE { return 0 }
+            mem.copy(bytesAt(table + TEXT_AT + textUsed), name.pointer, name.length)
+            slots[at] = hash
+            slots[at + 1] = textUsed
+            slots[at + 2] = name.length
+            slots[at + 3] = 0
+            slots[at + 4] = 0
+            textUsed += name.length
+            functions += 1
+            return slot + 1
+        }
+        if slots[at] == hash && slots[at + 2] == name.length && sameText(slots[at + 1], name) { return slot + 1 }
+        slot = (slot + 1) & (FUNCTION_SLOTS - 1)
+        probes += 1
+    }
+    return 0
+}
+
+// The function slot + 1 of a return address (0: not named, or no room).
+fn functionOf(address: usize) -> usize {
+    if address == 0 { return 0 }
+    const slots = words(table + ADDRESSES_AT)
+    var slot = (address >> 3) & (ADDRESS_SLOTS - 1)
+    var probes: usize = 0
+    while probes < PROBES {
+        const key = slots[slot * 2]
+        if key == address { return slots[slot * 2 + 1] }
+        if key == 0 { break }
+        slot = (slot + 1) & (ADDRESS_SLOTS - 1)
+        probes += 1
+    }
+    const name = live.nameOf(address)
+    // Not named yet: not remembered, named at a later look.
+    if name.length == 0 { return 0 }
+    const function = functionFor(name)
+    if function != 0 && probes < PROBES {
+        slots[slot * 2] = address
+        slots[slot * 2 + 1] = function
+    }
+    return function
+}
+
+// A sample counted: self for its first function, total for each once.
+fn count(depth: usize) -> void {
+    samples += 1
+    const slots = words(table)
+    var distinct: usize = 0
+    var at: usize = 0
+    while at < depth {
+        const function = functionOf(returns[at])
+        if function != 0 {
+            if at == 0 { slots[(function - 1) * FUNCTION_WORDS + 3] += 1 }
+            var known = false
+            var other: usize = 0
+            while other < distinct && !known {
+                if seen[other] == function { known = true }
+                other += 1
+            }
+            if !known {
+                seen[distinct] = function
+                distinct += 1
+                slots[(function - 1) * FUNCTION_WORDS + 4] += 1
+            }
+        }
+        at += 1
+    }
+}
+
+// The samples since the last counted, up to those named (an entry still
+// being written stops this until the next look; one a lapping writer
+// took, and those the ring no longer holds, are passed).
+fn consume() -> void {
+    const base = live.address()
+    if base == 0 { return }
+    const pid = host.processId()
+    if base != countedBase || pid != countedPid || table == 0 {
+        if !reset(base, pid) { return }
+    }
+    const upto = live.samplesNamed()
+    if upto > consumed && upto - consumed > live.SAMPLE_SLOTS { consumed = upto - live.SAMPLE_SLOTS }
+    while consumed < upto {
+        const fields = words(base + live.SAMPLES_AT + (consumed % live.SAMPLE_SLOTS) * live.SAMPLE_SIZE)
+        const sequence = @atomicLoad(usize, &fields[0], acquire)
+        if sequence == 0 { return }
+        if sequence == consumed + 1 {
+            const depth = if fields[3] < live.RETURNS { fields[3] } else { live.RETURNS }
+            var at: usize = 0
+            while at < depth {
+                returns[at] = fields[4 + at]
+                at += 1
+            }
+            // The fields' loads stay before the second check.
+            @fence(acquire)
+            if @atomicLoad(usize, &fields[0], acquire) == sequence { count(depth) }
+        }
+        consumed += 1
+    }
+}
+
+// The counts so far as this run's profile file.
+fn write() -> void {
+    if table == 0 || samples == 0 { return }
+    const path_bytes: [*]u8 = &path
+    const length = diagnostics.liveFile(path_bytes, ".profile")
+    if length == 0 { return }
+    const program_bytes: [*]u8 = &program
+    const program_length = diagnostics.programName(program_bytes, 128)
+    if !diagnostics.openProfileAt(&file, diagnostics.Source.processor, path_bytes[0..length], program_bytes[0..program_length], diagnostics.liveSeconds(), samples, sampler.EVERY_NS / 1000) { return }
+    const slots = words(table)
+    var slot: usize = 0
+    while slot < FUNCTION_SLOTS {
+        const at = slot * FUNCTION_WORDS
+        if slots[at] != 0 && slots[at + 4] != 0 {
+            diagnostics.profileLine(&file, slots[at + 3], slots[at + 4], bytesAt(table + TEXT_AT + slots[at + 1])[0..slots[at + 2]])
+        }
+        slot += 1
+    }
+    diagnostics.closeProfile(&file)
+}
+
+// std.live's look while PROFILE is on (its check point's thread, no
+// allocator lock held): the samples counted, the file written when a
+// second of the live clock went by.
+pub fn tick() -> void {
+    consume()
+    if samples == 0 { return }
+    const now = live.aliveNs()
+    if writtenAt != 0 && now < writtenAt + SECOND_NS { return }
+    writtenAt = if now == 0 { 1 } else { now }
+    write()
+}
+
+// std.live's flush (the end, a crash): the samples up to now named,
+// counted and written. A program that never counted has no file.
+pub fn flush(crashed: bool) -> void {
+    if table == 0 { return }
+    live.nameNow()
+    consume()
+    write()
+}

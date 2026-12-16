@@ -264,6 +264,158 @@ pub fn runtimeDirectory(path: [*]u8, subdirectory: []const u8) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// Backup files: while anything is watched (std.live's bits) or a flag asks
+// (MLX_FRAMES, MLX_LEAK_CHECK, MLX_PROFILE), a program's frames, memory
+// and profile are written, about once a second and at its end or crash,
+// to $XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames, .memory and
+// .profile ($HOME/.local/state/mlx/live/... without it; state, not
+// runtime: a run is there after a reboot), each in its own format (the
+// frames below, std.leaks' snapshot, a profile as mlx-profile writes it),
+// SECONDS when the process asked for its first. The last LIVE_RUNS runs
+// of a program stay: the first file a process asks for has the older
+// runs' files deleted (pruneRuns). A forked child has a pid of its own,
+// and so files of its own.
+
+pub const LIVE_RUNS: usize = 10
+
+// The pid whose run the backup files are (0: none yet), and its SECONDS.
+var runPid: usize = 0
+var runSeconds: usize = 0
+
+// $XDG_STATE_HOME/mlx/live/PROGRAM (else $HOME/.local/state/mlx/live/
+// PROGRAM), made where missing, into `path` (4096 bytes); its length, 0
+// when there is neither or no program.
+pub fn liveDirectory(path: [*]u8, program: []const u8) -> usize {
+    if program.length == 0 || program.length > 255 { return 0 }
+    const scratch_address = pages.map(ENVIRON_SIZE, false)
+    if scratch_address == 0 { return 0 }
+    var length = stateDirectory(bytesAt(scratch_address), path, "live")
+    pages.unmap(scratch_address, ENVIRON_SIZE)
+    if length == 0 { return 0 }
+    put(path, &length, "/")
+    put(path, &length, program)
+    makeDirectory(path, length)
+    return length
+}
+
+// This process's backup file with `extension` (".frames", ".memory",
+// ".profile"), NUL-ended, into `path` (4096 bytes); its length, 0 when
+// there is no directory for it. The first a process asks for begins its
+// run (SECONDS) and prunes the program's older runs.
+pub fn liveFile(path: [*]u8, extension: []const u8) -> usize {
+    var name: [128]u8 = undefined
+    const name_bytes: [*]u8 = &name
+    const name_length = programName(name_bytes, 128)
+    var length = liveDirectory(path, name_bytes[0..name_length])
+    if length == 0 || length > 3900 || extension.length > 16 { return 0 }
+    const pid = host.processId()
+    if @atomicLoad(usize, &runPid, acquire) != pid {
+        runSeconds = now()
+        @atomicStore(usize, &runPid, pid, release)
+        pruneRuns(name_bytes[0..name_length], LIVE_RUNS)
+    }
+    put(path, &length, "/")
+    putNumber(path, &length, pid)
+    put(path, &length, "-")
+    putNumber(path, &length, runSeconds)
+    put(path, &length, extension)
+    path[length] = 0
+    return length
+}
+
+// The SECONDS of this process's run (liveFile; 0 before it).
+pub fn liveSeconds() -> usize {
+    return if @atomicLoad(usize, &runPid, acquire) == host.processId() { runSeconds } else { 0 }
+}
+
+// A backup file's run: PID-SECONDS before the first dot of `name`; false
+// when it is not one.
+fn runOf(name: [*]const u8, pid: *usize, seconds: *usize) -> bool {
+    var at: usize = 0
+    var value: usize = 0
+    var digits: usize = 0
+    while name[at] >= 48 && name[at] <= 57 && digits < 19 {
+        value = value * 10 + @intCast(usize, name[at] - 48)
+        at += 1
+        digits += 1
+    }
+    if digits == 0 || name[at] != 45 { return false }
+    pid.* = value
+    at += 1
+    value = 0
+    digits = 0
+    while name[at] >= 48 && name[at] <= 57 && digits < 19 {
+        value = value * 10 + @intCast(usize, name[at] - 48)
+        at += 1
+        digits += 1
+    }
+    if digits == 0 || name[at] != 46 { return false }
+    seconds.* = value
+    return true
+}
+
+// Deletes the files of `program`'s runs in its live directory but the
+// newest `keep` (at most 64; by SECONDS, then pid), this process's own run
+// one of them. Its files' leftovers (PATH.part) go with a run.
+pub fn pruneRuns(program: []const u8, keep: usize) -> void {
+    if keep == 0 { return }
+    var path: [4096]u8 = undefined
+    const path_bytes: [*]u8 = &path
+    const length = liveDirectory(path_bytes, program)
+    if length == 0 { return }
+    path_bytes[length] = 0
+    const directory = host.open(path_bytes, 65536, 0)
+    if directory < 0 { return }
+    const own_pid = if @atomicLoad(usize, &runPid, acquire) == host.processId() { runPid } else { 0 }
+    // The runs kept besides this process's, newest first.
+    const most = if keep > 64 { 63 } else { keep - 1 }
+    var kept_seconds: [64]usize = undefined
+    var kept_pids: [64]usize = undefined
+    var kept_count: usize = 0
+    var entries: [8192]u8 = undefined
+    const entry_bytes: [*]u8 = &entries
+    var round: usize = 0
+    while round < 2 {
+        if round == 1 { _ = host.seek(directory, 0, 0) }
+        while true {
+            const got = host.readDirectory(directory, @intFromPtr(entry_bytes), 8192)
+            if got <= 0 { break }
+            var at: usize = 0
+            while at < @bitCast(usize, got) {
+                const record_length = @intCast(usize, entry_bytes[at + 16]) | (@intCast(usize, entry_bytes[at + 17]) << 8)
+                if record_length < 20 { break }
+                const name = entry_bytes + at + 19
+                var pid: usize = 0
+                var seconds: usize = 0
+                if runOf(name, &pid, &seconds) && !(pid == own_pid && seconds == runSeconds) {
+                    // Where it goes among the kept (kept_count: after them).
+                    var place: usize = 0
+                    var known = false
+                    while place < kept_count && !known && (kept_seconds[place] > seconds || (kept_seconds[place] == seconds && kept_pids[place] > pid)) { place += 1 }
+                    if place < kept_count && kept_seconds[place] == seconds && kept_pids[place] == pid { known = true }
+                    if round == 0 && !known && place < most {
+                        var move = if kept_count < most { kept_count } else { most - 1 }
+                        while move > place {
+                            kept_seconds[move] = kept_seconds[move - 1]
+                            kept_pids[move] = kept_pids[move - 1]
+                            move -= 1
+                        }
+                        kept_seconds[place] = seconds
+                        kept_pids[place] = pid
+                        if kept_count < most { kept_count += 1 }
+                    } else if round == 1 && !known {
+                        _ = host.removeAt(directory, name, 0)
+                    }
+                }
+                at += record_length
+            }
+        }
+        round += 1
+    }
+    _ = host.close(directory)
+}
+
+// ---------------------------------------------------------------------------
 // Crashes
 
 const CRASH_SCRATCH: usize = 524288
@@ -357,6 +509,26 @@ pub fn openProfile(file: *ProfileFile, source: Source, directory: []const u8, pr
     put(path, &length, ".profile")
     path[length] = 0
     file.*.pathLength = length
+    return startProfile(file, source, program, seconds, samples, interval)
+}
+
+// openProfile's, at `path` (the whole of it, at most 4000 bytes: std.live's
+// backup, liveFile).
+pub fn openProfileAt(file: *ProfileFile, source: Source, path: []const u8, program: []const u8, seconds: usize, samples: usize, interval: usize) -> bool {
+    file.*.descriptor = -1
+    if path.length == 0 || path.length > 4000 { return false }
+    const into: [*]u8 = &file.*.path
+    var length: usize = 0
+    put(into, &length, path)
+    into[length] = 0
+    file.*.pathLength = length
+    return startProfile(file, source, program, seconds, samples, interval)
+}
+
+// PATH.part opened, the first line written.
+fn startProfile(file: *ProfileFile, source: Source, program: []const u8, seconds: usize, samples: usize, interval: usize) -> bool {
+    const path: [*]u8 = &file.*.path
+    const length = file.*.pathLength
     // The one written first: PATH.part.
     var part = length + 1
     putBytes(path, &part, path, length)
@@ -589,6 +761,12 @@ pub fn gpuFreed(handle: usize) -> void {
 // heaps, types and blocks by index.
 pub fn gpuNoted() -> bool { return gpuMemory != 0 }
 
+// Whether a thread holds gpuLock now (a crash's backup does not wait).
+pub fn gpuBusy() -> bool {
+    if gpuMemory == 0 { return false }
+    unsafe { return @atomicLoad(u32, @ptrFromInt(*u32, gpuMemory), acquire) != 0 }
+}
+
 // 0 heaps, 1 types, 2 the allocation limit, 3 slots used, 4 blocks live,
 // 5 allocations, 6 frees.
 pub fn gpuCount(which: usize) -> usize {
@@ -628,8 +806,11 @@ pub fn gpuBlock(slot: usize, block: *GpuBlock) -> bool {
 // between frameBegin and frameEnd (the panels of std.ui call them) with the
 // time the processor took and, noted later by std.gpu from timestamps on
 // the queue, the GPU's; the last FRAMES kept, written about once a second
-// (and at the program's tenth frame, for the start) to
-// $XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames:
+// (and at the program's tenth frame, for the start; at its end,
+// framesFlush, and its crash) as its backup file, liveFile's
+// $XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames (before, they went
+// to $XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames; the readers read
+// both):
 //
 //     frames <TAB> program <TAB> pid <TAB> seconds since 1970 <TAB> frames drawn <TAB> µs from the process's start to its first frame drawn
 //     frame <TAB> serial <TAB> start µs (from the first frame) <TAB> processor µs <TAB> GPU µs (0: none)
@@ -662,6 +843,8 @@ var framesWritten: usize = 0
 var framesStartup: usize = 0
 var framesPath: [4096]u8 = undefined
 var framesPathLength: usize = 0
+// The process the path is of (a forked child makes its own).
+var framesPid: usize = 0
 
 fn monotonicAt(clock: usize) -> usize {
     var seconds: isize = 0
@@ -705,19 +888,8 @@ fn lookAtFrames() -> usize {
 // frames only go into the live segment.
 fn setUpFrames() -> usize {
     if framesMemory == 0 {
-        const path: [*]u8 = &framesPath
-        var at = runtimeDirectory(path, "frames")
-        if at != 0 && at <= 400 {
-            put(path, &at, "/")
-            var name: [128]u8 = undefined
-            const name_length = programName(&name, 128)
-            putBytes(path, &at, &name, name_length)
-            put(path, &at, "-")
-            putNumber(path, &at, host.processId())
-            put(path, &at, ".frames")
-            path[at] = 0
-            framesPathLength = at
-        }
+        framesPathLength = liveFile(&framesPath, ".frames")
+        framesPid = host.processId()
         framesMemory = pages.map(FRAMES * FRAME_WORDS * 8 + FRAMES_TEXT, false)
     }
     return if framesMemory == 0 { FRAMES_OFF } else { FRAMES_ON }
@@ -751,6 +923,7 @@ pub fn frameBegin() -> usize {
     if !framesToggled {
         framesToggled = true
         live.onChange(live.FRAMES, framesWanted)
+        live.onFlush(framesBackup)
     }
     if !framesOn() { return 0 }
     frameStarted = monotonicAt(host.MONOTONIC)
@@ -831,6 +1004,11 @@ fn sinceStart() -> usize {
 }
 
 fn writeFrames() -> void {
+    // A forked child's frames go to a file of its own.
+    if framesPid != host.processId() {
+        framesPathLength = liveFile(&framesPath, ".frames")
+        framesPid = host.processId()
+    }
     if framesPathLength == 0 { return }
     const out = bytesAt(framesMemory + FRAMES * FRAME_WORDS * 8)
     var length: usize = 0
@@ -875,7 +1053,12 @@ fn writeFrames() -> void {
     _ = host.renameAt(host.AT_FDCWD, unsafe { @ptrFromInt([*]const u8, @intFromPtr(path) + framesPathLength + 1) }, host.AT_FDCWD, path, 0)
 }
 
-// Writes the frames now (a program about to end).
-pub fn framesFlush() -> void {
-    if framesState == 1 && frameCount > 0 { writeFrames() }
+// The program is about to end (a panel's last frame drawn): its backup
+// written now, the frames and what else is watched (std.live's end).
+pub fn framesFlush() -> void { live.end() }
+
+// The frames into their file now (std.live's flush: the end, a crash; no
+// allocation, no lock).
+fn framesBackup(crashed: bool) -> void {
+    if framesState == FRAMES_ON && frameCount > 0 { writeFrames() }
 }

@@ -232,12 +232,14 @@ the first context opens. With `MLX_FRAMES` set (and not `0`) it keeps a
 program's frames: `frameBegin` and `frameEnd` around each frame drawn
 (the panels of `std.ui.wayland.panel` call them) note the processor's
 time, `frameGpu` adds the GPU's (std.gpu, below), and the last 1024 are
-written about once a second (and at the tenth frame) to
-`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`: a header with the
-frames drawn and the µs from the process's start to the end of its first
-frame, then a line per frame (serial, start, processor and GPU µs).
-`framesFlush` writes them now. `mlx-codemap frames` and *Hot* in MLX
-Observatory read them.
+written about once a second (and at the tenth frame) as the program's
+backup file (below, Backup files), `PID-SECONDS.frames`: a header with
+the frames drawn and the µs from the process's start to the end of its
+first frame, then a line per frame (serial, start, processor and GPU
+µs). `framesFlush` (a panel's end) writes them now, with the rest of the
+backup (`live.end`). `mlx-codemap frames` and *Hot* in MLX Observatory
+read them, and the files of before,
+`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`.
 
 `std.gpu.diagnostics` (`std/src/gpu/diagnostics.mlx`, used by `std.gpu`
 only) watches the GPU work a program records. After each pass a barrier
@@ -714,8 +716,10 @@ program is watched from its start (`tests/support/leaks_program.mlx`, in
 `MLX_LEAK_CHECK=/a/path` appends to
 that file (each line names the program and its process), `0` or nothing
 watches nothing. While a watched program runs, its memory is written
-about once a second (from the main thread, as blocks come and go, and at
-each mark and report) to `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`:
+about once a second (from the main thread, as blocks come and go, at
+each mark and report, and at the end or a crash) as its backup file,
+`PID-SECONDS.memory` (below, Backup files; the readers read the files of
+before too, `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`):
 the totals, how full the tiny pages are, each place with its functions
 (as crashes name them), each block (address, bytes, place, since the mark
 or kept, what it takes in pages) and the program's mappings; with a GPU
@@ -789,6 +793,31 @@ there. A snapshot is written into the buffer with the lower sequence,
 cleared first and set last to one more than the other's.
 `tests/run_live.sh` (`tests/support/live_program.mlx`) writes each kind,
 reads it back, laps the frame ring and sets the control word.
+
+Backup files. While anything is watched (a watcher's bit) or a flag asks
+(`MLX_FRAMES`, `MLX_LEAK_CHECK`, `MLX_PROFILE=1`), the program writes
+what it records, about once a second and at its end and its crash, to
+`$XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames`, `.memory` and
+`.profile` (`$HOME/.local/state/mlx/live/...` without it), each in its
+own format: the frames' and std.leaks' snapshot's above, a profile as
+mlx-profile writes it. `diagnostics.liveDirectory(path, program)` is a
+program's directory, `diagnostics.liveFile(path, extension)` this
+process's file (SECONDS: when it asked for its first; a forked child has
+files of its own), `diagnostics.pruneRuns(program, keep)` deletes the
+runs but the newest `keep`: a process's first file keeps the last 10
+(`LIVE_RUNS`). The profile is `std.live_profile`'s: at each look of
+std.live's it counts the samples named since the last, per function
+(path:line:function) in it and with what it called, from the run's
+start (at most 4096 functions; the ring's 10 s are not the limit), and
+rewrites the file each second of the live clock (written beside it,
+renamed into place). `live.onFlush(writer)` gives a writer of these files
+(the frames', the memory's, the profile's); `live.end()` (a panel's
+`framesFlush`) has each write now and says the state `ENDED`; std.crash's
+handler, after its report, has them write what they have without an
+allocation or a lock waited for (the memory only when no thread holds a
+lock its snapshot takes; else its last, at most a second old, stays).
+`mlx-codemap frames`, `memory` and `hot` (without `$MLX_PROFILES`) read
+these directories beside the ones of before.
 
 #### Tiny pages: `std.tinypage_allocator`
 

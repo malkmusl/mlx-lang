@@ -65,6 +65,13 @@
 // describer (describeWith). MLX_LIVE_TEST_CLOCK=N makes the clock go N
 // times as fast (tests).
 //
+// What is recorded is also written per program to disk, as a backup
+// (std.diagnostics.liveFile: $XDG_STATE_HOME/mlx/live/PROGRAM/
+// PID-SECONDS.frames, .memory, .profile; the last 10 runs kept): by each
+// producer about once a second, and by the writers given with onFlush at
+// the program's end (end: a panel's last frame, framesFlush) and in
+// std.crash's handler after its report (flush(true)).
+//
 // No import of the std root: this module is in the compiler's own import
 // closure (std.crash and std.leaks feed it), which mlx0 and the previous
 // canonical compiler still build (tools/check_bootstrap.sh).
@@ -350,6 +357,30 @@ pub fn putName(address: usize, name: []const u8) -> void {
     }
 }
 
+// The name of a return address in the segment (empty: none yet, or it is
+// still being written).
+pub fn nameOf(address: usize) -> []const u8 {
+    const base = writable()
+    if base == 0 || address == 0 { return "" }
+    const keys = words(base + NAMES_AT)
+    const values = words(base + NAME_VALUES_AT)
+    var slot = nameSlot(address)
+    var probes: usize = 0
+    while probes < NAME_SLOTS {
+        const key = @atomicLoad(usize, &keys[slot], acquire)
+        if key == 0 { return "" }
+        if key == address {
+            const value = @atomicLoad(usize, &values[slot], acquire)
+            if value == 0 { return "" }
+            const text = bytesAt(base + NAME_TEXT_AT)
+            return text[(value >> 16)..(value >> 16) + (value & 65535)]
+        }
+        slot = (slot + 1) & (NAME_SLOTS - 1)
+        probes += 1
+    }
+    return ""
+}
+
 // Whether a return address has a name in the segment (or is being given
 // one), so it is described only once.
 pub fn named(address: usize) -> bool {
@@ -440,6 +471,9 @@ var describer: ?Describe = null
 // sample ring's head as it was); a name's room.
 var namedBase: usize = 0
 var namedSamples: usize = 0
+// The process they were named in (a forked child's segment, which may be
+// mapped where its parent's was, starts again from its first sample).
+var namedPid: usize = 0
 var nameRoom: [8192]u8 = undefined
 var nameReturns: [32]usize = undefined
 
@@ -608,8 +642,10 @@ pub fn describeWith(describe: Describe) -> void { describer = describe }
 fn nameSamples() -> void {
     const base = writable()
     if base == 0 || describer == null { return }
-    if base != namedBase {
+    const pid = host.processId()
+    if base != namedBase || pid != namedPid {
         namedBase = base
+        namedPid = pid
         namedSamples = 0
     }
     const head = @atomicLoad(usize, word(base + SAMPLE_HEAD_AT), acquire)
@@ -683,6 +719,61 @@ pub fn onChange(bit: u32, turn: Toggle) -> void {
     toggleOn[slot] = false
     @atomicStore(usize, &toggleFunctions[slot], @intFromPtr(turn), release)
     due = 0
+}
+
+// How many of the segment's samples (its sample ring's head as it was)
+// have their return addresses named: those std.live_profile counts.
+pub fn samplesNamed() -> usize {
+    const base = writable()
+    if base == 0 || base != namedBase || namedPid != host.processId() { return 0 }
+    return namedSamples
+}
+
+// The samples since the last look named now: from a writer told to flush
+// (end holds the look for it; a crash names regardless of who held it).
+pub fn nameNow() -> void { nameSamples() }
+
+// A writer of the backup files (std.diagnostics' frames, std.leaks'
+// memory, std.live_profile's profile): told to write what it has now at
+// the program's end (end) or its crash (`crashed`: from std.crash's
+// handler, so with no allocation and no lock waited for). At most 4.
+pub const Flush = fn(crashed: bool) -> void
+
+const FLUSHES: usize = 4
+var flushClaims: usize = 0
+var flushFunctions: [4]usize = [4]usize{ 0, 0, 0, 0 }
+
+pub fn onFlush(each: Flush) -> void {
+    const slot = @atomicRmw(usize, &flushClaims, add, 1, acq_rel)
+    if slot >= FLUSHES { return }
+    @atomicStore(usize, &flushFunctions[slot], @intFromPtr(each), release)
+}
+
+// Each writer of the backup files told to write now.
+pub fn flush(crashed: bool) -> void {
+    const claimed = @atomicLoad(usize, &flushClaims, acquire)
+    var slot: usize = 0
+    while slot < claimed && slot < FLUSHES {
+        const function = @atomicLoad(usize, &flushFunctions[slot], acquire)
+        if function != 0 { unsafe { @ptrFromInt(Flush, function)(crashed) } }
+        slot += 1
+    }
+}
+
+// The program ends: its backup files written, its state ENDED. The look
+// is held meanwhile (no check point on another thread changes what the
+// writers write; one still looking is waited for, a while).
+pub fn end() -> void {
+    var tries: usize = 0
+    var held = takeLook()
+    while !held && tries < 1000 {
+        pages.yield()
+        held = takeLook()
+        tries += 1
+    }
+    flush(false)
+    if held { @atomicStore(usize, &looking, 0, release) }
+    setState(ENDED)
 }
 
 // A producer's tick: called at each look while its bit is on.

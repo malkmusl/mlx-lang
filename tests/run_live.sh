@@ -20,6 +20,11 @@
 # before are counted, not said as invalid frees; the blocks taken after
 # are in the segment's snapshot and allocation ring with the function
 # that asked; and without the bit nothing is seen and nothing said.
+# Last the backup files in $XDG_STATE_HOME/mlx/live/live_program: of 12
+# runs with MLX_FRAMES the newest 10 kept, which `mlx-codemap frames`
+# lists; a profile with MLX_PROFILE=1 naming `spin`, which `mlx-codemap
+# hot` reads; the memory a watcher's bit records; and a program that
+# crashes while watched leaves its frames and its samples up to the crash.
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
@@ -29,8 +34,12 @@ cd "$repo_root"
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# The backup files, the crash log: here, not in the user's state.
+export XDG_STATE_HOME="$work/state"
+backup="$work/state/mlx/live/live_program"
 
 "$compiler" --quiet tests/support/live_program.mlx -o "$work/live_program"
+"$compiler" --quiet tools/codemap/main.mlx -o "$work/mlx-codemap"
 status=0
 "$work/live_program" > "$work/live.out" 2>&1 || status=$?
 if [[ $status -eq 13 ]]; then
@@ -70,12 +79,15 @@ fi
 status=0
 MLX_LIVE_TEST_CLOCK=100 "$work/live_program" profile > "$work/profile.out" 2>&1 || status=$?
 if [[ $status -eq 13 ]]; then
+    # (The child's profile is a file of its own, beside its parent's.)
+    rm -rf -- "$work/state/mlx/live"
     MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" profile_fork > "$work/profile_fork.out" 2>&1 || status=$?
+    if [[ $status -eq 13 && $(ls "$backup"/*.profile 2> /dev/null | wc -l) -ne 2 ]]; then status=2; fi
 fi
 if [[ $status -eq 13 ]]; then
     echo "ok   live: profile"
 else
-    echo "FAIL live: live_program's profile exited $status"
+    echo "FAIL live: live_program's profile exited $status (2: not a profile each for parent and child)"
     sed 's/^/     /' "$work/profile.out" "$work"/profile_fork.out 2>/dev/null || true
     exit 1
 fi
@@ -87,10 +99,87 @@ if [[ $status -eq 13 ]]; then
     MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" memory_unwatched > "$work/memory_unwatched.out" 2>&1 || status=$?
     if [[ $status -eq 13 && -s "$work/memory_unwatched.out" ]]; then status=2; fi
 fi
+if [[ $status -eq 13 ]] && ! ls "$backup"/*.memory > /dev/null 2>&1; then status=3; fi
 if [[ $status -eq 13 ]]; then
     echo "ok   live: memory from the moment of watching"
 else
-    echo "FAIL live: live_program's memory exited $status (1, 2: it said something)"
+    echo "FAIL live: live_program's memory exited $status (1, 2: it said something; 3: no .memory backup)"
     sed 's/^/     /' "$work/memory.out" "$work"/memory_unwatched.out 2>/dev/null || true
+    exit 1
+fi
+
+# The backup files: 12 runs, the newest 10 kept.
+rm -rf -- "$work/state/mlx/live"
+pids=()
+for run in $(seq 12); do
+    status=0
+    pid=$(MLX_FRAMES=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" frames_file 2> "$work/frames_file.err") || status=$?
+    if [[ $status -ne 13 || -s "$work/frames_file.err" ]]; then
+        echo "FAIL live: live_program frames_file exited $status"
+        sed 's/^/     /' "$work/frames_file.err"
+        exit 1
+    fi
+    pids+=("$pid")
+done
+kept=$(ls "$backup"/*.frames 2> /dev/null | wc -l)
+missing=""
+for run in $(seq 2 11); do
+    ls "$backup/${pids[$run]}"-*.frames > /dev/null 2>&1 || missing+=" ${pids[$run]}"
+done
+for run in 0 1; do
+    if ls "$backup/${pids[$run]}"-*.frames > /dev/null 2>&1; then missing+=" (${pids[$run]} kept)"; fi
+done
+if [[ $kept -eq 10 && -z "$missing" ]]; then
+    echo "ok   live: frames backed up, the last 10 runs kept"
+else
+    echo "FAIL live: $kept frame files kept, of the newest 10 missing:$missing"
+    ls -l "$backup" | sed 's/^/     /'
+    exit 1
+fi
+# (The newest of the runs: they began in the same second, any kept one.)
+XDG_RUNTIME_DIR="$work/run" "$work/mlx-codemap" frames live_program > "$work/codemap_frames.out" 2>&1 || true
+shown=$(sed -n 's/^live_program (pid \([0-9]*\), ended): 12 frames.*/\1/p' "$work/codemap_frames.out")
+if [[ -n "$shown" && " ${pids[*]:2} " == *" $shown "* ]]; then
+    echo "ok   live: mlx-codemap frames reads the backup"
+else
+    echo "FAIL live: mlx-codemap frames does not read the backup"
+    sed 's/^/     /' "$work/codemap_frames.out"
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" profile_file > "$work/profile_file.out" 2>&1 || status=$?
+profile=$(ls "$backup"/*.profile 2> /dev/null | head -1 || true)
+if [[ $status -eq 13 && -n "$profile" ]] \
+    && head -1 "$profile" | grep -q "^profile	live_program	[0-9]*	[0-9]*	5000	processor$" \
+    && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spin$" "$profile"; then
+    echo "ok   live: the profile backed up, counts per function"
+else
+    echo "FAIL live: live_program profile_file exited $status, profile ${profile:-none}"
+    sed 's/^/     /' "$work/profile_file.out" ${profile:+"$profile"}
+    exit 1
+fi
+env -u MLX_PROFILES XDG_RUNTIME_DIR="$work/run" "$work/mlx-codemap" hot tests/support > "$work/hot.out" 2>&1 || true
+if head -5 "$work/hot.out" | grep -q "^tests/support/live_program.mlx:[0-9]*:[0-9]*: function spin"; then
+    echo "ok   live: mlx-codemap hot reads the profile backed up"
+else
+    echo "FAIL live: mlx-codemap hot does not read the profile backed up"
+    sed 's/^/     /' "$work/hot.out" | head -20
+    exit 1
+fi
+
+rm -rf -- "$work/state/mlx/live"
+status=0
+pid=$(MLX_FRAMES=1 MLX_PROFILE=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" crash 2> "$work/crash.err") || status=$?
+frames_file=$(ls "$backup/$pid"-*.frames 2> /dev/null | head -1 || true)
+profile=$(ls "$backup/$pid"-*.profile 2> /dev/null | head -1 || true)
+drawn=$( [[ -n "$frames_file" ]] && head -1 "$frames_file" | cut -f5 || echo 0)
+samples=$( [[ -n "$profile" ]] && head -1 "$profile" | cut -f4 || echo 0)
+if [[ $status -eq 139 && "$drawn" == 15 && "$samples" -ge 60 ]] \
+    && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spin$" "$profile"; then
+    echo "ok   live: a crash leaves the frames and the samples up to it"
+else
+    echo "FAIL live: live_program crash exited $status: ${drawn:-no} frames, ${samples:-no} samples in its files"
+    sed 's/^/     /' "$work/crash.err" | head -20
     exit 1
 fi
