@@ -7,7 +7,8 @@
 # Then std.live's check points, on a clock 100 times as fast
 # (MLX_LIVE_TEST_CLOCK): the segment made after a second alive, the
 # watcher's bits turning toggles on and (without a heartbeat) off, a forked
-# child's own segment; and MLX_PROFILE turning the profile on from the
+# child's own segment (with the page a child sees zeroed, and without it,
+# as on brixOS); and MLX_PROFILE turning the profile on from the
 # start.
 #
 #   tests/run_live.sh [compiler]
@@ -33,12 +34,15 @@ fi
 status=0
 MLX_LIVE_TEST_CLOCK=100 "$work/live_program" checkpoints > "$work/checkpoints.out" 2>&1 || status=$?
 if [[ $status -eq 13 ]]; then
+    MLX_LIVE_TEST_CLOCK=100 "$work/live_program" branch > "$work/branch.out" 2>&1 || status=$?
+fi
+if [[ $status -eq 13 ]]; then
     MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" flags > "$work/flags.out" 2>&1 || status=$?
 fi
 if [[ $status -eq 13 ]]; then
     echo "ok   live: created after a second, toggled by the control word and the flags"
 else
     echo "FAIL live: live_program's check points exited $status"
-    sed 's/^/     /' "$work/checkpoints.out" "$work"/flags.out 2>/dev/null || true
+    sed 's/^/     /' "$work/checkpoints.out" "$work"/branch.out "$work"/flags.out 2>/dev/null || true
     exit 1
 fi

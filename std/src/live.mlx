@@ -48,8 +48,9 @@
 // stores).
 //
 // The segment is made, and what it asks for switched on and off, at the
-// program's check points (checkPoint: a frame's end, a turn of std.events,
-// the page allocator mapping pages): before the program has lived a second
+// program's check points (checkPoint: a frame's end, the heap or the page
+// allocator mapping pages; a turn of std.events makes the next one look):
+// before the program has lived a second
 // they do nothing but compare the clock with the next time due; at the
 // first after it, the segment is made; from then on, every 100 ms, the
 // bits wanted (the control word's, dropped when the watcher's heartbeat
@@ -141,6 +142,8 @@ var segmentDescriptor: isize = -1
 // segment the writers write into: zeroed in a forked child, which so
 // writes nothing into its parent's segment.
 var writersPage: usize = 0
+// Tests: no such page, as on brixOS (withoutChildPage).
+var childPageOff: bool = false
 
 fn word(address: usize) -> *usize {
     unsafe { return @ptrFromInt(*usize, address) }
@@ -176,7 +179,7 @@ pub fn create(program: []const u8) -> bool {
         os.dropSegment(old, SIZE, segmentDescriptor)
         segmentDescriptor = -1
     }
-    if writersPage == 0 { writersPage = os.clearedInChild() }
+    if writersPage == 0 && !childPageOff { writersPage = os.clearedInChild() }
     var descriptor: isize = -1
     const base = os.makeSegment(SIZE, &descriptor)
     if base == 0 { return false }
@@ -384,9 +387,13 @@ var speed: usize = 1
 // does nothing else. Read without a lock: a thread that reads an old value
 // looks early, and finds `looking` taken or looks once more.
 var due: usize = 0
-// 1 while a check point looks (on one thread; another, or one in a
-// toggle, passes).
-var looking: u32 = 0
+// The pid of the process whose check point looks (0: none; another
+// thread, or a check point in a toggle, passes). A forked child that finds
+// its parent's pid here (the fork came while a thread of the parent
+// looked) takes it over.
+var looking: usize = 0
+// This process's pid as the last look found it.
+var ownPid: usize = 0
 // The bits of the flags the program was started with (never dropped), and
 // the bits on as the toggles were last told.
 var flagBits: u32 = 0
@@ -478,15 +485,35 @@ pub fn aliveNs() -> usize {
 pub fn checkPoint() -> void {
     const now = monotonic()
     if now < due || now == 0 { return }
-    if !@cmpxchgStrong(u32, &looking, 0, 1, acquire, monotonic).0 { return }
+    if !takeLook() { return }
     look(now)
-    @atomicStore(u32, &looking, 0, release)
+    @atomicStore(usize, &looking, 0, release)
+}
+
+// Makes the next check point look (from brixOS's upcall: std.events),
+// without looking here.
+pub fn wake() -> void { due = 0 }
+
+// Whether this thread may look: nobody looks, or only a thread of the
+// parent this process was forked from did.
+fn takeLook() -> bool {
+    if ownPid == 0 { ownPid = host.processId() }
+    if @cmpxchgStrong(usize, &looking, 0, ownPid, acquire, monotonic).0 { return true }
+    const holder = @atomicLoad(usize, &looking, acquire)
+    const pid = host.processId()
+    if holder == 0 || holder == pid { return false }
+    return @cmpxchgStrong(usize, &looking, holder, pid, acquire, monotonic).0
 }
 
 fn look(now: usize) -> void {
     if started == 0 { begin(now) }
     due = now + PERIOD_NS / speed
-    if writable() == 0 && now - started >= ALIVE_NS / speed && now >= retryAt {
+    // A segment that is not this process's (a branch's copy of its
+    // parent's, where no page is zeroed in the child) is let go of now.
+    const pid = host.processId()
+    ownPid = pid
+    const foreign = segment != 0 && word(segment + PID_AT).* != pid
+    if foreign || (writable() == 0 && now - started >= ALIVE_NS / speed && now >= retryAt) {
         if !create(programName()) { retryAt = now + RETRY_NS / speed }
     }
     // The watcher's bits, unless its heartbeat stood still too long (a
@@ -528,12 +555,12 @@ fn tell(bits: u32) -> void {
 // starts here if it has not.
 pub fn startedBy(bits: u32) -> void {
     _ = @atomicRmw(u32, &flagBits, or, bits, acq_rel)
-    if @cmpxchgStrong(u32, &looking, 0, 1, acquire, monotonic).0 {
+    if takeLook() {
         if started == 0 {
             const now = monotonic()
             if now != 0 { begin(now) }
         }
-        @atomicStore(u32, &looking, 0, release)
+        @atomicStore(usize, &looking, 0, release)
     }
     due = 0
 }
@@ -545,11 +572,11 @@ pub fn on(bit: u32) -> bool {
 }
 
 // `turn` is told when `bit` turns on or off, at a check point, on the
-// thread that runs it: never from a signal handler, but possibly where the
-// page allocator maps pages for the heap (under the heap's lock) or in
-// brixOS's upcall, so it takes no memory from the heap (it maps what it
-// needs) and waits for no lock. Told at the next check point when the bit
-// is on already. At most 16 toggles; more are not told.
+// thread that runs it: never from a signal handler or brixOS's upcall,
+// and with no allocator's lock held (the heap's check points come once it
+// let go of its lock), so it may take memory from the heap. Told at the next
+// check point when the bit is on already. At most 16 toggles; more are not
+// told.
 pub fn onChange(bit: u32, turn: Toggle) -> void {
     const slot = @atomicRmw(usize, &toggleClaims, add, 1, acq_rel)
     if slot >= TOGGLES { return }
@@ -558,3 +585,7 @@ pub fn onChange(bit: u32, turn: Toggle) -> void {
     @atomicStore(usize, &toggleFunctions[slot], @intFromPtr(turn), release)
     due = 0
 }
+
+// Tests: the writers go by the segment's address alone, as on brixOS and
+// on a Linux without MADV_WIPEONFORK (before the first check point).
+pub fn withoutChildPage() -> void { childPageOff = true }
