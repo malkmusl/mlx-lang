@@ -458,7 +458,9 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   the arms are laid twice, the second time spaced so that each reaches
   as far out as the longest did (a thin arm is a sparse one), from the
   edge of a core a seventh as wide as the first time's arms reached: the
-  middle is not crowded, the arms do not run out as far. Every
+  middle is not crowded, the arms do not run out as far; the stars of
+  an arm are spaced 40 % wider than its mean at the core, 40 % closer at
+  the rim, where the arm is widest, so it is as dense out there. Every
   folder below the root rests at the middle, its sphere round what it
   holds; the files at the top are stars close round the root. `relax`
   leaves the folders where they are, a star by at most 30 % of its size.
