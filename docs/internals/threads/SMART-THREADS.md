@@ -4298,15 +4298,15 @@ no pool budget (those are step 31).
   `tools/brix_passes.expected`: a system call holds the kernel 4,010
   cycles at -smp 1, as on the commit before the step, and 12,148 at
   -smp 4 (bound 12,176).
-- **Run** (2026-12-15, QEMU 8.2.2, TCG, four host processors; all exit
-  0). `tools/check_brix_places.sh` at -smp 1, 4, 16 and 64: `placetest
+- **Run** (2026-12-15, on cbdabcc2f, which has step 11; QEMU 8.2.2,
+  TCG, four host processors; all exit 0). `tools/check_brix_places.sh` at -smp 1, 4, 16 and 64: `placetest
   single`'s 3 lines and `placetest`'s 27 at each; 200 TiB mapped and
   unmapped by two or four threads at once in 2.5 to 4 TiB of
-  addresses; 13,776 to 15,135 mappings placed at an address given back
+  addresses; 13,776 to 15,184 mappings placed at an address given back
   a run; a memory object placed 500 times where a mapping had been,
   read by a thread that kept its processor and never saw the bytes
   from before; a page unmapped and an object placed after it 1,500
-  times, 1,068 to 1,372 of them with the page's addresses passed by
+  times, 1,072 to 1,410 of them with the page's addresses passed by
   first because a processor had not answered (none at one processor),
   and no frame of a page lost under an object; 400 stacks unmapped by
   their threads' ends and placed again; 33 children that each start a
@@ -4316,8 +4316,7 @@ no pool budget (those are step 31).
   once 300 times at its one place; 0 changes waiting at each, 0 flush
   interrupts at one processor. Free memory is compared with 64 frames
   to spare: a fault makes sixteen pages of the test program's own
-  stack or arena, and 11 frames went that way in one run at 64
-  processors. Each rule taken out of a copy of the kernel fails the
+  stack or arena, and 11 frames went that way in one run of four. Each rule taken out of a copy of the kernel fails the
   check: an extent given back while a region is left in it (the hole
   and the reservation cases, one processor); a range handed out under
   a change (the frames: 4,227 gone at four processors; the reading
@@ -4329,8 +4328,8 @@ no pool budget (those are step 31).
   `tools/check_brix_libc.sh` at 1, 4 and 8 processors with
   `tests/threads/libc_guard_reuse_brixos.c`: three pthreads live at
   addresses joined threads' stacks had, 4,500 mappings and 200 stacks
-  come and go around them (3,698 mappings and 199 stacks of them where
-  one had been at one processor, 1,738 and 46 at four, 1,648 and 24 at
+  come and go around them (3,676 mappings and 199 stacks of them where
+  one had been at one processor, 1,705 and 37 at four, 1,760 and 26 at
   eight) and none lies over a living thread's guard or stack, a
   fresh mapping reads zero where another was, a stack overflow faults
   in the guard with the byte below it as it was, the thread beside it
@@ -4339,7 +4338,8 @@ no pool budget (those are step 31).
   `tools/check_brix_threads.sh` at -smp 1, 4, 16 and 64,
   `tools/check_brix_costs.sh`, `tools/check_brix_passes.sh`,
   `tools/check_brix_smp.sh` (the count stays 0 where every program has
-  one thread) and `tools/check_brix.sh`.
+  one thread), `tools/check_brix.sh`, `tools/check_brix_regions.sh` and
+  `tools/check_brix_fetch.sh`.
 - **Remaining.** A range is handed out lowest first, with no regard
   for which processor's threads had it; step 31's placement may want
   more. The count of a process's placed and given-back ranges is not
