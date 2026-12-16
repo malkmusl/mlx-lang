@@ -596,13 +596,24 @@ checked on that machine with the same script and `MLX_CODEMAP_FRAMES=1`.
   the expansions down, then the forces of eight buckets at a time)
   within a budget that keeps the simulation at the speed asked (what a
   simulated second cost, times the frame's period: at least 6 ms, at
-  most 45 ms; those in view first, then round robin), and
+  most 10 ms, so a slow frame does not buy itself a bigger budget and
+  get slower still; the simulation falls behind the clock instead;
+  those in view first, then round robin), and
   until they are done it is drawn on its way from where it was to where
   it goes; then its folders, files and declarations are put round what
-  they hold again. Only the galaxies that moved go up to the GPU
-  again. Paused, static (Alt+T, `MLX_CODEMAP_STILL`), frozen or during a
-  transition nothing steps; static and reset put everything back at
-  rest. `MLX_GALAXY_PHYSICS=0` turns it off (the rotors of before then
+  they hold again. A galaxy is drawn anew (and goes up to the GPU, all
+  its bodies) only once its fastest body has moved more than 0.02 % of
+  its reach since it was last drawn; below that the move is not seen.
+  **The galaxy starts static**: it is laid out once (the arms wound by
+  the rotation, layout.mlx) and stays as laid out; nothing flies about
+  afterwards, and a frame costs no simulation and no upload. The
+  simulation runs only when asked for: Alt+T, or `MLX_CODEMAP_LIVE=1`
+  from the start. Paused, static (Alt+T, `MLX_CODEMAP_STILL`), frozen or
+  during a transition nothing steps; static and reset put everything
+  back at rest. Measured here (lavapipe, whole repository, the camera
+  turning): static 17 ms of CPU a frame (median; 107 ms when it was
+  simulated live with the 45 ms budget and every body uploaded every
+  frame), live 28 ms. `MLX_GALAXY_PHYSICS=0` turns it off (the rotors of before then
   turn the galaxy as decoration); `MLX_GALAXY_PHYSICS_GPU=0|1` never or
   always uses the GPU's exact sum. Checked by `galaxy_check`: after a
   simulated minute no body lost (no NaN), at least 95 % of the matter
