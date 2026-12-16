@@ -100,6 +100,12 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
             if again.loadsFolded > 0 { propagated += propagateCopies(ir, first, count) }
         }
         lastRegions = regions
+        // A value a block already made (a constant, an address, a sum)
+        // read from there: an inlined body's `this->m_x` and its
+        // constants are made once (and the loads through one address
+        // name it alike below).
+        const common = eliminateCommonValues(ir, allocator, first, count)
+        if common > 0 { propagated += propagateCopies(ir, first, count) }
         // (After the copies: two loads through one address name it alike.)
         forwarded += forwardLoads(ir, first, second, count)
         propagated += propagateCopies(ir, first, count)
@@ -924,6 +930,10 @@ fn extraUsesValue(ir: *lir.Lir, start: usize, length: usize, value: usize) -> bo
 }
 
 fn instructionUsesValue(ir: *lir.Lir, inst: lir.Inst, value: usize) -> bool {
+    if inst.opcode == lir.Opcode.icmp_br {
+        if inst.arg0 == lir.NONE || inst.arg0 >= lir.instCount(ir) { return false }
+        return lir.getInst(ir, inst.arg0).arg1 == value
+    }
     if operands.isUnaryValue(inst.opcode) { return inst.arg0 == value }
     if operands.isBinaryValue(inst.opcode) { return inst.arg0 == value || inst.arg1 == value }
     if operands.isTernaryValue(inst.opcode) { return inst.arg0 == value || inst.arg1 == value || inst.arg2 == value }
@@ -940,16 +950,106 @@ fn instructionUsesValue(ir: *lir.Lir, inst: lir.Inst, value: usize) -> bool {
     return false
 }
 
+// (The next instruction that is not dead: a dead one makes no code.)
 fn markRetentionHints(ir: *lir.Lir, uses: [*]usize, count: usize) -> void {
     var index: usize = 0
     while index + 1 < count {
-        if uses[index] == 1 && instructionUsesValue(ir, lir.getInst(ir, index + 1), index) {
+        // (Or a constant: the back end checks it makes no code.)
+        var next = index + 1
+        while next + 1 < count && (lir.getInst(ir, next).opcode == lir.Opcode.dead || lir.getInst(ir, next).opcode == lir.Opcode.const_i) { next += 1 }
+        if uses[index] == 1 && instructionUsesValue(ir, lir.getInst(ir, next), index) {
             var instruction = lir.getInst(ir, index)
             instruction.flags = instruction.flags | lir.FLAG_RETAIN_NEXT
             lir.setInst(ir, index, instruction)
         }
         index += 1
     }
+}
+
+// Block-local common values: an instruction of a block that makes what
+// one before it in the block made (the same operation, type, operands
+// and flags) becomes a copy of it (propagateCopies then reads the first
+// one, eliminateUnused drops the copy). Only operations whose value is
+// their operands' alone, with no operand outside arg0..arg2. The table
+// is small and stamped per block: a block with more such values than it
+// holds keeps its later ones as they are.
+const COMMON_SLOTS: usize = 4096
+const COMMON_PROBES: usize = 16
+
+fn commonable(opcode: lir.Opcode) -> bool {
+    return opcode == lir.Opcode.const_i || opcode == lir.Opcode.const_f || opcode == lir.Opcode.cast || opcode == lir.Opcode.bitcast ||
+        opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul || opcode == lir.Opcode.bit_and ||
+        opcode == lir.Opcode.bit_or || opcode == lir.Opcode.bit_xor || opcode == lir.Opcode.shl || opcode == lir.Opcode.shr ||
+        opcode == lir.Opcode.icmp || opcode == lir.Opcode.fcmp || opcode == lir.Opcode.gep || opcode == lir.Opcode.extend ||
+        opcode == lir.Opcode.func_sym || opcode == lir.Opcode.global_address
+}
+
+// A constant that fits an instruction's immediate costs nothing to rematerialize:
+// sharing it would only lengthen the first one's life.
+fn smallConstant(inst: lir.Inst) -> bool {
+    return inst.opcode == lir.Opcode.const_i && (inst.arg0 < 2147483648 || inst.arg0 >= 18446744071562067968)
+}
+
+fn sameValue(a: lir.Inst, b: lir.Inst) -> bool {
+    return a.opcode == b.opcode && a.typeId == b.typeId && a.arg0 == b.arg0 && a.arg1 == b.arg1 && a.arg2 == b.arg2 && a.flags == b.flags
+}
+
+fn valueHash(inst: lir.Inst) -> usize {
+    var h: usize = 14695981039346656037
+    h = (h ^ @intCast(usize, @intFromEnum(inst.opcode))) *% 1099511628211
+    h = (h ^ inst.typeId) *% 1099511628211
+    h = (h ^ inst.arg0) *% 1099511628211
+    h = (h ^ inst.arg1) *% 1099511628211
+    h = (h ^ inst.arg2) *% 1099511628211
+    h = (h ^ @intCast(usize, inst.flags)) *% 1099511628211
+    return h ^ (h >> 29)
+}
+
+fn eliminateCommonValues(ir: *lir.Lir, allocator: allocator_module.Allocator, canonical: [*]usize, count: usize) -> usize {
+    const slots_memory = allocator.alloc(COMMON_SLOTS * @sizeOf(usize), @alignOf(usize)).?
+    const stamps_memory = allocator.alloc(COMMON_SLOTS * @sizeOf(usize), @alignOf(usize)).?
+    var replaced: usize = 0
+    unsafe {
+        const slots = @ptrCast([*]usize, slots_memory)
+        const stamps = @ptrCast([*]usize, stamps_memory)
+        zero(stamps, COMMON_SLOTS)
+        var block: usize = 1
+        var index: usize = 0
+        while index < count {
+            // (Its operands as the values they copy: a value made again
+            // from values made again is found too.)
+            canonical[index] = index
+            var inst = lir.getInst(ir, index)
+            if rewriteInstruction(ir, &inst, canonical, count) > 0 { lir.setInst(ir, index, inst) }
+            if inst.opcode == lir.Opcode.copy && inst.arg0 != lir.NONE && inst.arg0 < count { canonical[index] = canonical[inst.arg0] }
+            if inst.opcode == lir.Opcode.label || control_flow_dce.isTerminator(inst.opcode) {
+                block += 1
+            } else if commonable(inst.opcode) && !smallConstant(inst) {
+                var at = valueHash(inst) & (COMMON_SLOTS - 1)
+                var probe: usize = 0
+                while probe < COMMON_PROBES {
+                    if stamps[at] != block {
+                        // (A free slot, or one of an earlier block's.)
+                        stamps[at] = block
+                        slots[at] = index
+                        break
+                    }
+                    if sameValue(lir.getInst(ir, slots[at]), inst) {
+                        lir.setInst(ir, index, lir.Inst.{ .opcode = lir.Opcode.copy, .flags = 0, .typeId = inst.typeId, .arg0 = slots[at], .arg1 = lir.NONE, .arg2 = lir.NONE })
+                        canonical[index] = slots[at]
+                        replaced += 1
+                        break
+                    }
+                    at = (at + 1) & (COMMON_SLOTS - 1)
+                    probe += 1
+                }
+            }
+            index += 1
+        }
+    }
+    allocator.free(slots_memory, COMMON_SLOTS * @sizeOf(usize), @alignOf(usize))
+    allocator.free(stamps_memory, COMMON_SLOTS * @sizeOf(usize), @alignOf(usize))
+    return replaced
 }
 
 fn isPure(opcode: lir.Opcode) -> bool {
