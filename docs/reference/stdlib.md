@@ -795,8 +795,12 @@ cleared first and set last to one more than the other's.
 reads it back, laps the frame ring and sets the control word.
 
 Backup files. While anything is watched (a watcher's bit) or a flag asks
-(`MLX_FRAMES`, `MLX_LEAK_CHECK`, `MLX_PROFILE=1`), the program writes
-what it records, about once a second and at its end and its crash, to
+(`MLX_FRAMES`, `MLX_LEAK_CHECK`, `MLX_PROFILE=1`; `std.crash.install`
+reads them, with `MLX_LIVE_TEST_CLOCK`, in one read of the environment,
+`diagnostics.readStartFlags`, and with one the segment is made at once,
+so the whole run is recorded; without, after a second alive), the
+program writes what it records, about once a second and at its end and
+its crash, to
 `$XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames`, `.memory` and
 `.profile` (`$HOME/.local/state/mlx/live/...` without it), each in its
 own format: the frames' and std.leaks' snapshot's above, a profile as
@@ -812,8 +816,11 @@ start (at most 4096 functions; the ring's 10 s are not the limit), and
 rewrites the file each second of the live clock (written beside it,
 renamed into place). `live.onFlush(writer)` gives a writer of these files
 (the frames', the memory's, the profile's); `live.end()` (a panel's
-`framesFlush`, `leaks.finish()` at a service's or a loop's end) has each
-write now and says the state `ENDED`; a path longer than
+`framesFlush`, `leaks.finish()` at a service's or a loop's end, and,
+after `main` returns, `mlxProgramEnds`, which the program's start calls
+when the program has std.live) has each write now and says the state
+`ENDED` (a program that goes on after a `finish` is `RUNNING` again at
+its next look); a path longer than
 `diagnostics.LIVE_PATH` (2000 bytes) has no file; std.crash's
 handler, after its report, has them write what they have without an
 allocation or a lock waited for (the memory only when no thread holds a

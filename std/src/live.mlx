@@ -51,26 +51,28 @@
 // stores).
 //
 // The segment is made, and what it asks for switched on and off, at the
-// program's check points (checkPoint: a frame's end, the heap or the page
-// allocator mapping pages; a turn of std.events makes the next one look):
-// before the program has lived a second
-// they do nothing but compare the clock with the next time due; at the
-// first after it, the segment is made; from then on, every 100 ms, the
-// bits wanted (the control word's, dropped when the watcher's heartbeat
+// program's check points (checkPoint: a frame's end, the heap or the
+// page allocator mapping pages; an event of std.events makes the next
+// one look): before the program has lived a
+// second they do nothing but compare the clock with the next time due;
+// at the first after it, the segment is made (at once, from install, for
+// a program started with a flag: its whole run); from then on, every 100
+// ms, the bits wanted (the control word's, dropped when the watcher's heartbeat
 // stood still for 10 s, and those of the flags the program was started
 // with, std.crash.install's: MLX_FRAMES, MLX_LEAK_CHECK, MLX_PROFILE) are
 // compared with what the producers were told, and each one whose bit
 // changed is told (onChange); the return addresses of the samples since
 // the last look that have no name yet get one, through std.crash's
 // describer (describeWith). MLX_LIVE_TEST_CLOCK=N makes the clock go N
-// times as fast (tests).
+// times as fast (tests; std.crash.install reads it with the flags).
 //
 // What is recorded is also written per program to disk, as a backup
 // (std.diagnostics.liveFile: $XDG_STATE_HOME/mlx/live/PROGRAM/
 // PID-SECONDS.frames, .memory, .profile; the last 10 runs kept): by each
 // producer about once a second, and by the writers given with onFlush at
-// the program's end (end: a panel's last frame, framesFlush) and in
-// std.crash's handler after its report (flush(true)).
+// the program's end (end: a panel's last frame, framesFlush, leaks.finish,
+// and mlxProgramEnds, which the program's start calls after main
+// returns) and in std.crash's handler after its report (flush(true)).
 //
 // No import of the std root: this module is in the compiler's own import
 // closure (std.crash and std.leaks feed it), which mlx0 and the previous
@@ -484,34 +486,6 @@ fn monotonic() -> usize {
     return @bitCast(usize, seconds) * 1000000000 + @bitCast(usize, nanoseconds)
 }
 
-// MLX_LIVE_TEST_CLOCK's number (1 when it is not set, or not a number).
-fn testClock() -> usize {
-    const ENVIRON_SIZE: usize = 258048
-    const scratch = pages.map(ENVIRON_SIZE, false)
-    if scratch == 0 { return 1 }
-    const text = bytesAt(scratch)
-    const length = host.environmentText(text, ENVIRON_SIZE)
-    const name = "MLX_LIVE_TEST_CLOCK="
-    var value: usize = 0
-    var entry: usize = 0
-    while entry < length {
-        var at: usize = 0
-        while at < name.length && entry + at < length && text[entry + at] == name[at] { at += 1 }
-        if at == name.length {
-            var digit = entry + at
-            while digit < length && text[digit] >= 48 && text[digit] <= 57 && value < 1000000 {
-                value = value * 10 + @intCast(usize, text[digit] - 48)
-                digit += 1
-            }
-            break
-        }
-        while entry < length && text[entry] != 0 { entry += 1 }
-        entry += 1
-    }
-    pages.unmap(scratch, ENVIRON_SIZE)
-    return if value == 0 { 1 } else { value }
-}
-
 // The program's name: its file's, else the one the system keeps.
 fn programName() -> []const u8 {
     const into: [*]u8 = &nameBuffer
@@ -524,7 +498,6 @@ fn programName() -> []const u8 {
 
 // The first look: the clock starts.
 fn begin(now: usize) -> void {
-    speed = testClock()
     movedAt = now
     @atomicStore(usize, &started, now, release)
 }
@@ -576,7 +549,10 @@ fn look(now: usize) -> void {
     const forked = ownPid != pid
     ownPid = pid
     const foreign = segment != 0 && word(segment + PID_AT).* != pid
-    if foreign || (writable() == 0 && now - started >= ALIVE_NS / speed && now >= retryAt) {
+    // After a second alive; at once for a program started with a flag
+    // (its whole run is wanted).
+    const alive = now - started >= ALIVE_NS / speed || @atomicLoad(u32, &flagBits, acquire) != 0
+    if foreign || (writable() == 0 && alive && now >= retryAt) {
         if !create(programName()) { retryAt = now + RETRY_NS / speed }
     }
     // The watcher's bits, unless its heartbeat stood still too long (a
@@ -591,6 +567,8 @@ fn look(now: usize) -> void {
     } else if now - movedAt >= HEARTBEAT_NS / speed {
         watcher = 0
     }
+    // Ended (a panel's end, leaks.finish) and still going: running.
+    if base != 0 && !over && @atomicLoad(usize, word(base + STATE_AT), acquire) == @intCast(usize, ENDED) { setState(RUNNING) }
     const bits = watcher | @atomicLoad(u32, &flagBits, acquire)
     @atomicStore(u32, &seen, bits, release)
     tell(bits, forked)
@@ -685,18 +663,20 @@ fn nameReturn(address: usize) -> void {
 }
 
 // The program was started to record `bits` (std.crash.install, from the
-// flags): on from the first check point, never dropped. The live clock
-// starts here if it has not.
-pub fn startedBy(bits: u32) -> void {
+// flags), with the live clock `test_clock` times as fast
+// (MLX_LIVE_TEST_CLOCK; 0 or 1: as it is). With a bit, its whole run is
+// wanted: a look at once makes the segment and tells the toggles given
+// so far (the sampler, std.leaks), and the bits are never dropped.
+// Without one, nothing (a program nobody watches pays nothing here).
+pub fn startedBy(bits: u32, test_clock: usize) -> void {
+    if test_clock > 1 { speed = test_clock }
+    if bits == 0 { return }
     _ = @atomicRmw(u32, &flagBits, or, bits, acq_rel)
     if takeLook() {
-        if started == 0 {
-            const now = monotonic()
-            if now != 0 { begin(now) }
-        }
+        const now = monotonic()
+        if now != 0 { look(now) }
         @atomicStore(usize, &looking, 0, release)
     }
-    due = 0
 }
 
 // Whether a producer runs: its bit is on (a flag's from the start, a
@@ -760,9 +740,24 @@ pub fn flush(crashed: bool) -> void {
     }
 }
 
-// The program ends: its backup files written, its state ENDED. The look
-// is held meanwhile (no check point on another thread changes what the
-// writers write; one still looking is waited for, a while).
+// Whether the program's end came (mlxProgramEnds): ENDED stays.
+var over: bool = false
+
+// The program's end, after main returned (the start's code calls this,
+// when the program has it, with main's result, which it gives back): a
+// program with a segment ends (end), one without pays a load.
+export fn mlxProgramEnds(status: usize) -> usize {
+    if writable() == 0 { return status }
+    over = true
+    end()
+    return status
+}
+
+// The program ends (a panel's last frame, a service's leaks.finish, the
+// end of main): its backup files written, its state ENDED. A program that
+// goes on after it is RUNNING again at its next look. The look is held
+// meanwhile (no check point on another thread changes what the writers
+// write; one still looking is waited for, a while).
 pub fn end() -> void {
     var tries: usize = 0
     var held = takeLook()

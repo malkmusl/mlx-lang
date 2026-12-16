@@ -78,8 +78,9 @@ the usual frame, the frames over a 60 Hz frame's 16.7 ms, the spikes
 
 A program needs no `mlx-profile` to be profiled: run with `MLX_PROFILE=1`
 (or watched), its main thread is sampled from within (std.live's sampler,
-every 5 ms) and the counts so far are written each second, and at its end
-and crash, in the same format as its backup file,
+every 5 ms; with the flag from its start) and the counts so far are
+written each second, and at its end (when main returns, or a panel's or
+service's end) and crash, in the same format as its backup file,
 `$XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.profile`.
 `mlx-codemap hot` and Observatory read those too (unless `MLX_PROFILES`
 names the profiles to read).

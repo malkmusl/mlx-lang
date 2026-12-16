@@ -181,6 +181,22 @@ else
     exit 1
 fi
 
+# A short program (300 ms) with MLX_PROFILE=1 and no check point, whose
+# main just returns: its whole run is in its profile all the same.
+rm -rf -- "$work/state/mlx/live"
+status=0
+MLX_PROFILE=1 "$work/live_program" profile_short > "$work/profile_short.out" 2>&1 || status=$?
+profile=$(ls "$backup"/*.profile 2> /dev/null | head -1 || true)
+samples=$( [[ -n "$profile" ]] && head -1 "$profile" | cut -f4 || echo 0)
+if [[ $status -eq 13 && "$samples" -ge 40 ]] \
+    && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spinQuietly$" "$profile"; then
+    echo "ok   live: a short program's whole profile backed up at its end"
+else
+    echo "FAIL live: live_program profile_short exited $status, ${samples:-no} samples in ${profile:-no profile}"
+    sed 's/^/     /' "$work/profile_short.out" ${profile:+"$profile"}
+    exit 1
+fi
+
 rm -rf -- "$work/state/mlx/live"
 status=0
 pid=$(MLX_FRAMES=1 MLX_PROFILE=1 MLX_LEAK_CHECK=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" crash 2> "$work/crash.err") || status=$?
