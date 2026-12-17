@@ -368,7 +368,7 @@ if start_bus silent "$work/silent.sock"; then
     wait "$bus_pid" || bus_status=$?
 fi
 if [[ $status -eq 67 && $bus_status -eq 71 ]]; then
-    echo "ok   live: a bus that never answers: one try, pending, under 5 ms of looks (nothing waited for)"
+    echo "ok   live: a bus that never answers: one try, pending, under 100 ms of looks (nothing waited for)"
 else
     echo "FAIL live: live_program register_silent_bus exited $status (67: ok), fake_bus $bus_status (71: one connection)"
     sed 's/^/     /' "$work/register_silent_bus.out" "$work/fake_bus.out"
