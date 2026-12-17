@@ -1314,7 +1314,11 @@ paragraphs, as they stand after the closing):
   The latency was not measured.
 - Step 12. The `parked` test holds the passes' entries with every slot
   parked to twice those with none and one entry, not to the same
-  number, and the two figures it prints are in no kept log.
+  number. Its two figures are in tools/check_brix_threads.sh's output
+  since 2026-12-17, a line a count beside sysinfo's line of the thread
+  table, and the check keeps each count's serial log where
+  `BRIX_THREADS_LOG` names a directory (at -smp 4: 2.005 entries a
+  kernel entry with no thread parked, 2.004 with every slot parked).
 - Step 12. One queue and one heap under the kernel's one lock (steps
   27 and 31); a polled wait is asked at a look, not told by its object
   (step 27).

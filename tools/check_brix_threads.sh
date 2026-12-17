@@ -39,6 +39,16 @@
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
 # 1,000 threads made and joined; all four counts take under two minutes
 # on a host with two processors).
+# BRIX_THREADS_LOG is a directory (made when it is not there) in which
+# each count's serial log is kept as threads-smpN.log, the line editor's
+# redraws taken out; a count that fails leaves its log there as far as
+# it got. Without it no log is kept.
+# Beside its verdict each count's line says what threadtest measured,
+# for a log to hold (figures, not bounds: nothing here fails by them):
+# the entries the scheduler's passes visit a kernel entry, in
+# thousandths, with no thread parked and with every slot parked
+# (`parked`), and sysinfo's line of the thread table with the kernel's
+# audit of it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
@@ -54,6 +64,9 @@ if ! command -v qemu-system-x86_64 > /dev/null; then
 fi
 work=$(mktemp -d)
 qemu_pid=
+keep=${BRIX_THREADS_LOG:-}
+# The count that runs now (none: before the first, after the last).
+current=
 cleanup() {
     exec 3>&- 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
@@ -66,10 +79,19 @@ fail() {
     echo "FAIL $1" >&2
     output | grep -a '^FAIL ' | cat -v >&2 || true
     output | cat -v | tail -n 60 >&2 || true
+    [[ -z "$current" ]] || kept "$current" || true
     exit 1
 }
 # The serial output with the line editor's redraws taken out.
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
+# The serial log of count $1 into BRIX_THREADS_LOG, when that is set.
+kept() {
+    [[ -n "$keep" ]] || return 0
+    mkdir -p -- "$keep"
+    output > "$keep/threads-smp$1.log"
+}
+# The numbers after the lines that start with $1, in the order said.
+figures() { grep -a -- "^$1" "$work/serial.txt" | sed 's/^.*: //' | paste -sd ' ' -; }
 "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 "$compiler" --quiet --target=x86_64-brixos projects/shell/main.mlx -o "$work/flux"
@@ -132,6 +154,7 @@ scale=${BRIX_THREADS_SCALE:-100}
 for n in "${counts[@]}"; do
     # (Longer where QEMU's processors outnumber the host's by far.)
     limit=$(( n <= 4 ? 900 : 1800 ))
+    current=$n
     mkfifo "$work/input"
     : > "$work/serial.txt"
     qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel tcg,thread=multi -display none -monitor none -no-reboot -serial stdio \
@@ -182,6 +205,12 @@ for n in "${counts[@]}"; do
     # the kernel's audit of its thread table finds nothing.)
     grep -aq '^ok   parked: the passes visit no more entries a kernel entry than with none$' "$work/serial.txt" || fail "-smp $n: threadtest did not say what the passes visit with every thread slot parked"
     grep -aq '^ok   parked: a branch could make no thread more (every slot is taken)$' "$work/serial.txt" || fail "-smp $n: threadtest did not fill the thread table with parked threads"
+    parked_none=$(figures 'entries of the passes a kernel entry, in thousandths, with none parked: ')
+    parked_all=$(figures 'the same with every slot parked: ')
+    [[ "$parked_none" =~ ^[0-9]+$ && "$parked_all" =~ ^[0-9]+$ ]] || fail "-smp $n: threadtest did not say its two figures of the passes' entries, once each ($parked_none; $parked_all)"
+    # (sysinfo's audit is the kernel's last, at most a second old.)
+    table=$(grep -a '^thread table: ' "$work/serial.txt" | tail -n 1)
+    [[ "$table" == *"; its rules hold" ]] || fail "-smp $n: sysinfo does not say that the thread table holds its rules ($table)"
     # sysinfo's list of the program's threads, said twice (the program's
     # own, then every thread): the first thread, which waits for sysinfo
     # (or is on its way there); one parked on a word; one parked,
@@ -234,6 +263,11 @@ for n in "${counts[@]}"; do
     else
         [[ "$flushes" != *": 0 interrupts,"* ]] || fail "-smp $n: no flush interrupt was taken ($flushes)"
     fi
+    kept "$n"
     echo "ok   -smp $n: threadtest at $scale% with a thread's control and sysinfo's list, std.thread, std.sync and step 6's fixtures (${flushes#flushes of spaces on several processors: })"
+    echo "     -smp $n: parked: the passes' entries a kernel entry, in thousandths: $parked_none with no thread parked, $parked_all with every slot parked"
+    echo "     -smp $n: sysinfo: $table"
+    current=
 done
+[[ -z "$keep" ]] || echo "     the serial logs are in $keep (threads-smpN.log)"
 echo "PASS"
