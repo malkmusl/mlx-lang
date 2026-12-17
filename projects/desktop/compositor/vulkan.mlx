@@ -1369,10 +1369,17 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surfac
         if span > 0 { blit(compositor, renderer, paletteOf(renderer), PRISM_ROW * renderer.*.paletteWidth + @intCast(u32, start), 0, span, scene.PRISM_LINE, start, outer.y, true) }
         renderer.*.maskFlags = 0
     }
+    // The buttons and the title inside the bar's piece, as scene.mlx
+    // draws them (a window narrower than its buttons draws nothing
+    // outside its own bounds).
+    // (Its fields one by one: the record's own is written next.)
+    const clip = ui.rect(renderer.*.clip.x, renderer.*.clip.y, renderer.*.clip.width, renderer.*.clip.height)
+    const inside = ui.intersect(clip, bar)
+    renderer.*.clip = ui.rect(inside.x, inside.y, inside.width, inside.height)
     drawTitleButtons(compositor, renderer, surface, focused)
     drawTitle(compositor, renderer, surface, focused)
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
     // Kept, when this frame drew all of the piece that is on the output.
-    const clip = renderer.*.clip
     if !keeps || renderer.*.failed || renderer.*.barOutside || !within(clip, on_output) { return }
     const own = barBuffer(compositor, renderer, surface, @intCast(usize, bar.width) * @intCast(usize, bar.height) * 4)
     if own == 0 { return }
@@ -1539,8 +1546,12 @@ fn blurBox(inner: ui.Rect, across: i32, down: i32, width: u32, height: u32) -> u
 // (scene.cardBlurKept: no damage below it within the blur's reach, not
 // moved, the same region, the same output) copies its part of the region
 // out of that buffer, one dispatch, and draws nothing of what the blur
-// reads for it. Any other frame holds all the blur reads (the scene's
-// damage took that in), makes the blur and keeps it.
+// reads for it; where something below the surface changed since, the
+// part of the blur within reach of the change is blurred again into the
+// buffer first, out of the frame (which holds what the passes read for
+// that part and not all the blur reads). Any other frame holds all the
+// blur reads (the scene's damage took that in), makes the blur and keeps
+// it.
 //
 // Where the surface's own pixels hide everything under them in the part
 // the frame draws (covers), nothing is blurred at all.
@@ -1557,11 +1568,66 @@ fn blurBehind(compositor: *Compositor, renderer: *Renderer, surface: *Surface) -
         const reach = scene.BLUR_REACH
         const source = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), scene.outputRect(compositor))
         const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.blurCard) }
-        blurOut(renderer, kept.*.buffer, source, part, ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface))
-        compositor.*.blursKept += 1
-        return
+        // What changed below the surface since the blur was made took a
+        // part of it (scene.blursReached). A frame that draws any of that
+        // part holds what lies below the surface in all the passes read
+        // for it, and blurs the part again into the kept buffer: the
+        // passes' boxes are that part's, not the region's.
+        const stale = scene.cardBlurStale(surface)
+        var again = false
+        if !ui.isEmpty(ui.intersect(stale, renderer.*.clip)) {
+            const reads = scene.cardBlurNeeds(surface)
+            const clip = renderer.*.clip
+            if reads.x >= clip.x && reads.y >= clip.y && ui.right(reads) <= ui.right(clip) && ui.bottom(reads) <= ui.bottom(clip) {
+                blurPasses(renderer, source, stale, kept.*.buffer)
+                scene.cardBlurAgain(surface)
+                compositor.*.blursPart += 1
+                again = true
+            } else {
+                // (No frame of the scene's damage comes here.)
+                scene.cardBlurLost(surface)
+            }
+        }
+        if again || ui.isEmpty(ui.intersect(stale, renderer.*.clip)) {
+            blurOut(renderer, kept.*.buffer, source, part, ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface))
+            if !again { compositor.*.blursKept += 1 }
+            return
+        }
     }
     blurRegion(compositor, renderer, bounds, ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface), @intFromPtr(surface))
+}
+
+// The blur's passes over the block `source` of the frame (output
+// coordinates; what a blur of the region reads), for the pixels of `made`
+// (output coordinates, inside the block): the frame is read, blurred
+// across and down BLUR_PASSES times in the scratch buffers, and the last
+// pass leaves the pixels of `made` in `last` (a picture of the block, its
+// rows source.width pixels apart).
+//
+// Each pass makes what the passes after it read and no more: the last
+// one down the pixels of `made`, the one across before it those and
+// BLUR_RADIUS rows above and below, and so on outwards to the first,
+// which reads the frame within BLUR_REACH of them. The same pixels as
+// every pass over the whole block: a pixel of `made` never read the rest.
+fn blurPasses(renderer: *Renderer, source: ui.Rect, made: ui.Rect, last: vk.Buffer) -> void {
+    const width = @intCast(u32, source.width)
+    const height = @intCast(u32, source.height)
+    const first = renderer.*.blurFirst.*.buffer
+    const second = renderer.*.blurSecond.*.buffer
+    const frame_offset = renderer.*.offset + @intCast(u32, source.y) * renderer.*.stride + @intCast(u32, source.x)
+    const inner = ui.rect(made.x - source.x, made.y - source.y, made.width, made.height)
+    var pass: i32 = 0
+    while pass < scene.BLUR_PASSES {
+        const after = scene.BLUR_RADIUS * (scene.BLUR_PASSES - 1 - pass)
+        const across = blurBox(inner, after, after + scene.BLUR_RADIUS, width, height)
+        if pass == 0 {
+            blurPassOnce(renderer, renderer.*.target, frame_offset, renderer.*.stride, second, 0, width, width, height, false, across)
+        } else {
+            blurPassOnce(renderer, first, 0, width, second, 0, width, width, height, false, across)
+        }
+        blurPassOnce(renderer, second, 0, width, if pass == scene.BLUR_PASSES - 1 { last } else { first }, 0, width, width, height, true, blurBox(inner, after, after, width, height))
+        pass += 1
+    }
 }
 
 // Blurs what is drawn behind a toplevel's translucent title bar.
@@ -1592,13 +1658,10 @@ fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops
     const source = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), scene.outputRect(compositor))
     const width = @intCast(u32, source.width)
     const height = @intCast(u32, source.height)
-    const first = renderer.*.blurFirst.*.buffer
-    const second = renderer.*.blurSecond.*.buffer
-    const frame_offset = renderer.*.offset + @intCast(u32, source.y) * renderer.*.stride + @intCast(u32, source.x)
     // Kept only out of a frame that holds all the blur reads (every frame
     // that comes here does: the scene's damage took in a blur nobody
     // keeps; asked again, since a kept picture is believed later).
-    var last = first
+    var last = renderer.*.blurFirst.*.buffer
     var kept = false
     const clip = renderer.*.clip
     if keeps != 0 && !compositor.*.noKeptBlurs && !compositor.*.shifting && source.x >= clip.x && source.y >= clip.y && ui.right(source) <= ui.right(clip) && ui.bottom(source) <= ui.bottom(clip) {
@@ -1609,25 +1672,8 @@ fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops
             kept = true
         }
     }
-    // Each pass makes what the passes after it read and no more: the
-    // last one down the region's own pixels, the one across before it
-    // those and BLUR_RADIUS rows above and below, and so on outwards to
-    // the first, which reads all of the block. The same pixels as every
-    // pass over the whole block: a pixel of the region never read the
-    // rest.
-    const inner = ui.rect(area.x - source.x, area.y - source.y, area.width, area.height)
-    var pass: i32 = 0
-    while pass < scene.BLUR_PASSES {
-        const after = scene.BLUR_RADIUS * (scene.BLUR_PASSES - 1 - pass)
-        const across = blurBox(inner, after, after + scene.BLUR_RADIUS, width, height)
-        if pass == 0 {
-            blurPassOnce(renderer, renderer.*.target, frame_offset, renderer.*.stride, second, 0, width, width, height, false, across)
-        } else {
-            blurPassOnce(renderer, first, 0, width, second, 0, width, width, height, false, across)
-        }
-        blurPassOnce(renderer, second, 0, width, if pass == scene.BLUR_PASSES - 1 { last } else { first }, 0, width, width, height, true, blurBox(inner, after, after, width, height))
-        pass += 1
-    }
+    // The region's own pixels on the output, all of them.
+    blurPasses(renderer, source, area, last)
     blurOut(renderer, last, source, ui.intersect(area, clip), ops, count_given, left, top)
     if keeps != 0 { compositor.*.blursMade += 1 }
     if kept && !renderer.*.failed { scene.cardBlurMade(compositor, state.surfaceAt(keeps), bounds, area) }

@@ -155,7 +155,8 @@ of the output the frames composed: what changed, 1000 when every frame
 was all of it, and after it `blurs N made M kept`: the blurs behind
 surfaces the frames made anew and those they took from what the card
 keeps of them, and `bars N drawn M kept`: the same of the windows' title
-bars),
+bars, and `blurs in part N`: the kept blurs of which a frame blurred a
+part again, because something changed below the surface there),
 `to the screen` the copy of the composed rows into a dumb buffer or, on
 brixOS, into the framebuffer; what is left of a frame's time is the
 bookkeeping around the two. The line comes with the first frame a second
@@ -179,6 +180,7 @@ picture is the same; the file is read again while the compositor runs
 | `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
 | `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
 | `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
 | `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
 | `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
 
@@ -190,8 +192,8 @@ card: off by the settings: kept blurs, part frames
 ```
 
 To find which part a wrong picture or a slow frame comes from, turn them
-off one at a time, kept blurs and kept title bars first (they are the
-ones that can show something stale), then part frames; `renderer = cpu`
+off one at a time, blurs in part, kept blurs and kept title bars first
+(they are the ones that can show something stale), then part frames; `renderer = cpu`
 takes the card out of the compositor altogether (programs have their own
 switch, `canvas = cpu` in the same file).
 

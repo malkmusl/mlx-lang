@@ -1317,20 +1317,24 @@ paragraphs, as they stand after the closing):
   on it runs, the median and the worst of 300 rounds each, the writer
   and every other thread busy in user mode with no call of their own
   (QEMU on TCG, four host processors with other work on them; a tick
-  is 10 ms; LATENCY-RUN):
+  is 10 ms; the check's run on a31714f23, and after "before" the worst
+  of the run before it where that was more):
   - a busy thread a processor and none queued, where the write's own
     entry finds the wait over and the thread runs when a slice ends:
-    -smp 1 a channel 9.8 ms and 13.8 ms, a pipe 9.8 ms and 49.7 ms
-    (14.3 ms worst in the run before: one late round, the host's);
-    -smp 4 a channel 3.5 ms and 6.2 ms, a pipe 3.3 ms and 8.0 ms;
+    -smp 1 a channel 9.8 ms and 11.4 ms (before 13.8), a pipe 9.8 ms
+    and 11.7 ms (before 49.7: one late round, the host's); -smp 4 a
+    channel 2.3 ms and 9.8 ms, a pipe 2.0 ms and 9.6 ms;
   - two busy threads a processor, one queued for each, which is the
-    case of the two ticks: -smp 1 a channel 19.8 ms and 27.6 ms, a pipe
-    29.8 ms and 32.7 ms; -smp 4 a channel 20.0 ms and 49.2 ms, a pipe
-    20.0 ms and 43.2 ms. The medians are two ticks, or three where the
-    one queued thread has its turn first. The worst at -smp 4 is two
-    and a half times two ticks, where two ticks and the queue's turns
-    give about 30 ms; the rest is of the size of the host's late round
-    above and was not taken apart further. No fault was found and the
+    case of the two ticks: -smp 1 a channel 19.7 ms and 22.1 ms (before
+    27.6), a pipe 29.8 ms and 32.9 ms; -smp 4 a channel 19.8 ms and
+    38.8 ms (before 49.2), a pipe 19.9 ms and 38.5 ms (before 43.2).
+    The medians are two ticks, or three where the one queued thread
+    has its turn first. The worst at -smp 4 is about four ticks: two
+    until a processor with a thread at hand asks the polled waits,
+    then the queue's turns (four threads are queued) and what is left
+    of a slice. How much of the 49.2 ms of the run before is the
+    kernel's and how much the host's was not taken apart: the case
+    says a median and a worst, no more. No fault was found and the
     scheduler is as it was.
   Not measured: a socket, the keyboard and a timer's handle; more than
   two busy threads a processor; 16 and 64 processors (the case runs by
@@ -1341,8 +1345,10 @@ paragraphs, as they stand after the closing):
   number. Its two figures are in tools/check_brix_threads.sh's output
   since 2026-12-17, a line a count beside sysinfo's line of the thread
   table, and the check keeps each count's serial log where
-  `BRIX_THREADS_LOG` names a directory (at -smp 4: 2.005 entries a
-  kernel entry with no thread parked, 2.004 with every slot parked).
+  `BRIX_THREADS_LOG` names a directory (entries a kernel entry with
+  no thread parked and with every slot parked, on a31714f23: 2.001 and
+  2.000 at -smp 1, 2.006 and 2.004 at 4, 2.016 and 2.017 at 16, 2.080
+  and 2.129 at 64).
 - Step 12. One queue and one heap under the kernel's one lock (steps
   27 and 31); a polled wait is asked at a look, not told by its object
   (step 27).
@@ -1373,6 +1379,18 @@ paragraphs, as they stand after the closing):
   `parked` show the audit's answer. What is left: that answer may be a
   second old, and a test that must have the table as it is now waits a
   second first (`parked` waits 1.1 s before it asks).
+- Run on 2026-12-17 for the three changes dated so above (the audit
+  once a second, the check's figures and log, `latency`), on
+  a31714f23, QEMU on TCG, each once, all exit 0: `./mlx build brix`;
+  tests/threads/thread_table.mlx (exit 13);
+  tools/check_brix_threads.sh at -smp 1, 4, 16 and 64 (threadtest's 66
+  lines at 1 and 4, 62 at 16 and 64; "its rules hold" at each);
+  tools/check_brix.sh (its 35 lines); tools/check_brix_passes.sh, no
+  bound changed: -smp 1 a system call holds the kernel 4,009 cycles
+  (bound 4,015), a fault 9,031 (9,122), an interrupt 11,287 (11,400, the bound raised
+  by hand, as it was); -smp 4 a system call 8,415 (8,501), a fault 9,719 (9,814).
+  Not run for them: the closing's other checks (smp, libc, places,
+  costs) and `./mlx build kepler`.
 - Not run for the closing: (I) and (S), tools/check_bootstrap.sh,
   `./mlx build android`, tools/check_std_threads.sh,
   tools/check_mlxlibc.sh, tools/check_cc.sh, tools/check_brix_fetch.sh,
