@@ -39,10 +39,11 @@
 #      once it lingered out (synapse --live-linger 5);
 #  10. neither synapse, the program nor mlx-ipc made a call of the Linux
 #      layer (the kernel's log names each: "linux call: PROGRAM ...").
-#  11. a copy of a channel's end sent to another process (live_brix
-#      peer_kept: handle_duplicate, then channel_send to a branch) does not
-#      make channel_peer at the other end name the receiver: only an end
-#      taken from a listener's channel is held by its taker.
+#  11. channel_peer (live_brix peer_kept): a copy of a channel's end sent
+#      to another process (handle_duplicate, then channel_send to a
+#      branch) leaves the other end naming the maker (pid and user); a
+#      listener made by one process and taken from by another (a branch
+#      of uid 65534) names the taker at the opener's end (pid and user).
 #
 # BRIX_LIVE_SMP=N runs the system on N processors (1 by default).
 #
@@ -211,8 +212,8 @@ echo "ok   6: USER's routes: a handler set after the queue wins, released the pr
 
 # 11. A copy of one's end sent on: the peer is still its maker.
 run "live_brix peer_kept"
-grep -qx 'peer kept' "$work/out" && grep -qx 'exit 0' "$work/out" || fail "11: channel_peer named the process a copy of the end was sent to: $(cat "$work/out")"
-echo "ok   11: a copy of a channel's end sent to another process leaves channel_peer at the other end naming its maker"
+grep -qx 'peer kept' "$work/out" && grep -qx 'exit 0' "$work/out" || fail "11: channel_peer did not name the maker (a copy sent on) or the taker (a listener taken from): $(cat "$work/out")"
+echo "ok   11: a copy of a channel's end sent to another process leaves channel_peer naming its maker; a listener taken from by another process names the taker (pid and uid)"
 
 # 7. A flux that takes USER itself (trap) and is registered: the bus's
 # wake is no trap. (Busy in a loop: std.live's check points register it,
