@@ -39,6 +39,10 @@
 #      once it lingered out (synapse --live-linger 5);
 #  10. neither synapse, the program nor mlx-ipc made a call of the Linux
 #      layer (the kernel's log names each: "linux call: PROGRAM ...").
+#  11. a copy of a channel's end sent to another process (live_brix
+#      peer_kept: handle_duplicate, then channel_send to a branch) does not
+#      make channel_peer at the other end name the receiver: only an end
+#      taken from a listener's channel is held by its taker.
 #
 # BRIX_LIVE_SMP=N runs the system on N processors (1 by default).
 #
@@ -204,6 +208,11 @@ echo "ok   5: a USER event from the shell (kill -USR1) is not taken as the bus's
 run "live_brix routes"
 grep -qx 'routes ok' "$work/out" && grep -qx 'exit 0' "$work/out" || fail "6: live_brix routes: $(cat "$work/out")"
 echo "ok   6: USER's routes: a handler set after the queue wins, released the program's own again; a handler beneath steps aside for the queue, takes what it owns under the program's handler, stays when that goes"
+
+# 11. A copy of one's end sent on: the peer is still its maker.
+run "live_brix peer_kept"
+grep -qx 'peer kept' "$work/out" && grep -qx 'exit 0' "$work/out" || fail "11: channel_peer named the process a copy of the end was sent to: $(cat "$work/out")"
+echo "ok   11: a copy of a channel's end sent to another process leaves channel_peer at the other end naming its maker"
 
 # 7. A flux that takes USER itself (trap) and is registered: the bus's
 # wake is no trap. (Busy in a loop: std.live's check points register it,
