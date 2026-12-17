@@ -8,10 +8,12 @@
 #   1. a program idle in a loop of std.turns is listed with its pid,
 #      running, within 1 s;
 #   2. dbus-monitor sees org.mlx.Live.Registered;
-#   3. `mlx-ipc live watch PID frames`: Watch hands over the segment; the
-#      watcher maps it, sets FRAMES and calls Wake: the program, idle in a
-#      wait nothing else ends, has recorded frames when the first second
-#      is up (the ring head says so); `mlx-ipc live wake` is answered;
+#   3. `mlx-ipc live watch PID frames nowake`: FRAMES set, no Wake: the
+#      program, idle in a wait nothing else ends, records no frame in 3 s;
+#      then `mlx-ipc live watch PID frames`: Watch hands over the segment;
+#      the watcher maps it, sets FRAMES and calls Wake: the program has
+#      recorded frames when the first second is up (the ring head says
+#      so); `mlx-ipc live wake` is answered;
 #   4. what another client sends to the program's registration connection
 #      (2000 no-reply calls, then one wanting a reply) is refused
 #      (AccessDenied): only the bus wakes it; the program stays listed;
@@ -19,14 +21,16 @@
 #      out (synapse --live-linger 1);
 #   6. a program forks a child that holds its connection, then exits: its
 #      pid is ended within 1 s (the pidfd), and the child is listed under
-#      its own pid once it looked;
+#      its own pid once it looked; the same without the page a child sees
+#      zeroed (as on brixOS: the fork's hook alone tells the child);
 #   7. a child on its dead parent's connection registers the parent's pid:
 #      refused (the parent's pidfd says it exited);
 #   8. Register with a pid that is not the sender's: not listed, the
 #      connection closed (it was the registration's);
 #   9. a signature other than (hsu), two descriptors, none, a memfd that is
 #      not sealed at its size, a program's name that is not UTF-8: refused
-#      (counted, said in the log), not listed, the connection closed; a
+#      for good (counted, said in the log, the program told so by
+#      org.mlx.Live.Error.Refused), not listed, the connection closed; a
 #      long name kept to 63 bytes, cut on a character's boundary; a second
 #      Register on one connection replaces the first and the bus closes
 #      the first's descriptor;
@@ -34,17 +38,28 @@
 #      (AccessDenied) until ipc.conf allows it (mlx-ipc) `use live.watch`;
 #  11. the limits (--live-per-uid 4, then --live-max 4): of 5 running
 #      registrations 4 are kept; a killed one, ended, gives its place up;
+#      and across uids (--live-max 4): uid 65534's ended registrations
+#      give their places up to root's;
 #  12. registrations count against org.mlx.Live's limits, not the
 #      connections': on a system bus (--system) allowing 2 connections a
 #      user (--max-per-user 2) and 4 registrations a uid, uid 65534
 #      (setpriv) and root each keep 4 of 5 (per uid), and uid 65534 still
-#      connects;
+#      connects; a uid holding its 2 ordinary connections (a third
+#      refused) still registers a program;
 #  13. a bus out of descriptors (a hard limit of 40): 60 silent
 #      connections, and it does not turn in a loop (under 0.2 s of
 #      processor time in 1 s) while they wait in the backlog; once they
 #      went, it accepts again;
 #  14. `mlx-ipc live` on a bus without org.mlx.Live (dbus-daemon): the
-#      bus's error said, a status that is not 0.
+#      bus's error said, a status that is not 0;
+#  15. List in pages (synapse --live-page 2): `mlx-ipc live` (std.live_watch
+#      .list, ListFrom) shows all 5 registrations;
+#  16. a bus without SO_PEERPIDFD (--live-test-no-peer-pidfd: the
+#      getsockopt fails as an older kernel's does): the registration is
+#      held by pidfd_open of its pid, and its program's end seen within
+#      1 s;
+#  17. the descriptor limit synapse raised for itself is not handed down:
+#      its --run program has the soft limit synapse was started with.
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -124,6 +139,8 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
 # or ended).
 listing() { timeout 5 "$ipc" live 2> /dev/null || true; }
 listed() { listing | grep -q "^$1 live_program [^ ]* $2 [0-9]*\$"; }
+# listed_on ADDRESS PID STATE: the same on another bus.
+listed_on() { DBUS_SESSION_BUS_ADDRESS="$1" timeout 5 "$ipc" live 2> /dev/null | grep -q "^$2 live_program [^ ]* $3 [0-9]*\$"; }
 unlisted() { ! listing | grep -q "^$1 "; }
 not_running() { ! listed "$1" running; }
 
@@ -150,13 +167,18 @@ else
     skip "2: dbus-monitor is not installed"
 fi
 
-# 3. Watch, the bits, Wake: frames within 1 s.
+# 3. Watch, the bits, Wake: no frames without the Wake, frames within 1 s
+# with it.
+answer=$(timeout 10 "$ipc" live watch "$serve" frames nowake 2>&1) || fail "3: mlx-ipc live watch nowake: $answer"
+[[ $(tail -n 1 <<< "$answer") =~ ^frames\ 0\ samples\ 0\ allocations\ 0$ ]] || fail "3: frames without a Wake: $answer"
 answer=$(timeout 10 "$ipc" live watch "$serve" frames 2>&1) || fail "3: mlx-ipc live watch: $answer"
 first=$(head -n 1 <<< "$answer")
-[[ "$first" =~ ^frames\ ([0-9]+)\ samples\ 0\ allocations\ 0$ && ${BASH_REMATCH[1]} -gt 0 ]] || fail "3: mlx-ipc live watch said: $answer"
+frames=0
+if [[ "$first" =~ ^frames\ ([0-9]+)\ samples\ 0\ allocations\ 0$ ]]; then frames=${BASH_REMATCH[1]}; fi
+[[ $frames -gt 0 ]] || fail "3: mlx-ipc live watch said: $answer"
 [[ $(wc -l <<< "$answer") -eq 3 ]] || fail "3: mlx-ipc live watch did not say three lines: $answer"
 wake=$(timeout 10 "$ipc" live wake "$serve" 2>&1) || fail "3: mlx-ipc live wake: $wake"
-ok "3: mlx-ipc live watch: Watch hands over the segment; FRAMES set and Wake: ${BASH_REMATCH[1]} frames a second later; live wake answered"
+ok "3: mlx-ipc live watch: no frames in 3 s without a Wake; Watch hands over the segment; FRAMES set and Wake: $frames frames a second later; live wake answered"
 
 # 4. Only the bus sends to a registration connection.
 answer=$(timeout 30 "$program" watch_client poke "$serve" 2>&1) || fail "4: poke: $answer"
@@ -187,7 +209,18 @@ started+=($child)
 within 1 not_running "$parent" || fail "6: the parent ($parent) still listed as running 1 s after it exited"
 within 4 listed "$child" running || fail "6: the child ($child) not listed under its own pid"
 kill "$child" 2> /dev/null || true
-ok "6: a forked child holds the connection: the parent's pid ends within 1 s, the child registers itself"
+MLX_LIVE_TEST_CLOCK=100 "$program" fork_after_register nopage > "$work/fork_nopage.out" 2>&1 &
+parent=$!
+status=0
+wait "$parent" || status=$?
+[[ $status -eq 13 ]] || fail "6: fork_after_register nopage exited $status"
+child=$(awk '/^child /{ print $2 }' "$work/fork_nopage.out")
+[[ -n "$child" ]] || fail "6: no child pid said (nopage)"
+started+=($child)
+within 1 not_running "$parent" || fail "6: the parent ($parent, nopage) still listed as running 1 s after it exited"
+within 4 listed "$child" running || fail "6: the child ($child) without the child page not listed under its own pid"
+kill "$child" 2> /dev/null || true
+ok "6: a forked child holds the connection: the parent's pid ends within 1 s, the child registers itself (with the page a child sees zeroed, and by the fork's hook without it)"
 
 # 7. A dead parent's pid, registered by its child on the inherited
 # connection.
@@ -208,7 +241,7 @@ ok "8: Register with another pid: not listed, the connection closed"
 status=0
 timeout 30 "$program" register_bad > "$work/bad.out" 2>&1 || status=$?
 [[ $status -eq 13 ]] || fail "9: register_bad exited $status"
-grep -q "a Register refused (not a memfd sealed at its size); its connection closed" "$work/bus.log" || fail "9: the bus did not say it refused the unsealed memfd"
+grep -q "a Register refused (not a memfd sealed at its size), for good; its connection closed" "$work/bus.log" || fail "9: the bus did not say it refused the unsealed memfd"
 grep -q "a Register refused (a program's name that is not UTF-8)" "$work/bus.log" || grep -q "cannot be carried to D-Bus form" "$work/bus.log" || fail "9: the bus did not say it refused the name"
 ok "9: Register not (hsu), with two descriptors or none, an unsealed memfd, a name not UTF-8: refused, the connection closed; a long name cut on a character; a second on one connection replaces the first, its descriptor closed"
 
@@ -260,6 +293,32 @@ status=0
 answer=$(DBUS_SESSION_BUS_ADDRESS="unix:path=$work/total.sock" timeout 60 "$program" register_many 5 4 2>&1) || status=$?
 [[ $status -eq 13 ]] || fail "11: register_many 5 4 (--live-max 4) exited $status: $answer"
 ok "11: the limits per uid and in all: 4 of 5 running kept, an ended one gives its place up ($answer)"
+if ! command -v setpriv > /dev/null; then
+    skip "11: across uids: setpriv is not installed"
+elif [[ $(id -u) -ne 0 ]]; then
+    skip "11: across uids: not root (setpriv needs it to run a program as uid 65534)"
+else
+    chmod 711 "$work"
+    mkdir -p -m 777 "$work/cross"
+    start_bus cross "$work/cross/bus" --live-max 4
+    chmod 666 "$work/cross/bus"
+    cross="unix:path=$work/cross/bus"
+    if ! setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$cross" HOME="$work/cross" timeout 5 "$ipc" live > /dev/null 2>&1; then
+        skip "11: across uids: uid 65534 cannot reach a bus here (the socket out of its reach)"
+    else
+        status=0
+        answer=$(setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$cross" HOME="$work/cross" XDG_STATE_HOME="$work/cross" timeout 60 "$program" register_many 4 4 2>&1) || status=$?
+        [[ $status -eq 13 ]] || fail "11: register_many 4 4 as uid 65534 (--live-max 4) exited $status: $answer"
+        # Its children went with it: 5 registrations of uid 65534 ended,
+        # lingering a minute, holding every place.
+        ended_all() { [[ $(grep -c "^ipc: live: .*ended" "$work/cross.log") -ge 5 ]]; }
+        within 2 ended_all || sleep 1
+        status=0
+        root_answer=$(DBUS_SESSION_BUS_ADDRESS="$cross" timeout 60 "$program" register_many 4 4 2>&1) || status=$?
+        [[ $status -eq 13 ]] || fail "11: register_many 4 4 as root after uid 65534's ended ones exited $status: $root_answer"
+        ok "11: across uids (--live-max 4): uid 65534's ended registrations give their places up to root's ($root_answer)"
+    fi
+fi
 
 # 12. Registration connections are not the connections' limits: a system
 # bus allowing a user 2 connections, 4 registrations a uid.
@@ -284,6 +343,22 @@ else
         [[ $status -eq 13 ]] || fail "12: register_many 5 4 as root exited $status: $root_answer"
         setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" timeout 5 "$ipc" live > /dev/null 2>&1 || fail "12: uid 65534 cannot connect after its registrations"
         ok "12: registrations count per uid against org.mlx.Live's limits, not a user's 2 connections: uid 65534 and root each keep 4 of 5 ($answer; $root_answer)"
+        # A uid at its ordinary limit (2 connections held): a third
+        # ordinary one is refused, a program's registration is not.
+        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" hold_connections 2 4000 > "$work/system_hold.out" 2>&1 &
+        holder=$!
+        started+=($holder)
+        sleep 0.3
+        if setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" timeout 2 "$ipc" live > /dev/null 2>&1; then
+            fail "12: a third ordinary connection of uid 65534 taken while it holds 2 (--max-per-user 2)"
+        fi
+        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" XDG_STATE_HOME="$work/system" MLX_LIVE_TEST_CLOCK=100 "$program" serve_live > "$work/system_serve.out" 2>&1 &
+        held=$!
+        started+=($held)
+        within 2 grep -q "live_program ($held) registered" "$work/system.log" || fail "12: uid 65534 at its 2 ordinary connections: its program did not register"
+        kill "$held" 2> /dev/null || true
+        wait "$holder" 2> /dev/null || true
+        ok "12: a uid at its ordinary limit (a third connection refused): its program still registers"
     fi
 fi
 
@@ -337,4 +412,47 @@ else
         [[ $status -ne 0 && "$answer" == *"org.freedesktop.DBus.Error."* ]] || fail "14: mlx-ipc live on dbus-daemon exited $status: $answer"
         ok "14: mlx-ipc live on a bus without org.mlx.Live: $(head -n 1 <<< "$answer" | cut -c1-80) (status $status)"
     fi
+fi
+
+# 15. List in pages of 2: all 5 shown.
+start_bus paged "$work/paged.sock" --live-page 2
+paged="unix:path=$work/paged.sock"
+pages=()
+for _ in 1 2 3 4 5; do
+    DBUS_SESSION_BUS_ADDRESS="$paged" MLX_LIVE_TEST_CLOCK=100 "$program" serve_live > /dev/null 2>&1 &
+    pages+=($!)
+    started+=($!)
+done
+all_paged() {
+    local pid
+    local shown
+    shown=$(DBUS_SESSION_BUS_ADDRESS="$paged" timeout 5 "$ipc" live 2> /dev/null || true)
+    for pid in "${pages[@]}"; do grep -q "^$pid live_program [^ ]* running " <<< "$shown" || return 1; done
+}
+within 2 all_paged || fail "15: of 5 registrations listed in pages of 2, not all shown: $(DBUS_SESSION_BUS_ADDRESS="$paged" timeout 5 "$ipc" live 2>&1)"
+for pid in "${pages[@]}"; do kill "$pid" 2> /dev/null || true; done
+ok "15: List in pages of 2 (ListFrom): mlx-ipc live shows all 5 registrations"
+
+# 16. No SO_PEERPIDFD: pidfd_open of the registered pid.
+start_bus nopidfd "$work/nopidfd.sock" --live-test-no-peer-pidfd --live-linger 1
+nopidfd="unix:path=$work/nopidfd.sock"
+DBUS_SESSION_BUS_ADDRESS="$nopidfd" MLX_LIVE_TEST_CLOCK=100 "$program" serve_live > "$work/nopidfd_serve.out" 2>&1 &
+held=$!
+started+=($held)
+within 1 listed_on "$nopidfd" "$held" running || fail "16: without SO_PEERPIDFD the program ($held) not listed as running"
+kill "$held"
+wait "$held" 2> /dev/null || true
+within 1 listed_on "$nopidfd" "$held" ended || fail "16: without SO_PEERPIDFD the killed program not ended within 1 s"
+grep -q "live_program ($held) registered" "$work/nopidfd.log" || fail "16: the bus did not say it took the registration"
+ok "16: without SO_PEERPIDFD (ENOPROTOOPT): held by pidfd_open of its pid, its end seen within 1 s"
+
+# 17. synapse's raised descriptor limit stays its own.
+if ! command -v prlimit > /dev/null; then
+    skip "17: prlimit is not installed"
+else
+    status=0
+    prlimit --nofile=1000:4000 "$work/synapse" --address "$work/limit.sock" --run sh -c "ulimit -Sn > '$work/limit.out'; ulimit -Hn >> '$work/limit.out'" > "$work/limit.log" 2>&1 || status=$?
+    [[ $status -eq 0 ]] || fail "17: synapse --run exited $status"
+    [[ "$(tr '\n' ' ' < "$work/limit.out")" == "1000 4000 " ]] || fail "17: the --run program's descriptor limits: $(tr '\n' ' ' < "$work/limit.out") (1000 4000 wanted)"
+    ok "17: the --run program has the descriptor limit synapse was started with (1000, not the 4000 it raised itself to)"
 fi

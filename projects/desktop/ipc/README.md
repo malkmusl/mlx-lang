@@ -195,17 +195,31 @@ bus carries the registry and the descriptors; it never maps a segment.
   registration per connection (a second replaces the first, and its
   descriptor is closed). A refused Register (another pid, no descriptor,
   an unsealed one, a name that is not UTF-8, a process gone, a limit) is
-  counted in `denied`, its descriptor closed, and the connection closed
-  (it exists for the registration; the program tries again later).
+  counted in `denied`, its descriptor closed, answered with an error
+  (sent although the call wants no reply) and the connection closed (it
+  exists for the registration): `org.mlx.Live.Error.Refused` when the
+  program would send the same again (its pid, segment or name; it never
+  tries again), `org.mlx.Live.Error.Busy` for a limit or no memory (it
+  tries again later, backing off from 10 s to 5 minutes). On brixOS a
+  Register whose process the bus cannot open is refused, and a peer
+  whose uid it cannot learn is nobody's same user.
   Connections that hold a registration count against these limits
   (4096, 512 per uid), not the bus's 512 connections or a user's 128 on
-  the system bus (`--max-per-user`); a connection over a limit is sent
-  the preamble of version 0 (`BUSY`: try later) before it is closed.
+  the system bus (`--max-per-user`): a connection those would refuse is
+  admitted provisionally (16 at a time per uid, within the registration
+  limits) and dropped when it sends anything but Hello and Register or
+  has not registered within 2 s. A connection over a limit is sent the
+  preamble of version 0 (`BUSY`: try later) before it is closed; one
+  past every connection the bus holds, before anything is allocated for
+  it.
 - `List() -> a(ussbt)`: pid, program, app, still running, and when the
   bus took it (seconds since the epoch; the program's own start is in
   the segment), for the programs the caller may watch. One that ended
   is listed as not running for a minute (`--live-linger SECONDS`), then
-  dropped.
+  dropped. The answer is kept to 60000 bytes; `ListFrom(u from) ->
+  (a(ussbt), u remaining)` gives the list in pages, from the `from`-th
+  program on, with how many are left after it (`--live-page N` makes
+  the pages N long, for tests). `std.live_watch.list` reads every page.
 - `Watch(u pid) -> h`: a duplicate of the segment's descriptor. The
   watcher maps it (`std.live_read`), sets the control bits and keeps the
   heartbeat up.
@@ -217,7 +231,8 @@ bus carries the registry and the descriptors; it never maps a segment.
   one per 100 ms per program; the calls between are answered and send
   nothing.
 - Signals `Registered(u pid, s program)` and `Ended(u pid)`, to the
-  connections whose rules take them and that may watch the program.
+  connections whose rules take them and that may watch the program;
+  monitors (`BecomeMonitor`) see them on the same terms.
 
 A registration ends when its connection closes or, on Linux, when the
 process exits: the bus holds a pidfd of it in its epoll set, so a
@@ -397,10 +412,10 @@ mlx-ipc permit APP PERMISSION allow|deny|ask|default
 mlx-ipc protocol NAME      what NAME's owner speaks: mlx or dbus
 mlx-ipc live               the programs that registered their live segment
                            (org.mlx.Live): PID PROGRAM APP running|ended SECONDS
-mlx-ipc live watch PID [frames|profile|memory]...
-                           watches PID: wants those recordings, wakes it, says
-                           its frame, sample and allocation counts once a
-                           second for 3 s, then lets go
+mlx-ipc live watch PID [frames|profile|memory|nowake]...
+                           watches PID: wants those recordings, wakes it (not
+                           with nowake), says its frame, sample and allocation
+                           counts once a second for 3 s, then lets go
 mlx-ipc live wake PID      wakes PID's program, so its next check point looks
 mlx-ipc --system COMMAND   any command above on the system bus
                            ($DBUS_SYSTEM_BUS_ADDRESS, else /run/mlx/bus)
