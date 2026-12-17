@@ -20,12 +20,14 @@
 // not the watcher's to watch, with one error (AccessDenied): `lastError`
 // says its name after a call that failed (NO_REPLY, BAD_REPLY when the
 // bus gave none). A segment is mapped only when it is a memfd sealed at
-// its size (std.live_read.map).
+// its size (std.live_read.map): else lastError says UNSEALED (a program
+// built before segments were sealed), SHORT, NOT_MAPPED or NOT_SEGMENT.
 //
 // Not in the compiler's import closure: it may import the std root's
 // modules (std.ipc).
 const live = @import("./live.mlx")
 const live_read = @import("./live_read.mlx")
+const live_os = @import("./live_os.mlx")
 const ipc = @import("./ipc.mlx")
 
 const BUS: []const u8 = "org.freedesktop.DBus"
@@ -73,10 +75,20 @@ fn setError(name: []const u8) -> void {
 pub const NO_REPLY: []const u8 = "org.mlx.Live.Error.NoReply"
 pub const BAD_REPLY: []const u8 = "org.mlx.Live.Error.BadReply"
 
+// Why a segment the bus handed over was not mapped (watch): not sealed at
+// its size (a memfd anyone holding it may resize, as a program built
+// before the segments were sealed makes), shorter than a segment, not
+// mapped (no memory, no address room), or not a live segment of this
+// version, or not that pid's.
+pub const UNSEALED: []const u8 = "org.mlx.Live.Error.Unsealed"
+pub const SHORT: []const u8 = "org.mlx.Live.Error.Short"
+pub const NOT_MAPPED: []const u8 = "org.mlx.Live.Error.NotMapped"
+pub const NOT_SEGMENT: []const u8 = "org.mlx.Live.Error.NotSegment"
+
 // The name of the error the last call that failed was answered with
-// ("org.freedesktop.DBus.Error.AccessDenied"), NO_REPLY or BAD_REPLY;
-// empty after one that did not fail, and after a watch whose segment
-// could not be mapped (not a sealed segment of this version, no memory).
+// ("org.freedesktop.DBus.Error.AccessDenied"), NO_REPLY or BAD_REPLY, or
+// why a watch could not map what it was given (UNSEALED, SHORT,
+// NOT_MAPPED, NOT_SEGMENT); empty after one that did not fail.
 pub fn lastError() -> []const u8 {
     const bytes: [*]const u8 = &errorText
     return bytes[0..errorLength]
@@ -98,66 +110,87 @@ fn copyInto(into: [*]u8, text: []const u8) -> usize {
     return at
 }
 
-// The entries the bus's last List answer had (more than list took when
-// `into` was too short).
+// The entries the bus listed in all (more than list took when `into` was
+// too short: the pages it took, and the count of the rest the last one
+// said).
 var listed: usize = 0
 
 pub fn listedInAll() -> usize { return listed }
 
 // The registrations on the bus, into `into`: how many (at most
-// into.length; listedInAll says how many the bus listed). 0 with
-// lastError set when it failed: the bus's error (UnknownMethod and the
-// like from a bus without org.mlx.Live: a D-Bus daemon, an older
-// synapse), NO_REPLY or BAD_REPLY; 0 with lastError empty: none listed.
+// into.length; listedInAll says how many the bus has). Page by page
+// (ListFrom), until `into` is full or none are left; from a bus that has
+// no ListFrom (an older synapse), its one page of List. 0 with lastError
+// set when it failed: the bus's error (UnknownMethod and the like from a
+// bus without org.mlx.Live: a D-Bus daemon), NO_REPLY or BAD_REPLY; 0
+// with lastError empty: none listed.
 pub fn list(client: *ipc.Client, into: []Program) -> usize {
     errorLength = 0
     listed = 0
-    const none: [*]const u8 = unsafe { @ptrCast([*]const u8, "") }
-    const serial = ipc.call(client, BUS, PATH, INTERFACE, "List", "", none, 0)
-    var reply: ipc.Message = undefined
-    if serial == 0 || !ipc.waitReply(client, serial, &reply, 5000) {
-        setError(NO_REPLY)
-        return 0
-    }
-    closeCarried(client, &reply, 0)
-    if reply.kind == ipc.ERROR {
-        setError(reply.errorName)
-        return 0
-    }
-    if reply.kind != ipc.REPLY || !ipc.same(reply.signature, "a(ussbt)") {
-        setError(BAD_REPLY)
-        return 0
-    }
-    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
-    var count = ipc.readArray(&reading)
     var taken: usize = 0
-    while count > 0 && !reading.failed {
-        const pid = ipc.readU32(&reading)
-        const program = ipc.readString(&reading)
-        const app = ipc.readString(&reading)
-        const running = ipc.readBool(&reading)
-        const at = ipc.readU64(&reading)
-        if reading.failed { break }
-        listed += 1
-        if taken < into.length {
-            into[taken].pid = pid
-            into[taken].programLength = copyInto(&into[taken].program, program)
-            into[taken].appLength = copyInto(&into[taken].app, app)
-            into[taken].running = running
-            into[taken].registeredAt = at
-            taken += 1
+    var paged = true
+    while true {
+        var memory: [8]u8 = undefined
+        var writing: ipc.Writer = undefined
+        ipc.begin(&writing, &memory, 8)
+        ipc.putU32(&writing, @intCast(u32, listed & 4294967295))
+        const serial = if paged { ipc.call(client, BUS, PATH, INTERFACE, "ListFrom", "u", writing.bytes, writing.length) } else { ipc.call(client, BUS, PATH, INTERFACE, "List", "", writing.bytes, 0) }
+        var reply: ipc.Message = undefined
+        if serial == 0 || !ipc.waitReply(client, serial, &reply, 5000) {
+            setError(NO_REPLY)
+            return 0
         }
-        count -= 1
-    }
-    if reading.failed {
-        setError(BAD_REPLY)
-        return 0
+        closeCarried(client, &reply, 0)
+        if reply.kind == ipc.ERROR && paged && listed == 0 && ipc.same(reply.errorName, "org.freedesktop.DBus.Error.UnknownMethod") {
+            // A synapse before ListFrom: List's one page.
+            paged = false
+            continue
+        }
+        if reply.kind == ipc.ERROR {
+            setError(reply.errorName)
+            return 0
+        }
+        if reply.kind != ipc.REPLY || !ipc.same(reply.signature, if paged { "a(ussbt)u" } else { "a(ussbt)" }) {
+            setError(BAD_REPLY)
+            return 0
+        }
+        var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+        var count = ipc.readArray(&reading)
+        var page: usize = 0
+        while count > 0 && !reading.failed {
+            const pid = ipc.readU32(&reading)
+            const program = ipc.readString(&reading)
+            const app = ipc.readString(&reading)
+            const running = ipc.readBool(&reading)
+            const at = ipc.readU64(&reading)
+            if reading.failed { break }
+            listed += 1
+            page += 1
+            if taken < into.length {
+                into[taken].pid = pid
+                into[taken].programLength = copyInto(&into[taken].program, program)
+                into[taken].appLength = copyInto(&into[taken].app, app)
+                into[taken].running = running
+                into[taken].registeredAt = at
+                taken += 1
+            }
+            count -= 1
+        }
+        const more = if paged { @intCast(usize, ipc.readU32(&reading)) } else { 0 }
+        if reading.failed {
+            setError(BAD_REPLY)
+            return 0
+        }
+        // The last page, or `into` full: the rest counted, not fetched (a
+        // page that brought none would never end).
+        if more == 0 || page == 0 || taken >= into.length {
+            listed += more
+            return taken
+        }
     }
     return taken
 }
 
-// A call of org.mlx.Live taking (u pid): its reply in `reply`; false (the
-// error's name in lastError) when it was refused or not answered.
 // Closes the descriptors `message` carried, from index `from` on: what
 // std.ipc.next leaves with the caller. (descriptorOf says -1 past what
 // came.)
@@ -170,6 +203,8 @@ fn closeCarried(client: *ipc.Client, message: *const ipc.Message, from: usize) -
     }
 }
 
+// A call of org.mlx.Live taking (u pid): its reply in `reply`; false (the
+// error's name in lastError) when it was refused or not answered.
 fn callPid(client: *ipc.Client, member: []const u8, pid: u32, reply: *ipc.Message) -> bool {
     errorLength = 0
     var memory: [8]u8 = undefined
@@ -207,7 +242,13 @@ pub fn watch(client: *ipc.Client, pid: u32, watched: *Watched) -> bool {
     const base = live_read.map(segment, true)
     var reader: live_read.Reader = undefined
     if base == 0 || !live_read.attach(&reader, base, live.SIZE) || live_read.pid(&reader) != pid {
-        if base != 0 { live_read.unmap(base) }
+        if base != 0 {
+            live_read.unmap(base)
+            setError(NOT_SEGMENT)
+        } else {
+            const why = live_os.unmappable(segment, live.SIZE)
+            setError(if why == live_os.UNSEALED { UNSEALED } else if why == live_os.SHORT { SHORT } else { NOT_MAPPED })
+        }
         ipc.closeDescriptor(segment)
         return false
     }
