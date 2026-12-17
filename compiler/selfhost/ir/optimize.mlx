@@ -8,6 +8,7 @@ const lir = @import("./lir.mlx")
 const operands = @import("./operands.mlx")
 const single_store = @import("./single_store.mlx")
 const region_loads = @import("./region_loads.mlx")
+const dominance = @import("./dominance.mlx")
 
 const Promotion = struct { locals: usize, stores: usize }
 
@@ -357,7 +358,10 @@ fn forwardLocalLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: us
 // right before it wrote there, of its width: the value stored (extended
 // as the load would, when narrow), as a std::optional made empty and
 // tested at once. The places of the frame are one address per block,
-// whichever frame_local names them.
+// whichever frame_local names them. A block starts with what its
+// immediate dominator knew at its end (the fields and places), when no
+// block on a way from there to it stores or has a barrier (Inherited):
+// a flag of a node tested again after an `if` joins.
 fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]usize, epochs: [*]usize, count: usize) -> usize {
     zeroPair(values, epochs, count)
     // The branches to each block: one reached only from the block before
@@ -390,6 +394,7 @@ fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]
         }
         scan += 1
     }
+    var inherited = Inherited.init(ir, allocator, count)
     var previous: usize = lir.NONE
     // What the block knows of fields and places (addressPosition): their
     // base, offset, width and the load or store that read or wrote them.
@@ -413,11 +418,14 @@ fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]
         const goesOn = inst.opcode == lir.Opcode.label && continuesBlock(ir, inst, before, branches, capacity)
         const forgets = isBarrier(inst.opcode) && !copiesIntoFreshStorage(ir, inst, count) && !branch && !goesOn
         if forgets || inst.opcode == lir.Opcode.store { current_epoch += 1 }
+        if inst.opcode == lir.Opcode.label && before != lir.NONE { Inherited.save(&inherited, before, &known_bases, &known_offsets, &known_widths, &known_sources, known) }
         if forgets { known = 0 }
+        if forgets && inst.opcode == lir.Opcode.label { known = Inherited.restore(&inherited, index, &known_bases, &known_offsets, &known_widths, &known_sources) }
         if inst.opcode == lir.Opcode.store && inst.arg0 != lir.NONE && inst.arg0 < count && inst.arg1 != lir.NONE && inst.arg1 < count {
             const position = addressPosition(ir, inst.arg0)
             if !position.0 {
-                known = 0
+                // (A local whose address goes nowhere else holds no field.)
+                if !Inherited.plain(&inherited, inst.arg0) { known = 0 }
                 values[inst.arg0] = index
                 epochs[inst.arg0] = current_epoch
             } else {
@@ -506,7 +514,207 @@ fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]
         index += 1
     }
     allocator.free(memory, capacity * @sizeOf(usize), @alignOf(usize))
+    Inherited.deinit(&inherited)
     return forwarded
+}
+
+// What forwardLoads' blocks knew at their ends, for the blocks they
+// immediately dominate: per such block (slot) up to INHERITED_PLACES of
+// its known places, the latest. A block is dirty when it stores or has
+// a barrier (a call); a block inherits when every block on a way from
+// its dominator to it (walking back from its predecessors, at most
+// INHERIT_WALK blocks, itself too when a loop leads back to it) is clean.
+const INHERITED_PLACES: usize = 16
+const INHERIT_WALK: usize = 64
+const Inherited = struct {
+    d: dominance.Dominance
+    blocks: usize
+    dirty: [*]usize
+    slot: [*]usize
+    saved: [*]usize
+    mark: [*]usize
+    stack: [*]usize
+    bases: [*]usize
+    offsets: [*]i64
+    widths: [*]i64
+    sources: [*]usize
+    slots: usize
+    // Per instruction: 1 for an alloca read and written directly alone
+    // (its address no value, no gep's base).
+    plains: [*]usize
+    count: usize
+    allocator: allocator_module.Allocator
+
+    fn words(allocator: allocator_module.Allocator, n: usize) -> [*]usize {
+        unsafe { return @ptrCast([*]usize, allocator.alloc((if n == 0 { 1 } else { n }) * 8, 8).?) }
+    }
+
+    fn release(allocator: allocator_module.Allocator, memory: [*]usize, n: usize) -> void {
+        unsafe { allocator.free(@ptrCast([*]u8, memory), (if n == 0 { 1 } else { n }) * 8, 8) }
+    }
+
+    fn init(ir: *lir.Lir, allocator: allocator_module.Allocator, count: usize) -> Inherited {
+        var d = dominance.compute(ir, allocator)
+        const blocks = d.blockCount
+        var h = Inherited.{ .d = d, .blocks = blocks, .dirty = Self.words(allocator, blocks), .slot = Self.words(allocator, blocks), .saved = Self.words(allocator, blocks),
+            .mark = Self.words(allocator, blocks), .stack = Self.words(allocator, blocks), .bases = Self.words(allocator, 1), .offsets = undefined, .widths = undefined,
+            .sources = Self.words(allocator, 1), .slots = 0, .plains = Self.words(allocator, count), .count = count, .allocator = allocator }
+        var buffer: [OPERAND_CAPACITY]usize = undefined
+        var index: usize = 0
+        while index < count {
+            h.plains[index] = if lir.getInst(ir, index).opcode == lir.Opcode.alloca { 1 } else { 0 }
+            index += 1
+        }
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            const read = operands.collect(ir, inst, &buffer, OPERAND_CAPACITY)
+            var at: usize = 0
+            while at < read {
+                const value = if at < OPERAND_CAPACITY { buffer[at] } else { lir.NONE }
+                if value < count && h.plains[value] != 0 {
+                    const direct = (inst.opcode == lir.Opcode.load && inst.arg0 == value) || (inst.opcode == lir.Opcode.store && inst.arg0 == value && inst.arg1 != value)
+                    if !direct { h.plains[value] = 0 }
+                }
+                at += 1
+            }
+            // (Operands past the buffer's end: every alloca read there escapes.)
+            if read > OPERAND_CAPACITY {
+                var all: usize = 0
+                while all < count {
+                    h.plains[all] = 0
+                    all += 1
+                }
+            }
+            index += 1
+        }
+        var b: usize = 0
+        while b < blocks {
+            h.dirty[b] = 0
+            h.slot[b] = lir.NONE
+            h.saved[b] = 0
+            h.mark[b] = lir.NONE
+            b += 1
+        }
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            const op = inst.opcode
+            const branch = op == lir.Opcode.br || op == lir.Opcode.condbr || op == lir.Opcode.icmp_br
+            const local_store = op == lir.Opcode.store && inst.arg0 < count && h.plains[inst.arg0] != 0
+            if (op == lir.Opcode.store && !local_store) || (isBarrier(op) && op != lir.Opcode.label && !branch && !copiesIntoFreshStorage(ir, inst, count)) { h.dirty[h.d.blockOf[index]] = 1 }
+            index += 1
+        }
+        b = 0
+        while b < blocks {
+            const up = h.d.idom[b]
+            if h.d.trusted[b] != 0 && up != lir.NONE && up != b && h.slot[up] == lir.NONE {
+                h.slot[up] = h.slots
+                h.slots += 1
+            }
+            b += 1
+        }
+        Self.release(allocator, h.bases, 1)
+        Self.release(allocator, h.sources, 1)
+        const places = h.slots * INHERITED_PLACES
+        h.bases = Self.words(allocator, places)
+        h.sources = Self.words(allocator, places)
+        unsafe {
+            h.offsets = @ptrCast([*]i64, Self.words(allocator, places))
+            h.widths = @ptrCast([*]i64, Self.words(allocator, places))
+        }
+        return h
+    }
+
+    fn deinit(h: *Inherited) -> void {
+        const places = h.*.slots * INHERITED_PLACES
+        Self.release(h.*.allocator, h.*.bases, places)
+        Self.release(h.*.allocator, h.*.sources, places)
+        unsafe {
+            Self.release(h.*.allocator, @ptrCast([*]usize, h.*.offsets), places)
+            Self.release(h.*.allocator, @ptrCast([*]usize, h.*.widths), places)
+        }
+        Self.release(h.*.allocator, h.*.dirty, h.*.blocks)
+        Self.release(h.*.allocator, h.*.slot, h.*.blocks)
+        Self.release(h.*.allocator, h.*.saved, h.*.blocks)
+        Self.release(h.*.allocator, h.*.mark, h.*.blocks)
+        Self.release(h.*.allocator, h.*.stack, h.*.blocks)
+        Self.release(h.*.allocator, h.*.plains, h.*.count)
+        dominance.deinit(&h.*.d)
+    }
+
+    fn plain(h: *Inherited, address: usize) -> bool { return address < h.*.count && h.*.plains[address] != 0 }
+
+    // What the block of `last` (its last instruction) knows at its end.
+    fn save(h: *Inherited, last: usize, bases: [*]usize, offsets: [*]i64, widths: [*]i64, sources: [*]usize, known: usize) -> void {
+        const block = h.*.d.blockOf[last]
+        if block >= h.*.blocks || h.*.slot[block] == lir.NONE { return }
+        const base = h.*.slot[block] * INHERITED_PLACES
+        const first = if known > INHERITED_PLACES { known - INHERITED_PLACES } else { 0 }
+        var at = first
+        while at < known {
+            h.*.bases[base + at - first] = bases[at]
+            h.*.offsets[base + at - first] = offsets[at]
+            h.*.widths[base + at - first] = widths[at]
+            h.*.sources[base + at - first] = sources[at]
+            at += 1
+        }
+        h.*.saved[block] = known - first + 1
+    }
+
+    // What the block starting at the label `label` begins knowing: its
+    // dominator's places at its end, or none (the count).
+    fn restore(h: *Inherited, label: usize, bases: [*]usize, offsets: [*]i64, widths: [*]i64, sources: [*]usize) -> usize {
+        const block = h.*.d.blockOf[label]
+        if block >= h.*.blocks || h.*.d.trusted[block] == 0 { return 0 }
+        const up = h.*.d.idom[block]
+        if up == lir.NONE || up == block || h.*.slot[up] == lir.NONE || h.*.saved[up] <= 1 { return 0 }
+        if !Self.clean(h, up, block) { return 0 }
+        const base = h.*.slot[up] * INHERITED_PLACES
+        const known = h.*.saved[up] - 1
+        var at: usize = 0
+        while at < known {
+            bases[at] = h.*.bases[base + at]
+            offsets[at] = h.*.offsets[base + at]
+            widths[at] = h.*.widths[base + at]
+            sources[at] = h.*.sources[base + at]
+            at += 1
+        }
+        return known
+    }
+
+    fn clean(h: *Inherited, up: usize, block: usize) -> bool {
+        var depth: usize = 0
+        var visited: usize = 0
+        var p = h.*.d.predecessorStart[block]
+        while p < h.*.d.predecessorStart[block + 1] {
+            const predecessor = h.*.d.predecessors[p]
+            if predecessor != up && h.*.mark[predecessor] != block {
+                h.*.mark[predecessor] = block
+                h.*.stack[depth] = predecessor
+                depth += 1
+            }
+            p += 1
+        }
+        while depth > 0 {
+            depth -= 1
+            const at = h.*.stack[depth]
+            if h.*.dirty[at] != 0 { return false }
+            visited += 1
+            if visited > INHERIT_WALK || at == h.*.d.entry[at] { return false }
+            var q = h.*.d.predecessorStart[at]
+            while q < h.*.d.predecessorStart[at + 1] {
+                const predecessor = h.*.d.predecessors[q]
+                if predecessor != up && h.*.mark[predecessor] != block {
+                    h.*.mark[predecessor] = block
+                    h.*.stack[depth] = predecessor
+                    depth += 1
+                }
+                q += 1
+            }
+        }
+        return true
+    }
 }
 
 // Whether the block of `label` is reached from the block before it alone
