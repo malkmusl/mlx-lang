@@ -409,7 +409,9 @@ fi
 status=0
 bus_status=0
 if start_bus refuse_for_good "$work/refused.sock"; then
-    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/refused.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_refused_bus > "$work/register_refused_bus.out" 2>&1 || status=$?
+    # (At 10 times the clock, not 100: the 1 s a bus has to say no is
+    # 100 ms here, the error comes 20 ms after the preamble.)
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/refused.sock" MLX_LIVE_TEST_CLOCK=10 "$work/live_program" register_refused_bus > "$work/register_refused_bus.out" 2>&1 || status=$?
     wait "$bus_pid" || bus_status=$?
 fi
 if [[ $status -eq 69 && $bus_status -eq 71 ]]; then

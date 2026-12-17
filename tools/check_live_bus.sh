@@ -73,9 +73,11 @@
 #      (org.mlx.Live.Error.Busy), so the program tries again later;
 #  20. a C program on mlxlibc (tests/support/live_sigio.c, mlx-cc with the
 #      library built here as its interpreter), registered, so its runtime
-#      ignores SIGIO: its own SIGIO handler survives an exec that failed,
-#      and its own SIG_IGN (signal()) is what the program it starts
-#      inherits (skipped without mlx-cc).
+#      ignores SIGIO: an exec that failed leaves SIGIO as it was (ignored
+#      by the runtime; a default set by a raw rt_sigaction stays the
+#      default), its own SIGIO handler survives an exec that failed, and
+#      its own SIG_IGN (signal()) is what the program it starts inherits
+#      (skipped without mlx-cc, its headers, or a library that builds).
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -180,13 +182,18 @@ if [[ -n "$monitor" ]]; then
     within 2 grep -q "member=Registered" "$work/monitor.out" || fail "2: dbus-monitor saw no org.mlx.Live.Registered"
     # What the bus takes itself (the watcher's List) it withholds; a call
     # with the same interface to another peer is that peer's, and seen.
-    listing > /dev/null
+    # (The List made and answered: it lists the program.)
+    listing | grep -q "^$serve live_program " || fail "2: the watcher's List did not list live_program ($serve)"
     if command -v dbus-send > /dev/null; then
         dbus-send --session --type=method_call --dest=org.mlx.Nobody /org/mlx/Live org.mlx.Live.Ping > /dev/null 2>&1 || true
+        # (Seen in order: once the Ping is there, a List before it would be too.)
         within 2 grep -q "member=Ping" "$work/monitor.out" || fail "2: dbus-monitor did not see org.mlx.Live.Ping sent to another peer than the bus"
+        ! grep -q "member=List" "$work/monitor.out" || fail "2: dbus-monitor saw the watcher's List to the bus"
+        ok "2: dbus-monitor sees org.mlx.Live.Registered and a call of that interface to another peer, not the watcher's List to the bus"
+    else
+        ok "2: dbus-monitor sees org.mlx.Live.Registered"
+        skip "2: dbus-send is not installed: whether a monitor sees a call to another peer and not the watcher's List is not checked"
     fi
-    ! grep -q "member=List" "$work/monitor.out" || fail "2: dbus-monitor saw the watcher's List to the bus"
-    ok "2: dbus-monitor sees org.mlx.Live.Registered and a call of that interface to another peer, not the watcher's List to the bus"
 else
     skip "2: dbus-monitor is not installed"
 fi
@@ -547,15 +554,27 @@ answer=$(timeout 10 "$program" register_lost_descriptor 2>&1) || status=$?
 grep -q "a Register refused (its descriptor lost on the way), for now" "$work/bus.log" || fail "19: the bus did not say it refused the Register for now"
 ok "19: a Register whose descriptor the kernel dropped: refused for now (org.mlx.Live.Error.Busy), not for good"
 
-# 20. mlxlibc: what the C program chooses for SIGIO is what holds.
-cc_tool=mlx-out/bin/mlx-cc
-if [[ ! -x "$cc_tool" ]]; then
-    skip "20: no $cc_tool (./mlx build cc)"
-else
-    tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > /dev/null
-    "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" -Wl,--dynamic-linker="$work/lib/libmlxc.so.1" > "$work/live_sigio_cc.log" 2>&1 || fail "20: mlx-cc: $(head -5 "$work/live_sigio_cc.log")"
-    status=0
+# 20. mlxlibc: what the C program chooses for SIGIO is what holds. Every
+# way out says FAIL 20 or skip 20 (set -e never ends the script here).
+check_c_sigio() {
+    local cc_tool=mlx-out/bin/mlx-cc status=0 answer
+    if [[ ! -x "$cc_tool" ]]; then
+        skip "20: no $cc_tool (./mlx build cc)"
+        return
+    fi
+    if ! tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > "$work/live_sigio_libc.log" 2>&1; then
+        skip "20: tools/build_mlxlibc.sh failed, no mlxlibc to test: $(tail -n 5 "$work/live_sigio_libc.log" | tr '\n' ' ')"
+        return
+    fi
+    if ! "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" -Wl,--dynamic-linker="$work/lib/libmlxc.so.1" > "$work/live_sigio_cc.log" 2>&1; then
+        if grep -qE "cannot find [^ ]+\.h|cannot run the linker" "$work/live_sigio_cc.log"; then
+            skip "20: mlx-cc has no C headers or linker here (./mlx build mlx-cc-include, ./mlx build cc): $(head -n 2 "$work/live_sigio_cc.log" | tr '\n' ' ')"
+            return
+        fi
+        fail "20: mlx-cc: $(head -n 5 "$work/live_sigio_cc.log")"
+    fi
     answer=$(MLX_FRAMES=1 MLX_LIVE_TEST_CLOCK=100 timeout 20 "$work/live_sigio" 2>&1) || status=$?
-    [[ $status -eq 0 ]] || fail "20: live_sigio exited $status (10: SIGIO never ignored by the runtime, 11-14: its own handler lost after a failed exec, 15-18: its own SIG_IGN not inherited): $answer"
-    ok "20: a C program on mlxlibc: its own SIGIO handler survives a failed exec, its own SIG_IGN is inherited by the program it starts"
-fi
+    [[ $status -eq 0 ]] || fail "20: live_sigio exited $status (10: SIGIO never ignored by the runtime, 20: not ignored again after a failed exec, 21-23: a default set past sigaction ignored again after a failed exec, 11-14: its own handler lost after a failed exec, 15-18: its own SIG_IGN not inherited): $answer"
+    ok "20: a C program on mlxlibc: SIGIO as it was after a failed exec (ignored by the runtime, or a default set past sigaction), its own handler kept, its own SIG_IGN inherited"
+}
+check_c_sigio

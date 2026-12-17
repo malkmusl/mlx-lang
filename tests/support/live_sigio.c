@@ -2,6 +2,12 @@
  * MLX_FRAMES=1 so its segment is made at once): std.live_bus ignores
  * SIGIO for it while it runs. Then what the program chooses itself is
  * what holds:
+ *   - an execve that failed before the program chose anything: SIGIO
+ *     ignored again, as it was (20);
+ *   - SIGIO set to its default behind the C library's back (a raw
+ *     rt_sigaction, so the runtime's claim stays), then an execve that
+ *     failed: still the default (the runtime re-ignores only what it put
+ *     back for that exec, the mask restoreForExecute returns; 21-23);
  *   - its own SIGIO handler (signal()) is still there after an execve that
  *     failed (the runtime puts back only what it changed for the exec);
  *   - its own SIG_IGN (signal()) is what a program it starts inherits
@@ -13,9 +19,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef SYS_rt_sigaction
+#define SYS_rt_sigaction 13
+#endif
+
+/* The kernel's struct sigaction (x86_64, aarch64). */
+struct kernel_action {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    unsigned long mask;
+};
 
 static void own_handler(int signal_number) { (void)signal_number; }
 
@@ -42,6 +61,17 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec - start.tv_sec > 3) return 10;
     }
+    char *nowhere[] = { "/nonexistent/program", NULL };
+    /* A failed execve, nothing chosen yet: ignored again after it. */
+    if (execv(nowhere[0], nowhere) != -1) return 20;
+    if (sigio_ignored_now() != 1) return 20;
+    /* The default, set past sigaction (the claim stays), then a failed
+     * execve: the default still. */
+    struct kernel_action raw = { 0 }, seen = { 0 };
+    if (syscall(SYS_rt_sigaction, SIGIO, &raw, NULL, 8) != 0) return 21;
+    if (execv(nowhere[0], nowhere) != -1) return 22;
+    if (sigio_ignored_now() != 0) return 22;
+    if (syscall(SYS_rt_sigaction, SIGIO, NULL, &seen, 8) != 0 || seen.handler != NULL) return 23;
     /* Its own handler, then an execve that fails. */
     if (signal(SIGIO, own_handler) == SIG_ERR) return 11;
     char *none[] = { "/nonexistent/program", NULL };
