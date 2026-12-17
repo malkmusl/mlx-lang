@@ -7,18 +7,23 @@
 //     the preamble, Hello and Register(h segment, s program, u pid) with
 //     a duplicate of the segment's handle (a handle sent moves into the
 //     message). Nothing is waited for: a later look reads the bus's
-//     answer (drain; no event says it came, so at the next look, each
-//     10 s while it is pending). `MLXI` and the channel is kept; a full
-//     bus's preamble (version BUSY), no node, or a send that failed, and
-//     it is tried again 10 s later (std.live's clock); anything else (or
-//     the bus gone before a byte, three tries in a row) and the bus is
-//     never tried again. A branch lets its parent's channel go and
-//     registers its own segment.
+//     answer (drain; no event says it came, so std.live looks each 100 ms
+//     for the first 2 s of a pending try, nextLook, then each 10 s).
+//     `MLXI` and the channel is kept; no node, or a send that failed, and
+//     it is tried again 10 s later (std.live's clock); a full bus's
+//     preamble (version BUSY), and again after a wait that doubles (10 s
+//     up to 5 min); anything else (or the bus gone before a byte, three
+//     tries in a row) and the bus is never tried again. A branch lets its
+//     parent's channel go and registers its own segment at its next check
+//     point (host.onForked). Nothing for a name with nothing sendable,
+//     nor in a process that refuse()d (USER is not claimed).
 //   - drain: the pending try's answer read, then what the bus sent read
-//     and let go (handles closed); at the channel's end it is forgotten
-//     and a look registers again: at once when the registration had
-//     lasted 10 s, else 10 s after its try (a bus that refuses a Register
-//     ends the channel).
+//     and let go (handles closed; its messages looked at for the verdict
+//     on the Register); at the channel's end it is forgotten and a look
+//     registers again: at once when the registration had lasted 10 s;
+//     never when the bus refused it for good (org.mlx.Live.Error.Refused);
+//     else after the wait that doubles (a bus that refuses a Register for
+//     now ends the channel).
 //   - wakeWith: the wake is a `user` event from the bus. USER is claimed
 //     through std/bootstrap/os/upcalls.mlx only if nothing handles it yet;
 //     a program that handles USER itself (std.events) still wakes, since
@@ -55,6 +60,20 @@ var wakeSet: bool = false
 // a bus that speaks natively; before, a bus restarting).
 var closedEarly: usize = 0
 const CLOSED_EARLY_REFUSED: usize = 3
+// The wait before the next try after a full bus or a registration the bus
+// ended early (doubling), what the bus sent since its preamble not read
+// whole yet, whether that stream was lost, the verdict seen on the
+// Register, and refuse()'s mark.
+var delay: usize = message.RETRY_NS
+var inbox: [4096]u8 = undefined
+var inboxLength: usize = 0
+var inboxLost: bool = false
+var verdictSeen: isize = 0
+var neverRegisters: bool = false
+// A pending try's answer is looked for each ANSWER_EVERY_NS for
+// ANSWER_POLL_NS after the try (no event marks it), then at the next try.
+const ANSWER_EVERY_NS: usize = 100000000
+const ANSWER_POLL_NS: usize = 2000000000
 
 fn handleOf(descriptor: isize) -> brix.Handle { return @intCast(brix.Handle, descriptor) }
 
@@ -65,6 +84,29 @@ fn forget() -> void {
     isRegistered = false
     pending = false
     answerLength = 0
+    inboxLength = 0
+    inboxLost = false
+    verdictSeen = 0
+}
+
+// `bytes` (`length`), what the bus sent after its preamble, into the
+// inbox: its whole messages looked at for the verdict on the Register.
+fn received(bytes: [*]const u8, length: usize) -> void {
+    if inboxLost { return }
+    if length > message.INBOX_SIZE - inboxLength {
+        inboxLost = true
+        inboxLength = 0
+        return
+    }
+    const inbox_bytes: [*]u8 = &inbox
+    var at: usize = 0
+    while at < length {
+        inbox_bytes[inboxLength + at] = bytes[at]
+        at += 1
+    }
+    inboxLength += length
+    const said = message.take(inbox_bytes, &inboxLength, &inboxLost)
+    if said > verdictSeen { verdictSeen = said }
 }
 
 // The handles a message brought, closed (the bus sends none we keep).
@@ -94,7 +136,11 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
     var messages: [1024]u8 = undefined
     const bytes: [*]u8 = &messages
     const length = message.writeMessages(bytes, program, pid)
-    if length == 0 { return }
+    if length == 0 {
+        // A name with nothing sendable: never.
+        isRefused = true
+        return
+    }
     tries += 1
     const opened = brix.open(0, path[0..pathLength], brix.Open.READ | brix.Open.WRITE, 0)
     if opened < 0 { return }
@@ -137,6 +183,8 @@ fn finish() -> void {
         if state == message.BUSY_ANSWER {
             closedEarly = 0
             forget()
+            nextTry = triedAt + delay
+            delay = message.longer(delay)
             return
         }
         if state < 0 {
@@ -161,19 +209,23 @@ fn finish() -> void {
             return
         }
         closeAll(&passed, sizes[1])
+        const size = @intCast(usize, sizes[0])
         var at: usize = 0
-        while at < @intCast(usize, sizes[0]) && answerLength < 8 {
+        while at < size && answerLength < 8 {
             answer_bytes[answerLength] = room_bytes[at]
             answerLength += 1
             at += 1
         }
+        // What came with the preamble (Hello's reply, an error answering
+        // the Register): the inbox's.
+        if at < size { received(room_bytes + at, size - at) }
     }
 }
 
 // The pending try's answer read, then what the bus sent, read and let go
 // (never waiting); at the channel's end, or in a branch (its parent's
-// channel), the channel is forgotten.
-pub fn drain() -> void {
+// channel), the channel is forgotten. `now`: std.live's clock.
+pub fn drain(now: usize) -> void {
     if channel < 0 { return }
     if channelPid != host.processId() {
         forget()
@@ -191,15 +243,44 @@ pub fn drain() -> void {
         const got = brix.receive(handleOf(channel), room[0..4096], passed[0..4], &sizes)
         if got >= 0 {
             closeAll(&passed, sizes[1])
+            const room_bytes: [*]const u8 = &room
+            received(room_bytes, @intCast(usize, sizes[0]))
             continue
         }
         if got == -brix.Status.would_block || got == -brix.Status.interrupted { return }
         // Not a channel of ours any more: let it be.
         if got == -brix.Status.invalid_handle || got == -brix.Status.wrong_kind { channel = -1 }
-        forget()
-        nextTry = triedAt + message.RETRY_NS
+        ended(now)
         return
     }
+}
+
+// The registration's channel ended (`now`: std.live's clock): never again
+// when the bus refused it for good; at once when it had lasted RETRY_NS,
+// the wait starting again; else after the wait, which doubles.
+fn ended(now: usize) -> void {
+    const said = verdictSeen
+    forget()
+    if said == message.REFUSED_FOR_GOOD {
+        isRefused = true
+        return
+    }
+    if said == 0 && now >= triedAt + message.RETRY_NS {
+        delay = message.RETRY_NS
+        nextTry = 0
+        return
+    }
+    nextTry = triedAt + delay
+    delay = message.longer(delay)
+}
+
+// When the next look should come for the bus (std.live's clock): while a
+// try is pending, each ANSWER_EVERY_NS for its first ANSWER_POLL_NS (no
+// event says the answer came, so registered() is not 10 s late); else
+// the next try.
+pub fn nextLook(now: usize) -> usize {
+    if pending && now < triedAt + ANSWER_POLL_NS && now + ANSWER_EVERY_NS < nextTry { return now + ANSWER_EVERY_NS }
+    return nextTry
 }
 
 // The bus's `user` event: std.live's wake, nothing more (the upcall may
@@ -215,13 +296,16 @@ fn woken(record: upcalls.Record, context: usize) -> void {
 // False when USER could not be claimed (the program then never
 // registers).
 pub fn wakeWith(wake: Wake) -> bool {
+    if neverRegisters { return false }
     wakeFunction = wake
     if !wakeSet { wakeSet = upcalls.handles(brix.Event.USER) || upcalls.handle(brix.Event.USER, woken) }
     return wakeSet
 }
 
-// This process never registers (synapse: the bus itself).
+// This process never registers (synapse: the bus itself), and claims
+// nothing for it (USER is left alone: wakeWith says false).
 pub fn refuse() -> void {
+    neverRegisters = true
     isRefused = true
     forget()
 }
@@ -229,7 +313,8 @@ pub fn refuse() -> void {
 // Whether this process is registered (tests).
 pub fn registered() -> bool { return isRegistered && channelPid == host.processId() }
 
-// Whether a bus refused the native preamble (tests).
+// Whether this process will not register (tests): a bus refused the
+// native preamble, or the Register for good, or refuse() was called.
 pub fn refused() -> bool { return isRefused }
 
 // Whether a try is still to come or to be answered (neither registered

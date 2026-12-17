@@ -17,10 +17,21 @@ const host = @import("../bootstrap/os/host.mlx")
 const pages = @import("../bootstrap/os/pages.mlx")
 const wire = @import("./ipc_wire.mlx")
 
-// When a try that had no answer (no bus, a bus that was full) is made
-// again (ns, on std.live's clock); a registration the bus ended sooner
-// than this after its try is made again then too (a bus that refused it).
+// When a try that had no answer (no bus) is made again (ns, on std.live's
+// clock); a registration the bus ended sooner than this after its try,
+// or a full bus, is made again after a wait that starts at this and
+// doubles each time, up to RETRY_LONGEST_NS (a bus that refused it for
+// now: its limits, no memory); a registration that lasted this long
+// starts the wait again from here.
 pub const RETRY_NS: usize = 10000000000
+pub const RETRY_LONGEST_NS: usize = 300000000000
+
+// The wait after `delay` (backing off: twice as long, at most
+// RETRY_LONGEST_NS).
+pub fn longer(delay: usize) -> usize {
+    if delay >= RETRY_LONGEST_NS / 2 { return RETRY_LONGEST_NS }
+    return delay * 2
+}
 
 // The most of the program's name Register carries.
 pub const PROGRAM_LONGEST: usize = 255
@@ -124,20 +135,58 @@ pub fn busPath(into: [*]u8) -> usize {
     return found
 }
 
-// `text` cut to `longest` bytes at most, on a character's boundary (UTF-8:
-// never before a continuation byte), so a name cut is still a D-Bus
-// string. (synapse cuts the same way, and refuses one that is not UTF-8.)
-pub fn cut(text: []const u8, longest: usize) -> []const u8 {
-    if text.length <= longest { return text }
-    var end = longest
-    while end > 0 && text[end] & 192 == 128 { end -= 1 }
-    return text[0..end]
+// The longest start of `text`, `longest` bytes at most, that is a D-Bus
+// string: well-formed UTF-8 (no overlong form, no surrogate, nothing past
+// U+10FFFF) without a NUL, so cut on a character's boundary. synapse
+// refuses a Register whose name is not one, for good: the name sent is
+// always one (empty when not even its first character is).
+pub fn sendable(text: []const u8, longest: usize) -> []const u8 {
+    var index: usize = 0
+    while index < text.length {
+        const byte = text[index]
+        if byte == 0 { return text[0..index] }
+        var length: usize = 1
+        var minimum: u32 = 0
+        var value: u32 = 0
+        if byte >= 128 {
+            if byte & 224 == 192 {
+                length = 2
+                value = @intCast(u32, byte & 31)
+                minimum = 128
+            } else if byte & 240 == 224 {
+                length = 3
+                value = @intCast(u32, byte & 15)
+                minimum = 2048
+            } else if byte & 248 == 240 {
+                length = 4
+                value = @intCast(u32, byte & 7)
+                minimum = 65536
+            } else {
+                return text[0..index]
+            }
+            if index + length > text.length { return text[0..index] }
+            var at: usize = 1
+            while at < length {
+                const next = text[index + at]
+                if next & 192 != 128 { return text[0..index] }
+                value = (value << 6) | @intCast(u32, next & 63)
+                at += 1
+            }
+            if value < minimum || value > 1114111 || (value >= 55296 && value <= 57343) { return text[0..index] }
+        }
+        if index + length > longest { return text[0..index] }
+        index += length
+    }
+    return text
 }
 
 // The preamble, Hello and Register (the segment the message's descriptor
 // 0) into `into` (MESSAGES_SIZE bytes): their length, 0 when they could
-// not be written.
+// not be written (or the program's name has nothing sendable: then the
+// program never registers).
 pub fn writeMessages(into: [*]u8, program: []const u8, pid: usize) -> usize {
+    const name = sendable(program, PROGRAM_LONGEST)
+    if name.length == 0 { return 0 }
     wire.writePreamble(into, wire.UNIX_FDS)
     var writing: wire.Writer = undefined
     wire.begin(&writing, into + wire.PREAMBLE, MESSAGES_SIZE - wire.PREAMBLE)
@@ -152,7 +201,7 @@ pub fn writeMessages(into: [*]u8, program: []const u8, pid: usize) -> usize {
     var values: wire.Writer = undefined
     wire.begin(&values, &body, 300)
     wire.putU32(&values, 0)
-    wire.putString(&values, cut(program, PROGRAM_LONGEST))
+    wire.putString(&values, name)
     wire.putU32(&values, @intCast(u32, pid & 4294967295))
     var register = wire.newMessage(wire.CALL, 2)
     register.flags = wire.NO_REPLY_EXPECTED
@@ -181,4 +230,86 @@ pub fn answer(bytes: [*]const u8, length: usize) -> isize {
     if state <= 0 { return state }
     if version == wire.BUSY { return BUSY_ANSWER }
     return if version == wire.VERSION { 1 } else { -1 }
+}
+
+// What synapse says of a Register it refuses (an error answering it, then
+// the connection's end): for good (REFUSED, a Register this program would
+// send the same again: its pid not the connection's, its segment or name
+// not what a watcher may take), or for now (BUSY: a limit, no memory;
+// tried again later, backing off). Any other error is taken as for now.
+pub const REFUSED_NAME: []const u8 = "org.mlx.Live.Error.Refused"
+pub const BUSY_NAME: []const u8 = "org.mlx.Live.Error.Busy"
+pub const REFUSED_FOR_GOOD: isize = 2
+pub const REFUSED_FOR_NOW: isize = 1
+
+// The serial Register is sent with (writeMessages: Hello 1, Register 2).
+pub const REGISTER_SERIAL: u32 = 2
+
+fn same(first: []const u8, second: []const u8) -> bool {
+    if first.length != second.length { return false }
+    var at: usize = 0
+    while at < first.length {
+        if first[at] != second[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+// What the whole native message at `bytes` (`size` bytes) says of the
+// Register: REFUSED_FOR_GOOD, REFUSED_FOR_NOW, or 0 (not an error
+// answering it: Hello's reply, NameAcquired, a Wake).
+pub fn verdict(bytes: [*]const u8, size: usize) -> isize {
+    if size < wire.HEADER || bytes[4] != wire.ERROR || wire.load32(bytes, 12) != REGISTER_SERIAL { return 0 }
+    const end = wire.HEADER + @intCast(usize, wire.load16(bytes, 16))
+    if end > size { return 0 }
+    var at = wire.HEADER
+    while at + 3 <= end {
+        const code = bytes[at]
+        const length = @intCast(usize, wire.load16(bytes, at + 1))
+        at += 3
+        if at + length > end { return 0 }
+        if code == wire.FIELD_ERROR_NAME {
+            return if same(bytes[at..at + length], REFUSED_NAME) { REFUSED_FOR_GOOD } else { REFUSED_FOR_NOW }
+        }
+        at += length
+    }
+    return REFUSED_FOR_NOW
+}
+
+// Room for what the bus sends a registration connection that is not read
+// yet whole (INBOX_SIZE bytes: its messages are a few dozen bytes).
+pub const INBOX_SIZE: usize = 4096
+
+// The whole messages at the start of `inbox` (`length.*` bytes of it)
+// taken (the rest, a message not all there yet, moved to the start): the
+// strongest verdict among them (REFUSED_FOR_GOOD over REFUSED_FOR_NOW
+// over 0). A message that cannot be one, or will not fit, sets `lost`:
+// what comes after is no longer read as messages.
+pub fn take(inbox: [*]u8, length: *usize, lost: *bool) -> isize {
+    var found: isize = 0
+    var start: usize = 0
+    while !lost.* {
+        const have = length.* - start
+        const size = wire.messageSize(inbox + start, have)
+        if size == 0 { break }
+        if size > INBOX_SIZE {
+            lost.* = true
+            break
+        }
+        if have < size { break }
+        const said = verdict(inbox + start, size)
+        if said > found { found = said }
+        start += size
+    }
+    if lost.* {
+        length.* = 0
+        return found
+    }
+    var at: usize = 0
+    while start + at < length.* {
+        inbox[at] = inbox[start + at]
+        at += 1
+    }
+    length.* = at
+    return found
 }
