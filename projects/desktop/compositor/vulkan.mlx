@@ -235,6 +235,12 @@ pub const Renderer = struct {
     flightArea: ui.Rect
     flightCapture: usize
     flightSubmitted: usize
+    // What the frame in flight may read and was given up meanwhile (a
+    // destroyed surface's upload buffer, kept blur and title bar, a
+    // client's pool): destroyed when the card is done with the frame
+    // (land). With no room for one more, the card is waited for.
+    later: [48]gpu.Buffer
+    laterCount: usize
 }
 
 // The palette's rows: the focus colour, the frame colour (both at the
@@ -275,7 +281,7 @@ const PLAIN_PIXELS: usize = 65536
 fn fillStatic(compositor: *Compositor, renderer: *Renderer) -> void {
     // (A frame in flight reads what is filled here, or takes its copies
     // of it: the card is done with it first, and what it took is stale.)
-    land(renderer)
+    land(compositor, renderer)
     renderer.*.flightTaking = false
     renderer.*.staticStale = true
     const width = compositor.*.width
@@ -436,6 +442,8 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     renderer.*.flying = false
     renderer.*.landed = false
     renderer.*.flightFailed = false
+    renderer.*.laterCount = 0
+    compositor.*.cardFlying = false
     renderer.*.testFailure = 0
     const test_failure = state.environmentValue(compositor.*.environment, "MLX_VULKAN_TEST_FAIL")
     if @intFromPtr(test_failure) != 0 && test_failure[0] >= 48 && test_failure[0] <= 57 { renderer.*.testFailure = test_failure[0] - 48 }
@@ -782,7 +790,7 @@ pub fn verifyOutput(compositor: *Compositor, slot: usize) -> bool {
 pub fn copyInstead(compositor: *Compositor, output: *kms.Output) -> bool {
     const renderer = rendererOf(compositor)
     // Nothing is in flight: a frame that is is waited for.
-    land(renderer)
+    land(compositor, renderer)
     if !attachDumbCopy(compositor, renderer, output) { return false }
     renderer.*.verified = true
     return true
@@ -855,7 +863,7 @@ pub fn dropPicture(compositor: *Compositor) -> void {
     const context = renderer.*.context
     // (A frame in flight may write the picture: the card is done with it
     // before the picture goes.)
-    land(renderer)
+    land(compositor, renderer)
     renderer.*.direct = false
     renderer.*.checking = false
     if renderer.*.picture.*.buffer != 0 || renderer.*.picture.*.memory != 0 { gpu.releaseDisplayPicture(context, renderer.*.picture) }
@@ -945,7 +953,7 @@ pub fn readFrame(compositor: *Compositor) -> bool {
     const context = renderer.*.context
     // (After the frame in flight, which the card is done with first: the
     // readback buffer is that frame's until then.)
-    land(renderer)
+    land(compositor, renderer)
     if !renderer.*.copyOutput || !gpu.begin(context) { return false }
     gpu.copyBlock(context, renderer.*.targets[0].*.buffer, renderer.*.readback.*.buffer, @intCast(u64, renderer.*.targetOffsets[0]), @intCast(u64, renderer.*.stride), 0, 0, @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
     if !gpu.submit(context) { return false }
@@ -1048,11 +1056,12 @@ fn importTiled(renderer: *Renderer, pool: *Pool) -> bool {
 pub fn releasePool(compositor: *Compositor, pool: *Pool) -> void {
     if !pool.*.imported || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
-    // Nothing is in flight: a frame that is may read the pool, and the
-    // card is done with it first.
-    land(renderer)
-    var imported = pool.*.gpuBuffer
-    gpu.destroyBuffer(renderer.*.context, &imported)
+    // A frame in flight may read the pool: its import goes when the card
+    // is done with the frame (the pages stay the card's until then, held
+    // by the system, whatever the caller does with its mapping of them);
+    // an image's with the card waited for.
+    if pool.*.tiled { land(compositor, renderer) }
+    drop(compositor, renderer, &pool.*.gpuBuffer)
     if pool.*.tiled {
         var image = pool.*.gpuImage
         gpu.destroyImage(renderer.*.context, &image)
@@ -1062,9 +1071,8 @@ pub fn releasePool(compositor: *Compositor, pool: *Pool) -> void {
 
 // Frees the upload buffer of a surface (see drawSurface).
 pub fn releaseSurface(compositor: *Compositor, surface: *Surface) -> void {
-    // (A frame in flight may read each of them: the card is done with it
-    // first.)
-    settle(compositor)
+    // (A frame in flight may read each of them: they go when the card is
+    // done with it, drop.)
     releaseStaging(compositor, surface)
     releaseScaled(compositor, surface)
     releaseBlur(compositor, surface)
@@ -1098,7 +1106,7 @@ fn releaseBar(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.barCard == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
-    gpu.destroyBuffer(renderer.*.context, kept)
+    drop(compositor, renderer, kept)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.barCard), @sizeOf(gpu.Buffer)) }
     surface.*.barCard = 0
     surface.*.barCardSize = 0
@@ -1144,7 +1152,7 @@ fn releaseBlur(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.blurCard == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.blurCard) }
-    gpu.destroyBuffer(renderer.*.context, kept)
+    drop(compositor, renderer, kept)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.blurCard), @sizeOf(gpu.Buffer)) }
     surface.*.blurCard = 0
     surface.*.blurCardSize = 0
@@ -1172,7 +1180,7 @@ fn releaseStaging(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.staging == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const staging: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.staging) }
-    gpu.destroyBuffer(renderer.*.context, staging)
+    drop(compositor, renderer, staging)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.staging), @sizeOf(gpu.Buffer)) }
     surface.*.staging = 0
     surface.*.stagingSize = 0
@@ -1182,7 +1190,7 @@ fn releaseScaled(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.scaled == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const scaled: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.scaled) }
-    gpu.destroyBuffer(renderer.*.context, scaled)
+    drop(compositor, renderer, scaled)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.scaled), @sizeOf(gpu.Buffer)) }
     surface.*.scaled = 0
     surface.*.scaledSize = 0
@@ -2132,7 +2140,7 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool { return begin(comp
 // (finish then has nothing to do). False: no frame (whyNot); the caller
 // leaves the card.
 pub fn begin(compositor: *Compositor, slot: usize) -> bool {
-    if !finish(compositor) { return false }
+    if compositor.*.renderer == 0 || !finish(compositor) { return false }
     if beginFrame(compositor, slot) { return true }
     // (A blur this frame made and said it keeps may not be on the card.)
     scene.renewBlurs(compositor)
@@ -2144,6 +2152,7 @@ pub fn begin(compositor: *Compositor, slot: usize) -> bool {
 // output's buffer, the capture's frame said. True as well with nothing in
 // flight. False: the card did not finish the frame.
 pub fn finish(compositor: *Compositor) -> bool {
+    if compositor.*.renderer == 0 { return false }
     if finishFrame(compositor) { return true }
     scene.renewBlurs(compositor)
     return false
@@ -2174,21 +2183,43 @@ pub fn flightHandle(compositor: *Compositor) -> isize {
 // The card's part of the frame in flight waited for now: after it,
 // what the frame reads may be released, rewritten or made anew. The
 // frame stays in flight for its finish, which then does not wait.
-fn land(renderer: *Renderer) -> void {
+fn land(compositor: *Compositor, renderer: *Renderer) -> void {
     if !renderer.*.flying || renderer.*.landed { return }
     renderer.*.landed = true
     renderer.*.flightFailed = !gpu.finishPending(renderer.*.context)
+    compositor.*.cardFlying = false
+    // What was given up while the frame was in flight.
+    var index: usize = 0
+    while index < renderer.*.laterCount {
+        gpu.destroyBuffer(renderer.*.context, &renderer.*.later[index])
+        index += 1
+    }
+    renderer.*.laterCount = 0
 }
 
 pub fn settle(compositor: *Compositor) -> void {
     if compositor.*.renderer == 0 { return }
-    land(rendererOf(compositor))
+    land(compositor, rendererOf(compositor))
+}
+
+// A buffer of the card's given up: destroyed now, or, while a frame that
+// may read it is in flight, when the card is done with that frame.
+fn drop(compositor: *Compositor, renderer: *Renderer, buffer: *gpu.Buffer) -> void {
+    if renderer.*.flying && !renderer.*.landed {
+        if renderer.*.laterCount < renderer.*.later.length {
+            renderer.*.later[renderer.*.laterCount] = buffer.*
+            renderer.*.laterCount += 1
+            return
+        }
+        land(compositor, renderer)
+    }
+    gpu.destroyBuffer(renderer.*.context, buffer)
 }
 
 fn finishFrame(compositor: *Compositor) -> bool {
     const renderer = rendererOf(compositor)
     if !renderer.*.flying { return true }
-    land(renderer)
+    land(compositor, renderer)
     renderer.*.flying = false
     if renderer.*.flightFailed { return false }
     const slot = renderer.*.flightSlot
@@ -2391,6 +2422,7 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
     renderer.*.flying = true
     renderer.*.landed = false
     renderer.*.flightFailed = false
+    compositor.*.cardFlying = true
     renderer.*.flightSlot = slot
     renderer.*.flightTaking = taking
     renderer.*.flightCopies = copies
