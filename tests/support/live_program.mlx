@@ -59,6 +59,21 @@
 // does so in a forked child whose segment the parent maps (through
 // /proc/PID/fd) before the crash: after it, the segment says CRASHED.
 //
+// The bus (std.live_bus), with tests/support/fake_bus.mlx as the bus
+// where one is wanted, all on a clock 100 times as fast: mode
+// `register_no_bus` (DBUS_SESSION_BUS_ADDRESS naming a socket that is not
+// there) spends 30 s of the live clock in check points: never registered,
+// exactly 3 connects (at 1 s, 11 s and 21 s), under 5 ms in all the check
+// points, exits 60. Mode `register_dbus_bus` (fake_bus answering the
+// preamble with D-Bus's NUL): one connect in 30 s, refused, never tried
+// again, exits 61. Mode `serve` idles in a loop of std.turns until it is
+// registered with fake_bus speaking natively (which checks what it was
+// sent), exits 13. Mode `idle_wake`: a child asleep in
+// linux.sleepMilliseconds (then in a poll, then in an epoll wait) is not
+// told the FRAMES bit its watcher set for 2 s (300 ms for the waits), and
+// is within 200 ms of SIGRTMIN+3 (37) sent to it: its toggle writes a
+// marker byte to the parent's pipe; exits 63.
+//
 // Exits 13 when all hold, else the number of the check that failed.
 const std = @import("std")
 const crash = @import("std.crash")
@@ -67,6 +82,8 @@ const live_read = @import("std.live_read")
 const diagnostics = @import("std.diagnostics")
 const leaks = @import("std.leaks")
 const turns_module = @import("std.turns")
+const live_bus = @import("std.live_bus")
+const linux = @import("../../std/bootstrap/os/linux.mlx")
 const host = @import("../../std/bootstrap/os/host.mlx")
 
 fn same(a: []const u8, b: []const u8) -> bool {
@@ -904,6 +921,156 @@ fn crashWatched() -> u8 {
     return 13
 }
 
+// Check points every millisecond (a look each time, at a clock 100 times
+// as fast) until the live clock reads `until_ms`: the real time spent in
+// them.
+fn timedCheckPointsUntil(until_ms: usize) -> usize {
+    var spent: usize = 0
+    while live.aliveNs() < until_ms * 1000000 {
+        const before = realNs()
+        live.checkPoint()
+        spent += realNs() - before
+        linux.sleepMilliseconds(1)
+    }
+    return spent
+}
+
+// Modes `register_no_bus` and `register_dbus_bus`.
+fn registerNoBus(dbus_bus: bool) -> u8 {
+    _ = crash.install()
+    live.checkPoint()
+    const spent = timedCheckPointsUntil(30000)
+    if live.address() == 0 { return 200 }
+    if live_bus.registered() { return 201 }
+    if dbus_bus {
+        if live_bus.attempts() != 1 { return 202 }
+        if !live_bus.refused() { return 203 }
+        return 61
+    }
+    if live_bus.attempts() != 3 { return 204 }
+    if live_bus.refused() { return 205 }
+    if spent >= 5000000 { return 206 }
+    return 60
+}
+
+// Mode `serve`: a loop's turns, nothing else, for 3 s at most.
+fn serve() -> u8 {
+    _ = crash.install()
+    var turns: turns_module.Turns = undefined
+    turns_module.begin(&turns, true, false)
+    const until = realNs() + 3000000000
+    while realNs() < until && !live_bus.registered() { turns_module.turn(&turns) }
+    if !live_bus.registered() { return 210 }
+    // A while on, registered, as a program goes on.
+    const after = realNs() + 50000000
+    while realNs() < after { turns_module.turn(&turns) }
+    if !live_bus.registered() { return 211 }
+    return 13
+}
+
+// Mode `idle_wake`'s child: its FRAMES toggle tells the parent (a byte on
+// `toldBack`); it says its segment's descriptor, then waits a minute.
+fn markFrames(on: bool) -> void {
+    if !on { return }
+    var byte: [1]u8 = [1]u8{ 1 }
+    _ = host.write(toldBack, @intFromPtr(&byte), 1)
+}
+
+fn idleChild(how: usize) -> u8 {
+    _ = crash.install()
+    live.onChange(live.FRAMES, markFrames)
+    checkPointsUntil(1200)
+    if live.address() == 0 { return 220 }
+    var told: [1]usize = [1]usize{ @bitCast(usize, live.descriptor()) }
+    _ = host.write(toldBack, @intFromPtr(&told), 8)
+    if how == 0 {
+        linux.sleepMilliseconds(60000)
+    } else {
+        var quiet: [2]isize = [2]isize{ -1, -1 }
+        if !host.pipe(&quiet) { return 221 }
+        if how == 1 {
+            _ = linux.event.waitReady(quiet[0], false, 60000)
+        } else {
+            const loop = linux.event.createEventLoop()
+            if loop < 0 { return 222 }
+            var record: [12]u8 = [12]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+            if linux.event.epollControl(loop, linux.event.EPOLL_CTL_ADD, quiet[0], @intFromPtr(&record)) != 0 { return 223 }
+            var events: linux.event.Events = undefined
+            _ = linux.event.waitEvents(loop, &events, 60000)
+        }
+    }
+    return 224
+}
+
+// Whether a byte comes on `from` within `milliseconds` (real time).
+fn markedWithin(from: isize, milliseconds: isize) -> bool {
+    if linux.event.waitReady(from, false, milliseconds) != 1 { return false }
+    var byte: [1]u8 = [1]u8{ 0 }
+    return host.read(from, @intFromPtr(&byte), 1) == 1
+}
+
+// One child idle in its wait (`how`: 0 a sleep, 1 a poll, 2 an epoll
+// wait): 13, or the check that failed.
+fn idleWakeOnce(how: usize, quiet_ms: isize) -> u8 {
+    var back: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&back) { return 230 }
+    const child = std.linux.process.fork()
+    if child < 0 { return 231 }
+    if child == 0 {
+        toldBack = back[1]
+        std.linux.exitGroup(@intCast(usize, idleChild(how)))
+    }
+    var code: u8 = 13
+    var told: [1]usize = [1]usize{ 0 }
+    if host.read(back[0], @intFromPtr(&told), 8) != 8 { code = 232 }
+    var path: [64]u8 = undefined
+    const path_bytes: [*]u8 = &path
+    var length: usize = 0
+    diagnostics.put(path_bytes, &length, "/proc/")
+    diagnostics.putNumber(path_bytes, &length, @bitCast(usize, child))
+    diagnostics.put(path_bytes, &length, "/fd/")
+    diagnostics.putNumber(path_bytes, &length, told[0])
+    path_bytes[length] = 0
+    // O_RDWR: the control word is written.
+    const segment = if code == 13 { host.open(path_bytes, 2, 0) } else { -1 }
+    if code == 13 && segment < 0 { code = 233 }
+    const base = if code == 13 { live_read.map(segment, true) } else { 0 }
+    var reader: live_read.Reader = undefined
+    if code == 13 && (base == 0 || !live_read.attach(&reader, base, live.SIZE)) { code = 234 }
+    if code == 13 {
+        // Let the child be in its wait, then set the bit: nothing runs.
+        linux.sleepMilliseconds(50)
+        live_read.setWanted(&reader, live.FRAMES)
+        live_read.heartbeat(&reader)
+        if markedWithin(back[0], quiet_ms) { code = 235 }
+    }
+    if code == 13 {
+        const sent = realNs()
+        _ = linux.syscall2(linux.SYS_kill, @bitCast(usize, child), 37)
+        if !markedWithin(back[0], 1000) {
+            code = 236
+        } else if realNs() - sent > 200000000 {
+            code = 237
+        }
+    }
+    _ = linux.syscall2(linux.SYS_kill, @bitCast(usize, child), 9)
+    var status: usize = 0
+    _ = std.linux.process.waitProcess(child, &status, 0)
+    // Killed by us, not by the wake's signal (no handler: its default ends
+    // the process) nor by anything else first.
+    if code == 13 && status & 127 != 9 { code = 238 }
+    _ = host.close(back[0])
+    _ = host.close(back[1])
+    return code
+}
+
+fn idleWake() -> u8 {
+    var code = idleWakeOnce(0, 2000)
+    if code == 13 { code = idleWakeOnce(1, 300) }
+    if code == 13 { code = idleWakeOnce(2, 300) }
+    return if code == 13 { 63 } else { code }
+}
+
 fn named(argument: [*]const u8, name: []const u8) -> bool {
     var at: usize = 0
     while at < name.length {
@@ -929,5 +1096,9 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "turns_reach") { return reach(false) }
     if arguments.length > 1 && named(arguments[1], "frames_reach") { return reach(true) }
     if arguments.length > 1 && named(arguments[1], "crash") { return crashWatched() }
+    if arguments.length > 1 && named(arguments[1], "register_no_bus") { return registerNoBus(false) }
+    if arguments.length > 1 && named(arguments[1], "register_dbus_bus") { return registerNoBus(true) }
+    if arguments.length > 1 && named(arguments[1], "serve") { return serve() }
+    if arguments.length > 1 && named(arguments[1], "idle_wake") { return idleWake() }
     return checks()
 }

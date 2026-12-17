@@ -1,0 +1,194 @@
+// std.live_bus on brixOS (live_bus.mlx is Linux's, with the same
+// declarations): the program registers its live segment with the bus
+// (synapse's org.mlx.Live) over a channel, and can be woken.
+//
+//   - tryRegister: the bus's listener node opened (a channel to synapse;
+//     live_bus_message.mlx says which node), one channel message holding
+//     the preamble, Hello and Register(h segment, s program, u pid) with
+//     a duplicate of the segment's handle (a handle sent moves into the
+//     message), and the bus's preamble waited for 200 ms at most with a
+//     native wait: `MLXI` and the channel is kept; anything else and the
+//     bus is never tried again; no node, or no answer, and it is tried
+//     again 10 s later (std.live's clock). A branch lets its parent's
+//     channel go and registers its own segment.
+//   - drain: what the bus sent read and let go (handles closed); at the
+//     channel's end it is forgotten and the next look registers again.
+//   - wakeWith: the wake is a `user` event from the bus. USER is claimed
+//     through std/bootstrap/os/upcalls.mlx only if nothing handles it yet;
+//     a program that handles USER itself (std.events) still wakes, since
+//     std.events calls std.live's wake after every event (its handler
+//     sees the bus's event: USER, from the bus's pid, detail 0).
+//
+// No import of the std root, nor of the Linux layer.
+const brix = @import("../bootstrap/os/brix.mlx")
+const upcalls = @import("../bootstrap/os/upcalls.mlx")
+const host = @import("../bootstrap/os/host.mlx")
+const message = @import("./live_bus_message.mlx")
+
+const Wake = fn() -> void
+
+// The channel to the bus (-1: none), and the process it registered.
+var channel: isize = -1
+var channelPid: usize = 0
+var isRegistered: bool = false
+var isRefused: bool = false
+var nextTry: usize = 0
+var tries: usize = 0
+var pathRead: bool = false
+var path: [108]u8 = undefined
+var pathLength: usize = 0
+var wakeFunction: ?Wake = null
+
+fn handleOf(descriptor: isize) -> brix.Handle { return @intCast(brix.Handle, descriptor) }
+
+fn forget() -> void {
+    if channel >= 0 { _ = brix.close(handleOf(channel)) }
+    channel = -1
+    channelPid = 0
+    isRegistered = false
+}
+
+// The handles a message brought, closed (the bus sends none we keep).
+fn closeAll(handles: [*]const u32, count: u32) -> void {
+    var index: u32 = 0
+    while index < count && index < 4 {
+        if handles[index] != 0 { _ = brix.close(handles[index]) }
+        index += 1
+    }
+}
+
+// Registers `segment` (its handle) for `program`, this process (`pid`),
+// on the bus, when it is time (`now`: std.live's clock, ns).
+pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) -> void {
+    if channel >= 0 {
+        if channelPid == pid { return }
+        forget()
+        nextTry = 0
+    }
+    if isRefused || now < nextTry || segment < 0 { return }
+    if !pathRead {
+        pathRead = true
+        pathLength = message.busPath(&path)
+    }
+    nextTry = now + message.RETRY_NS
+    if pathLength == 0 { return }
+    var messages: [1024]u8 = undefined
+    const bytes: [*]u8 = &messages
+    const length = message.writeMessages(bytes, program, pid)
+    if length == 0 { return }
+    tries += 1
+    const opened = brix.open(0, path[0..pathLength], brix.Open.READ | brix.Open.WRITE, 0)
+    if opened < 0 { return }
+    const bus = handleOf(opened)
+    // A handle sent moves into the message: the segment's stays ours.
+    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+    const copy = if brix.info(handleOf(segment), &info) < 0 { -1 } else { brix.duplicate(handleOf(segment), info.rights) }
+    if copy < 0 {
+        _ = brix.close(bus)
+        return
+    }
+    var handles: [1]u32 = [1]u32{ handleOf(copy) }
+    if brix.send(bus, bytes[0..length], handles[0..1]) < 0 {
+        _ = brix.close(handleOf(copy))
+        _ = brix.close(bus)
+        return
+    }
+    // The bus's answer: its preamble first (Hello's reply may come in the
+    // same message; the rest is let go).
+    const deadline = brix.clock(brix.Clock.MONOTONIC) + message.ANSWER_MS * 1000000
+    var answer: [8]u8 = undefined
+    const answer_bytes: [*]u8 = &answer
+    var have: usize = 0
+    var room: [4096]u8 = undefined
+    const room_bytes: [*]u8 = &room
+    while true {
+        const state = message.answer(answer_bytes, have)
+        if state > 0 {
+            channel = opened
+            channelPid = pid
+            isRegistered = true
+            return
+        }
+        if state < 0 {
+            isRefused = true
+            break
+        }
+        var items: [1]brix.WaitItem = undefined
+        items[0] = brix.WaitItem.{ .handle = bus, .want = brix.State.READABLE | brix.State.PEER_GONE | brix.State.ENDED, .seen = 0, .reserved = 0 }
+        const ready = brix.wait(items[0..1], deadline)
+        if ready == -brix.Status.interrupted { continue }
+        if ready < 0 { break }
+        var passed: [4]u32 = [4]u32{ 0, 0, 0, 0 }
+        var sizes: [2]u32 = [2]u32{ 0, 0 }
+        const got = brix.receive(bus, room_bytes[0..4096], passed[0..4], &sizes)
+        if got == -brix.Status.would_block || got == -brix.Status.interrupted { continue }
+        if got < 0 {
+            // Gone before a word: not a bus that speaks natively.
+            if got == -brix.Status.peer_gone && have == 0 { isRefused = true }
+            break
+        }
+        closeAll(&passed, sizes[1])
+        var at: usize = 0
+        while at < @intCast(usize, sizes[0]) && have < 8 {
+            answer_bytes[have] = room_bytes[at]
+            have += 1
+            at += 1
+        }
+    }
+    _ = brix.close(bus)
+}
+
+// What the bus sent, read and let go (never waiting); at the channel's
+// end, or in a branch (its parent's channel), the channel is forgotten.
+pub fn drain() -> void {
+    if channel < 0 { return }
+    if channelPid != host.processId() {
+        forget()
+        nextTry = 0
+        return
+    }
+    var room: [4096]u8 = undefined
+    while true {
+        var passed: [4]u32 = [4]u32{ 0, 0, 0, 0 }
+        var sizes: [2]u32 = [2]u32{ 0, 0 }
+        const got = brix.receive(handleOf(channel), room[0..4096], passed[0..4], &sizes)
+        if got >= 0 {
+            closeAll(&passed, sizes[1])
+            continue
+        }
+        if got == -brix.Status.would_block || got == -brix.Status.interrupted { return }
+        forget()
+        nextTry = 0
+        return
+    }
+}
+
+// The bus's `user` event: std.live's wake, nothing more (the upcall may
+// have interrupted the program anywhere).
+fn woken(record: upcalls.Record, context: usize) -> void {
+    const wake = wakeFunction
+    if wake != null { wake.?() }
+}
+
+// The wake: a USER event calls `wake` from now on (claimed here only
+// when nothing handles USER yet; std.events' handler wakes std.live as
+// well). Once, before the first Register is sent.
+pub fn wakeWith(wake: Wake) -> void {
+    wakeFunction = wake
+    if !upcalls.handles(brix.Event.USER) { _ = upcalls.handle(brix.Event.USER, woken) }
+}
+
+// Whether this process is registered (tests).
+pub fn registered() -> bool { return isRegistered && channelPid == host.processId() }
+
+// Whether a bus refused the native preamble (tests).
+pub fn refused() -> bool { return isRefused }
+
+// Whether a try is still to come (neither registered nor refused).
+pub fn waiting() -> bool {
+    if isRegistered || isRefused { return false }
+    return !pathRead || pathLength != 0
+}
+
+// The connects tried so far (tests).
+pub fn attempts() -> usize { return tries }

@@ -1,0 +1,155 @@
+// A bus for tests/run_live.sh, as little of one as std.live_bus needs to
+// meet: it listens at PATH and records what a program registering there
+// sends it.
+//
+//   fake_bus native PATH  takes one connection: the program's preamble,
+//                         Hello and org.mlx.Live.Register with its
+//                         segment's descriptor; answers its own preamble
+//                         and Hello's reply, as synapse does, and checks
+//                         Register: signature hsu, the program
+//                         `live_program`, the pid of the connection's peer
+//                         (SO_PEERCRED), a descriptor that maps to a
+//                         segment (MAGIC at MAGIC_AT). It stays until the
+//                         program hangs up; exits 62 when all hold, else
+//                         the number of the check that failed.
+//   fake_bus dbus PATH    a D-Bus-only bus: each connection is answered
+//                         with a NUL byte (what a D-Bus client sends
+//                         first) and closed; once none came for 1 s it
+//                         exits 70 + the connections it had.
+//
+// Ready once PATH is there (the caller waits for the socket).
+const std = @import("std")
+const ipc = @import("std.ipc")
+const live = @import("std.live")
+const host = @import("../../std/bootstrap/os/host.mlx")
+const linux = @import("../../std/bootstrap/os/linux.mlx")
+
+const socket = linux.socket
+const event = linux.event
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var at: usize = 0
+    while at < a.length {
+        if a[at] != b[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+fn lengthOf(text: [*]const u8) -> usize {
+    var length: usize = 0
+    while text[length] != 0 { length += 1 }
+    return length
+}
+
+// A connection within `milliseconds`: its descriptor, or -1.
+fn acceptWithin(listener: isize, milliseconds: isize) -> isize {
+    if event.waitReady(listener, false, milliseconds) != 1 { return -1 }
+    const connection = socket.accept4(listener, 0, 0, socket.SOCK_CLOEXEC)
+    return if connection < 0 { -1 } else { connection }
+}
+
+fn dbusBus(listener: isize) -> u8 {
+    var count: usize = 0
+    while true {
+        const connection = acceptWithin(listener, 1000)
+        if connection < 0 { break }
+        count += 1
+        var nul: [1]u8 = [1]u8{ 0 }
+        _ = socket.send(connection, &nul, 1, socket.MSG_NOSIGNAL)
+        _ = socket.close(connection)
+    }
+    return @intCast(u8, 70 + count)
+}
+
+var input: [8192]u8 = undefined
+
+fn nativeBus(listener: isize) -> u8 {
+    const connection = acceptWithin(listener, 5000)
+    if connection < 0 { return 80 }
+    var peerPid: u32 = 0
+    var peerUid: u32 = 0
+    var peerGid: u32 = 0
+    if !socket.peerCredentials(connection, &peerPid, &peerUid, &peerGid) { return 81 }
+    // The preamble and two messages, with the descriptor that came along.
+    const bytes: [*]u8 = &input
+    var have: usize = 0
+    var passed: [4]isize = [4]isize{ -1, -1, -1, -1 }
+    const passed_list: [*]isize = &passed
+    var passedCount: usize = 0
+    var first: usize = 0
+    var second: usize = 0
+    while true {
+        if have >= ipc.PREAMBLE {
+            first = ipc.messageSize(bytes + ipc.PREAMBLE, have - ipc.PREAMBLE)
+            if first > ipc.MAX_MESSAGE { return 82 }
+            if first != 0 && have >= ipc.PREAMBLE + first {
+                second = ipc.messageSize(bytes + ipc.PREAMBLE + first, have - ipc.PREAMBLE - first)
+                if second > ipc.MAX_MESSAGE { return 82 }
+                if second != 0 && have >= ipc.PREAMBLE + first + second { break }
+            }
+        }
+        if event.waitReady(connection, false, 2000) != 1 { return 83 }
+        var got: usize = 0
+        const read = socket.receiveWithDescriptors(connection, bytes + have, 8192 - have, passed_list + passedCount, 4 - passedCount, &got, 0)
+        if read <= 0 { return 84 }
+        have += @bitCast(usize, read)
+        passedCount += got
+    }
+    var version: u8 = 0
+    var flags: u8 = 0
+    if ipc.readPreamble(bytes, have, &version, &flags) != 1 || version != ipc.VERSION || flags & ipc.UNIX_FDS == 0 { return 85 }
+    var hello: ipc.Message = undefined
+    if !ipc.parse(bytes + ipc.PREAMBLE, first, &hello) { return 86 }
+    if hello.kind != ipc.CALL || !same(hello.member, "Hello") || !same(hello.destination, "org.freedesktop.DBus") { return 87 }
+    var register: ipc.Message = undefined
+    if !ipc.parse(bytes + ipc.PREAMBLE + first, second, &register) { return 88 }
+    if register.kind != ipc.CALL || register.flags & ipc.NO_REPLY_EXPECTED == 0 { return 89 }
+    if !same(register.path, "/org/mlx/Live") || !same(register.interface, "org.mlx.Live") || !same(register.member, "Register") { return 90 }
+    if !same(register.signature, "hsu") || register.descriptors != 1 || passedCount != 1 { return 91 }
+    var reading = ipc.reader(bytes + ipc.PREAMBLE + first + register.bodyStart, register.bodyLength)
+    const index = ipc.readU32(&reading)
+    const program = ipc.readString(&reading)
+    const pid = ipc.readU32(&reading)
+    if reading.failed || reading.position != register.bodyLength { return 92 }
+    if index != 0 { return 93 }
+    if !same(program, "live_program") { return 94 }
+    if pid != peerPid || pid == 0 { return 95 }
+    const segment = host.mapFile(passed[0], 4096)
+    if segment == 0 { return 96 }
+    const magic = unsafe { @ptrFromInt(*const usize, segment + live.MAGIC_AT).* }
+    if magic != @intCast(usize, live.MAGIC) { return 97 }
+    // The bus's answer: its preamble and Hello's reply, together.
+    var out: [256]u8 = undefined
+    const out_bytes: [*]u8 = &out
+    ipc.writePreamble(out_bytes, ipc.UNIX_FDS)
+    var body: [64]u8 = undefined
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, &body, 64)
+    ipc.putString(&writing, ":1.1")
+    var reply = ipc.newMessage(ipc.REPLY, 1)
+    reply.replySerial = hello.serial
+    reply.signature = "s"
+    var framing: ipc.Writer = undefined
+    ipc.begin(&framing, out_bytes + ipc.PREAMBLE, 256 - ipc.PREAMBLE)
+    ipc.write(&framing, &reply, reply.sender, &body, writing.length)
+    if framing.failed { return 98 }
+    if socket.send(connection, out_bytes, ipc.PREAMBLE + framing.length, socket.MSG_NOSIGNAL) != @bitCast(isize, ipc.PREAMBLE + framing.length) { return 99 }
+    // Until the program hangs up.
+    while event.waitReady(connection, false, 10000) == 1 {
+        if socket.receive(connection, bytes, 8192, 0) <= 0 { break }
+    }
+    return 62
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length != 3 { return 2 }
+    const path = arguments[2][0..lengthOf(arguments[2])]
+    const listener = socket.listenUnix(path, false, socket.SOCK_CLOEXEC, 8)
+    if listener < 0 { return 3 }
+    const mode = arguments[1][0..lengthOf(arguments[1])]
+    if same(mode, "dbus") { return dbusBus(listener) }
+    if same(mode, "native") { return nativeBus(listener) }
+    return 2
+}
