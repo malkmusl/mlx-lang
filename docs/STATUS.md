@@ -1511,8 +1511,6 @@ What remains:
 - "User 0" is every process that was not given another identity
   (identity_set): the rule keeps out a process with an identity of its
   own, not a program started from the console's shell.
-- tools/gpu_registers_generate.py is not marked executable: its check
-  runs as `python3 tools/gpu_registers_generate.py --check`.
 
 ## brixOS kernel
 
