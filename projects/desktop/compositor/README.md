@@ -163,6 +163,38 @@ or more after the last line's, so it can span a rest; past five seconds
 it gives no rate (`perf: 3 frames in 12034 ms with a rest, a frame takes
 ...`).
 
+### The card's renderer, part by part
+
+On brixOS the card's renderer is built of parts, each of which can be
+turned off by itself: a line in `/system/settings/desktop.conf` (for
+every session, the greeter's too) or in the user's
+`~/.config/mlx/compositor.conf` (which decides where both name a
+setting). Off, that part alone works as before it was built, and the
+picture is the same; the file is read again while the compositor runs
+(twice a second), and everything is drawn anew after a change.
+
+| Setting | Off, the renderer ... | In the `perf:` line |
+| --- | --- | --- |
+| `card-kept-blurs = off` | makes every blur behind a surface anew out of each frame that draws it, and every damage near a blurred surface takes in all the blur reads | `blurs N made 0 kept` |
+| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
+| `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
+| `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
+| `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
+
+The compositor's log says what is off, at its start and whenever the
+settings are read again:
+
+```
+card: off by the settings: kept blurs, part frames
+```
+
+To find which part a wrong picture or a slow frame comes from, turn them
+off one at a time, kept blurs and kept title bars first (they are the
+ones that can show something stale), then part frames; `renderer = cpu`
+takes the card out of the compositor altogether (programs have their own
+switch, `canvas = cpu` in the same file).
+
 Each title bar shows the window's frames per second (the buffers it
 committed) and the desktop's (frames shown). Shown frames follow the
 monitor: at 60 Hz the desktop shows at most 60.
