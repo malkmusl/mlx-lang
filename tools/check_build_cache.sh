@@ -56,6 +56,9 @@ tree="$work/tree"
 mkdir -p "$tree/src" "$tree/data"
 ln -s "$repo_root/std" "$tree/std"
 ln -s "$repo_root/compiler" "$tree/compiler"
+# (mlx-cc's sources import the toolchain's version, mlx-out/version.mlx.)
+mkdir -p "$tree/mlx-out"
+cp "$repo_root/mlx-out/version.mlx" "$tree/mlx-out/version.mlx"
 cat > "$tree/src/shared.h" <<'EOF_C'
 #define GREETING "result"
 EOF_C
