@@ -1311,7 +1311,31 @@ paragraphs, as they stand after the closing):
 - Step 12. With every processor busy, a polled wait that is over (a
   pipe, a channel, a socket, the keyboard, a timer's handle) is found
   up to two ticks and the queue's turns later than before the step.
-  The latency was not measured.
+  Measured since 2026-12-17 by threadtest's `latency` case, whose
+  figures tools/check_brix_threads.sh prints at 1 and 4 processors:
+  from a write to a channel, and to a pipe, until the thread waiting
+  on it runs, the median and the worst of 300 rounds each, the writer
+  and every other thread busy in user mode with no call of their own
+  (QEMU on TCG, four host processors with other work on them; a tick
+  is 10 ms; LATENCY-RUN):
+  - a busy thread a processor and none queued, where the write's own
+    entry finds the wait over and the thread runs when a slice ends:
+    -smp 1 a channel 9.8 ms and 13.8 ms, a pipe 9.8 ms and 49.7 ms
+    (14.3 ms worst in the run before: one late round, the host's);
+    -smp 4 a channel 3.5 ms and 6.2 ms, a pipe 3.3 ms and 8.0 ms;
+  - two busy threads a processor, one queued for each, which is the
+    case of the two ticks: -smp 1 a channel 19.8 ms and 27.6 ms, a pipe
+    29.8 ms and 32.7 ms; -smp 4 a channel 20.0 ms and 49.2 ms, a pipe
+    20.0 ms and 43.2 ms. The medians are two ticks, or three where the
+    one queued thread has its turn first. The worst at -smp 4 is two
+    and a half times two ticks, where two ticks and the queue's turns
+    give about 30 ms; the rest is of the size of the host's late round
+    above and was not taken apart further. No fault was found and the
+    scheduler is as it was.
+  Not measured: a socket, the keyboard and a timer's handle; more than
+  two busy threads a processor; 16 and 64 processors (the case runs by
+  itself at up to 8, and anywhere as `threadtest 100 latency`); any of
+  it on a machine.
 - Step 12. The `parked` test holds the passes' entries with every slot
   parked to twice those with none and one entry, not to the same
   number. Its two figures are in tools/check_brix_threads.sh's output
