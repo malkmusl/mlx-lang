@@ -799,6 +799,21 @@ says its state with `setState` (`RUNNING`, `ENDED`, `CRASHED`). Without a
 segment each of these is nothing. Pages nobody wrote take no memory, so
 the segment's 26 MiB cost one mapping until something is recorded.
 
+`std.live_bus` (`live_bus.mlx`, `live_bus.brixos.mlx`; no std root, so
+it is in the compiler's closure) registers the segment with synapse's
+`org.mlx.Live`, at `std.live`'s first look after the segment is made: one
+connect (non-blocking; the bus's preamble is waited for 200 ms) and one
+write of the preamble, Hello and `Register(h segment, s program, u pid)`,
+the connection kept for the program's life. No bus: a try each 10 s, one
+check point in 64 reading the clock meanwhile; a bus that answers with
+anything but `MLXI`, or closes before a byte three tries in a row, is
+never tried again (`refuse()` does that for synapse itself). On Linux the
+connection raises SIGRTMIN+3 on the main thread when the bus writes to it
+or closes it (`O_ASYNC`, `F_SETSIG`, `F_SETOWN_EX`), which is how synapse
+wakes the program and how a bus restart makes it register again; on
+brixOS the wake is a `user` event. `std.ipc_wire` is the framing it writes
+with.
+
 `std.live_read` is the watcher's side: `map(descriptor, writable)` maps
 a program's segment from what names it (its memfd's descriptor, handed
 over or opened as `/proc/PID/fd/N`; its memory object's handle on brixOS:

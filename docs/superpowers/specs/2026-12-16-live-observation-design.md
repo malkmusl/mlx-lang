@@ -219,6 +219,37 @@ it, and a running service cannot be looked at without restarting it.
 - Leak tracking from the moment of watching; full history only when started
   with the flag.
 - Main thread only for samples.
+- The bus (`org.mlx.Live`, plan 2): Register's body stays `(h s u)`; List's
+  `t` is when synapse took the registration, `b` is false for one ended
+  within the last 60 s (kept that long, then dropped, and given up first
+  when a limit would refuse a running one).
+- synapse trusts the connection, not the body: Register's pid must be the
+  connection's peer pid (SO_PEERCRED; `channel_peer` on brixOS), else it is
+  dropped and counted in `denied`; a Linux Register without a pidfd
+  (SO_PEERPIDFD, else pidfd_open) is refused. Exit is the connection
+  closing or the pidfd becoming readable.
+- Limits: 4096 registrations, 512 per uid, one per connection (a second
+  Register replaces the first); the oldest ended registration makes room
+  before a running one is refused. Test-only synapse options `--live-max`,
+  `--live-per-uid`, `--live-linger`.
+- Watch and Wake are separate calls with one policy (same uid, not
+  sandboxed; anything else needs `allow APP use live.watch`); both answer
+  one AccessDenied for "not registered or not yours". Wake is limited to
+  once per 100 ms per registration.
+- The wake is not a signal sent by synapse: the program's registration
+  connection has O_ASYNC, F_SETSIG=37 and F_SETOWN_EX (main thread), so the
+  kernel raises SIGRTMIN+3 whenever the bus writes to it or closes it.
+  Wake sends a no-reply `org.mlx.Live.Program.Wake` there (brixOS: also a
+  `user` event). The pidfd only detects exit. A bus restart (EOF) wakes the
+  program, which registers again (brixOS: at its next look only).
+- `bus.route` refuses any unicast to a registering connection unless the
+  bus sends it: it is `std.live_bus`'s private link.
+- A program refuses the bus for good after 3 consecutive closes before a
+  byte (a D-Bus-only bus) or any answer but `MLXI`; synapse itself calls
+  `live_bus.refuse()`. While no bus answers, a check point reads the clock
+  only every 64th time, and a try is made each 10 s.
+- Which bus: the session bus, else the system bus; the environment is read
+  at the first try, not in `crash.install`.
 
 ## Left to the builder
 
