@@ -224,14 +224,20 @@ it, and a running service cannot be looked at without restarting it.
   within the last 60 s (kept that long, then dropped, and given up first
   when a limit would refuse a running one).
 - synapse trusts the connection, not the body: Register's pid must be the
-  connection's peer pid (SO_PEERCRED; `channel_peer` on brixOS), else it is
-  dropped and counted in `denied`; a Linux Register without a pidfd
-  (SO_PEERPIDFD, else pidfd_open) is refused. Exit is the connection
-  closing or the pidfd becoming readable.
+  connection's peer pid (SO_PEERCRED; `channel_peer` on brixOS), its
+  segment a memfd sealed at its size (F_SEAL_SHRINK and F_SEAL_GROW; a
+  memory object on brixOS), its program name UTF-8 (kept to 64 bytes, cut
+  on a character's boundary), else it is refused, counted in `denied`, and
+  the connection closed; a Linux Register without a pidfd (SO_PEERPIDFD,
+  else pidfd_open where the kernel lacks SO_PEERPIDFD) is refused too.
+  Exit is the connection closing or the pidfd becoming readable.
 - Limits: 4096 registrations, 512 per uid, one per connection (a second
   Register replaces the first); the oldest ended registration makes room
-  before a running one is refused. Test-only synapse options `--live-max`,
-  `--live-per-uid`, `--live-linger`.
+  before a running one is refused. Registration connections count against
+  these, not the bus's 512 connections or a user's 128 on the system bus.
+  A connection closed for capacity is first sent a preamble of version 0
+  (`BUSY`): the program tries again later. Test-only synapse options
+  `--live-max`, `--live-per-uid`, `--live-linger`, `--max-per-user`.
 - Watch and Wake are separate calls with one policy (same uid, not
   sandboxed; anything else needs `allow APP use live.watch`); both answer
   one AccessDenied for "not registered or not yours". Wake is limited to
@@ -244,8 +250,10 @@ it, and a running service cannot be looked at without restarting it.
   program, which registers again (brixOS: at its next look only).
 - `bus.route` refuses any unicast to a registering connection unless the
   bus sends it: it is `std.live_bus`'s private link.
-- A program refuses the bus for good after 3 consecutive closes before a
-  byte (a D-Bus-only bus) or any answer but `MLXI`; synapse itself calls
+- The program never waits for the bus: it connects, sends, and reads the
+  answer at the look the bus's signal brings. It refuses the bus for good
+  after 3 consecutive closes after its write and before a byte (a
+  D-Bus-only bus) or any answer but `MLXI` or `BUSY`; synapse itself calls
   `live_bus.refuse()`. While no bus answers, a check point reads the clock
   only every 64th time, and a try is made each 10 s.
 - Which bus: the session bus, else the system bus; the environment is read

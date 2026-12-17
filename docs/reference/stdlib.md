@@ -380,7 +380,15 @@ never maps a segment. Who may watch whom is `live.mayWatch`: the same
 user, unsandboxed, by default; anyone else with `allow APP use
 live.watch` in ipc.conf. `tests/543_live_policy_runtime.mlx` checks that
 decision, and `tools/check_live_bus.sh` the rest against the bus with
-real programs (`tests/support/live_program.mlx`).
+real programs (`tests/support/live_program.mlx`). A Register is refused,
+and its connection closed, unless its segment is a sealed memfd, the
+program's name UTF-8 (kept to 64 bytes, cut on a character's boundary)
+and the pid the connection's own. Connections that hold a registration
+count against `org.mlx.Live`'s limits (4096, 512 per uid), not the bus's
+512 connections or a user's 128 on the system bus; synapse raises its
+descriptor limit to the hard one, and when accept still runs out it stops
+watching the listener until a descriptor is free. A connection over a
+limit is sent the `BUSY` preamble before it is closed.
 
 `std.live_watch` (`std/src/live_watch.mlx`; not in the compiler's closure)
 is the watcher's side of that bus, on `std.ipc` and `std.live_read`:
@@ -391,12 +399,17 @@ control word (`live.FRAMES`, `PROFILE`, `MEMORY`) with a release store and
 bumps the heartbeat; `beat` bumps the heartbeat (a watcher calls it at
 least every 5 s, or the program stops recording); `wake(&client, pid)`
 makes an idle program look; `release` clears the bits, unmaps and closes.
-`lastError()` names the refusal (`org.freedesktop.DBus.Error.AccessDenied`
-for a program that is not registered or not the watcher's), `frameHead`,
+`lastError()` names the failure after any call that failed, `list`
+included (`org.freedesktop.DBus.Error.AccessDenied` for a program that is
+not registered or not the watcher's, the bus's error for a bus without
+`org.mlx.Live`, `NO_REPLY` or `BAD_REPLY` when the bus gave none), and
+`listedInAll()` how many the bus listed when `into` was shorter; `frameHead`,
 `sampleHead` and `allocationHead` how far each ring has come, and
 `attachOwn` maps the program's own segment for the same calls.
 `mlx-ipc live` (`live`, `live watch PID [frames|profile|memory]...`,
-`live wake PID`; `--system` for the system bus) is built on it.
+`live wake PID`; `--system` for the system bus) is built on it: a failed
+list is said with its error and a status that is not 0, and a list longer
+than it shows says how many it left out.
 `tests/run_live.sh` runs `attachOwn` and `tools/check_live_bus.sh` the
 rest through synapse. A grant for it in ipc.conf is for the watching app:
 `allow mlx-ipc use live.watch`.
@@ -802,17 +815,30 @@ the segment's 26 MiB cost one mapping until something is recorded.
 `std.live_bus` (`live_bus.mlx`, `live_bus.brixos.mlx`; no std root, so
 it is in the compiler's closure) registers the segment with synapse's
 `org.mlx.Live`, at `std.live`'s first look after the segment is made: one
-connect (non-blocking; the bus's preamble is waited for 200 ms) and one
-write of the preamble, Hello and `Register(h segment, s program, u pid)`,
-the connection kept for the program's life. No bus: a try each 10 s, one
+non-blocking connect and one write of the preamble, Hello and
+`Register(h segment, s program, u pid)`, the connection kept for the
+program's life. Nothing is waited for: the bus's answer is read by the
+look its signal brings (a look never blocks on the bus). No bus, or a full
+one (its preamble of version `BUSY`, `std.ipc_wire`): a try each 10 s, one
 check point in 64 reading the clock meanwhile; a bus that answers with
-anything but `MLXI`, or closes before a byte three tries in a row, is
-never tried again (`refuse()` does that for synapse itself). On Linux the
-connection raises SIGRTMIN+3 on the main thread when the bus writes to it
-or closes it (`O_ASYNC`, `F_SETSIG`, `F_SETOWN_EX`), which is how synapse
-wakes the program and how a bus restart makes it register again; on
-brixOS the wake is a `user` event. `std.ipc_wire` is the framing it writes
-with.
+anything else but `MLXI`, or closes after the write and before a byte
+three tries in a row, is never tried again (`refuse()` does that for
+synapse itself). A registration the bus ends is made again at once when
+it had lasted 10 s (a bus restart), else 10 s after its try (synapse
+closes the connection of a Register it refuses). On Linux the connection
+raises SIGRTMIN+3 on the main thread when the bus writes to it or closes
+it (`F_SETSIG` and `F_SETOWN_EX`, then `O_ASYNC`; SIGIO, which the kernel
+raises when it cannot queue 37, ignored when it was the default), which
+is how synapse wakes the program and how a bus restart makes it register
+again; a program with a handler of its own for 37 is left alone and never
+registers. On brixOS the wake is a `user` event. Waits a wake cuts short
+run a check point first (`host.onInterrupted`: Linux's epoll, poll and
+sleep; brixOS's sleep, stream transfers and std.wayland's transport's
+waits). The segment is a memfd sealed at its size (`F_SEAL_SHRINK`,
+`F_SEAL_GROW`, `F_SEAL_SEAL`), and only a sealed one is mapped by a
+watcher (`live_read.map`) or taken by synapse: nobody holding the
+descriptor can shrink it under another's mapping. `std.ipc_wire` is the
+framing it writes with.
 
 `std.live_read` is the watcher's side: `map(descriptor, writable)` maps
 a program's segment from what names it (its memfd's descriptor, handed
