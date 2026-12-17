@@ -1,0 +1,197 @@
+// std.live's sampler on Linux: the main thread's stack, sampled while a
+// watcher wants the profile (std.live's PROFILE bit; MLX_PROFILE=1 from
+// the start). A POSIX timer on the monotonic clock sends SIGPROF to the
+// main thread alone (SIGEV_THREAD_ID: other threads are never
+// interrupted) every 5 ms; its handler takes where the thread was (rip)
+// and the return addresses along its frame pointers (every Mlx function
+// keeps one) and puts them into the segment (live.putSample) with the
+// frame being drawn. Names are given later, at std.live's check points.
+// live_sampler.brixos.mlx is brixOS's (no timer event yet).
+//
+// The handler runs on the main thread's own stack (no SA_ONSTACK: the
+// alternate stack stays std.crash's), with SA_RESTART so that the calls
+// it interrupts go on; a sleep it cuts short is asked again for what
+// remained (host.sleep, linux.sleepMilliseconds). It only reads registers
+// and stack words and stores words: no allocation, no lock, no naming, and
+// no value of its own in the arena (its words are this module's), since
+// the thread it interrupts may be in the middle of anything, C code with
+// the arena's registers in other use included.
+//
+// start and stop run in std.live's toggle (a check point, on whichever
+// thread runs it, one at a time). A forked child does not inherit the
+// timer (timer_create's are not): std.live tells its toggles that are on
+// so again at the child's first check point, and start, finding the timer
+// is its parent's, makes the child's own.
+//
+// No import of the std root (std.crash, in the compiler's import closure,
+// hands this to std.live).
+const linux = @import("../bootstrap/os/linux.mlx")
+const live = @import("./live.mlx")
+const diagnostics = @import("./diagnostics.mlx")
+const turns = @import("./turns.mlx")
+
+// The interval a watcher's profile is sampled at: 200 Hz.
+pub const EVERY_NS: usize = 5000000
+
+// ucontext_t: uc_flags, uc_link, uc_stack (24 bytes), then uc_mcontext's
+// gregs: rbp at 10, rsp at 15, rip at 16.
+const GREGS_AT: usize = 40
+const RBP: usize = 10
+const RSP: usize = 15
+const RIP: usize = 16
+
+// How far from the main thread's frame noted by std.turns its stack may
+// reach (as std.leaks and std.turns tell the main thread's frames).
+const STACK_REACH: usize = 67108864
+
+// The process whose timer `timer` is (0: none running): a forked child
+// finds its parent's pid here.
+var owner: usize = 0
+// The timer's id, as timer_create wrote it (an int).
+var timer: [1]usize = [1]usize{ 0 }
+// Whether the handler is in place (it stays: a signal still pending when
+// the timer is deleted must not end the process).
+var handlerSet: bool = false
+// The main thread's stack: a sample walks frames between its stack
+// pointer and `stackHigh` only when that pointer lies above `stackLow`
+// (else it is elsewhere, an alternate stack: only where it was is kept).
+var stackLow: usize = 0
+var stackHigh: usize = 0
+// The handler's words: the return addresses and the clock's reading.
+var returns: [32]usize = undefined
+var clockWords: [2]usize = [2]usize{ 0, 0 }
+// sigevent (64 bytes): the value, the signal | how << 32, the thread.
+var event: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 }
+// itimerspec: the interval, then the first expiry (seconds, nanoseconds).
+var interval: [4]usize = [4]usize{ 0, 0, 0, 0 }
+
+fn wordsAt(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+// SIGPROF on the main thread: a sample. The first word is where it was,
+// plus one, so that each reads as a return address (named one byte back,
+// in the call).
+fn sampled(signal: i32, info: usize, context: usize) -> void {
+    const registers = wordsAt(context + GREGS_AT)
+    const rsp = registers[RSP]
+    returns[0] = registers[RIP] + 1
+    var depth: usize = 1
+    if rsp >= stackLow && rsp < stackHigh {
+        var frame = registers[RBP]
+        while depth < live.RETURNS && frame >= rsp && frame & 7 == 0 && frame + 16 <= stackHigh {
+            const words = wordsAt(frame)
+            const back = words[1]
+            if back == 0 { break }
+            returns[depth] = back
+            depth += 1
+            if words[0] <= frame { break }
+            frame = words[0]
+        }
+    }
+    var now: usize = 0
+    if linux.syscall2(linux.SYS_clock_gettime, linux.CLOCK_MONOTONIC, @intFromPtr(&clockWords)) == 0 {
+        now = clockWords[0] * 1000000000 + clockWords[1]
+    }
+    live.putSample(now, diagnostics.frameCurrent(), &returns, depth)
+}
+
+// The end of the mapping in /proc/self/maps that holds `inside`; 0 when
+// the file is not there or does not have it.
+fn mappingEnd(inside: usize) -> usize {
+    var path: [16]u8 = [16]u8{ 47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 109, 97, 112, 115, 0 } // /proc/self/maps
+    const file = linux.syscall3(linux.SYS_open, @intFromPtr(&path), 0, 0)
+    if file < 0 { return 0 }
+    // Lines are "lo-hi perms ...": the bounds are the first two
+    // hexadecimal numbers of a line.
+    var buffer: [4096]u8 = undefined
+    var low: usize = 0
+    var high: usize = 0
+    var field: usize = 0
+    var found: usize = 0
+    while found == 0 {
+        const count = linux.read(file, &buffer, 4096)
+        if count <= 0 { break }
+        var index: usize = 0
+        while index < @bitCast(usize, count) {
+            const byte = buffer[index]
+            index += 1
+            if byte == 10 {
+                if field >= 1 && low <= inside && inside < high { found = high }
+                low = 0
+                high = 0
+                field = 0
+            } else if field == 0 && byte == 45 {
+                field = 1
+            } else if field == 1 && byte == 32 {
+                field = 2
+            } else if field < 2 {
+                var digit: usize = 0
+                if byte >= 48 && byte <= 57 { digit = @intCast(usize, byte - 48) }
+                if byte >= 97 && byte <= 102 { digit = @intCast(usize, byte - 87) }
+                if field == 0 { low = low * 16 + digit } else { high = high * 16 + digit }
+            }
+        }
+    }
+    linux.close(file)
+    return found
+}
+
+// The handler in place, the main thread's stack bounds found, once.
+fn setHandler() -> bool {
+    if handlerSet { return true }
+    // The main thread's frame (std.turns notes it when std.crash.install
+    // locates the arena): without it, only where the thread was.
+    const main = turns.mainFrame()
+    if main != 0 {
+        var high = mappingEnd(main)
+        if high > main + STACK_REACH { high = main + STACK_REACH }
+        if high != 0 {
+            stackLow = main - STACK_REACH
+            stackHigh = high
+        }
+    }
+    var handler: usize = 0
+    unsafe { handler = @intFromPtr(sampled) }
+    if !linux.process.handleWithInfo(linux.SIGPROF, handler) { return false }
+    handlerSet = true
+    return true
+}
+
+// Samples the main thread every `every_ns` from now on: true when the
+// timer runs (already did: true).
+pub fn start(every_ns: usize) -> bool {
+    const pid = @bitCast(usize, linux.getpid())
+    if owner == pid { return true }
+    // A parent's timer (this is a forked child): not this process's.
+    owner = 0
+    if every_ns == 0 || !setHandler() { return false }
+    // To the main thread, whose thread id is the process's.
+    event[0] = 0
+    event[1] = linux.SIGPROF | (linux.SIGEV_THREAD_ID << 32)
+    event[2] = pid
+    timer[0] = 0
+    if linux.syscall3(linux.SYS_timer_create, linux.CLOCK_MONOTONIC, @intFromPtr(&event), @intFromPtr(&timer)) != 0 { return false }
+    interval[0] = every_ns / 1000000000
+    interval[1] = every_ns % 1000000000
+    interval[2] = interval[0]
+    interval[3] = interval[1]
+    if linux.syscall4(linux.SYS_timer_settime, timer[0] & 4294967295, 0, @intFromPtr(&interval), 0) != 0 {
+        _ = linux.syscall1(linux.SYS_timer_delete, timer[0] & 4294967295)
+        return false
+    }
+    owner = pid
+    return true
+}
+
+// No more samples (a signal already on its way still puts one).
+pub fn stop() -> void {
+    if owner == 0 { return }
+    if owner == @bitCast(usize, linux.getpid()) { _ = linux.syscall1(linux.SYS_timer_delete, timer[0] & 4294967295) }
+    owner = 0
+}
+
+// std.live's toggle for PROFILE (std.crash.install gives it).
+pub fn turn(on: bool) -> void {
+    if on { _ = start(EVERY_NS) } else { stop() }
+}

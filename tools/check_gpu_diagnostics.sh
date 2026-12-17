@@ -78,7 +78,8 @@ echo "ok   a GPU hang: said in the pass that hung, with the functions that recor
 runtime="$work/runtime"
 mkdir -p "$runtime"
 XDG_RUNTIME_DIR="$runtime" MLX_LEAK_CHECK="$work/leaks.txt" "$work/program" memory || fail "the memory run ended with $?"
-snapshot=$(ls "$runtime"/mlx/memory/program-*.memory 2>/dev/null | to_end head -1)
+# (The program's backup files: the newest run's.)
+snapshot=$(ls -t "$work"/state/mlx/live/program/*.memory 2>/dev/null | to_end head -1)
 [[ -n "$snapshot" ]] || fail "no memory snapshot written"
 grep -q "^gpu	.*	[0-9]*	[0-9]*	[0-9]*	1$" "$snapshot" || fail "the snapshot does not say the GPU (one free)" "$snapshot"
 grep -q "^gpu-heap	0	[0-9]*	[0-9]*$" "$snapshot" || fail "the snapshot has no GPU heap" "$snapshot"
@@ -95,7 +96,7 @@ echo "ok   GPU memory: each block of device memory in the snapshot with the func
 # mlx-codemap frames lists the three long ones as spikes (lavapipe's first
 # frames can be one too: it compiles the shader then).
 XDG_RUNTIME_DIR="$runtime" MLX_FRAMES=1 "$work/program" frames || fail "the frames run ended with $?"
-timeline=$(ls "$runtime"/mlx/frames/program-*.frames 2>/dev/null | to_end head -1)
+timeline=$(ls -t "$work"/state/mlx/live/program/*.frames 2>/dev/null | to_end head -1)
 [[ -n "$timeline" ]] || fail "no frame timeline written"
 grep -q "^frames	program	[0-9]*	[0-9]*	30	[1-9][0-9]*$" "$timeline" || fail "the timeline's header should say 30 frames and the time to the first" "$timeline"
 [[ $(grep -c "^frame	" "$timeline") -eq 30 ]] || fail "the timeline should hold 30 frames" "$timeline"

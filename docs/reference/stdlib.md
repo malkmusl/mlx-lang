@@ -232,12 +232,14 @@ the first context opens. With `MLX_FRAMES` set (and not `0`) it keeps a
 program's frames: `frameBegin` and `frameEnd` around each frame drawn
 (the panels of `std.ui.wayland.panel` call them) note the processor's
 time, `frameGpu` adds the GPU's (std.gpu, below), and the last 1024 are
-written about once a second (and at the tenth frame) to
-`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`: a header with the
-frames drawn and the µs from the process's start to the end of its first
-frame, then a line per frame (serial, start, processor and GPU µs).
-`framesFlush` writes them now. `mlx-codemap frames` and *Hot* in MLX
-Observatory read them.
+written about once a second (and at the tenth frame) as the program's
+backup file (below, Backup files), `PID-SECONDS.frames`: a header with
+the frames drawn and the µs from the process's start to the end of its
+first frame, then a line per frame (serial, start, processor and GPU
+µs). `framesFlush` (a panel's end) writes them now, with the rest of the
+backup (`live.end`). `mlx-codemap frames` and *Hot* in MLX Observatory
+read them, and the files of before,
+`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`.
 
 `std.gpu.diagnostics` (`std/src/gpu/diagnostics.mlx`, used by `std.gpu`
 only) watches the GPU work a program records. After each pass a barrier
@@ -354,6 +356,11 @@ checked as dbus-daemon checks D-Bus: `std.dbus`'s `validUtf8`,
 UTF-8, booleans other than 0 or 1, descriptor indexes past a message's,
 arrays past the body, padding that is not zero and anything nested too
 deep, so a receiver never sees what would make it drop its connection.
+The framing itself (values, messages, the preamble) is `std.ipc_wire`, which
+imports no D-Bus and no std root so the runtime can write native messages;
+`std.ipc` re-exports it under the same names, and
+`tests/542_ipc_wire_bootstrap_runtime.mlx` frames and reads back messages
+through it alone.
 `tests/343_ipc_wire_runtime.mlx` writes and reads every kind of value,
 frames, parses and refuses messages, carries a D-Bus body to the native
 format and back byte for byte, checks what the validators refuse, and
@@ -364,6 +371,86 @@ against the bus next to dbus-send, gdbus and dbus-monitor, and
 format, and what a round trip costs (about 85 µs through the bus for a
 small message in either format, about 40 µs over a direct channel;
 `mlx-ipc bench`), is described in `projects/desktop/ipc/README.md`.
+
+synapse also serves `org.mlx.Live` (`projects/desktop/ipc/live.mlx`):
+programs register their live segments (`std.live`, below) with it, and
+a watcher lists them (`List`), takes a segment's descriptor (`Watch`)
+and wakes the program so the bits it set take effect (`Wake`); the bus
+never maps a segment. Who may watch whom is `live.mayWatch`: the same
+user, unsandboxed, by default; anyone else with `allow APP use
+live.watch` in ipc.conf. `tests/543_live_policy_runtime.mlx` checks that
+decision, and `tools/check_live_bus.sh` the rest against the bus with
+real programs (`tests/support/live_program.mlx`);
+`tools/check_brix_live.sh` the same on brixOS in QEMU, natively
+(`tests/support/live_brix.mlx`: the segment a memory object handed over
+in a channel message, the wake a USER event). Only the bus's USER
+event is a wake (its sender the channel's peer): anyone else's keeps the
+program's default (`kill -USR1` ends it, std.live_bus lets the claim go
+and sends the event again), and a program that takes USER itself (flux's
+`trap ... USR1`) keeps it, handing the bus's to `live.wakeFrom(sender)`.
+A Register is refused,
+and its connection closed, unless its segment is a sealed memfd, the
+program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
+the app's name to 128, cut the same way) and the pid the connection's
+own (on brixOS: a process it can open; a peer whose uid it cannot learn
+is never anyone's same user). A Register taken is answered with an
+empty reply, though it wants none: the program is registered once it
+reads it. The refusal is said before the close, as an error answering
+the Register: `org.mlx.Live.Error.Refused` when the program would send
+the same again (its pid, segment or name), and it never tries again;
+`org.mlx.Live.Error.Busy` for a limit, no memory or a descriptor the
+kernel dropped on the way (the bus out of them), and it tries again
+later. Connections that hold a registration count against
+`org.mlx.Live`'s limits (4096, 512 per uid), not the bus's 512
+connections or a user's 128 on the system bus: a connection the ordinary
+limits would refuse is admitted provisionally (16 at a time per uid) and
+counts as a registration's once it registers; one that sends anything
+but Hello and a Register to the bus itself, or has not registered within
+2 s, is dropped.
+synapse raises its descriptor limit to the hard one for itself (the
+services and the `--run` program it starts get the limit it was started
+with), and when accept still runs out it stops watching the listener
+until a descriptor is free. A connection over a limit is sent the `BUSY`
+preamble before it is closed; one past every connection the bus can
+hold, before anything is allocated for it. `List` answers in one message
+of at most 60000 bytes; `ListFrom(u from) -> (a(ussbt), u remaining)`
+pages it (from the `from`-th registration; how many are left after the
+page; a registration that comes or goes between pages may be skipped or
+repeated). Monitors (`BecomeMonitor`; any user on the system bus) see a
+Register, `Registered` and `Ended` only for the programs they may watch,
+as any other receiver, and nothing of a watcher's `List`, `ListFrom`,
+`Watch` and `Wake`: neither the calls, nor the bus's answers, nor the
+Wake it sends the program.
+
+`std.live_watch` (`std/src/live_watch.mlx`; not in the compiler's closure)
+is the watcher's side of that bus, on `std.ipc` and `std.live_read`:
+`list(&client, into)` fills `[]Program` (pid, program, app, running,
+registeredAt) from `ListFrom`, page by page until `into` is full or none
+is left (from `List` on a bus without `ListFrom`); `watch(&client, pid, &watched)` asks for the
+segment (`Watch`) and maps it writable; `want(&watched, bits)` stores the
+control word (`live.FRAMES`, `PROFILE`, `MEMORY`) with a release store and
+bumps the heartbeat; `beat` bumps the heartbeat (a watcher calls it at
+least every 5 s, or the program stops recording); `wake(&client, pid)`
+makes an idle program look; `release` clears the bits, unmaps and closes.
+`lastError()` names the failure after any call that failed, `list`
+included (`org.freedesktop.DBus.Error.AccessDenied` for a program that is
+not registered or not the watcher's, the bus's error for a bus without
+`org.mlx.Live`, `NO_REPLY` or `BAD_REPLY` when the bus gave none;
+`UNSEALED`, `SHORT`, `NOT_MAPPED` or `NOT_SEGMENT` when the segment
+handed over is not a memfd sealed at its size, is shorter than a
+segment, cannot be mapped, or does not hold a segment: a program from
+before the segments were sealed says `UNSEALED`), and `listedInAll()`
+how many the bus has when `into` was shorter; `frameHead`,
+`sampleHead` and `allocationHead` how far each ring has come, and
+`attachOwn` maps the program's own segment for the same calls.
+`mlx-ipc live` (`live`, `live watch PID [frames|profile|memory|nowake]...`,
+`live wake PID`; `--system` for the system bus; `nowake` sets the bits
+without waking the program) is built on it: a failed list is said with
+its error and a status that is not 0, and it shows every registration
+(a list it could not make room for says how many it left out).
+`tests/run_live.sh` runs `attachOwn` and `tools/check_live_bus.sh` the
+rest through synapse. A grant for it in ipc.conf is for the watching app:
+`allow mlx-ipc use live.watch`.
 
 `std.audio` (`std/src/audio.mlx`) is MLX Audio's protocol and client:
 `connect` finds the sound server on the session bus and gets a direct
@@ -714,8 +801,10 @@ program is watched from its start (`tests/support/leaks_program.mlx`, in
 `MLX_LEAK_CHECK=/a/path` appends to
 that file (each line names the program and its process), `0` or nothing
 watches nothing. While a watched program runs, its memory is written
-about once a second (from the main thread, as blocks come and go, and at
-each mark and report) to `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`:
+about once a second (from the main thread, as blocks come and go, at
+each mark and report, and at the end or a crash) as its backup file,
+`PID-SECONDS.memory` (below, Backup files; the readers read the files of
+before too, `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`):
 the totals, how full the tiny pages are, each place with its functions
 (as crashes name them), each block (address, bytes, place, since the mark
 or kept, what it takes in pages) and the program's mappings; with a GPU
@@ -741,6 +830,156 @@ settings, terminal, notifications, the Observatory), the compositor,
 synapse, resonance, nexus, mlx-console and ignition call these.
 The compositor's modules are images of their own with their own page
 allocator, and are not watched.
+
+#### Live observation: `std.live` and `std.live_read`
+
+`std.live` gives a program a live segment: one shared memory object
+(memfd on Linux, a memory object on brixOS; `live_os.mlx` and
+`live_os.brixos.mlx`) that a watcher maps to see the program as it runs.
+`live.create(program)` makes it once per process (a branch, whose pid is
+not the header's, lets its parent's go and makes its own);
+`live.address()`, `live.size()` and `live.descriptor()` (the memfd, moved
+to a descriptor of 512 or more out of the program's low ones, or the
+handle; -1 without one) are what a watcher is given. The program writes
+frames (`putFrame`), samples of its main thread (`putSample`, safe in a
+signal handler), allocations and frees (`putAllocation`), std.leaks'
+snapshot text (`putSnapshot`, into the older of two buffers) and the
+names of return addresses (`putName`, `named`); it reads what the watcher
+wants recorded with `live.wanted()` (`FRAMES`, `PROFILE`, `MEMORY`) and
+says its state with `setState` (`RUNNING`, `ENDED`, `CRASHED`). Without a
+segment each of these is nothing. Pages nobody wrote take no memory, so
+the segment's 26 MiB cost one mapping until something is recorded.
+
+`std.live_bus` (`live_bus.mlx`, `live_bus.brixos.mlx`; no std root, so
+it is in the compiler's closure) registers the segment with synapse's
+`org.mlx.Live`, at `std.live`'s first look after the segment is made
+(after a second alive; at once for a program a flag started with the
+segment, `MLX_FRAMES`, `MLX_LEAK_CHECK` or `MLX_PROFILE=1`, however short
+it runs): one non-blocking connect and one write of the preamble, Hello
+and `Register(h segment, s program, u pid)`, the connection kept for the
+program's life. The name sent is the program's cut to a D-Bus string
+(well-formed UTF-8 without a NUL, 255 bytes at most, cut on a
+character's boundary); a program whose name has nothing of one never
+registers. Nothing is waited for: the bus's answer is read by the look
+its signal brings (a look never blocks on the bus), and the program is
+registered (`registered()`) at the Register's reply, not at the bus's
+preamble, which comes before a refusal too; a bus that sends neither
+reply nor error (a synapse from before that reply) counts as having
+taken it once 1 s of std.live's clock passed after its preamble with the
+connection open (`live_bus_message.ACCEPT_WAIT_NS`; a look is asked for
+then). No bus: a try each
+10 s, and only while no bus answers (registered, it tries no more until
+the bus ends the registration); one check point in 64 reading the clock
+meanwhile, and each one when they come more than 10 ms apart. A full bus
+(its preamble of version `BUSY`, `std.ipc_wire`), or a Register refused
+for now (`org.mlx.Live.Error.Busy`, or the connection ended without a
+word): tried again after 10 s, then a wait that doubles each time, up to
+5 minutes. Refused for good (`org.mlx.Live.Error.Refused`), a bus that
+answers with anything else but `MLXI`, or one that closes after the write
+and before a byte three tries in a row: never tried again (`refuse()`
+does that for synapse itself: no handler for 37 set, no `user` event
+claimed, no connect). A registration the bus ends after it had lasted
+10 s (a bus restart) is made again at once. On Linux the connection
+raises SIGRTMIN+3 on the main thread when the bus writes to it or closes
+it (`F_SETSIG` and `F_SETOWN_EX`, then `O_ASYNC`; SIGIO, which the kernel
+raises when it cannot queue 37, ignored when it was the default, and put
+back to the default for a program it executes, unless the program chose
+SIGIO's disposition itself since: `process.execute`, `std.spawn`, and
+every other exec of ours, the compiler driver's, mlx-cc's, mlx-profile's,
+std.build's and mlxlibc's `execve`, `execvp`, `fexecve`, `system` and
+`popen`; mlxlibc's `sigaction` and `signal` count as the program's
+choice, and an exec that fails puts back only what it changed, so a C
+program's own handler stays: `tests/support/live_sigio.c`, check 20 of
+`tools/check_live_bus.sh`; on brixOS mlxlibc's exec changes no signal,
+`compiler/libc/exec_state.brixos.mlx`), which is how synapse wakes the program and how a bus
+restart makes it register again; a program with a handler of its own for
+37 is left alone and never registers. A wake that comes while the look
+is held (another thread's, or a toggle's check point inside the look) is
+kept and looked for once the look is let go. A forked child looks at its
+next check point and registers itself on a connection of its own (the
+fork's hook, `host.onForked`, tells it even without the page a child sees
+zeroed). On brixOS the bus's answer is read at each look for the first
+2 s of a try, so `registered()` is true within a look of it. On brixOS
+the wake is a `user` event. Waits a wake cuts short
+run a check point first (`host.onInterrupted`: Linux's epoll, poll and
+sleep; brixOS's sleep, stream transfers and std.wayland's transport's
+waits). The segment is a memfd sealed at its size (`F_SEAL_SHRINK`,
+`F_SEAL_GROW`, `F_SEAL_SEAL`), and only a sealed one is mapped by a
+watcher (`live_read.map`) or taken by synapse: nobody holding the
+descriptor can shrink it under another's mapping. `std.ipc_wire` is the
+framing it writes with; `std.live_bus_message` (`live_bus_message.mlx`)
+what both files share: the bus's path, the messages, `sendable`, the
+backoff (`longer`) and what an answer says (`verdict`, `take`), which
+`tests/544_live_bus_message_runtime.mlx` checks; `tests/run_live.sh` the
+rest with `tests/support/fake_bus.mlx`.
+
+`std.live_read` is the watcher's side: `map(descriptor, writable)` maps
+a program's segment from what names it (its memfd's descriptor, handed
+over or opened as `/proc/PID/fd/N`; its memory object's handle on brixOS:
+`live_os.mapExisting`), read-only or writable for the control word and
+the heartbeat, and `unmap` lets it go; `attach(&reader, base, size)`
+checks the magic and the version; `nextFrame`, `nextSample` and
+`nextAllocation` give the entries since the reader last looked;
+`snapshot` the newest complete memory snapshot, `nameOf` a return
+address's name; `setWanted` sets the control word, `heartbeat` bumps the
+watcher's heartbeat, `state`, `pid` and `program` read the header.
+
+The layout (little-endian 8-byte words; the offsets are `std.live`'s
+constants, which `std.live_read` shares):
+
+| Part | At | Contents |
+| --- | --- | --- |
+| header | 0 | magic `MLXL` (0x4C584C4D), version 1, pid, start (seconds since the epoch), state, control, heartbeat, the name's length; the program's name (64 bytes, at 64); the heads of the frame, sample and allocation rings (at 128, 136, 144), the names' text used (152) |
+| frames | 256 | 7200 × 32 bytes (a minute at 120 Hz): sequence, number, start ns, CPU ns \| GPU ns << 32 (each held to 32 bits) |
+| samples | `SAMPLES_AT` | 2000 × 288 bytes (10 s at 200 Hz): sequence, time ns, frame, depth, 32 return addresses |
+| allocations | `ALLOCATIONS_AT` | 65536 × 40 bytes: sequence, time ns, frame, place, bytes \| freed << 63 |
+| snapshots | `SNAPSHOTS_AT` | two buffers: a page with the sequence and length, then std.leaks' `BUFFERS_SIZE` bytes of text |
+| names | `NAMES_AT` | 16384 addresses, 16384 values (offset << 16 \| length), 1 MiB of text |
+
+A ring's head counts the entries ever claimed. A writer claims one by
+adding to the head, clears its sequence word, writes its fields and then
+its sequence (the index + 1) with a release store. A reader takes the
+entry at the index it expects only when the sequence reads index + 1
+before and after its fields, so it never returns a torn entry; when the
+writer lapped it, it jumps to head − capacity, the oldest entry still
+there. A snapshot is written into the buffer with the lower sequence,
+cleared first and set last to one more than the other's.
+`tests/run_live.sh` (`tests/support/live_program.mlx`) writes each kind,
+reads it back, laps the frame ring and sets the control word.
+
+Backup files. While anything is watched (a watcher's bit) or a flag asks
+(`MLX_FRAMES`, `MLX_LEAK_CHECK`, `MLX_PROFILE=1`; `std.crash.install`
+reads them, with `MLX_LIVE_TEST_CLOCK`, in one read of the environment,
+`diagnostics.readStartFlags`, and with one the segment is made at once,
+so the whole run is recorded; without, after a second alive), the
+program writes what it records, about once a second and at its end and
+its crash, to
+`$XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames`, `.memory` and
+`.profile` (`$HOME/.local/state/mlx/live/...` without it), each in its
+own format: the frames' and std.leaks' snapshot's above, a profile as
+mlx-profile writes it. `diagnostics.liveDirectory(path, program)` is a
+program's directory, `diagnostics.liveFile(path, extension)` this
+process's file (SECONDS: when it asked for its first; a forked child has
+files of its own), `diagnostics.pruneRuns(program, keep)` deletes the
+runs but the newest `keep`: a process's first file keeps the last 10
+(`LIVE_RUNS`). The profile is `std.live_profile`'s: at each look of
+std.live's it counts the samples named since the last, per function
+(path:line:function) in it and with what it called, from the run's
+start (at most 4096 functions; the ring's 10 s are not the limit), and
+rewrites the file each second of the live clock (written beside it,
+renamed into place). `live.onFlush(writer)` gives a writer of these files
+(the frames', the memory's, the profile's); `live.end()` (a panel's
+`framesFlush`, `leaks.finish()` at a service's or a loop's end, and,
+after `main` returns, `mlxProgramEnds`, which the program's start calls
+when the program has std.live) has each write now and says the state
+`ENDED` (a program that goes on after a `finish` is `RUNNING` again at
+its next look); a path longer than
+`diagnostics.LIVE_PATH` (2000 bytes) has no file; std.crash's
+handler, after its report, has them write what they have without an
+allocation or a lock waited for (the memory only when no thread holds a
+lock its snapshot takes; else its last, at most a second old, stays).
+`mlx-codemap frames`, `memory` and `hot` (without `$MLX_PROFILES`) read
+these directories beside the ones of before.
 
 #### Tiny pages: `std.tinypage_allocator`
 
@@ -1565,7 +1804,9 @@ built with `--target=x86_64-brixos`: `handle(kind, handler)` runs
 upcall on a stack of its own; `release(kind)` gives the kind back its
 default. A read or write through std's files that the upcall came in is
 made again; a wait ends with `interrupted`. Halt and kill cannot be
-handled. Built for another system, `handle` says false.
+handled. Built for another system, `handle` says false. (Underneath,
+std/bootstrap/os/upcalls.mlx's `handleUnlessQueued` is a handler that
+steps aside while the program takes the kind itself: std.live's wake.)
 
 ```mlx
 const events = @import("std.events")
@@ -2268,8 +2509,9 @@ and a `%scope`) and written back as inet_ntop writes it
 blocking, TCP_NODELAY set), `listen`, `accept`, `localAddress` (the port
 the system picked), `send` (all of it), `receive`, `readable` (with a
 timeout), `shutdownWrite`, `close`. `resolve(name, port, found, max,
-timeoutMs)` is `std/src/net/dns.mlx`'s: an address literal and
-"localhost" answered at once, then `/etc/hosts`, then the name servers
+timeoutMs)` is `std/src/net/dns.mlx`'s (mlxlibc's `getaddrinfo` too):
+an address literal and "localhost" answered at once (127.0.0.1, and ::1
+only where there are IPv6 sockets), then `/etc/hosts`, then the name servers
 of `/etc/resolv.conf` asked over UDP for A and AAAA records (RFC 1035
 messages written and read, compression pointers and CNAMEs followed),
 IPv4 addresses first. A name written with the root's dot at its end is
