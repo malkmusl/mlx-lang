@@ -1953,6 +1953,27 @@ Info.STAGE):
   When the machine restarts or powers off, the stage is undone first
   ("gpu: the engine clock on the way down"). tests/543 holds the levels,
   the sequence, every refusal undone and the guard on a made-up table.
+  The guard goes by the clock it reads back after it asked for a level,
+  not by the SMC's yes ("the level asked for was not taken" says the
+  clock read), and the temperature is read on after the 95 C mark. A
+  start that finds the SMC's power management on asks for the boot level
+  its table names before it switches it off. For the levels the card's
+  table marks as stretched the clock stretcher is set up as Linux sets
+  it up (kernel/gpu_power_stretch.mlx; P1's line says the mask, or why
+  it is left off). The stage has three modes: 'top' (the highest level
+  alone: what every boot brings), 'boot' (the boot level alone) and
+  'auto' (every level enabled, the SMC choosing by the card's activity:
+  an idle card runs at its lowest clock and voltage). A mode is chosen
+  while the system runs with `gpuclock boot|top|auto` at the serial
+  console's shell (projects/brix/tools/gpuclock; system_graphics' what 3
+  to 5, for user 0 and the first process): the kernel goes the stage's
+  way back and then up again, the machine stands still for that, and
+  the log has one line ("gpu: the engine clock's mode: 'auto' asked for
+  (it was 'top'); the way back: ...; then up as the stage goes: ...").
+  `gpuclock show` says the mode, the level, the clock read back, the
+  voltage the table asks for there, the temperature and the fan's duty
+  and tachometer period as their registers read (the fan itself stays
+  as the firmware left it). No key chooses a mode at a boot.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
