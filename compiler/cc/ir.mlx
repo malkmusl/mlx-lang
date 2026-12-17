@@ -325,7 +325,17 @@ var scratchMark: usize = 0 // (per run)
 pub var inlining = true // (per run)
 const INLINE_COST: usize = 48
 const INLINE_ALWAYS_COST: usize = 600
-const INLINE_DEPTH: usize = 4
+const INLINE_DEPTH: usize = 6
+// A body of at most INLINE_TINY_COST nodes (an accessor, a flag test, a
+// cast's check: `isElementNode` is a call of `hasTypeFlag`, a call of
+// `contains`) is inlined down to INLINE_TINY_DEPTH: C++'s layers of them
+// (`dynamicDowncast`, `is`, `isOfType`, `isType`, `isPseudoElement`,
+// `isElementNode`, `hasTypeFlag`, `contains`) are deeper than six calls,
+// and their innermost, the smallest, were left as calls. (OptionSet's
+// `containsAny`, `!!(*this & other)`, is 14 to 17 nodes; a traversal
+// such as nextIncludingPseudo reaches it below sixteen.)
+const INLINE_TINY_COST: usize = 20
+const INLINE_TINY_DEPTH: usize = 24
 const INLINE_BUDGET: usize = 20000
 var inlineDepth: usize = 0 // (per run)
 var inlineBudget: usize = 0 // (per run) nodes inlined into the function being lowered
@@ -555,6 +565,10 @@ fn storeValue(address: usize, value: usize, ty: usize) -> void {
         if !types.emptyClass(ty) { copyBytes(address, value, @intCast(usize, types.size(ty))) }
         return
     }
+    if k == types.WIDE {
+        copyBytes(address, value, @intCast(usize, types.size(ty)))
+        return
+    }
     storeWidth(address, value, @intCast(usize, types.size(ty)))
 }
 
@@ -706,9 +720,181 @@ fn checkType(ty: usize) -> bool {
     if ty == 0 { return true }
     const k = types.kind(ty)
     if k == types.LDOUBLE { return refuse(R_LONG_DOUBLE) }
-    if k == types.WIDE { return refuse(R_WIDE) }
+    if k == types.WIDE { return isWide128(ty) || refuse(R_WIDE) }
     if types.isBitPrecise(ty) && types.isInteger(ty) { return refuse(R_BIT_PRECISE) }
     return true
+}
+
+// ---------------------------------------------------------------------------
+// Wide integers: a 128-bit one (__int128, _BitInt(128)) is the address of
+// its 16 bytes, as a struct's value is (typing gives every operation that
+// makes one a temporary, its returnBuffer); each operation reads the two
+// words, works on them with the LIR's 64-bit operations and stores the
+// result's two words in its temporary, which the optimizer then reads
+// through. Wider or narrower ones, division, shifts by a count not known,
+// conversions with floats and wide constants are the stack machine's
+// (its runtime calls).
+
+fn isWide128(ty: usize) -> bool { return types.kind(ty) == types.WIDE && types.at(ty).*.bits == 128 && types.size(ty) == 16 }
+
+fn isWideType(ty: usize) -> bool { return ty != 0 && types.kind(ty) == types.WIDE }
+
+// The constant shift count of a wide shift, or -1.
+fn wideShiftCount(n: usize) -> i64 {
+    var x = n
+    while ast.kindOf(x) == ast.CAST { x = ast.node(x).*.lhs }
+    if ast.kindOf(x) != ast.NUM || isWideType(ast.typeOf(x)) { return -1 }
+    const count = ast.node(x).*.value
+    if count < 0 || count >= 128 { return -1 }
+    return count
+}
+
+// Whether the node's wide part (if any) is one the lowering does.
+fn checkWide(n: usize) -> bool {
+    const node = ast.node(n)
+    const k = node.*.kind
+    const ty = node.*.ty
+    if k == ast.NUM { return !isWideType(ty) }
+    if k == ast.CAST || k == ast.BITCAST {
+        const from = ast.typeOf(node.*.lhs)
+        if isWideType(ty) && (isFloat(from) || types.kind(from) == types.LDOUBLE) { return false }
+        if isWideType(from) && (isFloat(ty) || types.kind(ty) == types.LDOUBLE) { return false }
+        if k == ast.BITCAST && (isWideType(ty) || isWideType(from)) { return false }
+        return true
+    }
+    if k == ast.DIV || k == ast.MOD { return !isWideType(ty) && !isWideType(ast.typeOf(node.*.lhs)) }
+    if (k == ast.SHL || k == ast.SHR) && isWideType(ty) { return wideShiftCount(node.*.rhs) >= 0 }
+    if k == ast.SWITCH { return !isWideType(ast.typeOf(node.*.cond)) }
+    if k == ast.MEMBER && types.member(node.*.member).*.bitWidth > 0 { return !isWideType(ty) }
+    if k == ast.ATOMIC || k == ast.BITOP { return !isWideType(ty) && (node.*.lhs == 0 || !isWideType(ast.typeOf(node.*.lhs))) }
+    return true
+}
+
+// The temporary node `n`'s wide result goes in.
+fn wideTemporary(n: usize) -> usize {
+    const o = ast.node(n).*.returnBuffer
+    if o == 0 { ast.errorAt(n, "internal error: a wide integer result without a place") }
+    return localAddress(o)
+}
+
+fn wideLow(value: usize) -> usize { return loadWidth(value, tU64, 8, false) }
+
+fn wideHigh(value: usize) -> usize { return loadWidth(offsetBy(value, 8), tU64, 8, false) }
+
+// The wide value `low`, `high` in node `n`'s temporary.
+fn wideMake(n: usize, low: usize, high: usize) -> usize {
+    const place = wideTemporary(n)
+    storeWidth(place, low, 8)
+    storeWidth(offsetBy(place, 8), high, 8)
+    return place
+}
+
+fn word(opcode: lir.Opcode, a: usize, b: usize) -> usize { return emit(opcode, tU64, a, b, lir.NONE) }
+
+fn wordCompare(predicate: lir.CmpPredicate, a: usize, b: usize) -> usize {
+    return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(predicate)), a, b))
+}
+
+// The sign word of `value` (all its bits copies of bit 63).
+fn signWord(value: usize) -> usize { return emit(lir.Opcode.shr, tI64, value, constant(tI64, 63), lir.NONE) }
+
+// A wide value made of a narrower one (canonical 64-bit), or another wide.
+fn wideFrom(n: usize, value: usize, from: usize, to: usize) -> usize {
+    if isWideType(from) {
+        if types.compatible(from, to) || ast.node(n).*.returnBuffer == 0 { return value }
+        return wideMake(n, wideLow(value), wideHigh(value))
+    }
+    const signed = types.isInteger(from) && !types.isUnsigned(from) && types.kind(from) != types.BOOL
+    return wideMake(n, value, if signed { signWord(value) } else { zero() })
+}
+
+// Whether the wide `value` is not 0.
+fn wideNonZero(value: usize) -> usize {
+    return wordCompare(lir.CmpPredicate.ne, word(lir.Opcode.bit_or, wideLow(value), wideHigh(value)), zero())
+}
+
+fn wideComparison(k: u8, signed: bool, lhs: usize, rhs: usize) -> usize {
+    const al = wideLow(lhs)
+    const ah = wideHigh(lhs)
+    const bl = wideLow(rhs)
+    const bh = wideHigh(rhs)
+    if k == ast.EQ || k == ast.NE {
+        const differ = word(lir.Opcode.bit_or, word(lir.Opcode.bit_xor, al, bl), word(lir.Opcode.bit_xor, ah, bh))
+        return wordCompare(if k == ast.EQ { lir.CmpPredicate.eq } else { lir.CmpPredicate.ne }, differ, zero())
+    }
+    // The high words decide (signed for a signed type) unless equal; then
+    // the low ones, unsigned.
+    const below = wordCompare(if signed { lir.CmpPredicate.lt } else { lir.CmpPredicate.ult }, ah, bh)
+    const same = wordCompare(lir.CmpPredicate.eq, ah, bh)
+    const low = wordCompare(if k == ast.LT { lir.CmpPredicate.ult } else { lir.CmpPredicate.ule }, al, bl)
+    return comparison(word(lir.Opcode.bit_or, below, word(lir.Opcode.bit_and, same, low)))
+}
+
+fn mulHigh(a: usize, b: usize) -> usize {
+    const start = lir.addExtra(ir(), a)
+    const second = lir.addExtra(ir(), b)
+    return emit(lir.Opcode.external_value, tU64, irgen.EXT_MULHIGH, start, 2)
+}
+
+// `value` shifted left (`left`) or right by the constant `count`.
+fn wideShift(n: usize, value: usize, count: i64, left: bool, signed: bool) -> usize {
+    const lo = wideLow(value)
+    const hi = wideHigh(value)
+    if count == 0 { return wideMake(n, lo, hi) }
+    const c = constant(tI64, count % 64)
+    const back = constant(tI64, 64 - count % 64)
+    if left {
+        if count >= 64 { return wideMake(n, zero(), if count == 64 { lo } else { word(lir.Opcode.shl, lo, c) }) }
+        const high = word(lir.Opcode.bit_or, word(lir.Opcode.shl, hi, c), word(lir.Opcode.shr, lo, back))
+        return wideMake(n, word(lir.Opcode.shl, lo, c), high)
+    }
+    const shiftType = if signed { tI64 } else { tU64 }
+    if count >= 64 {
+        const rest = if signed { signWord(hi) } else { zero() }
+        return wideMake(n, if count == 64 { hi } else { emit(lir.Opcode.shr, shiftType, hi, c, lir.NONE) }, rest)
+    }
+    const low = word(lir.Opcode.bit_or, word(lir.Opcode.shr, lo, c), word(lir.Opcode.shl, hi, back))
+    return wideMake(n, low, emit(lir.Opcode.shr, shiftType, hi, c, lir.NONE))
+}
+
+fn wideBinary(n: usize) -> usize {
+    const node = ast.node(n)
+    const k = node.*.kind
+    const lty = ast.typeOf(node.*.lhs)
+    const signed = !types.isUnsigned(lty)
+    if k == ast.SHL || k == ast.SHR {
+        const count = wideShiftCount(node.*.rhs)
+        const value = expression(node.*.lhs)
+        return wideShift(n, value, count, k == ast.SHL, signed)
+    }
+    // (The right operand first, as the stack machine evaluates them.)
+    const rhs = expression(node.*.rhs)
+    const lhs = expression(node.*.lhs)
+    if k == ast.EQ || k == ast.NE || k == ast.LT || k == ast.LE { return wideComparison(k, signed, lhs, rhs) }
+    const al = wideLow(lhs)
+    const ah = wideHigh(lhs)
+    const bl = wideLow(rhs)
+    const bh = wideHigh(rhs)
+    if k == ast.BITAND { return wideMake(n, word(lir.Opcode.bit_and, al, bl), word(lir.Opcode.bit_and, ah, bh)) }
+    if k == ast.BITOR { return wideMake(n, word(lir.Opcode.bit_or, al, bl), word(lir.Opcode.bit_or, ah, bh)) }
+    if k == ast.BITXOR { return wideMake(n, word(lir.Opcode.bit_xor, al, bl), word(lir.Opcode.bit_xor, ah, bh)) }
+    if k == ast.ADD {
+        const low = word(lir.Opcode.add, al, bl)
+        const carry = wordCompare(lir.CmpPredicate.ult, low, al)
+        return wideMake(n, low, word(lir.Opcode.add, word(lir.Opcode.add, ah, bh), carry))
+    }
+    if k == ast.SUB {
+        const borrow = wordCompare(lir.CmpPredicate.ult, al, bl)
+        return wideMake(n, word(lir.Opcode.sub, al, bl), word(lir.Opcode.sub, word(lir.Opcode.sub, ah, bh), borrow))
+    }
+    if k == ast.MUL {
+        // The low 128 bits: a0*b0 and its high word, plus a1*b0 + a0*b1
+        // (the same for signed operands).
+        const high = word(lir.Opcode.add, mulHigh(al, bl), word(lir.Opcode.add, word(lir.Opcode.mul, ah, bl), word(lir.Opcode.mul, al, bh)))
+        return wideMake(n, word(lir.Opcode.mul, al, bl), high)
+    }
+    ast.errorAt(n, "invalid operands to a wide integer operation")
+    return lir.NONE
 }
 
 fn checkList(first: usize) -> bool {
@@ -753,7 +939,9 @@ fn checkArguments(n: usize) -> bool {
             if gp >= 6 { byStack = true }
             gp += 1
         }
-        if byStack && types.alignOf(ty) > 8 { return refuse(R_STACK_ALIGNMENT) }
+        // (A struct aligned to 16 in memory starts at an even word of the
+        // list, call() pads before it; other such types are refused.)
+        if byStack && types.alignOf(ty) > 8 && (!isStructLike(ty) || types.alignOf(ty) > 16) { return refuse(R_STACK_ALIGNMENT) }
         argument = ast.node(argument).*.next
     }
     return true
@@ -819,6 +1007,7 @@ fn check(n: usize) -> bool {
     const node = ast.node(n)
     const k = node.*.kind
     if !checkType(node.*.ty) { return false }
+    if !checkWide(n) { return refuse(R_WIDE) }
     if k == ast.NULL_EXPR || k == ast.NUM || k == ast.JUMP { return true }
     if k == ast.VAR {
         if !checkType(ast.obj(node.*.variable).*.ty) { return false }
@@ -863,7 +1052,14 @@ fn check(n: usize) -> bool {
             const x = if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & PARAMETER == 0 { addressedLocal(rhs) } else { 0 }
             if x != 0 {
                 if !checkType(ast.obj(x).*.ty) { return false }
-                if ast.obj(x).*.storedAt == 0 && localFlag(t) & ALIAS_STORE == 0 {
+                if ast.obj(x).*.storedAt == 0 && localFlag(t) & (ALIAS_STORE | INLINED_PLACE) == 0 {
+                    // (x is written through tmp, so x keeps storage of its
+                    // own: an alias itself (`bytes = data` of an inlined
+                    // pointer parameter, then `bytes++`) it is no more, and
+                    // it becomes none later.)
+                    if hasLocalInfo(x) {
+                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
+                    }
                     setLocalFlag(t, ALIAS_STORE)
                     base.put8(localKinds + localIndex(t), LOCAL_ALIAS)
                     base.putWord(localValues + localIndex(t) * 8, x)
@@ -877,7 +1073,10 @@ fn check(n: usize) -> bool {
             // temporary): tmp an alias of what `this` is bound to, settled
             // when the body's parameters are bound (inlineCall).
             const copied = pointerCopied(rhs)
-            if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & PARAMETER == 0 && localFlag(t) & ALIAS_STORE == 0 && copied != 0 {
+            // (Not a local given a place of the frame at an earlier site
+            // of its body: localValues holds that place's offset, which an
+            // alias's value would overwrite.)
+            if types.kind(ast.obj(t).*.ty) == types.PTR && localFlag(t) & (PARAMETER | ALIAS_STORE | INLINED_PLACE) == 0 && copied != 0 {
                 const p = copied
                 if localFlag(p) & PARAMETER != 0 && localFlag(p) & INLINED != 0 && types.kind(ast.obj(p).*.ty) == types.PTR && ast.obj(t).*.storedAt == 0 {
                     setLocalFlag(t, ALIAS_STORE | ALIAS_OF_POINTER)
@@ -1107,7 +1306,8 @@ fn makeSlots(fn_obj: usize) -> void {
 fn globalAddress(o: usize) -> usize {
     if ast.obj(o).*.isFunction { gen.noteFunctionUsed(o) }
     const start = lir.extraDataCount(ir())
-    return emit(lir.Opcode.external_value, tU64, irgen.EXT_GLOBAL | (o << 8), start, 0)
+    // (It writes its result's register alone: lir.FLAG_RESULT_ONLY.)
+    return emitFlagged(lir.Opcode.external_value, tU64, lir.FLAG_RESULT_ONLY, irgen.EXT_GLOBAL | (o << 8), start, 0)
 }
 
 fn address(n: usize) -> usize {
@@ -1145,6 +1345,8 @@ fn address(n: usize) -> usize {
     }
     if k == ast.FUNCALL && node.*.returnBuffer != 0 { return expression(n) }
     if (k == ast.ASSIGN || k == ast.COND || k == ast.STMT_EXPR) && isStructLike(node.*.ty) { return expression(n) }
+    // (A wide integer's value is the address of its words.)
+    if isWideType(node.*.ty) { return expression(n) }
     if k == ast.CAST && isStructLike(node.*.ty) { return address(node.*.lhs) }
     ast.errorAt(n, base.join("not an lvalue: node kind ", base.decimal(@intCast(u64, k))))
     return lir.NONE
@@ -1152,11 +1354,33 @@ fn address(n: usize) -> usize {
 
 // Sets the flags of "the value of `ty` is zero": a bool value.
 fn isZero(value: usize, ty: usize) -> usize {
+    if isWideType(ty) { return wordCompare(lir.CmpPredicate.eq, word(lir.Opcode.bit_or, wideLow(value), wideHigh(value)), zero()) }
     if isFloat(ty) {
         const fzero = emit(lir.Opcode.bitcast, tyOf(ty), zero(), lir.NONE, lir.NONE)
         return comparison(emit(lir.Opcode.fcmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, fzero))
     }
+    // `!(a < b)`, `!!x`: the comparison turned round, not compared again.
+    if value != lir.NONE && value < lir.instCount(ir()) {
+        const inst = lir.getInst(ir(), value)
+        if inst.opcode == lir.Opcode.icmp {
+            const turned = invertedPredicate(@enumFromInt(lir.CmpPredicate, @intCast(u8, inst.arg0)))
+            return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(turned)), inst.arg1, inst.arg2))
+        }
+    }
     return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, zero()))
+}
+
+fn invertedPredicate(p: lir.CmpPredicate) -> lir.CmpPredicate {
+    if p == lir.CmpPredicate.eq { return lir.CmpPredicate.ne }
+    if p == lir.CmpPredicate.ne { return lir.CmpPredicate.eq }
+    if p == lir.CmpPredicate.lt { return lir.CmpPredicate.ge }
+    if p == lir.CmpPredicate.ge { return lir.CmpPredicate.lt }
+    if p == lir.CmpPredicate.le { return lir.CmpPredicate.gt }
+    if p == lir.CmpPredicate.gt { return lir.CmpPredicate.le }
+    if p == lir.CmpPredicate.ult { return lir.CmpPredicate.uge }
+    if p == lir.CmpPredicate.uge { return lir.CmpPredicate.ult }
+    if p == lir.CmpPredicate.ule { return lir.CmpPredicate.ugt }
+    return lir.CmpPredicate.ule
 }
 
 // A comparison's result, 0 or 1: canonical for anything.
@@ -1166,6 +1390,7 @@ fn comparison(value: usize) -> usize {
 }
 
 fn isNonZero(value: usize, ty: usize) -> usize {
+    if isWideType(ty) { return wideNonZero(value) }
     if isFloat(ty) {
         const fzero = emit(lir.Opcode.bitcast, tyOf(ty), zero(), lir.NONE, lir.NONE)
         return comparison(emit(lir.Opcode.fcmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.ne)), value, fzero))
@@ -1173,19 +1398,59 @@ fn isNonZero(value: usize, ty: usize) -> usize {
     return comparison(emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.ne)), value, zero()))
 }
 
+// `value` of `ty` as 0 or 1: itself when it is that already (a
+// comparison, a bool held zero-extended), else compared with zero.
+fn truthValue(value: usize, ty: usize) -> usize {
+    if isCanonical(value, 1, false) { return value }
+    if types.kind(ty) == types.BOOL && isCanonical(value, 8, false) { return value }
+    return isNonZero(value, ty)
+}
+
 // A condition's value as the back end's condbr tests it (any nonzero
 // integer): a float compared with zero first.
 fn truth(n: usize) -> usize {
     const value = expression(n)
     const ty = ast.typeOf(n)
-    if isFloat(ty) { return isNonZero(value, ty) }
+    if isFloat(ty) || isWideType(ty) { return isNonZero(value, ty) }
     return value
+}
+
+// A branch on condition `n`: to `yes` when it holds, else to `no`. A
+// `&&`, `||` or `!` branches on its operands as they decide (no 0 or 1
+// made of them first), a conversion to bool on what it converts.
+fn branchOn(n: usize, yes: usize, no: usize) -> void {
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.LOGAND || k == ast.LOGOR {
+        const second = newBlock()
+        if k == ast.LOGAND { branchOn(node.*.lhs, second, no) } else { branchOn(node.*.lhs, yes, second) }
+        openBlock(second)
+        branchOn(node.*.rhs, yes, no)
+        return
+    }
+    if k == ast.NOT {
+        branchOn(node.*.lhs, no, yes)
+        return
+    }
+    if k == ast.CAST && types.kind(node.*.ty) == types.BOOL {
+        const from = ast.typeOf(node.*.lhs)
+        if types.isScalar(from) && types.size(from) <= 8 {
+            branchOn(node.*.lhs, yes, no)
+            return
+        }
+    }
+    condBranch(truth(n), yes, no)
 }
 
 fn cast(value: usize, from: usize, to: usize) -> usize {
     const tk = types.kind(to)
     if tk == types.VOID { return lir.NONE }
-    if tk == types.BOOL { return isNonZero(value, from) }
+    if tk == types.BOOL {
+        // (A bool is 0 or 1 already: C++'s `!!`, a bool returned as one,
+        // a bool argument.)
+        if types.kind(from) == types.BOOL { return value }
+        return isNonZero(value, from)
+    }
     const fromFloat = isFloat(from)
     const toFloat = isFloat(to)
     if !fromFloat && !toFloat { return canonical(value, to) }
@@ -1266,6 +1531,7 @@ fn binary(n: usize) -> usize {
     const k = node.*.kind
     const lty = ast.typeOf(node.*.lhs)
     if isFloat(lty) { return floatBinary(n) }
+    if isWideType(lty) { return wideBinary(n) }
     const scaled = pointerAdd(n)
     if scaled.0 { return scaled.1 }
     const rhs = expression(node.*.rhs)
@@ -1367,9 +1633,16 @@ fn memberValue(n: usize) -> usize {
     if width <= 0 { return load(place, ast.typeOf(n)) }
     const unit = types.member(m).*.ty
     const bits = loadWidth(place, tU64, @intCast(usize, types.size(unit)), false)
-    const up = emit(lir.Opcode.shl, tU64, bits, constant(tI64, 64 - width - types.member(m).*.bitOffset), lir.NONE)
     // (A bool bit-field is 0 or 1, never sign-extended to -1.)
     const signed = !types.bitFieldUnsigned(unit)
+    if !signed && width < 32 {
+        // Unsigned and narrow: shifted down and masked (and eax, imm32;
+        // an extend after it of 8 bits or more has nothing left to do).
+        const offset = types.member(m).*.bitOffset
+        const down = if offset > 0 { emit(lir.Opcode.shr, tU64, bits, constant(tI64, offset), lir.NONE) } else { bits }
+        return emit(lir.Opcode.bit_and, tU64, down, constant(tU64, (@intCast(i64, 1) << @intCast(u6, width)) - 1), lir.NONE)
+    }
+    const up = emit(lir.Opcode.shl, tU64, bits, constant(tI64, 64 - width - types.member(m).*.bitOffset), lir.NONE)
     return emit(lir.Opcode.shr, if signed { tI64 } else { tU64 }, up, constant(tI64, 64 - width), lir.NONE)
 }
 
@@ -1384,7 +1657,7 @@ fn conditional(n: usize) -> usize {
     const yes = newBlock()
     const no = newBlock()
     const done = newBlock()
-    condBranch(truth(node.*.cond), yes, no)
+    branchOn(node.*.cond, yes, no)
     openBlock(yes)
     const first = expression(node.*.then)
     if !isVoid && first != lir.NONE { storeWidth(slot, first, lir.NONE) }
@@ -1405,10 +1678,9 @@ fn logical(n: usize) -> usize {
     const second = newBlock()
     const decided = newBlock()
     const done = newBlock()
-    const first = truth(node.*.lhs)
-    if isAnd { condBranch(first, second, decided) } else { condBranch(first, decided, second) }
+    if isAnd { branchOn(node.*.lhs, second, decided) } else { branchOn(node.*.lhs, decided, second) }
     openBlock(second)
-    const rest = isNonZero(expression(node.*.rhs), ast.typeOf(node.*.rhs))
+    const rest = truthValue(expression(node.*.rhs), ast.typeOf(node.*.rhs))
     storeWidth(slot, rest, lir.NONE)
     branchTo(done)
     openBlock(decided)
@@ -1436,6 +1708,12 @@ fn negate(n: usize) -> usize {
     const node = ast.node(n)
     const ty = node.*.ty
     const value = expression(node.*.lhs)
+    if isWideType(ty) {
+        // 0 - value: the high word borrows when the low one is not 0.
+        const lo = wideLow(value)
+        const borrow = wordCompare(lir.CmpPredicate.ne, lo, zero())
+        return wideMake(n, word(lir.Opcode.sub, zero(), lo), word(lir.Opcode.sub, word(lir.Opcode.sub, zero(), wideHigh(value)), borrow))
+    }
     if isFloat(ty) {
         const sign: i64 = if types.kind(ty) == types.DOUBLE { -9223372036854775807 - 1 } else { 2147483648 }
         const bits = emit(lir.Opcode.bitcast, tU64, value, lir.NONE, lir.NONE)
@@ -1572,6 +1850,15 @@ fn pushStructWords(place: usize, size: i64) -> void {
     }
 }
 
+// A callee whose prototype takes a fixed list of arguments (not `...`,
+// not C's `int f()`): nothing reads al (lir.FLAG_FIXED_ARGUMENTS).
+fn fixedArguments(callee: usize) -> bool {
+    var ty = ast.typeOf(callee)
+    if types.kind(ty) == types.PTR { ty = types.baseOf(ty) }
+    if types.kind(ty) != types.FUNC { return false }
+    return !types.at(ty).*.variadic && !types.at(ty).*.oldStyle
+}
+
 fn call(n: usize) -> usize {
     const node = ast.node(n)
     const callee = node.*.lhs
@@ -1680,7 +1967,14 @@ fn call(n: usize) -> usize {
         if base.getWord(classes + at * 8) == 1 {
             const argumentNode = base.getWord(nodes + at * 8)
             const ty = ast.typeOf(argumentNode)
-            if isStructLike(ty) { pushStructWords(base.getWord(places + at * 8), types.size(ty)) } else { addStackArg(base.getWord(places + at * 8)) }
+            if isStructLike(ty) {
+                // (System V: an argument aligned to 16 starts at a 16-byte
+                // boundary of the argument area, the list's even words.)
+                if types.alignOf(ty) > 8 && stackCount % 2 == 1 { addStackArg(zero()) }
+                pushStructWords(base.getWord(places + at * 8), types.size(ty))
+            } else {
+                addStackArg(base.getWord(places + at * 8))
+            }
         }
         at += 1
     }
@@ -1788,10 +2082,11 @@ fn call(n: usize) -> usize {
         resultType = tyOf(rt)
     }
     var result: usize = lir.NONE
+    const flags = if fixedArguments(callee) { lir.FLAG_C_CALL | lir.FLAG_FIXED_ARGUMENTS } else { lir.FLAG_C_CALL }
     if direct {
-        result = emitFlagged(lir.Opcode.direct_call, resultType, lir.FLAG_C_CALL, symbol, start, total)
+        result = emitFlagged(lir.Opcode.direct_call, resultType, flags, symbol, start, total)
     } else {
-        result = emitFlagged(lir.Opcode.call, resultType, lir.FLAG_C_CALL, function, start, total)
+        result = emitFlagged(lir.Opcode.call, resultType, flags, function, start, total)
     }
     if bufferInMemory { return buffer }
     if eightbytes != 0 {
@@ -1840,7 +2135,12 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     if k == ast.BITOP && node.*.value == builtins.ALLOCA { return limit + 1 }
     if k == ast.FUNCALL && isSetjmpCall(n) { return limit + 1 }
     if k == ast.GOTO && node.*.lhs != 0 { return limit + 1 }
-    var total: usize = 1
+    // What lowers to no instruction of its own costs nothing: a name, a
+    // number, an address, a member's offset, a cast, the joints of
+    // expressions. (C++'s small accessors are mostly such nodes around a
+    // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
+    // of them operations.)
+    var total: usize = if inlineFree(k) { 0 } else { 1 }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 && total <= limit {
@@ -1872,6 +2172,10 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     return total
 }
 
+fn inlineFree(k: u8) -> bool {
+    return k == ast.VAR || k == ast.NUM || k == ast.CAST || k == ast.ADDR || k == ast.MEMBER || k == ast.COMMA || k == ast.EXPR_STMT
+}
+
 // Whether `ty` and `other` are the same for the purposes of a value
 // passed between an inlined body and its caller.
 fn sameValueType(ty: usize, other: usize) -> bool {
@@ -1887,7 +2191,7 @@ fn sameValueType(ty: usize, other: usize) -> bool {
 var inlineCostFound: usize = 0 // (per run)
 
 fn inlineCandidate(n: usize) -> usize {
-    if !inlining || backend != BACKEND_LIR || inlineDepth >= INLINE_DEPTH || inlinedCount >= inlineLimit { return 0 }
+    if !inlining || backend != BACKEND_LIR || inlineDepth >= INLINE_TINY_DEPTH || inlinedCount >= inlineLimit { return 0 }
     const node = ast.node(n)
     const o = functionTarget(ast.node(node.*.lhs).*.variable)
     const d = ast.obj(o).*.definition
@@ -1905,6 +2209,7 @@ fn inlineCandidate(n: usize) -> usize {
         if cost > INLINE_ALWAYS_COST { cost = INLINE_ALWAYS_COST + 1 }
         f.*.inlineCost = @intCast(u32, cost + 1)
     }
+    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST { return 0 }
     if cost > limit || inlineBudget + cost > INLINE_BUDGET {
         if trace && f.*.isAlwaysInline { traceRefusal(f, if cost > limit { "too big" } else { "the caller's budget" }) }
         return 0
@@ -2003,6 +2308,8 @@ fn inlineCandidate(n: usize) -> usize {
 // given the slot's type and sign to extend by).
 const PLACEHOLDERS: usize = 16
 var placeholderStart: usize = 0 // (per run)
+// The width of the place each placeholder's slot was promoted from.
+var slotWidths: [PLACEHOLDERS]usize = undefined // (per run)
 pub var promotedPlaces: u64 = 0 // (per run)
 // MLX_CC_PROMOTE=0: no promotion of places.
 pub var promoting = true // (per run)
@@ -2228,10 +2535,17 @@ fn promotePlaces() -> void {
     // placeholders; the frame_locals dead, the loads and stores to the
     // slots, the copies' loads and the constants given the slots' form.
     var taken: usize = 0
+    var free: usize = 0
     g = 0
-    while g < groupCount && taken < PLACEHOLDERS {
+    while g < groupCount && free < PLACEHOLDERS {
         if groupWord(groups, g, G_OK) != 0 {
-            const slot = placeholderStart + taken
+            // (The next placeholder still dead: a later round's slots
+            // after the ones taken, or in the place of one forwarded.)
+            while free < PLACEHOLDERS && lir.getInst(program, placeholderStart + free).opcode != lir.Opcode.dead { free += 1 }
+            if free == PLACEHOLDERS { break }
+            const slot = placeholderStart + free
+            slotWidths[free] = groupWord(groups, g, G_WIDTH)
+            free += 1
             var alloca = lir.initInst(lir.Opcode.alloca, groupWord(groups, g, G_TYPE))
             alloca.arg0 = lir.NONE
             alloca.arg1 = lir.NONE
@@ -2286,6 +2600,235 @@ fn promotePlaces() -> void {
         if g3 != 0 && groupWord(groups, g3 - 1, G_SLOT) != 0 { lir.setInst(program, i, lir.initInst(lir.Opcode.dead, lir.NONE)) }
         i += 1
     }
+}
+
+// Words of the frame that only ever hold one place's address: an
+// inlined lambda's captures by reference (its closure a place of the
+// frame, or a promoted slot), the `this` of a call inlined on a local.
+// Each load of one is that address, and its stores go; the place, its
+// address no longer stored, may then be promoted (promotePlaces again).
+// Whether any went.
+fn forwardSlotAddresses() -> bool {
+    const program = ir()
+    const count = lir.instCount(program)
+    var any = false
+    var rounds: usize = 0
+    while rounds < 8 {
+        rounds += 1
+        if !forwardAddressRound(program, count) { break }
+        any = true
+    }
+    return any
+}
+
+const ADDRESS_CANDIDATES: usize = 64
+// A frame access's bytes when its width is unknown.
+const UNKNOWN_WIDTH: i64 = 1 << 20
+
+// Where address `a` points in the frame: the byte from rbp (negative
+// below it) of a frame_local's place or a constant gep from one, and the
+// frame_local.
+fn framePosition(program: *lir.Lir, a: usize, count: usize) -> (bool, i64, usize) {
+    if a >= count { return -> (false, 0, 0) }
+    const inst = lir.getInst(program, a)
+    if inst.opcode == lir.Opcode.frame_local { return -> (true, 0 - @bitCast(i64, inst.arg0), a) }
+    if inst.opcode != lir.Opcode.gep || inst.arg0 >= count { return -> (false, 0, 0) }
+    const place = lir.getInst(program, inst.arg0)
+    if place.opcode != lir.Opcode.frame_local { return -> (false, 0, 0) }
+    var offset: i64 = 0
+    if inst.arg2 != 0 {
+        if inst.arg2 > 2147483647 || inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.const_i { return -> (false, 0, 0) }
+        const index = @bitCast(i64, lir.getInst(program, inst.arg1).arg0)
+        if index < -2147483648 || index > 2147483647 { return -> (false, 0, 0) }
+        offset = index * @intCast(i64, inst.arg2)
+    }
+    return -> (true, 0 - @bitCast(i64, place.arg0) + offset, inst.arg0)
+}
+
+fn accessWidth(inst: lir.Inst) -> i64 {
+    const width = if inst.opcode == lir.Opcode.load { inst.arg1 } else { inst.arg2 }
+    if width == lir.NONE || width > 64 { return UNKNOWN_WIDTH }
+    return @intCast(i64, width)
+}
+
+fn isWordSlot(program: *lir.Lir, a: usize, count: usize) -> bool {
+    if a >= count { return false }
+    const inst = lir.getInst(program, a)
+    if inst.opcode != lir.Opcode.alloca || inst.arg0 != lir.NONE { return false }
+    if a >= placeholderStart && a < placeholderStart + PLACEHOLDERS { return slotWidths[a - placeholderStart] == 8 }
+    return true
+}
+
+fn forwardAddressRound(program: *lir.Lir, count: usize) -> bool {
+    const mark = base.scratchMark()
+    // The candidates: per one, whether a slot (1) or a frame word (0),
+    // the slot or the word's byte from rbp, the place stored (offset,
+    // bytes), whether it holds.
+    var kinds: [ADDRESS_CANDIDATES]usize = undefined
+    var keys: [ADDRESS_CANDIDATES]i64 = undefined
+    var offsets: [ADDRESS_CANDIDATES]usize = undefined
+    var sizes: [ADDRESS_CANDIDATES]usize = undefined
+    var holds: [ADDRESS_CANDIDATES]bool = undefined
+    var candidates: usize = 0
+    var i: usize = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.store && inst.arg1 < count && lir.getInst(program, inst.arg1).opcode == lir.Opcode.frame_local {
+            var kind: usize = 2
+            var key: i64 = 0
+            if isWordSlot(program, inst.arg0, count) {
+                if inst.arg2 == lir.NONE || inst.arg2 == 8 {
+                    kind = 1
+                    key = @intCast(i64, inst.arg0)
+                }
+            } else if inst.arg2 == 8 {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 && lir.getInst(program, position.2).arg1 != lir.NONE {
+                    kind = 0
+                    key = position.1
+                }
+            }
+            if kind != 2 {
+                const value = lir.getInst(program, inst.arg1)
+                var c: usize = 0
+                while c < candidates && (kinds[c] != kind || keys[c] != key) { c += 1 }
+                if c == candidates && candidates < ADDRESS_CANDIDATES {
+                    kinds[c] = kind
+                    keys[c] = key
+                    offsets[c] = value.arg0
+                    sizes[c] = value.arg1
+                    holds[c] = true
+                    candidates += 1
+                } else if c < candidates && (offsets[c] != value.arg0 || sizes[c] != value.arg1) {
+                    holds[c] = false
+                }
+            }
+        }
+        i += 1
+    }
+    if candidates == 0 { return false }
+    // Every value's uses; how many as a load's or store's address; per
+    // frame_local, its uses by constant geps used only as addresses.
+    const uses = base.scratch(count * 8)
+    const addressUses = base.scratch(count * 8)
+    const gepUses = base.scratch(count * 8)
+    unsafe {
+        const table = @ptrFromInt([*]usize, uses)
+        i = 0
+        while i < count {
+            operands.visit(program, i, lir.getInst(program, i), table, count, operands.COUNT)
+            i += 1
+        }
+    }
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if (inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store) && inst.arg0 < count { base.putWord(addressUses + inst.arg0 * 8, base.getWord(addressUses + inst.arg0 * 8) + 1) }
+        i += 1
+    }
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.gep && base.getWord(uses + i * 8) == base.getWord(addressUses + i * 8) {
+            const position = framePosition(program, i, count)
+            if position.0 { base.putWord(gepUses + position.2 * 8, base.getWord(gepUses + position.2 * 8) + 1) }
+        }
+        i += 1
+    }
+    // The accesses: a slot's by its loads and stores only, every one of
+    // a word; a frame word's by loads and stores of exactly it; neither
+    // storing anything but the place.
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.frame_local && base.getWord(uses + i * 8) != base.getWord(addressUses + i * 8) + base.getWord(gepUses + i * 8) {
+            // A place handed on: none of its words holds.
+            const low = 0 - @bitCast(i64, inst.arg0)
+            const high = if inst.arg1 == lir.NONE { if low < 0 { @intCast(i64, 0) } else { low + UNKNOWN_WIDTH } } else { low + @intCast(i64, inst.arg1) }
+            var c: usize = 0
+            while c < candidates {
+                if kinds[c] == 0 && low < keys[c] + 8 && keys[c] < high { holds[c] = false }
+                c += 1
+            }
+        } else if inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store {
+            const width = accessWidth(inst)
+            if isWordSlot(program, inst.arg0, count) {
+                var c: usize = 0
+                while c < candidates {
+                    if kinds[c] == 1 && keys[c] == @intCast(i64, inst.arg0) {
+                        if width != 8 && width != UNKNOWN_WIDTH { holds[c] = false }
+                        if inst.opcode == lir.Opcode.store && (inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.frame_local || lir.getInst(program, inst.arg1).arg0 != offsets[c] || lir.getInst(program, inst.arg1).arg1 != sizes[c]) { holds[c] = false }
+                    }
+                    c += 1
+                }
+            } else {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 {
+                    var c: usize = 0
+                    while c < candidates {
+                        if kinds[c] == 0 && position.1 < keys[c] + 8 && keys[c] < position.1 + width {
+                            if position.1 != keys[c] || width != 8 { holds[c] = false }
+                            if inst.opcode == lir.Opcode.store && (inst.arg1 >= count || lir.getInst(program, inst.arg1).opcode != lir.Opcode.frame_local || lir.getInst(program, inst.arg1).arg0 != offsets[c] || lir.getInst(program, inst.arg1).arg1 != sizes[c]) { holds[c] = false }
+                        }
+                        c += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    var c: usize = 0
+    var held: usize = 0
+    while c < candidates {
+        if kinds[c] == 1 && holds[c] {
+            const slot = @intCast(usize, keys[c])
+            if base.getWord(uses + slot * 8) != base.getWord(addressUses + slot * 8) { holds[c] = false }
+        }
+        if holds[c] { held += 1 }
+        c += 1
+    }
+    base.releaseScratch(mark)
+    if held == 0 { return false }
+    // The loads become the place's address, the stores and slots go.
+    i = 0
+    while i < count {
+        const inst = lir.getInst(program, i)
+        if inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store {
+            var kind: usize = 2
+            var key: i64 = 0
+            if isWordSlot(program, inst.arg0, count) {
+                kind = 1
+                key = @intCast(i64, inst.arg0)
+            } else {
+                const position = framePosition(program, inst.arg0, count)
+                if position.0 {
+                    kind = 0
+                    key = position.1
+                }
+            }
+            if kind != 2 {
+                c = 0
+                while c < candidates && !(holds[c] && kinds[c] == kind && keys[c] == key) { c += 1 }
+                if c < candidates {
+                    if inst.opcode == lir.Opcode.load {
+                        var place = lir.initInst(lir.Opcode.frame_local, tU64)
+                        place.arg0 = offsets[c]
+                        place.arg1 = sizes[c]
+                        lir.setInst(program, i, place)
+                    } else {
+                        lir.setInst(program, i, lir.initInst(lir.Opcode.dead, lir.NONE))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    c = 0
+    while c < candidates {
+        if holds[c] && kinds[c] == 1 { lir.setInst(program, @intCast(usize, keys[c]), lir.initInst(lir.Opcode.dead, lir.NONE)) }
+        c += 1
+    }
+    return true
 }
 
 fn traceRefusal(f: *ast.Obj, why: []const u8) -> void {
@@ -2408,9 +2951,11 @@ fn inlineCall(n: usize) -> (bool, usize) {
     // not the value is read: `T x = f();`.)
     const savedUnused = inlineResultUnused
     inlineResultUnused = n == discardedCall && !isStructLike(types.baseOf(f.*.ty))
-    // (From here the function is not inlined into its own arguments: a
-    // site of it there would number its locals again under this one.)
+    // (Not inlined into its own body. A site of it in its arguments
+    // numbers its locals again: they are numbered and classified again
+    // for this one after them.)
     f.*.beingInlined = true
+    f.*.inlineEntries += 1
     indexInlined(d)
     if !check(f.*.body) {
         if trace && f.*.isAlwaysInline { traceRefusal(f, reasonName(unsupportedReason)) }
@@ -2436,10 +2981,22 @@ fn inlineCall(n: usize) -> (bool, usize) {
         at += 1
         argument = ast.node(argument).*.next
     }
+    // (`a + b + c`, `max(x, max(y, z))`: the function is inlined into its
+    // arguments too.)
+    const entries = f.*.inlineEntries
+    f.*.beingInlined = false
     at = count
     while at > 0 {
         at -= 1
         base.putWord(values + at * 8, expression(base.getWord(argumentNodes + at * 8)))
+    }
+    f.*.beingInlined = true
+    if f.*.inlineEntries != entries {
+        // (The body passed its check at the site in the arguments as it
+        // did here: the same body, its locals numbered alike.)
+        indexInlined(d)
+        const checked = check(f.*.body)
+        classifyInlined(d)
     }
     var cell = f.*.params
     at = 0
@@ -2692,7 +3249,16 @@ pub fn expression(n: usize) -> usize {
     }
     if k == ast.CAST {
         const value = expression(node.*.lhs)
-        return cast(value, ast.typeOf(node.*.lhs), node.*.ty)
+        const from = ast.typeOf(node.*.lhs)
+        if isWideType(node.*.ty) { return wideFrom(n, value, from, node.*.ty) }
+        if isWideType(from) {
+            const tk = types.kind(node.*.ty)
+            if tk == types.VOID { return lir.NONE }
+            if tk == types.BOOL { return wideNonZero(value) }
+            // An integer or a pointer: the low word, made canonical.
+            return canonical(wideLow(value), node.*.ty)
+        }
+        return cast(value, from, node.*.ty)
     }
     if k == ast.MEMZERO && node.*.variable == 0 {
         // `value` bytes zeroed at the address `lhs`.
@@ -2717,6 +3283,10 @@ pub fn expression(n: usize) -> usize {
     if k == ast.NOT { return isZero(expression(node.*.lhs), ast.typeOf(node.*.lhs)) }
     if k == ast.BITNOT {
         const value = expression(node.*.lhs)
+        if isWideType(node.*.ty) {
+            const ones = constant(tI64, -1)
+            return wideMake(n, word(lir.Opcode.bit_xor, wideLow(value), ones), word(lir.Opcode.bit_xor, wideHigh(value), ones))
+        }
         return canonical(emit(lir.Opcode.bit_xor, tyOf(node.*.ty), value, constant(tI64, -1), lir.NONE), node.*.ty)
     }
     if k == ast.LOGAND || k == ast.LOGOR { return logical(n) }
@@ -2757,9 +3327,32 @@ pub fn expression(n: usize) -> usize {
 // ---------------------------------------------------------------------------
 // Statements
 
+// Past this many cases a switch's value is found by halving the sorted
+// cases (a compare and a branch per halving) rather than tried against
+// each case in turn: WebCore's switches over a CSS property's ID have
+// hundreds of cases, and the style builder ran through them one by one
+// for every property it applied.
+const SWITCH_LINEAR: usize = 6
+
 fn switchStatement(n: usize) -> void {
     const node = ast.node(n)
     const value = expression(node.*.cond)
+    // (A case whose statement is `__builtin_unreachable();`, as
+    // mpark::variant's switch_at has for the alternatives past the
+    // variant's, is no run's: no test for it; a default such is any
+    // case's, so the last test of a run is not made.)
+    var cases: usize = 0
+    var skipped = false
+    var counted = node.*.cases
+    while counted != 0 {
+        if builtins.isUnreachable(ast.node(counted).*.lhs) { skipped = true } else { cases += 1 }
+        counted = ast.node(counted).*.caseNext
+    }
+    const defaultGone = node.*.defaultCase != 0 && builtins.isUnreachable(ast.node(node.*.defaultCase).*.lhs)
+    if cases > SWITCH_LINEAR || skipped || defaultGone {
+        switchTree(n, value, cases, defaultGone)
+        return
+    }
     var c = node.*.cases
     while c != 0 {
         const low = ast.node(c).*.value
@@ -2781,6 +3374,123 @@ fn switchStatement(n: usize) -> void {
     if node.*.defaultCase != 0 { branchTo(blockOf(ast.node(node.*.defaultCase).*.label)) } else { branchTo(blockOf(node.*.breakLabel)) }
     statement(node.*.then)
     openBlock(blockOf(node.*.breakLabel))
+}
+
+// A switch of many cases: the cases sorted by their low value (as the
+// controlling type compares), then a tree of `value < low` tests down to
+// runs of at most SWITCH_LINEAR cases, each tried in turn, then the
+// default.
+fn switchTree(n: usize, value: usize, cases: usize, defaultGone: bool) -> void {
+    const node = ast.node(n)
+    const unsigned = types.isUnsigned(ast.typeOf(node.*.cond))
+    // Three words a case: low, high, the case's node.
+    const table = base.scratchWords(cases * 3)
+    var count: usize = 0
+    var c = node.*.cases
+    while c != 0 {
+        if builtins.isUnreachable(ast.node(c).*.lhs) {
+            c = ast.node(c).*.caseNext
+            continue
+        }
+        const low = ast.node(c).*.value
+        // (Insertion: the cases come mostly in order.)
+        var at = count
+        while at > 0 && caseBefore(@bitCast(i64, base.getWord(table + (at - 1) * 24)), low, unsigned) == false {
+            base.putWord(table + at * 24, base.getWord(table + (at - 1) * 24))
+            base.putWord(table + at * 24 + 8, base.getWord(table + (at - 1) * 24 + 8))
+            base.putWord(table + at * 24 + 16, base.getWord(table + (at - 1) * 24 + 16))
+            at -= 1
+        }
+        base.putWord(table + at * 24, @bitCast(usize, low))
+        base.putWord(table + at * 24 + 8, @bitCast(usize, ast.node(c).*.high))
+        base.putWord(table + at * 24 + 16, c)
+        count += 1
+        c = ast.node(c).*.caseNext
+    }
+    const otherwise = if node.*.defaultCase != 0 { blockOf(ast.node(node.*.defaultCase).*.label) } else { blockOf(node.*.breakLabel) }
+    if count == 0 { branchTo(otherwise) } else { switchRange(value, table, 0, count, unsigned, otherwise, defaultGone) }
+    statement(node.*.then)
+    openBlock(blockOf(node.*.breakLabel))
+}
+
+// Whether a case of low value `a` goes before one of `b`.
+fn caseBefore(a: i64, b: i64, unsigned: bool) -> bool {
+    if unsigned { return @bitCast(u64, a) < @bitCast(u64, b) }
+    return a < b
+}
+
+// The tests for the sorted cases `first` up to `end` of `table`, in the
+// block open now; a value none of them takes goes to `otherwise`.
+fn switchRange(value: usize, table: usize, first: usize, end: usize, unsigned: bool, otherwise: usize, otherwiseGone: bool) -> void {
+    if end - first <= SWITCH_LINEAR {
+        var at = first
+        while at < end {
+            const low = @bitCast(i64, base.getWord(table + at * 24))
+            const high = @bitCast(i64, base.getWord(table + at * 24 + 8))
+            const target = blockOf(ast.node(base.getWord(table + at * 24 + 16)).*.label)
+            if otherwiseGone && at + 1 == end {
+                // (No value but this case's reaches here.)
+                branchTo(target)
+                return
+            }
+            const next = newBlock()
+            if low == high {
+                const hit = emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.eq)), value, constant(tI64, low))
+                condBranch(hit, target, next)
+            } else {
+                const shifted = emit(lir.Opcode.sub, tU64, value, constant(tI64, low), lir.NONE)
+                const hit = emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(lir.CmpPredicate.ule)), shifted, constant(tI64, high -% low))
+                condBranch(hit, target, next)
+            }
+            openBlock(next)
+            at += 1
+        }
+        branchTo(otherwise)
+        return
+    }
+    const middle = first + (end - first) / 2
+    const pivot = @bitCast(i64, base.getWord(table + middle * 24))
+    const below = newBlock()
+    const above = newBlock()
+    const less = emit(lir.Opcode.icmp, tI32, @intCast(usize, @intFromEnum(if unsigned { lir.CmpPredicate.ult } else { lir.CmpPredicate.lt })), value, constant(tI64, pivot))
+    condBranch(less, below, above)
+    openBlock(below)
+    switchRange(value, table, first, middle, unsigned, otherwise, otherwiseGone)
+    openBlock(above)
+    switchRange(value, table, middle, end, unsigned, otherwise, otherwiseGone)
+}
+
+// A loop's condition made at the loop's end as well as before it: one
+// of at most this many nodes, of operators, variables, numbers, members
+// and casts only (no call, which may be inlined, no statement
+// expression, which may hold labels).
+const ROTATE_NODES: i64 = 24
+
+// What is left of `budget` once the condition's nodes are counted; 0
+// when it is spent or the condition holds a node not made twice.
+fn rotatable(n: usize, budget: i64) -> i64 {
+    if n == 0 { return budget }
+    if budget <= 1 { return 0 }
+    const node = ast.node(n)
+    const k = node.*.kind
+    const left = budget - 1
+    if k == ast.VAR || k == ast.NUM { return left }
+    if k == ast.ADD || k == ast.SUB || k == ast.MUL || k == ast.DIV || k == ast.MOD || k == ast.BITAND || k == ast.BITOR || k == ast.BITXOR || k == ast.SHL || k == ast.SHR || k == ast.EQ || k == ast.NE || k == ast.LT || k == ast.LE || k == ast.LOGAND || k == ast.LOGOR || k == ast.ASSIGN || k == ast.COMMA {
+        const after = rotatable(node.*.lhs, left)
+        if after == 0 { return 0 }
+        return rotatable(node.*.rhs, after)
+    }
+    if k == ast.ADDR || k == ast.DEREF || k == ast.NOT || k == ast.BITNOT || k == ast.CAST || k == ast.NEG || k == ast.BITCAST || k == ast.MEMBER {
+        return rotatable(node.*.lhs, left)
+    }
+    if k == ast.COND {
+        const tested = rotatable(node.*.cond, left)
+        if tested == 0 { return 0 }
+        const then = rotatable(node.*.then, tested)
+        if then == 0 { return 0 }
+        return rotatable(node.*.els, then)
+    }
+    return 0
 }
 
 fn returnStatement(n: usize) -> void {
@@ -2806,7 +3516,11 @@ fn returnStatement(n: usize) -> void {
         const hidden = base.getWord(ast.obj(fnObj).*.params)
         const slot = slotOf(hidden)
         const destination = if slot.0 { loadWidth(slot.1, tU64, lir.NONE, false) } else { loadWidth(localAddress(hidden), tU64, 8, false) }
-        copyBytes(destination, value, @intCast(usize, size))
+        // (A value made in the buffer itself, its address read from the
+        // same slot, is there already: no copy onto itself.)
+        const made = lir.getInst(ir(), value)
+        const inPlace = slot.0 && made.opcode == lir.Opcode.load && made.arg0 == slot.1
+        if !inPlace { copyBytes(destination, value, @intCast(usize, size)) }
         terminate(flaggedRet(tU64, destination))
         return
     }
@@ -2841,7 +3555,7 @@ pub fn statement(n: usize) -> void {
         const otherwise = newBlock()
         const done = newBlock()
         const then = newBlock()
-        condBranch(truth(node.*.cond), then, otherwise)
+        branchOn(node.*.cond, then, otherwise)
         openBlock(then)
         statement(node.*.then)
         branchTo(done)
@@ -2854,9 +3568,22 @@ pub fn statement(n: usize) -> void {
         const begin = newBlock()
         const body = newBlock()
         if node.*.init != 0 { statement(node.*.init) }
+        if node.*.cond != 0 && rotatable(node.*.cond, ROTATE_NODES) > 0 {
+            // Tested before the first run and again at the end of each
+            // (the condition made twice): one branch a turn, back to the
+            // body, not a jump to the test and the test's branch.
+            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            openBlock(body)
+            statement(node.*.then)
+            openBlock(blockOf(node.*.continueLabel))
+            if node.*.inc != 0 { const stepped = expression(node.*.inc) }
+            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            openBlock(blockOf(node.*.breakLabel))
+            return
+        }
         openBlock(begin)
         if node.*.cond != 0 {
-            condBranch(truth(node.*.cond), body, blockOf(node.*.breakLabel))
+            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
         }
         openBlock(body)
         statement(node.*.then)
@@ -2871,7 +3598,7 @@ pub fn statement(n: usize) -> void {
         openBlock(begin)
         statement(node.*.then)
         openBlock(blockOf(node.*.continueLabel))
-        condBranch(truth(node.*.cond), begin, blockOf(node.*.breakLabel))
+        branchOn(node.*.cond, begin, blockOf(node.*.breakLabel))
         openBlock(blockOf(node.*.breakLabel))
         return
     }
@@ -2958,7 +3685,9 @@ fn parameters(fn_obj: usize) -> void {
                 const place = localAddress(p)
                 const first = if size < 8 { size } else { 8 }
                 if gen.hasFloat(ty, 0, 8, 0) {
-                    const value = emit(lir.Opcode.param, tF64, lir.NONE, lir.NONE, lir.NONE)
+                    // (An eightbyte of 4 bytes, one float, is that float:
+                    // typed so, its loads fold to it.)
+                    const value = emit(lir.Opcode.param, if first == 4 { tF32 } else { tF64 }, lir.NONE, lir.NONE, lir.NONE)
                     storeWidth(place, value, @intCast(usize, first))
                 } else {
                     const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
@@ -2966,7 +3695,7 @@ fn parameters(fn_obj: usize) -> void {
                 }
                 if size > 8 {
                     if gen.hasFloat(ty, 8, 16, 0) {
-                        const value = emit(lir.Opcode.param, tF64, lir.NONE, lir.NONE, lir.NONE)
+                        const value = emit(lir.Opcode.param, if size - 8 == 4 { tF32 } else { tF64 }, lir.NONE, lir.NONE, lir.NONE)
                         storeWidth(offsetBy(place, 8), value, @intCast(usize, size - 8))
                     } else {
                         const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
@@ -3090,6 +3819,11 @@ pub fn genFunction(fn_obj: usize) -> bool {
         }
     }
     promotePlaces()
+    var again: usize = 0
+    while again < 4 && forwardSlotAddresses() {
+        promotePlaces()
+        again += 1
+    }
     if trace { dump(fn_obj, ir(), "places promoted") }
     // (The inlined bodies' places below the function's own locals.)
     ast.obj(fn_obj).*.stackSize = types.alignTo(ast.obj(fn_obj).*.stackSize, 16)

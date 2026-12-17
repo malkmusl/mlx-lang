@@ -240,6 +240,37 @@ def composited(dark=False):
     c.save("composited-forcedark-expected.png" if dark else "composited-expected.png")
 
 
+def groups():
+    """groups.html: the translucent group of two layers that overlap (the
+    green one over the red one, at half)."""
+    c = Canvas()
+    c.fill(20, 20, 80, 100, (255, 0, 0), 0.5)
+    c.fill(100, 20, 120, 100, (0, 128, 0), 0.5)
+    c.save("groups-expected.png")
+
+
+def blend():
+    """blend.html: the cyan layer multiplied over the red one (black) and
+    the yellow parent (green)."""
+    c = Canvas()
+    c.fill(300, 20, 80, 100, (255, 0, 0))
+    c.fill(380, 20, 40, 100, (0, 0, 0))
+    c.fill(420, 20, 80, 100, (0, 255, 0))
+    c.save("blend-expected.png")
+
+
+def filters():
+    """filters.html: the boxes as they are without their filters (their
+    blurred edges and the shadow are allowed to differ), the blue band,
+    the header half white over it."""
+    c = Canvas()
+    c.fill(40, 40, 200, 100, (255, 0, 0))
+    c.fill(40, 220, 200, 100, (0, 160, 0))
+    c.fill(0, 400, 800, 200, (0, 0, 255))
+    c.fill(300, 450, 200, 80, (255, 255, 255), 0.5)
+    c.save("filters-expected.png")
+
+
 def fixed():
     """fixed.html: the bands scrolled up by 250, the fixed box over them."""
     c = Canvas()
@@ -332,6 +363,9 @@ if __name__ == "__main__":
     mediadark()
     composited()
     composited(True)
+    groups()
+    blend()
+    filters()
     fixed()
     overflow()
     perspective()

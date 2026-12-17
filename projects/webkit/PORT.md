@@ -822,6 +822,20 @@ port takes:
   display a Skia context (`PlatformDisplay::skiaGLContext`, the port's):
   WebKit accelerates a canvas' buffers (`RenderingPurpose::Canvas`, a
   WebGL canvas drawn into a 2D one) whenever there is one.
+- **The CPU's compositor's surfaces: raster.** `SkiaCompositingLayer`
+  makes an intermediate surface for a filter, a backdrop filter, a
+  translucent group or a blend mode whose children overlap, and a mask,
+  as a Ganesh render target of the shared display's `GrDirectContext`:
+  on the CPU's compositor there is none (`PlatformDisplay::sharedDisplay()`
+  aborted; a blur, a drop shadow or a backdrop filter crashed Voyager on
+  YouTube). SkiaCompositingLayerMlx.cpp compiles the upstream file
+  (lists/webcore-mlx-skipped.txt) after a display of its own whose
+  context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
+  surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
+  nothing. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  and filters.html (blend.html is known to fail on the GPU's compositor:
+  TextureMapper, WebKitGTK's too, does not blend a layer with what is
+  under it).
 - **The tiles' painting, the port's** (WebKit's files take GL for
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and

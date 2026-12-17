@@ -26,15 +26,15 @@ typedef __m128 __m128_u;
    b's gt); the unary ones over a alone; the masks to eax. The loads are
    unaligned (movdqu, movupd): nothing is asked of the locals. */
 #define __MLXCC_BIN(name, type, insn) \
-    static inline type name(type a, type b) { __builtin_mlxcc_asm("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\n" insn " %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", &a, &b); return a; }
+    static inline type name(type a, type b) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\n" insn " %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", &a, &b); return a; }
 #define __MLXCC_BINR(name, type, insn) \
-    static inline type name(type a, type b) { __builtin_mlxcc_asm("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\n" insn " %xmm0, %xmm1\nmovdqu %xmm1, (%rdi)", &a, &b); return a; }
+    static inline type name(type a, type b) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\n" insn " %xmm0, %xmm1\nmovdqu %xmm1, (%rdi)", &a, &b); return a; }
 #define __MLXCC_UNARY(name, type, insn) \
-    static inline type name(type a) { __builtin_mlxcc_asm("movdqu (%rdi), %xmm0\n" insn " %xmm0, %xmm0\nmovdqu %xmm0, (%rdi)", &a); return a; }
+    static inline type name(type a) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\n" insn " %xmm0, %xmm0\nmovdqu %xmm0, (%rdi)", &a); return a; }
 #define __MLXCC_CONVERT(name, from, to, insn) \
-    static inline to name(from a) { to r; __builtin_mlxcc_asm("movdqu (%rsi), %xmm0\n" insn " %xmm0, %xmm0\nmovdqu %xmm0, (%rdi)", &r, &a); return r; }
+    static inline to name(from a) { to r; __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\n" insn " %xmm0, %xmm0\nmovdqu %xmm0, (%rdi)", &r, &a); return r; }
 #define __MLXCC_MASK(name, type, insn) \
-    static inline int name(type a) { return (int)__builtin_mlxcc_asm("movdqu (%rdi), %xmm0\n" insn " %xmm0, %eax", &a); }
+    static inline int name(type a) { return (int)__builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\n" insn " %xmm0, %eax", &a); }
 
 
 #define _MM_EXCEPT_INVALID 0x0001
@@ -106,22 +106,22 @@ static inline float _mm_cvtss_f32(__m128 a) { return a.__f[0]; }
 static inline __m128 _mm_load_ss(const float *p) { __m128 r; __builtin_mlxcc_asm("movss (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
 static inline __m128 _mm_load1_ps(const float *p) { __m128 r; __builtin_mlxcc_asm("movss (%rsi), %xmm0\nshufps $0, %xmm0, %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
 #define _mm_load_ps1 _mm_load1_ps
-static inline __m128 _mm_loadu_ps(const float *p) { __m128 r; __builtin_mlxcc_asm("movups (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
+static inline __m128 _mm_loadu_ps(const float *p) { __m128 r; __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
 static inline __m128 _mm_load_ps(const float *p) { return _mm_loadu_ps(p); }
-static inline __m128 _mm_loadr_ps(const float *p) { __m128 r; __builtin_mlxcc_asm("movups (%rsi), %xmm0\nshufps $27, %xmm0, %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
-static inline __m128 _mm_loadh_pi(__m128 a, const __m64 *p) { __builtin_mlxcc_asm("movups (%rdi), %xmm0\nmovhps (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &a, p); return a; }
-static inline __m128 _mm_loadl_pi(__m128 a, const __m64 *p) { __builtin_mlxcc_asm("movups (%rdi), %xmm0\nmovlps (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &a, p); return a; }
+static inline __m128 _mm_loadr_ps(const float *p) { __m128 r; __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\nshufps $27, %xmm0, %xmm0\nmovups %xmm0, (%rdi)", &r, p); return r; }
+static inline __m128 _mm_loadh_pi(__m128 a, const __m64 *p) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovhps (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &a, p); return a; }
+static inline __m128 _mm_loadl_pi(__m128 a, const __m64 *p) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovlps (%rsi), %xmm0\nmovups %xmm0, (%rdi)", &a, p); return a; }
 static inline void _mm_store_ss(float *p, __m128 a) { *p = a.__f[0]; }
-static inline void _mm_storeu_ps(float *p, __m128 a) { __builtin_mlxcc_asm("movups (%rsi), %xmm0\nmovups %xmm0, (%rdi)", p, &a); }
+static inline void _mm_storeu_ps(float *p, __m128 a) { __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\nmovups %xmm0, (%rdi)", p, &a); }
 static inline void _mm_store_ps(float *p, __m128 a) { _mm_storeu_ps(p, a); }
 static inline void _mm_store1_ps(float *p, __m128 a) { p[0] = p[1] = p[2] = p[3] = a.__f[0]; }
 #define _mm_store_ps1 _mm_store1_ps
 static inline void _mm_storer_ps(float *p, __m128 a) { p[0] = a.__f[3]; p[1] = a.__f[2]; p[2] = a.__f[1]; p[3] = a.__f[0]; }
-static inline void _mm_storeh_pi(__m64 *p, __m128 a) { __builtin_mlxcc_asm("movups (%rsi), %xmm0\nmovhps %xmm0, (%rdi)", p, &a); }
-static inline void _mm_storel_pi(__m64 *p, __m128 a) { __builtin_mlxcc_asm("movups (%rsi), %xmm0\nmovlps %xmm0, (%rdi)", p, &a); }
+static inline void _mm_storeh_pi(__m64 *p, __m128 a) { __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\nmovhps %xmm0, (%rdi)", p, &a); }
+static inline void _mm_storel_pi(__m64 *p, __m128 a) { __builtin_mlxcc_asm("movq (%rsi), %xmm0\nmovhps 8(%rsi), %xmm0\nmovlps %xmm0, (%rdi)", p, &a); }
 static inline void _mm_stream_ps(float *p, __m128 a) { _mm_storeu_ps(p, a); }
 static inline void _mm_stream_pi(__m64 *p, __m64 a) { *p = a; }
-static inline __m128 _mm_move_ss(__m128 a, __m128 b) { __builtin_mlxcc_asm("movups (%rdi), %xmm0\nmovups (%rsi), %xmm1\nmovss %xmm1, %xmm0\nmovups %xmm0, (%rdi)", &a, &b); return a; }
+static inline __m128 _mm_move_ss(__m128 a, __m128 b) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nmovss %xmm1, %xmm0\nmovups %xmm0, (%rdi)", &a, &b); return a; }
 
 /* All four lanes (_ps) or the first (_ss, the others a's). */
 __MLXCC_BIN(_mm_add_ps, __m128, "addps")
@@ -195,9 +195,9 @@ static inline int _mm_cvttss_si32(__m128 a) { return (int)__builtin_mlxcc_asm("c
 static inline long long _mm_cvttss_si64(__m128 a) { return __builtin_mlxcc_asm("cvttss2si (%rdi), %rax", &a); }
 #define _mm_cvttss_si64x _mm_cvttss_si64
 #define _mm_cvtss_si64x _mm_cvtss_si64
-static inline __m128 _mm_cvtsi32_ss(__m128 a, int b) { __builtin_mlxcc_asm("movups (%rdi), %xmm0\ncvtsi2ss %esi, %xmm0\nmovups %xmm0, (%rdi)", &a, b); return a; }
+static inline __m128 _mm_cvtsi32_ss(__m128 a, int b) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\ncvtsi2ss %esi, %xmm0\nmovups %xmm0, (%rdi)", &a, b); return a; }
 #define _mm_cvt_si2ss _mm_cvtsi32_ss
-static inline __m128 _mm_cvtsi64_ss(__m128 a, long long b) { __builtin_mlxcc_asm("movups (%rdi), %xmm0\ncvtsi2ssq %rsi, %xmm0\nmovups %xmm0, (%rdi)", &a, b); return a; }
+static inline __m128 _mm_cvtsi64_ss(__m128 a, long long b) { __builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\ncvtsi2ssq %rsi, %xmm0\nmovups %xmm0, (%rdi)", &a, b); return a; }
 #define _mm_cvtsi64x_ss _mm_cvtsi64_ss
 static inline __m64 _mm_cvtps_pi32(__m128 a) { __m64 r; r.__i[0] = __mlxcc_cvt32(__mlxcc_rint(a.__f[0])); r.__i[1] = __mlxcc_cvt32(__mlxcc_rint(a.__f[1])); return r; }
 #define _mm_cvt_ps2pi _mm_cvtps_pi32
@@ -222,7 +222,7 @@ static inline __m64 _mm_cvtps_pi8(__m128 a) {
     return r;
 }
 
-#define _mm_shuffle_ps(a, b, imm) ({ __m128 __a = (a), __b = (b); __builtin_mlxcc_asmi("movups (%rdi), %xmm0\nmovups (%rsi), %xmm1\nshufps $%i, %xmm1, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
+#define _mm_shuffle_ps(a, b, imm) ({ __m128 __a = (a), __b = (b); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nshufps $%i, %xmm1, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
 __MLXCC_BIN(_mm_unpackhi_ps, __m128, "unpckhps")
 __MLXCC_BIN(_mm_unpacklo_ps, __m128, "unpcklps")
 __MLXCC_BIN(_mm_movehl_ps, __m128, "movhlps")

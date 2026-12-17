@@ -22,17 +22,17 @@
 
 /* The blends: b's lanes where the mask's are set (the top bit of each
    byte, or of each lane for the floating-point ones). */
-static inline __m128i _mm_blendv_epi8(__m128i a, __m128i b, __m128i mask) { __builtin_mlxcc_asm("movdqu (%rdx), %xmm0\nmovdqu (%rdi), %xmm1\nmovdqu (%rsi), %xmm2\npblendvb %xmm0, %xmm2, %xmm1\nmovdqu %xmm1, (%rdi)", &a, &b, &mask); return a; }
-static inline __m128 _mm_blendv_ps(__m128 a, __m128 b, __m128 mask) { __builtin_mlxcc_asm("movups (%rdx), %xmm0\nmovups (%rdi), %xmm1\nmovups (%rsi), %xmm2\nblendvps %xmm0, %xmm2, %xmm1\nmovups %xmm1, (%rdi)", &a, &b, &mask); return a; }
-static inline __m128d _mm_blendv_pd(__m128d a, __m128d b, __m128d mask) { __builtin_mlxcc_asm("movupd (%rdx), %xmm0\nmovupd (%rdi), %xmm1\nmovupd (%rsi), %xmm2\nblendvpd %xmm0, %xmm2, %xmm1\nmovupd %xmm1, (%rdi)", &a, &b, &mask); return a; }
-#define _mm_blend_epi16(a, b, imm) ({ __m128i __a = (a), __b = (b); __builtin_mlxcc_asmi("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\npblendw $%i, %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
+static inline __m128i _mm_blendv_epi8(__m128i a, __m128i b, __m128i mask) { __builtin_mlxcc_asm("movq (%rdx), %xmm0\nmovhps 8(%rdx), %xmm0\nmovq (%rdi), %xmm1\nmovhps 8(%rdi), %xmm1\nmovq (%rsi), %xmm2\nmovhps 8(%rsi), %xmm2\npblendvb %xmm0, %xmm2, %xmm1\nmovdqu %xmm1, (%rdi)", &a, &b, &mask); return a; }
+static inline __m128 _mm_blendv_ps(__m128 a, __m128 b, __m128 mask) { __builtin_mlxcc_asm("movq (%rdx), %xmm0\nmovhps 8(%rdx), %xmm0\nmovq (%rdi), %xmm1\nmovhps 8(%rdi), %xmm1\nmovq (%rsi), %xmm2\nmovhps 8(%rsi), %xmm2\nblendvps %xmm0, %xmm2, %xmm1\nmovups %xmm1, (%rdi)", &a, &b, &mask); return a; }
+static inline __m128d _mm_blendv_pd(__m128d a, __m128d b, __m128d mask) { __builtin_mlxcc_asm("movq (%rdx), %xmm0\nmovhps 8(%rdx), %xmm0\nmovq (%rdi), %xmm1\nmovhps 8(%rdi), %xmm1\nmovq (%rsi), %xmm2\nmovhps 8(%rsi), %xmm2\nblendvpd %xmm0, %xmm2, %xmm1\nmovupd %xmm1, (%rdi)", &a, &b, &mask); return a; }
+#define _mm_blend_epi16(a, b, imm) ({ __m128i __a = (a), __b = (b); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\npblendw $%i, %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
 static inline __m128 _mm_blend_ps(__m128 a, __m128 b, int imm) { int i; for (i = 0; i < 4; i++) if (imm & (1 << i)) a.__f[i] = b.__f[i]; return a; }
 static inline __m128d _mm_blend_pd(__m128d a, __m128d b, int imm) { if (imm & 1) a.__d[0] = b.__d[0]; if (imm & 2) a.__d[1] = b.__d[1]; return a; }
 
 /* ptest: ZF when a & mask is zero, CF when ~a & mask is. */
-static inline int _mm_testz_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\nptest %xmm1, %xmm0\nsete %al\nmovzbl %al, %eax", &a, &mask); }
-static inline int _mm_testc_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\nptest %xmm1, %xmm0\nsetb %al\nmovzbl %al, %eax", &a, &mask); }
-static inline int _mm_testnzc_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\nptest %xmm1, %xmm0\nseta %al\nmovzbl %al, %eax", &a, &mask); }
+static inline int _mm_testz_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nptest %xmm1, %xmm0\nsete %al\nmovzbl %al, %eax", &a, &mask); }
+static inline int _mm_testc_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nptest %xmm1, %xmm0\nsetb %al\nmovzbl %al, %eax", &a, &mask); }
+static inline int _mm_testnzc_si128(__m128i a, __m128i mask) { return (int)__builtin_mlxcc_asm("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nptest %xmm1, %xmm0\nseta %al\nmovzbl %al, %eax", &a, &mask); }
 static inline int _mm_test_all_zeros(__m128i mask, __m128i a) { return _mm_testz_si128(a, mask); }
 static inline int _mm_test_all_ones(__m128i a) { return _mm_testc_si128(a, _mm_cmpeq_epi32(a, a)); }
 static inline int _mm_test_mix_ones_zeros(__m128i a, __m128i mask) { return _mm_testnzc_si128(a, mask); }
@@ -63,10 +63,10 @@ __MLXCC_UNARY(_mm_cvtepu16_epi64, __m128i, "pmovzxwq")
 __MLXCC_UNARY(_mm_cvtepu32_epi64, __m128i, "pmovzxdq")
 
 /* The roundings, by the immediate's mode (_MM_FROUND_*). */
-#define _mm_round_pd(a, imm) ({ __m128d __a = (a); __builtin_mlxcc_asmi("movupd (%rdi), %xmm0\nroundpd $%i, %xmm0, %xmm0\nmovupd %xmm0, (%rdi)", (imm), &__a); __a; })
-#define _mm_round_ps(a, imm) ({ __m128 __a = (a); __builtin_mlxcc_asmi("movups (%rdi), %xmm0\nroundps $%i, %xmm0, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a); __a; })
-#define _mm_round_sd(a, b, imm) ({ __m128d __a = (a), __b = (b); __builtin_mlxcc_asmi("movupd (%rdi), %xmm0\nmovupd (%rsi), %xmm1\nroundsd $%i, %xmm1, %xmm0\nmovupd %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
-#define _mm_round_ss(a, b, imm) ({ __m128 __a = (a), __b = (b); __builtin_mlxcc_asmi("movups (%rdi), %xmm0\nmovups (%rsi), %xmm1\nroundss $%i, %xmm1, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
+#define _mm_round_pd(a, imm) ({ __m128d __a = (a); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nroundpd $%i, %xmm0, %xmm0\nmovupd %xmm0, (%rdi)", (imm), &__a); __a; })
+#define _mm_round_ps(a, imm) ({ __m128 __a = (a); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nroundps $%i, %xmm0, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a); __a; })
+#define _mm_round_sd(a, b, imm) ({ __m128d __a = (a), __b = (b); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nroundsd $%i, %xmm1, %xmm0\nmovupd %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
+#define _mm_round_ss(a, b, imm) ({ __m128 __a = (a), __b = (b); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\nroundss $%i, %xmm1, %xmm0\nmovups %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
 #define _mm_floor_pd(a) _mm_round_pd((a), _MM_FROUND_FLOOR)
 #define _mm_floor_ps(a) _mm_round_ps((a), _MM_FROUND_FLOOR)
 #define _mm_floor_sd(a, b) _mm_round_sd((a), (b), _MM_FROUND_FLOOR)

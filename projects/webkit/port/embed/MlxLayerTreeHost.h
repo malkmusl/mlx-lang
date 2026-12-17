@@ -137,7 +137,9 @@ public:
     // row; what the frame does not cover is cleared), DAMAGE the
     // rectangles that changed since the last take (all of it after a
     // resize or a first take); false when no frame is composed yet.
-    bool takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage);
+    // (INTACT: the pixels hold the frame taken last, of this size: only
+    // what changed since is copied.)
+    bool takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact = false);
     // Whether takeFrame's frame is copied into the pixels by the GPU (the
     // pixels then memory the GPU can import: a wl_shm pool's).
     bool presentsDirectly() const { return m_presentsDirectly; }

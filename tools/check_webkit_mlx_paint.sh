@@ -92,6 +92,8 @@ while read -r page tolerance allow cause; do
         echo "skip $page: no Vulkan driver manifest (install mesa-vulkan-drivers for lavapipe)"
         continue
     fi
+    # (Known to fail only on the GPU's compositor: on the CPU's it passes.)
+    if [[ "$cause" == known-on-gpu:* ]] && [[ ${MLX_COMPOSITING:-} == cpu || $vulkan -eq 0 ]]; then cause=""; fi
     flags=()
     if [[ "$page" == *@dark ]]; then
         name=$name-dark
@@ -102,7 +104,7 @@ while read -r page tolerance allow cause; do
     fi
     out=$work/$name.png
     status=0
-    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" timeout 300 "$program" --size 800x600 --font "$ahem" "${flags[@]}" \
+    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" ${MLX_COMPOSITING:+MLX_COMPOSITING="$MLX_COMPOSITING"} timeout 300 "$program" --size 800x600 --font "$ahem" "${flags[@]}" \
         --png "$out" --reference "$pages/$name-expected.png" --tolerance "$tolerance" --allow "$allow" \
         "$repo_root/$pages/$file" > /dev/null 2> "$work/err.txt" || status=$?
     [[ -n "$keep" && -f "$out" ]] && cp "$out" "$keep/"
