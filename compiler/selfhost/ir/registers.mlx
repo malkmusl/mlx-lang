@@ -150,6 +150,9 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         countCalls(ir, spans.calls, spans.clobbers, count)
         markCrossBlockValues(ir, widths, spans.order, spans.lasts, spans.firsts, spans.clobbers, count)
     }
+    // (spans.order is scratch until assign.)
+    markAddressBases(ir, spans.order, widths, count)
+    addressBases = spans.order
     scoreSlots(ir, weights, scores, widths, count)
     if valueHomeCapacity != 0 && floatHomes { markFloatSlots(ir, spans.kinds, count) }
     if valueHomeCapacity != 0 && scratchHomes {
@@ -268,6 +271,84 @@ fn scoreAccess(scores: [*]usize, widths: [*]usize, slot: usize, code: usize, is_
         if !is_store { widths[slot] = code }
     }
     scores[slot] = scores[slot] + weight
+}
+
+// Per value, the base of a gep the backend leaves to the loads and
+// stores that read it (State.deferredAddress: a constant offset, read
+// only as an address), else lir.NONE; run's scratch, valid while it runs.
+var addressBases: [*]usize = undefined
+
+// Such a gep is made nowhere, so it needs no home: its base is read
+// where its loads and stores are, and lives across the blocks it does
+// (widths: the gep's CROSS_BLOCK moved to its base).
+fn markAddressBases(ir: *lir.Lir, bases: [*]usize, widths: [*]usize, count: usize) -> void {
+    var buffer: [OPERAND_CAPACITY]usize = undefined
+    var index: usize = 0
+    while index < count {
+        bases[index] = lir.NONE
+        index += 1
+    }
+    // A gep of a constant offset: candidate (its own index); one read as
+    // a value: count (no gep's index is count).
+    index = 0
+    while index < count {
+        const inst = lir.instAt(ir, index)
+        if inst.*.opcode == lir.Opcode.gep && inst.*.arg0 < count && constantOffset(ir, inst.*, count) { bases[index] = index }
+        index += 1
+    }
+    index = 0
+    while index < count {
+        const inst = lir.instAt(ir, index)
+        const op = inst.*.opcode
+        const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
+        var address_seen = false
+        var at: usize = 0
+        while at < read && at < OPERAND_CAPACITY {
+            const value = buffer[at]
+            // (A load's address, a store's unless it stores it there too:
+            // State.initializeUses.)
+            const address = !address_seen && value == inst.*.arg0 && (op == lir.Opcode.load || (op == lir.Opcode.store && inst.*.arg1 != inst.*.arg0))
+            if address {
+                address_seen = true
+            } else if value < count && bases[value] == value {
+                bases[value] = count
+            }
+            at += 1
+        }
+        if op == lir.Opcode.icmp_br && inst.*.arg0 != lir.NONE && inst.*.arg0 < count {
+            const comparison = lir.instAt(ir, inst.*.arg0)
+            if comparison.*.arg1 < count && bases[comparison.*.arg1] == comparison.*.arg1 { bases[comparison.*.arg1] = count }
+            if comparison.*.arg2 < count && bases[comparison.*.arg2] == comparison.*.arg2 { bases[comparison.*.arg2] = count }
+        }
+        index += 1
+    }
+    index = 0
+    while index < count {
+        if bases[index] == index {
+            const base = lir.instAt(ir, index).*.arg0
+            bases[index] = base
+            if widths[index] == CROSS_BLOCK {
+                widths[index] = lir.NONE
+                if widths[base] == lir.NONE && isWordValue(ir, base) { widths[base] = CROSS_BLOCK }
+            }
+        } else {
+            bases[index] = lir.NONE
+        }
+        index += 1
+    }
+}
+
+// A gep's index a constant whose offset fits 32 bits (or none):
+// State.staticOffset.
+fn constantOffset(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    if inst.arg2 == 0 { return true }
+    if inst.arg2 > 2147483647 || inst.arg1 >= count { return false }
+    const index = lir.instAt(ir, inst.arg1)
+    if index.*.opcode != lir.Opcode.const_i { return false }
+    const value = @bitCast(i64, @intCast(u64, index.*.arg0))
+    if value < -2147483648 || value > 2147483647 { return false }
+    const offset = value * @intCast(i64, inst.arg2)
+    return offset >= -2147483648 && offset <= 2147483647
 }
 
 // The values (valueHomes) read in another block than their own, or in
@@ -532,6 +613,12 @@ fn scoreSlots(ir: *lir.Lir, weights: [*]usize, scores: [*]usize, widths: [*]usiz
             while at < read && at < OPERAND_CAPACITY {
                 const value = buffer[at]
                 if (parameterHomes && isParameter(ir, value, count)) || isValue(widths, value, count) { scores[value] = scores[value] + weights[index] }
+                // (A gep left to its loads and stores reads its base where
+                // they are: each of them a read of the base.)
+                if value < count && addressBases[value] != lir.NONE {
+                    const base = addressBases[value]
+                    if (parameterHomes && isParameter(ir, base, count)) || isValue(widths, base, count) { scores[base] = scores[base] + weights[index] }
+                }
                 at += 1
             }
         }
@@ -676,7 +763,8 @@ fn readOnEntry(ir: *lir.Lir, parameter: usize, count: usize) -> bool {
             const read = operands.collect(ir, inst.*, &buffer, OPERAND_CAPACITY)
             var at: usize = 0
             while at < read && at < OPERAND_CAPACITY {
-                if buffer[at] == parameter { reads = true }
+                // (Or through a gep its loads and stores take: markAddressBases.)
+                if buffer[at] == parameter || (buffer[at] < count && addressBases[buffer[at]] == parameter) { reads = true }
                 at += 1
             }
             if op == lir.Opcode.icmp_br && inst.*.arg0 != lir.NONE && inst.*.arg0 < count {
