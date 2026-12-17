@@ -137,6 +137,11 @@ pub const State = struct {
     deferredAtomicValue: i32
     deferredAtomicWidth: usize
     deferredAtomicPointer: usize
+    // A load made in the home register of the add, sub, and, or or xor
+    // right after it that reads it (on the left, last): there until then
+    // (nextOperationHome).
+    nextHomeValue: usize
+    nextHomeRegister: target.Register
     inPlaceCount: usize
     // Divisions, remainders and products by a constant power of two made
     // with shifts and masks (Arithmetic.emitPowerOfTwoDivision,
@@ -312,6 +317,8 @@ pub const State = struct {
             state.*.deferredAtomicValue = 0
             state.*.deferredAtomicWidth = 0
             state.*.deferredAtomicPointer = lir_module.NONE
+            state.*.nextHomeValue = lir_module.NONE
+            state.*.nextHomeRegister = target.Register.rax
             state.*.inPlaceCount = 0
             state.*.powerOfTwoCount = 0
             state.*.fusedGep = lir_module.NONE
@@ -1061,6 +1068,14 @@ pub const State = struct {
             Self.spillLazy(state, index, forward)
             return Self.homeRegister(forward)
         }
+        const into = Self.nextOperationHome(state, index)
+        if into != 0 {
+            // (Its old value's lazy loads read later go to their slots.)
+            Self.spillLazy(state, index, into)
+            state.*.nextHomeValue = index
+            state.*.nextHomeRegister = Self.homeRegister(into)
+            return state.*.nextHomeRegister
+        }
         if Self.canRetainNext(state, index) { return target.Register.rax }
         const at = Self.takeCacheRegister(state, index)
         if at == CACHE_COUNT { return target.Register.rax }
@@ -1094,7 +1109,9 @@ pub const State = struct {
         var operand: usize = 0
         while operand < 3 {
             const arg = if operand == 0 { instruction.arg0 } else if operand == 1 { instruction.arg1 } else { instruction.arg2 }
-            if arg != lir_module.NONE && arg < index {
+            // (Not the load made there for it, its left operand, worked
+            // on in place: nextOperationHome.)
+            if arg != lir_module.NONE && arg < index && arg != state.*.nextHomeValue {
                 if Self.valueHome(state, arg) == home { return true }
                 const held = Self.lazyRegister(state, arg)
                 if held.0 && held.1 == register { return true }
@@ -1326,6 +1343,7 @@ pub const State = struct {
     // The register a lazy load can be read from where it is used.
     pub fn lazyRegister(state: *Self, vreg: usize) -> (bool, target.Register) {
         if Self.isCached(state, vreg) { return -> (true, Self.cachedRegister(state, vreg)) }
+        if vreg == state.*.nextHomeValue && vreg != lir_module.NONE { return -> (true, state.*.nextHomeRegister) }
         if Self.isHomedParameter(state, vreg) { return -> (true, Self.parameterRegister(state, vreg)) }
         if !Self.isLazy(state, vreg) { return -> (false, target.Register.rax) }
         const home = Self.lazyHome(state, vreg)
@@ -1401,6 +1419,7 @@ pub const State = struct {
     // go to their slots (a later block may be reached on another path, or
     // after the register changed). A function's label starts afresh.
     pub fn settleLazy(state: *Self, index: usize, instruction: lir_module.Inst) -> void {
+        if state.*.nextHomeValue != lir_module.NONE && state.*.lastUse[state.*.nextHomeValue] < index { state.*.nextHomeValue = lir_module.NONE }
         Self.settleCache(state, index, instruction)
         if state.*.lazyPendingCount == 0 { return }
         const opcode = instruction.opcode
@@ -1574,6 +1593,10 @@ pub const State = struct {
     }
 
     pub fn loadOp(state: *Self, destination: target.Register, vreg: usize) -> void {
+        if vreg == state.*.nextHomeValue && vreg != lir_module.NONE {
+            if destination != state.*.nextHomeRegister { encoder.emitMovRegReg(state.*.enc, destination, state.*.nextHomeRegister) }
+            return
+        }
         if Self.isCached(state, vreg) {
             encoder.emitMovRegReg(state.*.enc, destination, Self.cachedRegister(state, vreg))
             return
@@ -1623,7 +1646,77 @@ pub const State = struct {
         // stores, deferredAddress.)
         if state.*.lastUse[index] != lir_module.NONE && state.*.lastUse[index] > next_index { return false }
         const next = lir_module.getInst(state.*.lir, next_index)
+        if Self.takesLeftInPlace(state, next_index, next, index) { return false }
         return Self.supportedConsumer(state, next) && Self.instructionUses(state, next, index)
+    }
+
+    // For a load read only by the add, sub, and, or or xor right after it
+    // (on its left), whose result has a home of its own: that home, where
+    // the load is made and the operation works on it, when the operation
+    // reads nothing else from there (0 otherwise).
+    fn nextOperationHome(state: *Self, index: usize) -> usize {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if instruction.opcode != lir_module.Opcode.load || !Self.deferrable(state, index) || Self.isFloatType(state, instruction.typeId) { return 0 }
+        if Self.valueHome(state, index) != 0 || Self.forwardTarget(state, index) != 0 || state.*.lazyPendingCount >= LAZY_PENDING { return 0 }
+        const next_index = Self.nextMakingCode(state, index)
+        if next_index == lir_module.NONE || state.*.lastUse[index] != next_index { return 0 }
+        const next = lir_module.getInst(state.*.lir, next_index)
+        const opcode = next.opcode
+        if opcode != lir_module.Opcode.add && opcode != lir_module.Opcode.sub && opcode != lir_module.Opcode.bit_and && opcode != lir_module.Opcode.bit_or && opcode != lir_module.Opcode.bit_xor { return 0 }
+        if next.arg0 != index || next.arg1 == index || Self.isFloatType(state, next.typeId) || !Self.deferrable(state, next_index) { return 0 }
+        // (Where the operation's result goes: done in 32 bits in the
+        // register of a zero extension right after it, that one's,
+        // Arithmetic.emitZeroExtended; none left to another instruction
+        // after it, an and to a branch's test, Arithmetic.deferTest.)
+        var maker = next_index
+        if next.flags & lir_module.FLAG_RETAIN_NEXT != 0 {
+            maker = Self.zeroExtension(state, index, next_index, next)
+            if maker == lir_module.NONE { return 0 }
+        }
+        var home = Self.valueHome(state, maker)
+        if home == 0 {
+            // (Or the register of the local its result is stored to,
+            // when it reads nothing of the local's: resultRegisterAfter.)
+            home = Self.forwardTarget(state, maker)
+            if home == 0 || Self.readsHome(state, maker, home) { return 0 }
+        }
+        const register = Self.homeRegister(home)
+        if next.arg1 != lir_module.NONE && next.arg1 < state.*.slotCapacity {
+            if Self.valueHome(state, next.arg1) == home { return 0 }
+            const held = Self.lazyRegister(state, next.arg1)
+            if held.0 && held.1 == register { return 0 }
+        }
+        return home
+    }
+
+    // The zero extension from 32 bits right after the operation at
+    // `index`, its only reader, that Arithmetic.emitZeroExtended makes
+    // with it (NONE when there is none), seen at `from`, before them.
+    fn zeroExtension(state: *Self, from: usize, index: usize, operation: lir_module.Inst) -> usize {
+        if state.*.valueReads[index] != 1 || Self.valueHome(state, index) != 0 { return lir_module.NONE }
+        // (Its constant a lazy one by then: one not made yet that makes
+        // no code, or one left lazy already.)
+        const constant = operation.arg1
+        if constant == lir_module.NONE || constant >= state.*.slotCapacity { return lir_module.NONE }
+        if !Self.lazyImmediate32(state, constant).0 && !(constant > from && Self.makesNoCode(state, constant) && lir_module.getInst(state.*.lir, constant).opcode == lir_module.Opcode.const_i) { return lir_module.NONE }
+        const next = Self.nextMakingCode(state, index)
+        if next == lir_module.NONE || state.*.lastUse[index] != next { return lir_module.NONE }
+        const extend = lir_module.getInst(state.*.lir, next)
+        if extend.opcode != lir_module.Opcode.extend || extend.arg0 != index || extend.arg1 != 32 || extend.arg2 == 1 { return lir_module.NONE }
+        return next
+    }
+
+    // Whether `next` is an add, sub, and, or or xor of `value` (on the
+    // left, read last there) whose own result goes to a register of the
+    // cache: `value` made in such a register, the operation takes it over
+    // and works on it there (Arithmetic.emitSimple), where from rax its
+    // result would be copied out after.
+    fn takesLeftInPlace(state: *Self, next_index: usize, next: lir_module.Inst, value: usize) -> bool {
+        const opcode = next.opcode
+        if opcode != lir_module.Opcode.add && opcode != lir_module.Opcode.sub && opcode != lir_module.Opcode.bit_and && opcode != lir_module.Opcode.bit_or && opcode != lir_module.Opcode.bit_xor { return false }
+        if next.arg0 != value || next.arg1 == value || Self.isFloatType(state, next.typeId) || next.flags & lir_module.FLAG_RETAIN_NEXT != 0 { return false }
+        if state.*.lastUse[value] != next_index || Self.valueHome(state, next_index) != 0 || Self.forwardTarget(state, next_index) != 0 { return false }
+        return Self.cacheable(state, next_index)
     }
 
     // An instruction that makes no code where it stands: a dead one, a
@@ -1952,6 +2045,7 @@ pub const State = struct {
         state.*.fusedGep = lir_module.NONE
         state.*.deferredTest = lir_module.NONE
         state.*.deferredAtomic = lir_module.NONE
+        state.*.nextHomeValue = lir_module.NONE
         state.*.nextStackSlot = @intCast(i32, state.*.slotBase) + 8
         state.*.freeSlotCount = 0
         state.*.frameSize = frame_size
