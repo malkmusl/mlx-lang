@@ -34,10 +34,14 @@
 # (attachOwn, want, beat, release). Last the bus (std.live_bus), with tests/support/fake_bus.mlx where a bus
 # is wanted: no bus (a dead socket path) costs 3 connects in 30 s of the
 # live clock and under 5 ms of looks, and while it waits a check point
-# reads the clock once in 64; a D-Bus-only bus is tried once and never
+# reads the clock once in 64; a program with a handler of its own for
+# SIGRTMIN+3 never registers; a D-Bus-only bus is tried once and never
 # again; a bus that closes before a byte three times, then never again; a
+# full bus (its BUSY preamble) again each 10 s, never refused; a bus that
+# never answers costs one try and no wait; a bus that answers and closes
+# (a Register refused) is tried again each 10 s, not at each look; a
 # native bus is sent the preamble, Hello and Register with the segment's
-# descriptor, from a program idle in a loop of std.turns; a bus that ends
+# descriptor, from a program idle in a loop of std.turns (SIGIO ignored); a bus that ends
 # and starts again is registered with again, the program idle in a wait;
 # and a program idle in a sleep, a poll or an epoll wait runs its toggle
 # within 200 ms of SIGRTMIN+3, and not without it.
@@ -306,6 +310,16 @@ else
 fi
 
 status=0
+DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_own_handler > "$work/register_own_handler.out" 2>&1 || status=$?
+if [[ $status -eq 66 ]]; then
+    echo "ok   live: a program with its own handler of SIGRTMIN+3: left alone, never registers"
+else
+    echo "FAIL live: live_program register_own_handler exited $status (66: ok)"
+    sed 's/^/     /' "$work/register_own_handler.out"
+    exit 1
+fi
+
+status=0
 bus_status=0
 if start_bus dbus "$work/dbus.sock"; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=$work/dbus.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_dbus_bus > "$work/register_dbus_bus.out" 2>&1 || status=$?
@@ -330,6 +344,48 @@ if [[ $status -eq 64 && $bus_status -eq 73 ]]; then
 else
     echo "FAIL live: live_program register_closing_bus exited $status (64: ok), fake_bus $bus_status (73: three connections)"
     sed 's/^/     /' "$work/register_closing_bus.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+status=0
+bus_status=0
+if start_bus busy "$work/busy.sock"; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/busy.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_busy_bus > "$work/register_busy_bus.out" 2>&1 || status=$?
+    wait "$bus_pid" || bus_status=$?
+fi
+if [[ $status -eq 65 && $bus_status -eq 74 ]]; then
+    echo "ok   live: a full bus (its BUSY preamble, then closed): tried again each 10 s, never refused"
+else
+    echo "FAIL live: live_program register_busy_bus exited $status (65: ok), fake_bus $bus_status (74: four connections)"
+    sed 's/^/     /' "$work/register_busy_bus.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+status=0
+bus_status=0
+if start_bus silent "$work/silent.sock"; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/silent.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_silent_bus > "$work/register_silent_bus.out" 2>&1 || status=$?
+    wait "$bus_pid" || bus_status=$?
+fi
+if [[ $status -eq 67 && $bus_status -eq 71 ]]; then
+    echo "ok   live: a bus that never answers: one try, pending, under 5 ms of looks (nothing waited for)"
+else
+    echo "FAIL live: live_program register_silent_bus exited $status (67: ok), fake_bus $bus_status (71: one connection)"
+    sed 's/^/     /' "$work/register_silent_bus.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+status=0
+bus_status=0
+if start_bus refuse "$work/refuse.sock"; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/refuse.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_refusing_bus > "$work/register_refusing_bus.out" 2>&1 || status=$?
+    wait "$bus_pid" || bus_status=$?
+fi
+if [[ $status -eq 68 && $bus_status -eq 73 ]]; then
+    echo "ok   live: a bus that answers and closes (a Register refused): tried again each 10 s, not at each look"
+else
+    echo "FAIL live: live_program register_refusing_bus exited $status (68: ok), fake_bus $bus_status (73: three connections)"
+    sed 's/^/     /' "$work/register_refusing_bus.out" "$work/fake_bus.out"
     exit 1
 fi
 

@@ -6,7 +6,8 @@
 // starts at the oldest frame still there, reads the rest in order and
 // never one torn; then the watcher's control word is seen by the program;
 // last the segment is mapped again from its descriptor (live_read.map), as
-// a watcher maps it, read-only and writable.
+// a watcher maps it, read-only and writable; it is a memfd sealed at its
+// size, and an unsealed one is not mapped.
 //
 // Mode `checkpoints` (run with MLX_LIVE_TEST_CLOCK=100, a second in 10 ms):
 // std.live's check points make no segment before the program has lived a
@@ -69,7 +70,17 @@
 // answering the preamble with D-Bus's NUL): one connect in 30 s, refused,
 // never tried again, exits 61. Mode `register_closing_bus` (fake_bus
 // closing before a byte): 3 connects, then refused, none more in 40 s,
-// exits 64. Mode `serve` idles in a loop of std.turns until it is
+// exits 64. Mode `register_busy_bus` (fake_bus answering with a full
+// bus's preamble, then closing): tried each 10 s, 4 connects in 40 s,
+// never refused, exits 65. Mode `register_silent_bus` (fake_bus taking
+// the connection and never answering): one connect in 30 s, the try
+// pending, under 5 ms in the looks (nothing waited for), exits 67. Mode
+// `register_refusing_bus` (fake_bus answering its preamble, then closing,
+// as synapse does with a Register it refuses): 3 connects in 30 s, not
+// one a look, never refused, exits 68. Mode
+// `register_own_handler` (a dead socket
+// path; the program's own handler of SIGRTMIN+3): never a connect, the
+// handler left alone, exits 66. Mode `serve` idles in a loop of std.turns until it is
 // registered with fake_bus speaking natively (which checks what it was
 // sent), exits 13. Mode `serve_again`: registered with a fake_bus that
 // then ends, it registers with the next one on the same path, idle in a
@@ -83,12 +94,14 @@
 // registered and idle in a wait only a wake ends, drawing a frame each
 // 10 ms while a watcher wants FRAMES; `fork_after_register` forks a child
 // that holds its parent's connection a while, then registers itself;
-// `register_lies` registers pid 1 (refused, the connection kept);
+// `register_lies` registers pid 1 (refused, the connection closed);
 // `register_many N LIMIT` keeps N children registered (LIMIT kept, an
 // ended one giving its place up); `register_dead` registers a dead
 // parent's pid on its inherited connection (refused); `register_bad`
-// sends malformed Registers and one replacing another; `watch_client poke
-// PID` sends what anyone but the bus must not (mlx-ipc live is the watcher).
+// sends malformed Registers (an unsealed memfd, a name not UTF-8 among
+// them), a long name, and one replacing another; `watch_client poke
+// PID` sends what anyone but the bus must not (mlx-ipc live is the
+// watcher); `hold_connections N MS` holds N silent connections a while.
 //
 // Exits 13 when all hold, else the number of the check that failed.
 const std = @import("std")
@@ -102,6 +115,7 @@ const turns_module = @import("std.turns")
 const live_bus = @import("std.live_bus")
 const ipc = @import("std.ipc")
 const linux = @import("../../std/bootstrap/os/linux.mlx")
+const bus_message = @import("../../std/src/live_bus_message.mlx")
 const host = @import("../../std/bootstrap/os/host.mlx")
 
 fn same(a: []const u8, b: []const u8) -> bool {
@@ -243,6 +257,20 @@ fn checks() -> u8 {
     live_read.setWanted(&watching, live.MEMORY)
     if live.wanted() != live.MEMORY { return 184 }
     live_read.unmap(watched)
+    // The segment is a memfd sealed at its size; one that is not sealed
+    // (whoever holds it could shrink it under the mapping: SIGBUS) is not
+    // mapped, read-only or writable.
+    const seals = linux.fcntl(live.descriptor(), linux.F_GET_SEALS, 0)
+    if seals < 0 || seals & 7 != 7 { return 185 }
+    const unsealed = linux.memfdCreate("unsealed".pointer, linux.MFD_CLOEXEC | linux.MFD_ALLOW_SEALING)
+    if unsealed < 0 || linux.truncate(unsealed, live.size()) != 0 { return 186 }
+    if live_read.map(unsealed, false) != 0 || live_read.map(unsealed, true) != 0 { return 187 }
+    // Sealed, it is.
+    if linux.fcntl(unsealed, linux.F_ADD_SEALS, 7) != 0 { return 186 }
+    const now_sealed = live_read.map(unsealed, false)
+    if now_sealed == 0 { return 188 }
+    live_read.unmap(now_sealed)
+    linux.close(unsealed)
     return 13
 }
 
@@ -266,6 +294,18 @@ fn checkPointsUntil(until_ms: usize) -> void {
     while live.aliveNs() < until_ms * 1000000 { live.checkPoint() }
 }
 
+// The same, and then until a look made at `until_ms` or later (a second
+// of the live clock at most): what must have happened by then has, however
+// late the process was run (at the 100x clock a 10 ms preemption is a
+// second of it). For checks that something happened; a check that
+// something has not happened yet keeps checkPointsUntil, with a margin.
+fn checkPointsPast(until_ms: usize) -> void {
+    checkPointsUntil(until_ms)
+    const looks = live.lookSerial()
+    const limit = (until_ms + 1000) * 1000000
+    while live.lookSerial() == looks && live.aliveNs() < limit { live.checkPoint() }
+}
+
 fn frameHead(base: usize) -> usize {
     unsafe { return @atomicLoad(usize, @ptrFromInt(*usize, base + live.FRAME_HEAD_AT), acquire) }
 }
@@ -278,7 +318,7 @@ fn checkpoints(child_page: bool) -> u8 {
     checkPointsUntil(500)
     if live.address() != 0 { return 40 }
     // After it: the segment, this process's.
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 { return 41 }
     var reader: live_read.Reader = undefined
@@ -288,7 +328,7 @@ fn checkpoints(child_page: bool) -> u8 {
     // A watcher wants frames: the toggle runs once, with true.
     live_read.setWanted(&reader, live.FRAMES)
     live_read.heartbeat(&reader)
-    checkPointsUntil(1500)
+    checkPointsPast(1500)
     if framesOn != 1 || framesOff != 0 || !live.on(live.FRAMES) { return 44 }
     // Its heartbeat keeps them on past 10 s.
     var second: usize = 2
@@ -298,12 +338,15 @@ fn checkpoints(child_page: bool) -> u8 {
         second += 1
     }
     if framesOn != 1 || framesOff != 0 || !live.on(live.FRAMES) { return 45 }
-    // Its heartbeat stands still: still on after 9 s, off after 10.5 s.
+    // Its heartbeat stands still (from about 13 s): still on 4 s later,
+    // off once 10 s passed (from about 23 s; looked at past 27 s). The
+    // margins are 4 s of the live clock (40 ms of the real one) each way:
+    // a preemption shorter than that fails neither.
     live_read.heartbeat(&reader)
-    checkPointsUntil(14000)
-    checkPointsUntil(23000)
+    checkPointsPast(14000)
+    checkPointsUntil(17000)
     if framesOn != 1 || framesOff != 0 { return 46 }
-    checkPointsUntil(24500)
+    checkPointsPast(27000)
     if framesOn != 1 || framesOff != 1 || live.on(live.FRAMES) { return 47 }
 
     // A forked child writes nothing into its parent's segment, before its
@@ -321,7 +364,7 @@ fn checkpoints(child_page: bool) -> u8 {
         } else if live.address() != base {
             code = 56
         }
-        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        checkPointsPast(live.aliveNs() / 1000000 + 300)
         const own = live.address()
         var mine: live_read.Reader = undefined
         if code == 13 && (own == 0 || !live_read.attach(&mine, own, live.size())) { code = 51 }
@@ -354,7 +397,7 @@ fn flags() -> u8 {
     live.checkPoint()
     if profileOn != 1 || profileOff != 0 || !live.on(live.PROFILE) { return 60 }
     // On without a heartbeat, past the segment and past 10 s.
-    checkPointsUntil(12000)
+    checkPointsPast(12000)
     if live.address() == 0 { return 62 }
     if profileOn != 1 || profileOff != 0 || !live.on(live.PROFILE) { return 63 }
     if framesOn != 0 || framesOff != 0 || live.on(live.FRAMES) { return 64 }
@@ -387,14 +430,14 @@ fn watchOwn() -> u8 {
     _ = crash.install()
     if diagnostics.frameBegin() != 0 { return 100 }
     diagnostics.frameEnd()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     var watched: live_watch.Watched = undefined
     if !live_watch.attachOwn(&watched) || watched.pid != @intCast(u32, host.processId()) { return 101 }
     var reader: live_read.Reader = undefined
     if !live_read.attach(&reader, watched.base, live.SIZE) { return 102 }
     if live_watch.frameHead(&watched) != 0 { return 103 }
     live_watch.want(&watched, live.FRAMES)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if !live.on(live.FRAMES) { return 104 }
     var count: usize = 0
     while count < 5 {
@@ -412,7 +455,9 @@ fn watchOwn() -> u8 {
 // Wake the wrong way (a forked child on a socket pair, a direct channel):
 // Watch answered (s) with a descriptor, Watch answered (h) with two, Watch
 // answered (h) with one, Wake answered with one (std.ipc refuses a message
-// with more descriptors than its body names). No descriptor stays open
+// with more descriptors than its body names), each after a signal
+// carrying a descriptor that the client's waitReply passes over (and
+// closes: std.ipc). No descriptor stays open
 // but the segment's while watched, and a memfd of 4096 bytes is refused by
 // live_read.map (no SIGBUS). Exits 13.
 fn openDescriptors() -> usize {
@@ -434,6 +479,19 @@ fn leakServer(channel: isize, segment: isize) -> void {
     while ipc.next(&server, &message, 5000) {
         var writing: ipc.Writer = undefined
         ipc.begin(&writing, &body, 16)
+        // First a signal nobody waits for, with a descriptor: the
+        // client's waitReply passes over it and closes what it carried.
+        var stray = ipc.newMessage(ipc.SIGNAL, 0)
+        stray.path = "/org/mlx/Live"
+        stray.interface = "org.mlx.Live"
+        stray.member = "Stray"
+        stray.signature = "h"
+        var stray_body: [8]u8 = undefined
+        var stray_writing: ipc.Writer = undefined
+        ipc.begin(&stray_writing, &stray_body, 8)
+        ipc.putU32(&stray_writing, 0)
+        var stray_passed: [1]isize = [1]isize{ linux.fcntl(segment, 0, 100) }
+        _ = ipc.send(&server, &stray, stray_writing.bytes, stray_writing.length, &stray_passed, 1)
         // The connection owns what it sends: a copy each time.
         var passed: [2]isize = [2]isize{ linux.fcntl(segment, 0, 100), 0 }
         if answered == 0 {
@@ -453,7 +511,7 @@ fn leakServer(channel: isize, segment: isize) -> void {
 
 fn watchLeaks() -> u8 {
     _ = crash.install()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const segment = live.descriptor()
     if segment < 0 { return 110 }
     var pair: [2]i32 = [2]i32{ -1, -1 }
@@ -475,10 +533,10 @@ fn watchLeaks() -> u8 {
     live_watch.release(&watched)
     if openDescriptors() != before { return 123 }
     if !live_watch.wake(&client, 1) || openDescriptors() != before { return 120 }
-    // A memfd shorter than the segment: refused.
+    // A memfd shorter than the segment, sealed at that size: refused.
     const name: [*]const u8 = unsafe { @ptrCast([*]const u8, "short") }
-    const short = linux.memfdCreate(name, 0)
-    if short < 0 || linux.truncate(short, 4096) < 0 { return 121 }
+    const short = linux.memfdCreate(name, linux.MFD_ALLOW_SEALING)
+    if short < 0 || linux.truncate(short, 4096) < 0 || linux.fcntl(short, linux.F_ADD_SEALS, 7) != 0 { return 121 }
     if live_read.map(short, false) != 0 || live_read.map(short, true) != 0 { return 122 }
     _ = host.close(short)
     return 13
@@ -490,7 +548,7 @@ fn frames() -> u8 {
     // makes std.diagnostics ask std.live to be told.
     if diagnostics.frameBegin() != 0 { return 70 }
     diagnostics.frameEnd()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     var reader: live_read.Reader = undefined
     if base == 0 || !live_read.attach(&reader, base, live.size()) { return 71 }
@@ -499,7 +557,7 @@ fn frames() -> u8 {
     if drawFrame(&reader) != 0 || live_read.nextFrame(&reader, &frame) { return 72 }
     live_read.setWanted(&reader, live.FRAMES)
     live_read.heartbeat(&reader)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if !live.on(live.FRAMES) { return 73 }
     var count: usize = 0
     var last: usize = 0
@@ -531,7 +589,7 @@ fn frames() -> u8 {
     // Off: 10 more frames, nothing in the ring.
     live_read.setWanted(&reader, 0)
     live_read.heartbeat(&reader)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if live.on(live.FRAMES) { return 81 }
     const head = frameHead(base)
     count = 0
@@ -543,7 +601,7 @@ fn frames() -> u8 {
     // And on again: the numbers go on from the last.
     live_read.setWanted(&reader, live.FRAMES)
     live_read.heartbeat(&reader)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     const again = drawFrame(&reader)
     if again != last + 1 || !live_read.nextFrame(&reader, &frame) || frame.number != again { return 84 }
     return 13
@@ -598,14 +656,14 @@ fn sampled(reader: *live_read.Reader, sample: *live_read.Sample, function: []con
 
 fn profile() -> u8 {
     _ = crash.install()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 90 }
     var sample: live_read.Sample = undefined
     if live.on(live.PROFILE) || live_read.nextSample(&watcher, &sample) { return 91 }
     live_read.setWanted(&watcher, live.PROFILE)
     live_read.heartbeat(&watcher)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if !live.on(live.PROFILE) { return 92 }
     // Samples from here on.
     while live_read.nextSample(&watcher, &sample) { }
@@ -652,7 +710,7 @@ fn profile() -> u8 {
     // Off: no sample in 200 ms.
     live_read.setWanted(&watcher, 0)
     live_read.heartbeat(&watcher)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if live.on(live.PROFILE) { return 98 }
     const head = sampleHead(base)
     spin(200000000)
@@ -664,7 +722,7 @@ fn profile() -> u8 {
 // own segment once it has one.
 fn profileFork() -> u8 {
     _ = crash.install()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 100 }
     spin(50000000)
@@ -674,7 +732,7 @@ fn profileFork() -> u8 {
     if child < 0 { return 102 }
     if child == 0 {
         var code: usize = 13
-        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        checkPointsPast(live.aliveNs() / 1000000 + 300)
         // (Its segment may be mapped where its parent's was.)
         const own = live.address()
         var mine: live_read.Reader = undefined
@@ -756,14 +814,14 @@ fn memory(watched: bool) -> u8 {
         early[at] = @intFromPtr(block.?)
         at += 1
     }
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 121 }
     if live.on(live.MEMORY) || live_read.snapshot(&watcher).length != 0 { return 122 }
     if watched {
         live_read.setWanted(&watcher, live.MEMORY)
         live_read.heartbeat(&watcher)
-        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        checkPointsPast(live.aliveNs() / 1000000 + 300)
         if !live.on(live.MEMORY) { return 123 }
     }
     // The blocks from before watching, given back.
@@ -821,14 +879,14 @@ fn memoryAgain() -> u8 {
     const kept = std.heap.allocator()
     const page_blocks = std.page_allocator.init()
     _ = crash.install()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 170 }
     var round: usize = 0
     while round < 2 {
         live_read.setWanted(&watcher, live.MEMORY)
         live_read.heartbeat(&watcher)
-        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        checkPointsPast(live.aliveNs() / 1000000 + 300)
         if !live.on(live.MEMORY) { return 171 }
         // Watched: taken and given back (kept as freed, to tell a double
         // free).
@@ -843,7 +901,7 @@ fn memoryAgain() -> u8 {
         page_blocks.free(page.?, 65536, 4096)
         live_read.setWanted(&watcher, 0)
         live_read.heartbeat(&watcher)
-        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        checkPointsPast(live.aliveNs() / 1000000 + 300)
         if live.on(live.MEMORY) { return 174 }
         // Not watched: the same addresses again, given back.
         const again = kept.alloc(48, 8)
@@ -866,7 +924,7 @@ fn memoryAgain() -> u8 {
     // stderr is its own), the block not given back twice.
     live_read.setWanted(&watcher, live.MEMORY)
     live_read.heartbeat(&watcher)
-    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    checkPointsPast(live.aliveNs() / 1000000 + 300)
     if !live.on(live.MEMORY) { return 183 }
     const twice = kept.alloc(48, 8)
     if twice == null { return 181 }
@@ -916,7 +974,7 @@ fn framesFile() -> u8 {
 
 fn profileFile() -> u8 {
     _ = crash.install()
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 140 }
     if !live.on(live.PROFILE) { return 141 }
@@ -990,7 +1048,7 @@ fn crashes() -> u8 {
         drawPlain()
         count += 1
     }
-    checkPointsUntil(1100)
+    checkPointsPast(1100)
     const base = live.address()
     if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 150 }
     if toldBack >= 0 {
@@ -1058,11 +1116,12 @@ fn timedCheckPointsUntil(until_ms: usize) -> usize {
     return spent
 }
 
-// Modes `register_no_bus`, `register_dbus_bus` and `register_closing_bus`.
+// Modes `register_no_bus`, `register_dbus_bus`, `register_closing_bus`,
+// `register_busy_bus`, `register_silent_bus` and `register_refusing_bus`.
 fn registerNoBus(how: usize) -> u8 {
     _ = crash.install()
     live.checkPoint()
-    const spent = timedCheckPointsUntil(if how == 2 { 40000 } else { 30000 })
+    const spent = timedCheckPointsUntil(if how == 2 || how == 3 { 40000 } else { 30000 })
     if live.address() == 0 { return 200 }
     if live_bus.registered() { return 201 }
     if how == 1 {
@@ -1076,6 +1135,30 @@ fn registerNoBus(how: usize) -> u8 {
         if live_bus.attempts() != 3 { return 207 }
         if !live_bus.refused() { return 208 }
         return 64
+    }
+    if how == 5 {
+        // The bus answers, then ends the connection (a Register refused):
+        // tried again 10 s after each try (at 1, 11 and 21 s), not at each
+        // look, and never refused.
+        if live_bus.attempts() != 3 { return 189 }
+        if live_bus.refused() { return 188 }
+        return 68
+    }
+    if how == 4 {
+        // A bus that took the connection and never answers: the one try
+        // stays pending (no other connect), nothing waited for (the
+        // looks cost what they cost without a bus).
+        if live_bus.attempts() != 1 { return 192 }
+        if live_bus.refused() { return 191 }
+        if spent >= 5000000 { return 190 }
+        return 67
+    }
+    if how == 3 {
+        // A full bus (its BUSY preamble, then closed): tried again each
+        // 10 s (at 1, 11, 21 and 31 s), never refused.
+        if live_bus.attempts() != 4 { return 197 }
+        if live_bus.refused() { return 198 }
+        return 65
     }
     if live_bus.attempts() != 3 { return 204 }
     if live_bus.refused() { return 205 }
@@ -1102,11 +1185,33 @@ fn serve() -> u8 {
     const until = realNs() + 3000000000
     while realNs() < until && !live_bus.registered() { turns_module.turn(&turns) }
     if !live_bus.registered() { return 210 }
+    // SIGRTMIN+3 is std.live_bus's; SIGIO (what the kernel raises when it
+    // cannot queue it), which ends a process by default, ignored.
+    if linux.process.signalHandler(29) != 1 || linux.process.signalHandler(37) <= 1 { return 212 }
     // A while on, registered, as a program goes on.
     const after = realNs() + 50000000
     while realNs() < after { turns_module.turn(&turns) }
     if !live_bus.registered() { return 211 }
     return 13
+}
+
+// Mode `register_own_handler`: the program has a handler of its own for
+// SIGRTMIN+3 (37): std.live_bus leaves it alone and never registers (the
+// bus's signal would go to the program's handler): 30 s of the live
+// clock, no connect, the handler still the program's. Exits 66.
+fn ownWake(signal: i32, info: usize, context: usize) -> void {}
+
+fn registerOwnHandler() -> u8 {
+    var handler: usize = 0
+    unsafe { handler = @intFromPtr(ownWake) }
+    if !linux.process.handleWithInfo(37, handler) { return 196 }
+    _ = crash.install()
+    live.checkPoint()
+    _ = timedCheckPointsUntil(30000)
+    if live.address() == 0 { return 195 }
+    if live_bus.attempts() != 0 || live_bus.registered() { return 194 }
+    if linux.process.signalHandler(37) != @bitCast(isize, handler) { return 193 }
+    return 66
 }
 
 // Mode `serve_again`: idle in a loop whose turns wait 5 ms each (a
@@ -1145,7 +1250,7 @@ fn markFrames(on: bool) -> void {
 fn idleChild(how: usize) -> u8 {
     _ = crash.install()
     live.onChange(live.FRAMES, markFrames)
-    checkPointsUntil(1200)
+    checkPointsPast(1200)
     if live.address() == 0 { return 220 }
     var told: [1]usize = [1]usize{ @bitCast(usize, live.descriptor()) }
     _ = host.write(toldBack, @intFromPtr(&told), 8)
@@ -1315,28 +1420,41 @@ fn sessionBus(client: *ipc.Client, arguments: [][*]const u8) -> bool {
     return ipc.connectSession(client, std.heap.allocator(), std.process.environmentEntries(arguments))
 }
 
-// Sends org.mlx.Live.Register(h, s program, u pid) with a pipe's end as
-// the segment (the bus never maps it): whether it went out.
+// Sends org.mlx.Live.Register(h, s program, u pid) with a sealed memfd
+// as the segment (the bus never maps it): whether it went out.
 fn sendRegister(client: *ipc.Client, program: []const u8, pid: u32) -> bool {
-    var kept: isize = -1
-    if !sendRegisterAs(client, "hsu", program, pid, 1, &kept) { return false }
-    _ = host.close(kept)
-    return true
+    return sendRegisterAs(client, "hsu", program, pid, 1, true)
+}
+
+// A memfd named `name` of a page, sealed at its size when `sealed` (what
+// the bus takes as a segment): its descriptor, -1 when none was made.
+fn segmentNamed(name: []const u8, sealed: bool) -> isize {
+    var text: [80]u8 = undefined
+    var length: usize = 0
+    while length < name.length && length < 79 {
+        text[length] = name[length]
+        length += 1
+    }
+    text[length] = 0
+    const file = linux.memfdCreate(&text, linux.MFD_CLOEXEC | linux.MFD_ALLOW_SEALING)
+    if file < 0 { return -1 }
+    if linux.truncate(file, 4096) != 0 || (sealed && linux.fcntl(file, linux.F_ADD_SEALS, 7) != 0) {
+        _ = host.close(file)
+        return -1
+    }
+    return file
 }
 
 // Register as `signature` says ("hsu", or "su" without the descriptor's
-// index) with `descriptors` pipes' write ends (0 to 2); `kept` gets the
-// first pipe's read end (-1 without one): its EOF says the bus closed
-// what it held.
-fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u8, pid: u32, descriptors: usize, kept: *isize) -> bool {
-    kept.* = -1
+// index) with `descriptors` memfds (0 to 2) named after `program`, sealed
+// at their size when `sealed`. Ours are closed once sent (the bus holds
+// its own: busHolds says whether it still does).
+fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u8, pid: u32, descriptors: usize, sealed: bool) -> bool {
     var passed: [2]isize = [2]isize{ -1, -1 }
     var made: usize = 0
     while made < descriptors {
-        var ends: [2]isize = [2]isize{ -1, -1 }
-        if !host.pipe(&ends) { return false }
-        if made == 0 { kept.* = ends[0] } else { _ = host.close(ends[0]) }
-        passed[made] = ends[1]
+        passed[made] = segmentNamed(program, sealed)
+        if passed[made] < 0 { return false }
         made += 1
     }
     var memory: [256]u8 = undefined
@@ -1353,6 +1471,50 @@ fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u
     message.member = "Register"
     message.signature = signature
     return ipc.send(client, &message, writing.bytes, writing.length, &passed, descriptors) != 0
+}
+
+// How many of the bus's descriptors are the memfd `name` (the bus is the
+// peer of `client`'s socket; its /proc/PID/fd read, as root or the same
+// user may).
+fn busHolds(client: *ipc.Client, name: []const u8) -> usize {
+    var pid: u32 = 0
+    var uid: u32 = 0
+    var gid: u32 = 0
+    if !linux.socket.peerCredentials(ipc.descriptorOfClient(client), &pid, &uid, &gid) { return 1000 }
+    var wanted: [96]u8 = undefined
+    var wanted_length: usize = 0
+    const prefix = "/memfd:"
+    while wanted_length < 7 {
+        wanted[wanted_length] = prefix[wanted_length]
+        wanted_length += 1
+    }
+    var at: usize = 0
+    while at < name.length && wanted_length < 80 {
+        wanted[wanted_length] = name[at]
+        wanted_length += 1
+        at += 1
+    }
+    const wanted_bytes: [*]const u8 = &wanted
+    var held: usize = 0
+    var descriptor: usize = 0
+    while descriptor < 16384 {
+        var path: [64]u8 = undefined
+        const path_bytes: [*]u8 = &path
+        var length = std.text.append(path_bytes, 0, 63, "/proc/")
+        length = std.text.appendUnsigned(path_bytes, length, 63, @intCast(usize, pid))
+        length += std.text.append(path_bytes + length, 0, 63 - length, "/fd/")
+        length = std.text.appendUnsigned(path_bytes, length, 63, descriptor)
+        path[length] = 0
+        var link: [128]u8 = undefined
+        const got = linux.syscall3(89, @intFromPtr(path_bytes), @intFromPtr(&link), 128)
+        if got > 0 {
+            const text: [*]const u8 = &link
+            // "/memfd:NAME (deleted)".
+            if @bitCast(usize, got) > wanted_length && same(text[0..wanted_length], wanted_bytes[0..wanted_length]) && link[wanted_length] == 32 { held += 1 }
+        }
+        descriptor += 1
+    }
+    return held
 }
 
 // A call to the bus that wants a reply: whether one came (the connection
@@ -1396,16 +1558,19 @@ fn countListed(pid: u32, program: []const u8, app: []const u8, running: bool) ->
     if pid == countedPid { counted += 1 }
 }
 
-// Mode `register_lies`: Register with pid 1 (not the sender's): not
-// listed, and the connection is not dropped. Exits 13.
+// Mode `register_lies`: Register with pid 1 (not the sender's): refused,
+// so the bus closes the connection (it was the registration's), and not
+// listed. Exits 13.
 fn registerLies(arguments: [][*]const u8) -> u8 {
     var client: ipc.Client = undefined
     if !sessionBus(&client, arguments) { return 250 }
     if !sendRegister(&client, "liar", 1) { return 251 }
-    if !busAnswers(&client) { return 252 }
+    if busAnswers(&client) { return 252 }
+    var lister: ipc.Client = undefined
+    if !sessionBus(&lister, arguments) { return 250 }
     countedPid = 1
     counted = 0
-    if !listLive(&client, countListed) { return 253 }
+    if !listLive(&lister, countListed) { return 253 }
     if counted != 0 { return 254 }
     return 13
 }
@@ -1507,8 +1672,9 @@ fn registerMany(arguments: [][*]const u8) -> u8 {
 
 // Mode `register_dead`: a connection the parent opened is inherited by a
 // forked child; the parent exits, and the child, once reparented, sends
-// Register with the parent's pid on it. Says "dead pid listed N" (N: the
-// parent's entries, 0 when refused). The parent says "parent PID".
+// Register with the parent's pid on it: refused, the connection closed.
+// Says "dead pid listed N" (N: the parent's entries, 0 when refused, as a
+// connection of its own lists them). The parent says "parent PID".
 fn registerDead(arguments: [][*]const u8) -> u8 {
     live_bus.refuse()
     var client: ipc.Client = undefined
@@ -1520,10 +1686,12 @@ fn registerDead(arguments: [][*]const u8) -> u8 {
         const until = realNs() + 5000000000
         while realNs() < until && @intCast(u32, linux.syscall0(110)) == parent { linux.sleepMilliseconds(5) }
         var code: usize = 13
-        if !sendRegister(&client, "dead", parent) || !busAnswers(&client) { code = 238 }
+        // Refused: the bus closes the connection.
+        if !sendRegister(&client, "dead", parent) || busAnswers(&client) { code = 238 }
         countedPid = parent
         counted = 0
-        if code == 13 && !listLive(&client, countListed) { code = 237 }
+        var lister: ipc.Client = undefined
+        if code == 13 && (!sessionBus(&lister, arguments) || !listLive(&lister, countListed)) { code = 237 }
         _ = std.io.writeAll(std.io.stdout(), "dead pid listed ")
         _ = std.io.writeUnsigned(std.io.stdout(), counted)
         _ = std.io.writeAll(std.io.stdout(), "\n")
@@ -1559,50 +1727,104 @@ fn noneRunning(arguments: [][*]const u8) -> bool {
 // Mode `register_bad`: Registers the bus refuses, each on a connection of
 // its own: a signature that is not (hsu), two descriptors, none (the
 // index past the message's: the bus drops that sender, as any message
-// D-Bus would refuse). None is listed; the first two connections are
-// kept. Then two Registers on one connection: the second replaces the
-// first (one entry, "second"), and the first's descriptor is closed by
-// the bus. Exits 13.
+// D-Bus would refuse), a memfd that is not sealed (whoever holds it could
+// shrink it under a watcher), a program's name that is not UTF-8. None is
+// listed, and the bus closes each connection (its descriptors with it).
+// A name of 90 bytes of three-byte characters is kept to 63 (cut on a
+// character's boundary). Then two Registers on one connection: the second
+// replaces the first (one entry, "second"), and the bus no longer holds
+// the first's descriptor. Exits 13.
+fn refusedAndClosed(arguments: [][*]const u8, signature: []const u8, program: []const u8, descriptors: usize, sealed: bool) -> bool {
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return false }
+    if !sendRegisterAs(&client, signature, program, badPid, descriptors, sealed) { return false }
+    // Closed: no answer comes.
+    const answered = busAnswers(&client)
+    ipc.disconnect(&client, std.heap.allocator())
+    return !answered && noneRunning(arguments)
+}
+
+var longName: [96]u8 = undefined
+var badLength: usize = 0
+
+fn countLong(pid: u32, program: []const u8, app: []const u8, running: bool) -> void {
+    if pid == badPid && running { badLength = program.length }
+}
+
 fn registerBad(arguments: [][*]const u8) -> u8 {
     live_bus.refuse()
     badPid = @intCast(u32, host.processId())
-    var kept: isize = -1
-    var client: ipc.Client = undefined
-    if !sessionBus(&client, arguments) { return 255 }
-    if !sendRegisterAs(&client, "su", "bad", badPid, 0, &kept) { return 230 }
-    if !busAnswers(&client) { return 231 }
-    if !noneRunning(arguments) { return 232 }
-    ipc.disconnect(&client, std.heap.allocator())
-    if !sessionBus(&client, arguments) { return 255 }
-    if !sendRegisterAs(&client, "hsu", "bad", badPid, 2, &kept) { return 233 }
-    if !busAnswers(&client) { return 234 }
-    if !noneRunning(arguments) { return 235 }
-    _ = host.close(kept)
-    ipc.disconnect(&client, std.heap.allocator())
-    if !sessionBus(&client, arguments) { return 255 }
-    if !sendRegisterAs(&client, "hsu", "bad", badPid, 0, &kept) { return 236 }
-    // Dropped (or at least refused): nothing listed either way.
-    _ = busAnswers(&client)
-    if !noneRunning(arguments) { return 237 }
-    ipc.disconnect(&client, std.heap.allocator())
-    // The replacement.
-    if !sessionBus(&client, arguments) { return 255 }
-    var first: isize = -1
-    var second: isize = -1
-    if !sendRegisterAs(&client, "hsu", "first", badPid, 1, &first) { return 220 }
-    if !sendRegisterAs(&client, "hsu", "second", badPid, 1, &second) { return 221 }
-    if !busAnswers(&client) { return 222 }
+    if !refusedAndClosed(arguments, "su", "bad", 0, true) { return 230 }
+    if !refusedAndClosed(arguments, "hsu", "bad", 2, true) { return 233 }
+    if !refusedAndClosed(arguments, "hsu", "bad", 0, true) { return 236 }
+    if !refusedAndClosed(arguments, "hsu", "unsealed", 1, false) { return 227 }
+    // 0xFF, 0xFE: not UTF-8 (libdbus would drop a client given it).
+    var invalid: [3]u8 = [3]u8{ 98, 255, 254 }
+    const invalid_bytes: [*]const u8 = &invalid
+    if !refusedAndClosed(arguments, "hsu", invalid_bytes[0..3], 1, true) { return 228 }
+    // 30 euro signs (three bytes each): kept to 21 of them, 63 bytes.
+    var at: usize = 0
+    while at < 90 {
+        longName[at] = 226
+        longName[at + 1] = 130
+        longName[at + 2] = 172
+        at += 3
+    }
+    var named: ipc.Client = undefined
+    if !sessionBus(&named, arguments) { return 255 }
+    const long_bytes: [*]const u8 = &longName
+    if !sendRegisterAs(&named, "hsu", long_bytes[0..90], badPid, 1, true) || !busAnswers(&named) { return 229 }
     var lister: ipc.Client = undefined
     if !sessionBus(&lister, arguments) { return 255 }
+    badLength = 0
+    if !listLive(&lister, countLong) || badLength != 63 { return 218 }
+    ipc.disconnect(&named, std.heap.allocator())
+    // Gone with its connection.
+    const until = realNs() + 2000000000
+    while realNs() < until && !noneRunning(arguments) { linux.sleepMilliseconds(10) }
+    if !noneRunning(arguments) { return 219 }
+    // The replacement.
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 255 }
+    if !sendRegisterAs(&client, "hsu", "first", badPid, 1, true) { return 220 }
+    if !sendRegisterAs(&client, "hsu", "second", badPid, 1, true) { return 221 }
+    if !busAnswers(&client) { return 222 }
     badRunning = 0
     badSecond = false
     if !listLive(&lister, countBad) { return 223 }
     if badRunning != 1 || !badSecond { return 224 }
-    // The first segment's descriptor closed by the bus: its pipe ends.
-    var byte: [1]u8 = [1]u8{ 0 }
-    if linux.event.waitReady(first, false, 1000) != 1 || host.read(first, @intFromPtr(&byte), 1) != 0 { return 225 }
-    // The second still held.
-    if linux.event.waitReady(second, false, 0) != 0 { return 226 }
+    // The first segment's descriptor closed by the bus, the second held.
+    if busHolds(&client, "first") != 0 { return 225 }
+    if busHolds(&client, "second") != 1 { return 226 }
+    return 13
+}
+
+// Mode `hold_connections N MILLISECONDS`: N connections to the session
+// bus that say nothing, held a while (a bus out of descriptors, which
+// must not turn in a loop: tools/check_live_bus.sh), then closed. Says
+// how many connected; exits 13.
+fn holdConnections(arguments: [][*]const u8) -> u8 {
+    live_bus.refuse()
+    if arguments.length < 4 { return 99 }
+    const wanted = @intCast(usize, numberOf(arguments[2]))
+    const milliseconds = @intCast(usize, numberOf(arguments[3]))
+    var path: [108]u8 = undefined
+    const path_length = bus_message.busPath(&path)
+    if path_length == 0 { return 98 }
+    var address: [112]u8 = undefined
+    const address_bytes: [*]u8 = &address
+    const address_length = linux.socket.unixAddress(address_bytes, path[0..path_length], false)
+    var connected: usize = 0
+    var made: usize = 0
+    while made < wanted {
+        const descriptor = linux.socket.open(linux.socket.AF_UNIX, linux.socket.SOCK_STREAM | linux.socket.SOCK_CLOEXEC | linux.socket.SOCK_NONBLOCK, 0)
+        if descriptor >= 0 && linux.socket.connect(descriptor, @intFromPtr(address_bytes), address_length) == 0 { connected += 1 }
+        made += 1
+    }
+    _ = std.io.writeAll(std.io.stdout(), "connected ")
+    _ = std.io.writeUnsigned(std.io.stdout(), connected)
+    _ = std.io.writeAll(std.io.stdout(), "\n")
+    linux.sleepMilliseconds(milliseconds)
     return 13
 }
 
@@ -1717,12 +1939,17 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "register_no_bus") { return registerNoBus(0) }
     if arguments.length > 1 && named(arguments[1], "register_dbus_bus") { return registerNoBus(1) }
     if arguments.length > 1 && named(arguments[1], "register_closing_bus") { return registerNoBus(2) }
+    if arguments.length > 1 && named(arguments[1], "register_busy_bus") { return registerNoBus(3) }
+    if arguments.length > 1 && named(arguments[1], "register_silent_bus") { return registerNoBus(4) }
+    if arguments.length > 1 && named(arguments[1], "register_refusing_bus") { return registerNoBus(5) }
+    if arguments.length > 1 && named(arguments[1], "register_own_handler") { return registerOwnHandler() }
     if arguments.length > 1 && named(arguments[1], "serve_again") { return serveAgain() }
     if arguments.length > 1 && named(arguments[1], "serve") { return serve() }
     if arguments.length > 1 && named(arguments[1], "idle_wake") { return idleWake() }
     if arguments.length > 1 && named(arguments[1], "serve_live") { return serveLive() }
     if arguments.length > 1 && named(arguments[1], "fork_after_register") { return forkAfterRegister() }
     if arguments.length > 1 && named(arguments[1], "register_lies") { return registerLies(arguments) }
+    if arguments.length > 1 && named(arguments[1], "hold_connections") { return holdConnections(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_many") { return registerMany(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_dead") { return registerDead(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_bad") { return registerBad(arguments) }

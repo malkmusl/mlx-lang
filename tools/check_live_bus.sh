@@ -23,14 +23,28 @@
 #   7. a child on its dead parent's connection registers the parent's pid:
 #      refused (the parent's pidfd says it exited);
 #   8. Register with a pid that is not the sender's: not listed, the
-#      connection kept;
-#   9. a signature other than (hsu), two descriptors, none: refused, not
-#      listed; a second Register on one connection replaces the first and
-#      the bus closes the first's descriptor;
+#      connection closed (it was the registration's);
+#   9. a signature other than (hsu), two descriptors, none, a memfd that is
+#      not sealed at its size, a program's name that is not UTF-8: refused
+#      (counted, said in the log), not listed, the connection closed; a
+#      long name kept to 63 bytes, cut on a character's boundary; a second
+#      Register on one connection replaces the first and the bus closes
+#      the first's descriptor;
 #  10. a program of uid 65534 (setpriv): the root watcher is refused
 #      (AccessDenied) until ipc.conf allows it (mlx-ipc) `use live.watch`;
 #  11. the limits (--live-per-uid 4, then --live-max 4): of 5 running
-#      registrations 4 are kept; a killed one, ended, gives its place up.
+#      registrations 4 are kept; a killed one, ended, gives its place up;
+#  12. registrations count against org.mlx.Live's limits, not the
+#      connections': on a system bus (--system) allowing 2 connections a
+#      user (--max-per-user 2) and 4 registrations a uid, uid 65534
+#      (setpriv) and root each keep 4 of 5 (per uid), and uid 65534 still
+#      connects;
+#  13. a bus out of descriptors (a hard limit of 40): 60 silent
+#      connections, and it does not turn in a loop (under 0.2 s of
+#      processor time in 1 s) while they wait in the backlog; once they
+#      went, it accepts again;
+#  14. `mlx-ipc live` on a bus without org.mlx.Live (dbus-daemon): the
+#      bus's error said, a status that is not 0.
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -188,13 +202,15 @@ ok "7: a child registering its dead parent's pid on the inherited connection: re
 status=0
 timeout 10 "$program" register_lies > "$work/lies.out" 2>&1 || status=$?
 [[ $status -eq 13 ]] || fail "8: register_lies exited $status"
-ok "8: Register with another pid: not listed, the connection kept"
+ok "8: Register with another pid: not listed, the connection closed"
 
 # 9. Malformed Registers, and one replacing another.
 status=0
-timeout 20 "$program" register_bad > "$work/bad.out" 2>&1 || status=$?
+timeout 30 "$program" register_bad > "$work/bad.out" 2>&1 || status=$?
 [[ $status -eq 13 ]] || fail "9: register_bad exited $status"
-ok "9: Register not (hsu), with two descriptors or none: refused; a second on one connection replaces the first, its descriptor closed"
+grep -q "a Register refused (not a memfd sealed at its size); its connection closed" "$work/bus.log" || fail "9: the bus did not say it refused the unsealed memfd"
+grep -q "a Register refused (a program's name that is not UTF-8)" "$work/bus.log" || grep -q "cannot be carried to D-Bus form" "$work/bus.log" || fail "9: the bus did not say it refused the name"
+ok "9: Register not (hsu), with two descriptors or none, an unsealed memfd, a name not UTF-8: refused, the connection closed; a long name cut on a character; a second on one connection replaces the first, its descriptor closed"
 
 # 10. Another uid: refused until ipc.conf grants live.watch.
 if ! command -v setpriv > /dev/null; then
@@ -244,3 +260,81 @@ status=0
 answer=$(DBUS_SESSION_BUS_ADDRESS="unix:path=$work/total.sock" timeout 60 "$program" register_many 5 4 2>&1) || status=$?
 [[ $status -eq 13 ]] || fail "11: register_many 5 4 (--live-max 4) exited $status: $answer"
 ok "11: the limits per uid and in all: 4 of 5 running kept, an ended one gives its place up ($answer)"
+
+# 12. Registration connections are not the connections' limits: a system
+# bus allowing a user 2 connections, 4 registrations a uid.
+if ! command -v setpriv > /dev/null; then
+    skip "12: setpriv is not installed"
+elif [[ $(id -u) -ne 0 ]]; then
+    skip "12: not root (setpriv needs it to run a program as uid 65534)"
+else
+    chmod 711 "$work"
+    mkdir -p -m 777 "$work/system"
+    : > "$work/system/ipc.conf"
+    start_bus system "$work/system/bus" --system --max-per-user 2 --live-per-uid 4 --policy "$work/system/ipc.conf"
+    system="unix:path=$work/system/bus"
+    if ! setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" timeout 5 "$ipc" live > /dev/null 2>&1; then
+        skip "12: uid 65534 cannot reach a bus here (the socket out of its reach)"
+    else
+        status=0
+        answer=$(setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" XDG_STATE_HOME="$work/system" timeout 60 "$program" register_many 5 4 2>&1) || status=$?
+        [[ $status -eq 13 ]] || fail "12: register_many 5 4 as uid 65534 (2 connections a user) exited $status: $answer"
+        status=0
+        root_answer=$(DBUS_SESSION_BUS_ADDRESS="$system" timeout 60 "$program" register_many 5 4 2>&1) || status=$?
+        [[ $status -eq 13 ]] || fail "12: register_many 5 4 as root exited $status: $root_answer"
+        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" timeout 5 "$ipc" live > /dev/null 2>&1 || fail "12: uid 65534 cannot connect after its registrations"
+        ok "12: registrations count per uid against org.mlx.Live's limits, not a user's 2 connections: uid 65534 and root each keep 4 of 5 ($answer; $root_answer)"
+    fi
+fi
+
+# 13. Out of descriptors: the bus pauses accepting, does not spin, and
+# accepts again once descriptors are free.
+if ! command -v prlimit > /dev/null; then
+    skip "13: prlimit is not installed"
+else
+    socket13="$work/full.sock"
+    prlimit --nofile=40:40 "$work/synapse" --verbose --address "$socket13" > "$work/full.log" 2>&1 &
+    full=$!
+    started+=($full)
+    tries=0
+    while [[ ! -S "$socket13" ]]; do
+        tries=$((tries + 1))
+        [[ $tries -lt 200 ]] || fail "13: synapse did not listen at $socket13"
+        sleep 0.01
+    done
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$socket13" "$program" hold_connections 60 2500 > "$work/hold.out" 2>&1 &
+    holder=$!
+    started+=($holder)
+    sleep 0.5
+    grep -q "out of descriptors" "$work/full.log" || fail "13: the bus did not run out of descriptors ($(cat "$work/hold.out"))"
+    ticks() { awk '{ print $14 + $15 }' "/proc/$full/stat"; }
+    before=$(ticks)
+    sleep 1
+    after=$(ticks)
+    # (Clock ticks, 100 a second.)
+    [[ $((after - before)) -lt 20 ]] || fail "13: the bus spent $((after - before)) ticks of 100 in 1 s out of descriptors"
+    status=0
+    wait "$holder" || status=$?
+    [[ $status -eq 13 ]] || fail "13: hold_connections exited $status: $(cat "$work/hold.out")"
+    within 3 env DBUS_SESSION_BUS_ADDRESS="unix:path=$socket13" timeout 2 "$ipc" live || fail "13: the bus does not accept again once descriptors are free"
+    ok "13: out of descriptors, the bus stops accepting without spinning ($((after - before)) ticks in 1 s) and accepts again once they are free"
+fi
+
+# 14. mlx-ipc live on a D-Bus daemon: its error, and a failing status.
+if ! command -v dbus-daemon > /dev/null; then
+    skip "14: dbus-daemon is not installed"
+else
+    dbusd="$work/dbusd.sock"
+    dbus-daemon --session --nofork --address="unix:path=$dbusd" > "$work/dbusd.log" 2>&1 &
+    started+=($!)
+    tries=0
+    while [[ ! -S "$dbusd" && $tries -lt 200 ]]; do tries=$((tries + 1)); sleep 0.01; done
+    if [[ ! -S "$dbusd" ]]; then
+        skip "14: dbus-daemon did not start"
+    else
+        status=0
+        answer=$(DBUS_SESSION_BUS_ADDRESS="unix:path=$dbusd" timeout 10 "$ipc" live 2>&1) || status=$?
+        [[ $status -ne 0 && "$answer" == *"org.freedesktop.DBus.Error."* ]] || fail "14: mlx-ipc live on dbus-daemon exited $status: $answer"
+        ok "14: mlx-ipc live on a bus without org.mlx.Live: $(head -n 1 <<< "$answer" | cut -c1-80) (status $status)"
+    fi
+fi
