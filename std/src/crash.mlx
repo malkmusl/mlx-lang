@@ -76,6 +76,9 @@ const waits = @import("../bootstrap/os/wait.mlx")
 const text_module = @import("../bootstrap/text.mlx")
 const diagnostics = @import("./diagnostics.mlx")
 const leaks = @import("./leaks.mlx")
+const live = @import("./live.mlx")
+const sampler = @import("./live_sampler.mlx")
+const live_profile = @import("./live_profile.mlx")
 const turns = @import("./turns.mlx")
 const demangle = @import("./demangle.mlx")
 const blocks = @import("../bootstrap/thread_block.mlx")
@@ -334,7 +337,13 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     // process), or naming an address (it lets go, and wakes this one).
     _ = takeGate(os.threadId())
     entered += 1
+    // A fault while the backup files are written, after the report: the
+    // end the crash has, nothing said again.
+    if entered > 1 && flushing { os.exit(reportStatus) }
     if entered > 1 { failedWhileNaming(signal, wordsAt(context)[RIP_OFFSET / 8]) }
+    // A watcher sees the program crashed (one store; nothing when it has no
+    // segment, or this is a forked child that has not made its own).
+    live.setState(live.CRASHED)
     reportStatus = 128 + @intCast(usize, signal)
     // The faulting thread's stack and arena: its registers.
     const registers = wordsAt(context)
@@ -585,8 +594,16 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     }
     _ = io.writeAllBytes(io.stderr(), message, message_length)
     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
+    // The backup files (std.live's): the frames, the memory and the
+    // profile up to the crash, written with no allocation and no lock
+    // waited for.
+    flushing = true
+    live.flush(true)
     os.exit(reportStatus)
 }
+
+// Whether the handler writes the backup files (its report is out).
+var flushing: bool = false
 
 fn storeAt(address: usize) -> void {
     unsafe { @ptrFromInt(*usize, address).* = 1 }
@@ -1134,6 +1151,24 @@ pub fn describeReturn(address: usize, out: [*]u8, out_length: *usize) -> void {
 }
 
 fn describeGated(address: usize, out: [*]u8, out_length: *usize) -> void {
+    describeWithMaps(address, out, out_length, 0)
+}
+
+// describeReturn for std.live's looks (live.describeWith): the mappings
+// read once a look (live.lookSerial), not once an address, since a look
+// may name many.
+pub fn describeForLook(address: usize, out: [*]u8, out_length: *usize) -> void {
+    const claimed = takeGate(os.threadId())
+    describeWithMaps(address, out, out_length, live.lookSerial())
+    if claimed { releaseGate() }
+}
+
+// The look whose mappings the scratch holds (0: none, read them again),
+// and their length.
+var mapsLook: usize = 0
+var mapsLength: usize = 0
+
+fn describeWithMaps(address: usize, out: [*]u8, out_length: *usize, look: usize) -> void {
     if describeScratch == 0 {
         const mapped = os.mapMemory(SCRATCH_SIZE)
         if mapped == 0 {
@@ -1145,8 +1180,11 @@ fn describeGated(address: usize, out: [*]u8, out_length: *usize) -> void {
     var scratch: [*]u8 = undefined
     unsafe { scratch = @ptrFromInt([*]u8, describeScratch) }
     const maps = offsetPointer(scratch, MAPS_AT)
-    const maps_length = readMappings(maps)
-    describe(address - 1, false, maps, maps_length, scratch, out, out_length)
+    if look == 0 || look != mapsLook {
+        mapsLength = readMappings(maps)
+        mapsLook = look
+    }
+    describe(address - 1, false, maps, mapsLength, scratch, out, out_length)
 }
 
 // A mapping of a memfd (a compositor module loaded from memory) is named
@@ -1590,9 +1628,14 @@ fn pageMapped(address: usize) -> bool { return os.pageMapped(address) }
 
 // Whether install() put the handler in place (fail() calls it itself).
 var installed: bool = false
+// Whether install() gave std.live its toggles (once, however
+// often it is called).
+var liveToggled: bool = false
 
-// Installs the handler for the fatal signals, on a stack of its own, and
-// starts std.leaks' watch when MLX_LEAK_CHECK asks for it; false when the
+// Installs the handler for the fatal signals, on a stack of its own,
+// starts std.leaks' watch when MLX_LEAK_CHECK asks for it, and tells
+// std.live what the program was started to record (MLX_FRAMES: frames,
+// MLX_LEAK_CHECK: memory, MLX_PROFILE: the profile); false when the
 // kernel refused the handler (the default action then remains).
 pub fn install() -> bool {
     // The handler's own stack (a stack overflow is a crash to report).
@@ -1611,6 +1654,30 @@ pub fn install() -> bool {
     // program's memory is watched from here on (std.leaks), its reports
     // naming the frames as the crash report does.
     leaks.describeWith(describeReturn)
-    _ = leaks.watch()
+    // std.live: the samples' names as well, the main thread's sampler for
+    // the profile, std.leaks for the memory and its snapshot each second
+    // (std.live imports none of them: they import it).
+    live.describeWith(describeForLook)
+    if !liveToggled {
+        liveToggled = true
+        live.onChange(live.PROFILE, sampler.turn)
+        live.onChange(live.MEMORY, leaks.turnMemory)
+        live.onLook(live.MEMORY, leaks.lookTick)
+        // The backup files: the profile's counts each second, and at the
+        // end or crash what each producer has (the frames' writer is
+        // std.diagnostics' own, given at its first frame).
+        live.onLook(live.PROFILE, live_profile.tick)
+        live.onFlush(live_profile.flush)
+        live.onFlush(leaks.flushBackup)
+    }
+    // The environment read once for all of them (a program nobody
+    // watches pays that read and nothing more).
+    var start: diagnostics.StartFlags = undefined
+    diagnostics.readStartFlags(&start)
+    var flags: u32 = 0
+    if leaks.watchWith(&start) { flags |= live.MEMORY }
+    if start.frames { flags |= live.FRAMES }
+    if start.profile { flags |= live.PROFILE }
+    live.startedBy(flags, start.testClock)
     return ok
 }

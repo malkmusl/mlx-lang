@@ -232,12 +232,14 @@ the first context opens. With `MLX_FRAMES` set (and not `0`) it keeps a
 program's frames: `frameBegin` and `frameEnd` around each frame drawn
 (the panels of `std.ui.wayland.panel` call them) note the processor's
 time, `frameGpu` adds the GPU's (std.gpu, below), and the last 1024 are
-written about once a second (and at the tenth frame) to
-`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`: a header with the
-frames drawn and the µs from the process's start to the end of its first
-frame, then a line per frame (serial, start, processor and GPU µs).
-`framesFlush` writes them now. `mlx-codemap frames` and *Hot* in MLX
-Observatory read them.
+written about once a second (and at the tenth frame) as the program's
+backup file (below, Backup files), `PID-SECONDS.frames`: a header with
+the frames drawn and the µs from the process's start to the end of its
+first frame, then a line per frame (serial, start, processor and GPU
+µs). `framesFlush` (a panel's end) writes them now, with the rest of the
+backup (`live.end`). `mlx-codemap frames` and *Hot* in MLX Observatory
+read them, and the files of before,
+`$XDG_RUNTIME_DIR/mlx/frames/PROGRAM-PID.frames`.
 
 `std.gpu.diagnostics` (`std/src/gpu/diagnostics.mlx`, used by `std.gpu`
 only) watches the GPU work a program records. After each pass a barrier
@@ -714,8 +716,10 @@ program is watched from its start (`tests/support/leaks_program.mlx`, in
 `MLX_LEAK_CHECK=/a/path` appends to
 that file (each line names the program and its process), `0` or nothing
 watches nothing. While a watched program runs, its memory is written
-about once a second (from the main thread, as blocks come and go, and at
-each mark and report) to `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`:
+about once a second (from the main thread, as blocks come and go, at
+each mark and report, and at the end or a crash) as its backup file,
+`PID-SECONDS.memory` (below, Backup files; the readers read the files of
+before too, `$XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory`):
 the totals, how full the tiny pages are, each place with its functions
 (as crashes name them), each block (address, bytes, place, since the mark
 or kept, what it takes in pages) and the program's mappings; with a GPU
@@ -741,6 +745,93 @@ settings, terminal, notifications, the Observatory), the compositor,
 synapse, resonance, nexus, mlx-console and ignition call these.
 The compositor's modules are images of their own with their own page
 allocator, and are not watched.
+
+#### Live observation: `std.live` and `std.live_read`
+
+`std.live` gives a program a live segment: one shared memory object
+(memfd on Linux, a memory object on brixOS; `live_os.mlx` and
+`live_os.brixos.mlx`) that a watcher maps to see the program as it runs.
+`live.create(program)` makes it once per process (a branch, whose pid is
+not the header's, lets its parent's go and makes its own);
+`live.address()`, `live.size()` and `live.descriptor()` (the memfd, moved
+to a descriptor of 512 or more out of the program's low ones, or the
+handle; -1 without one) are what a watcher is given. The program writes
+frames (`putFrame`), samples of its main thread (`putSample`, safe in a
+signal handler), allocations and frees (`putAllocation`), std.leaks'
+snapshot text (`putSnapshot`, into the older of two buffers) and the
+names of return addresses (`putName`, `named`); it reads what the watcher
+wants recorded with `live.wanted()` (`FRAMES`, `PROFILE`, `MEMORY`) and
+says its state with `setState` (`RUNNING`, `ENDED`, `CRASHED`). Without a
+segment each of these is nothing. Pages nobody wrote take no memory, so
+the segment's 26 MiB cost one mapping until something is recorded.
+
+`std.live_read` is the watcher's side: `map(descriptor, writable)` maps
+a program's segment from what names it (its memfd's descriptor, handed
+over or opened as `/proc/PID/fd/N`; its memory object's handle on brixOS:
+`live_os.mapExisting`), read-only or writable for the control word and
+the heartbeat, and `unmap` lets it go; `attach(&reader, base, size)`
+checks the magic and the version; `nextFrame`, `nextSample` and
+`nextAllocation` give the entries since the reader last looked;
+`snapshot` the newest complete memory snapshot, `nameOf` a return
+address's name; `setWanted` sets the control word, `heartbeat` bumps the
+watcher's heartbeat, `state`, `pid` and `program` read the header.
+
+The layout (little-endian 8-byte words; the offsets are `std.live`'s
+constants, which `std.live_read` shares):
+
+| Part | At | Contents |
+| --- | --- | --- |
+| header | 0 | magic `MLXL` (0x4C584C4D), version 1, pid, start (seconds since the epoch), state, control, heartbeat, the name's length; the program's name (64 bytes, at 64); the heads of the frame, sample and allocation rings (at 128, 136, 144), the names' text used (152) |
+| frames | 256 | 7200 × 32 bytes (a minute at 120 Hz): sequence, number, start ns, CPU ns \| GPU ns << 32 (each held to 32 bits) |
+| samples | `SAMPLES_AT` | 2000 × 288 bytes (10 s at 200 Hz): sequence, time ns, frame, depth, 32 return addresses |
+| allocations | `ALLOCATIONS_AT` | 65536 × 40 bytes: sequence, time ns, frame, place, bytes \| freed << 63 |
+| snapshots | `SNAPSHOTS_AT` | two buffers: a page with the sequence and length, then std.leaks' `BUFFERS_SIZE` bytes of text |
+| names | `NAMES_AT` | 16384 addresses, 16384 values (offset << 16 \| length), 1 MiB of text |
+
+A ring's head counts the entries ever claimed. A writer claims one by
+adding to the head, clears its sequence word, writes its fields and then
+its sequence (the index + 1) with a release store. A reader takes the
+entry at the index it expects only when the sequence reads index + 1
+before and after its fields, so it never returns a torn entry; when the
+writer lapped it, it jumps to head − capacity, the oldest entry still
+there. A snapshot is written into the buffer with the lower sequence,
+cleared first and set last to one more than the other's.
+`tests/run_live.sh` (`tests/support/live_program.mlx`) writes each kind,
+reads it back, laps the frame ring and sets the control word.
+
+Backup files. While anything is watched (a watcher's bit) or a flag asks
+(`MLX_FRAMES`, `MLX_LEAK_CHECK`, `MLX_PROFILE=1`; `std.crash.install`
+reads them, with `MLX_LIVE_TEST_CLOCK`, in one read of the environment,
+`diagnostics.readStartFlags`, and with one the segment is made at once,
+so the whole run is recorded; without, after a second alive), the
+program writes what it records, about once a second and at its end and
+its crash, to
+`$XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.frames`, `.memory` and
+`.profile` (`$HOME/.local/state/mlx/live/...` without it), each in its
+own format: the frames' and std.leaks' snapshot's above, a profile as
+mlx-profile writes it. `diagnostics.liveDirectory(path, program)` is a
+program's directory, `diagnostics.liveFile(path, extension)` this
+process's file (SECONDS: when it asked for its first; a forked child has
+files of its own), `diagnostics.pruneRuns(program, keep)` deletes the
+runs but the newest `keep`: a process's first file keeps the last 10
+(`LIVE_RUNS`). The profile is `std.live_profile`'s: at each look of
+std.live's it counts the samples named since the last, per function
+(path:line:function) in it and with what it called, from the run's
+start (at most 4096 functions; the ring's 10 s are not the limit), and
+rewrites the file each second of the live clock (written beside it,
+renamed into place). `live.onFlush(writer)` gives a writer of these files
+(the frames', the memory's, the profile's); `live.end()` (a panel's
+`framesFlush`, `leaks.finish()` at a service's or a loop's end, and,
+after `main` returns, `mlxProgramEnds`, which the program's start calls
+when the program has std.live) has each write now and says the state
+`ENDED` (a program that goes on after a `finish` is `RUNNING` again at
+its next look); a path longer than
+`diagnostics.LIVE_PATH` (2000 bytes) has no file; std.crash's
+handler, after its report, has them write what they have without an
+allocation or a lock waited for (the memory only when no thread holds a
+lock its snapshot takes; else its last, at most a second old, stays).
+`mlx-codemap frames`, `memory` and `hot` (without `$MLX_PROFILES`) read
+these directories beside the ones of before.
 
 #### Tiny pages: `std.tinypage_allocator`
 

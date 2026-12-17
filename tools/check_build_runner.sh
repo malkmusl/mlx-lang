@@ -7,8 +7,9 @@
 # what finishing a step made (the manifest's input lines, a stat of each
 # header) died with "the values' arena is full" after ~1370 of WebKit's
 # 2037 steps. Probes, in a temporary tree, the runner watched by std.leaks
-# (MLX_LEAK_CHECK=1, its snapshots in $XDG_RUNTIME_DIR/mlx/memory, which
-# `mlx-codemap memory runner` reads):
+# (MLX_LEAK_CHECK=1, its snapshots its backup files in
+# $XDG_STATE_HOME/mlx/live/runner, which `mlx-codemap memory runner`
+# reads):
 #
 #   - 2,000 and then 20,000 trivial commands: the runner's values (the
 #     arena's fill, the snapshot's `values`) after the large build are
@@ -115,17 +116,17 @@ EOF_MLX
 # (bytes) at its last snapshot.
 values() {
     local group=$1 steps=$2 deps=$3 log=$4
-    rm -rf "$work/run" "$tree/mlx-out/build/cache" "$tree/mlx-out/build/stamps"
+    rm -rf "$work/run" "$work/state" "$tree/mlx-out/build/cache" "$tree/mlx-out/build/stamps"
     mkdir -p "$work/run"
-    (cd "$tree" && PROBE_STEPS=$steps PROBE_DEPS=$deps XDG_RUNTIME_DIR="$work/run" MLX_LEAK_CHECK=1 "$compiler" build -j 4 "$group") > "$log" 2>&1 \
+    (cd "$tree" && PROBE_STEPS=$steps PROBE_DEPS=$deps XDG_RUNTIME_DIR="$work/run" XDG_STATE_HOME="$work/state" MLX_LEAK_CHECK=1 "$compiler" build -j 4 "$group") > "$log" 2>&1 \
         || fail "the build of $steps trivial steps and $deps with depfiles failed" "$log"
     local snapshot
-    snapshot=$(ls "$work"/run/mlx/memory/runner-*.memory 2> /dev/null | to_end head -1)
+    snapshot=$(ls -t "$work"/state/mlx/live/runner/*.memory 2> /dev/null | to_end head -1)
     [[ -n "$snapshot" ]] || fail "the runner left no memory snapshot (MLX_LEAK_CHECK)" "$log"
     # (What `mlx-codemap memory runner` says of it, when there is one.)
     if [[ -x mlx-out/bin/mlx-codemap ]]; then
         mkdir -p "$work/empty"
-        XDG_RUNTIME_DIR="$work/run" mlx-out/bin/mlx-codemap -C "$work/empty" memory runner 2> /dev/null | to_end head -1 > "$log.codemap" || true
+        XDG_RUNTIME_DIR="$work/run" XDG_STATE_HOME="$work/state" mlx-out/bin/mlx-codemap -C "$work/empty" memory runner 2> /dev/null | to_end head -1 > "$log.codemap" || true
     fi
     # memory, program, pid, seconds, allocations, frees, blocks, bytes, mapped, peak, values, resident
     awk -F '\t' '$1 == "memory" { print $11; exit }' "$snapshot"

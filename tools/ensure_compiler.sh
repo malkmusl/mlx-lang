@@ -274,6 +274,23 @@ lowers_atomics() {
 
 # Whether the compiler lowers module-level `var` globals (slots of the
 # image's data area), which mlxlibc and every stateful library need.
+# Whether $1's program start calls mlxProgramEnds (std.live's end of a
+# watched program) after main, with main's result, and exits with what
+# it gives back.
+calls_program_ends() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    printf 'export fn mlxProgramEnds(status: usize) -> usize { return status + 7 }\n\npub fn main() -> u8 { return 0 }\n' > "$probe/probe.mlx"
+    local ok=1
+    if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" || status=$?
+        [[ $status -eq 7 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 lowers_globals() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1454,6 +1471,7 @@ probes=(
     "prunes_known_conditions|every condition known at compile time decides what is generated (match, if over a function's constant, && and ||, loops)"
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
     "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
+    "calls_program_ends|the program's start calling mlxProgramEnds after main (std.live's end of a watched program)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
 )
 

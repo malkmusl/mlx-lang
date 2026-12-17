@@ -8,8 +8,8 @@
 # tests/support/leaks_program.mlx, watched from crash.install as every
 # program is, says the blocks its loop kept and the arena's growth with
 # MLX_LEAK_CHECK=1 (no growth on std.turns), and nothing without it; its
-# memory is written to $XDG_RUNTIME_DIR/mlx/memory, which
-# `mlx-codemap memory` reads.
+# memory is written as its backup file, $XDG_STATE_HOME/mlx/live/program/
+# PID-SECONDS.memory, which `mlx-codemap memory` reads.
 #
 #   tests/run_debug_allocator.sh [compiler]
 set -euo pipefail
@@ -23,8 +23,9 @@ cd "$repo_root"
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-# The memory snapshots go here, not to the session's runtime directory.
+# The memory snapshots go here, not to the user's state directory.
 export XDG_RUNTIME_DIR=$work/run
+export XDG_STATE_HOME=$work/state
 mkdir -p "$XDG_RUNTIME_DIR"
 failures=0
 fail() {
@@ -80,7 +81,7 @@ fi
 
 # The memory as the runtime wrote it (at the mark and the report): the
 # totals, the places with their functions, the blocks, the mappings.
-snapshot=$(ls "$XDG_RUNTIME_DIR"/mlx/memory/program-*.memory 2>/dev/null | to_end head -1)
+snapshot=$(ls "$XDG_STATE_HOME"/mlx/live/program/*.memory 2>/dev/null | to_end head -1)
 if [[ -n "$snapshot" ]] && head -1 "$snapshot" | to_end grep -q "^memory	program	[0-9]*	[0-9]*	11	6	5	24576	24576	28672	[0-9]*	[0-9]*$"; then
     echo "ok   the runtime writes the memory: allocations, frees, blocks, bytes, pages, peak"
     grep -q "^tiny	[0-9]*	[0-9]*	[0-9]*	[0-9]*$" "$snapshot" && echo "ok   and how full the tiny pages are" || fail "no tiny line in the snapshot"
@@ -102,9 +103,9 @@ expect "$work/memory.txt" "8192 B in 1 block tests/support/leaks_program.mlx:21:
 expect "$work/memory.txt" "fragmentation 0." "mlx-codemap memory: the address space and its fragmentation"
 
 status=0
-rm -rf -- "${XDG_RUNTIME_DIR:?}/mlx"
+rm -rf -- "${XDG_RUNTIME_DIR:?}/mlx" "${XDG_STATE_HOME:?}/mlx"
 "$work/program" 2> "$work/quiet.err" || status=$?
-if [[ $status -eq 0 && ! -s "$work/quiet.err" && ! -e "$XDG_RUNTIME_DIR/mlx/memory" ]]; then echo "ok   without MLX_LEAK_CHECK nothing is watched, said or written"; else fail "without MLX_LEAK_CHECK: exit $status, said: $(head -c 200 "$work/quiet.err")"; fi
+if [[ $status -eq 0 && ! -s "$work/quiet.err" && ! -e "$XDG_RUNTIME_DIR/mlx/memory" && ! -e "$XDG_STATE_HOME/mlx/live" ]]; then echo "ok   without MLX_LEAK_CHECK nothing is watched, said or written"; else fail "without MLX_LEAK_CHECK: exit $status, said: $(head -c 200 "$work/quiet.err")"; fi
 status=0
 MLX_LEAK_CHECK="$work/leaks.log" "$work/program" 2> "$work/file.err" || status=$?
 if [[ $status -eq 3 && ! -s "$work/file.err" ]] && grep -q "^program\[[0-9]*\]: leak: 3 blocks" "$work/leaks.log"; then
