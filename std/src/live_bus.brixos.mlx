@@ -6,14 +6,19 @@
 //     live_bus_message.mlx says which node), one channel message holding
 //     the preamble, Hello and Register(h segment, s program, u pid) with
 //     a duplicate of the segment's handle (a handle sent moves into the
-//     message), and the bus's preamble waited for 200 ms at most with a
-//     native wait: `MLXI` and the channel is kept; anything else (or the
-//     bus gone before a byte, three tries in a row) and the bus is never
-//     tried again; no node, or no answer, and it is tried
-//     again 10 s later (std.live's clock). A branch lets its parent's
-//     channel go and registers its own segment.
-//   - drain: what the bus sent read and let go (handles closed); at the
-//     channel's end it is forgotten and the next look registers again.
+//     message). Nothing is waited for: a later look reads the bus's
+//     answer (drain; no event says it came, so at the next look, each
+//     10 s while it is pending). `MLXI` and the channel is kept; a full
+//     bus's preamble (version BUSY), no node, or a send that failed, and
+//     it is tried again 10 s later (std.live's clock); anything else (or
+//     the bus gone before a byte, three tries in a row) and the bus is
+//     never tried again. A branch lets its parent's channel go and
+//     registers its own segment.
+//   - drain: the pending try's answer read, then what the bus sent read
+//     and let go (handles closed); at the channel's end it is forgotten
+//     and a look registers again: at once when the registration had
+//     lasted 10 s, else 10 s after its try (a bus that refuses a Register
+//     ends the channel).
 //   - wakeWith: the wake is a `user` event from the bus. USER is claimed
 //     through std/bootstrap/os/upcalls.mlx only if nothing handles it yet;
 //     a program that handles USER itself (std.events) still wakes, since
@@ -32,6 +37,12 @@ const Wake = fn() -> void
 var channel: isize = -1
 var channelPid: usize = 0
 var isRegistered: bool = false
+// Sent, the bus's preamble not read yet (`answerLength` bytes so far),
+// and when the try was made (std.live's clock).
+var pending: bool = false
+var answerBytes: [8]u8 = undefined
+var answerLength: usize = 0
+var triedAt: usize = 0
 var isRefused: bool = false
 var nextTry: usize = 0
 var tries: usize = 0
@@ -52,6 +63,8 @@ fn forget() -> void {
     channel = -1
     channelPid = 0
     isRegistered = false
+    pending = false
+    answerLength = 0
 }
 
 // The handles a message brought, closed (the bus sends none we keep).
@@ -64,7 +77,7 @@ fn closeAll(handles: [*]const u32, count: u32) -> void {
 }
 
 // Registers `segment` (its handle) for `program`, this process (`pid`),
-// on the bus, when it is time (`now`: std.live's clock, ns).
+// on the bus, when it is time (`now`: std.live's clock, ns). Never waits.
 pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) -> void {
     if channel >= 0 {
         if channelPid == pid { return }
@@ -99,66 +112,77 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
         _ = brix.close(bus)
         return
     }
-    // The bus's answer: its preamble first (Hello's reply may come in the
-    // same message; the rest is let go).
-    const deadline = brix.clock(brix.Clock.MONOTONIC) + message.ANSWER_MS * 1000000
-    var answer: [8]u8 = undefined
-    const answer_bytes: [*]u8 = &answer
-    var have: usize = 0
+    channel = opened
+    channelPid = pid
+    pending = true
+    answerLength = 0
+    triedAt = now
+}
+
+// The bus's answer to the pending try, as far as it came (never
+// waiting): its preamble first (Hello's reply may come in the same
+// message; the rest is let go).
+fn finish() -> void {
+    const answer_bytes: [*]u8 = &answerBytes
     var room: [4096]u8 = undefined
     const room_bytes: [*]u8 = &room
-    while true {
-        const state = message.answer(answer_bytes, have)
-        if state > 0 {
+    while pending {
+        const state = message.answer(answer_bytes, answerLength)
+        if state == 1 {
             closedEarly = 0
-            channel = opened
-            channelPid = pid
+            pending = false
             isRegistered = true
+            return
+        }
+        if state == message.BUSY_ANSWER {
+            closedEarly = 0
+            forget()
             return
         }
         if state < 0 {
             isRefused = true
-            break
+            forget()
+            return
         }
-        var items: [1]brix.WaitItem = undefined
-        items[0] = brix.WaitItem.{ .handle = bus, .want = brix.State.READABLE | brix.State.PEER_GONE | brix.State.ENDED, .seen = 0, .reserved = 0 }
-        const ready = brix.wait(items[0..1], deadline)
-        if ready == -brix.Status.interrupted { continue }
-        if ready < 0 { break }
         var passed: [4]u32 = [4]u32{ 0, 0, 0, 0 }
         var sizes: [2]u32 = [2]u32{ 0, 0 }
-        const got = brix.receive(bus, room_bytes[0..4096], passed[0..4], &sizes)
-        if got == -brix.Status.would_block || got == -brix.Status.interrupted { continue }
+        const got = brix.receive(handleOf(channel), room_bytes[0..4096], passed[0..4], &sizes)
+        if got == -brix.Status.would_block || got == -brix.Status.interrupted { return }
         if got < 0 {
-            // Gone before a word: not a bus that speaks natively.
-            if got == -brix.Status.peer_gone && have == 0 {
+            // Gone before a word: not a bus that speaks natively, at the
+            // third time in a row.
+            if got == -brix.Status.peer_gone && answerLength == 0 {
                 closedEarly += 1
                 if closedEarly >= CLOSED_EARLY_REFUSED { isRefused = true }
-                _ = brix.close(bus)
-                return
+            } else {
+                closedEarly = 0
             }
-            break
+            forget()
+            return
         }
         closeAll(&passed, sizes[1])
         var at: usize = 0
-        while at < @intCast(usize, sizes[0]) && have < 8 {
-            answer_bytes[have] = room_bytes[at]
-            have += 1
+        while at < @intCast(usize, sizes[0]) && answerLength < 8 {
+            answer_bytes[answerLength] = room_bytes[at]
+            answerLength += 1
             at += 1
         }
     }
-    closedEarly = 0
-    _ = brix.close(bus)
 }
 
-// What the bus sent, read and let go (never waiting); at the channel's
-// end, or in a branch (its parent's channel), the channel is forgotten.
+// The pending try's answer read, then what the bus sent, read and let go
+// (never waiting); at the channel's end, or in a branch (its parent's
+// channel), the channel is forgotten.
 pub fn drain() -> void {
     if channel < 0 { return }
     if channelPid != host.processId() {
         forget()
         nextTry = 0
         return
+    }
+    if pending {
+        finish()
+        if pending || channel < 0 { return }
     }
     var room: [4096]u8 = undefined
     while true {
@@ -173,7 +197,7 @@ pub fn drain() -> void {
         // Not a channel of ours any more: let it be.
         if got == -brix.Status.invalid_handle || got == -brix.Status.wrong_kind { channel = -1 }
         forget()
-        nextTry = 0
+        nextTry = triedAt + message.RETRY_NS
         return
     }
 }
@@ -208,7 +232,8 @@ pub fn registered() -> bool { return isRegistered && channelPid == host.processI
 // Whether a bus refused the native preamble (tests).
 pub fn refused() -> bool { return isRefused }
 
-// Whether a try is still to come (neither registered nor refused).
+// Whether a try is still to come or to be answered (neither registered
+// nor refused).
 pub fn waiting() -> bool {
     if isRegistered || isRefused { return false }
     return !pathRead || pathLength != 0

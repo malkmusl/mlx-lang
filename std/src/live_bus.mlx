@@ -5,35 +5,46 @@
 // there:
 //
 //   - tryRegister: once, when the program has lived a second (its segment
-//     made), a connect to the bus (live_bus_message.mlx says which) and
-//     one sendmsg of three native messages: the preamble, Hello and
-//     org.mlx.Live.Register(h segment, s program, u pid) with the
-//     segment's descriptor (SCM_RIGHTS). The bus's preamble is waited for
-//     200 ms at most: `MLXI` and the connection is kept, for the rest of
-//     the program's life (the bus sees the program end when it closes);
-//     anything else (a D-Bus-only bus) and it is closed and the bus never
-//     tried again, as when the bus closed before its first byte three
-//     tries in a row (dbus-daemon's way; fewer: a bus restarting); no
-//     socket, or no answer, and it is tried again 10 s later (std.live's
-//     clock). A forked child lets its parent's connection go (closes its
-//     copy) and registers its own segment. The kept connection raises
-//     SIGRTMIN+3 on the main thread when the bus writes to it or ends it
-//     (F_SETSIG, O_ASYNC, F_SETOWN_EX): the next check point looks, so a
-//     program nobody watches registers again with a bus that restarted.
-//     No registration without the wake's handler (wakeWith), and none
-//     ever in a process that refuse()d (synapse, the bus itself).
-//   - drain: what the bus sent (Hello's reply, NameAcquired) read and let
-//     go, at each look; at its end, the connection is forgotten and the
-//     look registers again.
+//     made), a non-blocking connect to the bus (live_bus_message.mlx says
+//     which) and one sendmsg of three native messages: the preamble,
+//     Hello and org.mlx.Live.Register(h segment, s program, u pid) with
+//     the segment's descriptor (SCM_RIGHTS). Nothing is waited for: the
+//     connection raises SIGRTMIN+3 on the main thread when the bus writes
+//     to it or ends it (F_SETSIG, F_SETOWN_EX, then O_ASYNC; set before
+//     the send), and the look that signal brings reads the bus's answer
+//     (finish). `MLXI` and the connection is kept, for the rest of the
+//     program's life (the bus sees the program end when it closes); the
+//     preamble of a full bus (version BUSY), no socket, or a send the bus
+//     closed before it read it, and it is tried again 10 s later
+//     (std.live's clock); anything else (a D-Bus-only bus) and it is
+//     closed and the bus never tried again, as when the bus closed after
+//     the send and before its first byte three tries in a row
+//     (dbus-daemon's way; fewer: a bus restarting). A bus that never
+//     answers keeps the one try pending (no other connect; a look each
+//     10 s reads, never waits). A forked child lets its parent's
+//     connection go (closes its copy) and registers its own segment.
+//     No registration without the wake's handler (wakeWith), nor when
+//     the connection cannot raise it (then never: F_SETSIG or
+//     F_SETOWN_EX refused), and none ever in a process that refuse()d
+//     (synapse, the bus itself).
+//   - drain: the answer of a try still pending read (finish), then what
+//     the bus sent (Hello's reply, NameAcquired, a Wake) read and let go,
+//     at each look; at its end, the connection is forgotten and the look
+//     registers again: at once when the registration had lasted 10 s, else
+//     10 s after its try (a bus that refuses a Register closes the
+//     connection: no try at each look).
 //   - wakeWith: the wake. SIGRTMIN+3 (37), which the kernel raises on the
 //     main thread when synapse writes to the connection (its Wake sends a
 //     no-reply org.mlx.Live.Program.Wake there) or ends it, has a handler
 //     (SA_SIGINFO | SA_RESTART | SA_RESTORER) that only calls std.live's
-//     wake: its next check point looks. A program idle in a wait looks
-//     too: std's waits that restart after a signal run a check point
-//     first (linux/event.mlx's `interrupted`). synapse's pidfd (SO_PEERPIDFD,
-//     else pidfd_open; no Register without one) only tells it the program
-//     exited.
+//     wake: its next check point looks. Only where the program has no
+//     handler of its own for 37 (else it never registers). When the
+//     kernel cannot queue 37 (RLIMIT_SIGPENDING) it raises SIGIO: SIGIO's
+//     default (the end of the process) is set to ignore first, when it
+//     is the default. A program idle in a wait looks too: std's waits
+//     that restart after a signal run a check point first (host's
+//     onInterrupted). synapse's pidfd (SO_PEERPIDFD, else pidfd_open; no
+//     Register without one) only tells it the program exited.
 //
 // A program nobody watches pays the connect and the write, once; nothing
 // is read but at looks, no timer, no thread. No import of the std root:
@@ -44,18 +55,19 @@ const message = @import("./live_bus_message.mlx")
 const socket = linux.socket
 const event = linux.event
 
-// The wake's signal: SIGRTMIN+3.
+// The wake's signal: SIGRTMIN+3; and SIGIO, which the kernel raises
+// instead when it cannot queue it.
 const WAKE_SIGNAL: usize = 37
+const SIGIO: usize = 29
 
 // The connection's descriptor is the first free one from here (out of the
 // low ones a program counts on taking, as std.live's segment's).
 const HIGH_DESCRIPTOR: usize = 512
 
 const EAGAIN: isize = -11
-const EINPROGRESS: isize = -115
+const EINTR: isize = -4
 
 const EBADF: isize = -9
-const EPIPE: isize = -32
 const ECONNRESET: isize = -104
 const ENOTSOCK: isize = -88
 
@@ -78,6 +90,12 @@ const Wake = fn() -> void
 var connection: isize = -1
 var connectionPid: usize = 0
 var isRegistered: bool = false
+// Sent, the bus's preamble not read yet (`answerLength` bytes of it so
+// far), and when the try was made (std.live's clock).
+var pending: bool = false
+var answerBytes: [8]u8 = undefined
+var answerLength: usize = 0
+var triedAt: usize = 0
 // A D-Bus-only bus answered: never again.
 var isRefused: bool = false
 // No try before this (std.live's clock, ns).
@@ -94,41 +112,19 @@ var handlerSet: bool = false
 // Tries closed before a byte, in a row.
 var closedEarly: usize = 0
 
-fn monotonicNs() -> usize {
-    var clock: [2]usize = [2]usize{ 0, 0 }
-    _ = linux.syscall2(linux.SYS_clock_gettime, linux.CLOCK_MONOTONIC, @intFromPtr(&clock))
-    return clock[0] * 1000000000 + clock[1]
-}
-
 fn forget() -> void {
     if connection >= 0 { linux.close(connection) }
     connection = -1
     connectionPid = 0
     isRegistered = false
-}
-
-// Waits for `events` on `descriptor` until `deadline` (the monotonic
-// clock): whether they came. A signal does not end it; no check point is
-// run from here (this is one).
-fn waitUntil(descriptor: isize, events: u16, deadline: usize) -> bool {
-    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
-    const bytes: [*]u8 = &record
-    while true {
-        const now = monotonicNs()
-        if now >= deadline { return false }
-        const left = (deadline - now + 999999) / 1000000
-        event.pollSet(bytes, 0, descriptor, events)
-        const ready = event.poll(@intFromPtr(bytes), 1, @bitCast(isize, left))
-        if ready > 0 { return true }
-        if ready == 0 { return false }
-        if ready != -4 { return false }
-    }
-    return false
+    pending = false
+    answerLength = 0
 }
 
 // A non-blocking connect to the bus, its descriptor above HIGH_DESCRIPTOR
-// (-1: none, the deadline passed, or it refused).
-fn connect(deadline: usize) -> isize {
+// (-1: none, or it refused). A Unix socket connects at once or not at all
+// (a full backlog: EAGAIN, tried again later): nothing is waited for.
+fn connect() -> isize {
     var address: [112]u8 = undefined
     const address_bytes: [*]u8 = &address
     const address_length = socket.unixAddress(address_bytes, path[0..pathLength], false)
@@ -141,21 +137,7 @@ fn connect(deadline: usize) -> isize {
         descriptor = high
     }
     var result = socket.connect(descriptor, @intFromPtr(address_bytes), address_length)
-    while result == -4 { result = socket.connect(descriptor, @intFromPtr(address_bytes), address_length) }
-    if result == EINPROGRESS {
-        if !waitUntil(descriptor, event.POLLOUT, deadline) {
-            linux.close(descriptor)
-            return -1
-        }
-        var failure: [1]u32 = [1]u32{ 1 }
-        var failure_length: u32 = 4
-        const SO_ERROR: usize = 4
-        if socket.getOption(descriptor, socket.SOL_SOCKET, SO_ERROR, @intFromPtr(&failure), @intFromPtr(&failure_length)) != 0 || failure[0] != 0 {
-            linux.close(descriptor)
-            return -1
-        }
-        result = 0
-    }
+    while result == EINTR { result = socket.connect(descriptor, @intFromPtr(address_bytes), address_length) }
     if result != 0 {
         linux.close(descriptor)
         return -1
@@ -165,7 +147,9 @@ fn connect(deadline: usize) -> isize {
 
 // Registers `segment` (its descriptor) for `program`, this process
 // (`pid`), on the bus, when it is time (`now`: std.live's clock, ns):
-// nothing before the next try, once registered, or once a bus refused.
+// nothing before the next try, while a try waits for its answer, once
+// registered, or once a bus refused. Never waits: the answer is read by
+// a later look (drain), which the bus's signal brings.
 pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) -> void {
     if connection >= 0 {
         if connectionPid == pid { return }
@@ -186,88 +170,117 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
     const length = message.writeMessages(bytes, program, pid)
     if length == 0 { return }
     tries += 1
-    const deadline = monotonicNs() + message.ANSWER_MS * 1000000
-    const descriptor = connect(deadline)
+    const descriptor = connect()
     if descriptor < 0 { return }
-    var passed: [1]isize = [1]isize{ segment }
-    const sent = socket.sendWithDescriptors(descriptor, bytes, length, &passed, 1, socket.MSG_NOSIGNAL)
-    if sent != @bitCast(isize, length) {
-        // Closed already (EPIPE, ECONNRESET): as one closed before a byte.
-        if sent == EPIPE || sent == ECONNRESET { closedBeforeAByte() }
+    // The signal first: the answer may come as soon as the send went.
+    if !signalOnActivity(descriptor, pid) {
+        // A connection that cannot wake the program: never, then (the
+        // same kernel would refuse it again).
+        isRefused = true
         linux.close(descriptor)
         return
     }
-    // The bus's preamble, and nothing more of what it sends. (Any other
-    // end of the try is not one closed early.)
-    var answer: [8]u8 = undefined
-    const answer_bytes: [*]u8 = &answer
-    var have: usize = 0
-    while true {
-        const state = message.answer(answer_bytes, have)
-        if state > 0 {
+    var passed: [1]isize = [1]isize{ segment }
+    const sent = socket.sendWithDescriptors(descriptor, bytes, length, &passed, 1, socket.MSG_NOSIGNAL)
+    if sent != @bitCast(isize, length) {
+        // Closed before it read a byte of ours (EPIPE, ECONNRESET: a bus
+        // full, or ending), or no room: not a refusal, tried again later.
+        linux.close(descriptor)
+        return
+    }
+    connection = descriptor
+    connectionPid = pid
+    pending = true
+    answerLength = 0
+    triedAt = now
+    // What came already (a bus that answered before O_ASYNC took, or
+    // between it and here) raised nothing: the wake now, as the signal
+    // would.
+    if readable(descriptor) {
+        const wake = wakeFunction
+        if wake != null { wake.?() }
+    }
+}
+
+fn readable(descriptor: isize) -> bool {
+    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
+    const bytes: [*]u8 = &record
+    event.pollSet(bytes, 0, descriptor, event.POLLIN)
+    return event.poll(@intFromPtr(bytes), 1, 0) > 0
+}
+
+// The bus's answer to the pending try, as far as it came (never waiting):
+// its preamble and the connection is the registration's; a full bus's
+// and it is let go (tried again at the next try); anything else, or the
+// connection's end before a byte (the third time in a row), and the bus
+// is never tried again.
+fn finish() -> void {
+    const answer_bytes: [*]u8 = &answerBytes
+    while pending {
+        const state = message.answer(answer_bytes, answerLength)
+        if state == 1 {
             closedEarly = 0
-            connection = descriptor
-            connectionPid = pid
+            pending = false
             isRegistered = true
-            signalOnActivity(descriptor, pid)
+            return
+        }
+        if state == message.BUSY_ANSWER {
+            closedEarly = 0
+            forget()
             return
         }
         if state < 0 {
             isRefused = true
-            linux.close(descriptor)
+            forget()
             return
         }
-        if !waitUntil(descriptor, event.POLLIN, deadline) { break }
-        const got = socket.receive(descriptor, answer_bytes + have, 8 - have, socket.MSG_DONTWAIT)
-        if got == 0 || got == ECONNRESET {
-            // Closed before a word: a D-Bus-only bus (dbus-daemon closes
-            // a connection whose first byte is not NUL) at the third time
-            // in a row; a bus restarting before.
-            if have == 0 {
-                closedBeforeAByte()
-                linux.close(descriptor)
-                return
+        const got = socket.receive(connection, answer_bytes + answerLength, 8 - answerLength, socket.MSG_DONTWAIT)
+        if got > 0 {
+            answerLength += @bitCast(usize, got)
+        } else if got == EAGAIN || got == EINTR {
+            return
+        } else {
+            // Ended after our bytes went and before a word of its own: a
+            // D-Bus-only bus (dbus-daemon closes a connection whose first
+            // byte is not NUL) at the third time in a row; a bus
+            // restarting before.
+            if (got == 0 || got == ECONNRESET) && answerLength == 0 {
+                closedEarly += 1
+                if closedEarly >= CLOSED_EARLY_REFUSED { isRefused = true }
+            } else {
+                closedEarly = 0
             }
-            break
+            forget()
+            return
         }
-        if got < 0 && got != EAGAIN && got != -4 { break }
-        if got > 0 { have += @bitCast(usize, got) }
     }
-    closedEarly = 0
-    linux.close(descriptor)
-}
-
-fn closedBeforeAByte() -> void {
-    closedEarly += 1
-    if closedEarly >= CLOSED_EARLY_REFUSED { isRefused = true }
 }
 
 // The registration's connection raises WAKE_SIGNAL on the main thread
 // (its thread id is the process's, `pid`: the thread std.live's sampler
 // targets too, and the one a program's loop waits on) whenever the bus
 // writes to it or closes it: the next check point looks, and drain sees
-// what came (the bus's end: the next look registers again; later, the
-// bus's own wake). The descriptor stays non-blocking.
-fn signalOnActivity(descriptor: isize, pid: usize) -> void {
-    _ = linux.fcntl(descriptor, F_SETSIG, WAKE_SIGNAL)
+// what came. O_ASYNC only once F_SETSIG and F_SETOWN_EX took (else the
+// kernel would raise SIGIO at the process); SIGIO, which the kernel
+// raises when it cannot queue WAKE_SIGNAL, ignored when its action is
+// the default (the end of the process). False when the connection
+// cannot raise the wake. The descriptor stays non-blocking.
+fn signalOnActivity(descriptor: isize, pid: usize) -> bool {
+    if linux.fcntl(descriptor, F_SETSIG, WAKE_SIGNAL) != 0 { return false }
     var owner: [2]u32 = [2]u32{ F_OWNER_TID, @intCast(u32, pid & 4294967295) }
-    _ = linux.fcntl(descriptor, F_SETOWN_EX, @intFromPtr(&owner))
+    if linux.fcntl(descriptor, F_SETOWN_EX, @intFromPtr(&owner)) != 0 { return false }
+    if linux.process.signalHandler(SIGIO) == 0 { _ = linux.process.setSignalHandler(SIGIO, 1) }
     const flags = socket.getFlags(descriptor)
-    if flags >= 0 { _ = socket.setFlags(descriptor, @bitCast(usize, flags) | O_ASYNC) }
-    // What came before (Hello's reply, or the bus's end already) raised
-    // nothing: the wake now, as the signal would.
-    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
-    const bytes: [*]u8 = &record
-    event.pollSet(bytes, 0, descriptor, event.POLLIN)
-    if event.poll(@intFromPtr(bytes), 1, 0) > 0 {
-        const wake = wakeFunction
-        if wake != null { wake.?() }
-    }
+    if flags < 0 { return false }
+    return socket.setFlags(descriptor, @bitCast(usize, flags) | O_ASYNC) == 0
 }
 
-// What the bus sent, read and let go (never waiting); at the
-// connection's end, or in a forked child (its parent's connection), the
-// connection is forgotten.
+// The pending try's answer read, then what the bus sent, read and let go
+// (never waiting); at the connection's end, or in a forked child (its
+// parent's connection), the connection is forgotten. The next try after
+// an end: at once when the registration had lasted RETRY_NS (a bus that
+// restarted), else RETRY_NS after the try that made it (a bus that
+// refused the Register closes the connection: not a try at each look).
 pub fn drain() -> void {
     if connection < 0 { return }
     if connectionPid != @bitCast(usize, linux.getpid()) {
@@ -275,16 +288,20 @@ pub fn drain() -> void {
         nextTry = 0
         return
     }
+    if pending {
+        finish()
+        if pending || connection < 0 { return }
+    }
     var scratch: [4096]u8 = undefined
     const bytes: [*]u8 = &scratch
     while true {
         const got = socket.receive(connection, bytes, 4096, socket.MSG_DONTWAIT)
         if got > 0 { continue }
-        if got == EAGAIN || got == -4 { return }
+        if got == EAGAIN || got == EINTR { return }
         // Not ours any more (the program closed it): let it be.
         if got == EBADF || got == ENOTSOCK { connection = -1 }
         forget()
-        nextTry = 0
+        nextTry = triedAt + message.RETRY_NS
         return
     }
 }
@@ -298,10 +315,13 @@ fn woken(signal: i32, info: usize, context: usize) -> void {
 
 // The wake: SIGRTMIN+3's handler calls `wake` from now on. Once, before
 // the first Register; false when the handler is not in place (then the
-// program never registers: the bus's signal would end it).
+// program never registers: the bus's signal would end it), and when the
+// program has a handler of its own for SIGRTMIN+3 (its own use of the
+// signal is left alone; the program never registers).
 pub fn wakeWith(wake: Wake) -> bool {
     wakeFunction = wake
     if handlerSet { return true }
+    if linux.process.signalHandler(WAKE_SIGNAL) != 0 { return false }
     var handler: usize = 0
     unsafe { handler = @intFromPtr(woken) }
     handlerSet = linux.process.handleWithInfo(WAKE_SIGNAL, handler)
@@ -320,8 +340,10 @@ pub fn registered() -> bool { return isRegistered && connectionPid == @bitCast(u
 // Whether a bus refused the native preamble (tests).
 pub fn refused() -> bool { return isRefused }
 
-// Whether a try is still to come (neither registered nor refused): std.live
-// looks at its check points meanwhile, to make it.
+// Whether a try is still to come or to be answered (neither registered
+// nor refused): std.live looks at its check points meanwhile (a counter,
+// and the clock now and then), to make it, or to read an answer whose
+// signal the kernel could not queue.
 pub fn waiting() -> bool {
     if isRegistered || isRefused { return false }
     return !pathRead || pathLength != 0
