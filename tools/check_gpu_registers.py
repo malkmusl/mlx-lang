@@ -182,7 +182,10 @@
 # tools/gpu_registers_generate.py from Linux's headers and Mesa's register
 # database at fixed tags, and held against them by tests/519 and 520): in
 # gpu_engines.mlx, gpu_smc_sdma.mlx, gpu_compute.mlx, gpu_graphics.mlx,
-# gpu_first_space.mlx and tests/support/engine_card.mlx a register, field
+# gpu_first_space.mlx, gpu_power.mlx (stage 8: its registers; its other
+# numbers, the SMC's messages and tables and the ROM's, are held by
+# tests/543 against a second writing) and tests/support/engine_card.mlx a
+# register, field
 # or enum value is `const NAME: usize = module.NAME`, and a golden table's
 # register is `module.NAME`. This reads those modules for the numbers and
 # holds what the generator cannot: that each such constant names the
@@ -1514,7 +1517,7 @@ LOADED_PRODUCTS = {"SMU_BUFFER_BYTES", "SDMA_RING_BYTES"}
 # (FILL_DWORDS: Mesa 24.0.0's radv_sdma_fill_buffer's fill_size, no
 # Linux file's: sdma_v3_0 tells the fill nothing of its size.)
 LOADED_OWN = {"MARK", "LIST_AT", "SMU_BUFFER_AT", "TRIAL_BYTES", "FILL_VALUE", "FILL_DWORDS", "RECORD", "RPTR_SLOT", "WPTR_SLOT", "FENCE_SLOT",
-              "RING_TEST_AT", "IB_TEST_AT", "IB_TEST", "IB_FILL", "IB_COPY", "KEPT", "TRAPS", "NONE", "IB_VMID"}
+              "RING_TEST_AT", "IB_TEST_AT", "IB_TEST", "IB_FILL", "IB_COPY", "KEPT", "TRAPS", "NONE", "IB_VMID", "CLOCK_LOOKS"}
 # ---- F1's AVFS levels (polaris10_avfs_event_mgr): the numbers.
 p10_plain = re.sub(r"/\*.*?\*/", "", p10_c, flags=re.S)
 discrete_h = re.sub(r"/\*.*?\*/", "", text_of("smu74_discrete.h"), flags=re.S)
@@ -1764,6 +1767,20 @@ hold("tests/500's PERFORM_BTC is smu7_ppsmc.h's PPSMC_MSG_PerformBtc", int(re.se
 hold("the SMC is started by the firmware load, not behind the dpm switch (pp_dpm_load_fw, amdgpu_pm_load_smu_firmware, amdgpu_device_fw_loading; hwmgr_hw_init, the switch's, starts nothing)", int("hwmgr->smumgr_funcs->start_smu(hwmgr)" in c_function(text_of("amd_powerplay.c"), "static int pp_dpm_load_fw") and "pp_funcs->load_firmware(adev->powerplay.pp_handle);" in c_function(text_of("amdgpu_dpm.c"), "int amdgpu_pm_load_smu_firmware") and "amdgpu_dpm" not in c_function(text_of("amdgpu_dpm.c"), "int amdgpu_pm_load_smu_firmware").replace("amdgpu_dpm_", "") and re.search(r"if \(!amdgpu_sriov_vf\(adev\) \|\| adev->asic_type == CHIP_TONGA\)\s*r = amdgpu_pm_load_smu_firmware\(adev, &smu_version\);", c_function(text_of("amdgpu_device.c"), "static int amdgpu_device_fw_loading")) is not None and "start_smu" not in c_function(text_of("hwmgr.c"), "int hwmgr_hw_init") and "amdgpu_dpm" in c_function(text_of("hwmgr.c"), "int hwmgr_hw_init")), 1)
 hold("F1 writes the levels only after a start of its own, with the fuse", int("if why.length == 0 && !l.*.running && f.*.fuse & 1 != 0 { why = defaultLevels(e, l, payload, &value) }" in loaded_text), 1)
 print("F1's AVFS levels: %d numbers and facts of gpu_smc_sdma.mlx and tests/500 held against Linux's files, %d wrong" % (held - avfs_before, bad - avfs_bad_before))
+# The clocks the card runs at (clocksNow): the two questions are the ones
+# smu7_read_sensor asks for the engine's and the memory's clock (their
+# numbers are held by name above), a question is sent as
+# smu7_send_msg_to_smc sends one (the answer cleared, then the message),
+# its value read where smu7_get_argument reads it, and the kernel's code
+# asks them nowhere but there.
+sensor_c = c_function(text_of("smu7_hwmgr.c"), "static int smu7_read_sensor")
+hold("smu7_read_sensor asks GetSclkFrequency for the engine clock and GetMclkFrequency for the memory clock", int(re.search(r"case AMDGPU_PP_SENSOR_GFX_SCLK:\s*smum_send_msg_to_smc\(hwmgr, PPSMC_MSG_API_GetSclkFrequency, &sclk\);", sensor_c) is not None and re.search(r"case AMDGPU_PP_SENSOR_GFX_MCLK:\s*smum_send_msg_to_smc\(hwmgr, PPSMC_MSG_API_GetMclkFrequency, &mclk\);", sensor_c) is not None), 1)
+send_c = c_function(text_of("smu7_smumgr.c"), "int smu7_send_msg_to_smc")
+hold("smu7_send_msg_to_smc clears the answer, then writes the message", int(0 <= send_c.find("cgs_write_register(hwmgr->device, mmSMC_RESP_0, 0);") < send_c.find("cgs_write_register(hwmgr->device, mmSMC_MESSAGE_0, msg);")), 1)
+hold("smu7_get_argument reads SMC_MSG_ARG_0", int("return cgs_read_register(hwmgr->device, mmSMC_MSG_ARG_0);" in c_function(text_of("smu7_smumgr.c"), "uint32_t smu7_get_argument")), 1)
+ask_text = loaded_text[loaded_text.index("fn ask(e: *engines.Engines, number: usize, value: *usize) -> usize {"):loaded_text.index("// \"1340.00\" of a clock")]
+hold("ask clears the answer, writes the message and reads the argument only after a yes", int(0 <= ask_text.find("wr(e, SMC_RESP_0, 0)") < ask_text.find("wr(e, SMC_MESSAGE_0, number)") < ask_text.find("if answer == PPSMC_Result_OK { value.* = rd(e, SMC_MSG_ARG_0) }")), 1)
+hold("the two questions are asked once each, by ask", int(loaded_text.count("ask(e, PPSMC_MSG_API_GetSclkFrequency, &engine)") == 1 and loaded_text.count("ask(e, PPSMC_MSG_API_GetMclkFrequency, &memory)") == 1 and "message(e, l, PPSMC_MSG_API_Get" not in loaded_text), 1)
 print("stages 3 and 4: %d numbers of gpu_smc_sdma.mlx held against Linux's files, %d wrong" % (held - loaded_before, bad - loaded_bad_before))
 # ---- Stage 5: gpu_compute.mlx, gpu_ring.mlx, gpu_clear_state.mlx (the
 # graphics block's settings, the RLC, the KIQ and compute ring 0, the ring
@@ -2139,7 +2156,7 @@ for name in ("RANGE", "DUMMY_PAGE", "PDE0", "VALID", "READ", "WRITE", "EXECUTE")
     STAGE67_LINUX[whole] = masks.get(whole + "_MASK")
     hold("gmc_v8_0_vm_fault_interrupt_state sets %s in both address spaces' words" % whole, int(whole + "_MASK" in fault_state and "tmp = RREG32(mmVM_CONTEXT0_CNTL);\n\t\ttmp |= bits;" in fault_state and "tmp = RREG32(mmVM_CONTEXT1_CNTL);\n\t\ttmp |= bits;" in fault_state), 1)
     hold("%s is the same bit in VM_CONTEXT0_CNTL" % whole, masks.get(whole + "_MASK"), masks.get(whole.replace("CONTEXT1", "CONTEXT0") + "_MASK"))
-STAGE67_OWN = {"EARLY_US", "BUFFER_AT", "TEST_AT", "NONE", "UNHELD", "POOL_AT", "KERNEL", "KERNEL_PASID", "KEPT_FAULTS", "RINGS", "SYSTEM_AT", "CARD_AT",
+STAGE67_OWN = {"EARLY_US", "BUFFER_AT", "TEST_AT", "NONE", "UNHELD", "POOL_AT", "KERNEL", "KERNEL_PASID", "KEPT_FAULTS", "RINGS", "SLOTS", "SYSTEM_AT", "CARD_AT",
                "UNMAPPED_AT", "FIRST_AT", "SECOND_AT", "THIRD_AT", "WORD_AT", "FIRST_WORD", "CARD_WORD", "STRAY_WORD", "THIRD_WORD",
                "FAULT_LATER_MS", "SPACE_FRAME_WORDS"}
 STAGE67_PRODUCTS = {"POOL_PAGES", "POOL_WORDS", "DIRECTORY_ENTRIES", "DIRECTORY_BYTES", "TABLE_ENTRIES", "TABLE_BYTES"}
@@ -2368,7 +2385,7 @@ def header_number(module, enum, name):
         return block_masks[module].get(name + "_MASK")
     return block_regs[module].get("mm" + name)
 
-moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx")
+moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx", "gpu_power.mlx")
 del ALIASES[:]
 for name in moved_files:
     constants(open(os.path.join(here, name)).read())

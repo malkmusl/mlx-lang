@@ -1,0 +1,1122 @@
+// placetest: where the kernel places a process's mappings
+// (docs/internals/threads/SMART-THREADS.md, step 13), for
+// tools/check_brix_places.sh, which runs it with 1, 4, 16 and 64
+// processors. A process with one thread gets every address once in its
+// life, the next above the last; a process that has had a second thread
+// gets the addresses of a mapping again once all of it is unmapped and
+// no processor can still hold a translation of it. Raw calls only
+// (std.os.brix), as threadtest: threads made with thread_create on
+// stacks it maps itself, no heap, the tables static.
+//
+// "placetest single" makes no thread, a line each ("ok NAME", or "FAIL
+// NAME" and what was seen), then "placetest: N failures":
+//
+//   above     300 mappings of one to 64 pages, some unmapped at once and
+//             some later, a memory object's among them: each is placed
+//             a page above the one before, whatever was unmapped
+//   bound     a terabyte mapped and unmapped until the kernel answers
+//             no_memory: each a page above the last, 111 of them (the
+//             112 TiB of placed addresses, used once)
+//   counts    the kernel placed no mapping at an address given back
+//
+// "placetest [PERCENT [CASE]]" makes threads first (one a further
+// processor, seven at most, at least one: they spin, so that their
+// processors have the space loaded and are asked at every unmap):
+//
+//   again     a mapping written, unmapped and mapped again: the same
+//             addresses once no change waits, its pages zero
+//   hole      a stack mapped as std maps one, its low 64 KiB unmapped:
+//             nothing is placed in the hole, in the stack or in the page
+//             after it while the stack is mapped; hole and stack are one
+//             range once the stack is unmapped too
+//   reserved  a stack mapped as mlxlibc maps one, a page reserved in it:
+//             nothing is placed over the reservation or in the mapping's
+//             addresses, also once the memory beside it is unmapped; a
+//             map at its exact address replaces it; unmapped, the whole
+//             is one range
+//   fixed     a map at an exact address inside a range given back stays:
+//             what is placed there goes around it
+//   object    a memory object mapped and unmapped over and over: at
+//             addresses given back, and its bytes are the object's
+//   stale     a thread reads a page and keeps its processor; the page's
+//             mapping is unmapped and a memory object mapped: when it is
+//             placed there, the thread reads the object's bytes, never
+//             the page's from before, and the page's frame is freed (an
+//             object placed there too soon would take its entry's place)
+//   exits     threads that end and name their own stack to be unmapped
+//             (thread_exit's range): the next stack is placed where one
+//             was
+//   whole     200 TiB mapped and unmapped in all, by every thread at
+//             once, each mapping written at both ends and read back: no
+//             no_memory, no mapping over another, pages zero
+//   ended     children that each start a thread, place 520 mappings,
+//             unmap half of them and end: the kernel's memory for the
+//             places noted and the ranges given back goes with the
+//             process (the machine's free memory is what it was after
+//             32 of them, where each would leave eight frames)
+//   usedup    the addresses used up to the start stack by mappings kept:
+//             a mapping unmapped and mapped again at once still finds
+//             its place, the one that is left
+//   counts    mappings were placed at addresses given back, and no
+//             change of the space waits for an answer
+//
+// PERCENT scales the long loops (100 without it), and a case's name
+// after it runs that case alone.
+const std = @import("std")
+const brix = std.os.brix
+
+const PAGE: usize = 4096
+const KIB: usize = 1024
+const MIB: usize = 1024 * 1024
+const GIB: usize = 1024 * 1024 * 1024
+const TIB: usize = 1024 * 1024 * 1024 * 1024
+const STACK: usize = 65536
+const HOLE: usize = 65536
+// The threads it has room for: the ones that spin, the workers of
+// `whole`, the one of `stale` and of `exits`.
+const CREW: usize = 16
+const FIXED: usize = 1
+const KEEP: usize = 2
+const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
+const MS: usize = 1000000
+// The mappings a case keeps at a time.
+const KEPT: usize = 256
+// The mappings a child of `ended` places.
+const SPOTS: usize = 520
+// The frames the machine may have fewer free for this program's own
+// sake between two looks: a fault makes sixteen pages of its stack or
+// its arena at a time, and four such are allowed.
+const SLACK: usize = 64
+
+var failures: usize = 0 // (per run)
+var scale: usize = 100 // (per run)
+var processors: usize = 1 // (per run)
+// The threads' stacks (one mapping, a slot each) and exit words (the id
+// while the thread lives, 0 once it ended).
+var stacks: usize = 0 // (per run)
+var words: [CREW]u32 = undefined // (per run)
+// The threads that spin: how many, and the word that ends them.
+var spinners: usize = 0 // (per run)
+var quit: u32 = 0 // (per run)
+// `stale`: what its thread is told (the round to read at, twice a round)
+// and what it read.
+var lookAt: usize = 0 // (per run)
+var lookTurn: u32 = 0 // (per run)
+var lookDone: u32 = 0 // (per run)
+var lookValue: u32 = 0 // (per run)
+// `whole`: each worker's bytes mapped (in pages), its failures, and the
+// lowest start and highest end any of them saw.
+var workerPages: [CREW]usize = undefined // (per run)
+var workerWrong: [CREW]u32 = undefined // (per run)
+var lowest: usize = 0 // (per run)
+var highest: usize = 0 // (per run)
+var wholeGo: u32 = 0 // (per run)
+// `exits`: the threads that ran.
+var ran: u32 = 0 // (per run)
+var kept: [KEPT]usize = undefined // (per run)
+var keptSize: [KEPT]usize = undefined // (per run)
+var spots: [SPOTS]usize = undefined // (per run)
+
+fn out() -> u32 { return brix.handleFor(brix.Role.OUTPUT) }
+
+fn say(text: []const u8) -> void { _ = brix.write(out(), text, brix.STREAM) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn line(text: []const u8, value: usize) -> void {
+    say(text)
+    say(": ")
+    number(value)
+    say("\n")
+}
+
+// A case's line: ok, or FAIL with what was seen.
+fn result(name: []const u8, good: bool, seen: usize) -> void {
+    if good {
+        say("ok   ")
+        say(name)
+        say("\n")
+        return
+    }
+    failures += 1
+    say("FAIL ")
+    say(name)
+    say(" (")
+    number(seen)
+    say(")\n")
+}
+
+fn now() -> usize { return brix.clock(brix.Clock.MONOTONIC) }
+
+// Nothing for `ms` milliseconds.
+fn sleep(ms: usize) -> void {
+    var none: [1]brix.WaitItem = undefined
+    _ = brix.wait(none[0..0], now() + ms * MS)
+}
+
+// A turn of a wait that spins: the processor's pause, and every few
+// turns the processor to another thread (with one processor the other
+// thread runs only then, or at the slice's end).
+fn turnOf(spins: *usize) -> void {
+    spins.* += 1
+    if spins.* & 7 == 0 { _ = brix.threadYield(0) } else { @pause() }
+}
+
+fn until(word: *u32, value: u32) -> void {
+    var spins: usize = 0
+    while @atomicLoad(u32, word, acquire) != value { turnOf(&spins) }
+}
+
+fn peek(address: usize) -> u32 {
+    const at = unsafe { @ptrFromInt(*volatile u32, address) }
+    return at.*
+}
+
+fn poke(address: usize, value: u32) -> void {
+    const at = unsafe { @ptrFromInt(*volatile u32, address) }
+    at.* = value
+}
+
+// A mapping of `size` bytes where the kernel places it: its address, or
+// 0 (and a failure counted by the caller).
+fn mapped(size: usize) -> usize {
+    const at = brix.map(size)
+    return if at < 0 { @intCast(usize, 0) } else { @bitCast(usize, at) }
+}
+
+// A map at `address` exactly, with `flags` (FIXED, KEEP): the status.
+fn mapAt(address: usize, size: usize, flags: usize) -> isize { return brix.call3(brix.MEMORY_MAP, address, size, flags) }
+
+// Whether [a, a + n) and [b, b + m) share an address.
+fn meets(a: usize, n: usize, b: usize, m: usize) -> bool { return a < b + m && b < a + n }
+
+// The kernel's counters; false when it has none of this step's.
+fn counters(into: *brix.KernelCounters) -> bool { return brix.kernelCounters(into) >= 29 }
+
+// Waits until no change of a space waits for an answer (every processor
+// that was asked has dropped its translations): up to two seconds.
+fn settled() -> bool {
+    var c: brix.KernelCounters = undefined
+    var tries: usize = 0
+    while tries < 2000 {
+        if !counters(&c) { return false }
+        if c.changesWaiting == 0 { return true }
+        sleep(1)
+        tries += 1
+    }
+    return false
+}
+
+fn placedAgain() -> usize {
+    var c: brix.KernelCounters = undefined
+    if !counters(&c) { return 0 }
+    return c.placedAgain
+}
+
+// The machine's free memory, in bytes.
+fn freeMemory() -> usize {
+    var info: brix.SystemInfo = undefined
+    if brix.systemInfo(&info) < 0 { return 0 }
+    return info.free
+}
+
+// A thread in the slot `slot` on its own stack there, running
+// entry(argument, second): its id, or a status negated. Its exit word
+// is words[slot].
+fn start(entry: usize, argument: usize, second: usize, slot: usize) -> isize {
+    return startOn(entry, argument, second, slot, stacks + (slot + 1) * STACK)
+}
+
+fn startOn(entry: usize, argument: usize, second: usize, slot: usize, top: usize) -> isize {
+    @atomicStore(u32, &words[slot], 1, release)
+    var record: brix.ThreadStart = undefined
+    record.entry = entry
+    record.stack = top
+    record.argument = argument
+    record.second = second
+    record.threadPointer = 0
+    record.idWord = @intFromPtr(&words[slot])
+    record.exitWord = @intFromPtr(&words[slot])
+    record.flags = brix.Threads.DETACHED
+    record.reserved = 0
+    return brix.threadCreate(&record)
+}
+
+// Waits until the thread in `slot` has ended: for up to `ms`
+// milliseconds (0: without end); whether it has.
+fn join(slot: usize, ms: usize) -> bool {
+    const word = &words[slot]
+    const deadline = if ms == 0 { FOREVER } else { now() + ms * MS }
+    while true {
+        const seen = @atomicLoad(u32, word, acquire)
+        if seen == 0 { return true }
+        if brix.memoryWait(word, seen, deadline, 0) == -brix.Status.timed_out { return @atomicLoad(u32, word, acquire) == 0 }
+    }
+    return false
+}
+
+// ---- the threads that keep their processors on the space ----
+
+// Spins until `quit` (with one processor it gives the processor up each
+// turn, so that the cases run).
+export fn spinner(alone: usize, unused: usize) -> void {
+    while @atomicLoad(u32, &quit, acquire) == 0 {
+        if alone != 0 { _ = brix.threadYield(0) } else { @pause() }
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+// ---- a process with one thread ----
+
+fn single() -> u8 {
+    say("placetest single\n")
+    var before: brix.KernelCounters = undefined
+    const counted = counters(&before)
+
+    // Each mapping a page above the one before, whatever was unmapped
+    // meanwhile.
+    var wrong: usize = 0
+    var expected: usize = 0
+    var held: usize = 0
+    var object: isize = brix.memoryObject(4 * PAGE)
+    var k: usize = 0
+    while k < 300 {
+        const pages = 1 + (k * 37 + 11) % 64
+        var at: usize = 0
+        if k % 50 == 49 && object > 0 {
+            const shared = brix.mapObject(@intCast(u32, object), 0, 4 * PAGE, brix.Map.WRITE)
+            at = if shared < 0 { @intCast(usize, 0) } else { @bitCast(usize, shared) }
+            if at != 0 && (expected != 0 && at != expected) { wrong += 1 }
+            if at == 0 { wrong += 1 }
+            expected = at + 4 * PAGE + PAGE
+            if at != 0 { _ = brix.unmap(at, 4 * PAGE) }
+            k += 1
+            continue
+        }
+        at = mapped(pages * PAGE)
+        if at == 0 || (expected != 0 && at != expected) { wrong += 1 }
+        expected = at + pages * PAGE + PAGE
+        if at != 0 {
+            poke(at, @intCast(u32, k))
+            // (One in three is kept a while: the ones unmapped around
+            // it leave ranges of every size below the last.)
+            if k % 3 == 0 && held < KEPT {
+                kept[held] = at
+                keptSize[held] = pages * PAGE
+                held += 1
+            } else {
+                _ = brix.unmap(at, pages * PAGE)
+            }
+        }
+        k += 1
+    }
+    while held > 0 {
+        held -= 1
+        _ = brix.unmap(kept[held], keptSize[held])
+    }
+    // (And after all of them are unmapped: still above the last.)
+    const after = mapped(16 * PAGE)
+    if after != expected { wrong += 1 }
+    if after != 0 { _ = brix.unmap(after, 16 * PAGE) }
+    if object > 0 { _ = brix.close(@intCast(u32, object)) }
+    result("above: each mapping is placed a page above the one before", wrong == 0, wrong)
+
+    // The 112 TiB of placed addresses, a terabyte at a time, each
+    // unmapped at once: used up all the same.
+    wrong = 0
+    expected = 0
+    var made: usize = 0
+    while made < 200 {
+        const got = brix.map(TIB)
+        if got < 0 {
+            if got != -brix.Status.no_memory { wrong += 1 }
+            break
+        }
+        const at = @bitCast(usize, got)
+        if expected != 0 && at != expected { wrong += 1 }
+        expected = at + TIB + PAGE
+        _ = brix.unmap(at, TIB)
+        made += 1
+    }
+    line("terabytes mapped and unmapped until no_memory", made)
+    result("bound: a terabyte is placed a page above the last, 111 times, then no_memory", wrong == 0 && made == 111, made + 1000 * wrong)
+
+    var c: brix.KernelCounters = undefined
+    const have = counters(&c)
+    result("counts: no mapping was placed at an address given back", counted && have && c.placedAgain == before.placedAgain, if have { c.placedAgain - before.placedAgain } else { 0 })
+    say("placetest: ")
+    number(failures)
+    say(" failures\n")
+    return if failures == 0 { 0 } else { 1 }
+}
+
+// ---- again ----
+
+fn again() -> void {
+    const size = 256 * PAGE
+    var wrong: usize = 0
+    var dirty: usize = 0
+    var moved: usize = 0
+    const rounds = 200 * scale / 100
+    var k: usize = 0
+    while k < rounds {
+        const at = mapped(size)
+        if at == 0 {
+            wrong += 1
+            break
+        }
+        var page: usize = 0
+        while page < 256 {
+            if peek(at + page * PAGE) != 0 || peek(at + page * PAGE + PAGE - 4) != 0 { dirty += 1 }
+            poke(at + page * PAGE, 0xA6000000 + @intCast(u32, k))
+            poke(at + page * PAGE + PAGE - 4, 0x6A000000 + @intCast(u32, k))
+            page += 17
+        }
+        _ = brix.unmap(at, size)
+        if !settled() { wrong += 1 }
+        const before = placedAgain()
+        const next = mapped(size)
+        if next != at { moved += 1 }
+        if placedAgain() != before + 1 { wrong += 1 }
+        if next != 0 {
+            page = 0
+            while page < 256 {
+                if peek(next + page * PAGE) != 0 || peek(next + page * PAGE + PAGE - 4) != 0 { dirty += 1 }
+                page += 17
+            }
+            _ = brix.unmap(next, size)
+            if !settled() { wrong += 1 }
+        }
+        k += 1
+    }
+    result("again: a mapping unmapped whole gives its addresses to the next", wrong == 0 && moved == 0, wrong * 1000 + moved)
+    result("again: the pages at addresses given back are zero", dirty == 0, dirty)
+}
+
+// ---- churn: mappings of the sizes that would fit a hole ----
+
+// `rounds` times a mapping of one to 17 pages placed, written and
+// unmapped, a few kept across rounds; how many of them met
+// [from, from + length). Every mapping is unmapped at the end.
+fn churn(rounds: usize, from: usize, length: usize) -> usize {
+    var met: usize = 0
+    var held: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        const pages = if k % 5 == 0 { @intCast(usize, 16) } else if k % 5 == 1 { @intCast(usize, 1) } else if k % 5 == 2 { @intCast(usize, 15) } else if k % 5 == 3 { @intCast(usize, 4) } else { @intCast(usize, 17) }
+        const at = mapped(pages * PAGE)
+        if at == 0 {
+            met += 1000000
+            break
+        }
+        // (The page after a mapping is the kernel's to leave free: a
+        // mapping placed right below `from` would have its page there.)
+        if meets(at, pages * PAGE + PAGE, from, length) { met += 1 }
+        poke(at, @intCast(u32, k))
+        if k % 4 == 0 && held < 32 {
+            kept[held] = at
+            keptSize[held] = pages * PAGE
+            held += 1
+        } else {
+            _ = brix.unmap(at, pages * PAGE)
+        }
+        if held == 32 {
+            while held > 0 {
+                held -= 1
+                _ = brix.unmap(kept[held], keptSize[held])
+            }
+        }
+        k += 1
+    }
+    while held > 0 {
+        held -= 1
+        _ = brix.unmap(kept[held], keptSize[held])
+    }
+    return met
+}
+
+// Mappings of `size` placed and kept until one starts at `at` (64 at
+// most), then all unmapped: whether one did.
+fn reaches(at: usize, size: usize) -> bool {
+    var held: usize = 0
+    var found = false
+    while held < 64 {
+        const got = mapped(size)
+        if got == 0 { break }
+        kept[held] = got
+        held += 1
+        if got == at {
+            found = true
+            break
+        }
+    }
+    while held > 0 {
+        held -= 1
+        _ = brix.unmap(kept[held], size)
+    }
+    return found
+}
+
+// ---- hole ----
+
+fn hole() -> void {
+    const rounds = 3000 * scale / 100
+    // As std maps a thread's stack: 64 KiB more, and the low 64 KiB
+    // unmapped.
+    const base = mapped(HOLE + STACK)
+    if base == 0 {
+        result("hole: a stack and its hole", false, 0)
+        return
+    }
+    poke(base + HOLE, 0x57AC0001)
+    poke(base + HOLE + STACK - 4, 0x57AC0002)
+    _ = brix.unmap(base, HOLE)
+    _ = settled()
+    const met = churn(rounds, base, HOLE + STACK + PAGE)
+    var region: [2]usize = undefined
+    const none = brix.memoryRegion(base + HOLE / 2, &region) == -brix.Status.not_found
+    result("hole: nothing is placed in the hole or the stack while the stack is mapped", met == 0 && none, met)
+    result("hole: the stack's bytes are its own", peek(base + HOLE) == 0x57AC0001 && peek(base + HOLE + STACK - 4) == 0x57AC0002, @intCast(usize, peek(base + HOLE)))
+    _ = brix.unmap(base + HOLE, STACK)
+    _ = settled()
+    result("hole: hole and stack are one range once the stack is unmapped", reaches(base, HOLE + STACK), 0)
+}
+
+// ---- reserved ----
+
+fn reserved() -> void {
+    const rounds = 2000 * scale / 100
+    // As mlxlibc maps a pthread's stack: the signal stack, a page
+    // reserved (a region with no pages), the stack.
+    const low = 4 * PAGE
+    const size = low + PAGE + STACK
+    const base = mapped(size)
+    if base == 0 {
+        result("reserved: a stack and its reserved page", false, 0)
+        return
+    }
+    const guard = base + low
+    poke(guard - 4, 0x6A7D0001)
+    poke(guard + PAGE, 0x6A7D0002)
+    const made = brix.memoryReserve(guard, PAGE)
+    var region: [2]usize = undefined
+    var is = brix.memoryRegion(guard, &region) == 0 && region[0] == guard && region[1] == guard + PAGE
+    var met = churn(rounds, base, size + PAGE)
+    result("reserved: nothing is placed over the reservation or the stack", made == @bitCast(isize, guard) && is && met == 0, met)
+    result("reserved: the bytes beside the reservation are their own", peek(guard - 4) == 0x6A7D0001 && peek(guard + PAGE) == 0x6A7D0002, @intCast(usize, peek(guard - 4)))
+    // The memory beside it unmapped: the reservation stays, and with it
+    // the whole mapping's addresses.
+    _ = brix.unmap(base, low)
+    _ = brix.unmap(guard + PAGE, STACK)
+    _ = settled()
+    met = churn(rounds, base, size + PAGE)
+    is = brix.memoryRegion(guard, &region) == 0 && region[0] == guard && region[1] == guard + PAGE
+    const gone = brix.memoryRegion(base, &region) == -brix.Status.not_found
+    result("reserved: the reservation stays reserved, and its mapping's addresses with it", is && gone && met == 0, met)
+    // A map over it that asks whether anything is there is told so; one
+    // at its exact address replaces it.
+    const refused = mapAt(guard, PAGE, FIXED | KEEP) == -brix.Status.exists
+    const replaced = mapAt(guard, PAGE, FIXED) == @bitCast(isize, guard)
+    if replaced { poke(guard, 0x6A7D0003) }
+    result("reserved: a map at its exact address replaces it", refused && replaced && peek(guard) == 0x6A7D0003, @intCast(usize, if refused { 1 } else { 0 }))
+    _ = brix.unmap(guard, PAGE)
+    _ = settled()
+    result("reserved: the whole mapping is one range once the page is unmapped", reaches(base, size), 0)
+}
+
+// ---- fixed ----
+
+fn fixedInside() -> void {
+    const size = 256 * PAGE
+    const base = mapped(size)
+    if base == 0 {
+        result("fixed: a mapping to give back", false, 0)
+        return
+    }
+    poke(base, 1)
+    _ = brix.unmap(base, size)
+    _ = settled()
+    // The program's own map into the range given back.
+    const own = base + 16 * PAGE
+    const made = mapAt(own, PAGE, FIXED | KEEP)
+    if made == @bitCast(isize, own) { poke(own, 0xF18ED001) }
+    var met: usize = 0
+    var held: usize = 0
+    while held < 96 {
+        const at = mapped(if held % 2 == 0 { size } else { 8 * PAGE })
+        if at == 0 { break }
+        if meets(at, if held % 2 == 0 { size } else { 8 * PAGE }, own, PAGE) { met += 1 }
+        poke(at, @intCast(u32, held))
+        kept[held] = at
+        keptSize[held] = if held % 2 == 0 { size } else { 8 * PAGE }
+        held += 1
+    }
+    const whole = held == 96
+    const intact = made == @bitCast(isize, own) && peek(own) == 0xF18ED001
+    while held > 0 {
+        held -= 1
+        _ = brix.unmap(kept[held], keptSize[held])
+    }
+    _ = brix.unmap(own, PAGE)
+    result("fixed: what is placed goes around a map the program put into a range given back", whole && intact && met == 0, met)
+}
+
+// ---- object ----
+
+fn objects() -> void {
+    const rounds = 500 * scale / 100
+    const pages: usize = 16
+    const object = brix.memoryObject(pages * PAGE)
+    if object <= 0 {
+        result("object: a memory object", false, 0)
+        return
+    }
+    const handle = @intCast(u32, object)
+    var wrong: usize = 0
+    var first: usize = 0
+    var low: usize = 0
+    var high: usize = 0
+    const before = placedAgain()
+    var k: usize = 0
+    while k < rounds {
+        const got = brix.mapObject(handle, 0, pages * PAGE, brix.Map.WRITE)
+        if got < 0 {
+            wrong += 1
+            break
+        }
+        const at = @bitCast(usize, got)
+        if k == 0 {
+            first = at
+            low = at
+            high = at
+            poke(at, 0x0B1EC700)
+            poke(at + (pages - 1) * PAGE, 0x0B1EC7FF)
+        }
+        if at < low { low = at }
+        if at > high { high = at }
+        // (The object's frames, wherever it is mapped.)
+        if peek(at) != 0x0B1EC700 + @intCast(u32, k) || peek(at + (pages - 1) * PAGE) != 0x0B1EC7FF { wrong += 1 }
+        poke(at, 0x0B1EC700 + @intCast(u32, k + 1))
+        // (An object's unmap returns when every processor answered.)
+        _ = brix.unmap(at, pages * PAGE)
+        k += 1
+    }
+    _ = brix.close(handle)
+    const again = placedAgain() - before
+    line("an object's mappings placed at addresses given back", again)
+    result("object: mapped over and over at addresses given back, its bytes the object's", wrong == 0 && again + 1 >= rounds && high - low < 64 * PAGE, wrong * 1000000 + again)
+}
+
+// ---- stale ----
+
+// Reads the word at lookAt each time lookTurn moves, and says what it
+// read; it keeps its processor between (with more than one), so that
+// what its processor remembers of the page stays unless the kernel has
+// it dropped.
+export fn looker(alone: usize, unused: usize) -> void {
+    var seen: u32 = 0
+    while true {
+        const turn = @atomicLoad(u32, &lookTurn, acquire)
+        if turn == 0xFFFFFFFF { break }
+        if turn != seen {
+            @atomicStore(u32, &lookValue, peek(@atomicLoad(usize, &lookAt, acquire)), release)
+            seen = turn
+            @atomicStore(u32, &lookDone, turn, release)
+        }
+        if alone != 0 { _ = brix.threadYield(0) } else { @pause() }
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn stale() -> void {
+    const rounds = 1500 * scale / 100
+    const size = 4 * PAGE
+    const object = brix.memoryObject(size)
+    if object <= 0 {
+        result("stale: a memory object", false, 0)
+        return
+    }
+    const handle = @intCast(u32, object)
+    const marked = brix.mapObject(handle, 0, size, brix.Map.WRITE)
+    if marked < 0 {
+        result("stale: the object mapped", false, 0)
+        return
+    }
+    const theirs: u32 = 0x0B1EC7ED
+    poke(@bitCast(usize, marked), theirs)
+    _ = brix.unmap(@bitCast(usize, marked), size)
+    @atomicStore(u32, &lookTurn, 0, release)
+    @atomicStore(u32, &lookDone, 0, release)
+    const slot = CREW - 1
+    if start(unsafe { @intFromPtr(looker) }, if processors == 1 { 1 } else { 0 }, 0, slot) < 0 {
+        result("stale: a thread to look", false, 0)
+        return
+    }
+    var old: usize = 0
+    var wrong: usize = 0
+    var there: usize = 0
+    var passed: usize = 0
+    var before: usize = 0
+    // The lowest and the highest address the rounds' mappings had.
+    var low: usize = FOREVER
+    var high: usize = 0
+    var k: usize = 0
+    while k < rounds {
+        // (The machine's free memory after the first rounds, with nothing
+        // waiting.)
+        if k == 8 {
+            _ = settled()
+            before = freeMemory()
+        }
+        const page = mapped(size)
+        if page == 0 {
+            wrong += 1
+            break
+        }
+        if page < low { low = page }
+        if page + size > high { high = page + size }
+        const mine = 0x51000000 + @intCast(u32, k)
+        poke(page, mine)
+        // The thread reads the page: its processor remembers where it
+        // is.
+        @atomicStore(usize, &lookAt, page, release)
+        @atomicStore(u32, &lookTurn, @intCast(u32, 2 * k + 1), release)
+        until(&lookDone, @intCast(u32, 2 * k + 1))
+        if @atomicLoad(u32, &lookValue, acquire) != mine { wrong += 1 }
+        // Unmapped (the caller goes on at once), and the object mapped:
+        // at the page's address only when the thread's processor has
+        // dropped what it remembered.
+        _ = brix.unmap(page, size)
+        var tries: usize = 0
+        var placed: usize = 0
+        while tries < 16 {
+            const got = brix.mapObject(handle, 0, size, brix.Map.WRITE)
+            if got < 0 {
+                wrong += 1
+                break
+            }
+            placed = @bitCast(usize, got)
+            if placed < low { low = placed }
+            if placed + size > high { high = placed + size }
+            if placed == page { break }
+            _ = brix.unmap(placed, size)
+            placed = 0
+            tries += 1
+        }
+        if tries != 0 { passed += 1 }
+        if placed == page {
+            there += 1
+            @atomicStore(u32, &lookTurn, @intCast(u32, 2 * k + 2), release)
+            until(&lookDone, @intCast(u32, 2 * k + 2))
+            const read = @atomicLoad(u32, &lookValue, acquire)
+            if read == mine { old += 1 } else if read != theirs { wrong += 1 }
+            _ = brix.unmap(page, size)
+        }
+        k += 1
+    }
+    @atomicStore(u32, &lookTurn, 0xFFFFFFFF, release)
+    if !join(slot, 20000) { wrong += 1 }
+    _ = brix.close(handle)
+    // The page's frame is kept until every processor answered, and the
+    // kernel's entry for it with it: an object's page written there
+    // before would take the entry's place, and the frame would never be
+    // freed, one a round. So the machine's free memory is what it was,
+    // but for the tables of addresses first touched since (one for
+    // every 2 MiB the rounds' mappings lay in, and eight above them)
+    // and for what this program's own stack and arena took (SLACK).
+    _ = settled()
+    const after = freeMemory()
+    const lost = if before > after { (before - after) / PAGE } else { @intCast(usize, 0) }
+    const span = if high > low { high - low } else { @intCast(usize, 0) }
+    line("rounds the object was placed where the page had been", there)
+    line("rounds the page's addresses were passed by first", passed)
+    line("frames fewer free after the rounds", lost)
+    line("KiB of addresses the rounds' mappings lay in", span / KIB)
+    result("stale: a thread never reads a page's bytes where an object was placed after it", old == 0 && wrong == 0, old * 1000000 + wrong)
+    result("stale: the object was placed where the page had been", there * 2 >= rounds, there)
+    result("stale: no frame of a page is lost under an object placed after it", rounds <= 8 || (before != 0 && lost <= span / (512 * PAGE) + 8 + SLACK), lost)
+}
+
+// ---- exits ----
+
+// Counts itself and ends, its own stack (and the hole below it) named
+// to be unmapped.
+export fn leaver(base: usize, length: usize) -> void {
+    _ = @atomicRmw(u32, &ran, add, 1, acq_rel)
+    brix.threadExit(0, base, length)
+}
+
+fn exits() -> void {
+    const rounds = 400 * scale / 100
+    @atomicStore(u32, &ran, 0, release)
+    var wrong: usize = 0
+    var low: usize = 0
+    var high: usize = 0
+    const slot = CREW - 2
+    const before = placedAgain()
+    var k: usize = 0
+    while k < rounds {
+        const base = mapped(HOLE + STACK)
+        if base == 0 {
+            wrong += 1
+            break
+        }
+        _ = brix.unmap(base, HOLE)
+        if k == 0 {
+            low = base
+            high = base
+        }
+        if base < low { low = base }
+        if base > high { high = base }
+        if startOn(unsafe { @intFromPtr(leaver) }, base + HOLE, STACK, slot, base + HOLE + STACK) < 0 {
+            wrong += 1
+            _ = brix.unmap(base + HOLE, STACK)
+            break
+        }
+        if !join(slot, 20000) {
+            wrong += 1
+            break
+        }
+        var region: [2]usize = undefined
+        if brix.memoryRegion(base + HOLE, &region) != -brix.Status.not_found { wrong += 1 }
+        k += 1
+    }
+    const again = placedAgain() - before
+    line("stacks placed at addresses given back", again)
+    result("exits: every thread ran and its stack was unmapped at its end", wrong == 0 && @intCast(usize, @atomicLoad(u32, &ran, acquire)) == rounds, wrong)
+    result("exits: the next stack is placed where one was", again * 2 >= rounds && high - low < 64 * (HOLE + STACK + PAGE), again)
+}
+
+// ---- whole ----
+
+// Maps and unmaps until its share of the total (`pages` pages) is
+// through: mappings from 48 KiB to a terabyte (a terabyte and a half in
+// sixteen), each written at both ends and read back before it is
+// unmapped (another mapping over it would have written there).
+export fn mapper(which: usize, pages: usize) -> void {
+    until(&wholeGo, 1)
+    var done: usize = 0
+    var wrong: u32 = 0
+    var low: usize = 0
+    var high: usize = 0
+    var k: usize = 0
+    while done < pages {
+        const step = (k + 5 * which) % 16
+        const size = if step == 0 { TIB } else if step == 8 { 512 * GIB } else if step == 4 { 16 * GIB } else if step == 12 { 4 * GIB } else if step % 4 == 1 { 64 * KIB } else if step % 4 == 2 { 2 * MIB } else if step % 4 == 3 { 12 * PAGE } else { 64 * MIB }
+        const got = brix.map(size)
+        if got < 0 {
+            wrong += 1
+            break
+        }
+        const at = @bitCast(usize, got)
+        if low == 0 || at < low { low = at }
+        if at + size > high { high = at + size }
+        const tag = (@intCast(u32, which) << 24) | @intCast(u32, k & 0xFFFFFF)
+        if peek(at) != 0 || peek(at + size - 4) != 0 { wrong += 1 }
+        poke(at, tag)
+        poke(at + size - 4, ~tag)
+        if k % 16 == 0 { _ = brix.threadYield(0) }
+        if peek(at) != tag || peek(at + size - 4) != ~tag { wrong += 1 }
+        if brix.unmap(at, size) != 0 { wrong += 1 }
+        done += size / PAGE
+        k += 1
+    }
+    @atomicStore(usize, &workerPages[which], done, release)
+    @atomicStore(u32, &workerWrong[which], wrong, release)
+    // (The lowest and the highest of all: a compare and swap each.)
+    while true {
+        const seen = @atomicLoad(usize, &lowest, acquire)
+        if seen != 0 && seen <= low { break }
+        if @cmpxchgStrong(usize, &lowest, seen, low, acq_rel, acquire).0 { break }
+    }
+    while true {
+        const seen = @atomicLoad(usize, &highest, acquire)
+        if seen >= high { break }
+        if @cmpxchgStrong(usize, &highest, seen, high, acq_rel, acquire).0 { break }
+    }
+    brix.threadExit(0, 0, 0)
+}
+
+fn whole() -> void {
+    // 200 TiB in all (at 100%), a share each worker.
+    const workers: usize = if processors >= 4 { 4 } else { 2 }
+    const total = 200 * scale / 100 * (TIB / PAGE)
+    const share = total / workers + 1
+    @atomicStore(u32, &wholeGo, 0, release)
+    @atomicStore(usize, &lowest, 0, release)
+    @atomicStore(usize, &highest, 0, release)
+    var failed: usize = 0
+    var w: usize = 0
+    while w < workers {
+        workerPages[w] = 0
+        workerWrong[w] = 0
+        if start(unsafe { @intFromPtr(mapper) }, w, share, 8 + w) < 0 { failed += 1 }
+        w += 1
+    }
+    @atomicStore(u32, &wholeGo, 1, release)
+    var pages: usize = 0
+    var wrong: usize = 0
+    w = 0
+    while w < workers {
+        if !join(8 + w, 0) { failed += 1 }
+        pages += @atomicLoad(usize, &workerPages[w], acquire)
+        wrong += @intCast(usize, @atomicLoad(u32, &workerWrong[w], acquire))
+        w += 1
+    }
+    const span = @atomicLoad(usize, &highest, acquire) - @atomicLoad(usize, &lowest, acquire)
+    line("TiB mapped and unmapped", pages / (TIB / PAGE))
+    line("GiB of addresses they lay in", span / GIB)
+    result("whole: 200 TiB mapped and unmapped, every mapping its own and its pages zero", failed == 0 && wrong == 0 && pages >= total, wrong + failed * 1000000)
+    // (Four workers have at most four terabytes mapped at a time; what
+    // they leave between is what the sizes' order leaves.)
+    result("whole: the addresses in use stayed far below what was mapped in all", span < 16 * TIB || scale < 100, span / GIB)
+    // And it goes on.
+    const after = mapped(GIB)
+    if after != 0 {
+        poke(after + GIB - 4, 7)
+        _ = brix.unmap(after, GIB)
+    }
+    result("whole: the program maps on afterwards", after != 0, 0)
+}
+
+// ---- usedup ----
+
+fn usedUp() -> void {
+    const rounds = 300 * scale / 100
+    // The case's own mapping, then every address up to the start stack
+    // taken by mappings kept, from 64 TiB down to a page (untouched:
+    // regions, no memory).
+    const own = 64 * MIB
+    var mine = mapped(own)
+    var held: usize = 0
+    var size = 64 * TIB
+    while size >= PAGE {
+        while held < KEPT {
+            const got = brix.map(size)
+            if got < 0 { break }
+            kept[held] = @bitCast(usize, got)
+            keptSize[held] = size
+            held += 1
+        }
+        size = size / 2
+    }
+    const full = brix.map(PAGE) == -brix.Status.no_memory
+    result("usedup: the addresses are used up by mappings kept", full && mine != 0 && held < KEPT, held)
+    var wrong: usize = 0
+    var moved: usize = 0
+    var dirty: usize = 0
+    var k: usize = 0
+    while k < rounds && mine != 0 {
+        poke(mine, 0x05ED0000 + @intCast(u32, k))
+        poke(mine + own - 4, 0x05ED0000 + @intCast(u32, k))
+        // Unmapped, and mapped again at once: where the other
+        // processors have not answered yet the kernel completes the
+        // change itself, as there is no other place.
+        if brix.unmap(mine, own) != 0 { wrong += 1 }
+        const got = brix.map(own)
+        if got < 0 {
+            wrong += 1
+            mine = 0
+            break
+        }
+        if @bitCast(usize, got) != mine { moved += 1 }
+        mine = @bitCast(usize, got)
+        if peek(mine) != 0 || peek(mine + own - 4) != 0 { dirty += 1 }
+        k += 1
+    }
+    result("usedup: a mapping unmapped and mapped again at once finds its place, zeroed", wrong == 0 && moved == 0 && dirty == 0 && mine != 0, wrong * 1000000 + moved * 1000 + dirty)
+    if mine != 0 { _ = brix.unmap(mine, own) }
+    while held > 0 {
+        held -= 1
+        _ = brix.unmap(kept[held], keptSize[held])
+    }
+    _ = settled()
+    const after = mapped(GIB)
+    if after != 0 { _ = brix.unmap(after, GIB) }
+    result("usedup: with them unmapped there is room again", after != 0, 0)
+}
+
+// ---- ended ----
+
+// A child that has a second thread, places SPOTS mappings of a page
+// (the first written), unmaps every second one and ends with the rest
+// mapped: the kernel then holds a few hundred places noted and as many
+// ranges given back for it, in three frames and a directory each. Its
+// exit status once it ended (0: it did all of that).
+fn placer() -> usize {
+    const child = brix.branch()
+    if child < 0 { return 100 }
+    if child == 0 {
+        const slot = CREW - 2
+        if start(unsafe { @intFromPtr(leaver) }, 0, 0, slot) < 0 { brix.exit(1) }
+        if !join(slot, 20000) { brix.exit(2) }
+        var held: usize = 0
+        while held < SPOTS {
+            const at = mapped(PAGE)
+            if at == 0 { brix.exit(3) }
+            spots[held] = at
+            held += 1
+        }
+        poke(spots[0], 0x0E0D0000)
+        var k: usize = 0
+        while k < SPOTS {
+            if brix.unmap(spots[k], PAGE) != 0 { brix.exit(4) }
+            k += 2
+        }
+        // (One more, at an address given back, once no processor has
+        // an answer left to give: the child's own first mapping's.)
+        _ = settled()
+        const again = mapped(PAGE)
+        if again == 0 || again != spots[0] { brix.exit(5) }
+        brix.exit(0)
+    }
+    const handle = @intCast(u32, child)
+    var change: brix.Change = undefined
+    while true {
+        var one: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+        _ = brix.wait(one[0..1], FOREVER)
+        if brix.change(handle, &change) < 0 { continue }
+        if change.what == brix.Change.EXITED || change.what == brix.Change.ENDED { break }
+    }
+    _ = brix.close(handle)
+    return if change.what == brix.Change.EXITED { @intCast(usize, change.value) } else { 1000 + @intCast(usize, change.value) }
+}
+
+fn endedChildren() -> void {
+    const rounds = 32 * scale / 100 + 1
+    var wrong: usize = 0
+    var seen: usize = 0
+    // (The first ones bring the kernel's tables to the size they keep.)
+    var k: usize = 0
+    while k < 8 {
+        seen = placer()
+        if seen != 0 { wrong += 1 }
+        k += 1
+    }
+    const before = freeMemory()
+    k = 0
+    while k < rounds {
+        const status = placer()
+        if status != 0 {
+            wrong += 1
+            seen = status
+        }
+        k += 1
+    }
+    // (A process's memory goes with the last processor that has its
+    // space loaded: the last child's may take a moment. Eight frames a
+    // child would stay were its places and ranges not given up.)
+    var lost: usize = 0
+    var tries: usize = 0
+    while tries < 200 {
+        const after = freeMemory()
+        lost = if before > after { (before - after) / PAGE } else { @intCast(usize, 0) }
+        if lost <= SLACK { break }
+        sleep(10)
+        tries += 1
+    }
+    line("children that placed mappings with a thread and ended", rounds)
+    line("frames fewer free after them", lost)
+    result("ended: each child started a thread, placed and unmapped mappings and got an address again", wrong == 0, seen)
+    result("ended: the machine's free memory is what it was before them", before != 0 && lost <= SLACK, lost)
+}
+
+// ---- counts ----
+
+fn counted(before: usize) -> void {
+    var c: brix.KernelCounters = undefined
+    const have = counters(&c) && settled() && counters(&c)
+    line("mappings placed at addresses given back", if have { c.placedAgain - before } else { 0 })
+    result("counts: mappings were placed at addresses given back", have && c.placedAgain > before, 0)
+    result("counts: no change of a space waits for an answer", have && c.changesWaiting == 0, if have { c.changesWaiting } else { 0 })
+}
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// Whether the case `name` runs (`only`: the one case asked for; none:
+// all of them).
+fn runs(only: []const u8, name: []const u8) -> bool { return only.length == 0 || same(only, name) }
+
+fn numberOf(text: []const u8) -> usize {
+    var value: usize = 0
+    var k: usize = 0
+    while k < text.length && text[k] >= 48 && text[k] <= 57 {
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    var only: []const u8 = ""
+    if arguments.length > 1 {
+        const first = std.string.asSlice(std.process.argument(arguments, 1))
+        if same(first, "single") { return single() }
+        const asked = numberOf(first)
+        if asked != 0 { scale = asked }
+        if arguments.length > 2 { only = std.string.asSlice(std.process.argument(arguments, 2)) }
+    }
+    say("placetest\n")
+    processors = brix.processorCount()
+    stacks = mapped(CREW * STACK)
+    if stacks == 0 {
+        say("placetest: no memory for the stacks\n")
+        return 1
+    }
+    const before = placedAgain()
+    // The threads that keep their processors on the space: with the
+    // first of them the process has had a second thread.
+    spinners = if processors > 8 { 7 } else if processors > 1 { processors - 1 } else { 1 }
+    var k: usize = 0
+    while k < spinners {
+        if start(unsafe { @intFromPtr(spinner) }, if processors == 1 { 1 } else { 0 }, 0, k) < 0 {
+            say("placetest: no thread\n")
+            return 1
+        }
+        k += 1
+    }
+    line("threads that spin", spinners)
+    if runs(only, "again") { again() }
+    if runs(only, "hole") { hole() }
+    if runs(only, "reserved") { reserved() }
+    if runs(only, "fixed") { fixedInside() }
+    if runs(only, "object") { objects() }
+    if runs(only, "stale") { stale() }
+    if runs(only, "exits") { exits() }
+    if runs(only, "whole") { whole() }
+    // (Before the addresses are used up: a child starts above its
+    // parent's highest placed address and gets none of its parent's
+    // ranges given back.)
+    if runs(only, "ended") { endedChildren() }
+    if runs(only, "usedup") { usedUp() }
+    counted(before)
+    @atomicStore(u32, &quit, 1, release)
+    k = 0
+    while k < spinners {
+        _ = join(k, 20000)
+        k += 1
+    }
+    say("placetest: ")
+    number(failures)
+    say(" failures\n")
+    return if failures == 0 { 0 } else { 1 }
+}
