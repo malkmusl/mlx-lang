@@ -68,7 +68,11 @@ pub const FLOAT_REGISTERS: usize = 8
 // them, and sends a lazy load of one read after a call to its slot.
 pub var scratchHomes: bool = false
 pub const SCRATCH_HOME_BASE: usize = 5
-pub const SCRATCH_REGISTERS: usize = 2
+pub const SCRATCH_REGISTERS: usize = 3
+// The last of them (x86_64: r11) is no register of the cache, so taken
+// first, by a value only (an alloca's flags have three bits for its
+// register).
+const SCRATCH_VALUE_ONLY: usize = SCRATCH_HOME_BASE + SCRATCH_REGISTERS
 const OPERAND_CAPACITY: usize = 64
 const LOOP_WEIGHT: usize = 8
 const WEIGHT_LIMIT: usize = 1073741824
@@ -718,7 +722,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
             spans.firsts[candidate] = start
             spans.lasts[candidate] = end
         } else if loop_count > 0 {
-            widen(spans, candidate, loop_count)
+            widen(spans, candidate, loop_count, isValue(widths, candidate, count) && !isParameter(ir, candidate, count))
         }
         at += 1
     }
@@ -747,14 +751,24 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
                 last_register = registerCount
             }
         }
-        if register == 1 && scratchHomes && valueHomeCapacity != 0 && !isParameter(ir, candidate, count) {
+        const loaded = if register == 1 && isValue(widths, candidate, count) { loadedRegister(ir, spans, candidate, count) } else { 0 }
+        if loaded != 0 && (loaded <= SCRATCH_HOME_BASE || scratchFits(ir, spans, candidate, loaded, count)) && fits(ir, spans, at, loaded) {
+            // (The register of the local it loads, kept there.)
+            register = loaded
+            last_register = loaded
+        } else if register == 1 && scratchHomes && valueHomeCapacity != 0 && !isParameter(ir, candidate, count) {
             // (A caller-saved register first, when the span lets it.)
             var scratch = SCRATCH_HOME_BASE + 1
-            while scratch <= SCRATCH_HOME_BASE + SCRATCH_REGISTERS {
-                if scratchFits(ir, spans, candidate, scratch, count) && fits(ir, spans, at, scratch) { break }
-                scratch += 1
+            if isValue(widths, candidate, count) && scratchFits(ir, spans, candidate, SCRATCH_VALUE_ONLY, count) && fits(ir, spans, at, SCRATCH_VALUE_ONLY) {
+                scratch = SCRATCH_VALUE_ONLY
+            } else {
+                while scratch < SCRATCH_VALUE_ONLY {
+                    if scratchFits(ir, spans, candidate, scratch, count) && fits(ir, spans, at, scratch) { break }
+                    scratch += 1
+                }
+                if scratch == SCRATCH_VALUE_ONLY { scratch += 1 }
             }
-            if scratch <= SCRATCH_HOME_BASE + SCRATCH_REGISTERS {
+            if scratch <= SCRATCH_VALUE_ONLY {
                 register = scratch
                 last_register = scratch
             }
@@ -793,7 +807,10 @@ fn touch(spans: Spans, value: usize, index: usize) -> void {
 
 // `candidate`'s span widened to every loop of the function (a branch
 // back to a label, spans.branches) it meets, again after each widening.
-fn widen(spans: Spans, candidate: usize, loop_count: usize) -> void {
+// A value (`made`: an instruction's, made once where it is) made inside
+// a loop is made again on each pass before any read of it: its span
+// meets only the loops it is made before.
+fn widen(spans: Spans, candidate: usize, loop_count: usize, made: bool) -> void {
     var changed = true
     while changed {
         changed = false
@@ -801,7 +818,8 @@ fn widen(spans: Spans, candidate: usize, loop_count: usize) -> void {
         while at < loop_count {
             const branch = spans.branches[at]
             const target = spans.loops[branch]
-            if spans.firsts[candidate] <= branch && spans.lasts[candidate] >= target {
+            if made && spans.firsts[candidate] >= target {
+            } else if spans.firsts[candidate] <= branch && spans.lasts[candidate] >= target {
                 if target < spans.firsts[candidate] {
                     spans.firsts[candidate] = target
                     changed = true
@@ -824,7 +842,7 @@ fn fits(ir: *lir.Lir, spans: Spans, at: usize, register: usize) -> bool {
     var other: usize = 0
     while other < at {
         const placed = spans.order[other]
-        if spans.registers[placed] == register {
+        if spans.registers[placed] == register && !sameValue(ir, spans, placed, candidate) {
             if interferenceWords != 0 {
                 if hasBit(interference + spans.bits[candidate] * interferenceWidth, spans.bits[placed]) { return false }
             } else if spans.firsts[placed] <= spans.lasts[candidate] && spans.firsts[candidate] <= spans.lasts[placed] && !joined(ir, spans, placed, candidate) {
@@ -834,6 +852,45 @@ fn fits(ir: *lir.Lir, spans: Spans, at: usize, register: usize) -> bool {
         other += 1
     }
     return true
+}
+
+// Whether one of `a` and `b` is a whole-word load of the other, a local,
+// that no store to the local follows while the load's value is live (a
+// loop's counter read, then the reads of that value): the value is the
+// local's, the two may share a register (no copy at the load).
+fn sameValue(ir: *lir.Lir, spans: Spans, a: usize, b: usize) -> bool {
+    if loadsWhole(ir, a, b) { return keptOver(ir, spans, a, b) }
+    if loadsWhole(ir, b, a) { return keptOver(ir, spans, b, a) }
+    return false
+}
+
+fn loadsWhole(ir: *lir.Lir, value: usize, local: usize) -> bool {
+    const inst = lir.instAt(ir, value)
+    if inst.*.opcode != lir.Opcode.load || inst.*.arg0 != local || (inst.*.arg1 != lir.NONE && inst.*.arg1 != 8) { return false }
+    const slot = lir.instAt(ir, local)
+    return slot.*.opcode == lir.Opcode.alloca && slot.*.arg0 == lir.NONE
+}
+
+fn keptOver(ir: *lir.Lir, spans: Spans, value: usize, local: usize) -> bool {
+    const last = spans.lasts[value]
+    var index = value + 1
+    while index <= last {
+        const inst = lir.instAt(ir, index)
+        if inst.*.opcode == lir.Opcode.store && inst.*.arg0 == local { return false }
+        index += 1
+    }
+    return spans.firsts[value] == value
+}
+
+// The register of the local a candidate value loads (sameValue), given
+// before it, or 0.
+fn loadedRegister(ir: *lir.Lir, spans: Spans, candidate: usize, count: usize) -> usize {
+    const inst = lir.instAt(ir, candidate)
+    if inst.*.opcode != lir.Opcode.load || inst.*.arg0 == lir.NONE || inst.*.arg0 >= count { return 0 }
+    const register = spans.registers[inst.*.arg0]
+    if register == lir.NONE || register == 0 || register > SCRATCH_HOME_BASE + SCRATCH_REGISTERS { return 0 }
+    if !sameValue(ir, spans, candidate, inst.*.arg0) { return 0 }
+    return register
 }
 
 // Whether the spans of `a` and `b` meet only where one is copied to the
