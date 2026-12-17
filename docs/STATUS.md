@@ -1512,6 +1512,135 @@ What remains:
   (identity_set): the rule keeps out a process with an identity of its
   own, not a program started from the console's shell.
 
+## kepler on the graphics card: the limits (RX 580)
+
+Nothing of this section has run on the real card, and QEMU has no such
+card: the card's renderer is held by a host test against the card's
+model, tests/523_compositor_card_runtime.mlx, which composes every case
+with the card's renderer and with the processor's, compares the two
+pixel for pixel and counts the kernel's objects before and after. The
+code: projects/desktop/compositor (vulkan.mlx the renderer, scene.mlx
+the damage and what the card keeps, drm.brixos.mlx the frames' way to
+the screen, buffers.mlx, windows.mlx, settings.mlx), std/src/gpu.mlx and
+projects/brix/vulkan; the settings and the `perf:` line are in
+projects/desktop/compositor/README.md.
+
+What was built:
+
+- A raise puts the window and its popups at the top of their band
+  (background and bottom layers, windows, the top layer, fullscreen,
+  overlay, lock) and damages them alone. Before, a raise under a dock or
+  bar sorted the stack and drew all of the output anew, every kept blur
+  and title bar dropped, for each click that raises a window. A surface
+  that opens (a window, a popup, a menu) takes its place the same way
+  (scene.enter).
+- What a damage reaches is followed by marks of the surfaces' own
+  (Surface.followed), not in arrays of 16 blurred surfaces and 32 stack
+  entries: a scene beyond either dropped everything kept on each damage.
+- A frame's descriptor sets come out of pools that grow by need
+  (std.gpu: a further pool twice the size, kept for the frames after
+  it). Before, the dispatch after the 512th failed the frame, and the
+  processor composed for the rest of the session.
+- A frame's blurs have no count either: the records of a frame's blur
+  regions go on into further buffers (64 in the first, twice as many in
+  each after it). Before, the 65th blur of a frame (a blurred surface's
+  region or a translucent title bar, each one) was left out without a
+  word and its bar kept unblurred.
+- A change below a kept blur blurs only the part within the blur's reach
+  of the change again, into what the card keeps; the damage takes in
+  that part and its reach, not all the blur reads.
+- Every title bar is kept on the card, and with it the frame's three
+  thin pieces (the band below the content and the two sides); a frame
+  that draws any of a dropped bar draws all of its piece and keeps it.
+  The thin pieces are kept by the pieces and corners they were made of,
+  not by the window's box alone.
+- A surface wholly under the opaque pixels of one above it is not
+  uploaded, blurred or drawn, where nothing between reads those pixels
+  with a blur (stacks of up to 96 entries are looked at; a longer one is
+  drawn whole).
+- A frame is handed to the card without waiting and shown when the card
+  is done with it (the fence's handle in the loop's wait set); input and
+  the clients are served meanwhile. At most one frame is with the card,
+  and what is damaged meanwhile gathers for the next. What a frame in
+  flight reads (upload buffers, kept blurs and bars, scaled copies, a
+  client's pool taken as card memory, a buffer read in place) is given
+  up, and a client's buffer released, only when the card is done with
+  the frame.
+- A minimized window's popups are damaged with it (either renderer: a
+  popup lying outside its window stayed on the screen).
+- A line changed in /system/settings/desktop.conf is taken while the
+  compositor runs, as one in the user's file was (both files' marks are
+  looked at twice a second; this is looked at only where the session has
+  a user's settings path).
+- tests/523 has, beside its cases for each of these, a shaken case: a
+  desktop with a blurred top-layer surface, windows and a popup, moved,
+  raised, minimized, maximized, retitled, committed and pointed at by a
+  seeded dice, each frame compared with the processor's, some with a
+  frame in flight. The test's run has one seed of 48 steps; `PROGRAM a
+  b` runs eight seeds of 150 steps alone.
+
+The switches. A line in /system/settings/desktop.conf (every session,
+the greeter's too) or in the user's ~/.config/mlx/compositor.conf, which
+decides where both name a setting; read again while the compositor runs,
+and everything is drawn anew after a change. The log says "card: off by
+the settings: ..." at the start and after each change. Off, a part works
+as before it was built:
+
+    card-part-blurs = off       a kept blur is made anew whole when
+                                anything changed within its reach
+    card-kept-blurs = off       every blur is made anew out of each
+                                frame that draws it
+    card-kept-bars = off        every title bar and the frame's thin
+                                pieces are drawn piece by piece
+    card-part-frames = off      every frame composes all of the output
+    card-hidden-surfaces = off  surfaces under an opaque one are drawn
+    card-opaque-rows = off      an opaque window is one dispatch
+    card-static-copies = off    background, palette and cursors are read
+                                from the processor's memory (off at the
+                                start; on again waits for the next
+                                start)
+    frames = wait               every frame is waited for where it is
+                                handed in (frames = ahead or no line:
+                                handed in and shown at its end)
+    renderer = cpu              the card is not looked for, the
+                                processor composes (read at the start)
+
+For a wrong picture the order is: card-part-blurs, card-kept-blurs and
+card-kept-bars first (they are the ones that can show something stale),
+then card-part-frames and card-hidden-surfaces; frames = wait where a
+picture is wrong only while things move or a client's buffer shows
+another frame's pixels; renderer = cpu takes the card out.
+
+What remains:
+
+- Nothing of it is seen on the card. The first thing to read there is
+  the compositor's log: the card's line at the first frame ("card:
+  frames are handed in and shown when the card is done with them ..."),
+  no line "renderer: ...; composing on the processor from now on" (the
+  card left, with its reason, in the kernel's log too), and the `perf:`
+  line's `composed N of 1000 pixels`, `blurs N made M kept`, `bars N
+  drawn M kept`, `blurs in part N` and `stall N`.
+- Frame callbacks and presentation feedback of a commit that arrives
+  while a frame is with the card go out at that frame's end, one frame
+  early (not lost and not twice).
+- Counts that are still fixed: 16 bent (wobbling) windows a frame, more
+  are drawn flat; hidden surfaces are looked for in stacks of up to 96
+  entries; 48 releases and 32 client buffers are held back for a frame
+  in flight, one more waits for the card; 16 descriptor pools; 32704
+  blur regions a frame, beyond which the frame fails with its reason in
+  the log.
+- A layer surface and the lock's surface that open still append and
+  sort (rare; the overlay and lock bands are the top anyway).
+- Not held by a host test: an output that changes while a frame is in
+  flight; a client's pool taken as card memory and destroyed in flight;
+  the settings file's change taken at run time. The static copies, the
+  display's picture, a frame read back and the card left wait for the
+  card instead of deferring.
+- The frames follow the card's end, not the display's refresh: there is
+  no frame clock by the display yet.
+- One dispatch for a frame's three thin pieces needs a kernel that folds
+  a strip around the window; they are a dispatch each.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
