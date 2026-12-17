@@ -83,6 +83,8 @@ parts+=("${modules[@]}")
 # mlxlibc for brixOS (its own files, not the C API shims' directories)
 # and the single-byte charsets its iconv reads.
 parts+=(projects/desktop/pulsar projects/desktop/comet projects/nebula tools/codemap tools/mlx-lsp std/registry/unicode/charsetgenerate.mlx std/registry/unicode/charsets)
+# gpucheck's cases are tests/497's kernels.
+parts+=(tests/497_gcn_compiler_runtime.mlx)
 for file in projects/observatory/*.mlx compiler/libc/*.mlx; do parts+=("$file"); done
 "$work/tar-host" -czf "$work/www/mlx.tar.gz" "${parts[@]}"
 members=$("$work/tar-host" -tzf "$work/www/mlx.tar.gz" | wc -l)
