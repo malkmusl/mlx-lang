@@ -447,6 +447,12 @@ fn composeAt(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *A
     var value: usize = 0
     var b = offset
     while b < offset + width {
+        // (A byte no write of the function touches, padding between two
+        // fields, holds nothing a program may read: 0.)
+        if neverWritten(ir, addresses, regions, region, b, 1) {
+            b += 1
+            continue
+        }
         const write = latestWrite(ir, d, reach, addresses, regions, region, b, 1, at, block)
         if write == lir.NONE { return -> (FROM_NONE, 0) }
         const inst = lir.getInst(ir, write)
@@ -924,8 +930,10 @@ fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses
     const count = lir.instCount(ir)
     const low = halfAt(ir, d, reach, addresses, regions, region, offset, index, block)
     const low_write = topWrite
+    const low_bits = halfValueBits
     const high = halfAt(ir, d, reach, addresses, regions, region, offset + 4, index, block)
     const high_write = topWrite
+    const high_bits = halfValueBits
     // (Both halves constants are composeAt's.)
     if low.0 != FROM_VALUE && high.0 != FROM_VALUE { return false }
     // What each half takes: a value its extend (the high one shifted
@@ -959,14 +967,14 @@ fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses
     const word = inst.typeId
     if high_zero {
         // (A value's low half alone: the load is its extend.)
-        lir.setInst(ir, index, extendLow(word, low.1))
+        lir.setInst(ir, index, extendLow(word, low.1, low_bits))
         return true
     }
     var next: usize = 0
     var low_value: usize = lir.NONE
     if !low_zero {
         if low.0 == FROM_VALUE {
-            lir.setInst(ir, places[next], extendLow(word, low.1))
+            lir.setInst(ir, places[next], extendLow(word, low.1, low_bits))
         } else {
             lir.setInst(ir, places[next], lir.constI(word, halfBits(low)))
         }
@@ -975,7 +983,7 @@ fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses
     }
     var high_value: usize = lir.NONE
     if high.0 == FROM_VALUE {
-        lir.setInst(ir, places[next], extendLow(word, high.1))
+        lir.setInst(ir, places[next], extendLow(word, high.1, high_bits))
         lir.setInst(ir, places[next + 1], lir.constI(word, 32))
         if low_zero {
             lir.setInst(ir, index, lir.binary(lir.Opcode.shl, word, places[next], places[next + 1]))
@@ -995,10 +1003,10 @@ fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses
 fn halfBits(half: (usize, usize)) -> usize { return if half.0 == FROM_CONST { half.1 & 4294967295 } else { 0 } }
 
 // The low 32 bits of `value`, zero-extended to the word.
-fn extendLow(word: usize, value: usize) -> lir.Inst {
+fn extendLow(word: usize, value: usize, bits: usize) -> lir.Inst {
     var extend = lir.initInst(lir.Opcode.extend, word)
     extend.arg0 = value
-    extend.arg1 = 32
+    extend.arg1 = bits
     extend.arg2 = 0
     return extend
 }
@@ -1008,12 +1016,52 @@ fn extendLow(word: usize, value: usize) -> lir.Inst {
 // nothing in the function writes (the padding after a struct's int,
 // read with it as a word: a pair of a pointer and a bool returned in
 // two registers, passed on) zero, as good as any.
+//
+// A half whose low 1 or 2 bytes one store of a value wrote, the rest
+// zero or never written (a bool field and its padding), is that value
+// (halfBits: the extend takes its low 8 or 16 bits).
+var halfValueBits: usize = 32 // (per run)
 fn halfAt(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, index: usize, block: usize) -> (usize, usize) {
     const count = lir.instCount(ir)
+    halfValueBits = 32
     topWrite = lir.NONE
     const found = contentsAt(ir, d, reach, addresses, regions, region, offset, 4, index, block, 0)
     if found.0 == FROM_NONE && neverWritten(ir, addresses, regions, region, offset, 4) { return -> (FROM_ZERO, 0) }
+    if found.0 == FROM_NONE {
+        var width: usize = 1
+        while width <= 2 {
+            const piece = narrowHalf(ir, d, reach, addresses, regions, region, offset, width, index, block)
+            if piece != lir.NONE {
+                halfValueBits = width * 8
+                return -> (FROM_VALUE, piece)
+            }
+            width += 1
+        }
+    }
     return constantHalf(ir, found, count)
+}
+
+// The value one store wrote as the low `width` bytes of the half at
+// `offset` when the half's other bytes are zero or never written: NONE
+// otherwise. (topWrite: that store.)
+fn narrowHalf(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, width: usize, index: usize, block: usize) -> usize {
+    topWrite = lir.NONE
+    const low = contentsAt(ir, d, reach, addresses, regions, region, offset, width, index, block, 0)
+    if low.0 != FROM_VALUE { return lir.NONE }
+    const store = topWrite
+    if store == lir.NONE { return lir.NONE }
+    const inst = lir.getInst(ir, store)
+    if inst.opcode != lir.Opcode.store || storeWidth(inst) != width { return lir.NONE }
+    var b = offset + width
+    while b < offset + 4 {
+        if !neverWritten(ir, addresses, regions, region, b, 1) {
+            const rest = contentsAt(ir, d, reach, addresses, regions, region, b, 1, index, block, 0)
+            if rest.0 != FROM_ZERO && !(rest.0 == FROM_CONST && rest.1 & 255 == 0) { return lir.NONE }
+        }
+        b += 1
+    }
+    topWrite = store
+    return low.1
 }
 
 // A word load whose high 4 bytes no write of the region touches made a
