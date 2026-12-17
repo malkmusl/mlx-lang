@@ -184,8 +184,11 @@ bus carries the registry and the descriptors; it never maps a segment.
 
 - `Register(h segment, s program, u pid)`, wanting no reply: sent by
   the program with its preamble and Hello, in one write, to the bus
-  (`org.freedesktop.DBus`). Taken, it is answered all the same with an
-  empty reply, at which the program counts itself registered. The segment
+  (`org.freedesktop.DBus`; under its other names, `org.mlx.Live` and
+  `org.mlx.IPC`, it is the same Register). Taken, it is answered all the
+  same with an empty reply, at which the program counts itself
+  registered (from a bus older than that reply, which says nothing, once
+  1 s of its clock passed after the preamble with the connection open). The segment
   must be a memfd sealed at its size (F_SEAL_SHRINK and F_SEAL_GROW, so
   nobody holding it can shrink it under a watcher's mapping; on brixOS a
   memory object), the program's name UTF-8 (kept to 64 bytes, cut on a
@@ -211,7 +214,7 @@ bus carries the registry and the descriptors; it never maps a segment.
   the system bus (`--max-per-user`): a connection those would refuse is
   admitted provisionally (16 at a time per uid, within the registration
   limits) and dropped when it sends anything but Hello and a Register to
-  the bus or has not registered within 2 s. A connection over a limit is sent the
+  the bus (under any of its names) or has not registered within 2 s. A connection over a limit is sent the
   preamble of version 0 (`BUSY`: try later) before it is closed; one
   past every connection the bus holds, before anything is allocated for
   it.
@@ -237,7 +240,9 @@ bus carries the registry and the descriptors; it never maps a segment.
   connections whose rules take them and that may watch the program;
   monitors (`BecomeMonitor`) see them, and a Register, on the same
   terms, and nothing of a watcher's List, ListFrom, Watch or Wake (the
-  calls, the bus's answers, the Wake sent to the program).
+  calls, the bus's answers, the Wake sent to the program). Only what the
+  bus takes itself is withheld: a call of the interface `org.mlx.Live`
+  sent to another peer is that peer's traffic, and monitors see it.
 
 A registration ends when its connection closes or, on Linux, when the
 process exits: the bus holds a pidfd of it in its epoll set, so a
