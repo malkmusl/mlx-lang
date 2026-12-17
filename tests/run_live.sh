@@ -45,7 +45,9 @@
 # (org.mlx.Live.Error.Refused) is tried once; a native bus is sent the
 # preamble, Hello and Register with the segment's descriptor, from a
 # program idle in a loop of std.turns (SIGIO ignored, and at its default
-# again in a program it starts); a bus that ends and starts again is
+# again in a program it starts); a native bus that never replies to the
+# Register (fake_bus native_noreply) is taken as registered 1 s of the
+# clock after its preamble; a bus that ends and starts again is
 # registered with again within one wait of the program; a wake that comes
 # while the look is held is not lost; and a program idle in a sleep, a
 # poll or an epoll wait runs its toggle within 200 ms of SIGRTMIN+3, and
@@ -429,6 +431,23 @@ if [[ $status -eq 13 && $bus_status -eq 62 ]]; then
 else
     echo "FAIL live: live_program serve exited $status (13: ok; 213: SIGIO ignored in the program it started), fake_bus $bus_status (62: Register as it should be)"
     sed 's/^/     /' "$work/serve.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+# A bus that takes the Register and never replies to it (a synapse from
+# before that reply): registered once 1 s of the clock passed after its
+# preamble, the connection open.
+status=0
+bus_status=0
+if start_bus native_noreply "$work/quiet.sock"; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/quiet.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" serve_quiet > "$work/serve_quiet.out" 2>&1 || status=$?
+    wait "$bus_pid" || bus_status=$?
+fi
+if [[ $status -eq 13 && $bus_status -eq 62 ]]; then
+    echo "ok   live: a bus that never replies to the Register: registered once 1 s of the clock passed after its preamble"
+else
+    echo "FAIL live: live_program serve_quiet exited $status (13: ok; 210: never registered; 216: before the bound), fake_bus $bus_status (62: Register as it should be)"
+    sed 's/^/     /' "$work/serve_quiet.out" "$work/fake_bus.out"
     exit 1
 fi
 

@@ -855,7 +855,11 @@ character's boundary); a program whose name has nothing of one never
 registers. Nothing is waited for: the bus's answer is read by the look
 its signal brings (a look never blocks on the bus), and the program is
 registered (`registered()`) at the Register's reply, not at the bus's
-preamble, which comes before a refusal too. No bus: a try each
+preamble, which comes before a refusal too; a bus that sends neither
+reply nor error (a synapse from before that reply) counts as having
+taken it once 1 s of std.live's clock passed after its preamble with the
+connection open (`live_bus_message.ACCEPT_WAIT_NS`; a look is asked for
+then). No bus: a try each
 10 s, and only while no bus answers (registered, it tries no more until
 the bus ends the registration); one check point in 64 reading the clock
 meanwhile, and each one when they come more than 10 ms apart. A full bus
@@ -875,7 +879,11 @@ back to the default for a program it executes, unless the program chose
 SIGIO's disposition itself since: `process.execute`, `std.spawn`, and
 every other exec of ours, the compiler driver's, mlx-cc's, mlx-profile's,
 std.build's and mlxlibc's `execve`, `execvp`, `fexecve`, `system` and
-`popen`), which is how synapse wakes the program and how a bus
+`popen`; mlxlibc's `sigaction` and `signal` count as the program's
+choice, and an exec that fails puts back only what it changed, so a C
+program's own handler stays: `tests/support/live_sigio.c`, check 20 of
+`tools/check_live_bus.sh`; on brixOS mlxlibc's exec changes no signal,
+`compiler/libc/exec_state.brixos.mlx`), which is how synapse wakes the program and how a bus
 restart makes it register again; a program with a handler of its own for
 37 is left alone and never registers. A wake that comes while the look
 is held (another thread's, or a toggle's check point inside the look) is

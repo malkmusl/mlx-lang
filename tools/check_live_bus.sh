@@ -7,7 +7,9 @@
 #
 #   1. a program idle in a loop of std.turns is listed with its pid,
 #      running, within 1 s;
-#   2. dbus-monitor sees org.mlx.Live.Registered;
+#   2. dbus-monitor sees org.mlx.Live.Registered, and a call of that
+#      interface to another peer than the bus, but not the watcher's List
+#      to the bus;
 #   3. `mlx-ipc live watch PID frames nowake`: FRAMES set, no Wake: the
 #      program, idle in a wait nothing else ends, records no frame in 3 s;
 #      then `mlx-ipc live watch PID frames`: Watch hands over the segment;
@@ -45,8 +47,9 @@
 #      user (--max-per-user 2) and 4 registrations a uid, uid 65534
 #      (setpriv) and root each keep 4 of 5 (per uid), and uid 65534 still
 #      connects; a uid holding its 2 ordinary connections (a third
-#      refused) still registers a program, and its connection admitted
-#      for that is dropped when it sends a Register to another peer;
+#      refused) still registers a program (its Register sent to any of
+#      the bus's names), and its connection admitted for that is dropped
+#      when it sends a Register to another peer;
 #  13. a bus out of descriptors (a hard limit of 40): 60 silent
 #      connections, and it does not turn in a loop (under 0.2 s of
 #      processor time in 1 s) while they wait in the backlog; once they
@@ -67,7 +70,12 @@
 #      root's own monitor sees its Registered and Ended;
 #  19. a Register whose descriptor is said and not there (what the kernel
 #      does when the bus is out of descriptors): refused for now
-#      (org.mlx.Live.Error.Busy), so the program tries again later.
+#      (org.mlx.Live.Error.Busy), so the program tries again later;
+#  20. a C program on mlxlibc (tests/support/live_sigio.c, mlx-cc with the
+#      library built here as its interpreter), registered, so its runtime
+#      ignores SIGIO: its own SIGIO handler survives an exec that failed,
+#      and its own SIG_IGN (signal()) is what the program it starts
+#      inherits (skipped without mlx-cc).
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -170,7 +178,15 @@ ok "1: a program idle in std.turns is listed with its pid, running, within 1 s"
 # 2. The Registered signal.
 if [[ -n "$monitor" ]]; then
     within 2 grep -q "member=Registered" "$work/monitor.out" || fail "2: dbus-monitor saw no org.mlx.Live.Registered"
-    ok "2: dbus-monitor sees org.mlx.Live.Registered"
+    # What the bus takes itself (the watcher's List) it withholds; a call
+    # with the same interface to another peer is that peer's, and seen.
+    listing > /dev/null
+    if command -v dbus-send > /dev/null; then
+        dbus-send --session --type=method_call --dest=org.mlx.Nobody /org/mlx/Live org.mlx.Live.Ping > /dev/null 2>&1 || true
+        within 2 grep -q "member=Ping" "$work/monitor.out" || fail "2: dbus-monitor did not see org.mlx.Live.Ping sent to another peer than the bus"
+    fi
+    ! grep -q "member=List" "$work/monitor.out" || fail "2: dbus-monitor saw the watcher's List to the bus"
+    ok "2: dbus-monitor sees org.mlx.Live.Registered and a call of that interface to another peer, not the watcher's List to the bus"
 else
     skip "2: dbus-monitor is not installed"
 fi
@@ -369,9 +385,20 @@ else
         status=0
         setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" register_elsewhere > "$work/system_elsewhere.out" 2>&1 || status=$?
         [[ $status -eq 13 ]] || fail "12: a connection over its user's limit sent a Register elsewhere and was kept (register_elsewhere exited $status)"
+        # The bus under its other names (org.mlx.Live, org.mlx.IPC) is the
+        # bus: a Register sent to either is the one such a connection may
+        # send.
+        for name in org.mlx.Live org.mlx.IPC; do
+            setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" register_to "$name" > "$work/system_to.out" 2>&1 &
+            to=$!
+            started+=($to)
+            within 2 grep -q "live: to_bus ($to) registered" "$work/system.log" || fail "12: a connection over its user's limit: its Register sent to $name was not taken"
+            kill "$to" 2> /dev/null || true
+            wait "$to" 2> /dev/null || true
+        done
         kill "$held" 2> /dev/null || true
         wait "$holder" 2> /dev/null || true
-        ok "12: a uid at its ordinary limit (a third connection refused): its program still registers; such a connection sending a Register to another peer is dropped"
+        ok "12: a uid at its ordinary limit (a third connection refused): its program still registers (Register sent to org.freedesktop.DBus, org.mlx.Live or org.mlx.IPC); such a connection sending a Register to another peer is dropped"
     fi
 fi
 
@@ -519,3 +546,16 @@ answer=$(timeout 10 "$program" register_lost_descriptor 2>&1) || status=$?
 [[ $status -eq 13 ]] || fail "19: register_lost_descriptor exited $status (165: no refusal said, 166: refused for good): $answer"
 grep -q "a Register refused (its descriptor lost on the way), for now" "$work/bus.log" || fail "19: the bus did not say it refused the Register for now"
 ok "19: a Register whose descriptor the kernel dropped: refused for now (org.mlx.Live.Error.Busy), not for good"
+
+# 20. mlxlibc: what the C program chooses for SIGIO is what holds.
+cc_tool=mlx-out/bin/mlx-cc
+if [[ ! -x "$cc_tool" ]]; then
+    skip "20: no $cc_tool (./mlx build cc)"
+else
+    tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > /dev/null
+    "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" -Wl,--dynamic-linker="$work/lib/libmlxc.so.1" > "$work/live_sigio_cc.log" 2>&1 || fail "20: mlx-cc: $(head -5 "$work/live_sigio_cc.log")"
+    status=0
+    answer=$(MLX_FRAMES=1 MLX_LIVE_TEST_CLOCK=100 timeout 20 "$work/live_sigio" 2>&1) || status=$?
+    [[ $status -eq 0 ]] || fail "20: live_sigio exited $status (10: SIGIO never ignored by the runtime, 11-14: its own handler lost after a failed exec, 15-18: its own SIG_IGN not inherited): $answer"
+    ok "20: a C program on mlxlibc: its own SIGIO handler survives a failed exec, its own SIG_IGN is inherited by the program it starts"
+fi
