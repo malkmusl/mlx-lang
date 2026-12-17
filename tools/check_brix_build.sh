@@ -84,6 +84,9 @@ parts+=("${modules[@]}")
 # and the single-byte charsets its iconv reads.
 parts+=(projects/desktop/pulsar projects/desktop/comet projects/nebula tools/codemap tools/mlx-lsp std/registry/unicode/charsetgenerate.mlx std/registry/unicode/charsets)
 for file in projects/observatory/*.mlx compiler/libc/*.mlx; do parts+=("$file"); done
+# The card's check (projects/brix/tools/gpucheck) runs this test's
+# comparisons of the compute kernels on the card itself: its one file.
+parts+=(tests/497_gcn_compiler_runtime.mlx)
 "$work/tar-host" -czf "$work/www/mlx.tar.gz" "${parts[@]}"
 members=$("$work/tar-host" -tzf "$work/www/mlx.tar.gz" | wc -l)
 size=$(stat -c %s "$work/www/mlx.tar.gz")
