@@ -9,7 +9,7 @@ __MLXCC_BIN(_mm_shuffle_epi8, __m128i, "pshufb")
 __MLXCC_UNARY(_mm_abs_epi8, __m128i, "pabsb")
 __MLXCC_UNARY(_mm_abs_epi16, __m128i, "pabsw")
 __MLXCC_UNARY(_mm_abs_epi32, __m128i, "pabsd")
-#define _mm_alignr_epi8(a, b, imm) ({ __m128i __a = (a), __b = (b); __builtin_mlxcc_asmi("movdqu (%rdi), %xmm0\nmovdqu (%rsi), %xmm1\npalignr $%i, %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
+#define _mm_alignr_epi8(a, b, imm) ({ __m128i __a = (a), __b = (b); __builtin_mlxcc_asmi("movq (%rdi), %xmm0\nmovhps 8(%rdi), %xmm0\nmovq (%rsi), %xmm1\nmovhps 8(%rsi), %xmm1\npalignr $%i, %xmm1, %xmm0\nmovdqu %xmm0, (%rdi)", (imm), &__a, &__b); __a; })
 __MLXCC_BIN(_mm_maddubs_epi16, __m128i, "pmaddubsw")
 __MLXCC_BIN(_mm_mulhrs_epi16, __m128i, "pmulhrsw")
 #define __MLXCC_HORIZONTAL(name, F, n, op, sat) \
