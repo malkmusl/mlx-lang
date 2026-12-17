@@ -111,6 +111,16 @@ else
 fi
 
 status=0
+MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" watch_leaks > "$work/watch_leaks.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: live_watch closes every descriptor a wrong answer carries, keeps one segment; a memfd shorter than the segment is not mapped"
+else
+    echo "FAIL live: live_program watch_leaks exited $status"
+    sed 's/^/     /' "$work/watch_leaks.out"
+    exit 1
+fi
+
+status=0
 MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" frames > "$work/frames.out" 2>&1 || status=$?
 if [[ $status -eq 13 ]]; then
     echo "ok   live: frames"
