@@ -116,6 +116,12 @@ pub const State = struct {
     // between them it did too.
     storeDone: usize
     extendDone: usize
+    // An `and` with a constant read only by the condbr right after it,
+    // left to that branch (a test of its operand with the constant:
+    // Arithmetic.deferTest, Control.emitConditionalBranch), and the
+    // constant.
+    deferredTest: usize
+    deferredTestValue: i32
     inPlaceCount: usize
     // Divisions, remainders and products by a constant power of two made
     // with shifts and masks (Arithmetic.emitPowerOfTwoDivision,
@@ -281,6 +287,8 @@ pub const State = struct {
             state.*.lazyValueCount = 0
             state.*.storeDone = lir_module.NONE
             state.*.extendDone = lir_module.NONE
+            state.*.deferredTest = lir_module.NONE
+            state.*.deferredTestValue = 0
             state.*.inPlaceCount = 0
             state.*.powerOfTwoCount = 0
             state.*.fusedGep = lir_module.NONE
@@ -984,13 +992,20 @@ pub const State = struct {
     // would not stay in rax for the next instruction), else rax. The
     // result is stored with storeResult.
     pub fn resultRegister(state: *Self, index: usize) -> target.Register {
+        return Self.resultRegisterAfter(state, index, false)
+    }
+
+    // With `read`: the instruction's operands are all read already (a
+    // comparison's flags are set), its result may take any register.
+    pub fn resultRegisterAfter(state: *Self, index: usize, read: bool) -> target.Register {
         const home = Self.valueHome(state, index)
         if home != 0 { return Self.homeRegister(home) }
         const forward = Self.forwardTarget(state, index)
-        if forward != 0 && state.*.lazyPendingCount < LAZY_PENDING && lir_module.getInst(state.*.lir, index).opcode == lir_module.Opcode.load {
+        if forward != 0 && state.*.lazyPendingCount < LAZY_PENDING && (read || lir_module.getInst(state.*.lir, index).opcode == lir_module.Opcode.load || !Self.readsHome(state, index, forward)) {
             // Made in the local's register: the loads of its old value
-            // read after this one go to their slots first (those this
-            // load reads, it reads before it writes the register).
+            // read after this one go to their slots first (those a load
+            // reads, it reads before it writes the register; any other
+            // instruction reads none of them, nor a value homed there).
             Self.spillLazy(state, index, forward)
             return Self.homeRegister(forward)
         }
@@ -998,6 +1013,25 @@ pub const State = struct {
         const at = Self.takeCacheRegister(state, index)
         if at == CACHE_COUNT { return target.Register.rax }
         return cacheRegister(at)
+    }
+
+    // Whether an operand of the instruction at `index` (arg0 to arg2, an
+    // immediate among them taken for one too) is in the register of
+    // `home`: a lazy load of its local, a value homed there.
+    fn readsHome(state: *Self, index: usize, home: usize) -> bool {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        const register = Self.homeRegister(home)
+        var operand: usize = 0
+        while operand < 3 {
+            const arg = if operand == 0 { instruction.arg0 } else if operand == 1 { instruction.arg1 } else { instruction.arg2 }
+            if arg != lir_module.NONE && arg < index {
+                if Self.valueHome(state, arg) == home { return true }
+                const held = Self.lazyRegister(state, arg)
+                if held.0 && held.1 == register { return true }
+            }
+            operand += 1
+        }
+        return false
     }
 
     pub fn storeResult(state: *Self, index: usize, register: target.Register) -> void {
@@ -1151,7 +1185,7 @@ pub const State = struct {
         const instruction = lir_module.getInst(state.*.lir, index)
         const opcode = instruction.opcode
         if opcode == lir_module.Opcode.const_i || opcode == lir_module.Opcode.frame_local || opcode == lir_module.Opcode.alloca || opcode == lir_module.Opcode.param { return 0 }
-        if opcode == lir_module.Opcode.load && (lir_module.registerHome(state.*.lir, instruction.arg0) != 0 || (instruction.arg1 != lir_module.NONE && instruction.arg1 != 8)) { return 0 }
+        if opcode == lir_module.Opcode.load && lir_module.registerHome(state.*.lir, instruction.arg0) != 0 { return 0 }
         // (Past what makes no code: dead instructions, lazy constants,
         // an inlined body's locals.)
         var at = index + 1
@@ -1525,6 +1559,21 @@ pub const State = struct {
     // An instruction that makes no code where it stands: a dead one, a
     // constant left lazy (emitConstant, deferConstant) with no register
     // of its own.
+    // The instruction after `index` that makes code (past dead ones, lazy
+    // constants, locals kept in registers), NONE at the end.
+    pub fn nextMakingCode(state: *Self, index: usize) -> usize {
+        var at = index + 1
+        while at < lir_module.instCount(state.*.lir) && at < state.*.slotCapacity && Self.makesNoCode(state, at) { at += 1 }
+        if at >= lir_module.instCount(state.*.lir) || at >= state.*.slotCapacity { return lir_module.NONE }
+        return at
+    }
+
+    // A lazy constant's value as an immediate (not taken: it stays lazy).
+    pub fn lazyImmediate32(state: *Self, vreg: usize) -> (bool, i32) {
+        if vreg >= state.*.slotCapacity || !Self.isLazy(state, vreg) || Self.lazyHome(state, vreg) != 0 || Self.isLazyPlace(state, vreg) { return -> (false, 0) }
+        return -> (true, @intCast(i32, Self.lazyConstant(state, vreg)))
+    }
+
     fn makesNoCode(state: *Self, index: usize) -> bool {
         const instruction = lir_module.getInst(state.*.lir, index)
         if instruction.opcode == lir_module.Opcode.dead { return true }
@@ -1831,6 +1880,7 @@ pub const State = struct {
         state.*.slotEpoch += 1
         state.*.lazyPendingCount = 0
         state.*.fusedGep = lir_module.NONE
+        state.*.deferredTest = lir_module.NONE
         state.*.nextStackSlot = @intCast(i32, state.*.slotBase) + 8
         state.*.freeSlotCount = 0
         state.*.frameSize = frame_size
