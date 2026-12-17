@@ -2012,6 +2012,34 @@ Info.STAGE):
   change the fan stays the firmware's until `gpuclock fan smc` is asked
   again. Nobody has run this on the card yet: ask for it with the log
   open, and watch the duty in `gpuclock show`.
+  The memory clock stays where the firmware left it (300 MHz on the
+  RX 580 here): the switch itself is not built. What is built is reached
+  by request alone, never at a boot (kernel/gpu_power_memory.mlx and the
+  end of kernel/gpu_power.mlx; system_graphics' what 8 to 10).
+  `gpuclock memory show` changes nothing and writes into the kernel's log
+  ("gpu: memory show: ...") the memory levels of the card's own
+  PowerPlay table, what the SMC's table holds for them, the memory
+  arbiter's timings and the memory's own timings for each level as the
+  ROM's DynamicMemorySettings gives them, and the display's vertical
+  blank as the SMC would be told of it. The ROM's table is run for that
+  with hands that record its register writes and make none; the lines
+  name every register the run for the memory's own timings would write
+  and the word it would leave there, which nobody has seen on the card
+  yet and which the switch needs. `gpuclock memory top` puts the SMC's
+  side of a switch in place (the memory levels as Linux fills them where
+  they are switched, the display's gap, the frame's time and the display
+  told to the SMC; each word read back, each message held against the
+  SMC's yes) and refuses, with nothing written, a level above the card's
+  own hard limit, a voltage the rail's table does not have, a display
+  that is not exactly one controller with a vertical blank of 450
+  microseconds or more, and arbiter timings that are not the ones in the
+  SMC's memory; `gpuclock memory boot` takes it back, and so do a mode's
+  change, the guard's lowering and the machine going down. Still to
+  build for the switch: the memory's own timings written for real
+  (Linux's atomctrl_set_ac_timing_ai), the memory levels switched on
+  (smu7_enable_sclk_mclk_dpm), the highest level alone enabled with the
+  clock read back, and the memory's part of the guard's lowering and of
+  the way down. Ask for `memory show` first, with the log open.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
