@@ -30,7 +30,8 @@
 #   7. a flux that traps USR1 (it takes USER itself), busy in a loop and
 #      registered:
 #      the bus's wake (`mlx-ipc live wake`) is std.live's, not the trap's
-#      (std.live.wakeFrom); `kill -USR1` runs the trap, once;
+#      (std.live.wakeFrom); `kill -USR1` runs the trap, once; a flux that
+#      ignores USR1 (`trap ''`) outlives a wake, a watch and `kill -USR1`;
 #   8. synapse ended and started again: the program registers again (the
 #      bus a new process: its pid learnt again from the channel) and the
 #      new bus's wake wakes it (frames after the wake);
@@ -221,7 +222,22 @@ run "cat /temporary/trap.out"
 traps=$(grep -cx 'trapped' "$work/out" || true)
 [[ $traps == 1 ]] || fail "7: the trap ran $traps times (the bus's wake once and kill -USR1 once: once): $(cat "$work/out")"
 run "kill $trapping"
-echo "ok   7: a registered flux that traps USR1 takes the bus's wake as std.live's (wakeFrom), and kill -USR1 as its trap, once"
+# A flux that ignores USR1 (trap ''): a handler drops the others' USER
+# events, the bus's go beneath it to std.live; neither ends the flux.
+run "flux -c 'trap \"\" USR1; echo flux \$\$; while true; do :; done' > /temporary/ignore.out 2>&1 &"
+until_seen "cat /temporary/ignore.out" '^flux [0-9][0-9]*$' 10 || fail "7: the ignoring flux did not start: $(cat "$work/out")"
+ignoring=$(awk '/^flux /{ print $2 }' "$work/out")
+until_seen "mlx-ipc live" "^$ignoring flux [^ ]* running" 20 || fail "7: the ignoring flux $ignoring is not registered: $(cat "$work/out")"
+run "mlx-ipc live wake $ignoring"
+grep -qx 'exit 0' "$work/out" || fail "7: mlx-ipc live wake $ignoring: $(cat "$work/out")"
+run "kill -USR1 $ignoring"
+sleep 2
+run "mlx-ipc live watch $ignoring profile"
+grep -qx 'exit 0' "$work/out" || fail "7: mlx-ipc live watch of the ignoring flux: $(cat "$work/out")"
+run "mlx-ipc live"
+grep -q "^$ignoring flux [^ ]* running" "$work/out" || fail "7: the flux that ignores USR1 ended (a wake or kill -USR1): $(cat "$work/out")"
+run "kill $ignoring"
+echo "ok   7: a registered flux that traps USR1 takes the bus's wake as std.live's (wakeFrom), and kill -USR1 as its trap, once; one that ignores USR1 outlives both"
 
 # 8. synapse ended and started again: registered again, woken by the new
 # bus.
