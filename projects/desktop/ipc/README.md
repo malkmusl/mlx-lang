@@ -236,7 +236,15 @@ bus carries the registry and the descriptors; it never maps a segment.
   program (`std.live_bus` asked for that with O_ASYNC, F_SETSIG and
   F_SETOWN_EX), and on brixOS also the process's `user` event. At most
   one per 100 ms per program; the calls between are answered and send
-  nothing.
+  nothing. On brixOS the program knows the bus's event by its sender,
+  the holder of the registering channel's far end (`channel_peer`,
+  asked at the connect and again at the bus's reply): `std.live_bus`
+  takes it beneath the program's own handler for `user` (std.events', a
+  C program's SIGUSR1 handler on mlxlibc), which so never sees a wake;
+  anyone else's `user` event is the program's (its handler's, or its
+  default: `kill -USR1` ends it). A program that takes `user` itself
+  (flux's `trap ... USR1`) hands each to `std.live.wakeFrom(sender)`,
+  which takes the bus's and answers false for the program's own.
 - Signals `Registered(u pid, s program)` and `Ended(u pid)`, to the
   connections whose rules take them and that may watch the program;
   monitors (`BecomeMonitor`) see them, and a Register, on the same

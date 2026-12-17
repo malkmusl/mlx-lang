@@ -24,10 +24,22 @@
 #      shell, not the bus, is not a wake: the program left it at its
 #      default, so it ends (std.live_bus lets the claim go and sends the
 #      event again), listed as ended;
-#   6. the program killed: listed as ended (its channel's end), then gone
+#   6. where a program's USER events go (live_brix routes: std's upcalls,
+#      std.events' handlers, the program's own queue and a handler beneath
+#      them, std.live_bus's kind);
+#   7. a flux that traps USR1 (it takes USER itself), busy in a loop and
+#      registered:
+#      the bus's wake (`mlx-ipc live wake`) is std.live's, not the trap's
+#      (std.live.wakeFrom); `kill -USR1` runs the trap, once;
+#   8. synapse ended and started again: the program registers again (the
+#      bus a new process: its pid learnt again from the channel) and the
+#      new bus's wake wakes it (frames after the wake);
+#   9. the program killed: listed as ended (its channel's end), then gone
 #      once it lingered out (synapse --live-linger 5);
-#   7. neither synapse, the program nor mlx-ipc made a call of the Linux
+#  10. neither synapse, the program nor mlx-ipc made a call of the Linux
 #      layer (the kernel's log names each: "linux call: PROGRAM ...").
+#
+# BRIX_LIVE_SMP=N runs the system on N processors (1 by default).
 #
 #   tools/check_brix_live.sh [compiler]
 set -euo pipefail
@@ -63,17 +75,19 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 "$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet $brix projects/coreutils/cat/main.mlx -o "$work/cat"
+"$compiler" --quiet $brix projects/coreutils/sleep/main.mlx -o "$work/sleep"
 "$compiler" --quiet $brix projects/desktop/ipc/main.mlx -o "$work/synapse"
 "$compiler" --quiet $brix projects/desktop/ipc/tool.mlx -o "$work/mlx-ipc"
 "$compiler" --quiet $brix tests/support/live_brix.mlx -o "$work/live_brix"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" \
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "sleep=$work/sleep" \
     "synapse=$work/synapse" "mlx-ipc=$work/mlx-ipc" "live_brix=$work/live_brix"
 echo "ok   the kernel, flux, synapse, mlx-ipc, a live program and a boot image build"
 
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
-qemu-system-x86_64 -m 512M -smp 1 -display none -monitor none -no-reboot -cpu max \
+smp=${BRIX_LIVE_SMP:-1}
+qemu-system-x86_64 -m 512M -smp "$smp" -display none -monitor none -no-reboot -cpu max \
     -serial stdio -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/input"
@@ -132,6 +146,9 @@ run "export DBUS_SESSION_BUS_ADDRESS=unix:path=/temporary/bus"
 # under impulse.)
 run "umask 0"
 run "synapse --verbose --address /temporary/bus --live-linger 5 > /temporary/bus.log 2>&1 &"
+run 'echo synapse $!'
+synapse=$(awk '/^synapse /{ print $2 }' "$work/out")
+[[ -n $synapse ]] || fail "synapse's pid: $(cat "$work/out")"
 run "umask 022"
 until_seen "mlx-ipc names" '^org.freedesktop.DBus' || fail "synapse does not answer at /temporary/bus: $(cat "$work/out")"
 echo "ok   synapse listens at the listener node /temporary/bus and answers mlx-ipc on the native wire"
@@ -182,9 +199,51 @@ run "kill -USR1 $usr1"
 until_seen "mlx-ipc live" "^$usr1 live_brix [^ ]* ended [0-9]*\$" 10 || fail "5: kill -USR1 did not end the registered program (taken as a wake?): $(cat "$work/out")"
 echo "ok   5: a USER event from the shell (kill -USR1) is not taken as the bus's wake: the registered program ends, as by default"
 
-# 6. Killed: ended, then gone.
+# 6. Where the USER events go.
+run "live_brix routes"
+grep -qx 'routes ok' "$work/out" && grep -qx 'exit 0' "$work/out" || fail "6: live_brix routes: $(cat "$work/out")"
+echo "ok   6: USER's routes: a handler set after the queue wins, released the program's own again; a handler beneath steps aside for the queue, takes what it owns under the program's handler, stays when that goes"
+
+# 7. A flux that takes USER itself (trap) and is registered: the bus's
+# wake is no trap. (Busy in a loop: std.live's check points register it,
+# and flux runs its traps between commands.)
+run "flux -c 'trap \"echo trapped\" USR1; echo flux \$\$; while true; do :; done' > /temporary/trap.out 2>&1 &"
+until_seen "cat /temporary/trap.out" '^flux [0-9][0-9]*$' 10 || fail "7: the trapping flux did not start: $(cat "$work/out")"
+trapping=$(awk '/^flux /{ print $2 }' "$work/out")
+until_seen "mlx-ipc live" "^$trapping flux [^ ]* running" 20 || fail "7: the trapping flux $trapping is not registered: $(cat "$work/out")"
+run "mlx-ipc live wake $trapping"
+grep -qx 'exit 0' "$work/out" || fail "7: mlx-ipc live wake $trapping: $(cat "$work/out")"
+sleep 2
+run "kill -USR1 $trapping"
+until_seen "cat /temporary/trap.out" '^trapped$' 20 || fail "7: kill -USR1 did not run the trap: $(cat "$work/out")"
+sleep 2
+run "cat /temporary/trap.out"
+traps=$(grep -cx 'trapped' "$work/out" || true)
+[[ $traps == 1 ]] || fail "7: the trap ran $traps times (the bus's wake once and kill -USR1 once: once): $(cat "$work/out")"
+run "kill $trapping"
+echo "ok   7: a registered flux that traps USR1 takes the bus's wake as std.live's (wakeFrom), and kill -USR1 as its trap, once"
+
+# 8. synapse ended and started again: registered again, woken by the new
+# bus.
+run "kill $synapse"
+run "umask 0"
+run "synapse --verbose --address /temporary/bus --live-linger 5 > /temporary/bus2.log 2>&1 &"
+run 'echo synapse $!'
+restarted=$(awk '/^synapse /{ print $2 }' "$work/out")
+run "umask 022"
+[[ -n $restarted && $restarted != "$synapse" ]] || fail "8: synapse's new pid: $(cat "$work/out")"
+until_seen "mlx-ipc live" "^$serve live_brix [^ ]* running [0-9]*\$" 40 || fail "8: $serve did not register again with the new bus: $(cat "$work/out")"
+run "mlx-ipc live watch $serve frames"
+grep -qx 'exit 0' "$work/out" || fail "8: mlx-ipc live watch after the restart: $(cat "$work/out")"
+first=$(head -n 1 "$work/out")
+frames=0
+if [[ "$first" =~ ^frames\ ([0-9]+)\ samples\ 0\ allocations\ 0$ ]]; then frames=${BASH_REMATCH[1]}; fi
+[[ $frames -gt 0 ]] || fail "8: no frames after the new bus's wake: $(cat "$work/out")"
+echo "ok   8: synapse ended and started again ($synapse, then $restarted): the program registered again, and the new bus's wake woke it: $frames frames"
+
+# 9. Killed: ended, then gone.
 run "kill $serve"
-until_seen "mlx-ipc live" "^$serve live_brix [^ ]* ended [0-9]*\$" 10 || fail "6: the killed program not listed as ended: $(cat "$work/out")"
+until_seen "mlx-ipc live" "^$serve live_brix [^ ]* ended [0-9]*\$" 10 || fail "9: the killed program not listed as ended: $(cat "$work/out")"
 gone() {
     local tries=0
     while (( tries++ < 20 )); do
@@ -194,16 +253,16 @@ gone() {
     done
     return 1
 }
-gone || fail "6: the ended program still listed after --live-linger 5: $(cat "$work/out")"
-echo "ok   6: the killed program is listed as ended, then gone once it lingered out"
+gone || fail "9: the ended program still listed after --live-linger 5: $(cat "$work/out")"
+echo "ok   9: the killed program is listed as ended, then gone once it lingered out"
 
-# 7. No call of the Linux layer.
+# 10. No call of the Linux layer.
 run "cat /devices/klog"
-grep -q '^brixOS: kernel at 0x200000' "$work/out" || fail "7: the kernel's log was not read" "$work/out"
+grep -q '^brixOS: kernel at 0x200000' "$work/out" || fail "10: the kernel's log was not read" "$work/out"
 if grep -E '^linux call: (synapse|mlx-ipc|live_brix) ' "$work/out" > "$work/linux_calls"; then
-    fail "7: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | head -n 20)" "$work/out"
+    fail "10: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | head -n 20)" "$work/out"
 fi
-echo "ok   7: neither synapse, the program nor mlx-ipc made a call of the Linux layer"
+echo "ok   10: neither synapse, the program nor mlx-ipc made a call of the Linux layer"
 
 printf 'exit\r' >&3
-echo "PASS the live bus on brixOS: registered over a channel, listed, watched (a memory object), woken by a USER event (the bus's alone), refusals, ended"
+echo "PASS the live bus on brixOS ($smp processors): registered over a channel, listed, watched (a memory object), woken by a USER event (the bus's alone, past a trap), refusals, a restarted bus, ended"

@@ -42,9 +42,13 @@ pub const FAULT_ADDRESS: usize = 22
 
 var handlers: [KINDS]Handler = undefined // (per run)
 var handled: u32 = 0 // (per run)
-// Of those, the kinds whose handler steps aside while the program takes
-// the kind itself (handleUnlessQueued: std.live's wake by the bus).
-var yielding: u32 = 0 // (per run)
+// A handler beneath the program's for a kind (handleBeneath: std.live's
+// wake by the bus): it takes the events `owns` says are its own whatever
+// handler the program sets, and the others while the program sets none.
+pub const Owns = fn(record: Record) -> bool
+var beneath: [KINDS]Handler = undefined // (per run)
+var beneathOwns: [KINDS]Owns = undefined // (per run)
+var underneath: u32 = 0 // (per run)
 // Kinds the program claims to take itself (events_take, waiting on its
 // own handle's EVENTS): claimed, not routed to the upcall.
 var queued: u32 = 0 // (per run)
@@ -55,8 +59,8 @@ var installed: bool = false // (per run)
 // room in it.
 var takenRecords: [8]Record = undefined // (per run)
 
-// The upcall: every event waiting, each to its kind's handler; then back
-// to where the program was.
+// The upcall: every event waiting, each to its kind's handler (the one
+// beneath for an event it owns); then back to where the program was.
 export fn mlxUpcall(context: usize) -> void {
     const records: [*]Record = &takenRecords
     while true {
@@ -64,72 +68,111 @@ export fn mlxUpcall(context: usize) -> void {
         if taken <= 0 { break }
         var k: usize = 0
         while k < @bitCast(usize, taken) {
-            const kind = records[k].kind
-            if @intCast(usize, kind) < KINDS && routed() & brix.Event.bit(kind) != 0 { handlers[@intCast(usize, kind)](records[k], context) }
+            dispatch(records[k], context)
             k += 1
         }
     }
     brix.upcallReturn(context)
 }
 
-// `handler` runs for each event of `kind` from now on; false when the
-// kind cannot be handled (halt, kill) or the upcall could not be set.
-pub fn handle(kind: u32, handler: Handler) -> bool {
-    if kind == 0 || @intCast(usize, kind) >= KINDS || kind == brix.Event.HALT || kind == brix.Event.KILL { return false }
-    if !installed {
-        const stack = brix.map(STACK)
-        if stack < 0 { return false }
-        const entry = unsafe { @intFromPtr(mlxUpcall) }
-        if brix.upcall(entry, @bitCast(usize, stack), STACK) < 0 { return false }
-        installed = true
+fn dispatch(record: Record, context: usize) -> void {
+    const kind = record.kind
+    if @intCast(usize, kind) >= KINDS { return }
+    const index = @intCast(usize, kind)
+    const bit = brix.Event.bit(kind)
+    if routed() & bit == 0 { return }
+    if underneath & bit != 0 && (handled & bit == 0 || beneathOwns[index](record)) {
+        beneath[index](record, context)
+        return
     }
+    if handled & bit != 0 { handlers[index](record, context) }
+}
+
+fn install() -> bool {
+    if installed { return true }
+    const stack = brix.map(STACK)
+    if stack < 0 { return false }
+    const entry = unsafe { @intFromPtr(mlxUpcall) }
+    if brix.upcall(entry, @bitCast(usize, stack), STACK) < 0 { return false }
+    installed = true
+    return true
+}
+
+fn handleable(kind: u32) -> bool { return kind != 0 && @intCast(usize, kind) < KINDS && kind != brix.Event.HALT && kind != brix.Event.KILL }
+
+// `handler` runs for each event of `kind` from now on (but those the
+// handler beneath owns); false when the kind cannot be handled (halt,
+// kill) or the upcall could not be set. It wins over the program's own
+// taking of the kind (queue).
+pub fn handle(kind: u32, handler: Handler) -> bool {
+    if !handleable(kind) || !install() { return false }
     handlers[@intCast(usize, kind)] = handler
     handled |= brix.Event.bit(kind)
-    yielding &= ~brix.Event.bit(kind)
+    requeue()
     return claimAll()
 }
 
-// handle, but the handler steps aside while the program takes `kind`
-// itself (queue): the program's own handling of a kind comes first (flux
-// traps USR1, which is USER, while std.live's wake by the bus claims
-// USER too: the trap's event went to the bus's handler).
-pub fn handleUnlessQueued(kind: u32, handler: Handler) -> bool {
-    if !handle(kind, handler) { return false }
-    yielding |= brix.Event.bit(kind)
-    queued = queuedAsked & ~(handled & ~yielding)
+// `handler` beneath the program's for `kind`: it runs for the events
+// `owns` says are its own (std.live: the bus's USER), whatever handler
+// the program sets (handle; a C program's sigaction), and for the others
+// while the program sets none (std.live_bus passes those on to their
+// default). It steps aside while the program takes the kind itself
+// (queue: flux traps USR1, which is USER, and hands the bus's on to
+// std.live.wakeFrom), and stays when the program's handler is released.
+pub fn handleBeneath(kind: u32, handler: Handler, owns: Owns) -> bool {
+    if !handleable(kind) || !install() { return false }
+    beneath[@intCast(usize, kind)] = handler
+    beneathOwns[@intCast(usize, kind)] = owns
+    underneath |= brix.Event.bit(kind)
+    requeue()
     return claimAll()
 }
 
-// The kinds the program asked to take itself, and the kinds the upcall
-// takes: those a handler has, but a yielding one's the program takes.
+// The handler beneath `kind` gone (the program's own, or the default, for
+// every event of it).
+pub fn releaseBeneath(kind: u32) -> void {
+    if @intCast(usize, kind) >= KINDS { return }
+    underneath &= ~brix.Event.bit(kind)
+    requeue()
+    _ = claimAll()
+}
+
+// The kinds the program asked to take itself (queue).
 var queuedAsked: u32 = 0 // (per run)
 
-fn routed() -> u32 { return handled & ~queued }
+// What the program takes itself of what it asked for: all but the kinds
+// the program's handlers take (which win; a handler beneath steps
+// aside). Made again at every change (handle, handleBeneath, queue,
+// release, releaseBeneath).
+fn requeue() -> void { queued = queuedAsked & ~handled }
+
+// The kinds the upcall takes: those a handler takes, but what the program
+// takes itself.
+fn routed() -> u32 { return (handled | underneath) & ~queued }
 
 // What is claimed: the kinds routed to the upcall and the ones the
 // program takes itself.
 fn claimAll() -> bool {
     if installed { _ = brix.route(routed()) }
-    return brix.claim(handled | queued) >= 0
+    return brix.claim(handled | underneath | queued) >= 0
 }
 
 // The program takes events of `kinds` itself (brix.take; they wait in the
 // queue, the upcall leaves them): its own handling of them, beside
-// whatever handlers take (theirs win for a kind both name, but a
-// yielding handler's: handleUnlessQueued).
+// whatever handlers take (the program's handlers win for a kind both
+// name; a handler beneath steps aside).
 pub fn queue(kinds: u32) -> bool {
     queuedAsked = kinds
-    queued = kinds & ~(handled & ~yielding)
+    requeue()
     return claimAll()
 }
 
-// `kind` back to its default (or, when the program takes it itself, to
-// the program alone).
+// The program's handler of `kind` gone: back to its default (or to the
+// program alone when it takes it itself, or to the handler beneath).
 pub fn release(kind: u32) -> void {
     if @intCast(usize, kind) >= KINDS { return }
     handled &= ~brix.Event.bit(kind)
-    yielding &= ~brix.Event.bit(kind)
-    queued = queuedAsked & ~(handled & ~yielding)
+    requeue()
     _ = claimAll()
 }
 
