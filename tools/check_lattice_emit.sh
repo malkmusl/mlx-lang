@@ -36,6 +36,10 @@ echo "ok   mlx-cc builds"
 # the two sides' sines, cosines and tangents agree bit for bit.
 tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/libc" > "$work/libc.log" 2>&1 || fail "mlxlibc does not build: $(tail -5 "$work/libc.log")"
 loader="$work/libc/libmlxc.so.1"
+# and its headers made by mlx-cheaders (include/mlxlibc beside libc/,
+# which mlx-cc wants with the loader).
+"$compiler" --quiet compiler/cc/cheaders.mlx -o "$work/mlx-cheaders" > "$work/cheaders.log" 2>&1 || fail "mlx-cheaders does not build: $(tail -5 "$work/cheaders.log")"
+"$work/mlx-cheaders" "$work/include/mlxlibc" compiler/libc/api/*.mlx > "$work/cheaders.log" 2>&1 || fail "mlx-cheaders does not make mlxlibc's headers: $(tail -5 "$work/cheaders.log")"
 echo "ok   mlxlibc builds (the references run on it)"
 
 # ANGLE's flags for the Vulkan backend on Linux, as projects/webkit/build.mlx compiles it.
