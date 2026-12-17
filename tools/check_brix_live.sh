@@ -20,9 +20,13 @@
 #      sender's process): refused (org.mlx.Live.Error.Refused), not listed;
 #   4. a program of another identity (uid 65534, identity_set) registers,
 #      and the root watcher may not watch it (AccessDenied: live.watch);
-#   5. the program killed: listed as ended (its channel's end), then gone
+#   5. `kill -USR1` of another registered program: a USER event from the
+#      shell, not the bus, is not a wake: the program left it at its
+#      default, so it ends (std.live_bus lets the claim go and sends the
+#      event again), listed as ended;
+#   6. the program killed: listed as ended (its channel's end), then gone
 #      once it lingered out (synapse --live-linger 5);
-#   6. neither synapse, the program nor mlx-ipc made a call of the Linux
+#   7. neither synapse, the program nor mlx-ipc made a call of the Linux
 #      layer (the kernel's log names each: "linux call: PROGRAM ...").
 #
 #   tools/check_brix_live.sh [compiler]
@@ -170,9 +174,17 @@ run "mlx-ipc live watch $other frames"
 grep -q 'AccessDenied' "$work/out" || fail "4: the refusal is not AccessDenied: $(cat "$work/out")"
 echo "ok   4: a program of uid 65534 registers; the root watcher may not watch it (AccessDenied)"
 
-# 5. Killed: ended, then gone.
+# 5. USER from someone else: the program's default, not a wake.
+run "live_brix serve 600 > /temporary/usr1.out 2>&1 &"
+until_seen "cat /temporary/usr1.out" '^registered [0-9][0-9]*$' 30 || fail "5: a second live_brix serve did not register: $(cat "$work/out")" "$(bus_log)"
+usr1=$(awk '/^registered /{ print $2 }' "$work/out")
+run "kill -USR1 $usr1"
+until_seen "mlx-ipc live" "^$usr1 live_brix [^ ]* ended [0-9]*\$" 10 || fail "5: kill -USR1 did not end the registered program (taken as a wake?): $(cat "$work/out")"
+echo "ok   5: a USER event from the shell (kill -USR1) is not taken as the bus's wake: the registered program ends, as by default"
+
+# 6. Killed: ended, then gone.
 run "kill $serve"
-until_seen "mlx-ipc live" "^$serve live_brix [^ ]* ended [0-9]*\$" 10 || fail "5: the killed program not listed as ended: $(cat "$work/out")"
+until_seen "mlx-ipc live" "^$serve live_brix [^ ]* ended [0-9]*\$" 10 || fail "6: the killed program not listed as ended: $(cat "$work/out")"
 gone() {
     local tries=0
     while (( tries++ < 20 )); do
@@ -182,16 +194,16 @@ gone() {
     done
     return 1
 }
-gone || fail "5: the ended program still listed after --live-linger 5: $(cat "$work/out")"
-echo "ok   5: the killed program is listed as ended, then gone once it lingered out"
+gone || fail "6: the ended program still listed after --live-linger 5: $(cat "$work/out")"
+echo "ok   6: the killed program is listed as ended, then gone once it lingered out"
 
-# 6. No call of the Linux layer.
+# 7. No call of the Linux layer.
 run "cat /devices/klog"
-grep -q '^brixOS: kernel at 0x200000' "$work/out" || fail "6: the kernel's log was not read" "$work/out"
+grep -q '^brixOS: kernel at 0x200000' "$work/out" || fail "7: the kernel's log was not read" "$work/out"
 if grep -E '^linux call: (synapse|mlx-ipc|live_brix) ' "$work/out" > "$work/linux_calls"; then
-    fail "6: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | head -n 20)" "$work/out"
+    fail "7: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | head -n 20)" "$work/out"
 fi
-echo "ok   6: neither synapse, the program nor mlx-ipc made a call of the Linux layer"
+echo "ok   7: neither synapse, the program nor mlx-ipc made a call of the Linux layer"
 
 printf 'exit\r' >&3
-echo "PASS the live bus on brixOS: registered over a channel, listed, watched (a memory object), woken by a USER event, refusals, ended"
+echo "PASS the live bus on brixOS: registered over a channel, listed, watched (a memory object), woken by a USER event (the bus's alone), refusals, ended"

@@ -383,7 +383,12 @@ decision, and `tools/check_live_bus.sh` the rest against the bus with
 real programs (`tests/support/live_program.mlx`);
 `tools/check_brix_live.sh` the same on brixOS in QEMU, natively
 (`tests/support/live_brix.mlx`: the segment a memory object handed over
-in a channel message, the wake a USER event). A Register is refused,
+in a channel message, the wake a USER event). Only the bus's USER
+event is a wake (its sender the channel's peer): anyone else's keeps the
+program's default (`kill -USR1` ends it, std.live_bus lets the claim go
+and sends the event again), and a program that takes USER itself (flux's
+`trap ... USR1`) keeps it, handing the bus's to `live.wakeFrom(sender)`.
+A Register is refused,
 and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
 the app's name to 128, cut the same way) and the pid the connection's
@@ -1799,7 +1804,9 @@ built with `--target=x86_64-brixos`: `handle(kind, handler)` runs
 upcall on a stack of its own; `release(kind)` gives the kind back its
 default. A read or write through std's files that the upcall came in is
 made again; a wait ends with `interrupted`. Halt and kill cannot be
-handled. Built for another system, `handle` says false.
+handled. Built for another system, `handle` says false. (Underneath,
+std/bootstrap/os/upcalls.mlx's `handleUnlessQueued` is a handler that
+steps aside while the program takes the kind itself: std.live's wake.)
 
 ```mlx
 const events = @import("std.events")
