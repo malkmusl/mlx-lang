@@ -156,13 +156,17 @@ pub const Renderer = struct {
     composed: usize
     // Blur behind surfaces (ext-background-effect-v1; see scene.mlx): the
     // pass and mask kernels, two scratch buffers of the output's size, the
-    // region records (BLUR_SLOTS surfaces a frame) and the slot in use.
+    // region records (BLUR_SLOTS blurs a frame in the first buffer; a
+    // frame of more goes on into further ones, blurRecords) and the slot
+    // in use.
     hasBlur: bool
     blurPass: *gpu.Kernel
     blurMask: *gpu.Kernel
     blurFirst: *gpu.Buffer
     blurSecond: *gpu.Buffer
     blurOps: *gpu.Buffer
+    blurMore: [BLUR_MORE]gpu.Buffer
+    blurMoreCount: usize
     // Wobbly windows (wobble.mlx): the warp kernel, a scratch buffer of the
     // output's size a bent window is drawn into flat, its control points
     // (WARP_SLOTS windows a frame) and the slot in use.
@@ -257,6 +261,9 @@ const SYMBOL_ROW: u32 = 15
 const PRISM_ROW: u32 = 18
 const PALETTE_ROWS: u32 = 19
 const BLUR_SLOTS: u32 = 64
+// The further buffers of region records a frame of more blurs goes on
+// into (blurRecords): each holds twice what the one before it holds.
+const BLUR_MORE: usize = 8
 // Bent windows a frame, and the words of each one's control points (16 x
 // offsets, 16 y offsets).
 const WARP_SLOTS: usize = 16
@@ -443,6 +450,7 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     renderer.*.landed = false
     renderer.*.flightFailed = false
     renderer.*.laterCount = 0
+    renderer.*.blurMoreCount = 0
     compositor.*.cardFlying = false
     renderer.*.testFailure = 0
     const test_failure = state.environmentValue(compositor.*.environment, "MLX_VULKAN_TEST_FAIL")
@@ -1654,7 +1662,7 @@ fn blurBehind(compositor: *Compositor, renderer: *Renderer, surface: *Surface) -
     // (A subsurface of a toplevel is cut by the toplevel's corners, which
     // covers does not know of.)
     if (renderer.*.maskFlags == 0 || surface.*.role == state.ROLE_TOPLEVEL) && covers(compositor, renderer, @intFromPtr(surface), part) { return }
-    if scene.cardBlurKept(compositor, surface, bounds) && renderer.*.blurSlot < BLUR_SLOTS {
+    if scene.cardBlurKept(compositor, surface, bounds) {
         const reach = scene.BLUR_REACH
         const source = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), scene.outputRect(compositor))
         const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.blurCard) }
@@ -1738,7 +1746,7 @@ fn blurTitle(compositor: *Compositor, renderer: *Renderer, surface: *const Surfa
 // the blurred block in the surface's own buffer, and the scene is told.
 fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops: [*]const state.RegionOp, count_given: usize, left: i32, top: i32, keeps: usize) -> void {
     // Not into the scratch buffer of a bent window (nothing behind it there).
-    if !renderer.*.hasBlur || renderer.*.failed || renderer.*.offscreen || renderer.*.blurSlot >= BLUR_SLOTS { return }
+    if !renderer.*.hasBlur || renderer.*.failed || renderer.*.offscreen { return }
     const area = ui.intersect(bounds, scene.outputRect(compositor))
     // (A frame that draws any of the region draws all the blur reads:
     // the scene's damage takes that in, scene.widenWhole. So the blur is
@@ -1769,17 +1777,62 @@ fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops
     if kept && !renderer.*.failed { scene.cardBlurMade(compositor, state.surfaceAt(keeps), bounds, area) }
 }
 
+// Where the region records of the frame's blur `slot` are: the buffer and
+// the slot in it (`at`). The first buffer holds BLUR_SLOTS of them; a
+// frame of more blurs (every blurred surface's region and every
+// translucent title bar's takes one, and the card reads each when it
+// runs the frame, so none is written twice in a frame) goes on into
+// further buffers, each twice the one before it, made when a frame first
+// needs it and kept for the frames after it (they go with the device).
+// Null when the card gives no further buffer, or past the last.
+fn blurRecords(renderer: *Renderer, slot: u32, at: *u32) -> ?*gpu.Buffer {
+    if slot < BLUR_SLOTS {
+        at.* = slot
+        return renderer.*.blurOps
+    }
+    var first: u32 = BLUR_SLOTS
+    var index: usize = 0
+    while index < BLUR_MORE {
+        const holds = BLUR_SLOTS << @intCast(u5, index + 1)
+        if slot < first + holds {
+            // (A frame takes its slots one after the other: the buffers
+            // are made in their order.)
+            if index > renderer.*.blurMoreCount { return null }
+            if index == renderer.*.blurMoreCount {
+                if !gpu.createUploadBuffer(renderer.*.context, &renderer.*.blurMore[index], @intCast(u64, holds * shaders.BLUR_OPS * 5 * 4)) {
+                    gpu.destroyBuffer(renderer.*.context, &renderer.*.blurMore[index])
+                    return null
+                }
+                renderer.*.blurMoreCount = index + 1
+            }
+            at.* = slot - first
+            return &renderer.*.blurMore[index]
+        }
+        first += holds
+        index += 1
+    }
+    return null
+}
+
 // Copies the part `part` (output coordinates) of a blurred block (`from`:
 // the block `source` of the output, its rows source.width pixels apart)
 // into the frame where the region (`count_given` operations relative to
 // (left, top)) is.
 fn blurOut(renderer: *Renderer, from: vk.Buffer, source: ui.Rect, part: ui.Rect, ops: [*]const state.RegionOp, count_given: usize, left: i32, top: i32) -> void {
-    if ui.isEmpty(part) || renderer.*.blurSlot >= BLUR_SLOTS { return }
+    if ui.isEmpty(part) || renderer.*.failed { return }
     const width = @intCast(u32, source.width)
-    // The region's records for the mask.
-    const slot = renderer.*.blurSlot
+    // The region's records for the mask: the frame's next slot. (A blur
+    // without its records would be drawn as no blur, and kept so: the
+    // frame fails instead, when the card gives no buffer for them.)
+    var slot: u32 = 0
+    const records = blurRecords(renderer, renderer.*.blurSlot, &slot)
+    if records == null {
+        _ = giveUp("no memory in Vulkan for the regions of a frame's blurs")
+        renderer.*.failed = true
+        return
+    }
     renderer.*.blurSlot += 1
-    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.blurOps.*.address + @intCast(usize, slot * shaders.BLUR_OPS * 5) * 4) }
+    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, records.?.*.address + @intCast(usize, slot * shaders.BLUR_OPS * 5) * 4) }
     const limit = @intCast(usize, shaders.BLUR_OPS)
     const count = if count_given < limit { count_given } else { limit }
     var index: usize = 0
@@ -1792,7 +1845,7 @@ fn blurOut(renderer: *Renderer, from: vk.Buffer, source: ui.Rect, part: ui.Rect,
         index += 1
     }
     if renderer.*.failed { return }
-    var buffers: [3]vk.Buffer = [3]vk.Buffer{ from, renderer.*.target, renderer.*.blurOps.*.buffer }
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ from, renderer.*.target, records.?.*.buffer }
     const push = shaders.BlurMask.{ .width = @intCast(u32, part.width), .height = @intCast(u32, part.height), .sourceOffset = @intCast(u32, part.y - source.y) * width + @intCast(u32, part.x - source.x), .sourceStride = width, .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .areaX = @intCast(u32, part.x), .areaY = @intCast(u32, part.y), .originX = @bitCast(u32, left), .originY = @bitCast(u32, top), .opsOffset = slot * shaders.BLUR_OPS * 5, .opCount = @intCast(u32, count) }
     unsafe {
         if !gpu.dispatch(renderer.*.context, renderer.*.blurMask, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
