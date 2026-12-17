@@ -12,12 +12,19 @@
 //     200 ms at most: `MLXI` and the connection is kept, for the rest of
 //     the program's life (the bus sees the program end when it closes);
 //     anything else (a D-Bus-only bus) and it is closed and the bus never
-//     tried again; no socket, or no answer, and it is tried again 10 s
-//     later (std.live's clock). A forked child lets its parent's
-//     connection go (closes its copy) and registers its own segment.
+//     tried again, as when the bus closed before its first byte three
+//     tries in a row (dbus-daemon's way; fewer: a bus restarting); no
+//     socket, or no answer, and it is tried again 10 s later (std.live's
+//     clock). A forked child lets its parent's connection go (closes its
+//     copy) and registers its own segment. The kept connection raises
+//     SIGRTMIN+3 on the main thread when the bus writes to it or ends it
+//     (F_SETSIG, O_ASYNC, F_SETOWN_EX): the next check point looks, so a
+//     program nobody watches registers again with a bus that restarted.
+//     No registration without the wake's handler (wakeWith), and none
+//     ever in a process that refuse()d (synapse, the bus itself).
 //   - drain: what the bus sent (Hello's reply, NameAcquired) read and let
 //     go, at each look; at its end, the connection is forgotten and the
-//     next look registers again.
+//     look registers again.
 //   - wakeWith: the wake. SIGRTMIN+3 (37), which synapse sends through
 //     the pidfd it opened at Register, has a handler (SA_SIGINFO |
 //     SA_RESTART | SA_RESTORER) that only calls std.live's wake: its next
@@ -44,18 +51,24 @@ const HIGH_DESCRIPTOR: usize = 512
 const EAGAIN: isize = -11
 const EINPROGRESS: isize = -115
 
-const SA_SIGINFO: usize = 4
-const SA_RESTORER: usize = 67108864
-const SA_RESTART: usize = 268435456
+const EBADF: isize = -9
+const EPIPE: isize = -32
+const ECONNRESET: isize = -104
+const ENOTSOCK: isize = -88
+
+// fcntl: the connection raises WAKE_SIGNAL on the main thread when the
+// bus writes to it or closes it (F_SETSIG, O_ASYNC, F_SETOWN_EX).
+const F_SETSIG: usize = 10
+const F_SETOWN_EX: usize = 15
+const F_OWNER_TID: u32 = 0
+const O_ASYNC: usize = 8192
+
+// Tries a bus closed before its first byte, one after the other: at the
+// third it is taken for a D-Bus-only bus (dbus-daemon closes a connection
+// whose first byte is not NUL); fewer are a bus restarting.
+const CLOSED_EARLY_REFUSED: usize = 3
 
 const Wake = fn() -> void
-
-const SignalAction = struct {
-    handler: usize
-    flags: usize
-    restorer: usize
-    mask: usize
-}
 
 // The connection to the bus (-1: none), and the process it registered
 // (a forked child finds its parent's pid here).
@@ -75,9 +88,8 @@ var pathLength: usize = 0
 // std.live's wake (null: none yet), what the handler calls.
 var wakeFunction: ?Wake = null
 var handlerSet: bool = false
-// The restorer the kernel returns through (rt_sigreturn: `mov rax, 15;
-// syscall`), in a page of its own, as std.live's sampler's.
-var restorerPage: usize = 0
+// Tries closed before a byte, in a row.
+var closedEarly: usize = 0
 
 fn monotonicNs() -> usize {
     var clock: [2]usize = [2]usize{ 0, 0 }
@@ -158,7 +170,8 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
         forget()
         nextTry = 0
     }
-    if isRefused || now < nextTry || segment < 0 { return }
+    // Without the wake's handler, the bus's signal would end the program.
+    if isRefused || !handlerSet || now < nextTry || segment < 0 { return }
     if !pathRead {
         pathRead = true
         pathLength = message.busPath(&path)
@@ -176,19 +189,24 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
     var passed: [1]isize = [1]isize{ segment }
     const sent = socket.sendWithDescriptors(descriptor, bytes, length, &passed, 1, socket.MSG_NOSIGNAL)
     if sent != @bitCast(isize, length) {
+        // Closed already (EPIPE, ECONNRESET): as one closed before a byte.
+        if sent == EPIPE || sent == ECONNRESET { closedBeforeAByte() }
         linux.close(descriptor)
         return
     }
-    // The bus's preamble, and nothing more of what it sends.
+    // The bus's preamble, and nothing more of what it sends. (Any other
+    // end of the try is not one closed early.)
     var answer: [8]u8 = undefined
     const answer_bytes: [*]u8 = &answer
     var have: usize = 0
     while true {
         const state = message.answer(answer_bytes, have)
         if state > 0 {
+            closedEarly = 0
             connection = descriptor
             connectionPid = pid
             isRegistered = true
+            signalOnActivity(descriptor, pid)
             return
         }
         if state < 0 {
@@ -198,16 +216,50 @@ pub fn tryRegister(segment: isize, program: []const u8, pid: usize, now: usize) 
         }
         if !waitUntil(descriptor, event.POLLIN, deadline) { break }
         const got = socket.receive(descriptor, answer_bytes + have, 8 - have, socket.MSG_DONTWAIT)
-        if got == 0 {
+        if got == 0 || got == ECONNRESET {
             // Closed before a word: a D-Bus-only bus (dbus-daemon closes
-            // a connection whose first byte is not NUL).
-            if have == 0 { isRefused = true }
+            // a connection whose first byte is not NUL) at the third time
+            // in a row; a bus restarting before.
+            if have == 0 {
+                closedBeforeAByte()
+                linux.close(descriptor)
+                return
+            }
             break
         }
         if got < 0 && got != EAGAIN && got != -4 { break }
         if got > 0 { have += @bitCast(usize, got) }
     }
+    closedEarly = 0
     linux.close(descriptor)
+}
+
+fn closedBeforeAByte() -> void {
+    closedEarly += 1
+    if closedEarly >= CLOSED_EARLY_REFUSED { isRefused = true }
+}
+
+// The registration's connection raises WAKE_SIGNAL on the main thread
+// (its thread id is the process's, `pid`: the thread std.live's sampler
+// targets too, and the one a program's loop waits on) whenever the bus
+// writes to it or closes it: the next check point looks, and drain sees
+// what came (the bus's end: the next look registers again; later, the
+// bus's own wake). The descriptor stays non-blocking.
+fn signalOnActivity(descriptor: isize, pid: usize) -> void {
+    _ = linux.fcntl(descriptor, F_SETSIG, WAKE_SIGNAL)
+    var owner: [2]u32 = [2]u32{ F_OWNER_TID, @intCast(u32, pid & 4294967295) }
+    _ = linux.fcntl(descriptor, F_SETOWN_EX, @intFromPtr(&owner))
+    const flags = socket.getFlags(descriptor)
+    if flags >= 0 { _ = socket.setFlags(descriptor, @bitCast(usize, flags) | O_ASYNC) }
+    // What came before (Hello's reply, or the bus's end already) raised
+    // nothing: the wake now, as the signal would.
+    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
+    const bytes: [*]u8 = &record
+    event.pollSet(bytes, 0, descriptor, event.POLLIN)
+    if event.poll(@intFromPtr(bytes), 1, 0) > 0 {
+        const wake = wakeFunction
+        if wake != null { wake.?() }
+    }
 }
 
 // What the bus sent, read and let go (never waiting); at the
@@ -226,6 +278,8 @@ pub fn drain() -> void {
         const got = socket.receive(connection, bytes, 4096, socket.MSG_DONTWAIT)
         if got > 0 { continue }
         if got == EAGAIN || got == -4 { return }
+        // Not ours any more (the program closed it): let it be.
+        if got == EBADF || got == ENOTSOCK { connection = -1 }
         forget()
         nextTry = 0
         return
@@ -240,33 +294,21 @@ fn woken(signal: i32, info: usize, context: usize) -> void {
 }
 
 // The wake: SIGRTMIN+3's handler calls `wake` from now on. Once, before
-// the first Register is sent.
-pub fn wakeWith(wake: Wake) -> void {
+// the first Register; false when the handler is not in place (then the
+// program never registers: the bus's signal would end it).
+pub fn wakeWith(wake: Wake) -> bool {
     wakeFunction = wake
-    if handlerSet { return }
-    if restorerPage == 0 {
-        const page = linux.mapAnonymous(4096)
-        if page == 0 { return }
-        // mov rax, 15 (48 C7 C0 0F 00 00 00); syscall (0F 05)
-        const code: [9]u8 = [9]u8{ 72, 199, 192, 15, 0, 0, 0, 15, 5 }
-        var bytes: [*]u8 = undefined
-        unsafe { bytes = @ptrFromInt([*]u8, page) }
-        var at: usize = 0
-        while at < 9 {
-            bytes[at] = code[at]
-            at += 1
-        }
-        if linux.syscall3(linux.SYS_mprotect, page, 4096, linux.PROT_READ | linux.PROT_EXEC) != 0 {
-            linux.munmap(page, 4096)
-            return
-        }
-        restorerPage = page
-    }
+    if handlerSet { return true }
     var handler: usize = 0
     unsafe { handler = @intFromPtr(woken) }
-    var action = SignalAction.{ .handler = handler, .flags = SA_SIGINFO | SA_RESTART | SA_RESTORER, .restorer = restorerPage, .mask = 0 }
-    if linux.syscall4(linux.SYS_rt_sigaction, WAKE_SIGNAL, @intFromPtr(&action), 0, 8) != 0 { return }
-    handlerSet = true
+    handlerSet = linux.process.handleWithInfo(WAKE_SIGNAL, handler)
+    return handlerSet
+}
+
+// This process never registers (synapse: the bus itself).
+pub fn refuse() -> void {
+    isRefused = true
+    forget()
 }
 
 // Whether this process is registered (tests).

@@ -32,9 +32,12 @@
 # crashes while watched leaves its frames and its samples up to the crash.
 # Last the bus (std.live_bus), with tests/support/fake_bus.mlx where a bus
 # is wanted: no bus (a dead socket path) costs 3 connects in 30 s of the
-# live clock and under 5 ms of looks; a D-Bus-only bus is tried once and
-# never again; a native bus is sent the preamble, Hello and Register with
-# the segment's descriptor, from a program idle in a loop of std.turns;
+# live clock and under 5 ms of looks, and while it waits a check point
+# reads the clock once in 64; a D-Bus-only bus is tried once and never
+# again; a bus that closes before a byte three times, then never again; a
+# native bus is sent the preamble, Hello and Register with the segment's
+# descriptor, from a program idle in a loop of std.turns; a bus that ends
+# and starts again is registered with again, the program idle in a wait;
 # and a program idle in a sleep, a poll or an epoll wait runs its toggle
 # within 200 ms of SIGRTMIN+3, and not without it.
 #
@@ -274,7 +277,7 @@ start_bus() {
 status=0
 DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_no_bus > "$work/register_no_bus.out" 2>&1 || status=$?
 if [[ $status -eq 60 ]]; then
-    echo "ok   live: no bus: 3 connects in 30 s of the live clock, under 5 ms of looks, never registered"
+    echo "ok   live: no bus: 3 connects in 30 s of the live clock, under 5 ms of looks, the clock read at one check point in 64, never registered"
 else
     echo "FAIL live: live_program register_no_bus exited $status (60: ok)"
     sed 's/^/     /' "$work/register_no_bus.out"
@@ -297,6 +300,20 @@ fi
 
 status=0
 bus_status=0
+if start_bus close "$work/close.sock"; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/close.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" register_closing_bus > "$work/register_closing_bus.out" 2>&1 || status=$?
+    wait "$bus_pid" || bus_status=$?
+fi
+if [[ $status -eq 64 && $bus_status -eq 73 ]]; then
+    echo "ok   live: a bus that closes before a byte: tried three times, then refused"
+else
+    echo "FAIL live: live_program register_closing_bus exited $status (64: ok), fake_bus $bus_status (73: three connections)"
+    sed 's/^/     /' "$work/register_closing_bus.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+status=0
+bus_status=0
 if start_bus native "$work/native.sock"; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=$work/native.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" serve > "$work/serve.out" 2>&1 || status=$?
     wait "$bus_pid" || bus_status=$?
@@ -306,6 +323,31 @@ if [[ $status -eq 13 && $bus_status -eq 62 ]]; then
 else
     echo "FAIL live: live_program serve exited $status (13: ok), fake_bus $bus_status (62: Register as it should be)"
     sed 's/^/     /' "$work/serve.out" "$work/fake_bus.out"
+    exit 1
+fi
+
+# A bus that ends after the registration, and another on the same path:
+# the program, idle in a loop that waits, registers with the second.
+status=0
+first_status=0
+bus_status=0
+if start_bus native_end "$work/again.sock"; then
+    first_pid=$bus_pid
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$work/again.sock" MLX_LIVE_TEST_CLOCK=100 "$work/live_program" serve_again > "$work/serve_again.out" 2>&1 &
+    program_pid=$!
+    wait "$first_pid" || first_status=$?
+    cp "$work/fake_bus.out" "$work/fake_bus_first.out"
+    rm -f "$work/again.sock"
+    if start_bus native "$work/again.sock"; then
+        wait "$program_pid" || status=$?
+        wait "$bus_pid" || bus_status=$?
+    fi
+fi
+if [[ $first_status -eq 62 && $status -eq 13 && $bus_status -eq 62 ]]; then
+    echo "ok   live: the bus ended and started again: the program, idle in a wait, registers with it again"
+else
+    echo "FAIL live: serve_again exited $status (13: ok), the first fake_bus $first_status, the second $bus_status (62: ok)"
+    sed 's/^/     /' "$work/serve_again.out" "$work/fake_bus_first.out" "$work/fake_bus.out" 2> /dev/null
     exit 1
 fi
 

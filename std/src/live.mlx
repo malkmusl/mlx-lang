@@ -71,11 +71,12 @@
 // Once the segment is made, it is registered with the bus (std.live_bus:
 // synapse's org.mlx.Live, where a watcher finds it), at that look: a
 // connect and one write, kept for the program's life; while no bus
-// answered at all the check points look on (every 100 ms) to try again
-// each 10 s, and once registered or refused (a D-Bus-only bus) they read
-// their words and are done as before. The bus wakes a watched program
-// (SIGRTMIN+3 on Linux, a `user` event on brixOS): wake, and its next
-// check point looks; a wait that signal cuts short runs one before it
+// answered at all a check point counts, and one in 64 reads the clock to
+// try again each 10 s; once registered or refused (a D-Bus-only bus) they
+// read their words and are done as before. The bus wakes a watched program
+// (SIGRTMIN+3 on Linux, a `user` event on brixOS; on Linux also when the
+// bus writes to the connection or ends it): its next check point looks,
+// and a wait that signal cuts short runs one before it
 // restarts (linux/event.mlx's `interrupted`, set at the first look), so a
 // program idle in a wait looks too.
 //
@@ -459,10 +460,21 @@ var lastBeat: usize = 0
 var movedAt: usize = 0
 // No new try to make the segment before this (after one failed).
 var retryAt: usize = 0
-// While a registration with the bus is still to be tried (std.live_bus
-// waits for its next try): the check points look, to make it. Once
-// registered, or refused, they read their words and are done again.
-var busWaiting: usize = 0
+// What the bus asks of the check points (0: nothing, the fast path
+// holds). BUS_WAITING: a registration is still to be tried (no bus
+// answered yet): every 64th check point reads the clock, and looks once
+// `busDue` (the monotonic clock's time of the next try) passed. BUS_WOKEN:
+// the bus's signal came (std.live_bus: its connection had something, or
+// ended): the next check point looks.
+const BUS_WAITING: usize = 1
+const BUS_WOKEN: usize = 2
+const BUS_EVERY: usize = 64
+var busAsks: usize = 0
+var busDue: usize = 0
+// Check points while only BUS_WAITING asked (each 64th reads the clock),
+// and the check points that read the clock (tests).
+var waitingCheckPoints: usize = 0
+var clockReads: usize = 0
 // Whether the bus was given the wake, and the waits the check point.
 var busWoken: bool = false
 var waitsHooked: bool = false
@@ -543,9 +555,21 @@ pub fn aliveNs() -> usize {
 // toggles what changed.
 pub fn checkPoint() -> void {
     const base = writable()
-    if base != 0 && @atomicLoad(u32, &seen, acquire) == 0 && @atomicLoad(usize, word(base + CONTROL_AT), acquire) == 0 && @atomicLoad(usize, word(base + STATE_AT), acquire) == @intCast(usize, RUNNING) && @atomicLoad(usize, &busWaiting, acquire) == 0 { return }
+    var quiet = false
+    if base != 0 && @atomicLoad(u32, &seen, acquire) == 0 && @atomicLoad(usize, word(base + CONTROL_AT), acquire) == 0 && @atomicLoad(usize, word(base + STATE_AT), acquire) == @intCast(usize, RUNNING) {
+        const asks = @atomicLoad(usize, &busAsks, acquire)
+        if asks == 0 { return }
+        if asks == BUS_WAITING {
+            // A bus try to come and nothing else: a counter, and the
+            // clock now and then.
+            waitingCheckPoints += 1
+            if waitingCheckPoints % BUS_EVERY != 0 { return }
+            quiet = true
+        }
+    }
+    clockReads += 1
     const now = monotonic()
-    if now < due || now == 0 { return }
+    if now == 0 || (quiet && now < busDue) || now < due { return }
     if !takeLook() { return }
     look(now)
     @atomicStore(usize, &looking, 0, release)
@@ -554,6 +578,17 @@ pub fn checkPoint() -> void {
 // Makes the next check point look (from brixOS's upcall: std.events),
 // without looking here.
 pub fn wake() -> void { due = 0 }
+
+// The bus's wake (std.live_bus' signal, its event on brixOS): the next
+// check point looks, the fast path's included.
+fn wakeByBus() -> void {
+    _ = @atomicRmw(usize, &busAsks, or, BUS_WOKEN, acq_rel)
+    due = 0
+}
+
+// The check points that read the clock so far (tests: a program waiting
+// for a bus reads it at one check point in BUS_EVERY).
+pub fn clockReadCount() -> usize { return clockReads }
 
 // The looks so far (and the namings outside one, nameNow): what a
 // describer that keeps the mappings it read for a look goes by.
@@ -623,23 +658,33 @@ fn look(now: usize) -> void {
     tick(bits)
 }
 
-// The segment registered with the bus (std.live_bus: a try when it is
-// due, the program's name as the segment has it, std.live's clock), and
-// what the bus sent read and let go. The wake is given to the bus before
-// its first Register.
+// The segment registered with the bus (std.live_bus: what the bus sent
+// read and let go first, so that a connection it ended is tried again at
+// once; then a try when it is due, the program's name as the segment has
+// it, std.live's clock). The wake is given to the bus before its first
+// Register; without it the program never registers.
 fn register(now: usize, pid: usize) -> void {
+    _ = @atomicRmw(usize, &busAsks, and, BUS_WAITING, acq_rel)
+    bus.drain()
     const base = writable()
     if base != 0 {
         if !busWoken {
             busWoken = true
-            bus.wakeWith(wake)
+            if !bus.wakeWith(wakeByBus) { bus.refuse() }
         }
         var length = word(base + PROGRAM_LENGTH_AT).*
         if length > PROGRAM_SIZE { length = PROGRAM_SIZE }
+        const tried = bus.attempts()
         bus.tryRegister(segmentDescriptor, bytesAt(base + PROGRAM_AT)[0..length], pid, (now - started) * speed)
+        // Its next try (a nanosecond late rather than early: std.live's
+        // clock is this one times `speed`).
+        if bus.attempts() != tried { busDue = now + RETRY_NS / speed + 1 }
     }
-    bus.drain()
-    @atomicStore(usize, &busWaiting, if base != 0 && bus.waiting() { 1 } else { 0 }, release)
+    if base != 0 && bus.waiting() {
+        _ = @atomicRmw(usize, &busAsks, or, BUS_WAITING, acq_rel)
+    } else {
+        _ = @atomicRmw(usize, &busAsks, and, BUS_WOKEN, acq_rel)
+    }
 }
 
 // Each tick whose bit is on, called.

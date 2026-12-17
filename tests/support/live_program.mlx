@@ -63,12 +63,17 @@
 // where one is wanted, all on a clock 100 times as fast: mode
 // `register_no_bus` (DBUS_SESSION_BUS_ADDRESS naming a socket that is not
 // there) spends 30 s of the live clock in check points: never registered,
-// exactly 3 connects (at 1 s, 11 s and 21 s), under 5 ms in all the check
-// points, exits 60. Mode `register_dbus_bus` (fake_bus answering the
-// preamble with D-Bus's NUL): one connect in 30 s, refused, never tried
-// again, exits 61. Mode `serve` idles in a loop of std.turns until it is
+// exactly 3 connects (at 1 s, 11 s and 21 s), under 5 ms in the check
+// points that looked, and then 10000 check points read the clock once in
+// 64 and do not look, exits 60. Mode `register_dbus_bus` (fake_bus
+// answering the preamble with D-Bus's NUL): one connect in 30 s, refused,
+// never tried again, exits 61. Mode `register_closing_bus` (fake_bus
+// closing before a byte): 3 connects, then refused, none more in 40 s,
+// exits 64. Mode `serve` idles in a loop of std.turns until it is
 // registered with fake_bus speaking natively (which checks what it was
-// sent), exits 13. Mode `idle_wake`: a child asleep in
+// sent), exits 13. Mode `serve_again`: registered with a fake_bus that
+// then ends, it registers with the next one on the same path, idle in a
+// loop that waits (the end of its connection is the bus's signal), 13. Mode `idle_wake`: a child asleep in
 // linux.sleepMilliseconds (then in a poll, then in an epoll wait) is not
 // told the FRAMES bit its watcher set for 2 s (300 ms for the waits), and
 // is within 200 ms of SIGRTMIN+3 (37) sent to it: its toggle writes a
@@ -921,35 +926,53 @@ fn crashWatched() -> u8 {
     return 13
 }
 
-// Check points every millisecond (a look each time, at a clock 100 times
-// as fast) until the live clock reads `until_ms`: the real time spent in
-// them.
+// Check points one after the other until the live clock reads
+// `until_ms`: the real time spent in those that looked.
 fn timedCheckPointsUntil(until_ms: usize) -> usize {
     var spent: usize = 0
     while live.aliveNs() < until_ms * 1000000 {
+        const serial = live.lookSerial()
         const before = realNs()
         live.checkPoint()
-        spent += realNs() - before
-        linux.sleepMilliseconds(1)
+        const after = realNs()
+        if live.lookSerial() != serial { spent += after - before }
     }
     return spent
 }
 
-// Modes `register_no_bus` and `register_dbus_bus`.
-fn registerNoBus(dbus_bus: bool) -> u8 {
+// Modes `register_no_bus`, `register_dbus_bus` and `register_closing_bus`.
+fn registerNoBus(how: usize) -> u8 {
     _ = crash.install()
     live.checkPoint()
-    const spent = timedCheckPointsUntil(30000)
+    const spent = timedCheckPointsUntil(if how == 2 { 40000 } else { 30000 })
     if live.address() == 0 { return 200 }
     if live_bus.registered() { return 201 }
-    if dbus_bus {
+    if how == 1 {
         if live_bus.attempts() != 1 { return 202 }
         if !live_bus.refused() { return 203 }
         return 61
     }
+    if how == 2 {
+        // Closed before a byte: twice a bus restarting, the third time
+        // refused, and no fourth.
+        if live_bus.attempts() != 3 { return 207 }
+        if !live_bus.refused() { return 208 }
+        return 64
+    }
     if live_bus.attempts() != 3 { return 204 }
     if live_bus.refused() { return 205 }
     if spent >= 5000000 { return 206 }
+    // Waiting for the next try costs a counter: 10000 check points read
+    // the clock one time in 64, and do not look.
+    const reads = live.clockReadCount()
+    const looks = live.lookSerial()
+    var count: usize = 0
+    while count < 10000 {
+        live.checkPoint()
+        count += 1
+    }
+    if live.clockReadCount() - reads > 10000 / 64 + 1 { return 209 }
+    if live.lookSerial() != looks { return 199 }
     return 60
 }
 
@@ -965,6 +988,31 @@ fn serve() -> u8 {
     const after = realNs() + 50000000
     while realNs() < after { turns_module.turn(&turns) }
     if !live_bus.registered() { return 211 }
+    return 13
+}
+
+// Mode `serve_again`: idle in a loop whose turns wait 5 ms each (a
+// poll), registered with a first bus, which ends; then with a second on
+// the same path, with nothing else happening (the connection's end is
+// the bus's signal): 13 within 3 s.
+fn serveAgain() -> u8 {
+    _ = crash.install()
+    var quiet: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&quiet) { return 215 }
+    var turns: turns_module.Turns = undefined
+    turns_module.begin(&turns, true, false)
+    var until = realNs() + 3000000000
+    while realNs() < until && !live_bus.registered() {
+        turns_module.turn(&turns)
+        _ = linux.event.waitReady(quiet[0], false, 5)
+    }
+    if !live_bus.registered() || live_bus.attempts() != 1 { return 216 }
+    until = realNs() + 3000000000
+    while realNs() < until && !(live_bus.registered() && live_bus.attempts() >= 2) {
+        turns_module.turn(&turns)
+        _ = linux.event.waitReady(quiet[0], false, 5)
+    }
+    if !live_bus.registered() || live_bus.attempts() < 2 { return 217 }
     return 13
 }
 
@@ -1096,8 +1144,10 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "turns_reach") { return reach(false) }
     if arguments.length > 1 && named(arguments[1], "frames_reach") { return reach(true) }
     if arguments.length > 1 && named(arguments[1], "crash") { return crashWatched() }
-    if arguments.length > 1 && named(arguments[1], "register_no_bus") { return registerNoBus(false) }
-    if arguments.length > 1 && named(arguments[1], "register_dbus_bus") { return registerNoBus(true) }
+    if arguments.length > 1 && named(arguments[1], "register_no_bus") { return registerNoBus(0) }
+    if arguments.length > 1 && named(arguments[1], "register_dbus_bus") { return registerNoBus(1) }
+    if arguments.length > 1 && named(arguments[1], "register_closing_bus") { return registerNoBus(2) }
+    if arguments.length > 1 && named(arguments[1], "serve_again") { return serveAgain() }
     if arguments.length > 1 && named(arguments[1], "serve") { return serve() }
     if arguments.length > 1 && named(arguments[1], "idle_wake") { return idleWake() }
     return checks()
