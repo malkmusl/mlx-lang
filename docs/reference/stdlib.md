@@ -356,6 +356,11 @@ checked as dbus-daemon checks D-Bus: `std.dbus`'s `validUtf8`,
 UTF-8, booleans other than 0 or 1, descriptor indexes past a message's,
 arrays past the body, padding that is not zero and anything nested too
 deep, so a receiver never sees what would make it drop its connection.
+The framing itself (values, messages, the preamble) is `std.ipc_wire`, which
+imports no D-Bus and no std root so the runtime can write native messages;
+`std.ipc` re-exports it under the same names, and
+`tests/542_ipc_wire_bootstrap_runtime.mlx` frames and reads back messages
+through it alone.
 `tests/343_ipc_wire_runtime.mlx` writes and reads every kind of value,
 frames, parses and refuses messages, carries a D-Bus body to the native
 format and back byte for byte, checks what the validators refuse, and
