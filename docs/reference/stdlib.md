@@ -382,6 +382,25 @@ live.watch` in ipc.conf. `tests/543_live_policy_runtime.mlx` checks that
 decision, and `tools/check_live_bus.sh` the rest against the bus with
 real programs (`tests/support/live_program.mlx`).
 
+`std.live_watch` (`std/src/live_watch.mlx`; not in the compiler's closure)
+is the watcher's side of that bus, on `std.ipc` and `std.live_read`:
+`list(&client, into)` fills `[]Program` (pid, program, app, running,
+registeredAt) from `List`; `watch(&client, pid, &watched)` asks for the
+segment (`Watch`) and maps it writable; `want(&watched, bits)` stores the
+control word (`live.FRAMES`, `PROFILE`, `MEMORY`) with a release store and
+bumps the heartbeat; `beat` bumps the heartbeat (a watcher calls it at
+least every 5 s, or the program stops recording); `wake(&client, pid)`
+makes an idle program look; `release` clears the bits, unmaps and closes.
+`lastError()` names the refusal (`org.freedesktop.DBus.Error.AccessDenied`
+for a program that is not registered or not the watcher's), `frameHead`,
+`sampleHead` and `allocationHead` how far each ring has come, and
+`attachOwn` maps the program's own segment for the same calls.
+`mlx-ipc live` (`live`, `live watch PID [frames|profile|memory]...`,
+`live wake PID`; `--system` for the system bus) is built on it.
+`tests/run_live.sh` runs `attachOwn` and `tools/check_live_bus.sh` the
+rest through synapse. A grant for it in ipc.conf is for the watching app:
+`allow mlx-ipc use live.watch`.
+
 `std.audio` (`std/src/audio.mlx`) is MLX Audio's protocol and client:
 `connect` finds the sound server on the session bus and gets a direct
 MLXIPC channel to it (starting it when needed; the bus is asked in

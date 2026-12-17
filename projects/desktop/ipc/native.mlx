@@ -22,16 +22,30 @@
 //   mlx-ipc --native chbench NAME COUNT [BYTES]
 //                                      the same over a direct channel to NAME
 //                                      (org.mlx.IPC.Connect): no bus between
+//   mlx-ipc live                       the programs that registered their live
+//                                      segment: PID PROGRAM APP running|ended
+//                                      SECONDS (since the bus took it)
+//   mlx-ipc live watch PID [frames|profile|memory]...
+//                                      watches PID, wants those recordings,
+//                                      wakes it, says the frame, sample and
+//                                      allocation counts once a second for
+//                                      3 s, then lets go
+//   mlx-ipc live wake PID              wakes PID's program
+//   mlx-ipc --system COMMAND           any command on the system bus
+//                                      ($DBUS_SYSTEM_BUS_ADDRESS, else
+//                                      /run/mlx/bus)
 const std = @import("std")
 const ipc = @import("std.ipc")
 const turns_module = @import("std.turns")
+const live = @import("std.live")
+const live_watch = @import("std.live_watch")
 
 const BUS: []const u8 = "org.freedesktop.DBus"
 const BUS_PATH: []const u8 = "/org/freedesktop/DBus"
 const IPC: []const u8 = "org.mlx.IPC"
 const IPC_PATH: []const u8 = "/org/mlx/IPC"
 const ECHO: []const u8 = "org.mlx.Echo"
-const USAGE: []const u8 = "usage: mlx-ipc names | apps | reload | protocol NAME | serve NAME | call NAME TEXT | connect NAME | emit TEXT | permissions | permit APP PERMISSION DECISION | bench NAME COUNT | chbench NAME COUNT"
+const USAGE: []const u8 = "usage: mlx-ipc names | apps | reload | protocol NAME | serve NAME | call NAME TEXT | connect NAME | emit TEXT | permissions | permit APP PERMISSION DECISION | bench NAME COUNT | chbench NAME COUNT | live [watch PID [frames|profile|memory]... | wake PID] | --system COMMAND"
 
 pub const Failure = error { Usage, NoBus, Refused, Lost }
 
@@ -387,14 +401,113 @@ fn permit(client: *ipc.Client, app: []const u8, permission: []const u8, decision
     say("\n")
 }
 
+
+// The bus's seconds (the epoch's), for the age of a registration.
+fn nowSeconds() -> u64 {
+    const time = std.time.realtime()
+    return if time.seconds < 0 { 0 } else { @intCast(u64, time.seconds) }
+}
+
+const LISTED: usize = 256
+
+fn livePrograms(client: *ipc.Client) -> !void {
+    var programs: [LISTED]live_watch.Program = undefined
+    const count = live_watch.list(client, programs[0..LISTED])
+    const now = nowSeconds()
+    var at: usize = 0
+    while at < count {
+        const entry = &programs[at]
+        const name: [*]const u8 = &entry.*.program
+        const app: [*]const u8 = &entry.*.app
+        _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, entry.*.pid))
+        say(" ")
+        say(name[0..entry.*.programLength])
+        say(" ")
+        say(app[0..entry.*.appLength])
+        say(if entry.*.running { " running " } else { " ended " })
+        const since = if now > entry.*.registeredAt { now - entry.*.registeredAt } else { 0 }
+        _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, since))
+        say("\n")
+        at += 1
+    }
+}
+
+fn liveWake(client: *ipc.Client, pid: u32) -> !void {
+    if !live_watch.wake(client, pid) { return failed("mlx-ipc: wake refused") }
+    say("woken\n")
+}
+
+// A refusal's name (AccessDenied for a program that is not registered or
+// not the watcher's) is said, then `message`.
+fn failed(message: []const u8) -> Failure!void {
+    const name = live_watch.lastError()
+    if name.length > 0 {
+        _ = std.io.writeAll(std.io.stderr(), name)
+        _ = std.io.writeAll(std.io.stderr(), ": ")
+    }
+    return fail(message, Failure.Refused)
+}
+
+fn countsOf(watched: *live_watch.Watched) -> void {
+    say("frames ")
+    _ = std.io.writeUnsigned(std.io.stdout(), live_watch.frameHead(watched))
+    say(" samples ")
+    _ = std.io.writeUnsigned(std.io.stdout(), live_watch.sampleHead(watched))
+    say(" allocations ")
+    _ = std.io.writeUnsigned(std.io.stdout(), live_watch.allocationHead(watched))
+    say("\n")
+}
+
+fn liveWatch(client: *ipc.Client, arguments: [][*]const u8, pid: u32, first: usize, count: usize) -> !void {
+    var bits: u32 = 0
+    var at = first
+    while at < count {
+        const word = std.process.argument(arguments, at)
+        if named(word, "frames") {
+            bits = bits | live.FRAMES
+        } else if named(word, "profile") {
+            bits = bits | live.PROFILE
+        } else if named(word, "memory") {
+            bits = bits | live.MEMORY
+        } else {
+            return fail(USAGE, Failure.Usage)
+        }
+        at += 1
+    }
+    var watched: live_watch.Watched = undefined
+    if !live_watch.watch(client, pid, &watched) { return failed("mlx-ipc: watch refused") }
+    live_watch.want(&watched, bits)
+    if !live_watch.wake(client, pid) {
+        live_watch.release(&watched)
+        return failed("mlx-ipc: wake refused")
+    }
+    var second: usize = 0
+    while second < 3 {
+        _ = std.time.sleepNanoseconds(1000000000)
+        live_watch.beat(&watched)
+        countsOf(&watched)
+        second += 1
+    }
+    live_watch.release(&watched)
+}
+
 // The commands, from argument `first` on.
-pub fn run(arguments: [][*]const u8, allocator: std.allocator.Allocator, first: usize) -> !void {
+pub fn run(arguments: [][*]const u8, allocator: std.allocator.Allocator, start: usize) -> !void {
     const count = std.process.count(arguments)
+    if count <= start { return fail(USAGE, Failure.Usage) }
+    // --system: the system bus ($DBUS_SYSTEM_BUS_ADDRESS, else MLXIPC's).
+    const system = named(std.process.argument(arguments, start), "--system")
+    const first = if system { start + 1 } else { start }
     if count <= first { return fail(USAGE, Failure.Usage) }
     const memory = allocator.alloc(@sizeOf(ipc.Client), 16)
     if memory == null { return fail("mlx-ipc: out of memory", Failure.Lost) }
     const client: *ipc.Client = unsafe { @ptrCast(*ipc.Client, memory.?) }
-    if !ipc.connectSession(client, allocator, std.process.environmentEntries(arguments)) { return fail("mlx-ipc: no session bus (DBUS_SESSION_BUS_ADDRESS)", Failure.NoBus) }
+    if system {
+        const path = ipc.systemPath(std.process.environmentEntries(arguments), ipc.MLX_SYSTEM_BUS)
+        if !ipc.connectClient(client, allocator, path) { return fail("mlx-ipc: no system bus", Failure.NoBus) }
+    } else if !ipc.connectSession(client, allocator, std.process.environmentEntries(arguments)) {
+        return fail("mlx-ipc: no session bus (DBUS_SESSION_BUS_ADDRESS)", Failure.NoBus)
+    }
     const command = std.process.argument(arguments, first)
     if named(command, "names") {
         try names(client)
@@ -410,6 +523,20 @@ pub fn run(arguments: [][*]const u8, allocator: std.allocator.Allocator, first: 
         try connect(client, allocator, std.string.asSlice(std.process.argument(arguments, first + 1)))
     } else if named(command, "emit") && count > first + 1 {
         try emit(client, std.string.asSlice(std.process.argument(arguments, first + 1)))
+    } else if named(command, "live") {
+        if count > first + 2 && named(std.process.argument(arguments, first + 1), "watch") {
+            const pid = std.parse.unsigned(std.process.argument(arguments, first + 2))
+            if !pid.valid { return fail(USAGE, Failure.Usage) }
+            try liveWatch(client, arguments, @intCast(u32, pid.value), first + 3, count)
+        } else if count > first + 2 && named(std.process.argument(arguments, first + 1), "wake") {
+            const pid = std.parse.unsigned(std.process.argument(arguments, first + 2))
+            if !pid.valid { return fail(USAGE, Failure.Usage) }
+            try liveWake(client, @intCast(u32, pid.value))
+        } else if count == first + 1 {
+            try livePrograms(client)
+        } else {
+            return fail(USAGE, Failure.Usage)
+        }
     } else if named(command, "reload") {
         try reload(client)
     } else if named(command, "permissions") {

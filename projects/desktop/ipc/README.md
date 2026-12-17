@@ -386,6 +386,15 @@ mlx-ipc permissions        what apps asked for: app, permission, decision
 mlx-ipc permit APP PERMISSION allow|deny|ask|default
                            a rule for it in ipc.conf (default: none)
 mlx-ipc protocol NAME      what NAME's owner speaks: mlx or dbus
+mlx-ipc live               the programs that registered their live segment
+                           (org.mlx.Live): PID PROGRAM APP running|ended SECONDS
+mlx-ipc live watch PID [frames|profile|memory]...
+                           watches PID: wants those recordings, wakes it, says
+                           its frame, sample and allocation counts once a
+                           second for 3 s, then lets go
+mlx-ipc live wake PID      wakes PID's program, so its next check point looks
+mlx-ipc --system COMMAND   any command above on the system bus
+                           ($DBUS_SYSTEM_BUS_ADDRESS, else /run/mlx/bus)
 mlx-ipc bench NAME COUNT [BYTES]
                            COUNT Echo round trips to NAME, each of a string
                            of BYTES (5): how long one took

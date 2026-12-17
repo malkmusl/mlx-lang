@@ -2,15 +2,16 @@
 # synapse's org.mlx.Live (projects/desktop/ipc/live.mlx) end to end: real
 # programs (tests/support/live_program.mlx, on std.live's clock 100 times
 # as fast, so they register 10 ms after they start) register their live
-# segments with the bus, and a watcher (live_program's `watch_client`, on
-# std.ipc) lists them, takes a segment and wakes its program.
+# segments with the bus, and a watcher (`mlx-ipc live`, on std.live_watch)
+# lists them, takes a segment and wakes its program.
 #
 #   1. a program idle in a loop of std.turns is listed with its pid,
 #      running, within 1 s;
 #   2. dbus-monitor sees org.mlx.Live.Registered;
-#   3. Watch hands over the segment; the watcher maps it, sets FRAMES and
-#      calls Wake: the program, idle in a wait nothing else ends, records
-#      frames within 1 s;
+#   3. `mlx-ipc live watch PID frames`: Watch hands over the segment; the
+#      watcher maps it, sets FRAMES and calls Wake: the program, idle in a
+#      wait nothing else ends, has recorded frames when the first second
+#      is up (the ring head says so); `mlx-ipc live wake` is answered;
 #   4. what another client sends to the program's registration connection
 #      (2000 no-reply calls, then one wanting a reply) is refused
 #      (AccessDenied): only the bus wakes it; the program stays listed;
@@ -27,7 +28,7 @@
 #      listed; a second Register on one connection replaces the first and
 #      the bus closes the first's descriptor;
 #  10. a program of uid 65534 (setpriv): the root watcher is refused
-#      (AccessDenied) until ipc.conf allows it `use live.watch`;
+#      (AccessDenied) until ipc.conf allows it (mlx-ipc) `use live.watch`;
 #  11. the limits (--live-per-uid 4, then --live-max 4): of 5 running
 #      registrations 4 are kept; a killed one, ended, gives its place up.
 #
@@ -57,7 +58,9 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 mkdir -p "$XDG_CONFIG_HOME/mlx" "$XDG_STATE_HOME"
 
 "$compiler" --quiet projects/desktop/ipc/main.mlx -o "$work/synapse"
+"$compiler" --quiet projects/desktop/ipc/tool.mlx -o "$work/mlx-ipc"
 "$compiler" --quiet tests/support/live_program.mlx -o "$work/live_program"
+ipc="$work/mlx-ipc"
 program="$work/live_program"
 
 fail() {
@@ -105,8 +108,8 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
 
 # listed PID STATE: the watcher lists PID as live_program, STATE (running
 # or ended).
-listing() { timeout 5 "$program" watch_client list 2> /dev/null || true; }
-listed() { listing | grep -q "^$1 live_program [^ ]* $2\$"; }
+listing() { timeout 5 "$ipc" live 2> /dev/null || true; }
+listed() { listing | grep -q "^$1 live_program [^ ]* $2 [0-9]*\$"; }
 unlisted() { ! listing | grep -q "^$1 "; }
 not_running() { ! listed "$1" running; }
 
@@ -134,9 +137,12 @@ else
 fi
 
 # 3. Watch, the bits, Wake: frames within 1 s.
-answer=$(timeout 10 "$program" watch_client frames "$serve" 2>&1) || fail "3: the watcher: $answer"
-[[ "$answer" == frames* ]] || fail "3: the watcher said: $answer"
-ok "3: Watch hands over the segment; FRAMES set and Wake: frames within 1 s ($answer ms)"
+answer=$(timeout 10 "$ipc" live watch "$serve" frames 2>&1) || fail "3: mlx-ipc live watch: $answer"
+first=$(head -n 1 <<< "$answer")
+[[ "$first" =~ ^frames\ ([0-9]+)\ samples\ 0\ allocations\ 0$ && ${BASH_REMATCH[1]} -gt 0 ]] || fail "3: mlx-ipc live watch said: $answer"
+[[ $(wc -l <<< "$answer") -eq 3 ]] || fail "3: mlx-ipc live watch did not say three lines: $answer"
+wake=$(timeout 10 "$ipc" live wake "$serve" 2>&1) || fail "3: mlx-ipc live wake: $wake"
+ok "3: mlx-ipc live watch: Watch hands over the segment; FRAMES set and Wake: ${BASH_REMATCH[1]} frames a second later; live wake answered"
 
 # 4. Only the bus sends to a registration connection.
 answer=$(timeout 30 "$program" watch_client poke "$serve" 2>&1) || fail "4: poke: $answer"
@@ -208,19 +214,19 @@ else
     started+=($other)
     # Whether uid 65534 reaches the bus at all is asked apart (a list
     # call); when it does, its program must register.
-    if ! setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$public" HOME="$work/public" timeout 5 "$program" watch_client list > /dev/null 2>&1; then
+    if ! setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$public" HOME="$work/public" timeout 5 "$ipc" live > /dev/null 2>&1; then
         skip "10: uid 65534 cannot reach a bus here (the socket out of its reach)"
     else
         # The root watcher does not list it (another uid): the bus says it
         # took it.
         within 2 grep -q "live_program ($other) registered" "$work/public.log" || fail "10: uid 65534's program reaches the bus but did not register"
-        answer=$(DBUS_SESSION_BUS_ADDRESS="$public" timeout 10 "$program" watch_client watch "$other" 2>&1 || true)
+        answer=$(DBUS_SESSION_BUS_ADDRESS="$public" timeout 10 "$ipc" live watch "$other" 2>&1 || true)
         [[ "$answer" == *"org.freedesktop.DBus.Error.AccessDenied"* ]] || fail "10: Watch of uid 65534's program by root: $answer"
-        echo "allow live_program use live.watch" > "$conf"
+        echo "allow mlx-ipc use live.watch" > "$conf"
         # (The bus reads it again by itself as well: it watches the file's
         # directory.)
         DBUS_SESSION_BUS_ADDRESS="$public" timeout 5 dbus-send --session --dest=org.freedesktop.DBus --print-reply /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig > /dev/null 2>&1 || sleep 0.3
-        answer=$(DBUS_SESSION_BUS_ADDRESS="$public" timeout 10 "$program" watch_client frames "$other" 2>&1) || fail "10: with the grant: $answer"
+        answer=$(DBUS_SESSION_BUS_ADDRESS="$public" timeout 10 "$ipc" live watch "$other" frames 2>&1) || fail "10: with the grant: $answer"
         [[ "$answer" == frames* ]] || fail "10: with the grant the watcher said: $answer"
         ok "10: uid 65534's program: AccessDenied for root until ipc.conf allows live.watch, then watched"
     fi

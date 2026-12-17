@@ -30,7 +30,8 @@
 # lists; a profile with MLX_PROFILE=1 naming `spin`, which `mlx-codemap
 # hot` reads; the memory a watcher's bit records; and a program that
 # crashes while watched leaves its frames and its samples up to the crash.
-# Last the bus (std.live_bus), with tests/support/fake_bus.mlx where a bus
+# std.live_watch maps the program's own segment through its API
+# (attachOwn, want, beat, release). Last the bus (std.live_bus), with tests/support/fake_bus.mlx where a bus
 # is wanted: no bus (a dead socket path) costs 3 connects in 30 s of the
 # live clock and under 5 ms of looks, and while it waits a check point
 # reads the clock once in 64; a D-Bus-only bus is tried once and never
@@ -96,6 +97,16 @@ if [[ $status -eq 13 ]]; then
 else
     echo "FAIL live: live_program turns_reach / frames_reach exited $status"
     sed 's/^/     /' "$work/turns_reach.out" "$work"/frames_reach.out 2>/dev/null || true
+    exit 1
+fi
+
+status=0
+MLX_LIVE_TEST_CLOCK=100 XDG_RUNTIME_DIR="$work" "$work/live_program" watch_own > "$work/watch_own.out" 2>&1 || status=$?
+if [[ $status -eq 13 ]]; then
+    echo "ok   live: live_watch.attachOwn maps the program's own segment; want, beat and release through the API"
+else
+    echo "FAIL live: live_program watch_own exited $status"
+    sed 's/^/     /' "$work/watch_own.out"
     exit 1
 fi
 

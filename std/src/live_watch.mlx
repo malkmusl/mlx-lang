@@ -1,0 +1,233 @@
+// std.live_watch: the watcher's side of the live bus (org.mlx.Live, served
+// by synapse): list the programs that registered their live segment, watch
+// one (the bus hands over its segment's descriptor and this maps it
+// writable), say what to record (the control word and the heartbeat) and
+// wake the program so its next check point looks. mlx-ipc live uses it,
+// and so does MLX Observatory.
+//
+//   var programs: [64]live_watch.Program = undefined
+//   const count = live_watch.list(&client, programs[0..64])
+//   var watched: live_watch.Watched = undefined
+//   if live_watch.watch(&client, pid, &watched) {
+//       live_watch.want(&watched, live.FRAMES)
+//       _ = live_watch.wake(&client, pid)
+//       ... live_watch.beat(&watched) at least every 5 s, read the rings
+//       through live_read.attach(&reader, watched.base, live.SIZE) ...
+//       live_watch.release(&watched)
+//   }
+//
+// The bus refuses Watch and Wake of a program that is not registered, or is
+// not the watcher's to watch, with one error (AccessDenied): `lastError`
+// says its name after a call that returned false.
+//
+// Not in the compiler's import closure: it may import the std root's
+// modules (std.ipc).
+const live = @import("./live.mlx")
+const live_read = @import("./live_read.mlx")
+const ipc = @import("./ipc.mlx")
+
+const BUS: []const u8 = "org.freedesktop.DBus"
+const PATH: []const u8 = "/org/mlx/Live"
+const INTERFACE: []const u8 = "org.mlx.Live"
+const NAME_SIZE: usize = 64
+
+// One entry of the bus's list: the program's pid and name, the app that
+// owns the connection it registered on (empty for a program outside an
+// app), whether it still runs (an ended one is kept for a minute) and when
+// the bus took the registration (seconds since the epoch).
+pub const Program = struct {
+    pid: u32
+    program: [64]u8
+    programLength: usize
+    app: [64]u8
+    appLength: usize
+    running: bool
+    registeredAt: u64
+}
+
+// A watched program: its pid, its segment mapped writable at `base` and
+// the descriptor (or handle) the bus gave, closed by `release`.
+pub const Watched = struct {
+    pid: u32
+    base: usize
+    descriptor: isize
+}
+
+var errorText: [128]u8 = undefined
+var errorLength: usize = 0
+
+fn setError(name: []const u8) -> void {
+    var at: usize = 0
+    while at < name.length && at < 128 {
+        errorText[at] = name[at]
+        at += 1
+    }
+    errorLength = at
+}
+
+// The name of the error the last call that returned false was answered
+// with ("org.freedesktop.DBus.Error.AccessDenied"), or empty when it
+// failed otherwise (no reply, a reply of another shape, no memory to map).
+pub fn lastError() -> []const u8 {
+    const bytes: [*]const u8 = &errorText
+    return bytes[0..errorLength]
+}
+
+fn copyInto(into: [*]u8, text: []const u8) -> usize {
+    var at: usize = 0
+    while at < text.length && at < NAME_SIZE {
+        into[at] = text[at]
+        at += 1
+    }
+    return at
+}
+
+// The registrations on the bus, into `into`: how many (at most
+// into.length; the rest of a longer list is left out). 0 also when the
+// bus has no org.mlx.Live (a D-Bus daemon, an older synapse).
+pub fn list(client: *ipc.Client, into: []Program) -> usize {
+    errorLength = 0
+    const none: [*]const u8 = unsafe { @ptrCast([*]const u8, "") }
+    const serial = ipc.call(client, BUS, PATH, INTERFACE, "List", "", none, 0)
+    var reply: ipc.Message = undefined
+    if serial == 0 || !ipc.waitReply(client, serial, &reply, 5000) { return 0 }
+    if reply.kind == ipc.ERROR {
+        setError(reply.errorName)
+        return 0
+    }
+    if reply.kind != ipc.REPLY || !ipc.same(reply.signature, "a(ussbt)") { return 0 }
+    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+    var count = ipc.readArray(&reading)
+    var taken: usize = 0
+    while count > 0 && !reading.failed {
+        const pid = ipc.readU32(&reading)
+        const program = ipc.readString(&reading)
+        const app = ipc.readString(&reading)
+        const running = ipc.readBool(&reading)
+        const at = ipc.readU64(&reading)
+        if reading.failed { break }
+        if taken < into.length {
+            into[taken].pid = pid
+            into[taken].programLength = copyInto(&into[taken].program, program)
+            into[taken].appLength = copyInto(&into[taken].app, app)
+            into[taken].running = running
+            into[taken].registeredAt = at
+            taken += 1
+        }
+        count -= 1
+    }
+    return taken
+}
+
+// A call of org.mlx.Live taking (u pid): its reply in `reply`; false (the
+// error's name in lastError) when it was refused or not answered.
+fn callPid(client: *ipc.Client, member: []const u8, pid: u32, reply: *ipc.Message) -> bool {
+    errorLength = 0
+    var memory: [8]u8 = undefined
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, &memory, 8)
+    ipc.putU32(&writing, pid)
+    const serial = ipc.call(client, BUS, PATH, INTERFACE, member, "u", writing.bytes, writing.length)
+    if serial == 0 || !ipc.waitReply(client, serial, reply, 5000) { return false }
+    if reply.*.kind == ipc.ERROR {
+        setError(reply.*.errorName)
+        return false
+    }
+    return reply.*.kind == ipc.REPLY
+}
+
+// Asks the bus for `pid`'s segment and maps it writable (the control word
+// and the heartbeat are the watcher's to write). False when the bus
+// refused (lastError), the segment could not be mapped, or is not that
+// program's live segment.
+pub fn watch(client: *ipc.Client, pid: u32, watched: *Watched) -> bool {
+    var reply: ipc.Message = undefined
+    if !callPid(client, "Watch", pid, &reply) { return false }
+    const segment = ipc.descriptorOf(client, 0)
+    if !ipc.same(reply.signature, "h") || segment < 0 { return false }
+    const base = live_read.map(segment, true)
+    var reader: live_read.Reader = undefined
+    if base == 0 || !live_read.attach(&reader, base, live.SIZE) || live_read.pid(&reader) != pid {
+        if base != 0 { live_read.unmap(base) }
+        ipc.closeDescriptor(segment)
+        return false
+    }
+    watched.*.pid = pid
+    watched.*.base = base
+    watched.*.descriptor = segment
+    return true
+}
+
+// Maps this process's own segment (made by std.live; without one, false),
+// as `watch` does another program's, so a program can watch itself with
+// the same calls: `want`, `beat`, the heads, `release`.
+pub fn attachOwn(watched: *Watched) -> bool {
+    const descriptor = live.descriptor()
+    if descriptor < 0 { return false }
+    const base = live_read.map(descriptor, true)
+    var reader: live_read.Reader = undefined
+    if base == 0 || !live_read.attach(&reader, base, live.SIZE) {
+        if base != 0 { live_read.unmap(base) }
+        return false
+    }
+    watched.*.pid = live_read.pid(&reader)
+    watched.*.base = base
+    watched.*.descriptor = -1
+    return true
+}
+
+fn readerOf(watched: *Watched, reader: *live_read.Reader) -> bool {
+    return watched.*.base != 0 && live_read.attach(reader, watched.*.base, live.SIZE)
+}
+
+// Says what to record (live.FRAMES, PROFILE, MEMORY, or'ed): the control
+// word, stored with a release store, and a heartbeat so the program sees a
+// watcher that is there. The program looks at its next check point; `wake`
+// makes that soon.
+pub fn want(watched: *Watched, bits: u32) -> void {
+    var reader: live_read.Reader = undefined
+    if !readerOf(watched, &reader) { return }
+    live_read.setWanted(&reader, bits)
+    live_read.heartbeat(&reader)
+}
+
+// The heartbeat: a program records only while it moves. A watcher calls
+// this at least every 5 s.
+pub fn beat(watched: *Watched) -> void {
+    var reader: live_read.Reader = undefined
+    if !readerOf(watched, &reader) { return }
+    live_read.heartbeat(&reader)
+}
+
+// Wakes `pid`'s program, so a program idle in a wait looks at its control
+// word now. The bus answers more than one call in 100 ms without sending
+// anything. False when it refused (lastError) or did not answer.
+pub fn wake(client: *ipc.Client, pid: u32) -> bool {
+    var reply: ipc.Message = undefined
+    return callPid(client, "Wake", pid, &reply)
+}
+
+// How far each ring of a watched program has come (entries ever written).
+pub fn frameHead(watched: *Watched) -> usize { return head(watched, live.FRAME_HEAD_AT) }
+pub fn sampleHead(watched: *Watched) -> usize { return head(watched, live.SAMPLE_HEAD_AT) }
+pub fn allocationHead(watched: *Watched) -> usize { return head(watched, live.ALLOCATION_HEAD_AT) }
+
+fn head(watched: *Watched, at: usize) -> usize {
+    if watched.*.base == 0 { return 0 }
+    return @atomicLoad(usize, word(watched.*.base + at), acquire)
+}
+
+fn word(address: usize) -> *usize {
+    unsafe { return @ptrFromInt(*usize, address) }
+}
+
+// Stops watching: clears the watcher's bits, unmaps the segment and
+// closes what the bus handed over.
+pub fn release(watched: *Watched) -> void {
+    var reader: live_read.Reader = undefined
+    if readerOf(watched, &reader) { live_read.setWanted(&reader, 0) }
+    if watched.*.base != 0 { live_read.unmap(watched.*.base) }
+    if watched.*.descriptor >= 0 { ipc.closeDescriptor(watched.*.descriptor) }
+    watched.*.base = 0
+    watched.*.descriptor = -1
+}
