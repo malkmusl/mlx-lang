@@ -156,7 +156,13 @@ was all of it, and after it `blurs N made M kept`: the blurs behind
 surfaces the frames made anew and those they took from what the card
 keeps of them, and `bars N drawn M kept`: the same of the windows' title
 bars, and `blurs in part N`: the kept blurs of which a frame blurred a
-part again, because something changed below the surface there),
+part again, because something changed below the surface there; and, last
+in the brackets with any renderer, `stall N`: the loop's longest time
+between two waits in the period, microseconds, in which no input and no
+client was served. With the card's frames handed in and shown at their
+end, `GPU` is the time from a frame's handing in to its end, which the
+loop does not wait: the stall stays below it; with `frames = wait` the
+stall has every frame's card time in it),
 `to the screen` the copy of the composed rows into a dumb buffer or, on
 brixOS, into the framebuffer; what is left of a frame's time is the
 bookkeeping around the two. The line comes with the first frame a second
@@ -183,6 +189,7 @@ picture is the same; the file is read again while the compositor runs
 | `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
 | `card-hidden-surfaces = off` | draws a surface that lies wholly under an opaque one all the same (uploads it, makes its blur, draws its bar), unless the opaque one covers all the frame draws | - |
 | `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
+| `frames = wait` | waits for every frame where it hands it to the card, as before frames were shown at their end: input and the clients' requests wait the card's time of every frame. Without the line (or `frames = ahead`) a frame is handed in, the loop goes on, and the frame is shown and its frame callbacks go out when the card is done with it; at most one frame is with the card, and what is damaged meanwhile gathers for the next | `stall N` (the loop's longest time between two waits in the period, microseconds), last in the bracket group; `card: every frame is waited for ...` or `card: frames are handed in ...` in the log at the card's first frame |
 | `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
 
 The compositor's log says what is off, at its start and whenever the
