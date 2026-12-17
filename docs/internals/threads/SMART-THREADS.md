@@ -4318,6 +4318,16 @@ no pool budget (those are step 31).
   processor with four waits. Asking nothing at a tick until two ticks
   have passed would bring the figure under the old bound and was left
   out: it adds a tick to every wake at one busy processor.
+- **(P) under the compiler of codegen epoch 127** (2026-12-17, recorded
+  at 80af14b30): the compiler's later code makes every cost smaller
+  (`-smp 1`: a system call 3,595, a fault 8,723, an interrupt 10,175,
+  its bound 10,277, below the 10,522 that step 12 raised), and the
+  workload's user code takes 430,228,029 instructions where it took
+  950,276,896. **A second bound is raised by hand:** `-smp 1`'s
+  `deadline_entries`, 0.14 to 0.16 (0.15 measured). The passes read
+  the same entries, about 200 a run; a run has fewer ticks (711 for
+  861) and so fewer passes (1,359 for 1,521). The kernel of the record
+  before (c4ea0f976) gives 0.15 under this compiler too.
 - **Run** (K2c; 2026-12-16, QEMU 8.2.2, TCG; all exit 0):
   `./mlx build brix`, `./mlx build kepler`;
   `tests/threads/thread_table.mlx` (exit 13); `tools/check_brix_threads.sh`
