@@ -1982,6 +1982,36 @@ Info.STAGE):
   the fan stops when the card is cool ..."), and the guard's lines end
   with the duty and the speed ("; the fan: mode 2, duty ..."), so a
   log says whether the fan follows the heat by itself.
+  The fan's control is handed to the card's controller only on request,
+  never at a boot: `gpuclock fan smc` (system_graphics' what 6) writes
+  the SMC's fan table from the card's own and starts its fan control as
+  Linux does for this chip (polaris10_thermal_setup_fan_table, smu7_fan_
+  ctrl_start_smc_fan_control: the lowest duty, the engine clock for
+  quiet, PPSMC_StartFanControl by the table, the target temperature,
+  then the mode in which the SMC writes the duty), and `gpuclock fan
+  firmware` (what 7) gives the fan back as Linux's stop does (the mode
+  and its temperature as they were kept, PPSMC_StopFanControl, the
+  SMC's table as it was). Every value of the card's fan table is held
+  against bounds first (temperatures in rising order between 10 and
+  120 C, duties in rising order up to the full duty with a high point
+  of a quarter at least, a target of 40 to 95 C under the curve's most,
+  a full duty and a crystal that read sensibly, a place for the table
+  in the SMC's RAM clear of stage 8's own); a table outside them is
+  refused with one line that names the bound and the value, and nothing
+  of the fan's is changed. No duty is ever set by hand, and none below
+  the table's lowest. Under this control the fan does not stop when the
+  card is cool (the SMC's zero-speed feature is not switched on). While
+  it is on, a guard reading five degrees or more over the table's
+  target that finds the fan standing (a duty under the table's lowest,
+  or a tachometer below 60 revolutions a minute) writes the firmware's
+  mode back at once, lowers to the boot level and says so ("gpu: the
+  guard on the fan: 77 C, 5 C over the fan table's target of 72 C, and
+  the fan stands under the SMC's fan control ...: the fan is given back
+  to the firmware's mode 2 ..."). A mode's change, the stage's way back
+  and the machine going down give the fan back first; after a mode's
+  change the fan stays the firmware's until `gpuclock fan smc` is asked
+  again. Nobody has run this on the card yet: ask for it with the log
+  open, and watch the duty in `gpuclock show`.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;

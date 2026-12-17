@@ -43,6 +43,7 @@
 // Exits 13.
 const std = @import("std")
 const stretcher = @import("../projects/brix/kernel/gpu_power_stretch.mlx")
+const fans = @import("../projects/brix/kernel/gpu_power_fan.mlx")
 const engines = @import("../projects/brix/kernel/gpu_engines.mlx")
 const loaded = @import("../projects/brix/kernel/gpu_smc_sdma.mlx")
 const power = @import("../projects/brix/kernel/gpu_power.mlx")
@@ -935,7 +936,7 @@ fn theModes() -> void {
     asideOff = 0
     expect(ask(1000, false, mode.AUTO) == NO_RIGHT && ask(1000, false, mode.BOOT) == NO_RIGHT && ask(1000, false, mode.SHOW) == NO_RIGHT && ask(1000, false, 9) == NO_RIGHT, "a caller who is neither the first process nor of user 0: no_right")
     expect(card.written == written && smc.askedCount == 0 && holds == 0 && asideOn == 0 && w.mode == power.Mode.top && w.state == power.State.raised && smc.enabledMask == 0x20 && asking.changes == 0, "and nothing was looked at or touched for it")
-    expect(ask(0, false, 6) == INVALID && ask(0, false, 1) == INVALID && ask(0, false, 0) == INVALID && card.written == written && holds == 0, "no such what: invalid, nothing touched")
+    expect(ask(0, false, 8) == INVALID && ask(0, false, 1) == INVALID && ask(0, false, 0) == INVALID && card.written == written && holds == 0, "no such what: invalid, nothing touched")
     // 'show' for user 0, and for the first process whoever its user is.
     expect(ask(0, false, mode.SHOW) == 96 && holds == 1 && released == 1 && asideOn == 0, "show for user 0: every other processor held for it and let go")
     expect(r(0) == 96 && r(1) == 47 && r(2) == 0 && r(3) == 2 && r(4) == 0x20 && r(5) == 5 && r(6) == 1250000 && r(7) == w.sclkVddc[5] && r(8) == 41, "the record: the mode 'top', the highest level alone, level 5, 1250 MHz, its voltage, 41 C")
@@ -1591,6 +1592,376 @@ fn theFan() -> void {
     romMade()
 }
 
+// ---- The SMC's fan control, by request alone. The numbers are Linux
+// 6.6's, written out here a second time: smu7_ppsmc.h's messages,
+// smu74_discrete.h's SMU74_Discrete_FanTable (36 bytes, most significant
+// byte first), polaris10_thermal_setup_fan_table's arithmetic done by
+// hand for the made-up table of power_rom.mlx with a full duty of 135
+// and a crystal of 27 MHz: the lowest duty 1500 * 135 / 10000 = 20; the
+// slopes (50 + 16 * 135 * 2700 / 2500) / 100 = 23 and (50 + 16 * 135 *
+// 4800 / 2000) / 100 = 52; the temperatures 35, 60 and 100; the refresh
+// 100000 * 2700 / 1600 = 168750; the temperature's source 3.
+
+const FAN: usize = 0x3E000
+const THERMAL_CTRL: usize = 0xC0300010
+const FDO_CTRL0: usize = 0xC0300064
+const FAN_MIN_PWM: usize = 0x209
+const FAN_QUIET: usize = 0x206
+const FAN_START: usize = 0x5B
+const FAN_STOP: usize = 0x5C
+const FAN_TARGET: usize = 0x20A
+const FAN_LEFT: usize = (2 << 11) | 30
+const FAN_SMCS: usize = 1 << 11
+const FAN_WORDS = [_]usize{ 0x00000023, 0x003C0064, 0x00170034, 0x00140001, 0x00040001, 0x00050000, 0, 0x0002932E, 0x00870300 }
+
+// The card with the made ROM, its SMC's header naming a fan table whose
+// nine words hold something to keep, kept so; stage 8 not run yet.
+fn fanCard() -> void {
+    romMade()
+    fresh(8)
+    ramPut(HEADER + 56, FAN)
+    var k: usize = 0
+    while k < 9 {
+        ramPut(FAN + 4 * k, 0x77000000 | k)
+        k += 1
+    }
+    card.smcSet(THERMAL_CTRL, 3 << 20)
+    keep()
+    mode.begin(&asking)
+}
+
+fn fanWords(written: bool) -> bool {
+    var k: usize = 0
+    while k < 9 {
+        if ramAt(FAN + 4 * k) != (if written { FAN_WORDS[k] } else { 0x77000000 | k }) { return false }
+        k += 1
+    }
+    return true
+}
+
+// Whether the register of the fixed duty was ever named by the SMC's
+// index (it is then neither read nor written).
+fn fixedDutyNamed() -> bool {
+    var k: usize = 0
+    while k < card.written {
+        if card.writtenTo[k] == engines.SMC_IND_INDEX_11 && card.writtenWith[k] == FDO_CTRL0 { return true }
+        k += 1
+    }
+    return false
+}
+
+fn messageAsked(number: usize) -> bool {
+    var k: usize = 0
+    while k < smc.askedCount {
+        if smc.asked[k] == number { return true }
+        k += 1
+    }
+    return false
+}
+
+var planned: fans.Plan = undefined // (per run)
+
+// A card's table held against the bounds: the reason, the value it
+// stopped at, and no byte of a table made.
+fn bound(what: []const u8, c: *const fans.Card, full: usize, clock: usize, why: []const u8, value: usize) -> void {
+    const said = fans.plan(c, full, clock, 3, 1250, &planned)
+    var bytes: usize = 0
+    var k: usize = 0
+    while k < 36 {
+        if planned.bytes[k] != 0 { bytes += 1 }
+        k += 1
+    }
+    expect(std.text.same(said, why) && planned.value == value && (why.length == 0 || bytes == 0), what)
+}
+
+// A request refused by the bounds: unsupported, its line, no message,
+// and the card word for word as it was.
+fn fanRefused(what: []const u8, reason: []const u8) -> void {
+    smc.askedCount = 0
+    const logBefore = card.logged
+    keep()
+    expect(ask(0, false, mode.FAN_SMC) == UNSUPPORTED && !w.fanSmc && smc.askedCount == 0, what)
+    lineSince("gpu: the fan: the SMC's fan control asked for and refused at: ", logBefore)
+    lineSince(reason, logBefore)
+    lineSince("; nothing of the fan's changed: it stays in the firmware's mode 2; the fan: duty", logBefore)
+    asKept(what)
+    shown(what)
+}
+
+fn theFanControl() -> void {
+    // The bounds, on the table stage 8 read from the made ROM.
+    made.reset()
+    fanCard()
+    expect(power.run(&e, &l, &w), "stage 8 passes")
+    // Never at a boot: no message of the fan's, its mode and the SMC's
+    // fan table as they were.
+    expect(!w.fanSmc && !messageAsked(FAN_START) && !messageAsked(FAN_MIN_PWM) && !messageAsked(FAN_QUIET) && !messageAsked(FAN_TARGET) && !messageAsked(FAN_STOP) && card.smcGet(FDO_CTRL2) == FAN_LEFT && fanWords(false), "a boot does not switch the SMC's fan control on")
+    var c = w.fan
+    bound("the made-up table is within the bounds", &c, 135, 2700, "", 0)
+    var k: usize = 0
+    while k < 9 {
+        const at = 4 * k
+        const word = (@intCast(usize, planned.bytes[at]) << 24) | (@intCast(usize, planned.bytes[at + 1]) << 16) | (@intCast(usize, planned.bytes[at + 2]) << 8) | @intCast(usize, planned.bytes[at + 3])
+        expect(word == FAN_WORDS[k], "the SMC's fan table from the made-up table, word for word")
+        k += 1
+    }
+    expect(planned.fdoMin == 20 && planned.slope1 == 23 && planned.slope2 == 52 && planned.refresh == 168750 && planned.minimumPwm == 12 && planned.quietClock == 600 && planned.target == 72, "what the messages carry")
+    c.revision = 0
+    c.why = fans.REVISION_0
+    bound("no fan table read", &c, 135, 2700, fans.REVISION_0, 0)
+    c = w.fan
+    c.controller = false
+    bound("no thermal controller's record", &c, 135, 2700, fans.NO_CONTROLLER, 9)
+    c = w.fan
+    c.noFan = true
+    bound("no fan connected", &c, 135, 2700, fans.NO_FAN, 9)
+    c = w.fan
+    bound("a full duty of 0", &c, 0, 2700, fans.NO_FULL, 0)
+    bound("a full duty beyond its field", &c, 256, 2700, fans.NO_FULL, 256)
+    bound("a crystal below 5 MHz", &c, 135, 499, fans.NO_CRYSTAL, 499)
+    bound("a crystal above 200 MHz", &c, 135, 20001, fans.NO_CRYSTAL, 20001)
+    c.tMin = 999
+    bound("the lowest temperature below 10 C", &c, 135, 2700, fans.T_UNDER, 999)
+    c.tMin = 1000
+    bound("the lowest temperature at 10 C", &c, 135, 2700, "", 0)
+    c = w.fan
+    c.tMed = c.tMin + 99
+    bound("the middle less than a degree above the lowest", &c, 135, 2700, fans.T_ORDER, 3599)
+    c = w.fan
+    c.tHigh = c.tMed + 99
+    bound("the high point less than a degree above the middle", &c, 135, 2700, fans.T_ORDER, 6099)
+    c = w.fan
+    c.tMax = c.tHigh - 1
+    bound("the most below the high point", &c, 135, 2700, fans.T_OVER, 7999)
+    c.tMax = 12001
+    bound("the most above 120 C", &c, 135, 2700, fans.T_OVER, 12001)
+    c.tMax = 12000
+    bound("the most at 120 C", &c, 135, 2700, "", 0)
+    c = w.fan
+    c.pwmMed = c.pwmMin - 1
+    bound("the middle duty below the lowest", &c, 135, 2700, fans.PWM_ORDER, 1499)
+    c = w.fan
+    c.pwmHigh = c.pwmMed - 1
+    bound("the high duty below the middle", &c, 135, 2700, fans.PWM_ORDER, 4199)
+    c.pwmHigh = 10001
+    bound("a duty above the full duty", &c, 135, 2700, fans.PWM_ORDER, 10001)
+    c.pwmMin = 3000
+    c.pwmMed = 3000
+    c.pwmHigh = 3000
+    bound("a curve that does not rise", &c, 135, 2700, fans.PWM_FLAT, 3000)
+    c.pwmMin = 100
+    c.pwmMed = 200
+    c.pwmHigh = 2499
+    bound("a high point below a quarter of the full duty", &c, 135, 2700, fans.PWM_FLAT, 2499)
+    c.pwmHigh = 2500
+    bound("a high point at a quarter", &c, 135, 2700, "", 0)
+    c = w.fan
+    c.hysteresis = 21
+    bound("a hysteresis above 20 C", &c, 135, 2700, fans.HYST_OVER, 21)
+    c = w.fan
+    c.target = 0
+    bound("no target temperature", &c, 135, 2700, fans.NO_TARGET, 0)
+    c.target = 39
+    bound("a target below 40 C", &c, 135, 2700, fans.NO_TARGET, 39)
+    c.target = 96
+    bound("a target above 95 C", &c, 135, 2700, fans.NO_TARGET, 96)
+    c.target = 95
+    bound("a target at 95 C", &c, 135, 2700, "", 0)
+    c.tMax = 9400
+    bound("a target above the curve's most", &c, 135, 2700, fans.NO_TARGET, 95)
+    c = w.fan
+    c.minimumPwm = 101
+    bound("a lowest duty above 100 percent", &c, 135, 2700, fans.MINIMUM_OVER, 101)
+    c = w.fan
+    c.quietClock = 1251
+    bound("a clock for quiet above the highest level's", &c, 135, 2700, fans.QUIET_OVER, 1251)
+    // Who may ask, and when.
+    expect(ask(1000, false, mode.FAN_SMC) == NO_RIGHT && ask(1000, false, mode.FAN_FIRMWARE) == NO_RIGHT && !w.fanSmc, "a caller who is neither the first process nor of user 0: no_right")
+    fanCard()
+    var written = card.written
+    expect(ask(0, false, mode.FAN_SMC) == UNSUPPORTED && card.written == written, "the SMC's fan control before stage 8 ran: unsupported, nothing written")
+    // A table out of bounds, refused through the request with the fan
+    // untouched: a target of 96 C in the ROM, a full duty of 0 in the
+    // register, a table that says no fan, no fan table, an SMC whose
+    // header names no fan table.
+    made.reset()
+    made.fanAt = 27
+    made.fanWith = 96
+    fanCard()
+    expect(power.run(&e, &l, &w) && w.fan.target == 96, "stage 8 passes with a target of 96 C in the fan table")
+    fanRefused("a target of 96 C: refused, the fan untouched", "the SMC's fan table worked out from the card's own, within the bounds: the fan table's target temperature is not between 40 and 95 C, or above the curve's most (value 0x60)")
+    made.reset()
+    fanCard()
+    card.smcSet(FDO_CTRL1, 0)
+    expect(power.run(&e, &l, &w), "stage 8 passes with a full duty of 0")
+    fanRefused("a full duty of 0: refused", "within the bounds: the full duty reads 0 or more than its field holds (value 0x0)")
+    made.fanParameters = 0x82
+    fanCard()
+    expect(power.run(&e, &l, &w), "stage 8 passes with a table that says no fan")
+    fanRefused("no fan connected, says the table: refused", "within the bounds: the card's table says that no fan is connected (value 0x9)")
+    made.reset()
+    made.fanRevision = 0
+    fanCard()
+    expect(power.run(&e, &l, &w), "stage 8 passes without a fan table")
+    fanRefused("no fan table: refused", "within the bounds: the card's PowerPlay table names no fan table: the fan is run by the card's own hardware (value 0x0)")
+    made.reset()
+    fanCard()
+    ramPut(HEADER + 56, 0)
+    expect(power.run(&e, &l, &w), "stage 8 passes on an SMC whose header names no fan table")
+    fanRefused("no place for the SMC's fan table: refused", "the place of the SMC's fan table read from its header: the SMC's header names a fan table that is not in its RAM (value 0x0)")
+    // The start: the table's bytes at their places, the messages in
+    // Linux's order with what they carry, the fan's mode last.
+    made.reset()
+    fanCard()
+    expect(power.run(&e, &l, &w), "stage 8 passes")
+    keep()
+    smc.askedCount = 0
+    holds = 0
+    released = 0
+    asideOn = 0
+    asideOff = 0
+    var logBefore = card.logged
+    written = card.written
+    expect(ask(0, false, mode.FAN_SMC) == 0 && w.fanSmc && holds == 1 && released == 1 && asideOn == 1 && asideOff == 1, "'fan smc': every other processor held, the line for the log alone")
+    shown("fan smc")
+    expect(smc.askedCount == 4 && smc.asked[0] == FAN_MIN_PWM && smc.askedWith[0] == 12 && smc.asked[1] == FAN_QUIET && smc.askedWith[1] == 600 && smc.asked[2] == FAN_START && smc.askedWith[2] == 1 && smc.asked[3] == FAN_TARGET && smc.askedWith[3] == 72, "the four messages in Linux's order: the lowest duty 12 %, the clock for quiet 600 MHz, the start by the table, the target 72 C")
+    expect(fanWords(true), "the SMC's fan table in its RAM, each byte at its place")
+    expect(card.smcGet(FDO_CTRL2) == FAN_SMCS && w.fanMode == 2 && w.fanTmin == 30, "the fan's mode is the one the SMC writes the duty in, the lowest duty's temperature 0; the firmware's mode 2 and 30 C kept")
+    // (The mode is written after the last message was taken: the last
+    // write of the SMC's index before the request's end names the fan's
+    // registers, read for the line, and the write of the mode comes after
+    // the target's message.)
+    var target = card.NEVER
+    var set = card.NEVER
+    k = written
+    while k < card.written {
+        if card.writtenTo[k] == loaded.SMC_MESSAGE_0 && card.writtenWith[k] == FAN_TARGET { target = k }
+        if card.writtenTo[k] == engines.SMC_IND_DATA_11 && card.writtenWith[k] == FAN_SMCS && card.writtenTo[k - 1] == engines.SMC_IND_INDEX_11 && card.writtenWith[k - 1] == FDO_CTRL2 { set = k }
+        k += 1
+    }
+    expect(target != card.NEVER && set != card.NEVER && set > target, "the fan's mode is set after the last message")
+    expect(!fixedDutyNamed(), "the register of the fixed duty is neither read nor written")
+    lineSince("gpu: the fan: the SMC's fan control asked for: its fan table (9 words at 0x3e000) written and read back, 4 messages each answered with its yes (the lowest duty the control may set 12 %, the engine clock for quiet 600 MHz, PPSMC_StartFanControl by the table, the target 72 C), then the fan's mode 1, in which the SMC writes the duty (the firmware's mode 2 and its 30 C kept); the table: the lowest duty 20 of 135, slopes 23 and 52, refreshed every 168750 of the crystal's clock; the fan does not stop when the card is cool under this control; the guard gives the fan back to the firmware's mode where a reading of 77 C or more finds it standing; 'gpuclock fan firmware' gives it back; before: duty 51 of 135 (37.7 %), 1296 revolutions a minute; now: mode 1, duty 51 of 135 (37.7 %), 1296 revolutions a minute, 41 C", logBefore)
+    expect(ask(0, false, mode.SHOW) == 96 && r(23) == 1 && r(16) == 1, "show: the SMC's fan control is on, the fan's mode 1")
+    written = card.written
+    smc.askedCount = 0
+    expect(ask(0, false, mode.FAN_SMC) == 0 && card.written == written && smc.askedCount == 0, "'fan smc' again: it is on already, nothing done")
+    // The stop: the mode and temperature as kept, Linux's stop, the
+    // words of the SMC's RAM as they were; the card word for word as
+    // before the start.
+    logBefore = card.logged
+    expect(ask(0, false, mode.FAN_FIRMWARE) == 0 && !w.fanSmc && smc.askedCount == 1 && smc.asked[0] == FAN_STOP && smc.askedWith[0] == 0, "'fan firmware': PPSMC_StopFanControl")
+    expect(card.smcGet(FDO_CTRL2) == FAN_LEFT && fanWords(false), "the fan's mode and the SMC's fan table as they were")
+    lineSince("gpu: the fan: given back to the firmware's mode 2 as Linux's stop does (the mode and the lowest duty's temperature written back as they were kept, PPSMC_StopFanControl answered 0x1, 9 words of the SMC's fan table as they were); before: duty 51 of 135 (37.7 %), 1296 revolutions a minute; now: mode 2, duty 51", logBefore)
+    asKept("the SMC's fan control started and stopped")
+    expect(ask(0, false, mode.SHOW) == 96 && r(23) == 0 && r(16) == 2, "show: the fan is the firmware's again")
+    written = card.written
+    expect(ask(0, false, mode.FAN_FIRMWARE) == 0 && card.written == written, "'fan firmware' again: nothing done")
+    expect(!fixedDutyNamed(), "the register of the fixed duty is neither read nor written by the stop")
+    // A message not taken: the fan is given back, and its mode was never
+    // the SMC's. The start's message, then the target's.
+    const refused = [_]usize{ FAN_MIN_PWM, FAN_QUIET, FAN_START, FAN_TARGET }
+    const sent = [_]usize{ 1, 2, 4, 5 }
+    k = 0
+    while k < refused.length {
+        smc.askedCount = 0
+        smc.answerTo = refused[k]
+        smc.answerWith = 0xFF
+        logBefore = card.logged
+        written = card.written
+        expect(ask(0, false, mode.FAN_SMC) == IO_ERROR && !w.fanSmc && smc.askedCount == sent[k] && (k < 2 || smc.asked[sent[k] - 1] == FAN_STOP), "a message of the fan's not taken: io_error, and Linux's stop where the start was sent")
+        lineSince("gpu: the fan: the SMC's fan control asked for and failed at: ", logBefore)
+        lineSince("the SMC did not say yes (the last message ", logBefore)
+        lineSince("; the fan given back to the firmware's mode 2 (what was written is as it was); the fan: duty 51", logBefore)
+        var j = written
+        var moded = false
+        while j < card.written {
+            if card.writtenTo[j] == engines.SMC_IND_DATA_11 && card.writtenTo[j - 1] == engines.SMC_IND_INDEX_11 && card.writtenWith[j - 1] == FDO_CTRL2 { moded = true }
+            j += 1
+        }
+        expect(!moded && card.smcGet(FDO_CTRL2) == FAN_LEFT && fanWords(false), "the fan's mode was never written, the SMC's fan table is as it was")
+        smc.answerTo = 0
+        smc.answerWith = 1
+        asKept("a message of the fan's not taken")
+        k += 1
+    }
+    lineSince("the SMC's fan control started by the table (PPSMC_StartFanControl): the SMC did not say yes (the last message 0x5b, answered 0xff; 1 is the SMC's yes) (value 0x0)", 0)
+    // The guard's give-back. With the fan turning nothing; with the fan
+    // standing four degrees over the target nothing yet; at five the
+    // mode is the firmware's at once, the stop follows, then the boot
+    // level alone although the card is under the clock's limit.
+    expect(ask(0, false, mode.FAN_SMC) == 0 && w.fanSmc, "the SMC's fan control on again")
+    smc.askedCount = 0
+    expect(!reading(1, 79) && w.fanSmc && smc.askedCount == 0 && card.smcGet(FDO_CTRL2) == FAN_SMCS, "the fan turns at 79 C: the SMC's control stays")
+    card.smcSet(THERMAL_STATUS, 0)
+    expect(!reading(2, 76) && w.fanSmc && smc.askedCount == 0 && card.smcGet(FDO_CTRL2) == FAN_SMCS, "the fan stands four degrees over the target: not yet")
+    expect(!reading(3, 77) && !w.fanSmc && w.fanGiven == 1 && card.smcGet(FDO_CTRL2) == FAN_LEFT, "the fan stands five degrees over the target: its mode is the firmware's at once")
+    line("gpu: the guard on the fan: 77 C, 5 C over the fan table's target of 72 C, and the fan stands under the SMC's fan control (duty 0 of 135 (0.0 %), 1296 revolutions a minute; the table's lowest duty is 20): the fan is given back to the firmware's mode 2 (its mode and its lowest duty's temperature written back as they were kept; PPSMC_StopFanControl follows when the SMC is free), and the boot level alone is asked for; 'gpuclock fan smc' asks for the SMC's control again\n")
+    expect(smc.askedCount == 1 && smc.asked[0] == FAN_STOP && w.pending == power.AIR_FAN_STOP && w.state == power.State.raised, "Linux's stop sent in the same turn, the SMC being free")
+    expect(!reading(4, 77) && smc.askedCount == 2 && smc.asked[1] == LEVELS_MASK && smc.askedWith[1] == 1 && w.pending == power.AIR_DOWN, "the stop answered: the boot level alone asked for at 77 C, under the clock's limit of 80")
+    line("gpu: the guard on the engine clock: 77 C, the limit is 80 C, and the fan was given back to the firmware's mode: the boot level alone is asked for, 300.00 MHz, and its clock read back before it counts (said the first three times); the fan: mode 2, duty 0 of 135 (0.0 %), 1296 revolutions a minute\n")
+    expect(!reading(5, 77) && smc.asked[2] == GET_SCLK && reading(6, 77) && w.state == power.State.low && w.downs == 1 && !w.fanHeld, "the boot level's clock read back: the clock is lowered")
+    expect(!reading(7, 77) && !reading(8, 77) && smc.askedCount == 3 && w.state == power.State.low, "and stays lowered at 77 C")
+    expect(ask(0, false, mode.SHOW) == 96 && r(23) == 0x100 && r(16) == 2 && r(3) == 1, "show: the fan given back once, the firmware's mode, the boot level alone")
+    // (What the give-back left of the SMC's table is put back on request.)
+    smc.askedCount = 0
+    expect(fanWords(true) && ask(0, false, mode.FAN_FIRMWARE) == 0 && fanWords(false) && smc.askedCount == 0, "'fan firmware' after a give-back: the SMC's fan table as it was, no second stop")
+    // Less than the table's lowest duty counts as standing; the lowest
+    // duty itself does not, however hot (the clock's own limit holds).
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0, "the SMC's fan control on")
+    card.smcSet(THERMAL_STATUS, 20 << 9)
+    smc.askedCount = 0
+    expect(!reading(1, 90) && w.fanSmc && card.smcGet(FDO_CTRL2) == FAN_SMCS && smc.asked[0] == LEVELS_MASK, "the table's lowest duty at 90 C: no give-back; the clock's limit lowers as before")
+    card.smcSet(THERMAL_STATUS, 19 << 9)
+    expect(!reading(2, 90) && !w.fanSmc && card.smcGet(FDO_CTRL2) == FAN_LEFT && w.fanGiven == 1, "less than the table's lowest duty: given back")
+    line("and the fan stands under the SMC's fan control (duty 19 of 135 (14.0 %), 1296 revolutions a minute; the table's lowest duty is 20)")
+    // A tachometer that says the fan stands, on a card whose table
+    // names one; not on a card whose table names none.
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0, "the SMC's fan control on")
+    card.smcSet(TACH_STATUS, 54000000)
+    expect(!reading(1, 77) && !w.fanSmc && card.smcGet(FDO_CTRL2) == FAN_LEFT, "30 revolutions a minute at 77 C: given back")
+    made.fanParameters = 0
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0, "the SMC's fan control on, a card without a tachometer")
+    card.smcSet(TACH_STATUS, 54000000)
+    expect(!reading(1, 77) && w.fanSmc && card.smcGet(FDO_CTRL2) == FAN_SMCS, "no tachometer named: its register is not gone by")
+    // An SMC that has not answered its last message: the mode is the
+    // firmware's at once all the same, the stop waits for the answer.
+    made.reset()
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0, "the SMC's fan control on")
+    card.smcSet(THERMAL_STATUS, 0)
+    card.registers[loaded.SMC_RESP_0] = 0
+    smc.askedCount = 0
+    expect(!reading(1, 77) && !w.fanSmc && card.smcGet(FDO_CTRL2) == FAN_LEFT && smc.askedCount == 0 && w.fanDue, "the SMC busy: the fan's mode back at once, nothing sent")
+    card.registers[loaded.SMC_RESP_0] = 1
+    expect(!reading(2, 77) && smc.askedCount == 1 && smc.asked[0] == FAN_STOP && !w.fanDue, "the stop sent once the SMC has answered")
+    // Every way back gives the fan back first: a mode's change, the
+    // machine going down.
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0 && w.fanSmc, "the SMC's fan control on")
+    smc.askedCount = 0
+    logBefore = card.logged
+    expect(ask(0, false, mode.AUTO) == 0 && w.mode == power.Mode.auto && !w.fanSmc && smc.asked[0] == FAN_STOP, "a mode's change: Linux's stop first")
+    expect(card.smcGet(FDO_CTRL2) == FAN_LEFT && fanWords(false), "the fan's mode and the SMC's fan table as they were after the change")
+    lineSince("' asked for (it was 'top'); the fan given back to the firmware's mode 2 first, as Linux's stop does (PPSMC_StopFanControl answered 0x1, the SMC's fan table as it was); the way back: ", logBefore)
+    expect(ask(0, false, mode.SHOW) == 96 && r(23) == 0 && r(2) == 2, "show: the mode 'auto', the fan the firmware's")
+    fanCard()
+    expect(power.run(&e, &l, &w) && ask(0, false, mode.FAN_SMC) == 0 && w.fanSmc, "the SMC's fan control on")
+    smc.askedCount = 0
+    logBefore = card.logged
+    power.down(&e, &l, &w)
+    shown("the way down with the fan under the SMC's control")
+    expect(smc.asked[0] == FAN_STOP && smc.asked[1] == LEVELS_MASK && !w.fanSmc, "the machine going down: Linux's stop first, then the boot level")
+    lineSince("gpu: the engine clock on the way down (it went down 0 times and up 0 times by the guard); the fan given back to the firmware's mode 2 first, as Linux's stop does (PPSMC_StopFanControl answered 0x1, the SMC's fan table as it was); the way back: ", logBefore)
+    undone("the way down with the fan under the SMC's control")
+    expect(!fixedDutyNamed(), "the register of the fixed duty is never named")
+    made.reset()
+    romMade()
+}
+
 pub fn main(arguments: [][*]const u8) -> u8 {
     show = std.process.count(arguments) == 2
     _ = crash.install()
@@ -1603,6 +1974,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     theRefusals()
     theGuard()
     theFan()
+    theFanControl()
     theWayDown()
     theDigits()
     if failed != 0 { return failed }
