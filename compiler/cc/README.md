@@ -9,21 +9,32 @@ and linker (`compiler/selfhost/backend/x86_64/encoder.mlx`,
 `elf64_dynamic.mlx`): there is no assembler and no GNU linker in
 between. The linker is a program of its own, `mlx-ld`
 (`compiler/ld/main.mlx`), which mlx-cc runs for every link as cc runs
-ld (below). The programs call the C library through `libc.so.6`, which is
-mlxlibc (`compiler/libc`) on MLX/Linux and glibc elsewhere.
+ld (below). The programs link against mlxlibc (`compiler/libc`) by
+default: its loader, `libmlxc.so.1`, is the program's interpreter and
+its C library (the `libc.so.6` a program needs is the loader itself, and
+`libm.so.6` the one beside it), and mlxlibc's headers made by
+mlx-cheaders (`mlx-out/include/mlxlibc`: `iconv.h`, `libintl.h`, the
+`pthread.h` overlay) come before mlx-cc's own. mlx-cc finds the loader
+in `$MLX_CC_LIBC` (a directory), else in `libc/` next to itself or
+beside its directory (`mlx-out/bin/mlx-cc`: `mlx-out/libc`, which `mlx
+build cc` builds first), else in `/usr/local/lib/mlx-cc/libc`; where
+there is none it refuses to link rather than fall back on the host's C
+library. `--host-libc` links against the host's C library instead (the
+system's loader and `libc.so.6`, mlx-cc's headers alone): for foreign
+software that needs it and for comparing with it, as the checks do.
 
-    mlx-out/bin/compiler/mlx4 compiler/cc/main.mlx -o mlx-cc
-    mlx-out/bin/compiler/mlx4 compiler/ld/main.mlx -o mlx-ld   # beside it
-    MLX_CC_INCLUDE=compiler/cc/include ./mlx-cc -o hello hello.c
-    ./hello                                   # on the system's loader
-    mlx-out/libc/libmlxc.so.1 ./hello         # on mlxlibc alone
-    ./mlx-cc --dynamic-linker /usr/lib/libmlxc.so.1 -o hello hello.c
-    ./mlx-cc -c lib1.c lib2.c                 # lib1.o, lib2.o
-    ./mlx-ar rcs libmine.a lib1.o lib2.o
-    ./mlx-cc -o hello hello.c -L. -lmine      # or hello.o libmine.a
+    ./mlx build cc                            # mlx-cc, mlx-ld, mlx-ar, mlxlibc
+    mlx-out/bin/mlx-cc -o hello hello.c       # on mlxlibc (mlx-out/libc)
+    ./hello
+    mlx-out/bin/mlx-cc --host-libc -o hello hello.c   # on the system's loader
+    mlx-out/bin/mlx-cc --dynamic-linker /system/programs/libmlxc.so.1 -o hello hello.c
+    mlx-out/bin/mlx-cc -c lib1.c lib2.c       # lib1.o, lib2.o
+    mlx-out/bin/mlx-ar rcs libmine.a lib1.o lib2.o
+    mlx-out/bin/mlx-cc -o hello hello.c -L. -lmine   # or hello.o libmine.a
 
     mlx-cc [-o OUT] [-std=VARIANT] [-E] [-c] [-I DIR] [-D NAME[=VALUE]] [-U NAME]
-           [-L DIR] [-lNAME] [--dynamic-linker PATH] [-MD|-MMD] [-MF DEP] [-MT TARGET]
+           [-L DIR] [-lNAME] [--dynamic-linker PATH] [--host-libc]
+           [-MD|-MMD] [-MF DEP] [-MT TARGET]
            [-s] [-Wl,-Map=FILE] FILE.c... [FILE.o...] [LIB.a...]
     mlx-ar rcs LIB.a FILE.o...  |  mlx-ar t LIB.a  |  mlx-ar x LIB.a
     mlx-ld [-o OUT] [--dynamic-linker PATH] [-s] [-Map FILE] [-L DIR] [-lNAME] [-l:FILE]
@@ -40,7 +51,8 @@ ordinary ELF relocatable files and the archives `ar`'s: `mlx-ar`
 ordinary C compiler made with `-fPIE` link too, in either direction
 (`tools/check_link.sh`). `-lNAME` takes `libNAME.a` from a `-L`
 directory when there is one, else the shared `libNAME.so`; `-lm` is
-`libm.so.6` (glibc's, or the one built next to mlxlibc) and
+`libm.so.6` (the one built next to mlxlibc, or with `--host-libc`
+glibc's) and
 `-lpthread`, `-ldl` and `-lrt` are part of the C library.
 
 The link is mlx-ld's: mlx-cc compiles the `.c` files into the one
@@ -183,10 +195,10 @@ finite), and a global's initializer that is not a constant alone (`1.0L
 1.19e4932L). `tests/ldouble.c` compares all of it with gcc, and SQLite's
 conversion of doubles to text, which computes in `long double`, now
 rounds as gcc's build does. A program
-names the system's loader (`/lib64/ld-linux-x86-64.so.2`) as its
-interpreter; `--dynamic-linker PATH` (also `-Wl,--dynamic-linker=PATH`)
-names another, such as mlxlibc's `libmlxc.so.1`, so it starts on that
-alone.
+names mlxlibc's loader as its interpreter (above), or with `--host-libc`
+the system's (`/lib64/ld-linux-x86-64.so.2`); `--dynamic-linker PATH`
+(also `-Wl,--dynamic-linker=PATH`) names another, such as brixOS's
+`/system/programs/libmlxc.so.1`.
 
 ## The LIR back end
 
@@ -1039,7 +1051,8 @@ tinyxml2 (its library and `xmltest.cpp`, 5900 lines) builds with
 mlx-cc and its 528 tests pass with the output of g++'s build. Names are mangled as the Itanium
 ABI says (`_ZN8geometry4areaEii`, `_ZN1SC1Ei`, `_ZNK6Matrix2atEii`),
 so objects of several files link by name. `tests/cpp/*.cpp` run as g++
-runs them (`tools/check_cpp.sh`, on glibc and on mlxlibc).
+runs them (`tools/check_cpp.sh`, on mlxlibc and, with `--host-libc`,
+on glibc).
 
 C's `getline` and `std::getline` both apply where `using namespace std`
 is in force: the functions a using-directive brings in join the
@@ -1122,13 +1135,20 @@ and the options of `NAME.flags`: `c23.c`, `embed.c` and `bitint.c` with
 `-std=c23`, `c89.c` with `-std=c89`; `ldouble.c` for the x87 long double)
 against the output in `NAME.expected`, which gcc's build of the same
 program printed when the test was written (clang's for `bitint.c`, gcc
-13 having no `_BitInt`; `embed.c`'s follows from the standard): first on the
-system's C library, then on mlxlibc as loader and C library with no GNU
-code in the process. `tests/standards.c`, compiled with every variant,
-prints what each predefines.
+13 having no `_BitInt`; `embed.c`'s follows from the standard): first on
+mlxlibc, the default (each program names the loader built beside the
+check's mlx-cc), with no GNU code in the process; then built with
+`--host-libc` on the system's C library, and those programs on mlxlibc
+as loader and C library too. Without mlxlibc beside it, mlx-cc refuses
+to link. `tests/standards.c`, compiled with every variant, prints what
+each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
+`getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
+the machine), and `tests/libc.c` its `strtod` of long hexadecimal
+fractions and subnormals.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
-(its `test/example.c` passes, on glibc and on mlxlibc alone), Lua 5.4.7
+(its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on
+glibc), Lua 5.4.7 on mlxlibc
 as POSIX systems build it, whose official test suite (21 files in user
 mode: strings, math, coroutines, the garbage collector, errors, the
 debug library ...) passes as it does for gcc's build, and SQLite 3.46.1
@@ -1136,8 +1156,8 @@ debug library ...) passes as it does for gcc's build, and SQLite 3.46.1
 the math functions), whose shell runs `tests/sqlite.sql` (tables,
 joins, window functions, recursive CTEs, JSON, dates, an index, a
 rolled-back transaction, `PRAGMA integrity_check`) and prints what
-gcc's build printed (`tests/sqlite.expected`), on glibc and on mlxlibc
-alone with the `libm.so.6` built next to it. The tarballs are
+gcc's build printed (`tests/sqlite.expected`), on mlxlibc with the
+`libm.so.6` built next to it and, with `--host-libc`, on glibc. The tarballs are
 downloaded, or taken from `--sources DIR`, and checked against their
 SHA-256 sums.
 

@@ -8,18 +8,23 @@
 #     more directives) preprocesses to preprocess.expected;
 #   - every test program in compiler/cc/tests (NAME.c, with NAME2.c as its
 #     second file when there is one, and the options of NAME.flags, such
-#     as -std=c23) compiles, and runs printing what NAME.expected says
-#     (stdout and stderr, then the exit status), as the program gcc made
-#     of it did when the file was written;
+#     as -std=c23) compiles, on mlxlibc by default (its loader, found as
+#     `libc/libmlxc.so.1` next to mlx-cc, the program's interpreter), and
+#     runs printing what NAME.expected says (stdout and stderr, then the
+#     exit status), as the program gcc made of it did when the file was
+#     written;
 #     (the tests directory is an include directory, for #embed <...>);
 #   - -std=: each variant from c89 to gnu23 predefines what gcc does
 #     (tests/standards.c prints __STDC_VERSION__, __STRICT_ANSI__,
 #     `linux` and `unix`);
-#   - the same programs run under mlxlibc as their dynamic loader and C
-#     library (`libmlxc.so.1 PROGRAM`, an empty environment but for the
-#     path to the libm built next to it): no GNU code
-#     between the C source and the running process; and one built with
-#     --dynamic-linker naming mlxlibc starts on it by itself;
+#   - the same programs built with --host-libc (the host's dynamic loader
+#     and C library) print the same on the host's libc, and run alike
+#     under mlxlibc as their dynamic loader and C library (`libmlxc.so.1
+#     PROGRAM`, an empty environment but for the path to the libm built
+#     next to it): a program built for glibc runs on it unchanged; and one
+#     built with --dynamic-linker naming mlxlibc starts on it by itself;
+#     without mlxlibc beside it and without --host-libc, mlx-cc refuses to
+#     link (it never falls back on the host's C library);
 #   - tests/pasconfig.c, libpas's shape (a configuration built as a
 #     compound literal, passed by value down always_inline calls): in the
 #     LIR of `allocate` after optimization there is no copy of it and no
@@ -27,8 +32,8 @@
 #     (frame.mlx);
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
-#     by -L and -l) linked by mlx-cc, printing the same on glibc and on
-#     mlxlibc.
+#     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
+#     default) and on the host's libc (--host-libc).
 #
 #   tools/check_cc.sh [compiler]
 set -euo pipefail
@@ -44,12 +49,24 @@ work=$(mktemp -d /tmp/mlx-cc.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-"$compiler" --quiet compiler/cc/main.mlx -o "$work/mlx-cc" || fail "mlx-cc does not build"
-cp -r compiler/cc/include "$work/include"
-cc="$work/mlx-cc"
-"$compiler" --quiet compiler/ld/main.mlx -o "$work/mlx-ld" || fail "mlx-ld does not build"
-"$compiler" --quiet compiler/cc/ar.mlx -o "$work/mlx-ar" || fail "mlx-ar does not build"
+# The toolchain in tool/ (mlx-cc, mlx-ld, mlx-ar, include/, libc/), apart
+# from the programs (one of them is called libc).
+tool="$work/tool"
+mkdir -p "$tool"
+"$compiler" --quiet compiler/cc/main.mlx -o "$tool/mlx-cc" || fail "mlx-cc does not build"
+cp -r compiler/cc/include "$tool/include"
+cc="$tool/mlx-cc"
+"$compiler" --quiet compiler/ld/main.mlx -o "$tool/mlx-ld" || fail "mlx-ld does not build"
+"$compiler" --quiet compiler/cc/ar.mlx -o "$tool/mlx-ar" || fail "mlx-ar does not build"
 echo "ok   mlx-cc builds ($(stat -c %s "$cc") bytes), and mlx-ld and mlx-ar"
+# mlxlibc next to mlx-cc (libc/libmlxc.so.1; mlx-out/libc is beside
+# mlx-out/bin): what the programs start on by default.
+tools/build_mlxlibc.sh --compiler "$compiler" --out "$tool/libc" > /dev/null || fail "mlxlibc does not build"
+lib="$tool/libc/libmlxc.so.1"
+# and its headers made by mlx-cheaders (include/mlxlibc, as
+# mlx-out/include/mlxlibc), before mlx-cc's own but with --host-libc.
+"$compiler" --quiet compiler/cc/cheaders.mlx -o "$work/mlx-cheaders" || fail "mlx-cheaders does not build"
+"$work/mlx-cheaders" "$tool/include/mlxlibc" compiler/libc/api/*.mlx > /dev/null || fail "mlx-cheaders does not make mlxlibc's headers"
 # Every module-level variable is in a prefix snapshot or marked `(per run)`.
 python3 tools/cc_snapshot_state.py --check || fail "the prefix snapshot's lists of variables are out of date"
 echo "ok   the prefix snapshot's lists name every variable of the compiler's modules"
@@ -74,12 +91,13 @@ for name in "${programs[@]}"; do
     [[ -f "$tests/$name.flags" ]] && read -r -a flags < "$tests/$name.flags"
     "$cc" "${flags[@]}" -I "$tests" -o "$work/$name" "${files[@]}" 2> "$work/$name.cc" || fail "$name does not compile: $(head -5 "$work/$name.cc")"
     [[ ! -s "$work/$name.cc" ]] || fail "$name: the compiler said: $(head -5 "$work/$name.cc")"
+    grep -qaF "$lib" "$work/$name" || fail "$name does not name mlxlibc's loader ($lib) as its interpreter"
     status=0
     (cd "$work/run" && timeout 20 "$work/$name" arg > "$work/$name.out" 2>&1) || status=$?
     echo "exit $status" >> "$work/$name.out"
     cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.out" | to_end head -12)"
 done
-echo "ok   ${#programs[@]} programs compile and run as expected: ${programs[*]}"
+echo "ok   ${#programs[@]} programs compile on mlxlibc (by default) and run as expected: ${programs[*]}"
 
 # libpas's configuration: built on the stack at every call before
 # (12 µs an allocation in bmalloc), now folded into its fields' values.
@@ -117,21 +135,41 @@ default 201710 gnu linux unix
 TABLE
 echo "ok   -std=: $variants variants from c89 to gnu23 predefine what gcc does (gnu17 by default)"
 
-# The same programs on mlxlibc alone.
-tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > /dev/null
-lib="$work/lib/libmlxc.so.1"
+# The same programs on the host's C library (--host-libc), and those
+# programs (built for it) on mlxlibc as loader and C library.
+mkdir -p "$work/host"
 for name in "${programs[@]}"; do
+    files=("$tests/$name.c")
+    [[ -f "$tests/${name}2.c" ]] && files+=("$tests/${name}2.c")
+    flags=()
+    [[ -f "$tests/$name.flags" ]] && read -r -a flags < "$tests/$name.flags"
+    "$cc" --host-libc "${flags[@]}" -I "$tests" -o "$work/host/$name" "${files[@]}" 2> "$work/host/$name.cc" || fail "$name does not compile with --host-libc: $(head -5 "$work/host/$name.cc")"
+    ! grep -qaF "$lib" "$work/host/$name" || fail "$name with --host-libc names mlxlibc's loader"
     status=0
-    (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$lib" "$work/$name" arg > "$work/$name.mlxlibc" 2>&1) || status=$?
-    echo "exit $status" >> "$work/$name.mlxlibc"
-    cmp -s "$tests/$name.expected" "$work/$name.mlxlibc" || fail "$name on mlxlibc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.mlxlibc" | to_end head -12)"
+    (cd "$work/run" && timeout 20 "$work/host/$name" arg > "$work/host/$name.out" 2>&1) || status=$?
+    echo "exit $status" >> "$work/host/$name.out"
+    cmp -s "$tests/$name.expected" "$work/host/$name.out" || fail "$name on the host's libc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/host/$name.out" | to_end head -12)"
+    status=0
+    (cd "$work/run" && env -i LD_LIBRARY_PATH="$tool/libc" timeout 20 "$lib" "$work/host/$name" arg > "$work/host/$name.mlxlibc" 2>&1) || status=$?
+    echo "exit $status" >> "$work/host/$name.mlxlibc"
+    cmp -s "$tests/$name.expected" "$work/host/$name.mlxlibc" || fail "$name (--host-libc) on mlxlibc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/host/$name.mlxlibc" | to_end head -12)"
 done
-echo "ok   the ${#programs[@]} programs run alike on mlxlibc as loader and C library"
+echo "ok   the ${#programs[@]} programs with --host-libc run alike on the host's libc and on mlxlibc as loader and C library"
+
+# Without mlxlibc and without --host-libc, no program.
+# (bin/ under bare/: neither bin/libc nor bare/libc is there)
+mkdir -p "$work/bare/bin"
+cp "$cc" "$work/bare/bin/mlx-cc"
+cp "$tool/mlx-ld" "$work/bare/bin/mlx-ld"
+answer=$(env -u MLX_CC_LIBC MLX_CC_INCLUDE="$tool/include" "$work/bare/bin/mlx-cc" -o "$work/bare/libc" "$tests/libc.c" 2>&1) && fail "mlx-cc linked without mlxlibc: $answer"
+grep -q "libmlxc.so.1 is nowhere" <<< "$answer" || fail "mlx-cc without mlxlibc said: $answer"
+[[ ! -e "$work/bare/libc" ]] || fail "mlx-cc without mlxlibc wrote a program"
+echo "ok   without mlxlibc beside it mlx-cc refuses to link (no fallback on the host's libc): $answer"
 
 # A program that names mlxlibc as its interpreter starts on it by itself.
 "$cc" --dynamic-linker "$lib" -o "$work/own" "$tests/libc.c" 2> "$work/own.cc" || fail "--dynamic-linker: $(head -3 "$work/own.cc")"
 status=0
-(cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$work/own" arg > "$work/own.out" 2>&1) || status=$?
+(cd "$work/run" && env -i LD_LIBRARY_PATH="$tool/libc" timeout 20 "$work/own" arg > "$work/own.out" 2>&1) || status=$?
 echo "exit $status" >> "$work/own.out"
 cmp -s "$tests/libc.expected" "$work/own.out" || fail "the program with mlxlibc as interpreter prints otherwise: $(diff "$tests/libc.expected" "$work/own.out" | to_end head -8)"
 echo "ok   --dynamic-linker: a program naming libmlxc.so.1 as its interpreter runs on its own"
@@ -145,21 +183,22 @@ for name in "${programs[@]}"; do
     inputs=("$work/sep/$name.o")
     if [[ -f "$tests/${name}2.c" ]]; then
         (cd "$work/sep" && "$cc" "${flags[@]}" -I "$repo_root/$tests" -c "$repo_root/$tests/${name}2.c") 2>> "$work/sep/$name.cc" || fail "-c ${name}2: $(head -5 "$work/sep/$name.cc")"
-        "$work/mlx-ar" rcs "$work/sep/lib$name.a" "$work/sep/${name}2.o" || fail "mlx-ar: $name"
+        "$tool/mlx-ar" rcs "$work/sep/lib$name.a" "$work/sep/${name}2.o" || fail "mlx-ar: $name"
         inputs+=("-L$work/sep" "-l$name")
     fi
     "$cc" "${flags[@]}" -o "$work/sep/$name" "${inputs[@]}" 2>> "$work/sep/$name.cc" || fail "linking $name: $(head -5 "$work/sep/$name.cc")"
+    "$cc" --host-libc "${flags[@]}" -o "$work/sep/$name.host" "${inputs[@]}" 2>> "$work/sep/$name.cc" || fail "linking $name with --host-libc: $(head -5 "$work/sep/$name.cc")"
     [[ ! -s "$work/sep/$name.cc" ]] || fail "$name from objects: the compiler said: $(head -5 "$work/sep/$name.cc")"
     status=0
     (cd "$work/run" && timeout 20 "$work/sep/$name" arg > "$work/sep/$name.out" 2>&1) || status=$?
     echo "exit $status" >> "$work/sep/$name.out"
     cmp -s "$tests/$name.expected" "$work/sep/$name.out" || fail "$name from objects prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/sep/$name.out" | to_end head -12)"
     status=0
-    (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$lib" "$work/sep/$name" arg > "$work/sep/$name.mlxlibc" 2>&1) || status=$?
-    echo "exit $status" >> "$work/sep/$name.mlxlibc"
-    cmp -s "$tests/$name.expected" "$work/sep/$name.mlxlibc" || fail "$name from objects on mlxlibc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.mlxlibc" | to_end head -12)"
+    (cd "$work/run" && timeout 20 "$work/sep/$name.host" arg > "$work/sep/$name.host.out" 2>&1) || status=$?
+    echo "exit $status" >> "$work/sep/$name.host.out"
+    cmp -s "$tests/$name.expected" "$work/sep/$name.host.out" || fail "$name from objects on the host's libc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.host.out" | to_end head -12)"
 done
-echo "ok   -c, mlx-ar, -L and -l: the ${#programs[@]} programs built from objects and archives run alike, on glibc and on mlxlibc"
+echo "ok   -c, mlx-ar, -L and -l: the ${#programs[@]} programs built from objects and archives run alike, on mlxlibc and on the host's libc"
 # -MD, -MMD, -MF, -MT: the dependency file make and mlx build read.
 mkdir -p "$work/deps"
 printf '#include "deps.h"\nint main(void) { return VALUE; }\n' > "$work/deps/main.c"

@@ -4,17 +4,36 @@
 // pages); live_os.brixos.mlx has brixOS's own (a memory object), which
 // the compiler takes for --target=x86_64-brixos. Pages of the segment
 // nobody wrote take no memory, so its size costs nothing until used.
+// The memfd is sealed at its size (F_SEAL_SHRINK | F_SEAL_GROW |
+// F_SEAL_SEAL): whoever holds its descriptor (a watcher, the bus) cannot
+// shrink it under the program's mapping, nor the program under a
+// watcher's (either would fault, SIGBUS); a watcher maps only a sealed
+// one (mapExisting), and synapse takes only a sealed one (a memfd, then).
 const linux = @import("../bootstrap/os/linux.mlx")
 
 // The segment's descriptor is the first free one from here.
 const HIGH_DESCRIPTOR: usize = 512
+
+// The seals a segment has: its size for good.
+const SEALED: usize = linux.F_SEAL_SHRINK | linux.F_SEAL_GROW | linux.F_SEAL_SEAL
+
+// Whether `descriptor` is a memfd sealed at its size (SHRINK and GROW):
+// what a segment must be before anyone maps it (a file anyone can resize
+// would fault the mapping's reader, SIGBUS). (Any other file has no seals:
+// F_GET_SEALS fails, EINVAL.)
+pub fn sealed(descriptor: isize) -> bool {
+    if descriptor < 0 { return false }
+    const seals = linux.fcntl(descriptor, linux.F_GET_SEALS, 0)
+    const wanted = @bitCast(isize, linux.F_SEAL_SHRINK | linux.F_SEAL_GROW)
+    return seals >= 0 && (seals & wanted) == wanted
+}
 
 // A shared segment of `size` bytes, zeroed, mapped for reading and
 // writing: its address (0 when there is none) and, in `descriptor`, what
 // names it to another process (-1 when there is none).
 pub fn makeSegment(size: usize, descriptor: *isize) -> usize {
     descriptor.* = -1
-    var file = linux.memfdCreate("mlx-live".pointer, linux.MFD_CLOEXEC)
+    var file = linux.memfdCreate("mlx-live".pointer, linux.MFD_CLOEXEC | linux.MFD_ALLOW_SEALING)
     if file < 0 { return 0 }
     // Out of the low descriptors the program counts on taking (the lowest
     // free one is what memfd_create gave: a program that closes 0..2 and
@@ -24,7 +43,7 @@ pub fn makeSegment(size: usize, descriptor: *isize) -> usize {
         linux.close(file)
         file = high
     }
-    if linux.truncate(file, size) != 0 {
+    if linux.truncate(file, size) != 0 || linux.fcntl(file, linux.F_ADD_SEALS, SEALED) != 0 {
         linux.close(file)
         return 0
     }
@@ -65,10 +84,31 @@ pub fn clearedInChild() -> usize {
 // A watcher's side: the segment of another process (or this one's), named
 // by `descriptor` (handed over, or opened as /proc/PID/fd/N), mapped
 // shared: read-only, or writable for the control word and the heartbeat.
-// Its address (0: it could not be), for std.live_read.attach.
+// Its address (0: it could not be), for std.live_read.attach. Only a
+// memfd sealed at its size (`sealed`) is mapped: anything else could be
+// shrunk under the mapping by whoever else holds it.
 pub fn mapExisting(descriptor: isize, size: usize, writable: bool) -> usize {
-    if descriptor < 0 { return 0 }
+    if !sealed(descriptor) { return 0 }
+    // A file shorter than `size` would fault (SIGBUS) at the first touch of
+    // a page past its end: refused here (once sealed, it stays as long).
+    var status: [144]u8 = undefined
+    if linux.syscall2(linux.SYS_fstat, @bitCast(usize, descriptor), @intFromPtr(&status)) < 0 { return 0 }
+    const length = unsafe { @ptrFromInt(*usize, @intFromPtr(&status) + 48).* }
+    if length < size { return 0 }
     return linux.mapShared(descriptor, size, writable)
 }
 
 pub fn unmapExisting(address: usize, size: usize) -> void { linux.munmap(address, size) }
+
+// Why mapExisting would refuse `descriptor` (`size` bytes): UNSEALED, SHORT
+// (fstat said less, or could not say), else 0 (the mapping itself failed).
+pub const UNSEALED: usize = 1
+pub const SHORT: usize = 2
+
+pub fn unmappable(descriptor: isize, size: usize) -> usize {
+    if !sealed(descriptor) { return UNSEALED }
+    var status: [144]u8 = undefined
+    if linux.syscall2(linux.SYS_fstat, @bitCast(usize, descriptor), @intFromPtr(&status)) < 0 { return SHORT }
+    const length = unsafe { @ptrFromInt(*usize, @intFromPtr(&status) + 48).* }
+    return if length < size { SHORT } else { 0 }
+}
