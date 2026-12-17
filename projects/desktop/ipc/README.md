@@ -183,7 +183,9 @@ the system bus), and the bus serves them as `org.mlx.Live` at
 bus carries the registry and the descriptors; it never maps a segment.
 
 - `Register(h segment, s program, u pid)`, wanting no reply: sent by
-  the program with its preamble and Hello, in one write. The segment
+  the program with its preamble and Hello, in one write, to the bus
+  (`org.freedesktop.DBus`). Taken, it is answered all the same with an
+  empty reply, at which the program counts itself registered. The segment
   must be a memfd sealed at its size (F_SEAL_SHRINK and F_SEAL_GROW, so
   nobody holding it can shrink it under a watcher's mapping; on brixOS a
   memory object), the program's name UTF-8 (kept to 64 bytes, cut on a
@@ -199,16 +201,17 @@ bus carries the registry and the descriptors; it never maps a segment.
   (sent although the call wants no reply) and the connection closed (it
   exists for the registration): `org.mlx.Live.Error.Refused` when the
   program would send the same again (its pid, segment or name; it never
-  tries again), `org.mlx.Live.Error.Busy` for a limit or no memory (it
-  tries again later, backing off from 10 s to 5 minutes). On brixOS a
+  tries again), `org.mlx.Live.Error.Busy` for a limit, no memory, or a
+  descriptor the kernel dropped on the way because the bus was out of
+  them (it tries again later, backing off from 10 s to 5 minutes). On brixOS a
   Register whose process the bus cannot open is refused, and a peer
   whose uid it cannot learn is nobody's same user.
   Connections that hold a registration count against these limits
   (4096, 512 per uid), not the bus's 512 connections or a user's 128 on
   the system bus (`--max-per-user`): a connection those would refuse is
   admitted provisionally (16 at a time per uid, within the registration
-  limits) and dropped when it sends anything but Hello and Register or
-  has not registered within 2 s. A connection over a limit is sent the
+  limits) and dropped when it sends anything but Hello and a Register to
+  the bus or has not registered within 2 s. A connection over a limit is sent the
   preamble of version 0 (`BUSY`: try later) before it is closed; one
   past every connection the bus holds, before anything is allocated for
   it.
@@ -232,7 +235,9 @@ bus carries the registry and the descriptors; it never maps a segment.
   nothing.
 - Signals `Registered(u pid, s program)` and `Ended(u pid)`, to the
   connections whose rules take them and that may watch the program;
-  monitors (`BecomeMonitor`) see them on the same terms.
+  monitors (`BecomeMonitor`) see them, and a Register, on the same
+  terms, and nothing of a watcher's List, ListFrom, Watch or Wake (the
+  calls, the bus's answers, the Wake sent to the program).
 
 A registration ends when its connection closes or, on Linux, when the
 process exits: the bus holds a pidfd of it in its epoll set, so a

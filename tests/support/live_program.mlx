@@ -1106,6 +1106,9 @@ fn crashWatched() -> u8 {
 
 // Check points one after the other until the live clock reads
 // `until_ms`: the real time spent in those that looked.
+// (Whether live_bus.registered() was ever true at a look meanwhile.)
+var everRegistered: bool = false
+
 fn timedCheckPointsUntil(until_ms: usize) -> usize {
     var spent: usize = 0
     while live.aliveNs() < until_ms * 1000000 {
@@ -1113,7 +1116,10 @@ fn timedCheckPointsUntil(until_ms: usize) -> usize {
         const before = realNs()
         live.checkPoint()
         const after = realNs()
-        if live.lookSerial() != serial { spent += after - before }
+        if live.lookSerial() != serial {
+            spent += after - before
+            if live_bus.registered() { everRegistered = true }
+        }
     }
     return spent
 }
@@ -1151,9 +1157,11 @@ fn registerNoBus(how: usize) -> u8 {
     if how == 6 {
         // The bus answers, says the Register is refused for good
         // (org.mlx.Live.Error.Refused), then ends the connection: one try
-        // in 60 s, and refused.
+        // in 60 s, and refused. Its preamble came 300 ms before the error:
+        // never registered meanwhile (only the Register's reply would).
         if live_bus.attempts() != 1 { return 187 }
         if !live_bus.refused() { return 186 }
+        if everRegistered { return 185 }
         return 69
     }
     if how == 4 {
@@ -1196,7 +1204,8 @@ fn registerNoBus(how: usize) -> u8 {
 
 // Mode `serve`: a loop's turns, nothing else, for 3 s at most. Once
 // registered (SIGIO ignored here), a program it starts (itself, mode
-// `sigio_default`) has SIGIO at its default.
+// `sigio_default`) has SIGIO at its default; once it ignores SIGIO itself
+// (its own choice), a program it starts (`sigio_ignored`) has it ignored.
 fn serve(arguments: [][*]const u8) -> u8 {
     _ = crash.install()
     var turns: turns_module.Turns = undefined
@@ -1208,6 +1217,8 @@ fn serve(arguments: [][*]const u8) -> u8 {
     // cannot queue it), which ends a process by default, ignored.
     if linux.process.signalHandler(29) != 1 || linux.process.signalHandler(37) <= 1 { return 212 }
     if startSelf(arguments, "sigio_default") != 13 { return 213 }
+    if !linux.process.ignoreSignal(29) { return 214 }
+    if startSelf(arguments, "sigio_ignored") != 13 { return 215 }
     // A while on, registered, as a program goes on.
     const after = realNs() + 50000000
     while realNs() < after { turns_module.turn(&turns) }
@@ -1241,6 +1252,11 @@ fn startSelf(arguments: [][*]const u8, mode: []const u8) -> usize {
 // the bus ignores it, and must not hand that down): 13, else 70.
 fn sigioDefault() -> u8 {
     return if linux.process.signalHandler(29) == 0 { 13 } else { 70 }
+}
+
+// Mode `sigio_ignored`: SIGIO ignored, as the parent chose: 13, else 70.
+fn sigioIgnored() -> u8 {
+    return if linux.process.signalHandler(29) == 1 { 13 } else { 70 }
 }
 
 // Mode `refuse_no_handler`: a program that called live_bus.refuse() (as
@@ -1548,6 +1564,10 @@ fn segmentNamed(name: []const u8, sealed: bool) -> isize {
 // at their size when `sealed`. Ours are closed once sent (the bus holds
 // its own: busHolds says whether it still does).
 fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u8, pid: u32, descriptors: usize, sealed: bool) -> bool {
+    return sendRegisterTo(client, "org.freedesktop.DBus", signature, program, pid, descriptors, sealed)
+}
+
+fn sendRegisterTo(client: *ipc.Client, destination: []const u8, signature: []const u8, program: []const u8, pid: u32, descriptors: usize, sealed: bool) -> bool {
     var passed: [2]isize = [2]isize{ -1, -1 }
     var made: usize = 0
     while made < descriptors {
@@ -1563,7 +1583,7 @@ fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u
     ipc.putU32(&writing, pid)
     var message = ipc.newMessage(ipc.CALL, 0)
     message.flags = ipc.NO_REPLY_EXPECTED
-    message.destination = "org.freedesktop.DBus"
+    message.destination = destination
     message.path = "/org/mlx/Live"
     message.interface = "org.mlx.Live"
     message.member = "Register"
@@ -1922,6 +1942,67 @@ fn holdConnections(arguments: [][*]const u8) -> u8 {
     return 13
 }
 
+// Mode `register_elsewhere`: on a connection the bus admitted only to
+// register (its user at its ordinary limit: tools/check_live_bus.sh), an
+// org.mlx.Live.Register sent to another peer than the bus is an ordinary
+// call: the connection is dropped, and the Register to the bus after it
+// never arrives. 13 when the connection is gone (no answer), 167 when it
+// still answers.
+fn registerElsewhere(arguments: [][*]const u8) -> u8 {
+    live_bus.refuse()
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 168 }
+    const pid = @intCast(u32, host.processId())
+    if !sendRegisterTo(&client, "org.mlx.Echo", "hsu", "elsewhere", pid, 1, true) { return 13 }
+    linux.sleepMilliseconds(300)
+    if !sendRegister(&client, "elsewhere", pid) { return 13 }
+    return if busAnswers(&client) { 167 } else { 13 }
+}
+
+// Mode `register_lost_descriptor`: the preamble, Hello and a Register
+// that says it carries the segment's descriptor and does not (as when the
+// kernel drops it: the bus out of descriptors), on a socket of its own.
+// The bus answers with its preamble and refuses the Register for now
+// (org.mlx.Live.Error.Busy: std.live_bus tries again later), then closes:
+// 13; 160-166 otherwise (166: refused for good).
+fn registerLostDescriptor() -> u8 {
+    live_bus.refuse()
+    var path: [108]u8 = undefined
+    const path_length = bus_message.busPath(&path)
+    if path_length == 0 { return 160 }
+    var address: [112]u8 = undefined
+    const address_bytes: [*]u8 = &address
+    const address_length = linux.socket.unixAddress(address_bytes, path[0..path_length], false)
+    const descriptor = linux.socket.open(linux.socket.AF_UNIX, linux.socket.SOCK_STREAM | linux.socket.SOCK_CLOEXEC, 0)
+    if descriptor < 0 || linux.socket.connect(descriptor, @intFromPtr(address_bytes), address_length) != 0 { return 161 }
+    var out: [1024]u8 = undefined
+    const length = bus_message.writeMessages(&out, "lost", host.processId())
+    if length == 0 { return 162 }
+    if linux.socket.send(descriptor, &out, length, linux.socket.MSG_NOSIGNAL) != @bitCast(isize, length) { return 163 }
+    var inbox: [4096]u8 = undefined
+    const inbox_bytes: [*]u8 = &inbox
+    var have: usize = 0
+    const until = realNs() + 3000000000
+    while realNs() < until && have < 4096 {
+        if linux.event.waitReady(descriptor, false, 100) != 1 { continue }
+        const read = linux.socket.receive(descriptor, inbox_bytes + have, 4096 - have, 0)
+        if read <= 0 { break }
+        have += @bitCast(usize, read)
+    }
+    if have < 8 || bus_message.answer(&inbox, have) != 1 { return 164 }
+    var at: usize = 0
+    while at + 8 < have {
+        inbox[at] = inbox[at + 8]
+        at += 1
+    }
+    var rest = have - 8
+    var lost = false
+    const said = bus_message.take(&inbox, &rest, &lost)
+    if said == bus_message.REFUSED_FOR_GOOD { return 166 }
+    if said != bus_message.REFUSED_FOR_NOW { return 165 }
+    return 13
+}
+
 fn numberOf(argument: [*]const u8) -> u32 {
     var value: u32 = 0
     var at: usize = 0
@@ -2040,6 +2121,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "serve_again") { return serveAgain() }
     if arguments.length > 1 && named(arguments[1], "serve") { return serve(arguments) }
     if arguments.length > 1 && named(arguments[1], "sigio_default") { return sigioDefault() }
+    if arguments.length > 1 && named(arguments[1], "sigio_ignored") { return sigioIgnored() }
     if arguments.length > 1 && named(arguments[1], "refuse_no_handler") { return refuseNoHandler() }
     if arguments.length > 1 && named(arguments[1], "wake_sticky") { return wakeSticky() }
     if arguments.length > 1 && named(arguments[1], "register_refused_bus") { return registerNoBus(6) }
@@ -2051,6 +2133,8 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "register_many") { return registerMany(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_dead") { return registerDead(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_bad") { return registerBad(arguments) }
+    if arguments.length > 1 && named(arguments[1], "register_lost_descriptor") { return registerLostDescriptor() }
+    if arguments.length > 1 && named(arguments[1], "register_elsewhere") { return registerElsewhere(arguments) }
     if arguments.length > 1 && named(arguments[1], "watch_client") { return watchClient(arguments) }
     return checks()
 }

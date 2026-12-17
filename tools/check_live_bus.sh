@@ -45,7 +45,8 @@
 #      user (--max-per-user 2) and 4 registrations a uid, uid 65534
 #      (setpriv) and root each keep 4 of 5 (per uid), and uid 65534 still
 #      connects; a uid holding its 2 ordinary connections (a third
-#      refused) still registers a program;
+#      refused) still registers a program, and its connection admitted
+#      for that is dropped when it sends a Register to another peer;
 #  13. a bus out of descriptors (a hard limit of 40): 60 silent
 #      connections, and it does not turn in a loop (under 0.2 s of
 #      processor time in 1 s) while they wait in the backlog; once they
@@ -59,7 +60,14 @@
 #      held by pidfd_open of its pid, and its program's end seen within
 #      1 s;
 #  17. the descriptor limit synapse raised for itself is not handed down:
-#      its --run program has the soft limit synapse was started with.
+#      its --run program has the soft limit synapse was started with;
+#  18. monitors on a system bus: one of uid 65534 (setpriv) sees nothing
+#      of root's program (not its Register, Registered or Ended, nor the
+#      List, Watch and Wake calls about it and the bus's answers), while
+#      root's own monitor sees its Registered and Ended;
+#  19. a Register whose descriptor is said and not there (what the kernel
+#      does when the bus is out of descriptors): refused for now
+#      (org.mlx.Live.Error.Busy), so the program tries again later.
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -345,7 +353,7 @@ else
         ok "12: registrations count per uid against org.mlx.Live's limits, not a user's 2 connections: uid 65534 and root each keep 4 of 5 ($answer; $root_answer)"
         # A uid at its ordinary limit (2 connections held): a third
         # ordinary one is refused, a program's registration is not.
-        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" hold_connections 2 4000 > "$work/system_hold.out" 2>&1 &
+        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" hold_connections 2 8000 > "$work/system_hold.out" 2>&1 &
         holder=$!
         started+=($holder)
         sleep 0.3
@@ -356,9 +364,14 @@ else
         held=$!
         started+=($held)
         within 2 grep -q "live_program ($held) registered" "$work/system.log" || fail "12: uid 65534 at its 2 ordinary connections: its program did not register"
+        # A connection admitted that way may send nothing but Hello and a
+        # Register to the bus: a Register to another peer drops it.
+        status=0
+        setpriv --reuid=65534 --regid=65534 --clear-groups env DBUS_SESSION_BUS_ADDRESS="$system" HOME="$work/system" "$program" register_elsewhere > "$work/system_elsewhere.out" 2>&1 || status=$?
+        [[ $status -eq 13 ]] || fail "12: a connection over its user's limit sent a Register elsewhere and was kept (register_elsewhere exited $status)"
         kill "$held" 2> /dev/null || true
         wait "$holder" 2> /dev/null || true
-        ok "12: a uid at its ordinary limit (a third connection refused): its program still registers"
+        ok "12: a uid at its ordinary limit (a third connection refused): its program still registers; such a connection sending a Register to another peer is dropped"
     fi
 fi
 
@@ -456,3 +469,53 @@ else
     [[ "$(tr '\n' ' ' < "$work/limit.out")" == "1000 4000 " ]] || fail "17: the --run program's descriptor limits: $(tr '\n' ' ' < "$work/limit.out") (1000 4000 wanted)"
     ok "17: the --run program has the descriptor limit synapse was started with (1000, not the 4000 it raised itself to)"
 fi
+
+# 18. Monitors of another uid see nothing of a program they may not watch.
+if ! command -v dbus-monitor > /dev/null; then
+    skip "18: dbus-monitor is not installed"
+elif ! command -v setpriv > /dev/null; then
+    skip "18: setpriv is not installed"
+elif [[ $(id -u) -ne 0 ]]; then
+    skip "18: not root (setpriv needs it to run a monitor as uid 65534)"
+else
+    chmod 711 "$work"
+    mkdir -p -m 777 "$work/monitored"
+    : > "$work/monitored/ipc.conf"
+    start_bus monitored "$work/monitored/bus" --system --policy "$work/monitored/ipc.conf"
+    monitored="unix:path=$work/monitored/bus"
+    setpriv --reuid=65534 --regid=65534 --clear-groups env HOME="$work/monitored" dbus-monitor --address "$monitored" > "$work/monitor_other.out" 2>&1 &
+    other_monitor=$!
+    started+=($other_monitor)
+    dbus-monitor --address "$monitored" > "$work/monitor_root.out" 2>&1 &
+    started+=($!)
+    sleep 0.3
+    if ! kill -0 "$other_monitor" 2> /dev/null || ! grep -q "" "$work/monitor_other.out"; then
+        skip "18: uid 65534's dbus-monitor did not stay on the bus ($(head -n 1 "$work/monitor_other.out"))"
+    else
+        DBUS_SESSION_BUS_ADDRESS="$monitored" MLX_LIVE_TEST_CLOCK=100 "$program" serve_live > "$work/monitored_serve.out" 2>&1 &
+        held=$!
+        started+=($held)
+        within 1 listed_on "$monitored" "$held" running || fail "18: root's program ($held) not listed on the system bus"
+        answer=$(DBUS_SESSION_BUS_ADDRESS="$monitored" timeout 10 "$ipc" live watch "$held" frames 2>&1) || fail "18: mlx-ipc live watch: $answer"
+        kill "$held"
+        wait "$held" 2> /dev/null || true
+        within 1 listed_on "$monitored" "$held" ended || fail "18: root's killed program not ended"
+        sleep 0.3
+        within 2 grep -q "member=Ended" "$work/monitor_root.out" || fail "18: root's monitor did not see Ended"
+        grep -q "member=Registered" "$work/monitor_root.out" || fail "18: root's monitor did not see Registered"
+        for seen in "org.mlx.Live" "live_program" "member=Wake" "member=Registered" "member=Ended"; do
+            ! grep -q "$seen" "$work/monitor_other.out" || fail "18: uid 65534's monitor saw $seen: $(grep -m 3 "$seen" "$work/monitor_other.out")"
+        done
+        # (And it saw the bus all the while: the program's own connection.)
+        grep -q "member=Hello" "$work/monitor_other.out" || fail "18: uid 65534's monitor saw nothing at all"
+        ok "18: a monitor of uid 65534 sees nothing of root's program (Register, Registered, Ended, List, Watch, Wake and their answers); root's own monitor sees Registered and Ended"
+    fi
+    kill "$other_monitor" 2> /dev/null || true
+fi
+
+# 19. A descriptor lost on the way: refused for now, not for good.
+status=0
+answer=$(timeout 10 "$program" register_lost_descriptor 2>&1) || status=$?
+[[ $status -eq 13 ]] || fail "19: register_lost_descriptor exited $status (165: no refusal said, 166: refused for good): $answer"
+grep -q "a Register refused (its descriptor lost on the way), for now" "$work/bus.log" || fail "19: the bus did not say it refused the Register for now"
+ok "19: a Register whose descriptor the kernel dropped: refused for now (org.mlx.Live.Error.Busy), not for good"

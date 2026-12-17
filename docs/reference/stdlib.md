@@ -385,17 +385,20 @@ and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
 the app's name to 128, cut the same way) and the pid the connection's
 own (on brixOS: a process it can open; a peer whose uid it cannot learn
-is never anyone's same user). The refusal is said before the close, as
-an error answering the Register even though it wants no reply:
-`org.mlx.Live.Error.Refused` when the program would send the same again
-(its pid, segment or name), and it never tries again;
-`org.mlx.Live.Error.Busy` for a limit or no memory, and it tries again
+is never anyone's same user). A Register taken is answered with an
+empty reply, though it wants none: the program is registered once it
+reads it. The refusal is said before the close, as an error answering
+the Register: `org.mlx.Live.Error.Refused` when the program would send
+the same again (its pid, segment or name), and it never tries again;
+`org.mlx.Live.Error.Busy` for a limit, no memory or a descriptor the
+kernel dropped on the way (the bus out of them), and it tries again
 later. Connections that hold a registration count against
 `org.mlx.Live`'s limits (4096, 512 per uid), not the bus's 512
 connections or a user's 128 on the system bus: a connection the ordinary
 limits would refuse is admitted provisionally (16 at a time per uid) and
 counts as a registration's once it registers; one that sends anything
-but Hello and Register, or has not registered within 2 s, is dropped.
+but Hello and a Register to the bus itself, or has not registered within
+2 s, is dropped.
 synapse raises its descriptor limit to the hard one for itself (the
 services and the `--run` program it starts get the limit it was started
 with), and when accept still runs out it stops watching the listener
@@ -405,8 +408,11 @@ hold, before anything is allocated for it. `List` answers in one message
 of at most 60000 bytes; `ListFrom(u from) -> (a(ussbt), u remaining)`
 pages it (from the `from`-th registration; how many are left after the
 page; a registration that comes or goes between pages may be skipped or
-repeated). Monitors (`BecomeMonitor`) see `Registered` and `Ended` only
-for the programs they may watch, as any other receiver.
+repeated). Monitors (`BecomeMonitor`; any user on the system bus) see a
+Register, `Registered` and `Ended` only for the programs they may watch,
+as any other receiver, and nothing of a watcher's `List`, `ListFrom`,
+`Watch` and `Wake`: neither the calls, nor the bus's answers, nor the
+Wake it sends the program.
 
 `std.live_watch` (`std/src/live_watch.mlx`; not in the compiler's closure)
 is the watcher's side of that bus, on `std.ipc` and `std.live_read`:
@@ -847,7 +853,9 @@ program's life. The name sent is the program's cut to a D-Bus string
 (well-formed UTF-8 without a NUL, 255 bytes at most, cut on a
 character's boundary); a program whose name has nothing of one never
 registers. Nothing is waited for: the bus's answer is read by the look
-its signal brings (a look never blocks on the bus). No bus: a try each
+its signal brings (a look never blocks on the bus), and the program is
+registered (`registered()`) at the Register's reply, not at the bus's
+preamble, which comes before a refusal too. No bus: a try each
 10 s, and only while no bus answers (registered, it tries no more until
 the bus ends the registration); one check point in 64 reading the clock
 meanwhile, and each one when they come more than 10 ms apart. A full bus
@@ -863,8 +871,11 @@ claimed, no connect). A registration the bus ends after it had lasted
 raises SIGRTMIN+3 on the main thread when the bus writes to it or closes
 it (`F_SETSIG` and `F_SETOWN_EX`, then `O_ASYNC`; SIGIO, which the kernel
 raises when it cannot queue 37, ignored when it was the default, and put
-back to the default for a program it executes: `process.execute`,
-`std.spawn`), which is how synapse wakes the program and how a bus
+back to the default for a program it executes, unless the program chose
+SIGIO's disposition itself since: `process.execute`, `std.spawn`, and
+every other exec of ours, the compiler driver's, mlx-cc's, mlx-profile's,
+std.build's and mlxlibc's `execve`, `execvp`, `fexecve`, `system` and
+`popen`), which is how synapse wakes the program and how a bus
 restart makes it register again; a program with a handler of its own for
 37 is left alone and never registers. A wake that comes while the look
 is held (another thread's, or a toggle's check point inside the look) is
