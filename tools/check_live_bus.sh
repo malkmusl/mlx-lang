@@ -71,13 +71,13 @@
 #  19. a Register whose descriptor is said and not there (what the kernel
 #      does when the bus is out of descriptors): refused for now
 #      (org.mlx.Live.Error.Busy), so the program tries again later;
-#  20. a C program on mlxlibc (tests/support/live_sigio.c, mlx-cc with the
-#      library built here as its interpreter), registered, so its runtime
+#  20. a C program on mlxlibc (tests/support/live_sigio.c, built by mlx-cc,
+#      which links against mlxlibc by default), registered, so its runtime
 #      ignores SIGIO: an exec that failed leaves SIGIO as it was (ignored
 #      by the runtime; a default set by a raw rt_sigaction stays the
 #      default), its own SIGIO handler survives an exec that failed, and
 #      its own SIG_IGN (signal()) is what the program it starts inherits
-#      (skipped without mlx-cc, its headers, or a library that builds).
+#      (skipped without mlx-cc, its headers, or mlxlibc beside it).
 #
 #   tools/check_live_bus.sh [compiler]
 #
@@ -562,13 +562,9 @@ check_c_sigio() {
         skip "20: no $cc_tool (./mlx build cc)"
         return
     fi
-    if ! tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > "$work/live_sigio_libc.log" 2>&1; then
-        skip "20: tools/build_mlxlibc.sh failed, no mlxlibc to test: $(tail -n 5 "$work/live_sigio_libc.log" | tr '\n' ' ')"
-        return
-    fi
-    if ! "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" -Wl,--dynamic-linker="$work/lib/libmlxc.so.1" > "$work/live_sigio_cc.log" 2>&1; then
-        if grep -qE "cannot find [^ ]+\.h|cannot run the linker" "$work/live_sigio_cc.log"; then
-            skip "20: mlx-cc has no C headers or linker here (./mlx build mlx-cc-include, ./mlx build cc): $(head -n 2 "$work/live_sigio_cc.log" | tr '\n' ' ')"
+    if ! "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" > "$work/live_sigio_cc.log" 2>&1; then
+        if grep -qE "cannot find [^ ]+\.h|cannot run the linker|libmlxc\.so\.1 is nowhere" "$work/live_sigio_cc.log"; then
+            skip "20: mlx-cc has no C headers, linker or mlxlibc here (./mlx build cc): $(head -n 2 "$work/live_sigio_cc.log" | tr '\n' ' ')"
             return
         fi
         fail "20: mlx-cc: $(head -n 5 "$work/live_sigio_cc.log")"

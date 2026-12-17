@@ -129,7 +129,9 @@ pub fn build(b: *Build.Builder) -> void {
     Build.dependOn(b, library, ar)
     Build.dependOn(b, library, util)
     Build.dependOn(b, library, other)
-    const hello = Build.command(b, "hello", "mlx-out/bin/hello", "mlx-out/bin/mlx-cc mlx-out/obj/main.o mlx-out/lib/libutil.a -o mlx-out/bin/hello")
+    // (--host-libc: the probe builds no mlxlibc for mlx-cc to link
+    // against; what it checks is the cache, not the C library.)
+    const hello = Build.command(b, "hello", "mlx-out/bin/hello", "mlx-out/bin/mlx-cc --host-libc mlx-out/obj/main.o mlx-out/lib/libutil.a -o mlx-out/bin/hello")
     Build.input(b, hello, "mlx-out/bin/mlx-cc")
     Build.input(b, hello, "mlx-out/obj/main.o")
     Build.input(b, hello, "mlx-out/lib/libutil.a")

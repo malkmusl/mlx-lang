@@ -13,6 +13,7 @@ tools/check_mlxlibc.sh             # against glibc: ctypes, a C program, the loa
 mlx-out/libc/libmlxc.so.1 /bin/echo hello     # a glibc-linked program, no glibc in the process
 gcc program.c -Wl,--dynamic-linker=$PWD/mlx-out/libc/libmlxc.so.1  # a program that starts on it
 gcc program.c -L mlx-out/libc -lmlxc -Wl,-rpath,$PWD/mlx-out/libc  # next to glibc, calls bound here
+mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 ```
 
 | Library | What it is | Built from |
@@ -31,7 +32,10 @@ interpreter, so the kernel enters it directly. It runs programs three ways:
 - **As their dynamic loader** (`PT_INTERP`, the way of a GNU-free
   system): `libmlxc.so.1 PROGRAM ARGS` runs any program, whatever its
   `PT_INTERP` names, and a program linked with `--dynamic-linker` set to
-  it starts on it by itself. The names of glibc's pieces a program asks for
+  it starts on it by itself. mlx-cc links every program so unless it is
+  told `--host-libc` (`compiler/cc/README.md`): the loader in
+  `mlx-out/libc`, which `./mlx build cc` builds with it, and the headers
+  of `mlx-out/include/mlxlibc`. The names of glibc's pieces a program asks for
   (`libc.so.6`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`,
   `libutil.so.1`, `ld-linux-x86-64.so.2`) are this library; the system's
   `/bin/echo`, `/usr/bin/env`, `/bin/cat`, `/bin/true` and `/bin/sh`
