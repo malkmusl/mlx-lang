@@ -105,6 +105,26 @@
 // says whether the fan follows the heat by itself. (A refused P1 says no
 // line of the fan: it writes nothing, not even the SMC's index.)
 //
+// THE SMC'S FAN CONTROL is never switched on at a boot. It is reached by
+// request alone, while the system runs (`fanControl`: gpu_power_mode.mlx's
+// 'fan smc' and 'fan firmware', the tool gpuclock), where the SMC's power
+// management is on: the SMC's fan table worked out from the card's own
+// within the bounds gpu_power_fan.mlx names (a table outside them is
+// refused with nothing written), written and read back, Linux's messages
+// each held against the SMC's yes, and last the fan's mode set to the
+// one the SMC writes the duty in, the firmware's mode and temperature
+// kept. A message not taken, or a word that does not keep, gives back
+// what was written and leaves the fan in the firmware's mode. While that
+// control is on the guard reads the fan with every reading: where the
+// card is five degrees or more over the fan table's target and the fan
+// stands (no duty, less than the table's lowest, or a tachometer that
+// says so), the fan's mode register is written back as kept at once,
+// PPSMC_StopFanControl follows when the SMC is free, the boot level
+// alone is asked for, and a line says it. Every way back gives the fan
+// back first, as Linux's stop does: the stage's own, a mode's change
+// (the fan is then the firmware's until it is asked for again) and the
+// machine going down.
+//
 // THE WAY BACK. Every register and every word of the SMC's RAM a step
 // writes is kept first. On a refusal, no answer or a read-back that does
 // not match, the way back runs at once: Linux's own way down for what was
@@ -195,6 +215,9 @@ pub const ixCG_TACH_CTRL: usize = smu_7_1_3.ixCG_TACH_CTRL
 pub const CG_TACH_CTRL__EDGE_PER_REV: usize = smu_7_1_3.CG_TACH_CTRL__EDGE_PER_REV
 pub const ixCG_TACH_STATUS: usize = smu_7_1_3.ixCG_TACH_STATUS
 pub const CG_TACH_STATUS__TACH_PERIOD: usize = smu_7_1_3.CG_TACH_STATUS__TACH_PERIOD
+// (The source of the temperature, which the SMC's fan table is told.)
+pub const ixCG_MULT_THERMAL_CTRL: usize = smu_7_1_3.ixCG_MULT_THERMAL_CTRL
+pub const CG_MULT_THERMAL_CTRL__TEMP_SEL: usize = smu_7_1_3.CG_MULT_THERMAL_CTRL__TEMP_SEL
 pub const ixCG_CLKPIN_CNTL: usize = smu_7_1_3.ixCG_CLKPIN_CNTL
 pub const CG_CLKPIN_CNTL__XTALIN_DIVIDE: usize = smu_7_1_3.CG_CLKPIN_CNTL__XTALIN_DIVIDE
 pub const ixCG_CLKPIN_CNTL_2: usize = smu_7_1_3.ixCG_CLKPIN_CNTL_2
@@ -257,6 +280,7 @@ pub const VRCONF_MVDD_SHIFT: usize = 24
 // SMU74_SoftRegisters, by field).
 pub const Header__DpmTable: usize = loaded.SMU74_Firmware_Header__DpmTable
 pub const Header__SoftRegisters: usize = loaded.SMU74_Firmware_Header__SoftRegisters
+pub const Header__FanTable: usize = 56
 pub const Header__mcArbDramTimingTable: usize = 72
 pub const Soft__VoltageChangeTimeout: usize = 44
 pub const Soft__HandshakeDisables: usize = 48
@@ -777,6 +801,28 @@ pub const Power = struct {
     // 10 kHz), from which the crystal's clock is told.
     fan: fans.Card
     reference: usize
+    // The SMC's fan control (THE SMC'S FAN CONTROL: by request alone).
+    // It is on; the place of its table in the SMC's RAM, the words the
+    // table covered before, whether they are written; PPSMC_
+    // StartFanControl was sent; the fan's mode register holds the SMC's
+    // mode, and the firmware's mode and temperature kept from it; what
+    // was sent; the SMC's answer to the last stop.
+    fanSmc: bool
+    fanTable: usize
+    fanOld: [fans.SMC_WORDS]usize
+    fanWritten: bool
+    fanStarted: bool
+    fanSwitched: bool
+    fanMode: usize
+    fanTmin: usize
+    fanPlan: fans.Plan
+    fanStopAnswer: usize
+    // The guard: how often it gave the fan back; it owes the SMC the
+    // stop's message; it lowers to the boot level whatever the reading
+    // says, until the level is taken.
+    fanGiven: usize
+    fanDue: bool
+    fanHeld: bool
 }
 
 // What the guard has in the air: nothing; the mask of the boot level or of
@@ -787,6 +833,8 @@ pub const AIR_DOWN: usize = 1
 pub const AIR_UP: usize = 2
 pub const AIR_DOWN_CLOCK: usize = 3
 pub const AIR_UP_CLOCK: usize = 4
+// (The fan's stop, sent by the guard when it gives the fan back.)
+pub const AIR_FAN_STOP: usize = 5
 
 // What a kept word is: a register, a word of the SMC's, one of the link's.
 const KEPT_REGISTER: usize = 0
@@ -1187,6 +1235,212 @@ fn fanLine(e: *engines.Engines, p: *Power) -> void {
     took(e)
 }
 
+// ---- The SMC's fan control (by request alone; gpu_power_fan.mlx says
+// what Linux does, what of it is left out, and the bounds).
+
+// The fan given back to the firmware's mode, as Linux's stop does and
+// its default mode (smu7_fan_ctrl_stop_smc_fan_control, smu7_fan_ctrl_
+// set_default_mode): the mode and the lowest duty's temperature written
+// back as they were kept, first and whatever the SMC answers, so the
+// hardware's own control has the fan again at once; then PPSMC_
+// StopFanControl where the start was sent (not to an SMC that gave no
+// answer); then the words the SMC's fan table covered as they were.
+// Whether anything of the fan's was this stage's to give back.
+fn fanBack(e: *engines.Engines, p: *Power) -> bool {
+    const was = p.*.fanSwitched || p.*.fanStarted || p.*.fanWritten
+    if p.*.fanSwitched {
+        const control = smcRead(e, ixCG_FDO_CTRL2)
+        smcWrite(e, ixCG_FDO_CTRL2, (control & ~(CG_FDO_CTRL2__FDO_PWM_MODE | CG_FDO_CTRL2__TMIN)) | field(CG_FDO_CTRL2__FDO_PWM_MODE, p.*.fanMode) | field(CG_FDO_CTRL2__TMIN, p.*.fanTmin))
+        p.*.fanSwitched = false
+    }
+    if p.*.fanStarted {
+        _ = tell(e, p, fans.PPSMC_StopFanControl, 0)
+        p.*.fanStopAnswer = p.*.lastAnswer
+        p.*.fanStarted = false
+    }
+    if p.*.fanWritten {
+        restore(e, p.*.fanTable, p.*.fanOld[0..fans.SMC_WORDS])
+        p.*.fanWritten = false
+    }
+    p.*.fanSmc = false
+    p.*.fanDue = false
+    p.*.fanHeld = false
+    return was
+}
+
+const FAN_NO_YES = "the SMC did not say yes"
+
+// The SMC's fan control started, in Linux's order (polaris10_thermal_
+// setup_fan_table, smu7_fan_ctrl_start_smc_fan_control, smu7_fan_ctrl_
+// set_static_mode), each message's answer held against the SMC's yes
+// and the fan's mode set last, only when every message was taken: with
+// the mode set and no control running the duty would stand where it
+// was. Why not ("": it runs); what was written by then is the caller's
+// to give back.
+fn fanStart(e: *engines.Engines, p: *Power) -> []const u8 {
+    var fan: fans.Now = undefined
+    fanNow(e, p, &fan)
+    p.*.at = "the SMC's fan table worked out from the card's own, within the bounds"
+    const source = get(smcRead(e, ixCG_MULT_THERMAL_CTRL), CG_MULT_THERMAL_CTRL__TEMP_SEL)
+    const why = fans.plan(&p.*.fan, fan.full, fan.clock, source, p.*.sclk[p.*.top] / 100, &p.*.fanPlan)
+    p.*.value = p.*.fanPlan.value
+    if why.length != 0 { return why }
+    p.*.at = "the place of the SMC's fan table read from its header"
+    const place = smcRead(e, loaded.SMU7_FIRMWARE_HEADER_LOCATION + Header__FanTable)
+    p.*.value = place
+    if !inRam(place, fans.SMC_BYTES) { return "the SMC's header names a fan table that is not in its RAM" }
+    // (Not where the tables this stage wrote lie.)
+    if place + fans.SMC_BYTES > p.*.dpmTable && place < p.*.dpmTable + Dpm.BYTES { return "the SMC's header names a fan table inside its table of levels" }
+    if place + fans.SMC_BYTES > p.*.arbTable && place < p.*.arbTable + Arb.BYTES { return "the SMC's header names a fan table inside the arbiter's timings" }
+    p.*.fanTable = place
+    p.*.at = "the SMC's fan table written and read back"
+    p.*.fanWritten = true
+    const bad = upload(e, place, p.*.fanPlan.bytes[0..fans.SMC_BYTES], p.*.fanOld[0..fans.SMC_WORDS])
+    if bad != NONE {
+        p.*.value = bad
+        return "a word of the SMC's fan table did not keep what it was given"
+    }
+    p.*.value = 0
+    if p.*.fanPlan.minimumPwm != 0 {
+        p.*.at = "the lowest duty the control may set (PPSMC_MSG_SetFanMinPwm)"
+        if !tell(e, p, fans.PPSMC_MSG_SetFanMinPwm, p.*.fanPlan.minimumPwm) { return FAN_NO_YES }
+    }
+    if p.*.fanPlan.quietClock != 0 {
+        p.*.at = "the engine clock for quiet (PPSMC_MSG_SetFanSclkTarget)"
+        if !tell(e, p, fans.PPSMC_MSG_SetFanSclkTarget, p.*.fanPlan.quietClock) { return FAN_NO_YES }
+    }
+    p.*.at = "the SMC's fan control started by the table (PPSMC_StartFanControl)"
+    p.*.fanStarted = true
+    if !tell(e, p, fans.PPSMC_StartFanControl, fans.FAN_CONTROL_TABLE) { return FAN_NO_YES }
+    p.*.at = "the target temperature (PPSMC_MSG_SetFanTemperatureTarget)"
+    if !tell(e, p, fans.PPSMC_MSG_SetFanTemperatureTarget, p.*.fanPlan.target) { return FAN_NO_YES }
+    p.*.at = "the fan's mode set to the one the SMC writes the duty in (CG_FDO_CTRL2)"
+    const control = smcRead(e, ixCG_FDO_CTRL2)
+    p.*.fanMode = get(control, CG_FDO_CTRL2__FDO_PWM_MODE)
+    p.*.fanTmin = get(control, CG_FDO_CTRL2__TMIN)
+    const wanted = (control & ~(CG_FDO_CTRL2__FDO_PWM_MODE | CG_FDO_CTRL2__TMIN)) | field(CG_FDO_CTRL2__FDO_PWM_MODE, fans.FDO_PWM_MODE_STATIC)
+    p.*.fanSwitched = true
+    smcWrite(e, ixCG_FDO_CTRL2, wanted)
+    p.*.value = smcRead(e, ixCG_FDO_CTRL2)
+    if p.*.value != wanted { return "the fan's mode register did not keep what it was given" }
+    p.*.value = 0
+    p.*.fanSmc = true
+    return ""
+}
+
+// The fan's control asked for while the system runs (gpu_power_mode.mlx
+// asks; the kernel holds every other processor still meanwhile): the
+// SMC's (`smc`), or the firmware's mode again. One line in the log.
+pub fn fanControl(e: *engines.Engines, p: *Power, smc: bool) -> Change {
+    if p.*.busy { return Change.busy }
+    // (The SMC's fan control belongs to its power management being on,
+    // as under Linux, which starts it after that.)
+    if e.*.stage < STAGE || p.*.p2 != engines.Outcome.passed || p.*.state == State.firmware || p.*.silent { return Change.not_up }
+    if smc && p.*.fanSmc { return Change.same }
+    // (After a give-back of the guard's the fan is the firmware's
+    // already; what that left of the SMC's is still put back on request.)
+    if !smc && !(p.*.fanSwitched || p.*.fanStarted || p.*.fanWritten) { return Change.same }
+    e.*.began = now(e)
+    p.*.busy = true
+    p.*.pending = AIR_NONE
+    p.*.lastMessage = 0
+    const index = rd(e, engines.SMC_IND_INDEX_11)
+    var result = Change.changed
+    var before: fans.Now = undefined
+    fanNow(e, p, &before)
+    if !smc {
+        const mode = p.*.fanMode
+        _ = fanBack(e, p)
+        num(e, "gpu: the fan: given back to the firmware's mode ", mode)
+        word(e, " as Linux's stop does (the mode and the lowest duty's temperature written back as they were kept, PPSMC_StopFanControl answered ", p.*.fanStopAnswer)
+        num(e, ", ", fans.SMC_WORDS)
+        say(e, " words of the SMC's fan table as they were); before: ")
+    } else {
+        // (Words a give-back of the guard's left written are put back
+        // first, so what is kept is the SMC's own again.)
+        _ = fanBack(e, p)
+        p.*.lastMessage = 0
+        const told = p.*.told
+        const why = fanStart(e, p)
+        if why.length != 0 {
+            const touched = p.*.fanSwitched || p.*.fanStarted || p.*.fanWritten
+            say(e, if touched { "gpu: the fan: the SMC's fan control asked for and failed at: " } else { "gpu: the fan: the SMC's fan control asked for and refused at: " })
+            reason(e, p, why)
+            if touched {
+                _ = fanBack(e, p)
+                num(e, "; the fan given back to the firmware's mode ", before.mode)
+                say(e, " (what was written is as it was)")
+                result = Change.failed
+            } else {
+                num(e, "; nothing of the fan's changed: it stays in the firmware's mode ", before.mode)
+                result = Change.refused
+            }
+            say(e, "; the fan: ")
+        } else {
+            num(e, "gpu: the fan: the SMC's fan control asked for: its fan table (", fans.SMC_WORDS)
+            word(e, " words at ", p.*.fanTable)
+            num(e, ") written and read back, ", p.*.told - told)
+            num(e, " messages each answered with its yes (the lowest duty the control may set ", p.*.fanPlan.minimumPwm)
+            num(e, " %, the engine clock for quiet ", p.*.fanPlan.quietClock)
+            num(e, " MHz, PPSMC_StartFanControl by the table, the target ", p.*.fanPlan.target)
+            num(e, " C), then the fan's mode ", fans.FDO_PWM_MODE_STATIC)
+            num(e, ", in which the SMC writes the duty (the firmware's mode ", p.*.fanMode)
+            num(e, " and its ", p.*.fanTmin)
+            num(e, " C kept); the table: the lowest duty ", p.*.fanPlan.fdoMin)
+            num(e, " of ", before.full)
+            num(e, ", slopes ", p.*.fanPlan.slope1)
+            num(e, " and ", p.*.fanPlan.slope2)
+            num(e, ", refreshed every ", p.*.fanPlan.refresh)
+            num(e, " of the crystal's clock; the fan does not stop when the card is cool under this control; the guard gives the fan back to the firmware's mode where a reading of ", p.*.fanPlan.target + fans.STILL_OVER)
+            say(e, " C or more finds it standing; 'gpuclock fan firmware' gives it back; before: ")
+        }
+    }
+    fanTurns(e, &before)
+    var after: fans.Now = undefined
+    fanNow(e, p, &after)
+    num(e, "; now: mode ", after.mode)
+    say(e, ", ")
+    fanTurns(e, &after)
+    num(e, ", ", loaded.temperature(e))
+    say(e, " C")
+    took(e)
+    if rd(e, engines.SMC_IND_INDEX_11) != index { wr(e, engines.SMC_IND_INDEX_11, index) }
+    p.*.busy = false
+    return result
+}
+
+// The guard's look at the fan while the SMC's control is on (from the
+// timer's tick: nothing waited for). A reading well over the table's
+// target that finds the fan standing gives the fan back to the
+// firmware's mode at once (the register; the stop's message follows
+// when the SMC is free) and has the guard lower to the boot level; one
+// line says it.
+fn fanWatched(e: *engines.Engines, p: *Power, degrees: usize) -> void {
+    const index = rd(e, engines.SMC_IND_INDEX_11)
+    var fan: fans.Now = undefined
+    fanNow(e, p, &fan)
+    if fans.givesBack(&fan, p.*.fanPlan.fdoMin, p.*.fan.pulses, p.*.fanPlan.target, degrees) {
+        const control = smcRead(e, ixCG_FDO_CTRL2)
+        smcWrite(e, ixCG_FDO_CTRL2, (control & ~(CG_FDO_CTRL2__FDO_PWM_MODE | CG_FDO_CTRL2__TMIN)) | field(CG_FDO_CTRL2__FDO_PWM_MODE, p.*.fanMode) | field(CG_FDO_CTRL2__TMIN, p.*.fanTmin))
+        p.*.fanSwitched = false
+        p.*.fanSmc = false
+        p.*.fanDue = true
+        p.*.fanHeld = p.*.state == State.raised || p.*.state == State.chosen
+        p.*.fanGiven += 1
+        num(e, "gpu: the guard on the fan: ", degrees)
+        num(e, " C, ", degrees - p.*.fanPlan.target)
+        num(e, " C over the fan table's target of ", p.*.fanPlan.target)
+        say(e, " C, and the fan stands under the SMC's fan control (")
+        fanTurns(e, &fan)
+        num(e, "; the table's lowest duty is ", p.*.fanPlan.fdoMin)
+        num(e, "): the fan is given back to the firmware's mode ", p.*.fanMode)
+        say(e, " (its mode and its lowest duty's temperature written back as they were kept; PPSMC_StopFanControl follows when the SMC is free)")
+        say(e, if p.*.fanHeld { ", and the boot level alone is asked for" } else { "; the clock is at the boot level already" })
+        say(e, "; 'gpuclock fan smc' asks for the SMC's control again\n")
+    }
+    if rd(e, engines.SMC_IND_INDEX_11) != index { wr(e, engines.SMC_IND_INDEX_11, index) }
+}
+
 // ---- P1: the card's own tables read.
 
 // The record anew (nothing tried yet), with the ROM's interpreter.
@@ -1247,6 +1501,17 @@ pub fn begin(p: *Power, tables: *const Tables) -> void {
     fans.begin(&p.*.fan)
     p.*.fan.why = "the card's tables are not read"
     p.*.reference = 0
+    p.*.fanSmc = false
+    p.*.fanTable = 0
+    p.*.fanWritten = false
+    p.*.fanStarted = false
+    p.*.fanSwitched = false
+    p.*.fanMode = 0
+    p.*.fanTmin = 0
+    p.*.fanStopAnswer = 0
+    p.*.fanGiven = 0
+    p.*.fanDue = false
+    p.*.fanHeld = false
 }
 
 // Whether the card's voltage objects have one of `kind` set in `mode`
@@ -2173,6 +2438,14 @@ fn foundLowered(e: *engines.Engines, p: *Power) -> []const u8 {
 // asked for, then its tables and the registers as they were. Said in the
 // words that end a step's line.
 fn back(e: *engines.Engines, p: *Power, asked: bool) -> void {
+    // (The fan first, while the SMC's power management is still on: back
+    // to the firmware's mode as Linux's stop does.)
+    const mode = p.*.fanMode
+    if fanBack(e, p) {
+        num(e, "; the fan given back to the firmware's mode ", mode)
+        word(e, " first, as Linux's stop does (PPSMC_StopFanControl answered ", p.*.fanStopAnswer)
+        say(e, ", the SMC's fan table as it was)")
+    }
     const told = p.*.told
     const arbiter = !asked && p.*.switched
     var lowered = false
@@ -2702,8 +2975,19 @@ fn untaken(e: *engines.Engines, p: *Power, down: bool, clock: usize, answer: usi
 pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, degrees: usize) -> bool {
     if p.*.busy || p.*.p3 != engines.Outcome.passed || p.*.state == State.firmware || read == 0 || read == p.*.seen { return false }
     p.*.seen = read
+    // (The fan under the SMC's control looked at with every reading.)
+    if p.*.fanSmc { fanWatched(e, p, degrees) }
     const answer = rd(e, loaded.SMC_RESP_0) & loaded.SMC_RESP_0__SMC_RESP
     var changed = false
+    if p.*.pending == AIR_FAN_STOP {
+        // The stop's answer: kept for the lines; a stop not taken is said.
+        p.*.pending = AIR_NONE
+        p.*.fanStopAnswer = answer
+        if answer != loaded.PPSMC_Result_OK {
+            word(e, "gpu: the guard on the fan: the SMC answered ", answer)
+            say(e, " to PPSMC_StopFanControl (1 is its yes; 0: no answer in a second); the fan's mode is the firmware's all the same\n")
+        }
+    }
     if p.*.pending == AIR_DOWN || p.*.pending == AIR_UP {
         // The level's message: whatever the SMC answered, its engine clock
         // is asked for (PPSMC_MSG_API_GetSclkFrequency, as P3 reads it
@@ -2744,7 +3028,20 @@ pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, deg
         }
     }
     if answer == 0 { return changed }
-    const down = (p.*.state == State.raised || p.*.state == State.chosen) && degrees >= p.*.limit
+    if p.*.fanDue && p.*.pending == AIR_NONE {
+        // The stop owed since the fan was given back (smu7_fan_ctrl_
+        // stop_smc_fan_control's message), sent now that the SMC has
+        // answered its last; the level follows with the next reading.
+        wr(e, loaded.SMC_MSG_ARG_0, 0)
+        wr(e, loaded.SMC_RESP_0, 0)
+        wr(e, loaded.SMC_MESSAGE_0, fans.PPSMC_StopFanControl)
+        p.*.fanDue = false
+        p.*.fanStarted = false
+        p.*.pending = AIR_FAN_STOP
+        return changed
+    }
+    if p.*.state == State.low { p.*.fanHeld = false }
+    const down = (p.*.state == State.raised || p.*.state == State.chosen) && (degrees >= p.*.limit || p.*.fanHeld)
     const every = if p.*.mode == Mode.auto { everyLevel(p) } else { 0 }
     const up = p.*.state == State.low && p.*.mode != Mode.boot && (p.*.mode != Mode.auto || every != 0) && degrees + RESUME <= p.*.limit
     if !down && !up { return changed }
@@ -2757,7 +3054,7 @@ pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, deg
         num(e, "gpu: the guard on the engine clock: ", degrees)
         if down {
             num(e, " C, the limit is ", p.*.limit)
-            megahertz(e, " C: the boot level alone is asked for,", p.*.sclk[p.*.bootLevel])
+            megahertz(e, if p.*.fanHeld { " C, and the fan was given back to the firmware's mode: the boot level alone is asked for," } else { " C: the boot level alone is asked for," }, p.*.sclk[p.*.bootLevel])
             say(e, ", and its clock read back before it counts (said the first three times)")
         } else if every != 0 {
             word(e, " C: every level of the card's table is asked for again (the mode 'auto', the mask ", every)
@@ -2834,8 +3131,12 @@ pub const Change = enum(u8) {
     // or the SMC gave no answer to a message before: nothing was done.
     not_up,
     // The way up did not pass: the card is back as the firmware left it
-    // and stays so until a change passes.
-    failed
+    // and stays so until a change passes. (Of the fan: the SMC's control
+    // did not start, and the fan is back in the firmware's mode.)
+    failed,
+    // (Of the fan alone.) The card's fan table is outside the bounds:
+    // nothing was written.
+    refused
 }
 
 // The mode changed: the way back as the stage's own (the boot level alone
@@ -2985,6 +3286,8 @@ pub const Look = struct {
     waits: bool
     fan: fans.Now
     card: fans.Card
+    fanSmc: bool
+    fanGiven: usize
 }
 
 // 'show': read, nothing of the card's changed but the SMC's index, which
@@ -3014,6 +3317,8 @@ pub fn look(e: *engines.Engines, l: *const loaded.Loaded, p: *Power, into: *Look
     into.*.temperature = loaded.temperature(e)
     fanNow(e, p, &into.*.fan)
     into.*.card = p.*.fan
+    into.*.fanSmc = p.*.fanSmc
+    into.*.fanGiven = p.*.fanGiven
     into.*.dutyFull = into.*.fan.full
     into.*.duty = into.*.fan.duty
     into.*.tachPeriod = into.*.fan.period
