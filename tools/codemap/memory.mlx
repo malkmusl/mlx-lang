@@ -1,7 +1,9 @@
 // The memory of the programs, as std.leaks writes it while they run with
-// MLX_LEAK_CHECK ($XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory, about
-// once a second; see std/src/leaks.mlx for the lines): which programs have
-// one, and of one of them how its memory is cut up.
+// MLX_LEAK_CHECK or are watched (their backup files,
+// $XDG_STATE_HOME/mlx/live/PROGRAM/PID-SECONDS.memory, the last 10 runs
+// of each; before, $XDG_RUNTIME_DIR/mlx/memory/PROGRAM-PID.memory, read
+// too; about once a second; see std/src/leaks.mlx for the lines): which
+// programs have one, and of one of them how its memory is cut up.
 //
 // Fragmentation here is what the page allocator's blocks waste and how
 // they lie: a small block is a run of 64-byte tiny pages
@@ -65,8 +67,14 @@ pub const Memory = struct {
     pid: [256]u64
     time: [256]u64
     running: [256]bool
+    // A backup file's SECONDS (its run's), 0 for one of the directory
+    // before (NAME-PID).
+    runSeconds: [256]u64
     names: [*]u8
     namesUsed: usize
+    // The backup files' directory (liveRoot).
+    live: [*]u8
+    liveLength: usize
     // The one loaded (count: none), its text and what it says.
     loaded: usize
     text: [*]u8
@@ -171,6 +179,8 @@ pub fn init(memory: *Memory, allocator: Allocator) -> void {
     memory.*.count = 0
     memory.*.names = allocator.alloc(MAX_SNAPSHOTS * 128, 16).?
     memory.*.namesUsed = 0
+    memory.*.live = allocator.alloc(4096, 16).?
+    memory.*.liveLength = 0
     memory.*.loaded = 0
     memory.*.text = allocator.alloc(MAX_TEXT + 1, 16).?
     memory.*.textLength = 0
@@ -303,15 +313,138 @@ fn parseHex(text: []const u8, at: *usize) -> u64 {
     return value
 }
 
-// Finds the snapshots (NAME-PID.memory): the newest of each program first
-// is not sorted for; the caller ranks them.
+// Finds the snapshots (NAME-PID.memory, and the backup files
+// PROGRAM/PID-SECONDS.memory): the newest of each program first is not
+// sorted for; the caller ranks them.
 pub fn list(memory: *Memory, environment: [*][*]const u8) -> void {
     memory.*.count = 0
     memory.*.namesUsed = 0
-    memory.*.directoryLength = directory(environment, memory.*.directory)
-    if memory.*.directoryLength == 0 { return }
     const context: *anyopaque = unsafe { @ptrCast(*anyopaque, memory) }
-    eachStem(memory.*.directory, ".memory", addStem, context)
+    memory.*.directoryLength = directory(environment, memory.*.directory)
+    if memory.*.directoryLength != 0 { eachStem(memory.*.directory, ".memory", addStem, context) }
+    memory.*.liveLength = liveRoot(environment, memory.*.live)
+    if memory.*.liveLength != 0 { eachRun(memory.*.live, ".memory", addRun, context) }
+}
+
+// $XDG_STATE_HOME/mlx/live (else $HOME/.local/state/mlx/live), where
+// each program's backup files are, a directory each
+// (std.diagnostics.liveFile), into `into` (4096 bytes); its length, 0:
+// none.
+pub fn liveRoot(environment: [*][*]const u8, into: [*]u8) -> usize {
+    return xdg.path(environment, xdg.STATE, "/mlx/live", into, 4001)
+}
+
+// When the backup files last changed (ms; -1: there are none): the
+// newest of the live directory's time and its programs' directories' (a
+// file renamed into place changes its directory), or `since` when that
+// is newer.
+pub fn liveTime(environment: [*][*]const u8, since: isize) -> isize {
+    var root: [4096]u8 = undefined
+    const root_bytes: [*]u8 = &root
+    const root_length = liveRoot(environment, root_bytes)
+    if root_length == 0 { return since }
+    var newest = since
+    var status: std.fs.Stat = undefined
+    if std.fs.status(root_bytes, &status) != 0 { return since }
+    const own = status.modifiedSeconds * 1000 + status.modifiedNanoseconds / 1000000
+    if own > newest { newest = own }
+    const handle = std.fs.open(root_bytes, 65536, 0).descriptor
+    if handle < 0 { return newest }
+    var entries: [8192]u8 = undefined
+    const entry_bytes: [*]u8 = &entries
+    var path: [4400]u8 = undefined
+    const path_bytes: [*]u8 = &path
+    while true {
+        const got = std.fs.readDirectory(std.fs.File.{ .descriptor = handle }, entry_bytes, 8192)
+        if got <= 0 { break }
+        var at: usize = 0
+        while at < @bitCast(usize, got) {
+            const record_length = @intCast(usize, entry_bytes[at + 16]) | (@intCast(usize, entry_bytes[at + 17]) << 8)
+            var name_end = at + 19
+            while entry_bytes[name_end] != 0 { name_end += 1 }
+            const program = entry_bytes[at + 19..name_end]
+            if program.length > 0 && program[0] != 46 && program.length < 256 {
+                var length = append(path_bytes, 0, root_bytes[0..root_length])
+                length = append(path_bytes, length, "/")
+                length = append(path_bytes, length, program)
+                path_bytes[length] = 0
+                if std.fs.status(path_bytes, &status) == 0 {
+                    const time = status.modifiedSeconds * 1000 + status.modifiedNanoseconds / 1000000
+                    if time > newest { newest = time }
+                }
+            }
+            at += record_length
+        }
+    }
+    _ = std.fs.close(std.fs.File.{ .descriptor = handle })
+    return newest
+}
+
+// A backup file's program, pid and SECONDS.
+pub const RunFn = fn(context: *anyopaque, program: []const u8, pid: u64, seconds: u64) -> void
+
+// For each backup file in the directories of `root` (zero-terminated)
+// that ends in `extension` (PID-SECONDS.EXTENSION): `each` with its
+// program (its directory's name), pid and SECONDS.
+pub fn eachRun(root: [*]const u8, extension: []const u8, each: RunFn, context: *anyopaque) -> void {
+    const handle = std.fs.open(root, 65536, 0).descriptor
+    if handle < 0 { return }
+    var root_length: usize = 0
+    while root[root_length] != 0 && root_length < 4000 { root_length += 1 }
+    var entries: [8192]u8 = undefined
+    const entry_bytes: [*]u8 = &entries
+    var inner: [8192]u8 = undefined
+    const inner_bytes: [*]u8 = &inner
+    var path: [4400]u8 = undefined
+    const path_bytes: [*]u8 = &path
+    while true {
+        const got = std.fs.readDirectory(std.fs.File.{ .descriptor = handle }, entry_bytes, 8192)
+        if got <= 0 { break }
+        var at: usize = 0
+        while at < @bitCast(usize, got) {
+            const record_length = @intCast(usize, entry_bytes[at + 16]) | (@intCast(usize, entry_bytes[at + 17]) << 8)
+            var name_end = at + 19
+            while entry_bytes[name_end] != 0 { name_end += 1 }
+            const program = entry_bytes[at + 19..name_end]
+            if program.length > 0 && program[0] != 46 && program.length < 256 {
+                var length = append(path_bytes, 0, root[0..root_length])
+                length = append(path_bytes, length, "/")
+                length = append(path_bytes, length, program)
+                path_bytes[length] = 0
+                const directory_handle = std.fs.open(path_bytes, 65536, 0).descriptor
+                if directory_handle >= 0 {
+                    while true {
+                        const inner_got = std.fs.readDirectory(std.fs.File.{ .descriptor = directory_handle }, inner_bytes, 8192)
+                        if inner_got <= 0 { break }
+                        var inner_at: usize = 0
+                        while inner_at < @bitCast(usize, inner_got) {
+                            const inner_length = @intCast(usize, inner_bytes[inner_at + 16]) | (@intCast(usize, inner_bytes[inner_at + 17]) << 8)
+                            var file_end = inner_at + 19
+                            while inner_bytes[file_end] != 0 { file_end += 1 }
+                            const file = inner_bytes[inner_at + 19..file_end]
+                            if file.length > extension.length && index_module.sameBytes(file[file.length - extension.length..file.length], extension) {
+                                const stem = file[0..file.length - extension.length]
+                                var pid_end: usize = 0
+                                const seconds = splitStem(stem, &pid_end)
+                                var number: usize = 0
+                                const pid = parseNumber(stem, &number)
+                                if seconds != 0 && pid != 0 && number == pid_end { each(context, program, pid, seconds) }
+                            }
+                            inner_at += inner_length
+                        }
+                    }
+                    _ = std.fs.close(std.fs.File.{ .descriptor = directory_handle })
+                }
+            }
+            at += record_length
+        }
+    }
+    _ = std.fs.close(std.fs.File.{ .descriptor = handle })
+}
+
+fn addRun(context: *anyopaque, program: []const u8, pid: u64, seconds: u64) -> void {
+    const memory: *Memory = unsafe { @ptrCast(*Memory, context) }
+    addSnapshotOf(memory, program, pid, seconds)
 }
 
 // For each file in `directory` (zero-terminated) ending in `extension`:
@@ -382,13 +515,20 @@ fn addStem(context: *anyopaque, stem: []const u8) -> void {
 }
 
 fn addSnapshot(memory: *Memory, stem: []const u8) -> void {
-    if memory.*.count >= MAX_SNAPSHOTS || memory.*.namesUsed + stem.length > MAX_SNAPSHOTS * 128 { return }
     var name_end: usize = 0
     const pid = splitStem(stem, &name_end)
     if pid == 0 { return }
+    addSnapshotOf(memory, stem[0..name_end], pid, 0)
+}
+
+// A snapshot of `name`'s process `pid` (SECONDS: a backup file's run, 0:
+// the directory before).
+fn addSnapshotOf(memory: *Memory, name: []const u8, pid: u64, seconds: u64) -> void {
+    if memory.*.count >= MAX_SNAPSHOTS || memory.*.namesUsed + name.length > MAX_SNAPSHOTS * 128 { return }
     const which = memory.*.count
+    memory.*.runSeconds[which] = seconds
     memory.*.nameStart[which] = @intCast(u32, memory.*.namesUsed)
-    for byte in stem[0..name_end] {
+    for byte in name {
         memory.*.names[memory.*.namesUsed] = byte
         memory.*.namesUsed += 1
     }
@@ -422,6 +562,12 @@ pub fn appendNumber(into: [*]u8, at: usize, value: u64) -> usize {
 // The path of snapshot `which` into `into` (4096 bytes); its length.
 fn pathOf(memory: *Memory, which: usize, into: [*]u8) -> usize {
     var length: usize = 0
+    if memory.*.runSeconds[which] != 0 {
+        length = runPath(memory.*.live[0..memory.*.liveLength], nameOf(memory, which), memory.*.pid[which], memory.*.runSeconds[which], into)
+        length = append(into, length, ".memory")
+        into[length] = 0
+        return length
+    }
     while length < memory.*.directoryLength {
         into[length] = memory.*.directory[length]
         length += 1
@@ -433,6 +579,18 @@ fn pathOf(memory: *Memory, which: usize, into: [*]u8) -> usize {
     length = append(into, length, ".memory")
     into[length] = 0
     return length
+}
+
+// ROOT/PROGRAM/PID-SECONDS, a backup file's path but its extension, into
+// `into`; its length.
+pub fn runPath(root: []const u8, program: []const u8, pid: u64, seconds: u64, into: [*]u8) -> usize {
+    var length = append(into, 0, root)
+    length = append(into, length, "/")
+    length = append(into, length, program)
+    length = append(into, length, "/")
+    length = appendNumber(into, length, pid)
+    length = append(into, length, "-")
+    return appendNumber(into, length, seconds)
 }
 
 fn headerTime(memory: *Memory, which: usize) -> u64 {

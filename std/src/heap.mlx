@@ -19,8 +19,15 @@
 // (watch): allocator() then hands out the debug allocator over the heap,
 // so every block is seen with the functions that asked for it and the
 // size class it took, and the heap's slabs (page_allocator.backing) are
-// not blocks of the program's. deinit() gives the slabs back where a
-// program ends on purpose; the operating system takes them otherwise.
+// not blocks of the program's. A watch can begin while the program runs
+// (std.leaks.watchFromNow, a live watcher's memory bit): the heap's own
+// interface, which a program may have kept from before (a service's
+// long-lived list), reads the watch word on each call (one load, from
+// beside the heap, and a branch that is not taken while nobody watches)
+// and hands the call over to the debug allocator while it is set; the
+// debug allocator's child is rawUnwatched(), which does not look.
+// deinit() gives the slabs back where a program ends on purpose; the
+// operating system takes them otherwise.
 // (No import of the std root: this module is in the compiler's own
 // import closure, which stays what mlx0 and the previous canonical
 // compiler build, tools/check_bootstrap.sh.)
@@ -42,15 +49,15 @@ pub const Heap = gpa.Heap
 
 // The shared part of the header page: a state word (0 not made, 1 being
 // made, 2 ready), the debug allocator watching the heap (0: none), the
-// heap itself from HEAP_AT on.
+// heap itself from HEAP_AT on (the watch word so lies WATCH_BEFORE bytes
+// before the heap, which is the interface's context).
 const STATE_AT: usize = 0
 const WATCH_AT: usize = 8
 const HEAP_AT: usize = 64
-
-// This image's own heap, where the region cannot be had.
-var own: Heap = undefined
-var ownState: u32 = 0
-var ownWatch: usize = 0
+const WATCH_BEFORE: usize = HEAP_AT - WATCH_AT
+// This image's own heap, where the region cannot be had: a page laid out
+// as the header page is (zero to begin with, as undefined data is).
+var ownRegion: [512]usize = undefined
 
 // Found: the heap's address and the words' (0: this image's own). `heap`
 // is published last, with a release store, so a thread that sees it
@@ -74,12 +81,10 @@ fn wordAt(address: usize) -> *usize {
 fn make() -> void {
     if heap != 0 { return }
     const shared = tiny.shared()
-    var state: *u32 = &ownState
-    var address = @intFromPtr(&own)
-    if shared != 0 {
-        unsafe { state = @ptrFromInt(*u32, shared + STATE_AT) }
-        address = shared + HEAP_AT
-    }
+    const region = if shared != 0 { shared } else { @intFromPtr(&ownRegion) }
+    var state: *u32 = undefined
+    unsafe { state = @ptrFromInt(*u32, region + STATE_AT) }
+    const address = region + HEAP_AT
     const won = @cmpxchgStrong(u32, state, 0, 1, acquire, monotonic)
     if won.0 {
         heapAt(address).* = gpa.init(pages.backing())
@@ -92,8 +97,7 @@ fn make() -> void {
 }
 
 fn watchWord() -> *usize {
-    if words == 0 { return &ownWatch }
-    return wordAt(words + WATCH_AT)
+    return wordAt(heap - WATCH_BEFORE)
 }
 
 // The heap itself.
@@ -110,7 +114,23 @@ pub fn pointer() -> *Heap {
 // at most 2 MiB the keep cleared (gpa.KEEP_MOST); clearing it here would
 // touch every page of it (a 340 MiB table made, a 340 MiB resident
 // program that never used it).
+//
+// The interface's functions look at the watch word first (a plain load:
+// an acquire load on x86_64; the debug allocator was made before it was
+// published) and hand the call to the debug allocator while it is set;
+// the unwatched ones below are what the debug allocator wraps. The load
+// and the unwatched body are written out in each, not calls (the
+// compiler makes a call of a helper; 10^7 blocks of 32 bytes taken and
+// given back: 1123 ms before the watch word, 1130 with it, 1174 with
+// the calls).
+//
+// The debug allocator watching the heap of `context`, as an allocator.
+fn debugOf(context: *anyopaque) -> Allocator {
+    unsafe { return debug.interface(@ptrFromInt(*debug.DebugAllocator, @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).*)) }
+}
+
 fn zeroedAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    unsafe { if @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).* != 0 { return debugOf(context).rawAlloc(length, alignment) } }
     const inner = gpa.interface(heapOf(context))
     const block = inner.rawAlloc(length, alignment)
     if block != null && length <= gpa.LARGEST_CLASS { mem.zero(block.?, length) }
@@ -118,6 +138,7 @@ fn zeroedAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
 }
 
 fn zeroedResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> bool {
+    unsafe { if @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).* != 0 { return debugOf(context).rawResize(memory, length, alignment, new_length) } }
     const inner = gpa.interface(heapOf(context))
     if !inner.rawResize(memory, length, alignment, new_length) { return false }
     if new_length > length { mem.zero(memory + length, new_length - length) }
@@ -125,6 +146,7 @@ fn zeroedResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: us
 }
 
 fn zeroedRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> ?[*]u8 {
+    unsafe { if @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).* != 0 { return debugOf(context).rawRemap(memory, length, alignment, new_length) } }
     const inner = gpa.interface(heapOf(context))
     const moved = inner.rawRemap(memory, length, alignment, new_length)
     if moved != null && new_length > length { mem.zero(moved.? + length, new_length - length) }
@@ -132,6 +154,38 @@ fn zeroedRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usi
 }
 
 fn zeroedFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
+    unsafe {
+        if @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).* != 0 {
+            debugOf(context).rawFree(memory, length, alignment)
+            return
+        }
+    }
+    const inner = gpa.interface(heapOf(context))
+    inner.rawFree(memory, length, alignment)
+}
+
+fn unwatchedAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    const inner = gpa.interface(heapOf(context))
+    const block = inner.rawAlloc(length, alignment)
+    if block != null && length <= gpa.LARGEST_CLASS { mem.zero(block.?, length) }
+    return block
+}
+
+fn unwatchedResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> bool {
+    const inner = gpa.interface(heapOf(context))
+    if !inner.rawResize(memory, length, alignment, new_length) { return false }
+    if new_length > length { mem.zero(memory + length, new_length - length) }
+    return true
+}
+
+fn unwatchedRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> ?[*]u8 {
+    const inner = gpa.interface(heapOf(context))
+    const moved = inner.rawRemap(memory, length, alignment, new_length)
+    if moved != null && new_length > length { mem.zero(moved.? + length, new_length - length) }
+    return moved
+}
+
+fn unwatchedFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
     const inner = gpa.interface(heapOf(context))
     inner.rawFree(memory, length, alignment)
 }
@@ -163,15 +217,26 @@ pub fn allocator() -> Allocator {
     return zeroed(heap)
 }
 
-// The heap's own interface, unwatched: what the debug allocator wraps.
-pub fn raw() -> Allocator {
+// The heap's own interface, which never looks at the watch word: what the
+// debug allocator wraps (through the watched one it would hand each call
+// back to itself).
+pub fn rawUnwatched() -> Allocator {
     make()
-    return zeroed(heap)
+    unsafe {
+        return Allocator.{
+            .context = @ptrCast(*anyopaque, heapAt(heap)),
+            .allocFn = unwatchedAlloc,
+            .resizeFn = unwatchedResize,
+            .remapFn = unwatchedRemap,
+            .freeFn = unwatchedFree,
+        }
+    }
 }
 
-// From now on allocator() is `state` over the heap (std.leaks); `state`
-// must have been made with raw() as its child. The heap keeps no freed
-// mapping from now on (a leak run sees each come and go).
+// From now on allocator() is `state` over the heap (std.leaks), and the
+// heap's own interface, kept from before or not, hands its calls to it;
+// `state` must have been made with rawUnwatched() as its child. The heap
+// keeps no freed mapping from now on (a leak run sees each come and go).
 pub fn watch(state: *debug.DebugAllocator) -> void {
     make()
     gpa.keepNothing(heapAt(heap))

@@ -1,0 +1,933 @@
+// std.live and std.live_read in one program (tests/run_live.sh): the
+// program makes its live segment, attaches a reader to it as a watcher
+// would (from the same mapping here), writes frames, samples, allocations,
+// a snapshot and names, and reads each back field by field; then laps the
+// frame ring (7300 frames into 7200 places) and checks that a fresh reader
+// starts at the oldest frame still there, reads the rest in order and
+// never one torn; then the watcher's control word is seen by the program;
+// last the segment is mapped again from its descriptor (live_read.map), as
+// a watcher maps it, read-only and writable.
+//
+// Mode `checkpoints` (run with MLX_LIVE_TEST_CLOCK=100, a second in 10 ms):
+// std.live's check points make no segment before the program has lived a
+// second and one after; a watcher's FRAMES bit turns the frames' toggle on,
+// and off once its heartbeat stood still for 10 s; a forked child makes a
+// segment of its own and never writes into its parent's. Mode `branch`:
+// the same without the page a child sees zeroed (as on brixOS): the child
+// lets its parent's segment go at its first check point. Mode `flags`
+// (run with MLX_PROFILE=1 as well): the segment is made at once, PROFILE
+// is on from the first check point and stays on without a heartbeat.
+//
+// Mode `frames` (run with MLX_LIVE_TEST_CLOCK=100): a watcher's FRAMES bit
+// turns the recording of std.diagnostics on; 50 frames of 2 ms each reach
+// the reader once each, in order, with their processor time; a GPU time
+// that arrives later is a second entry of its frame, which the reader's
+// keepFrame folds into the first; with the bit off, 10 more frames add
+// nothing to the ring.
+//
+// Mode `profile` (run with MLX_LIVE_TEST_CLOCK=100): a watcher's PROFILE
+// bit starts the main thread's sampler; 300 ms in `spin` (busy) and 300
+// ms in `rest` (asleep, a sleep the samples interrupt) give 80 samples or
+// more, at least 40 % with `spin` among their names and 40 % with `rest`
+// (the names given at the check points); a 100 ms sleep with the sampler
+// running still sleeps 100 ms, std.time's and std.linux's, and so does a
+// 100 ms wait for a pipe nobody writes to (poll, epoll); with the bit
+// off, 200 ms add no sample. Mode `profile_fork` (with MLX_PROFILE=1 as
+// well): a forked child, whose parent's timer it does not inherit, samples
+// into its own segment after its first check point.
+//
+// Mode `memory` (run with MLX_LIVE_TEST_CLOCK=100): the heap's allocator,
+// kept before anything else, gives 100 blocks of 48 bytes; a watcher's
+// MEMORY bit starts std.leaks from then on; the 100 freed are blocks from
+// before watching (counted, no invalid free said); 30 blocks of 200 bytes
+// taken through the allocator kept in `grow` are seen: a second later the
+// segment's snapshot has a place of `grow` with 30 blocks, and the
+// allocation ring 30 entries or more whose place is named `grow`; its
+// mark and leak reports say nothing (MLX_LEAK_CHECK's: watching does not
+// change what a program says), and finish says the program ENDED (and
+// RUNNING again at the next look, since it goes on). Mode
+// `memory_unwatched`: the same without the bit, nothing seen.
+//
+// Backup files ($XDG_STATE_HOME/mlx/live/live_program/PID-SECONDS.*):
+// mode `frames_file` (run with MLX_FRAMES=1) draws 12 frames, flushes them
+// (a panel's end) and says its pid on stdout; mode `profile_file` (with
+// MLX_PROFILE=1 and MLX_LIVE_TEST_CLOCK=100) spends 300 ms in `spin`, its
+// profile rewritten each second of the live clock; mode `crash` (with
+// MLX_FRAMES=1 and MLX_PROFILE=1, on the real clock) says its pid, draws 15
+// frames, spends 500 ms in `spin` and writes through a null pointer: its
+// crash leaves the 15 frames and the samples up to it in its files. It
+// does so in a forked child whose segment the parent maps (through
+// /proc/PID/fd) before the crash: after it, the segment says CRASHED.
+//
+// Exits 13 when all hold, else the number of the check that failed.
+const std = @import("std")
+const crash = @import("std.crash")
+const live = @import("std.live")
+const live_read = @import("std.live_read")
+const diagnostics = @import("std.diagnostics")
+const leaks = @import("std.leaks")
+const turns_module = @import("std.turns")
+const host = @import("../../std/bootstrap/os/host.mlx")
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var at: usize = 0
+    while at < a.length {
+        if a[at] != b[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+fn checks() -> u8 {
+    if live.address() != 0 || live.descriptor() != -1 || live.wanted() != 0 { return 1 }
+    if !live.create("live_program") { return 2 }
+    const base = live.address()
+    if base == 0 || live.size() == 0 || live.descriptor() < 0 { return 3 }
+    // Its descriptor out of the low ones the program takes.
+    if live.descriptor() < 512 { return 185 }
+    // Made once per process: a second create keeps the segment.
+    if !live.create("live_program") || live.address() != base { return 4 }
+
+    var reader: live_read.Reader = undefined
+    if !live_read.attach(&reader, base, live.size()) { return 5 }
+    if live_read.state(&reader) != live.RUNNING { return 6 }
+    if !same(live_read.program(&reader), "live_program") { return 7 }
+    if live_read.pid(&reader) == 0 { return 8 }
+    // Something that is not a segment is not attached to.
+    var not_a_segment: [64]usize = undefined
+    var at: usize = 0
+    while at < 64 {
+        not_a_segment[at] = 7
+        at += 1
+    }
+    var other: live_read.Reader = undefined
+    if live_read.attach(&other, @intFromPtr(&not_a_segment), 512) { return 9 }
+
+    // Frames.
+    var frame: live_read.Frame = undefined
+    if live_read.nextFrame(&reader, &frame) { return 10 }
+    live.putFrame(1, 1000, 200, 300)
+    live.putFrame(2, 2000, 210, 310)
+    live.putFrame(3, 3000, 220, 320)
+    var number: usize = 1
+    while number <= 3 {
+        if !live_read.nextFrame(&reader, &frame) { return 11 }
+        if frame.number != number || frame.start_ns != number * 1000 { return 12 }
+        if frame.cpu_ns != 190 + number * 10 || frame.gpu_ns != 290 + number * 10 { return 13 }
+        number += 1
+    }
+    if live_read.nextFrame(&reader, &frame) { return 14 }
+
+    // Samples, three return addresses each.
+    var returns: [3]usize = [3]usize{ 4096, 8192, 12288 }
+    live.putSample(5000, 2, &returns, 3)
+    returns[0] = 4097
+    live.putSample(10000, 3, &returns, 3)
+    var sample: live_read.Sample = undefined
+    if !live_read.nextSample(&reader, &sample) { return 15 }
+    if sample.time_ns != 5000 || sample.frame != 2 || sample.depth != 3 { return 16 }
+    if sample.returns[0] != 4096 || sample.returns[1] != 8192 || sample.returns[2] != 12288 { return 17 }
+    if !live_read.nextSample(&reader, &sample) { return 18 }
+    if sample.time_ns != 10000 || sample.frame != 3 || sample.depth != 3 || sample.returns[0] != 4097 { return 19 }
+    if live_read.nextSample(&reader, &sample) { return 20 }
+
+    // Allocations: one made, one freed.
+    live.putAllocation(6000, 2, 77, 4096, false)
+    live.putAllocation(7000, 3, 78, 64, true)
+    var allocation: live_read.Allocation = undefined
+    if !live_read.nextAllocation(&reader, &allocation) { return 21 }
+    if allocation.time_ns != 6000 || allocation.frame != 2 || allocation.place != 77 || allocation.bytes != 4096 || allocation.freed { return 22 }
+    if !live_read.nextAllocation(&reader, &allocation) { return 23 }
+    if allocation.time_ns != 7000 || allocation.frame != 3 || allocation.place != 78 || allocation.bytes != 64 || !allocation.freed { return 24 }
+    if live_read.nextAllocation(&reader, &allocation) { return 25 }
+
+    // Snapshots: none yet, then the newest of two.
+    if live_read.snapshot(&reader).length != 0 { return 26 }
+    const first = "memory\t0"
+    live.putSnapshot(first.pointer, first.length)
+    const second = "memory\t1"
+    live.putSnapshot(second.pointer, second.length)
+    if !same(live_read.snapshot(&reader), "memory\t1") { return 27 }
+
+    // Names.
+    if live.named(4096) || live_read.nameOf(&reader, 4096).length != 0 { return 28 }
+    live.putName(4096, "tests/support/live_program.mlx:1:main")
+    live.putName(8192, "tests/support/live_program.mlx:2:checks")
+    if !live.named(4096) || !live.named(8192) || live.named(12288) { return 29 }
+    if !same(live_read.nameOf(&reader, 4096), "tests/support/live_program.mlx:1:main") { return 30 }
+    if !same(live_read.nameOf(&reader, 8192), "tests/support/live_program.mlx:2:checks") { return 31 }
+
+    // The frame ring lapped: a fresh reader starts at the oldest frame
+    // still there (the 100th of these 7300) and reads the rest in order.
+    number = 0
+    while number < 7300 {
+        live.putFrame(number, number, 1, 2)
+        number += 1
+    }
+    var fresh: live_read.Reader = undefined
+    if !live_read.attach(&fresh, base, live.size()) { return 32 }
+    if !live_read.nextFrame(&fresh, &frame) { return 33 }
+    if frame.number != 100 || frame.start_ns != 100 { return 34 }
+    var expected: usize = 101
+    while live_read.nextFrame(&fresh, &frame) {
+        if frame.number != expected || frame.start_ns != expected || frame.cpu_ns != 1 || frame.gpu_ns != 2 { return 35 }
+        expected += 1
+    }
+    if expected != 7300 { return 36 }
+    // The first reader, lapped too, skips to the oldest one as well.
+    if !live_read.nextFrame(&reader, &frame) || frame.number != 100 { return 37 }
+
+    // The watcher's control word, its heartbeat, the program's state.
+    live_read.setWanted(&reader, live.PROFILE)
+    if live.wanted() != live.PROFILE { return 38 }
+    live_read.heartbeat(&reader)
+    live.setState(live.ENDED)
+    if live_read.state(&reader) != live.ENDED { return 39 }
+
+    // The segment mapped again from what names it (as a watcher maps the
+    // descriptor it was given, or the handle): read-only, it reads as the
+    // program's own mapping; writable, its control word reaches the
+    // program.
+    const seen = live_read.map(live.descriptor(), false)
+    var mapped: live_read.Reader = undefined
+    if seen == 0 || seen == base || !live_read.attach(&mapped, seen, live.size()) { return 180 }
+    if !same(live_read.program(&mapped), "live_program") || live_read.pid(&mapped) != live_read.pid(&reader) { return 181 }
+    live.putFrame(9000, 9000, 1, 2)
+    var last: live_read.Frame = undefined
+    var any = false
+    while live_read.nextFrame(&mapped, &frame) {
+        last = frame
+        any = true
+    }
+    if !any || last.number != 9000 { return 182 }
+    live_read.unmap(seen)
+    const watched = live_read.map(live.descriptor(), true)
+    var watching: live_read.Reader = undefined
+    if watched == 0 || !live_read.attach(&watching, watched, live.size()) { return 183 }
+    live_read.setWanted(&watching, live.MEMORY)
+    if live.wanted() != live.MEMORY { return 184 }
+    live_read.unmap(watched)
+    return 13
+}
+
+// The toggles' calls: how many with true, how many with false.
+var framesOn: usize = 0
+var framesOff: usize = 0
+var profileOn: usize = 0
+var profileOff: usize = 0
+
+fn turnFrames(on: bool) -> void {
+    if on { framesOn += 1 } else { framesOff += 1 }
+}
+
+fn turnProfile(on: bool) -> void {
+    if on { profileOn += 1 } else { profileOff += 1 }
+}
+
+// Check points until std.live's clock reads `until_ms` milliseconds alive.
+fn checkPointsUntil(until_ms: usize) -> void {
+    live.checkPoint()
+    while live.aliveNs() < until_ms * 1000000 { live.checkPoint() }
+}
+
+fn frameHead(base: usize) -> usize {
+    unsafe { return @atomicLoad(usize, @ptrFromInt(*usize, base + live.FRAME_HEAD_AT), acquire) }
+}
+
+fn checkpoints(child_page: bool) -> u8 {
+    if !child_page { live.withoutChildPage() }
+    _ = crash.install()
+    live.onChange(live.FRAMES, turnFrames)
+    // Before a second alive: no segment.
+    checkPointsUntil(500)
+    if live.address() != 0 { return 40 }
+    // After it: the segment, this process's.
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 { return 41 }
+    var reader: live_read.Reader = undefined
+    if !live_read.attach(&reader, base, live.size()) { return 42 }
+    const parent = live_read.pid(&reader)
+    if parent == 0 || framesOn != 0 || framesOff != 0 || live.on(live.FRAMES) { return 43 }
+    // A watcher wants frames: the toggle runs once, with true.
+    live_read.setWanted(&reader, live.FRAMES)
+    live_read.heartbeat(&reader)
+    checkPointsUntil(1500)
+    if framesOn != 1 || framesOff != 0 || !live.on(live.FRAMES) { return 44 }
+    // Its heartbeat keeps them on past 10 s.
+    var second: usize = 2
+    while second < 14 {
+        live_read.heartbeat(&reader)
+        checkPointsUntil(second * 1000)
+        second += 1
+    }
+    if framesOn != 1 || framesOff != 0 || !live.on(live.FRAMES) { return 45 }
+    // Its heartbeat stands still: still on after 9 s, off after 10.5 s.
+    live_read.heartbeat(&reader)
+    checkPointsUntil(14000)
+    checkPointsUntil(23000)
+    if framesOn != 1 || framesOff != 0 { return 46 }
+    checkPointsUntil(24500)
+    if framesOn != 1 || framesOff != 1 || live.on(live.FRAMES) { return 47 }
+
+    // A forked child writes nothing into its parent's segment, before its
+    // next check point or after it, where it has a segment of its own.
+    const head = frameHead(base)
+    const child = std.linux.process.fork()
+    if child < 0 { return 48 }
+    if child == 0 {
+        var code: usize = 13
+        // Without the page, the child has its parent's segment until its
+        // check point (and so writes nothing before it here).
+        if child_page {
+            live.putFrame(1, 1, 1, 1)
+            if live.address() != 0 { code = 50 }
+        } else if live.address() != base {
+            code = 56
+        }
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        const own = live.address()
+        var mine: live_read.Reader = undefined
+        if code == 13 && (own == 0 || !live_read.attach(&mine, own, live.size())) { code = 51 }
+        if code == 13 && (live_read.pid(&mine) == parent || live_read.pid(&mine) == 0) { code = 52 }
+        var number: usize = 0
+        while number < 5 {
+            live.putFrame(number, number, 1, 1)
+            number += 1
+        }
+        var frame: live_read.Frame = undefined
+        if code == 13 && !live_read.nextFrame(&mine, &frame) { code = 53 }
+        std.linux.exitGroup(code)
+    }
+    var status: usize = 0
+    if std.linux.process.waitProcess(child, &status, 0) != child { return 49 }
+    const code = std.linux.process.exitStatus(status)
+    if code != 13 { return @intCast(u8, code) }
+    if frameHead(base) != head { return 54 }
+    if live_read.pid(&reader) != parent || live.address() != base { return 55 }
+    return 13
+}
+
+fn flags() -> u8 {
+    _ = crash.install()
+    // Started with a flag: the segment from the start, the whole run in it.
+    if live.address() == 0 { return 61 }
+    live.onChange(live.PROFILE, turnProfile)
+    live.onChange(live.FRAMES, turnFrames)
+    // From the first check point.
+    live.checkPoint()
+    if profileOn != 1 || profileOff != 0 || !live.on(live.PROFILE) { return 60 }
+    // On without a heartbeat, past the segment and past 10 s.
+    checkPointsUntil(12000)
+    if live.address() == 0 { return 62 }
+    if profileOn != 1 || profileOff != 0 || !live.on(live.PROFILE) { return 63 }
+    if framesOn != 0 || framesOff != 0 || live.on(live.FRAMES) { return 64 }
+    return 13
+}
+
+// Real nanoseconds (the live clock may be sped up).
+fn realNs() -> usize {
+    var seconds: isize = 0
+    var nanoseconds: isize = 0
+    if !host.clock(host.MONOTONIC, &seconds, &nanoseconds) { return 0 }
+    return @bitCast(usize, seconds) * 1000000000 + @bitCast(usize, nanoseconds)
+}
+
+// A frame with 2 ms of work in it (the watcher's heartbeat kept up).
+fn drawFrame(reader: *live_read.Reader) -> usize {
+    live_read.heartbeat(reader)
+    const serial = diagnostics.frameBegin()
+    const until = realNs() + 2000000
+    while realNs() < until { }
+    diagnostics.frameEnd()
+    return serial
+}
+
+fn frames() -> u8 {
+    _ = crash.install()
+    // One frame before the segment: not recorded (no MLX_FRAMES), but it
+    // makes std.diagnostics ask std.live to be told.
+    if diagnostics.frameBegin() != 0 { return 70 }
+    diagnostics.frameEnd()
+    checkPointsUntil(1200)
+    const base = live.address()
+    var reader: live_read.Reader = undefined
+    if base == 0 || !live_read.attach(&reader, base, live.size()) { return 71 }
+    var frame: live_read.Frame = undefined
+    // Nobody wants frames yet: none recorded.
+    if drawFrame(&reader) != 0 || live_read.nextFrame(&reader, &frame) { return 72 }
+    live_read.setWanted(&reader, live.FRAMES)
+    live_read.heartbeat(&reader)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if !live.on(live.FRAMES) { return 73 }
+    var count: usize = 0
+    var last: usize = 0
+    while count < 50 {
+        const serial = drawFrame(&reader)
+        if serial == 0 || serial <= last { return 74 }
+        last = serial
+        count += 1
+    }
+    var kept: [64]live_read.Frame = undefined
+    var length: usize = 0
+    var entries: usize = 0
+    var before: usize = 0
+    while live_read.nextFrame(&reader, &frame) {
+        if frame.number <= before || frame.cpu_ns < 2000000 || frame.gpu_ns != 0 { return 75 }
+        before = frame.number
+        live_read.keepFrame(&kept, &length, 64, frame)
+        entries += 1
+    }
+    if entries != 50 || length != 50 { return 76 }
+    // The GPU's time on the 20th frame, noted later: one more entry.
+    const twentieth = kept[19].number
+    diagnostics.frameGpu(twentieth, 1500000)
+    if !live_read.nextFrame(&reader, &frame) || frame.number != twentieth || frame.gpu_ns != 1500000 { return 77 }
+    if frame.cpu_ns != kept[19].cpu_ns || frame.start_ns != kept[19].start_ns { return 78 }
+    live_read.keepFrame(&kept, &length, 64, frame)
+    if length != 50 || kept[19].gpu_ns != 1500000 || kept[18].gpu_ns != 0 || kept[20].gpu_ns != 0 { return 79 }
+    if live_read.nextFrame(&reader, &frame) { return 80 }
+    // Off: 10 more frames, nothing in the ring.
+    live_read.setWanted(&reader, 0)
+    live_read.heartbeat(&reader)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if live.on(live.FRAMES) { return 81 }
+    const head = frameHead(base)
+    count = 0
+    while count < 10 {
+        if drawFrame(&reader) != 0 { return 82 }
+        count += 1
+    }
+    if frameHead(base) != head || live_read.nextFrame(&reader, &frame) { return 83 }
+    // And on again: the numbers go on from the last.
+    live_read.setWanted(&reader, live.FRAMES)
+    live_read.heartbeat(&reader)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    const again = drawFrame(&reader)
+    if again != last + 1 || !live_read.nextFrame(&reader, &frame) || frame.number != again { return 84 }
+    return 13
+}
+
+// The watcher of mode `profile`, whose heartbeat the loops keep up.
+var watcher: live_read.Reader = undefined
+
+fn sampleHead(base: usize) -> usize {
+    unsafe { return @atomicLoad(usize, @ptrFromInt(*usize, base + live.SAMPLE_HEAD_AT), acquire) }
+}
+
+// Busy for `duration_ns`, check points and heartbeats on the way.
+fn spin(duration_ns: usize) -> void {
+    const until = realNs() + duration_ns
+    while realNs() < until {
+        live_read.heartbeat(&watcher)
+        live.checkPoint()
+    }
+}
+
+// Asleep for `duration_ns`, 20 ms at a time, check points and heartbeats
+// in between.
+fn rest(duration_ns: usize) -> void {
+    const until = realNs() + duration_ns
+    while realNs() < until {
+        live_read.heartbeat(&watcher)
+        live.checkPoint()
+        _ = std.time.sleepNanoseconds(20000000)
+    }
+}
+
+fn endsWith(text: []const u8, end: []const u8) -> bool {
+    return text.length >= end.length && same(text[text.length - end.length..text.length], end)
+}
+
+fn startsWith(text: []const u8, start: []const u8) -> bool {
+    return text.length >= start.length && same(text[0..start.length], start)
+}
+
+// Whether a sample has a return address named `path:LINE:function` (this
+// file's `function`).
+fn sampled(reader: *live_read.Reader, sample: *live_read.Sample, function: []const u8) -> bool {
+    var at: usize = 0
+    while at < sample.*.depth {
+        const name = live_read.nameOf(reader, sample.*.returns[at])
+        if startsWith(name, "tests/support/live_program.mlx:") && endsWith(name, function) && name[name.length - function.length - 1] == 58 { return true }
+        at += 1
+    }
+    return false
+}
+
+fn profile() -> u8 {
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 90 }
+    var sample: live_read.Sample = undefined
+    if live.on(live.PROFILE) || live_read.nextSample(&watcher, &sample) { return 91 }
+    live_read.setWanted(&watcher, live.PROFILE)
+    live_read.heartbeat(&watcher)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if !live.on(live.PROFILE) { return 92 }
+    // Samples from here on.
+    while live_read.nextSample(&watcher, &sample) { }
+    spin(300000000)
+    rest(300000000)
+    // The names of the last samples' new return addresses.
+    live.wake()
+    live.checkPoint()
+    var total: usize = 0
+    var in_spin: usize = 0
+    var in_rest: usize = 0
+    while live_read.nextSample(&watcher, &sample) {
+        total += 1
+        if sampled(&watcher, &sample, "spin") { in_spin += 1 }
+        if sampled(&watcher, &sample, "rest") { in_rest += 1 }
+    }
+    if total < 80 { return 93 }
+    if in_spin * 10 < total * 4 { return 94 }
+    if in_rest * 10 < total * 4 { return 95 }
+    // A sleep the sampler interrupts sleeps its whole time.
+    var before = realNs()
+    _ = std.time.sleepNanoseconds(100000000)
+    if realNs() - before < 100000000 { return 96 }
+    before = realNs()
+    std.linux.sleepMilliseconds(100)
+    if realNs() - before < 100000000 { return 97 }
+    // So do waits for a descriptor: a pipe nobody writes to, 100 ms each
+    // (std.linux.event's poll and epoll, host's poll), timed out, not
+    // interrupted.
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&ends) { return 106 }
+    before = realNs()
+    if std.linux.event.waitReady(ends[0], false, 100) != 0 || realNs() - before < 100000000 { return 107 }
+    before = realNs()
+    if host.readable(ends[0], 100000000) || realNs() - before < 100000000 { return 108 }
+    const event_loop = std.linux.event.createEventLoop()
+    if event_loop < 0 || !std.linux.event.watch(event_loop, ends[0], 1, false) { return 109 }
+    var events: std.linux.event.Events = undefined
+    before = realNs()
+    if std.linux.event.waitEvents(event_loop, &events, 100) != 0 || realNs() - before < 100000000 { return 110 }
+    _ = host.close(ends[0])
+    _ = host.close(ends[1])
+    _ = host.close(event_loop)
+    // Off: no sample in 200 ms.
+    live_read.setWanted(&watcher, 0)
+    live_read.heartbeat(&watcher)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if live.on(live.PROFILE) { return 98 }
+    const head = sampleHead(base)
+    spin(200000000)
+    if sampleHead(base) != head { return 99 }
+    return 13
+}
+
+// MLX_PROFILE=1: the parent samples, and so does a forked child, into its
+// own segment once it has one.
+fn profileFork() -> u8 {
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 100 }
+    spin(50000000)
+    if sampleHead(base) == 0 { return 101 }
+    const parent = live_read.pid(&watcher)
+    const child = std.linux.process.fork()
+    if child < 0 { return 102 }
+    if child == 0 {
+        var code: usize = 13
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        // (Its segment may be mapped where its parent's was.)
+        const own = live.address()
+        var mine: live_read.Reader = undefined
+        if own == 0 || !live_read.attach(&mine, own, live.size()) || live_read.pid(&mine) == parent { code = 103 }
+        if code == 13 {
+            spin(100000000)
+            if sampleHead(own) < 5 { code = 104 }
+        }
+        std.linux.exitGroup(code)
+    }
+    var status: usize = 0
+    if std.linux.process.waitProcess(child, &status, 0) != child { return 105 }
+    const code = std.linux.process.exitStatus(status)
+    if code != 13 { return @intCast(u8, code) }
+    return 13
+}
+
+// The blocks `grow` keeps.
+var grown: [30]usize = undefined
+
+fn grow(allocator: std.heap.Allocator) -> bool {
+    var at: usize = 0
+    while at < 30 {
+        const block = allocator.alloc(200, 8)
+        if block == null { return false }
+        grown[at] = @intFromPtr(block.?)
+        at += 1
+    }
+    return true
+}
+
+// A number at `at` in a snapshot's line (moved past it and its tab).
+fn numberAt(line: []const u8, at: *usize) -> usize {
+    var value: usize = 0
+    while at.* < line.length && line[at.*] >= 48 && line[at.*] <= 57 {
+        value = value * 10 + @intCast(usize, line[at.*] - 48)
+        at.* += 1
+    }
+    if at.* < line.length { at.* += 1 }
+    return value
+}
+
+// The blocks of the snapshot's place whose first function is this file's
+// `grow` (0: no such place).
+fn growBlocks(text: []const u8) -> usize {
+    var start: usize = 0
+    while start < text.length {
+        var end = start
+        while end < text.length && text[end] != 10 { end += 1 }
+        const line = text[start..end]
+        if startsWith(line, "place\t") {
+            var at: usize = 6
+            _ = numberAt(line, &at)
+            const blocks = numberAt(line, &at)
+            var field: usize = 0
+            while field < 4 {
+                _ = numberAt(line, &at)
+                field += 1
+            }
+            var first = at
+            while first < line.length && line[first] != 9 { first += 1 }
+            const function = line[at..first]
+            if startsWith(function, "tests/support/live_program.mlx:") && endsWith(function, ":grow") { return blocks }
+        }
+        start = end + 1
+    }
+    return 0
+}
+
+fn memory(watched: bool) -> u8 {
+    // Kept before anything else, as a service keeps its lists' allocator.
+    const kept = std.heap.allocator()
+    _ = crash.install()
+    var early: [100]usize = undefined
+    var at: usize = 0
+    while at < 100 {
+        const block = kept.alloc(48, 8)
+        if block == null { return 120 }
+        early[at] = @intFromPtr(block.?)
+        at += 1
+    }
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 121 }
+    if live.on(live.MEMORY) || live_read.snapshot(&watcher).length != 0 { return 122 }
+    if watched {
+        live_read.setWanted(&watcher, live.MEMORY)
+        live_read.heartbeat(&watcher)
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        if !live.on(live.MEMORY) { return 123 }
+    }
+    // The blocks from before watching, given back.
+    at = 0
+    while at < 100 {
+        unsafe { kept.free(@ptrFromInt([*]u8, early[at]), 48, 8) }
+        at += 1
+    }
+    const from_before: usize = if watched { 100 } else { 0 }
+    if leaks.fromBeforeCount() != from_before || leaks.problemCount() != 0 { return 124 }
+    if !grow(kept) { return 125 }
+    // Watching does not change what the program says: its mark and its
+    // reports (a panel's finish, the build runner's report) are
+    // MLX_LEAK_CHECK's, nothing here.
+    leaks.mark()
+    if leaks.report() != 0 { return 130 }
+    leaks.finish()
+    // finish is the program's end (a service's): its segment says so.
+    if live_read.state(&watcher) != live.ENDED { return 131 }
+    // A second and a bit, the watcher's heartbeat kept up.
+    const until = realNs() + 1100000000
+    while realNs() < until {
+        live_read.heartbeat(&watcher)
+        live.checkPoint()
+        _ = std.time.sleepNanoseconds(10000000)
+    }
+    // It went on: running again.
+    if live_read.state(&watcher) != live.RUNNING { return 132 }
+    var allocation: live_read.Allocation = undefined
+    var in_grow: usize = 0
+    while live_read.nextAllocation(&watcher, &allocation) {
+        const name = live_read.nameOf(&watcher, allocation.place)
+        if !allocation.freed && allocation.bytes == 200 && startsWith(name, "tests/support/live_program.mlx:") && endsWith(name, ":grow") { in_grow += 1 }
+    }
+    const text = live_read.snapshot(&watcher)
+    if !watched {
+        if text.length != 0 || in_grow != 0 || live.on(live.MEMORY) { return 126 }
+        return 13
+    }
+    if text.length == 0 || !startsWith(text, "memory\t") { return 127 }
+    if growBlocks(text) != 30 { return 128 }
+    if in_grow < 30 { return 129 }
+    return 13
+}
+
+// Mode `memory_again`: the watcher's MEMORY bit on, off and on again,
+// while the heap and the page allocator hand the same addresses out again
+// (the heap's free lists are last in, first out; the kernel maps a freed
+// range again): a block freed while watched, its address taken again
+// while not and given back is no double free, and goes back (the next
+// block is at its address again); so for pages; nothing said, no problem
+// counted, the pages unmapped, a freed block not poisoned. Last a double
+// free while watched: counted, not said.
+fn memoryAgain() -> u8 {
+    const kept = std.heap.allocator()
+    const page_blocks = std.page_allocator.init()
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 170 }
+    var round: usize = 0
+    while round < 2 {
+        live_read.setWanted(&watcher, live.MEMORY)
+        live_read.heartbeat(&watcher)
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        if !live.on(live.MEMORY) { return 171 }
+        // Watched: taken and given back (kept as freed, to tell a double
+        // free).
+        const first = kept.alloc(48, 8)
+        if first == null { return 172 }
+        mem_fill(first.?, 7, 48)
+        kept.free(first.?, 48, 8)
+        // Not poisoned: a watch changes nothing the program sees.
+        if first.?[40] != 7 { return 180 }
+        const page = page_blocks.alloc(65536, 4096)
+        if page == null { return 173 }
+        page_blocks.free(page.?, 65536, 4096)
+        live_read.setWanted(&watcher, 0)
+        live_read.heartbeat(&watcher)
+        checkPointsUntil(live.aliveNs() / 1000000 + 300)
+        if live.on(live.MEMORY) { return 174 }
+        // Not watched: the same addresses again, given back.
+        const again = kept.alloc(48, 8)
+        if again == null || @intFromPtr(again.?) != @intFromPtr(first.?) { return 175 }
+        kept.free(again.?, 48, 8)
+        // Given back indeed: the address once more.
+        const third = kept.alloc(48, 8)
+        if third == null || @intFromPtr(third.?) != @intFromPtr(first.?) { return 176 }
+        kept.free(third.?, 48, 8)
+        const page_again = page_blocks.alloc(65536, 4096)
+        if page_again == null { return 177 }
+        const reused = @intFromPtr(page_again.?) == @intFromPtr(page.?)
+        page_blocks.free(page_again.?, 65536, 4096)
+        // Unmapped: the range is not there any more.
+        if reused && host.pageMapped(@intFromPtr(page.?)) { return 178 }
+        if leaks.problemCount() != 0 { return 179 }
+        round += 1
+    }
+    // A double free while watched: counted, not said (the program's
+    // stderr is its own), the block not given back twice.
+    live_read.setWanted(&watcher, live.MEMORY)
+    live_read.heartbeat(&watcher)
+    checkPointsUntil(live.aliveNs() / 1000000 + 300)
+    if !live.on(live.MEMORY) { return 183 }
+    const twice = kept.alloc(48, 8)
+    if twice == null { return 181 }
+    kept.free(twice.?, 48, 8)
+    kept.free(twice.?, 48, 8)
+    if leaks.problemCount() != 1 { return 182 }
+    return 13
+}
+
+fn mem_fill(bytes: [*]u8, value: u8, length: usize) -> void {
+    var at: usize = 0
+    while at < length {
+        bytes[at] = value
+        at += 1
+    }
+}
+
+// The process's pid on stdout, a line.
+fn sayPid() -> void {
+    var line: [32]u8 = undefined
+    const bytes: [*]u8 = &line
+    var length: usize = 0
+    diagnostics.putNumber(bytes, &length, host.processId())
+    diagnostics.put(bytes, &length, "\n")
+    _ = host.write(1, @intFromPtr(bytes), length)
+}
+
+// A frame of 1 ms, without a watcher.
+fn drawPlain() -> void {
+    _ = diagnostics.frameBegin()
+    const until = realNs() + 1000000
+    while realNs() < until { }
+    diagnostics.frameEnd()
+}
+
+fn framesFile() -> u8 {
+    _ = crash.install()
+    sayPid()
+    var count: usize = 0
+    while count < 12 {
+        drawPlain()
+        count += 1
+    }
+    diagnostics.framesFlush()
+    return 13
+}
+
+fn profileFile() -> u8 {
+    _ = crash.install()
+    checkPointsUntil(1200)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 140 }
+    if !live.on(live.PROFILE) { return 141 }
+    spin(300000000)
+    return 13
+}
+
+// Modes `turns_reach` and `frames_reach` (run with MLX_LIVE_TEST_CLOCK=100):
+// a loop's turns (std.turns) and frames (std.diagnostics) are std.live's
+// check points, with no call of its own: 50 ms of them (5 s of the live
+// clock) make the segment, and a watcher's FRAMES bit is seen through
+// them.
+fn reach(by_frames: bool) -> u8 {
+    _ = crash.install()
+    var turns: turns_module.Turns = undefined
+    turns_module.begin(&turns, true, false)
+    var until = realNs() + 50000000
+    while realNs() < until {
+        if by_frames {
+            _ = diagnostics.frameBegin()
+            diagnostics.frameEnd()
+        } else {
+            turns_module.turn(&turns)
+        }
+    }
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 190 }
+    if live.on(live.FRAMES) { return 191 }
+    live_read.setWanted(&watcher, live.FRAMES)
+    live_read.heartbeat(&watcher)
+    until = realNs() + 20000000
+    while realNs() < until {
+        if by_frames {
+            _ = diagnostics.frameBegin()
+            diagnostics.frameEnd()
+        } else {
+            turns_module.turn(&turns)
+        }
+    }
+    if !live.on(live.FRAMES) { return 192 }
+    return 13
+}
+
+// Mode `profile_short` (with MLX_PROFILE=1, on the real clock): 300 ms in
+// `spin` without a check point, and main returns, with neither finish nor
+// a flush: the profile is backed up all the same, from the start (the
+// segment made at once) to the end (the program's end, std.live's hook).
+fn spinQuietly(duration_ns: usize) -> void {
+    const until = realNs() + duration_ns
+    while realNs() < until { }
+}
+
+fn profileShort() -> u8 {
+    _ = crash.install()
+    spinQuietly(300000000)
+    return 13
+}
+
+// Set to 0 where the compiler cannot see it: the null pointer written.
+var nowhere: usize = 0
+// The pipes of mode `crash`'s child: its segment's descriptor told to the
+// parent, and the parent's word to go on (-1: none).
+var toldBack: isize = -1
+var goAhead: isize = -1
+
+fn crashes() -> u8 {
+    _ = crash.install()
+    sayPid()
+    var count: usize = 0
+    while count < 15 {
+        drawPlain()
+        count += 1
+    }
+    checkPointsUntil(1100)
+    const base = live.address()
+    if base == 0 || !live_read.attach(&watcher, base, live.size()) { return 150 }
+    if toldBack >= 0 {
+        var told: [1]usize = [1]usize{ @bitCast(usize, live.descriptor()) }
+        _ = host.write(toldBack, @intFromPtr(&told), 8)
+        var word: [1]u8 = [1]u8{ 0 }
+        if host.read(goAhead, @intFromPtr(&word), 1) != 1 { return 152 }
+    }
+    spin(500000000)
+    unsafe { @ptrFromInt(*usize, nowhere).* = 1 }
+    return 151
+}
+
+// Mode `crash`: the child crashes as above; this process maps its segment
+// first and reads its state after.
+fn crashWatched() -> u8 {
+    var back: [2]isize = [2]isize{ -1, -1 }
+    var ahead: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&back) || !host.pipe(&ahead) { return 160 }
+    const child = std.linux.process.fork()
+    if child < 0 { return 161 }
+    if child == 0 {
+        toldBack = back[1]
+        goAhead = ahead[0]
+        std.linux.exitGroup(@intCast(usize, crashes()))
+    }
+    var told: [1]usize = [1]usize{ 0 }
+    if host.read(back[0], @intFromPtr(&told), 8) != 8 { return 162 }
+    var path: [64]u8 = undefined
+    const path_bytes: [*]u8 = &path
+    var length: usize = 0
+    diagnostics.put(path_bytes, &length, "/proc/")
+    diagnostics.putNumber(path_bytes, &length, @bitCast(usize, child))
+    diagnostics.put(path_bytes, &length, "/fd/")
+    diagnostics.putNumber(path_bytes, &length, told[0])
+    path_bytes[length] = 0
+    const segment = host.open(path_bytes, 0, 0)
+    if segment < 0 { return 163 }
+    const base = host.mapFile(segment, live.SIZE)
+    if base == 0 { return 164 }
+    var go: [1]u8 = [1]u8{ 1 }
+    _ = host.write(ahead[1], @intFromPtr(&go), 1)
+    var status: usize = 0
+    if std.linux.process.waitProcess(child, &status, 0) != child { return 165 }
+    // Ended by SIGSEGV, as the crash handler ends it.
+    if status & 127 != 0 && status & 127 != 11 { return 166 }
+    if status & 127 == 0 && std.linux.process.exitStatus(status) != 139 { return 167 }
+    var reader: live_read.Reader = undefined
+    if !live_read.attach(&reader, base, live.SIZE) { return 168 }
+    if live_read.state(&reader) != live.CRASHED { return 169 }
+    return 13
+}
+
+fn named(argument: [*]const u8, name: []const u8) -> bool {
+    var at: usize = 0
+    while at < name.length {
+        if argument[at] != name[at] { return false }
+        at += 1
+    }
+    return argument[at] == 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 1 && named(arguments[1], "checkpoints") { return checkpoints(true) }
+    if arguments.length > 1 && named(arguments[1], "branch") { return checkpoints(false) }
+    if arguments.length > 1 && named(arguments[1], "flags") { return flags() }
+    if arguments.length > 1 && named(arguments[1], "frames") { return frames() }
+    if arguments.length > 1 && named(arguments[1], "profile") { return profile() }
+    if arguments.length > 1 && named(arguments[1], "profile_fork") { return profileFork() }
+    if arguments.length > 1 && named(arguments[1], "memory") { return memory(true) }
+    if arguments.length > 1 && named(arguments[1], "memory_unwatched") { return memory(false) }
+    if arguments.length > 1 && named(arguments[1], "memory_again") { return memoryAgain() }
+    if arguments.length > 1 && named(arguments[1], "frames_file") { return framesFile() }
+    if arguments.length > 1 && named(arguments[1], "profile_file") { return profileFile() }
+    if arguments.length > 1 && named(arguments[1], "profile_short") { return profileShort() }
+    if arguments.length > 1 && named(arguments[1], "turns_reach") { return reach(false) }
+    if arguments.length > 1 && named(arguments[1], "frames_reach") { return reach(true) }
+    if arguments.length > 1 && named(arguments[1], "crash") { return crashWatched() }
+    return checks()
+}
