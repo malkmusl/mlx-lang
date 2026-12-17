@@ -2,16 +2,17 @@
 # mlx-cc on real C projects (docs/ROADMAP.md, phase 1 step 4):
 #
 #   - zlib 1.3.1: the library and its test program (test/example.c), run
-#     on the system's C library and on mlxlibc alone;
-#   - Lua 5.4.7: the interpreter as POSIX systems build it (LUA_USE_POSIX:
+#     on mlxlibc (mlx-cc's default) and, built with --host-libc, on the
+#     system's C library;
+#   - Lua 5.4.7, on mlxlibc: the interpreter as POSIX systems build it (LUA_USE_POSIX:
 #     sigaction, popen, mkstemp; not dlopen, whose tests need shared
 #     objects), then the official Lua 5.4.7 test suite (user mode,
 #     `_U=true`) file by file;
 #   - SQLite 3.46.1: the library (the amalgamation) and its shell, in the
 #     single-threaded and in the default thread-safe configuration
 #     (pthread.h, dlfcn.h); the shell runs compiler/cc/tests/sqlite.sql
-#     and prints what gcc's build of it printed (sqlite.expected), on the
-#     system's C library and on mlxlibc alone.
+#     and prints what gcc's build of it printed (sqlite.expected), on
+#     mlxlibc and (--host-libc) on the system's C library.
 #
 # The sources are downloaded from their projects (or taken from
 # --sources DIR, which holds the four tarballs) and must match the
@@ -62,8 +63,8 @@ fetch sqlite.tar.gz https://www.sqlite.org/2024/sqlite-autoconf-3460100.tar.gz 6
 "$compiler" --quiet compiler/ld/main.mlx -o "$work/mlx-ld" || fail "mlx-ld does not build"
 cp -r compiler/cc/include "$work/include"
 cc="$work/mlx-cc"
-tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > /dev/null
-lib="$work/lib/libmlxc.so.1"
+# mlxlibc beside mlx-cc (libc/): what the programs link against.
+tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/libc" > /dev/null
 
 # zlib and its example.
 zlib="$work/src-zlib/zlib-1.3.1"
@@ -75,9 +76,10 @@ done
 mkdir -p "$work/zrun"
 (cd "$work/zrun" && timeout 60 "$work/example" > "$work/zlib.out" 2>&1) || fail "zlib's example failed: $(tail -5 "$work/zlib.out")"
 grep -q '^inflate with dictionary: hello, hello!$' "$work/zlib.out" || fail "zlib's example did not finish: $(tail -3 "$work/zlib.out")"
-(cd "$work/zrun" && env -i timeout 60 "$lib" "$work/example" > "$work/zlib.mlxlibc" 2>&1) || fail "zlib's example on mlxlibc failed: $(tail -5 "$work/zlib.mlxlibc")"
-cmp -s "$work/zlib.out" "$work/zlib.mlxlibc" || fail "zlib's example prints otherwise on mlxlibc"
-echo "ok   zlib 1.3.1: $(wc -l < "$work/zlib.out") checks of test/example.c pass, on glibc and on mlxlibc"
+"$cc" --host-libc -o "$work/example-host" -I"$zlib" "${zfiles[@]}" "$zlib/test/example.c" 2> "$work/zlib-host.cc" || fail "zlib does not compile with --host-libc: $(grep -v warning "$work/zlib-host.cc" | to_end head -5)"
+(cd "$work/zrun" && timeout 60 "$work/example-host" > "$work/zlib.host" 2>&1) || fail "zlib's example on the system's C library failed: $(tail -5 "$work/zlib.host")"
+cmp -s "$work/zlib.out" "$work/zlib.host" || fail "zlib's example prints otherwise on the system's C library"
+echo "ok   zlib 1.3.1: $(wc -l < "$work/zlib.out") checks of test/example.c pass, on mlxlibc and on glibc"
 
 # Lua and its test suite.
 lua="$work/src-lua/lua-5.4.7/src"
@@ -96,7 +98,7 @@ for name in strings math sort nextvar pm utf8 tpack vararg closure calls constru
     (cd "$suite" && timeout 300 "$work/lua" -e "_U=true" "$name.lua" > "$work/lua-$name.log" 2>&1) || fail "Lua test $name.lua: $(tail -5 "$work/lua-$name.log")"
     passed+=("$name")
 done
-echo "ok   Lua 5.4.7: the interpreter, and ${#passed[@]} files of the official test suite pass"
+echo "ok   Lua 5.4.7: the interpreter, and ${#passed[@]} files of the official test suite pass on mlxlibc"
 
 # Lua again from objects: each file with -c, the library an archive of
 # mlx-ar's, the interpreter linked against it with -L and -l.
@@ -133,9 +135,9 @@ done
 answer=$(echo 'select round(sqrt(2), 6), round(pow(2, 10)), ceil(2.1), floor(-2.1);' | "$work/sqlite3-threads" -batch :memory:)
 [[ "$answer" == "1.414214|1024.0|3.0|-3.0" ]] || fail "SQLite's math functions answered: $answer"
 status=0
-# On mlxlibc, -lm is the libm.so.6 built next to libmlxc.so.1.
-(cd "$work/zrun" && env -i LD_LIBRARY_PATH="$work/lib" timeout 120 "$lib" "$work/sqlite3" -batch :memory: < "$script" > "$work/sqlite3.mlxlibc" 2>&1) || status=$?
-echo "exit $status" >> "$work/sqlite3.mlxlibc"
-cmp -s "$expected" "$work/sqlite3.mlxlibc" || fail "SQLite on mlxlibc prints otherwise (expected < > got): $(diff "$expected" "$work/sqlite3.mlxlibc" | to_end head -12)"
-echo "ok   SQLite 3.46.1: the library and its shell, single-threaded and thread-safe, run $(grep -c ';' "$script") statements as gcc's build does, on glibc and on mlxlibc"
+"$cc" --host-libc -o "$work/sqlite3-host" -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 "$sqlite/sqlite3.c" "$sqlite/shell.c" -lm 2> "$work/sqlite-host.cc" || fail "SQLite does not compile with --host-libc: $(head -5 "$work/sqlite-host.cc")"
+(cd "$work/zrun" && timeout 120 "$work/sqlite3-host" -batch :memory: < "$script" > "$work/sqlite3.host" 2>&1) || status=$?
+echo "exit $status" >> "$work/sqlite3.host"
+cmp -s "$expected" "$work/sqlite3.host" || fail "SQLite on the system's C library prints otherwise (expected < > got): $(diff "$expected" "$work/sqlite3.host" | to_end head -12)"
+echo "ok   SQLite 3.46.1: the library and its shell, single-threaded and thread-safe, run $(grep -c ';' "$script") statements as gcc's build does, on mlxlibc and on glibc"
 echo "check_cc_projects.sh: all checks passed"

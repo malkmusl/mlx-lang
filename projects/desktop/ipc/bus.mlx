@@ -4,6 +4,7 @@
 // org.freedesktop.DBus, policy.mlx says what each app may do, activation.mlx
 // starts services by name.
 const std = @import("std")
+const builtin = @import("builtin")
 const dbus = @import("std.dbus")
 const ipc = @import("std.ipc")
 const state = @import("./state.mlx")
@@ -11,8 +12,15 @@ const policy_module = @import("./policy.mlx")
 const driver = @import("./driver.mlx")
 const activation_module = @import("./activation.mlx")
 const prompts_module = @import("./prompts.mlx")
+const live = @import("./live.mlx")
 
+// Ordinary connections at most; those that hold an org.mlx.Live
+// registration are counted apart, against org.mlx.Live's limits (a
+// registration connection is std.live_bus's, one per program), so that
+// registering programs cannot use the clients' room up: the bus holds up
+// to MAX_CONNECTIONS in all.
 pub const MAX_CLIENTS: usize = 512
+pub const MAX_CONNECTIONS: usize = MAX_CLIENTS + live.MAX_REGISTRATIONS
 pub const MAX_NAMES: usize = 1024
 pub const MAX_MATCHES: usize = 4096
 pub const MAX_QUEUE: usize = 8
@@ -49,7 +57,7 @@ pub fn clientAt(address: usize) -> *state.Client {
 pub fn clientOf(bus: *state.Bus, token: usize) -> usize {
     if token < TOKEN_BASE { return 0 }
     const slot = (token - TOKEN_BASE) & 65535
-    if slot >= MAX_CLIENTS || bus.*.generations[slot] != (token - TOKEN_BASE) >> 16 { return 0 }
+    if slot >= MAX_CONNECTIONS || bus.*.generations[slot] != (token - TOKEN_BASE) >> 16 { return 0 }
     return bus.*.slots[slot]
 }
 
@@ -61,7 +69,7 @@ pub fn kill(bus: *state.Bus, client: *state.Client) -> void {
 
 // Puts a client on the list flushAll goes through this turn.
 fn touch(bus: *state.Bus, client: *state.Client) -> void {
-    if client.*.queued || bus.*.pendingCount >= MAX_CLIENTS { return }
+    if client.*.queued || bus.*.pendingCount >= MAX_CONNECTIONS { return }
     client.*.queued = true
     bus.*.pending[bus.*.pendingCount] = @intFromPtr(client)
     bus.*.pendingCount += 1
@@ -124,10 +132,47 @@ pub fn sayNumber(bus: *state.Bus, value: usize) -> void {
 // ---------------------------------------------------------------------------
 // Clients
 
-// A new connection: its credentials and app, then authentication.
+// Connections a uid may have admitted provisionally (over the ordinary
+// limits, against org.mlx.Live's) and not registered yet, and how long
+// one may take to register (milliseconds) before it is dropped.
+pub const MAX_PROVISIONAL_PER_UID: usize = 16
+pub const PROVISIONAL_MS: usize = 2000
+
+// The preamble of version BUSY (std.ipc_wire) into `busy` (8 bytes).
+fn busyPreamble(busy: [*]u8) -> void {
+    ipc.writePreamble(busy, 0)
+    busy[4] = ipc.BUSY
+}
+
+// A connection the bus has no room for at all (every slot taken): told so
+// with the BUSY preamble, written straight to it (no client made, no
+// transport, no identity: a flood of them costs a write and a close
+// each), and closed.
+fn refuseAtOnce(descriptor: isize) -> void {
+    var busy: [8]u8 = undefined
+    const busy_bytes: [*]u8 = &busy
+    busyPreamble(busy_bytes)
+    if comptime builtin.os == builtin.Os.brixos {
+        var none: [1]u32 = [1]u32{ 0 }
+        _ = std.os.brix.send(@intCast(u32, @bitCast(usize, descriptor) & 4294967295), busy_bytes[0..8], none[0..0])
+    } else {
+        // MSG_DONTWAIT | MSG_NOSIGNAL.
+        _ = std.linux.syscall6(std.linux.SYS_sendto, @bitCast(usize, descriptor), @intFromPtr(busy_bytes), 8, 64 | 16384, 0, 0)
+    }
+    dbus.loop.close(descriptor)
+}
+
+// A new connection: its credentials and app, then authentication. One
+// over a limit (the ordinary connections', its user's or its app's,
+// unless org.mlx.Live's have room for it: admitted) is told so before it
+// is closed: the preamble of version BUSY (std.ipc_wire), which a
+// registering program (std.live_bus) takes for "try again later", not
+// for a bus that does not speak natively. With no slot left at all it is
+// told so before anything is made for it (refuseAtOnce).
 pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
-    if bus.*.clientCount >= MAX_CLIENTS {
-        dbus.loop.close(descriptor)
+    if bus.*.clientCount >= MAX_CONNECTIONS {
+        say(bus, "ipc: a connection over the bus's limit; refused\n")
+        refuseAtOnce(descriptor)
         return
     }
     const memory = bus.*.allocator.alloc(@sizeOf(state.Client), 16)
@@ -147,6 +192,8 @@ pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
     client.*.watchingOutput = false
     client.*.monitor = false
     client.*.native = false
+    client.*.live = false
+    client.*.provisional = false
     client.*.connectedAt = std.time.milliseconds()
     client.*.pid = 0
     client.*.uid = 4294967295
@@ -165,12 +212,24 @@ pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
     }
     policy_module.identify(policy_module.identityOf(client), client.*.pid, client.*.descriptor)
     var slot: usize = 0
-    while slot < MAX_CLIENTS && bus.*.slots[slot] != 0 { slot += 1 }
-    if !admitted(bus, client) || slot >= MAX_CLIENTS {
-        say(bus, "ipc: a connection over its user's or app's limit; refused\n")
+    while slot < MAX_CONNECTIONS && bus.*.slots[slot] != 0 { slot += 1 }
+    const admission = admitted(bus, client)
+    if admission == REFUSED || slot >= MAX_CONNECTIONS {
+        say(bus, "ipc: a connection over its user's, its app's or the bus's limit; refused\n")
+        var busy: [8]u8 = undefined
+        const busy_bytes: [*]u8 = &busy
+        busyPreamble(busy_bytes)
+        var nothing: [1]isize = [1]isize{ 0 }
+        unsafe {
+            if dbus.queue(connectionOf(client), busy_bytes, 8, &nothing, 0) { _ = dbus.flush(connectionOf(client)) }
+        }
         dbus.close(connectionOf(client))
         bus.*.allocator.free(memory.?, @sizeOf(state.Client), 16)
         return
+    }
+    if admission == PROVISIONAL {
+        client.*.provisional = true
+        bus.*.provisionalClients += 1
     }
     client.*.token = TOKEN_BASE + slot + (bus.*.generations[slot] << 16)
     client.*.queued = false
@@ -181,27 +240,82 @@ pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
     _ = dbus.loop.watch(bus.*.eventLoop, descriptor, client.*.token, false)
 }
 
-// Whether `client` (not yet counted) may stay: under its user's limit on
-// the system bus (root excepted) and, sandboxed, under its app's.
-fn admitted(bus: *state.Bus, client: *state.Client) -> bool {
+// What admitted says of a new connection.
+const REFUSED: u8 = 0
+const ORDINARY: u8 = 1
+const PROVISIONAL: u8 = 2
+
+// Whether `client` (not yet counted) may stay: ORDINARY under the
+// ordinary connections' limit, under its user's on the system bus (root
+// excepted) and, sandboxed, under its app's. Connections that hold an
+// org.mlx.Live registration are not counted (live.mlx's limits are
+// theirs). One over those limits is PROVISIONAL when org.mlx.Live's have
+// room for it (its uid known, under its uid's registrations and the
+// bus's, counting those admitted so and not registered yet, and under
+// MAX_PROVISIONAL_PER_UID of them): it is a registering program's
+// connection or nothing (dispatch drops it at its first other message,
+// tick once PROVISIONAL_MS went by unregistered). So a program registers
+// even when its user's ordinary connections are all taken.
+fn admitted(bus: *state.Bus, client: *state.Client) -> u8 {
     var same_user: usize = 0
     var same_app: usize = 0
+    var same_live: usize = 0
+    var same_provisional: usize = 0
     const app = policy_module.appOf(policy_module.identityOf(client))
     var index: usize = 0
     while index < bus.*.clientCount {
         const other = clientAt(bus.*.clients[index])
-        if other.*.uid == client.*.uid { same_user += 1 }
-        if other.*.identity.sandboxed && std.text.same(policy_module.appOf(policy_module.identityOf(other)), app) { same_app += 1 }
+        if other.*.live || other.*.provisional {
+            if other.*.uid == client.*.uid { same_live += 1 }
+            if other.*.provisional && other.*.uid == client.*.uid { same_provisional += 1 }
+        } else {
+            if other.*.uid == client.*.uid { same_user += 1 }
+            if other.*.identity.sandboxed && std.text.same(policy_module.appOf(policy_module.identityOf(other)), app) { same_app += 1 }
+        }
         index += 1
     }
-    if bus.*.system && client.*.uid != 0 && same_user >= MAX_PER_USER { return false }
-    if client.*.identity.sandboxed && same_app >= MAX_PER_SANDBOXED_APP { return false }
-    return true
+    const ordinary_count = bus.*.clientCount - bus.*.liveClients - bus.*.provisionalClients
+    var ordinary = ordinary_count < MAX_CLIENTS
+    if bus.*.system && client.*.uid != 0 && same_user >= bus.*.maxPerUser { ordinary = false }
+    if client.*.identity.sandboxed && same_app >= MAX_PER_SANDBOXED_APP { ordinary = false }
+    if ordinary { return ORDINARY }
+    if client.*.uid == live.UNKNOWN_UID || same_provisional >= MAX_PROVISIONAL_PER_UID { return REFUSED }
+    if same_live >= bus.*.livePerUid || bus.*.liveClients + bus.*.provisionalClients >= bus.*.liveMax { return REFUSED }
+    return PROVISIONAL
+}
+
+// A provisional connection (admitted) registered (live.setLive): no
+// longer provisional, counted as a registration's.
+pub fn registeredProvisional(bus: *state.Bus, client: *state.Client) -> void {
+    if !client.*.provisional { return }
+    client.*.provisional = false
+    if bus.*.provisionalClients > 0 { bus.*.provisionalClients -= 1 }
+}
+
+// The listener out of the loop's set: accept found no descriptor left
+// (EMFILE, ENFILE), and a level-triggered listener with a connection
+// waiting would make every wait return at once. resumeListening puts it
+// back (main.mlx: once a connection or a registration went, or a second
+// later).
+pub fn pauseListening(bus: *state.Bus) -> void {
+    if bus.*.listenerPaused { return }
+    if !dbus.loop.unwatch(bus.*.eventLoop, bus.*.listener) { return }
+    bus.*.listenerPaused = true
+    bus.*.freed = false
+    bus.*.pausedAt = std.time.milliseconds()
+    say(bus, "ipc: out of descriptors; not accepting for now\n")
+}
+
+pub fn resumeListening(bus: *state.Bus, token: usize) -> void {
+    if !bus.*.listenerPaused { return }
+    if !bus.*.freed && std.time.milliseconds() - bus.*.pausedAt < 1000 { return }
+    if dbus.loop.watch(bus.*.eventLoop, bus.*.listener, token, false) { bus.*.listenerPaused = false }
 }
 
 // Whether a connection is still connecting (authenticating, or without
-// its Hello yet): then tick runs.
-pub fn connecting(bus: *state.Bus) -> bool { return bus.*.connecting > 0 }
+// its Hello yet; or admitted provisionally and not registered yet): then
+// tick runs.
+pub fn connecting(bus: *state.Bus) -> bool { return bus.*.connecting > 0 || bus.*.provisionalClients > 0 }
 
 // A connection said Hello: no longer counted as connecting.
 pub fn connected(bus: *state.Bus) -> void {
@@ -209,15 +323,20 @@ pub fn connected(bus: *state.Bus) -> void {
 }
 
 // Drops the connections that took longer than authTimeout to say Hello:
-// a connection that never does would hold its slot and buffers for good.
+// a connection that never does would hold its slot and buffers for good;
+// and those admitted provisionally that did not register within
+// PROVISIONAL_MS.
 pub fn tick(bus: *state.Bus) -> void {
-    if bus.*.authTimeout == 0 || bus.*.connecting == 0 { return }
+    if bus.*.connecting == 0 && bus.*.provisionalClients == 0 { return }
     const now = std.time.milliseconds()
     var index: usize = 0
     while index < bus.*.clientCount {
         const client = clientAt(bus.*.clients[index])
-        if !client.*.dead && (client.*.state != RUNNING || !client.*.hello) && now - client.*.connectedAt > bus.*.authTimeout {
+        if !client.*.dead && bus.*.authTimeout != 0 && (client.*.state != RUNNING || !client.*.hello) && now - client.*.connectedAt > bus.*.authTimeout {
             say(bus, "ipc: a connection did not say Hello in time; dropped\n")
+            kill(bus, client)
+        } else if !client.*.dead && client.*.provisional && now - client.*.connectedAt > PROVISIONAL_MS {
+            say(bus, "ipc: a connection over its user's limit did not register in time; dropped\n")
             kill(bus, client)
         }
         index += 1
@@ -246,6 +365,9 @@ pub fn drop(bus: *state.Bus, client: *state.Client) -> void {
     if client.*.hello && !client.*.monitor { driver.nameOwnerChanged(bus, uniqueOf(client), uniqueOf(client), "") }
     activation_module.clientGone(bus, address)
     prompts_module.clientGone(bus, address)
+    // Its program's registration ends (org.mlx.Live).
+    live.ended(bus, client)
+    registeredProvisional(bus, client)
     if !client.*.hello { connected(bus) }
     untouch(bus, client)
     const slot = (client.*.token - TOKEN_BASE) & 65535
@@ -253,6 +375,7 @@ pub fn drop(bus: *state.Bus, client: *state.Client) -> void {
     bus.*.generations[slot] += 1
     _ = dbus.loop.unwatch(bus.*.eventLoop, client.*.descriptor)
     dbus.close(connectionOf(client))
+    bus.*.freed = true
     index = 0
     while index < bus.*.clientCount {
         if bus.*.clients[index] == address {
@@ -729,15 +852,30 @@ pub fn broadcast(bus: *state.Bus, header: *const dbus.Header, sender: []const u8
     }
 }
 
-// A copy of a message to each monitor (without its descriptors).
+// A copy of a message to each monitor (without its descriptors); none
+// while org.mlx.Live answers a watcher (Bus.liveQuiet: what a program's
+// list, its segment's handing over and its wake say is for who may
+// watch, and a monitor, any user on the system bus, may not).
 pub fn monitorCopy(bus: *state.Bus, header: *const dbus.Header, sender: []const u8, body: [*]const u8) -> void {
+    if bus.*.liveQuiet { return }
+    monitorCopyTo(bus, header, sender, body, false, 0)
+}
+
+// A copy of a message about a program of `uid` (org.mlx.Live's Register,
+// Registered, Ended) to each monitor that may watch it (live.mayWatch),
+// as any other receiver of them.
+pub fn monitorCopyWatching(bus: *state.Bus, header: *const dbus.Header, sender: []const u8, body: [*]const u8, uid: u32) -> void {
+    monitorCopyTo(bus, header, sender, body, true, uid)
+}
+
+fn monitorCopyTo(bus: *state.Bus, header: *const dbus.Header, sender: []const u8, body: [*]const u8, watching: bool, uid: u32) -> void {
     var copy: dbus.Header = header.*
     copy.unixFds = 0
     var nothing: [1]isize = [1]isize{ 0 }
     var index: usize = 0
     while index < bus.*.clientCount {
         const client = clientAt(bus.*.clients[index])
-        if client.*.monitor && !client.*.dead {
+        if client.*.monitor && !client.*.dead && (!watching || live.mayWatch(policy_module.of(bus), policy_module.identityOf(client), client.*.uid, uid)) {
             deliver(bus, client, &copy, sender, body, &nothing, 0, false)
         }
         index += 1
@@ -988,9 +1126,10 @@ fn authenticate(bus: *state.Bus, client: *state.Client) -> void {
 pub fn route(bus: *state.Bus, client: *state.Client, bytes: [*]const u8, header: *const dbus.Header, descriptors: [*]const isize, count: usize) -> void {
     const body = bytes[header.*.bodyStart..header.*.size]
     const body_bytes: [*]const u8 = unsafe { @ptrCast([*]const u8, body) }
-    if std.text.same(header.*.destination, BUS_NAME) || std.text.same(header.*.destination, driver.IPC_NAME) {
-        closeAll(descriptors, count)
-        driver.handle(bus, client, header, body_bytes)
+    if toBus(header) {
+        // The bus's own: it takes the descriptors (org.mlx.Live's
+        // Register keeps its segment's).
+        driver.handle(bus, client, header, body_bytes, descriptors, count)
         return
     }
     const sender = uniqueOf(client)
@@ -1004,7 +1143,7 @@ pub fn route(bus: *state.Bus, client: *state.Client, bytes: [*]const u8, header:
         // A reply to a call the target made goes back whatever the rules
         // say; one nobody asked for needs them.
         const asked = target != 0 && takeExpected(bus, target, @intFromPtr(client), header.*.replySerial)
-        if target == 0 || (!asked && !policy_module.mayTalk(bus, client, clientAt(target))) {
+        if target == 0 || clientAt(target).*.live || (!asked && !policy_module.mayTalk(bus, client, clientAt(target))) {
             if target != 0 { bus.*.denied += 1 }
             closeAll(descriptors, count)
             return
@@ -1027,6 +1166,15 @@ pub fn route(bus: *state.Bus, client: *state.Client, bytes: [*]const u8, header:
         return
     }
     const receiver = clientAt(target)
+    // A program's registration connection (org.mlx.Live) hears the bus
+    // alone: anything arriving there wakes the program (SIGRTMIN+3), which
+    // is Wake's, behind its policy and its rate.
+    if receiver.*.live {
+        bus.*.denied += 1
+        closeAll(descriptors, count)
+        replyError(bus, client, header, "org.freedesktop.DBus.Error.AccessDenied", "MLXIPC: that connection is a program's registration; only the bus sends to it (org.mlx.Live.Wake)")
+        return
+    }
     if !policy_module.mayTalk(bus, client, receiver) {
         bus.*.denied += 1
         closeAll(descriptors, count)
@@ -1040,6 +1188,29 @@ pub fn route(bus: *state.Bus, client: *state.Client, bytes: [*]const u8, header:
     }
     if header.*.kind == dbus.METHOD_CALL && header.*.flags & dbus.NO_REPLY_EXPECTED == 0 { expect(bus, @intFromPtr(client), target, header.*.serial) }
     deliver(bus, receiver, header, sender, body_bytes, descriptors, count, false)
+}
+
+// Sent to the bus itself, under any of the names it owns
+// (org.freedesktop.DBus, org.mlx.IPC, org.mlx.Live): driver.handle
+// answers it.
+fn toBus(header: *const dbus.Header) -> bool {
+    return std.text.same(header.*.destination, BUS_NAME) || std.text.same(header.*.destination, driver.IPC_NAME) || std.text.same(header.*.destination, live.NAME)
+}
+
+// A call to org.mlx.Live that the bus itself takes (live.handle, as
+// driver.handle picks it: the interface org.mlx.Live, or no interface
+// to the name org.mlx.Live). The same interface sent to a peer is that
+// peer's traffic.
+fn toLive(header: *const dbus.Header) -> bool {
+    if header.*.kind != dbus.METHOD_CALL || !toBus(header) { return false }
+    return std.text.same(header.*.interface, live.NAME) || (header.*.interface.length == 0 && std.text.same(header.*.destination, live.NAME))
+}
+
+// org.mlx.Live.Register to the bus itself (live.mlx), under any of its
+// names. Sent to anyone else it is an ordinary call, which a provisional
+// connection may not make.
+fn isRegister(header: *const dbus.Header) -> bool {
+    return toLive(header) && std.text.same(header.*.member, "Register")
 }
 
 // One message from `client`: Hello first; a monitor sends nothing.
@@ -1057,9 +1228,25 @@ fn dispatch(bus: *state.Bus, client: *state.Client, bytes: [*]const u8, header: 
         kill(bus, client)
         return
     }
+    const registering = isRegister(header)
+    // A watcher's call to the bus's org.mlx.Live (List, ListFrom, Watch,
+    // Wake): no monitor sees it, nor the bus's answer (live.handle). A call
+    // with that interface to another peer is ordinary traffic, seen.
+    const watching = !registering && toLive(header)
+    if client.*.provisional && client.*.hello && !registering {
+        // Admitted over its user's limits to register, and it does not.
+        say(bus, "ipc: a connection over its user's limit that did not register; dropped\n")
+        closeAll(descriptors, count)
+        kill(bus, client)
+        return
+    }
     const body = bytes[header.*.bodyStart..header.*.size]
     const body_bytes: [*]const u8 = unsafe { @ptrCast([*]const u8, body) }
-    monitorCopy(bus, header, uniqueOf(client), body_bytes)
+    if registering {
+        monitorCopyWatching(bus, header, uniqueOf(client), body_bytes, client.*.uid)
+    } else if !watching {
+        monitorCopy(bus, header, uniqueOf(client), body_bytes)
+    }
     route(bus, client, bytes, header, descriptors, count)
 }
 
@@ -1100,10 +1287,16 @@ pub fn readable(bus: *state.Bus, client: *state.Client) -> void {
             kill(bus, client)
             return
         }
-        const count = @intCast(usize, header.unixFds)
+        var count = @intCast(usize, header.unixFds)
         if count > 28 || count > dbus.bufferedHandles(connectionOf(client)) {
-            kill(bus, client)
-            return
+            // Descriptors the kernel dropped on the way (the bus out of
+            // them): a Register is told so (refused for now, live.mlx);
+            // any other message ends the connection.
+            if count > 28 || !isRegister(&header) {
+                kill(bus, client)
+                return
+            }
+            count = 0
         }
         var descriptors: [28]isize = undefined
         const queued = dbus.handles(connectionOf(client))
@@ -1145,10 +1338,17 @@ fn readNative(bus: *state.Bus, client: *state.Client) -> bool {
         kill(bus, client)
         return false
     }
-    const count = message.descriptors
+    var count = message.descriptors
+    // (Descriptors dropped on the way: as readable says, a Register is
+    // told so; it is known as one once carried to D-Bus form.)
+    var lost = false
     if count > 28 || count > dbus.bufferedHandles(connection) {
-        kill(bus, client)
-        return false
+        if count > 28 {
+            kill(bus, client)
+            return false
+        }
+        lost = true
+        count = 0
     }
     var descriptors: [28]isize = undefined
     const queued = dbus.handles(connection)
@@ -1164,6 +1364,10 @@ fn readNative(bus: *state.Bus, client: *state.Client) -> bool {
     var header: dbus.Header = undefined
     if !ipc.toDBus(&message, none[0..0], body, bus.*.outbound, &writing) || !dbus.parseHeader(bus.*.inbound, writing.length, &header) {
         say(bus, "ipc: a message that cannot be carried to D-Bus form; client dropped\n")
+        kill(bus, client)
+        return false
+    }
+    if lost && !isRegister(&header) {
         kill(bus, client)
         return false
     }

@@ -142,7 +142,8 @@ mkdir -p "$work/cc"
 ln -s "$repo_root/compiler/cc/include" "$work/cc/include"
 printf 'typedef struct { char buffer[65536]; int n; } Async;\nint main(void) { Async a = { 0 }; return a.n; }\n' > "$work/async.c"
 set +e
-(cd "$work" && XDG_STATE_HOME="$work/state" "$work/cc/mlx-cc" async.c -o "$work/async" > "$work/cc.out" 2>&1)
+# (-c: the crash is the compiler's; a link would need mlxlibc beside it.)
+(cd "$work" && XDG_STATE_HOME="$work/state" "$work/cc/mlx-cc" -c async.c -o "$work/async.o" > "$work/cc.out" 2>&1)
 cc_status=$?
 set -e
 if [[ $cc_status -eq 0 ]]; then
