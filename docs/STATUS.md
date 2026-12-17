@@ -1331,13 +1331,20 @@ paragraphs, as they stand after the closing):
   QEMU even with the rule taken out.
 - Step 13. A program of the Linux view has one thread until step 34
   and gets every address once.
-- Seen at the closing, in none of the three paragraphs: a call of
-  system_info that asks for the counters runs `Threads.check` over
-  every slot under the kernel's lock (`sysinfo` and the tests ask for
-  them; a call for the first 273 words does not); a thread handle
+- Seen at the closing, in none of the three paragraphs: a thread handle
   another process holds names nothing once the thread's process is
   let go, and after 262,144 starts in that slot it would name the
   thread that has the id then (3.6 #14, step 7's).
+- system_info's audit of the thread table (word 309). Seen at the
+  closing: every call that asked for the counters ran `Threads.check`
+  over every slot under the kernel's lock. Since 2026-12-17 the walk
+  is made at most once a second and a call within a second of the last
+  one is given what that one found (the scheduler's `tableWords`; the
+  spec's call 52 says so). The record is 310 words as before, a caller
+  of 273 words or fewer is answered as before, and `sysinfo` and
+  `parked` show the audit's answer. What is left: that answer may be a
+  second old, and a test that must have the table as it is now waits a
+  second first (`parked` waits 1.1 s before it asks).
 - Not run for the closing: (I) and (S), tools/check_bootstrap.sh,
   `./mlx build android`, tools/check_std_threads.sh,
   tools/check_mlxlibc.sh, tools/check_cc.sh, tools/check_brix_fetch.sh,
@@ -1349,7 +1356,8 @@ above is QEMU's, on TCG; the machine's last boot whose logs are at hand
 (2026-12-14) is older than the three steps. On the
 machine: `sysinfo` prints "thread table: N threads in M slots; ...
 its rules hold" (where it says "its rules are broken" instead, what
-follows is `Threads.check`'s answer, system_info's word 309) and
+follows is `Threads.check`'s answer, system_info's word 309, at most a
+second old) and
 "mappings placed at addresses given back: N"; `sysinfo threads` lists
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
