@@ -1971,9 +1971,17 @@ Info.STAGE):
   the log has one line ("gpu: the engine clock's mode: 'auto' asked for
   (it was 'top'); the way back: ...; then up as the stage goes: ...").
   `gpuclock show` says the mode, the level, the clock read back, the
-  voltage the table asks for there, the temperature and the fan's duty
-  and tachometer period as their registers read (the fan itself stays
-  as the firmware left it). No key chooses a mode at a boot.
+  voltage the table asks for there, the temperature and the fan: its
+  mode, its duty and its revolutions a minute as its registers read
+  (the fan itself stays as the firmware left it), and what the card's
+  own fan table says. No key chooses a mode at a boot. The fan is read
+  at the stage too (kernel/gpu_power_fan.mlx): one line after P1's
+  ("gpu: the fan, read and not changed: mode 2 as the firmware left it
+  ..., duty 51 of 135 (37.7 %), 1296 revolutions a minute ...; its fan
+  table (revision 9): the lowest duty ... the target temperature ...;
+  the fan stops when the card is cool ..."), and the guard's lines end
+  with the duty and the speed ("; the fan: mode 2, duty ..."), so a
+  log says whether the fan follows the heat by itself.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
