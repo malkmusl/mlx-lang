@@ -2502,8 +2502,9 @@ and a `%scope`) and written back as inet_ntop writes it
 blocking, TCP_NODELAY set), `listen`, `accept`, `localAddress` (the port
 the system picked), `send` (all of it), `receive`, `readable` (with a
 timeout), `shutdownWrite`, `close`. `resolve(name, port, found, max,
-timeoutMs)` is `std/src/net/dns.mlx`'s: an address literal and
-"localhost" answered at once, then `/etc/hosts`, then the name servers
+timeoutMs)` is `std/src/net/dns.mlx`'s (mlxlibc's `getaddrinfo` too):
+an address literal and "localhost" answered at once (127.0.0.1, and ::1
+only where there are IPv6 sockets), then `/etc/hosts`, then the name servers
 of `/etc/resolv.conf` asked over UDP for A and AAAA records (RFC 1035
 messages written and read, compression pointers and CNAMEs followed),
 IPv4 addresses first. A name written with the root's dot at its end is
