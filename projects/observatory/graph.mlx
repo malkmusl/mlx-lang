@@ -10,6 +10,7 @@ const index_module = @import("../../tools/codemap/index.mlx")
 const aggregates = @import("../../tools/codemap/aggregates.mlx")
 const m = @import("./math3d.mlx")
 const layout_module = @import("./layout.mlx")
+const galaxy_module = @import("./galaxy.mlx")
 
 pub const Index = index_module.Index
 pub const Allocator = std.allocator.Allocator
@@ -23,7 +24,9 @@ pub const DECLARATION: u8 = 2
 pub const MAX_NODES: usize = 524288
 const NAMES: usize = 4194304
 const MAX_IMPORTS: usize = 262144
-pub const MAX_EDGES: usize = 1048576
+// The edges' arrays start this big and grow with the index (every
+// eligible use is counted: collectEdges).
+const FIRST_EDGES: usize = 65536
 pub const MAX_RELATED: usize = 8192
 
 // Relation kinds.
@@ -67,6 +70,9 @@ pub const Node = struct {
     y: f64
     z: f64
     color: u32
+    // Its name's hash down from the root (folders, files and declarations
+    // by name and kind): the same node in another build of the index.
+    key: u64
 }
 
 pub const Relation = struct {
@@ -135,6 +141,26 @@ pub const Graph = struct {
     roomOf: [*]f64
     // How strongly uses pull (0: the packed layout as it is).
     gravity: f64
+    // How many entries the edges' arrays (edgeFrom ... byTarget) and the
+    // keys' (edgeKeys, edgeScratch) have room for.
+    edgeCapacity: usize
+    edgeKeyCapacity: usize
+    // The uses the edges count (references from one shown node to another
+    // outside its line of descent), and what did not fit (nodes, names:
+    // said, never dropped in silence).
+    edgeUses: usize
+    droppedNodes: usize
+    droppedNames: usize
+    // The galaxy: subsystems, their motion and level of detail
+    // (galaxy.mlx).
+    galaxy: galaxy_module.Galaxy
+    // How long the last build's steps took (ms): the tree and edges, the
+    // galaxy's hierarchy, the sizes, the uses' pull, the galaxies apart.
+    msTree: usize
+    msPrepare: usize
+    msSizes: usize
+    msRelax: usize
+    msArrange: usize
 }
 
 // The relations of one node (relate).
@@ -167,13 +193,13 @@ pub fn init(graph: *Graph, allocator: Allocator) -> void {
         graph.*.incomingCounts = @ptrCast([*]u32, allocateBytes(allocator, MAX_NODES * 4))
         graph.*.kinds = allocateBytes(allocator, MAX_NODES)
         graph.*.ancestors = allocateBytes(allocator, MAX_NODES)
-        graph.*.edgeFrom = @ptrCast([*]u32, allocateBytes(allocator, MAX_EDGES * 4))
-        graph.*.edgeTo = @ptrCast([*]u32, allocateBytes(allocator, MAX_EDGES * 4))
-        graph.*.edgeWeight = @ptrCast([*]u32, allocateBytes(allocator, MAX_EDGES * 4))
-        graph.*.edgePull = @ptrCast([*]f64, allocateBytes(allocator, MAX_EDGES * 8))
-        graph.*.byTarget = @ptrCast([*]u32, allocateBytes(allocator, MAX_EDGES * 4))
-        graph.*.edgeKeys = @ptrCast([*]u64, allocateBytes(allocator, MAX_EDGES * 8))
-        graph.*.edgeScratch = @ptrCast([*]u64, allocateBytes(allocator, MAX_EDGES * 8))
+        graph.*.edgeFrom = @ptrCast([*]u32, allocateBytes(allocator, FIRST_EDGES * 4))
+        graph.*.edgeTo = @ptrCast([*]u32, allocateBytes(allocator, FIRST_EDGES * 4))
+        graph.*.edgeWeight = @ptrCast([*]u32, allocateBytes(allocator, FIRST_EDGES * 4))
+        graph.*.edgePull = @ptrCast([*]f64, allocateBytes(allocator, FIRST_EDGES * 8))
+        graph.*.byTarget = @ptrCast([*]u32, allocateBytes(allocator, FIRST_EDGES * 4))
+        graph.*.edgeKeys = @ptrCast([*]u64, allocateBytes(allocator, FIRST_EDGES * 8))
+        graph.*.edgeScratch = @ptrCast([*]u64, allocateBytes(allocator, FIRST_EDGES * 8))
         graph.*.anchorX = @ptrCast([*]f64, allocateBytes(allocator, MAX_NODES * 8))
         graph.*.anchorY = @ptrCast([*]f64, allocateBytes(allocator, MAX_NODES * 8))
         graph.*.anchorZ = @ptrCast([*]f64, allocateBytes(allocator, MAX_NODES * 8))
@@ -192,6 +218,12 @@ pub fn init(graph: *Graph, allocator: Allocator) -> void {
     }
     graph.*.gravity = 1.0
     graph.*.edgeCount = 0
+    graph.*.edgeCapacity = FIRST_EDGES
+    graph.*.edgeKeyCapacity = FIRST_EDGES
+    graph.*.edgeUses = 0
+    graph.*.droppedNodes = 0
+    graph.*.droppedNames = 0
+    galaxy_module.init(&graph.*.galaxy, allocator)
     var at: usize = 0
     while at < MAX_NODES {
         graph.*.outgoingCounts[at] = 0
@@ -228,6 +260,7 @@ fn relative(graph: *Graph, path: []const u8) -> []const u8 {
 
 fn addName(graph: *Graph, name: []const u8, start: *u32, length: *u32) -> void {
     if graph.*.namesUsed + name.length > NAMES {
+        graph.*.droppedNames += 1
         start.* = 0
         length.* = 0
         return
@@ -241,7 +274,10 @@ fn addName(graph: *Graph, name: []const u8, start: *u32, length: *u32) -> void {
 }
 
 fn addNode(graph: *Graph, kind: u8, parent: u32, symbol: u32, symbol_kind: u8) -> u32 {
-    if graph.*.count >= MAX_NODES { return NONE }
+    if graph.*.count >= MAX_NODES {
+        graph.*.droppedNodes += 1
+        return NONE
+    }
     const node = @intCast(u32, graph.*.count)
     graph.*.count += 1
     const record = nodeAt(graph, node)
@@ -271,6 +307,7 @@ fn addNode(graph: *Graph, kind: u8, parent: u32, symbol: u32, symbol_kind: u8) -
     record.*.y = 0.0
     record.*.z = 0.0
     record.*.color = 4294967295
+    record.*.key = 0
     if parent != NONE {
         const above = nodeAt(graph, parent)
         record.*.depth = above.*.depth + 1
@@ -313,17 +350,110 @@ pub fn isContainer(kind: u8) -> bool {
     return kind == index_module.STRUCT || kind == index_module.ENUM || kind == index_module.UNION || kind == index_module.ERROR_SET
 }
 
-// A symbol's shown children (and theirs) under `parent`.
-fn addDeclarations(graph: *Graph, parent: u32, symbol: u32, depth: u32) -> void {
+// A symbol's shown children (and theirs) under `parent`. A file's own
+// constants and variables go under the function or type of the file
+// that uses them most (`owners`, see findOwners), so the hierarchy holds:
+// they are added after the rest, below their owner.
+fn addDeclarations(graph: *Graph, parent: u32, symbol: u32, depth: u32, owners: [*]u32) -> void {
     const index = graph.*.index
     var child = index_module.symbolAt(index, symbol).*.firstChild
     while child != NONE {
         const record = index_module.symbolAt(index, child)
-        if isShown(record.*.kind) {
+        if isShown(record.*.kind) && (depth > 0 || owners[@intCast(usize, child)] == NONE) {
             const node = addNode(graph, DECLARATION, parent, child, record.*.kind)
-            if node != NONE && isContainer(record.*.kind) && depth < 4 { addDeclarations(graph, node, child, depth + 1) }
+            if node != NONE && isContainer(record.*.kind) && depth < 4 { addDeclarations(graph, node, child, depth + 1, owners) }
         }
         child = record.*.nextSibling
+    }
+    if depth > 0 { return }
+    child = index_module.symbolAt(index, symbol).*.firstChild
+    while child != NONE {
+        const record = index_module.symbolAt(index, child)
+        const owner = owners[@intCast(usize, child)]
+        if isShown(record.*.kind) && owner != NONE {
+            const above = graph.*.nodeOfSymbol[@intCast(usize, owner)]
+            const node = addNode(graph, DECLARATION, if above != NONE { above } else { parent }, child, record.*.kind)
+            if node != NONE && isContainer(record.*.kind) { addDeclarations(graph, node, child, 1, owners) }
+        }
+        child = record.*.nextSibling
+    }
+}
+
+fn isLoose(kind: u8) -> bool {
+    return kind == index_module.CONST || kind == index_module.VAR
+}
+
+// The top-level declaration of `file` that `symbol` is in (NONE if none).
+fn topOf(index: *Index, symbol: u32, file: u32) -> u32 {
+    var current = symbol
+    var steps: usize = 0
+    while current != NONE && steps < 24 {
+        const above = index_module.symbolAt(index, current).*.parent
+        if above == file { return current }
+        current = above
+        steps += 1
+    }
+    return NONE
+}
+
+// For each top-level constant and variable of a file: the function or
+// type of the same file that uses it most (the first of those that use
+// it as often), through the constants that use it (a constant used only
+// by another goes where that one goes); NONE when no function or type
+// of its file uses it (it stays the file's).
+fn findOwners(graph: *Graph, owners: [*]u32, most: [*]u32) -> void {
+    const index = graph.*.index
+    var symbol: usize = 0
+    while symbol < index.*.symbolCount {
+        owners[symbol] = NONE
+        most[symbol] = 0
+        symbol += 1
+    }
+    growKeys(graph, index.*.refCount + 1)
+    var count: usize = 0
+    var ref: usize = 0
+    while ref < index.*.refCount {
+        const value = index_module.refAt(index, ref)
+        ref += 1
+        if value.*.use == index_module.USE_DECLARATION || value.*.symbol == NONE || value.*.from == NONE { continue }
+        const used = index_module.symbolAt(index, value.*.symbol)
+        if !isLoose(used.*.kind) || used.*.parent == NONE { continue }
+        if index_module.symbolAt(index, used.*.parent).*.kind != index_module.FILE { continue }
+        const user = topOf(index, value.*.from, used.*.parent)
+        if user == NONE || user == value.*.symbol || !isShown(index_module.symbolAt(index, user).*.kind) { continue }
+        graph.*.edgeKeys[count] = (@intCast(u64, value.*.symbol) << 32) | @intCast(u64, user)
+        count += 1
+    }
+    sortEdgeKeys(graph, count)
+    var at: usize = 0
+    while at < count {
+        var end = at + 1
+        while end < count && graph.*.edgeKeys[end] == graph.*.edgeKeys[at] { end += 1 }
+        const used = @intCast(usize, graph.*.edgeKeys[at] >> 32)
+        const times = @intCast(u32, end - at)
+        if times > most[used] {
+            most[used] = times
+            owners[used] = @intCast(u32, graph.*.edgeKeys[at] & 4294967295)
+        }
+        at = end
+    }
+    // Through the constants: to a function or a type, or back to the file.
+    symbol = 0
+    while symbol < index.*.symbolCount {
+        var owner = owners[symbol]
+        var steps: usize = 0
+        while owner != NONE && isLoose(index_module.symbolAt(index, owner).*.kind) && steps < 8 {
+            owner = owners[@intCast(usize, owner)]
+            steps += 1
+        }
+        if owner != NONE && isLoose(index_module.symbolAt(index, owner).*.kind) { owner = NONE }
+        most[symbol] = owner
+        symbol += 1
+    }
+    symbol = 0
+    while symbol < index.*.symbolCount {
+        owners[symbol] = most[symbol]
+        symbol += 1
     }
 }
 
@@ -432,10 +562,13 @@ fn colors(graph: *Graph) -> void {
 
 // Makes the graph of what `index` holds (built), `root` the tree's root.
 pub fn build(graph: *Graph, index: *Index, root: []const u8) -> void {
+    var clock = std.time.milliseconds()
     graph.*.index = index
     graph.*.count = 0
     graph.*.namesUsed = 0
     graph.*.importCount = 0
+    graph.*.droppedNodes = 0
+    graph.*.droppedNames = 0
     graph.*.rootPath = index.*.root
     graph.*.rootLength = index.*.rootLength
     var symbol: usize = 0
@@ -492,20 +625,36 @@ pub fn build(graph: *Graph, index: *Index, root: []const u8) -> void {
         child = nodeAt(graph, child).*.nextSibling
     }
     graph.*.groupCount = group
-    // Each file's declarations.
+    // Each file's declarations (its constants and variables under what
+    // uses them).
+    const owner_bytes = (index.*.symbolCount + 1) * 4
+    const owners = unsafe { @ptrCast([*]u32, allocateBytes(graph.*.allocator, owner_bytes)) }
+    const most = unsafe { @ptrCast([*]u32, allocateBytes(graph.*.allocator, owner_bytes)) }
+    findOwners(graph, owners, most)
     at = 0
     while at < folders {
         const record = nodeAt(graph, @intCast(u32, at))
-        if record.*.kind == FILE { addDeclarations(graph, @intCast(u32, at), record.*.symbol, 0) }
+        if record.*.kind == FILE { addDeclarations(graph, @intCast(u32, at), record.*.symbol, 0, owners) }
         at += 1
+    }
+    unsafe {
+        graph.*.allocator.free(@ptrCast([*]u8, owners), owner_bytes, 16)
+        graph.*.allocator.free(@ptrCast([*]u8, most), owner_bytes, 16)
     }
     countUses(graph)
     collectImports(graph)
     collectEdges(graph)
+    graph.*.msTree = lap(&clock)
+    // The galaxy's hierarchy (subsystems, generated modules, cores, the
+    // bridges between subsystems) before the sizes: it shapes them.
+    galaxy_module.prepare(graph)
+    graph.*.msPrepare = lap(&clock)
     layout_module.sizes(graph)
     colors(graph)
+    graph.*.msSizes = lap(&clock)
     // Then the uses pull (on positions still relative to the parents).
     if graph.*.gravity > 0.0 { layout_module.relax(graph, 36) }
+    graph.*.msRelax = lap(&clock)
     // Places: from relative to their parents to where they are, parents
     // first.
     at = 0
@@ -523,6 +672,17 @@ pub fn build(graph: *Graph, index: *Index, root: []const u8) -> void {
         }
         at += 1
     }
+    // The subsystems apart as galaxies, their motion's frames.
+    galaxy_module.arrange(graph)
+    graph.*.msArrange = lap(&clock)
+}
+
+// The milliseconds since `clock`, which moves on to now.
+fn lap(clock: *usize) -> usize {
+    const now = std.time.milliseconds()
+    const spent = now - clock.*
+    clock.* = now
+    return spent
 }
 
 // The shown node a symbol is in (itself, or the declaration around it).
@@ -866,33 +1026,93 @@ fn sortEdgeKeys(graph: *Graph, count: usize) -> void {
     }
 }
 
+// Room for `count` keys (edgeKeys, edgeScratch): grown (doubled) when
+// short, never cut.
+fn growKeys(graph: *Graph, count: usize) -> void {
+    if count <= graph.*.edgeKeyCapacity { return }
+    var room = graph.*.edgeKeyCapacity
+    while room < count { room = room * 2 }
+    const allocator = graph.*.allocator
+    unsafe {
+        allocator.free(@ptrCast([*]u8, graph.*.edgeKeys), graph.*.edgeKeyCapacity * 8, 16)
+        allocator.free(@ptrCast([*]u8, graph.*.edgeScratch), graph.*.edgeKeyCapacity * 8, 16)
+        graph.*.edgeKeys = @ptrCast([*]u64, allocateBytes(allocator, room * 8))
+        graph.*.edgeScratch = @ptrCast([*]u64, allocateBytes(allocator, room * 8))
+    }
+    graph.*.edgeKeyCapacity = room
+}
+
+// Room for `count` edges (edgeFrom, edgeTo, edgeWeight, edgePull,
+// byTarget), what they held not kept.
+fn growEdges(graph: *Graph, count: usize) -> void {
+    if count <= graph.*.edgeCapacity { return }
+    var room = graph.*.edgeCapacity
+    while room < count { room = room * 2 }
+    const allocator = graph.*.allocator
+    const old = graph.*.edgeCapacity
+    unsafe {
+        allocator.free(@ptrCast([*]u8, graph.*.edgeFrom), old * 4, 16)
+        allocator.free(@ptrCast([*]u8, graph.*.edgeTo), old * 4, 16)
+        allocator.free(@ptrCast([*]u8, graph.*.edgeWeight), old * 4, 16)
+        allocator.free(@ptrCast([*]u8, graph.*.edgePull), old * 8, 16)
+        allocator.free(@ptrCast([*]u8, graph.*.byTarget), old * 4, 16)
+        graph.*.edgeFrom = @ptrCast([*]u32, allocateBytes(allocator, room * 4))
+        graph.*.edgeTo = @ptrCast([*]u32, allocateBytes(allocator, room * 4))
+        graph.*.edgeWeight = @ptrCast([*]u32, allocateBytes(allocator, room * 4))
+        graph.*.edgePull = @ptrCast([*]f64, allocateBytes(allocator, room * 8))
+        graph.*.byTarget = @ptrCast([*]u32, allocateBytes(allocator, room * 4))
+    }
+    graph.*.edgeCapacity = room
+}
+
+// The edge a reference makes (user << 32 | used), or NONE64: none.
+pub const NONE64: u64 = 18446744073709551615
+
+pub fn edgeOf(graph: *Graph, ref: usize) -> u64 {
+    const index = graph.*.index
+    const value = index_module.refAt(index, ref)
+    if value.*.use == index_module.USE_DECLARATION || value.*.use == index_module.USE_IMPORT { return NONE64 }
+    var target = value.*.symbol
+    if target == NONE { return NONE64 }
+    const target_kind = index_module.symbolAt(index, target).*.kind
+    if target_kind == index_module.IMPORT { return NONE64 }
+    if target_kind == index_module.ALIAS { target = index_module.symbolAt(index, target).*.target }
+    if target == NONE { return NONE64 }
+    const to = nodeAround(graph, target)
+    var from = if value.*.from != NONE { nodeAround(graph, value.*.from) } else { NONE }
+    if from == NONE { from = graph.*.nodeOfSymbol[@intCast(usize, index_module.fileAt(index, value.*.file).*.symbol)] }
+    if from == NONE || to == NONE || from == to || isUnder(graph, from, to) || isUnder(graph, to, from) { return NONE64 }
+    return (@intCast(u64, from) << 32) | @intCast(u64, to)
+}
+
 // The uses as weighted node pairs: the declaration a use is in (else its
 // file) and the declaration used; within one line of descent left out.
+// Every such use is counted: the keys' room grows with the index (one key
+// a use), and the edges' with the pairs.
 fn collectEdges(graph: *Graph) -> void {
     const index = graph.*.index
+    growKeys(graph, index.*.refCount + 1)
     var count: usize = 0
     var ref: usize = 0
-    while ref < index.*.refCount && count < MAX_EDGES {
-        const value = index_module.refAt(index, ref)
-        var target = if value.*.use != index_module.USE_DECLARATION && value.*.use != index_module.USE_IMPORT { value.*.symbol } else { NONE }
-        if target != NONE {
-            const target_kind = index_module.symbolAt(index, target).*.kind
-            if target_kind == index_module.IMPORT { target = NONE } else if target_kind == index_module.ALIAS { target = index_module.symbolAt(index, target).*.target }
-        }
-        if target != NONE {
-            const to = nodeAround(graph, target)
-            var from = if value.*.from != NONE { nodeAround(graph, value.*.from) } else { NONE }
-            if from == NONE { from = graph.*.nodeOfSymbol[@intCast(usize, index_module.fileAt(index, value.*.file).*.symbol)] }
-            if from != NONE && to != NONE && from != to && !isUnder(graph, from, to) && !isUnder(graph, to, from) {
-                graph.*.edgeKeys[count] = (@intCast(u64, from) << 32) | @intCast(u64, to)
-                count += 1
-            }
+    while ref < index.*.refCount {
+        const key = edgeOf(graph, ref)
+        if key != NONE64 {
+            graph.*.edgeKeys[count] = key
+            count += 1
         }
         ref += 1
     }
+    graph.*.edgeUses = count
     sortEdgeKeys(graph, count)
-    graph.*.edgeCount = 0
+    var pairs: usize = 0
     var at: usize = 0
+    while at < count {
+        if at == 0 || graph.*.edgeKeys[at] != graph.*.edgeKeys[at - 1] { pairs += 1 }
+        at += 1
+    }
+    growEdges(graph, pairs + 1)
+    graph.*.edgeCount = 0
+    at = 0
     while at < count {
         var end = at + 1
         while end < count && graph.*.edgeKeys[end] == graph.*.edgeKeys[at] { end += 1 }

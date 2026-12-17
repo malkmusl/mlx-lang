@@ -33,9 +33,15 @@ pub const Allocator = allocator_module.Allocator
 // Names a return address (path:line:name+0xOFFSET) into `out`.
 pub const Describe = fn(address: usize, out: [*]u8, length: *usize) -> void
 // Called after a block was noted handed out or given back, outside the
-// lock, with the state's address (std.leaks writes its snapshots from
-// there).
-pub const After = fn(state: usize) -> void
+// lock, with the state's address, the block's and its length, whether it
+// was given back, and the hash of the functions that asked for it
+// (stackHash of its record's; 0 when it was not noted: a block it never
+// saw). std.leaks writes its snapshots and the live segment's
+// allocations from there (framesOf gives the functions for a hash it
+// meets the first time). Only words are handed over: a stack copied out
+// for each block (an array in the caller's frame) cost more than the
+// rest of the noting.
+pub const After = fn(state: usize, address: usize, length: usize, freed: bool, stack: usize) -> void
 
 pub const STACK_DEPTH: usize = 12
 // Frees remembered after the block went (to tell a double free).
@@ -63,9 +69,11 @@ pub const Record = struct {
     serial: usize
     reported: usize
     ringSlot: usize
-    // Return addresses, innermost first (0: no more).
+    // Return addresses, innermost first (0: no more), and the hash of
+    // those it was allocated at (stackHash).
     allocated: [12]usize
     freed: [12]usize
+    stack: usize
 }
 
 pub const DebugAllocator = struct {
@@ -73,6 +81,17 @@ pub const DebugAllocator = struct {
     // Watching the page allocator (no child): frees of addresses mapped
     // before it started are let through.
     watching: bool
+    // Put over an allocator that handed out blocks before (std.heap's,
+    // watched from a moment on: std.leaks.watchFromNow): a free or resize
+    // of a block it never saw goes to the child as it is, counted in
+    // `fromBefore`, not said as an invalid free.
+    passUnknown: bool
+    fromBefore: usize
+    // Paused (pause): blocks handed out are not noted (their frees, if
+    // they come, are blocks it never saw); those noted before are still
+    // followed, but none is kept once freed: an address handed out again
+    // unnoted must not find a freed record and be taken for a double free.
+    paused: bool
     lock: u32
     // Open addressing on the address: record index + 1 (0: empty).
     slots: [*]u32
@@ -98,13 +117,20 @@ pub const DebugAllocator = struct {
     poison: bool
     describe: ?Describe
     after: ?After
-    // Where reports go (2: stderr).
+    // Where reports go (2: stderr; SILENT: nowhere, the problems only
+    // counted).
     output: usize
 }
+
+// The output that says nothing (a live watch's: problemCount still counts).
+pub const SILENT: usize = 18446744073709551615
 
 pub fn init(state: *DebugAllocator, child: Allocator) -> void {
     state.*.child = child
     state.*.watching = false
+    state.*.passUnknown = false
+    state.*.fromBefore = 0
+    state.*.paused = false
     state.*.lock = 0
     state.*.slotCapacity = 0
     state.*.used = 0
@@ -265,6 +291,30 @@ fn removeAt(state: *DebugAllocator, slot: usize) -> void {
     state.*.unusedRecords = index + 1
 }
 
+// Paused or followed again (paused): pausing forgets the freed blocks
+// kept to tell a double free, since their addresses may be handed out
+// again unnoted while paused.
+pub fn pause(state: *DebugAllocator, paused: bool) -> void {
+    acquire(state)
+    state.*.paused = paused
+    if paused {
+        var at: usize = 0
+        while at < FREED_KEPT {
+            const kept = state.*.ring[at]
+            if kept != 0 {
+                const index = @intCast(usize, kept) - 1
+                if state.*.records[index].state == FREED && state.*.records[index].ringSlot == at {
+                    const slot = find(state, state.*.records[index].address)
+                    if slot < state.*.slotCapacity { removeAt(state, slot) }
+                }
+                state.*.ring[at] = 0
+            }
+            at += 1
+        }
+    }
+    release(state)
+}
+
 // The return addresses above the caller of the caller (the functions that
 // asked), along the frame pointers; a chain that leaves the stack or turns
 // back ends there.
@@ -297,8 +347,20 @@ fn capture(into: [*]usize) -> void {
 // ---------------------------------------------------------------------------
 // What happens to a block
 
-// A block handed out: kept with where it was asked for.
-pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignment: usize) -> void {
+// The hash of a stack (STACK_DEPTH return addresses), never 0.
+pub fn stackHash(frames: [*]const usize) -> usize {
+    var value: usize = 1469598103934665603
+    var at: usize = 0
+    while at < STACK_DEPTH {
+        value = (value ^ frames[at]) *% 1099511628211
+        at += 1
+    }
+    return if value == 0 { 1 } else { value }
+}
+
+// A block handed out: kept with where it was asked for; the hash of that
+// (stackHash), 0 when it could not be kept.
+pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignment: usize) -> usize {
     acquire(state)
     state.*.allocations += 1
     state.*.liveBytes += length
@@ -311,7 +373,7 @@ pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignmen
     } else {
         if !makeRoom(state) {
             release(state)
-            return
+            return 0
         }
         index = newRecord(state)
         state.*.records[index].address = address
@@ -325,7 +387,10 @@ pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignmen
     record.*.reported = 0
     record.*.ringSlot = FREED_KEPT
     unsafe { capture(@ptrCast([*]usize, &record.*.allocated)) }
+    unsafe { record.*.stack = stackHash(@ptrCast([*]const usize, &record.*.allocated)) }
+    const stack = record.*.stack
     release(state)
+    return stack
 }
 
 // A block given back. The length to give back to the child (the one it
@@ -333,22 +398,49 @@ pub fn noteAlloc(state: *DebugAllocator, address: usize, length: usize, alignmen
 // address never handed out (said on stderr). Watching the page allocator,
 // an address mapped before the watch began goes back as it is.
 pub fn noteFree(state: *DebugAllocator, address: usize, length: usize, alignment: usize) -> usize {
+    return noteFreeOf(state, address, length, alignment, false).0
+}
+
+// noteFree with the hash of where the block was allocated (as deep in the
+// stack as noteFree: capture leaves out two frames).
+fn notePageFree(state: *DebugAllocator, address: usize, length: usize, alignment: usize) -> (usize, usize) {
+    return noteFreeOf(state, address, length, alignment, false)
+}
+
+// noteFree; `of_child`: a block of the child's (the interface's free),
+// which passUnknown lets through as one from before. With the length,
+// the hash of where the block was allocated (0: a block it never saw).
+fn noteFreeOf(state: *DebugAllocator, address: usize, length: usize, alignment: usize, of_child: bool) -> (usize, usize) {
     acquire(state)
     const slot = find(state, address)
     if slot >= state.*.slotCapacity {
+        if of_child && state.*.passUnknown {
+            state.*.fromBefore += 1
+            release(state)
+            return .{ length, 0 }
+        }
         if state.*.watching {
             release(state)
-            return length
+            return .{ length, 0 }
         }
         state.*.problems += 1
         release(state)
         var here: [12]usize = undefined
         unsafe { capture(@ptrCast([*]usize, &here)) }
         unsafe { say(state, "invalid free: ", address, length, @ptrCast([*]const usize, &here), "freed at ", null, "", null, "") }
-        return 0
+        return .{ 0, 0 }
     }
     const index = @intCast(usize, state.*.slots[slot]) - 1
     const record = &state.*.records[index]
+    if record.*.state == FREED && state.*.paused {
+        // (Freed before the pause and handed out again since: a block it
+        // never saw. pause forgets these; one freed as it paused lands
+        // here.)
+        removeAt(state, slot)
+        if of_child && state.*.passUnknown { state.*.fromBefore += 1 }
+        release(state)
+        return .{ length, 0 }
+    }
     if record.*.state == FREED {
         state.*.problems += 1
         // The stacks copied out while the table cannot move.
@@ -361,12 +453,20 @@ pub fn noteFree(state: *DebugAllocator, address: usize, length: usize, alignment
         unsafe { capture(@ptrCast([*]usize, &again)) }
         release(state)
         unsafe { say(state, "double free: ", address, freed_length, @ptrCast([*]const usize, &allocated), "allocated at ", @ptrCast([*]const usize, &freed), "first freed at ", @ptrCast([*]const usize, &again), "freed again at ") }
-        return 0
+        return .{ 0, 0 }
     }
     const allocated_length = record.*.length
+    const stack = record.*.stack
     const wrong = allocated_length != length || record.*.alignment != alignment
     state.*.frees += 1
     state.*.liveBytes -= allocated_length
+    if state.*.paused {
+        // Not kept: its address may be handed out again unnoted.
+        removeAt(state, slot)
+        if wrong { state.*.problems += 1 }
+        release(state)
+        return .{ allocated_length, stack }
+    }
     record.*.state = FREED
     unsafe { capture(@ptrCast([*]usize, &record.*.freed)) }
     // Kept in the ring; the oldest kept goes.
@@ -383,7 +483,7 @@ pub fn noteFree(state: *DebugAllocator, address: usize, length: usize, alignment
     state.*.ringNext = (state.*.ringNext + 1) % FREED_KEPT
     if !wrong {
         release(state)
-        return allocated_length
+        return .{ allocated_length, stack }
     }
     state.*.problems += 1
     var allocated: [12]usize = undefined
@@ -392,7 +492,7 @@ pub fn noteFree(state: *DebugAllocator, address: usize, length: usize, alignment
     unsafe { copyFrames(@ptrCast([*]usize, &freed), @ptrCast([*]const usize, &record.*.freed)) }
     release(state)
     unsafe { say(state, "freed with another length or alignment than allocated: ", address, allocated_length, @ptrCast([*]const usize, &allocated), "allocated at ", @ptrCast([*]const usize, &freed), "freed at ", null, "") }
-    return allocated_length
+    return .{ allocated_length, stack }
 }
 
 // The stack of place `index` in a report's copy of them.
@@ -408,7 +508,8 @@ fn copyFrames(into: [*]usize, from: [*]const usize) -> void {
     }
 }
 
-// A block that grew or shrank in place.
+// A block that grew or shrank in place (one it never saw, with
+// passUnknown: counted as from before).
 pub fn noteResize(state: *DebugAllocator, address: usize, new_length: usize) -> void {
     acquire(state)
     const slot = find(state, address)
@@ -419,8 +520,25 @@ pub fn noteResize(state: *DebugAllocator, address: usize, new_length: usize) -> 
             if state.*.liveBytes > state.*.peakBytes { state.*.peakBytes = state.*.liveBytes }
             record.*.length = new_length
         }
+    } else if state.*.passUnknown {
+        state.*.fromBefore += 1
     }
     release(state)
+}
+
+// The functions that asked for the block at `address` (noted, live or
+// freed and still remembered) copied into `into`; false when it has none.
+pub fn framesOf(state: *DebugAllocator, address: usize, into: [*]usize) -> bool {
+    acquire(state)
+    const slot = find(state, address)
+    if slot >= state.*.slotCapacity {
+        release(state)
+        return false
+    }
+    const record = &state.*.records[@intCast(usize, state.*.slots[slot]) - 1]
+    unsafe { copyFrames(into, @ptrCast([*]const usize, &record.*.allocated)) }
+    release(state)
+    return true
 }
 
 // A block meant to stay until the program ends (a cache's, the program's
@@ -450,17 +568,18 @@ fn watchedAlloc(address: usize, length: usize, alignment: usize) -> void {
     const watcher = pageWatcher
     if watcher == 0 { return }
     const state = stateAt(watcher)
-    noteAlloc(state, address, length, alignment)
-    if state.*.after != null { state.*.after.?(watcher) }
+    if state.*.paused { return }
+    const stack = noteAlloc(state, address, length, alignment)
+    if state.*.after != null { state.*.after.?(watcher, address, length, false, stack) }
 }
 
 fn watchedFree(address: usize, length: usize, alignment: usize) -> usize {
     const watcher = pageWatcher
     if watcher == 0 { return length }
     const state = stateAt(watcher)
-    const freed = noteFree(state, address, length, alignment)
-    if state.*.after != null { state.*.after.?(watcher) }
-    return freed
+    const freed = notePageFree(state, address, length, alignment)
+    if state.*.after != null { state.*.after.?(watcher, address, freed.0, true, freed.1) }
+    return freed.0
 }
 
 fn stateAt(address: usize) -> *DebugAllocator {
@@ -491,9 +610,9 @@ fn stateOf(context: *anyopaque) -> *DebugAllocator {
 fn debugAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
     const state = stateOf(context)
     const block = state.*.child.rawAlloc(length, alignment)
-    if block != null {
-        noteAlloc(state, @intFromPtr(block.?), length, alignment)
-        if state.*.after != null { state.*.after.?(@intFromPtr(state)) }
+    if block != null && !state.*.paused {
+        const stack = noteAlloc(state, @intFromPtr(block.?), length, alignment)
+        if state.*.after != null { state.*.after.?(@intFromPtr(state), @intFromPtr(block.?), length, false, stack) }
     }
     return block
 }
@@ -516,11 +635,12 @@ fn debugRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usiz
 
 fn debugFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
     const state = stateOf(context)
-    const allocated = noteFree(state, @intFromPtr(memory), length, alignment)
+    const noted = noteFreeOf(state, @intFromPtr(memory), length, alignment, true)
+    const allocated = noted.0
     if allocated == 0 { return }
     if state.*.poison { mem.set(memory, POISON, allocated) }
     state.*.child.rawFree(memory, allocated, alignment)
-    if state.*.after != null { state.*.after.?(@intFromPtr(state)) }
+    if state.*.after != null { state.*.after.?(@intFromPtr(state), @intFromPtr(memory), allocated, true, noted.1) }
 }
 
 pub fn interface(state: *DebugAllocator) -> Allocator {
@@ -758,9 +878,13 @@ fn putFrames(state: *DebugAllocator, text: [*]u8, length: *usize, frames: [*]con
 }
 
 // Whether a named frame is an allocator's own (a file ending in
-// "allocator.mlx").
+// "allocator.mlx", or std.heap's, which hands its calls over while
+// watched).
 fn isAllocator(text: [*]u8, from: usize, to: usize) -> bool {
-    const needle = "allocator.mlx:"
+    return contains(text, from, to, "allocator.mlx:") || contains(text, from, to, "std/src/heap.mlx:")
+}
+
+fn contains(text: [*]u8, from: usize, to: usize, needle: []const u8) -> bool {
     var at = from
     while at + needle.length <= to {
         var same = true
@@ -779,6 +903,7 @@ fn isAllocator(text: [*]u8, from: usize, to: usize) -> bool {
 }
 
 fn write(state: *DebugAllocator, text: [*]u8, length: usize) -> void {
+    if state.*.output == SILENT { return }
     var done: usize = 0
     while done < length {
         const count = linux.syscall3(linux.SYS_write, state.*.output, @intFromPtr(text) + done, length - done)
@@ -789,6 +914,7 @@ fn write(state: *DebugAllocator, text: [*]u8, length: usize) -> void {
 
 // A problem with a block: what, where, and up to three stacks.
 fn say(state: *DebugAllocator, what: []const u8, address: usize, length: usize, first: ?[*]const usize, first_name: []const u8, second: ?[*]const usize, second_name: []const u8, third: ?[*]const usize, third_name: []const u8) -> void {
+    if state.*.output == SILENT { return }
     const memory = mapped(TEXT_SIZE)
     if memory == 0 { return }
     var text: [*]u8 = undefined
@@ -808,6 +934,7 @@ fn say(state: *DebugAllocator, what: []const u8, address: usize, length: usize, 
 }
 
 fn sayLeak(state: *DebugAllocator, count: usize, bytes: usize, frames: [*]const usize) -> void {
+    if state.*.output == SILENT { return }
     const memory = mapped(TEXT_SIZE)
     if memory == 0 { return }
     var text: [*]u8 = undefined
@@ -825,6 +952,7 @@ fn sayLeak(state: *DebugAllocator, count: usize, bytes: usize, frames: [*]const 
 }
 
 fn sayTotals(state: *DebugAllocator, blocks: usize, bytes: usize, places: usize, allocations: usize, frees: usize, peak: usize, problems: usize) -> void {
+    if state.*.output == SILENT { return }
     const memory = mapped(TEXT_SIZE)
     if memory == 0 { return }
     var text: [*]u8 = undefined
@@ -861,6 +989,7 @@ fn sayTotals(state: *DebugAllocator, blocks: usize, bytes: usize, places: usize,
 
 // One line of the program's own: `before` NUMBER `after`.
 pub fn sayLine(state: *DebugAllocator, before: []const u8, number: usize, after: []const u8) -> void {
+    if state.*.output == SILENT { return }
     const memory = mapped(TEXT_SIZE)
     if memory == 0 { return }
     var text: [*]u8 = undefined

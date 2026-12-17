@@ -1,0 +1,957 @@
+// Gravity of many signed masses (matter > 0, antimatter < 0) on each
+// other, fast: a tree walked once per group of points, not once per point.
+//
+// The points are sorted into an octree whose leaves hold up to BUCKET
+// points each (a group). For a group, the tree is walked from the root: a
+// cell far enough from the group ((its radius + the group's) below theta
+// times their distance) adds its matter and its antimatter, each as one
+// point at its own centre of mass, to the group's local expansion: the
+// field at the group's middle and its gradient (a first-order Taylor
+// series); a leaf too near is summed with the group point by point. Each
+// point's field is then its near sum plus the expansion at its place:
+// O(1) per point for the whole far field. (falcON and the fast multipole
+// method do the same with more terms; one gradient is enough here.)
+//
+// The field at x is F(x) = sum_j m_j (x - x_j) / (|x - x_j|^2 + e^2)^(3/2)
+// (signed m_j, e the softening), the same sum as octree.mlx's; the caller
+// turns it into a pull (physics.mlx: a = -G s_i F(x_i)). For each
+// antimatter point the walk also notes the nearest matter met point by
+// point (the far cells are farther than any near one).
+//
+//     gravity.build(&field, xs, ys, zs, ms, count)
+//     gravity.evaluate(&field, theta, softening, first_leaf, end_leaf)
+//     ... field.fx[i], field.slot[i] for the points of those leaves
+const std = @import("std")
+const math = @import("std.math")
+
+pub const Allocator = std.allocator.Allocator
+pub const NONE: u32 = 4294967295
+// Points per leaf (a group), and how deep the tree goes (deeper, the
+// points share their leaf: equal places).
+pub const BUCKET: usize = 16
+// A cell's local expansion: the field (3), its gradient (6: xx, xy, xz,
+// yy, yz, zz) and the gradient's gradient (10: xxx, xxy, xxz, xyy, xyz,
+// xzz, yyy, yyz, yzz, zzz).
+const E: usize = 19
+// So few points that every pair is summed (exactly; quicker than a walk).
+pub const DIRECT: usize = 512
+const MAX_DEPTH: usize = 40
+
+pub const Field = struct {
+    allocator: Allocator
+    pointCapacity: usize
+    cellCapacity: usize
+    // The points in leaf order: place, signed mass, the caller's index;
+    // scratch for sorting them.
+    xs: [*]f64
+    ys: [*]f64
+    zs: [*]f64
+    ms: [*]f64
+    slot: [*]u32
+    order: [*]u32
+    spare: [*]u32
+    count: usize
+    // Per cell: its points [low, high), its children (contiguous from
+    // childFirst, childCount of them; 0: a leaf), its middle (|m|-weighted)
+    // and how far its points reach from it, its matter and antimatter
+    // (mass and centre of each).
+    low: [*]u32
+    high: [*]u32
+    childFirst: [*]u32
+    childCount: [*]u32
+    middleX: [*]f64
+    middleY: [*]f64
+    middleZ: [*]f64
+    reach: [*]f64
+    matter: [*]f64
+    matterX: [*]f64
+    matterY: [*]f64
+    matterZ: [*]f64
+    anti: [*]f64
+    antiX: [*]f64
+    antiY: [*]f64
+    antiZ: [*]f64
+    // Each kind's quadrupole about its centre (xx, xy, xz, yy, yz, zz of
+    // sum m (3 r r - |r|^2 I)), 6 per cell: the far field one order on.
+    matterQ: [*]f64
+    antiQ: [*]f64
+    cells: usize
+    // The leaves in order (the groups).
+    leaves: [*]u32
+    leafCount: usize
+    stack: [*]u32
+    // Per point (leaf order): the field, and for antimatter the nearest
+    // matter met.
+    fx: [*]f64
+    fy: [*]f64
+    fz: [*]f64
+    nearest: [*]f64
+    // The dual walk (walkBoth): per cell its own expansion (field and
+    // gradient about its middle, 9 numbers), the pairs of cells still to
+    // meet (a stack), and how much it did.
+    expand: [*]f64
+    pairA: [*]u32
+    pairB: [*]u32
+    pairTop: usize
+    pairRoom: usize
+    work: usize
+    // For the checks: interactions point by point and with cells.
+    pairs: usize
+    far: usize
+}
+
+fn floats(allocator: Allocator, count: usize) -> [*]f64 {
+    unsafe { return @ptrCast([*]f64, allocator.alloc(count * 8, 16).?) }
+}
+
+fn words(allocator: Allocator, count: usize) -> [*]u32 {
+    unsafe { return @ptrCast([*]u32, allocator.alloc(count * 4, 16).?) }
+}
+
+// Room for `points` points.
+pub fn init(field: *Field, allocator: Allocator, points: usize) -> void {
+    const cells = points * 2 + 64
+    field.*.allocator = allocator
+    field.*.pointCapacity = points
+    field.*.cellCapacity = cells
+    field.*.xs = floats(allocator, points)
+    field.*.ys = floats(allocator, points)
+    field.*.zs = floats(allocator, points)
+    field.*.ms = floats(allocator, points)
+    field.*.slot = words(allocator, points)
+    field.*.order = words(allocator, points)
+    field.*.spare = words(allocator, points)
+    field.*.fx = floats(allocator, points)
+    field.*.fy = floats(allocator, points)
+    field.*.fz = floats(allocator, points)
+    field.*.nearest = floats(allocator, points)
+    field.*.low = words(allocator, cells)
+    field.*.high = words(allocator, cells)
+    field.*.childFirst = words(allocator, cells)
+    field.*.childCount = words(allocator, cells)
+    field.*.middleX = floats(allocator, cells)
+    field.*.middleY = floats(allocator, cells)
+    field.*.middleZ = floats(allocator, cells)
+    field.*.reach = floats(allocator, cells)
+    field.*.matter = floats(allocator, cells)
+    field.*.matterX = floats(allocator, cells)
+    field.*.matterY = floats(allocator, cells)
+    field.*.matterZ = floats(allocator, cells)
+    field.*.anti = floats(allocator, cells)
+    field.*.antiX = floats(allocator, cells)
+    field.*.antiY = floats(allocator, cells)
+    field.*.antiZ = floats(allocator, cells)
+    field.*.matterQ = floats(allocator, cells * 6)
+    field.*.antiQ = floats(allocator, cells * 6)
+    field.*.leaves = words(allocator, cells)
+    field.*.stack = words(allocator, cells * 8 + 64)
+    field.*.expand = floats(allocator, cells * E)
+    field.*.pairRoom = cells + 4096
+    field.*.pairA = words(allocator, field.*.pairRoom)
+    field.*.pairB = words(allocator, field.*.pairRoom)
+    field.*.pairTop = 0
+    field.*.work = 0
+    field.*.cells = 0
+    field.*.leafCount = 0
+    field.*.count = 0
+    field.*.pairs = 0
+    field.*.far = 0
+}
+
+fn newCell(field: *Field, low: usize, high: usize) -> usize {
+    const cell = field.*.cells
+    field.*.cells += 1
+    field.*.low[cell] = @intCast(u32, low)
+    field.*.high[cell] = @intCast(u32, high)
+    field.*.childFirst[cell] = 0
+    field.*.childCount[cell] = 0
+    return cell
+}
+
+// Splits cell's points (order[low..high), the caller's arrays) into the
+// octants of the box about (bx, by, bz) of half size `half`, children
+// made next to each other, each split again until small.
+fn split(field: *Field, cell: usize, xs: [*]f64, ys: [*]f64, zs: [*]f64, bx: f64, by: f64, bz: f64, half: f64, depth: usize) -> void {
+    const low = @intCast(usize, field.*.low[cell])
+    const high = @intCast(usize, field.*.high[cell])
+    if high - low <= BUCKET || depth >= MAX_DEPTH || field.*.cells + 8 > field.*.cellCapacity {
+        field.*.leaves[field.*.leafCount] = @intCast(u32, cell)
+        field.*.leafCount += 1
+        return
+    }
+    var counts: [8]usize = undefined
+    var k: usize = 0
+    while k < 8 {
+        counts[k] = 0
+        k += 1
+    }
+    var at = low
+    while at < high {
+        const p = @intCast(usize, field.*.order[at])
+        var octant: usize = 0
+        if xs[p] >= bx { octant += 1 }
+        if ys[p] >= by { octant += 2 }
+        if zs[p] >= bz { octant += 4 }
+        counts[octant] += 1
+        at += 1
+    }
+    var starts: [8]usize = undefined
+    var next: [8]usize = undefined
+    var sum = low
+    k = 0
+    while k < 8 {
+        starts[k] = sum
+        next[k] = sum
+        sum += counts[k]
+        k += 1
+    }
+    at = low
+    while at < high {
+        const p = @intCast(usize, field.*.order[at])
+        var octant: usize = 0
+        if xs[p] >= bx { octant += 1 }
+        if ys[p] >= by { octant += 2 }
+        if zs[p] >= bz { octant += 4 }
+        field.*.spare[next[octant]] = @intCast(u32, p)
+        next[octant] += 1
+        at += 1
+    }
+    at = low
+    while at < high {
+        field.*.order[at] = field.*.spare[at]
+        at += 1
+    }
+    // The children, side by side, then each split.
+    const first = field.*.cells
+    var made: usize = 0
+    k = 0
+    while k < 8 {
+        if counts[k] > 0 {
+            _ = newCell(field, starts[k], starts[k] + counts[k])
+            made += 1
+        }
+        k += 1
+    }
+    field.*.childFirst[cell] = @intCast(u32, first)
+    field.*.childCount[cell] = @intCast(u32, made)
+    const quarter = half * 0.5
+    var child = first
+    k = 0
+    while k < 8 {
+        if counts[k] > 0 {
+            const cx = bx + (if k & 1 != 0 { quarter } else { -quarter })
+            const cy = by + (if k & 2 != 0 { quarter } else { -quarter })
+            const cz = bz + (if k & 4 != 0 { quarter } else { -quarter })
+            split(field, child, xs, ys, zs, cx, cy, cz, quarter, depth + 1)
+            child += 1
+        }
+        k += 1
+    }
+}
+
+// The tree over `count` points (at most the room init gave), their masses
+// signed.
+pub fn build(field: *Field, xs: [*]f64, ys: [*]f64, zs: [*]f64, ms: [*]f64, count: usize) -> void {
+    const n = if count > field.*.pointCapacity { field.*.pointCapacity } else { count }
+    field.*.count = n
+    field.*.cells = 0
+    field.*.leafCount = 0
+    if n == 0 { return }
+    var low_x = xs[0]
+    var low_y = ys[0]
+    var low_z = zs[0]
+    var high_x = xs[0]
+    var high_y = ys[0]
+    var high_z = zs[0]
+    var at: usize = 0
+    while at < n {
+        field.*.order[at] = @intCast(u32, at)
+        low_x = math.min(low_x, xs[at])
+        low_y = math.min(low_y, ys[at])
+        low_z = math.min(low_z, zs[at])
+        high_x = math.max(high_x, xs[at])
+        high_y = math.max(high_y, ys[at])
+        high_z = math.max(high_z, zs[at])
+        at += 1
+    }
+    const half = math.max(math.max(high_x - low_x, high_y - low_y), math.max(high_z - low_z, 0.000001)) * 0.5 + 0.000001
+    const root = newCell(field, 0, n)
+    split(field, root, xs, ys, zs, (low_x + high_x) * 0.5, (low_y + high_y) * 0.5, (low_z + high_z) * 0.5, half, 0)
+    // The points in leaf order.
+    at = 0
+    while at < n {
+        const p = @intCast(usize, field.*.order[at])
+        field.*.xs[at] = xs[p]
+        field.*.ys[at] = ys[p]
+        field.*.zs[at] = zs[p]
+        field.*.ms[at] = ms[p]
+        field.*.slot[at] = @intCast(u32, p)
+        at += 1
+    }
+    // The masses and reaches, children before parents (made after them).
+    var cell = field.*.cells
+    while cell > 0 {
+        cell -= 1
+        moments(field, cell)
+    }
+}
+
+// The same tree over the same points moved (and their masses): each in
+// its leaf still, the cells' masses, middles and reaches again (a cell
+// may grow and overlap its neighbours; the walks take reach as it is, so
+// they stay right, only slower as the tree ages: build it anew now and
+// then).
+pub fn refit(field: *Field, xs: [*]f64, ys: [*]f64, zs: [*]f64, ms: [*]f64) -> void {
+    var at: usize = 0
+    while at < field.*.count {
+        const p = @intCast(usize, field.*.slot[at])
+        field.*.xs[at] = xs[p]
+        field.*.ys[at] = ys[p]
+        field.*.zs[at] = zs[p]
+        field.*.ms[at] = ms[p]
+        at += 1
+    }
+    var cell = field.*.cells
+    while cell > 0 {
+        cell -= 1
+        moments(field, cell)
+    }
+}
+
+fn moments(field: *Field, cell: usize) -> void {
+    var matter: f64 = 0.0
+    var mx: f64 = 0.0
+    var my: f64 = 0.0
+    var mz: f64 = 0.0
+    var anti: f64 = 0.0
+    var qx: f64 = 0.0
+    var qy: f64 = 0.0
+    var qz: f64 = 0.0
+    const children = @intCast(usize, field.*.childCount[cell])
+    const first = @intCast(usize, field.*.childFirst[cell])
+    if children == 0 {
+        var at = @intCast(usize, field.*.low[cell])
+        while at < @intCast(usize, field.*.high[cell]) {
+            const m = field.*.ms[at]
+            if m > 0.0 {
+                matter = matter + m
+                mx = mx + field.*.xs[at] * m
+                my = my + field.*.ys[at] * m
+                mz = mz + field.*.zs[at] * m
+            } else {
+                anti = anti - m
+                qx = qx - field.*.xs[at] * m
+                qy = qy - field.*.ys[at] * m
+                qz = qz - field.*.zs[at] * m
+            }
+            at += 1
+        }
+    } else {
+        var k: usize = 0
+        while k < children {
+            const c = first + k
+            matter = matter + field.*.matter[c]
+            mx = mx + field.*.matterX[c] * field.*.matter[c]
+            my = my + field.*.matterY[c] * field.*.matter[c]
+            mz = mz + field.*.matterZ[c] * field.*.matter[c]
+            anti = anti + field.*.anti[c]
+            qx = qx + field.*.antiX[c] * field.*.anti[c]
+            qy = qy + field.*.antiY[c] * field.*.anti[c]
+            qz = qz + field.*.antiZ[c] * field.*.anti[c]
+            k += 1
+        }
+    }
+    const total = matter + anti
+    var cx: f64 = 0.0
+    var cy: f64 = 0.0
+    var cz: f64 = 0.0
+    if total > 0.0 {
+        cx = (mx + qx) / total
+        cy = (my + qy) / total
+        cz = (mz + qz) / total
+    } else {
+        const p = @intCast(usize, field.*.low[cell])
+        cx = field.*.xs[p]
+        cy = field.*.ys[p]
+        cz = field.*.zs[p]
+    }
+    field.*.matter[cell] = matter
+    field.*.matterX[cell] = if matter > 0.0 { mx / matter } else { cx }
+    field.*.matterY[cell] = if matter > 0.0 { my / matter } else { cy }
+    field.*.matterZ[cell] = if matter > 0.0 { mz / matter } else { cz }
+    field.*.anti[cell] = anti
+    field.*.antiX[cell] = if anti > 0.0 { qx / anti } else { cx }
+    field.*.antiY[cell] = if anti > 0.0 { qy / anti } else { cy }
+    field.*.antiZ[cell] = if anti > 0.0 { qz / anti } else { cz }
+    field.*.middleX[cell] = cx
+    field.*.middleY[cell] = cy
+    field.*.middleZ[cell] = cz
+    quadrupoles(field, cell)
+    // How far its points reach from the middle.
+    var reach: f64 = 0.0
+    if children == 0 {
+        var at = @intCast(usize, field.*.low[cell])
+        while at < @intCast(usize, field.*.high[cell]) {
+            const dx = field.*.xs[at] - cx
+            const dy = field.*.ys[at] - cy
+            const dz = field.*.zs[at] - cz
+            const d = dx * dx + dy * dy + dz * dz
+            if d > reach { reach = d }
+            at += 1
+        }
+        reach = math.sqrt(reach)
+    } else {
+        var k: usize = 0
+        while k < children {
+            const c = first + k
+            const dx = field.*.middleX[c] - cx
+            const dy = field.*.middleY[c] - cy
+            const dz = field.*.middleZ[c] - cz
+            const d = math.sqrt(dx * dx + dy * dy + dz * dz) + field.*.reach[c]
+            if d > reach { reach = d }
+            k += 1
+        }
+    }
+    field.*.reach[cell] = reach
+}
+
+// sum m (3 r r - |r|^2 I) of r = (x, y, z) into q[at..at + 6].
+fn addQuad(q: [*]f64, at: usize, m: f64, x: f64, y: f64, z: f64) -> void {
+    const r2 = x * x + y * y + z * z
+    q[at] = q[at] + m * (3.0 * x * x - r2)
+    q[at + 1] = q[at + 1] + m * 3.0 * x * y
+    q[at + 2] = q[at + 2] + m * 3.0 * x * z
+    q[at + 3] = q[at + 3] + m * (3.0 * y * y - r2)
+    q[at + 4] = q[at + 4] + m * 3.0 * y * z
+    q[at + 5] = q[at + 5] + m * (3.0 * z * z - r2)
+}
+
+// A cell's quadrupoles (its centres known): of its points, or of its
+// children's moved to its centres.
+fn quadrupoles(field: *Field, cell: usize) -> void {
+    const qm = field.*.matterQ
+    const qa = field.*.antiQ
+    const base = cell * 6
+    var k: usize = 0
+    while k < 6 {
+        qm[base + k] = 0.0
+        qa[base + k] = 0.0
+        k += 1
+    }
+    const mx = field.*.matterX[cell]
+    const my = field.*.matterY[cell]
+    const mz = field.*.matterZ[cell]
+    const ax = field.*.antiX[cell]
+    const ay = field.*.antiY[cell]
+    const az = field.*.antiZ[cell]
+    const children = @intCast(usize, field.*.childCount[cell])
+    if children == 0 {
+        var at = @intCast(usize, field.*.low[cell])
+        while at < @intCast(usize, field.*.high[cell]) {
+            const m = field.*.ms[at]
+            if m > 0.0 { addQuad(qm, base, m, field.*.xs[at] - mx, field.*.ys[at] - my, field.*.zs[at] - mz) } else { addQuad(qa, base, -m, field.*.xs[at] - ax, field.*.ys[at] - ay, field.*.zs[at] - az) }
+            at += 1
+        }
+        return
+    }
+    const first = @intCast(usize, field.*.childFirst[cell])
+    k = 0
+    while k < children {
+        const c = first + k
+        var l: usize = 0
+        while l < 6 {
+            qm[base + l] = qm[base + l] + qm[c * 6 + l]
+            qa[base + l] = qa[base + l] + qa[c * 6 + l]
+            l += 1
+        }
+        if field.*.matter[c] > 0.0 { addQuad(qm, base, field.*.matter[c], field.*.matterX[c] - mx, field.*.matterY[c] - my, field.*.matterZ[c] - mz) }
+        if field.*.anti[c] > 0.0 { addQuad(qa, base, field.*.anti[c], field.*.antiX[c] - ax, field.*.antiY[c] - ay, field.*.antiZ[c] - az) }
+        k += 1
+    }
+}
+
+// The local expansion of a group: the field at its middle (f) and its
+// gradient (g: xx, xy, xz, yy, yz, zz).
+const Expansion = struct {
+    f: [3]f64
+    g: [6]f64
+}
+
+// One far point mass m at (px, py, pz) added to the expansion about c.
+fn addFar(e: *Expansion, cx: f64, cy: f64, cz: f64, px: f64, py: f64, pz: f64, m: f64, soft2: f64) -> void {
+    const dx = cx - px
+    const dy = cy - py
+    const dz = cz - pz
+    const q = dx * dx + dy * dy + dz * dz + soft2
+    const inv3 = 1.0 / (q * math.sqrt(q))
+    const m3 = m * inv3
+    const m5 = 3.0 * m3 / q
+    e.*.f[0] = e.*.f[0] + dx * m3
+    e.*.f[1] = e.*.f[1] + dy * m3
+    e.*.f[2] = e.*.f[2] + dz * m3
+    e.*.g[0] = e.*.g[0] + m3 - m5 * dx * dx
+    e.*.g[1] = e.*.g[1] - m5 * dx * dy
+    e.*.g[2] = e.*.g[2] - m5 * dx * dz
+    e.*.g[3] = e.*.g[3] + m3 - m5 * dy * dy
+    e.*.g[4] = e.*.g[4] - m5 * dy * dz
+    e.*.g[5] = e.*.g[5] + m3 - m5 * dz * dz
+}
+
+// The points of `group` summed with those of `cell`, one by one (the
+// group's own points: every pair but each with itself).
+fn near(field: *Field, group: usize, cell: usize, soft2: f64) -> void {
+    const g_low = @intCast(usize, field.*.low[group])
+    const g_high = @intCast(usize, field.*.high[group])
+    const c_low = @intCast(usize, field.*.low[cell])
+    const c_high = @intCast(usize, field.*.high[cell])
+    var i = g_low
+    while i < g_high {
+        const x = field.*.xs[i]
+        const y = field.*.ys[i]
+        const z = field.*.zs[i]
+        const anti = field.*.ms[i] < 0.0
+        var sx: f64 = 0.0
+        var sy: f64 = 0.0
+        var sz: f64 = 0.0
+        var nearest2 = field.*.nearest[i] * field.*.nearest[i]
+        var j = c_low
+        while j < c_high {
+            if j != i {
+                const dx = x - field.*.xs[j]
+                const dy = y - field.*.ys[j]
+                const dz = z - field.*.zs[j]
+                const r2 = dx * dx + dy * dy + dz * dz
+                const q = r2 + soft2
+                const scale = field.*.ms[j] / (q * math.sqrt(q))
+                sx = sx + dx * scale
+                sy = sy + dy * scale
+                sz = sz + dz * scale
+                if anti && field.*.ms[j] > 0.0 && r2 < nearest2 { nearest2 = r2 }
+            }
+            j += 1
+        }
+        field.*.fx[i] = field.*.fx[i] + sx
+        field.*.fy[i] = field.*.fy[i] + sy
+        field.*.fz[i] = field.*.fz[i] + sz
+        if anti { field.*.nearest[i] = math.sqrt(nearest2) }
+        i += 1
+    }
+    field.*.pairs += (g_high - g_low) * (c_high - c_low)
+}
+
+// The field at every point of the leaves [first, end) (fx, fy, fz and,
+// for antimatter, nearest; in leaf order).
+pub fn evaluate(field: *Field, theta: f64, softening: f64, first: usize, end: usize) -> void {
+    const soft2 = softening * softening
+    const theta2 = theta * theta
+    var leaf = first
+    while leaf < end && leaf < field.*.leafCount {
+        const group = @intCast(usize, field.*.leaves[leaf])
+        const gx = field.*.middleX[group]
+        const gy = field.*.middleY[group]
+        const gz = field.*.middleZ[group]
+        const g_reach = field.*.reach[group]
+        var e = Expansion.{ .f = [3]f64{ 0.0, 0.0, 0.0 }, .g = [6]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } }
+        var at = @intCast(usize, field.*.low[group])
+        while at < @intCast(usize, field.*.high[group]) {
+            field.*.fx[at] = 0.0
+            field.*.fy[at] = 0.0
+            field.*.fz[at] = 0.0
+            field.*.nearest[at] = 1000000000000.0
+            at += 1
+        }
+        var top: usize = 1
+        field.*.stack[0] = 0
+        while top > 0 {
+            top -= 1
+            const cell = @intCast(usize, field.*.stack[top])
+            const dx = field.*.middleX[cell] - gx
+            const dy = field.*.middleY[cell] - gy
+            const dz = field.*.middleZ[cell] - gz
+            const d2 = dx * dx + dy * dy + dz * dz
+            const size = field.*.reach[cell] + g_reach
+            if cell != group && size * size < theta2 * d2 {
+                // Far: its matter and its antimatter, each at its centre.
+                if field.*.matter[cell] > 0.0 { addFar(&e, gx, gy, gz, field.*.matterX[cell], field.*.matterY[cell], field.*.matterZ[cell], field.*.matter[cell], soft2) }
+                if field.*.anti[cell] > 0.0 { addFar(&e, gx, gy, gz, field.*.antiX[cell], field.*.antiY[cell], field.*.antiZ[cell], -field.*.anti[cell], soft2) }
+                field.*.far += 1
+            } else if field.*.childCount[cell] == 0 {
+                near(field, group, cell, soft2)
+            } else {
+                var k: usize = 0
+                const children = @intCast(usize, field.*.childCount[cell])
+                const child_first = @intCast(usize, field.*.childFirst[cell])
+                while k < children {
+                    field.*.stack[top] = @intCast(u32, child_first + k)
+                    top += 1
+                    k += 1
+                }
+            }
+        }
+        // Each point: its near sum and the expansion at its place.
+        at = @intCast(usize, field.*.low[group])
+        while at < @intCast(usize, field.*.high[group]) {
+            const rx = field.*.xs[at] - gx
+            const ry = field.*.ys[at] - gy
+            const rz = field.*.zs[at] - gz
+            field.*.fx[at] = field.*.fx[at] + e.f[0] + e.g[0] * rx + e.g[1] * ry + e.g[2] * rz
+            field.*.fy[at] = field.*.fy[at] + e.f[1] + e.g[1] * rx + e.g[3] * ry + e.g[4] * rz
+            field.*.fz[at] = field.*.fz[at] + e.f[2] + e.g[2] * rx + e.g[4] * ry + e.g[5] * rz
+            at += 1
+        }
+        leaf += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Both ways at once (falcON's dual walk): cells meet cells, from the root
+// pair down. Two cells far enough apart ((their reaches summed) below
+// theta times the distance of their middles) each add the other's matter
+// and antimatter to their own expansion; two leaves too near are summed
+// point by point, each pair once for both; otherwise the bigger of the
+// two is opened. Then the expansions go down the tree (each child gets
+// its parent's, moved to its own middle) and each point adds its leaf's
+// at its place. Every interaction serves both sides: half the pairs of
+// the walk per group (evaluate), and far fewer far ones.
+//
+//     gravity.startBoth(&field)
+//     while !gravity.walkBoth(&field, theta, softening, budget) { ... }
+//     gravity.downBoth(&field)
+//     gravity.evaluateBoth(&field, first_leaf, end_leaf)
+
+pub fn startBoth(field: *Field) -> void {
+    var at: usize = 0
+    while at < field.*.cells * E {
+        field.*.expand[at] = 0.0
+        at += 1
+    }
+    at = 0
+    while at < field.*.count {
+        field.*.fx[at] = 0.0
+        field.*.fy[at] = 0.0
+        field.*.fz[at] = 0.0
+        field.*.nearest[at] = 1000000000000.0
+        at += 1
+    }
+    field.*.pairTop = 0
+    field.*.work = 0
+    if field.*.cells > 0 { push(field, 0, 0) }
+}
+
+fn push(field: *Field, a: usize, b: usize) -> void {
+    field.*.pairA[field.*.pairTop] = @intCast(u32, a)
+    field.*.pairB[field.*.pairTop] = @intCast(u32, b)
+    field.*.pairTop += 1
+}
+
+// One far point mass m at (px, py, pz) added to cell's expansion.
+// With its quadrupole (quad[qa..qa + 6], its sign `sign`): in the field
+// only, -Q d / r^5 + 5/2 (d Q d) d / r^7.
+fn addFarTo(e: [*]f64, at: usize, cx: f64, cy: f64, cz: f64, px: f64, py: f64, pz: f64, m: f64, soft2: f64, quad: [*]f64, qa: usize, sign: f64) -> void {
+    const dx = cx - px
+    const dy = cy - py
+    const dz = cz - pz
+    const q = dx * dx + dy * dy + dz * dz + soft2
+    const m3 = m / (q * math.sqrt(q))
+    const m5 = 3.0 * m3 / q
+    const qx = quad[qa] * dx + quad[qa + 1] * dy + quad[qa + 2] * dz
+    const qy = quad[qa + 1] * dx + quad[qa + 3] * dy + quad[qa + 4] * dz
+    const qz = quad[qa + 2] * dx + quad[qa + 4] * dy + quad[qa + 5] * dz
+    const inv5 = sign / (q * q * math.sqrt(q))
+    const dqd = (dx * qx + dy * qy + dz * qz) * 2.5 * inv5 / q
+    e[at + 0] = e[at + 0] + dx * m3 - qx * inv5 + dx * dqd
+    e[at + 1] = e[at + 1] + dy * m3 - qy * inv5 + dy * dqd
+    e[at + 2] = e[at + 2] + dz * m3 - qz * inv5 + dz * dqd
+    e[at + 3] = e[at + 3] + m3 - m5 * dx * dx
+    e[at + 4] = e[at + 4] - m5 * dx * dy
+    e[at + 5] = e[at + 5] - m5 * dx * dz
+    e[at + 6] = e[at + 6] + m3 - m5 * dy * dy
+    e[at + 7] = e[at + 7] - m5 * dy * dz
+    e[at + 8] = e[at + 8] + m3 - m5 * dz * dz
+    const a7 = 5.0 * m5 / q
+    const b5 = m5
+    e[at + 9] = e[at + 9] + a7 * dx * dx * dx - 3.0 * b5 * dx
+    e[at + 10] = e[at + 10] + a7 * dx * dx * dy - b5 * dy
+    e[at + 11] = e[at + 11] + a7 * dx * dx * dz - b5 * dz
+    e[at + 12] = e[at + 12] + a7 * dx * dy * dy - b5 * dx
+    e[at + 13] = e[at + 13] + a7 * dx * dy * dz
+    e[at + 14] = e[at + 14] + a7 * dx * dz * dz - b5 * dx
+    e[at + 15] = e[at + 15] + a7 * dy * dy * dy - 3.0 * b5 * dy
+    e[at + 16] = e[at + 16] + a7 * dy * dy * dz - b5 * dz
+    e[at + 17] = e[at + 17] + a7 * dy * dz * dz - b5 * dy
+    e[at + 18] = e[at + 18] + a7 * dz * dz * dz - 3.0 * b5 * dz
+}
+
+// The expansion e[at..] at r from its middle: f + g r + h r r / 2.
+fn localX(e: [*]f64, at: usize, rx: f64, ry: f64, rz: f64) -> f64 {
+    return e[at] + e[at + 3] * rx + e[at + 4] * ry + e[at + 5] * rz + 0.5 * (e[at + 9] * rx * rx + 2.0 * e[at + 10] * rx * ry + 2.0 * e[at + 11] * rx * rz + e[at + 12] * ry * ry + 2.0 * e[at + 13] * ry * rz + e[at + 14] * rz * rz)
+}
+fn localY(e: [*]f64, at: usize, rx: f64, ry: f64, rz: f64) -> f64 {
+    return e[at + 1] + e[at + 4] * rx + e[at + 6] * ry + e[at + 7] * rz + 0.5 * (e[at + 10] * rx * rx + 2.0 * e[at + 12] * rx * ry + 2.0 * e[at + 13] * rx * rz + e[at + 15] * ry * ry + 2.0 * e[at + 16] * ry * rz + e[at + 17] * rz * rz)
+}
+fn localZ(e: [*]f64, at: usize, rx: f64, ry: f64, rz: f64) -> f64 {
+    return e[at + 2] + e[at + 5] * rx + e[at + 7] * ry + e[at + 8] * rz + 0.5 * (e[at + 11] * rx * rx + 2.0 * e[at + 13] * rx * ry + 2.0 * e[at + 14] * rx * rz + e[at + 16] * ry * ry + 2.0 * e[at + 17] * ry * rz + e[at + 18] * rz * rz)
+}
+
+// Each of two cells far apart: the other's matter and antimatter.
+fn farBoth(field: *Field, a: usize, b: usize, soft2: f64) -> void {
+    const ax = field.*.middleX[a]
+    const ay = field.*.middleY[a]
+    const az = field.*.middleZ[a]
+    const bx = field.*.middleX[b]
+    const by = field.*.middleY[b]
+    const bz = field.*.middleZ[b]
+    const e = field.*.expand
+    const ea = a * E
+    const eb = b * E
+    const qm = field.*.matterQ
+    const qa = field.*.antiQ
+    if field.*.matter[b] > 0.0 { addFarTo(e, ea, ax, ay, az, field.*.matterX[b], field.*.matterY[b], field.*.matterZ[b], field.*.matter[b], soft2, qm, b * 6, 1.0) }
+    if field.*.anti[b] > 0.0 { addFarTo(e, ea, ax, ay, az, field.*.antiX[b], field.*.antiY[b], field.*.antiZ[b], -field.*.anti[b], soft2, qa, b * 6, -1.0) }
+    if field.*.matter[a] > 0.0 { addFarTo(e, eb, bx, by, bz, field.*.matterX[a], field.*.matterY[a], field.*.matterZ[a], field.*.matter[a], soft2, qm, a * 6, 1.0) }
+    if field.*.anti[a] > 0.0 { addFarTo(e, eb, bx, by, bz, field.*.antiX[a], field.*.antiY[a], field.*.antiZ[a], -field.*.anti[a], soft2, qa, a * 6, -1.0) }
+    field.*.far += 2
+}
+
+// Two leaves (or a leaf with itself: each pair once), point by point,
+// each pair for both; the antimatter notes the nearest matter met.
+fn nearBoth(field: *Field, a: usize, b: usize, soft2: f64) -> void {
+    const xs = field.*.xs
+    const ys = field.*.ys
+    const zs = field.*.zs
+    const ms = field.*.ms
+    const fx = field.*.fx
+    const fy = field.*.fy
+    const fz = field.*.fz
+    const nearest = field.*.nearest
+    const a_low = @intCast(usize, field.*.low[a])
+    const a_high = @intCast(usize, field.*.high[a])
+    const b_high = @intCast(usize, field.*.high[b])
+    const same = a == b
+    var i = a_low
+    var pairs: usize = 0
+    while i < a_high {
+        const x = xs[i]
+        const y = ys[i]
+        const z = zs[i]
+        const mi = ms[i]
+        var sx: f64 = 0.0
+        var sy: f64 = 0.0
+        var sz: f64 = 0.0
+        var j = if same { i + 1 } else { @intCast(usize, field.*.low[b]) }
+        pairs += b_high - j
+        while j < b_high {
+            const dx = x - xs[j]
+            const dy = y - ys[j]
+            const dz = z - zs[j]
+            const r2 = dx * dx + dy * dy + dz * dz
+            const q = r2 + soft2
+            const inv = 1.0 / (q * math.sqrt(q))
+            const mj = ms[j]
+            sx = sx + dx * mj * inv
+            sy = sy + dy * mj * inv
+            sz = sz + dz * mj * inv
+            const back = mi * inv
+            fx[j] = fx[j] - dx * back
+            fy[j] = fy[j] - dy * back
+            fz[j] = fz[j] - dz * back
+            // (Antimatter and matter: the nearest each has met.)
+            if mi * mj < 0.0 {
+                const d = math.sqrt(r2)
+                if mi < 0.0 { if d < nearest[i] { nearest[i] = d } } else { if d < nearest[j] { nearest[j] = d } }
+            }
+            j += 1
+        }
+        fx[i] = fx[i] + sx
+        fy[i] = fy[i] + sy
+        fz[i] = fz[i] + sz
+        i += 1
+    }
+    field.*.pairs += pairs
+    field.*.work += pairs + 4
+}
+
+// The walk, until it is done (true) or has done about `budget` of work
+// (point pairs and cell pairs): it goes on where it stopped next time.
+pub fn walkBoth(field: *Field, theta: f64, softening: f64, budget: usize) -> bool {
+    const soft2 = softening * softening
+    const theta2 = theta * theta
+    const until = field.*.work + budget
+    while field.*.pairTop > 0 && field.*.work < until {
+        field.*.pairTop -= 1
+        const a = @intCast(usize, field.*.pairA[field.*.pairTop])
+        const b = @intCast(usize, field.*.pairB[field.*.pairTop])
+        const a_children = @intCast(usize, field.*.childCount[a])
+        if a == b {
+            // (A leaf with itself, or few points in all: every pair.)
+            if a_children == 0 || (a == 0 && field.*.count <= DIRECT) {
+                nearBoth(field, a, a, soft2)
+            } else {
+                const first = @intCast(usize, field.*.childFirst[a])
+                var k: usize = 0
+                while k < a_children {
+                    var l = k
+                    while l < a_children {
+                        push(field, first + k, first + l)
+                        l += 1
+                    }
+                    k += 1
+                }
+            }
+            continue
+        }
+        const b_children = @intCast(usize, field.*.childCount[b])
+        const dx = field.*.middleX[a] - field.*.middleX[b]
+        const dy = field.*.middleY[a] - field.*.middleY[b]
+        const dz = field.*.middleZ[a] - field.*.middleZ[b]
+        const size = field.*.reach[a] + field.*.reach[b]
+        if size * size < theta2 * (dx * dx + dy * dy + dz * dz) {
+            farBoth(field, a, b, soft2)
+            field.*.work += 8
+        } else if a_children == 0 && b_children == 0 {
+            nearBoth(field, a, b, soft2)
+        } else {
+            // The bigger one opened (a leaf cannot be).
+            const open_a = b_children == 0 || (a_children > 0 && field.*.reach[a] >= field.*.reach[b])
+            const opened = if open_a { a } else { b }
+            const other = if open_a { b } else { a }
+            const first = @intCast(usize, field.*.childFirst[opened])
+            const children = @intCast(usize, field.*.childCount[opened])
+            var k: usize = 0
+            while k < children {
+                push(field, first + k, other)
+                k += 1
+            }
+            field.*.work += 1
+        }
+    }
+    return field.*.pairTop == 0
+}
+
+// The expansions down the tree: each child its parent's about its own
+// middle (parents come before their children).
+pub fn downBoth(field: *Field) -> void {
+    const e = field.*.expand
+    var cell: usize = 0
+    while cell < field.*.cells {
+        const children = @intCast(usize, field.*.childCount[cell])
+        if children > 0 {
+            const p = cell * E
+            const first = @intCast(usize, field.*.childFirst[cell])
+            var k: usize = 0
+            while k < children {
+                const c = first + k
+                const rx = field.*.middleX[c] - field.*.middleX[cell]
+                const ry = field.*.middleY[c] - field.*.middleY[cell]
+                const rz = field.*.middleZ[c] - field.*.middleZ[cell]
+                const q = c * E
+                e[q] = e[q] + localX(e, p, rx, ry, rz)
+                e[q + 1] = e[q + 1] + localY(e, p, rx, ry, rz)
+                e[q + 2] = e[q + 2] + localZ(e, p, rx, ry, rz)
+                e[q + 3] = e[q + 3] + e[p + 3] + e[p + 9] * rx + e[p + 10] * ry + e[p + 11] * rz
+                e[q + 4] = e[q + 4] + e[p + 4] + e[p + 10] * rx + e[p + 12] * ry + e[p + 13] * rz
+                e[q + 5] = e[q + 5] + e[p + 5] + e[p + 11] * rx + e[p + 13] * ry + e[p + 14] * rz
+                e[q + 6] = e[q + 6] + e[p + 6] + e[p + 12] * rx + e[p + 15] * ry + e[p + 16] * rz
+                e[q + 7] = e[q + 7] + e[p + 7] + e[p + 13] * rx + e[p + 16] * ry + e[p + 17] * rz
+                e[q + 8] = e[q + 8] + e[p + 8] + e[p + 14] * rx + e[p + 17] * ry + e[p + 18] * rz
+                var g: usize = 9
+                while g < E {
+                    e[q + g] = e[q + g] + e[p + g]
+                    g += 1
+                }
+                k += 1
+            }
+        }
+        cell += 1
+    }
+}
+
+// Each point of the leaves [first, end): its leaf's expansion at its
+// place added to its near sum.
+pub fn evaluateBoth(field: *Field, first: usize, end: usize) -> void {
+    const e = field.*.expand
+    var leaf = first
+    while leaf < end && leaf < field.*.leafCount {
+        const cell = @intCast(usize, field.*.leaves[leaf])
+        const q = cell * E
+        const gx = field.*.middleX[cell]
+        const gy = field.*.middleY[cell]
+        const gz = field.*.middleZ[cell]
+        var at = @intCast(usize, field.*.low[cell])
+        while at < @intCast(usize, field.*.high[cell]) {
+            const rx = field.*.xs[at] - gx
+            const ry = field.*.ys[at] - gy
+            const rz = field.*.zs[at] - gz
+            field.*.fx[at] = field.*.fx[at] + localX(e, q, rx, ry, rz)
+            field.*.fy[at] = field.*.fy[at] + localY(e, q, rx, ry, rz)
+            field.*.fz[at] = field.*.fz[at] + localZ(e, q, rx, ry, rz)
+            at += 1
+        }
+        leaf += 1
+    }
+}
+
+// For the checks: the exact field at point `at` (leaf order), every
+// other point summed.
+pub fn exactAt(field: *Field, at: usize, softening: f64, fx: *f64, fy: *f64, fz: *f64) -> void {
+    const soft2 = softening * softening
+    var sx: f64 = 0.0
+    var sy: f64 = 0.0
+    var sz: f64 = 0.0
+    var j: usize = 0
+    while j < field.*.count {
+        if j != at {
+            const dx = field.*.xs[at] - field.*.xs[j]
+            const dy = field.*.ys[at] - field.*.ys[j]
+            const dz = field.*.zs[at] - field.*.zs[j]
+            const q = dx * dx + dy * dy + dz * dz + soft2
+            const scale = field.*.ms[j] / (q * math.sqrt(q))
+            sx = sx + dx * scale
+            sy = sy + dy * scale
+            sz = sz + dz * scale
+        }
+        j += 1
+    }
+    fx.* = sx
+    fy.* = sy
+    fz.* = sz
+}
+
+// The nearest matter point to (x, y, z) if nearer than `limit` (else
+// `limit` or more).
+pub fn nearestMatter(field: *Field, x: f64, y: f64, z: f64, limit: f64) -> f64 {
+    var best = limit
+    if field.*.cells == 0 { return best }
+    var top: usize = 1
+    field.*.stack[0] = 0
+    while top > 0 {
+        top -= 1
+        const cell = @intCast(usize, field.*.stack[top])
+        if field.*.matter[cell] <= 0.0 { continue }
+        const dx = field.*.middleX[cell] - x
+        const dy = field.*.middleY[cell] - y
+        const dz = field.*.middleZ[cell] - z
+        if math.sqrt(dx * dx + dy * dy + dz * dz) - field.*.reach[cell] >= best { continue }
+        if field.*.childCount[cell] == 0 {
+            var at = @intCast(usize, field.*.low[cell])
+            while at < @intCast(usize, field.*.high[cell]) {
+                if field.*.ms[at] > 0.0 {
+                    const px = field.*.xs[at] - x
+                    const py = field.*.ys[at] - y
+                    const pz = field.*.zs[at] - z
+                    const d = math.sqrt(px * px + py * py + pz * pz)
+                    if d < best { best = d }
+                }
+                at += 1
+            }
+        } else {
+            var k: usize = 0
+            while k < @intCast(usize, field.*.childCount[cell]) {
+                field.*.stack[top] = field.*.childFirst[cell] + @intCast(u32, k)
+                top += 1
+                k += 1
+            }
+        }
+    }
+    return best
+}

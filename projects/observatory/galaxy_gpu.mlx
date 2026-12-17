@@ -1,0 +1,179 @@
+// The galaxy's GPU (G4): the device galaxy_shader.mlx's kernels run on,
+// helpers for their buffers, and REPEL (layout.relax's repulsion, when
+// MLX_GALAXY_GPU_RELAX=1); galaxy_place.mlx places the nodes with PLACE.
+// The CPU does all of it too and is the fallback: without Vulkan
+// (MLX_CANVAS=cpu), with MLX_GALAXY_GPU=0, or when anything fails.
+//
+// The app has no device of its own: the panel's, passed to the scene's
+// hook (demo.drawScene), is attached here and used between frames (the
+// panel submits its frames and waits for them, so it is idle while the
+// next frame is built). galaxy_check opens one of its own (openHeadless).
+const std = @import("std")
+const vk = @import("std.vulkan")
+const gpu = @import("std.gpu")
+const loader = @import("std.vulkan.loader")
+const shader = @import("./galaxy_shader.mlx")
+const m = @import("./math3d.mlx")
+
+const Allocator = std.allocator.Allocator
+
+var context: *gpu.Context = undefined
+var attached: bool = false
+// MLX_GALAXY_GPU=0, or a kernel or buffer failed: the CPU from then on.
+pub var disabled: bool = false
+// layout.relax's repulsion on the GPU (exact, all pairs) instead of the
+// CPU's octree: MLX_GALAXY_GPU_RELAX=1. Off by default: the layout is then
+// the same on every machine, with a GPU or without.
+pub var relax: bool = false
+
+var repelKernel: gpu.Kernel = undefined
+var repelReady: bool = false
+
+var points: gpu.Buffer = undefined
+var forces: gpu.Buffer = undefined
+var pointCapacity: usize = 0
+
+// A device of our own (galaxy_check).
+var ownContext: gpu.Context = undefined
+var ownDriver: loader.Driver = undefined
+
+pub fn allocator() -> Allocator { return std.heap.allocator() }
+
+// The device to work on (the panel's: the same every frame). Another
+// device than before: what was made on the old one is forgotten.
+pub fn attach(given: *gpu.Context) -> void {
+    if attached && @intFromPtr(given) == @intFromPtr(context) { return }
+    context = given
+    attached = true
+    generation += 1
+    repelReady = false
+    pointCapacity = 0
+}
+
+// Which device it is (one more each time another is attached).
+pub var generation: usize = 0
+
+pub fn available() -> bool { return attached && !disabled }
+
+// Opens a device of our own (a GPU first, else a CPU device such as
+// lavapipe) and attaches it. False without Vulkan.
+pub fn openHeadless(arguments: [][*]const u8) -> bool {
+    var manifests: loader.Manifests = undefined
+    if loader.findDrivers(&manifests, arguments, allocator()) == 0 { return false }
+    var options = gpu.defaultOptions("mlx-galaxy".pointer)
+    var pass: usize = 0
+    while pass < 2 {
+        var index: usize = 0
+        while index < manifests.count {
+            if loader.openDriver(&ownDriver, loader.manifestAt(&manifests, index), allocator()) == loader.Status.ok {
+                ownContext.device = 0
+                if gpu.open(&ownContext, ownDriver, &options, allocator()) == gpu.Status.ok {
+                    if pass == 1 || ownContext.deviceType != vk.PhysicalDeviceType.cpu {
+                        attach(&ownContext)
+                        return true
+                    }
+                    gpu.close(&ownContext)
+                }
+                loader.closeDriver(&ownDriver)
+            }
+            index += 1
+        }
+        pass += 1
+    }
+    return false
+}
+
+// The attached device (galaxy_check draws with it too).
+pub fn contextOf() -> *gpu.Context { return context }
+
+// The attached device's name (for the checks' output).
+pub fn deviceName() -> [*]const u8 { return gpu.deviceName(context) }
+
+pub fn makeKernel(kernel: *gpu.Kernel, which: u32, bindings: u32, push_words: u32) -> bool {
+    var code: [*]u32 = undefined
+    const words = shader.words(which, allocator(), &code)
+    if words == 0 { return false }
+    return gpu.createKernel(context, kernel, code, words, bindings, push_words)
+}
+
+pub fn give(memory: ?[*]u8) -> [*]u32 {
+    unsafe { return @ptrCast([*]u32, memory.?) }
+}
+
+// An upload (else readback) buffer of `words` words, its old one let go.
+pub fn fit(buffer: *gpu.Buffer, had: usize, words: usize, upload: bool) -> bool {
+    if had > 0 { gpu.destroyBuffer(context, buffer) }
+    const bytes = @intCast(u64, words * 4)
+    const made = if upload { gpu.createUploadBuffer(context, buffer, bytes) } else { gpu.createReadbackBuffer(context, buffer, bytes) }
+    if !made || buffer.*.address == 0 { return false }
+    return true
+}
+
+// A buffer's mapping, as words.
+pub fn mapped(buffer: *gpu.Buffer) -> [*]u32 {
+    unsafe { return @ptrFromInt([*]u32, buffer.*.address) }
+}
+
+// Something failed: the CPU from now on. False.
+pub fn fail() -> bool {
+    disabled = true
+    return false
+}
+
+// The softened repulsion on each of `count` points from all the others
+// (galaxy_shader.mlx's REPEL: exact, all pairs) into fx, fy, fz. False
+// when the CPU must do it.
+pub fn repel(xs: [*]f64, ys: [*]f64, zs: [*]f64, weights: [*]f64, softening: [*]f64, count: usize, fx: [*]f64, fy: [*]f64, fz: [*]f64) -> bool {
+    if !available() || count == 0 { return false }
+    if !repelReady {
+        if !makeKernel(&repelKernel, shader.REPEL, 2, shader.REPEL_PUSH_WORDS) { return fail() }
+        repelReady = true
+    }
+    if count > pointCapacity {
+        const capacity = count + count / 4 + 256
+        if !fit(&points, pointCapacity, capacity * shader.POINT_WORDS, true) { return fail() }
+        if !fit(&forces, pointCapacity, capacity * 3, false) { return fail() }
+        pointCapacity = capacity
+    }
+    // Around their middle: f32 keeps the differences.
+    var cx: f64 = 0.0
+    var cy: f64 = 0.0
+    var cz: f64 = 0.0
+    var at: usize = 0
+    while at < count {
+        cx = cx + xs[at]
+        cy = cy + ys[at]
+        cz = cz + zs[at]
+        at += 1
+    }
+    const n = m.toFloat(@intCast(i64, count))
+    cx = cx / n
+    cy = cy / n
+    cz = cz / n
+    const target = mapped(&points)
+    at = 0
+    while at < count {
+        const base = at * shader.POINT_WORDS
+        target[base] = shader.bitsOf(xs[at] - cx)
+        target[base + 1] = shader.bitsOf(ys[at] - cy)
+        target[base + 2] = shader.bitsOf(zs[at] - cz)
+        target[base + 3] = shader.bitsOf(weights[at])
+        target[base + 4] = shader.bitsOf(softening[at])
+        at += 1
+    }
+    const push = shader.Repel.{ .count = @intCast(u32, count), .unused = 0 }
+    if !gpu.begin(context) { return fail() }
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ points.buffer, forces.buffer }
+    var good = false
+    unsafe { good = gpu.dispatch(context, &repelKernel, &buffers, &push, gpu.groups(@intCast(u32, count), shader.GROUP_SIZE), 1) }
+    if !good || !gpu.submit(context) { return fail() }
+    const result = mapped(&forces)
+    at = 0
+    while at < count {
+        fx[at] = shader.floatOf(result[at * 3])
+        fy[at] = shader.floatOf(result[at * 3 + 1])
+        fz[at] = shader.floatOf(result[at * 3 + 2])
+        at += 1
+    }
+    return true
+}
