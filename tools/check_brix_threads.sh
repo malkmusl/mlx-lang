@@ -47,8 +47,14 @@
 # for a log to hold (figures, not bounds: nothing here fails by them):
 # the entries the scheduler's passes visit a kernel entry, in
 # thousandths, with no thread parked and with every slot parked
-# (`parked`), and sysinfo's line of the thread table with the kernel's
-# audit of it.
+# (`parked`), sysinfo's line of the thread table with the kernel's
+# audit of it, and, at the counts of up to 8 processors, how long it
+# took from a write to a channel, and to a pipe, until the thread
+# waiting on it ran while every processor was busy in user mode
+# (`latency`: the median and the worst of 300 rounds at 100%, in
+# microseconds, with a busy thread a processor and then with two, one
+# of them queued; QEMU's and the host's time, and the host's other
+# work is in the worst).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
@@ -199,7 +205,9 @@ for n in "${counts[@]}"; do
     (( n == 1 )) || grep -aq "^brixOS: smp: $n processors listed, $n running\$" "$work/serial.txt" || fail "-smp $n: the other processors did not start"
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
-    (( $(grep -ac '^ok   ' "$work/serial.txt") == 62 )) || fail "-smp $n: threadtest has 62 lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    # (`latency` runs by itself at up to 8 processors: four lines more.)
+    lines=$(( n <= 8 ? 66 : 62 ))
+    (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 12: with every thread slot parked on a word, the scheduler's
     # passes visit no more entries a kernel entry than with none, and
     # the kernel's audit of its thread table finds nothing.)
@@ -208,6 +216,24 @@ for n in "${counts[@]}"; do
     parked_none=$(figures 'entries of the passes a kernel entry, in thousandths, with none parked: ')
     parked_all=$(figures 'the same with every slot parked: ')
     [[ "$parked_none" =~ ^[0-9]+$ && "$parked_all" =~ ^[0-9]+$ ]] || fail "-smp $n: threadtest did not say its two figures of the passes' entries, once each ($parked_none; $parked_all)"
+    latency="not measured (more than 8 processors)"
+    queued=$latency
+    if (( n <= 8 )); then
+        said=
+        for under in 'latency: ' 'latency queued: '; do
+            for what in 'a channel' 'a pipe'; do
+                for which in median worst; do
+                    said+="$(figures "${under}microseconds from a write to $what until the thread waiting on it runs, the $which: ") "
+                done
+                grep -aq "^ok   ${under}the thread waiting on $what ran after every write\$" "$work/serial.txt" || fail "-smp $n: ${under}a thread waiting on $what did not run after a write"
+            done
+        done
+        rounds=$(figures 'latency: rounds: ')
+        [[ "$said$rounds" =~ ^([0-9]+\ ){8}[0-9]+$ ]] || fail "-smp $n: threadtest did not say the eight figures of its latency case and its rounds ($said; $rounds)"
+        read -r a b c d e f g h <<< "$said"
+        latency="a channel $a median and $b worst, a pipe $c median and $d worst, of $rounds rounds each"
+        queued="a channel $e median and $f worst, a pipe $g median and $h worst, of $rounds rounds each"
+    fi
     # (sysinfo's audit is the kernel's last, at most a second old.)
     table=$(grep -a '^thread table: ' "$work/serial.txt" | tail -n 1)
     [[ "$table" == *"; its rules hold" ]] || fail "-smp $n: sysinfo does not say that the thread table holds its rules ($table)"
@@ -266,6 +292,8 @@ for n in "${counts[@]}"; do
     kept "$n"
     echo "ok   -smp $n: threadtest at $scale% with a thread's control and sysinfo's list, std.thread, std.sync and step 6's fixtures (${flushes#flushes of spaces on several processors: })"
     echo "     -smp $n: parked: the passes' entries a kernel entry, in thousandths: $parked_none with no thread parked, $parked_all with every slot parked"
+    echo "     -smp $n: latency: microseconds from a write until the waiting thread runs, a busy thread a processor: $latency"
+    echo "     -smp $n: latency queued: the same with two busy threads a processor: $queued"
     echo "     -smp $n: sysinfo: $table"
     current=
 done
