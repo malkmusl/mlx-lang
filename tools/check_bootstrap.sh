@@ -61,17 +61,21 @@ tools/version_module.sh "$previous" || { echo "check_bootstrap.sh: no mlx-out/ve
 # 1. The previous canonical compiler builds the sources.
 if "$previous" --quiet --depfile="$work/closure.d" compiler/selfhost/main.mlx -o "$work/mlx-stage1" > "$work/stage1.log" 2>&1; then
     pass "$previous builds compiler/selfhost/main.mlx"
-    smoke_status=0
-    if "$work/mlx-stage1" --quiet tests/397_generic_containers_runtime.mlx -o "$work/smoke" > "$work/smoke.log" 2>&1; then
-        "$work/smoke" > /dev/null 2>&1 || smoke_status=$?
-    else
-        smoke_status=-1
-    fi
-    if [[ $smoke_status == 13 ]]; then
-        pass "the compiler it built compiles and runs tests/397_generic_containers_runtime.mlx"
-    else
-        fail "the compiler $previous built does not compile tests/397_generic_containers_runtime.mlx to a program exiting 13" "$work/smoke.log"
-    fi
+    # (The generic containers; a loop's flag, which the optimizer of the
+    # sources lost once, in every program the new compiler made.)
+    for smoke in tests/397_generic_containers_runtime.mlx tests/545_loop_flag_store_runtime.mlx; do
+        smoke_status=0
+        if "$work/mlx-stage1" --quiet "$smoke" -o "$work/smoke" > "$work/smoke.log" 2>&1; then
+            "$work/smoke" > /dev/null 2>&1 || smoke_status=$?
+        else
+            smoke_status=-1
+        fi
+        if [[ $smoke_status == 13 ]]; then
+            pass "the compiler it built compiles and runs $smoke"
+        else
+            fail "the compiler $previous built does not compile $smoke to a program exiting 13" "$work/smoke.log"
+        fi
+    done
 else
     fail "$previous cannot build compiler/selfhost/main.mlx" "$work/stage1.log"
 fi
