@@ -18,7 +18,7 @@ mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 
 | Library | What it is | Built from |
 | --- | --- | --- |
-| `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; no reverse lookups; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
+| `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; services by the services file; glibc's flags, AI_ADDRCONFIG by the machine's addresses, AI_V4MAPPED, AI_ALL and AI_CANONNAME included; no reverse lookups, a link-local scope by its interface's name; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
 | `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: `std.math`'s sine, cosine (huge arguments reduced with the bits of 2/pi), e^x, logarithms and cube root, with the arc tangent, the inverse and hyperbolic functions, powers (whole exponents to an ulp in double-double arithmetic), `fmod` and `remainder` exact, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc` (a series in double-double, a continued fraction), `tgamma`/`lgamma` (Lanczos and a rising product), the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `x87_long.mlx` |
 
 It is a `--plugin` shared object on a stack arena with no C library under
@@ -137,7 +137,10 @@ and where it goes.
 - **`time.mlx`**: `clock_gettime`, `gmtime`/`localtime` (`std.timezone`),
   `mktime`/`timegm`, `strftime`, `asctime`.
 - **`signal.mlx`**: `sigaction` with a restorer of its own, `signal`,
-  `raise`, `kill`, sigsets, `sigprocmask`.
+  `raise`, `kill`, sigsets, `sigprocmask`. On brixOS a SIGUSR1 handler
+  is the process's `user` event handler, and the live bus's wakes of
+  the program are taken beneath it (`std.live_bus`), so the handler
+  sees only the SIGUSR1s others send.
 - **`pthread.mlx`**: threads on `@spawnThread` (clone) with their own
   blocks and stacks, the loaded modules' static TLS below the block
   (next to glibc, the program's TLS adopted from `/proc/self/auxv`), and
