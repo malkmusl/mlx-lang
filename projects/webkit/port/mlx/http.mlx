@@ -4,8 +4,11 @@
 // std.x509 against the system's CA bundle), with the cookie jar of
 // std.http.cookiejar, which the client sends from and takes Set-Cookie
 // into, and which document.cookie reads and writes (cookiesFor,
-// setCookie). The C++ side calls all of these from one thread of its own
-// (the network queue), so the session and the jar need no lock.
+// setCookie). The C++ side calls these from the threads of its network
+// queues, several requests at once: each takes a session of its own from
+// a pool (SESSIONS, each with its own connections, as a browser keeps a
+// few per host), the jar is shared under a lock (client.setCookieJarLock)
+// and so is the HTTP cache.
 //
 // Redirects are not followed here: a 3xx response comes back as it is,
 // for WebCore to decide on (ResourceLoader::willSendRequest).
@@ -32,6 +35,7 @@ const uri = @import("std.uri")
 const x509 = @import("std.x509")
 const httpcache = @import("./httpcache.mlx")
 const cookies = @import("./cookies.mlx")
+const sync = @import("std.sync")
 
 extern("c") fn malloc(size: usize) -> usize
 extern("c") fn free(address: usize) -> void
@@ -46,10 +50,19 @@ pub const ERROR_RECEIVE: u32 = 4
 pub const ERROR_OTHER: u32 = 5
 
 
-var session: client.Session = undefined
+// The sessions requests run on at once (MlxNetwork.cpp's queues are as
+// many), each taken whole by one request (busy) till it is answered.
+const SESSIONS: usize = 6
+var sessions: [SESSIONS]client.Session = undefined
+var busy: [SESSIONS]bool = undefined
 var jar: cookiejar.Jar = undefined
 var store: x509.TrustStore = undefined
 var ready = false
+// The locks (std.sync words): of the pool and prepare, of the jar (and
+// the cookie database it writes), of the HTTP cache.
+var poolWord: u32 = 0
+var jarWord: u32 = 0
+var cacheWord: u32 = 0
 
 fn bytesAt(address: usize, length: usize) -> []const u8 {
     if address == 0 || length == 0 { return "" }
@@ -82,18 +95,52 @@ fn copied(bytes: []const u8) -> usize {
 }
 
 fn prepare() -> void {
-    if ready { return }
-    const allocator = std.heap.allocator()
-    client.init(&session, allocator)
-    cookiejar.init(&jar, allocator)
-    client.setCookieJar(&session, &jar)
-    session.followRedirects = false
-    x509.storeInit(&store, allocator)
-    _ = x509.storeLoadFile(&store, "/etc/ssl/certs/ca-certificates.crt".pointer)
-    const extra = getenv("MLXWEB_CA_FILE".pointer)
-    if extra != 0 { _ = x509.storeLoadFile(&store, unsafe { @ptrFromInt([*]const u8, extra) }) }
-    client.setTrustStore(&session, &store)
-    ready = true
+    sync.lockWord(&poolWord)
+    if !ready {
+        const allocator = std.heap.allocator()
+        cookiejar.init(&jar, allocator)
+        x509.storeInit(&store, allocator)
+        _ = x509.storeLoadFile(&store, "/etc/ssl/certs/ca-certificates.crt".pointer)
+        const extra = getenv("MLXWEB_CA_FILE".pointer)
+        if extra != 0 { _ = x509.storeLoadFile(&store, unsafe { @ptrFromInt([*]const u8, extra) }) }
+        var i: usize = 0
+        while i < SESSIONS {
+            client.init(&sessions[i], allocator)
+            client.setCookieJar(&sessions[i], &jar)
+            client.setCookieJarLock(&sessions[i], &jarWord)
+            sessions[i].followRedirects = false
+            client.setTrustStore(&sessions[i], &store)
+            busy[i] = false
+            i += 1
+        }
+        ready = true
+    }
+    sync.unlockWord(&poolWord)
+}
+
+// A session no other request has, waited for while all are taken.
+fn takeSession() -> usize {
+    while true {
+        sync.lockWord(&poolWord)
+        var i: usize = 0
+        while i < SESSIONS {
+            if !busy[i] {
+                busy[i] = true
+                sync.unlockWord(&poolWord)
+                return i
+            }
+            i += 1
+        }
+        sync.unlockWord(&poolWord)
+        sync.yield()
+    }
+    return 0
+}
+
+fn giveSession(index: usize) -> void {
+    sync.lockWord(&poolWord)
+    busy[index] = false
+    sync.unlockWord(&poolWord)
 }
 
 fn failureOf(result: client.Error) -> u32 {
@@ -192,6 +239,13 @@ fn statusOf(head: []const u8) -> u32 {
 // disk when it may, revalidates, stores). The answer, or 0 without memory.
 pub fn request(method: usize, url: usize, headerLines: usize, body: usize, bodyLength: usize, hasBody: bool, mode: u32, streamed: bool) -> usize {
     prepare()
+    const index = takeSession()
+    const address = requestOn(&sessions[index], method, url, headerLines, body, bodyLength, hasBody, mode, streamed)
+    giveSession(index)
+    return address
+}
+
+fn requestOn(session: *client.Session, method: usize, url: usize, headerLines: usize, body: usize, bodyLength: usize, hasBody: bool, mode: u32, streamed: bool) -> usize {
     const address = newAnswer()
     if address == 0 { return 0 }
     const methodText = cText(method)
@@ -201,29 +255,34 @@ pub fn request(method: usize, url: usize, headerLines: usize, body: usize, bodyL
     if !cached || httpcache.isConditional(lines) {
         const requestTime = httpcache.now()
         var response: client.Response = undefined
-        const result = send(methodText, urlText, lines, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
+        const result = send(session, methodText, urlText, lines, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
         if result != client.Error.none {
             answerAt(address).*.failure = failureOf(result)
             return address
         }
         const head = response.head.bytes[0..response.head.length]
         const got = response.body.bytes[0..response.body.length]
+        sync.lockWord(&cacheWord)
         if cached && response.status != 304 && answerAt(address).*.stream == 0 { httpcache.store(methodText, urlText, lines, response.status, head, got, requestTime, httpcache.now()) }
         if !isSafe(methodText) && response.status < 400 { httpcache.invalidate(urlText, lines) }
+        sync.unlockWord(&cacheWord)
         fill(address, response.status, head, got, SOURCE_NETWORK)
-        client.freeResponse(&session, &response)
+        client.freeResponse(session, &response)
         return address
     }
     var stored = httpcache.Stored.init()
+    sync.lockWord(&cacheWord)
     const found = mode != CACHE_RELOAD && httpcache.find(methodText, urlText, lines, &stored)
     if found {
         const now = httpcache.now()
         if mode == CACHE_PREFER || mode == CACHE_ONLY || (mode != CACHE_REVALIDATE && httpcache.isFresh(&stored, lines, now)) {
             httpcache.touch(&stored)
             fill(address, statusOf(stored.head()), stored.head(), stored.body(), SOURCE_CACHE)
+            sync.unlockWord(&cacheWord)
             return address
         }
     } else if mode == CACHE_ONLY {
+        sync.unlockWord(&cacheWord)
         answerAt(address).*.failure = ERROR_NOT_CACHED
         return address
     }
@@ -231,11 +290,12 @@ pub fn request(method: usize, url: usize, headerLines: usize, body: usize, bodyL
     var conditional = std.ArrayList(u8).init(std.heap.allocator())
     _ = conditional.appendSlice(lines)
     const validating = found && httpcache.validators(&stored, &conditional)
+    sync.unlockWord(&cacheWord)
     const requestTime = httpcache.now()
     var response: client.Response = undefined
     var sent: []const u8 = lines
     if validating { sent = conditional.items() }
-    const result = send(methodText, urlText, sent, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
+    const result = send(session, methodText, urlText, sent, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
     if result != client.Error.none {
         answerAt(address).*.failure = failureOf(result)
         return address
@@ -244,28 +304,34 @@ pub fn request(method: usize, url: usize, headerLines: usize, body: usize, bodyL
     const got = response.body.bytes[0..response.body.length]
     if validating && response.status == 304 {
         var merged = std.ArrayList(u8).init(std.heap.allocator())
+        sync.lockWord(&cacheWord)
         httpcache.merge(&stored, head, &merged)
         httpcache.refresh(&stored, merged.items(), requestTime, httpcache.now())
+        sync.unlockWord(&cacheWord)
         fill(address, statusOf(stored.head()), merged.items(), stored.body(), SOURCE_REVALIDATED)
-        client.freeResponse(&session, &response)
+        client.freeResponse(session, &response)
         return address
     }
-    if answerAt(address).*.stream == 0 { httpcache.store(methodText, urlText, lines, response.status, head, got, requestTime, httpcache.now()) }
+    if answerAt(address).*.stream == 0 {
+        sync.lockWord(&cacheWord)
+        httpcache.store(methodText, urlText, lines, response.status, head, got, requestTime, httpcache.now())
+        sync.unlockWord(&cacheWord)
+    }
     fill(address, response.status, head, got, SOURCE_NETWORK)
-    client.freeResponse(&session, &response)
+    client.freeResponse(session, &response)
     return address
 }
 
 // Sends a request; for a streamed one (ANSWER not 0) a body that is long
 // or of no known length stays on its connection, in the answer's stream,
 // and one that is short is read now into the response.
-fn send(method: []const u8, url: []const u8, lines: []const u8, body: []const u8, hasBody: bool, response: *client.Response, answer: usize) -> client.Error {
+fn send(session: *client.Session, method: []const u8, url: []const u8, lines: []const u8, body: []const u8, hasBody: bool, response: *client.Response, answer: usize) -> client.Error {
     const req = client.Request.{ .method = method, .url = url, .headers = lines, .body = body, .hasBody = hasBody }
-    if answer == 0 { return client.request(&session, &req, response) }
+    if answer == 0 { return client.request(session, &req, response) }
     const memory = std.heap.allocator().alloc(@sizeOf(client.Body), 16)
     if memory == null { return client.Error.noMemory }
     const left: *client.Body = unsafe { @ptrCast(*client.Body, memory.?) }
-    const result = client.requestHead(&session, &req, response, left)
+    const result = client.requestHead(session, &req, response, left)
     if result != client.Error.none {
         std.heap.allocator().free(memory.?, @sizeOf(client.Body), 16)
         return result
@@ -277,7 +343,7 @@ fn send(method: []const u8, url: []const u8, lines: []const u8, body: []const u8
         const read = client.readBody(left, client.BodySink.{ .context = @intFromPtr(&whole), .write = wholeWrite })
         std.heap.allocator().free(memory.?, @sizeOf(client.Body), 16)
         if read != client.Error.none || whole.failed {
-            client.freeResponse(&session, response)
+            client.freeResponse(session, response)
             return if read != client.Error.none { read } else { client.Error.noMemory }
         }
         return client.Error.none
@@ -299,7 +365,7 @@ fn wholeWrite(context: usize, data: []const u8) -> bool {
     if needed > into.*.capacity {
         var capacity = if into.*.capacity == 0 { 4096 } else { into.*.capacity * 2 }
         while capacity < needed { capacity *= 2 }
-        const memory = session.allocator.alloc(capacity, 16)
+        const memory = std.heap.allocator().alloc(capacity, 16)
         if memory == null {
             whole.*.failed = true
             return false
@@ -309,7 +375,7 @@ fn wholeWrite(context: usize, data: []const u8) -> bool {
             memory.?[i] = into.*.bytes[i]
             i += 1
         }
-        if into.*.capacity != 0 { session.allocator.free(into.*.bytes, into.*.capacity, 16) }
+        if into.*.capacity != 0 { std.heap.allocator().free(into.*.bytes, into.*.capacity, 16) }
         into.*.bytes = memory.?
         into.*.capacity = capacity
     }
@@ -364,13 +430,21 @@ pub fn source(answer: usize) -> u32 { return if answer == 0 { SOURCE_NETWORK } e
 // cache's directory, C strings (empty: none).
 pub fn openProfile(cookiePath: usize, cacheDirectory: usize) -> void {
     prepare()
+    sync.lockWord(&jarWord)
     cookies.open(cText(cookiePath), &jar, x509.now())
+    sync.unlockWord(&jarWord)
+    sync.lockWord(&cacheWord)
     httpcache.open(cText(cacheDirectory))
+    sync.unlockWord(&cacheWord)
 }
 
 pub fn closeProfile() -> void {
+    sync.lockWord(&jarWord)
     cookies.close()
+    sync.unlockWord(&jarWord)
+    sync.lockWord(&cacheWord)
     httpcache.close()
+    sync.unlockWord(&cacheWord)
 }
 
 pub fn failure(answer: usize) -> u32 { return if answer == 0 { ERROR_OTHER } else { answerAt(answer).*.failure } }
@@ -421,11 +495,13 @@ pub fn cookiesFor(url: usize, forHttp: bool) -> usize {
     const path = if u.path.length == 0 { "/" } else { u.path }
     const req = cookiejar.Request.{ .host = uri.hostName(&u), .path = path, .https = uri.isHttps(&u), .forHttp = forHttp, .safeMethod = true, .topLevelNavigation = false, .hasTopLevel = false, .topLevelHost = "", .hasSiteForCookies = false, .siteForCookiesHost = "" }
     var found: cookiejar.Found = undefined
-    cookiejar.cookiesFor(&jar, &req, x509.now(), &found)
     var text: Text = undefined
     text.length = 0
+    sync.lockWord(&jarWord)
+    cookiejar.cookiesFor(&jar, &req, x509.now(), &found)
     cookiejar.writeCookieHeader(headers.Sink.{ .context = @intFromPtr(&text), .write = textWrite }, &found)
     cookiejar.freeFound(&jar, &found)
+    sync.unlockWord(&jarWord)
     return copied(text.bytes[0..text.length])
 }
 
@@ -436,7 +512,9 @@ pub fn setCookie(url: usize, line: usize) -> void {
     if !uri.parse(cText(url), &u) || !u.hasAuthority { return }
     const path = if u.path.length == 0 { "/" } else { u.path }
     const origin = cookiejar.Origin.{ .host = uri.hostName(&u), .path = path, .https = uri.isHttps(&u) }
+    sync.lockWord(&jarWord)
     cookiejar.setCookie(&jar, cText(line), &origin, false, "", x509.now())
+    sync.unlockWord(&jarWord)
 }
 
 pub fn releaseText(text: usize) -> void { if text != 0 { free(text) } }

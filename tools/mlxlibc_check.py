@@ -699,6 +699,19 @@ if wanted("pthread"):
     name = ctypes.create_string_buffer(16)
     check("setname", fn(mlx, "pthread_setname_np", ci, [cv, cp])(fn(mlx, "pthread_self", cv, [])(), b"mlxcheck"), 0)
     check("getname", (fn(mlx, "pthread_getname_np", ci, [cv, cv, cs])(fn(mlx, "pthread_self", cv, [])(), name, 16), name.value), (0, b"mlxcheck"))
+    # a thread's clock (glibc's number for it, and a time that reads) and
+    # its set of processors (read, set back, and the processor it is on
+    # one of the set)
+    own = fn(mlx, "pthread_self", cv, [])()
+    ours = ci(0); theirs = ci(0)
+    check("getcpuclockid", (fn(mlx, "pthread_getcpuclockid", ci, [cv, cv])(own, ctypes.byref(ours)), ours.value), (fn(glibc, "pthread_getcpuclockid", ci, [cv, cv])(own, ctypes.byref(theirs)), theirs.value))
+    spent = (cl * 2)(-1, -1)
+    check("thread clock", (fn(mlx, "clock_gettime", ci, [ci, cv])(ours.value, spent), spent[0] >= 0, 0 <= spent[1] < 1_000_000_000), (0, True, True))
+    allowed = ctypes.create_string_buffer(128); again = ctypes.create_string_buffer(128)
+    check("getaffinity", (fn(mlx, "pthread_getaffinity_np", ci, [cv, cs, cv])(own, 128, allowed), any(allowed.raw)), (0, True))
+    check("setaffinity", (fn(mlx, "pthread_setaffinity_np", ci, [cv, cs, cv])(own, 128, allowed), fn(mlx, "sched_getaffinity", ci, [ci, cs, cv])(0, 128, again), again.raw), (0, 0, allowed.raw))
+    at = fn(mlx, "sched_getcpu", ci, [])()
+    check("getcpu", at >= 0 and (allowed.raw[at // 8] >> (at % 8)) & 1, 1)
 
 print(f"{checked} comparisons, {len(failures)} failures")
 for line in failures[:40]: print("  " + line)

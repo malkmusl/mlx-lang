@@ -52,13 +52,63 @@ pub var answerTo: usize = NEVER
 pub var answerWith: usize = 1
 // A message no answer comes to (NEVER: none).
 pub var silentTo: usize = NEVER
+// (From which message on the two above hold: the count of messages asked
+// before it. 0: from the first.)
+pub var answerFrom: usize = 0
 // What the ROM answers to the start's trigger (the sources do not say).
 pub var triggerAnswer: usize = 1
 // What the SMC was asked: the messages in order, their parameters.
-pub const ASKED: usize = 16
+pub const ASKED: usize = 64
 pub var asked: [ASKED]usize = undefined
 pub var askedWith: [ASKED]usize = undefined
 pub var askedCount: usize = 0
+// The engine clock and the memory clock the SMC says it runs at, in units
+// of 10 kHz (the model ROM's default clocks: 300 MHz each).
+pub var sclk: usize = 30000
+pub var mclk: usize = 30000
+// The SMC's power management (stage 8, gpu_power.mlx), as far as that
+// stage counts on it. The numbers are Linux 6.6's, written out here and
+// not taken from the kernel's file, so that a place the kernel has wrong
+// is seen: the messages (smu7_ppsmc.h), the feature status word in the
+// SMC's RAM (smu7.h's ixFEATURE_STATUS) with its two bits, and where the
+// SMC's table has the boot level and each level's clock (smu74_discrete.h:
+// GraphicsBootLevel at 1580, a level every 56 bytes from 236, its clock
+// at 32 in it, the first byte the most significant).
+// Voltage_Cntl_Enable and _Disable switch the voltage controller's bit,
+// DPM_Enable and _Disable the engine levels' bit; with the levels on the
+// SMC runs at the boot level's clock, then at the clock of the highest
+// level SCLKDPM_SetEnabledMask enables; ResetToDefaults and DPM_Disable
+// bring the boot clock back. `dpm`, `voltage`: what is on; `enabledMask`:
+// the last mask it took; `bootClock`: the clock it runs at without its
+// levels.
+pub const POWER_VOLTAGE_ON: usize = 0x109
+pub const POWER_VOLTAGE_OFF: usize = 0x135
+pub const POWER_LEVELS_MASK: usize = 0x145
+pub const POWER_DPM_ON: usize = 0x14E
+pub const POWER_DPM_OFF: usize = 0x14F
+pub const POWER_RESET: usize = 0x84
+pub const POWER_STATUS: usize = 0x3F010
+pub const POWER_STATUS_LEVELS: usize = 0x1
+pub const POWER_STATUS_VOLTAGE: usize = 0x2000
+pub var dpm = false
+pub var voltage = false
+pub var enabledMask: usize = 0
+pub var bootClock: usize = 30000
+// How many times the levels were switched off while a level above the boot
+// level was enabled (Linux brings the boot state back first:
+// psm_set_boot_states ahead of smu7_disable_dpm_tasks), and the boot
+// level's mask as DPM_Enable found it.
+pub var offAbove: usize = 0
+var bootMask: usize = 1
+// What goes wrong there: the clock does not follow the levels (it stays
+// where it is); the feature status never says the voltage controller is
+// on; the voltage controller does not go off; a level's clock the SMC
+// runs at instead of the table's (0: the table's), for a clock that is
+// not the level's.
+pub var clockStuck = false
+pub var noController = false
+pub var controllerStays = false
+pub var otherClock: usize = 0
 // The working memory's and the list's addresses it was told.
 pub var smuHigh: usize = 0
 pub var smuLow: usize = 0
@@ -277,7 +327,7 @@ fn messaged(number: usize) -> void {
         askedWith[askedCount] = parameter
     }
     askedCount += 1
-    if number == silentTo { return }
+    if number == silentTo && askedCount > answerFrom { return }
     if number == loaded.PPSMC_MSG_Test && parameter == loaded.TEST_TRIGGER && smc == Smc.released {
         if !neverDone {
             const pass = if imageHolds() { loaded.SMU_STATUS__SMU_PASS } else { 0 }
@@ -287,8 +337,12 @@ fn messaged(number: usize) -> void {
         return
     }
     if smc != Smc.running || mute { return }
-    card.registers[loaded.SMC_RESP_0] = if answerTo == NEVER || answerTo == number { answerWith } else { 1 }
+    card.registers[loaded.SMC_RESP_0] = if (answerTo == NEVER || answerTo == number) && askedCount > answerFrom { answerWith } else { 1 }
     if card.registers[loaded.SMC_RESP_0] != 1 { return }
+    // (The clocks the card runs at, in units of 10 kHz, where it is asked.)
+    if number == loaded.PPSMC_MSG_API_GetSclkFrequency { card.registers[loaded.SMC_MSG_ARG_0] = sclk }
+    if number == loaded.PPSMC_MSG_API_GetMclkFrequency { card.registers[loaded.SMC_MSG_ARG_0] = mclk }
+    powered(number, parameter)
     if number == loaded.PPSMC_MSG_SMU_DRAM_ADDR_HI { smuHigh = parameter }
     if number == loaded.PPSMC_MSG_SMU_DRAM_ADDR_LO { smuLow = parameter }
     if number == loaded.PPSMC_MSG_DRV_DRAM_ADDR_HI { listHigh = parameter }
@@ -297,6 +351,63 @@ fn messaged(number: usize) -> void {
         const vr = ramWord(loaded.SMU7_FIRMWARE_HEADER_LOCATION + loaded.SMU74_Firmware_Header__DpmTable) + loaded.SMU74_Discrete_DpmTable__VRConfig
         if inRam(vr) { vrConfigAtLoad = ramWord(vr) }
         load(parameter)
+    }
+}
+
+// The clock of level `level` of the SMC's table, as the table in its RAM
+// has it (units of 10 kHz).
+fn levelClock(level: usize) -> usize {
+    const table = ramWord(loaded.SMU7_FIRMWARE_HEADER_LOCATION + 52)
+    const at = table + 236 + 56 * level + 32
+    if !inRam(at) { return 0 }
+    return ramWord(at)
+}
+
+fn statusBit(bit: usize, on: bool) -> void {
+    const at = (POWER_STATUS - loaded.SMU7_FIRMWARE_HEADER_LOCATION) / 4
+    const now = @intCast(usize, ram[at])
+    ram[at] = @intCast(u32, if on { now | bit } else { now & ~bit })
+}
+
+// A message of the power management that the SMC said yes to.
+fn powered(number: usize, parameter: usize) -> void {
+    if number == POWER_VOLTAGE_ON {
+        voltage = true
+        if !noController { statusBit(POWER_STATUS_VOLTAGE, true) }
+    }
+    if number == POWER_VOLTAGE_OFF && !controllerStays {
+        voltage = false
+        statusBit(POWER_STATUS_VOLTAGE, false)
+    }
+    if number == POWER_DPM_ON {
+        dpm = true
+        statusBit(POWER_STATUS_LEVELS, true)
+        const table = ramWord(loaded.SMU7_FIRMWARE_HEADER_LOCATION + 52)
+        // (The boot level is one byte, the most significant of its word.)
+        const boot = if inRam(table + 1580) { ramWord(table + 1580) >> 24 } else { 0 }
+        enabledMask = @intCast(usize, 1) << @intCast(u6, boot & 7)
+        bootMask = enabledMask
+        if !clockStuck { sclk = levelClock(boot & 7) }
+    }
+    if number == POWER_DPM_OFF {
+        if dpm && enabledMask > bootMask { offAbove += 1 }
+        dpm = false
+        statusBit(POWER_STATUS_LEVELS, false)
+        if !clockStuck { sclk = bootClock }
+    }
+    if number == POWER_RESET && !clockStuck { sclk = bootClock }
+    if number == POWER_LEVELS_MASK && dpm {
+        enabledMask = parameter
+        // (One level: that level. Several: the SMC chooses by the card's
+        // activity, and this card is idle: the lowest of them.)
+        var level: usize = 8
+        var k: usize = 0
+        while k < 8 {
+            if level == 8 && parameter & (@intCast(usize, 1) << @intCast(u6, k)) != 0 { level = k }
+            k += 1
+        }
+        if level == 8 { level = 0 }
+        if !clockStuck { sclk = if otherClock != 0 { otherClock } else { levelClock(level) } }
     }
 }
 
@@ -702,8 +813,21 @@ pub fn reset() -> void {
     answerTo = NEVER
     answerWith = 1
     silentTo = NEVER
+    answerFrom = 0
     triggerAnswer = 1
     askedCount = 0
+    sclk = 30000
+    mclk = 30000
+    dpm = false
+    voltage = false
+    enabledMask = 0
+    offAbove = 0
+    bootMask = 1
+    bootClock = 30000
+    clockStuck = false
+    noController = false
+    controllerStays = false
+    otherClock = 0
     smuHigh = 0
     smuLow = 0
     listHigh = 0

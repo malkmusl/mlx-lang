@@ -16,7 +16,7 @@
 #   --all 4, sysinfo the listed and those the firmware may bring on;
 # - processors without CPUID's leaf 0xB (the trampoline takes the id from
 #   leaf 1): all come up;
-# - 128 processors on 160 MiB: as many are started as leave half of the
+# - 128 processors on 176 MiB: as many are started as leave half of the
 #   memory to the programs, said in the log, and the system runs.
 #
 # Then -smp 8, 16 and 65 (a processor beyond the first 64: the second
@@ -231,12 +231,12 @@ stop
 echo "ok   4 processors without CPUID leaf 0xB: each says its id by leaf 1 and comes up"
 
 # ---- More processors than the memory holds ----
-boot "$work/brix.img" -m 160M -smp 128 -cpu max
+boot "$work/brix.img" -m 176M -smp 128 -cpu max
 wait_for '^brixOS: smp: 128 processors listed, [0-9]* running$' 1 240
 line=$(last_line '^brixOS: smp: memory for [0-9]* more processors only$')
-[[ $line =~ memory\ for\ ([0-9]+)\ more ]] || fail "128 processors on 160 MiB: the log does not say how many memory holds"
+[[ $line =~ memory\ for\ ([0-9]+)\ more ]] || fail "128 processors on 176 MiB: the log does not say how many memory holds"
 held=${BASH_REMATCH[1]}
-(( held >= 8 && held < 127 )) || fail "128 processors on 160 MiB: $held more started"
+(( held >= 8 && held < 127 )) || fail "128 processors on 176 MiB: $held more started"
 seen "^brixOS: smp: 128 processors listed, $((held + 1)) running\$" || fail "not the $held processors memory holds run"
 wait_for '^brixOS: processor [0-9]* runs$' "$held" 240
 type_line 'ls / | wc -l; seq 1 2000 | cat | wc -l; echo answered' 240
@@ -250,7 +250,7 @@ line=$(last_line '^memory: ')
 seen 'did not come up\|have not said\|no memory for the process table' && fail "a processor did not come up, or no process table"
 no_fault
 stop
-echo "ok   128 processors on 160 MiB: $((held + 1)) run (\"memory for $held more processors only\"), the system answers, ${line#memory: }"
+echo "ok   128 processors on 176 MiB: $((held + 1)) run (\"memory for $held more processors only\"), the system answers, ${line#memory: }"
 
 for n in "${counts[@]}"; do
     # (How long the busy programs run: longer than QEMU takes to make

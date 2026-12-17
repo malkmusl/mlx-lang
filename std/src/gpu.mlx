@@ -108,7 +108,20 @@ pub const Context = struct {
     // A frame was submitted with submitFrame and its fence not waited for
     // yet (finishPending does, and begin).
     pending: bool
-    descriptorPool: vk.DescriptorPool
+    // The driver's command that gives the fence's handle to wait on
+    // (pendingHandle): 0 not asked for yet, 1 the driver has none.
+    fenceHandleCommand: usize
+    // The frame's descriptor sets come out of pools (framePool): one is
+    // made with the context, and when a frame's dispatches need more sets
+    // or descriptors than the pools at hand hold a further one is made,
+    // twice the size of the one before it, and kept for the frames after
+    // it. `poolAt`: the pool the frame takes its sets from now;
+    // `setsLeft`, `descriptorsLeft`: what is left of it.
+    descriptorPools: [MOST_POOLS]vk.DescriptorPool
+    poolCount: usize
+    poolAt: usize
+    setsLeft: u32
+    descriptorsLeft: u32
     // What buffer sharing the device supports (with wantSharing): importing
     // dma-bufs, exporting them, and importing host memory (alignment
     // `hostAlignment`).
@@ -239,6 +252,9 @@ pub fn open(context: *Context, driver: loader.Driver, options: *const Options, a
     context.*.videoH265 = false
     context.*.trace = options.*.trace
     context.*.pending = false
+    context.*.fenceHandleCommand = 0
+    context.*.poolCount = 0
+    context.*.poolAt = 0
     context.*.diagnostics = 0
     const instance_commands = allocate(allocator, @sizeOf(vk.InstanceCommands))
     const device_commands = allocate(allocator, @sizeOf(vk.DeviceCommands))
@@ -481,19 +497,54 @@ pub fn open(context: *Context, driver: loader.Driver, options: *const Options, a
     step(context, "vkCreateFence")
     if vk.createFence(context.*.commands, device, &fence_info, null, &fence) != vk.Result.success { return Status.deviceFailed }
     context.*.fence = fence
+    step(context, "vkCreateDescriptorPool")
+    if !framePool(context, 0) { return Status.deviceFailed }
+    context.*.setsLeft = poolSets(0)
+    context.*.descriptorsLeft = poolSets(0) * POOL_DESCRIPTORS
+    gpu_diagnostics.open(context)
+    return Status.ok
+}
+
+// The pools a frame's descriptor sets come out of: the first holds
+// POOL_SETS sets, each further one twice the one before it (16 of them:
+// more sets than a command buffer has room for dispatches).
+const MOST_POOLS: usize = 16
+const POOL_SETS: u32 = 512
+// Descriptors for a set, on average (a kernel binds 1 to 4 buffers; the
+// frame goes on to the next pool when either runs out).
+const POOL_DESCRIPTORS: u32 = 2
+
+fn poolSets(index: usize) -> u32 { return POOL_SETS << @intCast(u5, index) }
+
+// Makes the frame's pool `index` (the next one: index == poolCount).
+fn framePool(context: *Context, index: usize) -> bool {
     var sizes = vk.DescriptorPoolSize.init()
     sizes.type_ = vk.DescriptorType.storageBuffer
-    sizes.descriptorCount = 1024
+    sizes.descriptorCount = poolSets(index) * POOL_DESCRIPTORS
     var descriptor_info = vk.DescriptorPoolCreateInfo.init()
-    descriptor_info.maxSets = 512
+    descriptor_info.maxSets = poolSets(index)
     descriptor_info.poolSizeCount = 1
     descriptor_info.pPoolSizes = &sizes
     var descriptor_pool: vk.DescriptorPool = 0
-    step(context, "vkCreateDescriptorPool")
-    if vk.createDescriptorPool(context.*.commands, device, &descriptor_info, null, &descriptor_pool) != vk.Result.success { return Status.deviceFailed }
-    context.*.descriptorPool = descriptor_pool
-    gpu_diagnostics.open(context)
-    return Status.ok
+    if vk.createDescriptorPool(context.*.commands, context.*.device, &descriptor_info, null, &descriptor_pool) != vk.Result.success { return false }
+    context.*.descriptorPools[index] = descriptor_pool
+    context.*.poolCount = index + 1
+    return true
+}
+
+// Room in the frame's pools for one more set of `descriptors`: in the
+// pool in use, or in the next one, made when the frame is the first to
+// need it. False when the device gives no further pool.
+fn setRoom(context: *Context, descriptors: u32) -> bool {
+    while context.*.setsLeft == 0 || context.*.descriptorsLeft < descriptors {
+        const next = context.*.poolAt + 1
+        if next >= MOST_POOLS { return false }
+        if next >= context.*.poolCount && !framePool(context, next) { return false }
+        context.*.poolAt = next
+        context.*.setsLeft = poolSets(next)
+        context.*.descriptorsLeft = poolSets(next) * POOL_DESCRIPTORS
+    }
+    return true
 }
 
 // Whether the driver has every device command std.gpu calls without
@@ -775,6 +826,25 @@ pub fn fillZero(context: *Context, buffer: vk.Buffer, size: u64) -> void {
     var barrier = vk.MemoryBarrier.init()
     barrier.srcAccessMask = vk.ACCESS_TRANSFER_WRITE_BIT
     barrier.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT
+    vk.cmdPipelineBarrier(context.*.commands, commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, null, 0, null)
+    gpu_diagnostics.passEnd(context)
+}
+
+// Records a copy of the first `size` bytes of `source` into `target`, seen
+// by the compute shaders that follow: a picture the processor filled once,
+// taken into the device's own memory to be read from there.
+pub fn copyWhole(context: *Context, source: vk.Buffer, target: vk.Buffer, size: u64) -> void {
+    if size == 0 { return }
+    gpu_diagnostics.passStart(context, gpu_diagnostics.COPY)
+    const commands = context.*.commandBuffer
+    var region = vk.BufferCopy.init()
+    region.srcOffset = 0
+    region.dstOffset = 0
+    region.size = size
+    vk.cmdCopyBuffer(context.*.commands, commands, source, target, 1, &region)
+    var barrier = vk.MemoryBarrier.init()
+    barrier.srcAccessMask = vk.ACCESS_TRANSFER_WRITE_BIT
+    barrier.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
     vk.cmdPipelineBarrier(context.*.commands, commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, null, 0, null)
     gpu_diagnostics.passEnd(context)
 }
@@ -1188,7 +1258,15 @@ pub fn createKernel(context: *Context, kernel: *Kernel, code: [*]const u32, word
 // Starts recording a frame.
 pub fn begin(context: *Context) -> bool {
     if !finishPending(context) { return false }
-    if vk.resetDescriptorPool(context.*.commands, context.*.device, context.*.descriptorPool, 0) != vk.Result.success { return false }
+    // (Every pool the frame before took sets from.)
+    var pool: usize = 0
+    while pool <= context.*.poolAt && pool < context.*.poolCount {
+        if vk.resetDescriptorPool(context.*.commands, context.*.device, context.*.descriptorPools[pool], 0) != vk.Result.success { return false }
+        pool += 1
+    }
+    context.*.poolAt = 0
+    context.*.setsLeft = poolSets(0)
+    context.*.descriptorsLeft = poolSets(0) * POOL_DESCRIPTORS
     if vk.resetCommandBuffer(context.*.commands, context.*.commandBuffer, 0) != vk.Result.success { return false }
     var info = vk.CommandBufferBeginInfo.init()
     info.flags = vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
@@ -1201,13 +1279,18 @@ pub fn begin(context: *Context) -> bool {
 // `buffers[0 .. kernel.bindings]` bound and `push` as push constants,
 // followed by a barrier so the next dispatch (or the host) sees its writes.
 pub fn dispatch(context: *Context, kernel: *const Kernel, buffers: [*]const vk.Buffer, push: *const anyopaque, groups_x: u32, groups_y: u32) -> bool {
+    // A frame of more dispatches than its pools hold sets for goes on
+    // into a further pool: no frame fails for their number.
+    if !setRoom(context, kernel.*.bindings) { return false }
     var set_layout = kernel.*.setLayout
     var allocation = vk.DescriptorSetAllocateInfo.init()
-    allocation.descriptorPool = context.*.descriptorPool
+    allocation.descriptorPool = context.*.descriptorPools[context.*.poolAt]
     allocation.descriptorSetCount = 1
     allocation.pSetLayouts = &set_layout
     var set: vk.DescriptorSet = 0
     if vk.allocateDescriptorSets(context.*.commands, context.*.device, &allocation, &set) != vk.Result.success { return false }
+    context.*.setsLeft -= 1
+    context.*.descriptorsLeft -= kernel.*.bindings
     var infos: [4]vk.DescriptorBufferInfo = undefined
     var writes: [4]vk.WriteDescriptorSet = undefined
     var index: u32 = 0
@@ -1269,6 +1352,34 @@ pub fn finishPending(context: *Context) -> bool {
     return true
 }
 
+// Whether finishPending would not wait: no frame is left running, or the
+// GPU is done with it (or lost: finishPending says which).
+pub fn pendingDone(context: *Context) -> bool {
+    if !context.*.pending { return true }
+    return vk.getFenceStatus(context.*.commands, context.*.device, context.*.fence) != vk.Result.notReady
+}
+
+const PFN_fenceHandle = fn(vk.Device, vk.Fence, *u32) -> vk.Result
+
+// What signals the end of the frame submitFrame left running, for the
+// caller's own wait beside everything else it waits for: a handle of the
+// system's, readable once the frame is done (or its peer gone: the device
+// lost); finishPending then does not wait. -1 when the driver gives none
+// (ours does, vkGetFenceHandleBRIX; with another the caller asks
+// pendingDone, or waits in finishPending).
+pub fn pendingHandle(context: *Context) -> isize {
+    if context.*.fenceHandleCommand == 0 {
+        const command = vk.getDeviceProcAddr(context.*.instanceCommands, context.*.device, "vkGetFenceHandleBRIX".pointer)
+        context.*.fenceHandleCommand = if command == 0 { 1 } else { command }
+    }
+    if context.*.fenceHandleCommand == 1 { return -1 }
+    var entry: PFN_fenceHandle = undefined
+    unsafe { entry = @ptrFromInt(PFN_fenceHandle, context.*.fenceHandleCommand) }
+    var handle: u32 = 0
+    if entry(context.*.device, context.*.fence, &handle) != vk.Result.success || handle == 0 { return -1 }
+    return @intCast(isize, handle)
+}
+
 // submitWith without the wait: the GPU runs the frame while the caller
 // goes on (to its input, say); the next begin or finishPending waits.
 pub fn submitFrame(context: *Context, wait: vk.Semaphore, wait_stage: vk.PipelineStageFlags, signal: vk.Semaphore) -> bool {
@@ -1309,7 +1420,12 @@ pub fn groups(size: u32, group: u32) -> u32 { return (size + group - 1) / group 
 pub fn close(context: *Context) -> void {
     _ = vk.deviceWaitIdle(context.*.commands, context.*.device)
     gpu_diagnostics.close(context)
-    vk.destroyDescriptorPool(context.*.commands, context.*.device, context.*.descriptorPool, null)
+    var pool: usize = 0
+    while pool < context.*.poolCount {
+        vk.destroyDescriptorPool(context.*.commands, context.*.device, context.*.descriptorPools[pool], null)
+        pool += 1
+    }
+    context.*.poolCount = 0
     vk.destroyFence(context.*.commands, context.*.device, context.*.fence, null)
     vk.destroyCommandPool(context.*.commands, context.*.device, context.*.commandPool, null)
     vk.destroyDevice(context.*.commands, context.*.device, null)

@@ -39,23 +39,42 @@ pub const Arithmetic = struct {
         }
     }
 
-    // xmm0 = arg0 <op> arg1.
+    // The result's float register (State.floatResultRegister) = arg0 <op>
+    // arg1. A cached operand read last here is operated on in place (the
+    // right one of an addition or a multiplication too).
     fn emitFloat(state: *state_module.State, index: usize, instruction: lir_module.Inst, opcode: u8) -> void {
         const bits = state_module.State.floatBits(state, instruction.typeId)
-        encoder.emitMovXmmMem(state.*.enc, 0, state_module.State.allocateOp(state, instruction.arg0), bits)
-        encoder.emitFloatBinary(state.*.enc, opcode, 0, Self.floatOperand(state, instruction.arg1, bits), bits)
-        encoder.emitMovMemXmm(state.*.enc, state_module.State.allocateOp(state, index), 0, bits)
+        var left = instruction.arg0
+        var right = instruction.arg1
+        var destination = state_module.State.takeFloatOperand(state, index, left)
+        if destination == 16 && left != right && (opcode == 0x58 || opcode == 0x59) {
+            destination = state_module.State.takeFloatOperand(state, index, right)
+            if destination != 16 {
+                right = instruction.arg0
+                left = instruction.arg1
+            }
+        }
+        if destination == 16 {
+            destination = state_module.State.floatResultRegister(state, index)
+            // (The right operand is read from the result's register when
+            // it is the left one too.)
+            if left == right {
+                state_module.State.loadFloat(state, destination, left, bits)
+                encoder.emitFloatBinary(state.*.enc, opcode, destination, destination, bits)
+                state_module.State.storeFloatResult(state, index, destination, bits)
+                return
+            }
+            state_module.State.loadFloat(state, destination, left, bits)
+        }
+        const source = if left == right { destination } else { Self.floatOperand(state, right, bits) }
+        encoder.emitFloatBinary(state.*.enc, opcode, destination, source, bits)
+        state_module.State.storeFloatResult(state, index, destination, bits)
     }
 
-    // The register an instruction's right float operand is read from: the
-    // one of xmm8..xmm15 holding it, else xmm1 with it loaded. (Asked after
-    // the left one is in xmm0: loading that may have taken a register.)
+    // The register a float operand is read from (State.floatOperand),
+    // xmm1 when it has to be loaded.
     fn floatOperand(state: *state_module.State, vreg: usize, bits: usize) -> usize {
-        const slot = state_module.State.allocateOp(state, vreg)
-        const held = encoder.heldXmm(state.*.enc, slot, bits)
-        if held < 16 { return held }
-        encoder.emitMovXmmMem(state.*.enc, 1, slot, bits)
-        return 1
+        return state_module.State.floatOperand(state, vreg, 1, bits)
     }
 
     // The result's register (State.resultRegister) = left <op> right. An
@@ -63,8 +82,11 @@ pub const Arithmetic = struct {
     // operated on in place, and the result takes its register (the right
     // one of a commutative operation too).
     fn emitSimple(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
+        if state.*.arithmeticDone == index { return }
+        if Self.deferTest(state, index, instruction) { return }
         if Self.emitInPlace(state, index, instruction) { return }
         if instruction.opcode == lir_module.Opcode.mul && Self.emitPowerOfTwoMultiplication(state, index, instruction) { return }
+        if Self.emitZeroExtended(state, index, instruction) { return }
         const immediate = state_module.State.takeImmediate32(state, instruction.arg1)
         var left = instruction.arg0
         var right = instruction.arg1
@@ -76,10 +98,30 @@ pub const Arithmetic = struct {
                 left = instruction.arg1
             }
         }
+        // (A left operand the previous instruction left in rax and that is
+        // read last here: worked on in rax, not copied first.)
+        const in_rax = !taken.0 && left != right && state_module.State.pendingRaxIs(state, left) && state.*.lastUse[left] == index && state_module.State.valueHome(state, index) == 0
         if immediate.0 {
             var destination = taken.1
             if !taken.0 {
-                destination = state_module.State.resultRegister(state, index)
+                destination = if in_rax { target.Register.rax } else { state_module.State.resultRegister(state, index) }
+                // (A product by a constant from the operand's register:
+                // imul's three-operand form, no copy first.)
+                const held = state_module.State.lazyRegister(state, left)
+                if instruction.opcode == lir_module.Opcode.mul && held.0 && !in_rax {
+                    encoder.emitIMulImm(state.*.enc, destination, held.1, immediate.1)
+                    state_module.State.storeResult(state, index, destination)
+                    return
+                }
+                // (A sum or difference with a constant from the operand's
+                // register, which lives on: one lea, no copy first. No code
+                // reads an add's flags.)
+                const additive = instruction.opcode == lir_module.Opcode.add || (instruction.opcode == lir_module.Opcode.sub && immediate.1 != -2147483648)
+                if additive && held.0 && !in_rax && held.1 != destination {
+                    encoder.emitLeaDisplaced(state.*.enc, destination, held.1, if instruction.opcode == lir_module.Opcode.sub { -immediate.1 } else { immediate.1 })
+                    state_module.State.storeResult(state, index, destination)
+                    return
+                }
                 state_module.State.loadOp(state, destination, left)
             }
             Self.emitImmediate(state, instruction.opcode, immediate.1, destination)
@@ -89,7 +131,7 @@ pub const Arithmetic = struct {
         // The right operand: a register (a local's, a cached value's, rcx
         // with what the previous instruction left in rax), else its slot.
         var destination = taken.1
-        if !taken.0 { destination = state_module.State.resultRegister(state, index) }
+        if !taken.0 { destination = if in_rax { target.Register.rax } else { state_module.State.resultRegister(state, index) } }
         const held = state_module.State.lazyRegister(state, right)
         var right_held = held.0
         var source = held.1
@@ -231,6 +273,54 @@ pub const Arithmetic = struct {
         return true
     }
 
+    // An add, sub, and, or or xor with a constant read only by a zero
+    // extension from 32 bits right after it (an unsigned int's
+    // arithmetic, a reference count): its 32-bit form, in the extension's
+    // register, the extension done with it.
+    fn emitZeroExtended(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> bool {
+        const op = instruction.opcode
+        if op != lir_module.Opcode.add && op != lir_module.Opcode.sub && op != lir_module.Opcode.bit_and && op != lir_module.Opcode.bit_or && op != lir_module.Opcode.bit_xor { return false }
+        if state.*.valueReads[index] != 1 || state_module.State.valueHome(state, index) != 0 { return false }
+        const next = state_module.State.nextMakingCode(state, index)
+        if next == lir_module.NONE { return false }
+        const extend = lir_module.getInst(state.*.lir, next)
+        if extend.opcode != lir_module.Opcode.extend || extend.arg0 != index || extend.arg1 != 32 || extend.arg2 == 1 || state.*.lastUse[index] != next { return false }
+        if !state_module.State.lazyImmediate32(state, instruction.arg1).0 { return false }
+        // (Only constants between: the extension's code is made here, before
+        // any instruction between would read a register it writes.)
+        var between = index + 1
+        while between < next {
+            if lir_module.getInst(state.*.lir, between).opcode != lir_module.Opcode.const_i { return false }
+            between += 1
+        }
+        // (A result made in its own register: the lazy loads of that
+        // register read after this instruction go to their slots first, as
+        // State.settleLazy would do at the extension, here passed.)
+        const home = state_module.State.valueHome(state, next)
+        if home != 0 { state_module.State.spillLazy(state, index, home) }
+        // (The register is taken for the extension, after this
+        // instruction's last read of the operand: it may be the very
+        // register the operand is in, then given up by the cache but
+        // still holding it, its slot never written.)
+        const held = state_module.State.lazyRegister(state, instruction.arg0)
+        const destination = state_module.State.resultRegister(state, next)
+        const immediate = state_module.State.takeImmediate32(state, instruction.arg1)
+        if !held.0 || held.1 != destination { state_module.State.loadOp(state, destination, instruction.arg0) }
+        encoder.emitAluImm32(state.*.enc, destination, immediate.1, Self.immediateExtension(op), Self.accumulatorOpcode(op))
+        state_module.State.storeResult(state, next, destination)
+        state.*.extendDone = next
+        return true
+    }
+
+    // The short form's opcode with rax for an operation with an immediate.
+    fn accumulatorOpcode(opcode: lir_module.Opcode) -> u8 {
+        if opcode == lir_module.Opcode.sub { return 0x2D }
+        if opcode == lir_module.Opcode.bit_and { return 0x25 }
+        if opcode == lir_module.Opcode.bit_or { return 0x0D }
+        if opcode == lir_module.Opcode.bit_xor { return 0x35 }
+        return 0x05
+    }
+
     // The /digit of the 0x81/0x83 group for an operation with an immediate.
     fn immediateExtension(opcode: lir_module.Opcode) -> u8 {
         if opcode == lir_module.Opcode.sub { return 5 }
@@ -354,15 +444,19 @@ pub const Arithmetic = struct {
     // sqrtsd (sqrtss for an f32) of arg0's slot into the result's slot.
     fn emitSquareRoot(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         const bits = state_module.State.floatBits(state, instruction.typeId)
-        encoder.emitFloatBinary(state.*.enc, 0x51, 0, Self.floatOperand(state, instruction.arg0, bits), bits)
-        encoder.emitMovMemXmm(state.*.enc, state_module.State.allocateOp(state, index), 0, bits)
+        const source = Self.floatOperand(state, instruction.arg0, bits)
+        const destination = state_module.State.floatResultRegister(state, index)
+        encoder.emitFloatBinary(state.*.enc, 0x51, destination, source, bits)
+        state_module.State.storeFloatResult(state, index, destination, bits)
     }
 
     // roundsd (roundss for an f32) of arg0's slot into the result's slot.
     fn emitRoundFloat(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         const bits = state_module.State.floatBits(state, instruction.typeId)
-        encoder.emitRoundFloat(state.*.enc, 0, Self.floatOperand(state, instruction.arg0, bits), bits, instruction.arg1)
-        encoder.emitMovMemXmm(state.*.enc, state_module.State.allocateOp(state, index), 0, bits)
+        const source = Self.floatOperand(state, instruction.arg0, bits)
+        const destination = state_module.State.floatResultRegister(state, index)
+        encoder.emitRoundFloat(state.*.enc, destination, source, bits, instruction.arg1)
+        state_module.State.storeFloatResult(state, index, destination, bits)
     }
 
     fn emitPopCount(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
@@ -391,10 +485,17 @@ pub const Arithmetic = struct {
         const predicate = @enumFromInt(lir_module.CmpPredicate, @intCast(u8, instruction.arg0))
         const immediate = state_module.State.takeImmediate32(state, instruction.arg2)
         if immediate.0 {
-            state_module.State.loadOp(state, target.Register.rax, instruction.arg1)
-            encoder.emitAluImm(state.*.enc, target.Register.rax, immediate.1, 7, 0x3D)
-            encoder.emitSetcc(state.*.enc, target.Register.rax, Self.condition(predicate))
-            state_module.State.storeRaxResult(state, index)
+            // A local's register compares in place; with 0 a test (the
+            // flags a compare with 0 sets: CF and OF clear).
+            var left = target.Register.rax
+            const left_held = state_module.State.lazyRegister(state, instruction.arg1)
+            if left_held.0 { left = left_held.1 } else { state_module.State.loadOp(state, target.Register.rax, instruction.arg1) }
+            if immediate.1 == 0 {
+                encoder.emitTest(state.*.enc, left)
+            } else {
+                encoder.emitAluImm(state.*.enc, left, immediate.1, 7, 0x3D)
+            }
+            Self.emitSetResult(state, index, Self.condition(predicate))
             return
         }
         const held = state_module.State.lazyRegister(state, instruction.arg2)
@@ -412,8 +513,44 @@ pub const Arithmetic = struct {
             state_module.State.loadOp(state, target.Register.rax, instruction.arg1)
             encoder.emitCmpMem(state.*.enc, target.Register.rax, right)
         }
-        encoder.emitSetcc(state.*.enc, target.Register.rax, Self.condition(predicate))
-        state_module.State.storeRaxResult(state, index)
+        Self.emitSetResult(state, index, Self.condition(predicate))
+    }
+
+    // `and x, c` (c a constant) read only by the condbr right after it,
+    // or by an icmp_br comparing it with 0 for (in)equality: no code
+    // here, the branch tests x with c (test sets ZF as and does). x lives
+    // on to the branch.
+    fn deferTest(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> bool {
+        if instruction.opcode != lir_module.Opcode.bit_and || index >= state.*.slotCapacity || state.*.valueReads[index] != 1 { return false }
+        if state_module.State.valueHome(state, index) != 0 || instruction.arg0 >= index { return false }
+        const constant = state_module.State.lazyImmediate32(state, instruction.arg1)
+        if !constant.0 { return false }
+        const next = state_module.State.nextMakingCode(state, index)
+        if next == lir_module.NONE { return false }
+        const branch = lir_module.getInst(state.*.lir, next)
+        if branch.arg1 == branch.arg2 { return false }
+        if branch.opcode == lir_module.Opcode.icmp_br {
+            const comparison = lir_module.getInst(state.*.lir, branch.arg0)
+            if comparison.arg1 != index || comparison.arg2 == index || (comparison.arg0 != 0 && comparison.arg0 != 1) { return false }
+            // (The 0 comes after: not yet made lazy.)
+            if comparison.arg2 >= lir_module.instCount(state.*.lir) { return false }
+            const zero = lir_module.getInst(state.*.lir, comparison.arg2)
+            if zero.opcode != lir_module.Opcode.const_i || zero.arg0 != 0 { return false }
+        } else if branch.opcode != lir_module.Opcode.condbr || branch.arg0 != index {
+            return false
+        }
+        if state.*.lastUse[instruction.arg0] == lir_module.NONE || state.*.lastUse[instruction.arg0] < next { state.*.lastUse[instruction.arg0] = next }
+        state.*.deferredTest = index
+        state.*.deferredTestValue = constant.1
+        return true
+    }
+
+    // The flags' condition as the result, set in its register (a local's
+    // it is stored to next among them: the operands are read).
+    fn emitSetResult(state: *state_module.State, index: usize, condition: encoder.Condition) -> void {
+        const destination = state_module.State.resultRegisterAfter(state, index, true)
+        encoder.emitSetcc(state.*.enc, destination, condition)
+        state_module.State.storeResult(state, index, destination)
     }
 
     // (The operands' width from the left operand's type when it has one:
@@ -425,8 +562,8 @@ pub const Arithmetic = struct {
             const left = lir_module.getInst(state.*.lir, instruction.arg1)
             if state_module.State.isFloatType(state, left.typeId) { bits = state_module.State.floatBits(state, left.typeId) }
         }
-        encoder.emitMovXmmMem(state.*.enc, 0, state_module.State.allocateOp(state, instruction.arg1), bits)
-        encoder.emitFloatCompare(state.*.enc, 0, Self.floatOperand(state, instruction.arg2, bits), bits)
+        const left = state_module.State.floatOperand(state, instruction.arg1, 0, bits)
+        encoder.emitFloatCompare(state.*.enc, left, Self.floatOperand(state, instruction.arg2, bits), bits)
         Self.emitFloatPredicate(state, predicate)
         encoder.emitMovMemReg(state.*.enc, state_module.State.allocateOp(state, index), target.Register.rax)
     }

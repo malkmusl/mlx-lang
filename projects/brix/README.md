@@ -41,7 +41,7 @@ number) lets fewer run, and so does a machine with little memory for its
 processors: what the others take of the frames' memory (their trap
 stacks, their arenas past the region, their entries of the process and
 thread tables) is half of what is free at most, the rest is the
-programs' (128 processors on 160 MiB: 54 run, "smp: memory for 53 more
+programs' (128 processors on 176 MiB: 54 run, "smp: memory for 53 more
 processors only"; 57 before the thread table, step 4 of
 docs/internals/threads/SMART-THREADS.md, which budgets 15 thread slots
 a further processor). What each one
@@ -50,7 +50,7 @@ stack of 64 pages with a page above it for its block (layout.PerCpu:
 trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
 descriptor in a GDT the kernel makes for all of them (the blob's GDTR64
 points at it), and its share of the aggregate arena (mlx4's r14 and
-r15, the kernel's 32 MiB at 96 MiB: the first processor keeps the first
+r15, the kernel's 32 MiB at 112 MiB: the first processor keeps the first
 4 MiB the boot runs in, the others divide the rest, 4 MiB each up to
 eight, 512 KiB at least, those past what the region holds at that from
 the frames: at 256 processors 56 shares in the region and 199 of the
@@ -69,7 +69,7 @@ and IDT, their TSS, their block) and come into the kernel at brix_ap
 runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
 16 and 65, each one busy, and its short boots: processors listed as off
 and a system told to run two, processors without CPUID's leaf 0xB, 128
-processors on 160 MiB). With 64: 63 trap stacks and blocks (16 MiB),
+processors on 176 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
 (Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
 most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
@@ -235,9 +235,9 @@ host.
 ## Memory and the machine's figures
 
 The kernel hands out all of the machine's memory as 4 KiB frames, from
-Memory.FREE (128 MiB: the image, up to 96 MiB, and the kernel's arena
-come first; a machine has 160 MiB at least, and where its firmware's map
-does not call all of the first 128 MiB memory the kernel's log says so)
+Memory.FREE (144 MiB: the image, up to 112 MiB, and the kernel's arena
+come first; a machine has 176 MiB at least, and where its firmware's map
+does not call all of the first 144 MiB memory the kernel's log says so)
 on, in
 spans: the Multiboot memory map's RAM regions (the one below the hole
 under 4 GiB, the ones above it, where a machine with more than 4 GiB has
@@ -300,6 +300,43 @@ free their frames at once, as before. A program's segments that it may
 not write are mapped without the write bit. projects/brix/tools/
 threadtest runs the cases with 1, 4, 16 and 64 processors
 (tools/check_brix_threads.sh).
+
+A process that has had a second thread gets a mapping's addresses again
+(process.mlx: `placed` and `freed`; step 13 of the same plan). When the
+whole of a mapping the kernel placed is unmapped, its range and the page
+after it are given back, and the next placement takes the lowest range
+given back that fits before it takes the addresses above the last one.
+A range is handed out only when every processor that ran the space has
+answered the change over it and no region is left in it: a hole a
+program cut out of a mapping and a reservation with no pages (the guard
+below a thread's stack) stay their mapping's until all of it is
+unmapped, and only a map at the exact address replaces a reservation.
+With the addresses used up, a change over the range that fits is
+completed in place. A process with one thread gets every address once,
+as before, and runs one branch more for it. system_info counts the
+mappings placed at an address given back (`sysinfo`: "mappings placed
+at addresses given back"); projects/brix/tools/placetest maps and
+unmaps 200 TiB with threads and holds a single-threaded program's
+addresses to what they were, with 1, 4, 16 and 64 processors
+(tools/check_brix_places.sh).
+
+A thread is controlled and looked at with three more calls (96, 97 and
+99; step 11 of the same plan): thread_set gives a thread of the
+caller's process the set of processors it may run on (the scheduler
+takes it on those alone; a thread on another one moves at once), a name
+of 15 bytes, the process's events, or suspends and resumes it;
+thread_get reads the same, a thread's record and its times; thread_list
+gives a 128-byte record for every thread of a process, or of every
+process the caller may see. A thread is named by a handle, by its id
+(with 0x100 in `what`: the detached threads of std and of the C library
+have no handle), or by 0 for the caller. While no program holds a
+thread to a set the scheduler reads no set. `sysinfo threads [PID]`
+prints the list:
+
+    threads: 3
+    process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events
+    process 221 thread 26419203 "raw-worker-0": blocked on a word at 0x410990, last on processor 0, 0.000 s, 219142 cycles in user mode
+    process 221 thread 978948 "raw-worker-1": blocked on a word at 0x410990, last on processor 0, 0.000 s, 12304 cycles in user mode, held to processor 3, suspended
 
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
@@ -1695,7 +1732,7 @@ gpu_engines.mlx, gpu_smc_sdma.mlx, gpu_compute.mlx, gpu_graphics.mlx and
 gpu_first_space.mlx, after the study of the kernel's part of that, its
 section 8, worked out from Linux 6.6's amdgpu).
 
-They come up at every boot by themselves, all seven stages, once the
+They come up at every boot by themselves, all eight stages, once the
 system runs. The kernel's start only reads the card (S0, below). The
 init asks the kernel for the stages when its boot splash is on the
 screen and before it starts the first service (the native call
@@ -1710,15 +1747,20 @@ boot with a digit; the sum over the picture's memory is not taken (on
 the RX 580 it takes 2.8 s a look for a picture of 3840x1080, and the
 picture is the splash's by then, which says nothing of a step). The
 machine stands still for the stages' time, about ten seconds on the RX
-580 by the steps' own times at a boot with 7 held: the splash says
+580 by the steps' own times at a boot with 7 held (stage 8's steps come
+on top; their lines say their own times): the splash says
 "Starting the graphics card" and does not move, then goes on. The
 kernel's log has a line before the steps ("gpu: the system asks for the
 card's engines: the stages run now as at a boot with a digit, ...") and
-one after them ("gpu: the card's engines for the system: up to stage 7
-of 7, programs' work is served; the machine stood still for 9480 ms"),
+one after them ("gpu: the card's engines for the system: up to stage 8
+of 8, programs' work is served; the machine stood still for ... ms"),
 and the init's says what the kernel answered ("impulse: the graphics
-card's engines: brought up, stage 7, programs' work on the card is
-served; the machine stood still for 9480 ms"). A step that fails is
+card's engines: brought up, stage 8, programs' work on the card is
+served; the machine stood still for ... ms"). Where stage 8 does not
+raise the engine clock (its step refused or failed, below), programs'
+work is served all the same and the line says so ("up to stage 7 of 8
+(the engine clock was not raised: the step's line is above), programs'
+work is served at the clocks the firmware left"). A step that fails is
 caught and said as at a boot with a digit; the init goes on whatever the
 answer, and the desktop composes on the processor then. The stages run
 once a boot: a second request answers how they stand and runs nothing.
@@ -1742,7 +1784,7 @@ Info.STAGE):
   back. (At a boot without a digit a card that a start before this one
   left running is halted there as well, as at any boot that goes beyond
   stage 0.)
-- 1 to 7: that stage while the kernel starts, before the first program,
+- 1 to 8: that stage while the kernel starts, before the first program,
   with every line on the screen and the picture's memory summed around
   each step: for looking at a stage step by step, and for a machine that
   stands still in the request (the last line on the screen is then the
@@ -1880,15 +1922,145 @@ Info.STAGE):
   fault), and a third shows the ring went on. The address space is given
   back afterwards; if a program in it did not end, it is emptied and kept
   until the machine stops instead. This is what the Vulkan driver's
-  programs run in (kernel/gpu_space.mlx).
+  programs run in (kernel/gpu_space.mlx). A boot with 7 held brings the
+  card up for programs and sets no clock: the engine clock stays as the
+  firmware left it.
+- 8: stage 8, the engine clock raised from the level the firmware left
+  (kernel/gpu_power.mlx, after Linux 6.6's powerplay for this card, its
+  sequence and the meaning of its messages; the code is ours). The levels
+  are the card's own: "gpu: step P1" reads the PowerPlay table from the
+  card's ROM, has the ROM's own tables work out the voltages the table
+  leaves to the chip, the dividers of every level and the memory
+  arbiter's timings, and changes nothing of the card's. "gpu: step P2"
+  writes the SMC its table and the arbiter's timings, each read back,
+  and switches the SMC's power management on with engine levels and
+  voltage control alone, the boot level alone enabled; the memory clock
+  is not set (the arbiter's table is the one part of the memory side the
+  SMC cannot do without). "gpu: step P3" enables the highest level alone
+  and reads the clock back from the SMC ("the engine clock raised: ...
+  MHz before, ... MHz now (level ... of the card's table, alone enabled,
+  at ... mV set by the SMC)"). Every message's answer is checked. On a
+  refusal, an answer that does not come or a read-back that does not
+  match, the line says which step failed and the card goes back to what
+  it was before the stage: the SMC's power management off as Linux
+  switches it off, the arbiter on its first set, the SMC's words and the
+  registers as they were. The SMC's fan and thermal control is not
+  switched on; the kernel guards the heat instead with the temperature
+  it reads once a second anyway: at 80 C or more (5 C under the table's
+  target where that is lower) the boot level alone is enabled again,
+  10 C under that the highest again, and the step's line says so. The
+  clocks' line (clocksNow) says what the SMC runs at before and after.
+  When the machine restarts or powers off, the stage is undone first
+  ("gpu: the engine clock on the way down"). tests/543 holds the levels,
+  the sequence, every refusal undone and the guard on a made-up table.
+  The guard goes by the clock it reads back after it asked for a level,
+  not by the SMC's yes ("the level asked for was not taken" says the
+  clock read), and the temperature is read on after the 95 C mark. A
+  start that finds the SMC's power management on asks for the boot level
+  its table names before it switches it off. For the levels the card's
+  table marks as stretched the clock stretcher is set up as Linux sets
+  it up (kernel/gpu_power_stretch.mlx; P1's line says the mask, or why
+  it is left off). The stage has three modes: 'top' (the highest level
+  alone: what every boot brings), 'boot' (the boot level alone) and
+  'auto' (every level enabled, the SMC choosing by the card's activity:
+  an idle card runs at its lowest clock and voltage). A mode is chosen
+  while the system runs with `gpuclock boot|top|auto` at the serial
+  console's shell (projects/brix/tools/gpuclock; system_graphics' what 3
+  to 5, for user 0 and the first process): the kernel goes the stage's
+  way back and then up again, the machine stands still for that, and
+  the log has one line ("gpu: the engine clock's mode: 'auto' asked for
+  (it was 'top'); the way back: ...; then up as the stage goes: ...").
+  `gpuclock show` says the mode, the level, the clock read back, the
+  voltage the table asks for there, the temperature and the fan: its
+  mode, its duty and its revolutions a minute as its registers read
+  (the fan itself stays as the firmware left it), and what the card's
+  own fan table says. No key chooses a mode at a boot. The fan is read
+  at the stage too (kernel/gpu_power_fan.mlx): one line after P1's
+  ("gpu: the fan, read and not changed: mode 2 as the firmware left it
+  ..., duty 51 of 135 (37.7 %), 1296 revolutions a minute ...; its fan
+  table (revision 9): the lowest duty ... the target temperature ...;
+  the fan stops when the card is cool ..."), and the guard's lines end
+  with the duty and the speed ("; the fan: mode 2, duty ..."), so a
+  log says whether the fan follows the heat by itself.
+  The fan's control is handed to the card's controller only on request,
+  never at a boot: `gpuclock fan smc` (system_graphics' what 6) writes
+  the SMC's fan table from the card's own and starts its fan control as
+  Linux does for this chip (polaris10_thermal_setup_fan_table, smu7_fan_
+  ctrl_start_smc_fan_control: the lowest duty, the engine clock for
+  quiet, PPSMC_StartFanControl by the table, the target temperature,
+  then the mode in which the SMC writes the duty), and `gpuclock fan
+  firmware` (what 7) gives the fan back as Linux's stop does (the mode
+  and its temperature as they were kept, PPSMC_StopFanControl, the
+  SMC's table as it was). Every value of the card's fan table is held
+  against bounds first (temperatures in rising order between 10 and
+  120 C, duties in rising order up to the full duty with a high point
+  of a quarter at least, a target of 40 to 95 C under the curve's most,
+  a full duty and a crystal that read sensibly, a place for the table
+  in the SMC's RAM clear of stage 8's own); a table outside them is
+  refused with one line that names the bound and the value, and nothing
+  of the fan's is changed. No duty is ever set by hand, and none below
+  the table's lowest. Under this control the fan does not stop when the
+  card is cool (the SMC's zero-speed feature is not switched on). While
+  it is on, a guard reading five degrees or more over the table's
+  target that finds the fan standing (a duty under the table's lowest,
+  or a tachometer below 60 revolutions a minute) writes the firmware's
+  mode back at once, lowers to the boot level and says so ("gpu: the
+  guard on the fan: 77 C, 5 C over the fan table's target of 72 C, and
+  the fan stands under the SMC's fan control ...: the fan is given back
+  to the firmware's mode 2 ..."). A mode's change, the stage's way back
+  and the machine going down give the fan back first; after a mode's
+  change the fan stays the firmware's until `gpuclock fan smc` is asked
+  again. Nobody has run this on the card yet: ask for it with the log
+  open, and watch the duty in `gpuclock show`.
+  The memory clock stays where the firmware left it (300 MHz on the
+  RX 580 here): the switch itself is not built. What is built is reached
+  by request alone, never at a boot (kernel/gpu_power_memory.mlx and the
+  end of kernel/gpu_power.mlx; system_graphics' what 8 to 10).
+  `gpuclock memory show` changes nothing and writes into the kernel's log
+  ("gpu: memory show: ...") the memory levels of the card's own
+  PowerPlay table, what the SMC's table holds for them, the memory
+  arbiter's timings and the memory's own timings for each level as the
+  ROM's DynamicMemorySettings gives them, and the display's vertical
+  blank as the SMC would be told of it. The ROM's table is run for that
+  with hands that record its register writes and make none; the lines
+  name every register the run for the memory's own timings would write
+  and the word it would leave there, which nobody has seen on the card
+  yet and which the switch needs. `gpuclock memory top` puts the SMC's
+  side of a switch in place (the memory levels as Linux fills them where
+  they are switched, the display's gap, the frame's time and the display
+  told to the SMC; each word read back, each message held against the
+  SMC's yes) and refuses, with nothing written, a level above the card's
+  own hard limit, a voltage the rail's table does not have, a display
+  that is not exactly one controller with a vertical blank of 450
+  microseconds or more, and arbiter timings that are not the ones in the
+  SMC's memory; `gpuclock memory boot` takes it back, and so do a mode's
+  change, the guard's lowering and the machine going down. Still to
+  build for the switch: the memory's own timings written for real
+  (Linux's atomctrl_set_ac_timing_ai), the memory levels switched on
+  (smu7_enable_sclk_mclk_dpm), the highest level alone enabled with the
+  clock read back, and the memory's part of the guard's lowering and of
+  the way down. Ask for `memory show` first, with the log open.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
 spec/04-stdlib/os/brix.xml, GpuDevices), and says so in one line ("gpu:
 programs' work on compute ring 0: 7936 MiB of the card's memory and ...
-MiB of the system's for programs, address spaces 1 to 7, streams checked
-and copied"); the card's record (/devices/gpu0) lists compute ring 0
-from then on, and not before or at any other boot. A program opens
+MiB of the system's for programs, the card's address spaces 1 to 7
+shared by 64 contexts at the most, streams checked and copied"); the
+card's record (/devices/gpu0) lists compute ring 0
+from then on, and not before or at any other boot. The card runs work in
+one of its numbered address spaces, of which seven are handed out; a
+context's address space is its own directory and tables, and needs one of
+those numbers only while its work runs. So an eighth program is not
+refused (gpu_space.mlx, THE CARD'S NUMBERS, LENT): the first seven
+contexts run under their own numbers as before, and a later one is lent
+the number of the space that submitted longest ago and whose work has
+ended, with the very register writes a context's end makes (the number's
+base register back to the GART's table, flushed); the log says it in the
+context's first line ("gpu: context 7 (process 20): its first work ran
+on compute ring 0, in address space 8 under the card's number 1"). While
+every number's space has work on the ring, a submit of a context without
+a number waits as it waits for room. A program opens
 /devices/gpu0 (its owner is the
 person logged in at the seat, and root) and gets memory of the card
 (beyond the part the processor reaches, cleared by the card) or of the
@@ -2018,13 +2190,78 @@ the figures on the card that is a table (and tests/502 the bytes,
 tests/540 std.gpucard's reading of them); what the figures are on the
 machine's card only the machine shows.
 
+After that part the record says what the card did with the submits
+(GpuTimes: 80 bytes, then 64 for each context, the one whose submits
+took the most of the card first, 16 at most; std.gpucard's `lookAll` and
+`timesOf` read it): for the card and for each context the submits seen
+done, the time they waited before the card began them and the time the
+card ran them, each as a sum and as the longest one. A submit's wait
+runs from the kernel's clock as the call came in (before the kernel
+waits for room, copies and checks the stream) to the look that saw the
+fence before its own passed, which the card writes as it begins the
+stream's commands; its run from there to the look that saw its own fence
+passed. Both are the kernel's looks (the card's interrupt, the timer's
+tick, a call that needs room), so they are as fine as those: an
+interrupt's delay as a rule, a hundredth of a second at the worst. A
+context's end says its sums in the log ("gpu: context 0 (process 41)'s
+submits: 812 seen done, they waited 240 ms before the card began them
+(1900 us the longest) and the card ran them 5300 ms (9100 us the
+longest)"), the way down the boot's ("gpu: all programs' submits at this
+boot: ..."). While the process that has the display (the compositor: the one
+that mapped the display's pixels last) has a context on the card, the
+kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
+process's submits go to the ring at once; the others' go while nothing is
+in flight, one at a time and each context in its turn (the one given the
+ring longest ago first), so the compositor's next submit has one submit of
+another's in front of it at the most; after four of its submits that went
+in front of waiting work one of the others goes first. A submit that
+waits is given at the next look at the ring, which is the card's
+interrupt for the work before it. The log says once when that begins
+("gpu: the ring's order is the kernel's from here: process 41 has the
+display and works on the card; ...") and on the way down what it did
+("gpu: the ring's order at this boot: 5120 submits waited for their turn,
+310 of the display's went in front of waiting work, 0 dropped with their
+contexts"); the record's pending and flying say how many submits are not
+done and how many of them are on the ring. While the compositor does not
+work on the card, submits go to the ring as they come, as before. A
+submit that waits while the ring takes no work for the card's heat is
+kept thirty seconds; a card still too warm then loses the contexts that
+wait ("... lost: its work waited for a card too warm to take it"), so
+that their programs' waits answer.
+A desktop program whose frame the card did not finish in the five seconds
+its canvas waits (std.ui.gpu_canvas) does not keep off the card for the
+rest of its run: its window (std.ui.wayland.panel) waits for the late
+frame to end before it gives back the frame's buffers (a frame the card
+still runs finds them, no fault), closes the device, draws on the
+processor and says when it tries again ("canvas: the device did not
+finish a frame; drawing on the cpu, the device is tried again in 10 s");
+the frame after that wait opens the device anew ("canvas: the device is
+tried again: it draws the program's frames"). A device that fails again
+within a minute waits twice as long (five minutes at the most), and after
+six tries in a row the program stays on the processor ("... from now on
+(the device failed 7 times in a row)").
+The same part has the clocks the card runs at: once the
+stages are through, the kernel asks the card's controller for its engine
+clock and its memory clock (the two questions Linux's sensors ask; two
+messages to the SMC, once at a boot, each answer waited for a twentieth
+of a second at most) and says them beside the ROM's default clocks
+("gpu: the clocks the card runs at now, as its SMC says them: engine
+300.00 MHz, memory 300.00 MHz (the ROM's default clocks: 300.00 and
+300.00 MHz); the kernel sets no clock: the card runs at the clocks the
+firmware left at power-on"). The kernel still sets no clock: the line
+says how fast the card is, and with it whether it would be worth setting
+one.
+
 So at a boot without a digit, and with 7 held, vkinfo says "a device =
 made (its self-test passed) and given back" (the self-test, a doubler
 and a division, runs on the card) and, as the device's last line, what
 the card does ("the card's work = load 3 %, 52 MiB of the card's memory
 and 9 MiB of the system's held by 2 processes, 61 C": the load is the
 ring's time over the clock's while vkinfo listed the device, its own
-self-test in it; no temperature is said where the kernel has none); with
+self-test in it; no temperature is said where the kernel has none), and
+after it the submits ("the card's submits = 58 a second done, each
+waited 310 us and ran 6800 us on average (9100 us the longest run);
+clocks now: engine 300 MHz, memory 300 MHz"); with
 0 held, or where a step did not pass, "not yet: no engine of the card
 takes commands (the system does not start the card's engines for
 programs at this boot)". The
@@ -2037,7 +2274,7 @@ table.
 The rings are stopped again when the machine restarts or powers off.
 
 On the machine: start it without a key and look in the kernel's log
-for "gpu: the card's engines for the system: up to stage 7 of 7,
+for "gpu: the card's engines for the system: up to stage 8 of 8,
 programs' work is served; the machine stood still for ... ms", with
 every step's line before it ("gpu: step V1: address space 1 (directory
 at ...) ... an unmapped write faulted as it should (page 0x12345, a
@@ -2046,16 +2283,17 @@ memory not summed"). If a step fails, its line says why, and the log
 shows the card's state; the steps before it stay up. If the machine
 stands still with the splash on the screen and does not go on, switch it
 off and hold 0 at the next start: nothing of the stages runs then. The
-log of a boot that stood still is lost with it; hold 7 instead to have
+log of a boot that stood still is lost with it; hold 8 instead to have
 every step's line on the screen: the step after the last line is where
-it stands.
+it stands. If it is stage 8 that troubles the machine, hold 7: the card
+comes up for programs and its clocks stay as the firmware left them.
 
 F keeps every stage at 0, at a boot without a digit too: nothing is
 started later there. One line says which stage a boot goes to, when and
-why ("gpu: this boot: the card's engines up to stage 7, a program's
-address space, once the system asks for them (no digit was pressed; 0
-held while the machine starts leaves them only read, 1 to 7 runs that
-stage at once with its lines on the screen)", or "gpu: this boot: the
+why ("gpu: this boot: the card's engines up to stage 8, the engine
+clock raised, once the system asks for them (no digit was pressed; 0
+held while the machine starts leaves them only read, 1 to 8 runs that
+stage at once with its lines on the screen, and 7 sets no clock)", or "gpu: this boot: the
 card's engines up to stage 2, the interrupt ring (2 was pressed at this
 start and holds for this boot only)"). Each
 step has one line that says whether it worked; a step that fails puts
@@ -3452,6 +3690,12 @@ desktop's frames a second while the compositor composes on the card)
 above a table of the processes that hold a context, the busiest first:
 each one's share of the card's time as a bar, the memory it holds of both
 kinds, its submits a second, and "lost" where a context of its was lost.
+Under the submits' card stands what the card did with them ("running 41
+%, each waited 0.29 ms and ran 6.8 ms": the part of the time the card
+ran submits, and the mean wait and run of those done since the last
+look), after the processes a row for each context with its share, mean
+wait, mean run and submits a second (the display's context is marked),
+and the footer ends with the clocks the card runs at.
 The footer says what serves the card: the stage of our own driver
 (compute ring 0 for programs), that the ring hung and is left down until
 the next boot, or why no ring takes programs' work (the record's why).

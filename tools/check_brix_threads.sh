@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# brixOS's threads (docs/internals/threads/SMART-THREADS.md, step 7): the
-# kernel runs several threads of one process on several processors, with
-# waits on words of memory (calls 88 to 94) and flushes of a space that
-# is changed while other processors have it loaded. QEMU boots with 1, 4,
+# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7 and
+# 11): the kernel runs several threads of one process on several
+# processors, with waits on words of memory (calls 88 to 95), flushes of
+# a space that is changed while other processors have it loaded, and a
+# thread's control (calls 96, 97 and 99). QEMU boots with 1, 4,
 # 16 and 64 processors (multi-threaded TCG), and threadtest
 # (projects/brix/tools/threadtest: raw calls only) runs at each: threads
 # until the kernel's bound, joins, a word handed back and forth, a
@@ -12,7 +13,17 @@
 # reader, an exit word on a shared page, two threads on the same fresh
 # pages; kill, an interrupt and a claimed event to a process whose first
 # thread joins; calls beside a thread that flips what they read;
-# process_exit and process_replace from a process with threads; a stop.
+# process_exit and process_replace from a process with threads; a stop;
+# then step 11's: a thread held to each processor in turn runs there and
+# nowhere else (and one on every processor at once, three on one, a
+# running thread moved, the caller moved, a branch), a set that names no
+# processor that runs is invalid; a thread's name, its record and the
+# list of threads; a thread made suspended, suspended while it runs and
+# in a wait, the caller suspended, a kill to a suspended process;
+# another thread that takes the process's events; a thread's times. And
+# "sysinfo threads [PID]" says the program's three named threads, and
+# std.thread's setAffinity, setName and times do the same through std
+# (tests/threads/thread_control.mlx).
 # What is checked is results and counts, never times: the bound of
 # threads a process may have (the kernel's table for that many
 # processors), every line of the tool, and at the end the kernel's own
@@ -28,6 +39,22 @@
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
 # 1,000 threads made and joined; all four counts take under two minutes
 # on a host with two processors).
+# BRIX_THREADS_LOG is a directory (made when it is not there) in which
+# each count's serial log is kept as threads-smpN.log, the line editor's
+# redraws taken out; a count that fails leaves its log there as far as
+# it got. Without it no log is kept.
+# Beside its verdict each count's line says what threadtest measured,
+# for a log to hold (figures, not bounds: nothing here fails by them):
+# the entries the scheduler's passes visit a kernel entry, in
+# thousandths, with no thread parked and with every slot parked
+# (`parked`), sysinfo's line of the thread table with the kernel's
+# audit of it, and, at the counts of up to 8 processors, how long it
+# took from a write to a channel, and to a pipe, until the thread
+# waiting on it ran while every processor was busy in user mode
+# (`latency`: the median and the worst of 300 rounds at 100%, in
+# microseconds, with a busy thread a processor and then with two, one
+# of them queued; QEMU's and the host's time, and the host's other
+# work is in the worst).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
@@ -43,15 +70,34 @@ if ! command -v qemu-system-x86_64 > /dev/null; then
 fi
 work=$(mktemp -d)
 qemu_pid=
+keep=${BRIX_THREADS_LOG:-}
+# The count that runs now (none: before the first, after the last).
+current=
 cleanup() {
     exec 3>&- 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-fail() { echo "FAIL $1" >&2; output | cat -v | tail -n 60 >&2 || true; exit 1; }
+# A failure says which cases a program reported first: the last 60 lines
+# alone are often those of the programs that ran after it.
+fail() {
+    echo "FAIL $1" >&2
+    output | grep -a '^FAIL ' | cat -v >&2 || true
+    output | cat -v | tail -n 60 >&2 || true
+    [[ -z "$current" ]] || kept "$current" || true
+    exit 1
+}
 # The serial output with the line editor's redraws taken out.
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
+# The serial log of count $1 into BRIX_THREADS_LOG, when that is set.
+kept() {
+    [[ -n "$keep" ]] || return 0
+    mkdir -p -- "$keep"
+    output > "$keep/threads-smp$1.log"
+}
+# The numbers after the lines that start with $1, in the order said.
+figures() { grep -a -- "^$1" "$work/serial.txt" | sed 's/^.*: //' | paste -sd ' ' -; }
 "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 "$compiler" --quiet --target=x86_64-brixos projects/shell/main.mlx -o "$work/flux"
@@ -69,6 +115,9 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos tests/threads/thread_identity_foreign.mlx -o "$work/identity"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/files_threads.mlx -o "$work/filesthreads"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/thread_churn.mlx -o "$work/threadchurn"
+# Step 11: std.thread's setAffinity, setName and times on thread_set and
+# thread_get.
+"$compiler" --quiet --target=x86_64-brixos tests/threads/thread_control.mlx -o "$work/threadcontrol"
 # Step 6's fixtures (raw_threads.mlx: std.thread.spawnRaw on brixOS).
 "$compiler" --quiet --target=x86_64-brixos tests/threads/crash_two_threads.mlx -o "$work/crashtwo"
 "$compiler" --quiet --target=x86_64-brixos tests/threads/crash_full_arena_thread.mlx -o "$work/crashthread"
@@ -80,7 +129,7 @@ output() { sed 's/\x1b\[K//g' "$work/serial.txt" 2> /dev/null | tr '\r' '\n'; }
 "$compiler" --quiet --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$work/tlmain"
 # C0's stack over a hole: the fault in the hole, through the upcall.
 "$compiler" --quiet --target=x86_64-brixos tests/threads/stack_hole_runtime.mlx -o "$work/stackhole"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -111,6 +160,7 @@ scale=${BRIX_THREADS_SCALE:-100}
 for n in "${counts[@]}"; do
     # (Longer where QEMU's processors outnumber the host's by far.)
     limit=$(( n <= 4 ? 900 : 1800 ))
+    current=$n
     mkfifo "$work/input"
     : > "$work/serial.txt"
     qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel tcg,thread=multi -display none -monitor none -no-reboot -serial stdio \
@@ -124,14 +174,18 @@ for n in "${counts[@]}"; do
     printf 'sysinfo\r' >&3
     wait_for '^flushes of spaces on several processors: ' 1 120
     wait_for '^root@brix:[^#]*# $' 3 120
-    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"; threadturns; echo "threadturns $?"; syncpark; echo "syncpark $?"; identity; echo "identity $?"; filesthreads; echo "filesthreads $?"; threadchurn; echo "threadchurn $?"\r' >&3
+    printf 'threadtest %s shown\r' "$scale" >&3
+    wait_for '^threadtest: [0-9]* failures$' 2 "$limit"
+    wait_for '^root@brix:[^#]*# $' 4 120
+    printf 'spawnraw; echo "spawnraw $?"; synclock; echo "synclock $?"; crashfull; echo "crashfull $?"; crashfull small; echo "crashsmall $?"; threadturns; echo "threadturns $?"; syncpark; echo "syncpark $?"; identity; echo "identity $?"; filesthreads; echo "filesthreads $?"; threadchurn; echo "threadchurn $?"; threadcontrol; echo "threadcontrol $?"\r' >&3
     wait_for '^synclock [0-9]*$' 1 "$limit"
     wait_for '^crashfull 132$' 1 "$limit"
     wait_for '^crashsmall 132$' 1 "$limit"
     wait_for '^threadturns [0-9]*$' 1 "$limit"
     wait_for '^filesthreads [0-9]*$' 1 "$limit"
     wait_for '^threadchurn [0-9]*$' 1 "$limit"
-    wait_for '^root@brix:[^#]*# $' 4 120
+    wait_for '^threadcontrol [0-9]*$' 1 "$limit"
+    wait_for '^root@brix:[^#]*# $' 5 120
     printf 'crashtwo; echo "crashtwo $?"; crashthread; echo "crashthread $?"; heaplarge; echo "heaplarge $?"; heaplarge single; echo "heapalone $?"; tinypage; echo "tinypage $?"; tinypage alone; echo "tinyalone $?"; MLX_FRAMES=1 diagthreads; echo "diagframes $?"; diagthreads gpu; echo "diaggpu $?"; tlthreads; echo "tlthreads $?"; tlmain; echo "tlmain $?"; stackhole; echo "stackhole $?"\r' >&3
     wait_for '^crashtwo [0-9]*$' 1 "$limit"
     wait_for '^crashthread [0-9]*$' 1 "$limit"
@@ -140,7 +194,7 @@ for n in "${counts[@]}"; do
     wait_for '^tinyalone [0-9]*$' 1 "$limit"
     wait_for '^diaggpu [0-9]*$' 1 "$limit"
     wait_for '^stackhole [0-9]*$' 1 "$limit"
-    wait_for '^root@brix:[^#]*# $' 5 120
+    wait_for '^root@brix:[^#]*# $' 6 120
     exec 3>&-
     kill "$qemu_pid" 2> /dev/null || true
     wait "$qemu_pid" 2> /dev/null || true
@@ -150,8 +204,51 @@ for n in "${counts[@]}"; do
     mv "$work/serial.text" "$work/serial.txt"
     (( n == 1 )) || grep -aq "^brixOS: smp: $n processors listed, $n running\$" "$work/serial.txt" || fail "-smp $n: the other processors did not start"
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
-    grep -aq '^threadtest: 0 failures$' "$work/serial.txt" || fail "-smp $n: threadtest did not end with 0 failures"
-    (( $(grep -ac '^ok   ' "$work/serial.txt") == 36 )) || fail "-smp $n: threadtest has 36 lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
+    # (`latency` runs by itself at up to 8 processors: four lines more.)
+    lines=$(( n <= 8 ? 66 : 62 ))
+    (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    # (Step 12: with every thread slot parked on a word, the scheduler's
+    # passes visit no more entries a kernel entry than with none, and
+    # the kernel's audit of its thread table finds nothing.)
+    grep -aq '^ok   parked: the passes visit no more entries a kernel entry than with none$' "$work/serial.txt" || fail "-smp $n: threadtest did not say what the passes visit with every thread slot parked"
+    grep -aq '^ok   parked: a branch could make no thread more (every slot is taken)$' "$work/serial.txt" || fail "-smp $n: threadtest did not fill the thread table with parked threads"
+    parked_none=$(figures 'entries of the passes a kernel entry, in thousandths, with none parked: ')
+    parked_all=$(figures 'the same with every slot parked: ')
+    [[ "$parked_none" =~ ^[0-9]+$ && "$parked_all" =~ ^[0-9]+$ ]] || fail "-smp $n: threadtest did not say its two figures of the passes' entries, once each ($parked_none; $parked_all)"
+    latency="not measured (more than 8 processors)"
+    queued=$latency
+    if (( n <= 8 )); then
+        said=
+        for under in 'latency: ' 'latency queued: '; do
+            for what in 'a channel' 'a pipe'; do
+                for which in median worst; do
+                    said+="$(figures "${under}microseconds from a write to $what until the thread waiting on it runs, the $which: ") "
+                done
+                grep -aq "^ok   ${under}the thread waiting on $what ran after every write\$" "$work/serial.txt" || fail "-smp $n: ${under}a thread waiting on $what did not run after a write"
+            done
+        done
+        rounds=$(figures 'latency: rounds: ')
+        [[ "$said$rounds" =~ ^([0-9]+\ ){8}[0-9]+$ ]] || fail "-smp $n: threadtest did not say the eight figures of its latency case and its rounds ($said; $rounds)"
+        read -r a b c d e f g h <<< "$said"
+        latency="a channel $a median and $b worst, a pipe $c median and $d worst, of $rounds rounds each"
+        queued="a channel $e median and $f worst, a pipe $g median and $h worst, of $rounds rounds each"
+    fi
+    # (sysinfo's audit is the kernel's last, at most a second old.)
+    table=$(grep -a '^thread table: ' "$work/serial.txt" | tail -n 1)
+    [[ "$table" == *"; its rules hold" ]] || fail "-smp $n: sysinfo does not say that the thread table holds its rules ($table)"
+    # sysinfo's list of the program's threads, said twice (the program's
+    # own, then every thread): the first thread, which waits for sysinfo
+    # (or is on its way there); one parked on a word; one parked,
+    # suspended and, where there is more than one processor, held to the
+    # last.
+    held=", held to processor $(( n - 1 ))"
+    (( n > 1 )) || held=
+    (( $(grep -acE '^process [0-9]+ thread [0-9]+ "raw-main": (ready|running on processor [0-9]+|blocked on handles \(the first: [0-9]+\))(, last on processor [0-9]+)?, [0-9]+\.[0-9]{3} s, [0-9]+ cycles in user mode, first thread, takes the events$' "$work/serial.txt") == 2 )) || fail "-smp $n: sysinfo threads does not say the program's first thread, twice"
+    (( $(grep -acE '^process [0-9]+ thread [0-9]+ "raw-worker-0": blocked on a word at 0x[0-9a-f]+, last on processor [0-9]+, [0-9]+\.[0-9]{3} s, [0-9]+ cycles in user mode$' "$work/serial.txt") == 2 )) || fail "-smp $n: sysinfo threads does not say the thread parked on a word, twice"
+    (( $(grep -acE "^process [0-9]+ thread [0-9]+ \"raw-worker-1\": blocked on a word at 0x[0-9a-f]+, last on processor [0-9]+, [0-9]+\\.[0-9]{3} s, [0-9]+ cycles in user mode$held, suspended\$" "$work/serial.txt") == 2 )) || fail "-smp $n: sysinfo threads does not say the suspended thread${held:+ held to the last processor}, twice"
+    grep -aq '^threads: 3$' "$work/serial.txt" || fail "-smp $n: sysinfo threads PID does not count the program's three threads"
+    grep -aqE '^process [0-9]+ thread [0-9]+ \(no name\): running on processor [0-9]+, ' "$work/serial.txt" || fail "-smp $n: sysinfo threads does not say its own thread running"
     grep -aq "^threads made until too_many: $(bound "$n")\$" "$work/serial.txt" || fail "-smp $n: a process's bound of threads is not $(bound "$n")"
     ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
@@ -168,6 +265,7 @@ for n in "${counts[@]}"; do
     grep -aq '^identity 13$' "$work/serial.txt" || fail "-smp $n: the thread identity test did not exit 13"
     grep -aq '^filesthreads 13$' "$work/serial.txt" || fail "-smp $n: 8 threads' files did not read back, or a handle was left"
     grep -aq '^threadchurn 13$' "$work/serial.txt" || fail "-smp $n: 200,000 threads one after the other mapped more pairs, or a threadlocal was not fresh"
+    grep -aq '^threadcontrol 13$' "$work/serial.txt" || fail "-smp $n: std.thread's set of processors, name or times are not as the calling thread set them"
     grep -aq '^crashtwo 132$' "$work/serial.txt" || fail "-smp $n: two threads failing at once did not end the program with 132"
     (( $(grep -ac '^crashtwo: crashed: illegal instruction' "$work/serial.txt") == 1 )) || fail "-smp $n: two threads failing at once did not make one report"
     (( $(grep -acE ':(first|second)Fails\+0x' "$work/serial.txt") == 1 )) || fail "-smp $n: the report of two failing threads does not name one thread's function"
@@ -191,6 +289,13 @@ for n in "${counts[@]}"; do
     else
         [[ "$flushes" != *": 0 interrupts,"* ]] || fail "-smp $n: no flush interrupt was taken ($flushes)"
     fi
-    echo "ok   -smp $n: threadtest at $scale%, std.thread, std.sync and step 6's fixtures (${flushes#flushes of spaces on several processors: })"
+    kept "$n"
+    echo "ok   -smp $n: threadtest at $scale% with a thread's control and sysinfo's list, std.thread, std.sync and step 6's fixtures (${flushes#flushes of spaces on several processors: })"
+    echo "     -smp $n: parked: the passes' entries a kernel entry, in thousandths: $parked_none with no thread parked, $parked_all with every slot parked"
+    echo "     -smp $n: latency: microseconds from a write until the waiting thread runs, a busy thread a processor: $latency"
+    echo "     -smp $n: latency queued: the same with two busy threads a processor: $queued"
+    echo "     -smp $n: sysinfo: $table"
+    current=
 done
+[[ -z "$keep" ]] || echo "     the serial logs are in $keep (threads-smpN.log)"
 echo "PASS"

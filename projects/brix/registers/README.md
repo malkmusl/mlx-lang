@@ -15,7 +15,7 @@ module (`gmc_8_1.VM_L2_CNTL`), and the module is generated.
 | `gmc_8_1.mlx` | the memory controller's (49, 246 fields) | `gmc/gmc_8_1_*` | dword index |
 | `oss_3_0.mlx` | the interrupt ring, the host path and both copy engines (55, 331 fields; Linux has no sdma0/sdma1 headers for VI: these are theirs) | `oss/oss_3_0_*` | dword index |
 | `bif_5_0.mlx` | the bus interface's (15, 46 fields) | `bif/bif_5_0_*` | dword index |
-| `smu_7_1_3.mlx` | the SMC's, its index space's (`ixNAME`; 24, 91 fields) | `smu/smu_7_1_3_*` | dword index, or the index space's number |
+| `smu_7_1_3.mlx` | the SMC's, its index space's (`ixNAME`; 38, 214 fields) | `smu/smu_7_1_3_*` | dword index, or the index space's number |
 | `dce_11_2.mlx` | the display's words the engines read and those the display's files name (118, 537 fields); MMIO_RUNS, the display's whole register space as runs | `dce/dce_11_2_*` | dword index |
 
 A field is `NAME__FIELD` (its mask) and `NAME__FIELD__SHIFT` (its lowest

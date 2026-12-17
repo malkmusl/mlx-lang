@@ -16,8 +16,10 @@
 // (32 bits: an integer, or a float's bits) or a boolean; a boolean is a
 // LANE MASK on the card, one bit a lane. A vector or a matrix is split
 // into its components as it is read (a matrix column after column), so
-// that every node is one word. Every value is marked uniform (one value
-// for the wave: a scalar register) or varying (one a lane: a vector
+// that every node is one word. A node that repeats an earlier one of its
+// list (a kernel's builder writes the same expression where it needs it)
+// is merged into it (`mergeRepeats`). Every value is marked uniform (one
+// value for the wave: a scalar register) or varying (one a lane: a vector
 // register) by `markUniform`.
 //
 // READING takes what std.spirv.module validated (its structure) and
@@ -50,13 +52,15 @@
 // functions whose result the card rounds its own way, FragCoord and the
 // other fragment built-ins, centroid, sample and noperspective inputs.
 // Division and remainder are
-// lowered as they are read (`divide`): by a constant power of two into a
-// shift or a mask, else by the sequence Mesa's nir_lower_idiv.c gives for
-// 32 bits (emit_udiv, "ported from LLVM's AMDGPUTargetLowering::
-// LowerUDIVREM", and emit_idiv for the signed ones), with the reciprocal
-// of the card's float unit. A float division is a times the reciprocal of
-// b (RADV's lower_fdiv), a negation a multiplication by -1.0 (ACO's
-// fneg).
+// lowered as they are read (`udivide`, `sdivide`): by a constant power of
+// two into a shift or a mask, by any other constant into the high half of
+// a product with the divisor's fixed-point reciprocal and a shift
+// (`planDivision`: exact for every dividend, and no float in it), else by
+// the sequence Mesa's nir_lower_idiv.c gives for 32 bits (emit_udiv,
+// "ported from LLVM's AMDGPUTargetLowering::LowerUDIVREM", and emit_idiv
+// for the signed ones), with the reciprocal of the card's float unit. A
+// float division is a times the reciprocal of b (RADV's lower_fdiv), a
+// negation a multiplication by -1.0 (ACO's fneg).
 //
 // A SHADER'S OUTPUTS are slots like a function's variables, and what they
 // hold when the function returns is exported (`exports`): a vertex
@@ -353,6 +357,10 @@ fn place(base: usize) -> usize {
     at += room((MAX_NODES) * @sizeOf(bool))
     valueType = unsafe { @ptrFromInt([*]u32, at) }
     at += room((MAX_IDS) * @sizeOf(u32))
+    reuseNode = unsafe { @ptrFromInt([*]u32, at) }
+    at += room((REUSE_SLOTS) * @sizeOf(u32))
+    reuseList = unsafe { @ptrFromInt([*]u32, at) }
+    at += room((REUSE_SLOTS) * @sizeOf(u32))
     return at
 }
 
@@ -461,13 +469,124 @@ fn log2(value: u32) -> u32 {
     return k
 }
 
+// How a division by a constant that is no power of two is done.
+pub const DivisionForm = enum(u8) {
+    // The quotient is 0 or 1: the divisor is above 2^31.
+    compare,
+    // mulhi(n, multiplier) >> after
+    multiply,
+    // mulhi(n >> before, multiplier) >> after
+    shifted,
+    // t = mulhi(n, multiplier); (t + ((n - t) >> 1)) >> after
+    added,
+}
+
+pub const Division = struct {
+    form: DivisionForm
+    multiplier: u32
+    before: u32
+    after: u32
+}
+
+// The smallest shift s below `bits` whose multiplier m = ceil(2^(32 + s) /
+// d) fits 32 bits and divides every dividend below 2^(32 - before)
+// exactly: Granlund and Montgomery's theorem 4.2 ("Division by Invariant
+// Integers using Multiplication", 1994) with N = 32 - before and p = 32 +
+// s asks for 2^p <= m * d <= 2^p + 2^(p - N), which is m * d - 2^p <= 2^(s
+// + before). `d` is no power of two, so ceil is the floor plus one.
+fn multiplierFor(d: u64, before: u32, bits: u32, plan: *Division) -> bool {
+    var s: u32 = 0
+    while s < bits {
+        const power = @intCast(u64, 1) << @intCast(u64, 32 + s)
+        const m = power / d + 1
+        const excess = m * d - power
+        if m <= 0xFFFFFFFF && excess <= (@intCast(u64, 1) << @intCast(u64, s + before)) {
+            plan.*.multiplier = @intCast(u32, m)
+            plan.*.after = s
+            return true
+        }
+        s += 1
+    }
+    return false
+}
+
+// The number of bits of `value` (the smallest l with value < 2^l).
+fn bitsOf(value: u32) -> u32 {
+    var l: u32 = 0
+    while l < 32 && (value >> l) != 0 { l += 1 }
+    return l
+}
+
+// How to divide by `d` (3 or more, no power of two): the cheapest of the
+// forms that is exact for every 32-bit dividend. A multiplier of 32 bits
+// alone where one exists; for an even divisor the dividend shifted by the
+// divisor's twos first (it has fewer bits then, and a multiplier always
+// fits); else the multiplier of 33 bits 2^32 + m, whose product's high
+// half n + mulhi(n, m) may not fit 32 bits and is halved as it is added.
+pub fn planDivision(d: u32, plan: *Division) -> void {
+    plan.*.multiplier = 0
+    plan.*.before = 0
+    plan.*.after = 0
+    if d > 0x80000000 {
+        plan.*.form = DivisionForm.compare
+        return
+    }
+    const bits = bitsOf(d)
+    if multiplierFor(@intCast(u64, d), 0, bits, plan) {
+        plan.*.form = DivisionForm.multiply
+        return
+    }
+    var twos: u32 = 0
+    while ((d >> twos) & 1) == 0 { twos += 1 }
+    if twos != 0 && multiplierFor(@intCast(u64, d >> twos), twos, bitsOf(d >> twos), plan) {
+        plan.*.form = DivisionForm.shifted
+        plan.*.before = twos
+        return
+    }
+    // ceil(2^(32 + bits) / d) is between 2^32 and 2^33, and its excess is
+    // at most d, below 2^bits: exact. Its low 32 bits are the multiplier.
+    const m = (@intCast(u64, 1) << @intCast(u64, 32 + bits)) / @intCast(u64, d) + 1
+    plan.*.form = DivisionForm.added
+    plan.*.multiplier = @intCast(u32, m & 0xFFFFFFFF)
+    plan.*.after = bits - 1
+}
+
+// The quotient, or with `modulo` the remainder, of n by the constant `d`
+// (not 0): a shift or a mask for a power of two, else `planDivision`'s
+// multiplication; the remainder is n - quotient * d.
+fn divideByConstant(list: *List, n: u32, d: u32, modulo: bool) -> u32 {
+    if isPowerOfTwo(d) {
+        if modulo { return word2(list, Kind.band, n, constant(Sort.word, d - 1)) }
+        return word2(list, Kind.shr, n, constant(Sort.word, log2(d)))
+    }
+    var plan: Division = undefined
+    planDivision(d, &plan)
+    const divisor = constant(Sort.word, d)
+    if plan.form == DivisionForm.compare {
+        const reached = bool2(list, Kind.uge, n, divisor)
+        if modulo { return emit(list, Kind.select, Sort.word, reached, word2(list, Kind.sub, n, divisor), n, 0) }
+        return emit(list, Kind.select, Sort.word, reached, constant(Sort.word, 1), constant(Sort.word, 0), 0)
+    }
+    const multiplier = constant(Sort.word, plan.multiplier)
+    var quotient = NONE
+    if plan.form == DivisionForm.added {
+        const high = word2(list, Kind.mulhi, n, multiplier)
+        const half = word2(list, Kind.shr, word2(list, Kind.sub, n, high), constant(Sort.word, 1))
+        quotient = word2(list, Kind.add, high, half)
+    } else {
+        var dividend = n
+        if plan.form == DivisionForm.shifted { dividend = word2(list, Kind.shr, n, constant(Sort.word, plan.before)) }
+        quotient = word2(list, Kind.mulhi, dividend, multiplier)
+    }
+    if plan.after != 0 { quotient = word2(list, Kind.shr, quotient, constant(Sort.word, plan.after)) }
+    if !modulo { return quotient }
+    return word2(list, Kind.sub, n, word2(list, Kind.mul, quotient, divisor))
+}
+
 // emit_udiv: the quotient, or with `modulo` the remainder, of n / d.
 fn udivide(list: *List, n: u32, d: u32, modulo: bool) -> u32 {
     const dn = find(d)
-    if nodes[dn].kind == Kind.constant && isPowerOfTwo(nodes[dn].imm) {
-        if modulo { return word2(list, Kind.band, n, constant(Sort.word, nodes[dn].imm - 1)) }
-        return word2(list, Kind.shr, n, constant(Sort.word, log2(nodes[dn].imm)))
-    }
+    if nodes[dn].kind == Kind.constant && nodes[dn].imm != 0 { return divideByConstant(list, n, nodes[dn].imm, modulo) }
     const scale: f32 = 4294966784.0
     // rcp = f2u32(frcp(u2f32(d)) * 4294966784.0)
     const real = emit(list, Kind.u2f, Sort.word, d, NONE, NONE, 0)
@@ -500,13 +619,30 @@ fn absolute(list: *List, value: u32) -> u32 {
 }
 
 // emit_idiv for idiv and irem (SPIR-V's SDiv and SRem: the remainder's
-// sign is the dividend's).
+// sign is the dividend's). A constant divisor's absolute value is a
+// constant too, so that the unsigned division finds it, and the quotient's
+// sign is then the dividend's or its opposite.
 fn sdivide(list: *List, n: u32, d: u32, remainder: bool) -> u32 {
     const lhs = absolute(list, n)
-    const rhs = absolute(list, d)
     const zero = constant(Sort.word, 0)
+    const dn = find(d)
+    const known = nodes[dn].kind == Kind.constant
+    const negative = known && (nodes[dn].imm >> 31) != 0
+    var rhs = NONE
+    if known {
+        rhs = constant(Sort.word, if negative { 0 -% nodes[dn].imm } else { nodes[dn].imm })
+    } else {
+        rhs = absolute(list, d)
+    }
     if !remainder {
-        const sign = bool2(list, Kind.slt, word2(list, Kind.bxor, n, d), zero)
+        var sign = NONE
+        if !known {
+            sign = bool2(list, Kind.slt, word2(list, Kind.bxor, n, d), zero)
+        } else if negative {
+            sign = bool2(list, Kind.sge, n, zero)
+        } else {
+            sign = bool2(list, Kind.slt, n, zero)
+        }
         const result = udivide(list, lhs, rhs, false)
         return emit(list, Kind.select, Sort.word, sign, word2(list, Kind.sub, zero, result), result, 0)
     }
@@ -2227,6 +2363,116 @@ fn loop(header: u32, block: *const Block, list: *List) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Work written twice
+
+// A node that reads no buffer is what its kind, its operands and its
+// immediate make, wherever it stands. One that repeats an earlier node of
+// its own list is therefore that node's value (its `alias`) and leaves the
+// list: the same lanes run both, and no operand changes between them (a
+// parameter gets its value where its if or loop begins, joins or goes
+// round, never inside a list). The kernels' builders write such repeats
+// freely: a pixel's place for the load and again for the store, a limit
+// less one at each of a window's taps, a push constant where it is needed.
+//
+// Only within one list. A node in an if's or a loop's own lists is not
+// taken for one after them (a side that did not run made nothing), nor one
+// before them for one inside (it would hold: left for when a kernel shows
+// the need). A load is never merged: between two loads of a word a store,
+// this lane's or another's, may have changed it.
+//
+// The earlier node is looked up by a hash of what it is, in a table of
+// REUSE_SLOTS places, REUSE_TRIES of them from the node's own; a place
+// another node took since is a repeat not found, never a wrong one
+// (`sameWork` compares the nodes themselves).
+
+const REUSE_SLOTS: usize = 4096
+const REUSE_TRIES: u32 = 8
+var reuseNode: [*]u32 = undefined // (per run)
+// The list each place's node stands in, by the list's number.
+var reuseList: [*]u32 = undefined // (per run)
+var listsMerged: u32 = 0
+
+fn repeatable(kind: Kind) -> bool {
+    if kind == Kind.push { return true }
+    const k = @intFromEnum(kind)
+    return k >= @intFromEnum(Kind.add) && k <= @intFromEnum(Kind.umax)
+}
+
+fn sameWork(x: u32, y: u32) -> bool {
+    const a = nodes[x]
+    const b = nodes[y]
+    return a.kind == b.kind && a.sort == b.sort && a.imm == b.imm && find(a.a) == find(b.a) && find(a.b) == find(b.b) && find(a.c) == find(b.c)
+}
+
+fn workSlot(n: u32) -> usize {
+    const x = nodes[n]
+    var h: u32 = (@intCast(u32, @intFromEnum(x.kind)) +% 1) *% 0x9E3779B1
+    h = (h ^ find(x.a)) *% 0x85EBCA6B
+    h = (h ^ find(x.b)) *% 0xC2B2AE35
+    h = (h ^ find(x.c)) *% 0x27D4EB2F
+    h = (h ^ x.imm) *% 0x165667B1
+    return @intCast(usize, h >> 16) % REUSE_SLOTS
+}
+
+fn mergeList(head: u32) -> void {
+    listsMerged += 1
+    const mine = listsMerged
+    var before = NONE
+    var at = head
+    while at != NONE {
+        const item = items[at]
+        var left = false
+        if item.kind == ItemKind.node {
+            const n = item.node
+            if nodes[n].alias == NONE && repeatable(nodes[n].kind) {
+                // From the node's own place on, the places this list has
+                // taken: the node's twin is among them, or the first that
+                // is not this list's is free for the node.
+                const home = workSlot(n)
+                var slot = home
+                var tries: u32 = 0
+                var twin = NONE
+                while tries < REUSE_TRIES && reuseList[slot] == mine && twin == NONE {
+                    if sameWork(reuseNode[slot], n) {
+                        twin = reuseNode[slot]
+                    } else {
+                        slot = (slot + 1) % REUSE_SLOTS
+                        tries += 1
+                    }
+                }
+                // (The twin stands in this list, so an item is before.)
+                if twin != NONE && before != NONE {
+                    nodes[n].alias = twin
+                    items[before].next = item.next
+                    left = true
+                } else {
+                    if tries == REUSE_TRIES { slot = home }
+                    reuseNode[slot] = n
+                    reuseList[slot] = mine
+                }
+            }
+        } else {
+            mergeList(item.first)
+            mergeList(item.second)
+            if item.kind == ItemKind.loop { mergeList(item.third) }
+        }
+        if !left { before = at }
+        at = item.next
+    }
+}
+
+// Every list's repeats merged, from the root down.
+fn mergeRepeats() -> void {
+    var k: usize = 0
+    while k < REUSE_SLOTS {
+        reuseList[k] = 0
+        k += 1
+    }
+    listsMerged = 0
+    mergeList(root)
+}
+
+// ---------------------------------------------------------------------------
 // Uniform and varying
 
 // The values a lane has of its own are varying: the local id, what a
@@ -2446,6 +2692,7 @@ pub fn read(words: []const u32, allocator: module.Allocator) -> bool {
             location += 1
         }
     }
+    mergeRepeats()
     markUniform()
     return failure == Failure.none
 }

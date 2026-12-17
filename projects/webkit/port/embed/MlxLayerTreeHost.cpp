@@ -30,6 +30,7 @@
 #include "ScrollingThread.h"
 #include "ScrollingTreeCoordinated.h"
 #include "Settings.h"
+#include "SkiaBackingStore.h"
 #include "SkiaCompositingLayer.h"
 #include "SkiaPaintingEngine.h"
 #include "TextureMapper.h"
@@ -45,6 +46,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <EGL/eglext.h>
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkImage.h>
+#include <skia/core/SkColorSpace.h>
 #include <skia/core/SkSurface.h>
 #include <skia/gpu/ganesh/GrDirectContext.h>
 #include <skia/utils/SkNWayCanvas.h>
@@ -1237,6 +1239,63 @@ struct MlxContentsColor {
 };
 template struct MlxPrivateMember<MlxContentsColor, &CoordinatedPlatformLayer::m_contentsColor>;
 
+// A mask layer's image on the CPU. SkiaCompositingLayer::maskImage()
+// paints the mask into a Ganesh surface of the shared display's
+// GrDirectContext, which the CPU's compositor has none of (no shared
+// display: PlatformDisplay::sharedDisplay() aborts; a page with a
+// mask-image or a masked layer, Wikipedia's, crashed). So before the
+// CPU's compositor paints a frame, each mask without its image has one
+// made here as maskImage() makes it, on a raster surface: maskImage()
+// then returns it as it is (it keeps it until the mask's tiles change).
+#define MLX_SKIA_LAYER_MEMBER(Tag, MemberType, member) \
+    struct Tag { \
+        using Type = MemberType SkiaCompositingLayer::*; \
+        friend Type mlxPrivateMember(Tag); \
+    }; \
+    template struct MlxPrivateMember<Tag, &SkiaCompositingLayer::member>;
+MLX_SKIA_LAYER_MEMBER(MlxLayerChildren, Vector<Ref<SkiaCompositingLayer>>, m_children)
+MLX_SKIA_LAYER_MEMBER(MlxLayerRect, FloatRect, m_rect)
+MLX_SKIA_LAYER_MEMBER(MlxLayerClipPath, std::optional<SkPath>, m_clipPath)
+MLX_SKIA_LAYER_MEMBER(MlxLayerMaskImage, sk_sp<SkImage>, m_maskImage)
+MLX_SKIA_LAYER_MEMBER(MlxLayerMask, RefPtr<SkiaCompositingLayer>, m_mask)
+MLX_SKIA_LAYER_MEMBER(MlxLayerReplica, RefPtr<SkiaCompositingLayer>, m_replica)
+MLX_SKIA_LAYER_MEMBER(MlxLayerBackingStore, std::unique_ptr<SkiaBackingStore>, m_backingStore)
+#undef MLX_SKIA_LAYER_MEMBER
+
+static void mlxPrepareRasterMask(SkiaCompositingLayer& mask)
+{
+    auto& image = mask.*mlxPrivateMember(MlxLayerMaskImage { });
+    if (image || (mask.*mlxPrivateMember(MlxLayerClipPath { })).has_value())
+        return;
+    auto& store = mask.*mlxPrivateMember(MlxLayerBackingStore { });
+    if (!store)
+        return;
+    auto scale = store->scale();
+    auto rect = mask.*mlxPrivateMember(MlxLayerRect { });
+    rect.scale(scale);
+    // (An empty mask shows nothing: a pixel with nothing in it.)
+    auto info = SkImageInfo::Make(std::max(1, static_cast<int>(rect.width())), std::max(1, static_cast<int>(rect.height())), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    auto surface = SkSurfaces::Raster(info);
+    if (!surface)
+        return;
+    auto* canvas = surface->getCanvas();
+    canvas->clear(SK_ColorTRANSPARENT);
+    SkPaint paint;
+    canvas->scale(scale, scale);
+    store->paintToCanvas(*canvas, paint);
+    image = surface->makeImageSnapshot();
+}
+
+static void mlxPrepareRasterMasks(SkiaCompositingLayer& layer)
+{
+    if (auto& mask = layer.*mlxPrivateMember(MlxLayerMask { }))
+        mlxPrepareRasterMask(*mask);
+    if (auto& replica = layer.*mlxPrivateMember(MlxLayerReplica { }))
+        mlxPrepareRasterMasks(*replica);
+    for (auto& child : layer.*mlxPrivateMember(MlxLayerChildren { }))
+        mlxPrepareRasterMasks(child.get());
+}
+
 // Forced dark on the GPU: a layer's solid colour (RenderLayerBacking's
 // directly composited background), which the CPU's compositor draws through
 // MlxDarkModeCanvas, is given to its TextureMapperLayer darkened (after
@@ -1405,6 +1464,7 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
     MlxCompositingCanvas canvas(frameCanvas);
     auto& root = m_rootLayer->ensureSkiaTarget();
     root.setTransform({ });
+    mlxPrepareRasterMasks(root);
     std::optional<Damage> prior;
     if (targetValid)
         prior = Damage(IntSize(canvas.getBaseLayerSize().width(), canvas.getBaseLayerSize().height()));
@@ -1668,7 +1728,7 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
     m_frameReady = WTF::move(callback);
 }
 
-bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage)
+bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
     if (m_presentsDirectly)
         return presentFrame(pixels, width, height, stride, damage);
@@ -1678,6 +1738,25 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
     m_newFrame = false;
     if (!(m_asynchronousReads ? m_frameReadable : m_frameValid) || m_frameSize.isEmpty())
         return false;
+    if (intact && !m_frameDamageFull && m_frameSize == IntSize(width, height)) {
+        // The pixels hold the frame taken before: what changed since, the
+        // damage of the frames composed since, is copied.
+        IntRect whole({ }, m_frameSize);
+        for (auto rect : m_frameDamage) {
+            rect.intersect(whole);
+            for (int y = rect.y(); y < rect.maxY(); ++y)
+                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_framePixels.span().data() + static_cast<size_t>(y) * m_frameSize.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
+        }
+        damage = WTF::move(m_frameDamage);
+        m_frameDamage = { };
+        if (trace) {
+            IntRect bounds;
+            for (auto& rect : damage)
+                bounds.unite(rect);
+            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        }
+        return true;
+    }
     int copyWidth = std::min(width, m_frameSize.width());
     int copyHeight = std::min(height, m_frameSize.height());
     for (int y = 0; y < height; ++y) {

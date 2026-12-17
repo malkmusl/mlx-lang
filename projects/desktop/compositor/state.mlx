@@ -171,6 +171,42 @@ pub const Compositor = struct {
     // (`title-blur`; it is only when the bar is translucent).
     titleAlpha: u32
     titleBlur: bool
+    // The parts of the card's renderer the settings turn off (settings.mlx:
+    // `card-kept-blurs`, `card-kept-bars`, `card-static-copies`,
+    // `card-part-frames`, `card-opaque-rows`, `card-part-blurs`; false, a
+    // record's first state: on). Off, a part works as before it was
+    // built: every blur made anew out of its frame, every title bar drawn
+    // piece by piece, the background, palette and cursors read where the
+    // processor filled them, every frame all of the output, a surface one
+    // dispatch, a kept blur made anew whole when something below it
+    // changed. And `renderer = cpu`: the card is not looked for at the
+    // start.
+    noPartBlurs: bool
+    // (`card-hidden-surfaces`: off, a surface wholly under an opaque one
+    // is drawn all the same, unless that one covers all the frame draws.)
+    noHiddenSkip: bool
+    noKeptBlurs: bool
+    noKeptBars: bool
+    noStaticCopies: bool
+    noPartFrames: bool
+    noOpaqueRows: bool
+    rendererCpu: bool
+    // (`frames = wait`: a frame of the card's is waited for where it is
+    // handed in, as before frames were shown at their end; the default,
+    // `frames = ahead`: handed in, and shown when the card is done.)
+    framesWait: bool
+    // The loop's longest stall since the perf line was said last
+    // (microseconds): the longest time between one wait's end and the
+    // next wait's beginning, in which no input and no client is served.
+    loopStall: usize
+    // A frame is with the card, which may read the buffers the surfaces
+    // show in place (vulkan.mlx says so from the frame's handing in until
+    // the card is done with it). A buffer a surface shows no more is the
+    // client's again only then: until then it waits here (buffers.mlx's
+    // giveBack and flightOver).
+    cardFlying: bool
+    heldBuffers: [32]usize
+    heldCount: usize
     // The keyboard layout and variant the settings name (`keyboard-layout`,
     // `keyboard-variant`; NUL-terminated, empty: XKB_DEFAULT_LAYOUT and
     // XKB_DEFAULT_VARIANT), and whether the keymap should be made again
@@ -311,6 +347,10 @@ pub const Compositor = struct {
     // What the renderer copies of a frame it composed elsewhere into the
     // output buffer: what that buffer lacks.
     copyRegion: ui.Rect
+    // What the frame slot asked for last lacks (scene.takeDamage's
+    // answer): the card's renderer composes that part of the output and
+    // leaves the rest of the slot's frame as the frames before drew it.
+    composeRegion: ui.Rect
     frames: usize
     // The last composed frame (for --screenshot), its rows `lastFrameStride`
     // bytes apart.
@@ -632,6 +672,28 @@ pub const Compositor = struct {
     uploadMicros: usize
     gpuMicros: usize
     copyMicros: usize
+    // With Vulkan, since the perf line was said last: the pixels the
+    // frames composed (each the part of the output that changed, none for
+    // a frame the card was asked nothing for) and the output's pixels, a
+    // frame's worth for each of them.
+    composedPixels: usize
+    framePixels: usize
+    // And the blurs behind surfaces the frames made anew, and those they
+    // took from what the card keeps.
+    blursMade: usize
+    blursKept: usize
+    // And those of which they blurred a part again into what the card
+    // keeps (what changed below the surface, and what lies within the
+    // blur's reach of it).
+    blursPart: usize
+    // And the title bars the frames drew piece by piece, and those they
+    // took from what the card keeps.
+    barsDrawn: usize
+    barsKept: usize
+    // How long this process's submits had waited before the card began
+    // them when the perf line was last said (nanoseconds, summed by the
+    // system; 0: not known then): the line says the difference.
+    gpuWaited: u64
     // Of presenting, apart from composing: the composed frame's way into
     // the output's own memory, where a backend copies it there (the
     // framebuffer on brixOS, a dumb buffer for the CPU's frames).
@@ -860,6 +922,21 @@ pub const KeptBlur = struct {
     // How many tiles were blurred for it so far (tests/268 sees by it that
     // a frame blurred nothing).
     tiles: usize
+    // The card's renderer (vulkan.mlx) keeps the blurred picture alone, in
+    // a buffer of the surface's on the card (Surface.blurCard): `valid`
+    // then says that of it (`onCard`), and nothing of the pictures above.
+    // The card cannot compare what it drew below the surface with what it
+    // drew before, so the scene tells it what changed there (scene.mlx,
+    // blursBelow). `frame`: where the surface's toplevel had its frame
+    // and title bar then (they lie below its own blur, within its reach).
+    onCard: bool
+    frame: ui.Rect
+    // And the part of `area` whose pixels in that buffer are no longer
+    // the blur of what lies below (pixels drawn before the surface
+    // changed within the blur's reach of them; empty: none). The next
+    // frame that draws any of it blurs that part again into the buffer,
+    // out of the frame, and the rest stays as it is.
+    stale: ui.Rect
 }
 
 pub fn keptBlurAt(address: usize) -> *KeptBlur {
@@ -1209,6 +1286,48 @@ pub const Surface = struct {
     // What the CPU renderer keeps of the blur behind it (scene.mlx: a
     // KeptBlur record's address; 0: nothing).
     blurKept: usize
+    // The card's renderer's buffer for the blurred picture behind it (a
+    // gpu.Buffer record's address with room for `blurCardSize` bytes; 0:
+    // none).
+    blurCard: usize
+    blurCardSize: usize
+    // What the card's renderer keeps of a toplevel's title bar (vulkan.mlx,
+    // drawDecoration): the piece of the frame that holds the bar as a
+    // frame drew it, in a buffer on the card (a gpu.Buffer record's
+    // address with room for `barCardSize` bytes; 0: none). `barKept`:
+    // those pixels are what drawing the bar now would give, as long as it
+    // is the bar of this piece (`barRect`) on an output of this size,
+    // focused or not, with this button under the pointer and this title
+    // (scene.mlx, barKept).
+    barCard: usize
+    barCardSize: usize
+    barKept: bool
+    // And of the frame's three thin pieces (scene.ringPieces' second to
+    // fourth: the band below the content and the two sides), behind the
+    // bar's piece in the same buffer: `barParts` says which it holds as a
+    // frame drew them (bits 1, 2 and 4; bit 8: the window had the
+    // keyboard then, the frame's other colour), of the frame at
+    // `barRing` with its pieces and corners as `barRingSum` has them
+    // (scene.mlx's ringSum: a window maximized has other pieces in the
+    // same box). Dropped when something drawn before the frame changed
+    // in a piece (scene.mlx, blursReached), with the window moved or
+    // everything drawn again.
+    barParts: u8
+    barRing: ui.Rect
+    barRingSum: u64
+    // scene.mlx's blursBelow: its marks while it follows one damage.
+    followed: u8
+    // The card's renderer, while it composes a frame (vulkan.mlx,
+    // markHidden): all this surface of the stack draws in the frame's
+    // part lies under an opaque surface above it, and nothing reads it,
+    // so nothing of it is uploaded, blurred or drawn.
+    cardHidden: bool
+    barRect: ui.Rect
+    barOutputWidth: usize
+    barOutputHeight: usize
+    barFocused: bool
+    barHovered: u8
+    barTitle: u64
     hasInputRegion: bool
     inputOps: [32]RegionOp
     inputCount: usize

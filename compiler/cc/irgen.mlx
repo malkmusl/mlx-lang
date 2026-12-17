@@ -18,6 +18,9 @@ const frame = @import("../../compiler/selfhost/ir/frame.mlx")
 // Whether parameters may live in a register for the whole function
 // (MLX_CC_PARAMETER_HOMES=0 turns it off, to narrow a miscompilation).
 pub var parameterHomes: bool = true // (per run)
+// Whether values read outside their block get a register of their own
+// (registers.valueHomes; MLX_CC_VALUE_HOMES=0 turns it off).
+pub var valueHomes: bool = true // (per run)
 const registers = @import("../../compiler/selfhost/ir/registers.mlx")
 const encoder = @import("../../compiler/selfhost/backend/x86_64/encoder.mlx")
 const target = @import("../../compiler/selfhost/backend/x86_64/target.mlx")
@@ -29,10 +32,15 @@ const heap = @import("std.heap")
 // its payload).
 pub const EXT_GLOBAL: usize = 1
 pub const EXT_MEMZERO: usize = 2
+// The largest zeroing made of stores (optimize's memset limit).
+const SMALL_ZEROING: usize = 128
 pub const EXT_BITOP: usize = 3
 pub const EXT_ASM: usize = 4
 pub const EXT_ASM_CODE: usize = 5
 pub const EXT_ASM_FIXED: usize = 6
+// The high 64 bits of the 128-bit product of two 64-bit values (payload
+// 1: signed), for the wide integers ir.mlx lowers word by word.
+pub const EXT_MULHIGH: usize = 7
 
 // Every function's blocks are named after the ones before (.block_N).
 var blockLabelBase: usize = 0 // (per run)
@@ -47,6 +55,9 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     registers.registerCount = 5
     registers.narrowLocals = true
     registers.parameterHomes = parameterHomes
+    registers.valueHomes = valueHomes
+    registers.floatHomes = valueHomes
+    registers.scratchHomes = valueHomes
     optimize.narrowArithmetic = true
     // (The memzero external, for region_loads: its kind in the client
     // word's low byte, the byte count above it.)
@@ -60,6 +71,7 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     region_loads.foldLogged = 0
     region_loads.foldBudget = region_loads.foldLimit
     const result = optimize.runLocal(program, allocator)
+    if ir.trace { ir.dump(fn_obj, program, "optimized") }
     // The places left packed, the frame sized by them.
     const compacted = frame.compact(program, allocator, frame_bytes)
     const frame_size = compacted.bytes
@@ -114,6 +126,8 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     // (At 16: a function's address is even, which a pointer to a virtual
     // member function, odd, is told apart from.)
     while x86.position() % 16 != 0 { x86.int3() }
+    const functionStart = x86.position()
+    enc.*.leaveCount = 0
     var index: usize = 0
     while index < count {
         const instruction = lir.getInst(program, index)
@@ -123,9 +137,14 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
         } else {
             emitter.Emitter.emitInstruction(state, index, instruction)
         }
+        state_module.State.settleHome(state, index)
         state_module.State.releaseDead(state, index, instruction)
         index += 1
     }
+    // A leaf that kept everything in registers runs without a frame of
+    // its own (encoder.dropLeafFrame): no slot taken, no frame place, no
+    // call, no callee-saved register, no argument on the stack.
+    if leafWithoutFrame(program, state) && encoder.dropLeafFrame(enc, functionStart) { leafFrames += 1 }
     if ir.trace {
         // (The values whose slots were never given back.)
         var at: usize = 0
@@ -150,6 +169,37 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     state_module.State.destroy(state)
 }
 
+var leafFrames: usize = 0 // (per run)
+// The homes (state_module.State.homeBit) of the callee-saved registers.
+const CALLEE_SAVED_HOMES: usize = 62
+
+// Whether the function's code touched no frame: no instruction that
+// calls or reaches the frame, no slot taken for a value, no callee-saved
+// register kept, no parameter passed on the stack, not an export.
+fn leafWithoutFrame(program: *lir.Lir, state: *state_module.State) -> bool {
+    if state.*.registerMask & CALLEE_SAVED_HOMES != 0 || state.*.currentExport || state.*.frameSizes != 0 || state.*.plugin { return false }
+    if state.*.nextStackSlot != @intCast(i32, state.*.slotBase) + 8 { return false }
+    const count = lir.instCount(program)
+    var index: usize = 0
+    var parameters: usize = 0
+    var floats: usize = 0
+    while index < count {
+        const inst = lir.getInst(program, index)
+        const op = inst.opcode
+        // (A local in a register of its own, lir.registerHome, has no place.)
+        if op == lir.Opcode.alloca && lir.registerHome(program, index) == 0 { return false }
+        if op == lir.Opcode.call || op == lir.Opcode.direct_call || op == lir.Opcode.syscall || op == lir.Opcode.frame_local ||
+            op == lir.Opcode.external || op == lir.Opcode.external_value || op == lir.Opcode.clone_thread || op == lir.Opcode.arena_switch ||
+            op == lir.Opcode.frame_address || op == lir.Opcode.unreachable_inst || op == lir.Opcode.mem_copy || op == lir.Opcode.aggregate_copy ||
+            op == lir.Opcode.addr || op == lir.Opcode.ret_slice || op == lir.Opcode.ret_error || op == lir.Opcode.ret_error_union { return false }
+        if op == lir.Opcode.param {
+            if state_module.State.isFloatType(state, inst.typeId) { floats += 1 } else { parameters += 1 }
+        }
+        index += 1
+    }
+    return parameters <= 6 && floats <= 8
+}
+
 fn sayCount(label: []const u8, value: usize) -> void { base.say(base.join(label, base.decimal(@intCast(u64, value)))) }
 
 fn contains(text: []const u8, part: []const u8) -> bool {
@@ -166,24 +216,74 @@ fn operand(state: *state_module.State, instruction: lir.Inst, at: usize) -> usiz
     return lir.getExtra(state.*.lir, instruction.arg1 + at)
 }
 
+// A global object's address read only by the load right after it: the
+// load reads the object where it is (mov 0x0(%rip), the place a
+// relocation's), and is done (State.loadDone). Not a float's (its
+// register is another kind), a thread-local's or a function's.
+fn loadGlobal(state: *state_module.State, index: usize, payload: usize) -> bool {
+    // (An address a load reads is not among valueReads.)
+    if index >= state.*.slotCapacity || state.*.valueReads[index] != 0 || state_module.State.valueHome(state, index) != 0 { return false }
+    if !gen.globalLoadable(payload) { return false }
+    const next = state_module.State.nextMakingCode(state, index)
+    if next == lir.NONE || state.*.lastUse[index] != next { return false }
+    const load = lir.getInst(state.*.lir, next)
+    if load.opcode != lir.Opcode.load || load.arg0 != index { return false }
+    const width = if load.arg1 == lir.NONE { 8 } else { load.arg1 }
+    if width != 1 && width != 2 && width != 4 && width != 8 { return false }
+    if !state_module.State.isDeferrable(state, next) || state_module.State.valueHome(state, next) != 0 { return false }
+    // (A value made in its own register: State.settleLazy readies the
+    // register before the instruction, here passed.)
+    const destination = state_module.State.resultRegister(state, next)
+    gen.globalLoad(target.regIndex(destination), payload, width, load.arg2 == 1)
+    state_module.State.storeResult(state, next, destination)
+    state.*.loadDone = next
+    return true
+}
+
 fn emitExternal(state: *state_module.State, index: usize, instruction: lir.Inst) -> void {
     const kind = instruction.arg0 & 255
     const payload = instruction.arg0 >> 8
     const enc = x86.enc()
     if kind == EXT_GLOBAL {
-        gen.globalAddress(x86.RAX, payload)
-        enc.*.raxStackSlot = 0
-        state_module.State.storeRaxResult(state, index)
+        if loadGlobal(state, index, payload) { return }
+        // (In the register its result goes to: it writes no other,
+        // lir.FLAG_RESULT_ONLY.)
+        const destination = state_module.State.resultRegister(state, index)
+        gen.globalAddress(target.regIndex(destination), payload)
+        if destination == target.Register.rax { enc.*.raxStackSlot = 0 }
+        state_module.State.storeResult(state, index, destination)
         return
     }
     if kind == EXT_MEMZERO {
-        // rep stosb: rcx bytes of al at rdi.
         state_module.State.loadOp(state, target.Register.rdi, operand(state, instruction, 0))
-        x86.moveImmediate(x86.RCX, @intCast(i64, payload))
-        x86.moveImmediate(x86.RAX, 0)
-        x86.repStoreBytes()
+        if payload <= SMALL_ZEROING {
+            // A few words: stores of 0, the widest that fits first.
+            var at: usize = 0
+            while at < payload {
+                var width: usize = 8
+                while width > payload - at { width /= 2 }
+                encoder.emitStoreImmDisplaced(enc, target.Register.rdi, @intCast(i32, at), 0, width)
+                at += width
+            }
+            x86.moveImmediate(x86.RAX, 0)
+        } else {
+            // rep stosb: rcx bytes of al at rdi.
+            x86.moveImmediate(x86.RCX, @intCast(i64, payload))
+            x86.moveImmediate(x86.RAX, 0)
+            x86.repStoreBytes()
+        }
         enc.*.raxStackSlot = 0
         encoder.forgetXmm(enc)
+        state_module.State.storeRaxResult(state, index)
+        return
+    }
+    if kind == EXT_MULHIGH {
+        // mul (or imul) rcx: rdx:rax = rax * rcx.
+        state_module.State.loadOp(state, target.Register.rcx, operand(state, instruction, 1))
+        state_module.State.loadOp(state, target.Register.rax, operand(state, instruction, 0))
+        encoder.emit3(enc, 0x48, 0xF7, if payload == 1 { 0xE9 } else { 0xE1 })
+        encoder.emitMovRegReg(enc, target.Register.rax, target.Register.rdx)
+        enc.*.raxStackSlot = 0
         state_module.State.storeRaxResult(state, index)
         return
     }
@@ -217,16 +317,18 @@ fn emitExternal(state: *state_module.State, index: usize, instruction: lir.Inst)
     }
     if kind == EXT_ASM_FIXED {
         // __builtin_mlxcc_asm's bytes (gen.genAsmFixed): the operands in
-        // rdi, rsi and rdx, the result in rax; rsp is at the frame's
-        // bottom, 16-byte aligned, for a call in the text.
-        state_module.State.loadOp(state, target.Register.rdi, operand(state, instruction, 0))
-        state_module.State.loadOp(state, target.Register.rsi, operand(state, instruction, 1))
-        state_module.State.loadOp(state, target.Register.rdx, operand(state, instruction, 2))
+        // rdi, rsi and rdx (one not given: its register is not set), the
+        // result in rax (not kept when nothing reads it: an intrinsic's
+        // text stores its vector and returns nothing); rsp is at the
+        // frame's bottom, 16-byte aligned, for a call in the text.
         const node = ast.node(payload)
+        if node.*.lhs != 0 { state_module.State.loadOp(state, target.Register.rdi, operand(state, instruction, 0)) }
+        if node.*.rhs != 0 { state_module.State.loadOp(state, target.Register.rsi, operand(state, instruction, 1)) }
+        if node.*.cond != 0 { state_module.State.loadOp(state, target.Register.rdx, operand(state, instruction, 2)) }
         gen.asmBytes(@intCast(usize, node.*.high), @intCast(usize, node.*.label), node.*.extra)
         enc.*.raxStackSlot = 0
         encoder.forgetXmm(enc)
-        state_module.State.storeRaxResult(state, index)
+        if state.*.valueReads[index] != 0 { state_module.State.storeRaxResult(state, index) }
         return
     }
     base.fatal("internal error: an external LIR instruction of an unknown kind")

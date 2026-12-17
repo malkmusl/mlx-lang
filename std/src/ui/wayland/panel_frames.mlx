@@ -30,29 +30,50 @@ pub fn useGpu(panel: *panel_module.Panel, arguments: [][*]const u8) -> void {
         }
     }
     panel.*.device = @intFromPtr(device.?)
+    gpu_canvas.took(againOf(panel), std.time.monotonicNanoseconds())
     const context = gpu_canvas.context(device.?)
     if panel.*.hasDmabuf && panel.*.dmabufArgb && context.*.dmaBufExport {
         panel.*.frames = panel_module.FRAMES_DMABUF
-    } else if canImportShared(context) {
+    } else if paintsShared(panel, device.?, arguments) {
         panel.*.frames = panel_module.FRAMES_SHM_DIRECT
     } else {
         panel.*.frames = panel_module.FRAMES_SHM_COPY
     }
 }
 
-// Whether the driver imports shared memory like a wl_shm pool's (a memfd):
-// lavapipe does; RADV and the other amdgpu drivers take only anonymous
-// memory.
-fn canImportShared(context: *gpu.Context) -> bool {
+// Whether the device paints straight into shared memory like a wl_shm
+// pool's, where the compositor reads the frame with no copy between: its
+// driver takes such pages as memory (lavapipe does a memfd's; our own
+// driver does where the system holds a program's pages for the card; RADV
+// and the other amdgpu drivers take only anonymous memory), and a device
+// of the program's own driver paints the canvas's test picture there as
+// the processor paints it. One that takes the pages and paints another
+// picture into them says so, and its frames are copied there as before.
+// MLX_VULKAN_NO_HOST_IMPORT (the compositor's renderer knows it too) keeps
+// one program's frames copied.
+fn paintsShared(panel: *panel_module.Panel, device: *gpu_canvas.Device, arguments: [][*]const u8) -> bool {
+    const context = gpu_canvas.context(device)
     if !context.*.hostMemory { return false }
-    const size = context.*.hostAlignment
+    const kept = std.process.environment(arguments, "MLX_VULKAN_NO_HOST_IMPORT")
+    if kept != null && kept.?.length > 0 { return false }
+    const alignment = context.*.hostAlignment
+    const picture = if device.*.own { gpu_canvas_check.WIDTH * gpu_canvas_check.HEIGHT * 4 } else { 1 }
+    const size = (picture + alignment - 1) / alignment * alignment
     var memory: wl.SharedMemory = undefined
     if !wl.transport.createSharedMemory(&memory, size) { return false }
     var probe: gpu.Buffer = undefined
-    const imported = gpu.importHostMemory(context, &probe, memory.address, size)
+    var paints = gpu.importHostMemory(context, &probe, memory.address, size)
+    if paints && device.*.own {
+        var found: gpu_canvas_check.Result = undefined
+        if !gpu_canvas_check.holdsIn(device, panel.*.allocator, &found, probe.buffer, memory.address) {
+            var why: [200]u8 = undefined
+            gpu_canvas.tell(why[0..gpu_canvas_check.words(&found, &why, 200)], ", painted into the program's shared memory; its frames are copied there")
+            paints = false
+        }
+    }
     gpu.destroyBuffer(context, &probe)
     memory.release()
-    return imported
+    return paints
 }
 
 // Drops the slots' buffers (and their GPU buffers).
@@ -84,20 +105,52 @@ pub fn targetOf(panel: *panel_module.Panel, slot: usize) -> *gpu.Buffer {
     unsafe { return @ptrFromInt(*gpu.Buffer, @intFromPtr(panel) + @offsetOf(panel_module.Panel, "targets") + slot * @sizeOf(gpu.Buffer)) }
 }
 
-// The GPU fails us: from now on frames are drawn on the CPU into shared
-// memory.
+fn againOf(panel: *panel_module.Panel) -> *gpu_canvas.Again {
+    unsafe { return @ptrFromInt(*gpu_canvas.Again, @intFromPtr(panel) + @offsetOf(panel_module.Panel, "again")) }
+}
+
+// The GPU fails us: frames are drawn on the CPU into shared memory, and
+// the device is tried again after a while (gpu_canvas's Again; tryGpuAgain)
+// unless it failed too often in a row.
 pub fn leaveGpu(panel: *panel_module.Panel) -> void {
+    // (A frame the device is late with still names the slots' buffers:
+    // they go when it has ended.)
+    if panel.*.device != 0 { gpu_canvas.settle(deviceOf(panel)) }
     dropBuffers(panel)
     panel.*.frames = panel_module.FRAMES_CPU
     panel.*.dirty = true
-    // Said once, and the device closed: what it holds (on a card, a
+    // Said each time, and the device closed: what it holds (on a card, a
     // context and the memory of its buffers) is for the programs that
     // still draw there, and the report names no device any more.
     if panel.*.device != 0 {
-        gpu_canvas.tell(gpu_canvas.frameFailure(deviceOf(panel)), "; drawing on the cpu from now on")
+        const now = std.time.monotonicNanoseconds()
+        _ = gpu_canvas.left(againOf(panel), now)
+        var after: [120]u8 = undefined
+        gpu_canvas.tell(gpu_canvas.frameFailure(deviceOf(panel)), after[0..gpu_canvas.leftWords(againOf(panel), now, &after, 120)])
         gpu_canvas.close(deviceOf(panel))
         panel.*.device = 0
     }
+}
+
+// A panel that left its device over a frame opens it again when the wait
+// is over (redraw asks before a frame on the CPU): the device as useGpu
+// takes it, with the check of its picture, and the slots' buffers made
+// again for it by the frame that follows. A try that opens no device (the
+// canvas said why) is one failure more of the device.
+pub fn tryGpuAgain(panel: *panel_module.Panel) -> void {
+    const now = std.time.monotonicNanoseconds()
+    if panel.*.device != 0 || !gpu_canvas.due(againOf(panel), now) { return }
+    useGpu(panel, panel.*.arguments)
+    if panel.*.device == 0 {
+        _ = gpu_canvas.left(againOf(panel), now)
+        var after: [120]u8 = undefined
+        gpu_canvas.tell("the device did not take the program again", after[0..gpu_canvas.leftWords(againOf(panel), now, &after, 120)])
+        return
+    }
+    // (The frames' way is the device's again: the buffers of the CPU's
+    // frames go, fitBuffers makes the device's.)
+    dropBuffers(panel)
+    gpu_canvas.tell("the device is tried again", ": it draws the program's frames")
 }
 
 // Two dma-bufs of the GPU's (device memory the compositor can map) as the

@@ -5,6 +5,8 @@ const state_module = @import("./state.mlx")
 
 // The most integer argument registers a call loads (target.ARG_REGS_COUNT).
 const MOVE_CAPACITY: usize = 8
+// The register an indirect call goes through (loadRegisterArguments').
+var callThrough = target.Register.r11
 
 const AbiLocation = struct {
     isFloat: bool
@@ -35,9 +37,9 @@ pub const Calls = struct {
     fn emitCall(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         const cleanup = Self.prepareCall(state, instruction.arg1, instruction.arg2, instruction.arg0)
         const c_call = instruction.flags & lir_module.FLAG_C_CALL != 0
-        // (al takes the count of vector registers.)
-        if c_call { Self.setVectorCount(state, instruction) }
-        encoder.emitCallReg(state.*.enc, target.Register.r11)
+        // (al takes the count of vector registers, for a variadic callee.)
+        if c_call && instruction.flags & lir_module.FLAG_FIXED_ARGUMENTS == 0 { Self.setVectorCount(state, instruction) }
+        encoder.emitCallReg(state.*.enc, callThrough)
         Self.finishCall(state, index, instruction, cleanup, true)
     }
 
@@ -55,7 +57,7 @@ pub const Calls = struct {
             const vector_arguments = Self.vectorArgumentCount(state, instruction.arg1, instruction.arg2)
             encoder.emitImportCall(state.*.enc, symbol.pointer, symbol.length, vector_arguments)
         } else {
-            if c_call { Self.setVectorCount(state, instruction) }
+            if c_call && instruction.flags & lir_module.FLAG_FIXED_ARGUMENTS == 0 { Self.setVectorCount(state, instruction) }
             encoder.emitCallRel(state.*.enc, symbol.pointer, symbol.length)
         }
         state.*.directCallCount += 1
@@ -107,6 +109,7 @@ pub const Calls = struct {
         var floats: usize = 0
         var element: usize = 0
         const count = state_module.State.tupleElementCount(state, type_id)
+        if count == 2 && !state_module.State.isFloatType(state, state_module.State.tupleElementType(state, type_id, 0)) && !state_module.State.isFloatType(state, state_module.State.tupleElementType(state, type_id, 1)) && Self.takeElements(state, index) { return }
         while element < count {
             const element_type = state_module.State.tupleElementType(state, type_id, element)
             const slot = state_module.State.allocateComponentOp(state, index, element)
@@ -225,7 +228,11 @@ pub const Calls = struct {
                 const location = Self.argumentLocation(state, start, argument_index, component)
                 if location.inRegister && location.isFloat {
                     const slot = state_module.State.getComponent(state, argument, component)
-                    if slot.0 {
+                    if component == 0 && state_module.State.inFloatRegister(state, argument) {
+                        // (From its float register of its own: xmm8..xmm15,
+                        // which no argument goes to.)
+                        encoder.emitMovXmmXmm(state.*.enc, location.registerIndex, state_module.State.floatRegisterOf(state, argument))
+                    } else if slot.0 {
                         const value = lir_module.getInst(state.*.lir, argument)
                         encoder.emitMovXmmMem(state.*.enc, location.registerIndex, slot.1, state_module.State.floatBits(state, value.typeId))
                     }
@@ -252,7 +259,22 @@ pub const Calls = struct {
             }
             argument_index += 1
         }
+        callThrough = target.Register.r11
         if function != lir_module.NONE {
+            // (Called through the register that holds it when no
+            // argument goes there; al is set after the moves.)
+            const holder = state_module.State.lazyRegister(state, function)
+            if holder.0 && holder.1 != target.Register.rax && holder.1 != target.Register.rsp && holder.1 != target.Register.rbp {
+                var free = true
+                var at: usize = 0
+                while at < moves {
+                    if destinations[at] == holder.1 { free = false }
+                    at += 1
+                }
+                if free { callThrough = holder.1 }
+            }
+        }
+        if function != lir_module.NONE && callThrough == target.Register.r11 {
             destinations[moves] = target.Register.r11
             values[moves] = function
             slots[moves] = 0
@@ -306,15 +328,21 @@ pub const Calls = struct {
     }
 
     fn storeReturnValue(state: *state_module.State, index: usize, type_id: usize) -> void {
+        // A result nothing reads stays where the call left it.
+        if index < state.*.slotCapacity && state.*.lastUse[index] == lir_module.NONE { return }
         const word_count = state_module.State.typeWordCount(state, type_id)
         if state_module.State.isFloatType(state, type_id) {
-            encoder.emitMovMemXmm(state.*.enc, state_module.State.allocateOp(state, index), 0, state_module.State.floatBits(state, type_id))
+            const bits = state_module.State.floatBits(state, type_id)
+            const destination = state_module.State.floatResultRegister(state, index)
+            if destination != 0 { encoder.emitMovXmmXmm(state.*.enc, destination, 0) }
+            state_module.State.storeFloatResult(state, index, destination, bits)
             return
         }
         if word_count == 1 {
             state_module.State.storeRaxResult(state, index)
             return
         }
+        if word_count == 2 && !state_module.State.isFloatErrorUnion(state, type_id) && Self.takeElements(state, index) { return }
         encoder.emitMovMemReg(state.*.enc, state_module.State.allocateOp(state, index), target.Register.rax)
         if word_count >= 2 {
             if state_module.State.isFloatErrorUnion(state, type_id) {
@@ -327,6 +355,30 @@ pub const Calls = struct {
             encoder.emitMovMemReg(state.*.enc, state_module.State.allocateComponentOp(state, index, word), state_module.returnRegister(word))
             word += 1
         }
+    }
+
+    // A two-word result read only by its two elements right after the call
+    // (a struct of two words returned in rax and rdx: a LayoutPoint, a
+    // LayoutSize, a pair): each element moved into a register of the cache
+    // instead of the result into its slots and the elements out of them.
+    // False when the first element (rax) still goes to the slot.
+    fn takeElements(state: *state_module.State, index: usize) -> bool {
+        const first = state_module.State.nextMakingCode(state, index)
+        if first == lir_module.NONE { return false }
+        const second = state_module.State.nextMakingCode(state, first)
+        if second == lir_module.NONE || state.*.lastUse[index] > second { return false }
+        const a = lir_module.getInst(state.*.lir, first)
+        const b = lir_module.getInst(state.*.lir, second)
+        if a.opcode != lir_module.Opcode.tuple_element || b.opcode != lir_module.Opcode.tuple_element || a.arg0 != index || b.arg0 != index || a.arg1 != 0 || b.arg1 != 1 { return false }
+        const high = state_module.State.takeLaterRegister(state, second)
+        if !high.0 { return false }
+        encoder.emitMovRegReg(state.*.enc, high.1, target.Register.rdx)
+        state.*.elementDone1 = second
+        const low = state_module.State.takeLaterRegister(state, first)
+        if !low.0 { return false }
+        encoder.emitMovRegReg(state.*.enc, low.1, target.Register.rax)
+        state.*.elementDone0 = first
+        return true
     }
 
     fn emitSyscall(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {

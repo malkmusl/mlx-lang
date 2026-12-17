@@ -29,6 +29,27 @@
 // bottom to top its frame (solid rectangles: stride-0 blits from a palette)
 // and its buffer, then the cursor. Blending matches the CPU renderer
 // (scene.mlx) exactly, so both produce the same pixels.
+//
+// A frame is composed in the part of the output that changed
+// (compositor.composeRegion, scene.takeDamage's answer for the slot) and
+// nowhere else: a slot's buffer keeps the frame composed into it before,
+// and every dispatch is cut to that part on the processor (its source's
+// offset, its size and its place moved; one that has nothing in it is not
+// recorded). So a pointer that moved costs the card the pointer's two
+// boxes, not the output. The damage is the scene's own: where a blur is
+// made out of the frame it takes in all the blur reads (scene.widenWhole),
+// so what a dispatch reads of the frame was drawn by the same frame. A
+// surface's blur is kept on the card while the scene knows that nothing
+// below it changed (blurBehind), and such a frame draws the surface's part
+// alone. A
+// frame is composed whole when the slot holds no whole frame yet (the
+// first, the one after a frame that failed) and while a window is drawn
+// scaled (opening out of the dock, the previews): the shrink kernel maps
+// its whole box, a part of it would be another picture. Where a window's
+// own surface covers all of that part with pixels that hide what is
+// under them (an XRGB buffer, away from rounded corners), nothing below
+// it is drawn: not the background, not the windows under it, not its own
+// frame.
 
 const std = @import("std")
 const vk = @import("std.vulkan")
@@ -87,8 +108,27 @@ pub const Renderer = struct {
     // Zero copy: the slots are buffers of the GPU's that the monitor scans
     // out itself (kms.importScanout).
     scanout: bool
-    // Device memory: the background, the palette rows (focus, frame) and
-    // the cursors.
+    // The background, the palette rows (focus, frame) and the cursors:
+    // filled by the processor (fillStatic) in buffers it can write, which
+    // on brixOS are system memory the card reads over the bus. So each
+    // has a copy in the card's own memory (`...Card`, `staticOnCard`),
+    // taken by the first frame after a fill (`staticStale`), and the
+    // frames read that.
+    backgroundCard: *gpu.Buffer
+    paletteCard: *gpu.Buffer
+    arrowCard: *gpu.Buffer
+    staticOnCard: bool
+    staticStale: bool
+    // The copies exist (made at the start; `staticOnCard`: and the frames
+    // read them, which the settings' card-static-copies turns off and on).
+    staticMade: bool
+    // Since the start: the frame's thin pieces drawn from what the card
+    // keeps of them (drawDecoration).
+    piecesKept: usize
+    // An opaque blit inside a toplevel's rounded corners is split when
+    // the rows its corners do not touch have at least this many pixels
+    // (blit): those go the kernel's short way.
+    plainFrom: usize
     background: *gpu.Buffer
     palette: *gpu.Buffer
     arrow: *gpu.Buffer
@@ -116,13 +156,17 @@ pub const Renderer = struct {
     composed: usize
     // Blur behind surfaces (ext-background-effect-v1; see scene.mlx): the
     // pass and mask kernels, two scratch buffers of the output's size, the
-    // region records (BLUR_SLOTS surfaces a frame) and the slot in use.
+    // region records (BLUR_SLOTS blurs a frame in the first buffer; a
+    // frame of more goes on into further ones, blurRecords) and the slot
+    // in use.
     hasBlur: bool
     blurPass: *gpu.Kernel
     blurMask: *gpu.Kernel
     blurFirst: *gpu.Buffer
     blurSecond: *gpu.Buffer
     blurOps: *gpu.Buffer
+    blurMore: [BLUR_MORE]gpu.Buffer
+    blurMoreCount: usize
     // Wobbly windows (wobble.mlx): the warp kernel, a scratch buffer of the
     // output's size a bent window is drawn into flat, its control points
     // (WARP_SLOTS windows a frame) and the slot in use.
@@ -168,6 +212,39 @@ pub const Renderer = struct {
     keepCopy: bool
     wrote: usize
     copied: usize
+    // The part of the output the frame being recorded is composed in
+    // (while a window is drawn flat into the scratch buffer: its rest
+    // bounds, all of the buffer). No dispatch writes outside it.
+    clip: ui.Rect
+    // Whether each slot's buffer holds a whole frame of this renderer's:
+    // only then is the next one composed in a part.
+    whole: [2]bool
+    // Since the start: the frames composed in a part of the output, the
+    // frames that had nothing to compose, write or copy (no submit), and
+    // the pixels composed.
+    partFrames: usize
+    idleFrames: usize
+    composedPixels: usize
+    // The frame in flight: begin handed it to the card and did not wait,
+    // finish ends it (its slot whole, its part copied out, the capture's
+    // frame). At most one is. `landed`: the card's part was waited for
+    // already (settle), `flightFailed`: and the card did not do it. The
+    // rest is what finish needs of the frame as begin recorded it.
+    flying: bool
+    landed: bool
+    flightFailed: bool
+    flightSlot: usize
+    flightTaking: bool
+    flightCopies: bool
+    flightArea: ui.Rect
+    flightCapture: usize
+    flightSubmitted: usize
+    // What the frame in flight may read and was given up meanwhile (a
+    // destroyed surface's upload buffer, kept blur and title bar, a
+    // client's pool): destroyed when the card is done with the frame
+    // (land). With no room for one more, the card is waited for.
+    later: [48]gpu.Buffer
+    laterCount: usize
 }
 
 // The palette's rows: the focus colour, the frame colour (both at the
@@ -184,6 +261,9 @@ const SYMBOL_ROW: u32 = 15
 const PRISM_ROW: u32 = 18
 const PALETTE_ROWS: u32 = 19
 const BLUR_SLOTS: u32 = 64
+// The further buffers of region records a frame of more blurs goes on
+// into (blurRecords): each holds twice what the one before it holds.
+const BLUR_MORE: usize = 8
 // Bent windows a frame, and the words of each one's control points (16 x
 // offsets, 16 y offsets).
 const WARP_SLOTS: usize = 16
@@ -195,7 +275,22 @@ fn rendererOf(compositor: *Compositor) -> *Renderer {
 
 // The pixels the renderer draws from and does not change: the background,
 // the frame colours, the cursors (premultiplied: transparent pixels are 0).
+// What the frames read the background, the palette and the cursors from.
+fn backgroundOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.backgroundCard.*.buffer } else { renderer.*.background.*.buffer } }
+fn paletteOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.paletteCard.*.buffer } else { renderer.*.palette.*.buffer } }
+fn arrowOf(renderer: *const Renderer) -> vk.Buffer { return if renderer.*.staticOnCard { renderer.*.arrowCard.*.buffer } else { renderer.*.arrow.*.buffer } }
+
+// From how many pixels on the plain rows of an opaque blit inside rounded
+// corners get a dispatch of their own (two dispatches more for a pixel
+// that costs a fraction: it pays for a window, not for a button).
+const PLAIN_PIXELS: usize = 65536
+
 fn fillStatic(compositor: *Compositor, renderer: *Renderer) -> void {
+    // (A frame in flight reads what is filled here, or takes its copies
+    // of it: the card is done with it first, and what it took is stale.)
+    land(compositor, renderer)
+    renderer.*.flightTaking = false
+    renderer.*.staticStale = true
     const width = compositor.*.width
     const height = compositor.*.height
     var pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.background.*.address) }
@@ -304,6 +399,9 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
         renderer.*.background = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.palette = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.arrow = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.backgroundCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.paletteCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
+        renderer.*.arrowCard = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
         renderer.*.blurPass = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
         renderer.*.blurMask = @ptrFromInt(*gpu.Kernel, record(compositor, @sizeOf(gpu.Kernel)))
         renderer.*.blurFirst = @ptrFromInt(*gpu.Buffer, record(compositor, @sizeOf(gpu.Buffer)))
@@ -323,6 +421,13 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     renderer.*.keepCopy = false
     renderer.*.wrote = 0
     renderer.*.copied = 0
+    renderer.*.clip = ui.rect(0, 0, 0, 0)
+    renderer.*.whole[0] = false
+    renderer.*.whole[1] = false
+    renderer.*.partFrames = 0
+    renderer.*.piecesKept = 0
+    renderer.*.idleFrames = 0
+    renderer.*.composedPixels = 0
     renderer.*.context = context
     renderer.*.blit = kernel
     renderer.*.failed = false
@@ -341,6 +446,12 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     renderer.*.maskA = scene.emptyShape()
     renderer.*.maskB = scene.emptyShape()
     renderer.*.composed = 0
+    renderer.*.flying = false
+    renderer.*.landed = false
+    renderer.*.flightFailed = false
+    renderer.*.laterCount = 0
+    renderer.*.blurMoreCount = 0
+    compositor.*.cardFlying = false
     renderer.*.testFailure = 0
     const test_failure = state.environmentValue(compositor.*.environment, "MLX_VULKAN_TEST_FAIL")
     if @intFromPtr(test_failure) != 0 && test_failure[0] >= 48 && test_failure[0] <= 57 { renderer.*.testFailure = test_failure[0] - 48 }
@@ -391,6 +502,12 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
         gpu.close(context)
         return giveUp("no memory in Vulkan for the cursors")
     }
+    // Their copies in the card's memory; without them (no room) the
+    // frames read what the processor filled, as before.
+    // (Not made at all with the settings' card-static-copies off.)
+    renderer.*.staticMade = !compositor.*.noStaticCopies && gpu.createDeviceBuffer(context, renderer.*.backgroundCard, renderer.*.background.*.size) && gpu.createDeviceBuffer(context, renderer.*.paletteCard, renderer.*.palette.*.size) && gpu.createDeviceBuffer(context, renderer.*.arrowCard, renderer.*.arrow.*.size)
+    renderer.*.staticOnCard = renderer.*.staticMade
+    renderer.*.plainFrom = PLAIN_PIXELS
     fillStatic(compositor, renderer)
 
     // Blur: without it (no memory, no pipeline) blurred surfaces are drawn
@@ -612,6 +729,9 @@ fn attachDumbCopy(compositor: *Compositor, renderer: *Renderer, output: *kms.Out
     gpu.destroyBuffer(context, renderer.*.targets[0])
     gpu.destroyBuffer(context, renderer.*.targets[1])
     renderer.*.importedDumb = false
+    // (New buffers: neither slot holds a frame.)
+    renderer.*.whole[0] = false
+    renderer.*.whole[1] = false
     gpu.destroyBuffer(context, renderer.*.readback)
     const frame_bytes = compositor.*.width * compositor.*.height * 4
     const target = renderer.*.targets[0]
@@ -677,7 +797,8 @@ pub fn verifyOutput(compositor: *Compositor, slot: usize) -> bool {
 // cannot be set up (the caller then leaves Vulkan).
 pub fn copyInstead(compositor: *Compositor, output: *kms.Output) -> bool {
     const renderer = rendererOf(compositor)
-    // Nothing is in flight: frames are waited for.
+    // Nothing is in flight: a frame that is is waited for.
+    land(compositor, renderer)
     if !attachDumbCopy(compositor, renderer, output) { return false }
     renderer.*.verified = true
     return true
@@ -748,6 +869,9 @@ pub fn takePicture(compositor: *Compositor, pitch: usize, swap: bool) -> bool {
 pub fn dropPicture(compositor: *Compositor) -> void {
     const renderer = rendererOf(compositor)
     const context = renderer.*.context
+    // (A frame in flight may write the picture: the card is done with it
+    // before the picture goes.)
+    land(compositor, renderer)
     renderer.*.direct = false
     renderer.*.checking = false
     if renderer.*.picture.*.buffer != 0 || renderer.*.picture.*.memory != 0 { gpu.releaseDisplayPicture(context, renderer.*.picture) }
@@ -835,6 +959,9 @@ fn presentPart(renderer: *Renderer, part: ui.Rect) -> void {
 pub fn readFrame(compositor: *Compositor) -> bool {
     const renderer = rendererOf(compositor)
     const context = renderer.*.context
+    // (After the frame in flight, which the card is done with first: the
+    // readback buffer is that frame's until then.)
+    land(compositor, renderer)
     if !renderer.*.copyOutput || !gpu.begin(context) { return false }
     gpu.copyBlock(context, renderer.*.targets[0].*.buffer, renderer.*.readback.*.buffer, @intCast(u64, renderer.*.targetOffsets[0]), @intCast(u64, renderer.*.stride), 0, 0, @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
     if !gpu.submit(context) { return false }
@@ -937,9 +1064,12 @@ fn importTiled(renderer: *Renderer, pool: *Pool) -> bool {
 pub fn releasePool(compositor: *Compositor, pool: *Pool) -> void {
     if !pool.*.imported || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
-    // Nothing is in flight: frames are waited for before presenting.
-    var imported = pool.*.gpuBuffer
-    gpu.destroyBuffer(renderer.*.context, &imported)
+    // A frame in flight may read the pool: its import goes when the card
+    // is done with the frame (the pages stay the card's until then, held
+    // by the system, whatever the caller does with its mapping of them);
+    // an image's with the card waited for.
+    if pool.*.tiled { land(compositor, renderer) }
+    drop(compositor, renderer, &pool.*.gpuBuffer)
     if pool.*.tiled {
         var image = pool.*.gpuImage
         gpu.destroyImage(renderer.*.context, &image)
@@ -949,15 +1079,116 @@ pub fn releasePool(compositor: *Compositor, pool: *Pool) -> void {
 
 // Frees the upload buffer of a surface (see drawSurface).
 pub fn releaseSurface(compositor: *Compositor, surface: *Surface) -> void {
+    // (A frame in flight may read each of them: they go when the card is
+    // done with it, drop.)
     releaseStaging(compositor, surface)
     releaseScaled(compositor, surface)
+    releaseBlur(compositor, surface)
+    releaseBar(compositor, surface)
+}
+
+// The card is left for the processor (entries.adoptCpuRenderer, before
+// the device is closed): every surface's buffers on the card that hold
+// what the renderer keeps for it (the blurred picture behind it, its
+// title bar) are given back with their records, and the surfaces say
+// they have none. So nothing of them outlives the renderer: no record
+// is left over, and a renderer started later finds no buffer of a
+// device that is gone. (The surfaces' upload buffers go with the device
+// or with the surface, as before.)
+pub fn leave(compositor: *Compositor) -> void {
+    if compositor.*.renderer == 0 { return }
+    settle(compositor)
+    var index: usize = 0
+    while index < compositor.*.surfaces.length {
+        const surface = state.surfaceAt(state.listAt(compositor.*.surfaces, index))
+        index += 1
+        releaseBlur(compositor, surface)
+        releaseBar(compositor, surface)
+    }
+}
+
+// The toplevel's buffer for its title bar (drawDecoration).
+fn releaseBar(compositor: *Compositor, surface: *Surface) -> void {
+    surface.*.barKept = false
+    surface.*.barParts = 0
+    if surface.*.barCard == 0 || compositor.*.renderer == 0 { return }
+    const renderer = rendererOf(compositor)
+    const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+    drop(compositor, renderer, kept)
+    unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.barCard), @sizeOf(gpu.Buffer)) }
+    surface.*.barCard = 0
+    surface.*.barCardSize = 0
+}
+
+// The toplevel's buffer on the card with room for `size` bytes of its
+// title bar's piece and the frame's thin pieces behind it (made, or made
+// anew larger); 0 when the card gives none.
+fn barBuffer(compositor: *Compositor, renderer: *Renderer, surface: *Surface, size: usize) -> usize {
+    if surface.*.barCard != 0 && surface.*.barCardSize < size { releaseBar(compositor, surface) }
+    if surface.*.barCard == 0 {
+        const address = record(compositor, @sizeOf(gpu.Buffer))
+        const fresh: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, address) }
+        if !gpu.createDeviceBuffer(renderer.*.context, fresh, size) {
+            gpu.destroyBuffer(renderer.*.context, fresh)
+            unsafe { state.release(compositor, @ptrFromInt([*]u8, address), @sizeOf(gpu.Buffer)) }
+            return 0
+        }
+        surface.*.barCard = address
+        surface.*.barCardSize = size
+    }
+    return surface.*.barCard
+}
+
+// Copies the part `part` of the frame being composed (output coordinates)
+// into `target`, a picture of the rectangle `whole` with its rows
+// whole.width pixels apart, from pixel `at` of the buffer on: what a later
+// frame draws back with blit, as an opaque source. (The blit kernel's
+// short way: a frame's pixels have alpha 255 already.)
+fn keepPart(renderer: *Renderer, target: vk.Buffer, at: u32, whole: ui.Rect, part: ui.Rect) -> void {
+    if renderer.*.failed || ui.isEmpty(part) { return }
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ renderer.*.target, target }
+    const first = renderer.*.offset + @intCast(u32, part.y) * renderer.*.stride + @intCast(u32, part.x)
+    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, part.width), .sourceHeight = @intCast(u32, part.height), .sourceStride = renderer.*.stride, .sourceOffset = first, .targetWidth = @intCast(u32, whole.width), .targetHeight = @intCast(u32, whole.height), .targetX = @bitCast(u32, part.x - whole.x), .targetY = @bitCast(u32, part.y - whole.y), .flags = shaders.FLAG_OPAQUE, .targetOffset = at, .targetStride = @intCast(u32, whole.width), .shapeAX = 0, .shapeAY = 0, .shapeAWidth = 0, .shapeAHeight = 0, .shapeATop = 0, .shapeABottom = 0, .shapeBX = 0, .shapeBY = 0, .shapeBWidth = 0, .shapeBHeight = 0, .shapeBTop = 0, .shapeBBottom = 0 }
+    unsafe {
+        if !gpu.dispatch(renderer.*.context, renderer.*.blit, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
+    }
+}
+
+// The surface's buffer for the blurred picture behind it (blurBehind).
+// What the scene's record says it holds goes with it.
+fn releaseBlur(compositor: *Compositor, surface: *Surface) -> void {
+    if surface.*.blurCard == 0 || compositor.*.renderer == 0 { return }
+    const renderer = rendererOf(compositor)
+    const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.blurCard) }
+    drop(compositor, renderer, kept)
+    unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.blurCard), @sizeOf(gpu.Buffer)) }
+    surface.*.blurCard = 0
+    surface.*.blurCardSize = 0
+}
+
+// The surface's buffer on the card with room for `size` bytes of a
+// blurred picture (made, or made anew larger); 0 when the card gives none.
+fn blurBuffer(compositor: *Compositor, renderer: *Renderer, surface: *Surface, size: usize) -> usize {
+    if surface.*.blurCard != 0 && surface.*.blurCardSize < size { releaseBlur(compositor, surface) }
+    if surface.*.blurCard == 0 {
+        const address = record(compositor, @sizeOf(gpu.Buffer))
+        const fresh: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, address) }
+        if !gpu.createDeviceBuffer(renderer.*.context, fresh, size) {
+            gpu.destroyBuffer(renderer.*.context, fresh)
+            unsafe { state.release(compositor, @ptrFromInt([*]u8, address), @sizeOf(gpu.Buffer)) }
+            return 0
+        }
+        surface.*.blurCard = address
+        surface.*.blurCardSize = size
+    }
+    return surface.*.blurCard
 }
 
 fn releaseStaging(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.staging == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const staging: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.staging) }
-    gpu.destroyBuffer(renderer.*.context, staging)
+    drop(compositor, renderer, staging)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.staging), @sizeOf(gpu.Buffer)) }
     surface.*.staging = 0
     surface.*.stagingSize = 0
@@ -967,7 +1198,7 @@ fn releaseScaled(compositor: *Compositor, surface: *Surface) -> void {
     if surface.*.scaled == 0 || compositor.*.renderer == 0 { return }
     const renderer = rendererOf(compositor)
     const scaled: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.scaled) }
-    gpu.destroyBuffer(renderer.*.context, scaled)
+    drop(compositor, renderer, scaled)
     unsafe { state.release(compositor, @ptrFromInt([*]u8, surface.*.scaled), @sizeOf(gpu.Buffer)) }
     surface.*.scaled = 0
     surface.*.scaledSize = 0
@@ -1035,9 +1266,38 @@ fn upload(compositor: *Compositor, renderer: *Renderer, surface: *Surface, buffe
 
 // Records one blit of a `width` x `height` block of `source` (starting
 // `sourceOffset` pixels in, rows `stride` pixels apart; 0 repeats the first
-// row) to (x, y) in the frame.
+// row) to (x, y) in the frame: the part of it inside the frame's clip
+// (the block's first pixel and its size moved to that part; the masks'
+// shapes are in the output's coordinates and stay), nothing when none of
+// it is.
 fn blit(compositor: *Compositor, renderer: *Renderer, source: vk.Buffer, source_offset: u32, stride: u32, width: i32, height: i32, x: i32, y: i32, opaque: bool) -> void {
     if renderer.*.failed || width <= 0 || height <= 0 { return }
+    const part = ui.intersect(ui.rect(x, y, width, height), renderer.*.clip)
+    if ui.isEmpty(part) { return }
+    const flags = renderer.*.maskFlags | (if opaque { shaders.FLAG_OPAQUE } else { 0 })
+    // An opaque source inside a toplevel's rounded corners: in the rows
+    // the corners do not touch every pixel within the shape's columns is
+    // covered in full (what covers goes by too), so those rows are a
+    // plain copy, the kernel's short way, and the rows above and below
+    // them go as before.
+    if flags == (shaders.FLAG_OPAQUE | shaders.FLAG_CLIP_CORNERS) {
+        const shape = renderer.*.maskA
+        const plain = ui.intersect(part, ui.rect(shape.x, shape.y + shape.top, shape.width, shape.height - shape.top - shape.bottom))
+        if plain.x == part.x && plain.width == part.width && @intCast(usize, plain.width) * @intCast(usize, plain.height) >= renderer.*.plainFrom && !compositor.*.noOpaqueRows {
+            blitPart(renderer, source, source_offset, stride, x, y, ui.rect(part.x, part.y, part.width, plain.y - part.y), flags)
+            blitPart(renderer, source, source_offset, stride, x, y, plain, shaders.FLAG_OPAQUE)
+            blitPart(renderer, source, source_offset, stride, x, y, ui.rect(part.x, ui.bottom(plain), part.width, ui.bottom(part) - ui.bottom(plain)), flags)
+            return
+        }
+    }
+    blitPart(renderer, source, source_offset, stride, x, y, part, flags)
+}
+
+// One dispatch of the blit kernel: the part `part` (output coordinates)
+// of a source whose first pixel (at `source_offset`) lands at (x, y).
+fn blitPart(renderer: *Renderer, source: vk.Buffer, source_offset: u32, stride: u32, x: i32, y: i32, part: ui.Rect, flags: u32) -> void {
+    if renderer.*.failed || ui.isEmpty(part) { return }
+    const first = source_offset + @intCast(u32, part.y - y) * stride + @intCast(u32, part.x - x)
     var buffers: [2]vk.Buffer = [2]vk.Buffer{ source, renderer.*.target }
     // Output coordinates into the target's (the scratch buffer's are
     // shifted by its origin).
@@ -1045,26 +1305,33 @@ fn blit(compositor: *Compositor, renderer: *Renderer, source: vk.Buffer, source_
     const oy = renderer.*.originY
     const a = renderer.*.maskA
     const b = renderer.*.maskB
-    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, width), .sourceHeight = @intCast(u32, height), .sourceStride = stride, .sourceOffset = source_offset, .targetWidth = renderer.*.targetWidth, .targetHeight = renderer.*.targetHeight, .targetX = @bitCast(u32, x - ox), .targetY = @bitCast(u32, y - oy), .flags = renderer.*.maskFlags | (if opaque { shaders.FLAG_OPAQUE } else { 0 }), .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .shapeAX = @bitCast(u32, a.x - ox), .shapeAY = @bitCast(u32, a.y - oy), .shapeAWidth = @bitCast(u32, a.width), .shapeAHeight = @bitCast(u32, a.height), .shapeATop = @bitCast(u32, a.top), .shapeABottom = @bitCast(u32, a.bottom), .shapeBX = @bitCast(u32, b.x - ox), .shapeBY = @bitCast(u32, b.y - oy), .shapeBWidth = @bitCast(u32, b.width), .shapeBHeight = @bitCast(u32, b.height), .shapeBTop = @bitCast(u32, b.top), .shapeBBottom = @bitCast(u32, b.bottom) }
-    const groups_x = gpu.groups(@intCast(u32, width), shaders.GROUP_SIZE)
-    const groups_y = gpu.groups(@intCast(u32, height), shaders.GROUP_SIZE)
+    const push = shaders.Blit.{ .sourceWidth = @intCast(u32, part.width), .sourceHeight = @intCast(u32, part.height), .sourceStride = stride, .sourceOffset = first, .targetWidth = renderer.*.targetWidth, .targetHeight = renderer.*.targetHeight, .targetX = @bitCast(u32, part.x - ox), .targetY = @bitCast(u32, part.y - oy), .flags = flags, .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .shapeAX = @bitCast(u32, a.x - ox), .shapeAY = @bitCast(u32, a.y - oy), .shapeAWidth = @bitCast(u32, a.width), .shapeAHeight = @bitCast(u32, a.height), .shapeATop = @bitCast(u32, a.top), .shapeABottom = @bitCast(u32, a.bottom), .shapeBX = @bitCast(u32, b.x - ox), .shapeBY = @bitCast(u32, b.y - oy), .shapeBWidth = @bitCast(u32, b.width), .shapeBHeight = @bitCast(u32, b.height), .shapeBTop = @bitCast(u32, b.top), .shapeBBottom = @bitCast(u32, b.bottom) }
+    const groups_x = gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE)
+    const groups_y = gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)
     unsafe {
         if !gpu.dispatch(renderer.*.context, renderer.*.blit, &buffers, &push, groups_x, groups_y) { renderer.*.failed = true }
     }
+}
+
+// The frame's clip in the coordinates of what blits draw into (the
+// frame's own, or the scratch buffer's).
+fn clipInTarget(renderer: *const Renderer) -> ui.Rect {
+    const clip = renderer.*.clip
+    return ui.intersect(ui.rect(clip.x - renderer.*.originX, clip.y - renderer.*.originY, clip.width, clip.height), ui.rect(0, 0, @intCast(i32, renderer.*.targetWidth), @intCast(i32, renderer.*.targetHeight)))
 }
 
 fn fill(compositor: *Compositor, renderer: *Renderer, x: i32, y: i32, width: i32, height: i32, row: u32) -> void {
     // A palette row is long enough for anything on screen.
     const longest = @intCast(i32, renderer.*.paletteWidth)
     const clipped = if width > longest { longest } else { width }
-    blit(compositor, renderer, renderer.*.palette.*.buffer, row * renderer.*.paletteWidth, 0, clipped, height, x, y, true)
+    blit(compositor, renderer, paletteOf(renderer), row * renderer.*.paletteWidth, 0, clipped, height, x, y, true)
 }
 
 // A palette row blended over the frame by its alpha (the snap preview).
 fn fillTranslucent(compositor: *Compositor, renderer: *Renderer, x: i32, y: i32, width: i32, height: i32, row: u32) -> void {
     const longest = @intCast(i32, renderer.*.paletteWidth)
     const clipped = if width > longest { longest } else { width }
-    blit(compositor, renderer, renderer.*.palette.*.buffer, row * renderer.*.paletteWidth, 0, clipped, height, x, y, false)
+    blit(compositor, renderer, paletteOf(renderer), row * renderer.*.paletteWidth, 0, clipped, height, x, y, false)
 }
 
 // Where the dragged window would snap (scene.snapShape), as scene.mlx
@@ -1079,46 +1346,148 @@ fn drawSnapPreview(compositor: *Compositor, renderer: *Renderer) -> void {
     renderer.*.maskFlags = 0
 }
 
+// Whether `inner` (empty: yes) lies inside `outer`.
+fn within(outer: ui.Rect, inner: ui.Rect) -> bool {
+    return ui.isEmpty(inner) || (inner.x >= outer.x && inner.y >= outer.y && ui.right(inner) <= ui.right(outer) && ui.bottom(inner) <= ui.bottom(outer))
+}
+
 // The frame and title bar (rounded, scene.outerShape) as scene.mlx draws
 // them: what is behind the bar blurred, then the same four pieces, each
 // pixel at the frame's coverage (FLAG_RING) and the title bars' opacity,
 // then the buttons and the title.
-fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *const Surface, focused: bool) -> void {
-    blurTitle(compositor, renderer, surface)
+//
+// All of that but the frame's three thin pieces lies in the piece that
+// holds the title bar (scene.barPiece), and costs a blur and a dispatch
+// for every button, symbol stroke and the title. So the piece is kept as
+// a frame drew it, in a buffer of the toplevel's on the card
+// (Surface.barCard): a frame that draws all of the piece that is on the
+// output copies it there, and while the scene says that drawing it now
+// would give the same (scene.barKept: the same piece, focus, button under
+// the pointer and title, and nothing behind it changed) a frame draws its
+// part of the piece from there, one dispatch. The buttons and the title
+// are drawn inside the piece (a window narrower than they are shows what
+// fits), so every bar is kept.
+//
+// The frame's three thin pieces are kept the same way, behind the bar's
+// piece in that buffer: a frame that draws all of one that is on the
+// output, of a window whose bar is kept, copies it there, and while
+// nothing behind it changed (scene.ringKept) it is drawn back as a plain
+// copy, without the frame's coverage worked out for each pixel.
+fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surface, focused: bool) -> void {
     const row: u32 = if focused { 0 } else { 1 }
     const outer = scene.outerShape(surface)
     const inner = scene.contentShape(surface)
     var pieces: [4]ui.Rect = undefined
     scene.ringPieces(&outer, &inner, &pieces)
-    renderer.*.maskFlags = shaders.FLAG_RING
+    const bar = ui.rect(pieces[0].x, pieces[0].y, pieces[0].width, pieces[0].height)
+    const output = scene.outputRect(compositor)
+    const on_output = ui.intersect(bar, output)
+    // Where each piece's picture begins in the toplevel's buffer (pixels):
+    // the bar's piece first, the thin pieces behind it.
+    var offsets: [4]u32 = undefined
+    var pixels: usize = 0
+    var index: usize = 0
+    while index < 4 {
+        offsets[index] = @intCast(u32, pixels)
+        if pieces[index].width > 0 && pieces[index].height > 0 { pixels += @intCast(usize, pieces[index].width) * @intCast(usize, pieces[index].height) }
+        index += 1
+    }
+    // (Not of a window drawn flat into the scratch buffer, to be bent,
+    // and not while windows slide: they are drawn away from their places.)
+    const keeps = !compositor.*.noKeptBars && !renderer.*.offscreen && !compositor.*.shifting && scene.titleHeight(surface) > 0 && !ui.isEmpty(on_output)
+    const kept = keeps && scene.barKept(compositor, surface)
+    const drawn = !ui.isEmpty(ui.intersect(on_output, renderer.*.clip))
+    // (Its fields one by one: the record's own is written below.)
+    const clip = ui.rect(renderer.*.clip.x, renderer.*.clip.y, renderer.*.clip.width, renderer.*.clip.height)
+    var outside = false
+    if kept {
+        if drawn {
+            const from: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+            renderer.*.maskFlags = 0
+            blit(compositor, renderer, from.*.buffer, 0, @intCast(u32, bar.width), bar.width, bar.height, bar.x, bar.y, true)
+            compositor.*.barsKept += 1
+        }
+    } else {
+        outside = !within(bar, scene.titleBlurBounds(surface))
+        blurTitle(compositor, renderer, surface)
+        if drawn && keeps { compositor.*.barsDrawn += 1 }
+    }
     renderer.*.maskA = outer
     renderer.*.maskB = inner
     const translucent = scene.titleTranslucent(compositor)
-    var index: usize = 0
+    // The thin pieces this frame draws all of (of what is on the output):
+    // kept below, for the frames after it.
+    var made: u8 = 0
+    index = if kept { 1 } else { 0 }
     while index < 4 {
         const piece = pieces[index]
+        if index > 0 && keeps && scene.ringKept(compositor, surface, index, focused) {
+            // As a frame drew it over what is behind it still: a copy.
+            const from: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+            renderer.*.maskFlags = 0
+            if !ui.isEmpty(ui.intersect(ui.intersect(piece, output), clip)) { renderer.*.piecesKept += 1 }
+            blit(compositor, renderer, from.*.buffer, offsets[index], @intCast(u32, piece.width), piece.width, piece.height, piece.x, piece.y, true)
+            index += 1
+            continue
+        }
+        renderer.*.maskFlags = shaders.FLAG_RING
         if translucent {
             fillTranslucent(compositor, renderer, piece.x, piece.y, piece.width, piece.height, row)
         } else {
             fill(compositor, renderer, piece.x, piece.y, piece.width, piece.height, row)
         }
+        const shown_part = ui.intersect(piece, output)
+        const bit: u8 = if index == 1 { 1 } else if index == 2 { 2 } else { 4 }
+        // (Not where the bar's blur reaches outside the bar's piece: a
+        // thin piece is kept as what reads its own pixels alone.)
+        if index > 0 && !outside && !ui.isEmpty(shown_part) && within(clip, shown_part) { made |= bit }
         index += 1
     }
     renderer.*.maskFlags = 0
-    if focused && scene.titleHeight(surface) > 0 {
-        // The prism line: the gradient row from the bar's column on, cut
-        // by the bar's rounded corners.
-        renderer.*.maskFlags = shaders.FLAG_CLIP_CORNERS
-        renderer.*.maskA = outer
-        renderer.*.maskB = outer
-        const start = if outer.x < 0 { 0 } else { outer.x }
-        const longest = @intCast(i32, renderer.*.paletteWidth) - start
-        const span = if outer.width > longest { longest } else { outer.width }
-        if span > 0 { blit(compositor, renderer, renderer.*.palette.*.buffer, PRISM_ROW * renderer.*.paletteWidth + @intCast(u32, start), 0, span, scene.PRISM_LINE, start, outer.y, true) }
-        renderer.*.maskFlags = 0
+    if !kept {
+        if focused && scene.titleHeight(surface) > 0 {
+            // The prism line: the gradient row from the bar's column on,
+            // cut by the bar's rounded corners.
+            renderer.*.maskFlags = shaders.FLAG_CLIP_CORNERS
+            renderer.*.maskA = outer
+            renderer.*.maskB = outer
+            const start = if outer.x < 0 { 0 } else { outer.x }
+            const longest = @intCast(i32, renderer.*.paletteWidth) - start
+            const span = if outer.width > longest { longest } else { outer.width }
+            if span > 0 { blit(compositor, renderer, paletteOf(renderer), PRISM_ROW * renderer.*.paletteWidth + @intCast(u32, start), 0, span, scene.PRISM_LINE, start, outer.y, true) }
+            renderer.*.maskFlags = 0
+        }
+        // The buttons and the title inside the bar's piece, as scene.mlx
+        // draws them (a window narrower than its buttons draws nothing
+        // outside its own bounds): what is kept of such a bar is the bar
+        // as it is shown.
+        const inside = ui.intersect(clip, bar)
+        renderer.*.clip = ui.rect(inside.x, inside.y, inside.width, inside.height)
+        drawTitleButtons(compositor, renderer, surface, focused)
+        drawTitle(compositor, renderer, surface, focused)
+        renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
+        // Kept, when this frame drew all of the piece that is on the
+        // output.
+        if keeps && !renderer.*.failed && !outside && within(clip, on_output) {
+            const own = barBuffer(compositor, renderer, surface, pixels * 4)
+            if own != 0 {
+                const buffer: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, own) }
+                keepPart(renderer, buffer.*.buffer, 0, bar, on_output)
+                if !renderer.*.failed { scene.barMade(compositor, surface) }
+            }
+        }
     }
-    drawTitleButtons(compositor, renderer, surface, focused)
-    drawTitle(compositor, renderer, surface, focused)
+    // The thin pieces drawn whole, into the same buffer (which a bar that
+    // is kept has: no piece is kept without its bar).
+    if made == 0 || !keeps || renderer.*.failed || !scene.barKept(compositor, surface) || surface.*.barCardSize < pixels * 4 { return }
+    const buffer: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.barCard) }
+    index = 1
+    while index < 4 {
+        const bit: u8 = if index == 1 { 1 } else if index == 2 { 2 } else { 4 }
+        if (made & bit) != 0 { keepPart(renderer, buffer.*.buffer, offsets[index], pieces[index], ui.intersect(pieces[index], output)) }
+        index += 1
+    }
+    if !renderer.*.failed { scene.ringMade(compositor, surface, made, focused) }
 }
 
 // The title bar's buttons as scene.mlx draws them: circles (a square
@@ -1160,13 +1529,22 @@ fn drawTitleButtons(compositor: *Compositor, renderer: *Renderer, surface: *cons
 fn drawTitle(compositor: *Compositor, renderer: *Renderer, surface: *const Surface, focused: bool) -> void {
     if scene.titleHeight(surface) == 0 { return }
     if !renderer.*.hasText || renderer.*.failed { return }
+    // (As the processor's drawTitle: not laid out for a frame that draws
+    // nothing of the bar.)
+    if ui.isEmpty(ui.intersect(ui.rect(scene.titleX(surface), scene.titleY(surface), scene.titleWidth(surface), scene.TITLE_HEIGHT), renderer.*.clip)) { return }
     if !scene.layoutTitle(compositor, surface) { return }
     const width = renderer.*.targetWidth
     const height = renderer.*.targetHeight
-    const whole = ui.rect(0, 0, @intCast(i32, width), @intCast(i32, height))
-    if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, scene.titleTextX(surface) - renderer.*.originX, scene.titleTextY(surface) - renderer.*.originY, scene.titleInk(compositor, focused), whole) {
+    if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, scene.titleTextX(surface) - renderer.*.originX, scene.titleTextY(surface) - renderer.*.originY, scene.titleInk(compositor, focused), clipInTarget(renderer)) {
         renderer.*.failed = true
     }
+}
+
+// Where `show` draws a surface whose top-left is at (x, y): its buffer's
+// size, or its viewport's.
+fn shownRect(renderer: *const Renderer, surface: *const Surface, x: i32, y: i32) -> ui.Rect {
+    if surface.*.viewWidth <= 0 || !renderer.*.hasShrink { return ui.rect(x, y, surface.*.bufferWidth, surface.*.bufferHeight) }
+    return ui.rect(x, y, surface.*.viewWidth, surface.*.viewHeight)
 }
 
 // Draws the buffer a surface shows with its top-left at (x, y).
@@ -1176,6 +1554,9 @@ fn drawSurface(compositor: *Compositor, renderer: *Renderer, surface: *Surface, 
     const pool = buffer.*.pool
     // The shader addresses whole pixels.
     if buffer.*.offset % 4 != 0 || buffer.*.stride % 4 != 0 { return }
+    // None of it in what this frame composes: nothing is uploaded, scaled
+    // or copied for it now (the frame that draws it next does that).
+    if ui.isEmpty(ui.intersect(shownRect(renderer, surface, x, y), renderer.*.clip)) { return }
     const opaque = buffer.*.format == @intFromEnum(wl.wl_shm.Format.xrgb8888)
     if pool.*.tiled {
         // Only the GPU can read it: copied into rows first.
@@ -1236,20 +1617,115 @@ fn show(compositor: *Compositor, renderer: *Renderer, surface: *Surface, source:
     blit(compositor, renderer, scaled.*.buffer, 0, @intCast(u32, width), width, height, x, y, opaque)
 }
 
-fn blurPassOnce(renderer: *Renderer, source: vk.Buffer, source_offset: u32, source_stride: u32, target: vk.Buffer, target_offset: u32, target_stride: u32, width: u32, height: u32, vertical: bool) -> void {
-    if renderer.*.failed { return }
+// One pass of the blur over a block of `width` x `height` pixels, of
+// which the pixels of `box` (the block's coordinates) are made.
+fn blurPassOnce(renderer: *Renderer, source: vk.Buffer, source_offset: u32, source_stride: u32, target: vk.Buffer, target_offset: u32, target_stride: u32, width: u32, height: u32, vertical: bool, box: ui.Rect) -> void {
+    if renderer.*.failed || ui.isEmpty(box) { return }
     var buffers: [2]vk.Buffer = [2]vk.Buffer{ source, target }
-    const push = shaders.BlurPass.{ .width = width, .height = height, .sourceOffset = source_offset, .sourceStride = source_stride, .targetOffset = target_offset, .targetStride = target_stride, .vertical = if vertical { 1 } else { 0 } }
+    const push = shaders.BlurPass.{ .width = width, .height = height, .sourceOffset = source_offset, .sourceStride = source_stride, .targetOffset = target_offset, .targetStride = target_stride, .vertical = if vertical { 1 } else { 0 }, .boxX = @intCast(u32, box.x), .boxY = @intCast(u32, box.y), .boxWidth = @intCast(u32, box.width), .boxHeight = @intCast(u32, box.height) }
     unsafe {
-        if !gpu.dispatch(renderer.*.context, renderer.*.blurPass, &buffers, &push, gpu.groups(width, shaders.GROUP_SIZE), gpu.groups(height, shaders.GROUP_SIZE)) { renderer.*.failed = true }
+        if !gpu.dispatch(renderer.*.context, renderer.*.blurPass, &buffers, &push, gpu.groups(@intCast(u32, box.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, box.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
     }
+}
+
+// The part of a blur's block (`inner`, the region's own pixels in the
+// block's coordinates, widened by `across` columns and `down` rows) a
+// pass has to make, inside the block.
+fn blurBox(inner: ui.Rect, across: i32, down: i32, width: u32, height: u32) -> ui.Rect {
+    return ui.intersect(ui.rect(inner.x - across, inner.y - down, inner.width + across * 2, inner.height + down * 2), ui.rect(0, 0, @intCast(i32, width), @intCast(i32, height)))
 }
 
 // Blurs what is drawn behind the surface's blur region, as scene.mlx does
 // on the CPU (the same passes, so the same pixels).
-fn blurBehind(compositor: *Compositor, renderer: *Renderer, surface: *const Surface) -> void {
+//
+// The blurred picture is kept in a buffer of the surface's on the card
+// (Surface.blurCard, laid out as the block the passes work in). A frame
+// that draws the surface while the scene says nothing below it changed
+// (scene.cardBlurKept: no damage below it within the blur's reach, not
+// moved, the same region, the same output) copies its part of the region
+// out of that buffer, one dispatch, and draws nothing of what the blur
+// reads for it; where something below the surface changed since, the
+// part of the blur within reach of the change is blurred again into the
+// buffer first, out of the frame (which holds what the passes read for
+// that part and not all the blur reads). Any other frame holds all the
+// blur reads (the scene's damage took that in), makes the blur and keeps
+// it.
+//
+// Where the surface's own pixels hide everything under them in the part
+// the frame draws (covers), nothing is blurred at all.
+fn blurBehind(compositor: *Compositor, renderer: *Renderer, surface: *Surface) -> void {
     const ops: [*]const state.RegionOp = &surface.*.blurOps
-    blurRegion(compositor, renderer, scene.blurBounds(surface), ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface))
+    const bounds = scene.blurBounds(surface)
+    const area = ui.intersect(bounds, scene.outputRect(compositor))
+    const part = ui.intersect(area, renderer.*.clip)
+    if !renderer.*.hasBlur || renderer.*.failed || renderer.*.offscreen || ui.isEmpty(part) { return }
+    // (A subsurface of a toplevel is cut by the toplevel's corners, which
+    // covers does not know of.)
+    if (renderer.*.maskFlags == 0 || surface.*.role == state.ROLE_TOPLEVEL) && covers(compositor, renderer, @intFromPtr(surface), part) { return }
+    if scene.cardBlurKept(compositor, surface, bounds) {
+        const reach = scene.BLUR_REACH
+        const source = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), scene.outputRect(compositor))
+        const kept: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, surface.*.blurCard) }
+        // What changed below the surface since the blur was made took a
+        // part of it (scene.blursReached). A frame that draws any of that
+        // part holds what lies below the surface in all the passes read
+        // for it, and blurs the part again into the kept buffer: the
+        // passes' boxes are that part's, not the region's.
+        const stale = scene.cardBlurStale(surface)
+        var again = false
+        if !ui.isEmpty(ui.intersect(stale, renderer.*.clip)) {
+            const reads = scene.cardBlurNeeds(surface)
+            const clip = renderer.*.clip
+            if reads.x >= clip.x && reads.y >= clip.y && ui.right(reads) <= ui.right(clip) && ui.bottom(reads) <= ui.bottom(clip) {
+                blurPasses(renderer, source, stale, kept.*.buffer)
+                scene.cardBlurAgain(surface)
+                compositor.*.blursPart += 1
+                again = true
+            } else {
+                // (No frame of the scene's damage comes here.)
+                scene.cardBlurLost(surface)
+            }
+        }
+        if again || ui.isEmpty(ui.intersect(stale, renderer.*.clip)) {
+            blurOut(renderer, kept.*.buffer, source, part, ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface))
+            if !again { compositor.*.blursKept += 1 }
+            return
+        }
+    }
+    blurRegion(compositor, renderer, bounds, ops, surface.*.blurCount, scene.originX(surface), scene.originY(surface), @intFromPtr(surface))
+}
+
+// The blur's passes over the block `source` of the frame (output
+// coordinates; what a blur of the region reads), for the pixels of `made`
+// (output coordinates, inside the block): the frame is read, blurred
+// across and down BLUR_PASSES times in the scratch buffers, and the last
+// pass leaves the pixels of `made` in `last` (a picture of the block, its
+// rows source.width pixels apart).
+//
+// Each pass makes what the passes after it read and no more: the last
+// one down the pixels of `made`, the one across before it those and
+// BLUR_RADIUS rows above and below, and so on outwards to the first,
+// which reads the frame within BLUR_REACH of them. The same pixels as
+// every pass over the whole block: a pixel of `made` never read the rest.
+fn blurPasses(renderer: *Renderer, source: ui.Rect, made: ui.Rect, last: vk.Buffer) -> void {
+    const width = @intCast(u32, source.width)
+    const height = @intCast(u32, source.height)
+    const first = renderer.*.blurFirst.*.buffer
+    const second = renderer.*.blurSecond.*.buffer
+    const frame_offset = renderer.*.offset + @intCast(u32, source.y) * renderer.*.stride + @intCast(u32, source.x)
+    const inner = ui.rect(made.x - source.x, made.y - source.y, made.width, made.height)
+    var pass: i32 = 0
+    while pass < scene.BLUR_PASSES {
+        const after = scene.BLUR_RADIUS * (scene.BLUR_PASSES - 1 - pass)
+        const across = blurBox(inner, after, after + scene.BLUR_RADIUS, width, height)
+        if pass == 0 {
+            blurPassOnce(renderer, renderer.*.target, frame_offset, renderer.*.stride, second, 0, width, width, height, false, across)
+        } else {
+            blurPassOnce(renderer, first, 0, width, second, 0, width, width, height, false, across)
+        }
+        blurPassOnce(renderer, second, 0, width, if pass == scene.BLUR_PASSES - 1 { last } else { first }, 0, width, width, height, true, blurBox(inner, after, after, width, height))
+        pass += 1
+    }
 }
 
 // Blurs what is drawn behind a toplevel's translucent title bar.
@@ -1259,39 +1735,104 @@ fn blurTitle(compositor: *Compositor, renderer: *Renderer, surface: *const Surfa
     var ops: [32]state.RegionOp = undefined
     const count = scene.titleBlurOps(surface, &ops)
     const view: [*]const state.RegionOp = &ops
-    blurRegion(compositor, renderer, bounds, view, count, scene.titleX(surface), scene.titleY(surface))
+    blurRegion(compositor, renderer, bounds, view, count, scene.titleX(surface), scene.titleY(surface), 0)
 }
 
 // The region's bounds (`bounds`) and what lies within reach of them are
 // read from the frame, blurred across and down BLUR_PASSES times in the
 // scratch buffers, and copied back where the region (`count` operations
-// relative to (left, top)) is.
-fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops: [*]const state.RegionOp, count_given: usize, left: i32, top: i32) -> void {
+// relative to (left, top)) is. `keeps`: the surface whose blur it is (its
+// address; 0: a title bar's, kept by nobody): the last pass then leaves
+// the blurred block in the surface's own buffer, and the scene is told.
+fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops: [*]const state.RegionOp, count_given: usize, left: i32, top: i32, keeps: usize) -> void {
     // Not into the scratch buffer of a bent window (nothing behind it there).
-    if !renderer.*.hasBlur || renderer.*.failed || renderer.*.offscreen || renderer.*.blurSlot >= BLUR_SLOTS { return }
+    if !renderer.*.hasBlur || renderer.*.failed || renderer.*.offscreen { return }
     const area = ui.intersect(bounds, scene.outputRect(compositor))
-    if ui.isEmpty(area) { return }
+    // (A frame that draws any of the region draws all the blur reads:
+    // the scene's damage takes that in, scene.widenWhole. So the blur is
+    // made whole or not at all.)
+    if ui.isEmpty(ui.intersect(area, renderer.*.clip)) { return }
     const reach = scene.BLUR_REACH
     const source = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), scene.outputRect(compositor))
     const width = @intCast(u32, source.width)
     const height = @intCast(u32, source.height)
-    const first = renderer.*.blurFirst.*.buffer
-    const second = renderer.*.blurSecond.*.buffer
-    const frame_offset = renderer.*.offset + @intCast(u32, source.y) * renderer.*.stride + @intCast(u32, source.x)
-    var pass: i32 = 0
-    while pass < scene.BLUR_PASSES {
-        if pass == 0 {
-            blurPassOnce(renderer, renderer.*.target, frame_offset, renderer.*.stride, second, 0, width, width, height, false)
-        } else {
-            blurPassOnce(renderer, first, 0, width, second, 0, width, width, height, false)
+    // Kept only out of a frame that holds all the blur reads (every frame
+    // that comes here does: the scene's damage took in a blur nobody
+    // keeps; asked again, since a kept picture is believed later).
+    var last = renderer.*.blurFirst.*.buffer
+    var kept = false
+    const clip = renderer.*.clip
+    if keeps != 0 && !compositor.*.noKeptBlurs && !compositor.*.shifting && source.x >= clip.x && source.y >= clip.y && ui.right(source) <= ui.right(clip) && ui.bottom(source) <= ui.bottom(clip) {
+        const own = blurBuffer(compositor, renderer, state.surfaceAt(keeps), @intCast(usize, width) * @intCast(usize, height) * 4)
+        if own != 0 {
+            const buffer: *gpu.Buffer = unsafe { @ptrFromInt(*gpu.Buffer, own) }
+            last = buffer.*.buffer
+            kept = true
         }
-        blurPassOnce(renderer, second, 0, width, first, 0, width, width, height, true)
-        pass += 1
     }
-    // The region's records for the mask.
-    const slot = renderer.*.blurSlot
+    // The region's own pixels on the output, all of them.
+    blurPasses(renderer, source, area, last)
+    blurOut(renderer, last, source, ui.intersect(area, clip), ops, count_given, left, top)
+    if keeps != 0 { compositor.*.blursMade += 1 }
+    if kept && !renderer.*.failed { scene.cardBlurMade(compositor, state.surfaceAt(keeps), bounds, area) }
+}
+
+// Where the region records of the frame's blur `slot` are: the buffer and
+// the slot in it (`at`). The first buffer holds BLUR_SLOTS of them; a
+// frame of more blurs (every blurred surface's region and every
+// translucent title bar's takes one, and the card reads each when it
+// runs the frame, so none is written twice in a frame) goes on into
+// further buffers, each twice the one before it, made when a frame first
+// needs it and kept for the frames after it (they go with the device).
+// Null when the card gives no further buffer, or past the last.
+fn blurRecords(renderer: *Renderer, slot: u32, at: *u32) -> ?*gpu.Buffer {
+    if slot < BLUR_SLOTS {
+        at.* = slot
+        return renderer.*.blurOps
+    }
+    var first: u32 = BLUR_SLOTS
+    var index: usize = 0
+    while index < BLUR_MORE {
+        const holds = BLUR_SLOTS << @intCast(u5, index + 1)
+        if slot < first + holds {
+            // (A frame takes its slots one after the other: the buffers
+            // are made in their order.)
+            if index > renderer.*.blurMoreCount { return null }
+            if index == renderer.*.blurMoreCount {
+                if !gpu.createUploadBuffer(renderer.*.context, &renderer.*.blurMore[index], @intCast(u64, holds * shaders.BLUR_OPS * 5 * 4)) {
+                    gpu.destroyBuffer(renderer.*.context, &renderer.*.blurMore[index])
+                    return null
+                }
+                renderer.*.blurMoreCount = index + 1
+            }
+            at.* = slot - first
+            return &renderer.*.blurMore[index]
+        }
+        first += holds
+        index += 1
+    }
+    return null
+}
+
+// Copies the part `part` (output coordinates) of a blurred block (`from`:
+// the block `source` of the output, its rows source.width pixels apart)
+// into the frame where the region (`count_given` operations relative to
+// (left, top)) is.
+fn blurOut(renderer: *Renderer, from: vk.Buffer, source: ui.Rect, part: ui.Rect, ops: [*]const state.RegionOp, count_given: usize, left: i32, top: i32) -> void {
+    if ui.isEmpty(part) || renderer.*.failed { return }
+    const width = @intCast(u32, source.width)
+    // The region's records for the mask: the frame's next slot. (A blur
+    // without its records would be drawn as no blur, and kept so: the
+    // frame fails instead, when the card gives no buffer for them.)
+    var slot: u32 = 0
+    const records = blurRecords(renderer, renderer.*.blurSlot, &slot)
+    if records == null {
+        _ = giveUp("no memory in Vulkan for the regions of a frame's blurs")
+        renderer.*.failed = true
+        return
+    }
     renderer.*.blurSlot += 1
-    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.blurOps.*.address + @intCast(usize, slot * shaders.BLUR_OPS * 5) * 4) }
+    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, records.?.*.address + @intCast(usize, slot * shaders.BLUR_OPS * 5) * 4) }
     const limit = @intCast(usize, shaders.BLUR_OPS)
     const count = if count_given < limit { count_given } else { limit }
     var index: usize = 0
@@ -1304,10 +1845,10 @@ fn blurRegion(compositor: *Compositor, renderer: *Renderer, bounds: ui.Rect, ops
         index += 1
     }
     if renderer.*.failed { return }
-    var buffers: [3]vk.Buffer = [3]vk.Buffer{ first, renderer.*.target, renderer.*.blurOps.*.buffer }
-    const push = shaders.BlurMask.{ .width = @intCast(u32, area.width), .height = @intCast(u32, area.height), .sourceOffset = @intCast(u32, area.y - source.y) * width + @intCast(u32, area.x - source.x), .sourceStride = width, .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .areaX = @intCast(u32, area.x), .areaY = @intCast(u32, area.y), .originX = @bitCast(u32, left), .originY = @bitCast(u32, top), .opsOffset = slot * shaders.BLUR_OPS * 5, .opCount = @intCast(u32, count) }
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ from, renderer.*.target, records.?.*.buffer }
+    const push = shaders.BlurMask.{ .width = @intCast(u32, part.width), .height = @intCast(u32, part.height), .sourceOffset = @intCast(u32, part.y - source.y) * width + @intCast(u32, part.x - source.x), .sourceStride = width, .targetOffset = renderer.*.offset, .targetStride = renderer.*.stride, .areaX = @intCast(u32, part.x), .areaY = @intCast(u32, part.y), .originX = @bitCast(u32, left), .originY = @bitCast(u32, top), .opsOffset = slot * shaders.BLUR_OPS * 5, .opCount = @intCast(u32, count) }
     unsafe {
-        if !gpu.dispatch(renderer.*.context, renderer.*.blurMask, &buffers, &push, gpu.groups(@intCast(u32, area.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, area.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
+        if !gpu.dispatch(renderer.*.context, renderer.*.blurMask, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
     }
 }
 
@@ -1356,7 +1897,12 @@ fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     renderer.*.originX = rest.x
     renderer.*.originY = rest.y
     renderer.*.offscreen = true
+    // (All of the window, whatever part of the output the frame composes:
+    // the kernel that brings it onto the frame reads any of it.)
+    const frame_clip = renderer.*.clip
+    renderer.*.clip = ui.rect(rest.x, rest.y, rest.width, rest.height)
     drawWindow(compositor, renderer, address, focused)
+    renderer.*.clip = ui.rect(frame_clip.x, frame_clip.y, frame_clip.width, frame_clip.height)
     renderer.*.target = frame_target
     renderer.*.offset = frame_offset
     renderer.*.stride = frame_stride
@@ -1377,7 +1923,10 @@ fn drawBent(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     const rest = scene.restBounds(surface)
     if rest.width <= 0 || rest.height <= 0 { return false }
     if @intCast(usize, rest.width) * @intCast(usize, rest.height) > compositor.*.width * compositor.*.height { return false }
-    const box = ui.intersect(scene.surfaceBounds(surface), scene.outputRect(compositor))
+    // (The warp kernel finds each pixel's source from the pixel's own
+    // place on the output, so a part of the box is that part of the
+    // picture.)
+    const box = ui.intersect(ui.intersect(scene.surfaceBounds(surface), scene.outputRect(compositor)), renderer.*.clip)
     if ui.isEmpty(box) { return true }
     const context = renderer.*.context
     drawFlat(compositor, renderer, address, focused, rest)
@@ -1459,8 +2008,7 @@ fn drawPreviews(compositor: *Compositor, renderer: *Renderer) -> void {
         if renderer.*.hasText && !renderer.*.failed && preview_layout.layoutPreviewTitle(compositor, index) {
             const width = renderer.*.targetWidth
             const height = renderer.*.targetHeight
-            const whole = ui.rect(0, 0, @intCast(i32, width), @intCast(i32, height))
-            if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, preview_layout.previewTitleX(compositor, index), preview_layout.previewTitleY(compositor), scene.TITLE_COLOR, whole) {
+            if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, preview_layout.previewTitleX(compositor, index), preview_layout.previewTitleY(compositor), scene.TITLE_COLOR, clipInTarget(renderer)) {
                 renderer.*.failed = true
             }
         }
@@ -1502,10 +2050,265 @@ fn captureBuffer(compositor: *Compositor, renderer: *Renderer) -> bool {
     return true
 }
 
-// Composes the whole output into frame slot `slot` (0 or 1: nested, the
-// host window's first or second buffer; freestanding, the dumb buffer) and
-// waits for it; false when Vulkan failed.
-pub fn compose(compositor: *Compositor, slot: usize) -> bool {
+// Whether this frame draws a window scaled by the shrink kernel (one
+// opening out of the dock, the previews): its box is mapped whole, so the
+// frame is composed whole.
+fn drawsScaled(compositor: *const Compositor) -> bool {
+    if compositor.*.previewCount != 0 { return true }
+    var index: usize = 0
+    while index < compositor.*.stack.length {
+        const address = state.listAt(compositor.*.stack, index)
+        index += 1
+        const surface = state.surfaceAt(address)
+        if surface.*.role == state.ROLE_TOPLEVEL && surface.*.zooming && scene.shown(address) { return true }
+    }
+    return false
+}
+
+// Whether the surface's own buffer, drawn at its place, hides everything
+// under it in all of `clip`: an XRGB buffer the blit takes every pixel of
+// (no viewport, whole pixels, read as rows), and for a toplevel the clip
+// in the rows and columns its rounded corners do not touch. Such a
+// surface's own blur and frame are under it too.
+fn covers(compositor: *const Compositor, renderer: *const Renderer, address: usize, clip: ui.Rect) -> bool {
+    const surface = state.surfaceAt(address)
+    if !scene.shown(address) || !surface.*.hasContent || surface.*.current == 0 { return false }
+    if surface.*.zooming || surface.*.wobbling || surface.*.viewWidth > 0 { return false }
+    const buffer: *const Buffer = unsafe { @ptrFromInt(*const Buffer, surface.*.current) }
+    if buffer.*.format != @intFromEnum(wl.wl_shm.Format.xrgb8888) || buffer.*.offset % 4 != 0 || buffer.*.stride % 4 != 0 || buffer.*.pool.*.tiled { return false }
+    var solid = ui.rect(scene.originX(surface), scene.originY(surface), surface.*.bufferWidth, surface.*.bufferHeight)
+    if surface.*.role == state.ROLE_TOPLEVEL {
+        const shape = scene.contentShape(surface)
+        solid = ui.intersect(solid, ui.rect(shape.x, shape.y + shape.top, shape.width, shape.height - shape.top - shape.bottom))
+    }
+    return !ui.isEmpty(solid) && clip.x >= solid.x && clip.y >= solid.y && ui.right(clip) <= ui.right(solid) && ui.bottom(clip) <= ui.bottom(solid)
+}
+
+// The surface that hides everything under it in `clip` (covers), from its
+// own buffer on: the buffer and the subsurfaces above it, as drawWindow
+// and drawTree draw them.
+fn drawCover(compositor: *Compositor, renderer: *Renderer, address: usize) -> void {
+    const surface = state.surfaceAt(address)
+    if surface.*.role == state.ROLE_TOPLEVEL {
+        renderer.*.maskFlags = shaders.FLAG_CLIP_CORNERS
+        renderer.*.maskA = scene.contentShape(surface)
+        renderer.*.maskB = scene.outerShape(surface)
+    }
+    drawSurface(compositor, renderer, surface, scene.originX(surface), scene.originY(surface))
+    var index = surface.*.belowCount
+    while index < surface.*.children.length {
+        drawTree(compositor, renderer, state.listAt(surface.*.children, index), 1)
+        index += 1
+    }
+    renderer.*.maskFlags = 0
+}
+
+// A box around all the blurs of `address` and its subsurfaces read of the
+// frame when this frame makes them (empty: it makes none: each is kept
+// with nothing to blur again in what the frame draws, or not drawn). All
+// a blur reads is taken for one blurred again in a part.
+fn blurReads(compositor: *const Compositor, renderer: *const Renderer, address: usize, depth: usize) -> ui.Rect {
+    const surface = state.surfaceAt(address)
+    const output = scene.outputRect(compositor)
+    const reach = scene.BLUR_REACH
+    var reads = ui.rect(0, 0, 0, 0)
+    if surface.*.hasBlur && surface.*.hasContent {
+        const bounds = scene.blurBounds(surface)
+        const area = ui.intersect(bounds, output)
+        if !ui.isEmpty(ui.intersect(area, renderer.*.clip)) && !(scene.cardBlurKept(compositor, surface, bounds) && ui.isEmpty(ui.intersect(scene.cardBlurStale(surface), renderer.*.clip))) {
+            reads = ui.intersect(ui.rect(area.x - reach, area.y - reach, area.width + reach * 2, area.height + reach * 2), output)
+        }
+    }
+    if depth == 0 && surface.*.role == state.ROLE_TOPLEVEL {
+        // Its title bar's (drawDecoration: none for a bar that is kept).
+        const bar = scene.titleBlurBounds(surface)
+        if !ui.isEmpty(ui.intersect(bar, renderer.*.clip)) && !scene.barKept(compositor, surface) {
+            reads = scene.unionRect(reads, ui.intersect(ui.rect(bar.x - reach, bar.y - reach, bar.width + reach * 2, bar.height + reach * 2), output))
+        }
+    }
+    var index: usize = 0
+    while index < surface.*.children.length && depth < 16 {
+        reads = scene.unionRect(reads, blurReads(compositor, renderer, state.listAt(surface.*.children, index), depth + 1))
+        index += 1
+    }
+    return reads
+}
+
+// How many surfaces a stack may have for markHidden to look at each
+// against those above it.
+const HIDDEN_MOST: usize = 96
+
+// Marks the surfaces of the stack that this frame leaves out
+// (Surface.cardHidden): all that one draws in the frame's part (its
+// buffer, its subsurfaces, a toplevel's frame and title bar) lies under
+// the own pixels of an opaque surface above it (covers), and nothing
+// between the two, nor that one, touches those pixels: no blur made in
+// this frame reads them (blurReads), and no surface that is drawn lies
+// over them (its title bar and frame are kept as a frame drew them over
+// what is behind them, which must then be there). Such a surface is not
+// uploaded, blurred or drawn; the frame is the same, since every pixel
+// it would have drawn is drawn over. From the top down, so that a
+// surface under two hidden ones is found hidden too.
+fn markHidden(compositor: *Compositor, renderer: *Renderer) -> void {
+    const count = compositor.*.stack.length
+    const looks = !compositor.*.noHiddenSkip && count <= HIDDEN_MOST && !ui.isEmpty(renderer.*.clip)
+    var index = count
+    while index > 0 {
+        index -= 1
+        const address = state.listAt(compositor.*.stack, index)
+        const surface = state.surfaceAt(address)
+        surface.*.cardHidden = false
+        if !looks || !scene.shown(address) { continue }
+        const part = ui.intersect(scene.surfaceBounds(surface), renderer.*.clip)
+        if ui.isEmpty(part) { continue }
+        var above = index + 1
+        while above < count {
+            const other = state.listAt(compositor.*.stack, above)
+            above += 1
+            const upper = state.surfaceAt(other)
+            if !scene.shown(other) || upper.*.cardHidden { continue }
+            const read = !ui.isEmpty(ui.intersect(blurReads(compositor, renderer, other, 0), part))
+            if !read && covers(compositor, renderer, other, part) {
+                surface.*.cardHidden = true
+                break
+            }
+            if read || !ui.isEmpty(ui.intersect(scene.surfaceBounds(upper), part)) { break }
+        }
+    }
+}
+
+// Composes into frame slot `slot` (0 or 1: nested, the host window's
+// first or second buffer; freestanding, the dumb buffer) what the slot
+// lacks (compositor.composeRegion; the whole output where the slot holds
+// no whole frame, see the top) and waits for it; false when Vulkan failed.
+// A frame composed into slot `slot` and waited for: begin, then finish.
+pub fn compose(compositor: *Compositor, slot: usize) -> bool { return begin(compositor, slot) && finish(compositor) }
+
+// A frame recorded for slot `slot` and handed to the card, which runs it
+// while the caller goes on: `flying` until finish ends it. At most one
+// frame is in flight (one still there is ended first), and while one is,
+// nothing it reads is released, rewritten or made anew: what would is
+// held back until the card is done (settle, and each place that says
+// so). True with nothing in flight: the frame had nothing to ask the card
+// (finish then has nothing to do). False: no frame (whyNot); the caller
+// leaves the card.
+pub fn begin(compositor: *Compositor, slot: usize) -> bool {
+    if compositor.*.renderer == 0 || !finish(compositor) { return false }
+    if beginFrame(compositor, slot) { return true }
+    // (A blur this frame made and said it keeps may not be on the card.)
+    scene.renewBlurs(compositor)
+    return false
+}
+
+// The frame in flight ended: waited for when the card is not done with it
+// yet (landed asks), its slot whole, its part copied out into the
+// output's buffer, the capture's frame said. True as well with nothing in
+// flight. False: the card did not finish the frame.
+pub fn finish(compositor: *Compositor) -> bool {
+    if compositor.*.renderer == 0 { return false }
+    if finishFrame(compositor) { return true }
+    scene.renewBlurs(compositor)
+    return false
+}
+
+// Whether a frame is in flight (begin without its finish).
+pub fn flying(compositor: *Compositor) -> bool { return compositor.*.renderer != 0 && rendererOf(compositor).*.flying }
+
+// Whether finish would not wait: nothing is in flight, or the card is
+// done with the frame (or lost: finish says).
+pub fn landed(compositor: *Compositor) -> bool {
+    if compositor.*.renderer == 0 { return true }
+    const renderer = rendererOf(compositor)
+    return !renderer.*.flying || renderer.*.landed || gpu.pendingDone(renderer.*.context)
+}
+
+// What signals the end of the frame in flight, for the loop's wait set: a
+// handle readable when the card is done with it; -1 with nothing in
+// flight, the card done already, or a driver that gives none (landed is
+// asked then).
+pub fn flightHandle(compositor: *Compositor) -> isize {
+    if compositor.*.renderer == 0 { return -1 }
+    const renderer = rendererOf(compositor)
+    if !renderer.*.flying || renderer.*.landed { return -1 }
+    return gpu.pendingHandle(renderer.*.context)
+}
+
+// The card's part of the frame in flight waited for now: after it,
+// what the frame reads may be released, rewritten or made anew. The
+// frame stays in flight for its finish, which then does not wait.
+fn land(compositor: *Compositor, renderer: *Renderer) -> void {
+    if !renderer.*.flying || renderer.*.landed { return }
+    renderer.*.landed = true
+    renderer.*.flightFailed = !gpu.finishPending(renderer.*.context)
+    compositor.*.cardFlying = false
+    // What was given up while the frame was in flight.
+    var index: usize = 0
+    while index < renderer.*.laterCount {
+        gpu.destroyBuffer(renderer.*.context, &renderer.*.later[index])
+        index += 1
+    }
+    renderer.*.laterCount = 0
+}
+
+pub fn settle(compositor: *Compositor) -> void {
+    if compositor.*.renderer == 0 { return }
+    land(compositor, rendererOf(compositor))
+}
+
+// A buffer of the card's given up: destroyed now, or, while a frame that
+// may read it is in flight, when the card is done with that frame.
+fn drop(compositor: *Compositor, renderer: *Renderer, buffer: *gpu.Buffer) -> void {
+    if renderer.*.flying && !renderer.*.landed {
+        if renderer.*.laterCount < renderer.*.later.length {
+            renderer.*.later[renderer.*.laterCount] = buffer.*
+            renderer.*.laterCount += 1
+            return
+        }
+        land(compositor, renderer)
+    }
+    gpu.destroyBuffer(renderer.*.context, buffer)
+}
+
+fn finishFrame(compositor: *Compositor) -> bool {
+    const renderer = rendererOf(compositor)
+    if !renderer.*.flying { return true }
+    land(compositor, renderer)
+    renderer.*.flying = false
+    if renderer.*.flightFailed { return false }
+    const slot = renderer.*.flightSlot
+    const area = renderer.*.flightArea
+    renderer.*.whole[slot] = true
+    if renderer.*.flightTaking { renderer.*.staticStale = false }
+    if renderer.*.flightCapture != 0 {
+        compositor.*.captureFrame = renderer.*.flightCapture + @intCast(usize, renderer.*.targetOffsets[slot]) * 4
+        compositor.*.captureFrameStride = @intCast(usize, renderer.*.stride) * 4
+    }
+    const copying = state.microseconds()
+    compositor.*.gpuMicros += copying - renderer.*.flightSubmitted
+    if renderer.*.flightCopies {
+        // From the frame in host memory (rows `stride` pixels apart) into
+        // the output buffer.
+        const source = renderer.*.readback.*.address + @intCast(usize, renderer.*.targetOffsets[slot]) * 4
+        const row_bytes = compositor.*.width * 4
+        const pitch = renderer.*.copyPitch[slot]
+        if ui.isEmpty(area) { return true }
+        const full = area.x == 0 && area.y == 0 && @intCast(usize, area.width) == compositor.*.width && @intCast(usize, area.height) == compositor.*.height
+        if full && pitch == row_bytes && @intCast(usize, renderer.*.stride) == compositor.*.width {
+            state.copyPixels(renderer.*.copyTo[slot], source, compositor.*.width * compositor.*.height)
+        } else {
+            const left = @intCast(usize, area.x)
+            var row = @intCast(usize, area.y)
+            while row < @intCast(usize, area.y + area.height) {
+                state.copyPixels(renderer.*.copyTo[slot] + row * pitch + left * 4, source + (row * @intCast(usize, renderer.*.stride) + left) * 4, @intCast(usize, area.width))
+                row += 1
+            }
+        }
+        compositor.*.copyMicros += state.microseconds() - copying
+    }
+    return true
+}
+
+fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
     const renderer = rendererOf(compositor)
     const context = renderer.*.context
     renderer.*.target = renderer.*.targets[slot].*.buffer
@@ -1522,19 +2325,79 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
     renderer.*.offscreen = false
     renderer.*.composed += 1
     if renderer.*.testFailure == 2 && renderer.*.composed == 3 { return false }
+    // What is composed: what the slot lacks, or all of the output.
+    const output = scene.outputRect(compositor)
+    var clip = ui.rect(output.x, output.y, output.width, output.height)
+    // (All of it as well with the settings' card-part-frames off.)
+    if renderer.*.whole[slot] && !drawsScaled(compositor) && !compositor.*.noPartFrames { clip = ui.intersect(compositor.*.composeRegion, output) }
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
+    // (Until this frame is on the card whole, the slot holds none: a
+    // frame that fails leaves it half drawn.)
+    const held = renderer.*.whole[slot]
+    renderer.*.whole[slot] = false
+    // Nothing to compose, nothing to write into the picture or to copy
+    // out, nobody capturing: the slot's frame is the scene, and the card
+    // is asked nothing.
+    compositor.*.framePixels += compositor.*.width * compositor.*.height
+    if held && ui.isEmpty(clip) && !renderer.*.checking && compositor.*.captureOutputs == 0 && ui.isEmpty(ui.intersect(compositor.*.copyRegion, output)) {
+        renderer.*.whole[slot] = true
+        renderer.*.wrote = 0
+        renderer.*.copied = 0
+        renderer.*.captureSynced[0] = false
+        renderer.*.captureSynced[1] = false
+        compositor.*.captureFrame = 0
+        renderer.*.idleFrames += 1
+        return true
+    }
     if !gpu.begin(context) { return false }
+    // The settings' card-static-copies: off, the frames read what the
+    // processor filled; on again, the copies are taken anew.
+    const on_card = renderer.*.staticMade && !compositor.*.noStaticCopies
+    if on_card && !renderer.*.staticOnCard { renderer.*.staticStale = true }
+    renderer.*.staticOnCard = on_card
+    // What the processor filled anew (the first frame, a new look) is
+    // taken into the card's memory before anything reads it.
+    const taking = renderer.*.staticOnCard && renderer.*.staticStale
+    if taking {
+        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
+        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
+        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
+    }
     if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
+    if !ui.isEmpty(clip) {
+        renderer.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
+        compositor.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
+        if clip.width != output.width || clip.height != output.height { renderer.*.partFrames += 1 }
+    }
     const width = @intCast(i32, compositor.*.width)
     const height = @intCast(i32, compositor.*.height)
-    blit(compositor, renderer, renderer.*.background.*.buffer, 0, @intCast(u32, compositor.*.width), width, height, 0, 0, true)
     // Windows sliding (animation.mlx) are drawn where the slide has them.
     scene.shiftWindows(compositor, 1)
-    var index: usize = 0
+    // The surfaces that lie wholly under an opaque one in what this
+    // frame draws are left out.
+    markHidden(compositor, renderer)
+    // From the topmost surface that hides everything under it in the
+    // clip; from the background when there is none.
+    var index: usize = compositor.*.stack.length
+    var covered = false
+    while index > 0 && !covered && !ui.isEmpty(clip) {
+        index -= 1
+        covered = covers(compositor, renderer, state.listAt(compositor.*.stack, index), clip)
+    }
+    if covered {
+        drawCover(compositor, renderer, state.listAt(compositor.*.stack, index))
+        index += 1
+    } else {
+        index = 0
+        blit(compositor, renderer, backgroundOf(renderer), 0, @intCast(u32, compositor.*.width), width, height, 0, 0, true)
+    }
     while index < compositor.*.stack.length {
         const address = state.listAt(compositor.*.stack, index)
         const surface = state.surfaceAt(address)
         if !scene.shown(address) {
             // Minimized, or on another workspace.
+        } else if surface.*.cardHidden {
+            // Wholly under an opaque surface in what this frame draws.
         } else if surface.*.role == state.ROLE_TOPLEVEL {
             const focused = address == compositor.*.keyboardFocus
             if surface.*.zooming && drawZoomed(compositor, renderer, address, focused) {
@@ -1562,7 +2425,7 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
         } else if !compositor.*.cursorHidden {
             const cursor = scene.cursorKind(compositor)
             const size = cursors.CURSOR_SIZE
-            blit(compositor, renderer, renderer.*.arrow.*.buffer, cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
+            blit(compositor, renderer, arrowOf(renderer), cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
         }
     }
     if renderer.*.failed { return false }
@@ -1605,33 +2468,19 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool {
         renderer.*.captureSynced[slot] = true
         capture_base = renderer.*.capture.*.address
     }
+    // Handed to the card, which runs it while the loop goes on: finish
+    // ends it.
     const submitted = state.microseconds()
-    if !gpu.submit(context) { return false }
-    if capture_base != 0 {
-        compositor.*.captureFrame = capture_base + @intCast(usize, renderer.*.offset) * 4
-        compositor.*.captureFrameStride = @intCast(usize, renderer.*.stride) * 4
-    }
-    const copying = state.microseconds()
-    compositor.*.gpuMicros += copying - submitted
-    if copies {
-        // From the frame in host memory (rows `stride` pixels apart) into
-        // the output buffer.
-        const source = renderer.*.readback.*.address + @intCast(usize, renderer.*.offset) * 4
-        const row_bytes = compositor.*.width * 4
-        const pitch = renderer.*.copyPitch[slot]
-        if ui.isEmpty(area) { return true }
-        const full = area.x == 0 && area.y == 0 && @intCast(usize, area.width) == compositor.*.width && @intCast(usize, area.height) == compositor.*.height
-        if full && pitch == row_bytes && @intCast(usize, renderer.*.stride) == compositor.*.width {
-            state.copyPixels(renderer.*.copyTo[slot], source, compositor.*.width * compositor.*.height)
-        } else {
-            const left = @intCast(usize, area.x)
-            var row = @intCast(usize, area.y)
-            while row < @intCast(usize, area.y + area.height) {
-                state.copyPixels(renderer.*.copyTo[slot] + row * pitch + left * 4, source + (row * @intCast(usize, renderer.*.stride) + left) * 4, @intCast(usize, area.width))
-                row += 1
-            }
-        }
-        compositor.*.copyMicros += state.microseconds() - copying
-    }
+    if !gpu.submitFrame(context, 0, 0, 0) { return false }
+    renderer.*.flying = true
+    renderer.*.landed = false
+    renderer.*.flightFailed = false
+    compositor.*.cardFlying = true
+    renderer.*.flightSlot = slot
+    renderer.*.flightTaking = taking
+    renderer.*.flightCopies = copies
+    renderer.*.flightArea = ui.rect(area.x, area.y, area.width, area.height)
+    renderer.*.flightCapture = capture_base
+    renderer.*.flightSubmitted = submitted
     return true
 }

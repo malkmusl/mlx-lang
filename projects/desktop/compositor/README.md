@@ -148,13 +148,62 @@ frame's way into the output's memory:
 perf: 60 fps (60 frames in 1003 ms), a frame takes 6337 us on average: composing 4379 us (uploading 0, GPU 0, copying out 0), to the screen 1958 us; 7027 us at most
 ```
 
-`composing` is the renderer's work (in brackets its parts with Vulkan),
+`composing` is the renderer's work (in brackets its parts with Vulkan;
+on brixOS `waiting` is how long a frame's submit stood before the card
+began it, and `composed N of 1000 pixels`, last in the brackets, how much
+of the output the frames composed: what changed, 1000 when every frame
+was all of it, and after it `blurs N made M kept`: the blurs behind
+surfaces the frames made anew and those they took from what the card
+keeps of them, and `bars N drawn M kept`: the same of the windows' title
+bars, and `blurs in part N`: the kept blurs of which a frame blurred a
+part again, because something changed below the surface there; and, last
+in the brackets with any renderer, `stall N`: the loop's longest time
+between two waits in the period, microseconds, in which no input and no
+client was served. With the card's frames handed in and shown at their
+end, `GPU` is the time from a frame's handing in to its end, which the
+loop does not wait: the stall stays below it; with `frames = wait` the
+stall has every frame's card time in it),
 `to the screen` the copy of the composed rows into a dumb buffer or, on
 brixOS, into the framebuffer; what is left of a frame's time is the
 bookkeeping around the two. The line comes with the first frame a second
 or more after the last line's, so it can span a rest; past five seconds
 it gives no rate (`perf: 3 frames in 12034 ms with a rest, a frame takes
 ...`).
+
+### The card's renderer, part by part
+
+On brixOS the card's renderer is built of parts, each of which can be
+turned off by itself: a line in `/system/settings/desktop.conf` (for
+every session, the greeter's too) or in the user's
+`~/.config/mlx/compositor.conf` (which decides where both name a
+setting). Off, that part alone works as before it was built, and the
+picture is the same; the file is read again while the compositor runs
+(twice a second), and everything is drawn anew after a change.
+
+| Setting | Off, the renderer ... | In the `perf:` line |
+| --- | --- | --- |
+| `card-kept-blurs = off` | makes every blur behind a surface anew out of each frame that draws it, and every damage near a blurred surface takes in all the blur reads | `blurs N made 0 kept` |
+| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
+| `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
+| `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
+| `card-hidden-surfaces = off` | draws a surface that lies wholly under an opaque one all the same (uploads it, makes its blur, draws its bar), unless the opaque one covers all the frame draws | - |
+| `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
+| `frames = wait` | waits for every frame where it hands it to the card, as before frames were shown at their end: input and the clients' requests wait the card's time of every frame. Without the line (or `frames = ahead`) a frame is handed in, the loop goes on, and the frame is shown and its frame callbacks go out when the card is done with it; at most one frame is with the card, and what is damaged meanwhile gathers for the next | `stall N` (the loop's longest time between two waits in the period, microseconds), last in the bracket group; `card: every frame is waited for ...` or `card: frames are handed in ...` in the log at the card's first frame |
+| `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
+
+The compositor's log says what is off, at its start and whenever the
+settings are read again:
+
+```
+card: off by the settings: kept blurs, part frames
+```
+
+To find which part a wrong picture or a slow frame comes from, turn them
+off one at a time, blurs in part, kept blurs and kept title bars first
+(they are the ones that can show something stale), then part frames; `renderer = cpu`
+takes the card out of the compositor altogether (programs have their own
+switch, `canvas = cpu` in the same file).
 
 Each title bar shows the window's frames per second (the buffers it
 committed) and the desktop's (frames shown). Shown frames follow the
@@ -1179,6 +1228,17 @@ as a dma-buf and imported with `VK_EXT_external_memory_dma_buf`, the
 shader stepping rows by the buffer's pitch). A client buffer is therefore
 kept until the client commits the next one, then released. The result is
 pixel-identical to the CPU renderer.
+
+A frame is composed in the part of the output that changed (the scene's
+damage for the frame's buffer, see "Drawing only what changed") and
+nowhere else: the buffer keeps the frame before, every dispatch is cut to
+that part before it is recorded, and one with nothing in it is not
+recorded at all. A blur made out of the frame has all it reads in that
+part (the damage takes a touched blur in whole while this renderer
+composes, which keeps none). Where an XRGB surface covers the part,
+nothing under it is drawn. A frame with nothing to compose, write or copy
+out asks the card nothing. Frames that draw a window scaled (growing open,
+the previews) and the first frame into a buffer are composed whole.
 
 Drivers that cannot import the output or that shared memory (RADV and the
 other amdgpu drivers import only anonymous host memory, not the memfd
