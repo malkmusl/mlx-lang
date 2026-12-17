@@ -1408,6 +1408,110 @@ second old) and
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
 
+## brixOS kernel: the graphics card's power (stage 8, RX 580)
+
+Nothing of this section has run on the real card yet: it is built and
+held by host tests against a model of the card's controller (the SMC)
+and a ROM made up in the test (tests/543_gpu_engines_power_runtime.mlx,
+tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
+(smu7_hwmgr.c, polaris10_smumgr.c, smu7_thermal.c, ppatomctrl.c,
+smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
+projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
+gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
+system_graphics' what 2 to 10 (spec/04-stdlib/os/brix.xml, call 87;
+kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
+
+What a default boot does (stage 8, as before this work): P1 reads the
+card's own PowerPlay tables from its ROM, every offset and value held
+against bounds; P2 switches the SMC's power management on as Linux does
+with engine levels and SMC voltage control alone, enables the boot level
+alone and reads its clock back; P3 enables the highest level alone and
+reads its clock back (a card within 10 C of the guard's limit waits at
+the boot level). Any refusal or failure changes nothing more, goes the
+way back (Linux's disable order) and says the step in one line.
+
+New at a default boot:
+
+- The guard on the engine clock (from the timer's tick, never waiting)
+  goes by the clock it reads back, not by the SMC's yes: at 80 C (or 5 C
+  under the card's own target where that is lower) the boot level alone
+  is asked for, 10 C below that the mode's level again; a level that is
+  not taken is said (the first three times) and asked for again while
+  the reading calls for it. The watch's marks at 85 C (no new work) and
+  95 C (every ring stopped) hold as before, and the temperature is read
+  on after the 95 C mark.
+- A start that finds the SMC's power management on (a start before that
+  did not come down) asks for the boot level of the table the SMC holds,
+  each value of it checked first, then switches off as the stage's way
+  back does, and goes up from there.
+- The clock stretcher is set up as Linux sets it up
+  (polaris10_populate_clock_stretcher_data_table) for the levels the
+  card's table marks as stretched; a fuse or a range that is not
+  Linux's leaves the stretcher off, and says so.
+- One line reads the fan and changes nothing ("gpu: the fan, read and
+  not changed: ..."): its mode, duty, speed and the card's fan table.
+
+By request only (never at a boot), with `gpuclock` from the first
+process or a process of user 0; every other processor is held still for
+a change, about a second, and each request has one line in the kernel's
+log:
+
+    gpuclock show            read only: mode, level, clock read back,
+                             temperature, the guard's counts, the fan
+    gpuclock boot|top|auto   the boot level alone; the highest level
+                             alone (the boot's mode); every level, the
+                             SMC choosing by the card's activity. A
+                             change is the stage's own way back, then
+                             up again; a way up that does not pass
+                             leaves the card as the firmware left it
+    gpuclock fan smc         the SMC's own fan control by the card's fan
+                             table (polaris10_thermal_setup_fan_table,
+                             PPSMC_StartFanControl by the table), within
+                             bounds; the guard gives the fan back to the
+                             firmware's mode where it finds it standing
+                             5 C or more over the table's target
+    gpuclock fan firmware    the fan back in the firmware's mode (mode
+                             and lowest duty's temperature first, then
+                             PPSMC_StopFanControl, then the SMC's table)
+    gpuclock memory show     M1: the card's memory levels, what the SMC
+                             holds for them and the timings the ROM's
+                             own table (DynamicMemorySettings) gives,
+                             run with hands that record and write
+                             nothing; nothing of the card changes
+    gpuclock memory top      M2: the SMC's side of a memory clock's
+                             switch put in place (memory levels enabled
+                             for activity, the display's gap,
+                             PPSMC_MSG_SetVBITimeout, PPSMC_HasDisplay),
+                             each word read back; the arbiter's timings
+                             in the SMC's RAM are held against a fresh
+                             run of the ROM's table and no timing is
+                             made up; the memory clock is NOT switched
+    gpuclock memory boot     that taken back
+
+Every way back gives the fan back first and takes the memory side back
+before the stage's own tables; the guard takes the memory side back
+before it lowers the clock.
+
+What remains:
+
+- The first run on the real card, in the order `show`, `boot`, `top`,
+  `auto`, then the fan, then `memory show`; its lines decide what is
+  next.
+- M3, the memory clock's switch itself (the memory's own timings
+  written, the SMC's memory levels switched on): not built. It waits for
+  the real card's 'gpu: memory show:' lines.
+- The fan under the SMC's control does not stop when the card is cool
+  (Linux's PPSMC_MSG_EnableZeroRpm is not sent), and the control is
+  started by the table (FAN_CONTROL_TABLE); Linux starts its fuzzy
+  control instead on a card whose table and settings ask for that, so
+  this is Linux's less-used branch.
+- A start that finds the fan's mode register in the SMC's static mode
+  from a start that did not come down only says so in the fan's line; it
+  is not handled (nor is it under Linux).
+- "User 0" is every process that was not given another identity
+  (identity_set): the rule keeps out a process with an identity of its
+  own, not a program started from the console's shell.
+
 ## brixOS kernel
 
 On the branch `brix-kernel` (projects/brix/README.md there): mlx4 has an
