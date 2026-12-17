@@ -8,8 +8,10 @@
 // function gives its most used such slots, a use inside a loop counting
 // LOOP_WEIGHT times per loop around it, one of REGISTERS registers each
 // (x86_64: rbx, r12, r13; aarch64: x19, x20, x21), marked on the slot's
-// alloca (flag bits 4 and 5; lir.registerHome reads them); locals whose
-// live spans do not meet share one (assign). Callees keep
+// alloca (flag bits 4 to 6; lir.registerHome reads them); locals whose
+// live spans do not meet share one (assign; with scratchHomes, those
+// that do not interfere by the liveness of the function's blocks,
+// markCrossed). Callees keep
 // these registers as the ABI asks, so a local held in one lives through
 // calls; the backend saves the ones a function uses in its prologue and
 // restores them on return. A backend that does not look keeps such slots
@@ -19,6 +21,7 @@ const lir = @import("./lir.mlx")
 const escape = @import("./escape.mlx")
 const operands = @import("./operands.mlx")
 const region_loads = @import("./region_loads.mlx")
+const dominance = @import("./dominance.mlx")
 
 pub const REGISTERS: usize = 3
 // How many a client's functions may use (mlx-cc's C and C++ code, with
@@ -55,6 +58,17 @@ const CROSS_FLOAT: usize = 1001
 pub var floatHomes: bool = false
 pub const FLOAT_HOME_BASE: usize = 16
 pub const FLOAT_REGISTERS: usize = 8
+// With scratchHomes, a whole-word integer value or local (not a
+// parameter) whose span has no instruction in it that writes the
+// backend's cache registers (clobbers) may have one of SCRATCH_REGISTERS
+// caller-saved registers (x86_64: r10, r9), homes SCRATCH_HOME_BASE + 1
+// and up: nothing saves or restores them. A call may be the span's last
+// reader of the first (its arguments are moved in parallel, none to
+// r10); the backend keeps both out of its cache in a function that uses
+// them, and sends a lazy load of one read after a call to its slot.
+pub var scratchHomes: bool = false
+pub const SCRATCH_HOME_BASE: usize = 5
+pub const SCRATCH_REGISTERS: usize = 2
 const OPERAND_CAPACITY: usize = 64
 const LOOP_WEIGHT: usize = 8
 const WEIGHT_LIMIT: usize = 1073741824
@@ -114,6 +128,9 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
         spans.branches = words + count * 5
         spans.calls = words + count * 6
         spans.kinds = words + count * 7
+        spans.clobbers = words + count * 8
+        spans.bits = words + count * 9
+        spans.crossed = words + count * 10
     }
     var index: usize = 0
     while index < count {
@@ -127,11 +144,20 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
     weighLoops(ir, allocator, weights, spans.loops, count)
     if valueHomeCapacity != 0 {
         markCrossBlockValues(ir, widths, spans.order, count)
-        countCalls(ir, spans.calls, count)
+        countCalls(ir, spans.calls, spans.clobbers, count)
     }
     scoreSlots(ir, weights, scores, widths, count)
     if valueHomeCapacity != 0 && floatHomes { markFloatSlots(ir, spans.kinds, count) }
+    if valueHomeCapacity != 0 && scratchHomes {
+        graph = dominance.compute(ir, allocator)
+        graphReady = true
+        graphAllocator = allocator
+    }
     const given = assign(ir, scores, widths, spans, count)
+    if graphReady {
+        dominance.deinit(&graph)
+        graphReady = false
+    }
     allocator.free(weight_memory.?, count * 8, 8)
     allocator.free(score_memory.?, count * 8, 8)
     allocator.free(width_memory.?, count * 8, 8)
@@ -144,7 +170,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
 // branch goes back to (NONE: none), the candidates in the order they
 // are given registers, the register each was given, and a function's
 // branches back.
-const SPAN_ARRAYS: usize = 8
+const SPAN_ARRAYS: usize = 11
 const Spans = struct {
     firsts: [*]usize,
     lasts: [*]usize,
@@ -156,6 +182,13 @@ const Spans = struct {
     calls: [*]usize,
     // (floatHomes: markFloatSlots.)
     kinds: [*]usize,
+    // (scratchHomes: countCalls; then, by the blocks' liveness, a
+    // candidate's bit among its function's and whether a call reads it
+    // or it is live across an instruction that writes the caller-saved
+    // registers: markCrossed.)
+    clobbers: [*]usize,
+    bits: [*]usize,
+    crossed: [*]usize,
 }
 // A slot's kinds entry: not yet loaded or stored, loaded and stored as
 // a float of 32 or 64 bits only (the entry is the bits), or otherwise.
@@ -299,15 +332,71 @@ fn writesFloatRegisters(op: lir.Opcode) -> bool {
         op == lir.Opcode.external_value || op == lir.Opcode.clone_thread
 }
 
-// calls[i]: how many instructions before i write the float registers.
-fn countCalls(ir: *lir.Lir, calls: [*]usize, count: usize) -> void {
+// Whether an instruction may write the backend's cache registers (the
+// caller-saved general ones): x86_64 State.clobbersCache.
+fn clobbersScratch(op: lir.Opcode) -> bool {
+    return op == lir.Opcode.call || op == lir.Opcode.direct_call || op == lir.Opcode.syscall || op == lir.Opcode.mem_copy ||
+        op == lir.Opcode.clone_thread || op == lir.Opcode.external || op == lir.Opcode.external_value || op == lir.Opcode.atomic_rmw ||
+        op == lir.Opcode.byte_mask_64
+}
+
+// calls[i]: how many instructions before i write the float registers;
+// clobbers[i], the caller-saved general ones.
+fn countCalls(ir: *lir.Lir, calls: [*]usize, clobbers: [*]usize, count: usize) -> void {
     var seen: usize = 0
+    var written: usize = 0
     var index: usize = 0
     while index < count {
         calls[index] = seen
-        if writesFloatRegisters(lir.instAt(ir, index).*.opcode) { seen += 1 }
+        clobbers[index] = written
+        const op = lir.instAt(ir, index).*.opcode
+        if writesFloatRegisters(op) { seen += 1 }
+        if clobbersScratch(op) { written += 1 }
         index += 1
     }
+}
+
+// (scratchHomes: the blocks of the LIR run works on, for markCrossed.)
+var graph: dominance.Dominance = undefined
+var graphReady: bool = false
+var graphAllocator: allocator_module.Allocator = undefined
+// spans.crossed: a call reads the candidate; it is live across (or read
+// by another) instruction that writes the caller-saved registers.
+const CROSSED_CALL_READ: usize = 1
+const CROSSED: usize = 2
+const CROSSED_UNKNOWN: usize = 4
+// From markCrossed too: per candidate (its bit among its function's), the
+// candidates live where it is written or read there (but a copy's other
+// end), which may not share its register; interferenceWords 0 when the
+// function's spans decide instead.
+var interference: [*]usize = undefined
+var interferenceWords: usize = 0
+var interferenceWidth: usize = 0
+
+fn interfere(spans: Spans, a: usize, b: usize) -> void {
+    const left = spans.bits[a]
+    const right = spans.bits[b]
+    setBit(interference + left * interferenceWidth, right)
+    setBit(interference + right * interferenceWidth, left)
+}
+
+// Whether scratch home `register` may hold the candidate (scratchHomes):
+// no instruction that writes it where the candidate is live (crossed,
+// from the liveness of the function's blocks; else nothing in its span),
+// but a call that reads it when that is the first (r10, no argument's).
+fn scratchFits(ir: *lir.Lir, spans: Spans, candidate: usize, register: usize, count: usize) -> bool {
+    const crossed = spans.crossed[candidate]
+    if crossed & CROSSED_UNKNOWN == 0 {
+        if crossed & CROSSED != 0 { return false }
+        return crossed & CROSSED_CALL_READ == 0 || register == SCRATCH_HOME_BASE + 1
+    }
+    const first = spans.firsts[candidate]
+    const last = spans.lasts[candidate]
+    if last >= count || first >= last { return false }
+    if spans.clobbers[last] != spans.clobbers[first + 1] { return false }
+    const op = lir.instAt(ir, last).*.opcode
+    if !clobbersScratch(op) { return true }
+    return register == SCRATCH_HOME_BASE + 1 && (op == lir.Opcode.call || op == lir.Opcode.direct_call)
 }
 
 // kinds[slot] (floatHomes): the bits of the float every load of the slot
@@ -628,6 +717,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
         }
         at += 1
     }
+    if scratchHomes && valueHomeCapacity != 0 { markCrossed(ir, spans, start, end, candidates, count) }
     var given: usize = 0
     at = 0
     while at < candidates {
@@ -644,7 +734,7 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
             const last = spans.lasts[candidate]
             if last >= count || first + 1 >= count || (last > first + 1 && spans.calls[last] != spans.calls[first + 1]) { register = last_register + 1 }
             while register <= last_register {
-                if fits(spans, at, register) { break }
+                if fits(ir, spans, at, register) { break }
                 register += 1
             }
             if register > last_register && float_slot {
@@ -652,8 +742,20 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
                 last_register = registerCount
             }
         }
+        if register == 1 && scratchHomes && valueHomeCapacity != 0 && !isParameter(ir, candidate, count) {
+            // (A caller-saved register first, when the span lets it.)
+            var scratch = SCRATCH_HOME_BASE + 1
+            while scratch <= SCRATCH_HOME_BASE + SCRATCH_REGISTERS {
+                if scratchFits(ir, spans, candidate, scratch, count) && fits(ir, spans, at, scratch) { break }
+                scratch += 1
+            }
+            if scratch <= SCRATCH_HOME_BASE + SCRATCH_REGISTERS {
+                register = scratch
+                last_register = scratch
+            }
+        }
         while register <= last_register {
-            if fits(spans, at, register) { break }
+            if fits(ir, spans, at, register) { break }
             register += 1
         }
         if register <= last_register {
@@ -671,6 +773,10 @@ fn assignFunction(ir: *lir.Lir, scores: [*]usize, widths: [*]usize, spans: Spans
             given += 1
         }
         at += 1
+    }
+    if interferenceWords != 0 {
+        unsafe { graphAllocator.free(@ptrCast([*]u8, interference), interferenceWords * 8, 8) }
+        interferenceWords = 0
     }
     return given
 }
@@ -708,13 +814,272 @@ fn widen(spans: Spans, candidate: usize, loop_count: usize) -> void {
 // Whether register `register` is free over the span of the candidate at
 // `at` in the order: no candidate before it given that register has a
 // span that meets it.
-fn fits(spans: Spans, at: usize, register: usize) -> bool {
+fn fits(ir: *lir.Lir, spans: Spans, at: usize, register: usize) -> bool {
     const candidate = spans.order[at]
     var other: usize = 0
     while other < at {
         const placed = spans.order[other]
-        if spans.registers[placed] == register && spans.firsts[placed] <= spans.lasts[candidate] && spans.firsts[candidate] <= spans.lasts[placed] { return false }
+        if spans.registers[placed] == register {
+            if interferenceWords != 0 {
+                if hasBit(interference + spans.bits[candidate] * interferenceWidth, spans.bits[placed]) { return false }
+            } else if spans.firsts[placed] <= spans.lasts[candidate] && spans.firsts[candidate] <= spans.lasts[placed] && !joined(ir, spans, placed, candidate) {
+                return false
+            }
+        }
         other += 1
     }
     return true
+}
+
+// Whether the spans of `a` and `b` meet only where one is copied to the
+// other: one's last access, the other's first, a whole-word store of the
+// value into the local or the value loaded from it. The register then
+// holds the one up to there and the other from there on.
+fn joined(ir: *lir.Lir, spans: Spans, a: usize, b: usize) -> bool {
+    if spans.lasts[a] == spans.firsts[b] && spans.firsts[a] < spans.lasts[a] { return copies(ir, spans.lasts[a], a, b) }
+    if spans.lasts[b] == spans.firsts[a] && spans.firsts[b] < spans.lasts[b] { return copies(ir, spans.lasts[b], b, a) }
+    return false
+}
+
+fn copies(ir: *lir.Lir, index: usize, from: usize, to: usize) -> bool {
+    const inst = lir.instAt(ir, index)
+    if inst.*.opcode == lir.Opcode.store { return inst.*.arg0 == to && inst.*.arg1 == from && inst.*.arg0 != inst.*.arg1 && lir.instAt(ir, to).*.opcode == lir.Opcode.alloca }
+    if inst.*.opcode == lir.Opcode.load { return index == to && inst.*.arg0 == from && lir.instAt(ir, from).*.opcode == lir.Opcode.alloca }
+    return false
+}
+
+// The candidates' entries in spans.crossed (assignFunction's first
+// `candidates` in spans.order, bit `at` each), from their liveness over
+// the function's blocks: a slot is read by its loads and written by its
+// stores, a value written where it is made and read by its readers.
+// CROSSED_UNKNOWN for all when the function's edges are not all known
+// or the memory is not there.
+fn markCrossed(ir: *lir.Lir, spans: Spans, start: usize, end: usize, candidates: usize, count: usize) -> void {
+    var at: usize = 0
+    while at < candidates {
+        const candidate = spans.order[at]
+        spans.bits[candidate] = at
+        spans.crossed[candidate] = CROSSED_UNKNOWN
+        at += 1
+    }
+    if !graphReady || candidates == 0 { return }
+    const first_block = graph.blockOf[start]
+    const last_block = graph.blockOf[end - 1]
+    if graph.trusted[first_block] == 0 { return }
+    const blocks = last_block + 1 - first_block
+    const width = (candidates + 63) / 64
+    const total = blocks * width * 4
+    const memory = graphAllocator.alloc(total * 8, 8)
+    if memory == null { return }
+    var sets: [*]usize = undefined
+    unsafe { sets = @ptrCast([*]usize, memory.?) }
+    var word: usize = 0
+    while word < total {
+        sets[word] = 0
+        word += 1
+    }
+    // (Per block: gen, kill, in, out.)
+    const gen = sets
+    const kill = sets + blocks * width
+    const live_in = sets + blocks * width * 2
+    const live_out = sets + blocks * width * 3
+    var buffer: [OPERAND_CAPACITY]usize = undefined
+    var known = true
+    var block: usize = 0
+    while block < blocks {
+        const base = block * width
+        var index = graph.first[first_block + block]
+        const last = blockLast(first_block + block)
+        while index <= last {
+            const inst = lir.instAt(ir, index)
+            if inst.*.opcode != lir.Opcode.dead {
+                const read = readCandidates(ir, spans, inst, start, end, &buffer)
+                if read > OPERAND_CAPACITY { known = false }
+                var operand: usize = 0
+                while operand < read && operand < OPERAND_CAPACITY {
+                    const bit = spans.bits[buffer[operand]]
+                    if !hasBit(kill + base, bit) { setBit(gen + base, bit) }
+                    operand += 1
+                }
+                const written = writtenCandidate(ir, spans, inst, index, start, end)
+                if written != lir.NONE { setBit(kill + base, spans.bits[written]) }
+            }
+            index += 1
+        }
+        block += 1
+    }
+    if !known {
+        graphAllocator.free(memory.?, total * 8, 8)
+        return
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var down = blocks
+        while down > 0 {
+            down -= 1
+            const base = down * width
+            var successor: usize = 0
+            while successor < 2 {
+                const next = graph.successors[(first_block + down) * 2 + successor]
+                if next != lir.NONE && next >= first_block && next <= last_block {
+                    word = 0
+                    while word < width {
+                        live_out[base + word] = live_out[base + word] | live_in[(next - first_block) * width + word]
+                        word += 1
+                    }
+                }
+                successor += 1
+            }
+            word = 0
+            while word < width {
+                const value = gen[base + word] | (live_out[base + word] & ~kill[base + word])
+                if value != live_in[base + word] {
+                    live_in[base + word] = value
+                    changed = true
+                }
+                word += 1
+            }
+        }
+    }
+    const interference_memory = graphAllocator.alloc(candidates * width * 8, 8)
+    if interference_memory == null {
+        graphAllocator.free(memory.?, total * 8, 8)
+        return
+    }
+    unsafe { interference = @ptrCast([*]usize, interference_memory.?) }
+    interferenceWords = candidates * width
+    interferenceWidth = width
+    word = 0
+    while word < interferenceWords {
+        interference[word] = 0
+        word += 1
+    }
+    at = 0
+    while at < candidates {
+        spans.crossed[spans.order[at]] = 0
+        at += 1
+    }
+    // Each block backwards from what is live out of it (kept in its out
+    // set, which is no longer needed).
+    block = 0
+    while block < blocks {
+        const live = live_out + block * width
+        var index = blockLast(first_block + block) + 1
+        const first = graph.first[first_block + block]
+        while index > first {
+            index -= 1
+            const inst = lir.instAt(ir, index)
+            const op = inst.*.opcode
+            if op == lir.Opcode.dead { continue }
+            const written = writtenCandidate(ir, spans, inst, index, start, end)
+            const read = readCandidates(ir, spans, inst, start, end, &buffer)
+            // (The local a store copies a value into, or a value loaded
+            // from a local: the two may share a register.)
+            var source = lir.NONE
+            if written != lir.NONE && op == lir.Opcode.store && isCandidateIn(spans, inst.*.arg1, start, end) { source = inst.*.arg1 }
+            if written != lir.NONE && op == lir.Opcode.load && isCandidateIn(spans, inst.*.arg0, start, end) && lir.instAt(ir, inst.*.arg0).*.opcode == lir.Opcode.alloca { source = inst.*.arg0 }
+            word = 0
+            while word < width {
+                var bits = live[word]
+                while bits != 0 {
+                    const low = bits & (~bits + 1)
+                    const bit = word * 64 + trailingZeros(low)
+                    const candidate = spans.order[bit]
+                    if clobbersScratch(op) && candidate != written { spans.crossed[candidate] = spans.crossed[candidate] | CROSSED }
+                    if written != lir.NONE && candidate != written && candidate != source { interfere(spans, written, candidate) }
+                    bits = bits & ~low
+                }
+                word += 1
+            }
+            if written != lir.NONE { clearBit(live, spans.bits[written]) }
+            var operand: usize = 0
+            while operand < read && operand < OPERAND_CAPACITY {
+                const candidate = buffer[operand]
+                setBit(live, spans.bits[candidate])
+                // (Its result may be written before its operands are read.)
+                if written != lir.NONE && candidate != written && candidate != source { interfere(spans, written, candidate) }
+                if clobbersScratch(op) {
+                    if op == lir.Opcode.call || op == lir.Opcode.direct_call {
+                        spans.crossed[candidate] = spans.crossed[candidate] | CROSSED_CALL_READ
+                    } else {
+                        spans.crossed[candidate] = spans.crossed[candidate] | CROSSED
+                    }
+                }
+                operand += 1
+            }
+        }
+        block += 1
+    }
+    graphAllocator.free(memory.?, total * 8, 8)
+}
+
+// The candidates (spans.registers 0) an instruction reads, into
+// `buffer`: a slot its load reads, the values among its operands (not a
+// slot as a load's or store's address). How many (more than
+// OPERAND_CAPACITY: too many).
+fn readCandidates(ir: *lir.Lir, spans: Spans, inst: *lir.Inst, start: usize, end: usize, buffer: [*]usize) -> usize {
+    var found: usize = 0
+    const op = inst.*.opcode
+    if op == lir.Opcode.load && isCandidateIn(spans, inst.*.arg0, start, end) {
+        buffer[0] = inst.*.arg0
+        found = 1
+    }
+    var operands_read: [OPERAND_CAPACITY]usize = undefined
+    const read = operands.collect(ir, inst.*, &operands_read, OPERAND_CAPACITY)
+    if read > OPERAND_CAPACITY { return OPERAND_CAPACITY + 1 }
+    var at: usize = 0
+    while at < read {
+        const value = operands_read[at]
+        var address = false
+        if (op == lir.Opcode.load || op == lir.Opcode.store) && value == inst.*.arg0 && lir.instAt(ir, value).*.opcode == lir.Opcode.alloca { address = true }
+        if !address && isCandidateIn(spans, value, start, end) {
+            if found >= OPERAND_CAPACITY { return OPERAND_CAPACITY + 1 }
+            buffer[found] = value
+            found += 1
+        }
+        at += 1
+    }
+    return found
+}
+
+// The candidate an instruction writes: a slot its store writes, or its
+// own value; NONE for none.
+fn writtenCandidate(ir: *lir.Lir, spans: Spans, inst: *lir.Inst, index: usize, start: usize, end: usize) -> usize {
+    if inst.*.opcode == lir.Opcode.store && isCandidateIn(spans, inst.*.arg0, start, end) && lir.instAt(ir, inst.*.arg0).*.opcode == lir.Opcode.alloca { return inst.*.arg0 }
+    if isCandidateIn(spans, index, start, end) && inst.*.opcode != lir.Opcode.alloca { return index }
+    return lir.NONE
+}
+
+// A block's last instruction (dead ones after its end among them: the
+// graph's own `last` is its dominators' scratch).
+fn blockLast(block: usize) -> usize {
+    if block + 1 < graph.blockCount { return graph.first[block + 1] - 1 }
+    return graph.instructionCount - 1
+}
+
+fn isCandidateIn(spans: Spans, value: usize, start: usize, end: usize) -> bool {
+    return value > start && value < end && spans.registers[value] == 0
+}
+
+fn hasBit(set: [*]usize, bit: usize) -> bool {
+    return set[bit / 64] & (@intCast(usize, 1) << @intCast(u6, bit % 64)) != 0
+}
+
+fn setBit(set: [*]usize, bit: usize) -> void {
+    set[bit / 64] = set[bit / 64] | (@intCast(usize, 1) << @intCast(u6, bit % 64))
+}
+
+fn clearBit(set: [*]usize, bit: usize) -> void {
+    set[bit / 64] = set[bit / 64] & ~(@intCast(usize, 1) << @intCast(u6, bit % 64))
+}
+
+fn trailingZeros(low: usize) -> usize {
+    var count: usize = 0
+    var rest = low
+    while rest > 1 {
+        rest = rest >> 1
+        count += 1
+    }
+    return count
 }
