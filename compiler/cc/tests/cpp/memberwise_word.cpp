@@ -15,10 +15,16 @@ __attribute__((noinline)) long self(int a, int b) {
     return take(pair[1]) * 10 + pair[0].x.v;
 }
 __attribute__((noinline)) long misaligned(const int *s) { P q { { s[1] }, { s[2] } }; return take(q); }
+__attribute__((noinline)) long halfAfter(const P *s) { P q { s->x, s->y }; q.y.v = 11; return take(q); }
+__attribute__((noinline)) long twoSources(const P *s, const P *t) { P q { s->x, t->y }; return take(q); }
+__attribute__((noinline)) long intoSource(P *s) { P q; q.x = s->x; s->y.v = 77; q.y = s->y; return take(q); }
+__attribute__((noinline)) long chained(const P *s) { P a { s->x, s->y }; P b { a.x, a.y }; P c { b.y, b.x }; return take(b) * 100000 + take(c); }
 int main() {
     P p { { 3 }, { -4 } };
     int arr[4] = { 1, 2, 3, 4 };
     printf("%ld %ld %ld\n", copied(&p), swapped(&p), reversed(&p));
     printf("%ld %d\n", written(&p), p.x.v);
     printf("%ld %ld\n", self(7, 8), misaligned(arr));
+    P r { { 6 }, { 2 } };
+    printf("%ld %ld %ld %ld\n", halfAfter(&r), twoSources(&r, &p), intoSource(&r), chained(&r));
 }

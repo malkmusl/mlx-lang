@@ -712,6 +712,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
         }
         index += 1
     }
+    if foldLoads && typeStoreAddress != 0 { mergeCopiedHalves(ir, allocator, &d, &addresses, &regions, write_region, count) }
     // The writes listed per region.
     var next: usize = 0
     var region: usize = 0
@@ -969,7 +970,7 @@ fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses
             lir.setInst(ir, index, copy)
             return true
         }
-        const source = adjacentLoads(ir, d, low.1, high.1, region, addresses, index, block, count)
+        const source = adjacentLoads(ir, d, low.1, high.1, region, addresses, regions, index, block, count)
         if source != lir.NONE {
             // (Two 4-byte loads of adjacent places stored as the halves,
             // nothing written in between but the halves: one 8-byte load
@@ -1067,6 +1068,140 @@ fn splitWord(ir: *lir.Lir, low: usize, high: usize, index: usize, count: usize) 
     return word
 }
 
+// Two 4-byte stores of two 4-byte loads, adjacent places to adjacent
+// places of an unescaped region, in one block (a LayoutPoint copied
+// member by member): one 8-byte load where the later load was and one
+// 8-byte store where the later store was, so a word read of the place
+// later is the one store's (forwarded, or folded to the load) and not
+// two narrower ones'. Nothing between may write what the loads read
+// (only stores to other unescaped regions not theirs) nor read what the
+// stores wrote; each load's one use its store. The earlier store goes,
+// and the earlier load once unread (orphans).
+const MERGE_WINDOW: usize = 12
+fn mergeCopiedHalves(ir: *lir.Lir, allocator: allocator_module.Allocator, d: *dominance.Dominance, addresses: *Addresses, regions: *Regions, write_region: [*]usize, count: usize) -> void {
+    const counted = words(allocator, count)
+    if counted == null { return }
+    const uses = counted.?
+    fill(uses, count, 0)
+    var index: usize = 0
+    while index < count {
+        operands.visit(ir, index, lir.getInst(ir, index), uses, count, operands.COUNT)
+        index += 1
+    }
+    var word_type: usize = 0
+    index = 0
+    while index < count {
+        const first_store = lir.getInst(ir, index)
+        const pair = if first_store.opcode == lir.Opcode.store { partnerStore(ir, d, addresses, regions, uses, index, count) } else { lir.NONE }
+        if pair != lir.NONE {
+            const second_store = lir.getInst(ir, pair)
+            const first_offset = addresses.*.offset[first_store.arg0]
+            const low_store = if addresses.*.offset[second_store.arg0] < first_offset { second_store } else { first_store }
+            const low_load = lir.getInst(ir, low_store.arg1)
+            const last_load = if first_store.arg1 > second_store.arg1 { first_store.arg1 } else { second_store.arg1 }
+            const earlier_load = if first_store.arg1 > second_store.arg1 { second_store.arg1 } else { first_store.arg1 }
+            if word_type == 0 {
+                unsafe { word_type = type_store.Store.integer(@ptrFromInt(*type_store.Store, typeStoreAddress), false, 64) }
+            }
+            var whole = lir.initInst(lir.Opcode.load, word_type)
+            whole.arg0 = low_load.arg0
+            whole.arg1 = 8
+            whole.arg2 = 0
+            lir.setInst(ir, last_load, whole)
+            var merged = lir.initInst(lir.Opcode.store, lir.NONE)
+            merged.arg0 = low_store.arg0
+            merged.arg1 = last_load
+            merged.arg2 = 8
+            lir.setInst(ir, pair, merged)
+            lir.setInst(ir, index, lir.initInst(lir.Opcode.dead, lir.NONE))
+            const region = write_region[index]
+            write_region[index] = lir.NONE
+            if region != lir.NONE { regions.*.writers[region] -= 1 }
+            uses[earlier_load] -= 1
+            if orphanCount < ORPHANS {
+                orphans[orphanCount] = earlier_load
+                orphanCount += 1
+            }
+        }
+        index += 1
+    }
+    free(allocator, uses, count)
+}
+
+// The store after the 4-byte store `index` that mergeCopiedHalves
+// merges it with, or NONE.
+fn partnerStore(ir: *lir.Lir, d: *dominance.Dominance, addresses: *Addresses, regions: *Regions, uses: [*]usize, index: usize, count: usize) -> usize {
+    const first = lir.getInst(ir, index)
+    if storeWidth(first) != 4 || first.arg0 >= count || first.arg1 >= count { return lir.NONE }
+    const region = addresses.*.region[first.arg0]
+    if region == lir.NONE || regions.*.escaped[region] != 0 || addresses.*.offset[first.arg0] == UNKNOWN { return lir.NONE }
+    const first_load = copiedLoad(ir, uses, first.arg1, index, count)
+    if first_load == lir.NONE { return lir.NONE }
+    const block = d.*.blockOf[index]
+    const offset = addresses.*.offset[first.arg0]
+    var at = index + 1
+    while at < count && at <= index + MERGE_WINDOW {
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.store && inst.arg0 < count && addresses.*.region[inst.arg0] == region {
+            if storeWidth(inst) != 4 || inst.arg1 >= count || d.*.blockOf[at] != block { return lir.NONE }
+            const other = addresses.*.offset[inst.arg0]
+            if other == UNKNOWN || (other != offset + 4 && other + 4 != offset) { return lir.NONE }
+            const second_load = copiedLoad(ir, uses, inst.arg1, at, count)
+            if second_load == lir.NONE { return lir.NONE }
+            const a = addressParts(ir, lir.getInst(ir, first_load).arg0, count)
+            const b = addressParts(ir, lir.getInst(ir, second_load).arg0, count)
+            if a.0 == lir.NONE || a.0 != b.0 { return lir.NONE }
+            // (Place to place: the low store's value the low load.)
+            if (other == offset + 4) != (b.1 == a.1 + 4) || (other + 4 == offset) != (a.1 == b.1 + 4) { return lir.NONE }
+            const source_region = addresses.*.region[a.0]
+            if source_region == region { return lir.NONE }
+            const start = if first_load < second_load { first_load } else { second_load }
+            if d.*.blockOf[start] != block || !quietBetween(ir, addresses, regions, start, at, region, source_region, first_load, second_load, index, count) { return lir.NONE }
+            return at
+        }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// The 4-byte integer load `value` is, read by nothing but the store
+// `store` after it: NONE otherwise.
+fn copiedLoad(ir: *lir.Lir, uses: [*]usize, value: usize, store: usize, count: usize) -> usize {
+    if value >= store || uses[value] != 1 { return lir.NONE }
+    const inst = lir.getInst(ir, value)
+    if inst.opcode != lir.Opcode.load || loadWidth(inst) != 4 || floatClass(inst.typeId) || inst.arg0 >= count { return lir.NONE }
+    return value
+}
+
+// Whether from `start` to `end` nothing writes what the loads read or
+// reads what the stores write (mergeCopiedHalves).
+fn quietBetween(ir: *lir.Lir, addresses: *Addresses, regions: *Regions, start: usize, end: usize, region: usize, source_region: usize, first_load: usize, second_load: usize, first_store: usize, count: usize) -> bool {
+    var at = start
+    while at < end {
+        if at != first_load && at != second_load && at != first_store {
+            const op = lir.getInst(ir, at)
+            const quiet = op.opcode == lir.Opcode.dead || op.opcode == lir.Opcode.const_i || op.opcode == lir.Opcode.gep ||
+                op.opcode == lir.Opcode.add || op.opcode == lir.Opcode.sub || op.opcode == lir.Opcode.shl || op.opcode == lir.Opcode.shr ||
+                op.opcode == lir.Opcode.bit_and || op.opcode == lir.Opcode.bit_or || op.opcode == lir.Opcode.bit_xor || op.opcode == lir.Opcode.extend ||
+                op.opcode == lir.Opcode.copy || op.opcode == lir.Opcode.cast || op.opcode == lir.Opcode.bitcast || op.opcode == lir.Opcode.frame_local ||
+                op.opcode == lir.Opcode.icmp || op.opcode == lir.Opcode.addr || op.opcode == lir.Opcode.mul
+            if op.opcode == lir.Opcode.label || op.opcode == lir.Opcode.br || op.opcode == lir.Opcode.condbr || op.opcode == lir.Opcode.icmp_br { return false }
+            if op.opcode == lir.Opcode.load {
+                // (Not of the region the stores write.)
+                if op.arg0 >= count || addresses.*.region[op.arg0] == region { return false }
+            } else if op.opcode == lir.Opcode.store {
+                if op.arg0 >= count { return false }
+                const target = addresses.*.region[op.arg0]
+                if target == lir.NONE || target == region || target == source_region || regions.*.escaped[target] != 0 { return false }
+            } else if !quiet {
+                return false
+            }
+        }
+        at += 1
+    }
+    return true
+}
+
 // The loads adjacentLoads found, to drop when nothing reads them.
 const ORPHANS: usize = 64
 var orphans: [ORPHANS]usize = undefined // (per run)
@@ -1075,8 +1210,9 @@ var orphanCount: usize = 0 // (per run)
 // The address of `low`, a 4-byte load, when `high` is a 4-byte load of
 // the 4 bytes after it, both in the block before `index`, and nothing
 // from the first of them to `index` writes memory but stores to the
-// region (unescaped: no other address reaches it): NONE otherwise.
-fn adjacentLoads(ir: *lir.Lir, d: *dominance.Dominance, low: usize, high: usize, region: usize, addresses: *Addresses, index: usize, block: usize, count: usize) -> usize {
+// region or to other unescaped ones not theirs (no other address
+// reaches them): NONE otherwise.
+fn adjacentLoads(ir: *lir.Lir, d: *dominance.Dominance, low: usize, high: usize, region: usize, addresses: *Addresses, regions: *Regions, index: usize, block: usize, count: usize) -> usize {
     if low >= index || high >= index || d.*.blockOf[low] != block || d.*.blockOf[high] != block { return lir.NONE }
     const first = lir.getInst(ir, low)
     const second = lir.getInst(ir, high)
@@ -1088,6 +1224,7 @@ fn adjacentLoads(ir: *lir.Lir, d: *dominance.Dominance, low: usize, high: usize,
     // (Not the region itself: its own stores could change them.)
     if first.arg0 < count && addresses.*.region[first.arg0] == region { return lir.NONE }
     if a.0 < count && addresses.*.region[a.0] == region { return lir.NONE }
+    const source_region = if a.0 < count { addresses.*.region[a.0] } else { lir.NONE }
     var at = if low < high { low } else { high }
     while at < index {
         const op = lir.getInst(ir, at)
@@ -1097,7 +1234,12 @@ fn adjacentLoads(ir: *lir.Lir, d: *dominance.Dominance, low: usize, high: usize,
             op.opcode == lir.Opcode.copy || op.opcode == lir.Opcode.cast || op.opcode == lir.Opcode.bitcast || op.opcode == lir.Opcode.frame_local ||
             op.opcode == lir.Opcode.icmp || op.opcode == lir.Opcode.addr || op.opcode == lir.Opcode.mul
         if !quiet {
-            if op.opcode != lir.Opcode.store || op.arg0 >= count || addresses.*.region[op.arg0] != region { return lir.NONE }
+            // (A store to an unescaped region, which no address but its
+            // own reaches, writes neither place, unless the loads read
+            // that region.)
+            if op.opcode != lir.Opcode.store || op.arg0 >= count { return lir.NONE }
+            const target = addresses.*.region[op.arg0]
+            if target == lir.NONE || (target != region && (regions.*.escaped[target] != 0 || target == source_region)) { return lir.NONE }
         }
         at += 1
     }
