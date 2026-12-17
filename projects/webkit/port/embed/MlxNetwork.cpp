@@ -28,6 +28,8 @@
 #include <wtf/RunLoop.h>
 #include <wtf/Threading.h>
 #include <wtf/WorkQueue.h>
+#include <wtf/threads/BinarySemaphore.h>
+#include <atomic>
 #include <wtf/text/CString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
@@ -42,6 +44,58 @@ WorkQueue& MlxNetwork::queue()
 {
     static NeverDestroyed<Ref<WorkQueue>> queue = WorkQueue::create("org.mlx.network"_s);
     return queue.get();
+}
+
+// The queues requests run on, several at once (WTF's generic
+// ConcurrentWorkQueue is one thread): as many as the Mlx side's sessions
+// (http.mlx's SESSIONS), each request on the one with the fewest waiting.
+// A request holds its queue's thread only till its head is in; a long
+// body is read on a thread of its own.
+static constexpr unsigned requestQueueCount = 6;
+
+namespace {
+struct RequestQueue {
+    RefPtr<WorkQueue> queue;
+    std::atomic<unsigned> pending { 0 };
+};
+}
+
+static RequestQueue* requestQueues()
+{
+    static RequestQueue* queues = [] {
+        static constexpr ASCIILiteral names[requestQueueCount] = { "org.mlx.network.1"_s, "org.mlx.network.2"_s, "org.mlx.network.3"_s, "org.mlx.network.4"_s, "org.mlx.network.5"_s, "org.mlx.network.6"_s };
+        auto* made = new RequestQueue[requestQueueCount];
+        for (unsigned i = 0; i < requestQueueCount; ++i)
+            made[i].queue = WorkQueue::create(names[i]);
+        return made;
+    }();
+    return queues;
+}
+
+static void dispatchRequest(Function<void()>&& function)
+{
+    auto* queues = requestQueues();
+    unsigned chosen = 0;
+    for (unsigned i = 1; i < requestQueueCount; ++i) {
+        if (queues[i].pending.load() < queues[chosen].pending.load())
+            chosen = i;
+    }
+    auto& entry = queues[chosen];
+    ++entry.pending;
+    entry.queue->dispatch([&entry, function = WTF::move(function)]() mutable {
+        function();
+        --entry.pending;
+    });
+}
+
+static void dispatchRequestSync(Function<void()>&& function)
+{
+    BinarySemaphore semaphore;
+    dispatchRequest([&semaphore, function = WTF::move(function)]() mutable {
+        function();
+        semaphore.signal();
+    });
+    semaphore.wait();
 }
 
 bool MlxNetwork::handles(const URL& url)
@@ -554,7 +608,7 @@ static void start(Ref<ResourceLoader>&& loader, const ResourceRequest& request, 
 {
     auto outgoing = outgoingFor(request);
     outgoing.streamed = true;
-    MlxNetwork::queue().dispatch([loader = WTF::move(loader), request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects]() mutable {
+    dispatchRequest([loader = WTF::move(loader), request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects]() mutable {
         auto answer = run(outgoing);
         RunLoop::mainSingleton().dispatch([loader = WTF::move(loader), request = WTF::move(request), answer = WTF::move(answer), redirects]() mutable {
             deliver(WTF::move(loader), request, WTF::move(answer), redirects);
@@ -587,7 +641,7 @@ void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceErro
     for (unsigned redirects = 0; ; ++redirects) {
         auto outgoing = outgoingFor(request);
         Answer answer;
-        queue().dispatchSync([&] {
+        dispatchRequestSync([&] {
             answer = run(outgoing);
         });
         if (answer.error) {
@@ -612,7 +666,7 @@ static void fetchFrom(ResourceRequest&& request, unsigned redirects, MlxNetwork:
 {
     auto outgoing = outgoingFor(request);
     outgoing.streamed = true;
-    MlxNetwork::queue().dispatch([request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
+    dispatchRequest([request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
         auto answer = run(outgoing);
         RunLoop::mainSingleton().dispatch([request = WTF::move(request), answer = WTF::move(answer), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
             if (answer.error) {

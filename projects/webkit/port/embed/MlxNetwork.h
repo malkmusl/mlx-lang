@@ -1,7 +1,8 @@
 // The network of the Mlx port's embedding (PORT.md, M6): http: and https:
 // loads for the loader strategy (MlxPlatformStrategies.cpp), run by the
 // Mlx side (port/mlx/http.mlx: std.http's client, std.tls, the cookie
-// jar) on one thread of their own, the network queue, and delivered to
+// jar) on the network's queues, several at once (the profile's work on
+// one of them, queue()), and delivered to
 // WebCore's ResourceLoader on the main thread as WebKit2's
 // WebResourceLoader delivers the network process's: redirects through
 // ResourceLoader::willSendRequest (WebCore's policy, then the next
