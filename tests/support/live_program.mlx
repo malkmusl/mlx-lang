@@ -79,6 +79,14 @@
 // is within 200 ms of SIGRTMIN+3 (37) sent to it: its toggle writes a
 // marker byte to the parent's pipe; exits 63.
 //
+// synapse's org.mlx.Live (tools/check_live_bus.sh): mode `serve_live` is
+// registered and idle in a wait only a wake ends, drawing a frame each
+// 10 ms while a watcher wants FRAMES; `fork_after_register` forks a child
+// that holds its parent's connection a while, then registers itself;
+// `register_lies` registers pid 1 (refused, the connection kept);
+// `register_many` registers 513 times from one uid (512 kept); and
+// `watch_client` is a watcher on std.ipc (list, watch PID, frames PID).
+//
 // Exits 13 when all hold, else the number of the check that failed.
 const std = @import("std")
 const crash = @import("std.crash")
@@ -88,6 +96,7 @@ const diagnostics = @import("std.diagnostics")
 const leaks = @import("std.leaks")
 const turns_module = @import("std.turns")
 const live_bus = @import("std.live_bus")
+const ipc = @import("std.ipc")
 const linux = @import("../../std/bootstrap/os/linux.mlx")
 const host = @import("../../std/bootstrap/os/host.mlx")
 
@@ -1119,6 +1128,272 @@ fn idleWake() -> u8 {
     return if code == 13 { 63 } else { code }
 }
 
+// ---------------------------------------------------------------------------
+// synapse's org.mlx.Live (tools/check_live_bus.sh), on the real bus.
+
+// Mode `serve_live`: registered with the bus, idle in a wait nothing ends
+// (a minute at a time) but its FRAMES toggle, which writes a byte to the
+// pipe it waits on: only a wake makes it look and see a watcher's bits.
+// While FRAMES is on it draws a frame each 10 ms. Two minutes at most.
+var servePipe: [2]isize = [2]isize{ -1, -1 }
+
+fn serveFramesChanged(on: bool) -> void {
+    var byte: [1]u8 = [1]u8{ 1 }
+    _ = host.write(servePipe[1], @intFromPtr(&byte), 1)
+}
+
+fn serveLive() -> u8 {
+    _ = crash.install()
+    // A frame before the segment: not recorded, but std.diagnostics asks
+    // std.live to tell it of FRAMES.
+    if diagnostics.frameBegin() != 0 { return 240 }
+    diagnostics.frameEnd()
+    if !host.pipe(&servePipe) { return 241 }
+    live.onChange(live.FRAMES, serveFramesChanged)
+    var turns: turns_module.Turns = undefined
+    turns_module.begin(&turns, true, false)
+    const until = realNs() + 120000000000
+    var drained: [64]u8 = undefined
+    while realNs() < until {
+        turns_module.turn(&turns)
+        var wait_ms: isize = 60000
+        if live.on(live.FRAMES) {
+            _ = diagnostics.frameBegin()
+            diagnostics.frameEnd()
+            wait_ms = 10
+        } else if !live_bus.registered() {
+            wait_ms = 5
+        }
+        if linux.event.waitReady(servePipe[0], false, wait_ms) == 1 { _ = host.read(servePipe[0], @intFromPtr(&drained), 64) }
+    }
+    return 13
+}
+
+// Mode `fork_after_register`: once registered, forks a child that sleeps
+// 1.5 s holding its parent's connection, then turns (looks) for 30 s: it
+// registers itself under its own pid, on a connection of its own. The
+// parent says the child's pid ("child PID") and exits.
+fn forkAfterRegister() -> u8 {
+    _ = crash.install()
+    var quiet: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&quiet) { return 245 }
+    var turns: turns_module.Turns = undefined
+    turns_module.begin(&turns, true, false)
+    const until = realNs() + 3000000000
+    while realNs() < until && !live_bus.registered() {
+        turns_module.turn(&turns)
+        _ = linux.event.waitReady(quiet[0], false, 5)
+    }
+    if !live_bus.registered() { return 246 }
+    const child = std.linux.process.fork()
+    if child < 0 { return 247 }
+    if child == 0 {
+        linux.sleepMilliseconds(1500)
+        const end = realNs() + 30000000000
+        while realNs() < end {
+            turns_module.turn(&turns)
+            _ = linux.event.waitReady(quiet[0], false, 5)
+        }
+        std.linux.exitGroup(13)
+    }
+    _ = std.io.writeAll(std.io.stdout(), "child ")
+    _ = std.io.writeUnsigned(std.io.stdout(), @bitCast(usize, child))
+    _ = std.io.writeAll(std.io.stdout(), "\n")
+    return 13
+}
+
+fn sessionBus(client: *ipc.Client, arguments: [][*]const u8) -> bool {
+    return ipc.connectSession(client, std.heap.allocator(), std.process.environmentEntries(arguments))
+}
+
+// Sends org.mlx.Live.Register(h, s program, u pid) with a pipe's end as
+// the segment (the bus never maps it): whether it went out.
+fn sendRegister(client: *ipc.Client, program: []const u8, pid: u32) -> bool {
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !host.pipe(&ends) { return false }
+    _ = host.close(ends[0])
+    var memory: [256]u8 = undefined
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, &memory, 256)
+    ipc.putU32(&writing, 0)
+    ipc.putString(&writing, program)
+    ipc.putU32(&writing, pid)
+    var message = ipc.newMessage(ipc.CALL, 0)
+    message.flags = ipc.NO_REPLY_EXPECTED
+    message.destination = "org.freedesktop.DBus"
+    message.path = "/org/mlx/Live"
+    message.interface = "org.mlx.Live"
+    message.member = "Register"
+    message.signature = "hsu"
+    var passed: [1]isize = [1]isize{ ends[1] }
+    return ipc.send(client, &message, writing.bytes, writing.length, &passed, 1) != 0
+}
+
+// A call to the bus that wants a reply: whether one came (the connection
+// is still there).
+fn busAnswers(client: *ipc.Client) -> bool {
+    const none: [*]const u8 = unsafe { @ptrCast([*]const u8, "") }
+    const serial = ipc.call(client, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId", "", none, 0)
+    if serial == 0 { return false }
+    var reply: ipc.Message = undefined
+    return ipc.waitReply(client, serial, &reply, 5000) && reply.kind == ipc.REPLY
+}
+
+// org.mlx.Live.List: each entry to `each`, or false when the call failed.
+const Listed = fn(pid: u32, program: []const u8, app: []const u8, running: bool) -> void
+
+fn listLive(client: *ipc.Client, each: Listed) -> bool {
+    const none: [*]const u8 = unsafe { @ptrCast([*]const u8, "") }
+    const serial = ipc.call(client, "org.freedesktop.DBus", "/org/mlx/Live", "org.mlx.Live", "List", "", none, 0)
+    if serial == 0 { return false }
+    var reply: ipc.Message = undefined
+    if !ipc.waitReply(client, serial, &reply, 5000) || reply.kind != ipc.REPLY || !same(reply.signature, "a(ussbt)") { return false }
+    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+    var count = ipc.readArray(&reading)
+    while count > 0 && !reading.failed {
+        const pid = ipc.readU32(&reading)
+        const program = ipc.readString(&reading)
+        const app = ipc.readString(&reading)
+        const running = ipc.readBool(&reading)
+        _ = ipc.readU64(&reading)
+        if reading.failed { return false }
+        each(pid, program, app, running)
+        count -= 1
+    }
+    return !reading.failed
+}
+
+fn printListed(pid: u32, program: []const u8, app: []const u8, running: bool) -> void {
+    _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, pid))
+    _ = std.io.writeAll(std.io.stdout(), " ")
+    _ = std.io.writeAll(std.io.stdout(), program)
+    _ = std.io.writeAll(std.io.stdout(), " ")
+    _ = std.io.writeAll(std.io.stdout(), app)
+    _ = std.io.writeAll(std.io.stdout(), if running { " running\n" } else { " ended\n" })
+}
+
+var countedPid: u32 = 0
+var counted: usize = 0
+
+fn countListed(pid: u32, program: []const u8, app: []const u8, running: bool) -> void {
+    if pid == countedPid { counted += 1 }
+}
+
+// Mode `register_lies`: Register with pid 1 (not the sender's): not
+// listed, and the connection is not dropped. Exits 13.
+fn registerLies(arguments: [][*]const u8) -> u8 {
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 250 }
+    if !sendRegister(&client, "liar", 1) { return 251 }
+    if !busAnswers(&client) { return 252 }
+    countedPid = 1
+    counted = 0
+    if !listLive(&client, countListed) { return 253 }
+    if counted != 0 { return 254 }
+    return 13
+}
+
+// Mode `register_many`: 513 connections one after the other, each
+// registering this process and leaving (its registration ended, listed
+// for a minute): the bus keeps 512 for one uid, the 513th is refused.
+// Says "listed N"; exits 13 when N is 512.
+fn registerMany(arguments: [][*]const u8) -> u8 {
+    const pid = @intCast(u32, host.processId())
+    var round: usize = 0
+    while round < 513 {
+        var client: ipc.Client = undefined
+        if !sessionBus(&client, arguments) { return 255 }
+        if !sendRegister(&client, "many", pid) { return 249 }
+        if !busAnswers(&client) { return 248 }
+        ipc.disconnect(&client, std.heap.allocator())
+        round += 1
+    }
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 255 }
+    countedPid = pid
+    counted = 0
+    if !listLive(&client, countListed) { return 244 }
+    _ = std.io.writeAll(std.io.stdout(), "listed ")
+    _ = std.io.writeUnsigned(std.io.stdout(), counted)
+    _ = std.io.writeAll(std.io.stdout(), "\n")
+    return if counted == 512 { 13 } else { 243 }
+}
+
+fn numberOf(argument: [*]const u8) -> u32 {
+    var value: u32 = 0
+    var at: usize = 0
+    while argument[at] >= 48 && argument[at] <= 57 {
+        value = value * 10 + @intCast(u32, argument[at] - 48)
+        at += 1
+    }
+    return value
+}
+
+// A call of org.mlx.Live taking (u pid): its reply in `reply`, or false
+// (an error's name said on stdout: "error NAME").
+fn livePid(client: *ipc.Client, member: []const u8, pid: u32, reply: *ipc.Message) -> bool {
+    var memory: [8]u8 = undefined
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, &memory, 8)
+    ipc.putU32(&writing, pid)
+    const serial = ipc.call(client, "org.freedesktop.DBus", "/org/mlx/Live", "org.mlx.Live", member, "u", writing.bytes, writing.length)
+    if serial == 0 || !ipc.waitReply(client, serial, reply, 5000) { return false }
+    if reply.*.kind == ipc.ERROR {
+        _ = std.io.writeAll(std.io.stdout(), "error ")
+        _ = std.io.writeAll(std.io.stdout(), reply.*.errorName)
+        _ = std.io.writeAll(std.io.stdout(), "\n")
+        return false
+    }
+    return true
+}
+
+// Mode `watch_client`, a watcher on std.ipc alone (mlx-ipc live, later):
+//   watch_client list         each registration: "PID PROGRAM APP running|ended"
+//   watch_client watch PID    Watch: "watched", or "error NAME"
+//   watch_client frames PID   Watch, the segment mapped writable, FRAMES
+//                             set and the heartbeat kept up, Wake: "frames
+//                             MS" once the ring has a frame (within 1 s)
+// Exits 0 when it did what it says (a command's way), else the check
+// that failed.
+fn watchClient(arguments: [][*]const u8) -> u8 {
+    if arguments.length < 3 { return 99 }
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 90 }
+    if named(arguments[2], "list") { return if listLive(&client, printListed) { 0 } else { 91 } }
+    if arguments.length < 4 { return 99 }
+    const pid = numberOf(arguments[3])
+    var reply: ipc.Message = undefined
+    if !livePid(&client, "Watch", pid, &reply) { return 92 }
+    const segment = ipc.descriptorOf(&client, 0)
+    if !same(reply.signature, "h") || segment < 0 { return 93 }
+    if named(arguments[2], "watch") {
+        _ = std.io.writeAll(std.io.stdout(), "watched\n")
+        return 0
+    }
+    const base = live_read.map(segment, true)
+    var reader: live_read.Reader = undefined
+    if base == 0 || !live_read.attach(&reader, base, live.SIZE) { return 94 }
+    if live_read.pid(&reader) != pid { return 95 }
+    live_read.setWanted(&reader, live.FRAMES)
+    live_read.heartbeat(&reader)
+    const woken = realNs()
+    var answer: ipc.Message = undefined
+    if !livePid(&client, "Wake", pid, &answer) { return 96 }
+    var frame: live_read.Frame = undefined
+    while realNs() - woken < 1000000000 {
+        live_read.heartbeat(&reader)
+        if live_read.nextFrame(&reader, &frame) {
+            _ = std.io.writeAll(std.io.stdout(), "frames ")
+            _ = std.io.writeUnsigned(std.io.stdout(), (realNs() - woken) / 1000000)
+            _ = std.io.writeAll(std.io.stdout(), "\n")
+            return 0
+        }
+        linux.sleepMilliseconds(5)
+    }
+    _ = std.io.writeAll(std.io.stdout(), "no frames within 1 s\n")
+    return 97
+}
+
 fn named(argument: [*]const u8, name: []const u8) -> bool {
     var at: usize = 0
     while at < name.length {
@@ -1150,5 +1425,10 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "serve_again") { return serveAgain() }
     if arguments.length > 1 && named(arguments[1], "serve") { return serve() }
     if arguments.length > 1 && named(arguments[1], "idle_wake") { return idleWake() }
+    if arguments.length > 1 && named(arguments[1], "serve_live") { return serveLive() }
+    if arguments.length > 1 && named(arguments[1], "fork_after_register") { return forkAfterRegister() }
+    if arguments.length > 1 && named(arguments[1], "register_lies") { return registerLies(arguments) }
+    if arguments.length > 1 && named(arguments[1], "register_many") { return registerMany(arguments) }
+    if arguments.length > 1 && named(arguments[1], "watch_client") { return watchClient(arguments) }
     return checks()
 }

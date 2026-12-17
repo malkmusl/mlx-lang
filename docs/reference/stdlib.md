@@ -372,6 +372,16 @@ format, and what a round trip costs (about 85 µs through the bus for a
 small message in either format, about 40 µs over a direct channel;
 `mlx-ipc bench`), is described in `projects/desktop/ipc/README.md`.
 
+synapse also serves `org.mlx.Live` (`projects/desktop/ipc/live.mlx`):
+programs register their live segments (`std.live`, below) with it, and
+a watcher lists them (`List`), takes a segment's descriptor (`Watch`)
+and wakes the program so the bits it set take effect (`Wake`); the bus
+never maps a segment. Who may watch whom is `live.mayWatch`: the same
+user, unsandboxed, by default; anyone else with `allow APP use
+live.watch` in ipc.conf. `tests/543_live_policy_runtime.mlx` checks that
+decision, and `tools/check_live_bus.sh` the rest against the bus with
+real programs (`tests/support/live_program.mlx`).
+
 `std.audio` (`std/src/audio.mlx`) is MLX Audio's protocol and client:
 `connect` finds the sound server on the session bus and gets a direct
 MLXIPC channel to it (starting it when needed; the bus is asked in
