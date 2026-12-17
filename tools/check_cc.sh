@@ -166,6 +166,25 @@ grep -q "libmlxc.so.1 is nowhere" <<< "$answer" || fail "mlx-cc without mlxlibc 
 [[ ! -e "$work/bare/libc" ]] || fail "mlx-cc without mlxlibc wrote a program"
 echo "ok   without mlxlibc beside it mlx-cc refuses to link (no fallback on the host's libc): $answer"
 
+# $MLX_CC_LIBC relative: the interpreter is its absolute path (the program
+# starts from any directory), the headers those beside it.
+mkdir -p "$work/relative/elsewhere"
+(cd "$work" && env MLX_CC_INCLUDE="$tool/include" MLX_CC_LIBC=tool/libc "$work/bare/bin/mlx-cc" -o relative/libc "$repo_root/$tests/libc.c") 2> "$work/relative.cc" || fail "MLX_CC_LIBC=tool/libc: $(head -3 "$work/relative.cc")"
+grep -qaF "$tool/libc/libmlxc.so.1" "$work/relative/libc" || fail "MLX_CC_LIBC=tool/libc: the interpreter is not $tool/libc/libmlxc.so.1"
+status=0
+(cd "$work/relative/elsewhere" && env -i timeout 20 "$work/relative/libc" arg > "$work/relative/libc.out" 2>&1) || status=$?
+echo "exit $status" >> "$work/relative/libc.out"
+cmp -s "$tests/libc.expected" "$work/relative/libc.out" || fail "the program linked with a relative MLX_CC_LIBC prints otherwise elsewhere: $(diff "$tests/libc.expected" "$work/relative/libc.out" | to_end head -8)"
+echo "ok   a relative MLX_CC_LIBC is made absolute: the program's interpreter is $tool/libc/libmlxc.so.1, and it runs from another directory"
+
+# A loader without its headers: refused, compiling too (a program would
+# call what mlxlibc's headers declare undeclared).
+mkdir -p "$work/half/libc"
+ln -s "$lib" "$work/half/libc/libmlxc.so.1"
+answer=$(env MLX_CC_INCLUDE="$tool/include" MLX_CC_LIBC="$work/half/libc" "$work/bare/bin/mlx-cc" -c -o "$work/half/libc.o" "$tests/libc.c" 2>&1) && fail "mlx-cc compiled against a loader without its headers: $answer"
+grep -q "mlxlibc's headers (include/mlxlibc) are not beside its loader" <<< "$answer" || fail "mlx-cc with a loader without headers said: $answer"
+echo "ok   mlxlibc's loader without its headers is refused, compiling too: $answer"
+
 # A program that names mlxlibc as its interpreter starts on it by itself.
 "$cc" --dynamic-linker "$lib" -o "$work/own" "$tests/libc.c" 2> "$work/own.cc" || fail "--dynamic-linker: $(head -3 "$work/own.cc")"
 status=0
