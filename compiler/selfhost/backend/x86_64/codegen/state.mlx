@@ -116,12 +116,27 @@ pub const State = struct {
     // between them it did too.
     storeDone: usize
     extendDone: usize
+    // An operation already done on memory with its load and store
+    // (Memory.emitReadModifyWrite).
+    arithmeticDone: usize
+    // A load already done with the global address before it (mlx-cc's
+    // irgen.loadGlobal).
+    loadDone: usize
     // An `and` with a constant read only by the condbr right after it,
     // left to that branch (a test of its operand with the constant:
     // Arithmetic.deferTest, Control.emitConditionalBranch), and the
     // constant.
     deferredTest: usize
     deferredTestValue: i32
+    // An atomic add of a constant whose old value only a comparison of
+    // the icmp_br at deferredAtomic reads: done there as a locked add of
+    // deferredAtomicValue to the place deferredAtomicPointer points to,
+    // deferredAtomicWidth bytes wide, the jump on its ZF
+    // (Memory.deferAtomicTest).
+    deferredAtomic: usize
+    deferredAtomicValue: i32
+    deferredAtomicWidth: usize
+    deferredAtomicPointer: usize
     inPlaceCount: usize
     // Divisions, remainders and products by a constant power of two made
     // with shifts and masks (Arithmetic.emitPowerOfTwoDivision,
@@ -289,8 +304,14 @@ pub const State = struct {
             state.*.lazyValueCount = 0
             state.*.storeDone = lir_module.NONE
             state.*.extendDone = lir_module.NONE
+            state.*.arithmeticDone = lir_module.NONE
+            state.*.loadDone = lir_module.NONE
             state.*.deferredTest = lir_module.NONE
             state.*.deferredTestValue = 0
+            state.*.deferredAtomic = lir_module.NONE
+            state.*.deferredAtomicValue = 0
+            state.*.deferredAtomicWidth = 0
+            state.*.deferredAtomicPointer = lir_module.NONE
             state.*.inPlaceCount = 0
             state.*.powerOfTwoCount = 0
             state.*.fusedGep = lir_module.NONE
@@ -468,7 +489,7 @@ pub const State = struct {
             index -= 1
             const opcode = lir_module.getInst(state.*.lir, index).opcode
             state.*.blockEnds[index] = if Self.isBlockEnd(opcode) && !Self.continuesBlock(state, index) { index } else { state.*.blockEnds[index + 1] }
-            state.*.nextClobber[index] = if Self.clobbersCache(opcode) { index } else { state.*.nextClobber[index + 1] }
+            state.*.nextClobber[index] = if Self.clobbers(lir_module.getInst(state.*.lir, index)) { index } else { state.*.nextClobber[index + 1] }
         }
     }
 
@@ -524,6 +545,11 @@ pub const State = struct {
     // (rep movsb), a thread's start, the client's external instructions
     // (an asm text), and the atomics' loops and byte_mask_64, which use
     // rsi or r8 and r9.
+    // (Not an address of a global: lir.FLAG_RESULT_ONLY.)
+    fn clobbers(instruction: lir_module.Inst) -> bool {
+        return Self.clobbersCache(instruction.opcode) && !lir_module.resultOnly(instruction)
+    }
+
     fn clobbersCache(opcode: lir_module.Opcode) -> bool {
         return opcode == lir_module.Opcode.call || opcode == lir_module.Opcode.direct_call || opcode == lir_module.Opcode.syscall ||
             opcode == lir_module.Opcode.mem_copy || opcode == lir_module.Opcode.clone_thread || opcode == lir_module.Opcode.external ||
@@ -1027,7 +1053,7 @@ pub const State = struct {
         const home = Self.valueHome(state, index)
         if home != 0 { return Self.homeRegister(home) }
         const forward = Self.forwardTarget(state, index)
-        if forward != 0 && state.*.lazyPendingCount < LAZY_PENDING && (read || lir_module.getInst(state.*.lir, index).opcode == lir_module.Opcode.load || !Self.readsHome(state, index, forward)) {
+        if forward != 0 && state.*.lazyPendingCount < LAZY_PENDING && (read || lir_module.getInst(state.*.lir, index).opcode == lir_module.Opcode.load || Self.stepsInPlace(state, index, forward) || !Self.readsHome(state, index, forward)) {
             // Made in the local's register: the loads of its old value
             // read after this one go to their slots first (those a load
             // reads, it reads before it writes the register; any other
@@ -1039,6 +1065,24 @@ pub const State = struct {
         const at = Self.takeCacheRegister(state, index)
         if at == CACHE_COUNT { return target.Register.rax }
         return cacheRegister(at)
+    }
+
+    // A gep of a constant offset from the local's own register (`p++` of
+    // a pointer kept in a register): one lea, which reads the register
+    // before it writes it (Memory.emitGep).
+    fn stepsInPlace(state: *Self, index: usize, home: usize) -> bool {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if instruction.opcode != lir_module.Opcode.gep || instruction.arg0 == lir_module.NONE || instruction.arg0 >= index { return false }
+        // (Its index a lazy constant, as Memory.constantOffset takes it.)
+        if instruction.arg2 != 0 {
+            if instruction.arg2 > 2147483647 { return false }
+            const value = Self.constantValue(state, instruction.arg1)
+            if !value.0 { return false }
+            const offset = value.1 * @intCast(i64, instruction.arg2)
+            if offset < -2147483648 || offset > 2147483647 { return false }
+        }
+        const held = Self.lazyRegister(state, instruction.arg0)
+        return held.0 && held.1 == Self.homeRegister(home)
     }
 
     // Whether an operand of the instruction at `index` (arg0 to arg2, an
@@ -1368,7 +1412,7 @@ pub const State = struct {
             Self.spillLazy(state, index, 0)
             return
         }
-        if state.*.cacheEnd != CACHE_COUNT && Self.clobbersCache(opcode) {
+        if state.*.cacheEnd != CACHE_COUNT && Self.clobbers(instruction) {
             const call = opcode == lir_module.Opcode.call || opcode == lir_module.Opcode.direct_call
             Self.spillScratchLazy(state, index, !call)
         }
@@ -1402,7 +1446,7 @@ pub const State = struct {
             // a parallel move); the cache is dropped once the call is made
             // (Calls.finishCall).
             Self.spillCache(state, index, false, false)
-        } else if Self.clobbersCache(opcode) {
+        } else if Self.clobbers(instruction) {
             Self.spillCache(state, index, true, true)
         }
     }
@@ -1907,6 +1951,7 @@ pub const State = struct {
         state.*.lazyPendingCount = 0
         state.*.fusedGep = lir_module.NONE
         state.*.deferredTest = lir_module.NONE
+        state.*.deferredAtomic = lir_module.NONE
         state.*.nextStackSlot = @intCast(i32, state.*.slotBase) + 8
         state.*.freeSlotCount = 0
         state.*.frameSize = frame_size

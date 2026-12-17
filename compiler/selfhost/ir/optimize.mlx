@@ -128,7 +128,7 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
         copies += inlineKnownCopies(ir, uses, count)
         zero(uses, count)
         recordUses(ir, uses, count)
-        const overwritten = eliminateDeadStores(ir, uses, first, second, count)
+        const overwritten = eliminateDeadStores(ir, uses, first, second, count) + eliminateOverwrittenPlaces(ir, uses, count)
         folded += foldAddressChains(ir, uses, count)
         const fused = fuseComparisonBranches(ir, uses, count)
         const promoted = promoteLocals(ir, uses, first, second, count)
@@ -1169,9 +1169,16 @@ fn foldConstants(ir: *lir.Lir, count: usize, simplified: *usize) -> usize {
         } else if inst.opcode == lir.Opcode.extend && isConstant(ir, inst.arg0, count) && inst.arg1 > 0 && inst.arg1 < 64 {
             lir.setInst(ir, index, lir.constI(inst.typeId, extendConstant(constantValue(ir, inst.arg0), inst.arg1, inst.arg2 == 1)))
             folded += 1
-        } else if inst.opcode == lir.Opcode.extend && extendsAlready(ir, inst, count) {
+        } else if inst.opcode == lir.Opcode.extend && (extendsAlready(ir, inst, count) || extendedByKnownBits(ir, inst, count)) {
             var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
             replacement.arg0 = inst.arg0
+            lir.setInst(ir, index, replacement)
+            simplified.* += 1
+        } else if inst.opcode == lir.Opcode.bit_and && region_loads.integerClass(inst.typeId).0 && maskKeepsAll(ir, inst, count) {
+            // A mask over every bit the value may have set (`x & 1` of a
+            // bool, the same mask twice): the value.
+            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+            replacement.arg0 = if isConstant(ir, inst.arg1, count) { inst.arg0 } else { inst.arg1 }
             lir.setInst(ir, index, replacement)
             simplified.* += 1
         } else if inst.opcode == lir.Opcode.icmp && isConstant(ir, inst.arg1, count) && !isConstant(ir, inst.arg2, count) {
@@ -1237,6 +1244,79 @@ fn eliminateDeadStores(ir: *lir.Lir, uses: [*]usize, accesses: [*]usize, pending
                 eliminated += 1
             }
             pending[slot] = (block << 32) | index
+        }
+        index += 1
+    }
+    return eliminated
+}
+
+// A store to a place of the frame (addressPosition's, a frame_local
+// moved by a constant) that a store later in its block writes over
+// whole, with nothing between that may read it (a load of bytes it
+// wrote or of an address not known apart, a call or any other access to
+// memory, the block's end): gone (a local zeroed before its initializer
+// is stored, its address handed to a call after). `uses` kept up.
+const PENDING_PLACES: usize = 16
+fn eliminateOverwrittenPlaces(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
+    var offsets: [PENDING_PLACES]i64 = undefined
+    var widths: [PENDING_PLACES]i64 = undefined
+    var stores: [PENDING_PLACES]usize = undefined
+    var pending: usize = 0
+    var eliminated: usize = 0
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        const op = inst.opcode
+        if op == lir.Opcode.store && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 && position.1 == lir.NONE {
+                const width = accessBytes(inst.arg2)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < pending {
+                    if offsets[at] >= position.2 && offsets[at] + widths[at] <= position.2 + width {
+                        removeOperandUses(ir, lir.getInst(ir, stores[at]), uses, count)
+                        lir.setInst(ir, stores[at], lir.initInst(lir.Opcode.dead, lir.NONE))
+                        eliminated += 1
+                    } else {
+                        offsets[kept] = offsets[at]
+                        widths[kept] = widths[at]
+                        stores[kept] = stores[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                pending = kept
+                if pending == PENDING_PLACES { pending -= 1 }
+                offsets[pending] = position.2
+                widths[pending] = width
+                stores[pending] = index
+                pending += 1
+            }
+            // (Another store reads nothing.)
+        } else if op == lir.Opcode.load && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 && position.1 == lir.NONE {
+                const width = accessBytes(inst.arg1)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < pending {
+                    if offsets[at] + widths[at] <= position.2 || position.2 + width <= offsets[at] {
+                        offsets[kept] = offsets[at]
+                        widths[kept] = widths[at]
+                        stores[kept] = stores[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                pending = kept
+            } else {
+                pending = 0
+            }
+        } else if op == lir.Opcode.dead || op == lir.Opcode.alloca || (isPure(op) && op != lir.Opcode.external_value && op != lir.Opcode.tuple_literal &&
+            op != lir.Opcode.tuple_element && op != lir.Opcode.error_payload && op != lir.Opcode.error_payload_part) {
+        } else {
+            pending = 0
         }
         index += 1
     }
@@ -1318,6 +1398,94 @@ fn extendsAlready(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
         return mask != 0 && (mask >> @intCast(u6, inst.arg1 - 1)) == 0
     }
     return false
+}
+
+// How many of a value's top bits are known to be 0: of a constant, a
+// zero-extending load, an extension, a mask, a logical shift right, a
+// comparison, a copy; 0 when unknown. (Looked through a few levels.)
+fn knownLeadingZeros(ir: *lir.Lir, value: usize, count: usize, depth: usize) -> usize {
+    if value == lir.NONE || value >= count || depth > 6 { return 0 }
+    const inst = lir.getInst(ir, value)
+    const op = inst.opcode
+    if op == lir.Opcode.const_i { return leadingZeros(inst.arg0) }
+    if op == lir.Opcode.copy { return knownLeadingZeros(ir, inst.arg0, count, depth + 1) }
+    if op == lir.Opcode.icmp { return 63 }
+    if op == lir.Opcode.load {
+        if inst.arg1 == lir.NONE || inst.arg1 >= 8 || inst.arg1 == 0 || inst.arg2 == 1 { return 0 }
+        if !region_loads.integerClass(inst.typeId).0 { return 0 }
+        return 64 - inst.arg1 * 8
+    }
+    if op == lir.Opcode.extend {
+        if inst.arg1 == 0 || inst.arg1 >= 64 { return 0 }
+        const inner = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        if inst.arg2 == 1 {
+            // (Sign-extended: zeros above when its top bit is one.)
+            if inner > 64 - inst.arg1 { return inner }
+            return 0
+        }
+        const top = 64 - inst.arg1
+        return if inner > top { inner } else { top }
+    }
+    if op == lir.Opcode.bit_and {
+        const left = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        const right = knownLeadingZeros(ir, inst.arg1, count, depth + 1)
+        return if left > right { left } else { right }
+    }
+    if op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor {
+        const left = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        if left == 0 { return 0 }
+        const right = knownLeadingZeros(ir, inst.arg1, count, depth + 1)
+        return if left < right { left } else { right }
+    }
+    if op == lir.Opcode.shr && isConstant(ir, inst.arg1, count) && region_loads.integerClass(inst.typeId).0 {
+        const shift = constantValue(ir, inst.arg1)
+        if shift >= 64 { return 0 }
+        const inner = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        // (An arithmetic shift of a value whose top bit is 0 is a logical
+        // one.)
+        if region_loads.integerClass(inst.typeId).1 && inner == 0 { return 0 }
+        const total = inner + shift
+        return if total > 64 { 64 } else { total }
+    }
+    return 0
+}
+
+fn leadingZeros(value: usize) -> usize {
+    var zeros: usize = 0
+    var bit: usize = 63
+    while zeros < 64 {
+        if (value >> @intCast(u6, bit)) & 1 != 0 { return zeros }
+        zeros += 1
+        if bit == 0 { return zeros }
+        bit -= 1
+    }
+    return zeros
+}
+
+// An extension of a value whose bits above the width are known 0 (and,
+// for a sign extension, its top bit too).
+fn extendedByKnownBits(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    if inst.arg1 == 0 || inst.arg1 >= 64 { return false }
+    const zeros = knownLeadingZeros(ir, inst.arg0, count, 0)
+    if inst.arg2 == 1 { return zeros > 64 - inst.arg1 }
+    return zeros >= 64 - inst.arg1
+}
+
+// A mask with a constant that keeps every bit the other operand may have
+// set.
+fn maskKeepsAll(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    var value = inst.arg0
+    var mask_value = inst.arg1
+    if !isConstant(ir, mask_value, count) {
+        value = inst.arg1
+        mask_value = inst.arg0
+        if !isConstant(ir, mask_value, count) { return false }
+    }
+    const zeros = knownLeadingZeros(ir, value, count, 0)
+    if zeros == 0 { return constantValue(ir, mask_value) == 0xFFFFFFFFFFFFFFFF }
+    if zeros >= 64 { return true }
+    const low: usize = (@intCast(usize, 1) << @intCast(u6, 64 - zeros)) - 1
+    return constantValue(ir, mask_value) & low == low
 }
 
 // The low `bits` of `value` sign- or zero-extended to 64 (lir.Opcode.extend).

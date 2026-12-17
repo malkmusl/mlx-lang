@@ -490,6 +490,74 @@ pub const Memory = struct {
         return state_module.State.floatRegisterOf(state, value)
     }
 
+    // `*p = *p <op> c` (add, sub, and, or, xor; 4 or 8 bytes) through a
+    // fused gep that is no place of the frame: one instruction on memory
+    // (addl $1, 0x10(%rdi)), the operation and the store done with it.
+    // The load is read only by the operation, the operation only by the
+    // store, nothing making code between them, and the store's address
+    // is the same base and offset.
+    fn emitReadModifyWrite(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> bool {
+        const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
+        if width != 4 && width != 8 { return false }
+        if state.*.valueReads[index] != 1 || state_module.State.valueHome(state, index) != 0 { return false }
+        if state_module.State.isFloatType(state, instruction.typeId) { return false }
+        const gep = lir_module.getInst(state.*.lir, state.*.fusedGep)
+        if gep.opcode != lir_module.Opcode.gep || gep.arg0 == lir_module.NONE || gep.arg0 >= lir_module.instCount(state.*.lir) { return false }
+        const base_opcode = lir_module.getInst(state.*.lir, gep.arg0).opcode
+        if base_opcode == lir_module.Opcode.frame_local || base_opcode == lir_module.Opcode.alloca { return false }
+        const operation_index = Self.nextOperation(state, index)
+        if operation_index == lir_module.NONE || state.*.lastUse[index] != operation_index { return false }
+        const operation = lir_module.getInst(state.*.lir, operation_index)
+        const extension = Self.memoryExtension(operation.opcode)
+        if extension == 8 || operation.arg0 != index || operation.arg1 == index { return false }
+        if state.*.valueReads[operation_index] != 1 || state_module.State.valueHome(state, operation_index) != 0 { return false }
+        if state_module.State.isFloatType(state, operation.typeId) { return false }
+        const constant = state_module.State.lazyImmediate32(state, operation.arg1)
+        if !constant.0 { return false }
+        const store_index = Self.nextOperation(state, operation_index)
+        if store_index == lir_module.NONE || state.*.lastUse[operation_index] != store_index { return false }
+        const store = lir_module.getInst(state.*.lir, store_index)
+        if store.opcode != lir_module.Opcode.store || store.arg1 != operation_index { return false }
+        const store_width = if store.arg2 == lir_module.NONE { 8 } else { store.arg2 }
+        if store_width != width || store.arg0 == lir_module.NONE || store.arg0 >= lir_module.instCount(state.*.lir) { return false }
+        if store.arg0 != state.*.fusedGep {
+            if !state_module.State.deferredAddress(state, store.arg0) { return false }
+            const other = lir_module.getInst(state.*.lir, store.arg0)
+            if other.opcode != lir_module.Opcode.gep || other.arg0 != gep.arg0 { return false }
+            if state_module.State.staticOffset(state, other).1 != state.*.fusedOffset { return false }
+        }
+        const base = Self.fusedBase(state, target.Register.rcx)
+        const immediate = state_module.State.takeImmediate32(state, operation.arg1)
+        encoder.emitAluMemImm(state.*.enc, base, state.*.fusedOffset, immediate.1, extension, width)
+        state.*.fusedGep = lir_module.NONE
+        state.*.arithmeticDone = operation_index
+        state.*.storeDone = store_index
+        return true
+    }
+
+    // The next instruction after `index` that makes code: lazy constants,
+    // dead instructions and geps read only as addresses are passed over.
+    fn nextOperation(state: *state_module.State, index: usize) -> usize {
+        var at = state_module.State.nextMakingCode(state, index)
+        var steps: usize = 0
+        while at != lir_module.NONE && steps < 8 && state_module.State.deferredAddress(state, at) {
+            at = state_module.State.nextMakingCode(state, at)
+            steps += 1
+        }
+        return at
+    }
+
+    // The /digit of the 0x81/0x83 group for an operation done on memory;
+    // 8 for one that is not.
+    fn memoryExtension(opcode: lir_module.Opcode) -> u8 {
+        if opcode == lir_module.Opcode.add { return 0 }
+        if opcode == lir_module.Opcode.sub { return 5 }
+        if opcode == lir_module.Opcode.bit_and { return 4 }
+        if opcode == lir_module.Opcode.bit_or { return 1 }
+        if opcode == lir_module.Opcode.bit_xor { return 6 }
+        return 8
+    }
+
     fn emitStore(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         if state.*.storeDone == index { return }
         Self.deferAddress(state, instruction.arg0)
@@ -668,6 +736,7 @@ pub const Memory = struct {
     }
 
     fn emitLoad(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
+        if state.*.loadDone == index { return }
         Self.deferAddress(state, instruction.arg0)
         if instruction.arg0 == state.*.fusedGep && instruction.arg0 != lir_module.NONE {
             const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
@@ -685,6 +754,7 @@ pub const Memory = struct {
                 state_module.State.storeResult(state, index, destination)
                 return
             }
+            if Self.emitReadModifyWrite(state, index, instruction) { return }
             const place = Self.fusedFrameLocal(state)
             // (The base's register first: the gep read it last, so the
             // result may take it over.)
@@ -808,11 +878,33 @@ pub const Memory = struct {
 
     // rcx the address, rdx the operand; rax ends with the old value.
     fn emitAtomicRmw(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
-        state_module.State.loadOp(state, target.Register.rcx, instruction.arg0)
-        state_module.State.loadOp(state, target.Register.rdx, instruction.arg1)
         const width = instruction.arg2 & 255
         const op = (instruction.arg2 >> 8) & 255
         const signed = (instruction.arg2 >> 24) & 1 != 0
+        // An add or a sub of a constant (a reference count's): the
+        // address read from its own register, the constant (negated for
+        // a sub) put in rax at once; an update whose old value is not
+        // read is one locked add.
+        const constant = state_module.State.lazyImmediate32(state, instruction.arg1)
+        if (op == OP_ADD || op == OP_SUB) && (width == 4 || width == 8) && constant.0 && constant.1 != -2147483648 {
+            const immediate = state_module.State.takeImmediate32(state, instruction.arg1)
+            const value = if op == OP_SUB { 0 - immediate.1 } else { immediate.1 }
+            if Self.deferAtomicTest(state, index, instruction.arg0, value, width) { return }
+            var pointer = target.Register.rcx
+            const held = state_module.State.lazyRegister(state, instruction.arg0)
+            if held.0 { pointer = held.1 } else { state_module.State.loadOp(state, target.Register.rcx, instruction.arg0) }
+            if state.*.valueReads[index] == 0 && state_module.State.valueHome(state, index) == 0 && state.*.lastUse[index] == lir_module.NONE {
+                encoder.emitLockAluImmPointer(state.*.enc, pointer, value, 0, width)
+                return
+            }
+            encoder.emitMovRegImm64(state.*.enc, target.Register.rax, @intCast(i64, value))
+            encoder.emitLockXaddPointer(state.*.enc, pointer, target.Register.rax, width)
+            if width < 8 { encoder.emitExtend(state.*.enc, target.Register.rax, width * 8, signed) }
+            state_module.State.storeRaxResult(state, index)
+            return
+        }
+        state_module.State.loadOp(state, target.Register.rcx, instruction.arg0)
+        state_module.State.loadOp(state, target.Register.rdx, instruction.arg1)
         if op == OP_XCHG || op == OP_ADD || op == OP_SUB {
             encoder.emitMovRegReg(state.*.enc, target.Register.rax, target.Register.rdx)
             if op == OP_SUB { encoder.emitNeg(state.*.enc, target.Register.rax) }
@@ -846,6 +938,50 @@ pub const Memory = struct {
         }
         if width < 8 { encoder.emitExtend(state.*.enc, target.Register.rax, width * 8, signed) }
         state_module.State.storeRaxResult(state, index)
+    }
+
+    // `if (x.fetch_sub(c) == c)` (a reference count's deref): the old
+    // value read only by an equality comparison, of the icmp_br right
+    // after (past a sign or zero extension of a 4-byte one), with the
+    // constant that makes the new value 0. Left to that branch
+    // (Control.emitDeferredAtomic): a locked add, the jump on its ZF.
+    // The pointer is kept to the branch.
+    fn deferAtomicTest(state: *state_module.State, index: usize, pointer: usize, value: i32, width: usize) -> bool {
+        if index >= state.*.slotCapacity || state.*.valueReads[index] != 1 || state_module.State.valueHome(state, index) != 0 { return false }
+        if pointer == lir_module.NONE || pointer >= index || state_module.State.pendingRaxIs(state, pointer) { return false }
+        var compared = index
+        var next = state_module.State.nextMakingCode(state, index)
+        if next == lir_module.NONE || state.*.lastUse[index] != next { return false }
+        var unsigned = false
+        if width == 4 {
+            const extend = lir_module.getInst(state.*.lir, next)
+            if extend.opcode != lir_module.Opcode.extend || extend.arg0 != index || extend.arg1 != 32 { return false }
+            if next >= state.*.slotCapacity || state.*.valueReads[next] != 1 || state_module.State.valueHome(state, next) != 0 { return false }
+            unsigned = extend.arg2 != 1
+            compared = next
+            next = state_module.State.nextMakingCode(state, next)
+            if next == lir_module.NONE || state.*.lastUse[compared] != next { return false }
+        } else if width != 8 {
+            return false
+        }
+        const branch = lir_module.getInst(state.*.lir, next)
+        if branch.opcode != lir_module.Opcode.icmp_br || branch.arg1 == branch.arg2 { return false }
+        if branch.arg0 == lir_module.NONE || branch.arg0 >= lir_module.instCount(state.*.lir) { return false }
+        const comparison = lir_module.getInst(state.*.lir, branch.arg0)
+        if comparison.arg1 != compared || comparison.arg2 == compared || (comparison.arg0 != 0 && comparison.arg0 != 1) { return false }
+        if comparison.arg2 == lir_module.NONE || comparison.arg2 >= lir_module.instCount(state.*.lir) { return false }
+        const constant = lir_module.getInst(state.*.lir, comparison.arg2)
+        if constant.opcode != lir_module.Opcode.const_i { return false }
+        const expected = @bitCast(i64, @intCast(u64, constant.arg0))
+        if expected != 0 - @intCast(i64, value) { return false }
+        if unsigned && expected < 0 { return false }
+        if state.*.lastUse[pointer] == lir_module.NONE || state.*.lastUse[pointer] < next { state.*.lastUse[pointer] = next }
+        if width == 4 { state.*.extendDone = compared }
+        state.*.deferredAtomic = next
+        state.*.deferredAtomicValue = value
+        state.*.deferredAtomicWidth = width
+        state.*.deferredAtomicPointer = pointer
+        return true
     }
 
     // rcx the address, rax the expected value, rdx the new one; rax ends
