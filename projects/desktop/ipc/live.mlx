@@ -10,14 +10,18 @@
 //                     be the connection's own (SO_PEERCRED; on brixOS
 //                     channel_peer), one registration per connection (a
 //                     second replaces the first), at most 4096 in all and
-//                     512 per uid, ended ones counted while they linger;
-//                     else it is dropped (counted in `denied`, the
-//                     descriptor closed, the connection kept)
+//                     512 per uid (an ended one lingering gives its place
+//                     up, the oldest first), the process alive (its pidfd,
+//                     SO_PEERPIDFD else pidfd_open); else it is dropped
+//                     (counted in `denied`, the descriptor closed, the
+//                     connection kept)
 //   List() -> a(ussbt)   pid, program, app, still running, when the bus
 //                     took it (seconds since the epoch): the ones the
 //                     caller may watch, ended ones for a minute
 //                     (--live-linger)
-//   Watch(u pid) -> h    a duplicate of the segment's descriptor
+//   Watch(u pid) -> h    a duplicate of the segment's descriptor; a pid
+//                     not registered and one the caller may not watch get
+//                     the same AccessDenied (no probing who is registered)
 //   Wake(u pid)       the program looks at its control word: the bus sends
 //                     a no-reply call org.mlx.Live.Program.Wake on the
 //                     registering connection, which raises SIGRTMIN+3 in
@@ -35,6 +39,10 @@
 // A registration ends when its connection closes or, on Linux, when the
 // process exits (a pidfd in the bus's epoll set: a forked child holding
 // its parent's connection does not keep the parent listed).
+//
+// The registering connection hears the bus alone (bus.route refuses what
+// others send to it): whatever arrives there wakes the program, and Wake
+// is the only way to, behind mayWatch and its rate.
 const std = @import("std")
 const builtin = @import("builtin")
 const dbus = @import("std.dbus")
@@ -54,8 +62,9 @@ pub const MAX_PER_UID: usize = 512
 pub const LINGER_MS: usize = 60000
 // Wakes of one registration, at most one per this (nanoseconds).
 pub const WAKE_EVERY_NS: usize = 100000000
-// main.mlx's event tokens from here up name a registration's pidfd (the
-// token less this is its descriptor); below bus.mlx's TOKEN_BASE.
+// main.mlx's event tokens from here up name a registration's pidfd (a
+// serial of the bus's, never given twice in a row of 4 billion); below
+// bus.mlx's TOKEN_BASE.
 pub const PIDFD_TOKEN: usize = 65536
 
 // List's body is cut before it grows past a native message.
@@ -166,6 +175,7 @@ fn end(bus: *state.Bus, registration: *state.Registration) -> void {
     if registration.*.ended { return }
     registration.*.ended = true
     registration.*.endedAt = std.time.milliseconds()
+    if registration.*.client != 0 { bus_module.clientAt(registration.*.client).*.live = false }
     registration.*.client = 0
     if registration.*.pidfd >= 0 {
         _ = dbus.loop.unwatch(bus.*.eventLoop, registration.*.pidfd)
@@ -197,21 +207,22 @@ pub fn ended(bus: *state.Bus, client: *state.Client) -> void {
     }
 }
 
-// A registration's pidfd became readable (main.mlx's loop): the process
-// exited, its registration ends (even while a forked child still holds
-// its connection).
-pub fn exited(bus: *state.Bus, pidfd: isize) -> void {
+// A registration's pidfd became readable (main.mlx's loop, `token` its
+// event's): the process exited, its registration ends (even while a
+// forked child still holds its connection). A token no running
+// registration has any more (ended meanwhile) names nobody: tokens are
+// never given twice, so a descriptor's number used again is not taken
+// for it.
+pub fn exited(bus: *state.Bus, token: usize) -> void {
     var index: usize = 0
     while index < bus.*.registrationCount {
         const registration = registrationAt(bus.*.registrations[index])
-        if registration.*.pidfd == pidfd && !registration.*.ended {
+        if !registration.*.ended && registration.*.pidfd >= 0 && registration.*.token == token {
             end(bus, registration)
             return
         }
         index += 1
     }
-    // Nobody's (ended meanwhile): not watched any more.
-    _ = dbus.loop.unwatch(bus.*.eventLoop, pidfd)
 }
 
 // Every registration ended and freed (the bus ending, with leak checks).
@@ -222,23 +233,82 @@ pub fn forgetAll(bus: *state.Bus) -> void {
     }
 }
 
-// What lets the bus see `pid` exit (Linux: a pidfd in the epoll set) or
-// wake it (brixOS: the process's handle); -1 when there is none.
-fn watchProcess(bus: *state.Bus, registration: *state.Registration) -> void {
+const SOL_SOCKET: usize = 1
+const SO_PEERPIDFD: usize = 77
+const SYS_GETSOCKOPT: usize = 55
+
+// The pidfd of the process at the other end of `descriptor` (the one that
+// connected, whatever pid it has now: SO_PEERPIDFD), -1 when the kernel
+// has none to give.
+fn peerPidfd(descriptor: isize) -> isize {
+    var value: [1]i32 = [1]i32{ -1 }
+    var length: [1]u32 = [1]u32{ 4 }
+    if std.linux.syscall5(SYS_GETSOCKOPT, @bitCast(usize, descriptor), SOL_SOCKET, SO_PEERPIDFD, @intFromPtr(&value), @intFromPtr(&length)) != 0 { return -1 }
+    return @intCast(isize, value[0])
+}
+
+// What lets the bus see the process exit (Linux: a pidfd in the epoll
+// set) or wake it (brixOS: the process's handle). False on Linux when the
+// process cannot be held so, or has exited already: a forked child on
+// its dead parent's connection cannot register the parent.
+fn watchProcess(bus: *state.Bus, client: *state.Client, registration: *state.Registration) -> bool {
     registration.*.pidfd = -1
     registration.*.process = -1
+    registration.*.token = 0
     if comptime builtin.os == builtin.Os.brixos {
+        // (The channel's end is the exit there; the handle is the wake's.)
         const handle = std.os.brix.processOpen(registration.*.pid)
         if handle >= 0 { registration.*.process = handle }
-        return
+        return true
     }
-    const pidfd = std.linux.syscall2(PIDFD_OPEN, @intCast(usize, registration.*.pid), 0)
-    if pidfd < 0 { return }
-    if !dbus.loop.watch(bus.*.eventLoop, pidfd, PIDFD_TOKEN + @bitCast(usize, pidfd), false) {
+    var pidfd = peerPidfd(client.*.descriptor)
+    if pidfd < 0 { pidfd = std.linux.syscall2(PIDFD_OPEN, @intCast(usize, registration.*.pid), 0) }
+    if pidfd < 0 { return false }
+    // Readable: the process exited (a zombie not reaped yet).
+    if std.linux.event.waitReady(pidfd, false, 0) == 1 {
         dbus.loop.close(pidfd)
-        return
+        return false
+    }
+    const token = PIDFD_TOKEN + bus.*.liveTokens
+    bus.*.liveTokens = (bus.*.liveTokens + 1) % (bus_module.TOKEN_BASE - PIDFD_TOKEN)
+    if !dbus.loop.watch(bus.*.eventLoop, pidfd, token, false) {
+        dbus.loop.close(pidfd)
+        return false
     }
     registration.*.pidfd = pidfd
+    registration.*.token = token
+    return true
+}
+
+// Frees the oldest ended registration (of `uid`, or anyone's when
+// `anyone`): whether there was one.
+fn evictOldest(bus: *state.Bus, uid: u32, anyone: bool) -> bool {
+    var oldest: usize = bus.*.registrationCount
+    var index: usize = 0
+    while index < bus.*.registrationCount {
+        const registration = registrationAt(bus.*.registrations[index])
+        if registration.*.ended && (anyone || registration.*.uid == uid) {
+            if oldest == bus.*.registrationCount || registration.*.endedAt < registrationAt(bus.*.registrations[oldest]).*.endedAt { oldest = index }
+        }
+        index += 1
+    }
+    if oldest == bus.*.registrationCount { return false }
+    release(bus, oldest)
+    return true
+}
+
+// Room for one more registration of `uid`: an ended one gives its place
+// up when a limit is reached; false when every one counted runs.
+fn roomFor(bus: *state.Bus, uid: u32) -> bool {
+    var same_uid: usize = 0
+    var index: usize = 0
+    while index < bus.*.registrationCount {
+        if registrationAt(bus.*.registrations[index]).*.uid == uid { same_uid += 1 }
+        index += 1
+    }
+    if same_uid >= bus.*.livePerUid && !evictOldest(bus, uid, false) { return false }
+    if bus.*.registrationCount >= bus.*.liveMax && !evictOldest(bus, uid, true) { return false }
+    return true
 }
 
 fn refused(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, descriptors: [*]const isize, count: usize, why: []const u8) -> void {
@@ -273,25 +343,20 @@ fn register(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, by
     // One per connection: a second Register replaces the first.
     var record: usize = 0
     var at: usize = 0
-    var same_uid: usize = 0
     while at < bus.*.registrationCount {
         const registration = registrationAt(bus.*.registrations[at])
         if registration.*.client == address {
             record = bus.*.registrations[at]
-        } else if !registration.*.ended && registration.*.pid == pid {
-            // The same process on another connection: that one is over.
+        } else if !registration.*.ended && registration.*.pid == pid && registration.*.uid == client.*.uid {
+            // The same process (and user) on another connection: that one
+            // is over.
             end(bus, registration)
         }
-        if registration.*.uid == client.*.uid { same_uid += 1 }
         at += 1
     }
     if record == 0 {
-        if bus.*.registrationCount >= MAX_REGISTRATIONS {
-            refused(bus, client, call, descriptors, count, "the bus's limit")
-            return
-        }
-        if same_uid >= MAX_PER_UID {
-            refused(bus, client, call, descriptors, count, "its user's limit")
+        if !roomFor(bus, client.*.uid) {
+            refused(bus, client, call, descriptors, count, "a limit, every registration counted running")
             return
         }
         const memory = bus.*.allocator.alloc(@sizeOf(state.Registration), 16)
@@ -299,18 +364,23 @@ fn register(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, by
             refused(bus, client, call, descriptors, count, "no memory")
             return
         }
-        record = @intFromPtr(memory.?)
-        const registration = registrationAt(record)
+        const registration = registrationAt(@intFromPtr(memory.?))
         registration.*.pid = pid
         registration.*.uid = client.*.uid
+        if !watchProcess(bus, client, registration) {
+            bus.*.allocator.free(memory.?, @sizeOf(state.Registration), 16)
+            refused(bus, client, call, descriptors, count, "the process cannot be held (exited)")
+            return
+        }
+        record = @intFromPtr(memory.?)
         registration.*.client = address
         registration.*.ended = false
         registration.*.endedAt = 0
         registration.*.lastWake = 0
         registration.*.segment = -1
-        watchProcess(bus, registration)
         bus.*.registrations[bus.*.registrationCount] = record
         bus.*.registrationCount += 1
+        client.*.live = true
     }
     const registration = registrationAt(record)
     if registration.*.segment >= 0 { dbus.loop.close(registration.*.segment) }
@@ -367,13 +437,11 @@ fn target(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, byte
     var reading = dbus.reader(bytes, call.*.bodyLength, call.*.big)
     const pid = dbus.readU32(&reading)
     const found = if reading.failed { 0 } else { running(bus, pid) }
-    if found == 0 {
-        driver.failed(bus, client, call, "org.freedesktop.DBus.Error.UnixProcessIdUnknown", "No program of that pid is registered")
-        return 0
-    }
-    if !may(bus, client, registrationAt(found)) {
+    // Not registered and not the caller's to watch are one answer: nobody
+    // learns which pids are registered that way.
+    if found == 0 || !may(bus, client, registrationAt(found)) {
         bus.*.denied += 1
-        driver.failed(bus, client, call, "org.freedesktop.DBus.Error.AccessDenied", "MLXIPC: this app may not watch that program (live.watch, ~/.config/mlx/ipc.conf)")
+        driver.failed(bus, client, call, "org.freedesktop.DBus.Error.AccessDenied", "MLXIPC: no program of that pid this app may watch (live.watch, ~/.config/mlx/ipc.conf)")
         return 0
     }
     return found

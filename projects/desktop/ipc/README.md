@@ -184,10 +184,14 @@ bus carries the registry and the descriptors; it never maps a segment.
 
 - `Register(h segment, s program, u pid)`, wanting no reply: sent by
   the program with its preamble and Hello, in one write. The pid must be
-  the connection's own (SO_PEERCRED; on brixOS `channel_peer`); one
-  registration per connection (a second replaces the first). A refused
-  Register (another pid, no descriptor, a limit) is counted in `denied`,
-  its descriptor closed, and the connection kept.
+  the connection's own (SO_PEERCRED; on brixOS `channel_peer`), and on
+  Linux the process must still be there: the bus holds it by a pidfd
+  (the connection's own, SO_PEERPIDFD, else `pidfd_open`), so a forked
+  child on its dead parent's connection cannot register the parent. One
+  registration per connection (a second replaces the first, and its
+  descriptor is closed). A refused Register (another pid, no descriptor,
+  a process gone, a limit) is counted in `denied`, its descriptor
+  closed, and the connection kept.
 - `List() -> a(ussbt)`: pid, program, app, still running, and when the
   bus took it (seconds since the epoch; the program's own start is in
   the segment), for the programs the caller may watch. One that ended
@@ -210,8 +214,14 @@ A registration ends when its connection closes or, on Linux, when the
 process exits: the bus holds a pidfd of it in its epoll set, so a
 forked child that inherited the connection does not keep its parent
 listed (the child registers itself, with its own segment, on a
-connection of its own). Watch and Wake of a pid not registered get
-`UnixProcessIdUnknown`.
+connection of its own). Watch and Wake of a pid not registered get the
+same `AccessDenied` as one the caller may not watch, so nobody learns
+which pids are registered.
+
+The registering connection hears the bus alone: whatever arrives on it
+wakes the program, so what anyone else sends there is refused
+(`AccessDenied` to a call, a signal dropped, counted in `denied`). Wake,
+behind the policy and its rate, is the only way to wake a program.
 
 Who may watch: the same user, unsandboxed, unless a rule decides
 `live.watch` for the app; another user's programs, or any for a
@@ -220,12 +230,16 @@ Otherwise Watch and Wake get `AccessDenied`, and List and the signals
 leave those programs out. `live.watch` is never an app's by default, as
 `login.*` (`policy.decideUse`).
 
-At most 4096 registrations on a bus and 512 per uid, the ended ones
-counted while they are listed. `tests/543_live_policy_runtime.mlx`
+At most 4096 registrations on a bus and 512 per uid (`--live-max`,
+`--live-per-uid`, for tests). An ended one is counted while it is
+listed, but gives its place up when a limit is reached (the oldest
+first: the uid's own for the per-uid limit, anyone's for the bus's);
+a Register is refused only when every counted one runs. `tests/543_live_policy_runtime.mlx`
 checks the policy; `tools/check_live_bus.sh` runs real programs against
 the bus: listing, the signals (dbus-monitor), a watcher's frames after
-Wake, a killed program, a fork, a lie about the pid, another uid
-(setpriv), the limit.
+Wake, others' messages to a registration refused, a killed program, a
+fork, a dead parent's pid, a lie about the pid, malformed and repeated
+Registers, another uid (setpriv), the limits.
 
 ## The native wire format
 

@@ -84,8 +84,11 @@
 // 10 ms while a watcher wants FRAMES; `fork_after_register` forks a child
 // that holds its parent's connection a while, then registers itself;
 // `register_lies` registers pid 1 (refused, the connection kept);
-// `register_many` registers 513 times from one uid (512 kept); and
-// `watch_client` is a watcher on std.ipc (list, watch PID, frames PID).
+// `register_many N LIMIT` keeps N children registered (LIMIT kept, an
+// ended one giving its place up); `register_dead` registers a dead
+// parent's pid on its inherited connection (refused); `register_bad`
+// sends malformed Registers and one replacing another; and `watch_client`
+// is a watcher on std.ipc (list, poke PID, watch PID, frames PID).
 //
 // Exits 13 when all hold, else the number of the check that failed.
 const std = @import("std")
@@ -1209,13 +1212,31 @@ fn sessionBus(client: *ipc.Client, arguments: [][*]const u8) -> bool {
 // Sends org.mlx.Live.Register(h, s program, u pid) with a pipe's end as
 // the segment (the bus never maps it): whether it went out.
 fn sendRegister(client: *ipc.Client, program: []const u8, pid: u32) -> bool {
-    var ends: [2]isize = [2]isize{ -1, -1 }
-    if !host.pipe(&ends) { return false }
-    _ = host.close(ends[0])
+    var kept: isize = -1
+    if !sendRegisterAs(client, "hsu", program, pid, 1, &kept) { return false }
+    _ = host.close(kept)
+    return true
+}
+
+// Register as `signature` says ("hsu", or "su" without the descriptor's
+// index) with `descriptors` pipes' write ends (0 to 2); `kept` gets the
+// first pipe's read end (-1 without one): its EOF says the bus closed
+// what it held.
+fn sendRegisterAs(client: *ipc.Client, signature: []const u8, program: []const u8, pid: u32, descriptors: usize, kept: *isize) -> bool {
+    kept.* = -1
+    var passed: [2]isize = [2]isize{ -1, -1 }
+    var made: usize = 0
+    while made < descriptors {
+        var ends: [2]isize = [2]isize{ -1, -1 }
+        if !host.pipe(&ends) { return false }
+        if made == 0 { kept.* = ends[0] } else { _ = host.close(ends[0]) }
+        passed[made] = ends[1]
+        made += 1
+    }
     var memory: [256]u8 = undefined
     var writing: ipc.Writer = undefined
     ipc.begin(&writing, &memory, 256)
-    ipc.putU32(&writing, 0)
+    if signature[0] == 104 { ipc.putU32(&writing, 0) }
     ipc.putString(&writing, program)
     ipc.putU32(&writing, pid)
     var message = ipc.newMessage(ipc.CALL, 0)
@@ -1224,9 +1245,8 @@ fn sendRegister(client: *ipc.Client, program: []const u8, pid: u32) -> bool {
     message.path = "/org/mlx/Live"
     message.interface = "org.mlx.Live"
     message.member = "Register"
-    message.signature = "hsu"
-    var passed: [1]isize = [1]isize{ ends[1] }
-    return ipc.send(client, &message, writing.bytes, writing.length, &passed, 1) != 0
+    message.signature = signature
+    return ipc.send(client, &message, writing.bytes, writing.length, &passed, descriptors) != 0
 }
 
 // A call to the bus that wants a reply: whether one came (the connection
@@ -1293,30 +1313,200 @@ fn registerLies(arguments: [][*]const u8) -> u8 {
     return 13
 }
 
-// Mode `register_many`: 513 connections one after the other, each
-// registering this process and leaving (its registration ended, listed
-// for a minute): the bus keeps 512 for one uid, the 513th is refused.
-// Says "listed N"; exits 13 when N is 512.
+// Mode `register_many N LIMIT`: N children, each registered on a
+// connection of its own and kept running: the bus keeps LIMIT of them
+// (its --live-per-uid or --live-max), refuses the rest. Then the first is
+// killed (its registration ended, listed for a minute, counted) and one
+// more child registers: the ended one gives its place up. Says "listed K
+// replaced yes|no"; exits 13 when K is LIMIT and the new child is listed.
+var holdPipe: [2]isize = [2]isize{ -1, -1 }
+var donePipe: [2]isize = [2]isize{ -1, -1 }
+
+fn registeredChild(arguments: [][*]const u8) -> isize {
+    const child = std.linux.process.fork()
+    if child != 0 { return child }
+    _ = host.close(holdPipe[1])
+    var client: ipc.Client = undefined
+    var byte: [1]u8 = [1]u8{ 0 }
+    if sessionBus(&client, arguments) && sendRegister(&client, "many", @intCast(u32, host.processId())) && busAnswers(&client) { byte[0] = 1 }
+    _ = host.write(donePipe[1], @intFromPtr(&byte), 1)
+    // Held until the parent lets go (its end closed, or it exited).
+    _ = host.read(holdPipe[0], @intFromPtr(&byte), 1)
+    std.linux.exitGroup(0)
+    return 0
+}
+
+var manyPids: [64]u32 = undefined
+var manyCount: usize = 0
+var manyRunning: usize = 0
+var manyLooked: u32 = 0
+var manyLookedRunning: bool = false
+var manyLookedListed: bool = false
+
+fn countMany(pid: u32, program: []const u8, app: []const u8, running: bool) -> void {
+    var at: usize = 0
+    while at < manyCount {
+        if manyPids[at] == pid && running { manyRunning += 1 }
+        at += 1
+    }
+    if pid == manyLooked {
+        manyLookedListed = true
+        manyLookedRunning = running
+    }
+}
+
+fn manyListed(client: *ipc.Client, looked: u32) -> bool {
+    manyRunning = 0
+    manyLooked = looked
+    manyLookedListed = false
+    manyLookedRunning = false
+    return listLive(client, countMany)
+}
+
 fn registerMany(arguments: [][*]const u8) -> u8 {
-    const pid = @intCast(u32, host.processId())
-    var round: usize = 0
-    while round < 513 {
-        var client: ipc.Client = undefined
-        if !sessionBus(&client, arguments) { return 255 }
-        if !sendRegister(&client, "many", pid) { return 249 }
-        if !busAnswers(&client) { return 248 }
-        ipc.disconnect(&client, std.heap.allocator())
-        round += 1
+    live_bus.refuse()
+    if arguments.length < 4 { return 99 }
+    const wanted = @intCast(usize, numberOf(arguments[2]))
+    const limit = @intCast(usize, numberOf(arguments[3]))
+    if wanted == 0 || wanted > 60 { return 99 }
+    if !host.pipe(&holdPipe) || !host.pipe(&donePipe) { return 242 }
+    var byte: [1]u8 = [1]u8{ 0 }
+    while manyCount < wanted {
+        const child = registeredChild(arguments)
+        if child < 0 { return 241 }
+        manyPids[manyCount] = @intCast(u32, child)
+        manyCount += 1
+        if host.read(donePipe[0], @intFromPtr(&byte), 1) != 1 { return 240 }
     }
     var client: ipc.Client = undefined
     if !sessionBus(&client, arguments) { return 255 }
-    countedPid = pid
-    counted = 0
-    if !listLive(&client, countListed) { return 244 }
+    if !manyListed(&client, 0) { return 244 }
+    const listed = manyRunning
+    // The first one killed: ended, still listed (and counted).
+    const first = manyPids[0]
+    _ = linux.syscall2(linux.SYS_kill, @intCast(usize, first), 9)
+    var status: usize = 0
+    _ = std.linux.process.waitProcess(@intCast(isize, first), &status, 0)
+    const until = realNs() + 2000000000
+    while realNs() < until {
+        if !manyListed(&client, first) { return 244 }
+        if manyLookedListed && !manyLookedRunning { break }
+        linux.sleepMilliseconds(10)
+    }
+    if !manyLookedListed || manyLookedRunning { return 239 }
+    const next = registeredChild(arguments)
+    if next < 0 { return 241 }
+    manyPids[manyCount] = @intCast(u32, next)
+    manyCount += 1
+    if host.read(donePipe[0], @intFromPtr(&byte), 1) != 1 { return 240 }
+    if !manyListed(&client, @intCast(u32, next)) { return 244 }
+    const replaced = manyLookedListed && manyLookedRunning
+    _ = host.close(holdPipe[1])
     _ = std.io.writeAll(std.io.stdout(), "listed ")
-    _ = std.io.writeUnsigned(std.io.stdout(), counted)
+    _ = std.io.writeUnsigned(std.io.stdout(), listed)
+    _ = std.io.writeAll(std.io.stdout(), if replaced { " replaced yes\n" } else { " replaced no\n" })
+    return if listed == limit && replaced { 13 } else { 243 }
+}
+
+// Mode `register_dead`: a connection the parent opened is inherited by a
+// forked child; the parent exits, and the child, once reparented, sends
+// Register with the parent's pid on it. Says "dead pid listed N" (N: the
+// parent's entries, 0 when refused). The parent says "parent PID".
+fn registerDead(arguments: [][*]const u8) -> u8 {
+    live_bus.refuse()
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 255 }
+    const parent = @intCast(u32, host.processId())
+    const child = std.linux.process.fork()
+    if child < 0 { return 241 }
+    if child == 0 {
+        const until = realNs() + 5000000000
+        while realNs() < until && @intCast(u32, linux.syscall0(110)) == parent { linux.sleepMilliseconds(5) }
+        var code: usize = 13
+        if !sendRegister(&client, "dead", parent) || !busAnswers(&client) { code = 238 }
+        countedPid = parent
+        counted = 0
+        if code == 13 && !listLive(&client, countListed) { code = 237 }
+        _ = std.io.writeAll(std.io.stdout(), "dead pid listed ")
+        _ = std.io.writeUnsigned(std.io.stdout(), counted)
+        _ = std.io.writeAll(std.io.stdout(), "\n")
+        std.linux.exitGroup(code)
+    }
+    _ = std.io.writeAll(std.io.stdout(), "parent ")
+    _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, parent))
     _ = std.io.writeAll(std.io.stdout(), "\n")
-    return if counted == 512 { 13 } else { 243 }
+    return 13
+}
+
+// The program and running state of `pid`'s entries (register_bad).
+var badPid: u32 = 0
+var badRunning: usize = 0
+var badSecond: bool = false
+
+fn countBad(pid: u32, program: []const u8, app: []const u8, running: bool) -> void {
+    if pid != badPid || !running { return }
+    badRunning += 1
+    badSecond = same(program, "second")
+}
+
+// Whether a fresh connection lists no running entry of this process.
+fn noneRunning(arguments: [][*]const u8) -> bool {
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return false }
+    badRunning = 0
+    const listed = listLive(&client, countBad)
+    ipc.disconnect(&client, std.heap.allocator())
+    return listed && badRunning == 0
+}
+
+// Mode `register_bad`: Registers the bus refuses, each on a connection of
+// its own: a signature that is not (hsu), two descriptors, none (the
+// index past the message's: the bus drops that sender, as any message
+// D-Bus would refuse). None is listed; the first two connections are
+// kept. Then two Registers on one connection: the second replaces the
+// first (one entry, "second"), and the first's descriptor is closed by
+// the bus. Exits 13.
+fn registerBad(arguments: [][*]const u8) -> u8 {
+    live_bus.refuse()
+    badPid = @intCast(u32, host.processId())
+    var kept: isize = -1
+    var client: ipc.Client = undefined
+    if !sessionBus(&client, arguments) { return 255 }
+    if !sendRegisterAs(&client, "su", "bad", badPid, 0, &kept) { return 230 }
+    if !busAnswers(&client) { return 231 }
+    if !noneRunning(arguments) { return 232 }
+    ipc.disconnect(&client, std.heap.allocator())
+    if !sessionBus(&client, arguments) { return 255 }
+    if !sendRegisterAs(&client, "hsu", "bad", badPid, 2, &kept) { return 233 }
+    if !busAnswers(&client) { return 234 }
+    if !noneRunning(arguments) { return 235 }
+    _ = host.close(kept)
+    ipc.disconnect(&client, std.heap.allocator())
+    if !sessionBus(&client, arguments) { return 255 }
+    if !sendRegisterAs(&client, "hsu", "bad", badPid, 0, &kept) { return 236 }
+    // Dropped (or at least refused): nothing listed either way.
+    _ = busAnswers(&client)
+    if !noneRunning(arguments) { return 237 }
+    ipc.disconnect(&client, std.heap.allocator())
+    // The replacement.
+    if !sessionBus(&client, arguments) { return 255 }
+    var first: isize = -1
+    var second: isize = -1
+    if !sendRegisterAs(&client, "hsu", "first", badPid, 1, &first) { return 220 }
+    if !sendRegisterAs(&client, "hsu", "second", badPid, 1, &second) { return 221 }
+    if !busAnswers(&client) { return 222 }
+    var lister: ipc.Client = undefined
+    if !sessionBus(&lister, arguments) { return 255 }
+    badRunning = 0
+    badSecond = false
+    if !listLive(&lister, countBad) { return 223 }
+    if badRunning != 1 || !badSecond { return 224 }
+    // The first segment's descriptor closed by the bus: its pipe ends.
+    var byte: [1]u8 = [1]u8{ 0 }
+    if linux.event.waitReady(first, false, 1000) != 1 || host.read(first, @intFromPtr(&byte), 1) != 0 { return 225 }
+    // The second still held.
+    if linux.event.waitReady(second, false, 0) != 0 { return 226 }
+    return 13
 }
 
 fn numberOf(argument: [*]const u8) -> u32 {
@@ -1347,9 +1537,70 @@ fn livePid(client: *ipc.Client, member: []const u8, pid: u32, reply: *ipc.Messag
     return true
 }
 
+// `watch_client poke PID`: what anyone but the bus sends to PID's
+// connections (2000 no-reply calls of org.mlx.Live.Program.Wake, then one
+// wanting its reply) is refused: "refused N" (connections), exit 0; 98
+// when a call got through.
+var pokeUnique: [16][64]u8 = undefined
+var pokeLengths: [16]usize = undefined
+var pokeCount: usize = 0
+
+fn poke(client: *ipc.Client, pid: u32) -> u8 {
+    const none: [*]const u8 = unsafe { @ptrCast([*]const u8, "") }
+    const serial = ipc.call(client, "org.mlx.IPC", "/org/mlx/IPC", "org.mlx.IPC", "ListApps", "", none, 0)
+    var reply: ipc.Message = undefined
+    if serial == 0 || !ipc.waitReply(client, serial, &reply, 5000) || reply.kind != ipc.REPLY { return 91 }
+    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+    var count = ipc.readArray(&reading)
+    while count > 0 && !reading.failed {
+        const unique = ipc.readString(&reading)
+        _ = ipc.readString(&reading)
+        _ = ipc.readBool(&reading)
+        const owner = ipc.readU32(&reading)
+        if !reading.failed && owner == pid && pokeCount < 16 && unique.length <= 64 {
+            var at: usize = 0
+            while at < unique.length {
+                pokeUnique[pokeCount][at] = unique[at]
+                at += 1
+            }
+            pokeLengths[pokeCount] = unique.length
+            pokeCount += 1
+        }
+        count -= 1
+    }
+    if pokeCount == 0 { return 89 }
+    var index: usize = 0
+    while index < pokeCount {
+        const bytes: [*]const u8 = &pokeUnique[index]
+        const unique = bytes[0..pokeLengths[index]]
+        var round: usize = 0
+        var nothing: [1]isize = [1]isize{ 0 }
+        while round < 2000 {
+            var message = ipc.newMessage(ipc.CALL, 0)
+            message.flags = ipc.NO_REPLY_EXPECTED
+            message.destination = unique
+            message.path = "/org/mlx/Live"
+            message.interface = "org.mlx.Live.Program"
+            message.member = "Wake"
+            if ipc.send(client, &message, none, 0, &nothing, 0) == 0 { return 88 }
+            round += 1
+        }
+        const asked = ipc.call(client, unique, "/org/mlx/Live", "org.mlx.Live.Program", "Wake", "", none, 0)
+        var answer: ipc.Message = undefined
+        if asked == 0 || !ipc.waitReply(client, asked, &answer, 5000) { return 87 }
+        if answer.kind != ipc.ERROR || !same(answer.errorName, "org.freedesktop.DBus.Error.AccessDenied") { return 98 }
+        index += 1
+    }
+    _ = std.io.writeAll(std.io.stdout(), "refused ")
+    _ = std.io.writeUnsigned(std.io.stdout(), pokeCount)
+    _ = std.io.writeAll(std.io.stdout(), "\n")
+    return 0
+}
+
 // Mode `watch_client`, a watcher on std.ipc alone (mlx-ipc live, later):
 //   watch_client list         each registration: "PID PROGRAM APP running|ended"
 //   watch_client watch PID    Watch: "watched", or "error NAME"
+//   watch_client poke PID     anyone's messages to PID's connections refused
 //   watch_client frames PID   Watch, the segment mapped writable, FRAMES
 //                             set and the heartbeat kept up, Wake: "frames
 //                             MS" once the ring has a frame (within 1 s)
@@ -1360,6 +1611,7 @@ fn watchClient(arguments: [][*]const u8) -> u8 {
     var client: ipc.Client = undefined
     if !sessionBus(&client, arguments) { return 90 }
     if named(arguments[2], "list") { return if listLive(&client, printListed) { 0 } else { 91 } }
+    if named(arguments[2], "poke") && arguments.length >= 4 { return poke(&client, numberOf(arguments[3])) }
     if arguments.length < 4 { return 99 }
     const pid = numberOf(arguments[3])
     var reply: ipc.Message = undefined
@@ -1429,6 +1681,8 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if arguments.length > 1 && named(arguments[1], "fork_after_register") { return forkAfterRegister() }
     if arguments.length > 1 && named(arguments[1], "register_lies") { return registerLies(arguments) }
     if arguments.length > 1 && named(arguments[1], "register_many") { return registerMany(arguments) }
+    if arguments.length > 1 && named(arguments[1], "register_dead") { return registerDead(arguments) }
+    if arguments.length > 1 && named(arguments[1], "register_bad") { return registerBad(arguments) }
     if arguments.length > 1 && named(arguments[1], "watch_client") { return watchClient(arguments) }
     return checks()
 }
