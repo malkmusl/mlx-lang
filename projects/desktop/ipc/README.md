@@ -183,15 +183,24 @@ the system bus), and the bus serves them as `org.mlx.Live` at
 bus carries the registry and the descriptors; it never maps a segment.
 
 - `Register(h segment, s program, u pid)`, wanting no reply: sent by
-  the program with its preamble and Hello, in one write. The pid must be
-  the connection's own (SO_PEERCRED; on brixOS `channel_peer`), and on
-  Linux the process must still be there: the bus holds it by a pidfd
-  (the connection's own, SO_PEERPIDFD, else `pidfd_open`), so a forked
-  child on its dead parent's connection cannot register the parent. One
+  the program with its preamble and Hello, in one write. The segment
+  must be a memfd sealed at its size (F_SEAL_SHRINK and F_SEAL_GROW, so
+  nobody holding it can shrink it under a watcher's mapping; on brixOS a
+  memory object), the program's name UTF-8 (kept to 64 bytes, cut on a
+  character's boundary), the pid the connection's own (SO_PEERCRED; on
+  brixOS `channel_peer`), and on Linux the process must still be there:
+  the bus holds it by a pidfd (the connection's own, SO_PEERPIDFD, else
+  `pidfd_open` on a kernel without SO_PEERPIDFD), so a forked child on
+  its dead parent's connection cannot register the parent. One
   registration per connection (a second replaces the first, and its
   descriptor is closed). A refused Register (another pid, no descriptor,
-  a process gone, a limit) is counted in `denied`, its descriptor
-  closed, and the connection kept.
+  an unsealed one, a name that is not UTF-8, a process gone, a limit) is
+  counted in `denied`, its descriptor closed, and the connection closed
+  (it exists for the registration; the program tries again later).
+  Connections that hold a registration count against these limits
+  (4096, 512 per uid), not the bus's 512 connections or a user's 128 on
+  the system bus (`--max-per-user`); a connection over a limit is sent
+  the preamble of version 0 (`BUSY`: try later) before it is closed.
 - `List() -> a(ussbt)`: pid, program, app, still running, and when the
   bus took it (seconds since the epoch; the program's own start is in
   the segment), for the programs the caller may watch. One that ended

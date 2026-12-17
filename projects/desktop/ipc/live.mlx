@@ -6,15 +6,24 @@
 // there take effect. The bus carries the registry and the descriptors,
 // never the segments' data: it never maps one.
 //
-//   Register(h segment, s program, u pid)   NO_REPLY_EXPECTED; the pid must
-//                     be the connection's own (SO_PEERCRED; on brixOS
+//   Register(h segment, s program, u pid)   NO_REPLY_EXPECTED; the segment
+//                     a memfd sealed at its size (F_SEAL_SHRINK and
+//                     F_SEAL_GROW: nobody holding it can shrink it under
+//                     a watcher's mapping; on brixOS a memory object), the
+//                     program's name UTF-8 without a NUL (kept to 64 bytes,
+//                     cut on a character's boundary), the pid the
+//                     connection's own (SO_PEERCRED; on brixOS
 //                     channel_peer), one registration per connection (a
 //                     second replaces the first), at most 4096 in all and
 //                     512 per uid (an ended one lingering gives its place
 //                     up, the oldest first), the process alive (its pidfd,
-//                     SO_PEERPIDFD else pidfd_open); else it is dropped
-//                     (counted in `denied`, the descriptor closed, the
-//                     connection kept)
+//                     SO_PEERPIDFD, else pidfd_open where the kernel has
+//                     no SO_PEERPIDFD); else it is refused (counted in
+//                     `denied`, the descriptor closed) and the connection
+//                     closed: it exists for the registration alone, and
+//                     the program sees its end and tries again later. A
+//                     connection that holds a registration counts against
+//                     these limits, not the bus's clients' (bus.admitted)
 //   List() -> a(ussbt)   pid, program, app, still running, when the bus
 //                     took it (seconds since the epoch): the ones the
 //                     caller may watch, ended ones for a minute
@@ -84,6 +93,24 @@ fn programOf(registration: *state.Registration) -> []const u8 {
 fn appOf(registration: *state.Registration) -> []const u8 {
     const bytes: [*]const u8 = &registration.*.app
     return bus_module.textOf(bytes, registration.*.appLength)
+}
+
+// Marks `client` as holding a registration, or no longer: the bus counts
+// such connections apart (bus.admitted).
+fn setLive(bus: *state.Bus, client: *state.Client, held: bool) -> void {
+    if client.*.live == held { return }
+    client.*.live = held
+    if held { bus.*.liveClients += 1 } else if bus.*.liveClients > 0 { bus.*.liveClients -= 1 }
+}
+
+// `text` cut to `longest` bytes at most on a character's boundary (UTF-8:
+// never before a continuation byte), so what is kept is still a D-Bus
+// string (std.live_bus cuts the same way).
+fn cut(text: []const u8, longest: usize) -> []const u8 {
+    if text.length <= longest { return text }
+    var end = longest
+    while end > 0 && text[end] & 192 == 128 { end -= 1 }
+    return text[0..end]
 }
 
 fn nothing() -> [*]const isize {
@@ -175,8 +202,9 @@ fn end(bus: *state.Bus, registration: *state.Registration) -> void {
     if registration.*.ended { return }
     registration.*.ended = true
     registration.*.endedAt = std.time.milliseconds()
-    if registration.*.client != 0 { bus_module.clientAt(registration.*.client).*.live = false }
+    if registration.*.client != 0 { setLive(bus, bus_module.clientAt(registration.*.client), false) }
     registration.*.client = 0
+    bus.*.freed = true
     if registration.*.pidfd >= 0 {
         _ = dbus.loop.unwatch(bus.*.eventLoop, registration.*.pidfd)
         dbus.loop.close(registration.*.pidfd)
@@ -237,13 +265,21 @@ const SOL_SOCKET: usize = 1
 const SO_PEERPIDFD: usize = 77
 const SYS_GETSOCKOPT: usize = 55
 
+const ENOPROTOOPT: isize = -92
+
 // The pidfd of the process at the other end of `descriptor` (the one that
-// connected, whatever pid it has now: SO_PEERPIDFD), -1 when the kernel
-// has none to give.
+// connected, whatever pid it has now: SO_PEERPIDFD); NO_PEER_PIDFD when
+// the kernel does not know the option (before 6.5: pidfd_open then),
+// another negative errno when it knows it and gave none (the process
+// gone, no descriptor left): then there is no registration.
+const NO_PEER_PIDFD: isize = -1000
+
 fn peerPidfd(descriptor: isize) -> isize {
     var value: [1]i32 = [1]i32{ -1 }
     var length: [1]u32 = [1]u32{ 4 }
-    if std.linux.syscall5(SYS_GETSOCKOPT, @bitCast(usize, descriptor), SOL_SOCKET, SO_PEERPIDFD, @intFromPtr(&value), @intFromPtr(&length)) != 0 { return -1 }
+    const result = std.linux.syscall5(SYS_GETSOCKOPT, @bitCast(usize, descriptor), SOL_SOCKET, SO_PEERPIDFD, @intFromPtr(&value), @intFromPtr(&length))
+    if result == ENOPROTOOPT { return NO_PEER_PIDFD }
+    if result != 0 { return result }
     return @intCast(isize, value[0])
 }
 
@@ -262,7 +298,7 @@ fn watchProcess(bus: *state.Bus, client: *state.Client, registration: *state.Reg
         return true
     }
     var pidfd = peerPidfd(client.*.descriptor)
-    if pidfd < 0 { pidfd = std.linux.syscall2(PIDFD_OPEN, @intCast(usize, registration.*.pid), 0) }
+    if pidfd == NO_PEER_PIDFD { pidfd = std.linux.syscall2(PIDFD_OPEN, @intCast(usize, registration.*.pid), 0) }
     if pidfd < 0 { return false }
     // Readable: the process exited (a zombie not reaped yet).
     if std.linux.event.waitReady(pidfd, false, 0) == 1 {
@@ -311,13 +347,34 @@ fn roomFor(bus: *state.Bus, uid: u32) -> bool {
     return true
 }
 
+// A Register refused: counted, its descriptors closed, and the
+// connection closed (what was queued for it, the preamble and Hello's
+// reply, sent first: the program sees a bus that answered, then the end,
+// and tries again later, not at each look; std.live_bus).
 fn refused(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, descriptors: [*]const isize, count: usize, why: []const u8) -> void {
     bus.*.denied += 1
     bus_module.closeAll(descriptors, count)
     bus_module.say(bus, "ipc: live: a Register refused (")
     bus_module.say(bus, why)
-    bus_module.say(bus, ")\n")
+    bus_module.say(bus, "); its connection closed\n")
     driver.failed(bus, client, call, "org.freedesktop.DBus.Error.AccessDenied", "MLXIPC: that registration is refused")
+    _ = dbus.flush(bus_module.connectionOf(client))
+    bus_module.kill(bus, client)
+}
+
+// Whether `descriptor` (a Register's segment) is what a watcher may map:
+// on Linux a memfd sealed at its size (F_GET_SEALS has SHRINK and GROW; a
+// file of any other kind has no seals), on brixOS a memory object (one
+// size for good).
+fn sealedSegment(descriptor: isize) -> bool {
+    if comptime builtin.os == builtin.Os.brixos {
+        var info = std.os.brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+        return std.os.brix.info(@intCast(u32, @bitCast(usize, descriptor) & 4294967295), &info) >= 0 && info.kind == std.os.brix.Kind.MEMORY
+    }
+    const F_GET_SEALS: usize = 1034
+    const SHRINK_AND_GROW: isize = 6
+    const seals = std.linux.syscall3(std.linux.SYS_fcntl, @bitCast(usize, descriptor), F_GET_SEALS, 0)
+    return seals >= 0 && (seals & SHRINK_AND_GROW) == SHRINK_AND_GROW
 }
 
 // Register(h segment, s program, u pid).
@@ -336,6 +393,14 @@ fn register(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, by
     }
     if pid == 0 || pid != client.*.pid {
         refused(bus, client, call, descriptors, count, "not the sender's pid")
+        return
+    }
+    if !sealedSegment(descriptors[0]) {
+        refused(bus, client, call, descriptors, count, "not a memfd sealed at its size")
+        return
+    }
+    if !dbus.validUtf8(program) {
+        refused(bus, client, call, descriptors, count, "a program's name that is not UTF-8")
         return
     }
     sweep(bus)
@@ -380,13 +445,13 @@ fn register(bus: *state.Bus, client: *state.Client, call: *const dbus.Header, by
         registration.*.segment = -1
         bus.*.registrations[bus.*.registrationCount] = record
         bus.*.registrationCount += 1
-        client.*.live = true
+        setLive(bus, client, true)
     }
     const registration = registrationAt(record)
     if registration.*.segment >= 0 { dbus.loop.close(registration.*.segment) }
     registration.*.segment = descriptors[0]
     const program_bytes: [*]u8 = &registration.*.program
-    registration.*.programLength = std.text.append(program_bytes, 0, 64, program)
+    registration.*.programLength = std.text.append(program_bytes, 0, 64, cut(program, 64))
     const app = policy_module.appOf(policy_module.identityOf(client))
     const app_bytes: [*]u8 = &registration.*.app
     registration.*.appLength = std.text.append(app_bytes, 0, 128, app)

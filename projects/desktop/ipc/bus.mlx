@@ -13,7 +13,13 @@ const activation_module = @import("./activation.mlx")
 const prompts_module = @import("./prompts.mlx")
 const live = @import("./live.mlx")
 
+// Ordinary connections at most; those that hold an org.mlx.Live
+// registration are counted apart, against org.mlx.Live's limits (a
+// registration connection is std.live_bus's, one per program), so that
+// registering programs cannot use the clients' room up: the bus holds up
+// to MAX_CONNECTIONS in all.
 pub const MAX_CLIENTS: usize = 512
+pub const MAX_CONNECTIONS: usize = MAX_CLIENTS + live.MAX_REGISTRATIONS
 pub const MAX_NAMES: usize = 1024
 pub const MAX_MATCHES: usize = 4096
 pub const MAX_QUEUE: usize = 8
@@ -50,7 +56,7 @@ pub fn clientAt(address: usize) -> *state.Client {
 pub fn clientOf(bus: *state.Bus, token: usize) -> usize {
     if token < TOKEN_BASE { return 0 }
     const slot = (token - TOKEN_BASE) & 65535
-    if slot >= MAX_CLIENTS || bus.*.generations[slot] != (token - TOKEN_BASE) >> 16 { return 0 }
+    if slot >= MAX_CONNECTIONS || bus.*.generations[slot] != (token - TOKEN_BASE) >> 16 { return 0 }
     return bus.*.slots[slot]
 }
 
@@ -62,7 +68,7 @@ pub fn kill(bus: *state.Bus, client: *state.Client) -> void {
 
 // Puts a client on the list flushAll goes through this turn.
 fn touch(bus: *state.Bus, client: *state.Client) -> void {
-    if client.*.queued || bus.*.pendingCount >= MAX_CLIENTS { return }
+    if client.*.queued || bus.*.pendingCount >= MAX_CONNECTIONS { return }
     client.*.queued = true
     bus.*.pending[bus.*.pendingCount] = @intFromPtr(client)
     bus.*.pendingCount += 1
@@ -125,12 +131,12 @@ pub fn sayNumber(bus: *state.Bus, value: usize) -> void {
 // ---------------------------------------------------------------------------
 // Clients
 
-// A new connection: its credentials and app, then authentication.
+// A new connection: its credentials and app, then authentication. One
+// over a limit (the ordinary connections', its user's or its app's, or
+// no slot left) is told so before it is closed: the preamble of version
+// BUSY (std.ipc_wire), which a registering program (std.live_bus) takes
+// for "try again later", not for a bus that does not speak natively.
 pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
-    if bus.*.clientCount >= MAX_CLIENTS {
-        dbus.loop.close(descriptor)
-        return
-    }
     const memory = bus.*.allocator.alloc(@sizeOf(state.Client), 16)
     if memory == null {
         dbus.loop.close(descriptor)
@@ -167,9 +173,17 @@ pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
     }
     policy_module.identify(policy_module.identityOf(client), client.*.pid, client.*.descriptor)
     var slot: usize = 0
-    while slot < MAX_CLIENTS && bus.*.slots[slot] != 0 { slot += 1 }
-    if !admitted(bus, client) || slot >= MAX_CLIENTS {
-        say(bus, "ipc: a connection over its user's or app's limit; refused\n")
+    while slot < MAX_CONNECTIONS && bus.*.slots[slot] != 0 { slot += 1 }
+    if !admitted(bus, client) || slot >= MAX_CONNECTIONS {
+        say(bus, "ipc: a connection over its user's, its app's or the bus's limit; refused\n")
+        var busy: [8]u8 = undefined
+        const busy_bytes: [*]u8 = &busy
+        ipc.writePreamble(busy_bytes, 0)
+        busy[4] = ipc.BUSY
+        var nothing: [1]isize = [1]isize{ 0 }
+        unsafe {
+            if dbus.queue(connectionOf(client), busy_bytes, 8, &nothing, 0) { _ = dbus.flush(connectionOf(client)) }
+        }
         dbus.close(connectionOf(client))
         bus.*.allocator.free(memory.?, @sizeOf(state.Client), 16)
         return
@@ -183,22 +197,48 @@ pub fn accepted(bus: *state.Bus, descriptor: isize) -> void {
     _ = dbus.loop.watch(bus.*.eventLoop, descriptor, client.*.token, false)
 }
 
-// Whether `client` (not yet counted) may stay: under its user's limit on
-// the system bus (root excepted) and, sandboxed, under its app's.
+// Whether `client` (not yet counted) may stay: under the ordinary
+// connections' limit, under its user's on the system bus (root excepted)
+// and, sandboxed, under its app's. Connections that hold an org.mlx.Live
+// registration are not counted (live.mlx's limits are theirs); a new one
+// is ordinary until its Register is taken.
 fn admitted(bus: *state.Bus, client: *state.Client) -> bool {
+    if bus.*.clientCount - bus.*.liveClients >= MAX_CLIENTS { return false }
     var same_user: usize = 0
     var same_app: usize = 0
     const app = policy_module.appOf(policy_module.identityOf(client))
     var index: usize = 0
     while index < bus.*.clientCount {
         const other = clientAt(bus.*.clients[index])
-        if other.*.uid == client.*.uid { same_user += 1 }
-        if other.*.identity.sandboxed && std.text.same(policy_module.appOf(policy_module.identityOf(other)), app) { same_app += 1 }
+        if !other.*.live {
+            if other.*.uid == client.*.uid { same_user += 1 }
+            if other.*.identity.sandboxed && std.text.same(policy_module.appOf(policy_module.identityOf(other)), app) { same_app += 1 }
+        }
         index += 1
     }
-    if bus.*.system && client.*.uid != 0 && same_user >= MAX_PER_USER { return false }
+    if bus.*.system && client.*.uid != 0 && same_user >= bus.*.maxPerUser { return false }
     if client.*.identity.sandboxed && same_app >= MAX_PER_SANDBOXED_APP { return false }
     return true
+}
+
+// The listener out of the loop's set: accept found no descriptor left
+// (EMFILE, ENFILE), and a level-triggered listener with a connection
+// waiting would make every wait return at once. resumeListening puts it
+// back (main.mlx: once a connection or a registration went, or a second
+// later).
+pub fn pauseListening(bus: *state.Bus) -> void {
+    if bus.*.listenerPaused { return }
+    if !dbus.loop.unwatch(bus.*.eventLoop, bus.*.listener) { return }
+    bus.*.listenerPaused = true
+    bus.*.freed = false
+    bus.*.pausedAt = std.time.milliseconds()
+    say(bus, "ipc: out of descriptors; not accepting for now\n")
+}
+
+pub fn resumeListening(bus: *state.Bus, token: usize) -> void {
+    if !bus.*.listenerPaused { return }
+    if !bus.*.freed && std.time.milliseconds() - bus.*.pausedAt < 1000 { return }
+    if dbus.loop.watch(bus.*.eventLoop, bus.*.listener, token, false) { bus.*.listenerPaused = false }
 }
 
 // Whether a connection is still connecting (authenticating, or without
@@ -257,6 +297,7 @@ pub fn drop(bus: *state.Bus, client: *state.Client) -> void {
     bus.*.generations[slot] += 1
     _ = dbus.loop.unwatch(bus.*.eventLoop, client.*.descriptor)
     dbus.close(connectionOf(client))
+    bus.*.freed = true
     index = 0
     while index < bus.*.clientCount {
         if bus.*.clients[index] == address {
