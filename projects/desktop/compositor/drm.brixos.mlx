@@ -157,6 +157,26 @@ fn leaveCard(compositor: *Compositor, why: []const u8) -> void {
     gpu.close(renderer.*.context)
 }
 
+// A frame as present took it, for its end (show): the part of the output
+// it is composed in and what changed, the fade's weight, when present
+// began and when the card was asked, the processor's copying counted
+// until then, and whether the card composes it.
+const Flight = struct {
+    region: ui.Rect
+    changed: ui.Rect
+    weight: usize
+    start: usize
+    began: usize
+    copiedBefore: usize
+    card: bool
+}
+
+// How long a frame may be with the card before its end is waited for
+// outright (microseconds: as long as the wait itself then lasts at most,
+// std.gpu's finishPending; a card that hangs is the kernel's watchdog's
+// before that, and the frame's end says so).
+const FLIGHT_MOST: usize = 5000000
+
 pub const Backend = struct {
     compositor: *Compositor
     framebuffer: brix.Handle
@@ -206,6 +226,12 @@ pub const Backend = struct {
     modes: [*]displaymodes.Mode
     modeCount: usize
     asking: mode_change.Asking
+    // The frame that is with the card: present handed it in and did not
+    // wait (the loop serves input and the clients meanwhile; what they
+    // damage gathers for the next frame), and shows it when the card is
+    // done with it. At most one is.
+    flying: bool
+    flight: Flight
 }
 
 fn word(bytes: [*]const u8, at: usize) -> usize {
@@ -294,6 +320,7 @@ pub fn start(compositor: *Compositor) -> usize {
     backend.*.packetLength = 0
     backend.*.buttons = 0
     backend.*.presented = 0
+    backend.*.flying = false
     backend.*.modeCount = 0
     backend.*.asking.listener = -1
     backend.*.asking.pathLength = 0
@@ -400,6 +427,8 @@ pub fn bringFrame(backend: *Backend) -> bool {
 }
 
 pub fn stop(backend: *Backend) -> void {
+    // (A frame still with the card is our last: ended and shown.)
+    land(backend)
     mode_change.end(&backend.*.asking, backend.*.compositor)
     // Our last frame stays on the screen: it is handed to the program that
     // takes the screen next, from our own memory. Not before a frame of
@@ -468,6 +497,9 @@ fn question(backend: *Backend) -> void {
 // frame made for the new size and the desktop laid out for it.
 fn remap(backend: *Backend, now: *const displaymodes.State) -> void {
     const compositor = backend.*.compositor
+    // (A frame with the card is one of the output as it was: ended and
+    // shown, or given up by the card, before anything of it changes.)
+    land(backend)
     const output = outputOf(backend)
     const oldWidth = compositor.*.width
     const oldHeight = compositor.*.height
@@ -712,6 +744,14 @@ pub fn handles(backend: *Backend, list: [*]wl.Handle, capacity: usize) -> usize 
         list[count] = wl.Handle.fromDescriptor(@intCast(isize, backend.*.mouse))
         count += 1
     }
+    // The frame that is with the card: its end.
+    if backend.*.flying && count < capacity {
+        const end = vulkan.flightHandle(backend.*.compositor)
+        if end > 0 {
+            list[count] = wl.Handle.fromDescriptor(end)
+            count += 1
+        }
+    }
     // The settings program asking for another mode.
     var asking: [3]isize = undefined
     const askers = mode_change.descriptors(&backend.*.asking, &asking, 0, 3)
@@ -859,6 +899,14 @@ pub fn frameWait(backend: *Backend) -> isize {
     // (While a mode waits to be kept: its seconds counted down on the
     // screen, and the kernel taking it back followed at once.)
     const most: isize = if backend.*.compositor.*.question.shown { 200 } else { 1000 }
+    // (A frame is with the card: the loop wakes at its end, which is in
+    // the wait set; at once when the card is done with it already; and
+    // with a driver that gives nothing to wait on, it is asked every
+    // millisecond.)
+    if backend.*.flying {
+        if vulkan.landed(backend.*.compositor) { return 0 }
+        return if vulkan.flightHandle(backend.*.compositor) > 0 { most } else { 1 }
+    }
     if !backend.*.compositor.*.needsRedraw { return most }
     const due = @intCast(isize, (framebuffer.frameWait(backend.*.frameDue, state.microseconds()) + 999) / 1000)
     return if due < most { due } else { most }
@@ -878,10 +926,44 @@ fn serveAtRest(backend: *Backend, micros: usize) -> void {
     _ = displays.serve(&backend.*.further, @intFromPtr(backend.*.frame), backend.*.compositor.*.width * 4, slice)
 }
 
-// Composes and shows a frame when something changed and its time has
-// come.
+// The card asked for a frame (vulkan.begin) and for its end
+// (vulkan.finish), their time counted as the renderer's.
+fn cardBegin(compositor: *Compositor) -> bool {
+    const began = state.microseconds()
+    const done = vulkan.begin(compositor, 0)
+    compositor.*.renderMicros += state.microseconds() - began
+    return done
+}
+
+fn cardFinish(compositor: *Compositor) -> bool {
+    const began = state.microseconds()
+    const done = vulkan.finish(compositor)
+    compositor.*.renderMicros += state.microseconds() - began
+    return done
+}
+
+// The frame that is with the card ended now, whether the card is done
+// with it or not (waited for then), and shown: before the output
+// changes, and before the backend stops.
+fn land(backend: *Backend) -> void {
+    if !backend.*.flying { return }
+    backend.*.flying = false
+    var flight = backend.*.flight
+    show(backend, &flight, cardFinish(backend.*.compositor))
+}
+
+// Composes a frame when something changed and its time has come, and
+// shows it: at once when the processor composes it, when the card is done
+// with it when the card does. The card's frame is handed in and not
+// waited for (the loop goes on to its input and the clients; frameWait
+// and handles have the frame's end wake it), and no other frame begins
+// before it is shown.
 pub fn present(backend: *Backend) -> void {
     const compositor = backend.*.compositor
+    if backend.*.flying {
+        if !vulkan.landed(compositor) && state.microseconds() - backend.*.flight.began < FLIGHT_MOST { return }
+        land(backend)
+    }
     if !compositor.*.needsRedraw {
         serveAtRest(backend, displays.REST_SLICE)
         return
@@ -926,40 +1008,72 @@ pub fn present(backend: *Backend) -> void {
     if compositor.*.renderer != 0 && compositor.*.question.shown { leaveCard(compositor, "the question whether to keep the display's mode is not drawn by the card's renderer yet") }
     var changed: ui.Rect = undefined
     var region = scene.takeDamage(compositor, 0, &changed)
+    var flight = Flight.{ .region = region, .changed = changed, .weight = weight, .start = start, .began = start, .copiedBefore = compositor.*.copyMicros, .card = false }
+    if compositor.*.renderer == 0 {
+        entries.composeCpu(compositor, backend.*.frame, changed)
+        show(backend, &flight, true)
+        return
+    }
+    // On the card: the whole frame there, and what changed written
+    // into the display's picture by the card itself (direct.mlx: once
+    // no fade runs and the picture's first frame was checked) or read
+    // back into our frame, which a reader of it has read back in
+    // either case; a frame it cannot compose hands the output to the
+    // processor for good (show).
+    const way = &backend.*.way
+    const ready = backend.*.address != 0 && !backend.*.fading
+    const reader = backend.*.further.count != 0 || compositor.*.captureOutputs != 0
+    compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
+    flight.card = true
+    flight.began = state.microseconds()
+    var done = cardBegin(compositor)
+    if !done && direct.lost(way, compositor) {
+        // The system took the display's picture away and ran nothing
+        // of the frame: composed again, all of it, and copied.
+        scene.damageAll(compositor)
+        region = scene.takeDamage(compositor, 0, &changed)
+        flight.region = region
+        flight.changed = changed
+        compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
+        done = cardBegin(compositor)
+    }
+    if done && vulkan.flying(compositor) {
+        // With the card: shown when it is done with it.
+        backend.*.flight = flight
+        backend.*.flying = true
+        return
+    }
+    // (No frame, or one that had nothing to ask the card.)
+    show(backend, &flight, done)
+}
+
+// The frame `flight` shown: the card's ended (`done`: the card composed
+// it; a frame it did not hands the output to the processor for good), its
+// part brought into the display's picture where the card did not write it
+// there itself, the further displays, and the clients told the frame is
+// done.
+fn show(backend: *Backend, flight: *Flight, done: bool) -> void {
+    const compositor = backend.*.compositor
+    const start = flight.*.start
+    const weight = flight.*.weight
+    var changed = flight.*.changed
+    var region = flight.*.region
     // What of the frame the processor copies into the framebuffer: what
     // changed, or nothing of a frame the card wrote there itself.
     var mine = region
     var onCard = false
     var cardSpent: usize = 0
-    const copiedBefore = compositor.*.copyMicros
-    if compositor.*.renderer != 0 {
-        // On the card: the whole frame there, and what changed written
-        // into the display's picture by the card itself (direct.mlx: once
-        // no fade runs and the picture's first frame was checked) or read
-        // back into our frame, which a reader of it has read back in
-        // either case; a frame it cannot compose hands the output to the
-        // processor for good.
+    const copiedBefore = flight.*.copiedBefore
+    if flight.*.card {
         const way = &backend.*.way
-        const ready = backend.*.address != 0 && !backend.*.fading
-        const reader = backend.*.further.count != 0 || compositor.*.captureOutputs != 0
-        compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
-        const began = state.microseconds()
-        var done = entries.compose(compositor, 0)
-        if !done && direct.lost(way, compositor) {
-            // The system took the display's picture away and ran nothing
-            // of the frame: composed again, all of it, and copied.
-            scene.damageAll(compositor)
-            region = scene.takeDamage(compositor, 0, &changed)
-            compositor.*.copyRegion = direct.before(way, compositor, region, ready, reader, backend.*.pitch, backend.*.swap)
-            done = entries.compose(compositor, 0)
-        }
         if !done {
             // (With the renderer's own reason when it has one; else the
             // driver's or the kernel's line says what happened.)
             const why = vulkan.whyNot()
             leaveCard(compositor, if why.length != 0 { why } else { "the card could not compose a frame" })
             // (The damage this frame took is gone with it, and our frame
-            // may hold what the card left half done: all of it anew.)
+            // may hold what the card left half done: all of it anew, with
+            // what was damaged while the frame was with the card.)
             scene.damageAll(compositor)
             region = scene.takeDamage(compositor, 0, &changed)
             entries.composeCpu(compositor, backend.*.frame, changed)
@@ -967,11 +1081,9 @@ pub fn present(backend: *Backend) -> void {
         } else {
             mine = direct.after(way, compositor, region, @intFromPtr(backend.*.frame), backend.*.address)
             onCard = true
-            cardSpent = state.microseconds() - began
+            cardSpent = state.microseconds() - flight.*.began
         }
         tellWay(way)
-    } else {
-        entries.composeCpu(compositor, backend.*.frame, changed)
     }
     // Into the framebuffer: the changed rows as they are or, while the
     // fade runs, the whole frame at its new weight over the previous
