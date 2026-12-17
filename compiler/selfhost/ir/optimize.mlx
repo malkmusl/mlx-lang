@@ -170,7 +170,7 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
         // Branches on what an edge before them already tested (a pointer
         // checked, then downcast; a loop's pointer, then tested in its
         // body) go one way; the other block goes.
-        if control_flow_dce.foldKnownBranches(ir, allocator) > 0 {
+        if control_flow_dce.foldKnownBranches(ir, allocator) + foldDereferencedTests(ir, allocator) > 0 {
             simplified += 1
             // (The blocks that only branch on passed over first, then
             // left unreached.)
@@ -516,6 +516,106 @@ fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]
     allocator.free(memory, capacity * @sizeOf(usize), @alignOf(usize))
     Inherited.deinit(&inherited)
     return forwarded
+}
+
+// A test of a pointer for null (a condbr on it, an icmp_br of it with 0)
+// where a load or a store through it, or through it moved by less than a
+// page, ran before on every way there (in a block dominating the
+// test's): that access would have faulted on null, so the pointer is
+// not, and the branch goes one way (`this` tested again after a member
+// was read, a downcast's check of a node already read).
+const NULL_PAGE: i64 = 4096
+const DEREFERENCES_TRIED: usize = 8
+fn foldDereferencedTests(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
+    const count = lir.instCount(ir)
+    if count == 0 { return 0 }
+    var tests = false
+    var index: usize = 0
+    while index < count {
+        const op = lir.getInst(ir, index).opcode
+        if op == lir.Opcode.condbr || op == lir.Opcode.icmp_br { tests = true }
+        index += 1
+    }
+    if !tests { return 0 }
+    // Per value: the last access through it; per access, the one before.
+    const memory = allocator.alloc(2 * count * @sizeOf(usize), @alignOf(usize)).?
+    var heads: [*]usize = undefined
+    var nexts: [*]usize = undefined
+    unsafe {
+        heads = @ptrCast([*]usize, memory)
+        nexts = heads + count
+    }
+    index = 0
+    while index < count {
+        heads[index] = lir.NONE
+        nexts[index] = lir.NONE
+        index += 1
+    }
+    var any = false
+    index = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if (inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store) && inst.arg0 < count {
+            var base = inst.arg0
+            const address = lir.getInst(ir, inst.arg0)
+            if address.opcode == lir.Opcode.gep {
+                const offset = constantGepOffset(ir, address, count)
+                base = lir.NONE
+                if offset.0 && offset.1 > 0 - NULL_PAGE && offset.1 < NULL_PAGE && address.arg0 < count { base = address.arg0 }
+            }
+            if base != lir.NONE {
+                nexts[index] = heads[base]
+                heads[base] = index
+                any = true
+            }
+        }
+        index += 1
+    }
+    var folded: usize = 0
+    if any {
+        var d = dominance.compute(ir, allocator)
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            var pointer = lir.NONE
+            // 1: the branch's true target when not null, 2: its false one.
+            var way: usize = 0
+            if inst.opcode == lir.Opcode.condbr && inst.arg0 < count {
+                pointer = inst.arg0
+                way = 1
+            } else if inst.opcode == lir.Opcode.icmp_br && inst.arg0 < count {
+                const comparison = lir.getInst(ir, inst.arg0)
+                if comparison.arg0 == 0 || comparison.arg0 == 1 {
+                    if isZeroConstant(ir, comparison.arg2, count) && comparison.arg1 < count {
+                        pointer = comparison.arg1
+                    } else if isZeroConstant(ir, comparison.arg1, count) && comparison.arg2 < count {
+                        pointer = comparison.arg2
+                    }
+                    way = if comparison.arg0 == 0 { 2 } else { 1 }
+                }
+            }
+            if pointer != lir.NONE && heads[pointer] != lir.NONE && d.trusted[d.blockOf[index]] != 0 {
+                const block = d.blockOf[index]
+                var access = heads[pointer]
+                var tried: usize = 0
+                var proven = false
+                while access != lir.NONE && tried < DEREFERENCES_TRIED && !proven {
+                    const access_block = d.blockOf[access]
+                    proven = (access_block == block && access < index) || (access_block != block && dominance.dominates(&d, access_block, block))
+                    access = nexts[access]
+                    tried += 1
+                }
+                if proven {
+                    lir.setInst(ir, index, lir.branch(if way == 1 { inst.arg1 } else { inst.arg2 }))
+                    folded += 1
+                }
+            }
+            index += 1
+        }
+        dominance.deinit(&d)
+    }
+    allocator.free(memory, 2 * count * @sizeOf(usize), @alignOf(usize))
+    return folded
 }
 
 // What forwardLoads' blocks knew at their ends, for the blocks they
