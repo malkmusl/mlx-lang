@@ -537,8 +537,38 @@ pub const State = enum(u8) {
     // The SMC's power management on, the boot level alone enabled.
     low,
     // The highest level alone enabled.
-    raised
+    raised,
+    // Every level of the card's table enabled, the SMC choosing among them
+    // by the card's activity (the mode 'auto').
+    chosen
 }
+
+// THE MODES. What the stage brings the engine clock to once the SMC's
+// power management is on with the boot level alone enabled (P2):
+//   top   the highest level alone enabled (what a boot does: no key and
+//         no file choose another mode);
+//   boot  the boot level alone stays enabled;
+//   auto  every level of the card's table enabled and the SMC choosing
+//         among them by the card's activity, as Linux's smu7 code leaves
+//         the card where no level is forced. Taken from Linux v6.6:
+//         polaris10_populate_all_graphic_levels marks every level of the
+//         SMC's table as enabled for activity (here only for this mode;
+//         for the two others the table is as it was reviewed, the first
+//         level alone marked); smu7_init_dpm_defaults gives each level
+//         the activity target 30 and the hysteresis 0 up and 100 down
+//         (what this table has had from the start); and where no level
+//         is forced smu7_unforce_dpm_levels sends, through
+//         smu7_upload_dpm_level_enable_mask, the one message
+//         PPSMC_MSG_SCLKDPM_SetEnabledMask with the mask of every level
+//         (its message for the link's levels is not sent: the link's
+//         levels are off here). The clock is read back as for one level
+//         and must be the clock of one of the levels of the mask. The
+//         card then idles at the lowest level's clock and voltage and
+//         goes up under load; every level's voltage was held against the
+//         card's hard limit by P1, as before.
+// The guard works in each: at the limit the boot level alone, ten degrees
+// below it the mode's levels again (in 'boot' nothing is raised).
+pub const Mode = enum(u8) { top, boot, auto }
 
 // The ROM's interpreter with the card's ROM open (null: none) and the card
 // as a table's run reaches it, with hands that write.
@@ -706,6 +736,10 @@ pub const Power = struct {
     hot: bool
     guardAnswer: usize
     saidUntaken: usize
+    // The mode (see THE MODES), and the mask of levels the SMC last took
+    // (the clock read back was one of theirs).
+    mode: Mode
+    mask: usize
 }
 
 // What the guard has in the air: nothing; the mask of the boot level or of
@@ -1028,6 +1062,8 @@ pub fn begin(p: *Power, tables: *const Tables) -> void {
     p.*.ups = 0
     p.*.deaf = 0
     p.*.hot = false
+    p.*.mode = Mode.top
+    p.*.mask = 0
     p.*.guardAnswer = 0
     p.*.saidUntaken = 0
 }
@@ -1637,15 +1673,16 @@ fn tableMade(e: *engines.Engines, p: *Power) -> void {
         k += 1
     }
     b8(p, Dpm.LinkLevelCount, p.*.linkCount)
-    // The engine's levels: only the first enabled, as Linux's table has
-    // them before a state is asked for.
+    // The engine's levels: only the first enabled for activity where one
+    // level alone is ever enabled; every level where the SMC is to choose
+    // among them (the mode 'auto': polaris10_populate_all_graphic_levels).
     k = 0
     while k < p.*.sclkCount {
         const at = Dpm.GraphicsLevel + k * Level.BYTES
         b32(p, at + Level.MinVoltage, voltageOf(p, false, p.*.sclk[k], &mvdd))
         b8(p, at + Level.pcieDpmLevel, if k < p.*.linkCount - 1 { k } else { p.*.linkCount - 1 })
         b16(p, at + Level.ActivityLevel, TARGET_ACTIVITY)
-        b8(p, at + Level.EnabledForActivity, if k == 0 { 1 } else { 0 })
+        b8(p, at + Level.EnabledForActivity, if k == 0 || p.*.mode == Mode.auto { 1 } else { 0 })
         b8(p, at + Level.EnabledForThrottle, 1)
         b8(p, at + Level.UpHyst, 0)
         b8(p, at + Level.DownHyst, DOWN_HYST)
@@ -2170,10 +2207,63 @@ fn enable(e: *engines.Engines, p: *Power, level: usize) -> []const u8 {
         p.*.after = clockNow(e)
         p.*.value = p.*.after
         if p.*.after == 0 { return "the SMC, asked for its engine clock, gave no answer or not its yes" }
-        if near(p.*.after, p.*.sclk[level]) { return "" }
+        if near(p.*.after, p.*.sclk[level]) {
+            p.*.mask = @intCast(usize, 1) << @intCast(u6, level)
+            return ""
+        }
         k += 1
     }
     return "the engine clock the SMC says after half a second is not the level's (the value, in units of 10 kHz)"
+}
+
+// The level of `mask` whose clock `clock` is (NONE: none of them).
+fn levelOf(p: *const Power, clock: usize, mask: usize) -> usize {
+    var k: usize = 0
+    while k < p.*.sclkCount && k < LEVELS {
+        if mask & (@intCast(usize, 1) << @intCast(u6, k)) != 0 && near(clock, p.*.sclk[k]) { return k }
+        k += 1
+    }
+    return NONE
+}
+
+// The mask of every level of the card's table (Linux's
+// sclk_dpm_enable_mask where no level is trimmed away:
+// phm_get_dpm_level_enable_mask_value over a table whose levels are all
+// enabled). 0: the table's count is not one the SMC's table holds.
+fn everyLevel(p: *const Power) -> usize {
+    if p.*.sclkCount == 0 || p.*.sclkCount > LEVELS { return 0 }
+    return (@intCast(usize, 1) << @intCast(u6, p.*.sclkCount)) - 1
+}
+
+// Every level enabled (the mode 'auto': smu7_upload_dpm_level_enable_mask's
+// one message), and the clock read back until it is one of the levels'.
+// Why not ("": it is).
+fn enableAll(e: *engines.Engines, p: *Power) -> []const u8 {
+    const mask = everyLevel(p)
+    p.*.value = p.*.sclkCount
+    if mask == 0 || p.*.p1 != engines.Outcome.passed { return "the card's table names no levels the SMC's table holds (the value: its count)" }
+    if !tell(e, p, PPSMC_MSG_SCLKDPM_SetEnabledMask, mask) { return "the SMC did not say yes" }
+    var k: usize = 0
+    while k < CLOCK_ASKS {
+        pause(e, CLOCK_PAUSE)
+        p.*.after = clockNow(e)
+        p.*.value = p.*.after
+        if p.*.after == 0 { return "the SMC, asked for its engine clock, gave no answer or not its yes" }
+        if levelOf(p, p.*.after, mask) != NONE {
+            p.*.mask = mask
+            return ""
+        }
+        k += 1
+    }
+    return "the engine clock the SMC says after half a second is none of the enabled levels' (the value, in units of 10 kHz)"
+}
+
+// The mode the stage is to bring, said before it runs (a boot does not
+// say one: its mode is 'top'). Whether it was taken.
+pub fn modeFor(p: *Power, mode: Mode) -> bool {
+    if p.*.p1 != engines.Outcome.not_tried || p.*.busy { return false }
+    p.*.mode = mode
+    return true
 }
 
 // ---- The stage.
@@ -2315,12 +2405,44 @@ fn steps(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> bool {
     e.*.began = now(e)
     const warm = loaded.temperature(e)
     say(e, "gpu: step P3: ")
-    if warm + RESUME > p.*.limit {
+    if p.*.mode == Mode.boot {
+        p.*.p3 = engines.Outcome.passed
+        megahertz(e, "the engine clock stays at the boot level (the mode 'boot'):", p.*.after)
+        num(e, " (level ", p.*.bootLevel)
+        num(e, " of the card's table, alone enabled, at ", p.*.sclkVddc[p.*.bootLevel])
+        num(e, " mV set by the SMC), the memory clock as before; ", warm)
+        say(e, " C")
+    } else if warm + RESUME > p.*.limit {
         p.*.p3 = engines.Outcome.passed
         p.*.hot = true
         num(e, "the engine clock is not raised yet: the card is at ", warm)
         num(e, " C, and the kernel's guard raises it only below ", p.*.limit - RESUME + 1)
         say(e, " C")
+    } else if p.*.mode == Mode.auto {
+        p.*.at = "every level of the card's table enabled (PPSMC_MSG_SCLKDPM_SetEnabledMask)"
+        why = enableAll(e, p)
+        if why.length != 0 {
+            p.*.p3 = engines.Outcome.failed
+            failed(e, p, "P3", why, true)
+            return false
+        }
+        p.*.p3 = engines.Outcome.passed
+        p.*.state = State.chosen
+        l.*.raisedTo = 0
+        l.*.choosing = p.*.sclkCount
+        word(e, "every level of the card's table enabled (the mode 'auto': the mask ", p.*.mask)
+        num(e, " sent as Linux's smu7 code sends it where no level is forced), the SMC choosing among them by the card's activity (each level's target ", TARGET_ACTIVITY)
+        num(e, " of 100, its hysteresis 0 up and ", DOWN_HYST)
+        megahertz(e, " down, Linux's defaults):", p.*.before)
+        megahertz(e, " before,", p.*.after)
+        num(e, " now (level ", levelOf(p, p.*.after, p.*.mask))
+        megahertz(e, " of the card's table; its levels reach from", p.*.sclk[0])
+        num(e, " at ", p.*.sclkVddc[0])
+        megahertz(e, " mV to", p.*.sclk[p.*.top])
+        num(e, " at ", p.*.sclkVddc[p.*.top])
+        num(e, " mV), the memory clock as before; ", warm)
+        num(e, " C before, ", loaded.temperature(e))
+        say(e, " C after")
     } else {
         p.*.at = "the highest level alone enabled (PPSMC_MSG_SCLKDPM_SetEnabledMask)"
         why = enable(e, p, p.*.top)
@@ -2342,7 +2464,8 @@ fn steps(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> bool {
     }
     num(e, "; heat: the kernel's guard holds (the SMC's fan and thermal control is not switched on, the fan stays as the firmware left it): at ", p.*.limit)
     num(e, " C or more the boot level alone is enabled again, below ", p.*.limit - RESUME + 1)
-    say(e, " C the highest, looked at once a second; 7 held while the machine starts leaves the clock as the firmware left it")
+    say(e, if p.*.mode == Mode.auto { " C every level again" } else if p.*.mode == Mode.boot { " C nothing is raised in this mode" } else { " C the highest" })
+    say(e, ", looked at once a second; 7 held while the machine starts leaves the clock as the firmware left it")
     took(e)
     return true
 }
@@ -2364,7 +2487,11 @@ fn untaken(e: *engines.Engines, p: *Power, down: bool, clock: usize, answer: usi
         say(e, " to the level's message (1 is its yes), ")
         if clock != 0 {
             megahertz(e, "and the engine clock read back is", clock)
-            megahertz(e, if down { ", not the boot level's" } else { ", not the highest level's" }, p.*.sclk[if down { p.*.bootLevel } else { p.*.top }])
+            if !down && p.*.mode == Mode.auto {
+                say(e, ", not the clock of one of the card's levels")
+            } else {
+                megahertz(e, if down { ", not the boot level's" } else { ", not the highest level's" }, p.*.sclk[if down { p.*.bootLevel } else { p.*.top }])
+            }
         } else if answer == 0 {
             say(e, "and it gave no answer in a second when asked for its engine clock")
         } else {
@@ -2405,9 +2532,15 @@ pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, deg
         p.*.pending = AIR_NONE
         const clock = if answer == loaded.PPSMC_Result_OK { rd(e, loaded.SMC_MSG_ARG_0) } else { 0 }
         if clock != 0 { p.*.after = clock }
-        if clock != 0 && near(clock, p.*.sclk[if down { p.*.bootLevel } else { p.*.top }]) {
-            p.*.state = if down { State.low } else { State.raised }
-            l.*.raisedTo = if down { 0 } else { p.*.sclk[p.*.top] }
+        // (In the mode 'auto' the way up is every level's mask, and the
+        // clock of any of them counts: the SMC chooses.)
+        const all = !down && p.*.mode == Mode.auto
+        const taken = if clock == 0 { false } else if all { levelOf(p, clock, everyLevel(p)) != NONE } else { near(clock, p.*.sclk[if down { p.*.bootLevel } else { p.*.top }]) }
+        if taken {
+            p.*.state = if down { State.low } else if all { State.chosen } else { State.raised }
+            p.*.mask = if all { everyLevel(p) } else { @intCast(usize, 1) << @intCast(u6, if down { p.*.bootLevel } else { p.*.top }) }
+            l.*.raisedTo = if down || all { 0 } else { p.*.sclk[p.*.top] }
+            l.*.choosing = if all { p.*.sclkCount } else { 0 }
             if down { p.*.downs += 1 } else { p.*.ups += 1 }
             changed = true
         } else {
@@ -2415,10 +2548,11 @@ pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, deg
         }
     }
     if answer == 0 { return changed }
-    const down = p.*.state == State.raised && degrees >= p.*.limit
-    const up = p.*.state == State.low && degrees + RESUME <= p.*.limit
+    const down = (p.*.state == State.raised || p.*.state == State.chosen) && degrees >= p.*.limit
+    const every = if p.*.mode == Mode.auto { everyLevel(p) } else { 0 }
+    const up = p.*.state == State.low && p.*.mode != Mode.boot && (p.*.mode != Mode.auto || every != 0) && degrees + RESUME <= p.*.limit
     if !down && !up { return changed }
-    wr(e, loaded.SMC_MSG_ARG_0, @intCast(usize, 1) << @intCast(u6, if down { p.*.bootLevel } else { p.*.top }))
+    wr(e, loaded.SMC_MSG_ARG_0, if up && every != 0 { every } else { @intCast(usize, 1) << @intCast(u6, if down { p.*.bootLevel } else { p.*.top }) })
     wr(e, loaded.SMC_RESP_0, 0)
     wr(e, loaded.SMC_MESSAGE_0, PPSMC_MSG_SCLKDPM_SetEnabledMask)
     p.*.pending = if down { AIR_DOWN } else { AIR_UP }
@@ -2428,10 +2562,14 @@ pub fn guard(e: *engines.Engines, l: *loaded.Loaded, p: *Power, read: usize, deg
         if down {
             num(e, " C, the limit is ", p.*.limit)
             megahertz(e, " C: the boot level alone is asked for,", p.*.sclk[p.*.bootLevel])
+            say(e, ", and its clock read back before it counts (said the first three times)\n")
+        } else if every != 0 {
+            word(e, " C: every level of the card's table is asked for again (the mode 'auto', the mask ", every)
+            say(e, "), and the clock read back before they count (said the first three times)\n")
         } else {
             megahertz(e, " C: the highest level alone is asked for,", p.*.sclk[p.*.top])
+            say(e, ", and its clock read back before it counts (said the first three times)\n")
         }
-        say(e, ", and its clock read back before it counts (said the first three times)\n")
     }
     return changed
 }
@@ -2446,6 +2584,8 @@ pub fn outside(p: *Power) -> void { p.*.pending = AIR_NONE }
 // set by this stage).
 pub fn clock(p: *const Power) -> usize {
     if p.*.state == State.raised { return p.*.sclk[p.*.top] * 10 }
+    // (Where the SMC chooses: the clock it last said.)
+    if p.*.state == State.chosen { return p.*.after * 10 }
     if p.*.state == State.low { return p.*.sclk[p.*.bootLevel] * 10 }
     return 0
 }
@@ -2468,6 +2608,7 @@ pub fn down(e: *engines.Engines, l: *loaded.Loaded, p: *Power) -> void {
     say(e, " times by the guard)")
     back(e, p, true)
     l.*.raisedTo = 0
+    l.*.choosing = 0
     took(e)
     if rd(e, engines.SMC_IND_INDEX_11) != index { wr(e, engines.SMC_IND_INDEX_11, index) }
     if rd(e, PCIE_INDEX) != link { wr(e, PCIE_INDEX, link) }
