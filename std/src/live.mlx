@@ -54,12 +54,13 @@
 // program's check points (checkPoint: a frame's end, a turn of std.turns'
 // loop, the heap or the page allocator mapping pages; an event of
 // std.events makes the next one look; once the segment is there and
-// nothing is on or asked, a check point reads three words and no clock): before the program has lived a
-// second they do nothing but compare the clock with the next time due;
-// at the first after it, the segment is made (at once, from install, for
-// a program started with a flag: its whole run); from then on, every 100
-// ms, the bits wanted (the control word's, dropped when the watcher's heartbeat
-// stood still for 10 s, and those of the flags the program was started
+// nothing is on or asked, a check point reads three words and no
+// clock): before the program has lived a second they do nothing but
+// compare the clock with the next time due; at the first after it, the
+// segment is made (at once, from install, for a program started with a
+// flag: its whole run); from then on, every 100 ms, the bits wanted (the
+// control word's, dropped when the watcher's heartbeat stood still for
+// 10 s, and those of the flags the program was started
 // with, std.crash.install's: MLX_FRAMES, MLX_LEAK_CHECK, MLX_PROFILE) are
 // compared with what the producers were told, and each one whose bit
 // changed is told (onChange); the return addresses of the samples since
@@ -67,6 +68,26 @@
 // describer (describeWith; 64 a look at most, the mappings read once a
 // look). MLX_LIVE_TEST_CLOCK=N makes the clock go N
 // times as fast (tests; std.crash.install reads it with the flags).
+//
+// Once the segment is made, it is registered with the bus (std.live_bus:
+// synapse's org.mlx.Live, where a watcher finds it), at that look (for a
+// program started with a flag, at once: its segment is made at once): a
+// connect and one write, kept for the program's life; while it is not
+// registered (no bus answered, a full bus, a try pending) a check point
+// counts, and one in 64 reads the clock to look when the bus is due
+// (std.live_bus.nextLook: the next try; a program whose check points come
+// sparse, 64 of them more than 10 ms apart, reads it at each); once
+// registered or refused (a D-Bus-only bus) they read their words and are
+// done as before. A wake that comes while another thread looks is not
+// lost: that thread looks once more. A forked child looks at its next
+// check point (host.onForked), and registers its own segment. The bus
+// wakes a watched program (SIGRTMIN+3 on Linux, a `user` event on
+// brixOS; on Linux also when the bus writes to the connection or ends
+// it): its next check point looks, and a wait that signal cuts short runs
+// one before it restarts (host's onInterrupted, set at the first look:
+// linux/event.mlx's waits and sleep on Linux, host.brixos.mlx's sleep and
+// stream transfers and std.wayland's transport's waits on brixOS), so a
+// program idle in a wait looks too.
 //
 // What is recorded is also written per program to disk, as a backup
 // (std.diagnostics.liveFile: $XDG_STATE_HOME/mlx/live/PROGRAM/
@@ -83,6 +104,7 @@ const host = @import("../bootstrap/os/host.mlx")
 const mem = @import("../bootstrap/mem.mlx")
 const pages = @import("../bootstrap/os/pages.mlx")
 const os = @import("./live_os.mlx")
+const bus = @import("./live_bus.mlx")
 
 pub const VERSION: u32 = 1
 // "MLXL" as a little-endian word.
@@ -446,6 +468,32 @@ var lastBeat: usize = 0
 var movedAt: usize = 0
 // No new try to make the segment before this (after one failed).
 var retryAt: usize = 0
+// What the bus asks of the check points (0: nothing, the fast path
+// holds). BUS_WAITING: a registration is still to be tried (no bus
+// answered yet): every 64th check point reads the clock, and looks once
+// `busDue` (the monotonic clock's time of the next try) passed. BUS_WOKEN:
+// the bus's signal came (std.live_bus: its connection had something, or
+// ended): the next check point looks.
+const BUS_WAITING: usize = 1
+const BUS_WOKEN: usize = 2
+const BUS_EVERY: usize = 64
+var busAsks: usize = 0
+var busDue: usize = 0
+// Check points while only BUS_WAITING asked (each `busEvery`th reads the
+// clock: BUS_EVERY, or 1 while they come sparse, BUS_EVERY of them more
+// than BUS_SPARSE_NS apart, so a try is never far late), when the last
+// such read was, and the check points that read the clock (tests).
+const BUS_SPARSE_NS: usize = 10000000
+var waitingCheckPoints: usize = 0
+var busEvery: usize = 64
+var lastWaitingRead: usize = 0
+var clockReads: usize = 0
+// A wake came while another thread looked (the check point could not take
+// the look): the looking thread looks once more when it is done.
+var lookPending: bool = false
+// Whether the bus was given the wake, and the waits the check point.
+var busWoken: bool = false
+var waitsHooked: bool = false
 
 // The ticks (onLook), each with its bit, claimed as the toggles are.
 const TICKS: usize = 4
@@ -523,17 +571,94 @@ pub fn aliveNs() -> usize {
 // toggles what changed.
 pub fn checkPoint() -> void {
     const base = writable()
-    if base != 0 && @atomicLoad(u32, &seen, acquire) == 0 && @atomicLoad(usize, word(base + CONTROL_AT), acquire) == 0 && @atomicLoad(usize, word(base + STATE_AT), acquire) == @intCast(usize, RUNNING) { return }
+    var quiet = false
+    if base != 0 && @atomicLoad(u32, &seen, acquire) == 0 && @atomicLoad(usize, word(base + CONTROL_AT), acquire) == 0 && @atomicLoad(usize, word(base + STATE_AT), acquire) == @intCast(usize, RUNNING) {
+        const asks = @atomicLoad(usize, &busAsks, acquire)
+        if asks == 0 { return }
+        if asks == BUS_WAITING {
+            // A bus try to come and nothing else: a counter, and the
+            // clock now and then.
+            const counted = @atomicRmw(usize, &waitingCheckPoints, add, 1, monotonic) + 1
+            if counted % busEvery != 0 { return }
+            quiet = true
+        }
+    }
+    clockReads += 1
     const now = monotonic()
-    if now < due || now == 0 { return }
-    if !takeLook() { return }
-    look(now)
-    @atomicStore(usize, &looking, 0, release)
+    if quiet && now != 0 {
+        // Sparse check points read the clock at each, dense ones at each
+        // BUS_EVERY-th.
+        const last = lastWaitingRead
+        lastWaitingRead = now
+        if last != 0 && now > last {
+            if busEvery == BUS_EVERY && now - last > BUS_SPARSE_NS {
+                busEvery = 1
+            } else if busEvery == 1 && (now - last) * BUS_EVERY < BUS_SPARSE_NS {
+                busEvery = BUS_EVERY
+            }
+        }
+    }
+    if now == 0 || (quiet && now < busDue) || now < due { return }
+    if !takeLook() {
+        // Another thread looks: a wake of the bus's it may have missed is
+        // left for it to look again (or for this one, if it is done).
+        if @atomicLoad(usize, &busAsks, acquire) & BUS_WOKEN == 0 { return }
+        // (Dekker's: the store, a full fence, then the look tried again;
+        // the holder lets the look go, a full fence, then reads the flag:
+        // one of the two sees the other's, so the wake is never lost.)
+        @atomicStore(bool, &lookPending, true, seq_cst)
+        @fence(seq_cst)
+        if !takeLook() { return }
+    }
+    lookHeld(now)
+}
+
+// Looks, the look taken; again while a wake came meanwhile that a check
+// point could not look for (lookPending); then lets the look go.
+fn lookHeld(first: usize) -> void {
+    var now = first
+    while true {
+        @atomicStore(bool, &lookPending, false, release)
+        look(now)
+        _ = @atomicRmw(usize, &looking, xchg, 0, seq_cst)
+        @fence(seq_cst)
+        if !@atomicLoad(bool, &lookPending, seq_cst) || !takeLook() { return }
+        now = monotonic()
+    }
+}
+
+// A forked child (host.onForked; it runs right after the fork, in the
+// child alone): its next check point looks, so that it lets its parent's
+// connection go and registers its own segment.
+fn forkedHere() -> void {
+    _ = @atomicRmw(usize, &busAsks, or, BUS_WOKEN, acq_rel)
+    due = 0
 }
 
 // Makes the next check point look (from brixOS's upcall: std.events),
 // without looking here.
 pub fn wake() -> void { due = 0 }
+
+// An event of the kind the bus wakes with (brixOS's USER) from `sender`,
+// taken by a program that takes such events itself (flux's traps): true
+// when it is the bus's wake (taken as one: the program drops it), false
+// when it is the program's own.
+pub fn wakeFrom(sender: u32) -> bool {
+    if !bus.fromBus(sender) { return false }
+    wakeByBus()
+    return true
+}
+
+// The bus's wake (std.live_bus' signal, its event on brixOS): the next
+// check point looks, the fast path's included.
+fn wakeByBus() -> void {
+    _ = @atomicRmw(usize, &busAsks, or, BUS_WOKEN, acq_rel)
+    due = 0
+}
+
+// The check points that read the clock so far (tests: a program waiting
+// for a bus reads it at one check point in BUS_EVERY).
+pub fn clockReadCount() -> usize { return clockReads }
 
 // The looks so far (and the namings outside one, nameNow): what a
 // describer that keeps the mappings it read for a look goes by.
@@ -559,6 +684,13 @@ fn takeLook() -> bool {
 
 fn look(now: usize) -> void {
     if started == 0 { begin(now) }
+    // A wait a signal cut short (the bus's wake, the sampler's) runs a
+    // check point before it goes on (host.onInterrupted).
+    if !waitsHooked {
+        waitsHooked = true
+        host.onInterrupted(checkPoint)
+        host.onForked(forkedHere)
+    }
     _ = @atomicRmw(usize, &looks, add, 1, monotonic)
     due = now + PERIOD_NS / speed
     // A segment that is not this process's (a branch's copy of its
@@ -575,6 +707,7 @@ fn look(now: usize) -> void {
     if foreign || (writable() == 0 && alive && now >= retryAt) {
         if !create(programName()) { retryAt = now + RETRY_NS / speed }
     }
+    register(now, pid)
     // The watcher's bits, unless its heartbeat stood still too long (a
     // change of the bits counts as a beat: it is the watcher's doing).
     var watcher = wanted()
@@ -594,6 +727,37 @@ fn look(now: usize) -> void {
     tell(bits, forked)
     nameSamples(NAMES_PER_LOOK)
     tick(bits)
+}
+
+// The segment registered with the bus (std.live_bus: what the bus sent
+// read and let go first, so that a connection it ended is tried again at
+// once; then a try when it is due, the program's name as the segment has
+// it, std.live's clock). The wake is given to the bus before its first
+// Register; without it the program never registers.
+fn register(now: usize, pid: usize) -> void {
+    _ = @atomicRmw(usize, &busAsks, and, BUS_WAITING, acq_rel)
+    const live_now = (now - started) * speed
+    bus.drain(live_now)
+    const base = writable()
+    if base != 0 {
+        if !busWoken {
+            busWoken = true
+            if !bus.wakeWith(wakeByBus) { bus.refuse() }
+        }
+        var length = word(base + PROGRAM_LENGTH_AT).*
+        if length > PROGRAM_SIZE { length = PROGRAM_SIZE }
+        bus.tryRegister(segmentDescriptor, bytesAt(base + PROGRAM_AT)[0..length], pid, live_now)
+    }
+    if base != 0 && bus.waiting() {
+        // When the bus wants the next look (the next try, or a pending
+        // try's answer), whatever this look did: a nanosecond late rather
+        // than early (std.live's clock is this one times `speed`).
+        const next = bus.nextLook(live_now)
+        busDue = started + next / speed + 1
+        _ = @atomicRmw(usize, &busAsks, or, BUS_WAITING, acq_rel)
+    } else {
+        _ = @atomicRmw(usize, &busAsks, and, BUS_WOKEN, acq_rel)
+    }
 }
 
 // Each tick whose bit is on, called.

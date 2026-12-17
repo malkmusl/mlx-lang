@@ -8,6 +8,7 @@ const lir = @import("./lir.mlx")
 const operands = @import("./operands.mlx")
 const single_store = @import("./single_store.mlx")
 const region_loads = @import("./region_loads.mlx")
+const dominance = @import("./dominance.mlx")
 
 const Promotion = struct { locals: usize, stores: usize }
 
@@ -73,8 +74,25 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
         var merged = control_flow_dce.mergeFallthroughBlocks(ir, allocator)
         var folded = foldConstants(ir, count, &simplified)
         var forwarded = forwardLocalLoads(ir, first, second, count)
+        // (A local zeroed, then stored its initializer in the same block,
+        // is one stored once once the zeroing goes: single_store reaches
+        // its loads in the blocks after.)
+        zero(uses, count)
+        recordUses(ir, uses, count)
+        var early_overwritten = eliminateDeadStores(ir, uses, first, second, count)
         const single = single_store.run(ir, allocator)
         var propagated = propagateCopies(ir, first, count)
+        // memcpy of a known size as a copy of its own (region loads read
+        // through it; the back end copies a few words without a call).
+        var copies = inlineKnownCopies(ir, uses, count)
+        // Locals stored and no longer loaded (an inlined `this` holding a
+        // struct's address, its loads forwarded) gone first: such a store
+        // would count as the struct's address escaping.
+        zero(uses, count)
+        recordUses(ir, uses, count)
+        var early_eliminated = eliminateUnused(ir, uses, count)
+        const early = promoteLocals(ir, uses, first, second, count)
+        early_eliminated += early.locals + early.stores
         // Loads from the frame's regions (structs made in place): what
         // was stored, twice over, as a folded field may be the index
         // another load's address is made with.
@@ -88,18 +106,92 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
             regions.regionsDropped += again.regionsDropped
             if again.loadsFolded > 0 { propagated += propagateCopies(ir, first, count) }
         }
+        // (A word read from two narrower stores of values is composed in
+        // places left dead: once the passes below have made them.)
+        const partial = region_loads.failPartial
         lastRegions = regions
+        // A value a block already made (a constant, an address, a sum)
+        // read from there: an inlined body's `this->m_x` and its
+        // constants are made once (and the loads through one address
+        // name it alike below).
+        const common = eliminateCommonValues(ir, allocator, first, count)
+        if common > 0 { propagated += propagateCopies(ir, first, count) }
         // (After the copies: two loads through one address name it alike.)
-        forwarded += forwardLoads(ir, first, second, count)
+        forwarded += forwardLoads(ir, allocator, first, second, count)
         propagated += propagateCopies(ir, first, count)
         folded += foldConstants(ir, count, &simplified)
         post_terminator += control_flow_dce.eliminatePostTerminator(ir)
         merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+        // The blocks the folded branches left unreached gone, a join
+        // stored once there may be a constant, and the arithmetic on it.
+        const unreached = control_flow_dce.eliminateUnreachableBlocks(ir, allocator)
+        if unreached > 0 {
+            const again = single_store.run(ir, allocator)
+            propagated += propagateCopies(ir, first, count)
+            folded += foldConstants(ir, count, &simplified)
+            forwarded += forwardLoads(ir, allocator, first, second, count)
+            propagated += propagateCopies(ir, first, count)
+            folded += foldConstants(ir, count, &simplified)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+        }
+        copies += inlineKnownCopies(ir, uses, count)
         zero(uses, count)
         recordUses(ir, uses, count)
+        const overwritten = eliminateDeadStores(ir, uses, first, second, count) + eliminateOverwrittenPlaces(ir, uses, count)
+        folded += foldAddressChains(ir, uses, count)
         const fused = fuseComparisonBranches(ir, uses, count)
         const promoted = promoteLocals(ir, uses, first, second, count)
-        var eliminated = eliminateUnused(ir, uses, count)
+        var eliminated = eliminateUnused(ir, uses, count) + early_eliminated + overwritten + early_overwritten
+        // Joins that only test what their predecessors stored passed over
+        // (control_flow_dce.threadStoredBranches), the joins and their
+        // locals, stored and no longer loaded, gone; again while that
+        // leaves more (a join stored from an inner one: an inlined `return
+        // a && b`, then tested).
+        var rounds: usize = 0
+        while rounds < 4 && control_flow_dce.threadStoredBranches(ir, allocator, uses) > 0 {
+            rounds += 1
+            eliminated += control_flow_dce.eliminateUnreachableBlocks(ir, allocator)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+            zero(uses, count)
+            recordUses(ir, uses, count)
+            const again = promoteLocals(ir, uses, first, second, count)
+            eliminated += again.locals + again.stores + eliminateUnused(ir, uses, count)
+            // (A predecessor whose store went is a block that only
+            // branches on now: passed over, it is left unreached, and the
+            // blocks around it may meet.)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+            eliminated += control_flow_dce.eliminateUnreachableBlocks(ir, allocator)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+            // (A join merged into its one way in: what that stored, its
+            // load reads, and the local goes.)
+            const late = forwardLocalLoads(ir, first, second, count)
+            zero(uses, count)
+            if late > 0 {
+                forwarded += late
+                propagated += propagateCopies(ir, first, count)
+                recordUses(ir, uses, count)
+                const after = promoteLocals(ir, uses, first, second, count)
+                eliminated += after.locals + after.stores + eliminateUnused(ir, uses, count)
+                zero(uses, count)
+            }
+            recordUses(ir, uses, count)
+        }
+        // Branches on what an edge before them already tested (a pointer
+        // checked, then downcast; a loop's pointer, then tested in its
+        // body) go one way; the other block goes.
+        if control_flow_dce.foldKnownBranches(ir, allocator) + foldDereferencedTests(ir, allocator) > 0 {
+            simplified += 1
+            // (The blocks that only branch on passed over first, then
+            // left unreached.)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+            eliminated += control_flow_dce.eliminateUnreachableBlocks(ir, allocator)
+            merged += control_flow_dce.mergeFallthroughBlocks(ir, allocator)
+        }
+        // Again, now that the stores of the locals promoted are gone (an
+        // inlined body's result: stored, loaded where it returned, tested).
+        zero(uses, count)
+        recordUses(ir, uses, count)
+        const fused_late = fuseComparisonBranches(ir, uses, count)
         // (After the locals' dead stores are gone: a whole-word store
         // reads every bit.)
         var dropped: usize = 0
@@ -118,6 +210,23 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
         // its return (eliminatePostTerminator made one there dead). Only a
         // program whose lowering made one is scanned
         // (lir.Lir.switchesArenas).
+        if partial > 0 {
+            zero(uses, count)
+            recordUses(ir, uses, count)
+            eliminated += eliminateUnused(ir, uses, count)
+            const composed = region_loads.run(ir, allocator)
+            if composed.loadsFolded > 0 {
+                regions.loadsFolded += composed.loadsFolded
+                regions.writesDropped += composed.writesDropped
+                regions.regionsDropped += composed.regionsDropped
+                lastRegions = regions
+                propagated += propagateCopies(ir, first, count)
+                folded += foldConstants(ir, count, &simplified)
+            }
+            zero(uses, count)
+            recordUses(ir, uses, count)
+            eliminated += eliminateUnused(ir, uses, count)
+        }
         if whole && ir.*.switchesArenas { ir.*.switchesArenas = function_dce.switchesArenas(ir) }
         markRetentionHints(ir, uses, count)
         var moved = escape.Result.{ .regions = 0, .bytes = 0, .slotMismatches = 0 }
@@ -126,7 +235,7 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
         allocator.free(memory, count * @sizeOf(usize), @alignOf(usize))
         allocator.free(first_scratch, count * @sizeOf(usize), @alignOf(usize))
         allocator.free(second_scratch, count * @sizeOf(usize), @alignOf(usize))
-        return Result.{ .instructionsBefore = count, .instructionsAfter = count - functions.instructionsEliminated - post_terminator - 2 * merged - eliminated - promoted.stores - promoted.locals - fused, .blocksMerged = merged, .constantsFolded = folded, .branchesSimplified = simplified, .comparisonBranchesFused = fused, .loadsForwarded = forwarded, .copiesPropagated = propagated, .localsPromoted = promoted.locals, .storesEliminated = promoted.stores, .functionsEliminated = functions.functionsEliminated, .functionInstructionsEliminated = functions.instructionsEliminated, .postTerminatorInstructionsEliminated = post_terminator, .eliminated = eliminated, .aggregatesInFrame = moved.regions, .localsInRegisters = held, .singleStoreLoads = single, .aggregateBytesInFrame = moved.bytes, .returnSlotMismatches = moved.slotMismatches, .regionLoadsFolded = regions.loadsFolded, .regionsDropped = regions.regionsDropped }
+        return Result.{ .instructionsBefore = count, .instructionsAfter = count - functions.instructionsEliminated - post_terminator - 2 * merged - eliminated - promoted.stores - promoted.locals - fused - fused_late - unreached, .blocksMerged = merged, .constantsFolded = folded, .branchesSimplified = simplified, .comparisonBranchesFused = fused + fused_late, .loadsForwarded = forwarded, .copiesPropagated = propagated, .localsPromoted = promoted.locals, .storesEliminated = promoted.stores, .functionsEliminated = functions.functionsEliminated, .functionInstructionsEliminated = functions.instructionsEliminated, .postTerminatorInstructionsEliminated = post_terminator, .eliminated = eliminated, .aggregatesInFrame = moved.regions, .localsInRegisters = held, .singleStoreLoads = single, .aggregateBytesInFrame = moved.bytes, .returnSlotMismatches = moved.slotMismatches, .regionLoadsFolded = regions.loadsFolded, .regionsDropped = regions.regionsDropped }
     }
 }
 
@@ -271,20 +380,143 @@ fn forwardLocalLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: us
 // A load of what a load before it in the block read, with no store, call
 // or other barrier between them (the same address value, width and
 // signedness): a copy of the first (an object's vtable pointer read for
-// two virtual calls, a member read twice).
-fn forwardLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: usize) -> usize {
+// two virtual calls, a member read twice). And a load of what a store
+// right before it wrote there, of its width: the value stored (extended
+// as the load would, when narrow), as a std::optional made empty and
+// tested at once. The places of the frame are one address per block,
+// whichever frame_local names them. A block starts with what its
+// immediate dominator knew at its end (the fields and places), when no
+// block on a way from there to it stores or has a barrier (Inherited):
+// a flag of a node tested again after an `if` joins.
+fn forwardLoads(ir: *lir.Lir, allocator: allocator_module.Allocator, values: [*]usize, epochs: [*]usize, count: usize) -> usize {
     zeroPair(values, epochs, count)
+    // The branches to each block: one reached only from the block before
+    // it (falling through, or that block's branch the only one to it)
+    // goes on knowing what that block knew.
+    var highest: usize = 0
+    var scan: usize = 0
+    while scan < count {
+        const inst = lir.getInst(ir, scan)
+        if inst.opcode == lir.Opcode.label && inst.arg0 == lir.NONE && inst.arg1 != lir.NONE && inst.arg1 > highest { highest = inst.arg1 }
+        scan += 1
+    }
+    const capacity = highest + 1
+    const memory = allocator.alloc(capacity * @sizeOf(usize), @alignOf(usize)).?
+    var branches: [*]usize = undefined
+    unsafe { branches = @ptrCast([*]usize, memory) }
+    scan = 0
+    while scan < capacity {
+        branches[scan] = 0
+        scan += 1
+    }
+    scan = 0
+    while scan < count {
+        const inst = lir.getInst(ir, scan)
+        if inst.opcode == lir.Opcode.br {
+            if inst.arg0 < capacity { branches[inst.arg0] += 1 }
+        } else if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+            if inst.arg1 < capacity { branches[inst.arg1] += 1 }
+            if inst.arg2 < capacity { branches[inst.arg2] += 1 }
+        }
+        scan += 1
+    }
+    var inherited = Inherited.init(ir, allocator, count)
+    var previous: usize = lir.NONE
+    // What the block knows of fields and places (addressPosition): their
+    // base, offset, width and the load or store that read or wrote them.
+    // A store forgets what may overlap it: a field of another base, or of
+    // its own base where the bytes meet.
+    var known_bases: [KNOWN_PLACES]usize = undefined
+    var known_offsets: [KNOWN_PLACES]i64 = undefined
+    var known_widths: [KNOWN_PLACES]i64 = undefined
+    var known_sources: [KNOWN_PLACES]usize = undefined
+    var known: usize = 0
     var current_epoch: usize = 1
     var forwarded: usize = 0
     var index: usize = 0
     while index < count {
         const inst = lir.getInst(ir, index)
-        if (isBarrier(inst.opcode) && !copiesIntoFreshStorage(ir, inst, count)) || inst.opcode == lir.Opcode.store { current_epoch += 1 }
-        if inst.opcode == lir.Opcode.load && inst.arg0 != lir.NONE && inst.arg0 < count {
+        const before = previous
+        if inst.opcode != lir.Opcode.dead { previous = index }
+        // (A branch forgets nothing: the label after it does, unless
+        // its block goes on from the one before.)
+        const branch = inst.opcode == lir.Opcode.br || inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br
+        const goesOn = inst.opcode == lir.Opcode.label && continuesBlock(ir, inst, before, branches, capacity)
+        const forgets = isBarrier(inst.opcode) && !copiesIntoFreshStorage(ir, inst, count) && !branch && !goesOn
+        if forgets || inst.opcode == lir.Opcode.store { current_epoch += 1 }
+        if inst.opcode == lir.Opcode.label && before != lir.NONE { Inherited.save(&inherited, before, &known_bases, &known_offsets, &known_widths, &known_sources, known) }
+        if forgets { known = 0 }
+        if forgets && inst.opcode == lir.Opcode.label { known = Inherited.restore(&inherited, index, &known_bases, &known_offsets, &known_widths, &known_sources) }
+        if inst.opcode == lir.Opcode.store && inst.arg0 != lir.NONE && inst.arg0 < count && inst.arg1 != lir.NONE && inst.arg1 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if !position.0 {
+                // (A local whose address goes nowhere else holds no field.)
+                if !Inherited.plain(&inherited, inst.arg0) { known = 0 }
+                values[inst.arg0] = index
+                epochs[inst.arg0] = current_epoch
+            } else {
+                const width = accessBytes(inst.arg2)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < known {
+                    const apart = known_bases[at] == position.1 && (known_offsets[at] + known_widths[at] <= position.2 || position.2 + width <= known_offsets[at])
+                    if apart {
+                        known_bases[kept] = known_bases[at]
+                        known_offsets[kept] = known_offsets[at]
+                        known_widths[kept] = known_widths[at]
+                        known_sources[kept] = known_sources[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                known = kept
+                if known == KNOWN_PLACES { known -= 1 }
+                known_bases[known] = position.1
+                known_offsets[known] = position.2
+                known_widths[known] = width
+                known_sources[known] = index
+                known += 1
+            }
+        } else if inst.opcode == lir.Opcode.load && inst.arg0 != lir.NONE && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 {
+                const width = accessBytes(inst.arg1)
+                var at: usize = 0
+                var replaced = false
+                while at < known && !replaced {
+                    if known_bases[at] == position.1 && known_offsets[at] == position.2 && known_widths[at] == width {
+                        const earlier = lir.getInst(ir, known_sources[at])
+                        if earlier.opcode == lir.Opcode.load && earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
+                            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+                            replacement.arg0 = known_sources[at]
+                            lir.setInst(ir, index, replacement)
+                            replaced = true
+                        } else if earlier.opcode == lir.Opcode.store {
+                            const replacement = storedValue(ir, earlier, inst)
+                            if replacement.opcode != lir.Opcode.dead {
+                                lir.setInst(ir, index, replacement)
+                                replaced = true
+                            }
+                        }
+                    }
+                    at += 1
+                }
+                if replaced {
+                    forwarded += 1
+                } else if known < KNOWN_PLACES {
+                    known_bases[known] = position.1
+                    known_offsets[known] = position.2
+                    known_widths[known] = width
+                    known_sources[known] = index
+                    known += 1
+                }
+                index += 1
+                continue
+            }
             const address = inst.arg0
             if epochs[address] == current_epoch {
                 const earlier = lir.getInst(ir, values[address])
-                if earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
+                if earlier.opcode == lir.Opcode.load && earlier.arg1 == inst.arg1 && earlier.arg2 == inst.arg2 {
                     var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
                     replacement.arg0 = values[address]
                     lir.setInst(ir, index, replacement)
@@ -292,13 +524,384 @@ fn forwardLoads(ir: *lir.Lir, values: [*]usize, epochs: [*]usize, count: usize) 
                     index += 1
                     continue
                 }
+                if earlier.opcode == lir.Opcode.store {
+                    const replacement = storedValue(ir, earlier, inst)
+                    if replacement.opcode != lir.Opcode.dead {
+                        lir.setInst(ir, index, replacement)
+                        forwarded += 1
+                        index += 1
+                        continue
+                    }
+                }
             }
             values[address] = index
             epochs[address] = current_epoch
         }
         index += 1
     }
+    allocator.free(memory, capacity * @sizeOf(usize), @alignOf(usize))
+    Inherited.deinit(&inherited)
     return forwarded
+}
+
+// A test of a pointer for null (a condbr on it, an icmp_br of it with 0)
+// where a load or a store through it, or through it moved by less than a
+// page, ran before on every way there (in a block dominating the
+// test's): that access would have faulted on null, so the pointer is
+// not, and the branch goes one way (`this` tested again after a member
+// was read, a downcast's check of a node already read).
+const NULL_PAGE: i64 = 4096
+const DEREFERENCES_TRIED: usize = 8
+fn foldDereferencedTests(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
+    const count = lir.instCount(ir)
+    if count == 0 { return 0 }
+    var tests = false
+    var index: usize = 0
+    while index < count {
+        const op = lir.getInst(ir, index).opcode
+        if op == lir.Opcode.condbr || op == lir.Opcode.icmp_br { tests = true }
+        index += 1
+    }
+    if !tests { return 0 }
+    // Per value: the last access through it; per access, the one before.
+    const memory = allocator.alloc(2 * count * @sizeOf(usize), @alignOf(usize)).?
+    var heads: [*]usize = undefined
+    var nexts: [*]usize = undefined
+    unsafe {
+        heads = @ptrCast([*]usize, memory)
+        nexts = heads + count
+    }
+    index = 0
+    while index < count {
+        heads[index] = lir.NONE
+        nexts[index] = lir.NONE
+        index += 1
+    }
+    var any = false
+    index = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if (inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store) && inst.arg0 < count {
+            var base = inst.arg0
+            const address = lir.getInst(ir, inst.arg0)
+            if address.opcode == lir.Opcode.gep {
+                const offset = constantGepOffset(ir, address, count)
+                base = lir.NONE
+                if offset.0 && offset.1 > 0 - NULL_PAGE && offset.1 < NULL_PAGE && address.arg0 < count { base = address.arg0 }
+            }
+            if base != lir.NONE {
+                nexts[index] = heads[base]
+                heads[base] = index
+                any = true
+            }
+        }
+        index += 1
+    }
+    var folded: usize = 0
+    if any {
+        var d = dominance.compute(ir, allocator)
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            var pointer = lir.NONE
+            // 1: the branch's true target when not null, 2: its false one.
+            var way: usize = 0
+            if inst.opcode == lir.Opcode.condbr && inst.arg0 < count {
+                pointer = inst.arg0
+                way = 1
+            } else if inst.opcode == lir.Opcode.icmp_br && inst.arg0 < count {
+                const comparison = lir.getInst(ir, inst.arg0)
+                if comparison.arg0 == 0 || comparison.arg0 == 1 {
+                    if isZeroConstant(ir, comparison.arg2, count) && comparison.arg1 < count {
+                        pointer = comparison.arg1
+                    } else if isZeroConstant(ir, comparison.arg1, count) && comparison.arg2 < count {
+                        pointer = comparison.arg2
+                    }
+                    way = if comparison.arg0 == 0 { 2 } else { 1 }
+                }
+            }
+            if pointer != lir.NONE && heads[pointer] != lir.NONE && d.trusted[d.blockOf[index]] != 0 {
+                const block = d.blockOf[index]
+                var access = heads[pointer]
+                var tried: usize = 0
+                var proven = false
+                while access != lir.NONE && tried < DEREFERENCES_TRIED && !proven {
+                    const access_block = d.blockOf[access]
+                    proven = (access_block == block && access < index) || (access_block != block && dominance.dominates(&d, access_block, block))
+                    access = nexts[access]
+                    tried += 1
+                }
+                if proven {
+                    lir.setInst(ir, index, lir.branch(if way == 1 { inst.arg1 } else { inst.arg2 }))
+                    folded += 1
+                }
+            }
+            index += 1
+        }
+        dominance.deinit(&d)
+    }
+    allocator.free(memory, 2 * count * @sizeOf(usize), @alignOf(usize))
+    return folded
+}
+
+// What forwardLoads' blocks knew at their ends, for the blocks they
+// immediately dominate: per such block (slot) up to INHERITED_PLACES of
+// its known places, the latest. A block is dirty when it stores or has
+// a barrier (a call); a block inherits when every block on a way from
+// its dominator to it (walking back from its predecessors, at most
+// INHERIT_WALK blocks, itself too when a loop leads back to it) is clean.
+const INHERITED_PLACES: usize = 16
+const INHERIT_WALK: usize = 64
+const Inherited = struct {
+    d: dominance.Dominance
+    blocks: usize
+    dirty: [*]usize
+    slot: [*]usize
+    saved: [*]usize
+    mark: [*]usize
+    stack: [*]usize
+    bases: [*]usize
+    offsets: [*]i64
+    widths: [*]i64
+    sources: [*]usize
+    slots: usize
+    // Per instruction: 1 for an alloca read and written directly alone
+    // (its address no value, no gep's base).
+    plains: [*]usize
+    count: usize
+    allocator: allocator_module.Allocator
+
+    fn words(allocator: allocator_module.Allocator, n: usize) -> [*]usize {
+        unsafe { return @ptrCast([*]usize, allocator.alloc((if n == 0 { 1 } else { n }) * 8, 8).?) }
+    }
+
+    fn release(allocator: allocator_module.Allocator, memory: [*]usize, n: usize) -> void {
+        unsafe { allocator.free(@ptrCast([*]u8, memory), (if n == 0 { 1 } else { n }) * 8, 8) }
+    }
+
+    fn init(ir: *lir.Lir, allocator: allocator_module.Allocator, count: usize) -> Inherited {
+        var d = dominance.compute(ir, allocator)
+        const blocks = d.blockCount
+        var h = Inherited.{ .d = d, .blocks = blocks, .dirty = Self.words(allocator, blocks), .slot = Self.words(allocator, blocks), .saved = Self.words(allocator, blocks),
+            .mark = Self.words(allocator, blocks), .stack = Self.words(allocator, blocks), .bases = Self.words(allocator, 1), .offsets = undefined, .widths = undefined,
+            .sources = Self.words(allocator, 1), .slots = 0, .plains = Self.words(allocator, count), .count = count, .allocator = allocator }
+        var buffer: [OPERAND_CAPACITY]usize = undefined
+        var index: usize = 0
+        while index < count {
+            h.plains[index] = if lir.getInst(ir, index).opcode == lir.Opcode.alloca { 1 } else { 0 }
+            index += 1
+        }
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            const read = operands.collect(ir, inst, &buffer, OPERAND_CAPACITY)
+            var at: usize = 0
+            while at < read {
+                const value = if at < OPERAND_CAPACITY { buffer[at] } else { lir.NONE }
+                if value < count && h.plains[value] != 0 {
+                    const direct = (inst.opcode == lir.Opcode.load && inst.arg0 == value) || (inst.opcode == lir.Opcode.store && inst.arg0 == value && inst.arg1 != value)
+                    if !direct { h.plains[value] = 0 }
+                }
+                at += 1
+            }
+            // (Operands past the buffer's end: every alloca read there escapes.)
+            if read > OPERAND_CAPACITY {
+                var all: usize = 0
+                while all < count {
+                    h.plains[all] = 0
+                    all += 1
+                }
+            }
+            index += 1
+        }
+        var b: usize = 0
+        while b < blocks {
+            h.dirty[b] = 0
+            h.slot[b] = lir.NONE
+            h.saved[b] = 0
+            h.mark[b] = lir.NONE
+            b += 1
+        }
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            const op = inst.opcode
+            const branch = op == lir.Opcode.br || op == lir.Opcode.condbr || op == lir.Opcode.icmp_br
+            const local_store = op == lir.Opcode.store && inst.arg0 < count && h.plains[inst.arg0] != 0
+            if (op == lir.Opcode.store && !local_store) || (isBarrier(op) && op != lir.Opcode.label && !branch && !copiesIntoFreshStorage(ir, inst, count)) { h.dirty[h.d.blockOf[index]] = 1 }
+            index += 1
+        }
+        b = 0
+        while b < blocks {
+            const up = h.d.idom[b]
+            if h.d.trusted[b] != 0 && up != lir.NONE && up != b && h.slot[up] == lir.NONE {
+                h.slot[up] = h.slots
+                h.slots += 1
+            }
+            b += 1
+        }
+        Self.release(allocator, h.bases, 1)
+        Self.release(allocator, h.sources, 1)
+        const places = h.slots * INHERITED_PLACES
+        h.bases = Self.words(allocator, places)
+        h.sources = Self.words(allocator, places)
+        unsafe {
+            h.offsets = @ptrCast([*]i64, Self.words(allocator, places))
+            h.widths = @ptrCast([*]i64, Self.words(allocator, places))
+        }
+        return h
+    }
+
+    fn deinit(h: *Inherited) -> void {
+        const places = h.*.slots * INHERITED_PLACES
+        Self.release(h.*.allocator, h.*.bases, places)
+        Self.release(h.*.allocator, h.*.sources, places)
+        unsafe {
+            Self.release(h.*.allocator, @ptrCast([*]usize, h.*.offsets), places)
+            Self.release(h.*.allocator, @ptrCast([*]usize, h.*.widths), places)
+        }
+        Self.release(h.*.allocator, h.*.dirty, h.*.blocks)
+        Self.release(h.*.allocator, h.*.slot, h.*.blocks)
+        Self.release(h.*.allocator, h.*.saved, h.*.blocks)
+        Self.release(h.*.allocator, h.*.mark, h.*.blocks)
+        Self.release(h.*.allocator, h.*.stack, h.*.blocks)
+        Self.release(h.*.allocator, h.*.plains, h.*.count)
+        dominance.deinit(&h.*.d)
+    }
+
+    fn plain(h: *Inherited, address: usize) -> bool { return address < h.*.count && h.*.plains[address] != 0 }
+
+    // What the block of `last` (its last instruction) knows at its end.
+    fn save(h: *Inherited, last: usize, bases: [*]usize, offsets: [*]i64, widths: [*]i64, sources: [*]usize, known: usize) -> void {
+        const block = h.*.d.blockOf[last]
+        if block >= h.*.blocks || h.*.slot[block] == lir.NONE { return }
+        const base = h.*.slot[block] * INHERITED_PLACES
+        const first = if known > INHERITED_PLACES { known - INHERITED_PLACES } else { 0 }
+        var at = first
+        while at < known {
+            h.*.bases[base + at - first] = bases[at]
+            h.*.offsets[base + at - first] = offsets[at]
+            h.*.widths[base + at - first] = widths[at]
+            h.*.sources[base + at - first] = sources[at]
+            at += 1
+        }
+        h.*.saved[block] = known - first + 1
+    }
+
+    // What the block starting at the label `label` begins knowing: its
+    // dominator's places at its end, or none (the count).
+    fn restore(h: *Inherited, label: usize, bases: [*]usize, offsets: [*]i64, widths: [*]i64, sources: [*]usize) -> usize {
+        const block = h.*.d.blockOf[label]
+        if block >= h.*.blocks || h.*.d.trusted[block] == 0 { return 0 }
+        const up = h.*.d.idom[block]
+        if up == lir.NONE || up == block || h.*.slot[up] == lir.NONE || h.*.saved[up] <= 1 { return 0 }
+        if !Self.clean(h, up, block) { return 0 }
+        const base = h.*.slot[up] * INHERITED_PLACES
+        const known = h.*.saved[up] - 1
+        var at: usize = 0
+        while at < known {
+            bases[at] = h.*.bases[base + at]
+            offsets[at] = h.*.offsets[base + at]
+            widths[at] = h.*.widths[base + at]
+            sources[at] = h.*.sources[base + at]
+            at += 1
+        }
+        return known
+    }
+
+    fn clean(h: *Inherited, up: usize, block: usize) -> bool {
+        var depth: usize = 0
+        var visited: usize = 0
+        var p = h.*.d.predecessorStart[block]
+        while p < h.*.d.predecessorStart[block + 1] {
+            const predecessor = h.*.d.predecessors[p]
+            if predecessor != up && h.*.mark[predecessor] != block {
+                h.*.mark[predecessor] = block
+                h.*.stack[depth] = predecessor
+                depth += 1
+            }
+            p += 1
+        }
+        while depth > 0 {
+            depth -= 1
+            const at = h.*.stack[depth]
+            if h.*.dirty[at] != 0 { return false }
+            visited += 1
+            if visited > INHERIT_WALK || at == h.*.d.entry[at] { return false }
+            var q = h.*.d.predecessorStart[at]
+            while q < h.*.d.predecessorStart[at + 1] {
+                const predecessor = h.*.d.predecessors[q]
+                if predecessor != up && h.*.mark[predecessor] != block {
+                    h.*.mark[predecessor] = block
+                    h.*.stack[depth] = predecessor
+                    depth += 1
+                }
+                q += 1
+            }
+        }
+        return true
+    }
+}
+
+// Whether the block of `label` is reached from the block before it alone
+// (`before`, its last instruction): by falling through with no branch to
+// it, or by that block's branch, the one branch to it.
+fn continuesBlock(ir: *lir.Lir, label: lir.Inst, before: usize, branches: [*]usize, capacity: usize) -> bool {
+    if label.arg0 != lir.NONE || label.arg1 == lir.NONE || label.arg1 >= capacity || before == lir.NONE { return false }
+    const last = lir.getInst(ir, before)
+    const count = branches[label.arg1]
+    if last.opcode == lir.Opcode.br { return count == 1 && last.arg0 == label.arg1 }
+    if last.opcode == lir.Opcode.condbr || last.opcode == lir.Opcode.icmp_br { return count == 1 && (last.arg1 == label.arg1 || last.arg2 == label.arg1) }
+    if control_flow_dce.isTerminator(last.opcode) || last.opcode == lir.Opcode.label { return false }
+    return count == 0
+}
+
+const KNOWN_PLACES: usize = 32
+
+fn accessBytes(width: usize) -> i64 {
+    if width == lir.NONE { return 8 }
+    return @intCast(i64, width)
+}
+
+// An address as a base and a byte offset from it: the frame (lir.NONE)
+// and rbp's offset for a frame_local or a constant gep from one, the
+// base value and the constant for another gep.
+fn addressPosition(ir: *lir.Lir, address: usize) -> (bool, usize, i64) {
+    const inst = lir.getInst(ir, address)
+    if inst.opcode == lir.Opcode.frame_local { return -> (true, lir.NONE, 0 - @bitCast(i64, inst.arg0)) }
+    if inst.opcode != lir.Opcode.gep || inst.arg0 == lir.NONE { return -> (false, 0, 0) }
+    const count = lir.instCount(ir)
+    if inst.arg0 >= count { return -> (false, 0, 0) }
+    const offset = constantGepOffset(ir, inst, count)
+    if !offset.0 { return -> (false, 0, 0) }
+    const place = lir.getInst(ir, inst.arg0)
+    if place.opcode == lir.Opcode.frame_local { return -> (true, lir.NONE, 0 - @bitCast(i64, place.arg0) + offset.1) }
+    return -> (true, inst.arg0, offset.1)
+}
+
+// What `load` reads from where `store` just wrote: the value, extended
+// as the load extends when narrower than a word; dead when the widths
+// differ or a float would be read as an integer or the other way.
+fn storedValue(ir: *lir.Lir, store: lir.Inst, load: lir.Inst) -> lir.Inst {
+    const none = lir.initInst(lir.Opcode.dead, lir.NONE)
+    const stored = if store.arg2 == lir.NONE { @intCast(usize, 8) } else { store.arg2 }
+    const loaded = if load.arg1 == lir.NONE { @intCast(usize, 8) } else { load.arg1 }
+    if stored != loaded || stored == 0 || stored > 8 { return none }
+    const value = lir.getInst(ir, store.arg1)
+    const value_float = region_loads.floatBits(value.typeId) != 0
+    const load_float = region_loads.floatBits(load.typeId) != 0
+    if value_float != load_float { return none }
+    if loaded == 8 || load_float {
+        if load_float && region_loads.floatBits(value.typeId) != region_loads.floatBits(load.typeId) { return none }
+        var copy = lir.initInst(lir.Opcode.copy, load.typeId)
+        copy.arg0 = store.arg1
+        return copy
+    }
+    var extend = lir.initInst(lir.Opcode.extend, load.typeId)
+    extend.arg0 = store.arg1
+    extend.arg1 = loaded * 8
+    extend.arg2 = if load.arg2 == 1 { @intCast(usize, 1) } else { 0 }
+    return extend
 }
 
 // The upper bits of a value matter to few of its readers: the operators
@@ -402,19 +1005,70 @@ fn isBarrier(opcode: lir.Opcode) -> bool {
         opcode == lir.Opcode.arena_switch
 }
 
+// gep(gep(p, j, t), k, s), the inner one read only there and both by
+// constants: gep(p, c, 1) with c = j * t + k * s, the inner instruction
+// becoming that constant (a field of a field, an element of a member
+// array: one displacement from p, no add before the access).
+fn foldAddressChains(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
+    var folded: usize = 0
+    var index: usize = 0
+    while index < count {
+        const outer = lir.getInst(ir, index)
+        if outer.opcode == lir.Opcode.gep && outer.arg0 < count && uses[outer.arg0] == 1 {
+            const inner_index = outer.arg0
+            const inner = lir.getInst(ir, inner_index)
+            const outer_offset = constantGepOffset(ir, outer, count)
+            const inner_offset = constantGepOffset(ir, inner, count)
+            var type_id = outer_offset.2
+            if type_id == lir.NONE { type_id = inner_offset.2 }
+            if outer_offset.0 && inner_offset.0 && type_id != lir.NONE && inner.arg0 < count {
+                const total = outer_offset.1 + inner_offset.1
+                if total >= -2147483648 && total <= 2147483647 {
+                    if inner.arg2 != 0 && inner.arg1 < count { uses[inner.arg1] -= 1 }
+                    if outer.arg2 != 0 && outer.arg1 < count { uses[outer.arg1] -= 1 }
+                    lir.setInst(ir, inner_index, lir.constI(type_id, @bitCast(usize, total)))
+                    var replacement = outer
+                    replacement.arg0 = inner.arg0
+                    replacement.arg1 = inner_index
+                    replacement.arg2 = 1
+                    lir.setInst(ir, index, replacement)
+                    folded += 1
+                }
+            }
+        }
+        index += 1
+    }
+    return folded
+}
+
+// A gep's byte offset when it is a constant: (true, the offset, the type
+// of its constant index or NONE when it has none).
+fn constantGepOffset(ir: *lir.Lir, inst: lir.Inst, count: usize) -> (bool, i64, usize) {
+    if inst.opcode != lir.Opcode.gep { return -> (false, 0, lir.NONE) }
+    if inst.arg2 == 0 { return -> (true, 0, lir.NONE) }
+    if inst.arg2 > 2147483647 || !isConstant(ir, inst.arg1, count) { return -> (false, 0, lir.NONE) }
+    const index = @bitCast(i64, constantValue(ir, inst.arg1))
+    if index < -2147483648 || index > 2147483647 { return -> (false, 0, lir.NONE) }
+    return -> (true, index * @intCast(i64, inst.arg2), lir.getInst(ir, inst.arg1).typeId)
+}
+
 fn fuseComparisonBranches(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
     var fused: usize = 0
     var index: usize = 0
     while index + 1 < count {
         var comparison = lir.getInst(ir, index)
-        const branch = lir.getInst(ir, index + 1)
-        if comparison.opcode == lir.Opcode.icmp && uses[index] == 1 && branch.opcode == lir.Opcode.condbr && branch.arg0 == index {
+        // (Instructions dropped already may come between: they emit no
+        // code.)
+        var next = index + 1
+        while next + 1 < count && lir.getInst(ir, next).opcode == lir.Opcode.dead { next += 1 }
+        const branch = lir.getInst(ir, next)
+        if (comparison.opcode == lir.Opcode.icmp || comparison.opcode == lir.Opcode.fcmp) && uses[index] == 1 && branch.opcode == lir.Opcode.condbr && branch.arg0 == index {
             comparison.opcode = lir.Opcode.dead
             lir.setInst(ir, index, comparison)
             var replacement = branch
             replacement.opcode = lir.Opcode.icmp_br
             replacement.arg0 = index
-            lir.setInst(ir, index + 1, replacement)
+            lir.setInst(ir, next, replacement)
             fused += 1
         }
         index += 1
@@ -478,6 +1132,18 @@ fn foldConstants(ir: *lir.Lir, count: usize, simplified: *usize) -> usize {
         } else if inst.opcode == lir.Opcode.shl && bothConstant(ir, inst, count) && constantValue(ir, inst.arg1) < 64 {
             lir.setInst(ir, index, lir.constI(inst.typeId, constantValue(ir, inst.arg0) << @intCast(u6, constantValue(ir, inst.arg1))))
             folded += 1
+        } else if isWrappingArithmetic(inst.opcode) && bothConstant(ir, inst, count) && region_loads.integerClass(inst.typeId).0 {
+            // (Integers alone, as the back end does them: 64 bits,
+            // wrapping; the extend after, if any, narrows.)
+            lir.setInst(ir, index, lir.constI(inst.typeId, foldWrapping(inst.opcode, constantValue(ir, inst.arg0), constantValue(ir, inst.arg1))))
+            folded += 1
+        } else if inst.opcode == lir.Opcode.shr && bothConstant(ir, inst, count) && constantValue(ir, inst.arg1) < 64 && region_loads.integerClass(inst.typeId).0 {
+            // Arithmetic for a signed type, as the back end shifts.
+            const value = constantValue(ir, inst.arg0)
+            const shift = @intCast(u6, constantValue(ir, inst.arg1))
+            const shifted = if region_loads.integerClass(inst.typeId).1 { @bitCast(usize, @bitCast(i64, value) >> shift) } else { value >> shift }
+            lir.setInst(ir, index, lir.constI(inst.typeId, shifted))
+            folded += 1
         } else if inst.opcode == lir.Opcode.udiv && bothConstant(ir, inst, count) && constantValue(ir, inst.arg1) != 0 {
             lir.setInst(ir, index, lir.constI(inst.typeId, constantValue(ir, inst.arg0) / constantValue(ir, inst.arg1)))
             folded += 1
@@ -485,21 +1151,306 @@ fn foldConstants(ir: *lir.Lir, count: usize, simplified: *usize) -> usize {
             const predicate = @enumFromInt(lir.CmpPredicate, @intCast(u8, inst.arg0))
             lir.setInst(ir, index, lir.constI(inst.typeId, if compare(predicate, constantValue(ir, inst.arg1), constantValue(ir, inst.arg2)) { 1 } else { 0 }))
             folded += 1
+        } else if inst.opcode == lir.Opcode.cast && isConstant(ir, inst.arg0, count) && region_loads.integerClass(inst.arg1).0 && region_loads.floatBits(inst.typeId) != 0 && exactlyFloat(constantValue(ir, inst.arg0), region_loads.floatBits(inst.typeId), region_loads.integerClass(inst.arg1).1) {
+            // A whole number the float holds exactly: its bits.
+            lir.setInst(ir, index, lir.constI(inst.typeId, floatConstant(@bitCast(i64, constantValue(ir, inst.arg0)), region_loads.floatBits(inst.typeId))))
+            folded += 1
+        } else if isIdentityWithZero(ir, inst, count) {
+            // x + 0, x - 0, x | 0, x ^ 0, x << 0, x >> 0 (and 0 + x, 0 | x,
+            // 0 ^ x): x.
+            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+            replacement.arg0 = if isZeroConstant(ir, inst.arg1, count) { inst.arg0 } else { inst.arg1 }
+            lir.setInst(ir, index, replacement)
+            simplified.* += 1
+        } else if (inst.opcode == lir.Opcode.mul || inst.opcode == lir.Opcode.bit_and) && region_loads.integerClass(inst.typeId).0 && (isZeroConstant(ir, inst.arg0, count) || isZeroConstant(ir, inst.arg1, count)) {
+            lir.setInst(ir, index, lir.constI(inst.typeId, 0))
+            folded += 1
+        } else if inst.opcode == lir.Opcode.icmp && isComparisonWithZero(ir, inst, count) {
+            // A comparison's 0 or 1 compared with 0 (C's !, !! and bool
+            // conversions): != 0 is the comparison, == 0 an integer one's
+            // inverse (a float one's is not: unordered is false both ways).
+            const inner = lir.getInst(ir, inst.arg1)
+            const predicate = @enumFromInt(lir.CmpPredicate, @intCast(u8, inst.arg0))
+            if predicate == lir.CmpPredicate.ne {
+                var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+                replacement.arg0 = inst.arg1
+                lir.setInst(ir, index, replacement)
+                simplified.* += 1
+            } else if predicate == lir.CmpPredicate.eq && inner.opcode == lir.Opcode.icmp {
+                var replacement = inner
+                replacement.typeId = inst.typeId
+                replacement.arg0 = @intCast(usize, @intFromEnum(inversePredicate(@enumFromInt(lir.CmpPredicate, @intCast(u8, inner.arg0)))))
+                lir.setInst(ir, index, replacement)
+                simplified.* += 1
+            }
+        } else if inst.opcode == lir.Opcode.extend && isComparison(ir, inst.arg0, count) && (inst.arg2 != 1 || inst.arg1 > 1) {
+            // (0 or 1 is canonical at every width but a signed bit's.)
+            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+            replacement.arg0 = inst.arg0
+            lir.setInst(ir, index, replacement)
+            simplified.* += 1
         } else if inst.opcode == lir.Opcode.condbr && isConstant(ir, inst.arg0, count) {
             lir.setInst(ir, index, lir.branch(if constantValue(ir, inst.arg0) != 0 { inst.arg1 } else { inst.arg2 }))
             simplified.* += 1
         } else if inst.opcode == lir.Opcode.extend && isConstant(ir, inst.arg0, count) && inst.arg1 > 0 && inst.arg1 < 64 {
             lir.setInst(ir, index, lir.constI(inst.typeId, extendConstant(constantValue(ir, inst.arg0), inst.arg1, inst.arg2 == 1)))
             folded += 1
-        } else if inst.opcode == lir.Opcode.extend && extendsAlready(ir, inst, count) {
+        } else if inst.opcode == lir.Opcode.extend && (extendsAlready(ir, inst, count) || extendedByKnownBits(ir, inst, count)) {
             var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
             replacement.arg0 = inst.arg0
             lir.setInst(ir, index, replacement)
             simplified.* += 1
+        } else if inst.opcode == lir.Opcode.bit_and && region_loads.integerClass(inst.typeId).0 && maskKeepsAll(ir, inst, count) {
+            // A mask over every bit the value may have set (`x & 1` of a
+            // bool, the same mask twice): the value.
+            var replacement = lir.initInst(lir.Opcode.copy, inst.typeId)
+            replacement.arg0 = if isConstant(ir, inst.arg1, count) { inst.arg0 } else { inst.arg1 }
+            lir.setInst(ir, index, replacement)
+            simplified.* += 1
+        } else if inst.opcode == lir.Opcode.bit_and && isConstant(ir, inst.arg1, count) && !isConstant(ir, inst.arg0, count) && masksWithin(ir, inst.arg0, constantValue(ir, inst.arg1), count) {
+            // A mask inside a mask before it (a bit-field's bits, then one
+            // flag of them: `x & 0x7fffff & 0x4000`): the value before the
+            // first, masked once.
+            var replacement = inst
+            replacement.arg0 = lir.getInst(ir, inst.arg0).arg0
+            lir.setInst(ir, index, replacement)
+            simplified.* += 1
+        } else if inst.opcode == lir.Opcode.icmp && isConstant(ir, inst.arg1, count) && !isConstant(ir, inst.arg2, count) {
+            // A constant on the left (C's `0 < x` for `x > 0`) to the
+            // right, where the back end compares with an immediate.
+            var swapped = inst
+            swapped.arg0 = @intCast(usize, @intFromEnum(mirroredPredicate(@enumFromInt(lir.CmpPredicate, @intCast(u8, inst.arg0)))))
+            swapped.arg1 = inst.arg2
+            swapped.arg2 = inst.arg1
+            lir.setInst(ir, index, swapped)
+        } else if isCommutative(inst.opcode) && isConstant(ir, inst.arg0, count) && !isConstant(ir, inst.arg1, count) {
+            // The same for an add, mul, and, or or xor (LayoutUnit's
+            // saturation, `INT_MAX + (a >> 31)`): `add $c, %eax`, not
+            // the constant moved to a register first.
+            var swapped = inst
+            swapped.arg0 = inst.arg1
+            swapped.arg1 = inst.arg0
+            lir.setInst(ir, index, swapped)
         }
         index += 1
     }
     return folded
+}
+
+// Whether the value at `value` is an and with a constant that keeps
+// every bit of `mask`.
+fn masksWithin(ir: *lir.Lir, value: usize, mask: usize, count: usize) -> bool {
+    if value >= count { return false }
+    const inner = lir.getInst(ir, value)
+    if inner.opcode != lir.Opcode.bit_and || !isConstant(ir, inner.arg1, count) || isConstant(ir, inner.arg0, count) { return false }
+    return constantValue(ir, inner.arg1) & mask == mask
+}
+
+fn isCommutative(opcode: lir.Opcode) -> bool {
+    return opcode == lir.Opcode.add || opcode == lir.Opcode.mul || opcode == lir.Opcode.bit_and || opcode == lir.Opcode.bit_or || opcode == lir.Opcode.bit_xor
+}
+
+// The predicate with its operands swapped: a < b is b > a.
+fn mirroredPredicate(predicate: lir.CmpPredicate) -> lir.CmpPredicate {
+    match predicate {
+        lir.CmpPredicate.lt => { return lir.CmpPredicate.gt },
+        lir.CmpPredicate.gt => { return lir.CmpPredicate.lt },
+        lir.CmpPredicate.le => { return lir.CmpPredicate.ge },
+        lir.CmpPredicate.ge => { return lir.CmpPredicate.le },
+        lir.CmpPredicate.ult => { return lir.CmpPredicate.ugt },
+        lir.CmpPredicate.ugt => { return lir.CmpPredicate.ult },
+        lir.CmpPredicate.ule => { return lir.CmpPredicate.uge },
+        lir.CmpPredicate.uge => { return lir.CmpPredicate.ule },
+        else => { return predicate },
+    }
+    return predicate
+}
+
+// A store into a local slot that only loads and stores reach, written
+// over by a whole-word store later in its block with no load between
+// (C's zeroing of a local before its initializer is stored): gone.
+// `uses` kept up.
+fn eliminateDeadStores(ir: *lir.Lir, uses: [*]usize, accesses: [*]usize, pending: [*]usize, count: usize) -> usize {
+    zeroPair(accesses, pending, count)
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if (inst.opcode == lir.Opcode.load || inst.opcode == lir.Opcode.store) && isLocalAlloca(ir, inst.arg0, count) { accesses[inst.arg0] += 1 }
+        if inst.opcode == lir.Opcode.load && isLocalAlloca(ir, inst.arg0, count) { pending[inst.arg0] += 1 }
+        index += 1
+    }
+    var eliminated: usize = 0
+    // A local only stored to, its address not taken (all its uses those
+    // stores): every store is dead (a delete's most-derived address that
+    // a deleting destructor never reads).
+    index = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.store && isLocalAlloca(ir, inst.arg0, count) && pending[inst.arg0] == 0 && uses[inst.arg0] == accesses[inst.arg0] {
+            const slot = inst.arg0
+            removeOperandUses(ir, inst, uses, count)
+            accesses[slot] -= 1
+            lir.setInst(ir, index, lir.initInst(lir.Opcode.dead, lir.NONE))
+            eliminated += 1
+        }
+        index += 1
+    }
+    zero(pending, count)
+    var block: usize = 1
+    index = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label {
+            block += 1
+        } else if inst.opcode == lir.Opcode.load && isLocalAlloca(ir, inst.arg0, count) {
+            pending[inst.arg0] = 0
+        } else if inst.opcode == lir.Opcode.store && isLocalAlloca(ir, inst.arg0, count) && uses[inst.arg0] == accesses[inst.arg0] {
+            const slot = inst.arg0
+            const whole = inst.arg2 == lir.NONE || inst.arg2 == 8
+            const earlier = pending[slot]
+            if whole && earlier != 0 && earlier >> 32 == block {
+                const dead = earlier & 4294967295
+                removeOperandUses(ir, lir.getInst(ir, dead), uses, count)
+                accesses[slot] -= 1
+                lir.setInst(ir, dead, lir.initInst(lir.Opcode.dead, lir.NONE))
+                eliminated += 1
+            }
+            pending[slot] = (block << 32) | index
+        }
+        index += 1
+    }
+    return eliminated
+}
+
+// A store to a place of the frame (addressPosition's, a frame_local
+// moved by a constant) that a store later in its block writes over
+// whole, with nothing between that may read it (a load of bytes it
+// wrote or of an address not known apart, a call or any other access to
+// memory, the block's end): gone (a local zeroed before its initializer
+// is stored, its address handed to a call after). `uses` kept up.
+const PENDING_PLACES: usize = 16
+fn eliminateOverwrittenPlaces(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
+    var offsets: [PENDING_PLACES]i64 = undefined
+    var widths: [PENDING_PLACES]i64 = undefined
+    var stores: [PENDING_PLACES]usize = undefined
+    var pending: usize = 0
+    var eliminated: usize = 0
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        const op = inst.opcode
+        if op == lir.Opcode.store && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 && position.1 == lir.NONE {
+                const width = accessBytes(inst.arg2)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < pending {
+                    if offsets[at] >= position.2 && offsets[at] + widths[at] <= position.2 + width {
+                        removeOperandUses(ir, lir.getInst(ir, stores[at]), uses, count)
+                        lir.setInst(ir, stores[at], lir.initInst(lir.Opcode.dead, lir.NONE))
+                        eliminated += 1
+                    } else {
+                        offsets[kept] = offsets[at]
+                        widths[kept] = widths[at]
+                        stores[kept] = stores[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                pending = kept
+                if pending == PENDING_PLACES { pending -= 1 }
+                offsets[pending] = position.2
+                widths[pending] = width
+                stores[pending] = index
+                pending += 1
+            }
+            // (Another store reads nothing.)
+        } else if op == lir.Opcode.load && inst.arg0 < count {
+            const position = addressPosition(ir, inst.arg0)
+            if position.0 && position.1 == lir.NONE {
+                const width = accessBytes(inst.arg1)
+                var kept: usize = 0
+                var at: usize = 0
+                while at < pending {
+                    if offsets[at] + widths[at] <= position.2 || position.2 + width <= offsets[at] {
+                        offsets[kept] = offsets[at]
+                        widths[kept] = widths[at]
+                        stores[kept] = stores[at]
+                        kept += 1
+                    }
+                    at += 1
+                }
+                pending = kept
+            } else {
+                pending = 0
+            }
+        } else if op == lir.Opcode.dead || op == lir.Opcode.alloca || (isPure(op) && op != lir.Opcode.external_value && op != lir.Opcode.tuple_literal &&
+            op != lir.Opcode.tuple_element && op != lir.Opcode.error_payload && op != lir.Opcode.error_payload_part) {
+        } else {
+            pending = 0
+        }
+        index += 1
+    }
+    return eliminated
+}
+
+// Whether the integer `value` (of a signed type or not) converts to a
+// float of `bits` without rounding: below 2^24 for an f32, 2^53 for an f64.
+fn exactlyFloat(value: usize, bits: usize, signed: bool) -> bool {
+    const limit: i64 = if bits == 32 { 16777216 } else { 9007199254740992 }
+    const number = @bitCast(i64, value)
+    if !signed && number < 0 { return false }
+    return number <= limit && number >= 0 - limit
+}
+
+fn floatConstant(value: i64, bits: usize) -> usize {
+    const wide = @floatFromInt(f64, value)
+    if bits == 32 { return @intCast(usize, @bitCast(u32, @floatCast(f32, wide))) }
+    return @bitCast(usize, wide)
+}
+
+fn isZeroConstant(ir: *lir.Lir, index: usize, count: usize) -> bool {
+    return isConstant(ir, index, count) && constantValue(ir, index) == 0
+}
+
+// An integer operation one of whose operands, a 0, leaves the other as it
+// is (the left one for the operations that do not commute).
+fn isIdentityWithZero(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    const op = inst.opcode
+    const commutes = op == lir.Opcode.add || op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor
+    const left_only = op == lir.Opcode.sub || op == lir.Opcode.shl || op == lir.Opcode.shr
+    if !commutes && !left_only { return false }
+    if !region_loads.integerClass(inst.typeId).0 { return false }
+    if inst.arg0 == lir.NONE || inst.arg0 >= count || inst.arg1 == lir.NONE || inst.arg1 >= count { return false }
+    if isZeroConstant(ir, inst.arg1, count) { return true }
+    return commutes && isZeroConstant(ir, inst.arg0, count)
+}
+
+fn isComparison(ir: *lir.Lir, index: usize, count: usize) -> bool {
+    if index == lir.NONE || index >= count { return false }
+    const opcode = lir.getInst(ir, index).opcode
+    return opcode == lir.Opcode.icmp || opcode == lir.Opcode.fcmp
+}
+
+fn isComparisonWithZero(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    return isComparison(ir, inst.arg1, count) && isConstant(ir, inst.arg2, count) && constantValue(ir, inst.arg2) == 0
+}
+
+fn inversePredicate(predicate: lir.CmpPredicate) -> lir.CmpPredicate {
+    match predicate {
+        lir.CmpPredicate.eq => { return lir.CmpPredicate.ne },
+        lir.CmpPredicate.ne => { return lir.CmpPredicate.eq },
+        lir.CmpPredicate.lt => { return lir.CmpPredicate.ge },
+        lir.CmpPredicate.ge => { return lir.CmpPredicate.lt },
+        lir.CmpPredicate.le => { return lir.CmpPredicate.gt },
+        lir.CmpPredicate.gt => { return lir.CmpPredicate.le },
+        lir.CmpPredicate.ult => { return lir.CmpPredicate.uge },
+        lir.CmpPredicate.uge => { return lir.CmpPredicate.ult },
+        lir.CmpPredicate.ule => { return lir.CmpPredicate.ugt },
+        lir.CmpPredicate.ugt => { return lir.CmpPredicate.ule },
+    }
+    return predicate
 }
 
 // Whether an extend's operand is canonical for its width and sign already:
@@ -512,7 +1463,101 @@ fn extendsAlready(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
         const signed_load = source.arg2 == 1
         return signed_load == (inst.arg2 == 1)
     }
+    // A mask that leaves no bit at or above the width's top one (`flags &
+    // 8` of a u16): the value is already its extension, either way.
+    if source.opcode == lir.Opcode.bit_and && inst.arg1 > 0 && inst.arg1 < 64 {
+        const mask = if isConstant(ir, source.arg1, count) { constantValue(ir, source.arg1) } else if isConstant(ir, source.arg0, count) { constantValue(ir, source.arg0) } else { @intCast(usize, 0) }
+        return mask != 0 && (mask >> @intCast(u6, inst.arg1 - 1)) == 0
+    }
     return false
+}
+
+// How many of a value's top bits are known to be 0: of a constant, a
+// zero-extending load, an extension, a mask, a logical shift right, a
+// comparison, a copy; 0 when unknown. (Looked through a few levels.)
+fn knownLeadingZeros(ir: *lir.Lir, value: usize, count: usize, depth: usize) -> usize {
+    if value == lir.NONE || value >= count || depth > 6 { return 0 }
+    const inst = lir.getInst(ir, value)
+    const op = inst.opcode
+    if op == lir.Opcode.const_i { return leadingZeros(inst.arg0) }
+    if op == lir.Opcode.copy { return knownLeadingZeros(ir, inst.arg0, count, depth + 1) }
+    if op == lir.Opcode.icmp { return 63 }
+    if op == lir.Opcode.load {
+        if inst.arg1 == lir.NONE || inst.arg1 >= 8 || inst.arg1 == 0 || inst.arg2 == 1 { return 0 }
+        if !region_loads.integerClass(inst.typeId).0 { return 0 }
+        return 64 - inst.arg1 * 8
+    }
+    if op == lir.Opcode.extend {
+        if inst.arg1 == 0 || inst.arg1 >= 64 { return 0 }
+        const inner = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        if inst.arg2 == 1 {
+            // (Sign-extended: zeros above when its top bit is one.)
+            if inner > 64 - inst.arg1 { return inner }
+            return 0
+        }
+        const top = 64 - inst.arg1
+        return if inner > top { inner } else { top }
+    }
+    if op == lir.Opcode.bit_and {
+        const left = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        const right = knownLeadingZeros(ir, inst.arg1, count, depth + 1)
+        return if left > right { left } else { right }
+    }
+    if op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor {
+        const left = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        if left == 0 { return 0 }
+        const right = knownLeadingZeros(ir, inst.arg1, count, depth + 1)
+        return if left < right { left } else { right }
+    }
+    if op == lir.Opcode.shr && isConstant(ir, inst.arg1, count) && region_loads.integerClass(inst.typeId).0 {
+        const shift = constantValue(ir, inst.arg1)
+        if shift >= 64 { return 0 }
+        const inner = knownLeadingZeros(ir, inst.arg0, count, depth + 1)
+        // (An arithmetic shift of a value whose top bit is 0 is a logical
+        // one.)
+        if region_loads.integerClass(inst.typeId).1 && inner == 0 { return 0 }
+        const total = inner + shift
+        return if total > 64 { 64 } else { total }
+    }
+    return 0
+}
+
+fn leadingZeros(value: usize) -> usize {
+    var zeros: usize = 0
+    var bit: usize = 63
+    while zeros < 64 {
+        if (value >> @intCast(u6, bit)) & 1 != 0 { return zeros }
+        zeros += 1
+        if bit == 0 { return zeros }
+        bit -= 1
+    }
+    return zeros
+}
+
+// An extension of a value whose bits above the width are known 0 (and,
+// for a sign extension, its top bit too).
+fn extendedByKnownBits(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    if inst.arg1 == 0 || inst.arg1 >= 64 { return false }
+    const zeros = knownLeadingZeros(ir, inst.arg0, count, 0)
+    if inst.arg2 == 1 { return zeros > 64 - inst.arg1 }
+    return zeros >= 64 - inst.arg1
+}
+
+// A mask with a constant that keeps every bit the other operand may have
+// set.
+fn maskKeepsAll(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+    var value = inst.arg0
+    var mask_value = inst.arg1
+    if !isConstant(ir, mask_value, count) {
+        value = inst.arg1
+        mask_value = inst.arg0
+        if !isConstant(ir, mask_value, count) { return false }
+    }
+    const zeros = knownLeadingZeros(ir, value, count, 0)
+    if zeros == 0 { return constantValue(ir, mask_value) == 0xFFFFFFFFFFFFFFFF }
+    if zeros >= 64 { return true }
+    const low: usize = (@intCast(usize, 1) << @intCast(u6, 64 - zeros)) - 1
+    return constantValue(ir, mask_value) & low == low
 }
 
 // The low `bits` of `value` sign- or zero-extended to 64 (lir.Opcode.extend).
@@ -530,6 +1575,16 @@ fn constantValue(ir: *lir.Lir, index: usize) -> usize { return lir.getInst(ir, i
 
 fn bothConstant(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
     return isConstant(ir, inst.arg0, count) && isConstant(ir, inst.arg1, count)
+}
+
+fn isWrappingArithmetic(opcode: lir.Opcode) -> bool {
+    return opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul
+}
+
+fn foldWrapping(opcode: lir.Opcode, left: usize, right: usize) -> usize {
+    if opcode == lir.Opcode.add { return left +% right }
+    if opcode == lir.Opcode.sub { return left -% right }
+    return left *% right
 }
 
 fn isFoldableBitwise(opcode: lir.Opcode) -> bool {
@@ -556,6 +1611,94 @@ fn compare(predicate: lir.CmpPredicate, left: usize, right: usize) -> bool {
     if predicate == lir.CmpPredicate.le { return signed_left <= signed_right }
     if predicate == lir.CmpPredicate.gt { return signed_left > signed_right }
     return signed_left >= signed_right
+}
+
+// The largest memcpy made a mem_copy: up to it the back end copies word
+// by word, a call and the library's rep movsb cost more than the copy.
+const KNOWN_COPY_LIMIT: usize = 128
+
+// A C call of memcpy whose size is a constant of at most
+// KNOWN_COPY_LIMIT and whose result nothing reads, made a mem_copy (the
+// arguments do not overlap: memcpy's own rule); one of memset with 0, the
+// client's zeroing external (region_loads.zeroingKind). The count made.
+fn inlineKnownCopies(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
+    var made: usize = 0
+    var counted = false
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.direct_call && (inst.flags & lir.FLAG_C_CALL) != 0 && inst.arg2 == 3 && isSymbolNamed(ir, inst.arg0, "memcpy") {
+            const size = lir.getExtra(ir, inst.arg1 + 2)
+            if isConstant(ir, size, count) && constantValue(ir, size) <= KNOWN_COPY_LIMIT {
+                if !counted {
+                    zero(uses, count)
+                    recordUses(ir, uses, count)
+                    counted = true
+                }
+                if uses[index] == 0 {
+                    var copy = lir.initInst(lir.Opcode.mem_copy, lir.NONE)
+                    copy.arg0 = lir.getExtra(ir, inst.arg1)
+                    copy.arg1 = lir.getExtra(ir, inst.arg1 + 1)
+                    copy.arg2 = constantValue(ir, size)
+                    lir.setInst(ir, index, copy)
+                    made += 1
+                }
+            }
+        } else if inst.opcode == lir.Opcode.direct_call && (inst.flags & lir.FLAG_C_CALL) != 0 && inst.arg2 == 3 && region_loads.zeroingKind != lir.NONE && isSymbolNamed(ir, inst.arg0, "memset") {
+            // memset(p, 0, n): the client's zeroing external, its one
+            // operand the call's first (the extras are shared).
+            const value = lir.getExtra(ir, inst.arg1 + 1)
+            const size = lir.getExtra(ir, inst.arg1 + 2)
+            if isConstant(ir, value, count) && constantValue(ir, value) == 0 && isConstant(ir, size, count) && constantValue(ir, size) > 0 && constantValue(ir, size) <= KNOWN_COPY_LIMIT {
+                if !counted {
+                    zero(uses, count)
+                    recordUses(ir, uses, count)
+                    counted = true
+                }
+                if uses[index] == 0 {
+                    var cleared = lir.initInst(lir.Opcode.external, inst.typeId)
+                    cleared.arg0 = region_loads.zeroingKind | (constantValue(ir, size) << region_loads.zeroingShift)
+                    cleared.arg1 = inst.arg1
+                    cleared.arg2 = 1
+                    lir.setInst(ir, index, cleared)
+                    made += 1
+                }
+            }
+        } else if inst.opcode == lir.Opcode.direct_call && (inst.flags & lir.FLAG_C_CALL) != 0 && inst.arg2 == 1 {
+            // floor, ceil and trunc (and their float forms): round_float,
+            // its mode 1 down, 2 up, 3 toward zero.
+            const mode = roundingMode(ir, inst.arg0)
+            const value = lir.getExtra(ir, inst.arg1)
+            if mode != 0 && value != lir.NONE && value < count && lir.getInst(ir, value).typeId == inst.typeId {
+                var rounded = lir.initInst(lir.Opcode.round_float, inst.typeId)
+                rounded.arg0 = value
+                rounded.arg1 = mode
+                lir.setInst(ir, index, rounded)
+                made += 1
+            }
+        }
+        index += 1
+    }
+    return made
+}
+
+fn roundingMode(ir: *lir.Lir, symbol: usize) -> usize {
+    if isSymbolNamed(ir, symbol, "floor") || isSymbolNamed(ir, symbol, "floorf") { return 1 }
+    if isSymbolNamed(ir, symbol, "ceil") || isSymbolNamed(ir, symbol, "ceilf") { return 2 }
+    if isSymbolNamed(ir, symbol, "trunc") || isSymbolNamed(ir, symbol, "truncf") { return 3 }
+    return 0
+}
+
+fn isSymbolNamed(ir: *lir.Lir, symbol: usize, name: []const u8) -> bool {
+    if symbol == lir.NONE || symbol >= lir.symbolCount(ir) { return false }
+    const entry = lir.getSymbol(ir, symbol)
+    if entry.length != name.length { return false }
+    var at: usize = 0
+    while at < name.length {
+        if entry.pointer[at] != name[at] { return false }
+        at += 1
+    }
+    return true
 }
 
 fn recordUses(ir: *lir.Lir, uses: [*]usize, count: usize) -> void {
@@ -622,6 +1765,10 @@ fn extraUsesValue(ir: *lir.Lir, start: usize, length: usize, value: usize) -> bo
 }
 
 fn instructionUsesValue(ir: *lir.Lir, inst: lir.Inst, value: usize) -> bool {
+    if inst.opcode == lir.Opcode.icmp_br {
+        if inst.arg0 == lir.NONE || inst.arg0 >= lir.instCount(ir) { return false }
+        return lir.getInst(ir, inst.arg0).arg1 == value
+    }
     if operands.isUnaryValue(inst.opcode) { return inst.arg0 == value }
     if operands.isBinaryValue(inst.opcode) { return inst.arg0 == value || inst.arg1 == value }
     if operands.isTernaryValue(inst.opcode) { return inst.arg0 == value || inst.arg1 == value || inst.arg2 == value }
@@ -638,16 +1785,106 @@ fn instructionUsesValue(ir: *lir.Lir, inst: lir.Inst, value: usize) -> bool {
     return false
 }
 
+// (The next instruction that is not dead: a dead one makes no code.)
 fn markRetentionHints(ir: *lir.Lir, uses: [*]usize, count: usize) -> void {
     var index: usize = 0
     while index + 1 < count {
-        if uses[index] == 1 && instructionUsesValue(ir, lir.getInst(ir, index + 1), index) {
+        // (Or a constant: the back end checks it makes no code.)
+        var next = index + 1
+        while next + 1 < count && (lir.getInst(ir, next).opcode == lir.Opcode.dead || lir.getInst(ir, next).opcode == lir.Opcode.const_i) { next += 1 }
+        if uses[index] == 1 && instructionUsesValue(ir, lir.getInst(ir, next), index) {
             var instruction = lir.getInst(ir, index)
             instruction.flags = instruction.flags | lir.FLAG_RETAIN_NEXT
             lir.setInst(ir, index, instruction)
         }
         index += 1
     }
+}
+
+// Block-local common values: an instruction of a block that makes what
+// one before it in the block made (the same operation, type, operands
+// and flags) becomes a copy of it (propagateCopies then reads the first
+// one, eliminateUnused drops the copy). Only operations whose value is
+// their operands' alone, with no operand outside arg0..arg2. The table
+// is small and stamped per block: a block with more such values than it
+// holds keeps its later ones as they are.
+const COMMON_SLOTS: usize = 4096
+const COMMON_PROBES: usize = 16
+
+fn commonable(opcode: lir.Opcode) -> bool {
+    return opcode == lir.Opcode.const_i || opcode == lir.Opcode.const_f || opcode == lir.Opcode.cast || opcode == lir.Opcode.bitcast ||
+        opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul || opcode == lir.Opcode.bit_and ||
+        opcode == lir.Opcode.bit_or || opcode == lir.Opcode.bit_xor || opcode == lir.Opcode.shl || opcode == lir.Opcode.shr ||
+        opcode == lir.Opcode.icmp || opcode == lir.Opcode.fcmp || opcode == lir.Opcode.gep || opcode == lir.Opcode.extend ||
+        opcode == lir.Opcode.func_sym || opcode == lir.Opcode.global_address
+}
+
+// A constant that fits an instruction's immediate costs nothing to rematerialize:
+// sharing it would only lengthen the first one's life.
+fn smallConstant(inst: lir.Inst) -> bool {
+    return inst.opcode == lir.Opcode.const_i && (inst.arg0 < 2147483648 || inst.arg0 >= 18446744071562067968)
+}
+
+fn sameValue(a: lir.Inst, b: lir.Inst) -> bool {
+    return a.opcode == b.opcode && a.typeId == b.typeId && a.arg0 == b.arg0 && a.arg1 == b.arg1 && a.arg2 == b.arg2 && a.flags == b.flags
+}
+
+fn valueHash(inst: lir.Inst) -> usize {
+    var h: usize = 14695981039346656037
+    h = (h ^ @intCast(usize, @intFromEnum(inst.opcode))) *% 1099511628211
+    h = (h ^ inst.typeId) *% 1099511628211
+    h = (h ^ inst.arg0) *% 1099511628211
+    h = (h ^ inst.arg1) *% 1099511628211
+    h = (h ^ inst.arg2) *% 1099511628211
+    h = (h ^ @intCast(usize, inst.flags)) *% 1099511628211
+    return h ^ (h >> 29)
+}
+
+fn eliminateCommonValues(ir: *lir.Lir, allocator: allocator_module.Allocator, canonical: [*]usize, count: usize) -> usize {
+    const slots_memory = allocator.alloc(COMMON_SLOTS * @sizeOf(usize), @alignOf(usize)).?
+    const stamps_memory = allocator.alloc(COMMON_SLOTS * @sizeOf(usize), @alignOf(usize)).?
+    var replaced: usize = 0
+    unsafe {
+        const slots = @ptrCast([*]usize, slots_memory)
+        const stamps = @ptrCast([*]usize, stamps_memory)
+        zero(stamps, COMMON_SLOTS)
+        var block: usize = 1
+        var index: usize = 0
+        while index < count {
+            // (Its operands as the values they copy: a value made again
+            // from values made again is found too.)
+            canonical[index] = index
+            var inst = lir.getInst(ir, index)
+            if rewriteInstruction(ir, &inst, canonical, count) > 0 { lir.setInst(ir, index, inst) }
+            if inst.opcode == lir.Opcode.copy && inst.arg0 != lir.NONE && inst.arg0 < count { canonical[index] = canonical[inst.arg0] }
+            if inst.opcode == lir.Opcode.label || control_flow_dce.isTerminator(inst.opcode) {
+                block += 1
+            } else if commonable(inst.opcode) && !smallConstant(inst) {
+                var at = valueHash(inst) & (COMMON_SLOTS - 1)
+                var probe: usize = 0
+                while probe < COMMON_PROBES {
+                    if stamps[at] != block {
+                        // (A free slot, or one of an earlier block's.)
+                        stamps[at] = block
+                        slots[at] = index
+                        break
+                    }
+                    if sameValue(lir.getInst(ir, slots[at]), inst) {
+                        lir.setInst(ir, index, lir.Inst.{ .opcode = lir.Opcode.copy, .flags = 0, .typeId = inst.typeId, .arg0 = slots[at], .arg1 = lir.NONE, .arg2 = lir.NONE })
+                        canonical[index] = slots[at]
+                        replaced += 1
+                        break
+                    }
+                    at = (at + 1) & (COMMON_SLOTS - 1)
+                    probe += 1
+                }
+            }
+            index += 1
+        }
+    }
+    allocator.free(slots_memory, COMMON_SLOTS * @sizeOf(usize), @alignOf(usize))
+    allocator.free(stamps_memory, COMMON_SLOTS * @sizeOf(usize), @alignOf(usize))
+    return replaced
 }
 
 fn isPure(opcode: lir.Opcode) -> bool {

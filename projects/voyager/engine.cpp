@@ -163,7 +163,7 @@ struct VoyagerEngine {
     int (*load)(Engine*, int tab, const char* url);
     void (*resize)(Engine*, int width, int height);
     int (*cycle)(Engine*);
-    void (*paint)(Engine*, uint32_t* pixels, int width, int height, int stride);
+    void (*paint)(Engine*, uint32_t* pixels, int width, int height, int stride, int kept);
     void (*pointer)(Engine*, int kind, int x, int y, int button, unsigned modifiers);
     void (*wheel)(Engine*, int x, int y, int deltaX, int deltaY);
     void (*key)(Engine*, int down, unsigned code, const char* text, unsigned modifiers);
@@ -498,6 +498,13 @@ struct Engine {
     int wakeWriter { -1 };
     // The damage of the frame last painted, for the window.
     Vector<IntRect> damage;
+    // What the window's pixels were last given (enginePaint): the tab
+    // (its id, 0: none, or not a frame of its compositor's), its
+    // compositor and the size. A window that keeps them and gives the same
+    // back is given only what changed since.
+    int paintedTab { 0 };
+    const MlxLayerTreeHost* paintedHost { nullptr };
+    IntSize paintedSize;
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -922,11 +929,18 @@ void paintWhole(Engine* engine, Tab* tab, uint32_t* pixels, int width, int heigh
 // The tab shown into the window's pixels: the last frame its compositor
 // composed (the page's own painting is the compositor's layers'), and its
 // damage for the window (engineDamage). Until the first frame, the
-// page's background.
-void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int stride)
+// page's background. KEPT: the pixels hold what they were given last
+// (the window keeps its frames, nothing was drawn over the page): if
+// that was this tab's compositor's frame of this size, only what changed
+// since is copied (a frame that changed a line copies a line, not the
+// window).
+void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int stride, int kept)
 {
     Tab* tab = engine->shown;
     engine->damage.clear();
+    bool intact = kept && tab && engine->paintedTab == tab->id && engine->paintedHost == tab->host.get() && engine->paintedSize == IntSize(width, height);
+    engine->paintedTab = 0;
+    engine->paintedHost = nullptr;
     if (!tab)
         return;
     tab->dirty = false;
@@ -935,8 +949,12 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
         engine->damage.append(IntRect(0, 0, width, height));
         return;
     }
-    if (tab->host->takeFrame(pixels, width, height, stride, engine->damage))
+    if (tab->host->takeFrame(pixels, width, height, stride, engine->damage, intact)) {
+        engine->paintedTab = tab->id;
+        engine->paintedHost = tab->host.get();
+        engine->paintedSize = IntSize(width, height);
         return;
+    }
     uint32_t background = isForcedDark(engine, tab) ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : 0xFFFFFFFF;
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x)

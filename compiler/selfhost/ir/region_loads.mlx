@@ -196,6 +196,9 @@ const FROM_ZERO: usize = 2
 const FROM_CONST: usize = 3
 // (writeTo only: the write does not settle every byte asked for.)
 const FROM_PARTIAL: usize = 4
+// Bytes of one value stored whole, from the byte FROM_PIECE's distance
+// on (a field of a struct copied as a word): FROM_PIECE .. + 7.
+const FROM_PIECE: usize = 8
 
 // Why the last load was not folded (the fold log's failure kinds are
 // FAIL_LOGGED + this).
@@ -340,6 +343,9 @@ fn later(d: *dominance.Dominance, first: usize, second: usize, block: usize) -> 
     return dominance.dominates(d, fb, sb)
 }
 
+// What a load no path reaches reads (it never runs): zero.
+fn unreachableContents() -> (usize, usize) { return -> (FROM_ZERO, 0) }
+
 // What the `width` bytes at `offset` of region `region` hold at the
 // instruction `at` (in block `block`): (FROM_VALUE, the stored value's
 // instruction), (FROM_CONST, the bytes as a constant), (FROM_ZERO, 0),
@@ -441,6 +447,12 @@ fn composeAt(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *A
     var value: usize = 0
     var b = offset
     while b < offset + width {
+        // (A byte no write of the function touches, padding between two
+        // fields, holds nothing a program may read: 0.)
+        if neverWritten(ir, addresses, regions, region, b, 1) {
+            b += 1
+            continue
+        }
         const write = latestWrite(ir, d, reach, addresses, regions, region, b, 1, at, block)
         if write == lir.NONE { return -> (FROM_NONE, 0) }
         const inst = lir.getInst(ir, write)
@@ -510,7 +522,11 @@ fn writeTo(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Add
     const end = start + target.1
     if start > offset || end < offset + width { return -> (FROM_PARTIAL, 0) }
     if inst.opcode == lir.Opcode.store {
-        if start != offset || target.1 != width { return -> (FROM_PARTIAL, 0) }
+        if start != offset || target.1 != width {
+            // (A constant's bytes are composeAt's.)
+            if target.1 <= 8 && !constantBits(ir, inst.arg1, lir.instCount(ir)).0 { return -> (FROM_PIECE + (offset - start), inst.arg1) }
+            return -> (FROM_PARTIAL, 0)
+        }
         // (The value stored is no address of a region: it would be
         // dropped with the region, and read as a value is read whole.)
         return -> (FROM_VALUE, inst.arg1)
@@ -545,6 +561,7 @@ fn noteOperand(addresses: *Addresses, regions: *Regions, result: *Result, inst: 
 
 pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
     var result = Result.{ .firstEscapeAt = lir.NONE, .firstEscapeOpcode = 0, .loadsFolded = 0, .writesDropped = 0, .regionsDropped = 0, .loadsSeen = 0, .loadsTrusted = 0, .loadsTried = 0, .regionsEscaped = 0 }
+    orphanCount = 0
     const count = lir.instCount(ir)
     if count == 0 { return result }
     failNoWrite = 0
@@ -695,6 +712,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
         }
         index += 1
     }
+    if foldLoads && typeStoreAddress != 0 { mergeCopiedHalves(ir, allocator, &d, &addresses, &regions, write_region, count) }
     // The writes listed per region.
     var next: usize = 0
     var region: usize = 0
@@ -714,6 +732,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
         index += 1
     }
     // The loads, folded.
+    var uses: ?[*]usize = null
     var reach = Reach.{ .bits = regions.writes, .words = 0, .blocks = 0, .visited = regions.writes, .visitedWords = 0, .stack = regions.writes, .ready = false, .failed = false, .allocator = allocator }
     index = 0
     while index < count {
@@ -728,7 +747,9 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
                 const width = loadWidth(inst)
                 lastFail = 0
                 topWrite = lir.NONE
-                const found = contentsAt(ir, &d, &reach, &addresses, &regions, region, addresses.offset[inst.arg0], width, index, block, 0)
+                // (A load in a block no path from the entry reaches never
+                // runs: it reads 0, and keeps no region alive.)
+                const found = if d.idom[block] == lir.NONE { unreachableContents() } else { contentsAt(ir, &d, &reach, &addresses, &regions, region, addresses.offset[inst.arg0], width, index, block, 0) }
                 var replaced = false
                 var skipped = false
                 if found.0 == FROM_ZERO {
@@ -742,6 +763,33 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
                         if inst.arg2 != lir.NONE && inst.arg2 != 0 && bits & (@intCast(usize, 1) << @intCast(u6, width * 8 - 1)) != 0 { bits |= ~mask }
                     }
                     lir.setInst(ir, index, lir.constI(inst.typeId, bits))
+                    replaced = true
+                } else if found.0 >= FROM_PIECE && found.1 >= index {
+                    failValueAfter += 1
+                    lastFail = FAIL_VALUE_AFTER
+                } else if found.0 >= FROM_PIECE {
+                    if uses == null {
+                        uses = words(allocator, count)
+                        if uses != null {
+                            fill(uses.?, count, 0)
+                            var at: usize = 0
+                            while at < count {
+                                operands.visit(ir, at, lir.getInst(ir, at), uses.?, count, operands.COUNT)
+                                at += 1
+                            }
+                        }
+                    }
+                    replaced = uses != null && foldPiece(ir, &d, uses.?, index, inst, found.1, (found.0 - FROM_PIECE) * 8, width, block)
+                    if replaced {
+                        // (Its gep, now a shift, is no address; at the
+                        // piece's first byte the address stays one, of
+                        // the other writes and reads of the region.)
+                        if found.0 > FROM_PIECE { addresses.region[inst.arg0] = lir.NONE }
+                    } else {
+                        failClass += 1
+                        lastFail = FAIL_CLASS
+                    }
+                } else if found.0 == FROM_NONE && width == 8 && (lastFail == FAIL_PARTIAL || lastFail == FAIL_NO_WRITE) && composeHalves(ir, &d, &reach, &addresses, &regions, region, addresses.offset[inst.arg0], index, inst, block) {
                     replaced = true
                 } else if found.0 == FROM_VALUE && found.1 >= index {
                     failValueAfter += 1
@@ -768,6 +816,24 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
                     }
                     replaced = !skipped
                 }
+                if !replaced && found.0 == FROM_NONE && (width == 1 || width == 2 || width == 4 || width == 8) {
+                    // (The bytes one mem_copy of exactly them put there from
+                    // memory outside the region: read from there, an
+                    // unalignedLoad's memcpy into a local.)
+                    const source = copiedSource(ir, &d, &addresses, &regions, region, addresses.offset[inst.arg0], width, index, block, count)
+                    if source != lir.NONE {
+                        var direct = inst
+                        direct.arg0 = source
+                        lir.setInst(ir, index, direct)
+                        replaced = true
+                    }
+                }
+                if !replaced && found.0 == FROM_NONE && width == 8 {
+                    // (A word whose high half nothing writes, an int and
+                    // its padding read as one, read as the int: a load of
+                    // 4 bytes, whose stores the processor forwards.)
+                    narrowPadded(ir, &addresses, &regions, region, addresses.offset[inst.arg0], index, inst)
+                }
                 if replaced {
                     result.loadsFolded += 1
                     foldBudget -= 1
@@ -785,6 +851,34 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
                     foldLog[foldLogged * 4 + 2] = FAIL_LOGGED + lastFail
                     foldLog[foldLogged * 4 + 3] = 0
                     foldLogged += 1
+                }
+            }
+        }
+        index += 1
+    }
+    // A copy of 1, 2, 4 or 8 bytes out of a region that one store of that
+    // width wrote (memcpy(buffer + index, &value, sizeof value), a
+    // value put into an assembler's buffer): the store of the value
+    // there, and the region read no more.
+    index = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if foldLoads && foldBudget > 0 && inst.opcode == lir.Opcode.mem_copy && inst.arg1 < count && addresses.region[inst.arg1] != lir.NONE && addresses.offset[inst.arg1] != UNKNOWN && (inst.arg2 == 1 || inst.arg2 == 2 || inst.arg2 == 4 || inst.arg2 == 8) {
+            const region = addresses.region[inst.arg1]
+            const block = d.blockOf[index]
+            if regions.escaped[region] == 0 && d.trusted[block] != 0 && d.idom[block] != lir.NONE {
+                lastFail = 0
+                topWrite = lir.NONE
+                const found = contentsAt(ir, &d, &reach, &addresses, &regions, region, addresses.offset[inst.arg1], inst.arg2, index, block, 0)
+                if found.0 == FROM_VALUE && found.1 < index {
+                    var store = lir.initInst(lir.Opcode.store, lir.NONE)
+                    store.arg0 = inst.arg0
+                    store.arg1 = found.1
+                    store.arg2 = inst.arg2
+                    lir.setInst(ir, index, store)
+                    regions.reads[region] -= 1
+                    result.loadsFolded += 1
+                    foldBudget -= 1
                 }
             }
         }
@@ -811,6 +905,27 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
             index += 1
         }
     }
+    // The halves' loads composeHalves read whole again: gone when the
+    // halves' stores went (no load is otherwise dropped).
+    if orphanCount > 0 {
+        const counted = words(allocator, count)
+        if counted != null {
+            fill(counted.?, count, 0)
+            index = 0
+            while index < count {
+                operands.visit(ir, index, lir.getInst(ir, index), counted.?, count, operands.COUNT)
+                index += 1
+            }
+            var at: usize = 0
+            while at < orphanCount {
+                const load = orphans[at]
+                if load < count && counted.?[load] == 0 && lir.getInst(ir, load).opcode == lir.Opcode.load { lir.setInst(ir, load, lir.initInst(lir.Opcode.dead, lir.NONE)) }
+                at += 1
+            }
+            free(allocator, counted.?, count)
+        }
+        orphanCount = 0
+    }
     region = 0
     while region < regions.count {
         if regions.escaped[region] == 0 && regions.reads[region] == 0 && regions.writers[region] > 0 { result.regionsDropped += 1 }
@@ -822,6 +937,7 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
         free(allocator, reach.stack, reach.blocks)
         free(allocator, reach.visited, reach.visitedWords)
     }
+    if uses != null { free(allocator, uses.?, count) }
     dominance.deinit(&d)
     free(allocator, regions.key, region_count)
     free(allocator, regions.escaped, region_count)
@@ -835,6 +951,557 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
     return result
 }
 
+// A word read from a region two 4-byte stores wrote, a value or a
+// constant each (a LayoutPoint's two LayoutUnits made one by one, then
+// passed or copied as one word): the load becomes the halves composed,
+// low | high << 32, made in dead places of the load's block after the
+// values (or the two stores' own, when the load is the region's one
+// read), so the region's bytes are no longer read back whole (a load
+// the processor cannot forward from the two narrower stores, waiting
+// for them to retire) and the region may go. Not for a float, nor
+// without the client's type store.
+fn composeHalves(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, index: usize, inst: lir.Inst, block: usize) -> bool {
+    if typeStoreAddress == 0 || !isWordType(inst.typeId) || floatClass(inst.typeId) { return false }
+    const count = lir.instCount(ir)
+    const low = halfAt(ir, d, reach, addresses, regions, region, offset, index, block)
+    const low_write = topWrite
+    const low_bits = halfValueBits
+    const high = halfAt(ir, d, reach, addresses, regions, region, offset + 4, index, block)
+    const high_write = topWrite
+    const high_bits = halfValueBits
+    // (Both halves constants are composeAt's.)
+    if low.0 != FROM_VALUE && high.0 != FROM_VALUE { return false }
+    if low.0 == FROM_VALUE && high.0 == FROM_VALUE && low_bits == 32 && high_bits == 32 {
+        // (A word stored as its two halves, its low 32 bits and its bits
+        // shifted down 32, then read whole: the word itself, a
+        // LayoutPoint taken apart and made again.)
+        const whole = splitWord(ir, low.1, high.1, index, count)
+        if whole != lir.NONE {
+            var copy = lir.initInst(if lir.getInst(ir, whole).typeId == inst.typeId { lir.Opcode.copy } else { lir.Opcode.bitcast }, inst.typeId)
+            copy.arg0 = whole
+            lir.setInst(ir, index, copy)
+            return true
+        }
+        const source = adjacentLoads(ir, d, low.1, high.1, region, addresses, regions, index, block, count)
+        if source != lir.NONE {
+            // (Two 4-byte loads of adjacent places stored as the halves,
+            // nothing written in between but the halves: one 8-byte load
+            // of the place, a LayoutPoint copied member by member.)
+            var whole_load = lir.initInst(lir.Opcode.load, inst.typeId)
+            whole_load.arg0 = source
+            whole_load.arg1 = 8
+            whole_load.arg2 = 0
+            lir.setInst(ir, index, whole_load)
+            if orphanCount + 2 <= ORPHANS {
+                orphans[orphanCount] = low.1
+                orphans[orphanCount + 1] = high.1
+                orphanCount += 2
+            }
+            return true
+        }
+    }
+    // What each half takes: a value its extend (the high one shifted
+    // too, by a constant), a constant itself; none for a zero half,
+    // whose other half alone is the word (no `or`).
+    const low_zero = low.0 != FROM_VALUE && halfBits(low) == 0
+    const high_zero = high.0 != FROM_VALUE && halfBits(high) == 0
+    const low_needs = halfNeeds(ir, low, index, count, if low_zero || high_zero { 0 } else { 1 })
+    const high_needs = halfNeeds(ir, high, index, count, if high_zero { 0 } else if low_zero { 2 } else { 3 })
+    if !low_needs.0 || !high_needs.0 { return false }
+    const needed = low_needs.1 + high_needs.1
+    const earliest = if low_needs.2 > high_needs.2 { low_needs.2 } else { high_needs.2 }
+    // The dead places, from the load back to the values, in its block
+    // (the two stores' own too, when the load is the region's one read:
+    // they go with it).
+    const reuse = regions.*.reads[region] == 1
+    var places: [4]usize = undefined
+    var found: usize = 0
+    var at = index
+    while at > earliest && found < needed {
+        at -= 1
+        const op = lir.getInst(ir, at).opcode
+        if op == lir.Opcode.label || op == lir.Opcode.br || op == lir.Opcode.condbr || op == lir.Opcode.icmp_br { return false }
+        const freed = reuse && op == lir.Opcode.store && (at == low_write || at == high_write)
+        if op == lir.Opcode.dead || freed {
+            found += 1
+            places[needed - found] = at
+        }
+    }
+    if found < needed { return false }
+    const word = inst.typeId
+    if high_zero {
+        // (A value's low half alone: the load is its extend.)
+        lir.setInst(ir, index, extendLow(word, low.1, low_bits))
+        return true
+    }
+    var next: usize = 0
+    var low_value: usize = lir.NONE
+    if !low_zero {
+        if low.0 == FROM_VALUE {
+            lir.setInst(ir, places[next], extendLow(word, low.1, low_bits))
+        } else {
+            lir.setInst(ir, places[next], lir.constI(word, halfBits(low)))
+        }
+        low_value = places[next]
+        next += 1
+    }
+    var high_value: usize = lir.NONE
+    if high.0 == FROM_VALUE {
+        lir.setInst(ir, places[next], extendLow(word, high.1, high_bits))
+        lir.setInst(ir, places[next + 1], lir.constI(word, 32))
+        if low_zero {
+            lir.setInst(ir, index, lir.binary(lir.Opcode.shl, word, places[next], places[next + 1]))
+            return true
+        }
+        lir.setInst(ir, places[next + 2], lir.binary(lir.Opcode.shl, word, places[next], places[next + 1]))
+        high_value = places[next + 2]
+    } else {
+        lir.setInst(ir, places[next], lir.constI(word, halfBits(high) << 32))
+        high_value = places[next]
+    }
+    lir.setInst(ir, index, lir.binary(lir.Opcode.bit_or, word, low_value, high_value))
+    return true
+}
+
+// The 64-bit word whose low 32 bits are `low` and whose next 32 are
+// `high` (`low` the word or an extend of it keeping 32 bits or more,
+// `high` the word shifted down 32, so extended too), before `index`:
+// NONE when they are not one word's.
+fn splitWord(ir: *lir.Lir, low: usize, high: usize, index: usize, count: usize) -> usize {
+    const word = keptBits(ir, low, count)
+    if word == lir.NONE || word >= index || !is64(lir.getInst(ir, word).typeId) { return lir.NONE }
+    const shifted = keptBits(ir, high, count)
+    if shifted == lir.NONE { return lir.NONE }
+    const shift = lir.getInst(ir, shifted)
+    if shift.opcode != lir.Opcode.shr || shift.arg1 >= count { return lir.NONE }
+    const amount = lir.getInst(ir, shift.arg1)
+    if amount.opcode != lir.Opcode.const_i || amount.arg0 != 32 { return lir.NONE }
+    if keptBits(ir, shift.arg0, count) != word { return lir.NONE }
+    return word
+}
+
+// Two 4-byte stores of two 4-byte loads, adjacent places to adjacent
+// places of an unescaped region, in one block (a LayoutPoint copied
+// member by member): one 8-byte load where the later load was and one
+// 8-byte store where the later store was, so a word read of the place
+// later is the one store's (forwarded, or folded to the load) and not
+// two narrower ones'. Nothing between may write what the loads read
+// (only stores to other unescaped regions not theirs) nor read what the
+// stores wrote; each load's one use its store. The earlier store goes,
+// and the earlier load once unread (orphans).
+const MERGE_WINDOW: usize = 12
+fn mergeCopiedHalves(ir: *lir.Lir, allocator: allocator_module.Allocator, d: *dominance.Dominance, addresses: *Addresses, regions: *Regions, write_region: [*]usize, count: usize) -> void {
+    const counted = words(allocator, count)
+    if counted == null { return }
+    const uses = counted.?
+    fill(uses, count, 0)
+    var index: usize = 0
+    while index < count {
+        operands.visit(ir, index, lir.getInst(ir, index), uses, count, operands.COUNT)
+        index += 1
+    }
+    var word_type: usize = 0
+    index = 0
+    while index < count {
+        const first_store = lir.getInst(ir, index)
+        const pair = if first_store.opcode == lir.Opcode.store { partnerStore(ir, d, addresses, regions, uses, index, count) } else { lir.NONE }
+        if pair != lir.NONE {
+            const second_store = lir.getInst(ir, pair)
+            const first_offset = addresses.*.offset[first_store.arg0]
+            const low_store = if addresses.*.offset[second_store.arg0] < first_offset { second_store } else { first_store }
+            const low_load = lir.getInst(ir, low_store.arg1)
+            const last_load = if first_store.arg1 > second_store.arg1 { first_store.arg1 } else { second_store.arg1 }
+            const earlier_load = if first_store.arg1 > second_store.arg1 { second_store.arg1 } else { first_store.arg1 }
+            if word_type == 0 {
+                unsafe { word_type = type_store.Store.integer(@ptrFromInt(*type_store.Store, typeStoreAddress), false, 64) }
+            }
+            var whole = lir.initInst(lir.Opcode.load, word_type)
+            whole.arg0 = low_load.arg0
+            whole.arg1 = 8
+            whole.arg2 = 0
+            lir.setInst(ir, last_load, whole)
+            var merged = lir.initInst(lir.Opcode.store, lir.NONE)
+            merged.arg0 = low_store.arg0
+            merged.arg1 = last_load
+            merged.arg2 = 8
+            lir.setInst(ir, pair, merged)
+            lir.setInst(ir, index, lir.initInst(lir.Opcode.dead, lir.NONE))
+            const region = write_region[index]
+            write_region[index] = lir.NONE
+            if region != lir.NONE { regions.*.writers[region] -= 1 }
+            uses[earlier_load] -= 1
+            if orphanCount < ORPHANS {
+                orphans[orphanCount] = earlier_load
+                orphanCount += 1
+            }
+        }
+        index += 1
+    }
+    free(allocator, uses, count)
+}
+
+// The store after the 4-byte store `index` that mergeCopiedHalves
+// merges it with, or NONE.
+fn partnerStore(ir: *lir.Lir, d: *dominance.Dominance, addresses: *Addresses, regions: *Regions, uses: [*]usize, index: usize, count: usize) -> usize {
+    const first = lir.getInst(ir, index)
+    if storeWidth(first) != 4 || first.arg0 >= count || first.arg1 >= count { return lir.NONE }
+    const region = addresses.*.region[first.arg0]
+    if region == lir.NONE || regions.*.escaped[region] != 0 || addresses.*.offset[first.arg0] == UNKNOWN { return lir.NONE }
+    const first_load = copiedLoad(ir, uses, first.arg1, index, count)
+    if first_load == lir.NONE { return lir.NONE }
+    const block = d.*.blockOf[index]
+    const offset = addresses.*.offset[first.arg0]
+    var at = index + 1
+    while at < count && at <= index + MERGE_WINDOW {
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.store && inst.arg0 < count && addresses.*.region[inst.arg0] == region {
+            if storeWidth(inst) != 4 || inst.arg1 >= count || d.*.blockOf[at] != block { return lir.NONE }
+            const other = addresses.*.offset[inst.arg0]
+            if other == UNKNOWN || (other != offset + 4 && other + 4 != offset) { return lir.NONE }
+            const second_load = copiedLoad(ir, uses, inst.arg1, at, count)
+            if second_load == lir.NONE { return lir.NONE }
+            const a = addressParts(ir, lir.getInst(ir, first_load).arg0, count)
+            const b = addressParts(ir, lir.getInst(ir, second_load).arg0, count)
+            if a.0 == lir.NONE || a.0 != b.0 { return lir.NONE }
+            // (Place to place: the low store's value the low load.)
+            if (other == offset + 4) != (b.1 == a.1 + 4) || (other + 4 == offset) != (a.1 == b.1 + 4) { return lir.NONE }
+            const source_region = addresses.*.region[a.0]
+            if source_region == region { return lir.NONE }
+            const start = if first_load < second_load { first_load } else { second_load }
+            if d.*.blockOf[start] != block || !quietBetween(ir, addresses, regions, start, at, region, source_region, first_load, second_load, index, count) { return lir.NONE }
+            return at
+        }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// The 4-byte integer load `value` is, read by nothing but the store
+// `store` after it: NONE otherwise.
+fn copiedLoad(ir: *lir.Lir, uses: [*]usize, value: usize, store: usize, count: usize) -> usize {
+    if value >= store || uses[value] != 1 { return lir.NONE }
+    const inst = lir.getInst(ir, value)
+    if inst.opcode != lir.Opcode.load || loadWidth(inst) != 4 || floatClass(inst.typeId) || inst.arg0 >= count { return lir.NONE }
+    return value
+}
+
+// Whether from `start` to `end` nothing writes what the loads read or
+// reads what the stores write (mergeCopiedHalves).
+fn quietBetween(ir: *lir.Lir, addresses: *Addresses, regions: *Regions, start: usize, end: usize, region: usize, source_region: usize, first_load: usize, second_load: usize, first_store: usize, count: usize) -> bool {
+    var at = start
+    while at < end {
+        if at != first_load && at != second_load && at != first_store {
+            const op = lir.getInst(ir, at)
+            const quiet = op.opcode == lir.Opcode.dead || op.opcode == lir.Opcode.const_i || op.opcode == lir.Opcode.gep ||
+                op.opcode == lir.Opcode.add || op.opcode == lir.Opcode.sub || op.opcode == lir.Opcode.shl || op.opcode == lir.Opcode.shr ||
+                op.opcode == lir.Opcode.bit_and || op.opcode == lir.Opcode.bit_or || op.opcode == lir.Opcode.bit_xor || op.opcode == lir.Opcode.extend ||
+                op.opcode == lir.Opcode.copy || op.opcode == lir.Opcode.cast || op.opcode == lir.Opcode.bitcast || op.opcode == lir.Opcode.frame_local ||
+                op.opcode == lir.Opcode.icmp || op.opcode == lir.Opcode.addr || op.opcode == lir.Opcode.mul
+            if op.opcode == lir.Opcode.label || op.opcode == lir.Opcode.br || op.opcode == lir.Opcode.condbr || op.opcode == lir.Opcode.icmp_br { return false }
+            if op.opcode == lir.Opcode.load {
+                // (Not of the region the stores write.)
+                if op.arg0 >= count || addresses.*.region[op.arg0] == region { return false }
+            } else if op.opcode == lir.Opcode.store {
+                if op.arg0 >= count { return false }
+                const target = addresses.*.region[op.arg0]
+                if target == lir.NONE || target == region || target == source_region || regions.*.escaped[target] != 0 { return false }
+            } else if !quiet {
+                return false
+            }
+        }
+        at += 1
+    }
+    return true
+}
+
+// The source address of the mem_copy that last wrote the `width` bytes
+// at `offset` of the region before the load `index`, in its block, when
+// it copied exactly those bytes from outside the region and nothing
+// between writes memory but stores to other unescaped regions (not the
+// source's): NONE otherwise.
+fn copiedSource(ir: *lir.Lir, d: *dominance.Dominance, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, width: usize, index: usize, block: usize, count: usize) -> usize {
+    var at = index
+    var copy = lir.NONE
+    while at > 0 {
+        at -= 1
+        if d.*.blockOf[at] != block { return lir.NONE }
+        const inst = lir.getInst(ir, at)
+        const target = written(ir, inst)
+        if target.1 > 0 && target.0 < count && addresses.*.region[target.0] == region {
+            const start = addresses.*.offset[target.0]
+            if start == UNKNOWN { return lir.NONE }
+            if start < offset + width && start + target.1 > offset {
+                if inst.opcode != lir.Opcode.mem_copy || start != offset || target.1 != width { return lir.NONE }
+                copy = at
+                break
+            }
+        }
+    }
+    if copy == lir.NONE { return lir.NONE }
+    const source = lir.getInst(ir, copy).arg1
+    if source >= count { return lir.NONE }
+    // (A copy out of another region is contentsAt's: the region's reads
+    // count it, not a load made here.)
+    const source_region = addresses.*.region[source]
+    if source_region != lir.NONE { return lir.NONE }
+    at = copy + 1
+    while at < index {
+        const op = lir.getInst(ir, at)
+        if op.opcode == lir.Opcode.store || op.opcode == lir.Opcode.mem_copy {
+            if op.arg0 >= count { return lir.NONE }
+            const target = addresses.*.region[op.arg0]
+            if target == lir.NONE || regions.*.escaped[target] != 0 { return lir.NONE }
+        } else if !(op.opcode == lir.Opcode.load || op.opcode == lir.Opcode.dead || op.opcode == lir.Opcode.const_i || op.opcode == lir.Opcode.gep ||
+            op.opcode == lir.Opcode.add || op.opcode == lir.Opcode.sub || op.opcode == lir.Opcode.shl || op.opcode == lir.Opcode.shr ||
+            op.opcode == lir.Opcode.bit_and || op.opcode == lir.Opcode.bit_or || op.opcode == lir.Opcode.bit_xor || op.opcode == lir.Opcode.extend ||
+            op.opcode == lir.Opcode.copy || op.opcode == lir.Opcode.cast || op.opcode == lir.Opcode.bitcast || op.opcode == lir.Opcode.frame_local ||
+            op.opcode == lir.Opcode.icmp || op.opcode == lir.Opcode.addr || op.opcode == lir.Opcode.mul) {
+            return lir.NONE
+        }
+        at += 1
+    }
+    return source
+}
+
+// The loads adjacentLoads found, to drop when nothing reads them.
+const ORPHANS: usize = 64
+var orphans: [ORPHANS]usize = undefined // (per run)
+var orphanCount: usize = 0 // (per run)
+
+// The address of `low`, a 4-byte load, when `high` is a 4-byte load of
+// the 4 bytes after it, both in the block before `index`, and nothing
+// from the first of them to `index` writes memory but stores to the
+// region or to other unescaped ones not theirs (no other address
+// reaches them): NONE otherwise.
+fn adjacentLoads(ir: *lir.Lir, d: *dominance.Dominance, low: usize, high: usize, region: usize, addresses: *Addresses, regions: *Regions, index: usize, block: usize, count: usize) -> usize {
+    if low >= index || high >= index || d.*.blockOf[low] != block || d.*.blockOf[high] != block { return lir.NONE }
+    const first = lir.getInst(ir, low)
+    const second = lir.getInst(ir, high)
+    if first.opcode != lir.Opcode.load || second.opcode != lir.Opcode.load || loadWidth(first) != 4 || loadWidth(second) != 4 { return lir.NONE }
+    if floatClass(first.typeId) || floatClass(second.typeId) { return lir.NONE }
+    const a = addressParts(ir, first.arg0, count)
+    const b = addressParts(ir, second.arg0, count)
+    if a.0 == lir.NONE || a.0 != b.0 || b.1 != a.1 + 4 { return lir.NONE }
+    // (Not the region itself: its own stores could change them.)
+    if first.arg0 < count && addresses.*.region[first.arg0] == region { return lir.NONE }
+    if a.0 < count && addresses.*.region[a.0] == region { return lir.NONE }
+    const source_region = if a.0 < count { addresses.*.region[a.0] } else { lir.NONE }
+    var at = if low < high { low } else { high }
+    while at < index {
+        const op = lir.getInst(ir, at)
+        const quiet = op.opcode == lir.Opcode.load || op.opcode == lir.Opcode.dead || op.opcode == lir.Opcode.const_i || op.opcode == lir.Opcode.gep ||
+            op.opcode == lir.Opcode.add || op.opcode == lir.Opcode.sub || op.opcode == lir.Opcode.shl || op.opcode == lir.Opcode.shr ||
+            op.opcode == lir.Opcode.bit_and || op.opcode == lir.Opcode.bit_or || op.opcode == lir.Opcode.bit_xor || op.opcode == lir.Opcode.extend ||
+            op.opcode == lir.Opcode.copy || op.opcode == lir.Opcode.cast || op.opcode == lir.Opcode.bitcast || op.opcode == lir.Opcode.frame_local ||
+            op.opcode == lir.Opcode.icmp || op.opcode == lir.Opcode.addr || op.opcode == lir.Opcode.mul
+        if !quiet {
+            // (A store to an unescaped region, which no address but its
+            // own reaches, writes neither place, unless the loads read
+            // that region.)
+            if op.opcode != lir.Opcode.store || op.arg0 >= count { return lir.NONE }
+            const target = addresses.*.region[op.arg0]
+            if target == lir.NONE || (target != region && (regions.*.escaped[target] != 0 || target == source_region)) { return lir.NONE }
+        }
+        at += 1
+    }
+    return first.arg0
+}
+
+// An address as a base and a constant offset: through geps by constants
+// (scale 1). (NONE, 0) for none.
+fn addressParts(ir: *lir.Lir, address: usize, count: usize) -> (usize, i64) {
+    var at = address
+    var offset: i64 = 0
+    var steps: usize = 0
+    while at < count && steps < 8 {
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.gep && inst.arg1 < count && inst.arg2 == 1 {
+            const amount = lir.getInst(ir, inst.arg1)
+            if amount.opcode != lir.Opcode.const_i { return -> (at, offset) }
+            offset += @bitCast(i64, @intCast(u64, amount.arg0))
+            at = inst.arg0
+            steps += 1
+        } else if inst.opcode == lir.Opcode.copy {
+            at = inst.arg0
+            steps += 1
+        } else {
+            return -> (at, offset)
+        }
+    }
+    return -> (lir.NONE, 0)
+}
+
+// `value` with its copies and the extends that keep at least its low
+// 32 bits looked through.
+fn keptBits(ir: *lir.Lir, value: usize, count: usize) -> usize {
+    var at = value
+    var steps: usize = 0
+    while at < count && steps < 8 {
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.copy || (inst.opcode == lir.Opcode.extend && inst.arg1 >= 32) {
+            at = inst.arg0
+            steps += 1
+        } else {
+            return at
+        }
+    }
+    return lir.NONE
+}
+
+// Whether a value of the type is a 64-bit integer or a pointer.
+fn is64(type_id: usize) -> bool {
+    if typeStoreAddress == 0 || type_id == 0 || type_id == lir.NONE { return false }
+    unsafe {
+        const store = @ptrFromInt(*type_store.Store, typeStoreAddress)
+        if type_id >= store.*.types.*.length { return false }
+        const value = type_store.Store.get(store, type_id)
+        if value.*.kind == type_store.Kind.integer { return value.*.bits == 64 }
+        return value.*.kind == type_store.Kind.pointer || value.*.kind == type_store.Kind.many_pointer
+    }
+}
+
+// The 32 bits of a constant half.
+fn halfBits(half: (usize, usize)) -> usize { return if half.0 == FROM_CONST { half.1 & 4294967295 } else { 0 } }
+
+// The low 32 bits of `value`, zero-extended to the word.
+fn extendLow(word: usize, value: usize, bits: usize) -> lir.Inst {
+    var extend = lir.initInst(lir.Opcode.extend, word)
+    extend.arg0 = value
+    extend.arg1 = bits
+    extend.arg2 = 0
+    return extend
+}
+
+// What the 4 bytes at `offset` of a word composeHalves reads hold:
+// as contentsAt gives it, a constant's value its constant, and bytes
+// nothing in the function writes (the padding after a struct's int,
+// read with it as a word: a pair of a pointer and a bool returned in
+// two registers, passed on) zero, as good as any.
+//
+// A half whose low 1 or 2 bytes one store of a value wrote, the rest
+// zero or never written (a bool field and its padding), is that value
+// (halfBits: the extend takes its low 8 or 16 bits).
+var halfValueBits: usize = 32 // (per run)
+fn halfAt(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, index: usize, block: usize) -> (usize, usize) {
+    const count = lir.instCount(ir)
+    halfValueBits = 32
+    topWrite = lir.NONE
+    const found = contentsAt(ir, d, reach, addresses, regions, region, offset, 4, index, block, 0)
+    if found.0 == FROM_NONE && neverWritten(ir, addresses, regions, region, offset, 4) { return -> (FROM_ZERO, 0) }
+    if found.0 == FROM_NONE {
+        var width: usize = 1
+        while width <= 2 {
+            const piece = narrowHalf(ir, d, reach, addresses, regions, region, offset, width, index, block)
+            if piece != lir.NONE {
+                halfValueBits = width * 8
+                return -> (FROM_VALUE, piece)
+            }
+            width += 1
+        }
+    }
+    return constantHalf(ir, found, count)
+}
+
+// The value one store wrote as the low `width` bytes of the half at
+// `offset` when the half's other bytes are zero or never written: NONE
+// otherwise. (topWrite: that store.)
+fn narrowHalf(ir: *lir.Lir, d: *dominance.Dominance, reach: *Reach, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, width: usize, index: usize, block: usize) -> usize {
+    topWrite = lir.NONE
+    const low = contentsAt(ir, d, reach, addresses, regions, region, offset, width, index, block, 0)
+    if low.0 != FROM_VALUE { return lir.NONE }
+    const store = topWrite
+    if store == lir.NONE { return lir.NONE }
+    const inst = lir.getInst(ir, store)
+    if inst.opcode != lir.Opcode.store || storeWidth(inst) != width { return lir.NONE }
+    var b = offset + width
+    while b < offset + 4 {
+        if !neverWritten(ir, addresses, regions, region, b, 1) {
+            const rest = contentsAt(ir, d, reach, addresses, regions, region, b, 1, index, block, 0)
+            if rest.0 != FROM_ZERO && !(rest.0 == FROM_CONST && rest.1 & 255 == 0) { return lir.NONE }
+        }
+        b += 1
+    }
+    topWrite = store
+    return low.1
+}
+
+// A word load whose high 4 bytes no write of the region touches made a
+// load of its low 4, zero-extended.
+fn narrowPadded(ir: *lir.Lir, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, index: usize, inst: lir.Inst) -> void {
+    if typeStoreAddress == 0 || !isWordType(inst.typeId) || floatClass(inst.typeId) { return }
+    if !neverWritten(ir, addresses, regions, region, offset + 4, 4) || neverWritten(ir, addresses, regions, region, offset, 4) { return }
+    var narrowed = inst
+    narrowed.arg1 = 4
+    narrowed.arg2 = 0
+    lir.setInst(ir, index, narrowed)
+}
+
+// Whether no write of the region touches the `width` bytes at `offset`.
+fn neverWritten(ir: *lir.Lir, addresses: *Addresses, regions: *Regions, region: usize, offset: usize, width: usize) -> bool {
+    const count = lir.instCount(ir)
+    var index = regions.*.writeStart[region]
+    const end = index + regions.*.writers[region]
+    while index < end {
+        const write = regions.*.writes[index]
+        index += 1
+        const target = written(ir, lir.getInst(ir, write))
+        if target.1 == 0 { continue }
+        if target.0 >= count || addresses.*.region[target.0] != region { return false }
+        const start = addresses.*.offset[target.0]
+        if start == UNKNOWN { return false }
+        if start < offset + width && start + target.1 > offset { return false }
+    }
+    return true
+}
+
+// A half stored as a constant's value: the constant.
+fn constantHalf(ir: *lir.Lir, half: (usize, usize), count: usize) -> (usize, usize) {
+    if half.0 != FROM_VALUE || half.1 >= count { return half }
+    const constant = constantBits(ir, half.1, count)
+    if constant.0 { return -> (FROM_CONST, constant.1) }
+    return half
+}
+
+// What composing one half of a word takes: (whether it can be, the
+// places it needs, the first place after its value).
+fn halfNeeds(ir: *lir.Lir, half: (usize, usize), index: usize, count: usize, places: usize) -> (bool, usize, usize) {
+    if half.0 == FROM_VALUE {
+        if half.1 >= index || half.1 >= count || floatClass(lir.getInst(ir, half.1).typeId) { return -> (false, 0, 0) }
+        return -> (true, places, half.1 + 1)
+    }
+    if half.0 == FROM_CONST || half.0 == FROM_ZERO { return -> (true, if places > 0 { 1 } else { 0 }, 0) }
+    return -> (false, 0, 0)
+}
+
+// The load `index` (`width` bytes) made the bits of `value` from `shift`
+// on: an extend of the value, shifted first by the gep that gave the
+// load its address (its constant the shift's), when that gep and its
+// constant serve the load alone and come after the value. Not for a
+// float, nor without the client's type store.
+fn foldPiece(ir: *lir.Lir, d: *dominance.Dominance, uses: [*]usize, index: usize, inst: lir.Inst, value: usize, shift: usize, width: usize, block: usize) -> bool {
+    const count = lir.instCount(ir)
+    const value_type = lir.getInst(ir, value).typeId
+    if typeStoreAddress == 0 || floatClass(value_type) || floatClass(inst.typeId) || width >= 8 { return false }
+    var source = value
+    if shift > 0 {
+        const address = inst.arg0
+        if address >= count || uses[address] != 1 || address <= value || d.*.blockOf[address] != block { return false }
+        const gep = lir.getInst(ir, address)
+        if gep.opcode != lir.Opcode.gep || gep.arg1 >= count || uses[gep.arg1] != 1 { return false }
+        const constant = lir.getInst(ir, gep.arg1)
+        if constant.opcode != lir.Opcode.const_i { return false }
+        lir.setInst(ir, gep.arg1, lir.constI(constant.typeId, shift))
+        lir.setInst(ir, address, lir.binary(lir.Opcode.shr, value_type, value, gep.arg1))
+        source = address
+    }
+    var replacement = lir.initInst(lir.Opcode.extend, inst.typeId)
+    replacement.arg0 = source
+    replacement.arg1 = width * 8
+    replacement.arg2 = if inst.arg2 == lir.NONE { 0 } else { inst.arg2 }
+    lir.setInst(ir, index, replacement)
+    return true
+}
+
 // Whether the type is of the float register class (false without a store).
 fn floatClass(type_id: usize) -> bool {
     if typeStoreAddress == 0 || type_id == 0 { return false }
@@ -842,5 +1509,43 @@ fn floatClass(type_id: usize) -> bool {
         const store = @ptrFromInt(*type_store.Store, typeStoreAddress)
         if type_id >= store.*.types.*.length { return false }
         return type_store.Store.get(store, type_id).*.kind == type_store.Kind.float
+    }
+}
+
+// Whether the type is an integer one (false without a store), and
+// whether signed: what folding its arithmetic needs (optimize.mlx).
+// Whether a value of the type is one integer word: an integer of up to
+// 64 bits, a pointer, a bool (registers.valueHomes).
+pub fn isWordType(type_id: usize) -> bool {
+    if typeStoreAddress == 0 || type_id == 0 || type_id == lir.NONE { return false }
+    unsafe {
+        const store = @ptrFromInt(*type_store.Store, typeStoreAddress)
+        if type_id >= store.*.types.*.length { return false }
+        const value = type_store.Store.get(store, type_id)
+        if value.*.kind == type_store.Kind.integer { return value.*.bits <= 64 }
+        return value.*.kind == type_store.Kind.pointer || value.*.kind == type_store.Kind.many_pointer || value.*.kind == type_store.Kind.bool_type
+    }
+}
+
+// The bits of a float type (32 or 64), 0 for any other.
+pub fn floatBits(type_id: usize) -> usize {
+    if typeStoreAddress == 0 || type_id == 0 { return 0 }
+    unsafe {
+        const store = @ptrFromInt(*type_store.Store, typeStoreAddress)
+        if type_id >= store.*.types.*.length { return 0 }
+        const value = type_store.Store.get(store, type_id)
+        if value.*.kind != type_store.Kind.float { return 0 }
+        return if value.*.bits == 32 { 32 } else { 64 }
+    }
+}
+
+pub fn integerClass(type_id: usize) -> (bool, bool) {
+    if typeStoreAddress == 0 || type_id == 0 { return -> (false, false) }
+    unsafe {
+        const store = @ptrFromInt(*type_store.Store, typeStoreAddress)
+        if type_id >= store.*.types.*.length { return -> (false, false) }
+        const value = type_store.Store.get(store, type_id)
+        if value.*.kind != type_store.Kind.integer { return -> (false, false) }
+        return -> (true, value.*.flags & type_store.FLAG_SIGNED != 0)
     }
 }

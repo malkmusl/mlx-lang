@@ -13,6 +13,8 @@ mlx4 projects/desktop/ipc/main.mlx -o synapse
 mlx4 projects/desktop/ipc/tool.mlx -o mlx-ipc
 ./synapse --run kepler          # a session on this bus
 tools/check_ipc.sh                       # the end-to-end check
+tools/check_live_bus.sh                  # org.mlx.Live, with real programs
+tools/check_brix_live.sh                 # the same on brixOS, natively (QEMU)
 tools/check_mpris.sh                     # Voyager's MPRIS player on the bus
 ```
 
@@ -172,6 +174,115 @@ bus: MLX Audio's PulseAudio socket names its peer process), GetAppId(s)
 -> (s app, b sandboxed), ListApps() -> a(ssbu), ListPermissions() ->
 a(sssb), SetPermission(sss) and Reload(). Sandboxed apps may not Check.
 
+## Live observation
+
+Every Mlx program that has lived a second registers its live segment
+(`std.live`: frames, samples, allocations, a control word the watcher
+writes) with the bus it finds (`std.live_bus`: the session bus, else
+the system bus), and the bus serves them as `org.mlx.Live` at
+`/org/mlx/Live`, itself, as it serves `org.mlx.IPC` (`live.mlx`). The
+bus carries the registry and the descriptors; it never maps a segment.
+
+- `Register(h segment, s program, u pid)`, wanting no reply: sent by
+  the program with its preamble and Hello, in one write, to the bus
+  (`org.freedesktop.DBus`; under its other names, `org.mlx.Live` and
+  `org.mlx.IPC`, it is the same Register). Taken, it is answered all the
+  same with an empty reply, at which the program counts itself
+  registered (from a bus older than that reply, which says nothing, once
+  1 s of its clock passed after the preamble with the connection open). The segment
+  must be a memfd sealed at its size (F_SEAL_SHRINK and F_SEAL_GROW, so
+  nobody holding it can shrink it under a watcher's mapping; on brixOS a
+  memory object), the program's name UTF-8 (kept to 64 bytes, cut on a
+  character's boundary), the pid the connection's own (SO_PEERCRED; on
+  brixOS `channel_peer`), and on Linux the process must still be there:
+  the bus holds it by a pidfd (the connection's own, SO_PEERPIDFD, else
+  `pidfd_open` on a kernel without SO_PEERPIDFD), so a forked child on
+  its dead parent's connection cannot register the parent. One
+  registration per connection (a second replaces the first, and its
+  descriptor is closed). A refused Register (another pid, no descriptor,
+  an unsealed one, a name that is not UTF-8, a process gone, a limit) is
+  counted in `denied`, its descriptor closed, answered with an error
+  (sent although the call wants no reply) and the connection closed (it
+  exists for the registration): `org.mlx.Live.Error.Refused` when the
+  program would send the same again (its pid, segment or name; it never
+  tries again), `org.mlx.Live.Error.Busy` for a limit, no memory, or a
+  descriptor the kernel dropped on the way because the bus was out of
+  them (it tries again later, backing off from 10 s to 5 minutes). On brixOS a
+  Register whose process the bus cannot open is refused, and a peer
+  whose uid it cannot learn is nobody's same user.
+  Connections that hold a registration count against these limits
+  (4096, 512 per uid), not the bus's 512 connections or a user's 128 on
+  the system bus (`--max-per-user`): a connection those would refuse is
+  admitted provisionally (16 at a time per uid, within the registration
+  limits) and dropped when it sends anything but Hello and a Register to
+  the bus (under any of its names) or has not registered within 2 s. A connection over a limit is sent the
+  preamble of version 0 (`BUSY`: try later) before it is closed; one
+  past every connection the bus holds, before anything is allocated for
+  it.
+- `List() -> a(ussbt)`: pid, program, app, still running, and when the
+  bus took it (seconds since the epoch; the program's own start is in
+  the segment), for the programs the caller may watch. One that ended
+  is listed as not running for a minute (`--live-linger SECONDS`), then
+  dropped. The answer is kept to 60000 bytes; `ListFrom(u from) ->
+  (a(ussbt), u remaining)` gives the list in pages, from the `from`-th
+  program on, with how many are left after it (`--live-page N` makes
+  the pages N long, for tests). `std.live_watch.list` reads every page.
+- `Watch(u pid) -> h`: a duplicate of the segment's descriptor. The
+  watcher maps it (`std.live_read`), sets the control bits and keeps the
+  heartbeat up.
+- `Wake(u pid)`: the program looks at its control word now, even when
+  it waits: the bus sends `org.mlx.Live.Program.Wake` (a call wanting no
+  reply) on the registering connection, which raises SIGRTMIN+3 in the
+  program (`std.live_bus` asked for that with O_ASYNC, F_SETSIG and
+  F_SETOWN_EX), and on brixOS also the process's `user` event. At most
+  one per 100 ms per program; the calls between are answered and send
+  nothing.
+- Signals `Registered(u pid, s program)` and `Ended(u pid)`, to the
+  connections whose rules take them and that may watch the program;
+  monitors (`BecomeMonitor`) see them, and a Register, on the same
+  terms, and nothing of a watcher's List, ListFrom, Watch or Wake (the
+  calls, the bus's answers, the Wake sent to the program). Only what the
+  bus takes itself is withheld: a call of the interface `org.mlx.Live`
+  sent to another peer is that peer's traffic, and monitors see it.
+
+A registration ends when its connection closes or, on Linux, when the
+process exits: the bus holds a pidfd of it in its epoll set, so a
+forked child that inherited the connection does not keep its parent
+listed (the child registers itself, with its own segment, on a
+connection of its own). Watch and Wake of a pid not registered get the
+same `AccessDenied` as one the caller may not watch, so nobody learns
+which pids are registered.
+
+The registering connection hears the bus alone: whatever arrives on it
+wakes the program, so what anyone else sends there is refused
+(`AccessDenied` to a call, a signal dropped, counted in `denied`). Wake,
+behind the policy and its rate, is the only way to wake a program.
+
+Who may watch: the same user, unsandboxed, unless a rule decides
+`live.watch` for the app; another user's programs, or any for a
+sandboxed app, only with `allow APP use live.watch` in ipc.conf.
+Otherwise Watch and Wake get `AccessDenied`, and List and the signals
+leave those programs out. `live.watch` is never an app's by default, as
+`login.*` (`policy.decideUse`).
+
+At most 4096 registrations on a bus and 512 per uid (`--live-max`,
+`--live-per-uid`, for tests). An ended one is counted while it is
+listed, but gives its place up when a limit is reached (the oldest
+first: the uid's own for the per-uid limit, anyone's for the bus's);
+a Register is refused only when every counted one runs. `tests/543_live_policy_runtime.mlx`
+checks the policy; `tools/check_live_bus.sh` runs real programs against
+the bus: listing, the signals (dbus-monitor), a watcher's frames after
+Wake, others' messages to a registration refused, a killed program, a
+fork, a dead parent's pid, a lie about the pid, malformed and repeated
+Registers, another uid (setpriv), the limits. `tools/check_brix_live.sh`
+does it on brixOS in QEMU, on the native interface alone
+(`tests/support/live_brix.mlx`): a program idle in a wait registers over
+a channel (its segment a memory object), is listed, watched and woken by
+the bus's USER event; a USER event from the shell (`kill -USR1`) is no
+wake and ends a registered program, as by default; a lie about the pid
+and another user's program are refused; a killed one ends; and none of synapse, the program or mlx-ipc
+makes a call of the kernel's Linux layer.
+
 ## The native wire format
 
 D-Bus is what the bus speaks to everyone else's programs; to ours it
@@ -317,6 +428,15 @@ mlx-ipc permissions        what apps asked for: app, permission, decision
 mlx-ipc permit APP PERMISSION allow|deny|ask|default
                            a rule for it in ipc.conf (default: none)
 mlx-ipc protocol NAME      what NAME's owner speaks: mlx or dbus
+mlx-ipc live               the programs that registered their live segment
+                           (org.mlx.Live): PID PROGRAM APP running|ended SECONDS
+mlx-ipc live watch PID [frames|profile|memory|nowake]...
+                           watches PID: wants those recordings, wakes it (not
+                           with nowake), says its frame, sample and allocation
+                           counts once a second for 3 s, then lets go
+mlx-ipc live wake PID      wakes PID's program, so its next check point looks
+mlx-ipc --system COMMAND   any command above on the system bus
+                           ($DBUS_SYSTEM_BUS_ADDRESS, else /run/mlx/bus)
 mlx-ipc bench NAME COUNT [BYTES]
                            COUNT Echo round trips to NAME, each of a string
                            of BYTES (5): how long one took
@@ -337,6 +457,7 @@ mlx-ipc --native COMMAND   an explicit alias for the native default
 | `state.mlx` | the records: bus, clients, names, match rules, waiting replies, policy, activation |
 | `bus.mlx` | clients, authentication (D-Bus's SASL, or the native preamble), names, match rules, routing, monitors; native messages carried to D-Bus form and back |
 | `driver.mlx` | what the bus answers itself (org.freedesktop.DBus, org.mlx.IPC) and its signals |
+| `live.mlx` | org.mlx.Live: the programs' live segments registered, listed, handed to who may watch (`mayWatch`), woken; Registered and Ended |
 | `policy.mlx` | who a connection is, the rules file, the decisions, rules written back (`setRule`) |
 | `prompts.mlx` | asking the user through the permission agent, answers for the session, the apps that asked, ListPermissions and SetPermission |
 | `activation.mlx` | `.service` files, starting services, calls waiting for them |

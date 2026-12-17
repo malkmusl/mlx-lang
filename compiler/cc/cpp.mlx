@@ -1068,6 +1068,30 @@ pub fn isTriviallyCopyable(ty: usize) -> bool {
     return true
 }
 
+// Trivial for the purposes of calls (the Itanium ABI): no copy or move
+// constructor, destructor or virtual function of its own or its
+// members' (an assignment operator of its own does not count: a value
+// passed or returned is made, not assigned). Such a class is passed and
+// returned in registers when it fits, as other compilers do (std::span,
+// std::pair of scalars).
+pub fn isTrivialForCalls(ty: usize) -> bool {
+    if types.kind(ty) == types.ARRAY { return isTrivialForCalls(types.baseOf(ty)) }
+    const c = info(ty)
+    if c == 0 { return true }
+    if isDynamic(c) || at(c).*.destructor != 0 { return false }
+    var ctor = at(c).*.constructors
+    while ctor != 0 {
+        if copiesOwnClass(ctor, ty) { return false }
+        ctor = ast.obj(ctor).*.nextOverload
+    }
+    var m = types.at(ty).*.members
+    while m != 0 {
+        if !isTrivialForCalls(types.member(m).*.ty) { return false }
+        m = types.member(m).*.next
+    }
+    return true
+}
+
 // Whether every bit of an object of the type is part of its value: no
 // padding, no floating point (__has_unique_object_representations).
 pub fn uniqueRepresentation(ty: usize) -> bool {
@@ -1716,6 +1740,19 @@ pub fn isConstThis(n: usize) -> bool {
     if f == 0 || ast.obj(f).*.classType == 0 || types.kind(ast.obj(f).*.ty) != types.FUNC || !types.at(ast.obj(f).*.ty).*.constMethod { return false }
     const binding = scope.find(names.K_THIS)
     return binding != 0 && scope.at(binding).*.kind == scope.VARIABLE && scope.at(binding).*.obj == ast.node(n).*.variable
+}
+
+// Whether `n` is the `this` of the member function being read or an
+// object's address (through casts): never null, so a conversion of it
+// to a base needs no check.
+pub fn neverNull(n: usize) -> bool {
+    var at_node = n
+    while ast.kindOf(at_node) == ast.CAST { at_node = ast.node(at_node).*.lhs }
+    // (An object's address, `&x` or `&*p`, is no null pointer either.)
+    if ast.kindOf(at_node) == ast.ADDR { return true }
+    if ast.kindOf(at_node) != ast.VAR { return false }
+    const binding = scope.find(names.K_THIS)
+    return binding != 0 && scope.at(binding).*.kind == scope.VARIABLE && scope.at(binding).*.obj == ast.node(at_node).*.variable
 }
 
 // The current member function's `this`.
@@ -3065,7 +3102,7 @@ pub fn passesIndirectly(ty: usize) -> bool {
     if types.kind(ty) != types.STRUCT && types.kind(ty) != types.UNION { return false }
     if !isClassType(ty) { return false }
     const ignored = completeIfNeeded(ty)
-    const indirect = !isTriviallyCopyable(ty)
+    const indirect = !isTrivialForCalls(ty)
     if interp.trace {
         base.say(if indirect { "indirect " } else { "direct " })
         base.say(mangle.typeCode(ty))
@@ -5347,7 +5384,7 @@ pub fn completeClass(ty: usize) -> void {
     at(c).*.complete = true
     // (Not trivially copyable: returned in memory, as passed, whatever
     // its size.)
-    if !isTriviallyCopyable(ty) { types.markNonTrivial(ty) }
+    if !isTrivialForCalls(ty) { types.markNonTrivial(ty) }
     scope.leaveNamespace()
     if at(c).*.isLocal { scope.endQualified() }
     if at(c).*.hasVBases {
@@ -10107,19 +10144,6 @@ pub fn deleteExpression(token: usize) -> usize {
     ast.node(guard).*.cond = variable(tmp, token)
     const then = ast.make(ast.BLOCK, token)
     if !isArray {
-        // (A polymorphic object's memory starts at the offset its vtable
-        // gives: deleted through a base not first, it is before `p`.)
-        var freed = typing.cast(variable(tmp, token), voidPointer)
-        if info(ty) != 0 && isDynamic(info(ty)) {
-            const charPointer = types.pointerTo(types.charOf())
-            const top = newTemp(charPointer, token)
-            const vt = deref(typing.cast(variable(tmp, token), types.pointerTo(types.pointerTo(types.longOf()))), token)
-            // (With virtual bases: the ABI's offset to the top, two words
-            // before the address point, which g++'s tables have too.)
-            const offset = if at(info(ty)).*.hasVBases { deref(typed(expr.newAdd(vt, number(-2, types.longOf(), token), token)), token) } else { deref(vt, token) }
-            appendStatement(then, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(top, token), typed(ast.binary(ast.ADD, typing.cast(variable(tmp, token), charPointer), offset, token)), token)), token))
-            freed = typing.cast(variable(top, token), voidPointer)
-        }
         const destroying = classDelete(ty, true)
         const own = classDelete(ty, false)
         const deleting = if info(ty) != 0 { at(info(ty)).*.deleting } else { 0 }
@@ -10143,6 +10167,21 @@ pub fn deleteExpression(token: usize) -> usize {
             const count: usize = if types.param(types.param(types.at(ast.obj(destroying).*.ty).*.params).*.next).*.next != 0 { 3 } else { 2 }
             appendStatement(then, ast.unary(ast.EXPR_STMT, expr.buildCall(methodNode(destroying, 0, token), args, count, token), token))
         } else {
+            // (A polymorphic object's memory starts at the offset its vtable
+            // gives: deleted through a base not first, it is before `p`.
+            // Read only here: a deleting destructor or a destroying delete
+            // finds it itself.)
+            var freed = typing.cast(variable(tmp, token), voidPointer)
+            if info(ty) != 0 && isDynamic(info(ty)) {
+                const charPointer = types.pointerTo(types.charOf())
+                const top = newTemp(charPointer, token)
+                const vt = deref(typing.cast(variable(tmp, token), types.pointerTo(types.pointerTo(types.longOf()))), token)
+                // (With virtual bases: the ABI's offset to the top, two words
+                // before the address point, which g++'s tables have too.)
+                const offset = if at(info(ty)).*.hasVBases { deref(typed(expr.newAdd(vt, number(-2, types.longOf(), token), token)), token) } else { deref(vt, token) }
+                appendStatement(then, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(top, token), typed(ast.binary(ast.ADD, typing.cast(variable(tmp, token), charPointer), offset, token)), token)), token))
+                freed = typing.cast(variable(top, token), voidPointer)
+            }
             if hasDestructor(ty) { appendStatement(then, ast.unary(ast.EXPR_STMT, destroy(variable(tmp, token), ty, false, token), token)) }
             // The class's own operator delete, else the global one.
             const freeing = if own != 0 { own } else { deallocator(false) }

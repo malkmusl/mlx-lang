@@ -24,6 +24,12 @@ int main(int argc, char **argv) {
     char *end;
     double d = strtod("2.5e3xyz", &end);
     printf("%g %s\n", d, end);
+    // Hexadecimal: leading zeros are no significant digits, and a
+    // subnormal result is not lost to an overflowed power of two.
+    char hex[200] = "0x0.";
+    memset(hex + 4, '0', 150);
+    strcpy(hex + 154, "1");
+    printf("%a %a %a\n", strtod(hex, NULL), strtod("0x1p-1070", NULL), strtod("0x1.8p-1074", NULL));
     char *words[] = { "banana", "fig", "cherry", "kiwi" };
     qsort(words, 4, sizeof(char *), byLength);
     printf("%s %s %s %s\n", words[0], words[1], words[2], words[3]);

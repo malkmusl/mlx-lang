@@ -4,8 +4,9 @@
 # program in compiler/cc/tests/cpp (NAME.cpp, with the options of
 # NAME.flags and the input of NAME.stdin when there are any) against the
 # output in NAME.expected, which g++ -std=c++17's build of the same
-# program printed when the test was written: first on the system's C
-# library, then on mlxlibc as loader and C library. Needs
+# program printed when the test was written: first on mlxlibc as loader
+# and C library (mlx-cc's default: the libc/ build_mlxlibcpp.sh puts
+# beside it), then built with --host-libc on the system's C library. Needs
 # mlx-out/bin/compiler/mlx4 (tools/bootstrap.sh).
 set -u
 cd "$(dirname "$0")/.."
@@ -32,7 +33,7 @@ run() { # NAME EXECUTABLE OUTPUT [LOADER]
     local input=/dev/null
     [[ -f "$tests/$name.stdin" ]] && input="$PWD/$tests/$name.stdin"
     if [[ $# -gt 3 ]]; then
-        (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/lib" timeout 20 "$4" "$exe" arg < "$input" > "$out" 2>&1) || status=$?
+        (cd "$work/run" && env -i LD_LIBRARY_PATH="$work/libcpp/libc" timeout 20 "$4" "$exe" arg < "$input" > "$out" 2>&1) || status=$?
     else
         (cd "$work/run" && timeout 20 "$exe" arg < "$input" > "$out" 2>&1) || status=$?
     fi
@@ -304,13 +305,15 @@ printf '#pragma once\n#define LOCAL 2\n' > "$s/second/local.h"
 grep -q "not used (another command line" "$s/unit.err" || fail "a snapshot of other options is taken: $(head -3 "$s/unit.err")"
 echo "ok   prefix snapshots: not taken when a header changed, the include search would find another or the options differ"
 
-# The same programs on mlxlibc alone.
-tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/lib" > /dev/null
-lib="$work/lib/libmlxc.so.1"
+# The same programs on the system's C library (--host-libc).
+mkdir -p "$work/host"
 for name in "${programs[@]}"; do
-    run "$name" "$work/$name" "$work/$name.mlxlibc" "$lib"
-    cmp -s "$tests/$name.expected" "$work/$name.mlxlibc" || fail "$name on mlxlibc prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.mlxlibc" | head -12)"
+    flags=()
+    [[ -f "$tests/$name.flags" ]] && read -r -a flags < "$tests/$name.flags"
+    "$cc" --host-libc "${flags[@]}" -o "$work/host/$name" "$tests/$name.cpp" 2> "$work/host/$name.cc" || fail "$name does not compile with --host-libc: $(head -5 "$work/host/$name.cc")"
+    run "$name" "$work/host/$name" "$work/host/$name.out"
+    cmp -s "$tests/$name.expected" "$work/host/$name.out" || fail "$name on the system's C library prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/host/$name.out" | head -12)"
 done
-echo "ok   the ${#programs[@]} programs run alike on mlxlibc as loader and C library"
+echo "ok   the ${#programs[@]} programs built with --host-libc run alike on the system's C library"
 
 echo "check_cpp.sh: all checks passed"

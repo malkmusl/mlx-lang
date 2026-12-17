@@ -13,11 +13,12 @@ tools/check_mlxlibc.sh             # against glibc: ctypes, a C program, the loa
 mlx-out/libc/libmlxc.so.1 /bin/echo hello     # a glibc-linked program, no glibc in the process
 gcc program.c -Wl,--dynamic-linker=$PWD/mlx-out/libc/libmlxc.so.1  # a program that starts on it
 gcc program.c -L mlx-out/libc -lmlxc -Wl,-rpath,$PWD/mlx-out/libc  # next to glibc, calls bound here
+mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 ```
 
 | Library | What it is | Built from |
 | --- | --- | --- |
-| `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`; and the dynamic loader behind `__mlx_start` | `libc.mlx` |
+| `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; no reverse lookups; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
 | `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: `std.math`'s sine, cosine (huge arguments reduced with the bits of 2/pi), e^x, logarithms and cube root, with the arc tangent, the inverse and hyperbolic functions, powers (whole exponents to an ulp in double-double arithmetic), `fmod` and `remainder` exact, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc` (a series in double-double, a continued fraction), `tgamma`/`lgamma` (Lanczos and a rising product), the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `x87_long.mlx` |
 
 It is a `--plugin` shared object on a stack arena with no C library under
@@ -31,7 +32,10 @@ interpreter, so the kernel enters it directly. It runs programs three ways:
 - **As their dynamic loader** (`PT_INTERP`, the way of a GNU-free
   system): `libmlxc.so.1 PROGRAM ARGS` runs any program, whatever its
   `PT_INTERP` names, and a program linked with `--dynamic-linker` set to
-  it starts on it by itself. The names of glibc's pieces a program asks for
+  it starts on it by itself. mlx-cc links every program so unless it is
+  told `--host-libc` (`compiler/cc/README.md`): the loader in
+  `mlx-out/libc`, which `./mlx build cc` builds with it, and the headers
+  of `mlx-out/include/mlxlibc`. The names of glibc's pieces a program asks for
   (`libc.so.6`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`,
   `libutil.so.1`, `ld-linux-x86-64.so.2`) are this library; the system's
   `/bin/echo`, `/usr/bin/env`, `/bin/cat`, `/bin/true` and `/bin/sh`

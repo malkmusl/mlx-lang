@@ -131,9 +131,19 @@ static void print_face(FT_Library library, const char *path, long index)
     printf(" none %d\n", FT_Select_Charmap(face, FT_ENCODING_NONE));
     FT_Select_Charmap(face, FT_ENCODING_UNICODE);
     {
-        FT_UInt32 *selectors = FT_Face_GetVariantSelectors(face);
+        /* Copied: the array is the charmap's, which the next call of
+           FT_Face_GetCharsOfVariant fills again (or moves, when it
+           grows: what the old one holds then is the allocator's). */
+        FT_UInt32 *found = FT_Face_GetVariantSelectors(face);
+        FT_UInt32 selectors[256];
+        int count = 0;
+        while (found && found[count] && count < 255) {
+            selectors[count] = found[count];
+            count++;
+        }
+        selectors[count] = 0;
         printf("  selectors:");
-        for (int i = 0; selectors && selectors[i]; i++) {
+        for (int i = 0; selectors[i]; i++) {
             printf(" %x", selectors[i]);
             FT_UInt32 *chars = FT_Face_GetCharsOfVariant(face, selectors[i]);
             unsigned long h = 0, n = 0;

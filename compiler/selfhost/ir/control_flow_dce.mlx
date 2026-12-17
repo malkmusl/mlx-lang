@@ -1,5 +1,6 @@
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const lir = @import("./lir.mlx")
+const operands = @import("./operands.mlx")
 
 fn isFunctionLabel(inst: lir.Inst) -> bool {
     return inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE
@@ -9,7 +10,7 @@ fn isBlockLabel(inst: lir.Inst) -> bool {
     return inst.opcode == lir.Opcode.label && inst.arg0 == lir.NONE
 }
 
-fn isTerminator(opcode: lir.Opcode) -> bool {
+pub fn isTerminator(opcode: lir.Opcode) -> bool {
     return opcode == lir.Opcode.br || opcode == lir.Opcode.condbr || opcode == lir.Opcode.icmp_br ||
         opcode == lir.Opcode.ret || opcode == lir.Opcode.ret_slice || opcode == lir.Opcode.ret_error ||
         opcode == lir.Opcode.ret_error_union || opcode == lir.Opcode.unreachable_inst
@@ -59,6 +60,8 @@ pub fn mergeFallthroughBlocks(ir: *lir.Lir, allocator: allocator_module.Allocato
     var merged: usize = 0
     unsafe {
         const predecessors = @ptrCast([*]usize, memory)
+        // (The scratch it uses is the counts', zeroed after it.)
+        threadJumps(ir, predecessors, capacity)
         var at: usize = 0
         while at < capacity {
             predecessors[at] = 0
@@ -96,6 +99,612 @@ pub fn mergeFallthroughBlocks(ir: *lir.Lir, allocator: allocator_module.Allocato
     return merged
 }
 
+// A block that only branches on (label L; br X) is passed over: the
+// branches to L go to X (through a chain of them, a few at most). L,
+// branched to by nothing then, goes with the unreachable blocks unless
+// it is fallen into. `forward` (capacity entries) is scratch.
+fn threadJumps(ir: *lir.Lir, forward: [*]usize, capacity: usize) -> void {
+    const count = lir.instCount(ir)
+    var at: usize = 0
+    while at < capacity {
+        forward[at] = lir.NONE
+        at += 1
+    }
+    var found = false
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 < capacity {
+            var next = index + 1
+            while next < count && lir.getInst(ir, next).opcode == lir.Opcode.dead { next += 1 }
+            if next < count {
+                const branch = lir.getInst(ir, next)
+                if branch.opcode == lir.Opcode.br && branch.arg0 != inst.arg1 && branch.arg0 < capacity {
+                    forward[inst.arg1] = branch.arg0
+                    found = true
+                }
+            }
+        }
+        index += 1
+    }
+    if !found { return }
+    index = 0
+    while index < count {
+        var inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.br {
+            inst.arg0 = finalTarget(forward, capacity, inst.arg0)
+            lir.setInst(ir, index, inst)
+        } else if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+            inst.arg1 = finalTarget(forward, capacity, inst.arg1)
+            inst.arg2 = finalTarget(forward, capacity, inst.arg2)
+            lir.setInst(ir, index, inst)
+        }
+        index += 1
+    }
+}
+
+// Where a branch to `block` ends up through the blocks that only branch
+// on (8 at most: a cycle of them is a loop that does nothing, kept).
+fn finalTarget(forward: [*]usize, capacity: usize, block: usize) -> usize {
+    var target = block
+    var steps: usize = 0
+    while steps < 8 && target != lir.NONE && target < capacity && forward[target] != lir.NONE {
+        target = forward[target]
+        steps += 1
+    }
+    return target
+}
+
+// A join that only tests what its predecessors stored (`a && b`, `p ? x
+// : 0` as C++'s inlined bodies leave them: label M; v = load A; condbr v
+// T F): a predecessor ending in `store A, c; br M` with c a constant goes
+// straight to T or F, and, v read nowhere else, one storing a
+// comparison's value (or a whole word) branches on it there, `condbr c T
+// F`. When v is read on in one of T and F (Z, its block entered from M
+// alone: `if (auto* x = p ? x : nullptr) use(x)`), a constant goes on
+// only to the other one. The stores stay (T and F may load A), but a
+// constant's that goes on past M when M's load is the only one of A; M,
+// left unreached, goes with the unreachable blocks. `uses` holds each value's
+// count of readers. Returns how many branches it changed.
+pub fn threadStoredBranches(ir: *lir.Lir, allocator: allocator_module.Allocator, uses: [*]usize) -> usize {
+    const count = lir.instCount(ir)
+    var highest: usize = 0
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 > highest { highest = inst.arg1 }
+        index += 1
+    }
+    const capacity = highest + 1
+    // (Per label: its join's load, the block its value is read on in,
+    // its count of ways in; per value: the join whose load it is.)
+    const memory = allocator.alloc(3 * capacity * @sizeOf(usize), @alignOf(usize)).?
+    // (Per value: the join whose load it is; per local, the join whose
+    // load alone reads it.)
+    const owner_memory = allocator.alloc(2 * count * @sizeOf(usize), @alignOf(usize)).?
+    var changed: usize = 0
+    unsafe {
+        // tests[M]: the index of M's load when M is such a join, else NONE.
+        const tests = @ptrCast([*]usize, memory)
+        const zones = tests + capacity
+        const entries = tests + 2 * capacity
+        const owners = @ptrCast([*]usize, owner_memory)
+        const sole = owners + count
+        var at: usize = 0
+        while at < capacity {
+            tests[at] = lir.NONE
+            zones[at] = lir.NONE
+            entries[at] = 0
+            at += 1
+        }
+        at = 0
+        while at < count {
+            owners[at] = lir.NONE
+            sole[at] = lir.NONE
+            at += 1
+        }
+        var found = false
+        var shared = false
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            if inst.opcode == lir.Opcode.br { countTarget(entries, capacity, inst.arg0) }
+            if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+                countTarget(entries, capacity, inst.arg1)
+                countTarget(entries, capacity, inst.arg2)
+            }
+            if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 < capacity {
+                // (Fallen into from the block before it: one more way in.)
+                const before = previousLive(ir, index)
+                if before != lir.NONE && !isTerminator(lir.getInst(ir, before).opcode) { entries[inst.arg1] += 1 }
+                const load = nextLive(ir, index + 1, count)
+                const branch = nextLive(ir, load + 1, count)
+                if branch < count && isJoinTest(ir, load, branch, uses, count) {
+                    tests[inst.arg1] = load
+                    found = true
+                    const slot = lir.getInst(ir, load).arg0
+                    sole[slot] = if sole[slot] == lir.NONE { inst.arg1 } else { MIXED }
+                    if uses[load] > 1 {
+                        zones[inst.arg1] = UNSEEN
+                        owners[load] = inst.arg1
+                        shared = true
+                    }
+                }
+            }
+            index += 1
+        }
+        if found {
+            // The locals the joins' loads alone read (the others only
+            // stored to).
+            var buffer: [OPERAND_CAPACITY]usize = undefined
+            index = 0
+            while index < count {
+                const inst = lir.getInst(ir, index)
+                if inst.opcode != lir.Opcode.dead {
+                    const read = operands.collect(ir, inst, &buffer, OPERAND_CAPACITY)
+                    var operand: usize = 0
+                    while operand < read {
+                        if operand >= OPERAND_CAPACITY {
+                            at = 0
+                            while at < count {
+                                sole[at] = lir.NONE
+                                at += 1
+                            }
+                            break
+                        }
+                        const value = buffer[operand]
+                        if value < count && sole[value] != lir.NONE && sole[value] != MIXED {
+                            const stored = inst.opcode == lir.Opcode.store && inst.arg0 == value && inst.arg1 != value
+                            if !stored && index != tests[sole[value]] { sole[value] = MIXED }
+                        }
+                        operand += 1
+                    }
+                }
+                index += 1
+            }
+        }
+        if shared {
+            // Where the joins' values are read besides their branches.
+            var buffer: [OPERAND_CAPACITY]usize = undefined
+            var block = lir.NONE
+            index = 0
+            while index < count {
+                const inst = lir.getInst(ir, index)
+                if isFunctionLabel(inst) { block = lir.NONE }
+                if isBlockLabel(inst) { block = inst.arg1 }
+                if inst.opcode != lir.Opcode.dead {
+                    const read = operands.collect(ir, inst, &buffer, OPERAND_CAPACITY)
+                    var operand: usize = 0
+                    while operand < read {
+                        if operand >= OPERAND_CAPACITY {
+                            // (Readers not all seen: none of the joins.)
+                            at = 0
+                            while at < capacity {
+                                if zones[at] != lir.NONE { zones[at] = MIXED }
+                                at += 1
+                            }
+                            break
+                        }
+                        const value = buffer[operand]
+                        if value < count && owners[value] != lir.NONE {
+                            const join = owners[value]
+                            const tested = lir.getInst(ir, nextLive(ir, value + 1, count))
+                            if index != nextLive(ir, value + 1, count) {
+                                const inside = block != lir.NONE && block < capacity && block != join && (block == tested.arg1 || block == tested.arg2) && tested.arg1 != tested.arg2 && entries[block] == 1
+                                if !inside {
+                                    zones[join] = MIXED
+                                } else if zones[join] == UNSEEN {
+                                    zones[join] = block
+                                } else if zones[join] != block {
+                                    zones[join] = MIXED
+                                }
+                            }
+                        }
+                        operand += 1
+                    }
+                }
+                index += 1
+            }
+        }
+        if found {
+            index = 0
+            while index < count {
+                var inst = lir.getInst(ir, index)
+                if inst.opcode == lir.Opcode.br && inst.arg0 != lir.NONE && inst.arg0 < capacity && tests[inst.arg0] != lir.NONE && index > 0 {
+                    const join = inst.arg0
+                    const zone = zones[join]
+                    const load_at = tests[join]
+                    const load = lir.getInst(ir, load_at)
+                    const tested = lir.getInst(ir, nextLive(ir, load_at + 1, count))
+                    const store_at = previousLive(ir, index)
+                    if store_at != lir.NONE && zone != MIXED && zone != UNSEEN {
+                        const store = lir.getInst(ir, store_at)
+                        if store.opcode == lir.Opcode.store && store.arg0 == load.arg0 && sameWidth(store.arg2, load.arg1) && store.arg1 < count {
+                            const value = lir.getInst(ir, store.arg1)
+                            if value.opcode == lir.Opcode.const_i && value.arg0 != lir.NONE {
+                                const destination = if truncated(value.arg0, store.arg2) != 0 { tested.arg1 } else { tested.arg2 }
+                                if destination != zone {
+                                    inst.arg0 = destination
+                                    lir.setInst(ir, index, inst)
+                                    if sole[store.arg0] == join { lir.setInst(ir, store_at, lir.initInst(lir.Opcode.dead, lir.NONE)) }
+                                    changed += 1
+                                }
+                            } else if zone == lir.NONE && (value.opcode == lir.Opcode.icmp || value.opcode == lir.Opcode.fcmp || store.arg2 == lir.NONE || store.arg2 == 8) {
+                                lir.setInst(ir, index, lir.condBranch(store.arg1, tested.arg1, tested.arg2))
+                                uses[store.arg1] += 1
+                                changed += 1
+                            }
+                        }
+                    }
+                }
+                index += 1
+            }
+        }
+    }
+    allocator.free(owner_memory, 2 * count * @sizeOf(usize), @alignOf(usize))
+    allocator.free(memory, 3 * capacity * @sizeOf(usize), @alignOf(usize))
+    return changed
+}
+
+// (threadStoredBranches' zones: a join whose value's other readers are not
+// yet seen, or are in more than one place.)
+const UNSEEN: usize = 0xFFFFFFFFFFFFFFFE
+const MIXED: usize = 0xFFFFFFFFFFFFFFFD
+
+// (A local's alloca of a word does nothing where it stands: an inlined
+// body's locals sit among the instructions.)
+fn nextLive(ir: *lir.Lir, from: usize, count: usize) -> usize {
+    var at = from
+    while at < count && inert(lir.getInst(ir, at)) { at += 1 }
+    return at
+}
+
+fn inert(inst: lir.Inst) -> bool {
+    return inst.opcode == lir.Opcode.dead || (inst.opcode == lir.Opcode.alloca && inst.arg0 == lir.NONE)
+}
+
+// The instruction before `index` in its block (NONE at its label).
+fn previousLive(ir: *lir.Lir, index: usize) -> usize {
+    var at = index
+    while at > 0 {
+        at -= 1
+        const op = lir.getInst(ir, at).opcode
+        if inert(lir.getInst(ir, at)) { continue }
+        if op == lir.Opcode.label { return lir.NONE }
+        return at
+    }
+    return lir.NONE
+}
+
+// `load` reads a local of the frame (an alloca of no region) and
+// `branch`, a condbr on it right after, reads the value (others may too).
+fn isJoinTest(ir: *lir.Lir, load: usize, branch: usize, uses: [*]usize, count: usize) -> bool {
+    const inst = lir.getInst(ir, load)
+    if inst.opcode != lir.Opcode.load || inst.arg0 == lir.NONE || inst.arg0 >= count || uses[load] == 0 { return false }
+    const slot = lir.getInst(ir, inst.arg0)
+    if slot.opcode != lir.Opcode.alloca || slot.arg0 != lir.NONE { return false }
+    const tested = lir.getInst(ir, branch)
+    return tested.opcode == lir.Opcode.condbr && tested.arg0 == load && tested.arg1 != lir.NONE && tested.arg2 != lir.NONE
+}
+
+fn sameWidth(a: usize, b: usize) -> bool {
+    const left = if a == lir.NONE { 8 } else { a }
+    const right = if b == lir.NONE { 8 } else { b }
+    return left == right
+}
+
+// A constant's bits a store of `width` bytes keeps.
+fn truncated(value: usize, width: usize) -> usize {
+    if width == 1 { return value & 0xff }
+    if width == 2 { return value & 0xffff }
+    if width == 4 { return value & 0xffffffff }
+    return value
+}
+
 fn countTarget(predecessors: [*]usize, capacity: usize, block: usize) -> void {
     if block != lir.NONE && block < capacity { predecessors[block] += 1 }
+}
+
+const OPERAND_CAPACITY: usize = 256
+
+// The blocks no path from their function's entry reaches (a branch on a
+// constant folded, an inlined body's code after its return) go, with
+// the instructions after a terminator: their stores and loads would
+// keep a local or a place of the frame alive, and their joins' stores
+// keep a value that is one constant from being one. An instruction
+// there whose value code that runs reads (not in a well-formed LIR, but
+// cheap to allow) stays. Labels are branched to by br, condbr and
+// icmp_br alone.
+pub fn eliminateUnreachableBlocks(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
+    const count = lir.instCount(ir)
+    if count == 0 { return 0 }
+    var highest: usize = 0
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 > highest { highest = inst.arg1 }
+        index += 1
+    }
+    const capacity = highest + 1
+    const label_memory = allocator.alloc(capacity * @sizeOf(usize), @alignOf(usize)).?
+    const live_memory = allocator.alloc(count * @sizeOf(usize), @alignOf(usize)).?
+    // (Every branch walked once pushes two labels at most.)
+    const stack_memory = allocator.alloc((2 * count + 1) * @sizeOf(usize), @alignOf(usize)).?
+    var eliminated: usize = 0
+    unsafe {
+        const labels = @ptrCast([*]usize, label_memory)
+        const live = @ptrCast([*]usize, live_memory)
+        const stack = @ptrCast([*]usize, stack_memory)
+        var at: usize = 0
+        while at < capacity {
+            labels[at] = lir.NONE
+            at += 1
+        }
+        var top: usize = 0
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            live[index] = 0
+            if isBlockLabel(inst) && inst.arg1 != lir.NONE { labels[inst.arg1] = index }
+            if isFunctionLabel(inst) && index + 1 < count {
+                stack[top] = index + 1
+                top += 1
+            }
+            index += 1
+        }
+        // Each reachable stretch walked from where it is entered to its
+        // terminator (through the labels it falls into).
+        while top > 0 {
+            top -= 1
+            var i = stack[top]
+            while i < count && live[i] == 0 {
+                const inst = lir.getInst(ir, i)
+                if isFunctionLabel(inst) { break }
+                live[i] = 1
+                if inst.opcode == lir.Opcode.br {
+                    top = push(stack, top, labels, capacity, live, inst.arg0)
+                    break
+                }
+                if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+                    top = push(stack, top, labels, capacity, live, inst.arg1)
+                    top = push(stack, top, labels, capacity, live, inst.arg2)
+                    break
+                }
+                if isTerminator(inst.opcode) { break }
+                i += 1
+            }
+        }
+        // The values code that runs reads (stack reused: 1 where read).
+        index = 0
+        while index < count {
+            stack[index] = 0
+            index += 1
+        }
+        var buffer: [OPERAND_CAPACITY]usize = undefined
+        index = 0
+        var complete = true
+        while index < count {
+            if live[index] != 0 {
+                const read = operands.collect(ir, lir.getInst(ir, index), &buffer, OPERAND_CAPACITY)
+                if read > OPERAND_CAPACITY { complete = false }
+                var operand: usize = 0
+                while operand < read && operand < OPERAND_CAPACITY {
+                    if buffer[operand] < count { stack[buffer[operand]] = 1 }
+                    operand += 1
+                }
+            }
+            index += 1
+        }
+        var in_function = false
+        index = 0
+        while complete && index < count {
+            const inst = lir.getInst(ir, index)
+            if isFunctionLabel(inst) {
+                in_function = true
+            } else if in_function && live[index] == 0 && inst.opcode != lir.Opcode.dead && stack[index] == 0 {
+                lir.setInst(ir, index, lir.initInst(lir.Opcode.dead, lir.NONE))
+                eliminated += 1
+            }
+            index += 1
+        }
+    }
+    allocator.free(label_memory, capacity * @sizeOf(usize), @alignOf(usize))
+    allocator.free(live_memory, count * @sizeOf(usize), @alignOf(usize))
+    allocator.free(stack_memory, (2 * count + 1) * @sizeOf(usize), @alignOf(usize))
+    return eliminated
+}
+
+fn push(stack: [*]usize, top: usize, labels: [*]usize, capacity: usize, live: [*]usize, block: usize) -> usize {
+    if block == lir.NONE || block >= capacity { return top }
+    const at = labels[block]
+    if at == lir.NONE || live[at] != 0 { return top }
+    stack[top] = at
+    return top + 1
+}
+
+// Branches on a value already known nonzero or zero where they stand: a
+// condbr on v in a block entered (through blocks of one way in each) by
+// one edge of a condbr on v (`if (p) { ... if (auto* e = downcast(p))`),
+// and a condbr on a local's load made before the block stores the local,
+// whose every way in is the true edge of a condbr on what was stored to
+// it there last (`while (n) { ... n = n->next; }`: n is not null in the
+// body). Each goes straight to the edge it takes; the other block, left
+// unreached, goes with the unreachable blocks. Returns how many it
+// changed.
+pub fn foldKnownBranches(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
+    const count = lir.instCount(ir)
+    if count == 0 { return 0 }
+    var highest: usize = 0
+    var index: usize = 0
+    var branches = false
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 > highest { highest = inst.arg1 }
+        if inst.opcode == lir.Opcode.condbr { branches = true }
+        index += 1
+    }
+    if !branches { return 0 }
+    const capacity = highest + 1
+    // Per label: its count of ways in, the branches of the last two,
+    // where it stands. Per instruction: its block's label; per local,
+    // whether only loads and stores read it.
+    const label_memory = allocator.alloc(4 * capacity * @sizeOf(usize), @alignOf(usize)).?
+    const value_memory = allocator.alloc(2 * count * @sizeOf(usize), @alignOf(usize)).?
+    var changed: usize = 0
+    unsafe {
+        const entries = @ptrCast([*]usize, label_memory)
+        const incoming = entries + capacity
+        const places = entries + 2 * capacity
+        const earlier = entries + 3 * capacity
+        const blocks = @ptrCast([*]usize, value_memory)
+        const plain = blocks + count
+        var at: usize = 0
+        while at < capacity {
+            entries[at] = 0
+            incoming[at] = lir.NONE
+            places[at] = lir.NONE
+            earlier[at] = lir.NONE
+            at += 1
+        }
+        var block = lir.NONE
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            plain[index] = 0
+            if inst.opcode == lir.Opcode.alloca && inst.arg0 == lir.NONE { plain[index] = 1 }
+            if isFunctionLabel(inst) { block = lir.NONE }
+            if isBlockLabel(inst) && inst.arg1 != lir.NONE && inst.arg1 < capacity {
+                block = inst.arg1
+                places[inst.arg1] = index
+                const before = previousLive(ir, index)
+                if before != lir.NONE && !isTerminator(lir.getInst(ir, before).opcode) { entries[inst.arg1] += 2 }
+            }
+            blocks[index] = block
+            if inst.opcode == lir.Opcode.br { noteEntry(entries, incoming, earlier, capacity, inst.arg0, index) }
+            if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+                noteEntry(entries, incoming, earlier, capacity, inst.arg1, index)
+                if inst.arg2 != inst.arg1 { noteEntry(entries, incoming, earlier, capacity, inst.arg2, index) }
+            }
+            index += 1
+        }
+        // (A local whose address is read otherwise may change by a call.)
+        var buffer: [OPERAND_CAPACITY]usize = undefined
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            if inst.opcode != lir.Opcode.dead {
+                const read = operands.collect(ir, inst, &buffer, OPERAND_CAPACITY)
+                var operand: usize = 0
+                while operand < read && operand < OPERAND_CAPACITY {
+                    const value = buffer[operand]
+                    if value < count && plain[value] != 0 {
+                        const addressed = (inst.opcode == lir.Opcode.load && inst.arg0 == value) || (inst.opcode == lir.Opcode.store && inst.arg0 == value && inst.arg1 != value)
+                        if !addressed { plain[value] = 0 }
+                    }
+                    operand += 1
+                }
+                if read > OPERAND_CAPACITY {
+                    at = 0
+                    while at < count {
+                        plain[at] = 0
+                        at += 1
+                    }
+                }
+            }
+            index += 1
+        }
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            if inst.opcode == lir.Opcode.condbr && inst.arg1 != inst.arg2 && inst.arg0 < count {
+                var known = knownByEdge(ir, blocks, entries, incoming, capacity, blocks[index], inst.arg0)
+                if known == UNKNOWN && nonzeroLoad(ir, blocks, entries, incoming, earlier, places, plain, capacity, count, inst.arg0) { known = KNOWN_NONZERO }
+                if known != UNKNOWN {
+                    lir.setInst(ir, index, lir.branch(if known == KNOWN_NONZERO { inst.arg1 } else { inst.arg2 }))
+                    changed += 1
+                }
+            }
+            index += 1
+        }
+    }
+    allocator.free(value_memory, 2 * count * @sizeOf(usize), @alignOf(usize))
+    allocator.free(label_memory, 4 * capacity * @sizeOf(usize), @alignOf(usize))
+    return changed
+}
+
+const UNKNOWN: usize = 0
+const KNOWN_NONZERO: usize = 1
+const KNOWN_ZERO: usize = 2
+
+fn noteEntry(entries: [*]usize, incoming: [*]usize, earlier: [*]usize, capacity: usize, label: usize, branch: usize) -> void {
+    if label == lir.NONE || label >= capacity { return }
+    entries[label] += 1
+    earlier[label] = incoming[label]
+    incoming[label] = branch
+}
+
+// Up the blocks of one way in each from `block` (8 at most): an edge of
+// a condbr on `value` says what it is.
+fn knownByEdge(ir: *lir.Lir, blocks: [*]usize, entries: [*]usize, incoming: [*]usize, capacity: usize, block: usize, value: usize) -> usize {
+    var current = block
+    var steps: usize = 0
+    while steps < 8 && current != lir.NONE && current < capacity && entries[current] == 1 {
+        const branch_at = incoming[current]
+        if branch_at == lir.NONE { return UNKNOWN }
+        const branch = lir.getInst(ir, branch_at)
+        if branch.opcode == lir.Opcode.condbr && branch.arg0 == value && branch.arg1 != branch.arg2 {
+            return if branch.arg1 == current { KNOWN_NONZERO } else { KNOWN_ZERO }
+        }
+        current = blocks[branch_at]
+        steps += 1
+    }
+    return UNKNOWN
+}
+
+// `value` loads a local (read by loads and stores alone) in its block
+// before any store to it there, and each way into that block (two at
+// most) is the true edge of a condbr on what its block stored to the
+// local last.
+fn nonzeroLoad(ir: *lir.Lir, blocks: [*]usize, entries: [*]usize, incoming: [*]usize, earlier: [*]usize, places: [*]usize, plain: [*]usize, capacity: usize, count: usize, value: usize) -> bool {
+    const load = lir.getInst(ir, value)
+    if load.opcode != lir.Opcode.load || load.arg0 >= count || plain[load.arg0] == 0 || load.arg1 != lir.NONE { return false }
+    const local = load.arg0
+    const block = blocks[value]
+    if block == lir.NONE || block >= capacity || places[block] == lir.NONE || entries[block] == 0 || entries[block] > 2 { return false }
+    // (No store to it in the block before the load.)
+    var at = places[block] + 1
+    while at < value {
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.store && inst.arg0 == local { return false }
+        at += 1
+    }
+    if !storesTested(ir, blocks, places, block, incoming[block], local) { return false }
+    return entries[block] == 1 || storesTested(ir, blocks, places, block, earlier[block], local)
+}
+
+// The branch at `branch_at` goes to `block` by a condbr's true edge alone,
+// on what its block stored to `local` last.
+fn storesTested(ir: *lir.Lir, blocks: [*]usize, places: [*]usize, block: usize, branch_at: usize, local: usize) -> bool {
+    if branch_at == lir.NONE { return false }
+    const branch = lir.getInst(ir, branch_at)
+    if branch.opcode != lir.Opcode.condbr || branch.arg1 != block || branch.arg2 == block { return false }
+    return storedLast(ir, places, blocks[branch_at], branch_at, local) == branch.arg0
+}
+
+// The value the last store to `local` in `block` before `end` stored,
+// NONE when there is none.
+fn storedLast(ir: *lir.Lir, places: [*]usize, block: usize, end: usize, local: usize) -> usize {
+    if block == lir.NONE { return lir.NONE }
+    const first = places[block]
+    if first == lir.NONE { return lir.NONE }
+    var at = end
+    while at > first {
+        at -= 1
+        const inst = lir.getInst(ir, at)
+        if inst.opcode == lir.Opcode.store && inst.arg0 == local {
+            if inst.arg2 != lir.NONE && inst.arg2 != 8 { return lir.NONE }
+            return inst.arg1
+        }
+    }
+    return lir.NONE
 }

@@ -12,6 +12,10 @@
 #                  compiler as lib/, or in /usr/local/lib/mlx-cc/lib
 #   mlx-cc, mlx-ld, mlx-ar the tools that built it (mlx-ld, which
 #                  mlx-cc runs for its links, beside it)
+#   libc/, include/mlxlibc  mlxlibc (tools/build_mlxlibc.sh) and its
+#                  headers made by mlx-cheaders, where this mlx-cc finds
+#                  them: the C library its programs link against unless
+#                  --host-libc
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,6 +38,9 @@ mkdir -p "$out/obj"
 "$compiler" --quiet compiler/cc/main.mlx -o "$out/mlx-cc"
 "$compiler" --quiet compiler/ld/main.mlx -o "$out/mlx-ld"
 "$compiler" --quiet compiler/cc/ar.mlx -o "$out/mlx-ar"
+"$compiler" --quiet compiler/cc/cheaders.mlx -o "$out/mlx-cheaders"
+tools/build_mlxlibc.sh --compiler "$compiler" --out "$out/libc" > /dev/null
+"$out/mlx-cheaders" "$out/include/mlxlibc" compiler/libc/api/*.mlx > /dev/null
 export MLX_CC_INCLUDE="$repo_root/compiler/cc/include"
 objects=()
 for source in compiler/libcpp/*.cpp; do

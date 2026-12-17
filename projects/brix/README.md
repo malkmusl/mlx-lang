@@ -41,7 +41,7 @@ number) lets fewer run, and so does a machine with little memory for its
 processors: what the others take of the frames' memory (their trap
 stacks, their arenas past the region, their entries of the process and
 thread tables) is half of what is free at most, the rest is the
-programs' (128 processors on 160 MiB: 54 run, "smp: memory for 53 more
+programs' (128 processors on 176 MiB: 54 run, "smp: memory for 53 more
 processors only"; 57 before the thread table, step 4 of
 docs/internals/threads/SMART-THREADS.md, which budgets 15 thread slots
 a further processor). What each one
@@ -50,7 +50,7 @@ stack of 64 pages with a page above it for its block (layout.PerCpu:
 trap stack, arena, number; the kernel's GS base) and its TSS, a TSS
 descriptor in a GDT the kernel makes for all of them (the blob's GDTR64
 points at it), and its share of the aggregate arena (mlx4's r14 and
-r15, the kernel's 32 MiB at 96 MiB: the first processor keeps the first
+r15, the kernel's 32 MiB at 112 MiB: the first processor keeps the first
 4 MiB the boot runs in, the others divide the rest, 4 MiB each up to
 eight, 512 KiB at least, those past what the region holds at that from
 the frames: at 256 processors 56 shares in the region and 199 of the
@@ -69,7 +69,7 @@ and IDT, their TSS, their block) and come into the kernel at brix_ap
 runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
 16 and 65, each one busy, and its short boots: processors listed as off
 and a system told to run two, processors without CPUID's leaf 0xB, 128
-processors on 160 MiB). With 64: 63 trap stacks and blocks (16 MiB),
+processors on 176 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
 (Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
 most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
@@ -235,9 +235,9 @@ host.
 ## Memory and the machine's figures
 
 The kernel hands out all of the machine's memory as 4 KiB frames, from
-Memory.FREE (128 MiB: the image, up to 96 MiB, and the kernel's arena
-come first; a machine has 160 MiB at least, and where its firmware's map
-does not call all of the first 128 MiB memory the kernel's log says so)
+Memory.FREE (144 MiB: the image, up to 112 MiB, and the kernel's arena
+come first; a machine has 176 MiB at least, and where its firmware's map
+does not call all of the first 144 MiB memory the kernel's log says so)
 on, in
 spans: the Multiboot memory map's RAM regions (the one below the hole
 under 4 GiB, the ones above it, where a machine with more than 4 GiB has
