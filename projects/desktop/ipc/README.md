@@ -14,6 +14,7 @@ mlx4 projects/desktop/ipc/tool.mlx -o mlx-ipc
 ./synapse --run kepler          # a session on this bus
 tools/check_ipc.sh                       # the end-to-end check
 tools/check_live_bus.sh                  # org.mlx.Live, with real programs
+tools/check_brix_live.sh                 # the same on brixOS, natively (QEMU)
 tools/check_mpris.sh                     # Voyager's MPRIS player on the bus
 ```
 
@@ -273,7 +274,13 @@ checks the policy; `tools/check_live_bus.sh` runs real programs against
 the bus: listing, the signals (dbus-monitor), a watcher's frames after
 Wake, others' messages to a registration refused, a killed program, a
 fork, a dead parent's pid, a lie about the pid, malformed and repeated
-Registers, another uid (setpriv), the limits.
+Registers, another uid (setpriv), the limits. `tools/check_brix_live.sh`
+does it on brixOS in QEMU, on the native interface alone
+(`tests/support/live_brix.mlx`): a program idle in a wait registers over
+a channel (its segment a memory object), is listed, watched and woken by
+the bus's USER event; a lie about the pid and another user's program are
+refused; a killed one ends; and none of synapse, the program or mlx-ipc
+makes a call of the kernel's Linux layer.
 
 ## The native wire format
 

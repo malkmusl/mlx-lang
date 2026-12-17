@@ -380,7 +380,10 @@ never maps a segment. Who may watch whom is `live.mayWatch`: the same
 user, unsandboxed, by default; anyone else with `allow APP use
 live.watch` in ipc.conf. `tests/543_live_policy_runtime.mlx` checks that
 decision, and `tools/check_live_bus.sh` the rest against the bus with
-real programs (`tests/support/live_program.mlx`). A Register is refused,
+real programs (`tests/support/live_program.mlx`);
+`tools/check_brix_live.sh` the same on brixOS in QEMU, natively
+(`tests/support/live_brix.mlx`: the segment a memory object handed over
+in a channel message, the wake a USER event). A Register is refused,
 and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
 the app's name to 128, cut the same way) and the pid the connection's
