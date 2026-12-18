@@ -886,6 +886,70 @@ fn breakTargetsLabel(source: []const u8, path: []const u8, tokens: Buffer, break
     return sameName(tokenPointer(source, tokens, break_label), break_token.length, tokenPointer(source, tokens, loop_label), loop_token.length)
 }
 
+// A local of a loop's body met by the walk for the loop's value
+// (loopBreakValueType), bound in the walk's scope with its written type or
+// its initializer's: `break doubled` after `const doubled = i * 2` is of
+// doubled's type. (The walk only types; control_flow.mlx analyzes the
+// body.) One whose type does not resolve stays unbound, and a break that
+// names it gives the loop no type.
+fn bindBreakLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, declaration: usize, return_type: TypeId) -> void {
+    const node = ast_store.Store.get(nodes, declaration)
+    var local_type: TypeId = 0
+    var value_type: TypeId = 0
+    if node.lhs != ast.NONE { local_type = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs) }
+    if local_type == 0 && node.rhs != ast.NONE {
+        const inferred = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+        local_type = inferred.0
+        value_type = inferred.1
+    }
+    if local_type == 0 { return }
+    const token = lexer.tokenAt(tokens, node.mainToken)
+    const pointer = tokenPointer(source, tokens, node.mainToken)
+    const flags = if node.tag == ast.Tag.constant_declaration { symbols_module.FLAG_CONSTANT } else { 0 }
+    var local = symbols_module.create(pointer, token.length, declaration, local_type, value_type, flags, symbols_module.State.initialized)
+    const local_index = symbols_module.append(symbols, &local)
+    const defined = symbols_module.define(scope, pointer, token.length, local_index)
+}
+
+// A `for` loop's capture (and index) met by the same walk, bound with the
+// types control_flow.mlx gives them.
+fn bindBreakCaptures(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, loop: Node, return_type: TypeId) -> void {
+    if loop.extra == ast.NONE { return }
+    const capture = ast_store.Store.get(nodes, loop.extra)
+    const iterable = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, loop.lhs, return_type)
+    var item_type: TypeId = 0
+    if iterable.0 != 0 {
+        const iterable_type = types_module.get(types, iterable.0)
+        const iterable_node = ast_store.Store.get(nodes, loop.lhs)
+        if iterable_node.tag == ast.Tag.range_expression { item_type = iterable.0 }
+        if iterable_type.*.kind == types_module.Kind.array || iterable_type.*.kind == types_module.Kind.slice { item_type = iterable_type.*.lhs }
+        if item_type != 0 && capture.extra & 1 != 0 {
+            var is_const = iterable_type.*.flags & types_module.FLAG_CONSTANT != 0
+            if iterable_type.*.kind == types_module.Kind.array { is_const = !isMutable(source, path, tokens, nodes, types, symbols, scope, loop.lhs, return_type) }
+            item_type = types_module.pointer(types, item_type, is_const, false, false)
+        }
+    }
+    if item_type != 0 {
+        const item_token = lexer.tokenAt(tokens, capture.mainToken)
+        const item_pointer = tokenPointer(source, tokens, capture.mainToken)
+        var item = symbols_module.create(item_pointer, item_token.length, capture.mainToken, item_type, 0, symbols_module.FLAG_CONSTANT | symbols_module.FLAG_PARAMETER, symbols_module.State.initialized)
+        const item_index = symbols_module.append(symbols, &item)
+        const item_defined = symbols_module.define(scope, item_pointer, item_token.length, item_index)
+    }
+    if capture.endToken != ast.NONE {
+        const index_token = lexer.tokenAt(tokens, capture.endToken)
+        const index_pointer = tokenPointer(source, tokens, capture.endToken)
+        var index = symbols_module.create(index_pointer, index_token.length, loop.extra, types_module.sizeInteger(types, false), 0, symbols_module.FLAG_CONSTANT | symbols_module.FLAG_PARAMETER, symbols_module.State.initialized)
+        const index_symbol = symbols_module.append(symbols, &index)
+        const index_defined = symbols_module.define(scope, index_pointer, index_token.length, index_symbol)
+    }
+}
+
+// The type of the value a loop's `break` gives (the first one met that
+// ends the loop `label_token` names), typed where the break is: each block
+// walked is a scope of its own, with the locals declared before the break
+// (and a `for`'s captures) in it. They were not: a break value naming a
+// local of the body did not type, and the loop was void.
 fn loopBreakValueType(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, label_token: usize, return_type: TypeId) -> (TypeId, TypeId) {
     if node_index == ast.NONE { return -> (0, 0) }
     const node = ast_store.Store.get(nodes, node_index)
@@ -896,24 +960,41 @@ fn loopBreakValueType(source: []const u8, path: []const u8, tokens: Buffer, node
         return -> (0, 0)
     }
     if node.tag == ast.Tag.block {
+        var block_scope = symbols_module.initChildScopeFromParent(scope, 8)
+        var found: TypeId = 0
+        var found_value: TypeId = 0
         var child = node.lhs
         var count: usize = 0
-        while child != ast.NONE && count < node.rhs {
-            const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, child, label_token, return_type)
-            if result.0 != 0 { return result }
-            child = ast_store.Store.get(nodes, child).next
+        while found == 0 && child != ast.NONE && count < node.rhs {
+            const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, &block_scope, child, label_token, return_type)
+            found = result.0
+            found_value = result.1
+            const statement = ast_store.Store.get(nodes, child)
+            if found == 0 && (statement.tag == ast.Tag.constant_declaration || statement.tag == ast.Tag.variable_declaration) {
+                bindBreakLocal(source, path, tokens, nodes, types, symbols, &block_scope, child, return_type)
+            }
+            child = statement.next
             count += 1
         }
-        return -> (0, 0)
+        symbols_module.deinitScope(&block_scope)
+        return -> (found, found_value)
     }
     if node.tag == ast.Tag.if_statement {
         const then_result = loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type)
         if then_result.0 != 0 { return then_result }
         return loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.extra, label_token, return_type)
     }
-    if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement || node.tag == ast.Tag.for_statement || node.tag == ast.Tag.inline_for_statement {
+    if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement {
         if label_token == ast.NONE { return -> (0, 0) }
         return loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type)
+    }
+    if node.tag == ast.Tag.for_statement || node.tag == ast.Tag.inline_for_statement {
+        if label_token == ast.NONE { return -> (0, 0) }
+        var loop_scope = symbols_module.initChildScopeFromParent(scope, 8)
+        bindBreakCaptures(source, path, tokens, nodes, types, symbols, &loop_scope, node, return_type)
+        const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, &loop_scope, node.rhs, label_token, return_type)
+        symbols_module.deinitScope(&loop_scope)
+        return result
     }
     if node.tag == ast.Tag.match_statement {
         var arm_index = node.rhs

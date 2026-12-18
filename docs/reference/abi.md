@@ -665,7 +665,9 @@ adds on x86_64:
   thread's registers). In a plugin
   (`--plugin`) each exported function maps an arena of its own after
   storing its parameters, and unmaps it before it returns (its results,
-  `rax` and `rdx`, kept in two more frame words meanwhile); with
+  `rax` and `rdx`, kept in two more frame words meanwhile): Linux `mmap`
+  and `munmap`, for brixOS (`--target=x86_64-brixos`) its own
+  `memory_map` and `memory_unmap`, not its Linux layer; with
   `--stack-arena[=BYTES]` it reserves the arena below its frame instead
   (`sub rsp`, `r14`/`r15` at the reservation) and `leave` gives it back,
   no system call either way (see [Formats](formats.md#shared-objects));
