@@ -1,12 +1,14 @@
 // What needs no complete type does not make a class template's instance
 // over a class declared only: an extern declaration of an object of it,
-// an array of it of unknown bound (`std::unique_ptr<T[]>`). The instance
-// is made at its first use, after the class's definition. Made at the
-// declaration it would hold a class that cannot be laid out yet (it was
-// laid out without it, the pair at 1 byte, and stayed so).
+// an array of it of unknown bound (`std::unique_ptr<T[]>`), a conversion
+// between pointers to it or to void (`is_convertible_v<T *, T *>`). The
+// instance is made at its first use, after the class's definition. Made
+// at the declaration it would hold a class that cannot be laid out yet
+// (it was laid out without it, the pair at 1 byte, and stayed so).
 #include <memory>
 #include <optional>
 #include <stdio.h>
+#include <type_traits>
 #include <utility>
 
 class Later;
@@ -15,6 +17,8 @@ extern std::optional<Later> maybe;
 extern const std::pair<Later, int> constant;
 extern std::pair<Later, char> several[];
 std::unique_ptr<std::pair<Later, char>[]> owned;
+static_assert(std::is_convertible_v<std::pair<Later, char>*, std::pair<Later, char>*>);
+static_assert(std::is_convertible_v<std::pair<Later, short>*, const void*>);
 
 class Later {
 public:

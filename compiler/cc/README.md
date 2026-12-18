@@ -856,9 +856,11 @@ with Later declared only would lay the pair out at 1 byte for good, as
 g++ refuses it (`tests/cpp/diagnostics/sizeofincomplete.cpp`,
 `heldincomplete.cpp`); a pointer or a reference to the class needs
 nothing of it (`sizeof(std::unique_ptr<Later>)`), nor do an extern
-declaration and an array of unknown bound (`extern std::pair<Later,
-char> global;`, `std::unique_ptr<std::pair<Later, char>[]>`: the
-instance is made at its first use, `tests/cpp/declaredonlyinstances.cpp`).
+declaration, an array of unknown bound and a conversion between
+pointers to the same class or to void (`extern std::pair<Later, char>
+global;`, `std::unique_ptr<std::pair<Later, char>[]>`,
+`std::is_convertible_v<T *, T *>`: the instance is made at its first
+use, `tests/cpp/declaredonlyinstances.cpp`).
 An error inside a template instance names the instances being read and
 where each was needed. WTF's `Assertions.cpp` compiles with what came
 next (`tests/cpp/wtfforms2.cpp`, `wtfforms3.cpp`): GCC's
