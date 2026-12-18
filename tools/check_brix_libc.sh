@@ -13,6 +13,13 @@
 #     back, errno, the environment, stdio), and neither the library nor
 #     the program made a call of the Linux layer (the kernel's log names
 #     each such call: "linux call: PROGRAM ...");
+#   - the main thread's identity and stack (tests/threads/
+#     libc_pthreads_brixos.c): gettid is the pid on the first thread (as
+#     on Linux; WebKit's StackBounds tells its main thread so) and none on
+#     another, tgkill takes those ids back (ESRCH once a thread ended),
+#     pthread_kill reaches the main thread from another, and
+#     pthread_getattr_np gives the main thread the kernel's stack window
+#     (memory_region), holding a local, about 8 MiB;
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
 #     sched_getaffinity, pthread_setaffinity_np, sched_getcpu, the names
@@ -138,7 +145,7 @@ echo "ok   libc futex waits and wakes on native brixOS, including deadlines and 
 
 run pthread "cpthread ${BRIX_LIBC_SMP:-1}"
 grep -qx 'native pthreads ok' "$work/pthread.out" && grep -qx 'exit 0' "$work/pthread.out" || fail "native pthreads" "$work/pthread.out"
-echo "ok   native pthreads: four threads, errno, mutexes, heap and files"
+echo "ok   native pthreads: four threads, errno, mutexes, heap and files; gettid is the pid on the main thread, tgkill takes thread ids back, and the main thread's stack is the kernel's 8 MiB window"
 
 run exitgroup "cpthread exitgroup"
 grep -qx 'exit 47' "$work/exitgroup.out" || fail "_exit from a pthread did not end the process" "$work/exitgroup.out"

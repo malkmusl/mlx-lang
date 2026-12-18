@@ -274,7 +274,12 @@ exact-address map inside one anonymous mapping gives back its pages and
 keeps it whole. The mappings whose place the kernel chooses take
 addresses from 16 TiB up and end a page below the start stack (at 128
 TiB less 8 MiB): a map, a reserve or a memory object's mapping that
-would run into it answers no_memory.
+would run into it answers no_memory. memory_region (call 66) says the
+start and end of the mapping that holds an address, and for one in the
+start stack its whole window (the 8 MiB below 128 TiB, made as the stack
+grows into it): mlxlibc's pthread_getattr_np gives the first thread that
+stack, the bounds WebKit's StackBounds stops a script at
+(tests/threads/libc_pthreads_brixos.c, tools/check_brix_libc.sh).
 projects/brix/tools/regions maps 20,000 regions and cuts them at random
 on a machine whose memory was filled and emptied once, fills the table,
 and holds 40 memory objects at once (tools/check_brix_regions.sh).
@@ -330,8 +335,12 @@ gives a 128-byte record for every thread of a process, or of every
 process the caller may see. A thread is named by a handle, by its id
 (with 0x100 in `what`: the detached threads of std and of the C library
 have no handle), or by 0 for the caller. While no program holds a
-thread to a set the scheduler reads no set. `sysinfo threads [PID]`
-prints the list:
+thread to a set the scheduler reads no set. mlxlibc says a C program's
+threads by the ids Linux would: gettid is the pid on the process's first
+thread (its record says so: FIRST) and the native id with bit 30 set on
+any other, which is no pid; tgkill and tkill take both back (ESRCH for a
+thread that ended), and pthread_kill reaches the first thread from
+another. `sysinfo threads [PID]` prints the list:
 
     threads: 3
     process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events
