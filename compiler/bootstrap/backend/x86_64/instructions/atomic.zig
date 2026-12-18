@@ -12,8 +12,11 @@ const lir = @import("../../../ir/lir.zig");
 const Encoder = @import("../encoder.zig").Encoder;
 const Reg = @import("../target.zig").Register;
 
-/// Slot namespace of a compare-exchange's (bool, T) answer.
-const CMPXCHG_BLOCK: u32 = 0xd000_0000;
+/// Slot namespace of a compare-exchange's (bool, T) answer, by its LIR
+/// instruction. The frame's slots share one map: 0x9..0xe are other
+/// namespaces' (0xd000_0000 | node is a while's value), the locals' tokens
+/// lie below and the synthetic locals count down from 0xffff_ffff.
+const CMPXCHG_BLOCK: u32 = 0x8000_0000;
 
 // ── binary ──────────────────────────────────────────────────────────────────
 
