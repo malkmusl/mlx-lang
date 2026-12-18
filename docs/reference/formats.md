@@ -165,8 +165,12 @@ functions and the functions it hands out as pointers alike.
 Mlx program (an OBS plugin): each exported function, on entry, reserves an
 aggregate arena of its own (256 MiB of address space, `MAP_NORESERVE`:
 only the pages it touches count) and unmaps it on return, keeping its
-results. Calls on several of the host's threads at once each have their
-own, and a host calling for hours does not grow the process. What has to
+results; a plugin for brixOS does so by brixOS's own `memory_map` and
+`memory_unmap` (whose pages also come when touched), not the Linux
+layer's `mmap` and `munmap` (`tools/check_brix_libc.sh` runs such
+exports there and finds no call of the Linux layer). Calls on several of
+the host's threads at once each have their own, and a host calling for
+hours does not grow the process. What has to
 outlive a call goes in memory from an allocator; functions handed to the
 host as callbacks are `export fn` too. `tests/run_foreign.sh` loads
 `tests/support/plugin_library.mlx` from python3 (ctypes) and calls it on

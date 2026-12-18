@@ -28,12 +28,19 @@
 #     the plugin's init runs) instead of setting an upcall over it, so a
 #     SIGUSR1 handler the program sets afterwards runs, the plugin sees
 #     it, and a store through address 0 in the plugin is reported once
-#     (the plugin is built with --stack-arena, as mlxlibc is: an export's
-#     mapped arena is still a Linux mmap on brixOS, which the check of
-#     the Linux layer below would see); SIG_DFL for SIGSEGV leaves the
-#     plugin's std.crash in place, and a C fault handler that finds
+#     (the plugin is built with --stack-arena, as mlxlibc is); SIG_DFL
+#     for SIGSEGV leaves the plugin's std.crash in place, and a C fault
+#     handler that finds
 #     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
 #     fault it does not know) faults again into the plugin's report;
+#   - plugins of Mlx built without --stack-arena, as libvoyager.so and
+#     libmlxwebport.so are (tests/threads/libc_plugin_arena_brixos.c and
+#     .mlx, plugin_arena_switch.mlx): each export maps its arena on entry
+#     and unmaps it on return by memory_map and memory_unmap, not the
+#     Linux layer's mmap and munmap: 400 calls that write 1 MiB of their
+#     arena each (more than the machine has: only arenas unmapped on
+#     return give it back) and 2000 of an export that switches inside its
+#     arena (unmapped by the base its frame kept);
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
 #     sched_getaffinity (also of a thread its gettid names),
@@ -126,6 +133,9 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix tests/threads/libc_futex_brixos.mlx -o "$work/libcfutex"
 "$compiler" --quiet $brix --plugin --stack-arena --soname=libupcallplugin.so --init=upcall_plugin_initialize \
     tests/threads/libc_upcall_plugin_brixos.mlx -o "$work/libupcallplugin.so"
+# (Without --stack-arena: each export's arena mapped for its call.)
+"$compiler" --quiet $brix --plugin --soname=libarenaplugin.so tests/threads/libc_plugin_arena_brixos.mlx -o "$work/libarenaplugin.so"
+"$compiler" --quiet $brix --plugin --soname=libswitchplugin.so tests/threads/plugin_arena_switch.mlx -o "$work/libswitchplugin.so"
 "$compiler" --quiet $brix projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet $brix projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx compiler/libc/api/sched.mlx
@@ -146,6 +156,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" -nostdlib++ --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppthread" tests/threads/libc_pthreads_brixos.cpp 2> "$work/cc.err" || fail "mlx-cc C++ pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cthreadctl" tests/threads/libc_thread_control_brixos.c 2> "$work/cc.err" || fail "mlx-cc thread control test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cupcall" tests/threads/libc_upcall_plugin_brixos.c "$work/libupcallplugin.so" 2> "$work/cc.err" || fail "mlx-cc upcall plugin test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/carena" tests/threads/libc_plugin_arena_brixos.c "$work/libarenaplugin.so" "$work/libswitchplugin.so" 2> "$work/cc.err" || fail "mlx-cc plugin arena test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
@@ -170,7 +181,8 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" \
+    "carena=$work/carena" "libarenaplugin.so=$work/libarenaplugin.so" "libswitchplugin.so=$work/libswitchplugin.so"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -258,6 +270,12 @@ grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
 echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
 
+# (Up to 2 minutes: 400 MiB of pages made and given back under TCG.)
+run pluginarena "carena" 1200
+printf 'plugin arenas ok\nexit 0\n' > "$work/pluginarena.expected"
+diff "$work/pluginarena.expected" "$work/pluginarena.out" > "$work/pluginarena.diff" || fail "plugins of Mlx without --stack-arena (each export's arena mapped for its call): $(cat "$work/pluginarena.diff")" "$work/pluginarena.out"
+echo "ok   plugins of Mlx without --stack-arena map each export's arena by memory_map and unmap it by memory_unmap: 400 calls writing 1 MiB of a fresh arena (more than the machine has) and 2000 of an export that switches inside its arena"
+
 run threadcontrol "cthreadctl ${BRIX_LIBC_SMP:-1}"
 printf 'sets ok\nthreads ok\nnames ok\nclocks ok\nthread control ok\nexit 0\n' > "$work/threadcontrol.expected"
 diff "$work/threadcontrol.expected" "$work/threadcontrol.out" > "$work/threadcontrol.diff" || fail "a thread's control through the C library: $(cat "$work/threadcontrol.diff")" "$work/threadcontrol.out"
@@ -311,7 +329,7 @@ diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.d
 echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler; a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
 
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|carena|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

@@ -3426,6 +3426,13 @@ faults again into std.crash's report, and SIG_DFL for a signal C never
 handled leaves a module's handler of its kind alone
 (tests/threads/libc_upcall_plugin_brixos.c, tools/check_brix_libc.sh).
 
+A plugin of Mlx built for brixOS without --stack-arena (libvoyager.so
+and libmlxwebport.so are) maps each export's arena on entry and unmaps
+it on return by the native memory_map and memory_unmap (256 MiB of
+addresses whose pages come when touched), as a program's start maps its
+arena by memory_map: an exported call makes no call of the Linux layer
+(tests/threads/libc_plugin_arena_brixos.c, tools/check_brix_libc.sh).
+
 An event can go to one thread (thread_event, call 100; event_send with
 DETAILED gives a process's event a detail too): it waits in that
 thread's own queue (eight) and the upcall runs for it on that thread,
