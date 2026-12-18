@@ -96,9 +96,9 @@
 #      by the wheel: frames composed (the scrolling thread moves the
 #      layers), no layer painted again on the main thread (VOYAGER_TRACE's
 #      "voyager: compositor paints P frames F fps R"), the page's scroll
-#      events seen (its title); then by a drag of the scrollbar and
-#      Page Down: far down, only what comes into view painted (the layers'
-#      recordings, MLX_TRACE_LAYER_PAINTS);
+#      events seen (its title); then by a drag of the scrollbar, Page Down
+#      and Down (a line a key): far down, only what comes into view
+#      painted (the layers' recordings, MLX_TRACE_LAYER_PAINTS);
 #  23. accelerated animations (M8): projects/voyager/tests/animation.html's
 #      CSS animations of transform and opacity composed at the display's
 #      rate on the compositor thread (its frames a second, 90% of the rate
@@ -754,10 +754,11 @@ field_of() { # LINE NAME: the number after NAME
 # 22: the wheel scrolls a long page on the scrolling thread: frames are
 # composed, nothing is painted again on the main thread, which hears of
 # the scroll (the title). Then a drag of the overlay scrollbar's thumb (at
-# the page's right edge, 740 pixels wide) and Page Down twice: the page goes far
-# down, and what is painted meanwhile (MLX_TRACE_LAYER_PAINTS: each layer's
-# recording and its rectangle) is only what comes into view, below what
-# had been painted, never again what was (nor the scrollbar's layer).
+# the page's right edge, 740 pixels wide), Page Down twice and Down three
+# times: the page goes far down, and what is painted meanwhile
+# (MLX_TRACE_LAYER_PAINTS: each layer's recording and its rectangle) is
+# only what comes into view, below what had been painted, never again what
+# was (nor the scrollbar's layer).
 write_runner "$work/voyager-longpage" long.html MLX_TRACE_LAYER_PAINTS=1
 {
     printf 'wait 9000\npointer %d %d\n' $(( x0 + 400 )) $(( y0 + 300 ))
@@ -765,7 +766,9 @@ write_runner "$work/voyager-longpage" long.html MLX_TRACE_LAYER_PAINTS=1
     printf 'wait 1500\npointer %d %d\nwait 300\npress 272\nwait 100\n' $(( x0 + 733 )) $(( y0 + 16 ))
     for y in 56 96 136; do printf 'pointer %d %d\nwait 100\n' $(( x0 + 733 )) $(( y0 + y )); done
     printf 'wait 200\nrelease 272\nwait 1000\n'
-    printf 'down 109\nup 109\nwait 800\ndown 109\nup 109\nwait 2000\nshot %s\nclose\n' "$work/longpage.ppm"
+    printf 'down 109\nup 109\nwait 800\ndown 109\nup 109\nwait 2000\n'
+    for _ in 1 2 3; do printf 'down 108\nup 108\nwait 500\n'; done
+    printf 'wait 1500\nshot %s\nclose\n' "$work/longpage.ppm"
 } > "$work/longpage.script"
 run_scenario longpage "$work/longpage.script" "$work/voyager-longpage"
 log=$work/voyager.log
@@ -780,6 +783,9 @@ grep -q "^voyager: title long:[1-9]" "$log" || { cat "$log" >&2; fail "the wheel
 echo "ok   the wheel scrolls a long page on the scrolling thread: $(( frames_after - frames_before )) frames composed, no layer painted again on the main thread ($paints_after paints in all)"
 scrolled=$(grep -o "^voyager: title long:[0-9]*" "$log" | tail -1 | cut -d: -f3)
 (( ${scrolled:-0} >= 2000 )) || { cat "$log" >&2; fail "the scrollbar's drag and Page Down did not scroll the long page (to ${scrolled:-nothing})"; }
+# Down: a line a key (WebKit's 40 pixels) from where Page Down left it.
+paged=$(awk '/^voyager: key 108 / { exit } /^voyager: title long:/ { split($3, at, ":"); value = at[2] } END { print value }' "$log")
+(( ${scrolled:-0} >= ${paged:-0} + 100 )) || { cat "$log" >&2; fail "Down did not scroll the long page a line a key (${paged:-nothing}, then ${scrolled:-nothing})"; }
 # (The recordings after the click: each below the bottom of all painted
 # before it, the page's layer only.)
 again=$(awk '
@@ -791,7 +797,7 @@ again=$(awk '
         if ($3 == "RenderView" && bottom > painted) painted = bottom
     }' "$log")
 [[ -z "$again" ]] || { cat "$log" >&2; fail "the scrollbar's drag or the keys painted again what was painted ($again)"; }
-echo "ok   a drag of the scrollbar and Page Down scroll the page to $scrolled: only what comes into view is painted, nothing again"
+echo "ok   a drag of the scrollbar, Page Down and Down scroll the page to $paged and $scrolled: only what comes into view is painted, nothing again"
 # 23: CSS animations of transform and opacity run on the compositor's
 # clock: frames at the display's rate, no paint; requestAnimationFrame on
 # the same clock (the page's title: animation frames a second).

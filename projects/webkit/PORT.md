@@ -177,9 +177,11 @@ mlx-cc compiles both as released now:
   webkit-mlx-voyager`, mlx-out/webkit/mlx/bin/voyager). engine.cpp is
   WebCore in the process (the port's clients, a chrome client that notes
   repaints, an editor client that lets text be edited, the keys' editing
-  commands) and calls libvoyager.so (voyager.mlx), a std.ui.host window on
-  the compositor drawn into wl_shm buffers: each frame the engine paints
-  the view into the buffer's pixels; the pointer, the wheel, keys with
+  commands and WPE's key identifiers, by which WebCore's EventHandler
+  scrolls a line on Down and moves the focus on Tab) and calls
+  libvoyager.so (voyager.mlx), a std.ui.host window on the compositor
+  drawn into wl_shm buffers: each frame the engine paints the view into
+  the buffer's pixels; the pointer, the wheel, keys with
   their text, the window's size and a 15 ms tick (WTF's RunLoop cycle and
   the page's rendering update) go to the engine; Ctrl+C and Ctrl+V go
   through the compositor's clipboard. tools/check_voyager.sh runs it

@@ -278,30 +278,33 @@ private:
     std::unique_ptr<MlxLayerTreeHost>& m_host;
 };
 
-// A key that types nothing: its DOM key, its Windows key code (WebCore's
-// key codes are Windows'), and the editing command it is in an editable
-// element (none: the page's).
+// A key that types nothing: its DOM key, its key identifier (the older
+// name WebCore's EventHandler goes by for a key's default action: "Down"
+// scrolls a line, "U+0009" moves the focus, "PageDown" a page; WPE's
+// names), its Windows key code (WebCore's key codes are Windows'), and
+// the editing command it is in an editable element (none: the page's).
 struct EditingKey {
     unsigned code;
     ASCIILiteral key;
+    ASCIILiteral keyIdentifier;
     int windowsKeyCode;
     ASCIILiteral command;
 };
 
 constexpr EditingKey editingKeys[] = {
-    { 14, "Backspace"_s, 0x08, "DeleteBackward"_s },
-    { 15, "Tab"_s, 0x09, ""_s },
-    { 28, "Enter"_s, 0x0D, "InsertNewline"_s },
-    { 1, "Escape"_s, 0x1B, ""_s },
-    { 111, "Delete"_s, 0x2E, "DeleteForward"_s },
-    { 105, "ArrowLeft"_s, 0x25, "MoveLeft"_s },
-    { 103, "ArrowUp"_s, 0x26, "MoveUp"_s },
-    { 106, "ArrowRight"_s, 0x27, "MoveRight"_s },
-    { 108, "ArrowDown"_s, 0x28, "MoveDown"_s },
-    { 102, "Home"_s, 0x24, "MoveToBeginningOfLine"_s },
-    { 107, "End"_s, 0x23, "MoveToEndOfLine"_s },
-    { 104, "PageUp"_s, 0x21, "ScrollPageBackward"_s },
-    { 109, "PageDown"_s, 0x22, "ScrollPageForward"_s },
+    { 14, "Backspace"_s, "U+0008"_s, 0x08, "DeleteBackward"_s },
+    { 15, "Tab"_s, "U+0009"_s, 0x09, ""_s },
+    { 28, "Enter"_s, "Enter"_s, 0x0D, "InsertNewline"_s },
+    { 1, "Escape"_s, "U+001B"_s, 0x1B, ""_s },
+    { 111, "Delete"_s, "U+007F"_s, 0x2E, "DeleteForward"_s },
+    { 105, "ArrowLeft"_s, "Left"_s, 0x25, "MoveLeft"_s },
+    { 103, "ArrowUp"_s, "Up"_s, 0x26, "MoveUp"_s },
+    { 106, "ArrowRight"_s, "Right"_s, 0x27, "MoveRight"_s },
+    { 108, "ArrowDown"_s, "Down"_s, 0x28, "MoveDown"_s },
+    { 102, "Home"_s, "Home"_s, 0x24, "MoveToBeginningOfLine"_s },
+    { 107, "End"_s, "End"_s, 0x23, "MoveToEndOfLine"_s },
+    { 104, "PageUp"_s, "PageUp"_s, 0x21, "ScrollPageBackward"_s },
+    { 109, "PageDown"_s, "PageDown"_s, 0x22, "ScrollPageForward"_s },
 };
 
 // The editor client: editing allowed (WebCore's empty one refuses every
@@ -1092,11 +1095,12 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
     if (editing)
         typed = code == 28 ? "\r"_s : code == 15 ? "\t"_s : code == 14 ? "\b"_s : String();
     String key = editing ? String(editing->key) : typed;
+    String keyIdentifier = editing ? String(editing->keyIdentifier) : typed;
     int windowsKeyCode = editing ? editing->windowsKeyCode : 0;
     if (!editing && typed.length() == 1 && isASCIIAlphanumeric(typed[0]))
         windowsKeyCode = toASCIIUpper(typed[0]);
     auto type = down ? PlatformEvent::Type::KeyDown : PlatformEvent::Type::KeyUp;
-    PlatformKeyboardEvent event(type, down ? typed : String(), down ? typed : String(), key, key, key, windowsKeyCode, false, false, false, modifiersOf(modifiers), MonotonicTime::now());
+    PlatformKeyboardEvent event(type, down ? typed : String(), down ? typed : String(), key, key, keyIdentifier, windowsKeyCode, false, false, false, modifiersOf(modifiers), MonotonicTime::now());
     bool handled = tab->frame->eventHandler().keyEvent(event);
     tab->dirty = true;
     if (engine->trace && down) {
