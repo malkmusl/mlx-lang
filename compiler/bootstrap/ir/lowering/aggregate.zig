@@ -52,7 +52,10 @@ pub fn lowerTupleLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index 
             });
         }
         if (isSlice(builder, field.type_id)) {
-            const length = builder.slice_lengths.get(value) orelse return null;
+            const length = builder.slice_lengths.get(value) orelse {
+                try builder.refuse(value_node, "Stage 0 cannot lower this slice value: its length is not known here");
+                return null;
+            };
             const length_offset = try builder.emitInst(.{
                 .opcode = .const_i,
                 .type_id = offset_type,
@@ -143,7 +146,10 @@ pub fn lowerLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index {
             _ = try builder.emitInst(.{ .opcode = .store, .type_id = field.type_id, .data = .{ .store = .{ .ptr = address, .val = value } } });
         }
         if (isSlice(builder, field.type_id)) {
-            const length = builder.slice_lengths.get(value) orelse return null;
+            const length = builder.slice_lengths.get(value) orelse {
+                try builder.refuse(value_node, "Stage 0 cannot lower this slice value: its length is not known here");
+                return null;
+            };
             const length_offset = try builder.emitInst(.{ .opcode = .const_i, .type_id = offset_type, .data = .{ .const_i = field.offset + 8 } });
             const length_type = try builder.sema.type_pool.internSizeInt(false);
             const length_pointer_type = try builder.sema.type_pool.internPtr(length_type, false);

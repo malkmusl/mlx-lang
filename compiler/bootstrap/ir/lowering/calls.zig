@@ -79,7 +79,12 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         try arguments.append(builder.allocator, abi_argument);
         runtime_args += 1;
         if (isSlice(builder, argument_type)) {
-            const length = builder.slice_lengths.get(argument) orelse return null;
+            const length = builder.slice_lengths.get(argument) orelse {
+                // A slice whose length the lowering lost is an error, not
+                // a call left out of the program.
+                try builder.refuse(argument_node, "Stage 0 cannot lower this slice value: its length is not known here");
+                return null;
+            };
             try arguments.append(builder.allocator, length);
             runtime_args += 1;
         }
