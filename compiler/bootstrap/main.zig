@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer allocator.free(args);
 
     if (args.len < 2) {
-        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm]\n", .{});
+        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm] [--max-errors=N]\n", .{});
         return 1;
     }
     const path = args[1];
@@ -46,6 +46,12 @@ pub fn main(init: std.process.Init) !u8 {
     var runtime_safety = true;
     var dump_ast = false;
     var out_path: []const u8 = "out";
+    // The error cap: 100 by default, MLX0_MAX_ERRORS or --max-errors=N
+    // replace it, and 0 lifts it so the whole list can be seen.
+    var max_errors: u32 = diag.DiagnosticEngine.default_max_errors;
+    if (init.environ_map.get("MLX0_MAX_ERRORS")) |text| {
+        max_errors = std.fmt.parseInt(u32, text, 10) catch max_errors;
+    }
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -66,6 +72,11 @@ pub fn main(init: std.process.Init) !u8 {
             runtime_safety = false;
         } else if (std.mem.eql(u8, arg, "--dump-ast")) {
             dump_ast = true;
+        } else if (std.mem.startsWith(u8, arg, "--max-errors=")) {
+            max_errors = std.fmt.parseInt(u32, arg["--max-errors=".len..], 10) catch {
+                std.debug.print("mlx0: --max-errors takes a number (0: no cap)\n", .{});
+                return 1;
+            };
         } else if (std.mem.startsWith(u8, arg, "-o")) {
             if (arg.len == 2) {
                 i += 1;
@@ -85,11 +96,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     var engine = diag.DiagnosticEngine.init(allocator, &source_manager);
     defer engine.deinit();
+    engine.max_errors = if (max_errors == 0) std.math.maxInt(u32) else max_errors;
 
     // Stages 1-4: recursively load, lex and parse the complete module graph.
     progress(show_progress, 1, progress_steps, "load and parse module graph");
     const modules = @import("modules/root.zig");
-    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{ .std_root = "std/src" });
+    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{
+        .std_root = "std/src",
+        .builtin = .{ .runtime_safety = runtime_safety },
+    });
     defer module_loader.deinit();
     const root_module_id = module_loader.loadRoot(path) catch |err| {
         std.debug.print("Fatal parse error: {}\n", .{err});
@@ -293,10 +308,15 @@ pub fn main(init: std.process.Init) !u8 {
         traceValue(trace_enabled, "first-pass text bytes: ", @intCast(text_size));
         traceHex(trace_enabled, "rodata virtual address: ", @intCast(rodata_vaddr));
 
+        // The modules' variables follow .rodata on a page of their own.
+        const data_vaddr: u64 = elf64_mod.alignUp(rodata_vaddr + x86_gen.rodata.items.len, 0x1000);
+
         progress(show_progress, 6, progress_steps, "finalize layout and backend fixups");
-        if (x86_gen.rodata.items.len > 0) {
-            // Phase 2: set rodata_vaddr and regenerate with correct string addresses.
+        if (x86_gen.rodata.items.len > 0 or x86_gen.lir.globals.items.len > 0) {
+            // Phase 2: set rodata_vaddr and data_vaddr and regenerate with
+            // the strings' and the globals' addresses.
             x86_gen.rodata_vaddr = rodata_vaddr;
+            x86_gen.data_vaddr = data_vaddr;
             // Reset encoder and virtual register allocator for clean re-generation.
             enc.buf.clearRetainingCapacity();
             enc.fixups.clearRetainingCapacity();
@@ -323,7 +343,7 @@ pub fn main(init: std.process.Init) !u8 {
 
         // writeExecutable with rodata slice
         progress(show_progress, 7, progress_steps, "write ELF64 executable");
-        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items) catch |err| {
+        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items, .{ .vaddr = data_vaddr, .size = x86_gen.data_size }) catch |err| {
             std.debug.print("ELF64 write failed: {}\n", .{err});
             return 1;
         };
@@ -354,4 +374,5 @@ test {
     _ = @import("platform/linux/posix.zig");
     _ = @import("modules/root.zig");
     _ = @import("modules/resolver.zig");
+    _ = @import("modules/builtin_module.zig");
 }

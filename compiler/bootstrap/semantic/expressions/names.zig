@@ -168,7 +168,7 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
                 }
             }
         }
-        if (sema.aggregateMethod(type_value, field_name)) |method| {
+        if (try sema.findAggregateMethod(type_value, field_name)) |method| {
             const SemaType = @TypeOf(sema.*);
             const method_sema: *SemaType = @ptrFromInt(method.analysis_address);
             const method_node = method_sema.ast_tree.nodes.get(method.declaration);
@@ -191,7 +191,7 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
             try sema.node_types.put(node_idx, method_type);
             return method_type;
         }
-        if (sema.aggregateConstant(type_value, field_name)) |constant| {
+        if (try sema.findAggregateConstant(type_value, field_name)) |constant| {
             const SemaType = @TypeOf(sema.*);
             const owner_sema: *SemaType = @ptrFromInt(constant.analysis_address);
             const constant_type = owner_sema.node_types.get(constant.declaration) orelse {
@@ -228,10 +228,13 @@ fn analyzeFieldAccess(sema: anytype, node_idx: Node.Index, scope: *Scope) std.me
         },
         else => null,
     };
-    if (method_owner) |owner| if (sema.aggregateMethod(owner, field_name)) |method| {
+    if (method_owner) |owner| if (try sema.findAggregateMethod(owner, field_name)) |method| {
         const SemaType = @TypeOf(sema.*);
         const target_sema: *SemaType = @ptrFromInt(method.analysis_address);
         const method_node = target_sema.ast_tree.nodes.get(method.declaration);
+        if (method.analysis_address != @intFromPtr(sema) and !method_node.decl_flags.public) {
+            try sema.reportError(3003, .resolve, field_token.start, "Aggregate method is private");
+        }
         const method_type = target_sema.node_types.get(method.declaration) orelse target_sema.node_types.get(method_node.data.lhs) orelse {
             try sema.reportError(4001, .sema, field_token.start, "Aggregate method type is unavailable");
             return sema.putBuiltinResult(node_idx, try sema.type_pool.internPrimitive(.void_type));

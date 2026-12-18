@@ -1,12 +1,19 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const lir = @import("../lir.zig");
 const Inst = lir.Inst;
+const globals = @import("globals.zig");
 
 pub fn lowerAddress(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
     return switch (node.tag) {
-        .identifier => lowerIdentifier(builder, node),
-        .field_access => lowerField(builder, node_index),
+        .identifier => if (try globals.named(builder, node_index)) |global|
+            try globals.address(builder, global.word, builder.sema.node_types.get(node_index) orelse return null)
+        else
+            lowerIdentifier(builder, node),
+        .field_access => if (try globals.named(builder, node_index)) |global|
+            try globals.address(builder, global.word, builder.sema.node_types.get(node_index) orelse return null)
+        else
+            try lowerField(builder, node_index),
         .array_access => lowerIndex(builder, node_index),
         .unary_op => if (builder.sema.ast_tree.tokens[node.main_token].tag == .dot_asterisk)
             builder.lowerNode(node.data.lhs)

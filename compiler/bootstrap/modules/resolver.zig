@@ -22,6 +22,8 @@ pub const PackageMap = std.StringHashMap([]const u8);
 pub const ResolveOptions = struct {
     std_root: []const u8,
     packages: ?*const PackageMap = null,
+    /// What the `builtin` module says (modules/builtin_module.zig).
+    builtin: @import("builtin_module.zig").Options = .{},
 };
 
 pub const ResolveError = error{

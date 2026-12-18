@@ -8,7 +8,7 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     const expression = if (node.data.rhs == std.math.maxInt(u32))
         null
     else
-        try builder.lowerNode(node.data.rhs);
+        try builder.lowerTyped(node.data.rhs, builder.current_return_type.?);
     const return_type = builder.current_return_type.?;
     const expression_type = if (expression != null) builder.sema.type_pool.get(builder.sema.node_types.get(node.data.rhs).?) else null;
     const is_error_union = expression_type != null and expression_type.?.data == .error_union;

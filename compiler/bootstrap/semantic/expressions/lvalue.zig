@@ -17,6 +17,8 @@ fn validateMutableWithState(sema: anytype, node_index: Node.Index, scope: *Scope
         const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
         const symbol = scope.get(source[token.start..token.end]) orelse break :blk try sema.analyzeNode(node_index, scope);
         try sema.node_types.put(node_index, symbol.type_id);
+        // (Lowering finds a module's variable by its declaration.)
+        try sema.resolved_decls.put(node_index, symbol.decl_node);
         break :blk symbol.type_id;
     } else try sema.analyzeNode(node_index, scope);
     if (!isAddressable(sema, node_index)) {
@@ -55,7 +57,16 @@ pub fn isConstStorage(sema: anytype, node_index: Node.Index, scope: *Scope) bool
             const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
             break :blk if (scope.get(source[token.start..token.end])) |symbol| symbol.is_const else true;
         },
-        .field_access => isConstStorage(sema, node.data.lhs, scope),
+        .field_access => blk: {
+            // A module's declaration: its variables are storage to assign.
+            if (sema.external_decls.get(node_index)) |external| {
+                if (external.is_function or external.analysis_address == 0) break :blk true;
+                const SemaType = @TypeOf(sema.*);
+                const owner: *const SemaType = @ptrFromInt(external.analysis_address);
+                break :blk owner.ast_tree.nodes.get(external.declaration).tag != .var_decl;
+            }
+            break :blk isConstStorage(sema, node.data.lhs, scope);
+        },
         .array_access => blk: {
             const container_id = sema.node_types.get(node.data.lhs) orelse break :blk true;
             const container = sema.type_pool.get(container_id);

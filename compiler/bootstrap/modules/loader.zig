@@ -10,6 +10,7 @@ const Parser = @import("../syntax/parser.zig").Parser;
 const SourceManager = @import("../source/source_manager.zig").SourceManager;
 const DiagnosticEngine = @import("../source/diagnostics.zig").DiagnosticEngine;
 const resolver = @import("resolver.zig");
+const builtin_module = @import("builtin_module.zig");
 
 pub const LoadedModule = struct {
     source_id: u32,
@@ -93,13 +94,11 @@ pub const Loader = struct {
         });
         self.graph.setState(entry.id, .loading);
 
-        if (std.mem.eql(u8, canonical_path, "builtin")) {
-            self.graph.setState(entry.id, .loaded);
-            return entry.id;
-        }
-
         const bytes = if (memory_text) |text|
             try self.allocator.dupe(u8, text)
+        else if (std.mem.eql(u8, canonical_path, "builtin"))
+            // No file: the compiler writes it for its target.
+            try builtin_module.text(self.allocator, self.options.builtin)
         else
             std.Io.Dir.readFileAlloc(.cwd(), self.io, canonical_path, self.allocator, @enumFromInt(10 * 1024 * 1024)) catch {
                 self.graph.setState(entry.id, .failed);

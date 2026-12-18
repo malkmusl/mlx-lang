@@ -34,6 +34,52 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         }
     }
 
+    // The type exists (with no layout yet) before its members are read:
+    // `Self`, the name it is bound to, and the constants are known to the
+    // field types (`bytes: [SIZE]u8`, `next: ?*Self`) and the methods.
+    const aggregate_type = try sema.type_pool.reserveAggregate(kind);
+    sema.type_pool.setAggregateOwner(aggregate_type, @intFromPtr(sema));
+    try sema.type_values.put(node_index, aggregate_type);
+    const result_type = try sema.type_pool.internPrimitive(.type_type);
+    try sema.node_types.put(node_index, result_type);
+
+    var member_scope = Scope.init(sema.allocator, scope);
+    defer member_scope.deinit();
+    try member_scope.put("Self", .{
+        .name = "Self",
+        .decl_node = node_index,
+        .type_id = result_type,
+        .is_const = true,
+    });
+    if (sema.takeAggregateBindingName(node_index)) |binding_name| {
+        try member_scope.put(binding_name, .{
+            .name = binding_name,
+            .decl_node = node_index,
+            .type_id = result_type,
+            .is_const = true,
+        });
+    }
+
+    const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
+    // The constants first: field types and methods use them.
+    var constant_index = node.data.lhs + 1;
+    while (constant_index < node.data.rhs) : (constant_index += 1) {
+        const member_index = sema.ast_tree.extra_data[constant_index];
+        const member = sema.ast_tree.nodes.get(member_index);
+        if (member.tag != .const_decl) continue;
+        const name_token = sema.ast_tree.tokens[member.data.lhs];
+        _ = try sema.analyzeNode(member_index, &member_scope);
+        if (sema.const_values.get(member_index) == null and sema.type_values.get(member_index) == null) {
+            try sema.reportError(5001, .@"comptime", name_token.start, "Aggregate constant must be a comptime integer or a type in Stage 0");
+        }
+        try sema.registerAggregateConstant(.{
+            .owner_type = aggregate_type,
+            .name = source[name_token.start..name_token.end],
+            .declaration = member_index,
+            .analysis_address = @intFromPtr(sema),
+        });
+    }
+
     var fields = std.ArrayList(TypePool.AggregateFieldInput).empty;
     defer fields.deinit(sema.allocator);
     var names = std.StringHashMap(void).init(sema.allocator);
@@ -41,7 +87,6 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
     var enum_values = std.AutoHashMap(u64, void).init(sema.allocator);
     defer enum_values.deinit();
 
-    const source = sema.diags.source_manager.getFile(sema.source_id).?.content;
     var extra_index = node.data.lhs + 1;
     var next_tag_value: u64 = 0;
     var reported_unsupported_variable = false;
@@ -67,14 +112,14 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         }
 
         const member_type: Type.Id = switch (member.tag) {
-            .field_decl => try sema.resolveBuiltinTypeArg(member.data.lhs, scope) orelse {
+            .field_decl => try sema.resolveBuiltinTypeArg(member.data.lhs, &member_scope) orelse {
                 try sema.reportError(5005, .@"comptime", name_token.start, "Struct field type could not be resolved");
                 continue;
             },
             .union_member => if (member.data.lhs == std.math.maxInt(u32))
                 try sema.type_pool.internPrimitive(.void_type)
             else
-                try sema.resolveBuiltinTypeArg(member.data.lhs, scope) orelse {
+                try sema.resolveBuiltinTypeArg(member.data.lhs, &member_scope) orelse {
                     try sema.reportError(5005, .@"comptime", name_token.start, "Union member type could not be resolved");
                     continue;
                 },
@@ -88,7 +133,7 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         var tag_value: ?u64 = null;
         if (member.tag == .enum_member) {
             if (member.data.rhs != std.math.maxInt(u32)) {
-                _ = try sema.analyzeNode(member.data.rhs, scope);
+                _ = try sema.analyzeNode(member.data.rhs, &member_scope);
                 tag_value = sema.const_values.get(member.data.rhs) orelse blk: {
                     try sema.reportError(5001, .@"comptime", name_token.start, "Enum value must be a comptime integer");
                     break :blk next_tag_value;
@@ -128,46 +173,19 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         }
     }
 
-    const aggregate_type = sema.type_pool.internAggregate(
-        kind,
+    sema.type_pool.completeAggregate(
+        aggregate_type,
         fields.items,
         backing_type,
         null,
         node.decl_flags.aggregate_nonexhaustive,
-    ) catch {
-        try sema.reportError(5005, .@"comptime", sema.ast_tree.tokens[node.main_token].start, "Aggregate layout could not be computed");
-        return sema.type_pool.internPrimitive(.type_type);
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try sema.reportError(5005, .@"comptime", sema.ast_tree.tokens[node.main_token].start, "Aggregate layout could not be computed");
+            return result_type;
+        },
     };
-    try sema.type_values.put(node_index, aggregate_type);
-    const result_type = try sema.type_pool.internPrimitive(.type_type);
-    try sema.node_types.put(node_index, result_type);
-
-    var member_scope = Scope.init(sema.allocator, scope);
-    defer member_scope.deinit();
-    try member_scope.put("Self", .{
-        .name = "Self",
-        .decl_node = node_index,
-        .type_id = result_type,
-        .is_const = true,
-    });
-
-    extra_index = node.data.lhs + 1;
-    while (extra_index < node.data.rhs) : (extra_index += 1) {
-        const member_index = sema.ast_tree.extra_data[extra_index];
-        const member = sema.ast_tree.nodes.get(member_index);
-        if (member.tag != .const_decl) continue;
-        const name_token = sema.ast_tree.tokens[member.data.lhs];
-        _ = try sema.analyzeNode(member_index, &member_scope);
-        if (sema.const_values.get(member_index) == null and sema.type_values.get(member_index) == null) {
-            try sema.reportError(5001, .@"comptime", name_token.start, "Aggregate constant must be a comptime integer or a type in Stage 0");
-        }
-        try sema.registerAggregateConstant(.{
-            .owner_type = aggregate_type,
-            .name = source[name_token.start..name_token.end],
-            .declaration = member_index,
-            .analysis_address = @intFromPtr(sema),
-        });
-    }
 
     extra_index = node.data.lhs + 1;
     while (extra_index < node.data.rhs) : (extra_index += 1) {

@@ -31,6 +31,7 @@ fn analyzeBinding(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Al
     const src = sema.diags.source_manager.getFile(sema.source_id).?.content;
     const ident_tok = sema.ast_tree.tokens[ident_tok_idx];
     const name = src[ident_tok.start..ident_tok.end];
+    sema.setAggregateBindingName(init_node, name);
     const inferred_type = try sema.analyzeNode(init_node, scope);
 
     var declared_type: Type.Id = inferred_type;

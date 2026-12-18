@@ -2,6 +2,7 @@ const Node = @import("../../syntax/ast.zig").Node;
 const Scope = @import("../scope.zig").Scope;
 const Type = @import("../type.zig").Type;
 const lvalue = @import("lvalue.zig");
+const integer_semantics = @import("../numbers/integer.zig");
 
 pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !?Type.Id {
     const node = sema.ast_tree.nodes.get(node_index);
@@ -94,7 +95,8 @@ fn analyzeNumeric(sema: anytype, node_index: Node.Index, scope: *Scope, is_negat
             "Bitwise complement requires an integer operand");
     }
     if (sema.const_values.get(node.data.lhs)) |value| {
-        try sema.const_values.put(node_index, if (is_negate) 0 -% value else ~value);
+        // (`~MASK` of a u8 is a u8: the complement of its eight bits.)
+        try sema.const_values.put(node_index, integer_semantics.wrapped(operand, if (is_negate) 0 -% value else ~value));
     }
     try sema.node_types.put(node_index, operand_type);
     return operand_type;

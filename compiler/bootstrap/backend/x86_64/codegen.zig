@@ -35,6 +35,12 @@ pub const X86Gen = struct {
     string_offsets: std.AutoHashMap(lir.Inst.Index, u64),
     /// Virtual address of .rodata section (filled in by generateBinary)
     rodata_vaddr: u64,
+    /// Virtual address of .bss, the modules' variables (set by the caller
+    /// after the first pass, like rodata_vaddr), each global's offset in it
+    /// and its size, laid out by layoutGlobals.
+    data_vaddr: u64 = 0,
+    global_offsets: std.ArrayList(u64) = .empty,
+    data_size: u64 = 0,
     current_function_return_type: ?u32,
     current_hidden_payload_slot: ?i32,
     verbose: bool,
@@ -73,6 +79,31 @@ pub const X86Gen = struct {
         self.label_arena.deinit();
         self.rodata.deinit(self.allocator);
         self.string_offsets.deinit();
+        self.global_offsets.deinit(self.allocator);
+    }
+
+    /// Gives every global its place in .bss, at its alignment.
+    pub fn layoutGlobals(self: *X86Gen) !void {
+        self.global_offsets.clearRetainingCapacity();
+        var offset: u64 = 0;
+        for (self.lir.globals.items) |global| {
+            const alignment: u64 = @max(global.alignment, 1);
+            offset = (offset + alignment - 1) / alignment * alignment;
+            try self.global_offsets.append(self.allocator, offset);
+            offset += global.size;
+        }
+        self.data_size = (offset + 15) & ~@as(u64, 15);
+    }
+
+    /// The modules' initializers, in the order _start calls them: every
+    /// imported module's, then the root's.
+    pub fn initializerCount(self: *const X86Gen) usize {
+        return self.lir.init_symbols.items.len + @intFromBool(self.lir.root_init != null);
+    }
+
+    pub fn initializerName(self: *const X86Gen, index: usize) []const u8 {
+        const symbol = if (index < self.lir.init_symbols.items.len) self.lir.init_symbols.items[index] else self.lir.root_init.?;
+        return self.lir.symbols.items[symbol];
     }
 
     // ── register allocator ───────────────────────────────────────────────────
@@ -334,8 +365,10 @@ pub const X86Gen = struct {
     pub fn generate(self: *X86Gen, writer: anytype) !void {
         if (self.verbose) std.debug.print("[X86Gen] Starting text code generation\n", .{});
 
+        try self.layoutGlobals();
         try writer.print("global _start\nsection .text\n", .{});
         try writer.print("_start:\n", .{});
+        for (0..self.initializerCount()) |index| try writer.print("  call {s}\n", .{self.initializerName(index)});
         // Linux enters with argc at [rsp] followed by argv. A Mlx slice is
         // passed as pointer then length, so every main may optionally accept
         // `[]const [*]const u8` without affecting no-argument mains.
@@ -356,6 +389,12 @@ pub const X86Gen = struct {
                 try self.emitInstText(writer, inst_idx);
             }
         }
+        if (self.lir.globals.items.len > 0) {
+            try writer.print("section .bss\n", .{});
+            for (self.lir.globals.items, 0..) |global, index| {
+                try writer.print("  alignb {d}\nmlx0_global_{d}: resb {d}\n", .{ @max(global.alignment, 1), index, global.size });
+            }
+        }
         if (self.verbose) std.debug.print("[X86Gen] Text code generation complete\n", .{});
     }
 
@@ -369,6 +408,8 @@ pub const X86Gen = struct {
 
     pub fn generateBinary(self: *X86Gen, enc: *Encoder) !void {
         if (self.verbose) std.debug.print("[X86Gen] Starting binary code generation\n", .{});
+
+        try self.layoutGlobals();
 
         // Pass 0: collect all string literals into rodata before emitting any code.
         // We need rodata_vaddr, but that is computed by elf64 after we finish.
@@ -403,6 +444,9 @@ pub const X86Gen = struct {
             // _start stub: pass argv, call main, then exit(rax) or exit(0)
             // for a void main whose return register is intentionally unspecified.
             try enc.defineSymbol("_start");
+            // The modules' storage first: each initializer writes its
+            // module's variables (rsp is as at entry, 16-byte aligned).
+            for (0..self.initializerCount()) |index| try enc.emitCallRel(self.initializerName(index));
             try memory_codegen.emitLoadViaPtr(enc, .rsi, .rsp); // argc / slice length
             try enc.emitMovRegReg(.rdi, .rsp);
             try enc.emitMovRegImm64(.rax, 8);

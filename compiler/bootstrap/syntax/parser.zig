@@ -81,6 +81,14 @@ pub const Parser = struct {
     pub fn parse(self: *Parser) !Ast {
         self.traceRuleEnter("parse");
         defer self.traceRuleExit("parse");
+        // Node 0 is no declaration's: an index of 0 means "none" throughout
+        // the tree (a binding without a type, a function without a return
+        // type), so the first node parsed must not be 0 (`var x: T = v` as
+        // the file's first declaration would lose its T). An empty root.
+        if (self.nodes.len == 0) {
+            try self.nodes.append(self.allocator, .{ .tag = .root, .main_token = 0, .data = .{ .lhs = 0, .rhs = 0 } });
+        }
+
         // Source file is a series of top-level declarations
         var root_children = std.ArrayList(Node.Index).empty;
         defer root_children.deinit(self.allocator);
@@ -267,10 +275,10 @@ test "parser: basic var decl" {
     defer ast_tree.deinit(allocator);
 
     const tags = ast_tree.nodes.items(.tag);
-    try std.testing.expectEqual(tags.len, 3); // integer, var_decl, root
-    try std.testing.expectEqual(tags[0], .integer_literal);
-    try std.testing.expectEqual(tags[1], .var_decl);
-    try std.testing.expectEqual(tags[2], .root);
+    try std.testing.expectEqual(tags.len, 4); // (none), integer, var_decl, root
+    try std.testing.expectEqual(tags[1], .integer_literal);
+    try std.testing.expectEqual(tags[2], .var_decl);
+    try std.testing.expectEqual(tags[3], .root);
 }
 
 test "parser: incomplete block reaches EOF instead of looping" {
@@ -326,23 +334,24 @@ test "parser: pratt expression precedence" {
     defer ast_tree.deinit(allocator);
 
     // Nodes:
-    // 0: int (1)
-    // 1: int (2)
-    // 2: int (3)
-    // 3: binary_op (2 * 3) -> lhs 1, rhs 2
-    // 4: binary_op (1 + (2 * 3)) -> lhs 0, rhs 3
-    // 5: const_decl -> lhs ident, rhs 4
-    // 6: root
+    // 0: (none)
+    // 1: int (1)
+    // 2: int (2)
+    // 3: int (3)
+    // 4: binary_op (2 * 3) -> lhs 2, rhs 3
+    // 5: binary_op (1 + (2 * 3)) -> lhs 1, rhs 4
+    // 6: const_decl -> lhs ident, rhs 5
+    // 7: root
 
     const tags = ast_tree.nodes.items(.tag);
     const data = ast_tree.nodes.items(.data);
-    try std.testing.expectEqual(tags[3], .binary_op);
-    try std.testing.expectEqual(data[3].lhs, 1);
-    try std.testing.expectEqual(data[3].rhs, 2);
-
     try std.testing.expectEqual(tags[4], .binary_op);
-    try std.testing.expectEqual(data[4].lhs, 0);
+    try std.testing.expectEqual(data[4].lhs, 2);
     try std.testing.expectEqual(data[4].rhs, 3);
+
+    try std.testing.expectEqual(tags[5], .binary_op);
+    try std.testing.expectEqual(data[5].lhs, 1);
+    try std.testing.expectEqual(data[5].rhs, 4);
 }
 
 test "parser: error recovery" {
@@ -376,10 +385,11 @@ test "parser: error recovery" {
     const tags = ast_tree.nodes.items(.tag);
 
     // Nodes:
-    // 0: int (2)
-    // 1: var_decl (b)
-    // 2: root
-    try std.testing.expectEqual(tags[1], .var_decl);
+    // 0: (none)
+    // 1: int (2)
+    // 2: var_decl (b)
+    // 3: root
+    try std.testing.expectEqual(tags[2], .var_decl);
 }
 
 test "parser: declaration modifiers are preserved" {

@@ -193,7 +193,7 @@ pub const Encoder = struct {
         if (self.verbose) std.debug.print("[enc] applying {d} fixups\n", .{self.fixups.items.len});
         for (self.fixups.items) |fixup| {
             const target_pos = self.symbols.get(fixup.target) orelse {
-                if (self.verbose) std.debug.print("[enc] ERROR: undefined symbol '{s}'\n", .{fixup.target});
+                std.debug.print("mlx0: undefined symbol '{s}'\n", .{fixup.target});
                 return error.UndefinedSymbol;
             };
             // rel32 = target - (patch_site + 4)
