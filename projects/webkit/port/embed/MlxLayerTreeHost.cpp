@@ -18,6 +18,11 @@
 #include "EventHandler.h"
 #include "GLContext.h"
 #include "GraphicsLayerCoordinated.h"
+// (EventHandler::handleWheelEvent's result, std::pair<HandleUserInputEventResult,
+// ...>, is 40 bytes and comes back through a buffer: with the class
+// only declared, as EventHandler.h leaves it, the pair would be laid out
+// without it and the call would pass no buffer, `this` taken for one.)
+#include "HandleUserInputEventResult.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
 #include "NativeImage.h"
