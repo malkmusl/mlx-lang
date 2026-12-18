@@ -3425,6 +3425,12 @@ back and returns (JavaScriptCore's way with a fault it does not know)
 faults again into std.crash's report, and SIG_DFL for a signal C never
 handled leaves a module's handler of its kind alone
 (tests/threads/libc_upcall_plugin_brixos.c, tools/check_brix_libc.sh).
+A kind is shared by its events, not only by its signals: a user event
+with no signal's number in its detail (std.live's wake by the bus) goes
+to the module registered for the kind, whether a C handler of SIGUSR1 or
+SIGUSR2 came before it or after (WTF suspends threads with SIGUSR1 in
+Voyager), and one with a number to the C program's handler of that
+signal (tools/check_brix_live.sh's case 7, clive).
 
 An event can go to one thread (thread_event, call 100; event_send with
 DETAILED gives a process's event a detail too): it waits in that
