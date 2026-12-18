@@ -55,7 +55,13 @@ fn lowerAddressOf(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
     const operand_type = builder.sema.node_types.get(node.data.lhs) orelse return null;
     if (isAggregate(builder, operand_type)) return builder.lowerNode(node.data.lhs);
-    return lvalue.lowerAddress(builder, node.data.lhs);
+    const address = try lvalue.lowerAddress(builder, node.data.lhs) orelse return null;
+    // A local's storage address carries the local's type (an f64 for
+    // `var held: f64`); the value of `&held` is a pointer, passed in an
+    // integer register, not in xmm0.
+    const pointer_type = builder.sema.node_types.get(node_index) orelse return address;
+    if (builder.lir.insts.items[address].type_id == pointer_type) return address;
+    return try builder.emitInst(.{ .opcode = .bitcast, .type_id = pointer_type, .data = .{ .bitcast = address } });
 }
 
 fn isAggregate(builder: anytype, type_id: u32) bool {
