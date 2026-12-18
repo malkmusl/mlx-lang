@@ -62,6 +62,10 @@
 # Exits 0 when the page loaded and Voyager still ran at the last shot,
 # 1 otherwise (the shots are written either way).
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -244,19 +248,19 @@ done
 minutes=$(( (SECONDS - started) / 60 ))
 case $state in
     loaded)
-        echo "ok   $(output | grep -o 'voyager: tab [0-9]* loaded: .*' | head -n 1) ($minutes min)"
+        echo "ok   $(output | grep -o 'voyager: tab [0-9]* loaded: .*' | to_end head -n 1) ($minutes min)"
         shot loaded
         sleep "$settle"
         # (A crash while the page settles fails the run too.)
         if (( $(output | grep -cE 'voyager: (crashed|failed): ' || true) > 0 )); then
-            echo "FAIL Voyager ended after the page loaded: $(output | grep -oE 'voyager: (crashed|failed): .*' | head -n 1)"
+            echo "FAIL Voyager ended after the page loaded: $(output | grep -oE 'voyager: (crashed|failed): .*' | to_end head -n 1)"
             state=ended
         fi
         ;;
-    failed) echo "FAIL $(output | grep -o 'voyager: tab [0-9]* failed: .*' | head -n 1) ($minutes min)" ;;
+    failed) echo "FAIL $(output | grep -o 'voyager: tab [0-9]* failed: .*' | to_end head -n 1) ($minutes min)" ;;
     crashed)
         sleep 15
-        echo "FAIL Voyager ended ($minutes min): $(output | grep -oE 'voyager: (crashed|failed): .*|voyager: the page has no main frame|voyager: .* is no URL' | head -n 1)"
+        echo "FAIL Voyager ended ($minutes min): $(output | grep -oE 'voyager: (crashed|failed): .*|voyager: the page has no main frame|voyager: .* is no URL' | to_end head -n 1)"
         ;;
     qemu) echo "FAIL QEMU ended ($minutes min)" ;;
     timeout) echo "FAIL no end of the page in $timeout_minutes minutes" ;;
@@ -274,7 +278,7 @@ if kill -0 "$qemu_pid" 2> /dev/null; then
     printf 'echo @@ klog; cat /devices/klog; echo @@ klog ended\r' >&3
     for _ in $(seq 1 600); do (( $(output | grep -c '^@@ klog ended$' || true) > 0 )) && break; sleep 0.1; done
     output | sed -n '/^@@ klog$/,/^@@ klog ended$/p' | sed '1d;$d' > "$out/klog.txt"
-    calls=$(grep -E '^linux call: (voyager|libmlxc\.so\.1|flux) ' "$out/klog.txt" | sort | uniq -c | sort -rn | head -n 20 || true)
+    calls=$(grep -E '^linux call: (voyager|libmlxc\.so\.1|flux) ' "$out/klog.txt" | sort | uniq -c | sort -rn | to_end head -n 20 || true)
     if [[ -n $calls ]]; then
         echo "     the Linux layer was called:"
         echo "$calls" | sed 's/^/       /'

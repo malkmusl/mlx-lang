@@ -52,6 +52,10 @@
 # BRIX_VOYAGER_DISK_MIB sizes the volume (default 2048). QEMU without
 # KVM: the fetch and the unpacking take minutes.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -175,12 +179,12 @@ wait_for "^brixOS: /devices/disk0, $((megabytes * 1024)) KiB"
 started=$SECONDS
 type_line "cd /volumes/disk0 && wget http://10.0.2.2:$port/voyager.tar.gz -O /temporary/voyager.tar.gz; echo fetched \$?"
 wait_for '^fetched [0-9]*$' 1 36000
-output | grep -qx 'fetched 0' && output | grep -qx "wget: /temporary/voyager.tar.gz: $size bytes" || fail "wget did not fetch the archive whole"
+output | to_end grep -qx 'fetched 0' && output | to_end grep -qx "wget: /temporary/voyager.tar.gz: $size bytes" || fail "wget did not fetch the archive whole"
 echo "ok   wget fetched the archive into /temporary ($(( SECONDS - started )) s)"
 started=$SECONDS
 type_line 'tar -xzf /temporary/voyager.tar.gz; echo unpacked $?'
 wait_for '^unpacked [0-9]*$' 1 36000
-output | grep -qx 'unpacked 0' || fail "tar did not unpack the archive"
+output | to_end grep -qx 'unpacked 0' || fail "tar did not unpack the archive"
 echo "ok   tar unpacked it onto the volume ($(( SECONDS - started )) s)"
 type_line 'rm /temporary/voyager.tar.gz && mkdir -p profile home; echo made $?'
 wait_for '^made 0$' 1 36000
