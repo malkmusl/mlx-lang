@@ -138,12 +138,17 @@ fn nativeThreadOf(tid: usize) -> u32 {
     return if brix.threadRecord(native, &record) > 0 { native } else { 0 }
 }
 
-// tgkill, tkill: the signal of a thread of this process, ESRCH for a
-// thread that is none of its (or no longer is). Until a native event can
-// be sent to one thread, it goes to the process (its event thread).
+// tgkill, tkill (and pthread_kill, raise): the signal to a thread of
+// this process alone, an event of its kind with the signal's number as
+// its detail (thread_event), whose handler runs on that thread
+// (sendToThread); ESRCH for a thread that is none of its (or no longer
+// is).
 fn threadKill(tid: usize, signal: usize) -> isize {
-    if nativeThreadOf(tid) == 0 { return ESRCH }
-    return kill(0, signal)
+    if signal >= SIGNALS { return EINVAL }
+    const native = nativeThreadOf(tid)
+    if native == 0 { return ESRCH }
+    if signal == 0 { return 0 }
+    return sendToThread(native, signal)
 }
 
 // ---------------------------------------------------------------------------
@@ -504,8 +509,11 @@ fn kindOf(signal: usize) -> u32 {
 }
 
 // kill: a child of ours (its handle), the process itself (0 or its pid),
-// or another by its pid (process_open).
+// or another by its pid (process_open); the event of the signal's kind
+// with its number as the detail (event_send's DETAILED), so that the
+// signals of one kind stay apart.
 fn kill(pid: isize, signal: usize) -> isize {
+    if signal >= SIGNALS { return EINVAL }
     var handle: u32 = 0
     var opened = false
     var k: usize = 0
@@ -521,21 +529,89 @@ fn kill(pid: isize, signal: usize) -> isize {
         opened = true
     }
     var result: isize = 0
-    if signal != 0 { result = brix.sendEvent(handle, kindOf(signal)) }
+    if signal != 0 { result = brix.sendEventDetail(handle, kindOf(signal), @intCast(u32, signal)) }
     if opened { _ = brix.close(handle) }
     return host.asErrno(result)
 }
 
 // ---------------------------------------------------------------------------
-// Signals: the handlers C sets (sigaction), run by the one upcall for the
-// events their signals are.
+// Signals: the handlers C sets (sigaction), each signal's own, run by the
+// upcall for the events their signals are. A signal is an event of its
+// kind (kindOf) with the signal's number as its detail, so the signals of
+// one kind (SIGUSR1, SIGUSR2, SIGALRM, SIGABRT, ... are all Event.USER)
+// stay apart: kill sends it to a process (event_send with DETAILED);
+// tgkill, tkill, pthread_kill and raise send it to one thread
+// (thread_event), whose handler then runs on that thread, on its own
+// stack, inside whatever the thread was doing (a handler, a wait). The
+// kernel has no masks: each thread's mask and the signals it holds back
+// are this library's (ThreadSignals), and so are a handler's mask
+// (sa_mask), SA_RESTART (the call the upcall interrupted made anew: the
+// context says which it was) and the machine context the handler is
+// given (Linux's ucontext_t: WebKit reads the registers there).
 
 const SIGNALS: usize = 65
 var handlers: [65]usize = undefined // (per run)
 var flagsOf: [65]usize = undefined // (per run)
-var blocked: usize = 0 // (per run)
+var masksOf: [65]usize = undefined // (per run)
 var signalOwner: u32 = 0
 var signalDepth: u32 = 0
+
+const SA_RESTART: usize = 0x10000000
+const SA_NODEFER: usize = 0x40000000
+const SA_RESETHAND: usize = 0x80000000
+// si_code: sent by kill, by tgkill (as u32), a fault at an address.
+const SI_USER: usize = 0
+const SI_TKILL: usize = 0xFFFFFFFA
+const SEGV_MAPERR: usize = 1
+// SIGKILL and SIGSTOP, which no mask blocks.
+const UNBLOCKABLE: usize = 0x40100
+
+fn bitOf(signal: usize) -> usize { return @intCast(usize, 1) << @intCast(u6, signal - 1) }
+
+// A thread's signals: its mask, the signals sent to it alone that its
+// mask held back, and how many handlers ran on it (the word sigsuspend
+// waits on). One for each thread slot (a native id's low 12 bits), the
+// thread's whose id it holds, of this process (`epoch`: a branch's child
+// counts anew); a thread's own (only it writes it), set anew for the next
+// thread of the slot. The thread a process's signal comes to looks at the
+// others' masks (forward).
+const ThreadSignals = struct {
+    id: u32
+    epoch: u32
+    handled: u32
+    reserved: u32
+    blocked: usize
+    pending: usize
+}
+const THREAD_SLOTS: usize = 4096
+var threadSignals: [4096]ThreadSignals = undefined // (per run)
+var highestSlot: usize = 0 // (per run)
+var signalEpoch: u32 = 0 // (per run)
+// Signals sent to the process that every thread blocked when they came,
+// until a thread takes them (one that unblocks them, sigwait); and how
+// many signals were held back (sigtimedwait waits on it).
+var processPending: usize = 0 // (per run)
+var signalChanges: u32 = 0 // (per run)
+
+fn signalsOf(id: u32) -> *ThreadSignals {
+    const slot = @intCast(usize, id) & (THREAD_SLOTS - 1)
+    const e = &threadSignals[slot]
+    if e.*.id != id || e.*.epoch != signalEpoch {
+        e.*.blocked = 0
+        @atomicStore(usize, &e.*.pending, 0, release)
+        e.*.epoch = signalEpoch
+        @atomicStore(u32, &e.*.id, id, release)
+        while true {
+            const highest = @atomicLoad(usize, &highestSlot, acquire)
+            if highest >= slot { break }
+            const raised = @cmpxchgStrong(usize, &highestSlot, highest, slot, acq_rel, monotonic)
+            if raised.0 { break }
+        }
+    }
+    return e
+}
+
+fn mySignals() -> *ThreadSignals { return signalsOf(brix.threadSelf()) }
 
 // An upcall can interrupt sigaction on the thread that holds this lock.
 fn lockSignals() -> void {
@@ -560,33 +636,231 @@ fn unlockSignals() -> void {
     _ = brix.memoryWake(&signalOwner, brix.MemoryWait.FOREVER, 0)
 }
 
-const CAction = fn(signal: i32, info: usize, context: usize) -> void
-
-// An event whose signal has a handler: the handler, with a siginfo of
-// the signal and the sender.
-fn onEvent(record: upcalls.Record, context: usize) -> void {
-    const signal = signalOf(record.kind)
-    if signal >= SIGNALS { return }
-    const handler = @atomicLoad(usize, &handlers[signal], acquire)
-    if handler <= 1 { return }
-    var info: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
-    info[0] = signal
-    info[2] = if record.kind == brix.Event.FAULT { upcalls.word(context, upcalls.FAULT_ADDRESS) } else { @intCast(usize, record.sender) }
-    // Both handler forms use the C ABI: a one-argument handler ignores
-    // the two additional arguments, so delivery need not lock.
-    const action = unsafe { @ptrFromInt(CAction, handler) }
-    action(@intCast(i32, signal), @intFromPtr(&info), context)
+// The signal an event is: its detail when that is a signal of its kind
+// (kill, tgkill and the kernel's faults send it), else its kind's.
+fn signalIn(record: upcalls.Record) -> usize {
+    const detail = @intCast(usize, record.detail)
+    if detail != 0 && detail < SIGNALS && kindOf(detail) == record.kind { return detail }
+    return signalOf(record.kind)
 }
 
-// rt_sigaction: struct sigaction is handler, flags, restorer, mask.
+// Whether a signal does nothing by default (SIGCHLD, SIGCONT, SIGURG,
+// SIGWINCH), or stops, which this library does not (SIGSTOP, SIGTSTP,
+// SIGTTIN, SIGTTOU).
+fn ignoredByDefault(signal: usize) -> bool {
+    return signal == 17 || signal == 18 || signal == 23 || signal == 28 || (signal >= 19 && signal <= 22)
+}
+
+// `signal` to the thread `id` of this process alone (thread_event): its
+// handler runs on that thread as soon as it is in user mode, the caller
+// itself before the call returns. The fault, halt and kill, which no
+// thread takes alone, go to the process.
+fn sendToThread(id: u32, signal: usize) -> isize {
+    const kind = kindOf(signal)
+    if kind == brix.Event.FAULT || kind == brix.Event.HALT || kind == brix.Event.KILL { return kill(0, signal) }
+    const sent = brix.threadEvent(id, kind, @intCast(u32, signal))
+    if sent == -brix.Status.invalid { return kill(0, signal) }
+    if sent == -brix.Status.too_many { return EAGAIN }
+    return threadErrno(sent)
+}
+
+const CAction = fn(signal: i32, info: usize, context: usize) -> void
+
+// An event of a kind a handler takes (sigaction claimed it): its signal's
+// handler, on the thread it came to (the process's event thread, or the
+// one it was sent to), unless that thread's mask blocks it. Then it waits:
+// for that thread when it was sent to the thread alone, else for another
+// thread that does not block it (forward), or for the first to unblock it.
+// A signal ignored, or one without a handler of its own (its kind is
+// another's), does what it does by default. A call the upcall interrupted
+// and no handler saw is made anew, as if no signal had come.
+fn onEvent(record: upcalls.Record, context: usize) -> void {
+    const signal = signalIn(record)
+    if signal >= SIGNALS { return }
+    const handler = @atomicLoad(usize, &handlers[signal], acquire)
+    const fault = record.kind == brix.Event.FAULT
+    if handler == 1 && !fault {
+        restartCall(context, true)
+        return
+    }
+    const e = mySignals()
+    if !fault && e.*.blocked & bitOf(signal) != 0 {
+        if record.reserved != 0 {
+            _ = @atomicRmw(usize, &e.*.pending, or, bitOf(signal), acq_rel)
+        } else if !forward(signal, record.kind, e.*.id) {
+            _ = @atomicRmw(usize, &processPending, or, bitOf(signal), acq_rel)
+        }
+        _ = @atomicRmw(u32, &signalChanges, add, 1, acq_rel)
+        _ = brix.memoryWake(&signalChanges, brix.MemoryWait.FOREVER, 0)
+        restartCall(context, true)
+        return
+    }
+    if handler <= 1 {
+        if fault || !ignoredByDefault(signal) { brix.exit(128 + signal) }
+        restartCall(context, true)
+        return
+    }
+    runHandler(signal, handler, record, context, e)
+}
+
+// A signal sent to the process that the thread it came to blocks: to a
+// thread of this process that does not (thread_event), when one does not.
+fn forward(signal: usize, kind: u32, from: u32) -> bool {
+    const highest = @atomicLoad(usize, &highestSlot, acquire)
+    var slot: usize = 1
+    while slot <= highest {
+        const other = &threadSignals[slot]
+        const id = @atomicLoad(u32, &other.*.id, acquire)
+        if id != 0 && id != from && other.*.epoch == signalEpoch && other.*.blocked & bitOf(signal) == 0 {
+            if brix.threadEvent(id, kind, @intCast(u32, signal)) == 0 { return true }
+        }
+        slot += 1
+    }
+    return false
+}
+
+// The handler of `signal` on this thread: given its siginfo_t and Linux's
+// ucontext_t made from the upcall's context, under the thread's mask with
+// the handler's added (sa_mask, and the signal itself unless SA_NODEFER).
+// What it changed of the registers goes back to the context and the mask
+// is the one it left in uc_sigmask; with SA_RESTART the call the upcall
+// interrupted is made anew (unless the handler moved the program on, or
+// it was a wait for handles: poll and select say EINTR, as on Linux).
+// Signals it unblocked that wait for the thread run next.
+fn runHandler(signal: usize, handler: usize, record: upcalls.Record, context: usize, e: *ThreadSignals) -> void {
+    var info: [16]usize = [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    const at = @intFromPtr(&info)
+    put32(at, signal)
+    if record.kind == brix.Event.FAULT {
+        put32(at + 8, SEGV_MAPERR)
+        info[2] = upcalls.word(context, upcalls.FAULT_ADDRESS)
+    } else {
+        put32(at + 8, if record.reserved != 0 { SI_TKILL } else { SI_USER })
+        info[2] = @intCast(usize, record.sender)
+    }
+    var machine: [121]usize = undefined
+    const uc = @intFromPtr(&machine)
+    machineContext(context, uc, e.*.blocked)
+    const rip = upcalls.word(context, upcalls.RIP)
+    const flags = flagsOf[signal]
+    var during = e.*.blocked | masksOf[signal]
+    if flags & SA_NODEFER == 0 { during |= bitOf(signal) }
+    e.*.blocked = during & ~UNBLOCKABLE
+    if flags & SA_RESETHAND != 0 { @atomicStore(usize, &handlers[signal], 0, release) }
+    // Both handler forms use the C ABI: a one-argument handler ignores
+    // the two additional arguments.
+    const action = unsafe { @ptrFromInt(CAction, handler) }
+    action(@intCast(i32, signal), at, uc)
+    _ = @atomicRmw(u32, &e.*.handled, add, 1, acq_rel)
+    intoContext(uc, context)
+    e.*.blocked = words(uc + UC_SIGMASK)[0] & ~UNBLOCKABLE
+    if flags & SA_RESTART != 0 && upcalls.word(context, upcalls.RIP) == rip { restartCall(context, false) }
+    deliverPending(e)
+}
+
+// The call the upcall interrupted (the context's CALL) made anew as the
+// upcall returns: its instruction again, with its number in rax. Only a
+// wait on a word (futex: its deadline is absolute), and with `always`
+// (no handler ran) a wait for handles too.
+fn restartCall(context: usize, always: bool) -> void {
+    const call = upcalls.word(context, upcalls.CALL)
+    if call != brix.MEMORY_WAIT && !(always && call == brix.WAIT) { return }
+    if upcalls.word(context, upcalls.RAX) != @bitCast(usize, -brix.Status.interrupted) { return }
+    words(context)[upcalls.RIP] = upcalls.word(context, upcalls.RIP) - 2
+    words(context)[upcalls.RAX] = call
+}
+
+// The signals waiting for this thread that its mask no longer blocks (its
+// own, then the process's): each sent to it anew, so that its handler runs
+// as that call returns.
+fn deliverPending(e: *ThreadSignals) -> void {
+    const open = ~e.*.blocked
+    var ready = @atomicLoad(usize, &e.*.pending, acquire) & open
+    if ready != 0 { ready = @atomicRmw(usize, &e.*.pending, and, ~ready, acq_rel) & ready }
+    const shared = @atomicLoad(usize, &processPending, acquire) & open
+    if shared != 0 { ready |= @atomicRmw(usize, &processPending, and, ~shared, acq_rel) & shared }
+    if ready == 0 { return }
+    var signal: usize = 1
+    while signal < SIGNALS {
+        if ready & bitOf(signal) != 0 { _ = sendToThread(e.*.id, signal) }
+        signal += 1
+    }
+}
+
+// The machine context a handler is given (its third argument): Linux's
+// ucontext_t on x86-64, as <sys/ucontext.h> lays it out (968 bytes): the
+// registers by REG_ index from the upcall's context, the mask the handler
+// interrupted, the SSE state (FXSAVE's 512 bytes), fpregs at it.
+const UC_SIZE: usize = 968
+const UC_GREGS: usize = 40
+const UC_FPREGS: usize = 224
+const UC_SIGMASK: usize = 296
+const UC_FPSTATE: usize = 424
+// The context's word of each of REG_R8 .. REG_EFL.
+const GREG_WORDS: [18]usize = [18]usize{ upcalls.R8, upcalls.R9, upcalls.R10, upcalls.R11, upcalls.R12, upcalls.R13, upcalls.R14, upcalls.R15, upcalls.RDI, upcalls.RSI, upcalls.RBP, upcalls.RBX, upcalls.RDX, upcalls.RAX, upcalls.RCX, upcalls.RSP, upcalls.RIP, upcalls.RFLAGS }
+
+fn machineContext(context: usize, into: usize, mask: usize) -> void {
+    zero(into, UC_SIZE)
+    const gregs = words(into + UC_GREGS)
+    var k: usize = 0
+    while k < 18 {
+        gregs[k] = upcalls.word(context, GREG_WORDS[k])
+        k += 1
+    }
+    // REG_CSGSFS, REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2.
+    gregs[18] = (upcalls.word(context, upcalls.CS) & 0xFFFF) | ((upcalls.word(context, upcalls.SS) & 0xFFFF) << 48)
+    gregs[19] = upcalls.word(context, upcalls.CODE)
+    gregs[20] = upcalls.word(context, upcalls.VECTOR)
+    gregs[21] = mask
+    gregs[22] = upcalls.word(context, upcalls.FAULT_ADDRESS)
+    put64(into + UC_FPREGS, into + UC_FPSTATE)
+    put64(into + UC_SIGMASK, mask)
+    copyWords(into + UC_FPSTATE, context + upcalls.SSE, 64)
+}
+
+// What the handler left in the ucontext_t back to the upcall's context
+// (the kernel takes only what a program may set: upcall_return).
+fn intoContext(from: usize, context: usize) -> void {
+    const gregs = words(from + UC_GREGS)
+    var k: usize = 0
+    while k < 18 {
+        words(context)[GREG_WORDS[k]] = gregs[k]
+        k += 1
+    }
+    const fpregs = words(from + UC_FPREGS)[0]
+    if fpregs != 0 { copyWords(context + upcalls.SSE, fpregs, 64) }
+}
+
+fn copyWords(into: usize, from: usize, count: usize) -> void {
+    var k: usize = 0
+    while k < count {
+        words(into)[k] = words(from)[k]
+        k += 1
+    }
+}
+
+// Whether a signal of `kind` has a handler (SIG_IGN too): its events stay
+// claimed while one has.
+fn kindHandled(kind: u32) -> bool {
+    var signal: usize = 1
+    while signal < SIGNALS {
+        if kindOf(signal) == kind && @atomicLoad(usize, &handlers[signal], acquire) != 0 { return true }
+        signal += 1
+    }
+    return false
+}
+
+// rt_sigaction: struct sigaction is handler, flags, restorer, mask (the
+// kernel's layout, one word of mask). SIGKILL and SIGSTOP are only read.
 fn sigaction(signal: usize, action: usize, old: usize) -> isize {
-    if signal == 0 || signal >= SIGNALS || signal == 9 || signal == 19 { return EINVAL }
+    if signal == 0 || signal >= SIGNALS { return EINVAL }
+    if action != 0 && (signal == 9 || signal == 19) { return EINVAL }
     lockSignals()
     if old != 0 {
         words(old)[0] = @atomicLoad(usize, &handlers[signal], acquire)
         words(old)[1] = flagsOf[signal]
         words(old)[2] = 0
-        words(old)[3] = 0
+        words(old)[3] = masksOf[signal]
     }
     if action == 0 {
         unlockSignals()
@@ -594,15 +868,18 @@ fn sigaction(signal: usize, action: usize, old: usize) -> isize {
     }
     const previousHandler = @atomicLoad(usize, &handlers[signal], acquire)
     const previousFlags = flagsOf[signal]
+    const previousMask = masksOf[signal]
     const handler = words(action)[0]
     flagsOf[signal] = words(action)[1]
+    masksOf[signal] = words(action)[3]
     @atomicStore(usize, &handlers[signal], handler, release)
     const kind = kindOf(signal)
     if handler == 0 {
-        upcalls.release(kind)
+        if !kindHandled(kind) { upcalls.release(kind) }
     } else {
         if !upcalls.handle(kind, onEvent) {
             flagsOf[signal] = previousFlags
+            masksOf[signal] = previousMask
             @atomicStore(usize, &handlers[signal], previousHandler, release)
             unlockSignals()
             return ENOMEM
@@ -660,12 +937,97 @@ pub fn upcallOwner() -> usize {
     return @intFromPtr(&owner)
 }
 
+// rt_sigprocmask (sigprocmask, pthread_sigmask): this thread's mask
+// (SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK). A signal it no longer blocks that
+// waits for it runs before the call returns.
 fn sigprocmask(how: usize, set: usize, old: usize) -> isize {
-    if old != 0 { put64(old, blocked) }
+    if set != 0 && how > 2 { return EINVAL }
+    const e = mySignals()
+    var mask: usize = 0
+    if set != 0 { mask = words(set)[0] }
+    if old != 0 { put64(old, e.*.blocked) }
     if set == 0 { return 0 }
-    const mask = words(set)[0]
-    if how == 0 { blocked |= mask } else if how == 1 { blocked &= ~mask } else { blocked = mask }
+    if how == 0 {
+        e.*.blocked |= mask
+    } else if how == 1 {
+        e.*.blocked &= ~mask
+    } else {
+        e.*.blocked = mask
+    }
+    e.*.blocked &= ~UNBLOCKABLE
+    deliverPending(e)
     return 0
+}
+
+// rt_sigsuspend (and pause, `set` 0: the mask as it is): this thread
+// with the mask `set` until a handler ran on it, then its own mask again;
+// EINTR. The handler runs inside the wait (a thread event interrupts it).
+fn sigsuspend(set: usize) -> isize {
+    const e = mySignals()
+    const kept = e.*.blocked
+    const seen = @atomicLoad(u32, &e.*.handled, acquire)
+    if set != 0 { e.*.blocked = words(set)[0] & ~UNBLOCKABLE }
+    deliverPending(e)
+    while @atomicLoad(u32, &e.*.handled, acquire) == seen {
+        _ = brix.memoryWait(&e.*.handled, seen, brix.MemoryWait.FOREVER, 0)
+    }
+    e.*.blocked = kept
+    deliverPending(e)
+    return EINTR
+}
+
+// rt_sigpending: the signals that wait for this thread or the process.
+fn sigpending(set: usize) -> isize {
+    if set == 0 { return EFAULT }
+    const e = mySignals()
+    put64(set, @atomicLoad(usize, &e.*.pending, acquire) | @atomicLoad(usize, &processPending, acquire))
+    return 0
+}
+
+// The lowest signal of `want` that waits for this thread, else for the
+// process, taken (0: none).
+fn takeSignal(e: *ThreadSignals, want: usize) -> usize {
+    var signal: usize = 1
+    while signal < SIGNALS {
+        const b = bitOf(signal)
+        if want & b != 0 {
+            if @atomicLoad(usize, &e.*.pending, acquire) & b != 0 && @atomicRmw(usize, &e.*.pending, and, ~b, acq_rel) & b != 0 { return signal }
+            if @atomicLoad(usize, &processPending, acquire) & b != 0 && @atomicRmw(usize, &processPending, and, ~b, acq_rel) & b != 0 { return signal }
+        }
+        signal += 1
+    }
+    return 0
+}
+
+// rt_sigtimedwait (sigwait, sigwaitinfo, sigtimedwait): a signal of `set`
+// (which the caller blocks) that waits for this thread or the process,
+// taken: its number, and its siginfo_t in `info`; EAGAIN when the
+// relative `timeout` passes first, EINTR when a handler ran.
+fn sigtimedwait(set: usize, info: usize, timeout: usize) -> isize {
+    if set == 0 { return EFAULT }
+    const want = words(set)[0] & ~UNBLOCKABLE
+    const e = mySignals()
+    var deadline = brix.MemoryWait.FOREVER
+    if timeout != 0 {
+        deadline = deadlineAfter(timeout)
+        if deadline == 0 { return EINVAL }
+    }
+    while true {
+        const seen = @atomicLoad(u32, &signalChanges, acquire)
+        const signal = takeSignal(e, want)
+        if signal != 0 {
+            if info != 0 {
+                zero(info, 128)
+                put32(info, signal)
+                put32(info + 8, SI_USER)
+            }
+            return @intCast(isize, signal)
+        }
+        const waited = brix.memoryWait(&signalChanges, seen, deadline, 0)
+        if waited == -brix.Status.timed_out { return EAGAIN }
+        if waited == -brix.Status.interrupted { return EINTR }
+    }
+    return EINTR
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +1207,19 @@ fn nanosleep(request: usize) -> isize {
     return if host.sleep(duration) { 0 } else { EINTR }
 }
 
+// The monotonic deadline (memory_wait's) a relative timespec at `timeout`
+// says, no later than MemoryWait.FOREVER - 1; 0 for one that is none.
+fn deadlineAfter(timeout: usize) -> usize {
+    const seconds = words(timeout)[0]
+    const nanoseconds = words(timeout)[1]
+    if signed(seconds) < 0 || nanoseconds >= 1000000000 { return 0 }
+    const now = brix.clock(brix.Clock.MONOTONIC)
+    const latest: usize = brix.MemoryWait.FOREVER - 1
+    if seconds > (latest - now) / 1000000000 { return latest }
+    const duration = seconds * 1000000000
+    return if nanoseconds > latest - now - duration { latest } else { now + duration + nanoseconds }
+}
+
 // FUTEX_WAIT takes a relative timespec; memory_wait takes an absolute
 // monotonic deadline. Requeue's optional comparison is done in the same
 // kernel entry as waking and moving waiters.
@@ -852,17 +1227,8 @@ fn futex(address: usize, operation: usize, value: usize, timeout: usize, destina
     if operation & ~@intCast(usize, 128) == 0 {
         var deadline = brix.MemoryWait.FOREVER
         if timeout != 0 {
-            const seconds = words(timeout)[0]
-            const nanoseconds = words(timeout)[1]
-            if signed(seconds) < 0 || nanoseconds >= 1000000000 { return EINVAL }
-            const now = brix.clock(brix.Clock.MONOTONIC)
-            const latest: usize = brix.MemoryWait.FOREVER - 1
-            if seconds > (latest - now) / 1000000000 {
-                deadline = latest
-            } else {
-                const duration = seconds * 1000000000
-                deadline = if nanoseconds > latest - now - duration { latest } else { now + duration + nanoseconds }
-            }
+            deadline = deadlineAfter(timeout)
+            if deadline == 0 { return EINVAL }
         }
         return host.asErrno(brix.call4(brix.MEMORY_WAIT, address, value & 0xFFFFFFFF, deadline, 0))
     }
@@ -1039,11 +1405,17 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return 0
     }
     if number == 57 || number == 58 || (number == 56 && a1 & 65536 == 0) {
+        const mask = mySignals().*.blocked
         const branched = brix.branch()
         if branched < 0 { return host.asErrno(branched) }
         if branched == 0 {
             childCount = 0
             @atomicStore(u32, &firstThread, brix.threadSelf(), release)
+            // The child's one thread, with the mask of the thread that
+            // branched; nothing waits for it yet.
+            signalEpoch += 1
+            processPending = 0
+            mySignals().*.blocked = mask
             return 0
         }
         keepChild(@intCast(u32, branched))
@@ -1057,12 +1429,11 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 234 { return if a1 == @intCast(usize, self_().pid) { threadKill(a2, a3) } else { ESRCH } }
     if number == 13 { return sigaction(a1, a2, a3) }
     if number == 14 { return sigprocmask(a1, a2, a3) }
-    if number == 131 || number == 15 || number == 127 { return 0 }
-    if number == 34 || number == 130 {
-        // pause, sigsuspend: until an event's handler ran.
-        _ = brix.call3(brix.WAIT, 0, 0, brix.FOREVER)
-        return EINTR
-    }
+    if number == 131 || number == 15 { return 0 }
+    if number == 127 { return sigpending(a1) }
+    if number == 128 { return sigtimedwait(a1, a2, a3) }
+    if number == 34 { return sigsuspend(0) }
+    if number == 130 { return sigsuspend(a1) }
     if number == 63 { return uname(a1) }
     if number == 99 { return sysinfo(a1) }
     if number == 97 || number == 302 { return limit(a1, if number == 302 { a4 } else { a2 }) }

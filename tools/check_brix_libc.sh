@@ -46,10 +46,22 @@
 #     come and go around them and none lies over a living thread's guard
 #     or stack, a fresh mapping reads zero where another was, a stack
 #     overflow still faults in the guard and writes nothing below it,
-#     and only the program's own MAP_FIXED at a guard replaces it.
+#     and only the program's own MAP_FIXED at a guard replaces it;
+#   - signals to one thread (tests/threads/libc_signals_brixos.c), as
+#     JavaScriptCore's collector suspends and resumes threads (WTF's
+#     Thread::suspend): pthread_kill is a thread_event with the signal's
+#     number as its detail, the handler runs on the target's own stack
+#     (its ucontext_t's REG_RSP there too) and waits in sigsuspend inside
+#     itself until a second pthread_kill: thousands of cycles of a busy
+#     thread, of one blocked in a futex (SA_RESTART: no EINTR) and of the
+#     main thread; SIGUSR1 and SIGUSR2 (both Event.USER) stay apart; a
+#     futex wait without SA_RESTART says EINTR; masks, sigpending and
+#     sigsuspend are a thread's own.
 #
 #   tools/check_brix_libc.sh [compiler]
-# BRIX_LIBC_SMP selects the QEMU processor count (default 1).
+# BRIX_LIBC_SMP selects the QEMU processor count (default 1),
+# BRIX_LIBC_SIGNAL_CYCLES the signal test's suspend and resume cycles
+# (default 4000).
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -99,6 +111,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cupcall" tests/threads/libc_upcall_plugin_brixos.c "$work/libupcallplugin.so" 2> "$work/cc.err" || fail "mlx-cc upcall plugin test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -106,7 +119,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
     printf 'int main(void) { check_pthread(); return 0; }\n'
 } > "$work/pthread-check.c"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -119,23 +132,25 @@ exec 3> "$work/input"
 
 # The serial output with the line editor's redraws taken out.
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
-# Waits (up to 30 s) until the output has $2 (default 1) lines matching $1.
+# Waits (up to $3 tenths of a second, default 30 s) until the output has
+# $2 (default 1) lines matching $1.
 wait_for() {
-    local tries=0 want=${2:-1}
+    local tries=0 want=${2:-1} limit=${3:-300}
     while (( $(output | grep -c -- "$1" || true) < want )); do
-        (( tries++ < 300 )) || fail "no \"$1\" (x$want) on the serial line"
+        (( tries++ < limit )) || fail "no \"$1\" (x$want) on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
     done
 }
 prompts=0
-# Runs the command line $2 at the next prompt as the case $1: what it
-# printed goes to $work/$1.out (its exit status as the last line).
+# Runs the command line $2 at the next prompt as the case $1 (for up to
+# $3 tenths of a second, default 30 s): what it printed goes to
+# $work/$1.out (its exit status as the last line).
 run() {
     prompts=$((prompts + 1))
     wait_for '^root@brix:[^#]*# $' "$prompts"
     printf '%s\r' "echo @@ $1; $2; echo exit \$?; echo @@ $1 ended" >&3
-    wait_for "^@@ $1 ended\$"
+    wait_for "^@@ $1 ended\$" 1 "${3:-300}"
     output | sed -n "/^@@ $1\$/,/^@@ $1 ended/p" | sed '1d;$d' | grep -v '^$' | grep -v '^root@brix' > "$work/$1.out"
 }
 expected() { sed "s/^argc 2 arg\$/argc 2 $1/" compiler/cc/tests/libc.expected; }
@@ -212,8 +227,14 @@ grep -qE '^mappings placed where one had been: [1-9][0-9]* of 4500$' "$work/guar
 grep -qE '^stacks placed where one had been: [1-9][0-9]* of 200$' "$work/guardreuse.out" || fail "no stack was placed where one had been" "$work/guardreuse.out"
 echo "ok   after heavy reuse of addresses ($(sed -n 's/^mappings placed where one had been: //p' "$work/guardreuse.out") mappings, $(sed -n 's/^stacks placed where one had been: //p' "$work/guardreuse.out") stacks where one had been) a pthread stack overflow still faults in its guard, the thread beside it is intact, and MAP_FIXED alone replaces a guard"
 
+# (Up to 10 minutes: thousands of cycles under TCG.)
+run signals "csignals ${BRIX_LIBC_SIGNAL_CYCLES:-4000}" 6000
+printf 'suspend and resume: busy thread ok\nSIGUSR1 and SIGUSR2 apart ok\nsuspend and resume: thread in a futex ok\na futex wait interrupted ok\nmasks per thread, sigpending and sigsuspend ok\nsuspend and resume: main thread ok\nsignals ok\nexit 0\n' > "$work/signals.expected"
+diff "$work/signals.expected" "$work/signals.out" > "$work/signals.diff" || fail "signals to one thread: $(cat "$work/signals.diff")" "$work/signals.out"
+echo "ok   signals to one thread: ${BRIX_LIBC_SIGNAL_CYCLES:-4000} suspend and resume cycles (WTF's) of a busy thread, $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 2 )) of one in a futex and $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 4 + 1 )) of the main thread, each handler on the target's stack; SIGUSR1 and SIGUSR2 apart; EINTR without SA_RESTART; masks, sigpending and sigsuspend per thread"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|cupcall) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|cupcall|csignals) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

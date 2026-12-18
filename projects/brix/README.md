@@ -3411,6 +3411,34 @@ overwrote the routed and claimed kinds. A handler set later wins, as
 sigaction's does (tests/threads/libc_upcall_plugin_brixos.c,
 tools/check_brix_libc.sh).
 
+An event can go to one thread (thread_event, call 100; event_send with
+DETAILED gives a process's event a detail too): it waits in that
+thread's own queue (eight) and the upcall runs for it on that thread,
+on the thread's own stack below its red zone (the context there, the
+record above it, entry(context, record)), nested in an upcall the
+thread is in already; a word wait the thread is in ends interrupted, a
+thread on another processor is interrupted at once (an IPI), and the
+context says the call the upcall interrupted (its number at byte 184),
+which the upcall can make anew (rip back by 2, rax that number). The
+kernel has no masks. mlxlibc's signals are built on it
+(sys_calls.brixos.mlx): a signal is an event of its kind with the
+signal's number as the detail, so the signals of one kind (SIGUSR1,
+SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
+own handler; kill is event_send with the detail, tgkill, tkill,
+pthread_kill and raise are thread_event; each thread's mask and the
+signals it holds back are the library's (sigprocmask, sigsuspend,
+sigpending and sigtimedwait per thread, a new pthread starts with its
+creator's mask, a process's signal every thread blocks waits for one
+that unblocks it), and so are sa_mask, SA_RESTART (a futex wait made
+anew; a wait for handles, poll's, says EINTR as on Linux), SA_NODEFER,
+SA_RESETHAND and the handler's ucontext_t (Linux's layout, registers
+and SSE state from the upcall's context and back). That is what
+JavaScriptCore's collector needs to suspend a thread (WTF's
+Thread::suspend: pthread_kill(SIGUSR1), the handler on the target's own
+stack reads its registers and waits in sigsuspend inside itself until a
+second pthread_kill): tests/threads/libc_signals_brixos.c in
+tools/check_brix_libc.sh runs thousands of those cycles.
+
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and
 time.mlx go through ./os/host.mlx, which is host.brixos.mlx there: a
