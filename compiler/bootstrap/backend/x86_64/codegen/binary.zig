@@ -5,6 +5,7 @@ const Encoder = @import("../encoder.zig").Encoder;
 const Condition = @import("../encoder.zig").Condition;
 const Reg = @import("../target.zig").Register;
 const integer_instructions = @import("../instructions/integer.zig");
+const atomic_instructions = @import("../instructions/atomic.zig");
 const memory_codegen = @import("memory.zig");
 
 fn nameToReg(name: []const u8) Reg {
@@ -276,6 +277,8 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
         },
 
         .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => try integer_instructions.emitBinary(self, enc, inst_idx),
+
+        .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg, .fence, .frame_address => try atomic_instructions.emitBinary(self, enc, inst_idx),
 
         .icmp => {
             const op = try self.allocateOp(inst_idx);

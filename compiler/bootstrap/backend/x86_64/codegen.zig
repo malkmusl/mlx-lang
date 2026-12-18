@@ -111,7 +111,7 @@ pub const X86Gen = struct {
             } else if (instruction.opcode == .aggregate_copy) {
                 bytes += (self.type_pool.sizeOf(instruction.type_id) catch 8) +
                     (self.type_pool.alignOf(instruction.type_id) catch 8);
-            } else if (instruction.opcode == .call and self.type_pool.aggregateInfo(instruction.type_id) != null) {
+            } else if ((instruction.opcode == .call or instruction.opcode == .cmpxchg) and self.type_pool.aggregateInfo(instruction.type_id) != null) {
                 bytes += (self.type_pool.sizeOf(instruction.type_id) catch 16) +
                     (self.type_pool.alignOf(instruction.type_id) catch 8);
             }

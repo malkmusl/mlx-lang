@@ -1,5 +1,9 @@
 const std = @import("std");
 const Type = @import("../semantic/type.zig").Type;
+const atomics = @import("../semantic/builtins/atomics.zig");
+
+pub const AtomicOrder = atomics.Order;
+pub const AtomicOp = atomics.Op;
 
 pub const Opcode = enum {
     const_i,
@@ -56,6 +60,22 @@ pub const Opcode = enum {
     builtin_sym,
     string_literal,
     tuple_literal,
+
+    // The atomics (spec atomics-tls.xml; the orders and operations are
+    // semantic/builtins/atomics.zig's). `width` is T's size in bytes (1, 2,
+    // 4 or 8); a narrow answer is extended like a load of T (`signed`).
+    // atomic_load answers T; atomic_store answers nothing; atomic_rmw
+    // answers the old value; cmpxchg answers the address of a (bool, T)
+    // tuple (its type_id): whether it swapped, then the value it saw (the
+    // expected one when it swapped). fence orders; frame_address is the
+    // current function's frame pointer (x86_64 rbp): the saved caller frame
+    // pointer's slot, the return address above it.
+    atomic_load,
+    atomic_store,
+    atomic_rmw,
+    cmpxchg,
+    fence,
+    frame_address,
 };
 
 pub const CmpPredicate = enum {
@@ -124,6 +144,23 @@ pub const Inst = struct {
         builtin_sym: u32,
         string_literal: u32, // index into Lir.string_literals
         tuple_literal: u32, // AST node index
+
+        atomic_load: struct { ptr: Index, width: u8, signed: bool, order: AtomicOrder },
+        atomic_store: struct { ptr: Index, val: Index, width: u8, order: AtomicOrder },
+        atomic_rmw: struct { ptr: Index, val: Index, width: u8, op: AtomicOp, order: AtomicOrder, signed: bool },
+        cmpxchg: Cmpxchg,
+        fence: AtomicOrder,
+        frame_address: void,
+    };
+
+    pub const Cmpxchg = struct {
+        ptr: Index,
+        expected: Index,
+        new: Index,
+        width: u8,
+        flags: packed struct(u8) { signed: bool, weak: bool, _: u6 = 0 },
+        success: AtomicOrder,
+        failure: AtomicOrder,
     };
 
     opcode: Opcode,

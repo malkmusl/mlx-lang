@@ -348,6 +348,7 @@ test {
     _ = @import("backend/x86_64/abi.zig");
     _ = @import("backend/x86_64/encoder.zig");
     _ = @import("backend/x86_64/codegen.zig");
+    _ = @import("backend/x86_64/instructions/atomic.zig");
     _ = @import("object/elf64.zig");
     _ = @import("platform/linux/raw.zig");
     _ = @import("platform/linux/posix.zig");

@@ -26,6 +26,7 @@ pub const Kind = enum {
     fieldType,
     floatCast,
     floatFromInt,
+    frameAddress,
     hasDecl,
     hasField,
     import,
@@ -100,6 +101,7 @@ const names = std.StaticStringMap(Kind).initComptime(.{
     .{ "fieldType", .fieldType },
     .{ "floatCast", .floatCast },
     .{ "floatFromInt", .floatFromInt },
+    .{ "frameAddress", .frameAddress },
     .{ "hasDecl", .hasDecl },
     .{ "hasField", .hasField },
     .{ "import", .import },
@@ -144,11 +146,17 @@ pub fn lookup(name: []const u8) ?Kind {
 }
 
 /// Arity is specified here only where the normative text fixes the call shape
-/// or provides an unambiguous example. Vector operations and atomics are left
-/// unconstrained until their source signatures are made normative.
+/// or provides an unambiguous example. Vector operations are left
+/// unconstrained until their source signatures are made normative; the
+/// atomics take the self-hosted compiler's shapes (spec atomics-tls.xml).
 pub fn arity(kind: Kind) ?Arity {
     return switch (kind) {
-        .languageVersion => Arity.exact(0),
+        .languageVersion, .frameAddress => Arity.exact(0),
+        .fence => Arity.exact(1),
+        .atomicLoad => Arity.exact(3),
+        .atomicStore => Arity.exact(4),
+        .atomicRmw => Arity.exact(5),
+        .cmpxchgStrong, .cmpxchgWeak => Arity.exact(6),
         .typeOf,
         .typeInfo,
         .sizeOf,
@@ -198,12 +206,6 @@ pub fn arity(kind: Kind) ?Arity {
         .ptrFromInt,
         .enumFromInt,
         => Arity.exact(2),
-        .atomicLoad,
-        .atomicRmw,
-        .atomicStore,
-        .cmpxchgStrong,
-        .cmpxchgWeak,
-        .fence,
         .splat,
         .shuffle,
         .reduce,

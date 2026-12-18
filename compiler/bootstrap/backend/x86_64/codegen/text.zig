@@ -2,6 +2,7 @@ const std = @import("std");
 const lir = @import("../../../ir/lir.zig");
 const abi = @import("../abi.zig");
 const integer_instructions = @import("../instructions/integer.zig");
+const atomic_instructions = @import("../instructions/atomic.zig");
 
 fn printOp(writer: anytype, operand: anytype) !void {
     switch (operand) {
@@ -118,6 +119,7 @@ pub fn emit(self: anytype, writer: anytype, inst_idx: lir.Inst.Index) !void {
             try integer_instructions.emitText(self, writer, inst_idx);
         },
         .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => try integer_instructions.emitText(self, writer, inst_idx),
+        .atomic_load, .atomic_store, .atomic_rmw, .cmpxchg, .fence, .frame_address => try atomic_instructions.emitText(self, writer, inst_idx),
         .icmp => {
             const op = try self.allocateOp(inst_idx);
             const lhs = try self.allocateOp(inst.data.icmp.lhs);

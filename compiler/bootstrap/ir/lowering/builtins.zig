@@ -3,6 +3,8 @@ const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const builtin = @import("../../semantic/builtin.zig");
 const aggregate_lowering = @import("aggregate.zig");
+const atomic_lowering = @import("atomics.zig");
+const atomics = @import("../../semantic/builtins/atomics.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_idx);
@@ -36,6 +38,14 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     const name_token = builder.sema.ast_tree.tokens[node.data.lhs];
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const kind = builtin.lookup(source[name_token.start..name_token.end]) orelse return null;
+    if (atomics.isAtomic(kind)) return atomic_lowering.lower(builder, node_idx, kind);
+    if (kind == .frameAddress) {
+        return try builder.emitInst(.{
+            .opcode = .frame_address,
+            .type_id = builder.sema.node_types.get(node_idx) orelse 0,
+            .data = .{ .frame_address = {} },
+        });
+    }
     const extra_start = node.data.rhs;
     const argument_count = builder.sema.ast_tree.extra_data[extra_start];
     const value_argument: ?u32 = switch (kind) {
