@@ -694,13 +694,14 @@ pub const TypePool = struct {
             .size_int => 64,
             .pointer => |ptr| if (ptr.size == .Slice) 128 else 64,
             .function => 64,
-            // An optional pointer is the pointer (null its zero; mlx0 keeps
-            // an optional slice to its two words the same way); any other
+            // An optional pointer is the pointer (null its zero); any other
             // optional is its payload followed by a presence byte (as the
-            // selfhost compiler lays it out, sema/types/store.mlx).
+            // selfhost compiler lays it out, sema/types/store.mlx). An
+            // optional slice is sized so too (17 bytes), though its null
+            // is its two words' (0, 0) and the byte after them is not used.
             .optional => |optional| blk: {
                 const child = self.get(optional.child_type);
-                if (child.data == .pointer) break :blk try self.bitSizeOf(optional.child_type);
+                if (child.data == .pointer and child.data.pointer.size != .Slice) break :blk try self.bitSizeOf(optional.child_type);
                 break :blk std.math.add(u64, try self.bitSizeOf(optional.child_type), 8) catch error.Overflow;
             },
             .array => |array| std.math.mul(u64, array.len, try self.bitSizeOf(array.child_type)) catch error.Overflow,
