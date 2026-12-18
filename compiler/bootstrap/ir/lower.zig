@@ -364,7 +364,8 @@ pub const LirBuilder = struct {
                         .data = .{ .gep = .{ .base = base_address, .index = element_index, .stride = @intCast(element_size) } },
                     });
                     const element_node = self.sema.ast_tree.extra_data[extra_start + 3 + index];
-                    const value = try self.lowerNode(element_node) orelse return null;
+                    // As an element (null in a [N]?[]T has a length).
+                    const value = try self.lowerTyped(element_node, array_type.child_type) orelse return null;
                     if (globals.isMemoryAggregate(self.sema, array_type.child_type)) {
                         // An aggregate element is its bytes, not the address
                         // of the value's storage.
@@ -455,6 +456,16 @@ pub const LirBuilder = struct {
     pub fn lowerTyped(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
         if (self.sema.ast_tree.nodes.get(node_idx).tag == .undefined_literal) return self.lowerUndefined(node_idx, expected_type);
         const value = try self.lowerNode(node_idx) orelse return null;
+        // null where an optional slice is wanted is the pair (0, 0): the
+        // length word is written too (TypePool.isSliceValue).
+        if (self.sema.type_pool.get(expected_type).data == .optional and slices.isSlice(self, expected_type) and
+            !self.slice_lengths.contains(value) and self.lir.insts.items[value].opcode == .const_i)
+        {
+            const length_type = try self.sema.type_pool.internSizeInt(false);
+            const zero = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = 0 } });
+            try self.slice_lengths.put(value, zero);
+            return value;
+        }
         // A float literal (comptime_float) stored as an f32 or an f64 has
         // the bits of that type.
         const expected = self.sema.type_pool.get(expected_type);

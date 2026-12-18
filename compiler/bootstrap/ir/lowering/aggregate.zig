@@ -223,8 +223,7 @@ pub fn lowerFieldResolved(builder: anytype, base_node: Node.Index, field_offset:
 }
 
 fn isSlice(builder: anytype, type_id: u32) bool {
-    const value_type = builder.sema.type_pool.get(type_id);
-    return value_type.data == .pointer and value_type.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isSliceValue(type_id);
 }
 
 fn isAggregate(builder: anytype, type_id: u32) bool {

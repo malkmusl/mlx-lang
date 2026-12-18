@@ -79,8 +79,7 @@ fn hasCleanups(builder: anytype) bool {
 }
 
 fn isSlice(builder: anytype, type_id: Type.Id) bool {
-    const ty = builder.sema.type_pool.get(type_id);
-    return ty.data == .pointer and ty.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isSliceValue(type_id);
 }
 
 fn isSliceErrorUnion(builder: anytype, type_id: Type.Id) bool {

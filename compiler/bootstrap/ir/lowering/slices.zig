@@ -15,9 +15,9 @@ const Inst = @import("../lir.zig").Inst;
 pub const storage_size: u32 = 16;
 pub const length_offset: u64 = 8;
 
+/// A slice or an optional slice (TypePool.isSliceValue): two words.
 pub fn isSlice(builder: anytype, type_id: Type.Id) bool {
-    const value_type = builder.sema.type_pool.get(type_id);
-    return value_type.data == .pointer and value_type.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isSliceValue(type_id);
 }
 
 /// The address of local storage `id` for one value of `type_id`: a word, or

@@ -57,7 +57,8 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         if (generic_instance != null and argumentIsComptime(builder, target, i)) continue;
         const argument_node = builder.sema.ast_tree.extra_data[extra_start + 1 + i];
         const errors_before = builder.sema.diags.error_count;
-        const lowered_argument = if (parameterType(builder, target, i)) |parameter|
+        const parameter_type = parameterType(builder, target, i);
+        const lowered_argument = if (parameter_type) |parameter|
             try builder.lowerTyped(argument_node, parameter)
         else
             try builder.lowerNode(argument_node);
@@ -67,7 +68,12 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
             if (builder.sema.diags.error_count == errors_before) try builder.refuse(argument_node, "Stage 0 cannot lower this argument");
             return null;
         };
-        const argument_type = builder.sema.node_types.get(argument_node) orelse 0;
+        // An optional slice parameter takes two words whatever is passed
+        // (null too).
+        const argument_type = if (parameter_type != null and isSlice(builder, parameter_type.?))
+            parameter_type.?
+        else
+            builder.sema.node_types.get(argument_node) orelse 0;
         const abi_argument = if (isAggregate(builder, argument_type))
             try builder.emitInst(.{
                 .opcode = .aggregate_copy,
@@ -151,8 +157,7 @@ fn genericTargetName(builder: anytype, target_node: Node.Index) []const u8 {
 }
 
 fn isSlice(builder: anytype, type_id: Type.Id) bool {
-    const ty = builder.sema.type_pool.get(type_id);
-    return ty.data == .pointer and ty.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isSliceValue(type_id);
 }
 
 fn isAggregate(builder: anytype, type_id: Type.Id) bool {
@@ -191,8 +196,9 @@ fn isSliceErrorUnion(builder: anytype, type_id: Type.Id) bool {
 }
 
 /// The type of parameter `index` of the function `target` names (not
-/// counting a receiver passed implicitly), when it is a float: a float
-/// literal passed to it has that type's bits (lowerTyped).
+/// counting a receiver passed implicitly), when it is a float (a float
+/// literal passed to it has that type's bits) or an optional slice (null
+/// passed to it has a length): the argument is lowered as one (lowerTyped).
 fn parameterType(builder: anytype, target: Node.Index, index: u32) ?u32 {
     const function_type = builder.sema.node_types.get(target) orelse return null;
     const value = builder.sema.type_pool.get(function_type);
@@ -201,6 +207,8 @@ fn parameterType(builder: anytype, target: Node.Index, index: u32) ?u32 {
     const offset: u32 = @intFromBool(implicitMethodReceiver(builder, target) != null);
     if (index + offset >= function.params_len) return null;
     const parameter = builder.sema.type_pool.extra_type_ids.items[function.params_start + index + offset];
+    // null passed for an optional slice is the pair (0, 0) (lowerTyped).
+    if (builder.sema.type_pool.get(parameter).data == .optional and isSlice(builder, parameter)) return parameter;
     const parameter_value = builder.sema.type_pool.get(parameter);
     if (parameter_value.data != .primitive) return null;
     return switch (parameter_value.data.primitive) {

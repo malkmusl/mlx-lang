@@ -724,6 +724,20 @@ pub const TypePool = struct {
         };
     }
 
+    /// A slice or an optional slice: a value of two words, the pointer and
+    /// the length (an optional slice's null is pointer 0, length 0, as the
+    /// selfhost compiler has it), in registers, in storage and as an
+    /// argument or a result.
+    pub fn isSliceValue(self: *const TypePool, id: Type.Id) bool {
+        if (id >= self.types.items.len) return false;
+        const value = self.get(id);
+        const slice = switch (value.data) {
+            .optional => |optional| self.get(optional.child_type),
+            else => value,
+        };
+        return slice.data == .pointer and slice.data.pointer.size == .Slice;
+    }
+
     pub fn sizeOf(self: *const TypePool, id: Type.Id) error{ UnknownLayout, Overflow }!u64 {
         const bits = try self.bitSizeOf(id);
         return std.math.divCeil(u64, bits, 8) catch error.Overflow;

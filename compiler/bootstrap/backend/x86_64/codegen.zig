@@ -226,10 +226,9 @@ pub const X86Gen = struct {
         return payload.data == .pointer and payload.data.pointer.size == .Slice;
     }
 
+    /// A slice or an optional slice: two words (TypePool.isSliceValue).
     pub fn isSlice(self: *const X86Gen, type_id: u32) bool {
-        if (type_id >= self.type_pool.types.items.len) return false;
-        const ty = self.type_pool.get(type_id);
-        return ty.data == .pointer and ty.data.pointer.size == .Slice;
+        return self.type_pool.isSliceValue(type_id);
     }
 
     pub fn isByteType(self: *const X86Gen, type_id: u32) bool {
