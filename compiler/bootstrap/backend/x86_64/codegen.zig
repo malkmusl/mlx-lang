@@ -276,6 +276,17 @@ pub const X86Gen = struct {
         };
     }
 
+    /// A 64-bit unsigned integer (u64, usize): one the signed float
+    /// conversions do not cover from 2^63 on.
+    pub fn isUnsignedWord(self: *const X86Gen, type_id: u32) bool {
+        if (type_id >= self.type_pool.types.items.len) return false;
+        return switch (self.type_pool.get(type_id).data) {
+            .integer => |integer| !integer.is_signed and integer.bits == 64,
+            .size_int => |integer| !integer.is_signed,
+            else => false,
+        };
+    }
+
     pub fn isVoidType(self: *const X86Gen, type_id: u32) bool {
         if (type_id >= self.type_pool.types.items.len) return false;
         const value_type = self.type_pool.get(type_id);

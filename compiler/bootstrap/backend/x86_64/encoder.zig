@@ -316,6 +316,50 @@ pub const Encoder = struct {
         try self.emit1(modrm(0b11, lo3(dst), @truncate(src_xmm)));
     }
 
+    /// xmm0 = the u64 in rax as a float. cvtsi2sd reads a signed integer,
+    /// so a value of 2^63 and above is halved first, its lowest bit kept
+    /// for the rounding, converted and doubled. Clobbers rax and rcx.
+    pub fn emitUnsignedToFloat(self: *Encoder, float_bits: u8) !void {
+        try self.emit3(0x48, 0x85, 0xC0); // test rax, rax
+        try self.emit2(0x78, 0); // js large
+        const to_large = self.pos();
+        try self.emitIntToFloat(0, .rax, float_bits);
+        try self.emit2(0xEB, 0); // jmp done
+        const to_done = self.pos();
+        self.buf.items[to_large - 1] = @intCast(self.pos() - to_large);
+        try self.emit3(0x48, 0x89, 0xC1); // mov rcx, rax
+        try self.emit3(0x48, 0xD1, 0xE9); // shr rcx, 1
+        try self.emit2(0x48, 0x83);
+        try self.emit2(0xE0, 0x01); // and rax, 1
+        try self.emit3(0x48, 0x09, 0xC1); // or rcx, rax
+        try self.emitIntToFloat(0, .rcx, float_bits);
+        try self.emitFloatBinary(0x58, 0, 0, float_bits); // add xmm0, xmm0
+        self.buf.items[to_done - 1] = @intCast(self.pos() - to_done);
+    }
+
+    /// rax = the float in xmm0 as a u64. cvttsd2si gives a signed integer,
+    /// so a value of 2^63 and above has 2^63 taken off first and its top
+    /// bit set after. Clobbers rcx and xmm1.
+    pub fn emitFloatToUnsigned(self: *Encoder, float_bits: u8) !void {
+        const two_to_63: u64 = if (float_bits == 32) 0x5F000000 else 0x43E0000000000000;
+        try self.emitMovRegImm64(.rcx, @bitCast(two_to_63));
+        try self.emit1(0x66);
+        try self.emit1(rex(true, false, false, false));
+        try self.emit3(0x0F, 0x6E, 0xC9); // movq xmm1, rcx
+        try self.emitFloatCompare(0, 1, float_bits);
+        try self.emit2(0x73, 0); // jae large
+        const to_large = self.pos();
+        try self.emitFloatToInt(.rax, 0, float_bits);
+        try self.emit2(0xEB, 0); // jmp done
+        const to_done = self.pos();
+        self.buf.items[to_large - 1] = @intCast(self.pos() - to_large);
+        try self.emitFloatBinary(0x5C, 0, 1, float_bits); // sub xmm0, xmm1
+        try self.emitFloatToInt(.rax, 0, float_bits);
+        try self.emit2(0x48, 0x0F);
+        try self.emit3(0xBA, 0xF8, 0x3F); // btc rax, 63
+        self.buf.items[to_done - 1] = @intCast(self.pos() - to_done);
+    }
+
     pub fn emitFloatConvert(self: *Encoder, dst_xmm: u8, src_xmm: u8, source_bits: u8) !void {
         try self.emit1(if (source_bits == 32) 0xf3 else 0xf2);
         if (dst_xmm >= 8 or src_xmm >= 8) try self.emit1(rex(false, dst_xmm >= 8, false, src_xmm >= 8));

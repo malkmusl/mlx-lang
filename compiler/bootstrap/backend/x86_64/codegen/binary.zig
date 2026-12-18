@@ -342,11 +342,19 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
                 try storeFloatOperand(enc, destination, 0, target_bits);
             } else if (!source_float and target_float) {
                 const source_register = try opToRegBin(enc, source, .rax);
-                try enc.emitIntToFloat(0, source_register, floatBits(self, inst.type_id));
+                if (self.isUnsignedWord(inst.data.cast.source_type)) {
+                    try enc.emitMovRegReg(.rax, source_register);
+                    try enc.emitUnsignedToFloat(floatBits(self, inst.type_id));
+                } else {
+                    try enc.emitIntToFloat(0, source_register, floatBits(self, inst.type_id));
+                }
                 try storeFloatOperand(enc, destination, 0, floatBits(self, inst.type_id));
             } else if (source_float and !target_float) {
                 try loadFloatOperand(enc, source, 0, floatBits(self, inst.data.cast.source_type));
-                try enc.emitFloatToInt(.rax, 0, floatBits(self, inst.data.cast.source_type));
+                if (self.isUnsignedWord(inst.type_id))
+                    try enc.emitFloatToUnsigned(floatBits(self, inst.data.cast.source_type))
+                else
+                    try enc.emitFloatToInt(.rax, 0, floatBits(self, inst.data.cast.source_type));
                 switch (destination) {
                     .reg => |register| try enc.emitMovRegReg(nameToReg(register), .rax),
                     .mem => |slot| try enc.emitMovMemReg(slot, .rax),
