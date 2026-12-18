@@ -1941,7 +1941,9 @@ submodule, VERSION files changed directly and by a merge.
 
 Fontconfig 2.15's font matching without a C library: `load.current()`
 reads fonts.conf and what it includes (or Fontconfig's fallback
-configuration) and the fonts of its directories, each face read by
+configuration, its first directory std.platform's `FONTS`:
+/usr/share/fonts on Linux, /system/fonts on brixOS, which has no
+fonts.conf) and the fonts of its directories, each face read by
 `std.truetype` into a pattern of Fontconfig's objects and kept in a
 cache of the module's own under `$XDG_CACHE_HOME/mlx-fontconfig`.
 `pattern.parseName` makes a pattern of a name ("sans-serif:bold"),

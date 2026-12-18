@@ -190,7 +190,9 @@ are named for what they hold:
     /system/settings   the system's settings: users, groups, init/services
     /devices           console, tty, null, zero, disk0, disk1, ... (the
                        virtio disks), framebuffer, keyboard, mouse
-    /system/fonts      the fonts of the boot archive (DejaVu Sans Mono)
+    /system/fonts      the fonts of the boot archive (DejaVu Sans Mono);
+                       std.fontconfig's directory when there is no
+                       fonts.conf (std.platform's FONTS)
     /users/root        the user's home (the shell starts there)
     /temporary         scratch space (init/control, the init's FIFO;
                        logs/NAME.log, the services' output;
