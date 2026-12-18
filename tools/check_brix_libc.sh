@@ -96,7 +96,12 @@
 #     for a child (waitpid) is made anew after a handler with SA_RESTART
 #     (SIGUSR1's, SIGCHLD's) and says EINTR after one without; a child
 #     that ends by SIGUSR2, abort or SIGTERM is said ended by that signal
-#     (the event's detail says the number, as the Linux layer's does).
+#     (the event's detail says the number, as the Linux layer's does);
+#     a processor's fault reaches its own signal's handler, not SIGSEGV's
+#     (ud2 SIGILL's, a division by zero SIGFPE's, int3 SIGTRAP's: the
+#     fault event, its vector the signal, as the kernel's Linux layer's
+#     table has them; int3 is the breakpoint, the IDT's gate for it DPL
+#     3), and kill of SIGBUS its handler as a sent signal.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -345,9 +350,9 @@ diff "$work/signals.expected" "$work/signals.out" > "$work/signals.diff" || fail
 echo "ok   signals to one thread: ${BRIX_LIBC_SIGNAL_CYCLES:-4000} suspend and resume cycles (WTF's) of a busy thread, $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 2 )) of one in a futex and $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 4 + 1 )) of the main thread, each handler on the target's stack; SIGUSR1 and SIGUSR2 apart; EINTR without SA_RESTART; masks, sigpending and sigsuspend per thread"
 
 run signalcalls "csigcalls"
-printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\nSA_RESTART makes a wait for a child anew ok\na wait for a child through a handler without SA_RESTART says EINTR ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
+printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\nSA_RESTART makes a wait for a child anew ok\na wait for a child through a handler without SA_RESTART says EINTR ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\na processor'"'"'s fault comes to its own signal'"'"'s handler ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
 diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
-echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler, a wait for a child after one (EINTR without SA_RESTART); a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
+echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler, a wait for a child after one (EINTR without SA_RESTART); a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it; ud2, a division by zero and int3 reach the SIGILL, SIGFPE and SIGTRAP handlers, kill of SIGBUS its handler as a sent signal"
 
 run log "cat /devices/klog"
 grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"

@@ -16,7 +16,13 @@
      - a process that ends by a signal's default: its parent's wait says
        that signal (WTERMSIG), SIGUSR2 and SIGABRT too, which brixOS sends
        as the same kind of event (user) with the number as the detail
-       (abort: or exit 128 + 6, when a crash report took it).
+       (abort: or exit 128 + 6, when a crash report took it);
+     - a processor's fault comes to its own signal's handler, not to
+       SIGSEGV's: ud2 to SIGILL's, a division by zero to SIGFPE's, int3
+       to SIGTRAP's (on brixOS all of them the fault event, its detail
+       the exception, as the kernel's Linux layer has them: a handler of
+       SIGILL alone claims the fault); kill of SIGBUS to its handler as
+       a sent signal (si_code SI_USER).
    Prints "signal calls ok" and exits 0; on a failure, what failed. */
 #include <errno.h>
 #include <linux/futex.h>
@@ -27,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,6 +45,29 @@ static volatile int forked_child;
 
 static void on_usr1(int number) { (void)number; usr1++; }
 static void on_usr2(int number) { (void)number; usr2++; }
+
+/* A processor's fault: the signal and si_code its handler got. ud2 and
+   idivl %ecx are two bytes long: the handler steps over them; int3 traps
+   past itself. */
+static volatile int fault_signal, fault_code;
+
+static void on_processor_fault(int number, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    fault_signal = number;
+    fault_code = info->si_code;
+    if (number == SIGILL || number == SIGFPE) uc->uc_mcontext.gregs[REG_RIP] += 2;
+}
+
+static void on_fault_elsewhere(int number) {
+    static const char line[] = "a processor's fault came to SIGSEGV's handler\n";
+    (void)number;
+    if (write(1, line, sizeof line - 1) < 0) _exit(10);
+    _exit(9);
+}
+
+static void divide_by_zero(void) {
+    __asm__ volatile("xorl %%ecx, %%ecx\n\tmovl $1, %%eax\n\txorl %%edx, %%edx\n\tidivl %%ecx" ::: "eax", "ecx", "edx", "cc");
+}
 static void on_chld(int number) { (void)number; chlds++; }
 
 /* A reader of a pipe; its result. */
@@ -221,6 +251,36 @@ int main(void) {
         CHECK(waited == child && said == signals[i], "a child ended by signal %d: wait %d, status 0x%x (signaled %d by %d)", signals[i], (int)waited, status, WIFSIGNALED(status), WTERMSIG(status));
     }
     printf("a child's end by a signal says the signal ok\n");
+
+    /* A processor's fault: its own signal's handler (SIGSEGV's would end
+       the program). */
+    struct sigaction fault_action;
+    memset(&fault_action, 0, sizeof(fault_action));
+    fault_action.sa_sigaction = on_processor_fault;
+    fault_action.sa_flags = SA_SIGINFO;
+    sigemptyset(&fault_action.sa_mask);
+    int processor_faults[4] = { SIGILL, SIGFPE, SIGTRAP, SIGBUS };
+    for (int i = 0; i < 4; i++) sigaction(processor_faults[i], &fault_action, 0);
+    action.sa_handler = on_fault_elsewhere;
+    action.sa_flags = 0;
+    sigaction(SIGSEGV, &action, 0);
+    fault_signal = 0;
+    __asm__ volatile("ud2");
+    CHECK(fault_signal == SIGILL && fault_code > 0, "ud2: signal %d, si_code %d (SIGILL from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    divide_by_zero();
+    CHECK(fault_signal == SIGFPE && fault_code > 0, "a division by zero: signal %d, si_code %d (SIGFPE from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    __asm__ volatile("int3");
+    CHECK(fault_signal == SIGTRAP && fault_code > 0, "int3: signal %d, si_code %d (SIGTRAP from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    kill(getpid(), SIGBUS);
+    for (int i = 0; i < 1000 && fault_signal == 0; i++) usleep(1000);
+    CHECK(fault_signal == SIGBUS && fault_code == SI_USER, "kill of SIGBUS: signal %d, si_code %d (SIGBUS sent)", fault_signal, fault_code);
+    action.sa_handler = SIG_DFL;
+    for (int i = 0; i < 4; i++) sigaction(processor_faults[i], &action, 0);
+    sigaction(SIGSEGV, &action, 0);
+    printf("a processor's fault comes to its own signal's handler ok\n");
 
     if (failures) return 1;
     printf("signal calls ok\n");

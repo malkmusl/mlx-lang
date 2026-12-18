@@ -3164,7 +3164,9 @@ The pieces:
   (layout.mlx `Info`), GDT, TSSs, IDT, the 32-bit entry (page tables for
   the first GiB at 0 and at 0xFFFF800000000000, long mode), the 64-bit
   start (higher half, IDT, TSS, SYSCALL MSRs, SSE), the SYSCALL entry
-  and a stub per vector. Then
+  and a stub per vector (interrupt gates of DPL 0, but the breakpoint's,
+  DPL 3 as on Linux: a program's int3 is the fault event with vector 3,
+  SIGTRAP, not a general protection fault). Then
   the kernel's segments (at 2 MiB) and the archive of files
   (`BRIXFS01`: name, offset, size; `NAME=FILE` and `DIRECTORY/`
   arguments, sorted by name), up to the kernel's arena at 64 MiB.
