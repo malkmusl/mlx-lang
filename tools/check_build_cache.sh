@@ -50,12 +50,17 @@ unset MLX_BUILD_CACHE_SIZE
 # by mistake shows; std/src/build.mlx.)
 export MLX_ARENA_POISON=1
 
-# The project's tree (without mlx-out): std/ and compiler/ are this
-# repository's.
+# The project's tree (of mlx-out only the toolchain's version module):
+# std/ and compiler/ are this repository's. mlx-cc and mlx-ld import
+# ../../mlx-out/version.mlx, which the repository's build.mlx writes and
+# the probe's does not: a copy of this checkout's, the same in every copy
+# of the tree (tools/version_module.sh makes one when there is none).
 tree="$work/tree"
-mkdir -p "$tree/src" "$tree/data"
+mkdir -p "$tree/src" "$tree/data" "$tree/mlx-out"
 ln -s "$repo_root/std" "$tree/std"
 ln -s "$repo_root/compiler" "$tree/compiler"
+[[ -f mlx-out/version.mlx ]] || tools/version_module.sh "$compiler" > /dev/null
+cp mlx-out/version.mlx "$tree/mlx-out/version.mlx" || fail "mlx-out/version.mlx is missing (./mlx build writes it)"
 cat > "$tree/src/shared.h" <<'EOF_C'
 #define GREETING "result"
 EOF_C
