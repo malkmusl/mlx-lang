@@ -40,6 +40,10 @@
 # BRIX_PLACES_SCALE is the share of placetest's loops that runs, in
 # percent (100 without it: 200 TiB).
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 cd "$(dirname "$0")/.."
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
 if [[ $# -gt 0 && ! "$1" =~ ^[0-9]+$ ]]; then
@@ -128,7 +132,7 @@ for n in "${counts[@]}"; do
     fi
     # The kernel's count: none after the process with one thread, some
     # after the one with threads.
-    first=$(grep -a '^mappings placed at addresses given back: ' "$work/serial.txt" | head -n 1)
+    first=$(grep -a '^mappings placed at addresses given back: ' "$work/serial.txt" | to_end head -n 1)
     last=$(grep -a '^mappings placed at addresses given back: ' "$work/serial.txt" | tail -n 1)
     [[ "$first" == "mappings placed at addresses given back: 0" ]] || fail "-smp $n: a mapping was placed at an address given back before any process had a second thread ($first)"
     [[ "$last" != "mappings placed at addresses given back: 0" ]] || fail "-smp $n: no mapping was placed at an address given back in a process with threads"

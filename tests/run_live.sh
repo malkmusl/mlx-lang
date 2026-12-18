@@ -55,6 +55,10 @@
 #
 #   tests/run_live.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -225,9 +229,9 @@ fi
 
 status=0
 MLX_LIVE_TEST_CLOCK=100 MLX_PROFILE=1 "$work/live_program" profile_file > "$work/profile_file.out" 2>&1 || status=$?
-profile=$(ls "$backup"/*.profile 2> /dev/null | head -1 || true)
+profile=$(ls "$backup"/*.profile 2> /dev/null | to_end head -1 || true)
 if [[ $status -eq 13 && -n "$profile" ]] \
-    && head -1 "$profile" | grep -q "^profile	live_program	[0-9]*	[0-9]*	5000	processor$" \
+    && head -1 "$profile" | to_end grep -q "^profile	live_program	[0-9]*	[0-9]*	5000	processor$" \
     && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spin$" "$profile"; then
     echo "ok   live: the profile backed up, counts per function"
 else
@@ -236,11 +240,11 @@ else
     exit 1
 fi
 env -u MLX_PROFILES XDG_RUNTIME_DIR="$work/run" "$work/mlx-codemap" hot tests/support > "$work/hot.out" 2>&1 || true
-if head -5 "$work/hot.out" | grep -q "^tests/support/live_program.mlx:[0-9]*:[0-9]*: function spin"; then
+if head -5 "$work/hot.out" | to_end grep -q "^tests/support/live_program.mlx:[0-9]*:[0-9]*: function spin"; then
     echo "ok   live: mlx-codemap hot reads the profile backed up"
 else
     echo "FAIL live: mlx-codemap hot does not read the profile backed up"
-    sed 's/^/     /' "$work/hot.out" | head -20
+    sed 's/^/     /' "$work/hot.out" | to_end head -20
     exit 1
 fi
 
@@ -249,7 +253,7 @@ fi
 rm -rf -- "$work/state/mlx/live"
 status=0
 MLX_PROFILE=1 "$work/live_program" profile_short > "$work/profile_short.out" 2>&1 || status=$?
-profile=$(ls "$backup"/*.profile 2> /dev/null | head -1 || true)
+profile=$(ls "$backup"/*.profile 2> /dev/null | to_end head -1 || true)
 samples=$( [[ -n "$profile" ]] && head -1 "$profile" | cut -f4 || echo 0)
 if [[ $status -eq 13 && "$samples" -ge 40 ]] \
     && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spinQuietly$" "$profile"; then
@@ -263,18 +267,18 @@ fi
 rm -rf -- "$work/state/mlx/live"
 status=0
 pid=$(MLX_FRAMES=1 MLX_PROFILE=1 MLX_LEAK_CHECK=1 XDG_RUNTIME_DIR="$work/run" "$work/live_program" crash 2> "$work/crash.err") || status=$?
-frames_file=$(ls "$backup/$pid"-*.frames 2> /dev/null | head -1 || true)
-profile=$(ls "$backup/$pid"-*.profile 2> /dev/null | head -1 || true)
+frames_file=$(ls "$backup/$pid"-*.frames 2> /dev/null | to_end head -1 || true)
+profile=$(ls "$backup/$pid"-*.profile 2> /dev/null | to_end head -1 || true)
 drawn=$( [[ -n "$frames_file" ]] && head -1 "$frames_file" | cut -f5 || echo 0)
 samples=$( [[ -n "$profile" ]] && head -1 "$profile" | cut -f4 || echo 0)
-memory_file=$(ls "$backup/$pid"-*.memory 2> /dev/null | head -1 || true)
+memory_file=$(ls "$backup/$pid"-*.memory 2> /dev/null | to_end head -1 || true)
 # (13: the segment, mapped by the parent, said CRASHED.)
 if [[ $status -eq 13 && "$drawn" == 15 && "$samples" -ge 60 && -n "$memory_file" ]] \
     && grep -q "^[0-9]*	[0-9]*	tests/support/live_program.mlx:[0-9]*:spin$" "$profile"; then
     echo "ok   live: a crash leaves the frames, the samples up to it and the memory; the segment says CRASHED"
 else
     echo "FAIL live: live_program crash exited $status: ${drawn:-no} frames, ${samples:-no} samples, memory ${memory_file:-none} in its files"
-    sed 's/^/     /' "$work/crash.err" | head -20
+    sed 's/^/     /' "$work/crash.err" | to_end head -20
     exit 1
 fi
 
@@ -294,7 +298,7 @@ if [[ $status -eq 13 && ! -s "$work/long_frames.err" && ! -s "$work/long_profile
     echo "ok   live: a long state directory: no backup past its path's room, the program unharmed"
 else
     echo "FAIL live: with a state directory of ${#long} bytes: exit $status, $stray stray files"
-    sed 's/^/     /' "$work/long_frames.err" "$work/long_profile.err" | head -20
+    sed 's/^/     /' "$work/long_frames.err" "$work/long_profile.err" | to_end head -20
     exit 1
 fi
 

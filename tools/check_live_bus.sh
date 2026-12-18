@@ -84,6 +84,10 @@
 # A line whose tool is missing (dbus-monitor, setpriv) prints `skip` with
 # the reason.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -156,10 +160,10 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
 # listed PID STATE: the watcher lists PID as live_program, STATE (running
 # or ended).
 listing() { timeout 5 "$ipc" live 2> /dev/null || true; }
-listed() { listing | grep -q "^$1 live_program [^ ]* $2 [0-9]*\$"; }
+listed() { listing | to_end grep -q "^$1 live_program [^ ]* $2 [0-9]*\$"; }
 # listed_on ADDRESS PID STATE: the same on another bus.
-listed_on() { DBUS_SESSION_BUS_ADDRESS="$1" timeout 5 "$ipc" live 2> /dev/null | grep -q "^$2 live_program [^ ]* $3 [0-9]*\$"; }
-unlisted() { ! listing | grep -q "^$1 "; }
+listed_on() { DBUS_SESSION_BUS_ADDRESS="$1" timeout 5 "$ipc" live 2> /dev/null | to_end grep -q "^$2 live_program [^ ]* $3 [0-9]*\$"; }
+unlisted() { ! listing | to_end grep -q "^$1 "; }
 not_running() { ! listed "$1" running; }
 
 monitor=
@@ -183,7 +187,7 @@ if [[ -n "$monitor" ]]; then
     # What the bus takes itself (the watcher's List) it withholds; a call
     # with the same interface to another peer is that peer's, and seen.
     # (The List made and answered: it lists the program.)
-    listing | grep -q "^$serve live_program " || fail "2: the watcher's List did not list live_program ($serve)"
+    listing | to_end grep -q "^$serve live_program " || fail "2: the watcher's List did not list live_program ($serve)"
     if command -v dbus-send > /dev/null; then
         dbus-send --session --type=method_call --dest=org.mlx.Nobody /org/mlx/Live org.mlx.Live.Ping > /dev/null 2>&1 || true
         # (Seen in order: once the Ping is there, a List before it would be too.)

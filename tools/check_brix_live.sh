@@ -31,6 +31,10 @@
 #
 #   tools/check_brix_live.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -146,7 +150,7 @@ echo "ok   1: a program idle in a wait registers (registered() at the bus's repl
 # 2. Watch without a wake: no frames; with it: frames; Wake answered.
 run "mlx-ipc live watch $serve frames nowake"
 grep -qx 'exit 0' "$work/out" || fail "2: mlx-ipc live watch nowake: $(cat "$work/out")"
-grep -v '^exit' "$work/out" | tail -n 1 | grep -qx 'frames 0 samples 0 allocations 0' || fail "2: frames without a wake: $(cat "$work/out")"
+grep -v '^exit' "$work/out" | tail -n 1 | to_end grep -qx 'frames 0 samples 0 allocations 0' || fail "2: frames without a wake: $(cat "$work/out")"
 run "mlx-ipc live watch $serve frames"
 grep -qx 'exit 0' "$work/out" || fail "2: mlx-ipc live watch: $(cat "$work/out")"
 first=$(head -n 1 "$work/out")
@@ -201,7 +205,7 @@ echo "ok   6: the killed program is listed as ended, then gone once it lingered 
 run "cat /devices/klog"
 grep -q '^brixOS: kernel at 0x200000' "$work/out" || fail "7: the kernel's log was not read" "$work/out"
 if grep -E '^linux call: (synapse|mlx-ipc|live_brix) ' "$work/out" > "$work/linux_calls"; then
-    fail "7: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | head -n 20)" "$work/out"
+    fail "7: the bus, the program or the watcher used the Linux layer: $(sort -u "$work/linux_calls" | to_end head -n 20)" "$work/out"
 fi
 echo "ok   7: neither synapse, the program nor mlx-ipc made a call of the Linux layer"
 
