@@ -28,9 +28,10 @@
 #
 #   tools/check_brix_webkit.sh [--no-build] [compiler]
 # BRIX_WEBKIT_SMP selects the QEMU processor count (default 2);
-# BRIX_WEBKIT_CPU QEMU's -cpu (default max; max,-avx,-avx2,-fma,-f16c is
-# one without AVX, whose state brixOS's kernel does not keep yet while
-# JavaScriptCore uses AVX where CPUID says so: PORT.md's "On brixOS");
+# BRIX_WEBKIT_CPU QEMU's -cpu (default max, with AVX, whose state
+# brixOS's kernel keeps by XSAVE: JavaScriptCore uses AVX where CPUID
+# says so, and wasm's SIMD only with it; max,-avx,-avx2,-fma,-f16c is one
+# without AVX, where wasm.js's SIMD part fails: PORT.md's "On brixOS");
 # BRIX_WEBKIT_KEEP=DIR keeps the serial line and each case's output there.
 # A case that prints otherwise is reported and the next one runs; the
 # check fails at the end (a program that hangs ends it at once).

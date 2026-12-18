@@ -1894,9 +1894,11 @@ readable and writable), so a wasm memory's guard did not fault. They are
 memory_map's reservations now (sys_calls.brixos.mlx's `protect`; the
 PROT_NONE case of check_brix_libc.sh): a touch faults at its address,
 and JavaScriptCore's fault handler makes it the RuntimeError it is on
-the host. What wasm.js still prints otherwise is its SIMD part: without
-AVX, JavaScriptCore turns wasm's SIMD off ("CompileError: ... wasm-simd
-is not enabled"), and with AVX brixOS cannot run it yet.
+the host. Its SIMD part wants AVX (without it JavaScriptCore turns
+wasm's SIMD off: "CompileError: ... wasm-simd is not enabled"), whose
+state brixOS's kernel now keeps (AVX below): on QEMU's max, the check's
+default, all nine scripts print what they print on the host, wasm.js's
+SIMD part included.
 
 Voyager runs on brixOS in QEMU: tools/brix_voyager_disk.sh puts it, its
 ten libraries and mlx-unicode's cldr.dat on a brixfs disk (fetched by
@@ -1922,22 +1924,25 @@ found by the loader's path of libmlxunicode.so.1 (dladdr; brixOS has no
 failed in its render (the console's "CONSOLE ERROR React Router caught
 the following error during render") and its repository view said
 "Unable to load page" under its tabs, although every request was
-answered 200 (on the host too, MLX_UNICODE_DATA naming no file). Open:
+answered 200 (on the host too, MLX_UNICODE_DATA naming no file).
 
-- AVX. brixOS's kernel keeps a thread's SSE registers alone (FXSAVE and
-  FXRSTOR in the trap path, projects/brix/image/blob.mlx; frame.mlx's
-  512-byte Sse) and never turns AVX's state on (CR4.OSXSAVE, XCR0).
-  JavaScriptCore uses AVX where CPUID's AVX bit says so, without looking
-  at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and YARR's SIMD
-  searches are AVX: on a processor with AVX (QEMU's max, any recent
-  machine) the first such regular expression ends Voyager with an
-  illegal instruction. The kernel's part: XSAVE and XRSTOR of a 64-byte
-  aligned area with AVX's state, and the copies of a thread's registers
-  (events, the Linux layer's signal frames) of that size. Until then
-  brix_voyager_shots.sh runs on BRIX_VOYAGER_CPU=max,-avx,-avx2,-fma,-f16c
-  to show the page, and check_brix_webkit.sh on BRIX_WEBKIT_CPU's same
-  value, where wasm.js's SIMD part fails (JavaScriptCore's wasm SIMD
-  wants AVX).
+AVX: JavaScriptCore uses AVX where CPUID's AVX bit says so, without
+looking at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and
+YARR's SIMD searches are AVX. While brixOS's kernel kept a thread's SSE
+registers alone (FXSAVE and FXRSTOR in the trap path) and never turned
+AVX's state on, the first such regular expression ended Voyager with an
+illegal instruction on a processor with AVX (QEMU's max, any recent
+machine), and both scripts ran on max,-avx,-avx2,-fma,-f16c. The kernel
+now keeps x87, SSE and AVX state by XSAVE (CR4.OSXSAVE, XCR0; its boot
+line "x87, SSE and AVX state by XSAVE, 832 bytes a thread" on max;
+projects/brix/README.md), also in the copies of a thread's registers
+(events, the Linux layer's signal frames), and both scripts run on max,
+their default: check_brix_webkit.sh's nine scripts print what they print
+on the host, and Voyager loads the repository in about a minute and
+shows it, its files and projects/voyager's tree (brix_voyager_shots.sh's
+URL), with no call of the Linux layer. BRIX_WEBKIT_CPU and
+BRIX_VOYAGER_CPU set to max,-avx,-avx2,-fma,-f16c still try a processor
+without AVX.
 
 ## Milestones
 
