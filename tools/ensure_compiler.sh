@@ -1423,6 +1423,81 @@ tells_thread_locals() {
     [[ $status -eq 13 ]]
 }
 
+# Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
+# it, all exit 13: the probes of the lowering's faults below, each a test
+# that a compiler with the fault refuses or runs wrong.
+passes_tests() {
+    local compiler=$1 probe name status ok=0
+    shift
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in "$@"; do
+        status=0
+        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        if [[ $status -ne 13 ]]; then ok=1; break; fi
+    done
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 lowers @intFromEnum as a number of the enum's tag type, as
+# sema types it (tests/548_int_from_enum_signed_runtime.mlx exits 13);
+# older compilers lowered it as a usize, so an enum(i8)'s -2 compared
+# greater than 0.
+lowers_enum_tags_at_their_type() {
+    passes_tests "$1" 548_int_from_enum_signed_runtime
+}
+
+# Whether $1 types a loop used as a value where its breaks are and checks
+# it as a loop (tests/549_break_value_body_local_runtime.mlx and
+# tests/554_loop_value_two_words_runtime.mlx exit 13, and
+# tests/support/loop_value_invalid/unknown_name.mlx is refused for its
+# unknown name); older compilers refused a break naming a local of the
+# body, kept one word of a value of two (a ?u32 of 0 read as null) and
+# compiled a body they never checked.
+types_loop_values() {
+    passes_tests "$1" 549_break_value_body_local_runtime 554_loop_value_two_words_runtime || return 1
+    local probe output="" ok=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if ! output=$("$1" --quiet tests/support/loop_value_invalid/unknown_name.mlx -o "$probe/refused" 2>&1); then
+        [[ "$output" == *'MLX-E3001: unknown name `missing`'* ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether the struct, union, array or tuple a `return` or a `break` of
+# $1's programs gives is what it was before the defers on the way out ran
+# (tests/550_return_before_defers_runtime.mlx and
+# tests/555_return_tuple_before_defers_runtime.mlx exit 13); older
+# compilers read it after them: `defer p.x = 50` then `return p` gave 50.
+returns_values_before_defers() {
+    passes_tests "$1" 550_return_before_defers_runtime 555_return_tuple_before_defers_runtime
+}
+
+# Whether $1 lowers an aggregate's constant that names the aggregate's
+# other constants, and a module's optional constant as that optional,
+# null or not (tests/551_namespace_constant_siblings_runtime.mlx and
+# tests/552_optional_constants_runtime.mlx exit 13); older compilers left
+# an unresolved backend symbol (MLX-E3004) for both, and a ?u32 constant
+# of 0 without its tag, so it read as null.
+lowers_constants_naming_constants() {
+    passes_tests "$1" 551_namespace_constant_siblings_runtime 552_optional_constants_runtime
+}
+
+# Whether $1 reads and writes an integer whose size is not a whole number
+# of words as its own bytes: 3, 5, 6 or 7 of them, or the top word's part
+# of an i72 or a u96 (tests/553_odd_width_integer_memory_runtime.mlx and
+# tests/556_wide_odd_size_memory_runtime.mlx exit 13); older compilers
+# loaded and stored the whole word around it, over the next field or
+# element.
+stores_integers_at_their_size() {
+    passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1510,6 +1585,11 @@ probes=(
     "calls_program_ends|the program's start calling mlxProgramEnds after main (std.live's end of a watched program)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
+    "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
+    "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
+    "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
+    "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
+    "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
