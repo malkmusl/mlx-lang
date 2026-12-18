@@ -5,7 +5,7 @@ const Inst = @import("../lir.zig").Inst;
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_idx);
-    const expression = if (node.data.rhs == std.math.maxInt(u32))
+    var expression = if (node.data.rhs == std.math.maxInt(u32))
         null
     else
         try builder.lowerTyped(node.data.rhs, builder.current_return_type.?);
@@ -13,6 +13,12 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     const expression_type = if (expression != null) builder.sema.type_pool.get(builder.sema.node_types.get(node.data.rhs).?) else null;
     const is_error_union = expression_type != null and expression_type.?.data == .error_union;
     const is_error_value = expression_type != null and expression_type.?.data == .error_set;
+    // An aggregate is returned as the address of its bytes: the value
+    // `return p` gives is p's as the return is reached, so a defer that
+    // writes p (`defer p.x = 99`) runs on a copy's original.
+    if (expression != null and !is_error_value and !is_error_union and isMemoryAggregate(builder, return_type) and hasCleanups(builder)) {
+        expression = try builder.emitInst(.{ .opcode = .aggregate_copy, .type_id = return_type, .data = .{ .aggregate_copy = expression.? } });
+    }
     try builder.emitCleanups(0, is_error_value);
     if (is_error_value) {
         _ = try builder.emitInst(.{ .opcode = .ret_error, .type_id = return_type, .data = .{ .ret_error = expression.? } });
@@ -36,6 +42,23 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         _ = try builder.emitInst(.{ .opcode = .ret, .type_id = return_type, .data = .{ .ret = expression } });
     }
     return null;
+}
+
+fn isMemoryAggregate(builder: anytype, type_id: Type.Id) bool {
+    return switch (builder.sema.type_pool.get(type_id).data) {
+        .array, .@"struct", .@"union", .tuple => true,
+        else => false,
+    };
+}
+
+/// Whether leaving the function runs anything: a defer or an automatic
+/// drop.
+fn hasCleanups(builder: anytype) bool {
+    for (builder.cleanup_stack.items) |cleanup| switch (cleanup) {
+        .explicit => |entry| if (!entry.error_only) return true,
+        .auto_drop => return true,
+    };
+    return false;
 }
 
 fn isSlice(builder: anytype, type_id: Type.Id) bool {
