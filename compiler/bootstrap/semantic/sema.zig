@@ -496,13 +496,13 @@ pub const Sema = struct {
             .floatCast => target.isFloat() and source.isFloat(),
             .floatFromInt => target.isFloat() and source.isInteger(),
             .intFromFloat => target.isInteger() and source.isFloat(),
-            .ptrCast, .alignCast => target.data == .pointer and source.data == .pointer,
+            .ptrCast, .alignCast => self.isAddressType(target_type) and self.isAddressType(source_type),
             .bitCast => blk: {
                 const target_bits = self.type_pool.bitSizeOf(target_type) catch break :blk false;
                 const source_bits = self.type_pool.bitSizeOf(source_type) catch break :blk false;
                 break :blk target_bits == source_bits;
             },
-            .ptrFromInt => target.data == .pointer and source.isInteger(),
+            .ptrFromInt => self.isAddressType(target_type) and source.isInteger(),
             .enumFromInt => target.data == .@"enum" and source.isInteger(),
             else => false,
         };
@@ -522,6 +522,20 @@ pub const Sema = struct {
             try self.reportError(7004, .sema, start_byte, "Pointer provenance cast requires unsafe block");
         }
         return self.putBuiltinResult(node_idx, target_type);
+    }
+
+    /// A type whose value is an address: a pointer (a slice gives its
+    /// pointer), a function, or an optional of either (null its zero).
+    fn isAddressType(self: *Sema, type_id: Type.Id) bool {
+        const value = self.type_pool.get(type_id);
+        return switch (value.data) {
+            .pointer, .function => true,
+            .optional => |optional| switch (self.type_pool.get(optional.child_type).data) {
+                .pointer, .function => true,
+                else => false,
+            },
+            else => false,
+        };
     }
 
     fn integerValueFits(target: Type, value: u64) bool {
