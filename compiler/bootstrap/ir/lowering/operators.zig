@@ -215,10 +215,13 @@ fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs
         try emitNonZeroCheck(builder, rhs, type_id);
     }
     const raw = try emitCore(builder, core, lhs, rhs, type_id);
-    if (policy == .wrapping) return maskToWidth(builder, raw, type_id);
+    // A wrapping result is the type's low bits as it holds them: an i8's
+    // sign-extended (-1 *% 1 is -1, not 0xFF), a u8's zero-extended.
+    if (policy == .wrapping) return wrapToWidth(builder, raw, type_id);
     const type_value = builder.sema.type_pool.get(type_id);
     const integer = if (type_value.data == .integer) type_value.data.integer else return raw;
-    if (integer.is_signed or integer.bits >= 64 or integer.bits == 0) return raw;
+    if (integer.is_signed) return signedBounds(builder, core, policy, raw, type_id, integer.bits);
+    if (integer.bits >= 64 or integer.bits == 0) return raw;
     const max_value = (@as(u64, 1) << @intCast(integer.bits)) - 1;
     const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
     const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
@@ -233,6 +236,34 @@ fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs
         return raw;
     }
     return selectSaturated(builder, overflow, raw, if (core == .sub) null else max, type_id);
+}
+
+/// A signed type narrower than 64 bits: its operands are sign-extended,
+/// so the exact sum, difference, product or quotient is in the 64-bit
+/// result, and it overflows where it leaves the type's bounds. A checked
+/// operation traps there (with runtime safety); a saturating one stops at
+/// the bound it passed.
+fn signedBounds(builder: anytype, core: Core, policy: Policy, raw: Inst.Index, type_id: Type.Id, bits: u16) !Inst.Index {
+    if (bits >= 64 or bits == 0) return raw;
+    if (core != .add and core != .sub and core != .mul and core != .div) return raw;
+    if (policy == .checked and !builder.runtime_safety) return raw;
+    const max_value: u64 = (@as(u64, 1) << @intCast(bits - 1)) - 1;
+    const min_value: u64 = ~max_value;
+    const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
+    const min = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = min_value } });
+    const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+    const above = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .gt, .lhs = raw, .rhs = max } } });
+    if (policy == .checked) {
+        try emitTrapIf(builder, above);
+        const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
+        try emitTrapIf(builder, below);
+        return raw;
+    }
+    // (Both bounds are compared with the exact result: what a select
+    // keeps is stored at the type's width.)
+    const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
+    const upper = try selectSaturated(builder, above, raw, max, type_id);
+    return selectSaturated(builder, below, upper, min, type_id);
 }
 
 /// `value` as an integer narrower than 64 bits holds it in its register:
