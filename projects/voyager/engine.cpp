@@ -646,12 +646,18 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         return nullptr;
     tab->frame->init();
     tab->page->setUseColorAppearance(engine.dark, false);
-    // With VOYAGER_TRACE, an internal page's text once it has loaded
-    // ("voyager: tab N text LINE", each line): what tools/check_voyager.sh
-    // reads of voyager://version.
+    // With VOYAGER_TRACE, each page's end ("voyager: tab N loaded: URL
+    // TITLE", or "voyager: tab N failed: URL"), what a run that waits for
+    // a page reads (a QEMU run of brixOS's), and an internal page's text
+    // once it has loaded ("voyager: tab N text LINE", each line): what
+    // tools/check_voyager.sh reads of voyager://version.
     if (engine.trace) {
-        tab->client->setLoadFinishedCallback([tab](bool) {
+        tab->client->setLoadFinishedCallback([tab](bool succeeded) {
             RefPtr document = tab->frame->document();
+            if (document && succeeded)
+                fprintf(stderr, "voyager: tab %d loaded: %s %s\n", tab->id, document->url().string().utf8().data(), document->title().utf8().data());
+            else if (document)
+                fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, document->url().string().utf8().data());
             RefPtr body = document ? document->bodyOrFrameset() : nullptr;
             if (!body || !document->url().protocolIs("voyager"_s))
                 return;

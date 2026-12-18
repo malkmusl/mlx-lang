@@ -212,6 +212,10 @@ naming the engine and the window system (PORT.md, "The user agent").
 voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] FILE|URL
 ```
 
+`VOYAGER_TRACE=1` says on standard error what Voyager does, among it
+each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
+failed: URL`.
+
 The build compiles WebKit's sources (it takes a while the first time;
 [`projects/webkit/README.md`](../webkit/README.md) says how many jobs
 memory allows). Voyager runs on any Wayland compositor, the desktop's
