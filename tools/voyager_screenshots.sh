@@ -15,9 +15,10 @@
 #
 # With VOYAGER_SCREENSHOTS_WEB=1 also pictures of real sites, Wikipedia's
 # and Hacker News's: wikipedia.png and hn-forced-dark.png. Voyager's
-# environment is this script's (MLXWEB_CA_FILE, a CA bundle to trust,
-# reaches it); the port's HTTP does not go through HTTPS_PROXY, so the
-# sites must be reachable from here.
+# environment is this script's: MLXWEB_CA_FILE (a CA bundle to trust)
+# reaches it, and so do https_proxy (or HTTPS_PROXY) and no_proxy, which
+# the port's https and wss go through by CONNECT (port/mlx/proxy.mlx,
+# std.http.proxy); without a proxy the sites must be reachable from here.
 #
 #   tools/voyager_screenshots.sh [output directory]
 #     (default projects/voyager/screenshots; VOYAGER_SHOTS_ONLY=NAME runs
@@ -208,7 +209,7 @@ if only downloads; then
 fi
 
 # Real sites, with VOYAGER_SCREENSHOTS_WEB=1 (Voyager's environment is
-# this script's: HTTPS_PROXY, MLXWEB_CA_FILE): Wikipedia on a light
+# this script's: https_proxy and no_proxy, MLXWEB_CA_FILE): Wikipedia on a light
 # desktop, Hacker News, which has no dark design, forced dark on a dark one.
 if [[ -n "${VOYAGER_SCREENSHOTS_WEB:-}" ]] && only web; then
     say "the web"

@@ -16,6 +16,11 @@
 # is written https:/PATH come that way (wss: for their WebSockets); then,
 # without the root, the page must not come.
 #
+# Through a proxy: the server's third port tunnels by CONNECT (each tunnel
+# noted in its requests.log); with https_proxy set to it, the https pages
+# and their WebSocket come as before, each connection through a tunnel
+# (the port's proxy.mlx, std.http.proxy).
+#
 # Internal schemes (the port's MlxSchemeHandler, Voyager's voyager:):
 # pages whose name starts with "scheme" run with webcore-dump --scheme test,
 # which serves test://page and lists what the scheme was asked. An http
@@ -104,21 +109,23 @@ mkdir -p "$work/home"
 # connections).
 setsid "$work/http-test-server" "$repo_root/$network/site" "$work/ca.pem" > "$work/port" 2> "$work/server.log" &
 server_pid=$!
-for _ in $(seq 1 50); do [[ $(wc -l < "$work/port") -ge 2 ]] && break; sleep 0.1; done
+for _ in $(seq 1 50); do [[ $(wc -l < "$work/port") -ge 3 ]] && break; sleep 0.1; done
 port=$(sed -n 1p "$work/port")
 tls_port=$(sed -n 2p "$work/port")
-[[ -n "$port" && -n "$tls_port" && -s "$work/ca.pem" ]] || fail "the test server did not start: $(cat "$work/server.log")"
-echo "ok   the test server listens on 127.0.0.1:$port (http) and :$tls_port (https)"
+proxy_port=$(sed -n 3p "$work/port")
+[[ -n "$port" && -n "$tls_port" && -n "$proxy_port" && -s "$work/ca.pem" ]] || fail "the test server did not start: $(cat "$work/server.log")"
+echo "ok   the test server listens on 127.0.0.1:$port (http), :$tls_port (https) and :$proxy_port (a CONNECT proxy)"
 
 dump() {
     local url=$1
     shift
-    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" ${trusted:+MLXWEB_CA_FILE=$work/ca.pem} timeout 120 "$program" --timeout 60 --text "$@" "$url" 2> "$work/err.txt"
+    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" ${trusted:+MLXWEB_CA_FILE=$work/ca.pem} ${proxied:+https_proxy=http://127.0.0.1:$proxy_port} timeout 120 "$program" --timeout 60 --text "$@" "$url" 2> "$work/err.txt"
 }
 
 failed=0
 passed=0
 trusted=1
+proxied=
 while read -r name path wait; do
     case $name in "#"*|"") continue ;; esac
     if [[ ${#chosen[@]} -gt 0 ]] && [[ ! " ${chosen[*]} " == *" $name "* ]]; then continue; fi
@@ -173,6 +180,33 @@ if [[ ${#chosen[@]} -eq 0 ]]; then
         passed=$(( passed + 1 ))
         echo "PASS untrusted (https: a chain of an unknown root is refused)"
     fi
+fi
+
+# Through the proxy: an https page (wss: for its WebSocket) as it comes
+# direct, and the tunnels the proxy opened to the TLS port for it (at
+# least one for the page, two with its WebSocket).
+tunnels() { local n; n=$(grep -c "^CONNECT 127\.0\.0\.1:$tls_port " "$work/requests.log" 2> /dev/null); echo "${n:-0}"; }
+proxy_page() { # NAME PATH LEAST [WAIT]
+    local name=$1 path=$2 least=$3 wait=${4:-} before opened
+    before=$(tunnels)
+    dump "https://127.0.0.1:$tls_port$path" ${wait:+--wait-title "$wait"} | sed -e "s/127\.0\.0\.1:$tls_port/127.0.0.1:PORT/g" -e 's/[[:space:]]*$//' > "$work/proxy-$name.txt"
+    opened=$(( $(tunnels) - before ))
+    if cmp -s "$work/proxy-$name.txt" "$network/expected/$name.txt" && [[ $opened -ge $least ]]; then
+        passed=$(( passed + 1 ))
+        echo "PASS proxy-$name (https_proxy: $opened tunnels by CONNECT)"
+    else
+        failed=$(( failed + 1 ))
+        echo "FAIL proxy-$name (https_proxy: $opened tunnels by CONNECT, at least $least wanted):"
+        diff "$network/expected/$name.txt" "$work/proxy-$name.txt" | to_end head -10 | sed 's/^/     /'
+        grep -v '^  ' "$work/err.txt" | tail -2 | sed 's/^/     /'
+    fi
+}
+if [[ ${#chosen[@]} -eq 0 ]]; then
+    trusted=1
+    proxied=1
+    proxy_page secure /secure.html 1
+    proxy_page secure-websocket /websocket.html 2 "websocket done"
+    proxied=
 fi
 
 # Two runs of one profile each: the HTTP cache, the cookies, the

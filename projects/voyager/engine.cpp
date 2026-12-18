@@ -31,7 +31,8 @@
 // (VoyagerBuild.h). about:about and about:version (any about: but blank
 // and srcdoc) are voyager://about and voyager://version.
 //
-//     voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] FILE|URL
+//     voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]
+//     (with neither, the start page: voyager://about)
 //
 // Built by ./mlx build webkit-mlx-voyager (mlx-out/webkit/mlx/bin/voyager);
 // tools/check_voyager.sh runs it on the compositor.
@@ -40,6 +41,7 @@
 #include "Chrome.h"
 #include "DeprecatedGlobalSettings.h"
 #include "Document.h"
+#include "DocumentLoader.h"
 #include "Element.h"
 #include "HTMLElement.h"
 #include "FrameSelection.h"
@@ -646,12 +648,25 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         return nullptr;
     tab->frame->init();
     tab->page->setUseColorAppearance(engine.dark, false);
-    // With VOYAGER_TRACE, an internal page's text once it has loaded
-    // ("voyager: tab N text LINE", each line): what tools/check_voyager.sh
-    // reads of voyager://version.
+    // With VOYAGER_TRACE, each page's end ("voyager: tab N loaded: URL
+    // TITLE", or "voyager: tab N failed: URL"), what a run that waits for
+    // a page reads (a QEMU run of brixOS's), and an internal page's text
+    // once it has loaded ("voyager: tab N text LINE", each line): what
+    // tools/check_voyager.sh reads of voyager://version.
     if (engine.trace) {
-        tab->client->setLoadFinishedCallback([tab](bool) {
+        tab->client->setLoadFinishedCallback([tab](bool succeeded) {
             RefPtr document = tab->frame->document();
+            if (document && succeeded)
+                fprintf(stderr, "voyager: tab %d loaded: %s %s\n", tab->id, document->url().string().utf8().data(), document->title().utf8().data());
+            else if (!succeeded) {
+                // A load that failed before it was committed (no answer, a
+                // TLS handshake refused) is its provisional loader's: the
+                // document is still the one before it (about:blank at
+                // first), the address asked for the loader's.
+                RefPtr provisional = tab->frame->loader().provisionalDocumentLoader();
+                URL failed = provisional ? provisional->url() : document ? document->url() : URL();
+                fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, failed.string().utf8().data());
+            }
             RefPtr body = document ? document->bodyOrFrameset() : nullptr;
             if (!body || !document->url().protocolIs("voyager"_s))
                 return;
@@ -1440,9 +1455,14 @@ void answerInternal(MlxSchemeTask& task)
 extern "C" long voyager_run(const VoyagerEngine*, int argc, char** arguments);
 extern char** environ;
 
+// The page Voyager opens when it is given none (as the desktop starts it:
+// its Exec's %u is dropped when there is no file or address to open).
+static const char* const startPage = "voyager://about";
+
 static int usage()
 {
-    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] FILE|URL\n");
+    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]\n"
+                    "(with no FILE or URL, %s)\n", startPage);
     return 2;
 }
 
@@ -1474,7 +1494,7 @@ int main(int argc, char** argv)
             target = argv[i];
     }
     if (!target)
-        return usage();
+        target = startPage;
 
     JSC::initialize();
     WTF::initializeMainThread();

@@ -209,8 +209,15 @@ naming the engine and the window system (PORT.md, "The user agent").
 
 ```
 ./mlx build webkit-mlx-voyager       mlx-out/webkit/mlx/bin/voyager (and libvoyager.so)
-voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] FILE|URL
+voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [FILE|URL]
 ```
+
+With no file or address Voyager opens its start page, `voyager://about`
+(the desktop starts it that way: `Exec=voyager %u`, the `%u` dropped
+when there is nothing to open).
+`VOYAGER_TRACE=1` says on standard error what Voyager does, among it
+each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
+failed: URL`.
 
 The build compiles WebKit's sources (it takes a while the first time;
 [`projects/webkit/README.md`](../webkit/README.md) says how many jobs
@@ -218,8 +225,15 @@ memory allows). Voyager runs on any Wayland compositor, the desktop's
 own among them. Its profile (local storage, IndexedDB, cookies, the
 downloads' list) is `~/.local/share/voyager`, its HTTP cache
 `~/.cache/voyager`; `--profile DIR` puts both elsewhere.
-`MLXWEB_CA_FILE=PATH` adds the certificates of a PEM bundle to the ones
-it trusts.
+It trusts the system's CA bundle (`/etc/ssl/certs/ca-certificates.crt`
+on Linux, `/system/settings/certificates` on brixOS: std.platform's
+`CA_CERTIFICATES`); `MLXWEB_CA_FILE=PATH` adds the certificates of a PEM
+bundle to them. https and wss go through the system's HTTP proxy by
+CONNECT when there is one: `https_proxy` (or `HTTPS_PROXY`,
+`http://[user:password@]host:port`) and `no_proxy`'s hosts direct, on
+brixOS `/system/settings/proxy` (lines `https URL` and `none LIST`) first
+with the environment over it (std.http.proxy); http goes direct.
+`MLX_NETWORK_TRACE=1` says on standard error which proxy it is.
 
 `libvoyager.so` installs `std.crash` from its `DT_INIT`, before the
 engine starts and installs its JIT signal handlers. Fatal faults are

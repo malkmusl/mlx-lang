@@ -1,0 +1,707 @@
+// std.http.proxy and std.http.client through it: proxy URLs read
+// (credentials percent-decoded, curl's default port, schemes it does not
+// speak refused), the hosts that go direct (names and their subdomains,
+// `.` and `*.`, a port, IPv4 and IPv6 addresses and CIDR ranges, `*`),
+// the environment (https_proxy before HTTPS_PROXY, no_proxy) and
+// brixOS's settings file's lines; then https:// through a CONNECT relay
+// of the test's own in a child process (each connection in a child of
+// its own) to a TLS server of its own: the request line and Host checked
+// by the relay, the origin's name never looked up by the client (it has
+// no address), the TLS handshake in the tunnel with the origin's name,
+// the tunnel kept for the next request, another port, Basic credentials
+// from the URL (407 without them), a 405 and an answer that is no HTTP
+// as Error.proxy, the hosts of the list (a name, a CIDR range) direct,
+// http:// direct, a proxy that is not there, proxy.open's tunnel for a
+// program's own socket; and a TLS server in the tunnel that asks for
+// P-384 by a HelloRetryRequest, as this container's TLS-intercepting
+// proxy does: the second ClientHello sent before the client waits, with
+// the first's suites and versions (RFC 8446, 4.1.2). Exits 13 when
+// every check holds, else the number of the first check that failed.
+const std = @import("std")
+const net = @import("std.net")
+const client = @import("std.http.client")
+const proxy = @import("std.http.proxy")
+const message = @import("std.http.message")
+const headers = @import("std.http.headers")
+const auth = @import("std.http.auth")
+const x509 = @import("std.x509")
+const tls_server = @import("std.tls.server")
+const certs = @import("../tools/http-test-server/certs.mlx")
+const process = std.linux.process
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var index: usize = 0
+    while index < a.length {
+        if a[index] != b[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+const Text = struct {
+    bytes: [8192]u8
+    length: usize
+}
+
+fn put(t: *Text, bytes: []const u8) -> void {
+    for byte in bytes {
+        if t.*.length < 8192 {
+            t.*.bytes[t.*.length] = byte
+            t.*.length += 1
+        }
+    }
+}
+
+fn putNumber(t: *Text, value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var v = value
+    while true {
+        digits[19 - count] = @intCast(u8, 48 + v % 10)
+        count += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    put(t, digits[20 - count..20])
+}
+
+fn text(t: *Text) -> []const u8 { return t.*.bytes[0..t.*.length] }
+
+fn headComplete(data: []const u8) -> bool {
+    const end = message.headEnd(data)
+    if end < data.length { return true }
+    if data.length >= 4 && data[data.length - 4] == 13 && data[data.length - 3] == 10 && data[data.length - 2] == 13 && data[data.length - 1] == 10 { return true }
+    return data.length >= 2 && data[data.length - 2] == 10 && data[data.length - 1] == 10
+}
+
+fn headerOf(head: []const u8, name: []const u8, folded: []u8, value: *[]const u8) -> bool {
+    var it = message.headerLines(head)
+    var n: []const u8 = ""
+    var v: []const u8 = ""
+    while message.nextHeader(&it, &n, &v, folded) {
+        if headers.equalsIgnoringCase(n, name) {
+            value.* = v
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// The origin: TLS (std.tls.server, a certificate for origin.test and
+// 127.0.0.1), each request answered "origin HOST TARGET", kept alive.
+
+fn serveOrigin(fd: isize, chain: [*]const tls_server.Certificate, seed: [*]const u8) -> void {
+    var server: tls_server.Server = undefined
+    if !tls_server.accept(&server, fd, chain, 1, seed) { return }
+    var buffer: [8192]u8 = undefined
+    var held: usize = 0
+    var folded: [1024]u8 = undefined
+    while true {
+        while !headComplete(buffer[0..held]) {
+            if held >= 8192 { return }
+            const got = tls_server.receive(&server, unsafe { @ptrCast([*]u8, &buffer) + held }, 8192 - held)
+            if got <= 0 { return }
+            held += @intCast(usize, got)
+        }
+        const end = message.headEnd(buffer[0..held])
+        const head = buffer[0..end]
+        var line: message.RequestLine = undefined
+        if !message.parseRequestLine(head, &line) { return }
+        var hostValue: []const u8 = "?"
+        _ = headerOf(head, "Host", folded[0..1024], &hostValue)
+        var body: Text = undefined
+        body.length = 0
+        put(&body, "origin ")
+        put(&body, hostValue)
+        put(&body, " ")
+        put(&body, line.target)
+        var out: Text = undefined
+        out.length = 0
+        put(&out, "HTTP/1.1 200 OK\r\nContent-Length: ")
+        putNumber(&out, body.length)
+        put(&out, "\r\n\r\n")
+        put(&out, text(&body))
+        if !tls_server.send(&server, text(&out)) { return }
+        var i: usize = 0
+        while end + i < held {
+            buffer[i] = buffer[end + i]
+            i += 1
+        }
+        held -= end
+    }
+}
+
+fn originLoop(listener: isize, chain: [*]const tls_server.Certificate, seed: [*]const u8) -> void {
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return }
+        const child = process.fork()
+        if child == 0 {
+            net.close(listener)
+            serveOrigin(fd, chain, seed)
+            net.close(fd)
+            std.linux.exitGroup(0)
+        }
+        net.close(fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The relay: an HTTP proxy that opens tunnels (CONNECT) to the origin
+// whatever the name asked for, each request written down into the log
+// pipe as a line "METHOD TARGET HOST CREDENTIALS STATUS" before it is
+// answered: a request line that is no CONNECT's, or a Host that is not
+// its target, 400 (written "BAD"); blocked.test 405; garbage.test an
+// answer that is no HTTP; port 4443 only with alice's credentials (407
+// else); another method 405 (as a proxy that only tunnels answers).
+
+var logWrite: isize = -1
+var originPort: u16 = 0
+
+fn writeAll(fd: isize, bytes: []const u8) -> void {
+    var done: usize = 0
+    while done < bytes.length {
+        const wrote = std.linux.write(fd, unsafe { bytes.pointer + done }, bytes.length - done)
+        if wrote <= 0 { return }
+        done += @bitCast(usize, wrote)
+    }
+}
+
+fn note(method: []const u8, target: []const u8, hostValue: []const u8, credentials: []const u8, status: []const u8) -> void {
+    var line: Text = undefined
+    line.length = 0
+    put(&line, method)
+    put(&line, " ")
+    put(&line, target)
+    put(&line, " ")
+    put(&line, hostValue)
+    put(&line, " ")
+    put(&line, credentials)
+    put(&line, " ")
+    put(&line, status)
+    put(&line, "\n")
+    writeAll(logWrite, text(&line))
+}
+
+fn endsWith(a: []const u8, b: []const u8) -> bool { return a.length >= b.length && same(a[a.length - b.length..a.length], b) }
+fn startsWith(a: []const u8, b: []const u8) -> bool { return a.length >= b.length && same(a[0..b.length], b) }
+
+// Bytes both ways between A and B until one of them ends.
+fn pump(a: isize, b: isize) -> void {
+    var buffer: [16384]u8 = undefined
+    const into: [*]u8 = &buffer
+    while true {
+        var moved = false
+        if net.readable(a, 5) {
+            const got = net.receive(a, into, 16384)
+            if got <= 0 { return }
+            if !net.send(b, buffer[0..@intCast(usize, got)]) { return }
+            moved = true
+        }
+        if net.readable(b, 5) {
+            const got = net.receive(b, into, 16384)
+            if got <= 0 { return }
+            if !net.send(a, buffer[0..@intCast(usize, got)]) { return }
+            moved = true
+        }
+        _ = moved
+    }
+}
+
+// ---------------------------------------------------------------------------
+// retry.test: a TLS server that only asks for P-384 by a HelloRetryRequest
+// and writes down into the log what came back: "HELLO same" (a second
+// ClientHello with the first's suites and supported_versions and a P-384
+// key share), "HELLO changed", or "HELLO none" (nothing within 3 s).
+
+const HELLO_RETRY = [32]u8{ 207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156 }
+
+// A TLS record (its 5 bytes of header and its body) into `into`: its
+// length, 0 when none came whole within 3 s.
+fn readRecord(fd: isize, into: *[4096]u8) -> usize {
+    var held: usize = 0
+    var want: usize = 5
+    while held < want {
+        if !net.readable(fd, 3000) { return 0 }
+        const got = net.receive(fd, unsafe { @ptrCast([*]u8, into) + held }, want - held)
+        if got <= 0 { return 0 }
+        held += @intCast(usize, got)
+        if held == 5 && want == 5 {
+            want = 5 + @intCast(usize, into.*[3]) * 256 + @intCast(usize, into.*[4])
+            if want > 4096 { return 0 }
+        }
+    }
+    return held
+}
+
+// A ClientHello record's parts: the session id, the cipher suites, the
+// supported_versions extension and the key share's first group.
+const Hello = struct {
+    session: []const u8
+    suites: []const u8
+    versions: []const u8
+    group: usize
+}
+
+fn number(bytes: []const u8, at: usize) -> usize { return @intCast(usize, bytes[at]) * 256 + @intCast(usize, bytes[at + 1]) }
+
+fn readHello(bytes: []const u8, hello: *Hello) -> bool {
+    if bytes.length < 5 + 4 + 2 + 32 + 1 || bytes[0] != 22 || bytes[5] != 1 { return false }
+    var at: usize = 5 + 4 + 2 + 32
+    const sessionLength = @intCast(usize, bytes[at])
+    if at + 1 + sessionLength + 2 > bytes.length { return false }
+    hello.*.session = bytes[at + 1..at + 1 + sessionLength]
+    at += 1 + sessionLength
+    const suitesLength = number(bytes, at)
+    if at + 2 + suitesLength + 1 > bytes.length { return false }
+    hello.*.suites = bytes[at + 2..at + 2 + suitesLength]
+    at += 2 + suitesLength
+    at += 1 + @intCast(usize, bytes[at])
+    if at + 2 > bytes.length { return false }
+    const end = at + 2 + number(bytes, at)
+    if end > bytes.length { return false }
+    at += 2
+    hello.*.versions = ""
+    hello.*.group = 0
+    while at + 4 <= end {
+        const kind = number(bytes, at)
+        const size = number(bytes, at + 2)
+        if at + 4 + size > end { return false }
+        const data = bytes[at + 4..at + 4 + size]
+        if kind == 43 { hello.*.versions = data }
+        if kind == 51 && data.length >= 4 { hello.*.group = number(data, 2) }
+        at += 4 + size
+    }
+    return true
+}
+
+fn retryHello(fd: isize) -> void {
+    var first: [4096]u8 = undefined
+    var second: [4096]u8 = undefined
+    const firstLength = readRecord(fd, &first)
+    var one: Hello = undefined
+    if firstLength == 0 || !readHello(first[0..firstLength], &one) {
+        writeAll(logWrite, "HELLO unreadable\n")
+        return
+    }
+    // The HelloRetryRequest: TLS_AES_128_GCM_SHA256, TLS 1.3, P-384.
+    var answer: Text = undefined
+    answer.length = 0
+    const bodyLength = 2 + 32 + 1 + one.session.length + 2 + 1 + 2 + 6 + 6
+    put(&answer, "\x16\x03\x03")
+    put(&answer, [2]u8{ @intCast(u8, (bodyLength + 4) / 256), @intCast(u8, (bodyLength + 4) % 256) }[0..2])
+    put(&answer, "\x02\x00")
+    put(&answer, [2]u8{ @intCast(u8, bodyLength / 256), @intCast(u8, bodyLength % 256) }[0..2])
+    put(&answer, "\x03\x03")
+    put(&answer, HELLO_RETRY[0..32])
+    put(&answer, [1]u8{ @intCast(u8, one.session.length) }[0..1])
+    put(&answer, one.session)
+    put(&answer, "\x13\x01\x00\x00\x0c\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x18")
+    if !net.send(fd, text(&answer)) { return }
+    // A change_cipher_spec may come first (RFC 8446, D.4).
+    var secondLength = readRecord(fd, &second)
+    if secondLength > 0 && second[0] == 20 { secondLength = readRecord(fd, &second) }
+    var two: Hello = undefined
+    if secondLength == 0 || !readHello(second[0..secondLength], &two) {
+        writeAll(logWrite, "HELLO none\n")
+        return
+    }
+    const kept = same(one.suites, two.suites) && same(one.versions, two.versions) && same(one.session, two.session) && two.group == 24
+    writeAll(logWrite, if kept { "HELLO same\n" } else { "HELLO changed\n" })
+}
+
+fn serveRelay(fd: isize) -> void {
+    var buffer: [8192]u8 = undefined
+    var held: usize = 0
+    while !headComplete(buffer[0..held]) {
+        if held >= 8192 || !net.readable(fd, 5000) { return }
+        const got = net.receive(fd, unsafe { @ptrCast([*]u8, &buffer) + held }, 8192 - held)
+        if got <= 0 { return }
+        held += @intCast(usize, got)
+    }
+    const end = message.headEnd(buffer[0..held])
+    const head = buffer[0..end]
+    var line: message.RequestLine = undefined
+    var folded: [1024]u8 = undefined
+    if !message.parseRequestLine(head, &line) {
+        note("BAD", "-", "-", "-", "400")
+        _ = net.send(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    var hostValue: []const u8 = "-"
+    var hostFolded: [1024]u8 = undefined
+    _ = headerOf(head, "Host", hostFolded[0..1024], &hostValue)
+    var credentials: []const u8 = "none"
+    var authorization: [512]u8 = undefined
+    var authorizationLength: usize = 0
+    var given: []const u8 = ""
+    if headerOf(head, "Proxy-Authorization", folded[0..1024], &given) {
+        for c in given {
+            if authorizationLength < 512 {
+                authorization[authorizationLength] = c
+                authorizationLength += 1
+            }
+        }
+        var token: [128]u8 = undefined
+        const tokenLength = auth.basicToken("alice", "s@cret", token[0..128])
+        var expected: Text = undefined
+        expected.length = 0
+        put(&expected, "Basic ")
+        put(&expected, token[0..tokenLength])
+        credentials = if same(authorization[0..authorizationLength], text(&expected)) { "alice" } else { "wrong" }
+    }
+    if !same(line.method, "CONNECT") {
+        note(line.method, line.target, hostValue, credentials, "405")
+        _ = net.send(fd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    if line.version != message.Version.http11 || !same(hostValue, line.target) {
+        note("BAD", line.target, hostValue, credentials, "400")
+        _ = net.send(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    if startsWith(line.target, "blocked.test:") {
+        note(line.method, line.target, hostValue, credentials, "405")
+        _ = net.send(fd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    if startsWith(line.target, "garbage.test:") {
+        note(line.method, line.target, hostValue, credentials, "junk")
+        _ = net.send(fd, "nothing a proxy says\r\n\r\n")
+        return
+    }
+    if endsWith(line.target, ":4443") && !same(credentials, "alice") {
+        note(line.method, line.target, hostValue, credentials, "407")
+        _ = net.send(fd, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"relay\"\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    var origin = net.ipv4(127, 0, 0, 1, originPort)
+    const upstream = net.connect(&origin, 5000)
+    if upstream < 0 {
+        note(line.method, line.target, hostValue, credentials, "502")
+        _ = net.send(fd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    note(line.method, line.target, hostValue, credentials, "200")
+    if !net.send(fd, "HTTP/1.1 200 Connection established\r\n\r\n") { return }
+    if startsWith(line.target, "retry.test:") {
+        net.close(upstream)
+        retryHello(fd)
+        return
+    }
+    // (Nothing came after the head: the client waits for the answer.)
+    if held > end { return }
+    pump(fd, upstream)
+    net.close(upstream)
+}
+
+fn relayLoop(listener: isize) -> void {
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return }
+        const child = process.fork()
+        if child == 0 {
+            net.close(listener)
+            serveRelay(fd)
+            net.close(fd)
+            std.linux.exitGroup(0)
+        }
+        net.close(fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The test's side
+
+var logRead: isize = -1
+var logged: Text = undefined
+
+// What the relay wrote down since the last call (waited for a moment).
+fn takeLog() -> []const u8 {
+    logged.length = 0
+    while logged.length < 8192 && net.readable(logRead, 100) {
+        const got = std.linux.read(logRead, unsafe { @ptrCast([*]u8, &logged.bytes) + logged.length }, 8192 - logged.length)
+        if got <= 0 { break }
+        logged.length += @intCast(usize, got)
+    }
+    return text(&logged)
+}
+
+fn urlOf(out: *Text, prefix: []const u8, port: u16, path: []const u8) -> []const u8 {
+    out.*.length = 0
+    put(out, prefix)
+    putNumber(out, @intCast(usize, port))
+    put(out, path)
+    return text(out)
+}
+
+// A GET of URL: its status and body.
+fn fetched(session: *client.Session, url: []const u8, status: u32, body: []const u8) -> bool {
+    var response: client.Response = undefined
+    if client.get(session, url, &response) != client.Error.none { return false }
+    const ok = response.status == status && same(client.body(&response), body)
+    client.freeResponse(session, &response)
+    return ok
+}
+
+fn failsWith(session: *client.Session, url: []const u8, expected: client.Error) -> bool {
+    var response: client.Response = undefined
+    const result = client.get(session, url, &response)
+    if result == client.Error.none { client.freeResponse(session, &response) }
+    return result == expected
+}
+
+fn proxyHost(p: *const proxy.Proxy) -> []const u8 { return proxy.host(p) }
+
+fn openConnections(session: *client.Session) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < 8 {
+        if session.*.connections[i].open { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+// Proxy URLs, the list, the environment and the settings file.
+fn offline() -> u8 {
+    var p: proxy.Proxy = undefined
+    proxy.init(&p)
+    if p.enabled || proxy.appliesTo(&p, "example.com", 443) { return 20 }
+    if !proxy.parse(&p, "http://alice:s%40cret@proxy.example:3128/") || !same(proxyHost(&p), "proxy.example") || p.port != 3128 || !p.hasToken { return 21 }
+    var token: [128]u8 = undefined
+    const tokenLength = auth.basicToken("alice", "s@cret", token[0..128])
+    if !same(p.token[0..p.tokenLength], token[0..tokenLength]) { return 22 }
+    if !proxy.parse(&p, "proxy.example:8080") || !same(proxyHost(&p), "proxy.example") || p.port != 8080 || p.hasToken { return 23 }
+    if !proxy.parse(&p, "http://proxy.example") || p.port != 1080 { return 24 }
+    if !proxy.parse(&p, "HTTP://[::1]:3128") || !same(proxyHost(&p), "::1") || p.port != 3128 { return 25 }
+    // Refused, and nothing changed.
+    if proxy.parse(&p, "https://proxy.example:443") || proxy.parse(&p, "socks5://proxy.example:1080") || proxy.parse(&p, "http://:80") || proxy.parse(&p, "http://proxy.example:99999") || proxy.parse(&p, "http://proxy.example:0") || proxy.parse(&p, "http://a%zz@proxy.example:1") { return 26 }
+    if !same(proxyHost(&p), "::1") || p.port != 3128 || !p.enabled { return 27 }
+    // The list.
+    if !proxy.setBypass(&p, "localhost, .internal.test,*.corp.test\texample.org:8443 10.0.0.0/8 192.168.1.7 ::1 [fd00::]/8 trailing.dot.") { return 28 }
+    if !proxy.bypasses(&p, "localhost", 443) || !proxy.bypasses(&p, "LocalHost", 443) || !proxy.bypasses(&p, "a.localhost", 443) || proxy.bypasses(&p, "notlocalhost", 443) { return 29 }
+    if !proxy.bypasses(&p, "x.internal.test", 443) || !proxy.bypasses(&p, "internal.test", 443) || proxy.bypasses(&p, "xinternal.test", 443) { return 30 }
+    if !proxy.bypasses(&p, "a.b.corp.test", 443) || !proxy.bypasses(&p, "corp.test", 443) || proxy.bypasses(&p, "corp.test.example", 443) { return 31 }
+    if !proxy.bypasses(&p, "example.org", 8443) || proxy.bypasses(&p, "example.org", 443) || !proxy.bypasses(&p, "www.example.org", 8443) { return 32 }
+    if !proxy.bypasses(&p, "10.1.2.3", 443) || proxy.bypasses(&p, "11.0.0.1", 443) || !proxy.bypasses(&p, "192.168.1.7", 443) || proxy.bypasses(&p, "192.168.1.8", 443) { return 33 }
+    if !proxy.bypasses(&p, "::1", 443) || !proxy.bypasses(&p, "fd12::5", 443) || proxy.bypasses(&p, "fe80::1", 443) || proxy.bypasses(&p, "::2", 443) { return 34 }
+    if !proxy.bypasses(&p, "trailing.dot", 443) || !proxy.bypasses(&p, "localhost.", 443) || proxy.bypasses(&p, "github.com", 443) { return 35 }
+    if proxy.appliesTo(&p, "10.9.9.9", 443) || !proxy.appliesTo(&p, "github.com", 443) { return 36 }
+    if !proxy.setBypass(&p, "*") || !proxy.bypasses(&p, "github.com", 443) || proxy.appliesTo(&p, "github.com", 443) { return 37 }
+    if !proxy.setBypass(&p, "*.") || proxy.bypasses(&p, "github.com", 443) { return 38 }
+    // The environment: https_proxy before HTTPS_PROXY, no_proxy before
+    // NO_PROXY, an empty value as none.
+    var both = [5][*]const u8{ "HTTPS_PROXY=http://upper.test:1".pointer, "https_proxy=http://lower.test:2".pointer, "NO_PROXY=big.test".pointer, "no_proxy=small.test".pointer, unsafe { @ptrFromInt([*]const u8, 0) } }
+    proxy.init(&p)
+    if !proxy.fromEnvironment(&p, &both) || !same(proxyHost(&p), "lower.test") || p.port != 2 || !proxy.bypasses(&p, "small.test", 443) || proxy.bypasses(&p, "big.test", 443) { return 39 }
+    var upper = [3][*]const u8{ "https_proxy=".pointer, "HTTPS_PROXY=http://upper.test:1".pointer, unsafe { @ptrFromInt([*]const u8, 0) } }
+    proxy.init(&p)
+    if !proxy.fromEnvironment(&p, &upper) || !same(proxyHost(&p), "upper.test") { return 40 }
+    var none = [3][*]const u8{ "http_proxy=http://plain.test:3".pointer, "PATH=/bin".pointer, unsafe { @ptrFromInt([*]const u8, 0) } }
+    proxy.init(&p)
+    if proxy.fromEnvironment(&p, &none) || p.enabled { return 41 }
+    var unreadable = [2][*]const u8{ "https_proxy=ftp://files.test".pointer, unsafe { @ptrFromInt([*]const u8, 0) } }
+    if !proxy.parse(&p, "http://before.test:9") || proxy.fromEnvironment(&p, &unreadable) || p.enabled { return 42 }
+    // brixOS's settings file, the environment over it.
+    proxy.init(&p)
+    proxy.readSettings(&p, "# the proxy\nhttps http://10.0.2.2:3128\r\n  none\t localhost,127.0.0.0/8 \nother thing\n\n")
+    if !p.enabled || !same(proxyHost(&p), "10.0.2.2") || p.port != 3128 || !proxy.bypasses(&p, "127.0.0.1", 443) || !proxy.bypasses(&p, "localhost", 443) || proxy.bypasses(&p, "github.com", 443) { return 43 }
+    var over = [2][*]const u8{ "https_proxy=http://program.test:4".pointer, unsafe { @ptrFromInt([*]const u8, 0) } }
+    if !proxy.fromEnvironment(&p, &over) || !same(proxyHost(&p), "program.test") || !proxy.bypasses(&p, "localhost", 443) { return 44 }
+    proxy.readSettings(&p, "https nonsense://x\n")
+    if p.enabled { return 45 }
+    // fromSystem: on Linux the environment alone (std.platform has no file).
+    if !proxy.fromSystem(&p, &both) || !same(proxyHost(&p), "lower.test") { return 46 }
+    if proxy.fromSystem(&p, &none) { return 47 }
+    return 0
+}
+
+fn online(relayPort: u16, roots: *x509.TrustStore) -> u8 {
+    var url: Text = undefined
+    var proxyUrl: Text = undefined
+    var p: proxy.Proxy = undefined
+    proxy.init(&p)
+    if !proxy.parse(&p, urlOf(&proxyUrl, "http://127.0.0.1:", relayPort, "")) { return 50 }
+    var session: client.Session = undefined
+    client.init(&session, std.heap.allocator())
+    client.setTrustStore(&session, roots)
+    client.setProxy(&session, &p)
+    session.timeoutMs = 10000
+    // Through the tunnel: origin.test has no address here, the relay
+    // reaches the origin; the chain is checked for origin.test.
+    if !fetched(&session, "https://origin.test/hello", 200, "origin origin.test /hello") { return 51 }
+    if !same(takeLog(), "CONNECT origin.test:443 origin.test:443 none 200\n") { return 52 }
+    // The tunnel kept for the next request.
+    if !fetched(&session, "https://origin.test/again?x=1", 200, "origin origin.test /again?x=1") { return 53 }
+    if takeLog().length != 0 || openConnections(&session) != 1 { return 54 }
+    // Another port is another tunnel.
+    if !fetched(&session, "https://origin.test:8443/port", 200, "origin origin.test:8443 /port") { return 55 }
+    if !same(takeLog(), "CONNECT origin.test:8443 origin.test:8443 none 200\n") { return 56 }
+    // A proxy that refuses: 405, an answer that is no HTTP, 407.
+    if !failsWith(&session, "https://blocked.test/", client.Error.proxy) || session.proxyStatus != 405 { return 57 }
+    if !same(takeLog(), "CONNECT blocked.test:443 blocked.test:443 none 405\n") { return 58 }
+    if !failsWith(&session, "https://garbage.test/", client.Error.proxy) || session.proxyStatus != 0 { return 59 }
+    if !same(takeLog(), "CONNECT garbage.test:443 garbage.test:443 none junk\n") { return 60 }
+    if !failsWith(&session, "https://origin.test:4443/secret", client.Error.proxy) || session.proxyStatus != 407 { return 61 }
+    if !same(takeLog(), "CONNECT origin.test:4443 origin.test:4443 none 407\n") { return 62 }
+    // With the URL's credentials (percent-decoded), and wrong ones.
+    var withCredentials: proxy.Proxy = undefined
+    proxy.init(&withCredentials)
+    if !proxy.parse(&withCredentials, urlOf(&proxyUrl, "http://alice:s%40cret@127.0.0.1:", relayPort, "/")) { return 63 }
+    client.setProxy(&session, &withCredentials)
+    if !fetched(&session, "https://origin.test:4443/secret", 200, "origin origin.test:4443 /secret") { return 64 }
+    if !same(takeLog(), "CONNECT origin.test:4443 origin.test:4443 alice 200\n") { return 65 }
+    var wrong: proxy.Proxy = undefined
+    proxy.init(&wrong)
+    if !proxy.parse(&wrong, urlOf(&proxyUrl, "http://alice:guess@127.0.0.1:", relayPort, "")) { return 66 }
+    client.setProxy(&session, &wrong)
+    if !failsWith(&session, "https://other.test:4443/", client.Error.proxy) || session.proxyStatus != 407 { return 67 }
+    if !same(takeLog(), "CONNECT other.test:4443 other.test:4443 wrong 407\n") { return 68 }
+    client.setProxy(&session, &p)
+    // An address through the proxy too, when the list does not name it.
+    var answer: Text = undefined
+    answer.length = 0
+    put(&answer, "origin 127.0.0.1:")
+    putNumber(&answer, @intCast(usize, originPort))
+    put(&answer, " /by-address")
+    if !fetched(&session, urlOf(&url, "https://127.0.0.1:", originPort, "/by-address"), 200, text(&answer)) { return 69 }
+    var expected: Text = undefined
+    expected.length = 0
+    put(&expected, "CONNECT 127.0.0.1:")
+    putNumber(&expected, @intCast(usize, originPort))
+    put(&expected, " 127.0.0.1:")
+    putNumber(&expected, @intCast(usize, originPort))
+    put(&expected, " none 200\n")
+    if !same(takeLog(), text(&expected)) { return 84 }
+    // A server in the tunnel that wants P-384: the second ClientHello
+    // sent before the wait, the same as the first but for its key share.
+    if !failsWith(&session, "https://retry.test/", client.Error.tls) { return 85 }
+    if !same(takeLog(), "CONNECT retry.test:443 retry.test:443 none 200\nHELLO same\n") { return 86 }
+    // http:// is not tunnelled: the request goes to the host itself (here
+    // the relay, which answers a GET with 405).
+    if !fetched(&session, urlOf(&url, "http://127.0.0.1:", relayPort, "/plain"), 405, "") { return 70 }
+    expected.length = 0
+    put(&expected, "GET /plain 127.0.0.1:")
+    putNumber(&expected, @intCast(usize, relayPort))
+    put(&expected, " none 405\n")
+    if !same(takeLog(), text(&expected)) { return 71 }
+    client.deinit(&session)
+
+    // The list: a CIDR range and names go direct (www.direct.invalid has
+    // no address: looked up, so not through the proxy).
+    var direct: client.Session = undefined
+    client.init(&direct, std.heap.allocator())
+    client.setTrustStore(&direct, roots)
+    direct.timeoutMs = 10000
+    var listed: proxy.Proxy = undefined
+    proxy.init(&listed)
+    if !proxy.parse(&listed, urlOf(&proxyUrl, "127.0.0.1:", relayPort, "")) || !proxy.setBypass(&listed, "localhost, 127.0.0.0/8 .direct.invalid") { return 72 }
+    client.setProxy(&direct, &listed)
+    var body: Text = undefined
+    body.length = 0
+    put(&body, "origin 127.0.0.1:")
+    putNumber(&body, @intCast(usize, originPort))
+    put(&body, " /direct")
+    if !fetched(&direct, urlOf(&url, "https://127.0.0.1:", originPort, "/direct"), 200, text(&body)) { return 73 }
+    if !failsWith(&direct, "https://www.direct.invalid/", client.Error.resolve) { return 74 }
+    if takeLog().length != 0 { return 75 }
+    // No proxy any more: direct.
+    client.clearProxy(&direct)
+    if !failsWith(&direct, "https://origin.invalid/", client.Error.resolve) || takeLog().length != 0 { return 76 }
+    client.deinit(&direct)
+
+    // A proxy nobody listens at, one whose name has no address.
+    var gone: client.Session = undefined
+    client.init(&gone, std.heap.allocator())
+    gone.timeoutMs = 5000
+    var nowhere: proxy.Proxy = undefined
+    proxy.init(&nowhere)
+    if !proxy.parse(&nowhere, "http://127.0.0.1:1") { return 77 }
+    client.setProxy(&gone, &nowhere)
+    if !failsWith(&gone, "https://origin.test/", client.Error.connect) { return 78 }
+    if !proxy.parse(&nowhere, "http://proxy.invalid:3128") || !failsWith(&gone, "https://origin.test/", client.Error.resolve) { return 79 }
+    client.deinit(&gone)
+
+    // proxy.open: a program's own tunnel (a WebSocket's), and direct.
+    var opened: proxy.Opened = undefined
+    if proxy.open(&p, "origin.test", 443, 5000, &opened) != proxy.Outcome.connected || !opened.tunnelled || opened.fd < 0 { return 80 }
+    net.close(opened.fd)
+    if !same(takeLog(), "CONNECT origin.test:443 origin.test:443 none 200\n") { return 81 }
+    if proxy.open(null, "127.0.0.1", originPort, 5000, &opened) != proxy.Outcome.connected || opened.tunnelled { return 82 }
+    net.close(opened.fd)
+    if proxy.open(&p, "blocked.test", 443, 5000, &opened) != proxy.Outcome.proxy || opened.status != 405 || opened.fd >= 0 { return 83 }
+    _ = takeLog()
+    return 0
+}
+
+pub fn main() -> u8 {
+    const offlineFailed = offline()
+    if offlineFailed != 0 { return offlineFailed }
+    // The origin's certificate (origin.test and 127.0.0.1) and its root,
+    // the only anchor the client trusts.
+    var rootSeed: [32]u8 = undefined
+    var serverSeed: [32]u8 = undefined
+    var k: usize = 0
+    while k < 32 {
+        rootSeed[k] = @intCast(u8, 11 + k * 7)
+        serverSeed[k] = @intCast(u8, 190 - k * 3)
+        k += 1
+    }
+    var rootDer: [certs.ROOM]u8 = undefined
+    var serverDer: [certs.ROOM]u8 = undefined
+    const loopback = [4]u8{ 127, 0, 0, 1 }
+    const rootLength = certs.make("proxy test root", &rootSeed, "proxy test root", &rootSeed, 1, true, &rootDer)
+    const serverLength = certs.makeFor("origin.test", &serverSeed, "proxy test root", &rootSeed, 2, false, "origin.test", loopback[0..4], &serverDer)
+    if rootLength == 0 || serverLength == 0 { return 1 }
+    var chain: [1]tls_server.Certificate = undefined
+    chain[0] = tls_server.Certificate.{ .der = &serverDer, .length = serverLength }
+    var roots: x509.TrustStore = undefined
+    x509.storeInit(&roots, std.heap.allocator())
+    if !x509.storeAddDer(&roots, rootDer[0..rootLength]) { return 1 }
+    // The listeners, the relay's log, the servers.
+    const any = net.ipv4(127, 0, 0, 1, 0)
+    const originListener = net.listen(&any, 16)
+    const relayListener = net.listen(&any, 16)
+    if originListener < 0 || relayListener < 0 { return 2 }
+    var bound: net.Address = undefined
+    if !net.localAddress(originListener, &bound) { return 2 }
+    originPort = bound.port
+    if !net.localAddress(relayListener, &bound) { return 2 }
+    const relayPort = bound.port
+    const pipe = std.fs.makePipe()
+    if pipe == null { return 3 }
+    logRead = pipe.?.readDescriptor
+    logWrite = pipe.?.writeDescriptor
+    const origin = process.fork()
+    if origin < 0 { return 4 }
+    if origin == 0 {
+        net.close(relayListener)
+        originLoop(originListener, &chain, &serverSeed)
+        std.linux.exitGroup(0)
+    }
+    const relay = process.fork()
+    if relay < 0 {
+        _ = process.kill(origin, 9)
+        return 4
+    }
+    if relay == 0 {
+        net.close(originListener)
+        relayLoop(relayListener)
+        std.linux.exitGroup(0)
+    }
+    net.close(originListener)
+    net.close(relayListener)
+    const failed = online(relayPort, &roots)
+    _ = process.kill(origin, 9)
+    _ = process.kill(relay, 9)
+    var status: usize = 0
+    _ = process.waitProcess(origin, &status, 0)
+    _ = process.waitProcess(relay, &status, 0)
+    if failed != 0 { return failed }
+    return 13
+}

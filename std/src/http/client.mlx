@@ -8,7 +8,14 @@
 // when given them, asks for gzip and deflate and undoes them (std.flate),
 // and reads bodies framed by Content-Length, chunks or the connection's
 // end. https:// runs on std.tls with the server's chain verified against
-// the system's CA bundle (or a trust store given), the name checked.
+// the system's CA bundle (or a trust store given), the name checked; it
+// goes through an HTTP proxy by CONNECT when the session is given one
+// (setProxy, std.http.proxy: the TLS handshake then runs in the tunnel,
+// its server name the origin's; http:// stays direct). A session reads
+// no proxy settings by itself: a program opts in, e.g.
+//
+//     var p: proxy.Proxy = undefined
+//     if proxy.fromSystem(&p, environment) { client.setProxy(&session, &p) }
 //
 //     var session: client.Session = undefined
 //     client.init(&session, allocator)
@@ -46,6 +53,7 @@ const sync = @import("../sync.mlx")
 const hsts = @import("./hsts.mlx")
 const date = @import("./date.mlx")
 const random = @import("../random.mlx")
+const proxy_module = @import("./proxy.mlx")
 const platform = @import("std.platform")
 const allocator_module = @import("../../bootstrap/allocator.mlx")
 
@@ -72,7 +80,11 @@ pub const Error = enum(u8) {
     tooManyRedirects,
     noMemory,
     // The sink of readBody asked to stop.
-    stopped
+    stopped,
+    // The proxy did not open the tunnel to an https:// origin: it wants
+    // credentials (Session.proxyStatus 407), refused (405, 403, ...), or
+    // gave no answer that is HTTP (0).
+    proxy
 }
 
 // Where readBody puts a body's pieces as they come (WRITE false: stop,
@@ -212,6 +224,13 @@ pub const Session = struct {
     // program that says more than "the TLS handshake failed".
     tlsFailure: tls.Failure
     certificateFlags: u32
+    // The proxy https:// connections go through (setProxy), when its
+    // list does not send the host direct.
+    proxy: *const proxy_module.Proxy
+    hasProxy: bool
+    // The proxy's status when it last did not open a tunnel (Error.proxy;
+    // 0: it gave no answer that is HTTP).
+    proxyStatus: u32
 }
 
 fn noCredentials(context: usize, host: []const u8, realm: []const u8, user: *[]const u8, password: *[]const u8) -> bool { return false }
@@ -247,6 +266,8 @@ pub fn init(session: *Session, allocator: Allocator) -> void {
     session.*.connectError = 0
     session.*.tlsFailure = tls.Failure.none
     session.*.certificateFlags = 0
+    session.*.hasProxy = false
+    session.*.proxyStatus = 0
 }
 
 pub fn deinit(session: *Session) -> void {
@@ -285,6 +306,17 @@ pub fn setCredentials(session: *Session, callback: CredentialsFn, context: usize
     session.*.credentialsContext = context
     session.*.hasCredentials = true
 }
+
+// https:// through the proxy `p` (std.http.proxy: CONNECT, the hosts of
+// its list direct), which stays the caller's and unchanged while the
+// session uses it; connections already open are kept as they are.
+pub fn setProxy(session: *Session, p: *const proxy_module.Proxy) -> void {
+    session.*.proxy = p
+    session.*.hasProxy = true
+}
+
+// Every connection direct again.
+pub fn clearProxy(session: *Session) -> void { session.*.hasProxy = false }
 
 // Anchors of the caller's instead of the system's CA bundle.
 pub fn setTrustStore(session: *Session, store: *x509.TrustStore) -> void {
@@ -437,6 +469,10 @@ fn handshake(session: *Session, connection: *Connection, host: []const u8) -> Er
             continue
         }
         if state != tls.State.handshaking { return handshakeFailed(session, client, if state == tls.State.closed { tls.Failure.eof } else { tls.Failure.protocol }) }
+        // What the step left to send goes before the wait: after a
+        // HelloRetryRequest (a server that wants P-256 or P-384, as a TLS
+        // proxy's may) the server waits for the second ClientHello.
+        if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
         if !fillTls(session.*.timeoutMs, connection) { return handshakeFailed(session, client, tls.Failure.eof) }
     }
     return Error.tls
@@ -472,7 +508,9 @@ fn fillTls(timeoutMs: isize, connection: *Connection) -> bool {
     return true
 }
 
-// A connection to `host`:`port`, one kept from before when there is one.
+// A connection to `host`:`port`, one kept from before when there is one
+// (connections are kept by the origin, whether they are tunnels or not):
+// https:// through the session's proxy when it applies to the host.
 fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: **Connection) -> Error {
     var i: usize = 0
     while i < MAX_CONNECTIONS {
@@ -499,19 +537,18 @@ fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: *
     }
     const c = &session.*.connections[slot]
     if host.length > 255 { return Error.badUrl }
-    var found: [8]net.Address = undefined
-    const foundPointer: [*]net.Address = &found
-    const count = net.resolve(host, port, foundPointer, 8, session.*.timeoutMs)
-    if count == 0 { return Error.resolve }
-    var fd: isize = -1
-    i = 0
-    while i < count {
-        fd = net.connect(&found[i], session.*.timeoutMs)
-        if fd >= 0 { break }
-        session.*.connectError = fd
-        i += 1
+    var through: ?*const proxy_module.Proxy = null
+    if https && session.*.hasProxy { through = session.*.proxy }
+    var opened: proxy_module.Opened = undefined
+    const outcome = proxy_module.open(through, host, port, session.*.timeoutMs, &opened)
+    if opened.connectError != 0 { session.*.connectError = opened.connectError }
+    if outcome == proxy_module.Outcome.resolve { return Error.resolve }
+    if outcome == proxy_module.Outcome.connect { return Error.connect }
+    if outcome == proxy_module.Outcome.proxy {
+        session.*.proxyStatus = opened.status
+        return Error.proxy
     }
-    if fd < 0 { return Error.connect }
+    const fd = opened.fd
     c.*.open = true
     c.*.https = https
     c.*.port = port

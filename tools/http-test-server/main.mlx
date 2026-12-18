@@ -56,6 +56,13 @@
 //   127.0.0.1 signed by a test root made at start (certs.mlx), whose PEM
 //   goes to CA_FILE.
 //
+//   A proxy: with CA_FILE, a third port (the third line) is an HTTP proxy
+//   that only opens tunnels (CONNECT, RFC 9110 9.3.6), and only to this
+//   machine's ports (127.0.0.1 or localhost; 403 else), its Host header
+//   the target's (400 else): each tunnel noted in requests.log ("CONNECT
+//   TARGET -"), another method answered 405 (the clients' https_proxy,
+//   std.http.proxy).
+//
 //     http-test-server ROOT [CA_FILE]
 const std = @import("std")
 const net = @import("std.net")
@@ -751,6 +758,106 @@ fn acceptLoop(listener: isize, root: []const u8, allocator: std.allocator.Alloca
     }
 }
 
+// ---------------------------------------------------------------------------
+// The proxy: tunnels by CONNECT to this machine's ports.
+
+// Bytes both ways between A and B until one of them ends.
+fn pump(a: isize, b: isize) -> void {
+    var buffer: [16384]u8 = undefined
+    const into: [*]u8 = &buffer
+    while true {
+        if net.readable(a, 5) {
+            const got = net.receive(a, into, 16384)
+            if got <= 0 { return }
+            if !net.send(b, buffer[0..@intCast(usize, got)]) { return }
+        }
+        if net.readable(b, 5) {
+            const got = net.receive(b, into, 16384)
+            if got <= 0 { return }
+            if !net.send(a, buffer[0..@intCast(usize, got)]) { return }
+        }
+    }
+}
+
+// TARGET's port when it is 127.0.0.1:PORT or localhost:PORT, else 0.
+fn loopbackPort(target: []const u8) -> u16 {
+    var digits = target
+    if startsWith(target, "127.0.0.1:") {
+        digits = target[10..target.length]
+    } else if startsWith(target, "localhost:") {
+        digits = target[10..target.length]
+    } else {
+        return 0
+    }
+    if digits.length == 0 || digits.length > 5 { return 0 }
+    var value: u32 = 0
+    for c in digits {
+        if c < 48 || c > 57 { return 0 }
+        value = value * 10 + @intCast(u32, c - 48)
+    }
+    if value == 0 || value > 65535 { return 0 }
+    return @intCast(u16, value)
+}
+
+fn serveTunnel(fd: isize) -> void {
+    var buffer: [8192]u8 = undefined
+    const into: [*]u8 = &buffer
+    var held: usize = 0
+    var headEnd = message.headEnd(buffer[0..held])
+    while !headComplete(buffer[0..held], headEnd) {
+        if held >= 8192 || !net.readable(fd, 30000) { return }
+        const got = net.receive(fd, unsafe { into + held }, 8192 - held)
+        if got <= 0 { return }
+        held += @intCast(usize, got)
+        headEnd = message.headEnd(buffer[0..held])
+    }
+    const head = buffer[0..headEnd]
+    var line: message.RequestLine = undefined
+    if !message.parseRequestLine(head, &line) { return }
+    if !same(line.method, "CONNECT") {
+        noteRequest(line.method, line.target, false)
+        _ = net.send(fd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    var folded: [1024]u8 = undefined
+    var host: []const u8 = ""
+    if !headerOf(head, "Host", folded[0..1024], &host) || !same(host, line.target) {
+        _ = net.send(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    const port = loopbackPort(line.target)
+    if port == 0 {
+        _ = net.send(fd, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    const to = net.ipv4(127, 0, 0, 1, port)
+    const upstream = net.connect(&to, 5000)
+    if upstream < 0 {
+        _ = net.send(fd, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        return
+    }
+    noteRequest("CONNECT", line.target, false)
+    // (Bytes after the head would be the client's before the answer: a
+    // client waits for it.)
+    if held == headEnd && net.send(fd, "HTTP/1.1 200 Connection established\r\n\r\n") { pump(fd, upstream) }
+    net.close(upstream)
+}
+
+fn tunnelLoop(listener: isize) -> void {
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { continue }
+        if process.fork() == 0 {
+            net.close(listener)
+            serveTunnel(fd)
+            net.close(fd)
+            std.linux.exitGroup(0)
+        }
+        net.close(fd)
+    }
+}
+
 fn listenLoopback(line: *Text) -> isize {
     const loop = net.ipv4(127, 0, 0, 1, 0)
     const listener = net.listen(&loop, 16)
@@ -820,6 +927,15 @@ pub fn main(arguments: [][*]const u8) -> u8 {
             std.linux.exitGroup(0)
         }
         net.close(secureListener)
+        // The proxy (its port the third line).
+        const proxyListener = listenLoopback(&line)
+        if proxyListener < 0 { return 1 }
+        if process.fork() == 0 {
+            net.close(listener)
+            tunnelLoop(proxyListener)
+            std.linux.exitGroup(0)
+        }
+        net.close(proxyListener)
     }
     _ = std.io.print(text(&line))
     acceptLoop(listener, root, allocator, false, unsafe { @ptrCast([*]const tls.Certificate, &chain) }, unsafe { @ptrCast([*]const u8, &serverSeed) })

@@ -6,10 +6,12 @@
 // (receive blocks until a whole message, or the end) and another's
 // writing (send, close).
 //
-// wss: runs over std.tls's client, the chain checked against the system's
-// CA bundle and MLXWEB_CA_FILE as http.mlx's are; the reading thread and
-// the senders share the TLS client under a lock (never held while the
-// reader waits for the socket).
+// wss: runs over std.tls's client, the chain checked against trust.mlx's
+// anchors (the system's CA bundle and MLXWEB_CA_FILE's), the store
+// http.mlx's requests use, and through proxy.mlx's proxy (CONNECT,
+// std.http.proxy's open) when there is one for the host, as https: does;
+// the reading thread and the senders share the TLS client under a lock
+// (never held while the reader waits for the socket).
 const std = @import("std")
 const net = @import("std.net")
 const uri = @import("std.uri")
@@ -19,11 +21,12 @@ const message = @import("std.http.message")
 const headers = @import("std.http.headers")
 const random = @import("std.random")
 const tls = @import("std.tls")
-const x509 = @import("std.x509")
+const trust = @import("./trust.mlx")
+const proxy = @import("std.http.proxy")
+const proxy_settings = @import("./proxy.mlx")
 
 extern("c") fn malloc(size: usize) -> usize
 extern("c") fn free(address: usize) -> void
-extern("c") fn getenv(name: [*]const u8) -> usize
 
 const ROOM: usize = 65536
 
@@ -48,7 +51,14 @@ const Socket = struct {
     protocol: [256]u8
     extensions: [256]u8
     closeSent: bool
+    // Set by shutdown (1): the reading thread's next wait returns false.
+    stopping: u32
 }
+
+// How long the reading thread waits on the socket before it looks at
+// `stopping` again (brixOS has no shutdown that wakes it: std.net's
+// shutdown).
+const WAIT_SLICE_MS: isize = 200
 
 // A message on the C heap.
 const Message = struct {
@@ -107,22 +117,6 @@ fn keep(into: *[256]u8, value: []const u8) -> void {
     into.*[n] = 0
 }
 
-// The trust store of wss: loaded once, by the first to ask.
-var store: x509.TrustStore = undefined
-var storeState: u32 = 0
-
-fn trustStore() -> *x509.TrustStore {
-    if @cmpxchgStrong(u32, &storeState, 0, 1, acquire, monotonic).0 {
-        x509.storeInit(&store, allocator())
-        _ = x509.storeLoadFile(&store, "/etc/ssl/certs/ca-certificates.crt".pointer)
-        const extra = getenv("MLXWEB_CA_FILE".pointer)
-        if extra != 0 { _ = x509.storeLoadFile(&store, unsafe { @ptrFromInt([*]const u8, extra) }) }
-        @atomicStore(u32, &storeState, 2, release)
-    }
-    while @atomicLoad(u32, &storeState, acquire) != 2 { }
-    return &store
-}
-
 fn lockTls(socket: *Socket) -> void {
     while true {
         if @cmpxchgStrong(u32, &socket.*.tlsLock, 0, 1, acquire, monotonic).0 { return }
@@ -140,11 +134,27 @@ fn flushTls(socket: *Socket) -> bool {
     return true
 }
 
+// Whether the socket has bytes (or its end) to receive: waited for in
+// slices of WAIT_SLICE_MS until it has, false once shutdown was called.
+fn waitReadable(socket: *Socket) -> bool {
+    while true {
+        if @atomicLoad(u32, &socket.*.stopping, acquire) != 0 { return false }
+        if net.readable(socket.*.fd, WAIT_SLICE_MS) { return @atomicLoad(u32, &socket.*.stopping, acquire) == 0 }
+    }
+    return false
+}
+
 // More of the socket into the TLS client's input (the reading thread's
 // alone: no lock).
 fn fillTls(socket: *Socket) -> bool {
     const room = tls.inputRoom(socket.*.tlsClient)
     if room == 0 { return false }
+    if !waitReadable(socket) {
+        lockTls(socket)
+        _ = tls.endOfInput(socket.*.tlsClient)
+        unlockTls(socket)
+        return false
+    }
     const got = net.receive(socket.*.fd, tls.inputSpace(socket.*.tlsClient), room)
     if got <= 0 {
         lockTls(socket)
@@ -168,7 +178,7 @@ fn handshake(socket: *Socket, host: []const u8) -> bool {
     socket.*.secure = true
     tls.setServerName(socket.*.tlsClient, host)
     tls.setAlpn(socket.*.tlsClient, "\x08http/1.1")
-    tls.setTrustStore(socket.*.tlsClient, trustStore())
+    tls.setTrustStore(socket.*.tlsClient, trust.store())
     _ = tls.start(socket.*.tlsClient)
     while true {
         if !flushTls(socket) { return false }
@@ -180,6 +190,9 @@ fn handshake(socket: *Socket, host: []const u8) -> bool {
             return false
         }
         if state != tls.State.handshaking { return false }
+        // (What the step left to send before the wait: the second
+        // ClientHello after a HelloRetryRequest.)
+        if !flushTls(socket) { return false }
         if !net.readable(socket.*.fd, 10000) || !fillTls(socket) { return false }
     }
     return false
@@ -230,6 +243,7 @@ fn fill(socket: *Socket) -> bool {
         }
         return false
     }
+    if !waitReadable(socket) { return false }
     const got = net.receive(socket.*.fd, into, ROOM - socket.*.end)
     if got <= 0 { return false }
     socket.*.end += @intCast(usize, got)
@@ -251,28 +265,25 @@ pub fn connect(url: usize, protocols: usize) -> usize {
     if !uri.parse(cText(url), &u) || !u.hasAuthority { return 0 }
     const secure = uri.equalsIgnoringCase(u.scheme, "wss")
     if !secure && !uri.equalsIgnoringCase(u.scheme, "ws") { return 0 }
-    var addresses: [4]net.Address = undefined
-    const found = net.resolve(uri.hostName(&u), uri.portOf(&u), unsafe { @ptrCast([*]net.Address, &addresses) }, 4, 10000)
-    if found == 0 { return 0 }
+    // The connection: wss: through the proxy when there is one for the
+    // host, else to the host itself.
+    var opened: proxy.Opened = undefined
+    var through: ?*const proxy.Proxy = null
+    if secure { through = proxy_settings.get() }
+    if proxy.open(through, uri.hostName(&u), uri.portOf(&u), 10000, &opened) != proxy.Outcome.connected { return 0 }
     const memory = allocator().alloc(@sizeOf(Socket), 16)
-    if memory == null { return 0 }
-    const socket: *Socket = unsafe { @ptrCast(*Socket, memory.?) }
-    socket.*.fd = -1
-    var i: usize = 0
-    while i < found && socket.*.fd < 0 {
-        const fd = net.connect(&addresses[i], 10000)
-        if fd >= 0 { socket.*.fd = fd }
-        i += 1
-    }
-    if socket.*.fd < 0 {
-        allocator().free(memory.?, @sizeOf(Socket), 16)
+    if memory == null {
+        net.close(opened.fd)
         return 0
     }
+    const socket: *Socket = unsafe { @ptrCast(*Socket, memory.?) }
+    socket.*.fd = opened.fd
     socket.*.secure = false
     socket.*.tlsLock = 0
     socket.*.start = 0
     socket.*.end = 0
     socket.*.closeSent = false
+    socket.*.stopping = 0
     deflate.init(&socket.*.extension, allocator())
     if secure && !handshake(socket, uri.hostName(&u)) {
         release(@intFromPtr(socket))
@@ -548,9 +559,12 @@ pub fn release(socket: usize) -> void {
     allocator().free(unsafe { @ptrFromInt([*]u8, socket) }, @sizeOf(Socket), 16)
 }
 
-// Shuts the connection so a blocked receive returns (the reading thread
-// then ends, and the owner releases it).
+// Stops the reading thread: a blocked receive returns (an error) within
+// WAIT_SLICE_MS, at once on Linux where std.net's shutdown ends the
+// connection both ways; the owner then releases the socket.
 pub fn shutdown(socket: usize) -> void {
     if socket == 0 { return }
-    _ = std.linux.syscall2(std.linux.SYS_shutdown, @bitCast(usize, socketAt(socket).*.fd), 2)
+    const s = socketAt(socket)
+    @atomicStore(u32, &s.*.stopping, 1, release)
+    net.shutdown(s.*.fd)
 }

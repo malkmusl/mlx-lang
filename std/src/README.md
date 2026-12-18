@@ -136,7 +136,10 @@ folded, bodies' framing, the rules of redirects; test 380 with `uri.mlx`,
 `std.uri`: RFC 3986's parts, references resolved, percent-coding),
 `http/client.mlx` (`std.http.client`: an HTTP/1.1 client with sessions,
 kept connections, redirects, Basic and Digest auth, cookies, HSTS, gzip,
-https on std.tls; test 382 against a server in a child process) on
+https on std.tls; test 382 against a server in a child process) and
+`http/proxy.mlx` (`std.http.proxy`: https through an HTTP proxy by
+CONNECT, curl's https_proxy and no_proxy, brixOS's
+/system/settings/proxy; test 547 through a relay of its own) on
 `net.mlx` (`std.net`: TCP over IPv4 and IPv6, addresses, `std.net.dns`'s
 resolver over /etc/hosts and /etc/resolv.conf; test 381),
 `http/auth.mlx` (RFC 7235's challenges told apart, Basic tokens, Digest
