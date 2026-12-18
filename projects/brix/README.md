@@ -3444,7 +3444,10 @@ layer's view sends and reads its signals: a SIGUSR2 from a program of
 either reaches the other's SIGUSR2 handler, and a parent's wait says
 the signal a child ended by), so the signals of one kind (SIGUSR1,
 SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
-own handler; kill is event_send with the detail, tgkill, tkill,
+own handler; the kind is the Linux layer's (std.os.brix Event.ofSignal
+and Event.signalOf, which mlxlibc and flux's kill use too: SIGILL,
+SIGFPE, SIGBUS and SIGTRAP are faults, as the processor's own come,
+SIGURG a notice); kill is event_send with the detail, tgkill, tkill,
 pthread_kill and raise are thread_event; each thread's mask and the
 signals it holds back are the library's (sigprocmask, sigsuspend,
 sigpending and sigtimedwait per thread, a new pthread starts with its

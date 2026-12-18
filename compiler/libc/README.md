@@ -138,9 +138,11 @@ and where it goes.
   `mktime`/`timegm`, `strftime`, `asctime`.
 - **`signal.mlx`**: `sigaction` with a restorer of its own, `signal`,
   `raise`, `kill`, sigsets, `sigprocmask`. On brixOS the calls behind
-  them are sys_calls.brixos.mlx's: a signal is a native event with its
-  number in the detail (0x80000000 | number, as the kernel's Linux layer
-  says a signal; kill: event_send, tgkill and pthread_kill:
+  them are sys_calls.brixos.mlx's: a signal is a native event of the
+  kind the kernel's Linux layer gives it (std.os.brix `Event.ofSignal`:
+  SIGILL, SIGFPE, SIGBUS and SIGTRAP faults, SIGUSR1 and SIGUSR2 user
+  events) with its number in the detail (0x80000000 | number, as that
+  layer says a signal; kill: event_send, tgkill and pthread_kill:
   thread_event, run on the target thread's own stack; wait4 says the
   signal a child ended by from it), and the masks
   (one a thread), sa_mask, SA_RESTART and the handler's `ucontext_t`

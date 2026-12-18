@@ -14,8 +14,11 @@
        handler that finds SIG_DFL (the plugin's handler is not C's), puts
        it back and returns, as JavaScriptCore's does with a fault it does
        not know: the store faults again, into the plugin's std.crash, which
-       the handler's SIG_DFL gave the fault back to. Prints "C fault
-       handler ran" once, the report once, and ends with 139. */
+       the handler's SIG_DFL gave the fault back to, also while a SIGBUS
+       handler stays (JavaScriptCore has both: SIGBUS keeps the fault's
+       kind mlxlibc's, whose SIGSEGV has none, and gives the fault to the
+       plugin). Prints "C fault handler ran" once, the report once, and
+       ends with 139. */
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,8 +43,17 @@ static void on_fault(int number, siginfo_t *info, void *context) {
     sigaction(number, &found, 0);
 }
 
+static void on_bus(int number) {
+    (void)number;
+    _exit(13);
+}
+
 static int chain(void) {
     struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_bus;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGBUS, &action, 0) != 0) return 14;
     memset(&action, 0, sizeof(action));
     action.sa_handler = SIG_DFL;
     sigemptyset(&action.sa_mask);
