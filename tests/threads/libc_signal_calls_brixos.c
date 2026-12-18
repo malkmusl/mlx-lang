@@ -7,6 +7,9 @@
      - a handler with SA_RESTART: the read goes on after the handler
        (without SA_RESTART Linux says EINTR; brixOS's std makes a read
        anew after any upcall, so that is not looked at);
+     - a wait for a child (waitpid) through a handler: made anew after
+       one with SA_RESTART (SIGUSR1's, and SIGCHLD's as the child ends),
+       EINTR after one without (SIGUSR2's), as Linux's wait4;
      - a handler that forks: the child returns from the handler (on
        brixOS: from the upcall of an event sent to its thread) and goes
        on, as the parent does;
@@ -30,11 +33,12 @@
 static int failures;
 #define CHECK(condition, ...) do { if (!(condition)) { printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
 
-static volatile long usr1, usr2, hups;
+static volatile long usr1, usr2, hups, chlds;
 static volatile int forked_child;
 
 static void on_usr1(int number) { (void)number; usr1++; }
 static void on_usr2(int number) { (void)number; usr2++; }
+static void on_chld(int number) { (void)number; chlds++; }
 
 /* A reader of a pipe; its result. */
 struct reader {
@@ -148,21 +152,59 @@ int main(void) {
         printf("SA_RESTART makes %s anew ok\n", what);
     }
 
+    /* A wait for a child through handlers: SIGUSR1's and SIGCHLD's have
+       SA_RESTART, SIGUSR2's not. */
+    action.sa_handler = on_chld;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &action, 0);
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        usleep(100000);
+        kill(parent, SIGUSR1);
+        usleep(100000);
+        _exit(5);
+    }
+    long before = usr1;
+    int status = 0;
+    errno = 0;
+    pid_t waited = waitpid(child, &status, 0);
+    int error = errno;
+    for (int i = 0; i < 1000 && chlds == 0; i++) usleep(1000);
+    CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 5, "a wait for a child through SA_RESTART handlers: %d (errno %d), status 0x%x", (int)waited, error, status);
+    CHECK(usr1 == before + 1 && chlds >= 1, "a wait for a child: SIGUSR1's handler ran %ld times, SIGCHLD's %ld", usr1 - before, chlds);
+    printf("SA_RESTART makes a wait for a child anew ok\n");
+    child = fork();
+    if (child == 0) {
+        usleep(100000);
+        kill(parent, SIGUSR2);
+        usleep(300000);
+        _exit(6);
+    }
+    errno = 0;
+    waited = waitpid(child, &status, 0);
+    error = errno;
+    CHECK(waited == -1 && error == EINTR, "a wait for a child through a handler without SA_RESTART: %d (errno %d)", (int)waited, error);
+    status = 0;
+    waited = waitpid(child, &status, 0);
+    CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 6, "the wait for that child again: %d, status 0x%x", (int)waited, status);
+    printf("a wait for a child through a handler without SA_RESTART says EINTR ok\n");
+
     /* A handler that forks: the child goes on past the handler. */
     action.sa_handler = on_usr1_forking;
     action.sa_flags = SA_RESTART;
     sigaction(SIGUSR1, &action, 0);
     raise(SIGUSR1);
     if (forked_child == 1) _exit(7);
-    int status = 0;
-    pid_t waited = forked_child > 0 ? waitpid(forked_child, &status, 0) : -1;
+    status = 0;
+    waited = forked_child > 0 ? waitpid(forked_child, &status, 0) : -1;
     CHECK(waited == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 7, "a child forked in a handler: wait %d, status 0x%x (exited %d with %d)", (int)waited, status, WIFEXITED(status), WEXITSTATUS(status));
     printf("a handler that forks returns in the child ok\n");
 
     /* Ended by a signal's default: the parent's wait says which. */
     int signals[3] = { SIGUSR2, SIGABRT, SIGTERM };
     for (int i = 0; i < 3; i++) {
-        pid_t child = fork();
+        child = fork();
         if (child == 0) {
             action.sa_handler = SIG_DFL;
             action.sa_flags = 0;

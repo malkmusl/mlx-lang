@@ -3458,8 +3458,9 @@ pthread_kill and raise are thread_event; each thread's mask and the
 signals it holds back are the library's (sigprocmask, sigsuspend,
 sigpending and sigtimedwait per thread, a new pthread starts with its
 creator's mask, a process's signal every thread blocks waits for one
-that unblocks it), and so are sa_mask, SA_RESTART (a futex wait made
-anew; a wait for handles, poll's, says EINTR as on Linux), SA_NODEFER,
+that unblocks it), and so are sa_mask, SA_RESTART (a futex wait and
+wait4's wait for a child made anew; a wait for handles, poll's, says
+EINTR as on Linux), SA_NODEFER,
 SA_RESETHAND and the handler's ucontext_t (Linux's layout, registers
 and SSE state from the upcall's context and back). That is what
 JavaScriptCore's collector needs to suspend a thread (WTF's
@@ -3468,8 +3469,8 @@ stack reads its registers and waits in sigsuspend inside itself until a
 second pthread_kill): tests/threads/libc_signals_brixos.c in
 tools/check_brix_libc.sh runs thousands of those cycles, and
 tests/threads/libc_signal_calls_brixos.c checks what such a signal does
-to a read and a futex wait (blocked, ignored, SA_RESTART), a fork in a
-handler and a child's end.
+to a read, a futex wait and a wait for a child (blocked, ignored,
+SA_RESTART), a fork in a handler and a child's end.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and

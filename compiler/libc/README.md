@@ -145,10 +145,11 @@ and where it goes.
   layer says a signal; kill: event_send, tgkill and pthread_kill:
   thread_event, run on the target thread's own stack; wait4 says the
   signal a child ended by from it), and the masks
-  (one a thread), sa_mask, SA_RESTART and the handler's `ucontext_t`
-  (Linux's layout) are this library's. A user event that is no signal
-  (std.live's wake by the bus) goes to the Mlx module that registered
-  for it, not to a SIGUSR1 handler (projects/brix/README.md).
+  (one a thread), sa_mask, SA_RESTART (a futex wait and wait4's wait
+  made anew) and the handler's `ucontext_t` (Linux's layout) are this
+  library's. A user event that is no signal (std.live's wake by the
+  bus) goes to the Mlx module that registered for it, not to a SIGUSR1
+  handler (projects/brix/README.md).
 - **`pthread.mlx`**: threads on `@spawnThread` (clone) with their own
   blocks and stacks, the loaded modules' static TLS below the block
   (next to glibc, the program's TLS adopted from `/proc/self/auxv`), and
