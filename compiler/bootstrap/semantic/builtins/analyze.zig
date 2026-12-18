@@ -187,9 +187,18 @@ fn analyzeVector(self: anytype, node_idx: Node.Index, arguments: []const u32, sc
     return self.putBuiltinResult(node_idx, try self.type_pool.internPrimitive(.type_type));
 }
 
+/// The address of a pointer, an optional pointer or a function (the
+/// address a call goes to).
 fn analyzeIntFromPtr(self: anytype, node_idx: Node.Index, arguments: []const u32, scope: *Scope, start: u32) !Type.Id {
+    // An operand already said wrong is not said wrong again here.
+    const errors_before = self.diags.error_count;
     const source_type = try self.analyzeNode(arguments[0], scope);
-    if (self.type_pool.get(source_type).data != .pointer) try self.reportError(4003, .sema, start, "@intFromPtr requires a pointer");
+    const valid = switch (self.type_pool.get(source_type).data) {
+        .pointer, .function => true,
+        .optional => |optional| self.type_pool.get(optional.child_type).data == .pointer,
+        else => self.diags.error_count != errors_before,
+    };
+    if (!valid) try self.reportError(4003, .sema, start, "@intFromPtr requires a pointer");
     return self.putBuiltinResult(node_idx, try self.type_pool.internSizeInt(false));
 }
 

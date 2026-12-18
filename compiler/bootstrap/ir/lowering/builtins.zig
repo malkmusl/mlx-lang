@@ -88,6 +88,15 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
                     .type_id = target_type,
                     .data = .{ .bitcast = value },
                 }),
+                // A function's address is the usize a call goes to.
+                .intFromPtr => if (builder.sema.type_pool.get(source_type).data == .function)
+                    try builder.emitInst(.{
+                        .opcode = .bitcast,
+                        .type_id = target_type,
+                        .data = .{ .bitcast = value },
+                    })
+                else
+                    value,
                 else => value,
             };
             return converted;

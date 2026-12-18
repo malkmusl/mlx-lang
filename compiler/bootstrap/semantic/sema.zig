@@ -447,7 +447,10 @@ pub const Sema = struct {
                 const source_bits = self.type_pool.bitSizeOf(source_type) catch break :blk false;
                 break :blk target_bits == source_bits;
             },
-            .ptrFromInt => target.data == .pointer and source.isInteger(),
+            // An address becomes a pointer, an optional pointer or a
+            // function (the function at that address).
+            .ptrFromInt => source.isInteger() and (target.data == .pointer or target.data == .function or
+                (target.data == .optional and self.type_pool.get(target.data.optional.child_type).data == .pointer)),
             .enumFromInt => target.data == .@"enum" and source.isInteger(),
             else => false,
         };
