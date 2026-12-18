@@ -286,9 +286,16 @@ The kernel's pages have no protection to change, so mlxlibc's mprotect
 to PROT_NONE and mmap's anonymous PROT_NONE are reservations (a
 memory_map with flag 4 inside one anonymous mapping: a touch faults at
 its address), which another protection maps again at the exact address
-(sys_calls.brixos.mlx's `protect`, a table of the ranges reserved):
-a wasm memory's guard faults, and JavaScriptCore makes that a trap
+(sys_calls.brixos.mlx's `protect`, a table of the ranges reserved, under
+a lock a fork holds across its branch): a wasm memory's guard faults,
+and JavaScriptCore makes that a trap
 (tests/threads/libc_protection_brixos.c, tools/check_brix_libc.sh).
+Unlike Linux's PROT_NONE a reservation keeps no bytes: mapped again,
+its pages are fresh and zero (what a guard or a decommit wants; a
+program that hides memory with PROT_NONE to read it later loses it).
+Where a range cannot be reserved (outside one anonymous mapping, the
+program's segments or break, the start stack's window, the table full)
+PROT_NONE leaves it accessible.
 projects/brix/tools/regions maps 20,000 regions and cuts them at random
 on a machine whose memory was filled and emptied once, fills the table,
 and holds 40 memory objects at once (tools/check_brix_regions.sh).
