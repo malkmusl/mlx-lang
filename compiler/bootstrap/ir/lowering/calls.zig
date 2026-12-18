@@ -56,20 +56,26 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     while (i < num_args) : (i += 1) {
         if (generic_instance != null and argumentIsComptime(builder, target, i)) continue;
         const argument_node = builder.sema.ast_tree.extra_data[extra_start + 1 + i];
-        const argument = try builder.lowerNode(argument_node);
+        const errors_before = builder.sema.diags.error_count;
+        const argument = try builder.lowerNode(argument_node) orelse {
+            // An argument the lowering cannot translate is an error at its
+            // place, not a crash of the compiler.
+            if (builder.sema.diags.error_count == errors_before) try builder.refuse(argument_node, "Stage 0 cannot lower this argument");
+            return null;
+        };
         const argument_type = builder.sema.node_types.get(argument_node) orelse 0;
         const abi_argument = if (isAggregate(builder, argument_type))
             try builder.emitInst(.{
                 .opcode = .aggregate_copy,
                 .type_id = argument_type,
-                .data = .{ .aggregate_copy = argument.? },
+                .data = .{ .aggregate_copy = argument },
             })
         else
-            argument.?;
+            argument;
         try arguments.append(builder.allocator, abi_argument);
         runtime_args += 1;
         if (isSlice(builder, argument_type)) {
-            const length = builder.slice_lengths.get(argument.?) orelse return null;
+            const length = builder.slice_lengths.get(argument) orelse return null;
             try arguments.append(builder.allocator, length);
             runtime_args += 1;
         }
