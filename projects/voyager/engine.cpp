@@ -630,6 +630,16 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     settings.setLocalStorageEnabled(true);
     settings.setSessionStorageEnabled(true);
     settings.setDownloadAttributeEnabled(true);
+    // With VOYAGER_TRACE, the page's console on standard error as WebKit
+    // writes it to the system's console, a line a message: "URL:LINE:COLUMN:
+    // CONSOLE [SOURCE] LEVEL TEXT" (any frame's: its scripts' console.log,
+    // .warn and .error with every argument, an exception no script caught
+    // and a promise rejected with no handler as "CONSOLE JS ERROR", what
+    // the loader, CSP and the network warn of): what WebKit's inspector
+    // would show, for a page that fails where no one can look (brixOS in
+    // QEMU, tools/brix_voyager_shots.sh's serial line). (EmptyChromeClient's
+    // addMessageToConsole has the first argument of a console call only.)
+    settings.setLogsPageMessagesToSystemConsoleEnabled(engine.trace);
     // The generic families' fonts, as Fontconfig's aliases (what the
     // port's FontCache gives the generic families anyway, so pages look
     // the same). WebCore's defaults are empty (WebKit's UI process sets

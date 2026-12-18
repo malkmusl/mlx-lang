@@ -7,7 +7,8 @@
 # tools/brix_voyager_disk.sh (/volumes/disk0/voyager, its libraries
 # through $ORIGIN/lib), on the CPU compositor (QEMU has no card of ours:
 # --no-gpu-compositing), with VOYAGER_TRACE and MLX_NETWORK_TRACE (each
-# request and the page's end on the serial line) and JSC_usePollingTraps
+# request, the page's end and its console's messages, "CONSOLE ...", on
+# the serial line) and JSC_usePollingTraps
 # (VMTraps by polling: JavaScriptCore stops its thread without a signal),
 # and opens URL. The screen is dumped through QEMU's monitor as PNG every
 # few minutes, when the trace says the page loaded (or failed), and a
