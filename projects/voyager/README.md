@@ -209,9 +209,12 @@ naming the engine and the window system (PORT.md, "The user agent").
 
 ```
 ./mlx build webkit-mlx-voyager       mlx-out/webkit/mlx/bin/voyager (and libvoyager.so)
-voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] FILE|URL
+voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [FILE|URL]
 ```
 
+With no file or address Voyager opens its start page, `voyager://about`
+(the desktop starts it that way: `Exec=voyager %u`, the `%u` dropped
+when there is nothing to open).
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL`.

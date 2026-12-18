@@ -1446,9 +1446,14 @@ void answerInternal(MlxSchemeTask& task)
 extern "C" long voyager_run(const VoyagerEngine*, int argc, char** arguments);
 extern char** environ;
 
+// The page Voyager opens when it is given none (as the desktop starts it:
+// its Exec's %u is dropped when there is no file or address to open).
+static const char* const startPage = "voyager://about";
+
 static int usage()
 {
-    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] FILE|URL\n");
+    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]\n"
+                    "(with no FILE or URL, %s)\n", startPage);
     return 2;
 }
 
@@ -1480,7 +1485,7 @@ int main(int argc, char** argv)
             target = argv[i];
     }
     if (!target)
-        return usage();
+        target = startPage;
 
     JSC::initialize();
     WTF::initializeMainThread();
