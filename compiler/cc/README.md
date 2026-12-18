@@ -860,7 +860,11 @@ declaration, an array of unknown bound and a conversion between
 pointers to the same class or to void (`extern std::pair<Later, char>
 global;`, `std::unique_ptr<std::pair<Later, char>[]>`,
 `std::is_convertible_v<T *, T *>`: the instance is made at its first
-use, `tests/cpp/declaredonlyinstances.cpp`).
+use, `tests/cpp/declaredonlyinstances.cpp`). A member class of an
+instance is made at its first use too, not where it is named as a
+template's argument or as the element of an array of unknown bound
+(`std::initializer_list<Pair>`, `std::unique_ptr<Slot[]>` of Skia's
+THashMap over a class declared only, `tests/cpp/memberclassargument.cpp`).
 An error inside a template instance names the instances being read and
 where each was needed. WTF's `Assertions.cpp` compiles with what came
 next (`tests/cpp/wtfforms2.cpp`, `wtfforms3.cpp`): GCC's
