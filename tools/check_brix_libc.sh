@@ -34,7 +34,10 @@
 #     plugin's std.crash in place, and a C fault handler that finds
 #     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
 #     fault it does not know) faults again into the plugin's report;
-#     a second plugin opened with dlopen
+#     each report is read whole (its lines a reason, the registers and
+#     frames, the C program's main among them named, and nothing that
+#     failed while it was made: the handler ran out of the upcall's stack
+#     once, naming the frames); a second plugin opened with dlopen
 #     (tests/threads/libc_upcall_dl_brixos.mlx) registers for the user
 #     event as std.live's wake by the bus does: such an event (no signal
 #     in its detail) reaches it alone and the C program's SIGUSR1 and
@@ -257,17 +260,37 @@ printf 'C handler ran 2\nexit 0\n' > "$work/upcallsignal.expected"
 diff "$work/upcallsignal.expected" "$work/upcallsignal.out" > "$work/upcallsignal.diff" || fail "a C SIGUSR1 handler beside a plugin of Mlx that installed std.crash: $(cat "$work/upcallsignal.diff")" "$work/upcallsignal.out"
 echo "ok   a plugin of Mlx registers in mlxlibc's one table of upcall handlers: the C program's SIGUSR1 handler set after the plugin's init runs, and the plugin sees it"
 
+# A crash report read whole: the reason ($3) once, then only its own
+# lines (the registers, "while ...", the thread, the frames "  at ..."
+# and "  from ...") up to flux's line of the signal and the exit status:
+# nothing failed while it was made ("the report failed naming the
+# frames ...": a fault in the handler), no line of another's in it.
+whole_report() {
+    local out=$1 what=$2
+    ! grep -q 'failed' "$out" || fail "$what: the report failed: $(grep 'failed' "$out")" "$out"
+    awk -v reason="$3" '
+        found && /^(flux: ended by signal [0-9]+|exit [0-9]+)$/ { done = 1; next }
+        found && !done && !/^  (at|from|registers|while|on thread) [^ ]/ { bad = bad $0 "\n" }
+        $0 ~ reason { found++ }
+        END { if (found != 1 || !done || bad != "") { printf "%s", bad; exit 1 } }
+    ' "$out" > "$work/report.bad" || fail "$what: the report is not its reason and its lines: $(cat "$work/report.bad")" "$out"
+    grep -q '^  at ' "$out" || fail "$what: the report has no frame" "$out"
+}
+
 run upcallfault "cupcall fault"
 grep -qx 'exit 139' "$work/upcallfault.out" || fail "a fault in the plugin did not end the program with 139" "$work/upcallfault.out"
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || true) == 1 ]] || fail "a fault in the plugin is not reported exactly once" "$work/upcallfault.out"
 grep -q '^cupcall: crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || fail "the plugin's fault is not reported by the program's name" "$work/upcallfault.out"
-echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table) and ends the program with 139"
+whole_report "$work/upcallfault.out" "a fault in the plugin" 'crashed: segmentation fault touching 0x0$'
+grep -q '^  from main+0x[0-9a-f]*' "$work/upcallfault.out" || fail "a fault in the plugin: the report does not name the C program's main" "$work/upcallfault.out"
+echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table), the report whole, and ends the program with 139"
 
 run upcallchain "cupcall chain"
 grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts SIG_DFL back over the plugin's std.crash: the program did not end with 139" "$work/upcallchain.out"
 [[ $(grep -c '^C fault handler ran$' "$work/upcallchain.out" || true) == 1 ]] || fail "the C fault handler did not run exactly once" "$work/upcallchain.out"
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
-echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
+whole_report "$work/upcallchain.out" "a fault given back by a C handler" 'crashed: segmentation fault touching 0x0$'
+echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once and whole"
 
 run upcalldl "cupcall dl"
 printf 'C handlers first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed: wake 0 SIGUSR1 1\nclosed, SIG_DFL: user handled 0\nopened again: user handled 1\nplugin first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed again, SIG_DFL: user handled 0\nexit 0\n' > "$work/upcalldl.expected"

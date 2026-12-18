@@ -3434,7 +3434,12 @@ signal (tools/check_brix_live.sh's case 7, clive). dlclose of the last
 handle of a module a dlopen named takes the module's handlers out of the
 table (its `__mlx_upcalls_leave`; a later dlopen puts them back, as its
 constructors put them there once): no event goes to a module the
-program let go of.
+program let go of. The upcall's stack is 1 MiB (pages made when
+touched): a crash report runs on it below the arenas the entries on the
+way reserve (64 KiB each for mlxlibc's mlxUpcall, the module's
+mlxUpcallJoined and std.crash's handler in copies built with
+--stack-arena; a module built with a larger --stack-arena has no room
+for an upcall: libvoyager.so maps its exports' arenas instead).
 
 An event can go to one thread (thread_event, call 100; event_send with
 DETAILED gives a process's event a detail too): it waits in that
