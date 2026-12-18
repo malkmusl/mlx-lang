@@ -164,11 +164,14 @@ fi
 # size, and the line table of where each function was defined; on
 # mlxlibc a crash names each frame's function, a C++ one mangled and as
 # it is written (std.demangle), and where it was defined. -s leaves the
-# tables out.
+# tables out. The probes, here and below, are compiled without inlining
+# (-fno-inline): the report names the functions called, not code inlined
+# into another; the leaves (inner, poke, twice) still run without a frame
+# of their own, and std.crash finds their callers at rsp.
 tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/libc" > "$work/libc.log" 2>&1 || fail "mlxlibc does not build" "$work/libc.log"
 loader="$work/libc/libmlxc.so.1"
-"$work/cc/mlx-cc" tests/support/crash_report_cc.c -o "$work/cc/crash_c" --dynamic-linker="$loader" 2> "$work/cc_c.err" || fail "the C probe does not build" "$work/cc_c.err"
-"$work/cc/mlx-cc" -c tests/support/crash_report_cc.cpp -o "$work/cc/crash_cpp.o" 2> "$work/cc_cpp.err" || fail "the C++ probe does not compile" "$work/cc_cpp.err"
+"$work/cc/mlx-cc" -fno-inline tests/support/crash_report_cc.c -o "$work/cc/crash_c" --dynamic-linker="$loader" 2> "$work/cc_c.err" || fail "the C probe does not build" "$work/cc_c.err"
+"$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_cc.cpp -o "$work/cc/crash_cpp.o" 2> "$work/cc_cpp.err" || fail "the C++ probe does not compile" "$work/cc_cpp.err"
 "$work/cc/mlx-cc" "$work/cc/crash_cpp.o" -o "$work/cc/crash_cpp" --dynamic-linker="$loader" 2>> "$work/cc_cpp.err" || fail "the C++ probe does not link" "$work/cc_cpp.err"
 "$work/cc/mlx-cc" "$work/cc/crash_cpp.o" -o "$work/cc/crash_cpp_stripped" -s --dynamic-linker="$loader" 2>> "$work/cc_cpp.err" || fail "the C++ probe does not link with -s" "$work/cc_cpp.err"
 if command -v readelf > /dev/null; then
@@ -213,8 +216,8 @@ echo "ok   a stripped program's frames are the file and the offset"
 # An inline function's copy in an object whose definition another
 # object's replaced is still called by its own object, and still named
 # (a local of the same name).
-"$work/cc/mlx-cc" -c tests/support/crash_report_inline_a.cpp -o "$work/cc/inline_a.o" 2> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
-"$work/cc/mlx-cc" -c tests/support/crash_report_inline_b.cpp -o "$work/cc/inline_b.o" 2>> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
+"$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_a.cpp -o "$work/cc/inline_a.o" 2> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
+"$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_b.cpp -o "$work/cc/inline_b.o" 2>> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
 "$work/cc/mlx-cc" "$work/cc/inline_a.o" "$work/cc/inline_b.o" -o "$work/cc/crash_inline" --dynamic-linker="$loader" 2>> "$work/inline.err" || fail "the inline probe does not link" "$work/inline.err"
 run_cc crash_inline
 grep -q '^  at _Z5twicePi+0x[0-9a-f]* (twice(int\*)) defined at tests/support/crash_report_inline_b.cpp:5$' "$work/crash_inline.out" || fail "the crash in an object's own copy of an inline function is not named" "$work/crash_inline.out"
@@ -230,7 +233,7 @@ echo "ok   an object's own copy of an inline function, replaced as the program's
 awk -v n=1000000 'BEGIN { for (i = 0; i < n; i++) printf "int many_%d(int x) { return x + %d; }\n", i, i; printf "int many_functions(int x) { return many_%d(x) - %d; }\n", n - 1, n - 1 }' > "$work/many.c"
 "$work/cc/mlx-cc" -c "$work/many.c" -o "$work/many.o" 2> "$work/many.err" || fail "the million functions do not compile" "$work/many.err"
 rm -f "$work/many.c"
-"$work/cc/mlx-cc" -c tests/support/crash_report_scale.cpp -o "$work/cc/scale.o" 2> "$work/scale.err" || fail "the scale probe does not compile" "$work/scale.err"
+"$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_scale.cpp -o "$work/cc/scale.o" 2> "$work/scale.err" || fail "the scale probe does not compile" "$work/scale.err"
 "$work/cc/mlx-cc" "$work/cc/scale.o" "$work/many.o" -o "$work/cc/crash_scale" --dynamic-linker="$loader" 2>> "$work/scale.err" || fail "the scale probe does not link" "$work/scale.err"
 rm -f "$work/many.o"
 if command -v readelf > /dev/null; then
