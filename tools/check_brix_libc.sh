@@ -101,7 +101,10 @@
 #     (ud2 SIGILL's, a division by zero SIGFPE's, int3 SIGTRAP's: the
 #     fault event, its vector the signal, as the kernel's Linux layer's
 #     table has them; int3 is the breakpoint, the IDT's gate for it DPL
-#     3), and kill of SIGBUS its handler as a sent signal.
+#     3), and kill of SIGBUS its handler as a sent signal; with a SIGFPE
+#     handler alone (it takes the fault event), a store through address 0
+#     is still the C library's crash report (std.crash, the handler the
+#     fault had before sigaction took it), as on Linux.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -353,6 +356,13 @@ run signalcalls "csigcalls"
 printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\nSA_RESTART makes a wait for a child anew ok\na wait for a child through a handler without SA_RESTART says EINTR ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\na processor'"'"'s fault comes to its own signal'"'"'s handler ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
 diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
 echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler, a wait for a child after one (EINTR without SA_RESTART); a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it; ud2, a division by zero and int3 reach the SIGILL, SIGFPE and SIGTRAP handlers, kill of SIGBUS its handler as a sent signal"
+
+run segvreport "csigcalls fpe-segv"
+grep -qx 'exit 139' "$work/segvreport.out" || fail "a store through address 0 beside a SIGFPE handler did not end the program with 139" "$work/segvreport.out"
+[[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/segvreport.out" || true) == 1 ]] || fail "a store through address 0 beside a SIGFPE handler (the fault event's) is not the C library's crash report, once" "$work/segvreport.out"
+grep -q '^csigcalls: crashed: segmentation fault touching 0x0$' "$work/segvreport.out" || fail "the crash report beside a SIGFPE handler does not name the program" "$work/segvreport.out"
+whole_report "$work/segvreport.out" "a fault beside a SIGFPE handler" 'crashed: segmentation fault touching 0x0$'
+echo "ok   a SIGFPE handler takes the fault event, and a store through address 0 (SIGSEGV, no handler) is still the C library's crash report, whole"
 
 run log "cat /devices/klog"
 grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"

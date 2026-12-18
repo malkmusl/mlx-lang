@@ -3432,7 +3432,13 @@ with no signal's number in its detail (std.live's wake by the bus) goes
 to the module registered for the kind, whether a C handler of SIGUSR1 or
 SIGUSR2 came before it or after (WTF suspends threads with SIGUSR1 in
 Voyager), and one with a number to the C program's handler of that
-signal (tools/check_brix_live.sh's case 7, clive). dlclose of the last
+signal (tools/check_brix_live.sh's case 7, clive). The faults' signals
+share the fault event too (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP):
+a processor's fault whose own signal has no C handler while another of
+them has one goes to a module's std.crash, else to mlxlibc's own (the
+handler the kind had before sigaction took it: upcalls.toBefore), so it
+is still the crash report it is on Linux (csigcalls fpe-segv in
+tools/check_brix_libc.sh). dlclose of the last
 handle of a module a dlopen named takes the module's handlers out of the
 table (its `__mlx_upcalls_leave`; a later dlopen puts them back, as its
 constructors put them there once): no event goes to a module the

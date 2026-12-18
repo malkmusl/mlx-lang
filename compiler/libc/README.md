@@ -149,7 +149,11 @@ and where it goes.
   made anew) and the handler's `ucontext_t` (Linux's layout) are this
   library's. A user event that is no signal (std.live's wake by the
   bus) goes to the Mlx module that registered for it, not to a SIGUSR1
-  handler (projects/brix/README.md).
+  handler; a processor's fault whose own signal has no handler (a C
+  handler of SIGFPE or SIGBUS takes the fault event, SIGSEGV's kind
+  too) goes to a plugin's std.crash, else to this library's own
+  (upcalls.toBefore): the crash report Linux would give
+  (projects/brix/README.md).
 - **`pthread.mlx`**: threads on `@spawnThread` (clone) with their own
   blocks and stacks, the loaded modules' static TLS below the block
   (next to glibc, the program's TLS adopted from `/proc/self/auxv`), and

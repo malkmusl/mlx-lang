@@ -23,7 +23,11 @@
        the exception, as the kernel's Linux layer has them: a handler of
        SIGILL alone claims the fault); kill of SIGBUS to its handler as
        a sent signal (si_code SI_USER).
-   Prints "signal calls ok" and exits 0; on a failure, what failed. */
+   Prints "signal calls ok" and exits 0; on a failure, what failed.
+   csigcalls fpe-segv: a SIGFPE handler set (on brixOS it takes the fault
+   event, SIGSEGV's kind too), then a store through address 0: SIGSEGV,
+   which has no handler, is the C library's crash report (std.crash), as
+   on Linux, and the program ends with 139. */
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -146,7 +150,20 @@ static void on_usr1_forking(int number) {
     else forked_child = child;
 }
 
-int main(void) {
+static void on_fpe(int number) { (void)number; _exit(12); }
+
+static int fpe_then_segv(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_fpe;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGFPE, &action, 0) != 0) return 2;
+    *(volatile int *)0 = 7;
+    return 3;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "fpe-segv") == 0) return fpe_then_segv();
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = on_usr1;
