@@ -549,14 +549,74 @@ fn deliver(frame: *Frame) -> void {
         // A fault the program claimed is queued for its upcall even where
         // its other events are the Linux layer's (std.crash's report).
         const faultQueued = !p.*.events.native && p.*.events.isClaimed(Event.FAULT) && p.*.events.pending()
+        // (Where the thread goes on: an upcall or a handler entered for
+        // the process's events moves it.)
+        const at = frame.*.rip
         // (The thread's Linux view is looked at only while a fault's
         // signal waits: Signals.forced.)
         const goOn = if (p.*.events.native || faultQueued) && (p.*.signals.forced == 0 || p.*.signals.faulted(linux_threads.of(t)) == 0) { deliverNative(frame, p, t) } else { deliverLinux(frame, p, t) }
-        if !goOn {
-            t.*.inCall = false
-            return
-        }
+        if goOn { continue }
+        // The events sent to this thread alone (thread_event), once no
+        // upcall was entered on it for the process's own just now (a
+        // fault's goes first: its report has the registers it met).
+        if t.*.sentCount != 0 && frame.*.rip == at && deliverThread(frame, p, t) { continue }
+        t.*.inCall = false
+        t.*.endedCall = Thread.NO_ENDED_CALL
+        return
     }
+}
+
+// A call `t` waits in (its registers at the SYSCALL, `frame`), which an
+// upcall that runs now ends: interrupted; a wait on a word that was
+// decided before, with what was decided (0 when a wake reached it); the
+// upcall's own waits are new ones. The call's number (Events.NO_CALL when
+// it waits in none), which the upcall's context says: an upcall that
+// sets rip back by 2 and rax to it makes the call anew. A native call
+// that answered interrupted at once (the event waited as it came) is
+// said the same way: it ended so for this upcall.
+fn endCall(frame: *Frame, t: *Thread) -> usize {
+    if !t.*.inCall {
+        if t.*.endedCall == Thread.NO_ENDED_CALL { return events.Events.NO_CALL }
+        const ended = native.NATIVE_BASE + @intCast(usize, t.*.endedCall)
+        t.*.endedCall = Thread.NO_ENDED_CALL
+        return ended
+    }
+    const number = frame.*.rax
+    const result = t.callResult()
+    frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
+    frame.*.rip += 2
+    t.*.inCall = false
+    t.*.outcome = thread.Outcome.NONE
+    t.*.timedOut = false
+    return number
+}
+
+// The oldest event sent to `p`'s thread `t` alone (thread_event): the
+// upcall runs on that thread, on its own stack below its red zone,
+// entry(context, record), nested in an upcall it may be in already (the
+// process's, or another of its own); a call it waits in ends as for the
+// process's upcall (endCall). A kind the program no longer routes to its
+// upcall is the process's from here, as event_send's. Whether to look
+// again (no upcall was entered).
+fn deliverThread(frame: *Frame, p: *Process, t: *Thread) -> bool {
+    const event = t.takeSent()
+    if !p.*.events.forThread(event.kind) {
+        scheduler.processes().send(p, event.kind, event.detail, @intCast(usize, event.sender))
+        return true
+    }
+    const call = endCall(frame, t)
+    const room = frame.*.rsp > events.Events.THREAD_FRAME + memory.Page.SIZE
+    const base = if room { events.Events.threadContextAt(frame.*.rsp) } else { 0 }
+    if room && p.prepare(base, events.Events.CONTEXT_SIZE + 16, true) {
+        p.*.events.enterThread(frame, base, call, event.kind, event.detail, event.sender, event.reserved)
+        if t.*.upcalls != Thread.MAX_UPCALLS { t.*.upcalls += 1 }
+        return false
+    }
+    // No room on its stack for the upcall: the program ends as by a
+    // fault there.
+    frame.report()
+    end(frame, p, Ending.event(Event.FAULT, 0))
+    return true
 }
 
 // A native process's events (`t`: its thread, which runs): a claimed one
@@ -572,19 +632,11 @@ fn deliverNative(frame: *Frame, p: *Process, t: *Thread) -> bool {
     // threads takes a fault, its own.)
     if record.kind != Event.FAULT && @intCast(u32, t.slot()) != p.*.eventThread { return false }
     if p.*.events.isClaimed(record.kind) {
-        // A call the upcall interrupts ends: interrupted; a wait on a
-        // word that was decided before, with what was decided (0 when a
-        // wake reached it), and the upcall's own waits are new ones.
-        if t.*.inCall {
-            const result = t.callResult()
-            frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
-            frame.*.rip += 2
-            t.*.inCall = false
-            t.*.outcome = thread.Outcome.NONE
-        }
+        // A call the upcall interrupts ends (endCall).
+        const call = endCall(frame, t)
         const base = p.*.events.contextAt()
         if base != 0 && p.prepare(base, events.Events.CONTEXT_SIZE, true) {
-            p.*.events.enter(frame, base, @intCast(u32, t.slot()))
+            p.*.events.enter(frame, base, @intCast(u32, t.slot()), call)
             return false
         }
         // No stack for the upcall: the program ends as by a fault.
