@@ -11,9 +11,16 @@
 // context record's state (its XMM registers in the legacy area, the upper
 // halves of its YMM registers where CPUID 0xD puts AVX's state, XSTATE_BV,
 // Linux's software bytes and FP_XSTATE_MAGIC2 after the area,
-// std.os.brix.contextSize; without XSAVE no software bytes and 704 bytes),
-// then puts other values in every vector register before upcall_return
-// takes the thread's back.
+// std.os.brix.contextSize: wherever the kernel keeps the state by XSAVE,
+// CPUID's OSXSAVE, also on a processor with XSAVE and without AVX; without
+// XSAVE no software bytes and 704 bytes), then puts other values in every
+// vector register before upcall_return takes the thread's back. Every
+// other upcall hands its record back spoiled as a program may (MXCSR's
+// reserved bits set; with XSAVE, XSTATE_BV with states XCR0 has not and
+// bit 63, XCOMP_BV's compacted form, the header's reserved bytes not
+// zero): upcall_return takes what a program may set alone, so the
+// kernel's XRSTOR or FXRSTOR does not fault and the registers come back
+// as they were.
 //
 // Mlx has neither 256-bit registers nor inline assembly: the code that
 // holds the registers is machine code (CODE, from this listing, assembled
@@ -95,7 +102,8 @@ const CODE = [_][]const u8{
 const XSAVE: usize = 0x4000000
 const OSXSAVE: usize = 0x8000000
 const AVX: usize = 0x10000000
-// The legacy area's XMM0, the header's XSTATE_BV.
+// The legacy area's MXCSR and XMM0, the header's XSTATE_BV.
+const MXCSR: usize = 24
 const XMM: usize = 160
 const XSTATE_BV: usize = 512
 
@@ -108,6 +116,7 @@ const Worker = struct {
     id: u32
     upcalls: usize
     checked: usize
+    spoiled: usize
     failure: usize
 }
 
@@ -116,6 +125,9 @@ var garbage: [64]usize = undefined
 var code: usize = 0
 // AVX (YMM registers, 32 bytes each) or not (XMM, 16).
 var wide: bool = false
+// The state kept by XSAVE (CPUID's OSXSAVE: the software bytes, XCR0),
+// with AVX or without.
+var xsaved: bool = false
 var xcr0: usize = 0
 var stateSize: usize = 0
 var avxOffset: usize = 0
@@ -123,6 +135,16 @@ var avxOffset: usize = 0
 fn word(at: usize) -> usize { return unsafe { @ptrFromInt(*const usize, at) }.* }
 
 fn word32(at: usize) -> usize { return @intCast(usize, unsafe { @ptrFromInt(*const u32, at) }.*) }
+
+fn put(at: usize, value: usize) -> void {
+    const into = unsafe { @ptrFromInt(*usize, at) }
+    into.* = value
+}
+
+fn put32(at: usize, value: usize) -> void {
+    const into = unsafe { @ptrFromInt(*u32, at) }
+    into.* = @intCast(u32, value & 0xFFFFFFFF)
+}
 
 fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
 
@@ -186,8 +208,8 @@ fn check(w: *Worker, context: usize) -> usize {
         if wide && (word(state + avxOffset + 16 * r) != w.*.values[r * n + 2] || word(state + avxOffset + 16 * r + 8) != w.*.values[r * n + 3]) { return 40 + r }
         r += 1
     }
-    if wide {
-        if word(state + XSTATE_BV) & 7 != 7 { return 60 }
+    if xsaved {
+        if word(state + XSTATE_BV) & 3 != 3 || (wide && word(state + XSTATE_BV) & 7 != 7) { return 60 }
         if word32(state + brix.STATE_SOFTWARE) != brix.STATE_MAGIC1 { return 61 }
         if word32(state + brix.STATE_SOFTWARE + 4) != stateSize + 4 { return 62 }
         if word(state + brix.STATE_SOFTWARE + 8) != xcr0 { return 63 }
@@ -201,11 +223,29 @@ fn check(w: *Worker, context: usize) -> usize {
     return 0
 }
 
+// The context record handed back as XRSTOR and FXRSTOR would fault on
+// it: MXCSR's reserved bits set; with XSAVE (the record is that long),
+// XSTATE_BV with MPX's states, PKRU's and bit 63, which XCR0 has not,
+// XCOMP_BV's compacted form, the header's reserved bytes all ones.
+fn spoil(context: usize) -> void {
+    const state = context + brix.CONTEXT_STATE
+    put32(state + MXCSR, word32(state + MXCSR) | 0xFFFF0000)
+    if !xsaved { return }
+    put(state + XSTATE_BV, word(state + XSTATE_BV) | 0x8000000000000218)
+    put(state + XSTATE_BV + 8, 0x8000000000000000 | xcr0)
+    var k: usize = 16
+    while k < 64 {
+        put(state + XSTATE_BV + k, 0xFFFFFFFFFFFFFFFF)
+        k += 8
+    }
+}
+
 // thread_event's upcall on a worker: its context checked when it
 // interrupted the vector code with the registers loaded (its rip in runY
 // or runX, the phase 1; not an upcall already under way, which another
 // event nests in), then other values in every vector register
-// (upcall_return takes the thread's back from the context).
+// (upcall_return takes the thread's back from the context), every other
+// one with its record spoiled.
 fn onUser(record: upcalls.Record, context: usize) -> void {
     const found = find(thread.id())
     if found == null { return }
@@ -216,6 +256,10 @@ fn onUser(record: upcalls.Record, context: usize) -> void {
         const failed = check(w, context)
         if failed != 0 && w.*.failure == 0 { w.*.failure = failed }
         w.*.checked += 1
+    }
+    if w.*.upcalls % 2 == 0 {
+        spoil(context)
+        w.*.spoiled += 1
     }
     call(if wide { FILL_Y } else { FILL_X }, @intFromPtr(&garbage))
 }
@@ -273,6 +317,11 @@ pub fn main() -> u8 {
         return 4
     }
     wide = ecx & AVX != 0
+    xsaved = ecx & OSXSAVE != 0
+    if xsaved && stateSize < 576 {
+        say("FAIL vector_state: CPUID 0xD's size is under the legacy area and the header\n")
+        return 5
+    }
     if wide && (avxOffset < 576 || stateSize < avxOffset + 256) {
         say("FAIL vector_state: CPUID 0xD does not place AVX's state\n")
         return 5
@@ -289,6 +338,7 @@ pub fn main() -> u8 {
         workers[k].id = 0
         workers[k].upcalls = 0
         workers[k].checked = 0
+        workers[k].spoiled = 0
         workers[k].failure = 0
         k += 1
     }
@@ -331,6 +381,7 @@ pub fn main() -> u8 {
     var failures: usize = 0
     var seen: usize = 0
     var checked: usize = 0
+    var spoiled: usize = 0
     var rounds: usize = 0
     k = 0
     while k < THREADS {
@@ -345,6 +396,7 @@ pub fn main() -> u8 {
         }
         seen += w.*.upcalls
         checked += w.*.checked
+        spoiled += w.*.spoiled
         rounds += w.*.progress
         k += 1
     }
@@ -367,6 +419,14 @@ pub fn main() -> u8 {
         say(" bytes of XSAVE state, a context record of ")
         sayNumber(brix.CONTEXT_STATE + ((stateSize + 4 + 15) & ~@intCast(usize, 15)))
         say(" bytes\n")
+    } else if xsaved {
+        say("vector_state: SSE alone (no AVX), XCR0 ")
+        sayHex(xcr0)
+        say(", ")
+        sayNumber(stateSize)
+        say(" bytes of XSAVE state, a context record of ")
+        sayNumber(brix.CONTEXT_STATE + ((stateSize + 4 + 15) & ~@intCast(usize, 15)))
+        say(" bytes\n")
     } else {
         say("vector_state: SSE alone (no AVX), a context record of 704 bytes\n")
     }
@@ -381,6 +441,8 @@ pub fn main() -> u8 {
     say(" upcalls (")
     sayNumber(checked)
     say(" inside the vector code, their context's state checked; ")
+    sayNumber(spoiled)
+    say(" handed back spoiled; ")
     sayNumber(sent)
     say(" events sent)\n")
     return 13

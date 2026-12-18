@@ -3486,7 +3486,11 @@ six pthreads keep their YMM registers through spins, sleeps and
 signals and checks fpregs in each handler (also on a processor without
 XSAVE: FXSAVE's 512 bytes), as tests/threads/vector_state_brixos.mlx
 does for a program in Mlx with thread_event's upcalls and the context
-record (tools/check_brix_threads.sh).
+record (tools/check_brix_threads.sh); that test hands every other
+record back spoiled as a program may (MXCSR's reserved bits, XSTATE_BV
+with states XCR0 has not and bit 63, XCOMP_BV, the header's reserved
+bytes), and upcall_return keeps only what XRSTOR and FXRSTOR take, so
+the kernel does not fault on them.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and

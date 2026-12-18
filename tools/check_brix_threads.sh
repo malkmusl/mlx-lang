@@ -28,7 +28,10 @@
 # their own in YMM0 to YMM15 through spins, sleeps and upcalls, the
 # upcall's context record holds them as Linux's fpstate (XSAVE's area,
 # its software bytes and FP_XSTATE_MAGIC2; CR4.OSXSAVE and XCR0 with
-# x87, SSE and AVX set by the kernel) at each count; then one boot more
+# x87, SSE and AVX set by the kernel), and every other record handed back
+# spoiled (MXCSR's reserved bits, XSTATE_BV with states XCR0 has not,
+# XCOMP_BV, the header's reserved bytes) comes back to the registers
+# without a fault in the kernel's XRSTOR, at each count; then one boot more
 # on a processor without XSAVE (QEMU's qemu64, two processors), where the
 # kernel keeps the state by FXSAVE: the same test with XMM0 to XMM15 and
 # a context record of 704 bytes, and a static Linux program's signal
@@ -304,6 +307,7 @@ for n in "${counts[@]}"; do
     grep -aq '^vectorstate 13$' "$work/serial.txt" || fail "-smp $n: the threads' YMM registers or their upcalls' context records were not as they set them"
     vectors=$(grep -a '^vector_state: ' "$work/serial.txt" | paste -sd '|' -)
     [[ "$vectors" =~ ^vector_state:\ AVX,\ XCR0\ 0x[0-9a-f]+,\ [0-9]+\ bytes\ of\ XSAVE\ state,\ a\ context\ record\ of\ [0-9]+\ bytes\|vector_state:\ 6\ threads\ kept\ their\ YMM\ registers\ through\ 400\ rounds ]] || fail "-smp $n: the vector state test did not say AVX and its six threads' YMM registers ($vectors)"
+    [[ "$vectors" =~ \ [1-9][0-9]*\ handed\ back\ spoiled\; ]] || fail "-smp $n: the vector state test handed back no spoiled context record ($vectors)"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then
@@ -343,6 +347,7 @@ grep -aqx 'brixOS: x87 and SSE state by FXSAVE (no XSAVE), 512 bytes a thread' <
 grep -aqx 'vectorstate 13' <(output) || fail "qemu64: the threads' XMM registers or their upcalls' context records were not as they set them"
 grep -aqx 'vector_state: SSE alone (no AVX), a context record of 704 bytes' <(output) || fail "qemu64: the vector state test did not find SSE alone and records of 704 bytes"
 fxsave=$(output | grep -a '^vector_state: 6 threads kept their XMM registers through 400 rounds ') || fail "qemu64: the vector state test did not say its six threads' XMM registers"
+[[ "$fxsave" =~ \ [1-9][0-9]*\ handed\ back\ spoiled\; ]] || fail "qemu64: the vector state test handed back no spoiled context record ($fxsave)"
 printf 'signals with the vector registers loaded: 64\nXMM registers in fpstate ok\na change to fpstate taken back by rt_sigreturn ok\nthe registers after each handler ok\n@@ end 0\n' > "$work/vectors.expected"
 output | sed -n '/^@@ vectors$/,/^@@ end [0-9]*$/p' | sed '1d' | grep -v '^$' > "$work/vectors.out"
 diff "$work/vectors.expected" "$work/vectors.out" > "$work/vectors.diff" || fail "qemu64: a Linux program's signal frames without XSAVE (< expected, > brixOS): $(cat "$work/vectors.diff")"
