@@ -29,7 +29,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     });
 
     builder.current_block = then_block;
-    const then_value = try builder.lowerNode(builder.sema.ast_tree.extra_data[start + 1]);
+    const then_value = try branchValue(builder, builder.sema.ast_tree.extra_data[start + 1], result_type);
     if (!builder.currentBlockTerminatedPublic()) {
         if (result_address) |address| if (then_value) |value| {
             try slices.storeValue(builder, address, value, result_type, builder.sema.ast_tree.extra_data[start + 1]);
@@ -39,7 +39,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
 
     if (has_else) {
         builder.current_block = else_block;
-        const else_value = try builder.lowerNode(builder.sema.ast_tree.extra_data[start + 2]);
+        const else_value = try branchValue(builder, builder.sema.ast_tree.extra_data[start + 2], result_type);
         if (!builder.currentBlockTerminatedPublic()) {
             if (result_address) |address| if (else_value) |value| {
                 try slices.storeValue(builder, address, value, result_type, builder.sema.ast_tree.extra_data[start + 2]);
@@ -51,4 +51,13 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     builder.current_block = merge_block;
     if (result_address) |address| return try slices.loadValue(builder, address, result_type);
     return null;
+}
+
+/// A branch's value; where the result is an optional whose null is no
+/// niche (`?u32`, `?Point`: optionals.zig), as one
+/// (null, or a value with its presence: LirBuilder.lowerTyped).
+pub fn branchValue(builder: anytype, branch: Node.Index, result_type: u32) !?Inst.Index {
+    if (builder.sema.type_pool.taggedOptionalChild(result_type) != null or
+        builder.sema.type_pool.optionalAggregateChild(result_type) != null) return builder.lowerTyped(branch, result_type);
+    return builder.lowerNode(branch);
 }

@@ -66,10 +66,7 @@ fn lowerAddressOf(builder: anytype, node_index: Node.Index) !?Inst.Index {
 }
 
 fn isAggregate(builder: anytype, type_id: u32) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 fn lowerLogicalNot(builder: anytype, node_index: Node.Index) !?Inst.Index {

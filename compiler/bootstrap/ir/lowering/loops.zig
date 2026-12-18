@@ -3,6 +3,7 @@ const Node = @import("../../syntax/ast.zig").Node;
 const Type = @import("../../semantic/type.zig").Type;
 const Inst = @import("../lir.zig").Inst;
 const slices = @import("slices.zig");
+const conditional = @import("conditional.zig");
 const globals = @import("globals.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
@@ -68,7 +69,7 @@ fn lowerBreak(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
     const target_index = findLoopTargetIndex(builder, node.data.lhs) orelse return null;
     const targets = builder.loop_stack.items[target_index];
     if (node.data.rhs != std.math.maxInt(u32)) {
-        const value = try builder.lowerNode(node.data.rhs) orelse return null;
+        const value = try conditional.branchValue(builder, node.data.rhs, targets.result_type) orelse return null;
         if (targets.result_addr) |address| {
             try slices.storeValue(builder, address, value, targets.result_type, node.data.rhs);
         }

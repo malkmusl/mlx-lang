@@ -226,9 +226,9 @@ pub const X86Gen = struct {
         return payload.data == .pointer and payload.data.pointer.size == .Slice;
     }
 
-    /// A slice or an optional slice: two words (TypePool.isSliceValue).
+    /// A slice or an optional slice: two words (TypePool.isTwoWordValue).
     pub fn isSlice(self: *const X86Gen, type_id: u32) bool {
-        return self.type_pool.isSliceValue(type_id);
+        return self.type_pool.isTwoWordValue(type_id);
     }
 
     pub fn isByteType(self: *const X86Gen, type_id: u32) bool {
@@ -321,10 +321,7 @@ pub const X86Gen = struct {
 
     pub fn isAggregate(self: *const X86Gen, type_id: u32) bool {
         if (type_id >= self.type_pool.types.items.len) return false;
-        return switch (self.type_pool.get(type_id).data) {
-            .array, .@"struct", .@"union", .tuple => true,
-            else => false,
-        };
+        return self.type_pool.isAggregateValue(type_id);
     }
 
     pub fn isRegisterAggregate(self: *const X86Gen, type_id: u32) bool {

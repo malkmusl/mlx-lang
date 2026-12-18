@@ -8,6 +8,7 @@ const lir = @import("../lir.zig");
 const Inst = lir.Inst;
 const lvalue = @import("lvalue.zig");
 const slices = @import("slices.zig");
+const optionals = @import("optionals.zig");
 const globals = @import("globals.zig");
 const lvalue_semantics = @import("../../semantic/expressions/lvalue.zig");
 
@@ -28,6 +29,9 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const tag = builder.sema.ast_tree.tokens[node.main_token].tag;
     if (syntax_operators.isAssignment(tag)) return lowerAssignment(builder, node_index, tag);
     if (semantic_operators.isLogical(tag)) return lowerLogical(builder, node_index, tag);
+    if (semantic_operators.isComparison(tag)) {
+        if (taggedOperand(builder, node.data.lhs) or taggedOperand(builder, node.data.rhs)) return lowerPresenceComparison(builder, node_index, tag);
+    }
 
     const lhs = try builder.lowerNode(node.data.lhs) orelse return null;
     const rhs = try builder.lowerNode(node.data.rhs) orelse return null;
@@ -48,6 +52,43 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const core = coreForToken(tag) orelse return null;
     const result = try emitPolicy(builder, core, policyForToken(tag), lhs, rhs, type_id);
     return result;
+}
+
+/// An optional whose null is no niche of its payload (optionals.zig).
+fn taggedOperand(builder: anytype, operand: Node.Index) bool {
+    const type_id = builder.sema.node_types.get(operand) orelse return false;
+    return builder.sema.type_pool.taggedOptionalChild(type_id) != null or
+        builder.sema.type_pool.optionalAggregateChild(type_id) != null;
+}
+
+/// `x == null` and `x != null` of such an optional (`?u32`, `?Point`): its presence
+/// against 0 (its payload may be 0 and present). Other comparisons of one
+/// are refused.
+fn lowerPresenceComparison(builder: anytype, node_index: Node.Index, tag: Tag) !?Inst.Index {
+    const node = builder.sema.ast_tree.nodes.get(node_index);
+    const nodes = builder.sema.ast_tree.nodes;
+    const optional_node = if (nodes.get(node.data.rhs).tag == .null_literal)
+        node.data.lhs
+    else if (nodes.get(node.data.lhs).tag == .null_literal)
+        node.data.rhs
+    else
+        null;
+    if ((tag != .equal_equal and tag != .bang_equal) or optional_node == null or !taggedOperand(builder, optional_node.?)) {
+        try builder.refuse(node_index, "Stage 0 cannot lower this comparison of an optional value but with null");
+        return null;
+    }
+    const value = try builder.lowerNode(optional_node.?) orelse return null;
+    const optional_type = builder.sema.node_types.get(optional_node.?) orelse return null;
+    const presence = try optionals.presence(builder, value, optional_type, optional_node.?) orelse return null;
+    const type_id = builder.sema.node_types.get(node_index) orelse return null;
+    const byte = try builder.sema.type_pool.internInt(false, 8);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 0 } });
+    return try builder.emitInst(.{
+        .opcode = .icmp,
+        .type_id = type_id,
+        // `== null`: absent, its presence 0.
+        .data = .{ .icmp = .{ .predicate = if (tag == .equal_equal) .eq else .ne, .lhs = presence, .rhs = zero } },
+    });
 }
 
 fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?Inst.Index {
@@ -120,10 +161,7 @@ fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Ty
 }
 
 fn isMemoryAggregate(builder: anytype, type_id: Type.Id) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 fn lowerLogical(builder: anytype, node_index: Node.Index, tag: Tag) !?Inst.Index {

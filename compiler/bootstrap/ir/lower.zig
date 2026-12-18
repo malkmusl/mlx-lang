@@ -21,6 +21,7 @@ const return_lowering = @import("lowering/returns.zig");
 const binding_lowering = @import("lowering/bindings.zig");
 const builtin_lowering = @import("lowering/builtins.zig");
 const slices = @import("lowering/slices.zig");
+const optional_lowering = @import("lowering/optionals.zig");
 const globals = @import("lowering/globals.zig");
 
 const LoopTargets = struct {
@@ -468,9 +469,31 @@ pub const LirBuilder = struct {
     /// of its own; it takes the type of the place it initializes.
     pub fn lowerTyped(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
         if (self.sema.ast_tree.nodes.get(node_idx).tag == .undefined_literal) return self.lowerUndefined(node_idx, expected_type);
+        // Where an optional aggregate is wanted (`?Point`): its storage
+        // (optionals.lowerAggregate). Where a tagged optional is wanted
+        // (`?u32`, `?f64`): null is
+        // payload 0 with presence 0, a value of the payload's type is that
+        // value (as one: a float literal has the payload's bits) with
+        // presence 1, an optional is itself.
+        if (self.sema.type_pool.optionalAggregateChild(expected_type)) |child| {
+            return optional_lowering.lowerAggregate(self, node_idx, expected_type, child);
+        }
+        if (self.sema.type_pool.taggedOptionalChild(expected_type)) |child| {
+            const byte = try self.sema.type_pool.internInt(false, 8);
+            if (self.sema.ast_tree.nodes.get(node_idx).tag == .null_literal) {
+                const payload = try self.emitInst(.{ .opcode = .const_i, .type_id = child, .data = .{ .const_i = 0 } });
+                try self.slice_lengths.put(payload, try self.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 0 } }));
+                return payload;
+            }
+            const node_type = self.sema.node_types.get(node_idx) orelse return null;
+            if (self.sema.type_pool.get(node_type).data == .optional) return self.lowerNode(node_idx);
+            const payload = try self.lowerTyped(node_idx, child) orelse return null;
+            try self.slice_lengths.put(payload, try self.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 1 } }));
+            return payload;
+        }
         const value = try self.lowerNode(node_idx) orelse return null;
         // null where an optional slice is wanted is the pair (0, 0): the
-        // length word is written too (TypePool.isSliceValue).
+        // length word is written too (TypePool.isTwoWordValue).
         if (self.sema.type_pool.get(expected_type).data == .optional and slices.isSlice(self, expected_type) and
             !self.slice_lengths.contains(value) and self.lir.insts.items[value].opcode == .const_i)
         {
@@ -509,8 +532,8 @@ pub const LirBuilder = struct {
     /// its storage, so an undefined one has storage with nothing written; a
     /// slice has both words (length 0); a scalar is 0.
     fn lowerUndefined(self: *LirBuilder, node_idx: Node.Index, type_id: Type.Id) std.mem.Allocator.Error!?Inst.Index {
-        switch (self.sema.type_pool.get(type_id).data) {
-            .array, .@"struct", .@"union", .tuple => {
+        switch (@as(enum { aggregate, other }, if (self.sema.type_pool.isAggregateValue(type_id)) .aggregate else .other)) {
+            .aggregate => {
                 const size = self.sema.type_pool.sizeOf(type_id) catch {
                     try self.refuse(node_idx, "Stage 0 cannot lower an undefined value of a type without a layout");
                     return null;

@@ -724,18 +724,68 @@ pub const TypePool = struct {
         };
     }
 
-    /// A slice or an optional slice: a value of two words, the pointer and
-    /// the length (an optional slice's null is pointer 0, length 0, as the
-    /// selfhost compiler has it), in registers, in storage and as an
-    /// argument or a result.
-    pub fn isSliceValue(self: *const TypePool, id: Type.Id) bool {
+    /// A value of two words in registers and as an argument or a result:
+    /// a slice or an optional slice (the pointer and the length; an
+    /// optional slice's null is pointer 0, length 0, as the selfhost
+    /// compiler has it), or a tagged optional (taggedOptionalChild: the
+    /// payload and its presence, 1 or 0).
+    pub fn isTwoWordValue(self: *const TypePool, id: Type.Id) bool {
         if (id >= self.types.items.len) return false;
+        if (self.taggedOptionalChild(id) != null) return true;
         const value = self.get(id);
         const slice = switch (value.data) {
             .optional => |optional| self.get(optional.child_type),
             else => value,
         };
         return slice.data == .pointer and slice.data.pointer.size == .Slice;
+    }
+
+    /// A value held as the address of its bytes: an array, a struct, a
+    /// union or a tuple, or an optional of one (optionalAggregateChild).
+    pub fn isAggregateValue(self: *const TypePool, id: Type.Id) bool {
+        if (id >= self.types.items.len) return false;
+        return switch (self.get(id).data) {
+            .array, .@"struct", .@"union", .tuple => true,
+            .optional => self.optionalAggregateChild(id) != null,
+            else => false,
+        };
+    }
+
+    /// The payload type of an optional of an array, a struct, a union or a
+    /// tuple. Such an optional is an aggregate (held as the address of its
+    /// bytes): the payload's bytes, then the presence byte (bitSizeOf, as
+    /// the selfhost compiler lays it out). null for any other type.
+    pub fn optionalAggregateChild(self: *const TypePool, id: Type.Id) ?Type.Id {
+        if (id >= self.types.items.len) return null;
+        const value = self.get(id);
+        if (value.data != .optional) return null;
+        const child_id = value.data.optional.child_type;
+        return switch (self.get(child_id).data) {
+            .array, .@"struct", .@"union", .tuple => child_id,
+            else => null,
+        };
+    }
+
+    /// The payload type of an optional whose null is not a niche of its
+    /// payload: an integer (up to 64 bits), a bool, an f32 or an f64, an
+    /// enum or an error set, where 0 is a value like any other. It is
+    /// tagged: in storage the payload's bytes and then a presence byte
+    /// (bitSizeOf, as the selfhost compiler lays it out), as a value the
+    /// payload and the presence. null for any other type.
+    pub fn taggedOptionalChild(self: *const TypePool, id: Type.Id) ?Type.Id {
+        if (id >= self.types.items.len) return null;
+        const value = self.get(id);
+        if (value.data != .optional) return null;
+        const child_id = value.data.optional.child_type;
+        return switch (self.get(child_id).data) {
+            .integer => |integer| if (integer.bits <= 64) child_id else null,
+            .size_int, .@"enum", .error_set => child_id,
+            .primitive => |primitive| switch (primitive) {
+                .bool_type, .f32_type, .f64_type => child_id,
+                else => null,
+            },
+            else => null,
+        };
     }
 
     pub fn sizeOf(self: *const TypePool, id: Type.Id) error{ UnknownLayout, Overflow }!u64 {

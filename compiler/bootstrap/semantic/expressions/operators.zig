@@ -65,6 +65,9 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
 fn foldComparison(sema: anytype, node_index: Node.Index, node: Node, operator: Tag, comparison_type: Type.Id) !void {
     const left = sema.const_values.get(node.data.lhs) orelse return;
     const right = sema.const_values.get(node.data.rhs) orelse return;
+    // A constant `?u32` (an optional whose null is no niche of its payload)
+    // folds to 0 for null and for 0: compared at run time, by its presence.
+    if (hasPresence(sema, node.data.lhs) or hasPresence(sema, node.data.rhs)) return;
     const value_type = sema.type_pool.get(comparison_type);
     const signed_comparison = integer_semantics.isSigned(value_type) or
         (value_type.data == .primitive and value_type.data.primitive == .comptime_int_type);
@@ -84,6 +87,11 @@ fn foldComparison(sema: anytype, node_index: Node.Index, node: Node, operator: T
         else => return,
     };
     try sema.const_values.put(node_index, @intFromBool(result));
+}
+
+fn hasPresence(sema: anytype, operand: Node.Index) bool {
+    const type_id = sema.node_types.get(operand) orelse return false;
+    return sema.type_pool.taggedOptionalChild(type_id) != null or sema.type_pool.optionalAggregateChild(type_id) != null;
 }
 
 fn foldInteger(sema: anytype, node_index: Node.Index, node: Node, operator: Tag, result_type: Type.Id) !void {

@@ -44,10 +44,7 @@ pub fn storageType(sema: anytype, declaration: Node.Index) ?Type.Id {
 }
 
 pub fn isMemoryAggregate(sema: anytype, type_id: Type.Id) bool {
-    return switch (sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return sema.type_pool.isAggregateValue(type_id);
 }
 
 /// The storage of `declaration` in the module `sema` analyzed, made on first

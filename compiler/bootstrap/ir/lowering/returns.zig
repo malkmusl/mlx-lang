@@ -62,10 +62,7 @@ fn lengthOf(builder: anytype, value: Inst.Index, node_index: Node.Index) !?Inst.
 }
 
 fn isMemoryAggregate(builder: anytype, type_id: Type.Id) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 /// Whether leaving the function runs anything: a defer or an automatic
@@ -79,7 +76,7 @@ fn hasCleanups(builder: anytype) bool {
 }
 
 fn isSlice(builder: anytype, type_id: Type.Id) bool {
-    return builder.sema.type_pool.isSliceValue(type_id);
+    return builder.sema.type_pool.isTwoWordValue(type_id);
 }
 
 fn isSliceErrorUnion(builder: anytype, type_id: Type.Id) bool {

@@ -99,7 +99,7 @@ fn lowerParameter(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Erro
 }
 
 fn isSlice(builder: anytype, type_id: u32) bool {
-    return builder.sema.type_pool.isSliceValue(type_id);
+    return builder.sema.type_pool.isTwoWordValue(type_id);
 }
 
 pub fn internGenericSymbol(builder: anytype, instance_id: u32) std.mem.Allocator.Error!u32 {
