@@ -719,9 +719,13 @@ class Harness:
             time.sleep(0.05)
 
 
-def background(row):
-    shade = row * 48 // HEIGHT
-    return ((24 + shade // 2) << 16) | ((34 + shade // 2) << 8) | (52 + shade)
+# The background's bottom-left pixel: with no wallpaper and no accent
+# colour in the settings (nor in /etc/mlx/desktop.conf), the compositor
+# draws the aurora of the default scheme (projects/desktop/shared/
+# backdrop.mlx, aurora: the tint darkened towards the bottom, the prism's
+# colours glowing over it), which is #111320 there at WIDTH x HEIGHT.
+# (Until e61cbe1b3 it was a gradient of its own, #182234 to #2f3963.)
+BACKGROUND_CORNER = 0x111320
 
 
 def write_png(card, path):
@@ -784,8 +788,8 @@ def main():
         if "input: " not in harness.log_text() or "keyboard: xkb keymap from the XKB data" not in harness.log_text():
             fail(f"inputs or keymap missing:\n{harness.log_text()}")
         card = harness.devices[(DRM_MAJOR, 0)]
-        if card.pixel(0, HEIGHT - 1) != background(HEIGHT - 1):
-            fail(f"background {card.pixel(0, HEIGHT - 1):#x}, expected {background(HEIGHT - 1):#x}")
+        if card.pixel(0, HEIGHT - 1) != BACKGROUND_CORNER:
+            fail(f"background {card.pixel(0, HEIGHT - 1):#x}, expected {BACKGROUND_CORNER:#x}")
         print(f"ok   logind session and devices; the card with the monitor chosen over the BMC's VGA; modeset CRTC 32 -> connector 42 at its preferred {WIDTH}x{HEIGHT}")
         # The mode the settings asked for, told to control.
         rates = [c[2] for c in recorder.calls if c[:2] == ("drm", "setcrtc_rate")]
