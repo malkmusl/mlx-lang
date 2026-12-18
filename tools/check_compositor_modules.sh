@@ -42,16 +42,33 @@ build_modules() {
     "$compiler" --quiet --shared "$sources/projects/desktop/compositor/render_module.mlx" -o "$output/libmlx-render.so"
 }
 build_modules . "$work/modules"
-mkdir -p "$work/changed/projects" "$work/layout/projects"
-cp -r projects/desktop "$work/changed/projects/"
-cp -r projects/desktop "$work/layout/projects/"
+# The desktop is copied; what it imports from the rest of projects (the
+# lock screen's init/request.mlx, the card's brix/vulkan) is linked to as
+# it is.
+for copy in changed layout; do
+    mkdir -p "$work/$copy/projects"
+    cp -r projects/desktop "$work/$copy/projects/"
+    for entry in projects/*; do
+        [[ $entry == projects/desktop ]] || ln -s "$repo_root/$entry" "$work/$copy/$entry"
+    done
+done
+# The background is drawn from the picture background.mlx keeps (the
+# wallpaper or the aurora), a row at a time by copyRow, for the CPU
+# renderer's frames and the Vulkan renderer's static buffer alike: the
+# changed renderer fills the rows red instead.
+python3 - "$work/changed/projects/desktop/compositor/background.mlx" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+background = "    state.copyPixels(into, compositor.*.background + (y * compositor.*.backgroundWidth + x) * 4, count)\n"
+assert text.count(background) == 1
+text = text.replace(background, "    state.fillPixels(into, count, 4278190080 | (200 << 16))\n")
+open(path, "w").write(text)
+PY
 python3 - "$work/changed/projects/desktop/compositor/scene.mlx" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-background = "    return 4278190080 | ((24 + shade / 2) << 16) | ((34 + shade / 2) << 8) | (52 + shade)\n"
-assert text.count(background) == 1
-text = text.replace(background, "    return 4278190080 | (200 << 16) | shade * 0\n")
 spacing = "    compositor.*.nextWindowX += 40\n"
 assert text.count(spacing) == 1
 text = text.replace(spacing, "    compositor.*.nextWindowX += 200\n")
