@@ -65,8 +65,6 @@ leaves_brixos_by_process_exit() {
     return $ok
 }
 
-# Whether $1 names the functions in a symbol table (.symtab), which the
-# crash reports of the desktop programs read.
 # A brixOS program's value arena from memory_map (NATIVE_BASE + 16), not
 # the Linux layer's mmap: its start stub holds mov eax, 0x4010.
 maps_brixos_arena_natively() {
@@ -81,6 +79,25 @@ maps_brixos_arena_natively() {
     return $ok
 }
 
+# A brixOS plugin's exports map and unmap their arenas by memory_map and
+# memory_unmap (NATIVE_BASE + 16 and + 17), not the Linux layer's mmap and
+# munmap: an export holds mov eax, 0x4010 and mov eax, 0x4011, and no
+# MAP_NORESERVE flags (mov r10d, 0x4022).
+maps_brixos_plugin_arenas_natively() {
+    local probe bytes
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    printf 'export fn probe_plugin_arena(value: u64) -> u64 { return value + 1 }\n' > "$probe/probe.mlx"
+    local ok=1
+    if "$1" --quiet --target=x86_64-brixos --plugin "$probe/probe.mlx" -o "$probe/probe.so" > /dev/null 2>&1; then
+        bytes=$(od -An -v -tx1 "$probe/probe.so" | tr -s ' \n' ' ')
+        if [[ "$bytes" == *" b8 10 40 00 00 "* && "$bytes" == *" b8 11 40 00 00 "* && "$bytes" != *" 41 ba 22 40 00 00 "* ]]; then ok=0; fi
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 names the functions in a symbol table (.symtab), which the
+# crash reports of the desktop programs read.
 writes_symbol_tables() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1469,6 +1486,7 @@ probes=(
     "resolves_types_across_import_rings|records of modules that import one another naming one another"
     "leaves_brixos_by_process_exit|a linked brixOS program leaving by process_exit"
     "maps_brixos_arena_natively|a brixOS program's value arena from memory_map"
+    "maps_brixos_plugin_arenas_natively|a brixOS plugin's export arenas from memory_map and memory_unmap"
     "reads_constant_tables_from_static_data|module-level const tables read from static data"
     "aligns_functions|functions at multiples of 16"
     "types_slices_of_constants|slices of constants and of by-value parameters as []const T"

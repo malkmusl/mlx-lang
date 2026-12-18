@@ -138,13 +138,22 @@ and where it goes.
   `mktime`/`timegm`, `strftime`, `asctime`.
 - **`signal.mlx`**: `sigaction` with a restorer of its own, `signal`,
   `raise`, `kill`, sigsets, `sigprocmask`. On brixOS the calls behind
-  them are sys_calls.brixos.mlx's: a signal is a native event with its
-  number in the detail (0x80000000 | number, as the kernel's Linux layer
-  says a signal; kill: event_send, tgkill and pthread_kill:
+  them are sys_calls.brixos.mlx's: a signal is a native event of the
+  kind the kernel's Linux layer gives it (std.os.brix `Event.ofSignal`:
+  SIGILL, SIGFPE, SIGBUS and SIGTRAP faults, SIGUSR1 and SIGUSR2 user
+  events) with its number in the detail (0x80000000 | number, as that
+  layer says a signal; kill: event_send, tgkill and pthread_kill:
   thread_event, run on the target thread's own stack; wait4 says the
   signal a child ended by from it), and the masks
-  (one a thread), sa_mask, SA_RESTART and the handler's `ucontext_t`
-  (Linux's layout) are this library's (projects/brix/README.md).
+  (one a thread), sa_mask, SA_RESTART (a futex wait and wait4's wait
+  made anew) and the handler's `ucontext_t` (Linux's layout) are this
+  library's. A user event that is no signal (std.live's wake by the
+  bus) goes to the Mlx module that registered for it, not to a SIGUSR1
+  handler; a processor's fault whose own signal has no handler (a C
+  handler of SIGFPE or SIGBUS takes the fault event, SIGSEGV's kind
+  too) goes to a plugin's std.crash, else to this library's own
+  (upcalls.toBefore): the crash report Linux would give
+  (projects/brix/README.md).
 - **`pthread.mlx`**: threads on `@spawnThread` (clone) with their own
   blocks and stacks, the loaded modules' static TLS below the block
   (next to glibc, the program's TLS adopted from `/proc/self/auxv`), and
@@ -195,7 +204,9 @@ and where it goes.
   calls): the program's constructors, `main`, `exit`; `__mlx_init`, the
   `DT_INIT` for the other loader's processes.
 - **`dl.mlx`**: `dlopen`, `dlsym` (`RTLD_DEFAULT`, `RTLD_NEXT`), `dlclose`
-  (the mapping stays), `dlerror`, `dladdr`, `dlinfo`, `dl_iterate_phdr`
+  (the mapping stays; on brixOS the last handle of a module a dlopen
+  named takes its handlers out of the upcall's table, a dlopen again
+  puts them back), `dlerror`, `dladdr`, `dlinfo`, `dl_iterate_phdr`
   on the loader's list.
 
 ## Headers

@@ -7,14 +7,27 @@
      - a handler with SA_RESTART: the read goes on after the handler
        (without SA_RESTART Linux says EINTR; brixOS's std makes a read
        anew after any upcall, so that is not looked at);
+     - a wait for a child (waitpid) through a handler: made anew after
+       one with SA_RESTART (SIGUSR1's, and SIGCHLD's as the child ends),
+       EINTR after one without (SIGUSR2's), as Linux's wait4;
      - a handler that forks: the child returns from the handler (on
        brixOS: from the upcall of an event sent to its thread) and goes
        on, as the parent does;
      - a process that ends by a signal's default: its parent's wait says
        that signal (WTERMSIG), SIGUSR2 and SIGABRT too, which brixOS sends
        as the same kind of event (user) with the number as the detail
-       (abort: or exit 128 + 6, when a crash report took it).
-   Prints "signal calls ok" and exits 0; on a failure, what failed. */
+       (abort: or exit 128 + 6, when a crash report took it);
+     - a processor's fault comes to its own signal's handler, not to
+       SIGSEGV's: ud2 to SIGILL's, a division by zero to SIGFPE's, int3
+       to SIGTRAP's (on brixOS all of them the fault event, its detail
+       the exception, as the kernel's Linux layer has them: a handler of
+       SIGILL alone claims the fault); kill of SIGBUS to its handler as
+       a sent signal (si_code SI_USER).
+   Prints "signal calls ok" and exits 0; on a failure, what failed.
+   csigcalls fpe-segv: a SIGFPE handler set (on brixOS it takes the fault
+   event, SIGSEGV's kind too), then a store through address 0: SIGSEGV,
+   which has no handler, is the C library's crash report (std.crash), as
+   on Linux, and the program ends with 139. */
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -24,17 +37,42 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
 #define CHECK(condition, ...) do { if (!(condition)) { printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
 
-static volatile long usr1, usr2, hups;
+static volatile long usr1, usr2, hups, chlds;
 static volatile int forked_child;
 
 static void on_usr1(int number) { (void)number; usr1++; }
 static void on_usr2(int number) { (void)number; usr2++; }
+
+/* A processor's fault: the signal and si_code its handler got. ud2 and
+   idivl %ecx are two bytes long: the handler steps over them; int3 traps
+   past itself. */
+static volatile int fault_signal, fault_code;
+
+static void on_processor_fault(int number, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    fault_signal = number;
+    fault_code = info->si_code;
+    if (number == SIGILL || number == SIGFPE) uc->uc_mcontext.gregs[REG_RIP] += 2;
+}
+
+static void on_fault_elsewhere(int number) {
+    static const char line[] = "a processor's fault came to SIGSEGV's handler\n";
+    (void)number;
+    if (write(1, line, sizeof line - 1) < 0) _exit(10);
+    _exit(9);
+}
+
+static void divide_by_zero(void) {
+    __asm__ volatile("xorl %%ecx, %%ecx\n\tmovl $1, %%eax\n\txorl %%edx, %%edx\n\tidivl %%ecx" ::: "eax", "ecx", "edx", "cc");
+}
+static void on_chld(int number) { (void)number; chlds++; }
 
 /* A reader of a pipe; its result. */
 struct reader {
@@ -112,7 +150,20 @@ static void on_usr1_forking(int number) {
     else forked_child = child;
 }
 
-int main(void) {
+static void on_fpe(int number) { (void)number; _exit(12); }
+
+static int fpe_then_segv(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_fpe;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGFPE, &action, 0) != 0) return 2;
+    *(volatile int *)0 = 7;
+    return 3;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "fpe-segv") == 0) return fpe_then_segv();
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = on_usr1;
@@ -148,21 +199,59 @@ int main(void) {
         printf("SA_RESTART makes %s anew ok\n", what);
     }
 
+    /* A wait for a child through handlers: SIGUSR1's and SIGCHLD's have
+       SA_RESTART, SIGUSR2's not. */
+    action.sa_handler = on_chld;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &action, 0);
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        usleep(100000);
+        kill(parent, SIGUSR1);
+        usleep(100000);
+        _exit(5);
+    }
+    long before = usr1;
+    int status = 0;
+    errno = 0;
+    pid_t waited = waitpid(child, &status, 0);
+    int error = errno;
+    for (int i = 0; i < 1000 && chlds == 0; i++) usleep(1000);
+    CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 5, "a wait for a child through SA_RESTART handlers: %d (errno %d), status 0x%x", (int)waited, error, status);
+    CHECK(usr1 == before + 1 && chlds >= 1, "a wait for a child: SIGUSR1's handler ran %ld times, SIGCHLD's %ld", usr1 - before, chlds);
+    printf("SA_RESTART makes a wait for a child anew ok\n");
+    child = fork();
+    if (child == 0) {
+        usleep(100000);
+        kill(parent, SIGUSR2);
+        usleep(300000);
+        _exit(6);
+    }
+    errno = 0;
+    waited = waitpid(child, &status, 0);
+    error = errno;
+    CHECK(waited == -1 && error == EINTR, "a wait for a child through a handler without SA_RESTART: %d (errno %d)", (int)waited, error);
+    status = 0;
+    waited = waitpid(child, &status, 0);
+    CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 6, "the wait for that child again: %d, status 0x%x", (int)waited, status);
+    printf("a wait for a child through a handler without SA_RESTART says EINTR ok\n");
+
     /* A handler that forks: the child goes on past the handler. */
     action.sa_handler = on_usr1_forking;
     action.sa_flags = SA_RESTART;
     sigaction(SIGUSR1, &action, 0);
     raise(SIGUSR1);
     if (forked_child == 1) _exit(7);
-    int status = 0;
-    pid_t waited = forked_child > 0 ? waitpid(forked_child, &status, 0) : -1;
+    status = 0;
+    waited = forked_child > 0 ? waitpid(forked_child, &status, 0) : -1;
     CHECK(waited == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 7, "a child forked in a handler: wait %d, status 0x%x (exited %d with %d)", (int)waited, status, WIFEXITED(status), WEXITSTATUS(status));
     printf("a handler that forks returns in the child ok\n");
 
     /* Ended by a signal's default: the parent's wait says which. */
     int signals[3] = { SIGUSR2, SIGABRT, SIGTERM };
     for (int i = 0; i < 3; i++) {
-        pid_t child = fork();
+        child = fork();
         if (child == 0) {
             action.sa_handler = SIG_DFL;
             action.sa_flags = 0;
@@ -179,6 +268,36 @@ int main(void) {
         CHECK(waited == child && said == signals[i], "a child ended by signal %d: wait %d, status 0x%x (signaled %d by %d)", signals[i], (int)waited, status, WIFSIGNALED(status), WTERMSIG(status));
     }
     printf("a child's end by a signal says the signal ok\n");
+
+    /* A processor's fault: its own signal's handler (SIGSEGV's would end
+       the program). */
+    struct sigaction fault_action;
+    memset(&fault_action, 0, sizeof(fault_action));
+    fault_action.sa_sigaction = on_processor_fault;
+    fault_action.sa_flags = SA_SIGINFO;
+    sigemptyset(&fault_action.sa_mask);
+    int processor_faults[4] = { SIGILL, SIGFPE, SIGTRAP, SIGBUS };
+    for (int i = 0; i < 4; i++) sigaction(processor_faults[i], &fault_action, 0);
+    action.sa_handler = on_fault_elsewhere;
+    action.sa_flags = 0;
+    sigaction(SIGSEGV, &action, 0);
+    fault_signal = 0;
+    __asm__ volatile("ud2");
+    CHECK(fault_signal == SIGILL && fault_code > 0, "ud2: signal %d, si_code %d (SIGILL from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    divide_by_zero();
+    CHECK(fault_signal == SIGFPE && fault_code > 0, "a division by zero: signal %d, si_code %d (SIGFPE from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    __asm__ volatile("int3");
+    CHECK(fault_signal == SIGTRAP && fault_code > 0, "int3: signal %d, si_code %d (SIGTRAP from the processor)", fault_signal, fault_code);
+    fault_signal = 0;
+    kill(getpid(), SIGBUS);
+    for (int i = 0; i < 1000 && fault_signal == 0; i++) usleep(1000);
+    CHECK(fault_signal == SIGBUS && fault_code == SI_USER, "kill of SIGBUS: signal %d, si_code %d (SIGBUS sent)", fault_signal, fault_code);
+    action.sa_handler = SIG_DFL;
+    for (int i = 0; i < 4; i++) sigaction(processor_faults[i], &action, 0);
+    sigaction(SIGSEGV, &action, 0);
+    printf("a processor's fault comes to its own signal's handler ok\n");
 
     if (failures) return 1;
     printf("signal calls ok\n");
