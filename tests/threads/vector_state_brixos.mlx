@@ -1,0 +1,449 @@
+// The x87, SSE and AVX registers of threads on brixOS
+// (tools/check_brix_threads.sh): THREADS threads each keep values of their
+// own in all sixteen vector registers (YMM0 to YMM15 where CPUID says AVX,
+// which the kernel must then have enabled: CR4.OSXSAVE, XCR0 with x87,
+// SSE and AVX; XMM0 to XMM15 on a processor without AVX) through ROUNDS
+// rounds each of a spin (the timer's preemptions, a processor shared) and,
+// on every other thread, a sleep (a wait on nothing until a deadline), and
+// end with each value as it was. Meanwhile the first thread sends each of
+// them thread_event after thread_event: the upcall runs on the thread,
+// and where the thread is inside its vector code the handler checks the
+// context record's state (its XMM registers in the legacy area, the upper
+// halves of its YMM registers where CPUID 0xD puts AVX's state, XSTATE_BV,
+// Linux's software bytes and FP_XSTATE_MAGIC2 after the area,
+// std.os.brix.contextSize: wherever the kernel keeps the state by XSAVE,
+// CPUID's OSXSAVE, also on a processor with XSAVE and without AVX; without
+// XSAVE no software bytes and 704 bytes), then puts other values in every
+// vector register before upcall_return takes the thread's back. Every
+// other upcall hands its record back spoiled as a program may (MXCSR's
+// reserved bits set; with XSAVE, XSTATE_BV with states XCR0 has not and
+// bit 63, XCOMP_BV's compacted form, the header's reserved bytes not
+// zero): upcall_return takes what a program may set alone, so the
+// kernel's XRSTOR or FXRSTOR does not fault and the registers come back
+// as they were.
+//
+// Mlx has neither 256-bit registers nor inline assembly: the code that
+// holds the registers is machine code (CODE, from this listing, assembled
+// by mlx-cc's assembler) copied into a page of the program's and called
+// as functions (mlxcc's arguments are System V's: rdi first; it uses no
+// register a function must keep but rbx, which probe saves).
+//
+//   probe(out): out[0] CPUID 1's ECX; with OSXSAVE out[1] XCR0 (xgetbv),
+//     out[2] CPUID 0xD.0's EBX (XSAVE's bytes for XCR0), out[3] CPUID
+//     0xD.2's EBX (AVX's offset); else 0 each.
+//   runY(block), runX(block): the sixteen registers from block[0]'s
+//     values (32 bytes each: vmovdqu; 16: movdqu), *block[8] = 1, then
+//     block[2] rounds of ++*block[7], block[3] turns of a spin and, when
+//     block[4] is not 0, a wait (call block[6]) until clock_read (call
+//     block[5]) + block[4] nanoseconds; then the registers to block[1],
+//     *block[8] = 2 (and vzeroupper), 0.
+//   fillY(values), fillX(values): the sixteen registers from `values`.
+//
+// probe:  push %rbx; mov %rdi,%r8; mov $1,%eax; xor %ecx,%ecx; cpuid;
+//         mov %rcx,(%r8); xor %eax,%eax; mov %rax,8/16/24(%r8);
+//         test $0x8000000,%ecx; jz 1f; xor %ecx,%ecx; xgetbv;
+//         shl $32,%rdx; or %rdx,%rax; mov %rax,8(%r8);
+//         mov $13,%eax; xor %ecx,%ecx; cpuid; mov %rbx,16(%r8);
+//         mov $13,%eax; mov $2,%ecx; cpuid; mov %rbx,24(%r8);
+//         1: pop %rbx; ret
+// runY:   mov %rdi,%r8; mov (%r8),%rax; vmovdqu 32*i(%rax),%ymmi (i 0-15);
+//         mov 64(%r8),%rax; movq $1,(%rax); mov 16(%r8),%r9;
+//         1: test %r9,%r9; jz 4f; mov 56(%r8),%rax; incq (%rax);
+//         mov 24(%r8),%rcx; 2: test %rcx,%rcx; jz 3f; dec %rcx; jmp 2b;
+//         3: mov 32(%r8),%r10; test %r10,%r10; jz 5f;
+//         mov 40(%r8),%rax; xor %edi,%edi; syscall; add %rax,%r10;
+//         mov 48(%r8),%rax; xor %edi,%edi; xor %esi,%esi; mov %r10,%rdx;
+//         syscall; 5: dec %r9; jmp 1b;
+//         4: mov 8(%r8),%rax; vmovdqu %ymmi,32*i(%rax) (i 0-15);
+//         mov 64(%r8),%rax; movq $2,(%rax); vzeroupper; xor %eax,%eax; ret
+// runX:   runY with movdqu %xmmi at 16*i, and no vzeroupper
+// fillY:  mov %rdi,%rax; vmovdqu 32*i(%rax),%ymmi (i 0-15); ret
+// fillX:  mov %rdi,%rax; movdqu 16*i(%rax),%xmmi (i 0-15); ret
+const std = @import("std")
+const thread = @import("std.thread")
+const brix = @import("../../std/bootstrap/os/brix.mlx")
+const upcalls = @import("../../std/bootstrap/os/upcalls.mlx")
+
+const THREADS: usize = 6
+const ROUNDS: usize = 400
+const SPIN: usize = 20000
+const SLEEP: usize = 1000000
+// CODE's functions.
+const PROBE: usize = 0x0
+const RUN_Y: usize = 0x55
+const RUN_X: usize = 0x1A5
+const FILL_Y: usize = 0x2EA
+const FILL_X: usize = 0x361
+const CODE_SIZE: usize = 0x3D4
+const CODE = [_][]const u8{
+    "534989f8b80100000031c90fa249890831c0498940084989401049894018f7c100000008742d31c90f01d048c1e22048",
+    "09d049894008b80d00000031c90fa249895810b80d000000b9020000000fa2498958185bc34989f8498b00c5fe6f00c5",
+    "fe6f4820c5fe6f5040c5fe6f5860c5fe6fa080000000c5fe6fa8a0000000c5fe6fb0c0000000c5fe6fb8e0000000c57e",
+    "6f8000010000c57e6f8820010000c57e6f9040010000c57e6f9860010000c57e6fa080010000c57e6fa8a0010000c57e",
+    "6fb0c0010000c57e6fb8e0010000498b404048c700010000004d8b48104d85c9743b498b403848ff00498b48184885c9",
+    "740548ffc9ebf64d8b50204d85d27418498b402831ff0f054901c2498b403031ff31f64c89d20f0549ffc9ebc0498b40",
+    "08c5fe7f00c5fe7f4820c5fe7f5040c5fe7f5860c5fe7fa080000000c5fe7fa8a0000000c5fe7fb0c0000000c5fe7fb8",
+    "e0000000c57e7f8000010000c57e7f8820010000c57e7f9040010000c57e7f9860010000c57e7fa080010000c57e7fa8",
+    "a0010000c57e7fb0c0010000c57e7fb8e0010000498b404048c70002000000c5f87731c0c34989f8498b00f30f6f00f3",
+    "0f6f4810f30f6f5020f30f6f5830f30f6f6040f30f6f6850f30f6f7060f30f6f7870f3440f6f8080000000f3440f6f88",
+    "90000000f3440f6f90a0000000f3440f6f98b0000000f3440f6fa0c0000000f3440f6fa8d0000000f3440f6fb0e00000",
+    "00f3440f6fb8f0000000498b404048c700010000004d8b48104d85c9743b498b403848ff00498b48184885c9740548ff",
+    "c9ebf64d8b50204d85d27418498b402831ff0f054901c2498b403031ff31f64c89d20f0549ffc9ebc0498b4008f30f7f",
+    "00f30f7f4810f30f7f5020f30f7f5830f30f7f6040f30f7f6850f30f7f7060f30f7f7870f3440f7f8080000000f3440f",
+    "7f8890000000f3440f7f90a0000000f3440f7f98b0000000f3440f7fa0c0000000f3440f7fa8d0000000f3440f7fb0e0",
+    "000000f3440f7fb8f0000000498b404048c7000200000031c0c34889f8c5fe6f00c5fe6f4820c5fe6f5040c5fe6f5860",
+    "c5fe6fa080000000c5fe6fa8a0000000c5fe6fb0c0000000c5fe6fb8e0000000c57e6f8000010000c57e6f8820010000",
+    "c57e6f9040010000c57e6f9860010000c57e6fa080010000c57e6fa8a0010000c57e6fb0c0010000c57e6fb8e0010000",
+    "c34889f8f30f6f00f30f6f4810f30f6f5020f30f6f5830f30f6f6040f30f6f6850f30f6f7060f30f6f7870f3440f6f80",
+    "80000000f3440f6f8890000000f3440f6f90a0000000f3440f6f98b0000000f3440f6fa0c0000000f3440f6fa8d00000",
+    "00f3440f6fb0e0000000f3440f6fb8f0000000c3"
+}
+// CPUID 1's ECX: XSAVE, OSXSAVE, AVX.
+const XSAVE: usize = 0x4000000
+const OSXSAVE: usize = 0x8000000
+const AVX: usize = 0x10000000
+// The legacy area's MXCSR and XMM0, the header's XSTATE_BV.
+const MXCSR: usize = 24
+const XMM: usize = 160
+const XSTATE_BV: usize = 512
+
+const Worker = struct {
+    values: [64]usize
+    out: [64]usize
+    block: [9]usize
+    progress: usize
+    phase: usize
+    id: u32
+    upcalls: usize
+    checked: usize
+    spoiled: usize
+    failure: usize
+}
+
+var workers: [THREADS]Worker = undefined
+var garbage: [64]usize = undefined
+var code: usize = 0
+// AVX (YMM registers, 32 bytes each) or not (XMM, 16).
+var wide: bool = false
+// The state kept by XSAVE (CPUID's OSXSAVE: the software bytes, XCR0),
+// with AVX or without.
+var xsaved: bool = false
+var xcr0: usize = 0
+var stateSize: usize = 0
+var avxOffset: usize = 0
+
+fn word(at: usize) -> usize { return unsafe { @ptrFromInt(*const usize, at) }.* }
+
+fn word32(at: usize) -> usize { return @intCast(usize, unsafe { @ptrFromInt(*const u32, at) }.*) }
+
+fn put(at: usize, value: usize) -> void {
+    const into = unsafe { @ptrFromInt(*usize, at) }
+    into.* = value
+}
+
+fn put32(at: usize, value: usize) -> void {
+    const into = unsafe { @ptrFromInt(*u32, at) }
+    into.* = @intCast(u32, value & 0xFFFFFFFF)
+}
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void { _ = std.io.writeUnsigned(std.io.stdout(), value) }
+
+fn sayHex(value: usize) -> void {
+    say("0x")
+    _ = std.io.writeUnsignedBase(std.io.stdout(), value, 16)
+}
+
+fn digit(c: u8) -> usize {
+    if c >= 'a' { return @intCast(usize, c - 'a') + 10 }
+    return @intCast(usize, c - '0')
+}
+
+// CODE into a page of the program's (its pages run what is in them).
+fn placeCode() -> bool {
+    const page = brix.map(4096)
+    if page <= 0 { return false }
+    code = @bitCast(usize, page)
+    const into: [*]u8 = unsafe { @ptrFromInt([*]u8, code) }
+    var at: usize = 0
+    for line in CODE {
+        var k: usize = 0
+        while k + 1 < line.length {
+            into[at] = @intCast(u8, digit(line[k]) * 16 + digit(line[k + 1]))
+            at += 1
+            k += 2
+        }
+    }
+    return at == CODE_SIZE
+}
+
+fn call(offset: usize, argument: usize) -> void {
+    const function = unsafe { @ptrFromInt(fn(usize) -> usize, code + offset) }
+    _ = function(argument)
+}
+
+// Each value of thread `t`'s register `r` (its quarter `q`; XMM: halves).
+fn pattern(t: usize, r: usize, q: usize) -> usize { return 0xA000000000000000 | ((t + 1) << 40) | (r << 24) | (q << 8) | 0x5A }
+
+fn perRegister() -> usize { return if wide { 4 } else { 2 } }
+
+fn find(id: u32) -> ?*Worker {
+    var k: usize = 0
+    while k < THREADS {
+        if @atomicLoad(u32, &workers[k].id, acquire) == id { return &workers[k] }
+        k += 1
+    }
+    return null
+}
+
+// The context's state against the worker's values (`w` inside its vector
+// code): 0, or what differs.
+fn check(w: *Worker, context: usize) -> usize {
+    const state = context + brix.CONTEXT_STATE
+    const n = perRegister()
+    var r: usize = 0
+    while r < 16 {
+        if word(state + XMM + 16 * r) != w.*.values[r * n] || word(state + XMM + 16 * r + 8) != w.*.values[r * n + 1] { return 20 + r }
+        if wide && (word(state + avxOffset + 16 * r) != w.*.values[r * n + 2] || word(state + avxOffset + 16 * r + 8) != w.*.values[r * n + 3]) { return 40 + r }
+        r += 1
+    }
+    if xsaved {
+        if word(state + XSTATE_BV) & 3 != 3 || (wide && word(state + XSTATE_BV) & 7 != 7) { return 60 }
+        if word32(state + brix.STATE_SOFTWARE) != brix.STATE_MAGIC1 { return 61 }
+        if word32(state + brix.STATE_SOFTWARE + 4) != stateSize + 4 { return 62 }
+        if word(state + brix.STATE_SOFTWARE + 8) != xcr0 { return 63 }
+        if word32(state + brix.STATE_SOFTWARE + 16) != stateSize { return 64 }
+        if word32(state + stateSize) != brix.STATE_MAGIC2 { return 65 }
+        if brix.contextSize(context) != brix.CONTEXT_STATE + ((stateSize + 4 + 15) & ~@intCast(usize, 15)) { return 66 }
+    } else {
+        if word32(state + brix.STATE_SOFTWARE) != 0 { return 67 }
+        if brix.contextSize(context) != brix.CONTEXT_SIZE { return 68 }
+    }
+    return 0
+}
+
+// The context record handed back as XRSTOR and FXRSTOR would fault on
+// it: MXCSR's reserved bits set; with XSAVE (the record is that long),
+// XSTATE_BV with MPX's states, PKRU's and bit 63, which XCR0 has not,
+// XCOMP_BV's compacted form, the header's reserved bytes all ones.
+fn spoil(context: usize) -> void {
+    const state = context + brix.CONTEXT_STATE
+    put32(state + MXCSR, word32(state + MXCSR) | 0xFFFF0000)
+    if !xsaved { return }
+    put(state + XSTATE_BV, word(state + XSTATE_BV) | 0x8000000000000218)
+    put(state + XSTATE_BV + 8, 0x8000000000000000 | xcr0)
+    var k: usize = 16
+    while k < 64 {
+        put(state + XSTATE_BV + k, 0xFFFFFFFFFFFFFFFF)
+        k += 8
+    }
+}
+
+// thread_event's upcall on a worker: its context checked when it
+// interrupted the vector code with the registers loaded (its rip in runY
+// or runX, the phase 1; not an upcall already under way, which another
+// event nests in), then other values in every vector register
+// (upcall_return takes the thread's back from the context), every other
+// one with its record spoiled.
+fn onUser(record: upcalls.Record, context: usize) -> void {
+    const found = find(thread.id())
+    if found == null { return }
+    const w = found.?
+    w.*.upcalls += 1
+    const rip = upcalls.word(context, upcalls.RIP)
+    if rip >= code + RUN_Y && rip < code + FILL_Y && @atomicLoad(usize, &w.*.phase, acquire) == 1 {
+        const failed = check(w, context)
+        if failed != 0 && w.*.failure == 0 { w.*.failure = failed }
+        w.*.checked += 1
+    }
+    if w.*.upcalls % 2 == 0 {
+        spoil(context)
+        w.*.spoiled += 1
+    }
+    call(if wide { FILL_Y } else { FILL_X }, @intFromPtr(&garbage))
+}
+
+fn worker(index: usize) -> void {
+    const w = &workers[index]
+    const n = perRegister()
+    var r: usize = 0
+    while r < 16 {
+        var q: usize = 0
+        while q < n {
+            w.*.values[r * n + q] = pattern(index, r, q)
+            w.*.out[r * n + q] = 0
+            q += 1
+        }
+        r += 1
+    }
+    w.*.block[0] = @intFromPtr(&w.*.values)
+    w.*.block[1] = @intFromPtr(&w.*.out)
+    w.*.block[2] = ROUNDS
+    w.*.block[3] = SPIN
+    w.*.block[4] = if index % 2 == 1 { SLEEP } else { 0 }
+    w.*.block[5] = brix.CLOCK_READ
+    w.*.block[6] = brix.WAIT
+    w.*.block[7] = @intFromPtr(&w.*.progress)
+    w.*.block[8] = @intFromPtr(&w.*.phase)
+    @atomicStore(u32, &w.*.id, thread.id(), release)
+    call(if wide { RUN_Y } else { RUN_X }, @intFromPtr(&w.*.block))
+    r = 0
+    while r < 16 * n {
+        if w.*.out[r] != w.*.values[r] && w.*.failure == 0 { w.*.failure = 100 + r / n }
+        r += 1
+    }
+}
+
+pub fn main() -> u8 {
+    if !placeCode() {
+        say("FAIL vector_state: no page for the vector code\n")
+        return 2
+    }
+    var probed: [4]usize = [4]usize{ 0, 0, 0, 0 }
+    call(PROBE, @intFromPtr(&probed))
+    const ecx = probed[0]
+    xcr0 = probed[1]
+    stateSize = probed[2]
+    avxOffset = probed[3]
+    if ecx & XSAVE != 0 && ecx & OSXSAVE == 0 {
+        say("FAIL vector_state: the processor has XSAVE, the kernel did not set CR4.OSXSAVE\n")
+        return 3
+    }
+    if ecx & AVX != 0 && (ecx & OSXSAVE == 0 || xcr0 & 7 != 7) {
+        say("FAIL vector_state: the processor has AVX, XCR0 does not have x87, SSE and AVX: ")
+        sayHex(xcr0)
+        say("\n")
+        return 4
+    }
+    wide = ecx & AVX != 0
+    xsaved = ecx & OSXSAVE != 0
+    if xsaved && stateSize < 576 {
+        say("FAIL vector_state: CPUID 0xD's size is under the legacy area and the header\n")
+        return 5
+    }
+    if wide && (avxOffset < 576 || stateSize < avxOffset + 256) {
+        say("FAIL vector_state: CPUID 0xD does not place AVX's state\n")
+        return 5
+    }
+    var k: usize = 0
+    while k < 64 {
+        garbage[k] = 0xDEADBEEF00000000 | k
+        k += 1
+    }
+    k = 0
+    while k < THREADS {
+        workers[k].progress = 0
+        workers[k].phase = 0
+        workers[k].id = 0
+        workers[k].upcalls = 0
+        workers[k].checked = 0
+        workers[k].spoiled = 0
+        workers[k].failure = 0
+        k += 1
+    }
+    if !upcalls.handle(brix.Event.USER, onUser) {
+        say("FAIL vector_state: no handler for USER\n")
+        return 6
+    }
+    var spawned: [THREADS]thread.RawThread = undefined
+    k = 0
+    while k < THREADS {
+        var start = thread.Start.default(worker, k)
+        start.options.arenaSize = 65536
+        if thread.spawnRawInto(start, &spawned[k]) != thread.Spawned.started {
+            say("FAIL vector_state: a thread did not start\n")
+            return 7
+        }
+        k += 1
+    }
+    // thread_event to each worker inside its vector code, until all are
+    // out of it.
+    var sent: usize = 0
+    while true {
+        var inside: usize = 0
+        k = 0
+        while k < THREADS {
+            const w = &workers[k]
+            const phase = @atomicLoad(usize, &w.*.phase, acquire)
+            if phase != 2 { inside += 1 }
+            if phase == 1 && brix.threadEvent(@atomicLoad(u32, &w.*.id, acquire), brix.Event.USER, 0) >= 0 { sent += 1 }
+            k += 1
+        }
+        if inside == 0 { break }
+        _ = std.time.sleepNanoseconds(2000000)
+    }
+    k = 0
+    while k < THREADS {
+        spawned[k].join()
+        k += 1
+    }
+    var failures: usize = 0
+    var seen: usize = 0
+    var checked: usize = 0
+    var spoiled: usize = 0
+    var rounds: usize = 0
+    k = 0
+    while k < THREADS {
+        const w = &workers[k]
+        if w.*.failure != 0 {
+            say("FAIL vector_state: thread ")
+            sayNumber(k)
+            say(" failed: ")
+            sayNumber(w.*.failure)
+            say(" (20+r: XMMr in the context, 40+r: YMMr's upper half there, 60-68: the area's header or software bytes, 100+r: register r at the end)\n")
+            failures += 1
+        }
+        seen += w.*.upcalls
+        checked += w.*.checked
+        spoiled += w.*.spoiled
+        rounds += w.*.progress
+        k += 1
+    }
+    if rounds != THREADS * ROUNDS {
+        say("FAIL vector_state: the threads ran ")
+        sayNumber(rounds)
+        say(" rounds\n")
+        failures += 1
+    }
+    if checked == 0 {
+        say("FAIL vector_state: no upcall came while a thread was in its vector code\n")
+        failures += 1
+    }
+    if failures != 0 { return 8 }
+    if wide {
+        say("vector_state: AVX, XCR0 ")
+        sayHex(xcr0)
+        say(", ")
+        sayNumber(stateSize)
+        say(" bytes of XSAVE state, a context record of ")
+        sayNumber(brix.CONTEXT_STATE + ((stateSize + 4 + 15) & ~@intCast(usize, 15)))
+        say(" bytes\n")
+    } else if xsaved {
+        say("vector_state: SSE alone (no AVX), XCR0 ")
+        sayHex(xcr0)
+        say(", ")
+        sayNumber(stateSize)
+        say(" bytes of XSAVE state, a context record of ")
+        sayNumber(brix.CONTEXT_STATE + ((stateSize + 4 + 15) & ~@intCast(usize, 15)))
+        say(" bytes\n")
+    } else {
+        say("vector_state: SSE alone (no AVX), a context record of 704 bytes\n")
+    }
+    say("vector_state: ")
+    sayNumber(THREADS)
+    say(" threads kept their ")
+    say(if wide { "YMM" } else { "XMM" })
+    say(" registers through ")
+    sayNumber(ROUNDS)
+    say(" rounds each of spins and sleeps and ")
+    sayNumber(seen)
+    say(" upcalls (")
+    sayNumber(checked)
+    say(" inside the vector code, their context's state checked; ")
+    sayNumber(spoiled)
+    say(" handed back spoiled; ")
+    sayNumber(sent)
+    say(" events sent)\n")
+    return 13
+}

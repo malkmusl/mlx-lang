@@ -30,7 +30,17 @@
 # to is copied up; Ctrl-C ends the foreground program (a busy one too: the
 # serial line's interrupt), the timer shares the processor (each process
 # keeps its SSE registers); signals behave as on the host (handlers, masks,
-# EINTR, sigsuspend, a fault on the alternate stack; the shell's trap);
+# EINTR, sigsuspend, a fault on the alternate stack, signals nested past a
+# small alternate stack end the program by SIGSEGV; the shell's trap);
+# a static Linux program's non-blocking pipes (projects/brix/tools/pipes
+# built for Linux, every call of it the Linux layer's: pipe2's and
+# F_SETFL's O_NONBLOCK, a FIFO opened O_NONBLOCK, EAGAIN where a read or
+# write would wait, a drain until EAGAIN) behave as on the host;
+# a static Linux program's signal frames hold its vector registers as
+# Linux's do (projects/brix/tools/vectors: fpstate in XSAVE's form with
+# UC_FP_XSTATE, the software bytes and FP_XSTATE_MAGIC2, YMM0 to YMM15,
+# a change there taken back by rt_sigreturn; the same program on the
+# host passes the same checks);
 # job control works (Ctrl-Z, fg, bg, SIGTTIN, kill -STOP and -CONT);
 # Ctrl-D ends its input;
 # `exit 3` ends the shell and the kernel starts it again; and no system
@@ -87,10 +97,10 @@ printf '%s\n' "${programs[@]}" | xargs -P "$(nproc)" -I{} "$compiler" --quiet "p
 for tool in snapshot brixfs floats signals native events objects kinds; do
     "$compiler" --quiet $brix "projects/brix/tools/$tool/main.mlx" -o "$work/$tool"
 done
-for tool in brixfs floats signals; do
+for tool in brixfs floats signals pipes vectors; do
     "$compiler" --quiet "projects/brix/tools/$tool/main.mlx" -o "$work/linux-tools/$tool"
 done
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$shell" "snapshot=$work/snapshot" "brixfs=$work/brixfs" "floats=$work/floats" "signals=$work/signals" "native=$work/native" "events=$work/events" "objects=$work/objects" "kinds=$work/kinds" "linux-cat=$work/linux-tools/bin/cat" "linux-ls=$work/linux-tools/bin/ls" "every-program=tools/brix_programs.sh" "$work/bin/"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$shell" "snapshot=$work/snapshot" "brixfs=$work/brixfs" "floats=$work/floats" "signals=$work/signals" "native=$work/native" "events=$work/events" "objects=$work/objects" "kinds=$work/kinds" "linux-cat=$work/linux-tools/bin/cat" "linux-ls=$work/linux-tools/bin/ls" "linux-pipes=$work/linux-tools/pipes" "linux-vectors=$work/linux-tools/vectors" "every-program=tools/brix_programs.sh" "$work/bin/"
 echo "ok   the kernel, brix-image and the boot image (flux and ${#programs[@]} coreutils programs) build"
 
 # A disk of 4 MiB that starts with a text of the host's.
@@ -172,7 +182,7 @@ wait_for '^5$'
 echo "ok   programs of the archive run, also in pipelines; built for brixOS, uname -o says so"
 
 type_line 'ls /system/programs | wc -l; cat /system/programs/flux | wc -c'
-wait_for "^$(( ${#programs[@]} + 12 ))\$"
+wait_for "^$(( ${#programs[@]} + 14 ))\$"
 wait_for "^$(stat -c %s "$shell")\$"
 echo "ok   ls lists the archive, a program reads a file through a pipe"
 
@@ -278,12 +288,35 @@ echo "ok   two programs at once keep their own SSE registers"
 
 # Signals: handlers and their return, masks, sigtimedwait, default and
 # ignored actions, EINTR and SA_RESTART, sigsuspend, a fault on the
-# alternate stack; as on the host.
+# alternate stack, signals nested on a small alternate stack until a
+# frame does not fit (SIGSEGV, no frame written past it); as on the host.
+# (The kernel's report of that child's end on the console, from
+# "brixOS: " to its registers' last line, is not the program's output.)
 type_line 'echo @@ signals; signals; echo @@ end'
 wait_for '^@@ end$'
 "$work/linux-tools/signals" > "$work/signals.host"
-output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | grep -v '^$' > "$work/signals.brix"
+output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | sed '/^brixOS: /,/^  r12 /d' | grep -v '^$' > "$work/signals.brix"
 diff "$work/signals.host" "$work/signals.brix" > "$work/signals.diff" || fail "signals differ from the host's (< host, > brixOS): $(cat "$work/signals.diff")"
+# Non-blocking pipes, by a static Linux program (built for Linux: its
+# start, its calls and its end are all the Linux layer's): EAGAIN where
+# a read or write would wait, a drain until EAGAIN; as on the host.
+type_line 'echo @@ pipes; linux-pipes; echo @@ end $?'
+wait_for '^@@ end [0-9]*$'
+"$work/linux-tools/pipes" > "$work/pipes.host"
+echo '@@ end 0' >> "$work/pipes.host"
+output | sed -n '/^@@ pipes$/,/^@@ end [0-9]*$/p' | sed '1d' | grep -v '^$' > "$work/pipes.brix"
+diff "$work/pipes.host" "$work/pipes.brix" > "$work/pipes.diff" || fail "a Linux program's non-blocking pipes differ from the host's (< host, > brixOS): $(cat "$work/pipes.diff")"
+echo "ok   a static Linux program's non-blocking pipes (pipe2, F_SETFL, a FIFO): EAGAIN where a read or write would wait, a drain until EAGAIN, as on the host"
+# A Linux program's signal frames with its YMM registers (QEMU's -cpu max
+# has XSAVE and AVX; the host's processor may have more, so the host
+# passes the same checks rather than printing the same lines).
+type_line 'echo @@ vectors; linux-vectors; echo @@ end $?'
+wait_for '^@@ end [0-9]*$' 2
+printf 'signals with the vector registers loaded: 64\nXMM registers in fpstate ok\nYMM registers'"'"' upper halves at CPUID 0xD'"'"'s offset ok\nUC_FP_XSTATE, the software bytes, FP_XSTATE_MAGIC2 and XSTATE_BV ok\na change to fpstate taken back by rt_sigreturn ok\nthe registers after each handler ok\n@@ end 0\n' > "$work/vectors.expected"
+output | sed -n '/^@@ vectors$/,/^@@ end [0-9]*$/p' | sed '1d' | grep -v '^$' > "$work/vectors.brix"
+diff "$work/vectors.expected" "$work/vectors.brix" > "$work/vectors.diff" || fail "a Linux program's signal frames with its vector registers (< expected, > brixOS): $(cat "$work/vectors.diff")"
+"$work/linux-tools/vectors" > "$work/vectors.host" || fail "the vectors program fails on the host: $(cat "$work/vectors.host")"
+echo "ok   a static Linux program's signal frames hold YMM0 to YMM15 in XSAVE's form with UC_FP_XSTATE, the software bytes and FP_XSTATE_MAGIC2, and rt_sigreturn takes a change there back (the host passes the same checks)"
 # brixOS's own calls (std.os.brix): handles, the one wait, positioned
 # and streaming reads and writes, the clock, process_exit. (system_info
 # has 17 words and a time for each processor: 18 on this one, also for a
@@ -489,7 +522,7 @@ echo "ok   brixOS's other objects: rename, a snapshot by handle, timers, a memor
 type_line "trap 'echo trapped' USR1; kill -USR1 \$\$; echo after trap; trap - USR1"
 wait_for '^trapped$'
 wait_for '^after trap$'
-echo "ok   signals: handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a fault on the alternate stack, the shell's trap"
+echo "ok   signals: handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a fault on the alternate stack, nested signals past a small alternate stack (SIGSEGV), the shell's trap"
 
 type_line 'echo "echo script \$1" > s.sh; chmod +x s.sh; ./s.sh one; flux s.sh two'
 wait_for '^script one$'

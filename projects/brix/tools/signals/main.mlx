@@ -2,7 +2,9 @@
 // output on the host and in brixOS must be the same (tools/check_brix.sh):
 // a handler and its return (registers kept), masks and pending signals,
 // sigtimedwait, ignored and default actions, EINTR and SA_RESTART,
-// sigsuspend, a fault caught on the alternate stack.
+// sigsuspend, a fault caught on the alternate stack, signals nested on
+// a small alternate stack until a frame no longer fits (SIGSEGV, no frame
+// written past the stack).
 const std = @import("std")
 const linux = std.linux
 
@@ -35,6 +37,7 @@ const SA_SIGINFO: usize = 4
 const SA_ONSTACK: usize = 0x08000000
 const SA_RESTORER: usize = 0x04000000
 const SA_RESTART: usize = 0x10000000
+const SA_NODEFER: usize = 0x40000000
 const EINTR: isize = -4
 
 // What the handler saw (per run).
@@ -92,6 +95,28 @@ export fn onFault(signal: usize, info: usize, context: usize) -> void {
     _ = linux.syscall1(SYS_exit_group, 7)
 }
 
+// The small alternate stack: MINSIGSTKSZ's 2048 bytes at the top of
+// a mapping whose BELOW bytes under it are writable (a frame written
+// past the stack would land there and the program go on).
+const BELOW: usize = 63488
+const SMALL_STACK: usize = 2048
+// The nesting handler, machine code after the restorer (an Mlx function's
+// own frames would not fit on the small stack): ++count; at 32 handlers
+// exit_group(3) (frames went past the stack); else kill(getpid(),
+// SIGUSR1), which SA_NODEFER delivers at once, nested, and ret.
+//   incq count(%rip); cmpq $32,count(%rip); jae deep
+//   mov $39,%eax; syscall; mov %eax,%edi; mov $10,%esi; mov $62,%eax
+//   syscall; ret
+//   deep: mov $3,%edi; mov $231,%eax; syscall
+//   count: .quad 0 (at NESTING + 56)
+const NESTING: usize = 64
+const NESTING_CODE = "48ff053100000048833d29000000207316b8270000000f0589c7be0a000000b83e0000000f05c3bf03000000b8e70000000f05"
+
+fn hex(c: u8) -> usize {
+    if c >= 'a' { return @intCast(usize, c - 'a') + 10 }
+    return @intCast(usize, c - '0')
+}
+
 fn handle(signal: usize, handler: usize, flags: usize) -> void {
     var action: [4]usize = [4]usize{ handler, flags | SA_RESTORER | SA_SIGINFO, restorer, 0 }
     _ = linux.syscall4(SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8)
@@ -133,6 +158,11 @@ pub fn main() -> u8 {
         k += 1
     }
     restorer = page
+    k = 0
+    while k < NESTING_CODE.length / 2 {
+        code[NESTING + k] = @intCast(u8, hex(NESTING_CODE[2 * k]) * 16 + hex(NESTING_CODE[2 * k + 1]))
+        k += 1
+    }
 
     // A handler, and the registers after it (a decimal in the SSE
     // registers, a count in the general ones).
@@ -252,5 +282,23 @@ pub fn main() -> u8 {
         _ = linux.syscall1(SYS_exit_group, 0)
     }
     line("faulting child exited", reap(child) >> 8)
+
+    // Signals nested on an alternate stack of MINSIGSTKSZ until a frame
+    // does not fit: the process ends by SIGSEGV (Linux's "overflowed
+    // sigaltstack"), no frame is written past the stack and no handler
+    // runs there.
+    child = linux.syscall0(SYS_fork)
+    if child == 0 {
+        alternateBase = @bitCast(usize, linux.syscall6(SYS_mmap, 0, BELOW + SMALL_STACK, 3, 0x22, @bitCast(usize, @intCast(isize, -1)), 0))
+        var small: [3]usize = [3]usize{ alternateBase + BELOW, 0, SMALL_STACK }
+        _ = linux.syscall2(SYS_sigaltstack, @intFromPtr(&small), 0)
+        handle(SIGUSR1, page + NESTING, SA_ONSTACK | SA_NODEFER)
+        _ = kill(pid(), SIGUSR1)
+        say("no end\n")
+        _ = linux.syscall1(SYS_exit_group, 0)
+    }
+    const overflowed = reap(child)
+    line("nested past a small alternate stack: ended by signal", overflowed & 127)
+    line("nested past a small alternate stack: exit status", overflowed >> 8)
     return 0
 }

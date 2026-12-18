@@ -231,8 +231,18 @@ registers) twice at once: both must print the host's result, so each
 process keeps its registers across the timer's preemptions; and
 projects/brix/tools/signals, a line for each step of what signals do
 (handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a
-fault on the alternate stack), which must print what it prints on the
-host.
+fault on the alternate stack, signals nested on an alternate stack of
+2048 bytes until a frame does not fit: SIGSEGV, no frame written past
+the stack), which must print what it prints on the host; and
+projects/brix/tools/pipes, built for Linux as a static program:
+pipe2's and F_SETFL's O_NONBLOCK and a FIFO opened with it (a read or
+write that would wait is EAGAIN, a non-blocking write writes
+what fits, a drain reads until EAGAIN), which must print the host's
+lines too; and projects/brix/tools/vectors, built for Linux as well: its
+own code loads YMM0 to YMM15 and sends itself SIGUSR1, the handler
+checks the signal frame's fpstate (XSAVE's area, UC_FP_XSTATE, the
+software bytes, FP_XSTATE_MAGIC2) and changes two registers there, which
+rt_sigreturn must take back; it passes on the host too.
 
 ## Memory and the machine's figures
 
@@ -3270,11 +3280,16 @@ The pieces:
     the process at its SYSCALL instruction to make the call again when
     what it waits for (`Wait`) holds, so no process needs a kernel stack
     of its own; while none can run, the processor halts until an
-    interrupt. Each process keeps its SSE registers (FXSAVE's image)
-    while it does not run; a new program starts with the default ones.
+    interrupt. Each thread keeps its x87, SSE and AVX registers while
+    it does not run (XSAVE's area where the processor has XSAVE, the
+    kernel having set CR4.OSXSAVE and XCR0 to x87, SSE, AVX and, where
+    there, AVX-512's states; FXSAVE's image without); a new program
+    starts with the default ones.
   - pipe.mlx: `Pipe`s (4 KiB ring buffers, their readers and writers
     counted by the descriptors); files.mlx: `Descriptors` (of nodes or
-    pipe ends, with their access mode, O_APPEND, close-on-exec).
+    pipe ends, with their access mode, O_APPEND, O_NONBLOCK,
+    close-on-exec: a pipe's or FIFO's read or write that would wait is
+    EAGAIN with O_NONBLOCK, from pipe2, open or F_SETFL).
   - linux/system.mlx, files.mlx, terminal.mlx, clock.mlx: `System` answers
     Linux's system call numbers (`Number`) and structures for what a
     shell on a terminal needs: read, write, the termios of the serial
@@ -3297,8 +3312,16 @@ The pieces:
     mode: the default action (ignore, stop, or end the process; the shell
     is ended only by its faults and never stops), or the handler on a frame as Linux builds
     it (rt_sigframe: the return to the restorer, the ucontext with the
-    registers and the mask, the siginfo, the SSE registers), which
-    rt_sigreturn takes back. A system call the process waited in ends
+    registers and the mask, the siginfo, the x87, SSE and AVX state as
+    Linux's fpstate: XSAVE's area after FXSAVE's 512 bytes with
+    FP_XSTATE_MAGIC1 and the software bytes at 464, FP_XSTATE_MAGIC2
+    after it and UC_FP_XSTATE in uc_flags, or FXSAVE's 512 bytes alone),
+    which rt_sigreturn takes back (the whole area only when the magic
+    words and sizes are there, else the 512 bytes). On the alternate
+    stack (SA_ONSTACK, or a handler nested on it) the frame is to fit:
+    one that would go past the stack's bottom (MINSIGSTKSZ's 2048 bytes
+    are less than a frame with AVX-512's state) is not written, and the
+    program ends by SIGSEGV, as on Linux. A system call the process waited in ends
     with EINTR, or is made again with SA_RESTART; pause and sigsuspend
     end with a handler. A fault raises its signal (SIGSEGV, SIGILL,
     SIGFPE, ...), which a handler can take (std.crash's do), else the
@@ -3307,7 +3330,10 @@ The pieces:
     volume.mlx: `Store`, the brixfs volume (mount, read, commit, sweep,
     snapshots).
   - frame.mlx, trap.mlx, shell.mlx: the trap `Frame` (registers saved,
-    SSE state kept by FXSAVE in the blob below it: `Frame.sse`, `Sse`),
+    x87, SSE and AVX state below it on 64 bytes, by XSAVE or FXSAVE as
+    the blob's CODE64 chose for each processor: `Frame.sse`, `Sse`, whose
+    size and components come from CPUID 0xD; MPX, PKRU and AMX are left
+    out of XCR0),
     `brix_trap` (system calls and the switches they bring, the timer's
     and the serial line's interrupts, page faults of a process's regions, a crash
     report for the rest: a faulting program ends with SIGSEGV), and
@@ -3466,7 +3492,8 @@ creator's mask, a process's signal every thread blocks waits for one
 that unblocks it), and so are sa_mask, SA_RESTART (a futex wait made
 anew; a wait for handles, poll's, says EINTR as on Linux), SA_NODEFER,
 SA_RESETHAND and the handler's ucontext_t (Linux's layout, registers
-and SSE state from the upcall's context and back). That is what
+from the upcall's context and back, fpregs at the context's own x87,
+SSE and AVX state, which is laid out as Linux's fpstate). That is what
 JavaScriptCore's collector needs to suspend a thread (WTF's
 Thread::suspend: pthread_kill(SIGUSR1), the handler on the target's own
 stack reads its registers and waits in sigsuspend inside itself until a
@@ -3474,7 +3501,16 @@ second pthread_kill): tests/threads/libc_signals_brixos.c in
 tools/check_brix_libc.sh runs thousands of those cycles, and
 tests/threads/libc_signal_calls_brixos.c checks what such a signal does
 to a read and a futex wait (blocked, ignored, SA_RESTART), a fork in a
-handler and a child's end.
+handler and a child's end. tests/threads/libc_vector_state_brixos.c has
+six pthreads keep their YMM registers through spins, sleeps and
+signals and checks fpregs in each handler (also on a processor without
+XSAVE: FXSAVE's 512 bytes), as tests/threads/vector_state_brixos.mlx
+does for a program in Mlx with thread_event's upcalls and the context
+record (tools/check_brix_threads.sh); that test hands every other
+record back spoiled as a program may (MXCSR's reserved bits, XSTATE_BV
+with states XCR0 has not and bit 63, XCOMP_BV, the header's reserved
+bytes), and upcall_return keeps only what XRSTOR and FXRSTOR take, so
+the kernel does not fault on them.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and
