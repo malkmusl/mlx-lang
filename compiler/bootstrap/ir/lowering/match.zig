@@ -1,6 +1,7 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const slices = @import("slices.zig");
+const conditional = @import("conditional.zig");
 const aggregate = @import("aggregate.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
@@ -58,7 +59,7 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
         }
 
         builder.current_block = body_block;
-        const body_value = try builder.lowerNode(body_node);
+        const body_value = try conditional.branchValue(builder, body_node, result_type);
         if (!builder.currentBlockTerminatedPublic()) {
             if (result_address) |address| if (body_value) |value| {
                 try slices.storeValue(builder, address, value, result_type, body_node);

@@ -4,6 +4,7 @@ const Type = @import("../../semantic/type.zig").Type;
 const Inst = @import("../lir.zig").Inst;
 const lvalue = @import("lvalue.zig");
 const slices = @import("slices.zig");
+const optionals = @import("optionals.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
@@ -26,10 +27,7 @@ pub fn lowerUnarySuffix(builder: anytype, node_index: Node.Index) !?Inst.Index {
 }
 
 fn isAggregate(builder: anytype, type_id: Type.Id) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 fn lowerOptionalUnwrap(builder: anytype, node_index: Node.Index) !?Inst.Index {
@@ -38,6 +36,40 @@ fn lowerOptionalUnwrap(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const optional_type_id = builder.sema.node_types.get(node.data.lhs) orelse return null;
     const optional_type = builder.sema.type_pool.get(optional_type_id);
     const child = builder.sema.type_pool.get(optional_type.data.optional.child_type);
+
+    // An optional of a payload whose null is no niche (`?u32`, `?Point`:
+    // optionals.zig): the payload, a tagged one's as a value of its own
+    // type (a comparison or an arithmetic reads its signedness), an
+    // aggregate's as its bytes at the optional's address; null traps with
+    // runtime safety.
+    const tagged_child = builder.sema.type_pool.taggedOptionalChild(optional_type_id);
+    if (tagged_child != null or builder.sema.type_pool.optionalAggregateChild(optional_type_id) != null) {
+        if (builder.runtime_safety) {
+            if (try optionals.presence(builder, operand, optional_type_id, node.data.lhs)) |presence| {
+                const byte = try builder.sema.type_pool.internInt(false, 8);
+                const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 0 } });
+                const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+                const present = try builder.emitInst(.{
+                    .opcode = .icmp,
+                    .type_id = bool_type,
+                    .data = .{ .icmp = .{ .predicate = .ne, .lhs = presence, .rhs = zero } },
+                });
+                const success = try builder.newBlock();
+                const null_trap = try builder.newBlock();
+                _ = try builder.emitInst(.{
+                    .opcode = .condbr,
+                    .type_id = 0,
+                    .data = .{ .condbr = .{ .cond = present, .true_dest = success, .false_dest = null_trap } },
+                });
+                builder.current_block = null_trap;
+                _ = try builder.emitInst(.{ .opcode = .unreachable_inst, .type_id = 0, .data = .{ .unreachable_inst = {} } });
+                builder.current_block = success;
+            }
+        }
+        const child_type = tagged_child orelse return operand;
+        if (builder.lir.insts.items[operand].type_id == child_type) return operand;
+        return try builder.emitInst(.{ .opcode = .bitcast, .type_id = child_type, .data = .{ .bitcast = operand } });
+    }
 
     // The spec fixes a null niche for optional pointers. Other optional
     // representations are intentionally not guessed here because their layout

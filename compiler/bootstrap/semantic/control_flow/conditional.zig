@@ -46,8 +46,11 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
         } else if (sema.type_pool.isCoercible(else_type, then_type)) {
             result_type = then_type;
         } else {
-            try sema.reportError(4001, .sema, sema.ast_tree.tokens[node.main_token].start, "if and else branches have incompatible types");
-            result_type = then_type;
+            // Branches of unrelated types (a call's result and a block of
+            // statements): the if is a statement and has no value, as in
+            // the selfhost compiler; where a value is wanted, void does not
+            // fit and that is said there.
+            result_type = try sema.type_pool.internPrimitive(.void_type);
         }
     }
     try sema.node_types.put(node_index, result_type);

@@ -65,6 +65,9 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
 fn foldComparison(sema: anytype, node_index: Node.Index, node: Node, operator: Tag, comparison_type: Type.Id) !void {
     const left = sema.const_values.get(node.data.lhs) orelse return;
     const right = sema.const_values.get(node.data.rhs) orelse return;
+    // A constant `?u32` (an optional whose null is no niche of its payload)
+    // folds to 0 for null and for 0: compared at run time, by its presence.
+    if (hasPresence(sema, node.data.lhs) or hasPresence(sema, node.data.rhs)) return;
     const value_type = sema.type_pool.get(comparison_type);
     const signed_comparison = integer_semantics.isSigned(value_type) or
         (value_type.data == .primitive and value_type.data.primitive == .comptime_int_type);
@@ -86,6 +89,11 @@ fn foldComparison(sema: anytype, node_index: Node.Index, node: Node, operator: T
     try sema.const_values.put(node_index, @intFromBool(result));
 }
 
+fn hasPresence(sema: anytype, operand: Node.Index) bool {
+    const type_id = sema.node_types.get(operand) orelse return false;
+    return sema.type_pool.taggedOptionalChild(type_id) != null or sema.type_pool.optionalAggregateChild(type_id) != null;
+}
+
 fn foldInteger(sema: anytype, node_index: Node.Index, node: Node, operator: Tag, result_type: Type.Id) !void {
     const left = sema.const_values.get(node.data.lhs) orelse return;
     const right = sema.const_values.get(node.data.rhs) orelse return;
@@ -93,6 +101,9 @@ fn foldInteger(sema: anytype, node_index: Node.Index, node: Node, operator: Tag,
     if (!result_value.isInteger()) return;
     const width = integerWidth(result_value);
     const max = unsignedMax(width);
+    if (integer_semantics.isSigned(result_value) and width != 0) {
+        if (try foldSigned(sema, node_index, node, operator, left, right, width)) return;
+    }
     var result: u64 = 0;
     switch (operator) {
         .plus, .plus_percent, .plus_pipe => {
@@ -139,6 +150,59 @@ fn foldInteger(sema: anytype, node_index: Node.Index, node: Node, operator: Tag,
     }
     if (width != 0 and width < 64 and (isWrappingArithmetic(operator) or operator == .shl_percent or operator == .shr_percent)) result &= @intCast(max);
     try sema.const_values.put(node_index, result);
+}
+
+/// The arithmetic of a signed result type, on the values its bits mean
+/// (`0 - LIMIT` of an i64 is -LIMIT, not an overflow). False: the operator
+/// is the same on the bits (bitwise, left shift), done unsigned.
+fn foldSigned(sema: anytype, node_index: Node.Index, node: Node, operator: Tag, left_bits: u64, right_bits: u64, width: u16) !bool {
+    if (width > 64) return false;
+    const left: i128 = integer_semantics.signed(left_bits, width);
+    const right: i128 = integer_semantics.signed(right_bits, width);
+    const min: i128 = -(@as(i128, 1) << @intCast(width - 1));
+    const max: i128 = (@as(i128, 1) << @intCast(width - 1)) - 1;
+    const start = sema.ast_tree.tokens[node.main_token].start;
+    var wide: i128 = 0;
+    var checked = false;
+    var saturating = false;
+    switch (operator) {
+        .plus, .plus_percent, .plus_pipe => {
+            wide = left + right;
+            checked = operator == .plus;
+            saturating = operator == .plus_pipe;
+            if (checked and (wide < min or wide > max)) try sema.reportError(4002, .sema, start, "Checked integer addition overflows its result type");
+        },
+        .minus, .minus_percent, .minus_pipe => {
+            wide = left - right;
+            checked = operator == .minus;
+            saturating = operator == .minus_pipe;
+            if (checked and (wide < min or wide > max)) try sema.reportError(4002, .sema, start, "Checked integer subtraction overflows its result type");
+        },
+        .asterisk, .asterisk_percent, .asterisk_pipe => {
+            wide = left * right;
+            checked = operator == .asterisk;
+            saturating = operator == .asterisk_pipe;
+            if (checked and (wide < min or wide > max)) try sema.reportError(4002, .sema, start, "Checked integer multiplication overflows its result type");
+        },
+        .slash, .percent => {
+            if (right == 0) {
+                try sema.reportError(4002, .sema, start, "Division by zero in a comptime expression");
+                return true;
+            }
+            wide = if (operator == .slash) @divTrunc(left, right) else @rem(left, right);
+        },
+        .shr, .shr_percent => {
+            const count: u64 = if (hasWrappingShiftCount(operator)) right_bits % width else right_bits;
+            if (count >= 64) return true;
+            wide = left >> @intCast(count);
+        },
+        else => return false,
+    }
+    if (saturating) wide = @max(min, @min(max, wide));
+    // Wrapped to the width, then carried sign-extended in 64 bits.
+    const truncated: u64 = @truncate(@as(u128, @bitCast(wide)));
+    try sema.const_values.put(node_index, @bitCast(integer_semantics.signed(truncated, width)));
+    return true;
 }
 
 fn analyzeAssignment(sema: anytype, node_index: Node.Index, scope: *Scope, operator: Tag) !Type.Id {

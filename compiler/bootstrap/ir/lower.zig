@@ -21,6 +21,8 @@ const return_lowering = @import("lowering/returns.zig");
 const binding_lowering = @import("lowering/bindings.zig");
 const builtin_lowering = @import("lowering/builtins.zig");
 const slices = @import("lowering/slices.zig");
+const optional_lowering = @import("lowering/optionals.zig");
+const globals = @import("lowering/globals.zig");
 
 const LoopTargets = struct {
     label_token: u32,
@@ -50,6 +52,8 @@ pub const LirBuilder = struct {
     lir: Lir,
     current_block: ?u32,
     var_addresses: std.StringHashMap(u32),
+    /// The modules' variables' storage, by declaration (lowering/globals.zig).
+    global_slots: std.AutoHashMap(globals.Key, globals.Slot),
     drop_flags: std.StringHashMap(Inst.Index),
     slice_lengths: std.AutoHashMap(Inst.Index, Inst.Index),
     synthetic_local_counter: u32,
@@ -68,6 +72,7 @@ pub const LirBuilder = struct {
             .lir = Lir.init(allocator),
             .current_block = null,
             .var_addresses = std.StringHashMap(u32).init(allocator),
+            .global_slots = std.AutoHashMap(globals.Key, globals.Slot).init(allocator),
             .drop_flags = std.StringHashMap(Inst.Index).init(allocator),
             .slice_lengths = std.AutoHashMap(Inst.Index, Inst.Index).init(allocator),
             .synthetic_local_counter = std.math.maxInt(u32),
@@ -81,6 +86,7 @@ pub const LirBuilder = struct {
 
     pub fn deinit(self: *LirBuilder) void {
         self.var_addresses.deinit();
+        self.global_slots.deinit();
         self.drop_flags.deinit();
         self.slice_lengths.deinit();
         self.loop_stack.deinit(self.allocator);
@@ -98,34 +104,71 @@ pub const LirBuilder = struct {
         try self.lir.blocks.append(self.allocator, @import("lir.zig").BasicBlock.init());
         self.current_block = 0;
 
-        try self.generateCurrentModule();
+        try self.generateCurrentModule(true);
     }
 
     pub fn generateModule(self: *LirBuilder, module_sema: *Sema) !void {
         const previous = self.sema;
         self.sema = module_sema;
         defer self.sema = previous;
-        try self.generateCurrentModule();
+        try self.generateCurrentModule(false);
     }
 
-    fn generateCurrentModule(self: *LirBuilder) !void {
+    fn generateCurrentModule(self: *LirBuilder, is_root: bool) !void {
         const root_node = self.sema.ast_tree.nodes.get(self.sema.ast_tree.nodes.len - 1);
         if (root_node.tag != .root) return error.InvalidAst;
 
         const extra_start = root_node.data.lhs;
         const extra_end = root_node.data.rhs;
 
+        // The module's variables have storage before any function names them.
+        var has_globals = false;
         var i: u32 = extra_start;
+        while (i < extra_end) : (i += 1) {
+            if (try globals.slot(self, self.sema, self.sema.ast_tree.extra_data[i]) != null) has_globals = true;
+        }
+
+        i = extra_start;
         while (i < extra_end) : (i += 1) {
             const child_idx = self.sema.ast_tree.extra_data[i];
             if (generic_definition.isGeneric(&self.sema.ast_tree, child_idx)) continue;
-            _ = try self.lowerNode(child_idx);
+            if (globals.storageType(self.sema, child_idx) == null) _ = try self.lowerNode(child_idx);
             try self.lowerAggregateMethods(child_idx);
         }
         var instance_id: u32 = 0;
         while (instance_id < self.sema.generic_instances.items.len) : (instance_id += 1) {
             try self.lowerGenericInstance(instance_id);
         }
+        if (has_globals) try self.lowerInitializer(is_root, extra_start, extra_end);
+    }
+
+    /// The function that writes the module's variables, in the order they
+    /// are declared (lowering/globals.zig); _start calls it before main.
+    fn lowerInitializer(self: *LirBuilder, is_root: bool, extra_start: u32, extra_end: u32) !void {
+        const block = try self.newBlock();
+        self.current_block = block;
+        self.param_counter = 0;
+        self.var_addresses.clearRetainingCapacity();
+        self.drop_flags.clearRetainingCapacity();
+        self.slice_lengths.clearRetainingCapacity();
+        self.loop_stack.clearRetainingCapacity();
+        self.cleanup_stack.clearRetainingCapacity();
+        const void_type = try self.sema.type_pool.internPrimitive(.void_type);
+        const symbol = try self.lir.internModuleSymbol(self.sema.module_id orelse 0, "__mlx0_initialize");
+        _ = try self.emitInst(.{ .opcode = .label, .type_id = void_type, .data = .{ .label = symbol } });
+        self.current_return_type = void_type;
+        var i = extra_start;
+        while (i < extra_end) : (i += 1) {
+            const child_idx = self.sema.ast_tree.extra_data[i];
+            if (globals.storageType(self.sema, child_idx) == null) continue;
+            try globals.initialize(self, child_idx);
+        }
+        if (!self.currentBlockTerminated()) {
+            _ = try self.emitInst(.{ .opcode = .ret, .type_id = void_type, .data = .{ .ret = null } });
+        }
+        self.current_return_type = null;
+        self.current_block = null;
+        if (is_root) self.lir.root_init = symbol else try self.lir.init_symbols.append(self.allocator, symbol);
     }
 
     fn lowerAggregateMethods(self: *LirBuilder, declaration_index: Node.Index) !void {
@@ -210,13 +253,26 @@ pub const LirBuilder = struct {
             }
         }
 
+        // A value is a word here: an integer wider than 64 bits (u128,
+        // i96, ...) has no lowering, and is refused, not cut to a word.
+        if (self.sema.node_types.get(node_idx)) |value_type| {
+            const value = self.sema.type_pool.get(value_type);
+            if (value.data == .integer and value.data.integer.bits > 64) {
+                try self.refuse(node_idx, "Stage 0 cannot lower integers wider than 64 bits");
+                return null;
+            }
+        }
+
         switch (node.tag) {
             .integer_literal => {
                 const type_id = self.sema.node_types.get(node_idx) orelse return null;
                 const src = self.sema.diags.source_manager.getFile(self.sema.source_id).?.content;
                 const tok = self.sema.ast_tree.tokens[node.main_token];
                 const text = src[tok.start..tok.end];
-                const val = std.fmt.parseInt(u64, text, 0) catch 0;
+                const val = std.fmt.parseInt(u64, text, 0) catch {
+                    try self.refuse(node_idx, "Stage 0 cannot lower an integer literal wider than 64 bits");
+                    return null;
+                };
 
                 result = try self.emitInst(.{
                     .opcode = .const_i,
@@ -322,8 +378,17 @@ pub const LirBuilder = struct {
                         .data = .{ .gep = .{ .base = base_address, .index = element_index, .stride = @intCast(element_size) } },
                     });
                     const element_node = self.sema.ast_tree.extra_data[extra_start + 3 + index];
-                    const value = try self.lowerNode(element_node) orelse return null;
-                    try slices.storeValue(self, address, value, array_type.child_type, element_node);
+                    // As an element (null in a [N]?[]T has a length).
+                    const value = try self.lowerTyped(element_node, array_type.child_type) orelse return null;
+                    if (globals.isMemoryAggregate(self.sema, array_type.child_type)) {
+                        // An aggregate element is its bytes, not the address
+                        // of the value's storage.
+                        _ = try self.emitInst(.{
+                            .opcode = .memory_copy,
+                            .type_id = array_type.child_type,
+                            .data = .{ .memory_copy = .{ .destination = address, .source = value, .size = element_size } },
+                        });
+                    } else try slices.storeValue(self, address, value, array_type.child_type, element_node);
                 }
                 const length_type = try self.sema.type_pool.internSizeInt(false);
                 const length = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = count } });
@@ -377,6 +442,11 @@ pub const LirBuilder = struct {
                         .data = .{ .const_i = value },
                     });
                 }
+                if (try globals.named(self, node_idx)) |global| {
+                    // Another module's variable.
+                    const type_id = self.sema.node_types.get(node_idx) orelse return null;
+                    return try slices.loadValue(self, try globals.address(self, global.word, type_id), type_id);
+                }
                 if (self.sema.node_types.get(node.data.lhs)) |base_type| {
                     if (slices.isSlice(self, base_type) and self.sema.type_pool.aggregateField(base_type, self.tokenText(node.main_token)) == null) {
                         const base = try self.lowerNode(node.data.lhs) orelse return null;
@@ -399,15 +469,71 @@ pub const LirBuilder = struct {
     /// of its own; it takes the type of the place it initializes.
     pub fn lowerTyped(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
         if (self.sema.ast_tree.nodes.get(node_idx).tag == .undefined_literal) return self.lowerUndefined(node_idx, expected_type);
-        return self.lowerNode(node_idx);
+        // Where an optional aggregate is wanted (`?Point`): its storage
+        // (optionals.lowerAggregate). Where a tagged optional is wanted
+        // (`?u32`, `?f64`): null is
+        // payload 0 with presence 0, a value of the payload's type is that
+        // value (as one: a float literal has the payload's bits) with
+        // presence 1, an optional is itself.
+        if (self.sema.type_pool.optionalAggregateChild(expected_type)) |child| {
+            return optional_lowering.lowerAggregate(self, node_idx, expected_type, child);
+        }
+        if (self.sema.type_pool.taggedOptionalChild(expected_type)) |child| {
+            const byte = try self.sema.type_pool.internInt(false, 8);
+            if (self.sema.ast_tree.nodes.get(node_idx).tag == .null_literal) {
+                const payload = try self.emitInst(.{ .opcode = .const_i, .type_id = child, .data = .{ .const_i = 0 } });
+                try self.slice_lengths.put(payload, try self.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 0 } }));
+                return payload;
+            }
+            const node_type = self.sema.node_types.get(node_idx) orelse return null;
+            if (self.sema.type_pool.get(node_type).data == .optional) return self.lowerNode(node_idx);
+            const payload = try self.lowerTyped(node_idx, child) orelse return null;
+            try self.slice_lengths.put(payload, try self.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 1 } }));
+            return payload;
+        }
+        const value = try self.lowerNode(node_idx) orelse return null;
+        // null where an optional slice is wanted is the pair (0, 0): the
+        // length word is written too (TypePool.isTwoWordValue).
+        if (self.sema.type_pool.get(expected_type).data == .optional and slices.isSlice(self, expected_type) and
+            !self.slice_lengths.contains(value) and self.lir.insts.items[value].opcode == .const_i)
+        {
+            const length_type = try self.sema.type_pool.internSizeInt(false);
+            const zero = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = 0 } });
+            try self.slice_lengths.put(value, zero);
+            return value;
+        }
+        // A float literal (comptime_float) stored as an f32 or an f64 has
+        // the bits of that type.
+        const expected = self.sema.type_pool.get(expected_type);
+        if (self.lir.insts.items[value].opcode == .const_f and expected.data == .primitive and
+            (expected.data.primitive == .f32_type or expected.data.primitive == .f64_type))
+        {
+            self.lir.insts.items[value].type_id = expected_type;
+            return value;
+        }
+        // A float computed from literals alone (comptime_float, an f64 in
+        // its register: `1.0 / 2.0`) read as an f32 is converted to it,
+        // not cut to its low 32 bits.
+        const value_type = self.lir.insts.items[value].type_id;
+        if (expected.data == .primitive and expected.data.primitive == .f32_type and
+            self.sema.type_pool.get(value_type).data == .primitive and
+            self.sema.type_pool.get(value_type).data.primitive == .comptime_float_type)
+        {
+            return try self.emitInst(.{
+                .opcode = .cast,
+                .type_id = expected_type,
+                .data = .{ .cast = .{ .value = value, .source_type = value_type } },
+            });
+        }
+        return value;
     }
 
     /// An undefined value of `type_id`. An aggregate value is the address of
     /// its storage, so an undefined one has storage with nothing written; a
     /// slice has both words (length 0); a scalar is 0.
     fn lowerUndefined(self: *LirBuilder, node_idx: Node.Index, type_id: Type.Id) std.mem.Allocator.Error!?Inst.Index {
-        switch (self.sema.type_pool.get(type_id).data) {
-            .array, .@"struct", .@"union", .tuple => {
+        switch (@as(enum { aggregate, other }, if (self.sema.type_pool.isAggregateValue(type_id)) .aggregate else .other)) {
+            .aggregate => {
                 const size = self.sema.type_pool.sizeOf(type_id) catch {
                     try self.refuse(node_idx, "Stage 0 cannot lower an undefined value of a type without a layout");
                     return null;

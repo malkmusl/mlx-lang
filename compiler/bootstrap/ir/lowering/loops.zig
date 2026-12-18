@@ -3,6 +3,8 @@ const Node = @import("../../syntax/ast.zig").Node;
 const Type = @import("../../semantic/type.zig").Type;
 const Inst = @import("../lir.zig").Inst;
 const slices = @import("slices.zig");
+const conditional = @import("conditional.zig");
+const globals = @import("globals.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -67,7 +69,7 @@ fn lowerBreak(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?I
     const target_index = findLoopTargetIndex(builder, node.data.lhs) orelse return null;
     const targets = builder.loop_stack.items[target_index];
     if (node.data.rhs != std.math.maxInt(u32)) {
-        const value = try builder.lowerNode(node.data.rhs) orelse return null;
+        const value = try conditional.branchValue(builder, node.data.rhs, targets.result_type) orelse return null;
         if (targets.result_addr) |address| {
             try slices.storeValue(builder, address, value, targets.result_type, node.data.rhs);
         }
@@ -289,8 +291,13 @@ fn lowerIterableFor(
         .type_id = element_pointer_type,
         .data = .{ .gep = .{ .base = base, .index = body_index, .stride = stride } },
     });
+    // An aggregate element is its bytes in the array: the capture is a
+    // copy of them (a value: the body changing the element does not change
+    // it), held by address as an aggregate variable is.
     const captured_value = if ((capture_flags & 1) != 0)
         element_address
+    else if (globals.isMemoryAggregate(builder.sema, child_type))
+        try builder.emitInst(.{ .opcode = .aggregate_copy, .type_id = child_type, .data = .{ .aggregate_copy = element_address } })
     else
         try slices.loadValue(builder, element_address, child_type);
     try slices.storeValue(builder, item_addr, captured_value, item_type, iterable_node);

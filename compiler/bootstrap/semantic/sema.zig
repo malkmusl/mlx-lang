@@ -98,6 +98,10 @@ pub const Sema = struct {
     import_ids: ?*const std.AutoHashMap(Node.Index, ModuleId) = null,
     module_registry: ?*const module_namespace.Registry = null,
 
+    // The name a `const Name = struct { ... }` binds, for the aggregate
+    // being analyzed as its initializer: its members name it by it.
+    aggregate_binding: ?struct { init_node: Node.Index, name: []const u8 } = null,
+
     unsafe_depth: u32 = 0,
     eval_branch_quota: u64,
     current_return_type: ?Type.Id,
@@ -207,6 +211,30 @@ pub const Sema = struct {
         return null;
     }
 
+    /// A method of `owner_type`, wherever the aggregate was declared: a
+    /// module that meets a value of an imported aggregate (a field's, a
+    /// call's result) calls its methods without naming its module.
+    pub fn findAggregateMethod(self: *Sema, owner_type: Type.Id, name: []const u8) std.mem.Allocator.Error!?AggregateMethod {
+        if (self.aggregateMethod(owner_type, name)) |method| return method;
+        const info = self.type_pool.aggregateInfo(owner_type) orelse return null;
+        if (info.owner == 0 or info.owner == @intFromPtr(self)) return null;
+        const owner: *Sema = @ptrFromInt(info.owner);
+        const method = owner.aggregateMethod(owner_type, name) orelse return null;
+        try self.registerExternalAggregateMethod(method);
+        return self.aggregateMethod(owner_type, name);
+    }
+
+    /// A constant of `owner_type`, wherever the aggregate was declared.
+    pub fn findAggregateConstant(self: *Sema, owner_type: Type.Id, name: []const u8) std.mem.Allocator.Error!?AggregateConstant {
+        if (self.aggregateConstant(owner_type, name)) |constant| return constant;
+        const info = self.type_pool.aggregateInfo(owner_type) orelse return null;
+        if (info.owner == 0 or info.owner == @intFromPtr(self)) return null;
+        const owner: *Sema = @ptrFromInt(info.owner);
+        const constant = owner.aggregateConstant(owner_type, name) orelse return null;
+        try self.registerAggregateConstant(constant);
+        return constant;
+    }
+
     pub fn registerAggregateConstant(self: *Sema, constant: AggregateConstant) !void {
         for (self.aggregate_constants.items) |existing| {
             if (existing.owner_type == constant.owner_type and std.mem.eql(u8, existing.name, constant.name)) return;
@@ -228,6 +256,19 @@ pub const Sema = struct {
             if (method.analysis_address == @intFromPtr(self) and method.declaration == declaration) return method;
         }
         return null;
+    }
+
+    pub fn setAggregateBindingName(self: *Sema, init_node: Node.Index, name: []const u8) void {
+        const tag = self.ast_tree.nodes.get(init_node).tag;
+        if (tag != .struct_decl and tag != .enum_decl and tag != .union_decl) return;
+        self.aggregate_binding = .{ .init_node = init_node, .name = name };
+    }
+
+    pub fn takeAggregateBindingName(self: *Sema, node_index: Node.Index) ?[]const u8 {
+        const binding = self.aggregate_binding orelse return null;
+        if (binding.init_node != node_index) return null;
+        self.aggregate_binding = null;
+        return binding.name;
     }
 
     pub fn configureModules(
@@ -278,7 +319,21 @@ pub const Sema = struct {
             if (declaration.tag != .const_decl and declaration.tag != .var_decl) continue;
             const token = self.ast_tree.tokens[declaration.data.lhs];
             if (!std.mem.eql(u8, source[token.start..token.end], name)) continue;
-            if (self.root_bindings.contains(declaration_index)) return null;
+            if (self.root_bindings.get(declaration_index)) |done| {
+                // A binding still being analyzed: an aggregate it binds is
+                // named in its own fields and methods (and in those of an
+                // aggregate it points to), so its reserved type answers.
+                if (done) return null;
+                const init_node = self.ast_tree.extra_data[declaration.data.rhs + 1];
+                const type_value = self.type_values.get(init_node) orelse return null;
+                _ = type_value;
+                return .{
+                    .name = name,
+                    .decl_node = init_node,
+                    .type_id = try self.type_pool.internPrimitive(.type_type),
+                    .is_const = true,
+                };
+            }
             try self.root_bindings.put(declaration_index, false);
             const previous_unsafe_depth = self.unsafe_depth;
             const previous_return_type = self.current_return_type;
@@ -441,13 +496,15 @@ pub const Sema = struct {
             .floatCast => target.isFloat() and source.isFloat(),
             .floatFromInt => target.isFloat() and source.isInteger(),
             .intFromFloat => target.isInteger() and source.isFloat(),
-            .ptrCast, .alignCast => target.data == .pointer and source.data == .pointer,
+            .ptrCast, .alignCast => self.isAddressType(target_type) and self.isAddressType(source_type),
             .bitCast => blk: {
                 const target_bits = self.type_pool.bitSizeOf(target_type) catch break :blk false;
                 const source_bits = self.type_pool.bitSizeOf(source_type) catch break :blk false;
                 break :blk target_bits == source_bits;
             },
-            .ptrFromInt => target.data == .pointer and source.isInteger(),
+            // An address becomes a pointer, an optional pointer or a
+            // function (the function at that address).
+            .ptrFromInt => self.isAddressType(target_type) and source.isInteger(),
             .enumFromInt => target.data == .@"enum" and source.isInteger(),
             else => false,
         };
@@ -460,6 +517,10 @@ pub const Sema = struct {
                     try self.const_values.put(node_idx, value);
                 }
             }
+        } else if (valid and kind == .bitCast and target.isInteger() and source.isInteger()) {
+            // The same bits read at the target's signedness:
+            // `@bitCast(u8, @intCast(i8, -8))` is 248.
+            if (self.const_values.get(args[1])) |value| try self.const_values.put(node_idx, integer_semantics.wrapped(target, value));
         } else if (valid and (kind == .bitCast or kind == .ptrFromInt or kind == .enumFromInt)) {
             if (self.const_values.get(args[1])) |value| try self.const_values.put(node_idx, value);
         }
@@ -467,6 +528,20 @@ pub const Sema = struct {
             try self.reportError(7004, .sema, start_byte, "Pointer provenance cast requires unsafe block");
         }
         return self.putBuiltinResult(node_idx, target_type);
+    }
+
+    /// A type whose value is an address: a pointer (a slice gives its
+    /// pointer), a function, or an optional of either (null its zero).
+    fn isAddressType(self: *Sema, type_id: Type.Id) bool {
+        const value = self.type_pool.get(type_id);
+        return switch (value.data) {
+            .pointer, .function => true,
+            .optional => |optional| switch (self.type_pool.get(optional.child_type).data) {
+                .pointer, .function => true,
+                else => false,
+            },
+            else => false,
+        };
     }
 
     fn integerValueFits(target: Type, value: u64) bool {

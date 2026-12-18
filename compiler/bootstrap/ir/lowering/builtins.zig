@@ -1,8 +1,11 @@
 const std = @import("std");
+const operator_lowering = @import("operators.zig");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const builtin = @import("../../semantic/builtin.zig");
 const aggregate_lowering = @import("aggregate.zig");
+const atomic_lowering = @import("atomics.zig");
+const atomics = @import("../../semantic/builtins/atomics.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_idx);
@@ -36,6 +39,14 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     const name_token = builder.sema.ast_tree.tokens[node.data.lhs];
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const kind = builtin.lookup(source[name_token.start..name_token.end]) orelse return null;
+    if (atomics.isAtomic(kind)) return atomic_lowering.lower(builder, node_idx, kind);
+    if (kind == .frameAddress) {
+        return try builder.emitInst(.{
+            .opcode = .frame_address,
+            .type_id = builder.sema.node_types.get(node_idx) orelse 0,
+            .data = .{ .frame_address = {} },
+        });
+    }
     const extra_start = node.data.rhs;
     const argument_count = builder.sema.ast_tree.extra_data[extra_start];
     const value_argument: ?u32 = switch (kind) {
@@ -78,10 +89,38 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
                     .type_id = target_type,
                     .data = .{ .bitcast = value },
                 }),
+                // A function's address is the usize a call goes to.
+                .intFromPtr => if (builder.sema.type_pool.get(source_type).data == .function)
+                    try builder.emitInst(.{
+                        .opcode = .bitcast,
+                        .type_id = target_type,
+                        .data = .{ .bitcast = value },
+                    })
+                else
+                    value,
                 else => value,
             };
+            // An integer cast keeps the value's low bits as the target holds
+            // them (`@intCast(u32, -1)` is 0xFFFFFFFF, its register too).
+            if (kind == .intCast and isInteger(builder, source_type) and isInteger(builder, target_type)) {
+                return try operator_lowering.wrapToWidth(builder, converted, target_type);
+            }
+            // So does a bit cast between integers of one width and another
+            // signedness: `@bitCast(u8, @intCast(i8, -8))` is 0xF8 in its
+            // register (zero-extended), as a u8 is everywhere else; an i8
+            // from a u8 is sign-extended.
+            if (kind == .bitCast and isInteger(builder, source_type) and isInteger(builder, target_type)) {
+                return try operator_lowering.wrapToWidth(builder, converted, target_type);
+            }
             return converted;
         }
     }
     return null;
+}
+
+fn isInteger(builder: anytype, type_id: u32) bool {
+    return switch (builder.sema.type_pool.get(type_id).data) {
+        .integer, .size_int => true,
+        else => false,
+    };
 }

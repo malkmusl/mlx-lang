@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer allocator.free(args);
 
     if (args.len < 2) {
-        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm]\n", .{});
+        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm] [--max-errors=N]\n", .{});
         return 1;
     }
     const path = args[1];
@@ -46,6 +46,12 @@ pub fn main(init: std.process.Init) !u8 {
     var runtime_safety = true;
     var dump_ast = false;
     var out_path: []const u8 = "out";
+    // The error cap: 100 by default, MLX0_MAX_ERRORS or --max-errors=N
+    // replace it, and 0 lifts it so the whole list can be seen.
+    var max_errors: u32 = diag.DiagnosticEngine.default_max_errors;
+    if (init.environ_map.get("MLX0_MAX_ERRORS")) |text| {
+        max_errors = std.fmt.parseInt(u32, text, 10) catch max_errors;
+    }
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -66,6 +72,11 @@ pub fn main(init: std.process.Init) !u8 {
             runtime_safety = false;
         } else if (std.mem.eql(u8, arg, "--dump-ast")) {
             dump_ast = true;
+        } else if (std.mem.startsWith(u8, arg, "--max-errors=")) {
+            max_errors = std.fmt.parseInt(u32, arg["--max-errors=".len..], 10) catch {
+                std.debug.print("mlx0: --max-errors takes a number (0: no cap)\n", .{});
+                return 1;
+            };
         } else if (std.mem.startsWith(u8, arg, "-o")) {
             if (arg.len == 2) {
                 i += 1;
@@ -85,11 +96,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     var engine = diag.DiagnosticEngine.init(allocator, &source_manager);
     defer engine.deinit();
+    engine.max_errors = if (max_errors == 0) std.math.maxInt(u32) else max_errors;
 
     // Stages 1-4: recursively load, lex and parse the complete module graph.
     progress(show_progress, 1, progress_steps, "load and parse module graph");
     const modules = @import("modules/root.zig");
-    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{ .std_root = "std/src" });
+    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{
+        .std_root = "std/src",
+        .builtin = .{ .runtime_safety = runtime_safety },
+    });
     defer module_loader.deinit();
     const root_module_id = module_loader.loadRoot(path) catch |err| {
         std.debug.print("Fatal parse error: {}\n", .{err});
@@ -293,10 +308,15 @@ pub fn main(init: std.process.Init) !u8 {
         traceValue(trace_enabled, "first-pass text bytes: ", @intCast(text_size));
         traceHex(trace_enabled, "rodata virtual address: ", @intCast(rodata_vaddr));
 
+        // The modules' variables follow .rodata on a page of their own.
+        const data_vaddr: u64 = elf64_mod.alignUp(rodata_vaddr + x86_gen.rodata.items.len, 0x1000);
+
         progress(show_progress, 6, progress_steps, "finalize layout and backend fixups");
-        if (x86_gen.rodata.items.len > 0) {
-            // Phase 2: set rodata_vaddr and regenerate with correct string addresses.
+        if (x86_gen.rodata.items.len > 0 or x86_gen.lir.globals.items.len > 0) {
+            // Phase 2: set rodata_vaddr and data_vaddr and regenerate with
+            // the strings' and the globals' addresses.
             x86_gen.rodata_vaddr = rodata_vaddr;
+            x86_gen.data_vaddr = data_vaddr;
             // Reset encoder and virtual register allocator for clean re-generation.
             enc.buf.clearRetainingCapacity();
             enc.fixups.clearRetainingCapacity();
@@ -321,9 +341,23 @@ pub fn main(init: std.process.Init) !u8 {
         traceValue(trace_enabled, "final text bytes: ", enc.buf.items.len);
         traceValue(trace_enabled, "rodata bytes: ", x86_gen.rodata.items.len);
 
+        // The functions for the symbol table: a module's function as
+        // `path:name` (as the self-hosted compiler names it, without the line).
+        var symbol_arena = std.heap.ArenaAllocator.init(allocator);
+        defer symbol_arena.deinit();
+        var functions = std.ArrayList(elf64_mod.FunctionSymbol).empty;
+        defer functions.deinit(allocator);
+        if (enc.symbols.get("_start")) |offset| try functions.append(allocator, .{ .name = "_start", .offset = offset });
+        for (lir_builder.lir.insts.items) |inst| {
+            if (inst.opcode != .label) continue;
+            const symbol = lir_builder.lir.symbols.items[inst.data.label];
+            const offset = enc.symbols.get(symbol) orelse continue;
+            try functions.append(allocator, .{ .name = try readableSymbol(symbol_arena.allocator(), symbol, module_loader.graph.modules.items, path), .offset = offset });
+        }
+
         // writeExecutable with rodata slice
         progress(show_progress, 7, progress_steps, "write ELF64 executable");
-        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items) catch |err| {
+        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items, .{ .vaddr = data_vaddr, .size = x86_gen.data_size }, functions.items) catch |err| {
             std.debug.print("ELF64 write failed: {}\n", .{err});
             return 1;
         };
@@ -331,6 +365,31 @@ pub fn main(init: std.process.Init) !u8 {
 
     try stdout_file_writer.flush();
     return 0;
+}
+
+/// `__mlx_m<N>_<name>` (a function of module N) as `<path of N>:<name>`,
+/// the path relative to the working directory where it is under it; a
+/// function of the root module as `<root path>:<name>`.
+fn readableSymbol(arena: std.mem.Allocator, symbol: []const u8, graph_modules: anytype, root_path: []const u8) ![]const u8 {
+    const prefix = "__mlx_m";
+    var module_path: []const u8 = root_path;
+    var name: []const u8 = symbol;
+    if (std.mem.startsWith(u8, symbol, prefix)) {
+        const rest = symbol[prefix.len..];
+        const underscore = std.mem.indexOfScalar(u8, rest, '_') orelse return symbol;
+        const module_id = std.fmt.parseInt(usize, rest[0..underscore], 10) catch return symbol;
+        if (module_id >= graph_modules.len) return symbol;
+        module_path = graph_modules[module_id].path;
+        name = rest[underscore + 1 ..];
+    }
+    var cwd_buffer: [4096]u8 = undefined;
+    const cwd_length = std.os.linux.getcwd(&cwd_buffer, cwd_buffer.len);
+    if (@as(isize, @bitCast(cwd_length)) > 0) {
+        const cwd = std.mem.sliceTo(&cwd_buffer, 0);
+        if (std.mem.startsWith(u8, module_path, cwd) and module_path.len > cwd.len and module_path[cwd.len] == '/')
+            module_path = module_path[cwd.len + 1 ..];
+    }
+    return std.fmt.allocPrint(arena, "{s}:{s}", .{ module_path, name });
 }
 
 test {
@@ -348,9 +407,11 @@ test {
     _ = @import("backend/x86_64/abi.zig");
     _ = @import("backend/x86_64/encoder.zig");
     _ = @import("backend/x86_64/codegen.zig");
+    _ = @import("backend/x86_64/instructions/atomic.zig");
     _ = @import("object/elf64.zig");
     _ = @import("platform/linux/raw.zig");
     _ = @import("platform/linux/posix.zig");
     _ = @import("modules/root.zig");
     _ = @import("modules/resolver.zig");
+    _ = @import("modules/builtin_module.zig");
 }

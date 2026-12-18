@@ -4,6 +4,7 @@ const Type = @import("../type.zig").Type;
 const TypePool = @import("../type.zig").TypePool;
 const Scope = @import("../scope.zig").Scope;
 const builtin = @import("../builtin.zig");
+const atomic_arguments = @import("atomic_arguments.zig");
 
 pub fn analyze(self: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Allocator.Error!Type.Id {
     const node = self.ast_tree.nodes.get(node_idx);
@@ -47,7 +48,10 @@ pub fn analyze(self: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Alloc
         .field => analyzeField(self, node_idx, arguments, scope, name_token.start),
         .tagOf => analyzeTagOf(self, node_idx, arguments, scope, name_token.start),
         .typeInfo, .hasDecl, .decl, .languageVersion => unsupportedReflection(self, node_idx, name_token.start),
-        .atomicLoad, .atomicRmw, .atomicStore, .cmpxchgStrong, .cmpxchgWeak, .fence, .splat, .shuffle, .reduce, .select => unsupportedLowering(self, node_idx, arguments, scope, name_token.start),
+        .atomicLoad, .atomicRmw, .atomicStore, .cmpxchgStrong, .cmpxchgWeak, .fence => atomic_arguments.analyze(self, kind, node_idx, arguments, scope, name_token.start),
+        // The frame address (the saved frame pointer's slot) is a usize.
+        .frameAddress => self.putBuiltinResult(node_idx, try self.type_pool.internSizeInt(false)),
+        .splat, .shuffle, .reduce, .select => unsupportedLowering(self, node_idx, arguments, scope, name_token.start),
     };
 }
 
@@ -183,9 +187,18 @@ fn analyzeVector(self: anytype, node_idx: Node.Index, arguments: []const u32, sc
     return self.putBuiltinResult(node_idx, try self.type_pool.internPrimitive(.type_type));
 }
 
+/// The address of a pointer, an optional pointer or a function (the
+/// address a call goes to).
 fn analyzeIntFromPtr(self: anytype, node_idx: Node.Index, arguments: []const u32, scope: *Scope, start: u32) !Type.Id {
+    // An operand already said wrong is not said wrong again here.
+    const errors_before = self.diags.error_count;
     const source_type = try self.analyzeNode(arguments[0], scope);
-    if (self.type_pool.get(source_type).data != .pointer) try self.reportError(4003, .sema, start, "@intFromPtr requires a pointer");
+    const valid = switch (self.type_pool.get(source_type).data) {
+        .pointer, .function => true,
+        .optional => |optional| self.type_pool.get(optional.child_type).data == .pointer,
+        else => self.diags.error_count != errors_before,
+    };
+    if (!valid) try self.reportError(4003, .sema, start, "@intFromPtr requires a pointer");
     return self.putBuiltinResult(node_idx, try self.type_pool.internSizeInt(false));
 }
 

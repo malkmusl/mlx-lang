@@ -8,6 +8,8 @@ const lir = @import("../lir.zig");
 const Inst = lir.Inst;
 const lvalue = @import("lvalue.zig");
 const slices = @import("slices.zig");
+const optionals = @import("optionals.zig");
+const globals = @import("globals.zig");
 const lvalue_semantics = @import("../../semantic/expressions/lvalue.zig");
 
 const Core = enum { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr };
@@ -27,6 +29,9 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const tag = builder.sema.ast_tree.tokens[node.main_token].tag;
     if (syntax_operators.isAssignment(tag)) return lowerAssignment(builder, node_index, tag);
     if (semantic_operators.isLogical(tag)) return lowerLogical(builder, node_index, tag);
+    if (semantic_operators.isComparison(tag)) {
+        if (taggedOperand(builder, node.data.lhs) or taggedOperand(builder, node.data.rhs)) return lowerPresenceComparison(builder, node_index, tag);
+    }
 
     const lhs = try builder.lowerNode(node.data.lhs) orelse return null;
     const rhs = try builder.lowerNode(node.data.rhs) orelse return null;
@@ -47,6 +52,43 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const core = coreForToken(tag) orelse return null;
     const result = try emitPolicy(builder, core, policyForToken(tag), lhs, rhs, type_id);
     return result;
+}
+
+/// An optional whose null is no niche of its payload (optionals.zig).
+fn taggedOperand(builder: anytype, operand: Node.Index) bool {
+    const type_id = builder.sema.node_types.get(operand) orelse return false;
+    return builder.sema.type_pool.taggedOptionalChild(type_id) != null or
+        builder.sema.type_pool.optionalAggregateChild(type_id) != null;
+}
+
+/// `x == null` and `x != null` of such an optional (`?u32`, `?Point`): its presence
+/// against 0 (its payload may be 0 and present). Other comparisons of one
+/// are refused.
+fn lowerPresenceComparison(builder: anytype, node_index: Node.Index, tag: Tag) !?Inst.Index {
+    const node = builder.sema.ast_tree.nodes.get(node_index);
+    const nodes = builder.sema.ast_tree.nodes;
+    const optional_node = if (nodes.get(node.data.rhs).tag == .null_literal)
+        node.data.lhs
+    else if (nodes.get(node.data.lhs).tag == .null_literal)
+        node.data.rhs
+    else
+        null;
+    if ((tag != .equal_equal and tag != .bang_equal) or optional_node == null or !taggedOperand(builder, optional_node.?)) {
+        try builder.refuse(node_index, "Stage 0 cannot lower this comparison of an optional value but with null");
+        return null;
+    }
+    const value = try builder.lowerNode(optional_node.?) orelse return null;
+    const optional_type = builder.sema.node_types.get(optional_node.?) orelse return null;
+    const presence = try optionals.presence(builder, value, optional_type, optional_node.?) orelse return null;
+    const type_id = builder.sema.node_types.get(node_index) orelse return null;
+    const byte = try builder.sema.type_pool.internInt(false, 8);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 0 } });
+    return try builder.emitInst(.{
+        .opcode = .icmp,
+        .type_id = type_id,
+        // `== null`: absent, its presence 0.
+        .data = .{ .icmp = .{ .predicate = if (tag == .equal_equal) .eq else .ne, .lhs = presence, .rhs = zero } },
+    });
 }
 
 fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?Inst.Index {
@@ -70,7 +112,7 @@ fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?
         // An aggregate is assigned by copying its bytes into the target's
         // storage. A field, an element and a pointer's target are that
         // storage; a variable holds its address.
-        const destination = if (isMemoryAggregateTarget(builder, node.data.lhs, target_type))
+        const destination = if (try isMemoryAggregateTarget(builder, node.data.lhs, target_type))
             address
         else
             try builder.emitInst(.{ .opcode = .load, .type_id = target_type, .data = .{ .load = .{ .ptr = address } } });
@@ -107,19 +149,19 @@ fn emitPointerStep(builder: anytype, base: Inst.Index, index: Inst.Index, type_i
     });
 }
 
-fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Type.Id) bool {
+fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Type.Id) !bool {
     const node = builder.sema.ast_tree.nodes.get(node_index);
     const addressesInlineStorage = node.tag == .field_access or node.tag == .array_access or
         (node.tag == .unary_op and builder.sema.ast_tree.tokens[node.main_token].tag == .dot_asterisk);
     if (!addressesInlineStorage) return false;
+    // Another module's variable named through its module (`other.state =
+    // ...`) is a variable: its word holds the address of its bytes.
+    if (node.tag == .field_access and (try globals.named(builder, node_index)) != null) return false;
     return isMemoryAggregate(builder, type_id);
 }
 
 fn isMemoryAggregate(builder: anytype, type_id: Type.Id) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 fn lowerLogical(builder: anytype, node_index: Node.Index, tag: Tag) !?Inst.Index {
@@ -194,8 +236,13 @@ fn emitShift(builder: anytype, spec: ShiftSpec, lhs: Inst.Index, rhs: Inst.Index
     } else {
         if (builder.runtime_safety) try emitCheckedShiftCount(builder, rhs, type_id);
     }
+    // A left shift of a narrow integer loses the bits shifted out: the
+    // result cut to the type's width, sign-extended when signed (as the
+    // selfhost compiler lowers it); `<<|` saturates instead.
     const shifted = if (spec.saturating_result)
         try emitPolicy(builder, spec.direction, .saturating, lhs, count, type_id)
+    else if (spec.direction == .shl)
+        try wrapToWidth(builder, try emitCore(builder, .shl, lhs, count, type_id), type_id)
     else
         try emitPolicy(builder, spec.direction, .checked, lhs, count, type_id);
     const combiner = spec.combiner orelse return shifted;
@@ -205,29 +252,112 @@ fn emitShift(builder: anytype, spec: ShiftSpec, lhs: Inst.Index, rhs: Inst.Index
     };
 }
 
+/// `-operand` of an integer: `0 - operand`, checked as a subtraction is
+/// (-128 as an i8 and any u8 but 0 trap with runtime safety).
+pub fn negate(builder: anytype, operand: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    return emitPolicy(builder, .sub, .checked, zero, operand, type_id);
+}
+
 fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs: Inst.Index, type_id: Type.Id) !Inst.Index {
     if (builder.runtime_safety and (core == .div or core == .rem) and !builder.sema.type_pool.get(type_id).isFloat()) {
         try emitNonZeroCheck(builder, rhs, type_id);
     }
     const raw = try emitCore(builder, core, lhs, rhs, type_id);
-    if (policy == .wrapping) return maskToWidth(builder, raw, type_id);
+    // A wrapping result is the type's low bits as it holds them: an i8's
+    // sign-extended (-1 *% 1 is -1, not 0xFF), a u8's zero-extended.
+    if (policy == .wrapping) return wrapToWidth(builder, raw, type_id);
     const type_value = builder.sema.type_pool.get(type_id);
     const integer = if (type_value.data == .integer) type_value.data.integer else return raw;
-    if (integer.is_signed or integer.bits >= 64 or integer.bits == 0) return raw;
+    if (integer.is_signed) return signedBounds(builder, core, policy, lhs, rhs, raw, type_id, integer.bits);
+    if (integer.bits >= 64 or integer.bits == 0) return raw;
     const max_value = (@as(u64, 1) << @intCast(integer.bits)) - 1;
     const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
     const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
-    const overflow = if (core == .sub)
+    const narrow_overflow = if (core == .sub)
         try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ult, .lhs = lhs, .rhs = rhs } } })
     else if (core == .add or core == .mul or core == .shl)
         try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ugt, .lhs = raw, .rhs = max } } })
     else
         return raw;
+    // A product of two values wider than 32 bits can pass 64 bits, and
+    // its 64-bit result is then no longer above the type's maximum.
+    const overflow = if (core == .mul and integer.bits > 32) overflow: {
+        const wide = try productLeavesWord(builder, lhs, rhs, raw, type_id);
+        const yes = try builder.emitInst(.{ .opcode = .const_i, .type_id = bool_type, .data = .{ .const_i = 1 } });
+        break :overflow try selectSaturated(builder, wide, narrow_overflow, yes, bool_type);
+    } else narrow_overflow;
     if (policy == .checked) {
         if (builder.runtime_safety) try emitTrapIf(builder, overflow);
         return raw;
     }
     return selectSaturated(builder, overflow, raw, if (core == .sub) null else max, type_id);
+}
+
+/// A signed type narrower than 64 bits: its operands are sign-extended,
+/// so the exact sum, difference, product or quotient is in the 64-bit
+/// result, and it overflows where it leaves the type's bounds. A checked
+/// operation traps there (with runtime safety); a saturating one stops at
+/// the bound it passed.
+fn signedBounds(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs: Inst.Index, raw: Inst.Index, type_id: Type.Id, bits: u16) !Inst.Index {
+    if (bits >= 64 or bits == 0) return raw;
+    if (core != .add and core != .sub and core != .mul and core != .div) return raw;
+    if (policy == .checked and !builder.runtime_safety) return raw;
+    const max_value: u64 = (@as(u64, 1) << @intCast(bits - 1)) - 1;
+    const min_value: u64 = ~max_value;
+    const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
+    const min = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = min_value } });
+    const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+    // A product of two values wider than 32 bits can pass 64 bits; the
+    // exact result is then not in the 64-bit one.
+    const wide = if (core == .mul and bits > 32) try productLeavesWord(builder, lhs, rhs, raw, type_id) else null;
+    const above = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .gt, .lhs = raw, .rhs = max } } });
+    if (policy == .checked) {
+        if (wide) |overflow| try emitTrapIf(builder, overflow);
+        try emitTrapIf(builder, above);
+        const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
+        try emitTrapIf(builder, below);
+        return raw;
+    }
+    // (Both bounds are compared with the exact result: what a select
+    // keeps is stored at the type's width.)
+    const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
+    const upper = try selectSaturated(builder, above, raw, max, type_id);
+    const bounded = try selectSaturated(builder, below, upper, min, type_id);
+    const overflow = wide orelse return bounded;
+    // Past 64 bits the product's sign is its operands' signs together:
+    // below the minimum when they differ, above the maximum when not.
+    const signs = try emitCore(builder, .bit_xor, lhs, rhs, type_id);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    const negative = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = signs, .rhs = zero } } });
+    const bound = try selectSaturated(builder, negative, max, min, type_id);
+    return selectSaturated(builder, overflow, bounded, bound, type_id);
+}
+
+/// Whether `lhs * rhs` passed 64 bits, `raw` being its 64-bit result: it
+/// did where `raw / lhs` is not `rhs` (lhs 0 never does).
+fn productLeavesWord(builder: anytype, lhs: Inst.Index, rhs: Inst.Index, raw: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    const one = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 1 } });
+    const is_zero = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .eq, .lhs = lhs, .rhs = zero } } });
+    const divisor = try selectSaturated(builder, is_zero, lhs, one, type_id);
+    const quotient = try emitCore(builder, .div, raw, divisor, type_id);
+    const compared = try selectSaturated(builder, is_zero, quotient, rhs, type_id);
+    return builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ne, .lhs = compared, .rhs = rhs } } });
+}
+
+/// `value` as an integer narrower than 64 bits holds it in its register:
+/// its low bits, zero-extended when unsigned, sign-extended when signed.
+pub fn wrapToWidth(builder: anytype, value: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const type_value = builder.sema.type_pool.get(type_id);
+    if (type_value.data != .integer or !type_value.data.integer.is_signed) return maskToWidth(builder, value, type_id);
+    const width = type_value.data.integer.bits;
+    if (width == 0 or width >= 64) return value;
+    const shift = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 64 - width } });
+    const raised = try emitCore(builder, .shl, value, shift, type_id);
+    // (A right shift of a signed type is arithmetic.)
+    return emitCore(builder, .shr, raised, shift, type_id);
 }
 
 fn maskToWidth(builder: anytype, value: Inst.Index, type_id: Type.Id) !Inst.Index {

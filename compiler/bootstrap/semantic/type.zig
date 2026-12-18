@@ -220,6 +220,13 @@ pub const TypePool = struct {
         size: u64,
         alignment: u64,
         is_nonexhaustive: bool,
+        /// False while the aggregate's fields are being resolved
+        /// (reserveAggregate): it has no layout yet.
+        complete: bool = true,
+        /// The analysis that declared it (its address; 0: none), which
+        /// holds its methods and constants for any module that meets a
+        /// value of it.
+        owner: usize = 0,
     };
 
     allocator: std.mem.Allocator,
@@ -457,6 +464,47 @@ pub const TypePool = struct {
         explicit_copyability: ?Copyability,
         is_nonexhaustive: bool,
     ) !Type.Id {
+        const type_id = try self.reserveAggregate(kind);
+        try self.completeAggregate(type_id, field_inputs, backing_type, explicit_copyability, is_nonexhaustive);
+        return type_id;
+    }
+
+    /// A new aggregate type of no fields and no layout yet: its id names it
+    /// while its fields are resolved, so a field can point to the aggregate
+    /// itself (or to one that points back) and its methods and constants
+    /// can name it. completeAggregate gives it its fields and layout.
+    pub fn reserveAggregate(self: *TypePool, kind: AggregateKind) !Type.Id {
+        const aggregate_id: u32 = @intCast(self.aggregates.items.len);
+        try self.aggregates.append(self.allocator, .{
+            .kind = kind,
+            .fields_start = @intCast(self.aggregate_fields.items.len),
+            .fields_len = 0,
+            .backing_type = null,
+            .size = 0,
+            .alignment = 1,
+            .is_nonexhaustive = false,
+            .complete = false,
+        });
+        const aggregate = Type.Aggregate{ .id = aggregate_id };
+        const data: Type.Data = switch (kind) {
+            .@"struct" => .{ .@"struct" = aggregate },
+            .@"enum" => .{ .@"enum" = aggregate },
+            .@"union" => .{ .@"union" = aggregate },
+            .error_set => .{ .error_set = aggregate },
+            .tuple => .{ .tuple = aggregate },
+        };
+        return self.intern(data, .copyable);
+    }
+
+    pub fn completeAggregate(
+        self: *TypePool,
+        type_id: Type.Id,
+        field_inputs: []const AggregateFieldInput,
+        backing_type: ?Type.Id,
+        explicit_copyability: ?Copyability,
+        is_nonexhaustive: bool,
+    ) !void {
+        const kind = (self.aggregateInfo(type_id) orelse return error.UnknownLayout).kind;
         const fields_start: u32 = @intCast(self.aggregate_fields.items.len);
         var size: u64 = 0;
         var alignment: u64 = 1;
@@ -511,8 +559,13 @@ pub const TypePool = struct {
             size = alignForward(size, alignment);
         }
 
-        const aggregate_id: u32 = @intCast(self.aggregates.items.len);
-        try self.aggregates.append(self.allocator, .{
+        const aggregate_id = switch (self.get(type_id).data) {
+            inline .@"struct", .@"enum", .@"union", .error_set, .tuple => |aggregate| aggregate.id,
+            else => unreachable,
+        };
+        const owner = self.aggregates.items[aggregate_id].owner;
+        self.aggregates.items[aggregate_id] = .{
+            .owner = owner,
             .kind = kind,
             .fields_start = fields_start,
             .fields_len = @intCast(field_inputs.len),
@@ -520,16 +573,17 @@ pub const TypePool = struct {
             .size = size,
             .alignment = alignment,
             .is_nonexhaustive = is_nonexhaustive,
-        });
-        const aggregate = Type.Aggregate{ .id = aggregate_id };
-        const data: Type.Data = switch (kind) {
-            .@"struct" => .{ .@"struct" = aggregate },
-            .@"enum" => .{ .@"enum" = aggregate },
-            .@"union" => .{ .@"union" = aggregate },
-            .error_set => .{ .error_set = aggregate },
-            .tuple => .{ .tuple = aggregate },
+            .complete = true,
         };
-        return self.intern(data, copyability);
+        self.types.items[type_id].copyability = copyability;
+    }
+
+    pub fn setAggregateOwner(self: *TypePool, type_id: Type.Id, owner: usize) void {
+        const aggregate_id = switch (self.get(type_id).data) {
+            inline .@"struct", .@"enum", .@"union", .error_set, .tuple => |aggregate| aggregate.id,
+            else => return,
+        };
+        self.aggregates.items[aggregate_id].owner = owner;
     }
 
     pub fn aggregateInfo(self: *const TypePool, type_id: Type.Id) ?AggregateInfo {
@@ -640,15 +694,21 @@ pub const TypePool = struct {
             .size_int => 64,
             .pointer => |ptr| if (ptr.size == .Slice) 128 else 64,
             .function => 64,
+            // An optional pointer is the pointer (null its zero); any other
+            // optional is its payload followed by a presence byte (as the
+            // selfhost compiler lays it out, sema/types/store.mlx). An
+            // optional slice is sized so too (17 bytes), though its null
+            // is its two words' (0, 0) and the byte after them is not used.
             .optional => |optional| blk: {
                 const child = self.get(optional.child_type);
-                if (child.data == .pointer) break :blk try self.bitSizeOf(optional.child_type);
-                return error.UnknownLayout;
+                if (child.data == .pointer and child.data.pointer.size != .Slice) break :blk try self.bitSizeOf(optional.child_type);
+                break :blk std.math.add(u64, try self.bitSizeOf(optional.child_type), 8) catch error.Overflow;
             },
             .array => |array| std.math.mul(u64, array.len, try self.bitSizeOf(array.child_type)) catch error.Overflow,
             .vector => |vector| std.math.mul(u64, vector.len, try self.bitSizeOf(vector.child_type)) catch error.Overflow,
             .@"struct", .@"enum", .@"union", .error_set, .tuple => blk: {
                 const info = self.aggregateInfo(id) orelse return error.UnknownLayout;
+                if (!info.complete) return error.UnknownLayout;
                 break :blk std.math.mul(u64, info.size, 8) catch error.Overflow;
             },
             .primitive => |primitive| switch (primitive) {
@@ -662,6 +722,70 @@ pub const TypePool = struct {
                 else => error.UnknownLayout,
             },
             else => error.UnknownLayout,
+        };
+    }
+
+    /// A value of two words in registers and as an argument or a result:
+    /// a slice or an optional slice (the pointer and the length; an
+    /// optional slice's null is pointer 0, length 0, as the selfhost
+    /// compiler has it), or a tagged optional (taggedOptionalChild: the
+    /// payload and its presence, 1 or 0).
+    pub fn isTwoWordValue(self: *const TypePool, id: Type.Id) bool {
+        if (id >= self.types.items.len) return false;
+        if (self.taggedOptionalChild(id) != null) return true;
+        const value = self.get(id);
+        const slice = switch (value.data) {
+            .optional => |optional| self.get(optional.child_type),
+            else => value,
+        };
+        return slice.data == .pointer and slice.data.pointer.size == .Slice;
+    }
+
+    /// A value held as the address of its bytes: an array, a struct, a
+    /// union or a tuple, or an optional of one (optionalAggregateChild).
+    pub fn isAggregateValue(self: *const TypePool, id: Type.Id) bool {
+        if (id >= self.types.items.len) return false;
+        return switch (self.get(id).data) {
+            .array, .@"struct", .@"union", .tuple => true,
+            .optional => self.optionalAggregateChild(id) != null,
+            else => false,
+        };
+    }
+
+    /// The payload type of an optional of an array, a struct, a union or a
+    /// tuple. Such an optional is an aggregate (held as the address of its
+    /// bytes): the payload's bytes, then the presence byte (bitSizeOf, as
+    /// the selfhost compiler lays it out). null for any other type.
+    pub fn optionalAggregateChild(self: *const TypePool, id: Type.Id) ?Type.Id {
+        if (id >= self.types.items.len) return null;
+        const value = self.get(id);
+        if (value.data != .optional) return null;
+        const child_id = value.data.optional.child_type;
+        return switch (self.get(child_id).data) {
+            .array, .@"struct", .@"union", .tuple => child_id,
+            else => null,
+        };
+    }
+
+    /// The payload type of an optional whose null is not a niche of its
+    /// payload: an integer (up to 64 bits), a bool, an f32 or an f64, an
+    /// enum or an error set, where 0 is a value like any other. It is
+    /// tagged: in storage the payload's bytes and then a presence byte
+    /// (bitSizeOf, as the selfhost compiler lays it out), as a value the
+    /// payload and the presence. null for any other type.
+    pub fn taggedOptionalChild(self: *const TypePool, id: Type.Id) ?Type.Id {
+        if (id >= self.types.items.len) return null;
+        const value = self.get(id);
+        if (value.data != .optional) return null;
+        const child_id = value.data.optional.child_type;
+        return switch (self.get(child_id).data) {
+            .integer => |integer| if (integer.bits <= 64) child_id else null,
+            .size_int, .@"enum", .error_set => child_id,
+            .primitive => |primitive| switch (primitive) {
+                .bool_type, .f32_type, .f64_type => child_id,
+                else => null,
+            },
+            else => null,
         };
     }
 
@@ -686,7 +810,11 @@ pub const TypePool = struct {
             .optional => |optional| self.alignOf(optional.child_type),
             .array => |array| self.alignOf(array.child_type),
             .vector => @min(@as(u64, 16), self.sizeOf(id) catch return error.UnknownLayout),
-            .@"struct", .@"enum", .@"union", .error_set, .tuple => (self.aggregateInfo(id) orelse return error.UnknownLayout).alignment,
+            .@"struct", .@"enum", .@"union", .error_set, .tuple => blk: {
+                const info = self.aggregateInfo(id) orelse return error.UnknownLayout;
+                if (!info.complete) return error.UnknownLayout;
+                break :blk info.alignment;
+            },
             else => error.UnknownLayout,
         };
     }

@@ -35,8 +35,18 @@ pub const X86Gen = struct {
     string_offsets: std.AutoHashMap(lir.Inst.Index, u64),
     /// Virtual address of .rodata section (filled in by generateBinary)
     rodata_vaddr: u64,
+    /// Virtual address of .bss, the modules' variables (set by the caller
+    /// after the first pass, like rodata_vaddr), each global's offset in it
+    /// and its size, laid out by layoutGlobals.
+    data_vaddr: u64 = 0,
+    global_offsets: std.ArrayList(u64) = .empty,
+    data_size: u64 = 0,
     current_function_return_type: ?u32,
     current_hidden_payload_slot: ?i32,
+    /// Where the current function's `sub rsp, imm32` keeps its size: the
+    /// estimate beginFunction gave, patched to what the function's slots
+    /// took once its code is written (finishFrame).
+    frame_size_at: ?u32 = null,
     verbose: bool,
 
     pub fn init(
@@ -73,6 +83,31 @@ pub const X86Gen = struct {
         self.label_arena.deinit();
         self.rodata.deinit(self.allocator);
         self.string_offsets.deinit();
+        self.global_offsets.deinit(self.allocator);
+    }
+
+    /// Gives every global its place in .bss, at its alignment.
+    pub fn layoutGlobals(self: *X86Gen) !void {
+        self.global_offsets.clearRetainingCapacity();
+        var offset: u64 = 0;
+        for (self.lir.globals.items) |global| {
+            const alignment: u64 = @max(global.alignment, 1);
+            offset = (offset + alignment - 1) / alignment * alignment;
+            try self.global_offsets.append(self.allocator, offset);
+            offset += global.size;
+        }
+        self.data_size = (offset + 15) & ~@as(u64, 15);
+    }
+
+    /// The modules' initializers, in the order _start calls them: every
+    /// imported module's, then the root's.
+    pub fn initializerCount(self: *const X86Gen) usize {
+        return self.lir.init_symbols.items.len + @intFromBool(self.lir.root_init != null);
+    }
+
+    pub fn initializerName(self: *const X86Gen, index: usize) []const u8 {
+        const symbol = if (index < self.lir.init_symbols.items.len) self.lir.init_symbols.items[index] else self.lir.root_init.?;
+        return self.lir.symbols.items[symbol];
     }
 
     // ── register allocator ───────────────────────────────────────────────────
@@ -111,13 +146,27 @@ pub const X86Gen = struct {
             } else if (instruction.opcode == .aggregate_copy) {
                 bytes += (self.type_pool.sizeOf(instruction.type_id) catch 8) +
                     (self.type_pool.alignOf(instruction.type_id) catch 8);
-            } else if (instruction.opcode == .call and self.type_pool.aggregateInfo(instruction.type_id) != null) {
+            } else if ((instruction.opcode == .call or instruction.opcode == .cmpxchg) and self.type_pool.aggregateInfo(instruction.type_id) != null) {
                 bytes += (self.type_pool.sizeOf(instruction.type_id) catch 16) +
                     (self.type_pool.alignOf(instruction.type_id) catch 8);
             }
         }
         bytes = (bytes + 15) & ~@as(u64, 15);
         return @intCast(@min(bytes, std.math.maxInt(u32)));
+    }
+
+    /// The function whose code was written last takes the frame its slots
+    /// need, not beginFunction's estimate: a recursion of large functions
+    /// (the self-hosted compiler's checker) would run out of stack with
+    /// frames sized by their instruction count.
+    pub fn finishFrame(self: *X86Gen, enc: *Encoder) void {
+        const at = self.frame_size_at orelse return;
+        self.frame_size_at = null;
+        const used: u64 = @intCast(@max(self.next_stack_slot, 8));
+        const bytes: u32 = @intCast((used + 16 + 15) & ~@as(u64, 15));
+        const estimate = std.mem.readInt(u32, enc.buf.items[at..][0..4], .little);
+        if (bytes >= estimate) return;
+        std.mem.writeInt(u32, enc.buf.items[at..][0..4], bytes, .little);
     }
 
     // ── stack frame helpers ──────────────────────────────────────────────────
@@ -177,10 +226,9 @@ pub const X86Gen = struct {
         return payload.data == .pointer and payload.data.pointer.size == .Slice;
     }
 
+    /// A slice or an optional slice: two words (TypePool.isTwoWordValue).
     pub fn isSlice(self: *const X86Gen, type_id: u32) bool {
-        if (type_id >= self.type_pool.types.items.len) return false;
-        const ty = self.type_pool.get(type_id);
-        return ty.data == .pointer and ty.data.pointer.size == .Slice;
+        return self.type_pool.isTwoWordValue(type_id);
     }
 
     pub fn isByteType(self: *const X86Gen, type_id: u32) bool {
@@ -217,6 +265,23 @@ pub const X86Gen = struct {
         return switch (self.type_pool.get(type_id).data) {
             .integer => |integer| integer.is_signed,
             .size_int => |integer| integer.is_signed,
+            // An enum is read as its backing integer: a member of
+            // enum(i32) is sign-extended, as its constant is.
+            .@"enum" => if (self.type_pool.aggregateInfo(type_id)) |info|
+                (if (info.backing_type) |backing| self.isSignedType(backing) else false)
+            else
+                false,
+            else => false,
+        };
+    }
+
+    /// A 64-bit unsigned integer (u64, usize): one the signed float
+    /// conversions do not cover from 2^63 on.
+    pub fn isUnsignedWord(self: *const X86Gen, type_id: u32) bool {
+        if (type_id >= self.type_pool.types.items.len) return false;
+        return switch (self.type_pool.get(type_id).data) {
+            .integer => |integer| !integer.is_signed and integer.bits == 64,
+            .size_int => |integer| !integer.is_signed,
             else => false,
         };
     }
@@ -256,10 +321,7 @@ pub const X86Gen = struct {
 
     pub fn isAggregate(self: *const X86Gen, type_id: u32) bool {
         if (type_id >= self.type_pool.types.items.len) return false;
-        return switch (self.type_pool.get(type_id).data) {
-            .array, .@"struct", .@"union", .tuple => true,
-            else => false,
-        };
+        return self.type_pool.isAggregateValue(type_id);
     }
 
     pub fn isRegisterAggregate(self: *const X86Gen, type_id: u32) bool {
@@ -334,8 +396,10 @@ pub const X86Gen = struct {
     pub fn generate(self: *X86Gen, writer: anytype) !void {
         if (self.verbose) std.debug.print("[X86Gen] Starting text code generation\n", .{});
 
+        try self.layoutGlobals();
         try writer.print("global _start\nsection .text\n", .{});
         try writer.print("_start:\n", .{});
+        for (0..self.initializerCount()) |index| try writer.print("  call {s}\n", .{self.initializerName(index)});
         // Linux enters with argc at [rsp] followed by argv. A Mlx slice is
         // passed as pointer then length, so every main may optionally accept
         // `[]const [*]const u8` without affecting no-argument mains.
@@ -356,6 +420,12 @@ pub const X86Gen = struct {
                 try self.emitInstText(writer, inst_idx);
             }
         }
+        if (self.lir.globals.items.len > 0) {
+            try writer.print("section .bss\n", .{});
+            for (self.lir.globals.items, 0..) |global, index| {
+                try writer.print("  alignb {d}\nmlx0_global_{d}: resb {d}\n", .{ @max(global.alignment, 1), index, global.size });
+            }
+        }
         if (self.verbose) std.debug.print("[X86Gen] Text code generation complete\n", .{});
     }
 
@@ -369,6 +439,8 @@ pub const X86Gen = struct {
 
     pub fn generateBinary(self: *X86Gen, enc: *Encoder) !void {
         if (self.verbose) std.debug.print("[X86Gen] Starting binary code generation\n", .{});
+
+        try self.layoutGlobals();
 
         // Pass 0: collect all string literals into rodata before emitting any code.
         // We need rodata_vaddr, but that is computed by elf64 after we finish.
@@ -403,6 +475,9 @@ pub const X86Gen = struct {
             // _start stub: pass argv, call main, then exit(rax) or exit(0)
             // for a void main whose return register is intentionally unspecified.
             try enc.defineSymbol("_start");
+            // The modules' storage first: each initializer writes its
+            // module's variables (rsp is as at entry, 16-byte aligned).
+            for (0..self.initializerCount()) |index| try enc.emitCallRel(self.initializerName(index));
             try memory_codegen.emitLoadViaPtr(enc, .rsi, .rsp); // argc / slice length
             try enc.emitMovRegReg(.rdi, .rsp);
             try enc.emitMovRegImm64(.rax, 8);
@@ -426,6 +501,7 @@ pub const X86Gen = struct {
                 try self.emitInstBinary(enc, inst_idx);
             }
         }
+        self.finishFrame(enc);
 
         if (self.verbose) std.debug.print("[X86Gen] Binary code generation complete — applying fixups\n", .{});
         try enc.applyFixups();

@@ -1,5 +1,6 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
+const slices = @import("slices.zig");
 
 pub fn lowerTupleLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
@@ -45,31 +46,9 @@ pub fn lowerTupleLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index 
                 } },
             });
         } else {
-            _ = try builder.emitInst(.{
-                .opcode = .store,
-                .type_id = field.type_id,
-                .data = .{ .store = .{ .ptr = address, .val = value } },
-            });
-        }
-        if (isSlice(builder, field.type_id)) {
-            const length = builder.slice_lengths.get(value) orelse return null;
-            const length_offset = try builder.emitInst(.{
-                .opcode = .const_i,
-                .type_id = offset_type,
-                .data = .{ .const_i = field.offset + 8 },
-            });
-            const length_type = try builder.sema.type_pool.internSizeInt(false);
-            const length_pointer_type = try builder.sema.type_pool.internPtr(length_type, false);
-            const length_address = try builder.emitInst(.{
-                .opcode = .gep,
-                .type_id = length_pointer_type,
-                .data = .{ .gep = .{ .base = base, .index = length_offset, .stride = 1 } },
-            });
-            _ = try builder.emitInst(.{
-                .opcode = .store,
-                .type_id = length_type,
-                .data = .{ .store = .{ .ptr = length_address, .val = length } },
-            });
+            // A slice's two words, a tagged optional's payload and presence
+            // byte (slices.storeValue).
+            try slices.storeValue(builder, address, value, field.type_id, value_node);
         }
     }
     return base;
@@ -140,19 +119,7 @@ pub fn lowerLiteral(builder: anytype, node_index: Node.Index) !?Inst.Index {
                 } },
             });
         } else {
-            _ = try builder.emitInst(.{ .opcode = .store, .type_id = field.type_id, .data = .{ .store = .{ .ptr = address, .val = value } } });
-        }
-        if (isSlice(builder, field.type_id)) {
-            const length = builder.slice_lengths.get(value) orelse return null;
-            const length_offset = try builder.emitInst(.{ .opcode = .const_i, .type_id = offset_type, .data = .{ .const_i = field.offset + 8 } });
-            const length_type = try builder.sema.type_pool.internSizeInt(false);
-            const length_pointer_type = try builder.sema.type_pool.internPtr(length_type, false);
-            const length_address = try builder.emitInst(.{
-                .opcode = .gep,
-                .type_id = length_pointer_type,
-                .data = .{ .gep = .{ .base = base, .index = length_offset, .stride = 1 } },
-            });
-            _ = try builder.emitInst(.{ .opcode = .store, .type_id = length_type, .data = .{ .store = .{ .ptr = length_address, .val = length } } });
+            try slices.storeValue(builder, address, value, field.type_id, value_node);
         }
     }
     return base;
@@ -197,33 +164,14 @@ pub fn lowerFieldResolved(builder: anytype, base_node: Node.Index, field_offset:
         .type_id = pointer_type,
         .data = .{ .gep = .{ .base = base, .index = offset, .stride = 1 } },
     });
-    const result = if (isAggregate(builder, field_type))
-        address
-    else
-        try builder.emitInst(.{ .opcode = .load, .type_id = field_type, .data = .{ .load = .{ .ptr = address } } });
-    if (isSlice(builder, field_type)) {
-        const length_offset = try builder.emitInst(.{ .opcode = .const_i, .type_id = offset_type, .data = .{ .const_i = field_offset + 8 } });
-        const length_type = try builder.sema.type_pool.internSizeInt(false);
-        const length_pointer_type = try builder.sema.type_pool.internPtr(length_type, false);
-        const length_address = try builder.emitInst(.{
-            .opcode = .gep,
-            .type_id = length_pointer_type,
-            .data = .{ .gep = .{ .base = base, .index = length_offset, .stride = 1 } },
-        });
-        const length = try builder.emitInst(.{ .opcode = .load, .type_id = length_type, .data = .{ .load = .{ .ptr = length_address } } });
-        try builder.slice_lengths.put(result, length);
-    }
-    return result;
+    if (isAggregate(builder, field_type)) return address;
+    return try slices.loadValue(builder, address, field_type);
 }
 
 fn isSlice(builder: anytype, type_id: u32) bool {
-    const value_type = builder.sema.type_pool.get(type_id);
-    return value_type.data == .pointer and value_type.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isTwoWordValue(type_id);
 }
 
 fn isAggregate(builder: anytype, type_id: u32) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }

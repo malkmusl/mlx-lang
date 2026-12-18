@@ -56,20 +56,51 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     while (i < num_args) : (i += 1) {
         if (generic_instance != null and argumentIsComptime(builder, target, i)) continue;
         const argument_node = builder.sema.ast_tree.extra_data[extra_start + 1 + i];
-        const argument = try builder.lowerNode(argument_node);
-        const argument_type = builder.sema.node_types.get(argument_node) orelse 0;
+        const errors_before = builder.sema.diags.error_count;
+        const parameter_type = parameterType(builder, target, i);
+        const lowered_argument = if (parameter_type) |parameter|
+            try builder.lowerTyped(argument_node, parameter)
+        else
+            try builder.lowerNode(argument_node);
+        var argument = lowered_argument orelse {
+            // An argument the lowering cannot translate is an error at its
+            // place, not a crash of the compiler.
+            if (builder.sema.diags.error_count == errors_before) try builder.refuse(argument_node, "Stage 0 cannot lower this argument");
+            return null;
+        };
+        // A tagged optional's payload goes in an integer register (as the
+        // parameter takes it), an f64's too: it is passed as the optional.
+        if (parameter_type != null and builder.sema.type_pool.taggedOptionalChild(parameter_type.?) != null and
+            builder.lir.insts.items[argument].type_id != parameter_type.?)
+        {
+            const payload = argument;
+            argument = try builder.emitInst(.{ .opcode = .bitcast, .type_id = parameter_type.?, .data = .{ .bitcast = payload } });
+            if (builder.slice_lengths.get(payload)) |presence| try builder.slice_lengths.put(argument, presence);
+        }
+        // An optional slice parameter takes two words whatever is passed
+        // (null too), an optional struct's its storage.
+        const argument_type = if (parameter_type != null and (isSlice(builder, parameter_type.?) or
+            builder.sema.type_pool.optionalAggregateChild(parameter_type.?) != null))
+            parameter_type.?
+        else
+            builder.sema.node_types.get(argument_node) orelse 0;
         const abi_argument = if (isAggregate(builder, argument_type))
             try builder.emitInst(.{
                 .opcode = .aggregate_copy,
                 .type_id = argument_type,
-                .data = .{ .aggregate_copy = argument.? },
+                .data = .{ .aggregate_copy = argument },
             })
         else
-            argument.?;
+            argument;
         try arguments.append(builder.allocator, abi_argument);
         runtime_args += 1;
         if (isSlice(builder, argument_type)) {
-            const length = builder.slice_lengths.get(argument.?) orelse return null;
+            const length = builder.slice_lengths.get(argument) orelse {
+                // A slice whose length the lowering lost is an error, not
+                // a call left out of the program.
+                try builder.refuse(argument_node, "Stage 0 cannot lower this slice value: its length is not known here");
+                return null;
+            };
             try arguments.append(builder.allocator, length);
             runtime_args += 1;
         }
@@ -136,15 +167,11 @@ fn genericTargetName(builder: anytype, target_node: Node.Index) []const u8 {
 }
 
 fn isSlice(builder: anytype, type_id: Type.Id) bool {
-    const ty = builder.sema.type_pool.get(type_id);
-    return ty.data == .pointer and ty.data.pointer.size == .Slice;
+    return builder.sema.type_pool.isTwoWordValue(type_id);
 }
 
 fn isAggregate(builder: anytype, type_id: Type.Id) bool {
-    return switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => true,
-        else => false,
-    };
+    return builder.sema.type_pool.isAggregateValue(type_id);
 }
 
 fn argumentIsComptime(builder: anytype, target_node: Node.Index, argument_offset: u32) bool {
@@ -173,4 +200,29 @@ fn isSliceErrorUnion(builder: anytype, type_id: Type.Id) bool {
     if (ty.data != .error_union) return false;
     const payload = builder.sema.type_pool.get(ty.data.error_union.payload);
     return payload.data == .pointer and payload.data.pointer.size == .Slice;
+}
+
+/// The type of parameter `index` of the function `target` names (not
+/// counting a receiver passed implicitly), when it is a float (a float
+/// literal passed to it has that type's bits) or an optional slice, tagged
+/// or aggregate (null passed to it has a length or a presence): the
+/// argument is lowered as one (lowerTyped).
+fn parameterType(builder: anytype, target: Node.Index, index: u32) ?u32 {
+    const function_type = builder.sema.node_types.get(target) orelse return null;
+    const value = builder.sema.type_pool.get(function_type);
+    if (value.data != .function) return null;
+    const function = value.data.function;
+    const offset: u32 = @intFromBool(implicitMethodReceiver(builder, target) != null);
+    if (index + offset >= function.params_len) return null;
+    const parameter = builder.sema.type_pool.extra_type_ids.items[function.params_start + index + offset];
+    // null passed for an optional slice is the pair (0, 0), for a `?u32`
+    // or a `?Point` an optional with presence 0 (lowerTyped).
+    if (builder.sema.type_pool.get(parameter).data == .optional and
+        (isSlice(builder, parameter) or builder.sema.type_pool.optionalAggregateChild(parameter) != null)) return parameter;
+    const parameter_value = builder.sema.type_pool.get(parameter);
+    if (parameter_value.data != .primitive) return null;
+    return switch (parameter_value.data.primitive) {
+        .f32_type, .f64_type => parameter,
+        else => null,
+    };
 }

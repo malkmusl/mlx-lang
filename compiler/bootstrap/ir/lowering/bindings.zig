@@ -2,6 +2,7 @@ const std = @import("std");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const slices = @import("slices.zig");
+const globals = @import("globals.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -55,10 +56,7 @@ fn lowerVar(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Ins
 /// what a pointer points to), it gets a copy, not the place's address. A
 /// literal, a call's result and an undefined value are storage of their own.
 fn ownedValue(builder: anytype, value_node: Node.Index, value: Inst.Index, type_id: u32) std.mem.Allocator.Error!Inst.Index {
-    switch (builder.sema.type_pool.get(type_id).data) {
-        .array, .@"struct", .@"union", .tuple => {},
-        else => return value,
-    }
+    if (!builder.sema.type_pool.isAggregateValue(type_id)) return value;
     switch (builder.sema.ast_tree.nodes.get(value_node).tag) {
         .aggregate_literal, .array_literal, .tuple_literal, .undefined_literal, .call => return value,
         else => {},
@@ -69,13 +67,29 @@ fn ownedValue(builder: anytype, value_node: Node.Index, value: Inst.Index, type_
 fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_idx);
     const type_id = builder.sema.node_types.get(node_idx) orelse return null;
-    if (builder.sema.const_values.get(node_idx)) |value| {
-        return try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = value } });
-    }
-    const type_data = builder.sema.type_pool.types.items[type_id];
+    // (A constant optional whose null is no niche of its payload, `?u8`,
+    // is read from its storage: its folded value is 0 for null and for 0.)
     const token = builder.sema.ast_tree.tokens[node.main_token];
     const source = builder.sema.diags.source_manager.getFile(builder.sema.source_id).?.content;
     const name = source[token.start..token.end];
+    if (builder.sema.const_values.get(node_idx)) |value| {
+        if (!optionalWithPresence(builder, type_id)) {
+            return try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = value } });
+        }
+        // A module's constant: its initializer, as the optional.
+        if (!builder.var_addresses.contains(name)) {
+            const declaration = builder.sema.resolved_decls.get(node_idx) orelse null;
+            if (declaration != null and declaration.? < builder.sema.ast_tree.nodes.len and
+                builder.sema.ast_tree.nodes.get(declaration.?).tag == .const_decl)
+            {
+                const initializer = builder.sema.ast_tree.extra_data[builder.sema.ast_tree.nodes.get(declaration.?).data.rhs + 1];
+                return builder.lowerTyped(initializer, type_id);
+            }
+            try builder.refuse(node_idx, "Stage 0 cannot lower this constant optional");
+            return null;
+        }
+    }
+    const type_data = builder.sema.type_pool.types.items[type_id];
 
     const resolved = builder.sema.resolved_decls.get(node_idx);
     const namesFunctionDeclaration = if (resolved) |declaration_index|
@@ -83,7 +97,10 @@ fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Err
     else
         false;
     if (type_data.data == .function and namesFunctionDeclaration) {
-        const symbol = try builder.lir.internModuleSymbol(builder.sema.module_id orelse 0, name);
+        // A method named in its own aggregate (`none()` inside the struct)
+        // is the method's symbol, not a module function's.
+        const symbol_name = if (builder.sema.methodForDeclaration(resolved.?)) |method| method.qualified_name else name;
+        const symbol = try builder.lir.internModuleSymbol(builder.sema.module_id orelse 0, symbol_name);
         return try builder.emitInst(.{
             .opcode = .func_sym,
             .type_id = type_id,
@@ -91,6 +108,15 @@ fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Err
         });
     }
 
+    if (try globals.named(builder, node_idx)) |global| {
+        return try slices.loadValue(builder, try globals.address(builder, global.word, type_id), type_id);
+    }
     const address = builder.var_addresses.get(name) orelse return null;
     return try slices.loadValue(builder, address, type_id);
+}
+
+/// An optional with a presence byte (optionals.zig): `?u8`, `?Point`.
+fn optionalWithPresence(builder: anytype, type_id: u32) bool {
+    return builder.sema.type_pool.taggedOptionalChild(type_id) != null or
+        builder.sema.type_pool.optionalAggregateChild(type_id) != null;
 }
