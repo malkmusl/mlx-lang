@@ -16,6 +16,9 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
     var has_else = false;
     var named_members = std.StringHashMap(void).init(sema.allocator);
     defer named_members.deinit();
+    // The enum members an arm names in full (`Kind.eq =>`), by value.
+    var matched_values = std.AutoHashMap(u64, void).init(sema.allocator);
+    defer matched_values.deinit();
     var result_type: ?Type.Id = null;
     var arm: u32 = 0;
     while (arm < arm_count) : (arm += 1) {
@@ -40,7 +43,12 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
                 try sema.node_types.put(first, subject_id);
                 try sema.const_values.put(first, field.value orelse 0);
                 try named_members.put(name, {});
-            } else try requirePatternType(sema, first, subject_id, scope);
+            } else {
+                try requirePatternType(sema, first, subject_id, scope);
+                if (kind == 1 and subject.data == .@"enum") {
+                    if (sema.const_values.get(first)) |value| try matched_values.put(value, {});
+                }
+            }
             if (kind == 2) try requirePatternType(sema, second, subject_id, scope);
         }
         const body_type = try sema.analyzeNode(body, scope);
@@ -62,13 +70,26 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
     }
     const aggregate_info = if (subject.data == .@"enum" or subject.data == .@"union") sema.type_pool.aggregateInfo(subject_id) else null;
     const closed_aggregate_exhaustive = aggregate_info != null and !aggregate_info.?.is_nonexhaustive and
-        named_members.count() == aggregate_info.?.fields_len;
+        (named_members.count() == aggregate_info.?.fields_len or
+            (subject.data == .@"enum" and enumValuesCovered(sema, subject_id, &named_members, &matched_values)));
     if (!has_else and !closed_aggregate_exhaustive and (subject.isInteger() or subject.data == .@"enum" or subject.data == .@"union")) {
         try sema.reportError(4005, .sema, sema.ast_tree.tokens[node.main_token].start, "match is not exhaustive; add an else arm");
     }
     const result = result_type orelse try sema.type_pool.internPrimitive(.void_type);
     try sema.node_types.put(node_index, result);
     return result;
+}
+
+/// Whether every member of the enum is named by an arm, as `.member` or in
+/// full (`Kind.member`).
+fn enumValuesCovered(sema: anytype, subject_id: Type.Id, named_members: *std.StringHashMap(void), matched_values: *std.AutoHashMap(u64, void)) bool {
+    const fields = sema.type_pool.aggregateFields(subject_id) orelse return false;
+    for (fields) |field| {
+        if (named_members.contains(field.name)) continue;
+        if (matched_values.contains(field.value orelse 0)) continue;
+        return false;
+    }
+    return true;
 }
 
 fn requirePatternType(sema: anytype, pattern: Node.Index, subject: Type.Id, scope: *Scope) !void {
