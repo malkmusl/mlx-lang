@@ -517,6 +517,10 @@ pub const Sema = struct {
                     try self.const_values.put(node_idx, value);
                 }
             }
+        } else if (valid and kind == .bitCast and target.isInteger() and source.isInteger()) {
+            // The same bits read at the target's signedness:
+            // `@bitCast(u8, @intCast(i8, -8))` is 248.
+            if (self.const_values.get(args[1])) |value| try self.const_values.put(node_idx, integer_semantics.wrapped(target, value));
         } else if (valid and (kind == .bitCast or kind == .ptrFromInt or kind == .enumFromInt)) {
             if (self.const_values.get(args[1])) |value| try self.const_values.put(node_idx, value);
         }

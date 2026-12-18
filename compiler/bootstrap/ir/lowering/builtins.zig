@@ -105,6 +105,13 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
             if (kind == .intCast and isInteger(builder, source_type) and isInteger(builder, target_type)) {
                 return try operator_lowering.wrapToWidth(builder, converted, target_type);
             }
+            // So does a bit cast between integers of one width and another
+            // signedness: `@bitCast(u8, @intCast(i8, -8))` is 0xF8 in its
+            // register (zero-extended), as a u8 is everywhere else; an i8
+            // from a u8 is sign-extended.
+            if (kind == .bitCast and isInteger(builder, source_type) and isInteger(builder, target_type)) {
+                return try operator_lowering.wrapToWidth(builder, converted, target_type);
+            }
             return converted;
         }
     }
