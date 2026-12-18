@@ -23,7 +23,7 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     if (is_error_value) {
         _ = try builder.emitInst(.{ .opcode = .ret_error, .type_id = return_type, .data = .{ .ret_error = expression.? } });
     } else if (is_error_union and isSliceErrorUnion(builder, return_type)) {
-        const length = builder.slice_lengths.get(expression.?) orelse return null;
+        const length = try lengthOf(builder, expression.?, node.data.rhs) orelse return null;
         _ = try builder.emitInst(.{
             .opcode = .ret_error_union_slice,
             .type_id = return_type,
@@ -31,8 +31,17 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         });
     } else if (is_error_union) {
         _ = try builder.emitInst(.{ .opcode = .ret_error_union, .type_id = return_type, .data = .{ .ret_error_union = expression.? } });
+    } else if (expression != null and isSliceErrorUnion(builder, return_type)) {
+        // A slice where a `![]T` is returned succeeds with it: its pointer
+        // and its length (a plain `ret` kept the pointer alone).
+        const length = try lengthOf(builder, expression.?, node.data.rhs) orelse return null;
+        _ = try builder.emitInst(.{
+            .opcode = .ret_error_slice,
+            .type_id = return_type,
+            .data = .{ .ret_error_slice = .{ .ptr = expression.?, .len = length } },
+        });
     } else if (expression != null and isSlice(builder, return_type)) {
-        const length = builder.slice_lengths.get(expression.?) orelse return null;
+        const length = try lengthOf(builder, expression.?, node.data.rhs) orelse return null;
         _ = try builder.emitInst(.{
             .opcode = .ret_slice,
             .type_id = return_type,
@@ -41,6 +50,14 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     } else {
         _ = try builder.emitInst(.{ .opcode = .ret, .type_id = return_type, .data = .{ .ret = expression } });
     }
+    return null;
+}
+
+/// A returned slice's length; one the lowering does not know is an error
+/// at the value, not a return left out of the function.
+fn lengthOf(builder: anytype, value: Inst.Index, node_index: Node.Index) !?Inst.Index {
+    if (builder.slice_lengths.get(value)) |length| return length;
+    try builder.refuse(node_index, "Stage 0 cannot lower this slice value: its length is not known here");
     return null;
 }
 
