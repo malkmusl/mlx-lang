@@ -18,7 +18,18 @@
        handler stays (JavaScriptCore has both: SIGBUS keeps the fault's
        kind mlxlibc's, whose SIGSEGV has none, and gives the fault to the
        plugin). Prints "C fault handler ran" once, the report once, and
-       ends with 139. */
+       ends with 139;
+     upcall_plugin dl: a second plugin of Mlx opened with dlopen
+       (libc_upcall_dl_brixos.mlx) registers for the user event as
+       std.live's wake by the bus does, and the C program has SIGUSR1 and
+       SIGUSR2 handlers (WTF's suspend and resume is SIGUSR1's): a user
+       event that is no signal (the bus's wake: no detail) reaches the
+       plugin alone, SIGUSR1 and SIGUSR2 their own C handlers alone, with
+       the C handlers set before the plugin registers and after it; the
+       plugin closed (dlclose, its last handle) leaves the table: such an
+       event is SIGUSR1's again, and no handler of the process takes the
+       kind once the C program's are SIG_DFL; opened again, it is back. */
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -68,7 +79,81 @@ static int chain(void) {
     return 3;
 }
 
+static volatile sig_atomic_t usr1, usr2;
+
+static void on_usr(int number) {
+    if (number == SIGUSR1) usr1++;
+    if (number == SIGUSR2) usr2++;
+}
+
+/* SIGUSR1's and SIGUSR2's handler (on_usr, or SIG_DFL). */
+static int handle_usr(void (*handler)(int)) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGUSR1, &action, 0) | sigaction(SIGUSR2, &action, 0);
+}
+
+static unsigned int (*dl_wakes)(void);
+static int (*dl_wake)(void);
+
+static void *open_dl(void) {
+    void *handle = dlopen("/system/programs/libupcalldl.so", RTLD_NOW);
+    if (!handle) return 0;
+    dl_wakes = (unsigned int (*)(void))dlsym(handle, "upcall_dl_wakes");
+    dl_wake = (int (*)(void))dlsym(handle, "upcall_dl_wake");
+    return dl_wakes && dl_wake ? handle : 0;
+}
+
+/* Up to a second for the counts to reach theirs. */
+static void settle(unsigned int wakes, long one, long two) {
+    for (int i = 0; i < 1000 && (dl_wakes() < wakes || usr1 < one || usr2 < two); i++) usleep(1000);
+    usleep(20000);
+}
+
+/* The plugin's wake, then SIGUSR1, then SIGUSR2: what each reached. */
+static void apart(const char *order) {
+    unsigned int wakes = dl_wakes();
+    long one = usr1, two = usr2;
+    if (dl_wake() != 0) printf("%s: the wake was not sent\n", order);
+    settle(wakes + 1, one, two);
+    raise(SIGUSR1);
+    settle(wakes + 1, one + 1, two);
+    raise(SIGUSR2);
+    settle(wakes + 1, one + 1, two + 1);
+    printf("%s: wake %u SIGUSR1 %ld SIGUSR2 %ld\n", order, dl_wakes() - wakes, (long)usr1 - one, (long)usr2 - two);
+}
+
+static int dl(void) {
+    if (upcall_plugin_handles_user() != 0) return 20;
+    if (handle_usr(on_usr) != 0) return 21;
+    void *handle = open_dl();
+    if (!handle) return 22;
+    apart("C handlers first");
+    if (dlclose(handle) != 0) return 23;
+    /* (The plugin's mapping stays after dlclose: its wake sends the
+       event still, which is no module's now.) */
+    unsigned int wakes = dl_wakes();
+    long one = usr1;
+    dl_wake();
+    settle(wakes, one + 1, 0);
+    printf("closed: wake %u SIGUSR1 %ld\n", dl_wakes() - wakes, (long)usr1 - one);
+    if (handle_usr(SIG_DFL) != 0) return 24;
+    printf("closed, SIG_DFL: user handled %u\n", upcall_plugin_handles_user());
+    handle = open_dl();
+    if (!handle) return 25;
+    printf("opened again: user handled %u\n", upcall_plugin_handles_user());
+    if (handle_usr(on_usr) != 0) return 26;
+    apart("plugin first");
+    if (dlclose(handle) != 0) return 27;
+    if (handle_usr(SIG_DFL) != 0) return 28;
+    printf("closed again, SIG_DFL: user handled %u\n", upcall_plugin_handles_user());
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "dl") == 0) return dl();
     if (argc == 2 && strcmp(argv[1], "fault") == 0) {
         upcall_plugin_fault(0);
         return 3;

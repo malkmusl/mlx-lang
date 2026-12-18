@@ -3430,7 +3430,11 @@ with no signal's number in its detail (std.live's wake by the bus) goes
 to the module registered for the kind, whether a C handler of SIGUSR1 or
 SIGUSR2 came before it or after (WTF suspends threads with SIGUSR1 in
 Voyager), and one with a number to the C program's handler of that
-signal (tools/check_brix_live.sh's case 7, clive).
+signal (tools/check_brix_live.sh's case 7, clive). dlclose of the last
+handle of a module a dlopen named takes the module's handlers out of the
+table (its `__mlx_upcalls_leave`; a later dlopen puts them back, as its
+constructors put them there once): no event goes to a module the
+program let go of.
 
 An event can go to one thread (thread_event, call 100; event_send with
 DETAILED gives a process's event a detail too): it waits in that

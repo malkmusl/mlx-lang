@@ -200,7 +200,9 @@ and where it goes.
   calls): the program's constructors, `main`, `exit`; `__mlx_init`, the
   `DT_INIT` for the other loader's processes.
 - **`dl.mlx`**: `dlopen`, `dlsym` (`RTLD_DEFAULT`, `RTLD_NEXT`), `dlclose`
-  (the mapping stays), `dlerror`, `dladdr`, `dlinfo`, `dl_iterate_phdr`
+  (the mapping stays; on brixOS the last handle of a module a dlopen
+  named takes its handlers out of the upcall's table, a dlopen again
+  puts them back), `dlerror`, `dladdr`, `dlinfo`, `dl_iterate_phdr`
   on the loader's list.
 
 ## Headers

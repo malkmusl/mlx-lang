@@ -34,6 +34,13 @@
 #     plugin's std.crash in place, and a C fault handler that finds
 #     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
 #     fault it does not know) faults again into the plugin's report;
+#     a second plugin opened with dlopen
+#     (tests/threads/libc_upcall_dl_brixos.mlx) registers for the user
+#     event as std.live's wake by the bus does: such an event (no signal
+#     in its detail) reaches it alone and the C program's SIGUSR1 and
+#     SIGUSR2 their own handlers alone, whichever registered first, and
+#     dlclose of its last handle takes it out of the table (opened again,
+#     it is back);
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
 #     sched_getaffinity (also of a thread its gettid names),
@@ -128,6 +135,8 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix tests/threads/libc_futex_brixos.mlx -o "$work/libcfutex"
 "$compiler" --quiet $brix --plugin --stack-arena --soname=libupcallplugin.so --init=upcall_plugin_initialize \
     tests/threads/libc_upcall_plugin_brixos.mlx -o "$work/libupcallplugin.so"
+"$compiler" --quiet $brix --plugin --stack-arena --soname=libupcalldl.so --init=upcall_dl_initialize \
+    tests/threads/libc_upcall_dl_brixos.mlx -o "$work/libupcalldl.so"
 "$compiler" --quiet $brix projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet $brix projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx compiler/libc/api/sched.mlx
@@ -172,7 +181,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "libupcalldl.so=$work/libupcalldl.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -259,6 +268,11 @@ grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts
 [[ $(grep -c '^C fault handler ran$' "$work/upcallchain.out" || true) == 1 ]] || fail "the C fault handler did not run exactly once" "$work/upcallchain.out"
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
 echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
+
+run upcalldl "cupcall dl"
+printf 'C handlers first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed: wake 0 SIGUSR1 1\nclosed, SIG_DFL: user handled 0\nopened again: user handled 1\nplugin first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed again, SIG_DFL: user handled 0\nexit 0\n' > "$work/upcalldl.expected"
+diff "$work/upcalldl.expected" "$work/upcalldl.out" > "$work/upcalldl.diff" || fail "a plugin registered for the user event as std.live's wake is, beside C's SIGUSR1 and SIGUSR2 handlers, and its dlclose: $(cat "$work/upcalldl.diff")" "$work/upcalldl.out"
+echo "ok   a user event that is no signal (std.live's wake by the bus) reaches the plugin registered for it, SIGUSR1 and SIGUSR2 the C program's handlers, whichever came first; dlclose takes the plugin out of the table, dlopen puts it back"
 
 run threadcontrol "cthreadctl ${BRIX_LIBC_SMP:-1}"
 printf 'sets ok\nthreads ok\nnames ok\nclocks ok\nthread control ok\nexit 0\n' > "$work/threadcontrol.expected"
