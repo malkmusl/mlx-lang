@@ -1,4 +1,5 @@
 const std = @import("std");
+const operator_lowering = @import("operators.zig");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const builtin = @import("../../semantic/builtin.zig");
@@ -80,8 +81,20 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
                 }),
                 else => value,
             };
+            // An integer cast keeps the value's low bits as the target holds
+            // them (`@intCast(u32, -1)` is 0xFFFFFFFF, its register too).
+            if (kind == .intCast and isInteger(builder, source_type) and isInteger(builder, target_type)) {
+                return try operator_lowering.wrapToWidth(builder, converted, target_type);
+            }
             return converted;
         }
     }
     return null;
+}
+
+fn isInteger(builder: anytype, type_id: u32) bool {
+    return switch (builder.sema.type_pool.get(type_id).data) {
+        .integer, .size_int => true,
+        else => false,
+    };
 }

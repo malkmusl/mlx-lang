@@ -194,8 +194,13 @@ fn emitShift(builder: anytype, spec: ShiftSpec, lhs: Inst.Index, rhs: Inst.Index
     } else {
         if (builder.runtime_safety) try emitCheckedShiftCount(builder, rhs, type_id);
     }
+    // A left shift of a narrow integer loses the bits shifted out: the
+    // result cut to the type's width, sign-extended when signed (as the
+    // selfhost compiler lowers it); `<<|` saturates instead.
     const shifted = if (spec.saturating_result)
         try emitPolicy(builder, spec.direction, .saturating, lhs, count, type_id)
+    else if (spec.direction == .shl)
+        try wrapToWidth(builder, try emitCore(builder, .shl, lhs, count, type_id), type_id)
     else
         try emitPolicy(builder, spec.direction, .checked, lhs, count, type_id);
     const combiner = spec.combiner orelse return shifted;
@@ -228,6 +233,19 @@ fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs
         return raw;
     }
     return selectSaturated(builder, overflow, raw, if (core == .sub) null else max, type_id);
+}
+
+/// `value` as an integer narrower than 64 bits holds it in its register:
+/// its low bits, zero-extended when unsigned, sign-extended when signed.
+pub fn wrapToWidth(builder: anytype, value: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const type_value = builder.sema.type_pool.get(type_id);
+    if (type_value.data != .integer or !type_value.data.integer.is_signed) return maskToWidth(builder, value, type_id);
+    const width = type_value.data.integer.bits;
+    if (width == 0 or width >= 64) return value;
+    const shift = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 64 - width } });
+    const raised = try emitCore(builder, .shl, value, shift, type_id);
+    // (A right shift of a signed type is arithmetic.)
+    return emitCore(builder, .shr, raised, shift, type_id);
 }
 
 fn maskToWidth(builder: anytype, value: Inst.Index, type_id: Type.Id) !Inst.Index {
