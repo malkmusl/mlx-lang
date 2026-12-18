@@ -3396,6 +3396,21 @@ some kinds itself (the compositor its terminate event) keeps the crash
 report std.crash installed (tools/check_brix_crash.sh).
 projects/brix/tools/events shows the native side.
 
+A process has one upcall, and one table of handlers behind it
+(std/bootstrap/os/upcalls.mlx), even when several modules carry std. In
+a C program mlxlibc owns both (its signals are events: sigaction puts a
+handler in the table); a plugin of Mlx it loads (libvoyager.so, whose
+DT_INIT installs std.crash) or a program of Mlx it runs has its own copy
+of upcalls.mlx, which the loader joins to mlxlibc's before the module's
+constructors run (`__mlx_upcalls_join`, given mlxlibc's
+`__mlxlibc_upcall_handle`, `_release`, `_queue` and `_handles`): the
+module's handlers go into mlxlibc's table, which brings each of their
+events back to the module (its `mlxUpcallJoined`), instead of the module
+setting an upcall over mlxlibc's that took the C program's signals and
+overwrote the routed and claimed kinds. A handler set later wins, as
+sigaction's does (tests/threads/libc_upcall_plugin_brixos.c,
+tools/check_brix_libc.sh).
+
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and
 time.mlx go through ./os/host.mlx, which is host.brixos.mlx there: a

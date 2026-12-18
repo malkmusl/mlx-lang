@@ -5,12 +5,51 @@
 // their handlers here, std.crash the fault's. The upcall runs on a stack
 // of its own, mapped the first time a kind is handled.
 //
+// One table a process. A process holds a copy of this file in each
+// module built with std: mlxlibc (compiler/libc) has one, and so does a
+// plugin of Mlx it loads (libvoyager.so) or a program of Mlx it runs.
+// The C library owns the upcall then (its signals are events, sigaction
+// a handler here): before a module's constructors run, its loader gives
+// the module's copy the owner's registration (__mlx_upcalls_join, an
+// Owner record of mlxlibc's exports), and that copy registers its
+// handlers there instead of setting an upcall of its own. So C's signal
+// handlers and every module's handlers (std.crash's fault, std.live's
+// wake) are one table with one set of routed and claimed kinds, and the
+// owner brings an event of a joined module's kind back to that module
+// (mlxUpcallJoined, an export: the module's arena around its handler).
+// A program with no C library owns its upcall itself, as before.
+//
 // Elsewhere nothing calls this (a Linux program's signals are
 // std.linux.process's).
 const brix = @import("./brix.mlx")
 
 pub const Record = brix.EventRecord
 pub const Handler = fn(record: Record, context: usize) -> void
+
+// The owner's registration a joined copy calls: its size in bytes (a
+// later owner only adds fields at the end) and C functions of the
+// owner's (mlxlibc: sys_calls.brixos.mlx's __mlxlibc_upcall_* exports):
+// - handle(kind, entry, yields) -> 1 when taken: `entry` (the joined
+//   module's mlxUpcallJoined) takes each event of `kind` from now on, in
+//   place of whatever took it; `yields` (1) as handleUnlessQueued;
+// - release(kind, entry): `kind` back to its default while `entry`
+//   still takes it;
+// - queue(kinds) -> 1 when claimed: as queue;
+// - handles(kind) -> 1 when a handler of the process takes `kind`.
+pub const Owner = struct {
+    size: usize
+    handle: usize
+    release: usize
+    queue: usize
+    handles: usize
+}
+const OwnerHandle = fn(kind: usize, entry: usize, yields: usize) -> usize
+const OwnerRelease = fn(kind: usize, entry: usize) -> void
+const OwnerQueue = fn(kinds: usize) -> usize
+const OwnerHandles = fn(kind: usize) -> usize
+// A joined module's entry (mlxUpcallJoined): the kind, the event's record
+// (its address) and the upcall's context.
+const Joined = fn(kind: usize, record: usize, context: usize) -> void
 
 // The kinds there are and the upcall's stack (a crash report runs on it:
 // it is not small).
@@ -42,6 +81,12 @@ pub const FAULT_ADDRESS: usize = 22
 
 var handlers: [KINDS]Handler = undefined // (per run)
 var handled: u32 = 0 // (per run)
+// Of the handled kinds, a joined module's entry for each that one takes
+// (0: this copy's handler). The owner's alone.
+var entries: [KINDS]usize = undefined // (per run)
+// The Owner record when another module owns the upcall (0: this copy
+// owns it, or takes events alone).
+var owner: usize = 0 // (per run)
 // Of those, the kinds whose handler steps aside while the program takes
 // the kind itself (handleUnlessQueued: std.live's wake by the bus).
 var yielding: u32 = 0 // (per run)
@@ -55,8 +100,8 @@ var installed: bool = false // (per run)
 // room in it.
 var takenRecords: [8]Record = undefined // (per run)
 
-// The upcall: every event waiting, each to its kind's handler; then back
-// to where the program was.
+// The upcall: every event waiting, each to its kind's handler (or the
+// joined module that takes it); then back to where the program was.
 export fn mlxUpcall(context: usize) -> void {
     const records: [*]Record = &takenRecords
     while true {
@@ -65,28 +110,70 @@ export fn mlxUpcall(context: usize) -> void {
         var k: usize = 0
         while k < @bitCast(usize, taken) {
             const kind = records[k].kind
-            if @intCast(usize, kind) < KINDS && routed() & brix.Event.bit(kind) != 0 { handlers[@intCast(usize, kind)](records[k], context) }
+            if @intCast(usize, kind) < KINDS && routed() & brix.Event.bit(kind) != 0 {
+                const entry = entries[@intCast(usize, kind)]
+                if entry != 0 {
+                    const joined = unsafe { @ptrFromInt(Joined, entry) }
+                    joined(@intCast(usize, kind), @intFromPtr(&records[k]), context)
+                } else {
+                    handlers[@intCast(usize, kind)](records[k], context)
+                }
+            }
             k += 1
         }
     }
     brix.upcallReturn(context)
 }
 
+// The owner's call for an event of a kind this joined copy's handler
+// takes: the handler, given the event's record (at `record`).
+export fn mlxUpcallJoined(kind: usize, record: usize, context: usize) -> void {
+    if kind >= KINDS || handled & brix.Event.bit(@intCast(u32, kind)) == 0 { return }
+    const given = unsafe { @ptrFromInt(*const Record, record) }
+    handlers[kind](given.*, context)
+}
+
+// The loader of the C library that owns the process's upcall (mlxlibc's
+// loader.mlx, before the module's constructors): this copy registers
+// with `record` (an Owner) from now on.
+export fn __mlx_upcalls_join(record: usize) -> void {
+    if record == 0 { return }
+    const given = unsafe { @ptrFromInt(*const Owner, record) }
+    if given.*.size < @sizeOf(Owner) { return }
+    owner = record
+}
+
+fn ownerRecord() -> *const Owner { return unsafe { @ptrFromInt(*const Owner, owner) } }
+
+fn joinedEntry() -> usize { return unsafe { @intFromPtr(mlxUpcallJoined) } }
+
+// Whether `kind` can have a handler (not halt, not kill).
+fn handleable(kind: u32) -> bool {
+    return kind != 0 && @intCast(usize, kind) < KINDS && kind != brix.Event.HALT && kind != brix.Event.KILL
+}
+
+// The upcall set to this copy's (the first kind handled maps its stack).
+fn install() -> bool {
+    if installed { return true }
+    const stack = brix.map(STACK)
+    if stack < 0 { return false }
+    const entry = unsafe { @intFromPtr(mlxUpcall) }
+    if brix.upcall(entry, @bitCast(usize, stack), STACK) < 0 { return false }
+    installed = true
+    return true
+}
+
 // `handler` runs for each event of `kind` from now on; false when the
 // kind cannot be handled (halt, kill) or the upcall could not be set.
 pub fn handle(kind: u32, handler: Handler) -> bool {
-    if kind == 0 || @intCast(usize, kind) >= KINDS || kind == brix.Event.HALT || kind == brix.Event.KILL { return false }
-    if !installed {
-        const stack = brix.map(STACK)
-        if stack < 0 { return false }
-        const entry = unsafe { @intFromPtr(mlxUpcall) }
-        if brix.upcall(entry, @bitCast(usize, stack), STACK) < 0 { return false }
-        installed = true
+    if !handleable(kind) { return false }
+    if owner != 0 {
+        handlers[@intCast(usize, kind)] = handler
+        return joinedHandle(kind, false)
     }
+    if !install() { return false }
     handlers[@intCast(usize, kind)] = handler
-    handled |= brix.Event.bit(kind)
-    yielding &= ~brix.Event.bit(kind)
-    return claimAll()
+    return take(kind, 0)
 }
 
 // handle, but the handler steps aside while the program takes `kind`
@@ -94,10 +181,57 @@ pub fn handle(kind: u32, handler: Handler) -> bool {
 // traps USR1, which is USER, while std.live's wake by the bus claims
 // USER too: the trap's event went to the bus's handler).
 pub fn handleUnlessQueued(kind: u32, handler: Handler) -> bool {
+    if owner != 0 {
+        if !handleable(kind) { return false }
+        handlers[@intCast(usize, kind)] = handler
+        return joinedHandle(kind, true)
+    }
     if !handle(kind, handler) { return false }
+    return stepAside(kind)
+}
+
+// The owner's table: `kind` to `entry` (0: this copy's handler).
+fn take(kind: u32, entry: usize) -> bool {
+    entries[@intCast(usize, kind)] = entry
+    handled |= brix.Event.bit(kind)
+    yielding &= ~brix.Event.bit(kind)
+    return claimAll()
+}
+
+fn stepAside(kind: u32) -> bool {
     yielding |= brix.Event.bit(kind)
     queued = queuedAsked & ~(handled & ~yielding)
     return claimAll()
+}
+
+// A joined copy's handle: the handler is this copy's, the table the
+// owner's.
+fn joinedHandle(kind: u32, yields: bool) -> bool {
+    const bit = brix.Event.bit(kind)
+    const had = handled & bit
+    handled |= bit
+    const call = unsafe { @ptrFromInt(OwnerHandle, ownerRecord().*.handle) }
+    if call(@intCast(usize, kind), joinedEntry(), if yields { @intCast(usize, 1) } else { @intCast(usize, 0) }) != 0 { return true }
+    if had == 0 { handled &= ~bit }
+    return false
+}
+
+// The owner's side of a joined module's handle (mlxlibc's exports):
+// `entry` takes `kind` from now on, stepping aside as handleUnlessQueued
+// when `yields`.
+pub fn handleFor(kind: u32, entry: usize, yields: bool) -> bool {
+    if !handleable(kind) || entry == 0 || owner != 0 { return false }
+    if !install() { return false }
+    if !take(kind, entry) { return false }
+    return if yields { stepAside(kind) } else { true }
+}
+
+// The owner's side of a joined module's release: `kind` back to its
+// default while `entry` still takes it (a handler set since, a C
+// program's sigaction, keeps it).
+pub fn releaseFor(kind: u32, entry: usize) -> void {
+    if @intCast(usize, kind) >= KINDS || handled & brix.Event.bit(kind) == 0 || entries[@intCast(usize, kind)] != entry { return }
+    release(kind)
 }
 
 // The kinds the program asked to take itself, and the kinds the upcall
@@ -118,6 +252,10 @@ fn claimAll() -> bool {
 // whatever handlers take (theirs win for a kind both name, but a
 // yielding handler's: handleUnlessQueued).
 pub fn queue(kinds: u32) -> bool {
+    if owner != 0 {
+        const call = unsafe { @ptrFromInt(OwnerQueue, ownerRecord().*.queue) }
+        return call(@intCast(usize, kinds)) != 0
+    }
     queuedAsked = kinds
     queued = kinds & ~(handled & ~yielding)
     return claimAll()
@@ -127,14 +265,28 @@ pub fn queue(kinds: u32) -> bool {
 // the program alone).
 pub fn release(kind: u32) -> void {
     if @intCast(usize, kind) >= KINDS { return }
+    if owner != 0 {
+        handled &= ~brix.Event.bit(kind)
+        const call = unsafe { @ptrFromInt(OwnerRelease, ownerRecord().*.release) }
+        call(@intCast(usize, kind), joinedEntry())
+        return
+    }
     handled &= ~brix.Event.bit(kind)
     yielding &= ~brix.Event.bit(kind)
     queued = queuedAsked & ~(handled & ~yielding)
     _ = claimAll()
 }
 
-// Whether a handler takes `kind`.
-pub fn handles(kind: u32) -> bool { return @intCast(usize, kind) < KINDS && handled & brix.Event.bit(kind) != 0 }
+// Whether a handler takes `kind` (in a joined copy: any of the
+// process's, the owner says).
+pub fn handles(kind: u32) -> bool {
+    if @intCast(usize, kind) >= KINDS { return false }
+    if owner != 0 {
+        const call = unsafe { @ptrFromInt(OwnerHandles, ownerRecord().*.handles) }
+        return call(@intCast(usize, kind)) != 0
+    }
+    return handled & brix.Event.bit(kind) != 0
+}
 
 // The context word `index` (R15 ... FAULT_ADDRESS).
 pub fn word(context: usize, index: usize) -> usize {
