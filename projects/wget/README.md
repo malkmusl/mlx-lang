@@ -13,4 +13,8 @@ environment alone); a proxy that does not open the tunnel is said with
 its status (407: it wants credentials, given as
 `http://USER:PASSWORD@HOST:PORT`). Why a TLS handshake failed is said
 too (an issuer not in the trust store, another name, an expired
-certificate).
+certificate). The body goes to the file as it comes (std.http.client's
+`requestHead` and `readBody`), so a file of any size is fetched in the
+memory of a piece: tools/brix_voyager_disk.sh fetches Voyager's 136 MB
+archive onto a brixfs volume with it (a gzip- or deflate-coded body is
+decoded whole at its end, up to the session's 64 MiB).
