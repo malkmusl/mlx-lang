@@ -2067,8 +2067,12 @@ fn arrayDimensions(element: usize) -> usize {
     // class still incomplete, WebCore's MQ::QueryInParens).
     const bound = if standard.cpp && !cursor.is(names.P_RBRACKET) { template.patternArrayBound() } else { 0 }
     // An array's size is its element's: a class template's instance
-    // named without being instantiated is completed first.
-    if standard.cpp && bound == 0 { const ignored = cpp.completeIfNeeded(element) }
+    // named without being instantiated is completed first. (Not for an
+    // array of unknown bound, which has no size, while an argument is a
+    // class declared only: `std::unique_ptr<std::pair<Later, char>[]>`;
+    // the instance is made at its first use.)
+    const unbounded = cursor.is(names.P_RBRACKET)
+    if standard.cpp && bound == 0 && !(unbounded && heldArgumentsIncomplete(element)) { const ignored = cpp.completeIfNeeded(element) }
     if cursor.consume(names.P_RBRACKET) {
         return types.arrayOf(typeSuffix(element), -1)
     }
@@ -2298,6 +2302,7 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
     const trailing = attributes()
     isPacked = isPacked || trailing.0
     if trailing.1 > alignment { alignment = trailing.1 }
+    requireWholeMembers(ty)
     const outerLimit = types.packLimit
     types.packLimit = classPack
     if isUnion { types.layoutUnion(ty) } else { types.layoutStruct(ty, isPacked) }
@@ -2332,6 +2337,71 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
         const bound = scope.bindTag(tagName, ty)
     }
     return ty
+}
+
+// A layout needs every class a member holds by value (an array's
+// elements too) whole: one incomplete there (`class Later;` declared
+// only, a class still being defined, an instance not made) would take no
+// room, and the layout, which a class keeps, would stay wrong after its
+// definition. `sizeof(make())` of `std::pair<Later, char> make()`, Later
+// declared only, laid the pair out at 1 byte, and so it stayed; a call of
+// make() took it in registers where make writes 40 bytes to a buffer
+// (Voyager's EventHandler::handleWheelEvent passed `this` as the buffer).
+// C and C++ refuse such a member (g++: "has incomplete type"); a pointer
+// or a reference to the class needs nothing of it (`std::unique_ptr<
+// Later>`), and a base has its own check (cpp.baseMember). Refused where
+// the class was needed whole: the place the instances being made began,
+// else the member.
+fn requireWholeMembers(record: usize) -> void {
+    var m = types.at(record).*.members
+    while m != 0 {
+        var held = types.unqualified(types.member(m).*.ty)
+        while types.kind(held) == types.ARRAY { held = types.unqualified(types.baseOf(held)) }
+        if !types.member(m).*.isBase && (types.kind(held) == types.STRUCT || types.kind(held) == types.UNION) && types.at(held).*.incomplete {
+            refuseIncompleteMember(record, m, held)
+        }
+        m = types.member(m).*.next
+    }
+}
+
+fn refuseIncompleteMember(record: usize, m: usize, held: usize) -> void {
+    const recordName = spelledClass(record)
+    const heldName = spelledClass(held)
+    const declaredOnly = types.at(held).*.members == 0 && (!standard.cpp || cpp.templateRecordOf(held) == 0)
+    const mark = base.buildMark()
+    base.append(recordName)
+    base.append(" cannot be laid out: its member ")
+    if types.member(m).*.name != 0 {
+        base.append("'")
+        base.append(base.nameOf(types.member(m).*.name))
+        base.append("' ")
+    }
+    base.append("holds ")
+    base.append(heldName)
+    base.append(if standard.cpp { ", a class" } else if types.kind(held) == types.UNION { ", a union" } else { ", a struct" })
+    base.append(if declaredOnly { " declared only here (include its definition)" } else { " not complete here" })
+    const message = base.keepBuilt(mark)
+    const origin = base.traceOrigin()
+    if origin != 0 { base.errorAt(@intCast(u32, origin >> 32), @intCast(u32, origin & 0xffffffff), message) }
+    tokens.errorAt(types.member(m).*.token, message)
+}
+
+// A class's name for a message, as C++ writes it (`'std::pair<Later,
+// char>'`); an anonymous one by the class it is in (`an anonymous union
+// in 'std::optional<Result>'`).
+fn spelledClass(ty: usize) -> []const u8 {
+    const anonymous = if types.kind(ty) == types.UNION { "an anonymous union" } else { "an anonymous struct" }
+    if types.at(ty).*.name == 0 { return anonymous }
+    var name = if standard.cpp { mangle.spelling(ty) } else { "" }
+    if name.length == 0 { name = base.nameOf(types.at(ty).*.name) }
+    if standard.cpp && cpp.isAnonymousClass(ty) {
+        // (Named `Outer::__anonN` inside.)
+        var cut = name.length
+        while cut >= 2 && !(name[cut - 1] == 58 && name[cut - 2] == 58) { cut -= 1 }
+        if cut < 2 { return anonymous }
+        return base.join(base.join(base.join(anonymous, " in '"), name[0..cut - 2]), "'")
+    }
+    return base.join(base.join("'", name), "'")
 }
 
 // C++: the members of the class being read, so far (a static member's
@@ -3078,10 +3148,24 @@ pub fn deducedResultBuffer(fnObj: usize) -> void {
     o.*.params = c
 }
 
+// Whether `ty` (an array's elements) is a class template's instance not
+// made yet with an argument that is a class declared only.
+fn heldArgumentsIncomplete(ty: usize) -> bool {
+    var t = types.unqualified(ty)
+    while types.kind(t) == types.ARRAY { t = types.unqualified(types.baseOf(t)) }
+    if !(types.kind(t) == types.STRUCT || types.kind(t) == types.UNION) || !types.at(t).*.incomplete { return false }
+    return cpp.templateRecordOf(t) != 0 && template.incompleteArgumentsOf(cpp.templateArgsOf(t))
+}
+
 fn globalVariable(ty: usize, token: usize, attr: usize) -> void {
-    if standard.cpp { cpp.completeIfNeeded(ty) }
-    const name = tokens.name(token)
     const a = attrAt(attr)
+    // (Not an extern declaration's type while an argument is a class
+    // declared only: `extern std::pair<Later, char> global;` needs no
+    // complete type, and made now the instance would hold a class that
+    // cannot be laid out yet; it is made at its first use instead.)
+    const declarationOnly = a.*.isExtern && !cursor.is(names.P_ASSIGN) && !cursor.is(names.P_LBRACE)
+    if standard.cpp && !(declarationOnly && heldArgumentsIncomplete(ty)) { cpp.completeIfNeeded(ty) }
+    const name = tokens.name(token)
     var o: usize = 0
     const binding = if standard.cpp && declaratorPrefix != 0 { scope.findQualified(declaratorPrefix, name, false) } else { scope.findHere(name) }
     if binding != 0 && scope.at(binding).*.kind == scope.VARIABLE {

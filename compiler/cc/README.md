@@ -849,6 +849,16 @@ C::f<X>()` are read; a class template whose argument is a class not
 complete yet is made when something needs it whole, and a function's
 body is not made for a call in an unevaluated operand
 (`tests/cpp/deduce2.cpp`, `sfinae.cpp`, `packs2.cpp`, `classes2.cpp`).
+A layout that needs a class not complete there (a member holding one by
+value, in C as well) is refused, naming both, where the class was
+needed whole: `sizeof(make())` of a `std::pair<Later, char> make()`
+with Later declared only would lay the pair out at 1 byte for good, as
+g++ refuses it (`tests/cpp/diagnostics/sizeofincomplete.cpp`,
+`heldincomplete.cpp`); a pointer or a reference to the class needs
+nothing of it (`sizeof(std::unique_ptr<Later>)`), nor do an extern
+declaration and an array of unknown bound (`extern std::pair<Later,
+char> global;`, `std::unique_ptr<std::pair<Later, char>[]>`: the
+instance is made at its first use, `tests/cpp/declaredonlyinstances.cpp`).
 An error inside a template instance names the instances being read and
 where each was needed. WTF's `Assertions.cpp` compiles with what came
 next (`tests/cpp/wtfforms2.cpp`, `wtfforms3.cpp`): GCC's

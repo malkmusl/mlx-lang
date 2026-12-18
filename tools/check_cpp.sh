@@ -124,6 +124,17 @@ fi
 grep -q "incompleteresult.cpp:4: error: calling a function whose result type is incomplete" "$work/incompleteresult.err" || fail "a call whose result type is incomplete: $(head -3 "$work/incompleteresult.err")"
 echo "ok   a call whose result type is a class declared only is an error"
 
+# A layout that needs a class declared only (a member holding one by
+# value) is refused in C as in C++ (compiler/cc/tests/cpp/diagnostics,
+# heldincomplete and sizeofincomplete): the struct would be laid out
+# without it, and stay so.
+printf 'struct Later;\nstruct Pair { struct Later first; char second; };\nint size = sizeof(struct Pair);\n' > "$work/incompletemember.c"
+if "$cc" -c -o "$work/incompletemember.o" "$work/incompletemember.c" 2> "$work/incompletemember.err"; then
+    fail "a C struct holding a struct declared only compiled"
+fi
+grep -qF "incompletemember.c:2: error: 'Pair' cannot be laid out: its member 'first' holds 'Later', a struct declared only here (include its definition)" "$work/incompletemember.err" || fail "a C struct holding a struct declared only: $(head -3 "$work/incompletemember.err")"
+echo "ok   a C struct holding a struct declared only is an error"
+
 # Diagnostics (compiler/cc/tests/cpp/diagnostics): each NAME.cpp is
 # refused with the message of NAME.error, its types spelled as C++ writes
 # them.
