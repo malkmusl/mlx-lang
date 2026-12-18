@@ -4,7 +4,9 @@
 // A wait a signal cuts short (EINTR) is asked again for what is left; the
 // function at `interrupted` (std.live's check point, set at its first
 // look) runs first, so a program idle in a wait still looks when the bus
-// wakes it (SIGRTMIN+3, std.live_bus) or a watcher's bits came.
+// wakes it (SIGRTMIN+3, std.live_bus) or a watcher's bits came. The
+// wake's signal is blocked while it runs and unblocked by the wait that
+// goes on (wakeSignal).
 
 const mem = @import("../../mem.mlx")
 
@@ -38,7 +40,50 @@ pub fn runInterrupted() -> void {
     if hook != null { hook.?() }
 }
 
+// The signal whose handler asks for `interrupted` (std.live_bus' wake,
+// SIGRTMIN+3, set with its handler; 0: none). Once a wait was cut short,
+// it is blocked while `interrupted` runs, and the wait goes on with it
+// unblocked by the waiting call itself (ppoll's mask): a wake that comes
+// while the hook runs, or after its end and before the wait (the bus's
+// answer to what the hook's look sent), cuts the wait short at once and
+// the hook runs again. (With a plain poll after the hook, such a wake
+// was taken before the wait began, and the wait lasted its whole time
+// with the answer unread: tests/run_live.sh, serve_again.)
+pub var wakeSignal: usize = 0
+
+const SIG_BLOCK: usize = 0
+const SIG_SETMASK: usize = 2
+
+// Blocks `wakeSignal` on this thread, the mask before it into `previous`;
+// false when there is none (nothing blocked).
+fn blockWake(previous: *usize) -> bool {
+    const signal = wakeSignal
+    if signal == 0 || signal > 64 { return false }
+    var adding: usize = @intCast(usize, 1) << (signal - 1)
+    return syscall4(SYS_rt_sigprocmask, SIG_BLOCK, @intFromPtr(&adding), @intFromPtr(previous), 8) == 0
+}
+
+// The mask `previous` (blockWake's) again.
+fn restoreMask(previous: *usize) -> void {
+    _ = syscall4(SYS_rt_sigprocmask, SIG_SETMASK, @intFromPtr(previous), 0, 8)
+}
+
+// poll with the signal mask `mask` while it waits (ppoll), for
+// `timeout_milliseconds` (negative: no limit).
+fn pollMasked(descriptors: usize, count: usize, timeout_milliseconds: isize, mask: *usize) -> isize {
+    var limit: [2]usize = [2]usize{ 0, 0 }
+    var at: usize = 0
+    if timeout_milliseconds >= 0 {
+        const whole = @bitCast(usize, timeout_milliseconds)
+        limit[0] = whole / 1000
+        limit[1] = (whole % 1000) * 1000000
+        at = @intFromPtr(&limit)
+    }
+    return syscall6(SYS_ppoll, descriptors, count, at, @intFromPtr(mask), 8, 0)
+}
+
 const SYS_poll: usize = 7
+const SYS_ppoll: usize = 271
 const SYS_clock_gettime: usize = 228
 const SYS_epoll_wait: usize = 232
 const SYS_epoll_ctl: usize = 233
@@ -73,11 +118,25 @@ fn timeLeft(timeout_milliseconds: isize, start_ns: usize) -> isize {
 // timeout: the ready count, 0 when it passed, -errno (never EINTR).
 pub fn pollRestarting(descriptors: usize, count: usize, timeout_milliseconds: isize) -> isize {
     const start = if timeout_milliseconds > 0 { monotonicNs() } else { 0 }
-    var result = poll(descriptors, count, timeout_milliseconds)
+    const result = poll(descriptors, count, timeout_milliseconds)
+    if result != EINTR { return result }
+    return pollAgain(descriptors, count, timeout_milliseconds, start)
+}
+
+// pollRestarting once a signal cut its wait short: the hook, then the
+// wait for what is left, with the wake blocked but while it waits
+// (wakeSignal). (A function of its own: the wait that no signal cuts
+// short places no value.)
+fn pollAgain(descriptors: usize, count: usize, timeout_milliseconds: isize, start: usize) -> isize {
+    var mask: usize = 0
+    const masked = blockWake(&mask)
+    var result = EINTR
     while result == EINTR {
         runInterrupted()
-        result = poll(descriptors, count, timeLeft(timeout_milliseconds, start))
+        const left = timeLeft(timeout_milliseconds, start)
+        result = if masked { pollMasked(descriptors, count, left, &mask) } else { poll(descriptors, count, left) }
     }
+    if masked { restoreMask(&mask) }
     return result
 }
 
@@ -193,11 +252,37 @@ pub fn unwatch(event_loop: isize, descriptor: isize) -> bool {
 pub fn waitEvents(event_loop: isize, events: *Events, timeout_milliseconds: isize) -> isize {
     const start = if timeout_milliseconds > 0 { monotonicNs() } else { 0 }
     var result = epollWait(event_loop, @intFromPtr(events), MAX_EVENTS, timeout_milliseconds)
+    if result == EINTR { result = waitEventsAgain(event_loop, events, timeout_milliseconds, start) }
+    events.*.count = if result > 0 { @bitCast(usize, result) } else { 0 }
+    return result
+}
+
+// waitEvents once a signal cut its wait short, as pollAgain (ppoll on
+// the loop's descriptor, readable when it has events, then its events
+// taken without waiting).
+fn waitEventsAgain(event_loop: isize, events: *Events, timeout_milliseconds: isize, start: usize) -> isize {
+    var mask: usize = 0
+    const masked = blockWake(&mask)
+    var record: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }
+    const bytes: [*]u8 = &record
+    var result = EINTR
     while result == EINTR {
         runInterrupted()
-        result = epollWait(event_loop, @intFromPtr(events), MAX_EVENTS, timeLeft(timeout_milliseconds, start))
+        const left = timeLeft(timeout_milliseconds, start)
+        if !masked {
+            result = epollWait(event_loop, @intFromPtr(events), MAX_EVENTS, left)
+            continue
+        }
+        pollSet(bytes, 0, event_loop, POLLIN)
+        result = pollMasked(@intFromPtr(bytes), 1, left, &mask)
+        if result > 0 {
+            result = epollWait(event_loop, @intFromPtr(events), MAX_EVENTS, 0)
+            // (Taken meanwhile by another thread of the loop: the wait goes
+            // on for what is left.)
+            if result == 0 && timeLeft(timeout_milliseconds, start) != 0 { result = EINTR }
+        }
     }
-    events.*.count = if result > 0 { @bitCast(usize, result) } else { 0 }
+    if masked { restoreMask(&mask) }
     return result
 }
 
