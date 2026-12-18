@@ -55,7 +55,13 @@ hand.
 The data the formatters read at run time is `cldr.dat`
 (`mlx-out/share/mlx-unicode/cldr.dat`, made by `cldr-data`): the library
 looks for it as `$MLX_UNICODE_DATA`, else `../share/mlx-unicode/cldr.dat`
-beside its own directory, else `/usr/share/mlx-unicode/cldr.dat`.
+beside its own directory (where the loader found it, dladdr's path, so on
+brixOS too, which has no /proc/self/maps), else
+`/usr/share/mlx-unicode/cldr.dat`. A program that takes the library
+elsewhere takes the file with it: Voyager's disk for brixOS has
+`voyager/share/mlx-unicode/cldr.dat` beside `voyager/lib`
+(tools/brix_voyager_disk.sh). Without it JavaScriptCore's Intl
+constructors throw.
 
 ## Conformance
 

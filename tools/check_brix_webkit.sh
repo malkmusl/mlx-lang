@@ -12,10 +12,13 @@
 #     says, as on the host (tools/check_jsc_mlxlibc.sh);
 #   - jsc (185 MB: too large for the boot archive) comes onto a brixfs
 #     disk as a gzip tar archive made by our tar with its lib/
-#     (libmlxunicode.so.1, libm.so.6: found through $ORIGIN/lib) and the
-#     scripts of projects/webkit/tests/jsc, fetched by wget from an HTTP
-#     server on the host and unpacked by tar; each script prints what
-#     its .expected says, as on the host, with the JIT on, in an empty
+#     (libmlxunicode.so.1, libm.so.6: found through $ORIGIN/lib),
+#     mlx-unicode's locale data beside it (share/mlx-unicode/cldr.dat,
+#     which libmlxunicode.so.1 maps from ../share beside the directory
+#     the loader found it in: Intl's formats) and the scripts of
+#     projects/webkit/tests/jsc, fetched by wget from an HTTP server on
+#     the host and unpacked by tar; each script prints what its
+#     .expected says, as on the host, with the JIT on, in an empty
 #     environment but JSC_usePollingTraps=true (VMTraps without
 #     signals: a signal to one thread is not yet brixOS's);
 #   - neither program, mlxlibc nor the tools the check runs there (flux,
@@ -72,13 +75,14 @@ problems=()
 problem() { echo "FAIL $1" >&2; problems+=("$1"); }
 
 if (( build )); then
-    ./mlx build brix/libmlxc.so.1 brix/libmlxunicode.so.1 brix/libm.so.6 webkit-brix-wtf-runloop webkit-brix-jsc > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build webkit-brix-wtf-runloop webkit-brix-jsc"; }
+    ./mlx build brix/libmlxc.so.1 brix/libmlxunicode.so.1 brix/libm.so.6 unicode-cldr-data webkit-brix-wtf-runloop webkit-brix-jsc > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build webkit-brix-wtf-runloop webkit-brix-jsc"; }
     echo "ok   ./mlx build webkit-brix-wtf-runloop webkit-brix-jsc (and the brixOS libraries they need)"
 fi
 programs=mlx-out/webkit/brix/bin
 libraries=mlx-out/lib/brix
-for file in "$programs/wtf-runloop" "$programs/jsc" "$libraries/libmlxc.so.1" "$libraries/libmlxunicode.so.1" "$libraries/libm.so.6"; do
-    [[ -f "$file" ]] || fail "$file is missing (./mlx build webkit-brix-wtf-runloop webkit-brix-jsc brix-libraries)"
+cldr=mlx-out/share/mlx-unicode/cldr.dat
+for file in "$programs/wtf-runloop" "$programs/jsc" "$libraries/libmlxc.so.1" "$libraries/libmlxunicode.so.1" "$libraries/libm.so.6" "$cldr"; do
+    [[ -f "$file" ]] || fail "$file is missing (./mlx build webkit-brix-wtf-runloop webkit-brix-jsc brix-libraries unicode-cldr-data)"
 done
 
 # How they are linked: the image's loader, sonames, the run path, no
@@ -96,7 +100,7 @@ done
 echo "ok   wtf-runloop and jsc for brixOS: interpreter /system/programs/libmlxc.so.1, libc.so.6 libmlxunicode.so.1 libm.so.6 by soname, run path \$ORIGIN/lib, stripped"
 
 brix=--target=x86_64-brixos
-mkdir -p "$work/www" "$work/payload/webkit/lib" "$work/payload/webkit/tests"
+mkdir -p "$work/www" "$work/payload/webkit/lib" "$work/payload/webkit/share/mlx-unicode" "$work/payload/webkit/tests"
 "$compiler" --quiet --target=x86_64-freestanding projects/brix/kernel/main.mlx -o "$work/kernel"
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 "$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
@@ -115,12 +119,13 @@ echo "ok   the kernel, flux, wget, tar, cat, env, sha256sum and a boot image wit
 # jsc, its libraries and the scripts as an archive (our tar).
 cp "$programs/jsc" "$work/payload/webkit/jsc"
 cp "$libraries/libmlxunicode.so.1" "$libraries/libm.so.6" "$work/payload/webkit/lib/"
+cp "$cldr" "$work/payload/webkit/share/mlx-unicode/"
 cp projects/webkit/tests/jsc/*.js "$work/payload/webkit/tests/"
 (cd "$work/payload" && "$work/tar-host" -czf "$work/www/webkit.tar.gz" webkit)
 size=$(stat -c %s "$work/www/webkit.tar.gz")
 jsc_sum=$(sha256sum "$programs/jsc" | cut -d' ' -f1)
 "$work/brixfs-host" create "$work/disk0.img" 768 > /dev/null
-echo "ok   jsc, its lib/ and the scripts as an archive ($size bytes), a 768 MiB brixfs disk"
+echo "ok   jsc, its lib/, mlx-unicode's cldr.dat and the scripts as an archive ($size bytes), a 768 MiB brixfs disk"
 
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 (cd "$work/www" && exec python3 -m http.server --bind 127.0.0.1 "$port" > "$work/server.txt" 2>&1) &

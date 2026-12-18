@@ -12,6 +12,12 @@
 #                     libmlxfreetype, libmlxwebport, libmlxvulkan,
 #                     libvoyager, libm; libc.so.6 is the image's loader,
 #                     /system/programs/libmlxc.so.1, itself)
+#   voyager/share/mlx-unicode/cldr.dat
+#                     mlx-unicode's locale data (20 MB: CLDR's formats of
+#                     numbers, dates, times, plurals), which
+#                     libmlxunicode.so.1 maps from ../share beside the
+#                     directory the loader found it in: without it every
+#                     Intl constructor of JavaScriptCore throws
 #   profile/          an empty profile directory (voyager --profile)
 #   home/             an empty home (HOME: std.fontconfig's cache)
 #
@@ -41,7 +47,8 @@
 #   tools/brix_voyager_disk.sh [--no-build] [--force] [DISK]
 #
 # DISK defaults to mlx-out/brix/voyager-disk.img. Without --no-build it
-# first runs ./mlx build brix brix-libraries webkit-brix-voyager.
+# first runs ./mlx build brix brix-libraries unicode-cldr-data
+# webkit-brix-voyager.
 # BRIX_VOYAGER_DISK_MIB sizes the volume (default 2048). QEMU without
 # KVM: the fetch and the unpacking take minutes.
 set -euo pipefail
@@ -67,15 +74,16 @@ for tool in qemu-system-x86_64 python3; do
 done
 
 if (( build )); then
-    ./mlx build brix brix-libraries webkit-brix-voyager
+    ./mlx build brix brix-libraries unicode-cldr-data webkit-brix-voyager
 fi
 programs=mlx-out/webkit/brix/bin
 libraries=mlx-out/lib/brix
 brixbin=mlx-out/bin/brix
+cldr=mlx-out/share/mlx-unicode/cldr.dat
 # What Voyager needs: its NEEDED entries but libc.so.6 (the loader).
 sonames=(libmlxunicode.so.1 libmlxz.so.1 libmlxxml2.so.2 libmlxsqlite3.so.0 libmlxharfbuzz.so.0 libmlxfreetype.so.6 libmlxwebport.so libmlxvulkan.so.1 libvoyager.so libm.so.6)
-for file in "$programs/voyager" "${sonames[@]/#/$libraries/}" mlx-out/bin/brix-image mlx-out/bin/brixfs "$brixbin/kernel" "$brixbin/flux" "$brixbin/wget" "$brixbin/tar" "$brixbin/coreutils/sha256sum"; do
-    [[ -f $file ]] || { echo "FAIL $file is missing (./mlx build brix brix-libraries webkit-brix-voyager)" >&2; exit 1; }
+for file in "$programs/voyager" "${sonames[@]/#/$libraries/}" "$cldr" mlx-out/bin/brix-image mlx-out/bin/brixfs "$brixbin/kernel" "$brixbin/flux" "$brixbin/wget" "$brixbin/tar" "$brixbin/coreutils/sha256sum"; do
+    [[ -f $file ]] || { echo "FAIL $file is missing (./mlx build brix brix-libraries unicode-cldr-data webkit-brix-voyager)" >&2; exit 1; }
 done
 needed=$(readelf -dW "$programs/voyager" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -vx libc.so.6 | sort | tr '\n' ' ')
 [[ "$needed" == "$(printf '%s\n' "${sonames[@]}" | sort | tr '\n' ' ')" ]] || { echo "FAIL voyager for brixOS needs $needed" >&2; exit 1; }
@@ -85,6 +93,7 @@ needed=$(readelf -dW "$programs/voyager" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p
 sums() {
     (cd "$programs" && sha256sum voyager | sed 's|  |  voyager/|')
     for soname in "${sonames[@]}"; do (cd "$libraries" && sha256sum "$soname" | sed 's|  |  voyager/lib/|'); done
+    (cd "$(dirname "$cldr")" && sha256sum cldr.dat | sed 's|  |  voyager/share/mlx-unicode/|')
 }
 mkdir -p "$(dirname "$disk")"
 wanted=$(sums)
@@ -109,16 +118,17 @@ fail() { echo "FAIL $1" >&2; [[ -f "$work/serial.txt" ]] && cat -v "$work/serial
 
 # The archive (hard links where the scratch directory is on the same
 # file system).
-mkdir -p "$work/www" "$work/payload/voyager/lib"
+mkdir -p "$work/www" "$work/payload/voyager/lib" "$work/payload/voyager/share/mlx-unicode"
 "$compiler" --quiet projects/tar/main.mlx -o "$work/tar-host"
 ln "$programs/voyager" "$work/payload/voyager/voyager" 2> /dev/null || cp "$programs/voyager" "$work/payload/voyager/voyager"
 for soname in "${sonames[@]}"; do
     ln "$libraries/$soname" "$work/payload/voyager/lib/$soname" 2> /dev/null || cp "$libraries/$soname" "$work/payload/voyager/lib/$soname"
 done
+ln "$cldr" "$work/payload/voyager/share/mlx-unicode/cldr.dat" 2> /dev/null || cp "$cldr" "$work/payload/voyager/share/mlx-unicode/cldr.dat"
 (cd "$work/payload" && "$work/tar-host" -czf "$work/www/voyager.tar.gz" voyager)
 rm -rf "$work/payload"
 size=$(stat -c %s "$work/www/voyager.tar.gz")
-echo "ok   voyager and its ${#sonames[@]} libraries as a gzip archive ($size bytes)"
+echo "ok   voyager, its ${#sonames[@]} libraries and mlx-unicode's cldr.dat as a gzip archive ($size bytes)"
 
 # A boot image of the build's kernel and tools (no services: flux on the
 # serial line).
@@ -174,7 +184,7 @@ output | grep -qx 'unpacked 0' || fail "tar did not unpack the archive"
 echo "ok   tar unpacked it onto the volume ($(( SECONDS - started )) s)"
 type_line 'rm /temporary/voyager.tar.gz && mkdir -p profile home; echo made $?'
 wait_for '^made 0$' 1 36000
-type_line "sha256sum voyager/voyager $(printf 'voyager/lib/%s ' "${sonames[@]}"); echo summed \$?"
+type_line "sha256sum voyager/voyager $(printf 'voyager/lib/%s ' "${sonames[@]}")voyager/share/mlx-unicode/cldr.dat; echo summed \$?"
 wait_for '^summed [0-9]*$' 1 36000
 output | grep -E '^[0-9a-f]{64}  voyager/' > "$work/brix.sums" || true
 diff <(echo "$wanted") "$work/brix.sums" > "$work/sums.diff" || fail "brixOS reads other bytes than the host's (< host, > brixOS): $(cat "$work/sums.diff")"
