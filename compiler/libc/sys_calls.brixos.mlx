@@ -134,6 +134,7 @@ fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
 fn duplicateTo(descriptor: usize, target: usize) -> isize {
     if descriptor == target { return signed(target) }
     if handleOf(descriptor) == 0 { return EBADF }
+    markRandomSource(target, false)
     _ = host.close(signed(target))
     const copy = duplicateFrom(descriptor, target)
     if copy < 0 { return copy }
@@ -142,6 +143,112 @@ fn duplicateTo(descriptor: usize, target: usize) -> isize {
         return EBADF
     }
     return copy
+}
+
+// ---------------------------------------------------------------------------
+// Linux's paths
+
+// The paths foreign software names as Linux has them, as brixOS has them:
+// what the kernel's Linux layer does for a Linux program's calls
+// (kernel/linux/filecalls.mlx, Compat.translate), done here for the
+// programs on mlxlibc, whose calls are node calls of their own. Neither
+// /dev/urandom nor /dev/random is a node (bmalloc and WTF read their
+// seeds there): their name is /devices/zero's, and a descriptor opened by
+// it reads random_fill's bytes (randomSources).
+const PATH_CAPACITY: usize = 4096
+
+// `path` is `prefix` or below it.
+fn under(path: [*]const u8, prefix: []const u8) -> bool {
+    var k: usize = 0
+    while k < prefix.length {
+        if path[k] != prefix[k] { return false }
+        k += 1
+    }
+    return path[k] == 0 || path[k] == 47
+}
+
+// `path` below `linux` as below `brixos`, into `into` (NUL-terminated):
+// false when it is not below `linux` or does not fit.
+fn renamedAs(path: [*]const u8, linux: []const u8, brixos: []const u8, into: *[PATH_CAPACITY]u8) -> bool {
+    if !under(path, linux) { return false }
+    var end = linux.length
+    while path[end] != 0 { end += 1 }
+    if brixos.length + end - linux.length + 1 > PATH_CAPACITY { return false }
+    var k: usize = 0
+    while k < brixos.length {
+        into.*[k] = brixos[k]
+        k += 1
+    }
+    var from = linux.length
+    while from <= end {
+        into.*[k] = path[from]
+        k += 1
+        from += 1
+    }
+    return true
+}
+
+// The name to give brixOS for the path at `path`: its brixOS name, in
+// `into`, when it is a Linux one.
+fn named(path: usize, into: *[PATH_CAPACITY]u8) -> [*]const u8 {
+    const given = text(path)
+    if given[0] != 47 { return given }
+    if renamedAs(given, "/dev/urandom", "/devices/zero", into) || renamedAs(given, "/dev/random", "/devices/zero", into) || renamedAs(given, "/dev", "/devices", into) || renamedAs(given, "/tmp", "/temporary", into) || renamedAs(given, "/etc/passwd", "/system/settings/users", into) || renamedAs(given, "/etc/group", "/system/settings/groups", into) || renamedAs(given, "/etc/resolv.conf", "/system/settings/resolv.conf", into) || renamedAs(given, "/etc/hosts", "/system/settings/hosts", into) {
+        return text(@intFromPtr(into))
+    }
+    return given
+}
+
+// The descriptors opened as /dev/urandom or /dev/random, a bit each (a
+// descriptor is below 256: descriptorOf). Their reads (read alone: what
+// bmalloc's and WTF's are) are random_fill's.
+var randomSources: [4]u64 = [4]u64{ 0, 0, 0, 0 }
+
+fn randomBit(descriptor: usize) -> u64 { return @intCast(u64, 1) << @intCast(u6, descriptor & 63) }
+
+fn isRandomSource(descriptor: usize) -> bool {
+    if descriptor >= 256 { return false }
+    return @atomicLoad(u64, &randomSources[descriptor >> 6], monotonic) & randomBit(descriptor) != 0
+}
+
+fn markRandomSource(descriptor: usize, random: bool) -> void {
+    if descriptor >= 256 { return }
+    if random {
+        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], or, randomBit(descriptor), acq_rel)
+    } else {
+        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], and, ~randomBit(descriptor), acq_rel)
+    }
+}
+
+fn randomRead(destination: usize, count: usize) -> isize {
+    const got = brix.randomFill(bytes(destination)[0..count])
+    return if got < 0 { host.asErrno(got) } else { got }
+}
+
+// open and openat by brixOS's names (named).
+fn openPath(directory: isize, path: usize, flags: usize, mode: usize) -> isize {
+    var brixos: [PATH_CAPACITY]u8 = undefined
+    const opened = host.openAt(directory, named(path, &brixos), flags, mode)
+    if opened >= 0 {
+        const given = text(path)
+        markRandomSource(@bitCast(usize, opened), under(given, "/dev/urandom") || under(given, "/dev/random"))
+    }
+    return opened
+}
+
+fn statPath(directory: isize, path: usize, result: usize, flags: usize) -> isize {
+    var brixos: [PATH_CAPACITY]u8 = undefined
+    return host.statAt(directory, named(path, &brixos), result, flags)
+}
+
+fn statxPath(directory: isize, path: usize, flags: usize, mask: usize, result: usize) -> isize {
+    var brixos: [PATH_CAPACITY]u8 = undefined
+    return host.statx(directory, named(path, &brixos), flags, mask, result)
+}
+
+fn accessPath(path: usize, mode: usize) -> isize {
+    var brixos: [PATH_CAPACITY]u8 = undefined
+    return host.access(named(path, &brixos), mode)
 }
 
 // iovec arrays (base, length pairs): each in turn.
@@ -796,16 +903,19 @@ fn limit(which: usize, into: usize) -> isize {
 
 fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
     // Files and descriptors.
-    if number == 0 { return host.read(signed(a1), a2, a3) }
+    if number == 0 { return if isRandomSource(a1) { randomRead(a2, a3) } else { host.read(signed(a1), a2, a3) } }
     if number == 1 { return host.write(signed(a1), a2, a3) }
-    if number == 2 { return host.open(text(a1), a2, a3) }
-    if number == 257 { return host.openAt(signed(a1), text(a2), a3, a4) }
-    if number == 3 { return host.close(signed(a1)) }
-    if number == 4 { return host.statAt(host.AT_FDCWD, text(a1), a2, 0) }
-    if number == 6 { return host.statAt(host.AT_FDCWD, text(a1), a2, AT_SYMLINK_NOFOLLOW) }
+    if number == 2 { return openPath(host.AT_FDCWD, a1, a2, a3) }
+    if number == 257 { return openPath(signed(a1), a2, a3, a4) }
+    if number == 3 {
+        markRandomSource(a1, false)
+        return host.close(signed(a1))
+    }
+    if number == 4 { return statPath(host.AT_FDCWD, a1, a2, 0) }
+    if number == 6 { return statPath(host.AT_FDCWD, a1, a2, AT_SYMLINK_NOFOLLOW) }
     if number == 5 { return host.fileStatus(signed(a1), a2) }
-    if number == 262 { return if a2 == 0 || text(a2)[0] == 0 { host.fileStatus(signed(a1), a3) } else { host.statAt(signed(a1), text(a2), a3, a4) } }
-    if number == 332 { return host.statx(signed(a1), text(a2), a3, a4, a5) }
+    if number == 262 { return if a2 == 0 || text(a2)[0] == 0 { host.fileStatus(signed(a1), a3) } else { statPath(signed(a1), a2, a3, a4) } }
+    if number == 332 { return statxPath(signed(a1), a2, a3, a4, a5) }
     if number == 8 { return host.seek(signed(a1), signed(a2), a3) }
     if number == 17 { return host.readAt(signed(a1), a2, a3, a4) }
     if number == 18 { return host.writeAt(signed(a1), a2, a3, a4) }
@@ -813,8 +923,8 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 20 { return vector(a1, a2, a3, true, -1) }
     if number == 295 { return vector(a1, a2, a3, false, signed(a4)) }
     if number == 296 { return vector(a1, a2, a3, true, signed(a4)) }
-    if number == 21 { return host.access(text(a1), a2) }
-    if number == 269 || number == 439 { return host.access(text(a2), a3) }
+    if number == 21 { return accessPath(a1, a2) }
+    if number == 269 || number == 439 { return accessPath(a2, a3) }
     if number == 22 || number == 293 {
         var ends: [2]isize = [2]isize{ -1, -1 }
         if !host.pipe(&ends) { return -24 }
@@ -881,6 +991,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         // close_range.
         var descriptor = a1
         while descriptor <= a2 && descriptor < 64 {
+            markRandomSource(descriptor, false)
             _ = host.close(signed(descriptor))
             descriptor += 1
         }
