@@ -30,7 +30,8 @@
 # to is copied up; Ctrl-C ends the foreground program (a busy one too: the
 # serial line's interrupt), the timer shares the processor (each process
 # keeps its SSE registers); signals behave as on the host (handlers, masks,
-# EINTR, sigsuspend, a fault on the alternate stack; the shell's trap);
+# EINTR, sigsuspend, a fault on the alternate stack, signals nested past a
+# small alternate stack end the program by SIGSEGV; the shell's trap);
 # a static Linux program's non-blocking pipes (projects/brix/tools/pipes
 # built for Linux, every call of it the Linux layer's: pipe2's and
 # F_SETFL's O_NONBLOCK, a FIFO opened O_NONBLOCK, EAGAIN where a read or
@@ -287,11 +288,14 @@ echo "ok   two programs at once keep their own SSE registers"
 
 # Signals: handlers and their return, masks, sigtimedwait, default and
 # ignored actions, EINTR and SA_RESTART, sigsuspend, a fault on the
-# alternate stack; as on the host.
+# alternate stack, signals nested on a small alternate stack until a
+# frame does not fit (SIGSEGV, no frame written past it); as on the host.
+# (The kernel's report of that child's end on the console, from
+# "brixOS: " to its registers' last line, is not the program's output.)
 type_line 'echo @@ signals; signals; echo @@ end'
 wait_for '^@@ end$'
 "$work/linux-tools/signals" > "$work/signals.host"
-output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | grep -v '^$' > "$work/signals.brix"
+output | sed -n '/^@@ signals$/,/^@@ end$/p' | sed '1d;$d' | sed '/^brixOS: /,/^  r12 /d' | grep -v '^$' > "$work/signals.brix"
 diff "$work/signals.host" "$work/signals.brix" > "$work/signals.diff" || fail "signals differ from the host's (< host, > brixOS): $(cat "$work/signals.diff")"
 # Non-blocking pipes, by a static Linux program (built for Linux: its
 # start, its calls and its end are all the Linux layer's): EAGAIN where
@@ -518,7 +522,7 @@ echo "ok   brixOS's other objects: rename, a snapshot by handle, timers, a memor
 type_line "trap 'echo trapped' USR1; kill -USR1 \$\$; echo after trap; trap - USR1"
 wait_for '^trapped$'
 wait_for '^after trap$'
-echo "ok   signals: handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a fault on the alternate stack, the shell's trap"
+echo "ok   signals: handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a fault on the alternate stack, nested signals past a small alternate stack (SIGSEGV), the shell's trap"
 
 type_line 'echo "echo script \$1" > s.sh; chmod +x s.sh; ./s.sh one; flux s.sh two'
 wait_for '^script one$'

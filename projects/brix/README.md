@@ -231,10 +231,12 @@ registers) twice at once: both must print the host's result, so each
 process keeps its registers across the timer's preemptions; and
 projects/brix/tools/signals, a line for each step of what signals do
 (handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a
-fault on the alternate stack), which must print what it prints on the
-host; and projects/brix/tools/pipes, built for Linux as a static
-program: pipe2's and F_SETFL's O_NONBLOCK and a FIFO opened with it (a
-read or write that would wait is EAGAIN, a non-blocking write writes
+fault on the alternate stack, signals nested on an alternate stack of
+2048 bytes until a frame does not fit: SIGSEGV, no frame written past
+the stack), which must print what it prints on the host; and
+projects/brix/tools/pipes, built for Linux as a static program:
+pipe2's and F_SETFL's O_NONBLOCK and a FIFO opened with it (a read or
+write that would wait is EAGAIN, a non-blocking write writes
 what fits, a drain reads until EAGAIN), which must print the host's
 lines too; and projects/brix/tools/vectors, built for Linux as well: its
 own code loads YMM0 to YMM15 and sends itself SIGUSR1, the handler
@@ -3301,7 +3303,11 @@ The pieces:
     FP_XSTATE_MAGIC1 and the software bytes at 464, FP_XSTATE_MAGIC2
     after it and UC_FP_XSTATE in uc_flags, or FXSAVE's 512 bytes alone),
     which rt_sigreturn takes back (the whole area only when the magic
-    words and sizes are there, else the 512 bytes). A system call the process waited in ends
+    words and sizes are there, else the 512 bytes). On the alternate
+    stack (SA_ONSTACK, or a handler nested on it) the frame is to fit:
+    one that would go past the stack's bottom (MINSIGSTKSZ's 2048 bytes
+    are less than a frame with AVX-512's state) is not written, and the
+    program ends by SIGSEGV, as on Linux. A system call the process waited in ends
     with EINTR, or is made again with SA_RESTART; pause and sigsuspend
     end with a handler. A fault raises its signal (SIGSEGV, SIGILL,
     SIGFPE, ...), which a handler can take (std.crash's do), else the
