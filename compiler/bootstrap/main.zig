@@ -341,9 +341,23 @@ pub fn main(init: std.process.Init) !u8 {
         traceValue(trace_enabled, "final text bytes: ", enc.buf.items.len);
         traceValue(trace_enabled, "rodata bytes: ", x86_gen.rodata.items.len);
 
+        // The functions for the symbol table: a module's function as
+        // `path:name` (as the self-hosted compiler names it, without the line).
+        var symbol_arena = std.heap.ArenaAllocator.init(allocator);
+        defer symbol_arena.deinit();
+        var functions = std.ArrayList(elf64_mod.FunctionSymbol).empty;
+        defer functions.deinit(allocator);
+        if (enc.symbols.get("_start")) |offset| try functions.append(allocator, .{ .name = "_start", .offset = offset });
+        for (lir_builder.lir.insts.items) |inst| {
+            if (inst.opcode != .label) continue;
+            const symbol = lir_builder.lir.symbols.items[inst.data.label];
+            const offset = enc.symbols.get(symbol) orelse continue;
+            try functions.append(allocator, .{ .name = try readableSymbol(symbol_arena.allocator(), symbol, module_loader.graph.modules.items, path), .offset = offset });
+        }
+
         // writeExecutable with rodata slice
         progress(show_progress, 7, progress_steps, "write ELF64 executable");
-        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items, .{ .vaddr = data_vaddr, .size = x86_gen.data_size }) catch |err| {
+        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items, .{ .vaddr = data_vaddr, .size = x86_gen.data_size }, functions.items) catch |err| {
             std.debug.print("ELF64 write failed: {}\n", .{err});
             return 1;
         };
@@ -351,6 +365,31 @@ pub fn main(init: std.process.Init) !u8 {
 
     try stdout_file_writer.flush();
     return 0;
+}
+
+/// `__mlx_m<N>_<name>` (a function of module N) as `<path of N>:<name>`,
+/// the path relative to the working directory where it is under it; a
+/// function of the root module as `<root path>:<name>`.
+fn readableSymbol(arena: std.mem.Allocator, symbol: []const u8, graph_modules: anytype, root_path: []const u8) ![]const u8 {
+    const prefix = "__mlx_m";
+    var module_path: []const u8 = root_path;
+    var name: []const u8 = symbol;
+    if (std.mem.startsWith(u8, symbol, prefix)) {
+        const rest = symbol[prefix.len..];
+        const underscore = std.mem.indexOfScalar(u8, rest, '_') orelse return symbol;
+        const module_id = std.fmt.parseInt(usize, rest[0..underscore], 10) catch return symbol;
+        if (module_id >= graph_modules.len) return symbol;
+        module_path = graph_modules[module_id].path;
+        name = rest[underscore + 1 ..];
+    }
+    var cwd_buffer: [4096]u8 = undefined;
+    const cwd_length = std.os.linux.getcwd(&cwd_buffer, cwd_buffer.len);
+    if (@as(isize, @bitCast(cwd_length)) > 0) {
+        const cwd = std.mem.sliceTo(&cwd_buffer, 0);
+        if (std.mem.startsWith(u8, module_path, cwd) and module_path.len > cwd.len and module_path[cwd.len] == '/')
+            module_path = module_path[cwd.len + 1 ..];
+    }
+    return std.fmt.allocPrint(arena, "{s}:{s}", .{ module_path, name });
 }
 
 test {
