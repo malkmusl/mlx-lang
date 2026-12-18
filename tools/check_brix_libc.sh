@@ -84,7 +84,12 @@
 #     with SA_RESTART; a handler that forks returns in the child too (the
 #     kernel's branch leaves the child in its copy of the upcall); a child
 #     that ends by SIGUSR2, abort or SIGTERM is said ended by that signal
-#     (the event's detail says the number, as the Linux layer's does).
+#     (the event's detail says the number, as the Linux layer's does);
+#   - non-blocking descriptors (tests/threads/libc_nonblocking_brixos.c):
+#     brixOS's native read and write wait, so O_NONBLOCK is mlxlibc's own
+#     (pipe2, fcntl's F_SETFL and F_GETFL, socketpair's SOCK_NONBLOCK,
+#     FIONBIO, MSG_DONTWAIT, a copy by dup): a read or write that would
+#     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -150,6 +155,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cnonblock" tests/threads/libc_nonblocking_brixos.c 2> "$work/cc.err" || fail "mlx-cc non-blocking test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -170,7 +176,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -311,8 +317,13 @@ printf 'a blocked signal does not end a read ok\nan ignored signal does not end 
 diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
 echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler; a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
 
+run nonblocking "cnonblock"
+printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe2 O_NONBLOCK: a full pipe says EAGAIN, its bytes read back ok\nF_SETFL without O_NONBLOCK: the read waits ok\ndup, FIONBIO, SOCK_NONBLOCK and MSG_DONTWAIT ok\na file opened O_NONBLOCK reads ok\nnon-blocking ok\nexit 0\n' > "$work/nonblocking.expected"
+diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.diff" || fail "non-blocking descriptors: $(cat "$work/nonblocking.diff")" "$work/nonblocking.out"
+echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

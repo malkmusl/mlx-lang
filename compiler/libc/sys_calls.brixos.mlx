@@ -182,6 +182,7 @@ fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
         _ = host.close(low[k])
         k += 1
     }
+    if copy >= 0 { markNonBlocking(@bitCast(usize, copy), isNonBlocking(descriptor)) }
     return copy
 }
 
@@ -190,6 +191,7 @@ fn duplicateTo(descriptor: usize, target: usize) -> isize {
     if descriptor == target { return signed(target) }
     if handleOf(descriptor) == 0 { return EBADF }
     markRandomSource(target, false)
+    markNonBlocking(target, false)
     _ = host.close(signed(target))
     const copy = duplicateFrom(descriptor, target)
     if copy < 0 { return copy }
@@ -259,25 +261,66 @@ fn named(path: usize, into: *[PATH_CAPACITY]u8) -> [*]const u8 {
 // bmalloc's and WTF's are) are random_fill's.
 var randomSources: [4]u64 = [4]u64{ 0, 0, 0, 0 }
 
-fn randomBit(descriptor: usize) -> u64 { return @intCast(u64, 1) << @intCast(u6, descriptor & 63) }
+fn descriptorBit(descriptor: usize) -> u64 { return @intCast(u64, 1) << @intCast(u6, descriptor & 63) }
 
 fn isRandomSource(descriptor: usize) -> bool {
     if descriptor >= 256 { return false }
-    return @atomicLoad(u64, &randomSources[descriptor >> 6], monotonic) & randomBit(descriptor) != 0
+    return @atomicLoad(u64, &randomSources[descriptor >> 6], monotonic) & descriptorBit(descriptor) != 0
 }
 
 fn markRandomSource(descriptor: usize, random: bool) -> void {
     if descriptor >= 256 { return }
     if random {
-        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], or, randomBit(descriptor), acq_rel)
+        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], or, descriptorBit(descriptor), acq_rel)
     } else {
-        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], and, ~randomBit(descriptor), acq_rel)
+        _ = @atomicRmw(u64, &randomSources[descriptor >> 6], and, ~descriptorBit(descriptor), acq_rel)
     }
 }
 
 fn randomRead(destination: usize, count: usize) -> isize {
     const got = brix.randomFill(bytes(destination)[0..count])
     return if got < 0 { host.asErrno(got) } else { got }
+}
+
+// The descriptors made non-blocking (O_NONBLOCK by open, pipe2 and
+// fcntl's F_SETFL, SOCK_NONBLOCK by socketpair, FIONBIO by ioctl), a bit
+// each: a read or write of one that would wait says EAGAIN (wouldWait).
+// brixOS's native read and write wait until they can go on, as its own
+// programs want them (they wait on a handle's state themselves:
+// brix.wait); the flag is the C library's, for the software written for
+// Linux's. (On Linux it is the open file's, which a descriptor's copies
+// share: here a copy takes it when it is made.)
+var nonBlocking: [4]u64 = [4]u64{ 0, 0, 0, 0 }
+
+const O_NONBLOCK: usize = 2048
+const MSG_DONTWAIT: usize = 64
+const FIONBIO: usize = 0x5421
+
+fn isNonBlocking(descriptor: usize) -> bool {
+    if descriptor >= 256 { return false }
+    return @atomicLoad(u64, &nonBlocking[descriptor >> 6], monotonic) & descriptorBit(descriptor) != 0
+}
+
+fn markNonBlocking(descriptor: usize, on: bool) -> void {
+    if descriptor >= 256 { return }
+    if on {
+        _ = @atomicRmw(u64, &nonBlocking[descriptor >> 6], or, descriptorBit(descriptor), acq_rel)
+    } else {
+        _ = @atomicRmw(u64, &nonBlocking[descriptor >> 6], and, ~descriptorBit(descriptor), acq_rel)
+    }
+}
+
+// Whether a read (a write: `writing`) of the descriptor would wait now:
+// its handle is a stream (a pipe's end), a session, a socket or a
+// channel whose state is neither readable (writable) nor the other end
+// gone. A node never waits; a descriptor that names nothing reads as it
+// does (EBADF).
+fn wouldWait(descriptor: usize, writing: bool) -> bool {
+    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+    if brix.info(handleOf(descriptor), &info) < 0 { return false }
+    if info.kind != brix.Kind.STREAM && info.kind != brix.Kind.SESSION && info.kind != brix.Kind.SOCKET && info.kind != brix.Kind.CHANNEL { return false }
+    const want = (if writing { brix.State.WRITABLE } else { brix.State.READABLE }) | brix.State.PEER_GONE
+    return info.state & want == 0
 }
 
 // open and openat by brixOS's names (named).
@@ -287,6 +330,7 @@ fn openPath(directory: isize, path: usize, flags: usize, mode: usize) -> isize {
     if opened >= 0 {
         const given = text(path)
         markRandomSource(@bitCast(usize, opened), under(given, "/dev/urandom") || under(given, "/dev/random"))
+        markNonBlocking(@bitCast(usize, opened), flags & O_NONBLOCK != 0)
     }
     return opened
 }
@@ -317,6 +361,7 @@ fn vector(descriptor: usize, iov: usize, count: usize, writing: bool, offset: is
         k += 1
         if size == 0 { continue }
         var got: isize = 0
+        if at < 0 && isNonBlocking(descriptor) && wouldWait(descriptor, writing) { return if done > 0 { signed(done) } else { EAGAIN } }
         if at >= 0 {
             got = if writing { host.writeAt(signed(descriptor), base, size, @bitCast(usize, at)) } else { host.readAt(signed(descriptor), base, size, @bitCast(usize, at)) }
         } else {
@@ -435,6 +480,11 @@ const MAP_FIXED_NOREPLACE: usize = 1048576
 // session_mode and session_extent; ENOTTY otherwise.
 fn control(descriptor: isize, request: usize, argument: usize) -> isize {
     const bytes = unsafe { @ptrFromInt([*]u8, argument) }
+    if request == FIONBIO {
+        if handleOf(@bitCast(usize, descriptor)) == 0 { return EBADF }
+        markNonBlocking(@bitCast(usize, descriptor), bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0)
+        return 0
+    }
     if request == 0x5401 {
         var termios: tty.Termios = undefined
         if !tty.getAttributes(descriptor, &termios) { return ENOTTY }
@@ -1157,13 +1207,19 @@ fn sigtimedwait(set: usize, info: usize, timeout: usize) -> isize {
 
 const AF_UNIX: usize = 1
 
-fn socketPair(domain: usize, pair: usize) -> isize {
+// (SOCK_NONBLOCK in the type: both ends non-blocking.)
+fn socketPair(domain: usize, kind: usize, pair: usize) -> isize {
     if domain != AF_UNIX { return EAFNOSUPPORT }
     var ends: [2]u32 = [2]u32{ 0, 0 }
     const made = brix.streamPair(&ends)
     if made < 0 { return host.asErrno(made) }
-    put32(pair, @bitCast(usize, descriptorOf(ends[0])))
-    put32(pair + 4, @bitCast(usize, descriptorOf(ends[1])))
+    var k: usize = 0
+    while k < 2 {
+        const end = @bitCast(usize, descriptorOf(ends[k]))
+        markNonBlocking(end, kind & O_NONBLOCK != 0)
+        put32(pair + k * 4, end)
+        k += 1
+    }
     return 0
 }
 
@@ -1385,12 +1441,20 @@ fn limit(which: usize, into: usize) -> isize {
 
 fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
     // Files and descriptors.
-    if number == 0 { return if isRandomSource(a1) { randomRead(a2, a3) } else { host.read(signed(a1), a2, a3) } }
-    if number == 1 { return host.write(signed(a1), a2, a3) }
+    if number == 0 {
+        if isRandomSource(a1) { return randomRead(a2, a3) }
+        if isNonBlocking(a1) && wouldWait(a1, false) { return EAGAIN }
+        return host.read(signed(a1), a2, a3)
+    }
+    if number == 1 {
+        if isNonBlocking(a1) && wouldWait(a1, true) { return EAGAIN }
+        return host.write(signed(a1), a2, a3)
+    }
     if number == 2 { return openPath(host.AT_FDCWD, a1, a2, a3) }
     if number == 257 { return openPath(signed(a1), a2, a3, a4) }
     if number == 3 {
         markRandomSource(a1, false)
+        markNonBlocking(a1, false)
         return host.close(signed(a1))
     }
     if number == 4 { return statPath(host.AT_FDCWD, a1, a2, 0) }
@@ -1410,6 +1474,10 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 22 || number == 293 {
         var ends: [2]isize = [2]isize{ -1, -1 }
         if !host.pipe(&ends) { return -24 }
+        // (pipe2's O_NONBLOCK: both ends non-blocking.)
+        const flags = if number == 293 { a2 } else { 0 }
+        markNonBlocking(@bitCast(usize, ends[0]), flags & O_NONBLOCK != 0)
+        markNonBlocking(@bitCast(usize, ends[1]), flags & O_NONBLOCK != 0)
         put32(a1, @bitCast(usize, ends[0]))
         put32(a1 + 4, @bitCast(usize, ends[1]))
         return 0
@@ -1418,10 +1486,15 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 33 || number == 292 { return duplicateTo(a1, a2) }
     if number == 72 {
         // fcntl: F_DUPFD 0, F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
-        // F_DUPFD_CLOEXEC 1030 (every handle is close-on-exec here).
+        // F_DUPFD_CLOEXEC 1030 (every handle is close-on-exec here). Of
+        // the status flags O_NONBLOCK is kept (nonBlocking).
         if a2 == 0 || a2 == 1030 { return duplicateFrom(a1, a3) }
         if a2 == 1 { return 1 }
-        if a2 == 3 { return 2 }
+        if a2 == 3 { return if isNonBlocking(a1) { 2 | @bitCast(isize, O_NONBLOCK) } else { 2 } }
+        if a2 == 4 {
+            if handleOf(a1) == 0 { return EBADF }
+            markNonBlocking(a1, a3 & O_NONBLOCK != 0)
+        }
         return 0
     }
     if number == 16 { return control(signed(a1), a2, a3) }
@@ -1474,6 +1547,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         var descriptor = a1
         while descriptor <= a2 && descriptor < 64 {
             markRandomSource(descriptor, false)
+            markNonBlocking(descriptor, false)
             _ = host.close(signed(descriptor))
             descriptor += 1
         }
@@ -1617,10 +1691,16 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 227 { return EPERM }
     if number == 318 { return brix.randomFill(bytes(a1)[0..a2]) }
     // Sockets.
-    if number == 53 { return socketPair(a1, a4) }
+    if number == 53 { return socketPair(a1, a2, a4) }
     if number == 41 { return EAFNOSUPPORT }
-    if number == 44 { return host.write(signed(a1), a2, a3) }
-    if number == 45 { return host.read(signed(a1), a2, a3) }
+    if number == 44 {
+        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, true) { return EAGAIN }
+        return host.write(signed(a1), a2, a3)
+    }
+    if number == 45 {
+        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, false) { return EAGAIN }
+        return host.read(signed(a1), a2, a3)
+    }
     if number == 48 { return 0 }
     return ENOSYS
 }
