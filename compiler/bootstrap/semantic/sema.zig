@@ -98,6 +98,10 @@ pub const Sema = struct {
     import_ids: ?*const std.AutoHashMap(Node.Index, ModuleId) = null,
     module_registry: ?*const module_namespace.Registry = null,
 
+    // The name a `const Name = struct { ... }` binds, for the aggregate
+    // being analyzed as its initializer: its members name it by it.
+    aggregate_binding: ?struct { init_node: Node.Index, name: []const u8 } = null,
+
     unsafe_depth: u32 = 0,
     eval_branch_quota: u64,
     current_return_type: ?Type.Id,
@@ -230,6 +234,19 @@ pub const Sema = struct {
         return null;
     }
 
+    pub fn setAggregateBindingName(self: *Sema, init_node: Node.Index, name: []const u8) void {
+        const tag = self.ast_tree.nodes.get(init_node).tag;
+        if (tag != .struct_decl and tag != .enum_decl and tag != .union_decl) return;
+        self.aggregate_binding = .{ .init_node = init_node, .name = name };
+    }
+
+    pub fn takeAggregateBindingName(self: *Sema, node_index: Node.Index) ?[]const u8 {
+        const binding = self.aggregate_binding orelse return null;
+        if (binding.init_node != node_index) return null;
+        self.aggregate_binding = null;
+        return binding.name;
+    }
+
     pub fn configureModules(
         self: *Sema,
         module_id: ModuleId,
@@ -278,7 +295,21 @@ pub const Sema = struct {
             if (declaration.tag != .const_decl and declaration.tag != .var_decl) continue;
             const token = self.ast_tree.tokens[declaration.data.lhs];
             if (!std.mem.eql(u8, source[token.start..token.end], name)) continue;
-            if (self.root_bindings.contains(declaration_index)) return null;
+            if (self.root_bindings.get(declaration_index)) |done| {
+                // A binding still being analyzed: an aggregate it binds is
+                // named in its own fields and methods (and in those of an
+                // aggregate it points to), so its reserved type answers.
+                if (done) return null;
+                const init_node = self.ast_tree.extra_data[declaration.data.rhs + 1];
+                const type_value = self.type_values.get(init_node) orelse return null;
+                _ = type_value;
+                return .{
+                    .name = name,
+                    .decl_node = init_node,
+                    .type_id = try self.type_pool.internPrimitive(.type_type),
+                    .is_const = true,
+                };
+            }
             try self.root_bindings.put(declaration_index, false);
             const previous_unsafe_depth = self.unsafe_depth;
             const previous_return_type = self.current_return_type;

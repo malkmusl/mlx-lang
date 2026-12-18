@@ -83,7 +83,10 @@ fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Err
     else
         false;
     if (type_data.data == .function and namesFunctionDeclaration) {
-        const symbol = try builder.lir.internModuleSymbol(builder.sema.module_id orelse 0, name);
+        // A method named in its own aggregate (`none()` inside the struct)
+        // is the method's symbol, not a module function's.
+        const symbol_name = if (builder.sema.methodForDeclaration(resolved.?)) |method| method.qualified_name else name;
+        const symbol = try builder.lir.internModuleSymbol(builder.sema.module_id orelse 0, symbol_name);
         return try builder.emitInst(.{
             .opcode = .func_sym,
             .type_id = type_id,

@@ -220,6 +220,9 @@ pub const TypePool = struct {
         size: u64,
         alignment: u64,
         is_nonexhaustive: bool,
+        /// False while the aggregate's fields are being resolved
+        /// (reserveAggregate): it has no layout yet.
+        complete: bool = true,
     };
 
     allocator: std.mem.Allocator,
@@ -457,6 +460,47 @@ pub const TypePool = struct {
         explicit_copyability: ?Copyability,
         is_nonexhaustive: bool,
     ) !Type.Id {
+        const type_id = try self.reserveAggregate(kind);
+        try self.completeAggregate(type_id, field_inputs, backing_type, explicit_copyability, is_nonexhaustive);
+        return type_id;
+    }
+
+    /// A new aggregate type of no fields and no layout yet: its id names it
+    /// while its fields are resolved, so a field can point to the aggregate
+    /// itself (or to one that points back) and its methods and constants
+    /// can name it. completeAggregate gives it its fields and layout.
+    pub fn reserveAggregate(self: *TypePool, kind: AggregateKind) !Type.Id {
+        const aggregate_id: u32 = @intCast(self.aggregates.items.len);
+        try self.aggregates.append(self.allocator, .{
+            .kind = kind,
+            .fields_start = @intCast(self.aggregate_fields.items.len),
+            .fields_len = 0,
+            .backing_type = null,
+            .size = 0,
+            .alignment = 1,
+            .is_nonexhaustive = false,
+            .complete = false,
+        });
+        const aggregate = Type.Aggregate{ .id = aggregate_id };
+        const data: Type.Data = switch (kind) {
+            .@"struct" => .{ .@"struct" = aggregate },
+            .@"enum" => .{ .@"enum" = aggregate },
+            .@"union" => .{ .@"union" = aggregate },
+            .error_set => .{ .error_set = aggregate },
+            .tuple => .{ .tuple = aggregate },
+        };
+        return self.intern(data, .copyable);
+    }
+
+    pub fn completeAggregate(
+        self: *TypePool,
+        type_id: Type.Id,
+        field_inputs: []const AggregateFieldInput,
+        backing_type: ?Type.Id,
+        explicit_copyability: ?Copyability,
+        is_nonexhaustive: bool,
+    ) !void {
+        const kind = (self.aggregateInfo(type_id) orelse return error.UnknownLayout).kind;
         const fields_start: u32 = @intCast(self.aggregate_fields.items.len);
         var size: u64 = 0;
         var alignment: u64 = 1;
@@ -511,8 +555,11 @@ pub const TypePool = struct {
             size = alignForward(size, alignment);
         }
 
-        const aggregate_id: u32 = @intCast(self.aggregates.items.len);
-        try self.aggregates.append(self.allocator, .{
+        const aggregate_id = switch (self.get(type_id).data) {
+            inline .@"struct", .@"enum", .@"union", .error_set, .tuple => |aggregate| aggregate.id,
+            else => unreachable,
+        };
+        self.aggregates.items[aggregate_id] = .{
             .kind = kind,
             .fields_start = fields_start,
             .fields_len = @intCast(field_inputs.len),
@@ -520,16 +567,9 @@ pub const TypePool = struct {
             .size = size,
             .alignment = alignment,
             .is_nonexhaustive = is_nonexhaustive,
-        });
-        const aggregate = Type.Aggregate{ .id = aggregate_id };
-        const data: Type.Data = switch (kind) {
-            .@"struct" => .{ .@"struct" = aggregate },
-            .@"enum" => .{ .@"enum" = aggregate },
-            .@"union" => .{ .@"union" = aggregate },
-            .error_set => .{ .error_set = aggregate },
-            .tuple => .{ .tuple = aggregate },
+            .complete = true,
         };
-        return self.intern(data, copyability);
+        self.types.items[type_id].copyability = copyability;
     }
 
     pub fn aggregateInfo(self: *const TypePool, type_id: Type.Id) ?AggregateInfo {
@@ -640,15 +680,20 @@ pub const TypePool = struct {
             .size_int => 64,
             .pointer => |ptr| if (ptr.size == .Slice) 128 else 64,
             .function => 64,
+            // An optional pointer is the pointer (null its zero; mlx0 keeps
+            // an optional slice to its two words the same way); any other
+            // optional is its payload followed by a presence byte (as the
+            // selfhost compiler lays it out, sema/types/store.mlx).
             .optional => |optional| blk: {
                 const child = self.get(optional.child_type);
                 if (child.data == .pointer) break :blk try self.bitSizeOf(optional.child_type);
-                return error.UnknownLayout;
+                break :blk std.math.add(u64, try self.bitSizeOf(optional.child_type), 8) catch error.Overflow;
             },
             .array => |array| std.math.mul(u64, array.len, try self.bitSizeOf(array.child_type)) catch error.Overflow,
             .vector => |vector| std.math.mul(u64, vector.len, try self.bitSizeOf(vector.child_type)) catch error.Overflow,
             .@"struct", .@"enum", .@"union", .error_set, .tuple => blk: {
                 const info = self.aggregateInfo(id) orelse return error.UnknownLayout;
+                if (!info.complete) return error.UnknownLayout;
                 break :blk std.math.mul(u64, info.size, 8) catch error.Overflow;
             },
             .primitive => |primitive| switch (primitive) {
@@ -686,7 +731,11 @@ pub const TypePool = struct {
             .optional => |optional| self.alignOf(optional.child_type),
             .array => |array| self.alignOf(array.child_type),
             .vector => @min(@as(u64, 16), self.sizeOf(id) catch return error.UnknownLayout),
-            .@"struct", .@"enum", .@"union", .error_set, .tuple => (self.aggregateInfo(id) orelse return error.UnknownLayout).alignment,
+            .@"struct", .@"enum", .@"union", .error_set, .tuple => blk: {
+                const info = self.aggregateInfo(id) orelse return error.UnknownLayout;
+                if (!info.complete) return error.UnknownLayout;
+                break :blk info.alignment;
+            },
             else => error.UnknownLayout,
         };
     }
