@@ -167,6 +167,12 @@ pub const Encoder = struct {
 
     // ── symbol table ──────────────────────────────────────────────────────────
 
+    /// Nops up to the next multiple of `alignment` (the code begins at a
+    /// page: .text at 0x401000).
+    pub fn alignCode(self: *Encoder, alignment: u32) !void {
+        while (self.pos() % alignment != 0) try self.emit1(0x90);
+    }
+
     /// Mark the current position as the start of a named symbol.
     pub fn defineSymbol(self: *Encoder, name: []const u8) !void {
         if (self.verbose) std.debug.print("[enc] defineSymbol '{s}' @ 0x{x}\n", .{ name, self.pos() });

@@ -521,6 +521,12 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
         // ── function label + prologue ────────────────────────────────────
         .label => {
             const fn_name = self.lir.symbols.items[inst.data.label];
+            // A function begins at a multiple of 16, as the self-hosted
+            // backend's (codegen/labels.mlx): what came before ends in a
+            // return or a jump, and the address's low bits are free to say
+            // something (a C++ pointer to a member function is an even
+            // function address or an odd place in a table).
+            try enc.alignCode(16);
             try enc.defineSymbol(fn_name);
             try enc.emitPushRbp();
             try enc.emitMovRbpRsp();

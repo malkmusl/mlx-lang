@@ -293,7 +293,7 @@ pub fn emit(self: anytype, writer: anytype, inst_idx: lir.Inst.Index) !void {
         },
         .label => {
             const fn_name = self.lir.symbols.items[inst.data.label];
-            try writer.print("global {s}\n{s}:\n", .{ fn_name, fn_name });
+            try writer.print("  align 16\nglobal {s}\n{s}:\n", .{ fn_name, fn_name });
             const frame_size = self.beginFunction(inst_idx);
             try writer.print("  push rbp\n  mov rbp, rsp\n  sub rsp, {d}\n", .{frame_size});
             self.current_function_return_type = inst.type_id;
