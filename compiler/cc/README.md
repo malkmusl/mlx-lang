@@ -1016,6 +1016,7 @@ as's). For boot code (brixOS's boot blob, projects/brix/image) top-level
 assembly also has `.code16`, `.code32` and `.code64`, `.org`, `.set`,
 the system instructions (cli, sti, hlt, lgdt, lidt, ltr, invlpg,
 swapgs, rdmsr, wrmsr, iretq, lretq, ljmp, in, out, fxsave, fxrstor,
+xsave, xrstor, xsaveopt and xsavec (each with its `64` form), xsetbv,
 the control and segment registers), segment overrides (`%gs:8`) and
 relocations for `movabs $symbol, %reg` and `ljmp $sel, $symbol`
 (`tests/bootasm.c`). The SSE instructions are SSE2's, SSSE3's and SSE4's over packed
