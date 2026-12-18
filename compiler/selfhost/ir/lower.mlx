@@ -112,6 +112,9 @@ const LoopTarget = struct {
     // The type of the first value a `break` of the loop gives that can be
     // the loop's (loopValueType); 0 while none is met.
     valueType: usize
+    // The slot of the second word of a value of two words (a ?u32, a
+    // slice), as an `if`'s value has one; lir.NONE for one of one word.
+    secondaryAddress: usize
 }
 
 const CleanupKind = enum(u8) {
@@ -2550,6 +2553,7 @@ fn pushLoopTarget(builder: *LirBuilder, label_token: usize, break_block: usize, 
         .resultAddress = result_address,
         .deferDepth = builder.*.deferredNodes.*.length,
         .valueType = 0,
+        .secondaryAddress = lir.NONE,
     }
     unsafe {
         const appended = vector.Vector.appendAt(builder.*.loopTargets, @ptrCast([*]const u8, &target))
@@ -3648,21 +3652,41 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
             if n.rhs != ast.NONE {
                 var value = lowerNode(builder, n.rhs)
                 const cleanups = builder.*.deferredNodes.*.length > target.*.deferDepth
-                if value != lir.NONE && (target.*.valueType == 0 || cleanups) {
+                if value != lir.NONE && (target.*.valueType == 0 || cleanups || target.*.secondaryAddress != lir.NONE) {
                     const value_type = expressionType(builder, n.rhs)
                     // (The value's type is known here, where the locals it
-                    // names are bound; the loop's value is loaded with it.)
-                    if target.*.valueType == 0 && isLoopValueType(builder, value_type) { target.*.valueType = value_type }
+                    // names are bound; the loop's value is loaded with it.
+                    // One of two words keeps the second in a slot of its
+                    // own: a ?u32's tag, a slice's length. Stored as one
+                    // word, a ?u32 of 0 read as null and a slice had no
+                    // length.)
+                    if target.*.valueType == 0 && isLoopValueType(builder, value_type) {
+                        target.*.valueType = value_type
+                        if loopValueHasSecondWord(builder, value_type) { target.*.secondaryAddress = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE)) }
+                    }
                     // (The value as the break reaches it, before the
                     // cleanups between it and the loop run, as for
                     // `return`: a struct, union or array is its address,
                     // copied first.)
                     if cleanups && aggregate_copy.isMemoryType(builder.*.typeStore, value_type) { value = copyAggregate(builder, value, value_type, true) }
+                    // (`break 7` or `break null` of a loop of a ?u32: the
+                    // optional, its two words.)
+                    if target.*.secondaryAddress != lir.NONE && value_type != target.*.valueType { value = widenToType(builder, value, target.*.valueType) }
                 }
                 var store = lir.initInst(lir.Opcode.store, lir.NONE)
                 store.arg0 = target.*.resultAddress
                 store.arg1 = value
                 lir.addInst(builder.*.lir, store)
+                if target.*.secondaryAddress != lir.NONE && value != lir.NONE {
+                    var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+                    extract.arg0 = value
+                    extract.arg1 = 1
+                    var secondary_store = lir.initInst(lir.Opcode.store, lir.NONE)
+                    secondary_store.arg0 = target.*.secondaryAddress
+                    secondary_store.arg1 = lir.addInst(builder.*.lir, extract)
+                    secondary_store.arg2 = 8
+                    lir.addInst(builder.*.lir, secondary_store)
+                }
             }
             emitDefersTo(builder, target.*.deferDepth)
             return lir.addInst(builder.*.lir, lir.branch(target.*.breakBlock))
@@ -8247,6 +8271,7 @@ fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
     pushLoopTarget(builder, n.endToken, end_block, update_block, result_address)
     lowerNode(builder, n.rhs)
     const break_type = currentLoopValueType(builder)
+    const break_secondary = currentLoopSecondaryAddress(builder)
     popLoopTarget(builder)
     lir.addInst(builder.*.lir, lir.branch(update_block))
 
@@ -8267,21 +8292,59 @@ fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
     // read from it was no field, and a local holding it was one word.)
     if break_type != 0 && result_type == break_type {
         result_load.arg1 = storageWidth(builder, result_type)
-        if isSignedIntegerType(builder, result_type) { result_load.arg2 = 1 }
+        if loadsSigned(builder, result_type) { result_load.arg2 = 1 }
     }
-    return addLoad(builder, result_load)
+    const primary_result = addLoad(builder, result_load)
+    if break_secondary == lir.NONE || result_type != break_type { return primary_result }
+    // (And the second word of one of two, as an `if`'s value.)
+    var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
+    secondary_load.arg0 = break_secondary
+    secondary_load.arg1 = 8
+    const secondary_result = lir.addInst(builder.*.lir, secondary_load)
+    const result_extra_start = builder.*.lir.*.extraData.*.length
+    lir.addExtra(builder.*.lir, primary_result)
+    lir.addExtra(builder.*.lir, secondary_result)
+    var tuple_result = lir.initInst(lir.Opcode.tuple_literal, result_type)
+    tuple_result.arg0 = result_extra_start
+    tuple_result.arg1 = 2
+    return lir.addInst(builder.*.lir, tuple_result)
 }
 
 // Whether a break value of `type_id` can give its loop its type in the
 // lowering: one word that a `store` of the value and a load at the type's
 // width carry whole (an integer, a bool, an enum, a pointer, a struct,
-// union or array by its address). A compile-time number (`break 11`)
-// takes the type of a typed break if one comes, and a float or a value of
-// two words leaves the loop's value an untyped word, as before.
+// union, array or optional of one by its address), or two words an `if`'s
+// value has too (loopValueHasSecondWord). A compile-time number (`break
+// 11`) takes the type of a typed break if one comes, and a float or a
+// value of more words leaves the loop's value an untyped word, as before.
 fn isLoopValueType(builder: *LirBuilder, type_id: usize) -> bool {
-    if type_id == 0 || typeWordCount(builder, type_id) != 1 { return false }
+    if type_id == 0 { return false }
+    const words = typeWordCount(builder, type_id)
+    if words == 2 { return loopValueHasSecondWord(builder, type_id) }
+    if words != 1 { return false }
     const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
-    return kind != types_store.Kind.comptime_int_type && kind != types_store.Kind.comptime_float_type && kind != types_store.Kind.float && kind != types_store.Kind.void_type && kind != types_store.Kind.null_type && !isTaggedOptional(builder, type_id)
+    if isTaggedOptional(builder, type_id) { return aggregate_copy.isMemoryType(builder.*.typeStore, type_id) }
+    return kind != types_store.Kind.comptime_int_type && kind != types_store.Kind.comptime_float_type && kind != types_store.Kind.float && kind != types_store.Kind.void_type && kind != types_store.Kind.null_type
+}
+
+// Whether a loop's value of `type_id` is two words kept in two slots, as
+// lowerIf keeps an `if`'s: a slice, an optional slice, a tagged optional
+// of a one-word payload (a ?u32: the payload and the tag), a tuple of two
+// words.
+fn loopValueHasSecondWord(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 || typeWordCount(builder, type_id) != 2 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    return kind == types_store.Kind.slice || kind == types_store.Kind.tuple || isOptionalSlice(builder, type_id) || isTaggedOptional(builder, type_id)
+}
+
+// The slot of the second word the breaks of the innermost loop gave
+// (lir.NONE when none).
+fn currentLoopSecondaryAddress(builder: *LirBuilder) -> usize {
+    if builder.*.loopTargets.*.length == 0 { return lir.NONE }
+    unsafe {
+        const target = @ptrCast(*LoopTarget, vector.Vector.at(builder.*.loopTargets.*, builder.*.loopTargets.*.length - 1))
+        return target.*.secondaryAddress
+    }
 }
 
 // The type the breaks of the innermost loop gave (0 when none).
