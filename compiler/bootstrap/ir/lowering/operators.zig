@@ -220,17 +220,24 @@ fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs
     if (policy == .wrapping) return wrapToWidth(builder, raw, type_id);
     const type_value = builder.sema.type_pool.get(type_id);
     const integer = if (type_value.data == .integer) type_value.data.integer else return raw;
-    if (integer.is_signed) return signedBounds(builder, core, policy, raw, type_id, integer.bits);
+    if (integer.is_signed) return signedBounds(builder, core, policy, lhs, rhs, raw, type_id, integer.bits);
     if (integer.bits >= 64 or integer.bits == 0) return raw;
     const max_value = (@as(u64, 1) << @intCast(integer.bits)) - 1;
     const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
     const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
-    const overflow = if (core == .sub)
+    const narrow_overflow = if (core == .sub)
         try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ult, .lhs = lhs, .rhs = rhs } } })
     else if (core == .add or core == .mul or core == .shl)
         try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ugt, .lhs = raw, .rhs = max } } })
     else
         return raw;
+    // A product of two values wider than 32 bits can pass 64 bits, and
+    // its 64-bit result is then no longer above the type's maximum.
+    const overflow = if (core == .mul and integer.bits > 32) overflow: {
+        const wide = try productLeavesWord(builder, lhs, rhs, raw, type_id);
+        const yes = try builder.emitInst(.{ .opcode = .const_i, .type_id = bool_type, .data = .{ .const_i = 1 } });
+        break :overflow try selectSaturated(builder, wide, narrow_overflow, yes, bool_type);
+    } else narrow_overflow;
     if (policy == .checked) {
         if (builder.runtime_safety) try emitTrapIf(builder, overflow);
         return raw;
@@ -243,7 +250,7 @@ fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs
 /// result, and it overflows where it leaves the type's bounds. A checked
 /// operation traps there (with runtime safety); a saturating one stops at
 /// the bound it passed.
-fn signedBounds(builder: anytype, core: Core, policy: Policy, raw: Inst.Index, type_id: Type.Id, bits: u16) !Inst.Index {
+fn signedBounds(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs: Inst.Index, raw: Inst.Index, type_id: Type.Id, bits: u16) !Inst.Index {
     if (bits >= 64 or bits == 0) return raw;
     if (core != .add and core != .sub and core != .mul and core != .div) return raw;
     if (policy == .checked and !builder.runtime_safety) return raw;
@@ -252,8 +259,12 @@ fn signedBounds(builder: anytype, core: Core, policy: Policy, raw: Inst.Index, t
     const max = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = max_value } });
     const min = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = min_value } });
     const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+    // A product of two values wider than 32 bits can pass 64 bits; the
+    // exact result is then not in the 64-bit one.
+    const wide = if (core == .mul and bits > 32) try productLeavesWord(builder, lhs, rhs, raw, type_id) else null;
     const above = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .gt, .lhs = raw, .rhs = max } } });
     if (policy == .checked) {
+        if (wide) |overflow| try emitTrapIf(builder, overflow);
         try emitTrapIf(builder, above);
         const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
         try emitTrapIf(builder, below);
@@ -263,7 +274,28 @@ fn signedBounds(builder: anytype, core: Core, policy: Policy, raw: Inst.Index, t
     // keeps is stored at the type's width.)
     const below = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = raw, .rhs = min } } });
     const upper = try selectSaturated(builder, above, raw, max, type_id);
-    return selectSaturated(builder, below, upper, min, type_id);
+    const bounded = try selectSaturated(builder, below, upper, min, type_id);
+    const overflow = wide orelse return bounded;
+    // Past 64 bits the product's sign is its operands' signs together:
+    // below the minimum when they differ, above the maximum when not.
+    const signs = try emitCore(builder, .bit_xor, lhs, rhs, type_id);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    const negative = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .lt, .lhs = signs, .rhs = zero } } });
+    const bound = try selectSaturated(builder, negative, max, min, type_id);
+    return selectSaturated(builder, overflow, bounded, bound, type_id);
+}
+
+/// Whether `lhs * rhs` passed 64 bits, `raw` being its 64-bit result: it
+/// did where `raw / lhs` is not `rhs` (lhs 0 never does).
+fn productLeavesWord(builder: anytype, lhs: Inst.Index, rhs: Inst.Index, raw: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const bool_type = try builder.sema.type_pool.internPrimitive(.bool_type);
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    const one = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 1 } });
+    const is_zero = try builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .eq, .lhs = lhs, .rhs = zero } } });
+    const divisor = try selectSaturated(builder, is_zero, lhs, one, type_id);
+    const quotient = try emitCore(builder, .div, raw, divisor, type_id);
+    const compared = try selectSaturated(builder, is_zero, quotient, rhs, type_id);
+    return builder.emitInst(.{ .opcode = .icmp, .type_id = bool_type, .data = .{ .icmp = .{ .predicate = .ne, .lhs = compared, .rhs = rhs } } });
 }
 
 /// `value` as an integer narrower than 64 bits holds it in its register:
