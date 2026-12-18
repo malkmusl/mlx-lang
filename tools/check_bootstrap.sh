@@ -15,10 +15,15 @@
 #      such a construct only while the previous compiler lacks it, and
 #      step 3 cannot tell it among mlx0's errors, which it has at the base
 #      already;
-#   3. mlx0 (zig-out/bin/mlx0, when there is one) parses that closure and
-#      analyzes its module graph (no syntax it lacks, no import cycle), and
-#      builds it; the build itself is reported, and required only with
-#      MLX0_STRICT=1 (mlx0 still lacks some language features);
+#   3. mlx0 (zig-out/bin/mlx0, when there is one; ./mlx build bootstrap
+#      makes it, with zig) compiles and runs its smoke tests and the
+#      programs of tests/mlx0 (each exits 13), builds the compiler
+#      (mlx1), and the chain reaches its fixed point: mlx1 compiles and
+#      runs the tests of step 1, then builds mlx2, mlx2 builds mlx3, mlx3
+#      builds mlx4, and mlx3 and mlx4 are the same bytes. MLX0_STRICT=0
+#      relaxes the build and the chain to notes (what mlx0 lacks, then,
+#      is reported, as long as it still parses the closure and analyzes
+#      its module graph: no syntax it lacks, no import cycle);
 #   4. mlx-codemap layers finds no import against codemap.layers (which
 #      says the same as 2 for each module of the closure).
 #
@@ -118,26 +123,69 @@ if [[ -s "$work/closure.d" ]]; then
     fi
 fi
 
-# 3. mlx0.
+# 3. mlx0, and the chain from it.
+strict=${MLX0_STRICT:-1}
+# required WHAT [LOG]: a failure, or a note with MLX0_STRICT=0.
+required() {
+    if [[ $strict == 0 ]]; then
+        echo "note $1"
+    else
+        fail "$1" "${2:-}"
+    fi
+}
+# runs_13 COMPILER SOURCE [ARGS...]: the program COMPILER builds from
+# SOURCE exits 13 (the status, -1 when it does not build, in $status).
+runs_13() {
+    local compiler=$1 source=$2
+    shift 2
+    status=0
+    if "$compiler" "$source" "$@" -o "$work/smoke" > "$work/smoke.log" 2>&1; then
+        "$work/smoke" > /dev/null 2>&1 < /dev/null || status=$?
+    else
+        status=-1
+    fi
+    [[ $status == 13 ]]
+}
 if [[ -x "$mlx0" ]]; then
     for source in tests/234_slice_var_reassign_bootstrap_bug.mlx \
         tests/support/bootstrap_slice_runtime.mlx \
         tests/support/bootstrap_constants_runtime.mlx \
-        tests/support/bootstrap_pointer_runtime.mlx; do
-        status=0
-        if "$mlx0" "$source" --quiet -o "$work/mlx0-smoke" > "$work/mlx0-smoke.log" 2>&1; then
-            "$work/mlx0-smoke" > /dev/null 2>&1 || status=$?
-        else
-            status=-1
-        fi
-        if [[ $status == 13 ]]; then
+        tests/support/bootstrap_pointer_runtime.mlx \
+        tests/mlx0/*.mlx; do
+        if runs_13 "$mlx0" "$source" --quiet; then
             pass "$mlx0 compiles and runs $source"
         else
-            fail "$mlx0 does not compile $source to a program exiting 13 (status $status)" "$work/mlx0-smoke.log"
+            fail "$mlx0 does not compile $source to a program exiting 13 (status $status)" "$work/smoke.log"
         fi
     done
     if "$mlx0" compiler/selfhost/main.mlx -o "$work/mlx1" > "$work/mlx0.log" 2>&1; then
-        pass "$mlx0 builds compiler/selfhost/main.mlx"
+        pass "$mlx0 builds compiler/selfhost/main.mlx (mlx1)"
+        # The chain: mlx1 is a working compiler, and it reaches the fixed
+        # point (compiler/selfhost/README.md, "Bootstrapping").
+        for smoke in tests/397_generic_containers_runtime.mlx tests/545_loop_flag_store_runtime.mlx; do
+            if runs_13 "$work/mlx1" "$smoke" --quiet; then
+                pass "mlx1 compiles and runs $smoke"
+            else
+                required "mlx1 does not compile $smoke to a program exiting 13 (status $status)" "$work/smoke.log"
+            fi
+        done
+        chain_ok=1
+        previous_stage=mlx1
+        for stage in mlx2 mlx3 mlx4; do
+            if ! "$work/$previous_stage" --quiet compiler/selfhost/main.mlx -o "$work/$stage" > "$work/$stage.log" 2>&1; then
+                required "$previous_stage does not build compiler/selfhost/main.mlx ($stage)" "$work/$stage.log"
+                chain_ok=0
+                break
+            fi
+            previous_stage=$stage
+        done
+        if [[ $chain_ok == 1 ]]; then
+            if cmp -s "$work/mlx3" "$work/mlx4"; then
+                pass "the chain mlx1 -> mlx2 -> mlx3 -> mlx4 reaches its fixed point (mlx3 and mlx4 are the same)"
+            else
+                required "the chain from mlx1 does not reach its fixed point: mlx3 and mlx4 differ"
+            fi
+        fi
     else
         errors=$(grep -c 'error:' "$work/mlx0.log" || true)
         # (What mlx0 said before its third step, in a file of its own: that
@@ -146,11 +194,7 @@ if [[ -x "$mlx0" ]]; then
         if grep -q '^\[mlx0 3/7\]' "$work/mlx0.log" && ! grep -q 'error\|cannot\|cycle' "$work/mlx0.before-3"; then
             pass "$mlx0 parses the closure and analyzes its module graph"
             first=$(grep -m1 'error:' "$work/mlx0.log" | sed "s|$repo_root/||")
-            if [[ ${MLX0_STRICT:-0} == 1 ]]; then
-                fail "$mlx0 does not build compiler/selfhost/main.mlx ($errors errors, first: $first)" "$work/mlx0.log"
-            else
-                echo "note $mlx0 stops analyzing the root module ($errors errors, first: $first)"
-            fi
+            required "$mlx0 does not build compiler/selfhost/main.mlx ($errors errors, first: $first)" "$work/mlx0.log"
         else
             fail "$mlx0 does not parse compiler/selfhost/main.mlx's closure or its module graph" "$work/mlx0.log"
         fi

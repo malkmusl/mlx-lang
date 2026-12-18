@@ -134,27 +134,34 @@ written in the language those compilers already know:
   it needs by path instead (`@import("../bootstrap/text.mlx")`,
   `@import("./diagnostics.mlx")`). `codemap.layers` states this for each
   module of the closure, and `mlx-codemap layers` checks it.
-- What mlx0 parses: declarations, `if`/`while`/`for`/`match`/`defer`
-  statements, and `unsafe { ... }` blocks as statements or expressions.
-  It accepts integer and type constants in aggregate namespaces but reports
-  an error for constants requiring storage and aggregate variables. No import cycles:
-  mlx0 does not analyze a module graph with a cycle (`std.crash` gives `std.leaks` its
-  `describeReturn` with `leaks.describeWith` instead of being imported
-  back).
+- What mlx0 knows: the language the closure is written in, including
+  module variables (in static storage, written before `main`), aggregate
+  namespaces with their constants and methods, the atomic builtins,
+  `@frameAddress`, and casts between integers, pointers and functions. A
+  construct new to the closure must be taught to mlx0
+  (`compiler/bootstrap`, with a program in `tests/mlx0` that exits 13
+  built by mlx0 and by the canonical compiler) before the closure uses
+  it. No import cycles: mlx0 does not analyze a module graph with a cycle
+  (`std.crash` gives `std.leaks` its `describeReturn` with
+  `leaks.describeWith` instead of being imported back).
 
 `tools/check_bootstrap.sh` is the check: the previous canonical compiler
 builds `main.mlx` and the compiler it builds compiles and runs a test, the
-closure (the build's `--depfile`) does not reach `std/src/std.mlx`, mlx0
-parses the closure and analyzes its module graph, and `mlx-codemap layers`
-finds nothing against `codemap.layers`. mlx0 itself no longer builds the
-compiler to the end: it predates language changes the compiler uses (a
-slice's length is `.length`, mlx0 knows `.len`), so it stops in its third
-step, analyzing the root module; the check reports that, and requires the
-whole build with `MLX0_STRICT=1`.
+closure (the build's `--depfile`) does not reach `std/src/std.mlx`, and
+`mlx-codemap layers` finds nothing against `codemap.layers`. Where there is
+an mlx0 (`./mlx build bootstrap`, with zig), it also compiles and runs the
+programs of `tests/mlx0`, builds the compiler (mlx1), and the chain from
+it reaches its fixed point: mlx1 compiles and runs the tests, builds
+mlx2, mlx2 builds mlx3, mlx3 builds mlx4, and mlx3 and mlx4 are the same
+bytes. `MLX0_STRICT=0` relaxes the build and the chain to notes.
 
-Verify deterministic self-hosting with:
+mlx1 is a slow compiler (mlx0's code keeps every value in its frame
+slot), not a different one: the mlx2 it builds is byte for byte the
+compiler the canonical `mlx4` builds from the same sources. The chain by
+hand:
 
 ```sh
+./mlx build bootstrap                       # zig-out/bin/mlx0, mlx-lsp, mlx1
 zig-out/bin/mlx1 compiler/selfhost/main.mlx -o /tmp/mlx2
 /tmp/mlx2 compiler/selfhost/main.mlx -o /tmp/mlx3
 /tmp/mlx3 compiler/selfhost/main.mlx -o /tmp/mlx4
