@@ -136,10 +136,13 @@ else
         echo '#endif'
     } > "$work/config/cmakeconfig.h"
     wtf=$webkit/Source/WTF
+    # (SIMDe's flags as projects/webkit/build.mlx's wtfFlags has them: no
+    # vector types, its native SSE2 path, which WTF's SIMDHelpers.h takes
+    # on x86-64 (PORT.md, "WTF's SIMD helpers").)
     flags=(-DBUILDING_WPE__=1 -DBUILDING_WEBKIT=1 -DBUILDING_WITH_CMAKE=1 -DBUILDING_WTF '-DGETTEXT_PACKAGE="WPE"' -DHAVE_CONFIG_H=1
         -DJSC_GLIB_API_ENABLED -DPAS_BMALLOC=1 '-DPKGDATADIR="/usr/local/share/wpe-webkit-2.0"' -DSTATICALLY_LINKED_WITH_bmalloc
         -D_GLIBCXX_ASSERTIONS=1 -DNDEBUG -DRELEASE_WITHOUT_OPTIMIZATIONS -std=c++23
-        -DSIMDE_NO_VECTOR -DSIMDUTF_IMPLEMENTATION_ICELAKE=0 -DSIMDUTF_IMPLEMENTATION_HASWELL=0 -DSIMDUTF_IMPLEMENTATION_WESTMERE=0
+        -DSIMDE_NO_VECTOR -DSIMDE_X86_SSE2_NATIVE -DSIMDUTF_IMPLEMENTATION_ICELAKE=0 -DSIMDUTF_IMPLEMENTATION_HASWELL=0 -DSIMDUTF_IMPLEMENTATION_WESTMERE=0
         -I"$work/config" -I"$generated" -I"$generated/bmalloc" -I"$wtf")
     for sub in wtf wtf/dtoa wtf/fast_float wtf/persistence wtf/simdutf wtf/text wtf/text/icu wtf/threads wtf/unicode; do flags+=(-I"$wtf/$sub"); done
     flags+=(-Imlx-out/include/mlx-unicode -I"$headers")
