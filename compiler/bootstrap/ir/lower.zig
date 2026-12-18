@@ -365,7 +365,15 @@ pub const LirBuilder = struct {
                     });
                     const element_node = self.sema.ast_tree.extra_data[extra_start + 3 + index];
                     const value = try self.lowerNode(element_node) orelse return null;
-                    try slices.storeValue(self, address, value, array_type.child_type, element_node);
+                    if (globals.isMemoryAggregate(self.sema, array_type.child_type)) {
+                        // An aggregate element is its bytes, not the address
+                        // of the value's storage.
+                        _ = try self.emitInst(.{
+                            .opcode = .memory_copy,
+                            .type_id = array_type.child_type,
+                            .data = .{ .memory_copy = .{ .destination = address, .source = value, .size = element_size } },
+                        });
+                    } else try slices.storeValue(self, address, value, array_type.child_type, element_node);
                 }
                 const length_type = try self.sema.type_pool.internSizeInt(false);
                 const length = try self.emitInst(.{ .opcode = .const_i, .type_id = length_type, .data = .{ .const_i = count } });
