@@ -1388,6 +1388,24 @@ lowers_threadlocals() {
     [[ $works == 1 ]]
 }
 
+# Whether $1's `builtin` module has thread_locals (true where a
+# threadlocal has a lowering): tests/threads/threadlocal_builtin.mlx builds
+# as a plugin (its threadlocal pruned with the branch that is not taken)
+# and exits 13 as a program (where it is kept). A compiler without it
+# refuses the unknown name.
+tells_thread_locals() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet --plugin tests/threads/threadlocal_builtin.mlx -o "$probe/probe.so" > /dev/null 2>&1 \
+        && "$1" --quiet -O2 tests/threads/threadlocal_builtin.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1473,6 +1491,7 @@ probes=(
     "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
     "calls_program_ends|the program's start calling mlxProgramEnds after main (std.live's end of a watched program)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
+    "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

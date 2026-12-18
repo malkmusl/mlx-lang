@@ -78,7 +78,12 @@
 #     in no code and hold a function's and a string's address, build as a
 #     plugin, a shared object, a freestanding program and for aarch64
 #     (where they exit 13 in the emulator), and exit 13 on x86_64 Linux at
-#     -O0 and -O2, as threadlocal_freestanding.mlx does.
+#     -O0 and -O2, as threadlocal_freestanding.mlx does;
+#   - tests/threads/threadlocal_builtin.mlx, which keeps its value in a
+#     threadlocal only `if comptime builtin.thread_locals`, builds the
+#     same ways (the constant is false there, the branch with the
+#     threadlocal pruned) and exits 13 on x86_64 Linux at -O0 and -O2,
+#     where the constant is true and the value is kept in the area.
 #
 #   tests/run_threads.sh [compiler]
 set -euo pipefail
@@ -278,6 +283,7 @@ for level in -O0 -O2; do
     runs threadlocal_address_tail_runtime "$level"
     runs threadlocal_dead "$level"
     runs threadlocal_dead_address "$level"
+    runs threadlocal_builtin "$level"
     runs threadlocal_freestanding "$level"
 done
 
@@ -395,7 +401,7 @@ refused $t/threadlocal_image_plugin.mlx --shared $t/threadlocal_image_plugin.mlx
 # value (threadlocal_dead_address: a function's and a string's address,
 # words the image of a plugin, a shared object or a freestanding program
 # leaves zero).
-for name in threadlocal_dead threadlocal_dead_address; do
+for name in threadlocal_dead threadlocal_dead_address threadlocal_builtin; do
     for options in --plugin --shared --target=x86_64-freestanding; do
         if output=$("$compiler" --quiet $options $t/$name.mlx -o "$work/${name}_built" 2>&1); then
             pass "$name builds $options: its threadlocal is left in no code"

@@ -74,6 +74,7 @@ pub const os: Os
 pub const arch: Arch
 pub const optimization_level: usize   // 0 to 3 (-O0 .. -O3)
 pub const runtime_safety: bool
+pub const thread_locals: bool        // a threadlocal has a lowering: x86_64 Linux or brixOS, not --plugin or --shared
 ]]></BuiltinDeclarations>
   <OsQuery><![CDATA[if comptime builtin.os == builtin.Os.brixos { ... } else { ... }]]></OsQuery>
   <Initial arch="x86_64" os="linux freebsd windows brixos freestanding"/>
@@ -97,9 +98,10 @@ current target, CPU feature set, optimize mode, and language version to
 comptime code.
 
 What the compiler has of it: `@import("builtin")` is a module mlx4 writes
-from `--target` and the optimization options (`os`, `arch`, `endian`,
-`pointer_bits`, `optimization_level`, `runtime_safety`, and the `Os`,
-`Arch`, `Endian` enums, as `<BuiltinDeclarations>` lists them). A program
+from `--target`, the optimization options and `--plugin`/`--shared`
+(`os`, `arch`, `endian`, `pointer_bits`, `optimization_level`,
+`runtime_safety`, `thread_locals`, and the `Os`, `Arch`, `Endian` enums,
+as `<BuiltinDeclarations>` lists them). A program
 asks it at compile time, and only the branch taken is analyzed, so the
 other may name what this target lacks:
 
@@ -116,6 +118,10 @@ fn operatingSystem() -> []const u8 {
 tests/428_builtin_target_runtime.mlx asks every field and prunes a branch
 that names what x86_64-linux lacks; tests/429_comptime_compile_error.mlx
 is a `@compileError` in the branch taken (MLX-E5003 with its text).
+`thread_locals` says whether a threadlocal has a lowering (spec/00-language/
+atomics-tls.xml, `<Lowering>`): std.sql's brixOS module keeps a thread's
+id in one only where it is true, so the same module builds as a program
+and as libmlxsqlite3.so.0 (tests/threads/threadlocal_builtin.mlx).
 
 `--target=x86_64-brixos` builds for brixOS (static executables that run
 by Linux's system call numbers for now; std picks `X.brixos.mlx` over
