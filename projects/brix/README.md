@@ -338,9 +338,9 @@ have no handle), or by 0 for the caller. While no program holds a
 thread to a set the scheduler reads no set. mlxlibc says a C program's
 threads by the ids Linux would: gettid is the pid on the process's first
 thread (its record says so: FIRST) and the native id with bit 30 set on
-any other, which is no pid; tgkill and tkill take both back (ESRCH for a
-thread that ended), and pthread_kill reaches the first thread from
-another. `sysinfo threads [PID]` prints the list:
+any other, which is no pid; tgkill, tkill and sched_setaffinity take
+both back (ESRCH for a thread that ended), and pthread_kill reaches the
+first thread from another. `sysinfo threads [PID]` prints the list:
 
     threads: 3
     process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events

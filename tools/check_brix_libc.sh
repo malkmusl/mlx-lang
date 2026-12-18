@@ -22,7 +22,8 @@
 #     (memory_region), holding a local, about 8 MiB;
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
-#     sched_getaffinity, pthread_setaffinity_np, sched_getcpu, the names
+#     sched_getaffinity (also of a thread its gettid names),
+#     pthread_setaffinity_np, sched_getcpu, the names
 #     of pthread_setname_np and prctl, a thread's clock, all on
 #     thread_set and thread_get; and the system's list of threads
 #     (thread_list, "sysinfo threads") shows the C program's threads
