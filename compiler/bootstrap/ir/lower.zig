@@ -462,6 +462,21 @@ pub const LirBuilder = struct {
             (expected.data.primitive == .f32_type or expected.data.primitive == .f64_type))
         {
             self.lir.insts.items[value].type_id = expected_type;
+            return value;
+        }
+        // A float computed from literals alone (comptime_float, an f64 in
+        // its register: `1.0 / 2.0`) read as an f32 is converted to it,
+        // not cut to its low 32 bits.
+        const value_type = self.lir.insts.items[value].type_id;
+        if (expected.data == .primitive and expected.data.primitive == .f32_type and
+            self.sema.type_pool.get(value_type).data == .primitive and
+            self.sema.type_pool.get(value_type).data.primitive == .comptime_float_type)
+        {
+            return try self.emitInst(.{
+                .opcode = .cast,
+                .type_id = expected_type,
+                .data = .{ .cast = .{ .value = value, .source_type = value_type } },
+            });
         }
         return value;
     }
