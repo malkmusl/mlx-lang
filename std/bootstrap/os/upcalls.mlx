@@ -23,6 +23,13 @@
 // wake) are one table with one set of routed and claimed kinds, and the
 // owner brings an event of a joined module's kind back to that module
 // (mlxUpcallJoined, an export: the module's arena around its handler).
+// A handler set later takes the kind over, and its release gives the
+// kind back to the one it took it from: C sees no handler where a joined
+// module's is (sigaction's old action is SIG_DFL), so a C handler set
+// over std.crash's that puts that SIG_DFL back and returns (what
+// JavaScriptCore's fault handler does with a fault it does not know)
+// faults again into std.crash's report; and SIG_DFL for a signal C never
+// handled leaves a joined module's handler of its kind alone.
 // A program with no C library owns its upcall itself, as before.
 //
 // Elsewhere nothing calls this (a Linux program's signals are
@@ -38,8 +45,8 @@ pub const Handler = fn(record: Record, context: usize) -> void
 // - handle(kind, entry, yields) -> 1 when taken: `entry` (the joined
 //   module's mlxUpcallJoined) takes each event of `kind` from now on, in
 //   place of whatever took it; `yields` (1) as handleUnlessQueued;
-// - release(kind, entry): `kind` back to its default while `entry`
-//   still takes it;
+// - release(kind, entry): `kind` back to what `entry` took it from (or
+//   its default) while `entry` still takes it;
 // - queue(kinds) -> 1 when claimed: as queue;
 // - handles(kind) -> 1 when a handler of the process takes `kind`.
 pub const Owner = struct {
@@ -97,6 +104,15 @@ var handled: u32 = 0 // (per run)
 // Of the handled kinds, a joined module's entry for each that one takes
 // (0: this copy's handler). The owner's alone.
 var entries: [KINDS]usize = undefined // (per run)
+// Of the handled kinds, those this copy's own handler takes, or takes
+// again when a joined module that took the kind over lets it go (handle,
+// until release). The owner's alone.
+var own: u32 = 0 // (per run)
+// For a kind taken over from a joined module, that module's entry (0:
+// none), and whether its handler stepped aside: it takes the kind again
+// when what took it over lets it go. The owner's alone.
+var displaced: [KINDS]usize = [KINDS]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } // (per run)
+var displacedYielding: u32 = 0 // (per run)
 // The Owner record when another module owns the upcall (0: this copy
 // owns it, or takes events alone).
 var owner: usize = 0 // (per run)
@@ -201,6 +217,8 @@ pub fn handle(kind: u32, handler: Handler) -> bool {
     }
     if !install() { return false }
     handlers[@intCast(usize, kind)] = handler
+    displace(kind, 0)
+    own |= brix.Event.bit(kind)
     return take(kind, 0)
 }
 
@@ -232,6 +250,27 @@ fn stepAside(kind: u32) -> bool {
     return claimAll()
 }
 
+// `kind` about to be taken by `by` (0: this copy's handler): a joined
+// module's entry that has it is kept to take it back (restore).
+fn displace(kind: u32, by: usize) -> void {
+    const k = @intCast(usize, kind)
+    const bit = brix.Event.bit(kind)
+    if handled & bit == 0 || entries[k] == 0 || entries[k] == by { return }
+    displaced[k] = entries[k]
+    if yielding & bit != 0 { displacedYielding |= bit } else { displacedYielding &= ~bit }
+}
+
+// `kind` back to the joined module it was taken from (stepping aside
+// again if it did).
+fn restore(kind: u32) -> void {
+    const k = @intCast(usize, kind)
+    const entry = displaced[k]
+    displaced[k] = 0
+    const yields = displacedYielding & brix.Event.bit(kind) != 0
+    _ = take(kind, entry)
+    if yields { _ = stepAside(kind) }
+}
+
 // A joined copy's handle: the handler is this copy's, the table the
 // owner's.
 fn joinedHandle(kind: u32, yields: bool) -> bool {
@@ -250,16 +289,29 @@ fn joinedHandle(kind: u32, yields: bool) -> bool {
 pub fn handleFor(kind: u32, entry: usize, yields: bool) -> bool {
     if !handleable(kind) || entry == 0 || owner != 0 { return false }
     if !install() { return false }
+    if displaced[@intCast(usize, kind)] == entry { displaced[@intCast(usize, kind)] = 0 }
+    displace(kind, entry)
     if !take(kind, entry) { return false }
     return if yields { stepAside(kind) } else { true }
 }
 
-// The owner's side of a joined module's release: `kind` back to its
-// default while `entry` still takes it (a handler set since, a C
-// program's sigaction, keeps it).
+// The owner's side of a joined module's release: while `entry` still
+// takes `kind`, the kind back to this copy's handler when it had it
+// before (a C program's sigaction), else to the joined module it was
+// taken from, else to its default; a handler set since keeps it.
 pub fn releaseFor(kind: u32, entry: usize) -> void {
-    if @intCast(usize, kind) >= KINDS || handled & brix.Event.bit(kind) == 0 || entries[@intCast(usize, kind)] != entry { return }
-    release(kind)
+    if @intCast(usize, kind) >= KINDS { return }
+    const k = @intCast(usize, kind)
+    const bit = brix.Event.bit(kind)
+    if displaced[k] == entry { displaced[k] = 0 }
+    if handled & bit == 0 || entries[k] != entry { return }
+    if own & bit != 0 {
+        _ = take(kind, 0)
+    } else if displaced[k] != 0 {
+        restore(kind)
+    } else {
+        drop(kind)
+    }
 }
 
 // The kinds the program asked to take itself, and the kinds the upcall
@@ -290,7 +342,8 @@ pub fn queue(kinds: u32) -> bool {
 }
 
 // `kind` back to its default (or, when the program takes it itself, to
-// the program alone).
+// the program alone). In the owner, a joined module's handler that has
+// the kind keeps it, and one the kind was taken from gets it back.
 pub fn release(kind: u32) -> void {
     if @intCast(usize, kind) >= KINDS { return }
     if owner != 0 {
@@ -299,6 +352,19 @@ pub fn release(kind: u32) -> void {
         call(@intCast(usize, kind), joinedEntry())
         return
     }
+    const k = @intCast(usize, kind)
+    const bit = brix.Event.bit(kind)
+    own &= ~bit
+    if handled & bit != 0 && entries[k] != 0 { return }
+    if displaced[k] != 0 {
+        restore(kind)
+        return
+    }
+    drop(kind)
+}
+
+// `kind` handled no more.
+fn drop(kind: u32) -> void {
     handled &= ~brix.Event.bit(kind)
     yielding &= ~brix.Event.bit(kind)
     queued = queuedAsked & ~(handled & ~yielding)

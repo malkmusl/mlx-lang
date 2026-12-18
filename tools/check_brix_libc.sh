@@ -30,7 +30,10 @@
 #     it, and a store through address 0 in the plugin is reported once
 #     (the plugin is built with --stack-arena, as mlxlibc is: an export's
 #     mapped arena is still a Linux mmap on brixOS, which the check of
-#     the Linux layer below would see);
+#     the Linux layer below would see); SIG_DFL for SIGSEGV leaves the
+#     plugin's std.crash in place, and a C fault handler that finds
+#     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
+#     fault it does not know) faults again into the plugin's report;
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
 #     sched_getaffinity (also of a thread its gettid names),
@@ -208,6 +211,12 @@ grep -qx 'exit 139' "$work/upcallfault.out" || fail "a fault in the plugin did n
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || true) == 1 ]] || fail "a fault in the plugin is not reported exactly once" "$work/upcallfault.out"
 grep -q '^cupcall: crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || fail "the plugin's fault is not reported by the program's name" "$work/upcallfault.out"
 echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table) and ends the program with 139"
+
+run upcallchain "cupcall chain"
+grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts SIG_DFL back over the plugin's std.crash: the program did not end with 139" "$work/upcallchain.out"
+[[ $(grep -c '^C fault handler ran$' "$work/upcallchain.out" || true) == 1 ]] || fail "the C fault handler did not run exactly once" "$work/upcallchain.out"
+[[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
+echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
 
 run threadcontrol "cthreadctl ${BRIX_LIBC_SMP:-1}"
 printf 'sets ok\nthreads ok\nnames ok\nclocks ok\nthread control ok\nexit 0\n' > "$work/threadcontrol.expected"

@@ -3408,8 +3408,13 @@ module's handlers go into mlxlibc's table, which brings each of their
 events back to the module (its `mlxUpcallJoined`), instead of the module
 setting an upcall over mlxlibc's that took the C program's signals and
 overwrote the routed and claimed kinds. A handler set later wins, as
-sigaction's does (tests/threads/libc_upcall_plugin_brixos.c,
-tools/check_brix_libc.sh).
+sigaction's does, and its release gives the kind back to the module's
+handler it took it from: C sees SIG_DFL where a module's handler is, so
+a C fault handler set over libvoyager's std.crash that puts that SIG_DFL
+back and returns (JavaScriptCore's way with a fault it does not know)
+faults again into std.crash's report, and SIG_DFL for a signal C never
+handled leaves a module's handler of its kind alone
+(tests/threads/libc_upcall_plugin_brixos.c, tools/check_brix_libc.sh).
 
 An event can go to one thread (thread_event, call 100; event_send with
 DETAILED gives a process's event a detail too): it waits in that
