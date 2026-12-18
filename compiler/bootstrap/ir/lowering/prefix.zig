@@ -1,6 +1,7 @@
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const lvalue = @import("lvalue.zig");
+const operators = @import("operators.zig");
 
 pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
@@ -101,9 +102,7 @@ fn lowerNegate(builder: anytype, node_index: Node.Index) !?Inst.Index {
         const mask = try builder.emitInst(.{ .opcode = .const_i, .type_id = result_type, .data = .{ .const_i = sign } });
         return try builder.emitInst(.{ .opcode = .bit_xor, .type_id = result_type, .data = .{ .bit_xor = .{ .lhs = operand, .rhs = mask } } });
     }
-    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = result_type, .data = .{ .const_i = 0 } });
-    const result = try builder.emitInst(.{ .opcode = .sub, .type_id = result_type, .data = .{ .sub = .{ .lhs = zero, .rhs = operand } } });
-    return result;
+    return try operators.negate(builder, operand, result_type);
 }
 
 fn lowerComplement(builder: anytype, node_index: Node.Index) !?Inst.Index {

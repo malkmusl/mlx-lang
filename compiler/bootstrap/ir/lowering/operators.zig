@@ -210,6 +210,13 @@ fn emitShift(builder: anytype, spec: ShiftSpec, lhs: Inst.Index, rhs: Inst.Index
     };
 }
 
+/// `-operand` of an integer: `0 - operand`, checked as a subtraction is
+/// (-128 as an i8 and any u8 but 0 trap with runtime safety).
+pub fn negate(builder: anytype, operand: Inst.Index, type_id: Type.Id) !Inst.Index {
+    const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = type_id, .data = .{ .const_i = 0 } });
+    return emitPolicy(builder, .sub, .checked, zero, operand, type_id);
+}
+
 fn emitPolicy(builder: anytype, core: Core, policy: Policy, lhs: Inst.Index, rhs: Inst.Index, type_id: Type.Id) !Inst.Index {
     if (builder.runtime_safety and (core == .div or core == .rem) and !builder.sema.type_pool.get(type_id).isFloat()) {
         try emitNonZeroCheck(builder, rhs, type_id);
