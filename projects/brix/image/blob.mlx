@@ -146,6 +146,56 @@ const CODE64 = [_][]const u8{
     "movq %cr4, %rax",
     "orq $0x600, %rax", // OSFXSR, OSXMMEXCPT
     "movq %rax, %cr4",
+    // How the trap path keeps the interrupted code's x87, SSE and AVX
+    // state (the block's STATE_SIZE and STATE_MASK): FXSAVE's 512 bytes
+    // where CPUID says no XSAVE; else XSAVE with XCR0 the user states
+    // the processor has of x87, SSE, AVX and AVX-512's three (opmask,
+    // ZMM_Hi256, Hi16_ZMM: all or none, and only with AVX), CR4.OSXSAVE
+    // set (programs see it in CPUID and XGETBV), the area's size from
+    // CPUID 0xD. Left out on purpose: MPX's two (deprecated; compilers
+    // dropped it), PKRU (CR4.PKE stays off: no protection keys) and
+    // AMX's tiles (8 KiB a thread; Linux hands them out only on a
+    // program's request, arch_prctl, which brixOS does not have).
+    // Another processor keeps what the first keeps: the kernel moves
+    // areas between processors (every processor of a machine is the
+    // same model; one that lacks a state of the first one's faults in
+    // XRSTOR).
+    "movq $512, PC_STATE_SIZE(%rbp)",
+    "movq $0, PC_STATE_MASK(%rbp)",
+    "movl %ebx, %r12d",
+    "movl $1, %eax",
+    "xorl %ecx, %ecx",
+    "cpuid",
+    "testl $0x4000000, %ecx", // XSAVE
+    "jz 2f",
+    "movl $0xD, %eax",
+    "xorl %ecx, %ecx",
+    "cpuid", // eax: the states XCR0 may name (its low half)
+    "andl $0xE7, %eax",
+    "movl %eax, %edx",
+    "andl $0xE4, %edx",
+    "cmpl $0xE4, %edx",
+    "je 3f",
+    "andl $7, %eax", // no AVX-512 without all of it and AVX
+    "3: orl $3, %eax", // x87 and SSE always
+    "testl %r12d, %r12d",
+    "jz 3f",
+    "movabs $PERCPU, %rdx",
+    "andl PC_STATE_MASK(%rdx), %eax",
+    "jz 2f", // the first one keeps FXSAVE's image
+    "3: movl %eax, %esi",
+    "movq %cr4, %rdx",
+    "orq $0x40000, %rdx", // OSXSAVE
+    "movq %rdx, %cr4",
+    "xorl %ecx, %ecx",
+    "xorl %edx, %edx",
+    "xsetbv", // XCR0
+    "movl $0xD, %eax",
+    "xorl %ecx, %ecx",
+    "cpuid", // ebx: the bytes of XSAVE's area for XCR0's states
+    "movq %rbx, PC_STATE_SIZE(%rbp)",
+    "movq %rsi, PC_STATE_MASK(%rbp)",
+    "2: movl %r12d, %ebx",
     "testl %ebx, %ebx",
     "jnz ap_path", // another processor
     "movabs $BOOT_STACK, %rsp",
@@ -157,10 +207,13 @@ const CODE64 = [_][]const u8{
     "1: hlt",
     "jmp 1b",
     // Another processor: its trap stack (below the room for a trap frame
-    // the kernel makes there), its arena, then brix_ap with its number.
+    // and its state the kernel makes there: brix_ap), its arena, then
+    // brix_ap with its number.
     "ap_path:",
     "movq %gs:PC_TRAP_STACK, %rsp",
-    "subq $1024, %rsp",
+    "subq $256, %rsp",
+    "subq %gs:PC_STATE_SIZE, %rsp",
+    "andq $-64, %rsp",
     "movq %gs:PC_ARENA_BASE, %r14",
     "movq %gs:PC_ARENA_END, %r15",
     "movl %ebx, %edi",
@@ -368,8 +421,7 @@ const SYSCALL = [_][]const u8{
     "jmp 2b",
     "1: cmpq $OP_RESUME, %rax",
     "jne kret",
-    "movq %rdi, %rsp", // the frame's SSE area
-    "jmp trap_return",
+    "jmp trap_return", // rdi: the frame
     "kret:",
     "popq %rdx",
     "pushq %r11",
@@ -399,9 +451,6 @@ const TRAP = [_][]const u8{
     // are cleared by IA32_FMASK).
     "cld",
     "movq %rsp, %rdi",
-    // The SSE registers kept (the kernel's code uses them too).
-    "subq $512, %rsp",
-    "fxsave (%rsp)",
     // From the kernel (an interrupt while it waits, a fault in a system
     // call), its arena registers stay: what it allocated is in use.
     "testb $3, FRAME_CS(%rdi)",
@@ -409,12 +458,46 @@ const TRAP = [_][]const u8{
     "swapgs", // GS the kernel's: the processor's block
     "movq %gs:PC_ARENA_BASE, %r14",
     "movq %gs:PC_ARENA_END, %r15",
-    "1: movabs $brix_trap, %rax",
+    // The x87, SSE and AVX state kept below the frame, 64-aligned (the
+    // kernel's code uses the SSE registers too; Frame.sse finds it):
+    // XSAVE of the block's states (all of them: not XSAVEOPT, the area
+    // is a new one each time), the header's first 24 bytes zero first
+    // (XSAVE writes only those states' bits of XSTATE_BV; XRSTOR faults
+    // on any other bit there and on anything in XCOMP_BV and the next
+    // eight), or FXSAVE's image.
+    "1: subq %gs:PC_STATE_SIZE, %rsp",
+    "andq $-64, %rsp",
+    "movl %gs:PC_STATE_MASK, %eax",
+    "testl %eax, %eax",
+    "jz 2f",
+    "xorl %edx, %edx",
+    "movq %rdx, 512(%rsp)",
+    "movq %rdx, 520(%rsp)",
+    "movq %rdx, 528(%rsp)",
+    "xsave64 (%rsp)",
+    "jmp 3f",
+    "2: fxsave64 (%rsp)",
+    // (The frame kept for the way back; the stack 16-aligned at the
+    // call.)
+    "3: pushq %rdi",
+    "pushq %rdi",
+    "movabs $brix_trap, %rax",
     "call *%rax",
-    // (Op.RESUME comes in here with rsp at a frame's SSE area.)
+    "popq %rdi",
+    "popq %rdi",
+    // (Op.RESUME comes in here with rdi at a frame.)
     "trap_return:",
-    "fxrstor (%rsp)",
-    "addq $512, %rsp",
+    "movq %rdi, %rsi",
+    "subq %gs:PC_STATE_SIZE, %rsi",
+    "andq $-64, %rsi",
+    "movl %gs:PC_STATE_MASK, %eax",
+    "testl %eax, %eax",
+    "jz 2f",
+    "xorl %edx, %edx",
+    "xrstor64 (%rsi)",
+    "jmp 3f",
+    "2: fxrstor64 (%rsi)",
+    "3: movq %rdi, %rsp",
     "popq %r15",
     "popq %r14",
     "popq %r13",
@@ -434,7 +517,8 @@ const TRAP = [_][]const u8{
     "testb $3, 8(%rsp)", // cs
     "jz 1f",
     "swapgs", // GS the user's
-    "1: iretq"
+    "1: iretq",
+    "trap_end:"
 }
 
 // The blob's code and tables into `image` (at its start). Whether it
@@ -470,6 +554,8 @@ pub fn build(image: [*]u8, entry: usize, trap: usize, apEntry: usize, kernelSize
     t.set("PC_ARENA_BASE", layout.PerCpu.ARENA_BASE)
     t.set("PC_ARENA_END", layout.PerCpu.ARENA_END)
     t.set("PC_INDEX", layout.PerCpu.INDEX)
+    t.set("PC_STATE_SIZE", layout.PerCpu.STATE_SIZE)
+    t.set("PC_STATE_MASK", layout.PerCpu.STATE_MASK)
     t.set("FRAME_CS", 18 * 8)
     t.set("OP_OUTB", layout.Op.OUTB)
     t.set("OP_INB", layout.Op.INB)
@@ -523,8 +609,8 @@ pub fn build(image: [*]u8, entry: usize, trap: usize, apEntry: usize, kernelSize
     // the tables below fill.)
     if !assemble.place(image, 0, layout.Blob.GDT, t.text(), layout.Blob.virtual(0), externals[0..externals.length]) { return false }
     // (The code of code64 before the IDT.)
-    const stubs = assemble.offsetOf("trap_return")
-    if stubs == null || stubs.? >= layout.Blob.IDT { return false }
+    const end = assemble.offsetOf("trap_end")
+    if end == null || end.? > layout.Blob.IDT { return false }
 
     // The Multiboot header: magic, flags (modules page aligned, memory
     // information, the load addresses below), checksum, header, load,

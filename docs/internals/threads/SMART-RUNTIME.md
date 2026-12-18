@@ -2981,8 +2981,9 @@ its own scope's tasks and never steals (2.3).
   the pool is busy; a nested scope is two uncontended lock words; a cancel
   is one `thread_alert` for each task that waits in the kernel, not one a
   worker.
-- **Per context switch**: 512 bytes of FXSAVE each way plus the frame, the
-  FS write, a few accounting adds.
+- **Per context switch**: the vector state each way (XSAVE's area: 832
+  bytes with AVX, 2,688 with AVX-512; FXSAVE's 512 bytes without XSAVE)
+  plus the frame, the FS write, a few accounting adds.
 - **Per park and unpark of a thread whose processor has nothing else**:
   the processor goes to the boot tables and back: two CR3 writes, and the
   thread starts with an empty TLB (1.6 says why this was chosen). On each

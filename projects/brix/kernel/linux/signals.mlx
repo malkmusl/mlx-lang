@@ -13,7 +13,6 @@
 const Frame = @import("../frame.mlx").Frame
 const Exception = @import("../frame.mlx").Exception
 const Sse = @import("../frame.mlx").Sse
-const Bytes = @import("../bytes.mlx").Bytes
 const User = @import("../bytes.mlx").User
 const layout = @import("../../layout.mlx")
 const Errno = @import("./errno.mlx").Errno
@@ -163,7 +162,12 @@ pub const Signals = struct {
     pub const MIN_STACK: usize = 2048
     // The frame (rt_sigframe): the return address, the ucontext (flags,
     // link, stack_t, sigcontext of 256 bytes, the mask), the siginfo.
+    // Above it, 64-aligned, the fpstate the sigcontext points to: the x87,
+    // SSE and AVX state as Sse.store gives it (with XSAVE: its standard
+    // form, the software bytes Linux has at 464, FP_XSTATE_MAGIC2 after
+    // it, and UC_FP_XSTATE in the ucontext's flags).
     const UCONTEXT: usize = 8
+    const UC_FP_XSTATE: usize = 1
     const SIGCONTEXT: usize = UCONTEXT + 40
     const MASK: usize = UCONTEXT + 296
     const INFO: usize = UCONTEXT + 304
@@ -350,8 +354,8 @@ pub const Signals = struct {
         }
     }
 
-    // Where the frame for a handler of `number` goes (its SSE registers
-    // above it: `extent` bytes from there): below the red zone, or at the
+    // Where the frame for a handler of `number` goes (its x87, SSE and
+    // AVX state above it: `extent` bytes from there): below the red zone, or at the
     // top of the alternate stack of the thread of `view` (SA_ONSTACK, when
     // not on it yet); 0 when the handler has no restorer.
     pub fn place(self: *const Self, view: *const LinuxThread, frame: *const Frame, number: usize) -> usize {
@@ -359,12 +363,12 @@ pub const Signals = struct {
         if action.flags & Action.RESTORER == 0 { return 0 }
         var sp = frame.*.rsp - RED_ZONE
         if action.flags & Action.ONSTACK != 0 && view.*.stackSize != 0 && !view.onStack(frame.*.rsp) { sp = view.*.stackBase + view.*.stackSize }
-        const sse = (sp - Sse.SIZE) & ALIGN_64
+        const sse = (sp - Sse.userBytes()) & ALIGN_64
         return ((sse - FRAME_SIZE) & ALIGN_16) - 8
     }
 
-    // The bytes of a frame at `base`, its SSE registers included.
-    pub fn extent(base: usize) -> usize { return sseOf(base) + Sse.SIZE - base }
+    // The bytes of a frame at `base`, its x87, SSE and AVX state included.
+    pub fn extent(base: usize) -> usize { return sseOf(base) + Sse.userBytes() - base }
 
     fn sseOf(base: usize) -> usize { return (base + 8 + FRAME_SIZE + 63) & ALIGN_64 }
 
@@ -375,13 +379,14 @@ pub const Signals = struct {
         const sse = sseOf(base)
         User.fill(base, FRAME_SIZE, 0)
         User.write64(base, action.restorer)
+        if Sse.mask() != 0 { User.write64(base + UCONTEXT, UC_FP_XSTATE) }
         // uc_stack.
         User.write64(base + UCONTEXT + 16, view.*.stackBase)
         User.write32(base + UCONTEXT + 24, if view.*.stackSize == 0 { DISABLE } else if view.onStack(base) { ON_STACK } else { 0 })
         User.write64(base + UCONTEXT + 32, view.*.stackSize)
         // The sigcontext: r8 to r15, rdi, rsi, rbp, rbx, rdx, rax, rcx,
         // rsp, rip, eflags, cs gs fs ss, err, trapno, oldmask, cr2, the
-        // SSE registers' address.
+        // fpstate's address.
         const c = SIGCONTEXT
         User.write64(base + c + 0, frame.*.r8)
         User.write64(base + c + 8, frame.*.r9)
@@ -420,9 +425,9 @@ pub const Signals = struct {
         if sender == 0 && number == Signal.SEGV && frame.*.vector == Exception.PAGE_FAULT { code = if frame.*.code & Exception.PRESENT == 0 { NOT_MAPPED } else { NO_ACCESS } }
         User.write32(base + INFO + 8, code)
         if sender != 0 { User.write32(base + INFO + 16, sender) } else { User.write64(base + INFO + 16, self.*.faultAddress) }
-        User.store(sse, frame.sse(), Sse.SIZE)
+        Sse.store(sse, frame.sse())
         // The handler: (number, siginfo, ucontext), returning to the
-        // restorer; the default SSE state, DF and TF clear.
+        // restorer; the default x87, SSE and AVX state, DF and TF clear.
         frame.*.rsp = base
         frame.*.rip = action.handler
         frame.*.rdi = number
@@ -442,14 +447,16 @@ pub const Signals = struct {
     // returned past the return address); FRAME_SIZE - 8 bytes from there.
     pub fn frameOf(frame: *const Frame) -> usize { return frame.*.rsp - UCONTEXT + 8 }
 
-    // The address of the SSE registers the frame at `uc` keeps.
+    // The address of the x87, SSE and AVX state the frame at `uc` keeps
+    // (the fpstate).
     pub fn savedSse(uc: usize) -> usize { return User.read64(uc + SIGCONTEXT - UCONTEXT + 184) }
 
-    // rt_sigreturn by the thread of `view`: the registers, the SSE
-    // registers (at `sse`, savedSse's, read once by the caller; when
-    // `sseReadable`) and the mask the frame at `uc` (frameOf's, readable)
+    // rt_sigreturn by the thread of `view`: the registers, the x87, SSE
+    // and AVX state (at `sse`, savedSse's, read once by the caller; when
+    // `sseReadable`, its legacy area; `whole`: Sse.whole's answer, all of
+    // it readable) and the mask the frame at `uc` (frameOf's, readable)
     // holds.
-    pub fn leave(self: *Self, view: *LinuxThread, frame: *Frame, uc: usize, sse: usize, sseReadable: bool) -> void {
+    pub fn leave(self: *Self, view: *LinuxThread, frame: *Frame, uc: usize, sse: usize, sseReadable: bool, whole: bool) -> void {
         const f = uc - UCONTEXT
         const c = SIGCONTEXT
         frame.*.r8 = User.read64(f + c + 0)
@@ -473,9 +480,9 @@ pub const Signals = struct {
         frame.*.cs = layout.Selector.USER_CODE
         frame.*.ss = layout.Selector.USER_DATA
         if sseReadable {
-            User.fetch(frame.sse(), sse, Sse.SIZE)
-            // A MXCSR with reserved bits set would fault in FXRSTOR.
-            Bytes.write32(frame.sse(), 24, Bytes.read32(frame.sse(), 24) & 0xFFFF)
+            // (Sse.load leaves nothing that would fault in XRSTOR or
+            // FXRSTOR: MXCSR's reserved bits, XSTATE_BV's other states.)
+            Sse.load(frame.sse(), sse, whole)
         } else {
             Sse.reset(frame.sse())
         }

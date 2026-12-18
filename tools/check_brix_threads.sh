@@ -23,7 +23,17 @@
 # another thread that takes the process's events; a thread's times. And
 # "sysinfo threads [PID]" says the program's three named threads, and
 # std.thread's setAffinity, setName and times do the same through std
-# (tests/threads/thread_control.mlx).
+# (tests/threads/thread_control.mlx). The vector registers
+# (tests/threads/vector_state_brixos.mlx): six threads keep values of
+# their own in YMM0 to YMM15 through spins, sleeps and upcalls, the
+# upcall's context record holds them as Linux's fpstate (XSAVE's area,
+# its software bytes and FP_XSTATE_MAGIC2; CR4.OSXSAVE and XCR0 with
+# x87, SSE and AVX set by the kernel) at each count; then one boot more
+# on a processor without XSAVE (QEMU's qemu64, two processors), where the
+# kernel keeps the state by FXSAVE: the same test with XMM0 to XMM15 and
+# a context record of 704 bytes, and a static Linux program's signal
+# frames (projects/brix/tools/vectors: FXSAVE's 512 bytes as fpstate,
+# no UC_FP_XSTATE).
 # What is checked is results and counts, never times: the bound of
 # threads a process may have (the kernel's table for that many
 # processors), every line of the tool, and at the end the kernel's own
@@ -34,14 +44,15 @@
 #
 #   tools/check_brix_threads.sh [compiler] [PROCESSORS...]
 #
-# PROCESSORS: the counts to boot with (1 4 16 64 without any).
+# PROCESSORS: the counts to boot with (1 4 16 64 without any; the boot
+# without XSAVE follows them).
 # BRIX_THREADS_SCALE is the share of threadtest's long loops that runs,
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
 # 1,000 threads made and joined; all four counts take under two minutes
 # on a host with two processors).
 # BRIX_THREADS_LOG is a directory (made when it is not there) in which
-# each count's serial log is kept as threads-smpN.log, the line editor's
-# redraws taken out; a count that fails leaves its log there as far as
+# each count's serial log is kept as threads-smpN.log (the boot without
+# XSAVE's as threads-smpfxsave.log), the line editor's redraws taken out; a count that fails leaves its log there as far as
 # it got. Without it no log is kept.
 # Beside its verdict each count's line says what threadtest measured,
 # for a log to hold (figures, not bounds: nothing here fails by them):
@@ -129,7 +140,11 @@ figures() { grep -a -- "^$1" "$work/serial.txt" | sed 's/^.*: //' | paste -sd ' 
 "$compiler" --quiet --target=x86_64-brixos tests/threads/threadlocal_main_runtime.mlx -o "$work/tlmain"
 # C0's stack over a hole: the fault in the hole, through the upcall.
 "$compiler" --quiet --target=x86_64-brixos tests/threads/stack_hole_runtime.mlx -o "$work/stackhole"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole"
+# The vector registers through switches, sleeps and upcalls; a Linux
+# program's signal frames (the boot without XSAVE).
+"$compiler" --quiet --target=x86_64-brixos tests/threads/vector_state_brixos.mlx -o "$work/vectorstate"
+"$compiler" --quiet projects/brix/tools/vectors/main.mlx -o "$work/linux-vectors"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole" "vectorstate=$work/vectorstate" "linux-vectors=$work/linux-vectors"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -195,6 +210,9 @@ for n in "${counts[@]}"; do
     wait_for '^diaggpu [0-9]*$' 1 "$limit"
     wait_for '^stackhole [0-9]*$' 1 "$limit"
     wait_for '^root@brix:[^#]*# $' 6 120
+    printf 'vectorstate; echo "vectorstate $?"\r' >&3
+    wait_for '^vectorstate [0-9]*$' 1 "$limit"
+    wait_for '^root@brix:[^#]*# $' 7 120
     exec 3>&-
     kill "$qemu_pid" 2> /dev/null || true
     wait "$qemu_pid" 2> /dev/null || true
@@ -282,6 +300,10 @@ for n in "${counts[@]}"; do
     grep -aq '^tlthreads 13$' "$work/serial.txt" || fail "-smp $n: two spawnRaw threads did not count in threadlocals of their own"
     grep -aq '^tlmain 13$' "$work/serial.txt" || fail "-smp $n: the main thread's threadlocals were not as the image, or not one per arena"
     grep -aq '^stackhole 13$' "$work/serial.txt" || fail "-smp $n: a thread's stack ran past its hole, or its fault was not the hole's"
+    grep -aqE '^brixOS: x87, SSE and AVX state by XSAVE, [0-9]+ bytes a thread, XCR0 0x[0-9a-f]+ ' "$work/serial.txt" || fail "-smp $n: the kernel did not keep the vector state by XSAVE on -cpu max"
+    grep -aq '^vectorstate 13$' "$work/serial.txt" || fail "-smp $n: the threads' YMM registers or their upcalls' context records were not as they set them"
+    vectors=$(grep -a '^vector_state: ' "$work/serial.txt" | paste -sd '|' -)
+    [[ "$vectors" =~ ^vector_state:\ AVX,\ XCR0\ 0x[0-9a-f]+,\ [0-9]+\ bytes\ of\ XSAVE\ state,\ a\ context\ record\ of\ [0-9]+\ bytes\|vector_state:\ 6\ threads\ kept\ their\ YMM\ registers\ through\ 400\ rounds ]] || fail "-smp $n: the vector state test did not say AVX and its six threads' YMM registers ($vectors)"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then
@@ -295,7 +317,37 @@ for n in "${counts[@]}"; do
     echo "     -smp $n: latency: microseconds from a write until the waiting thread runs, a busy thread a processor: $latency"
     echo "     -smp $n: latency queued: the same with two busy threads a processor: $queued"
     echo "     -smp $n: sysinfo: $table"
+    echo "     -smp $n: ${vectors//|/; }"
     current=
 done
+
+# A processor without XSAVE (qemu64): the kernel keeps x87 and SSE by
+# FXSAVE, its threads' XMM registers and their context records of 704
+# bytes, a Linux program's signal frames with FXSAVE's 512 bytes.
+current=fxsave
+mkfifo "$work/input"
+: > "$work/serial.txt"
+qemu-system-x86_64 -m 512M -smp 2 -cpu qemu64 -accel tcg,thread=multi -display none -monitor none -no-reboot -serial stdio \
+    -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+qemu_pid=$!
+exec 3> "$work/input"
+wait_for '^root@brix:[^#]*# $' 1 600
+printf 'vectorstate; echo "vectorstate $?"; echo @@ vectors; linux-vectors; echo "@@ end $?"\r' >&3
+wait_for '^@@ end [0-9]*$' 1 900
+exec 3>&-
+kill "$qemu_pid" 2> /dev/null || true
+wait "$qemu_pid" 2> /dev/null || true
+qemu_pid=
+rm -f "$work/input"
+grep -aqx 'brixOS: x87 and SSE state by FXSAVE (no XSAVE), 512 bytes a thread' <(output) || fail "qemu64: the kernel did not say it keeps the state by FXSAVE"
+grep -aqx 'vectorstate 13' <(output) || fail "qemu64: the threads' XMM registers or their upcalls' context records were not as they set them"
+grep -aqx 'vector_state: SSE alone (no AVX), a context record of 704 bytes' <(output) || fail "qemu64: the vector state test did not find SSE alone and records of 704 bytes"
+fxsave=$(output | grep -a '^vector_state: 6 threads kept their XMM registers through 400 rounds ') || fail "qemu64: the vector state test did not say its six threads' XMM registers"
+printf 'signals with the vector registers loaded: 64\nXMM registers in fpstate ok\na change to fpstate taken back by rt_sigreturn ok\nthe registers after each handler ok\n@@ end 0\n' > "$work/vectors.expected"
+output | sed -n '/^@@ vectors$/,/^@@ end [0-9]*$/p' | sed '1d' | grep -v '^$' > "$work/vectors.out"
+diff "$work/vectors.expected" "$work/vectors.out" > "$work/vectors.diff" || fail "qemu64: a Linux program's signal frames without XSAVE (< expected, > brixOS): $(cat "$work/vectors.diff")"
+kept fxsave
+echo "ok   qemu64 (no XSAVE): x87 and SSE by FXSAVE, ${fxsave#vector_state: }; a Linux program's signal frames hold FXSAVE's 512 bytes"
+current=
 [[ -z "$keep" ]] || echo "     the serial logs are in $keep (threads-smpN.log)"
 echo "PASS"

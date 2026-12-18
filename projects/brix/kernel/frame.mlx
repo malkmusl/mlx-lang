@@ -6,6 +6,7 @@ const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
 const console = @import("./console.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
+const User = @import("./bytes.mlx").User
 
 pub const Frame = struct {
     r15: usize
@@ -37,23 +38,25 @@ pub const Frame = struct {
     // The frame at the address the trap path gives.
     pub fn at(address: usize) -> *Frame { return unsafe { @ptrFromInt(*Frame, address) } }
 
-    // The SSE registers the trap path keeps (FXSAVE's image) below the
-    // frame; they are the interrupted code's, restored on return.
-    pub fn sse(self: *const Self) -> [*]u8 { return Bytes.pointer(@intFromPtr(self) - Sse.SIZE) }
+    // The x87, SSE and AVX state the trap path keeps below the frame
+    // (Sse: its size below the frame, down to 64 bytes, as the blob's
+    // trap path and ap_path place it); the interrupted code's, restored
+    // on return.
+    pub fn sse(self: *const Self) -> [*]u8 { return Bytes.pointer((@intFromPtr(self) - Sse.size()) & Sse.ALIGN_64) }
 
     pub fn fromUser(self: *const Self) -> bool { return self.*.cs & 3 == 3 }
 
     pub fn isSystemCall(self: *const Self) -> bool { return self.*.vector == layout.Vector.SYSCALL && self.fromUser() }
 
     // On return, user mode at `entry` with the stack at `stack`, every
-    // register zero, the SSE registers too (a program's start).
+    // register zero, the x87, SSE and AVX ones too (a program's start).
     pub fn startAt(self: *Self, entry: usize, stack: usize) -> void {
         self.setStart(entry, stack)
         Sse.reset(self.sse())
     }
 
-    // The registers of a program's start (a frame kept in a process,
-    // which has its SSE registers apart).
+    // The registers of a program's start (a frame kept in a thread,
+    // which has its x87, SSE and AVX state apart).
     pub fn setStart(self: *Self, entry: usize, stack: usize) -> void {
         self.*.r15 = 0
         self.*.r14 = 0
@@ -150,18 +153,187 @@ pub const Frame = struct {
     }
 }
 
-// The SSE registers (x87, MXCSR, XMM0 to XMM15) as FXSAVE writes them.
+// The x87, SSE and AVX state the trap path keeps below a frame
+// (Frame.sse) and a thread while it does not run (Thread.sse), as the
+// blob's code64 chose from CPUID (layout.PerCpu.STATE_SIZE and
+// STATE_MASK): FXSAVE's image of 512 bytes (x87, MXCSR, XMM0 to XMM15)
+// on a processor without XSAVE; else XSAVE's standard form of the
+// states in XCR0 (`mask`): that image first (the legacy area), the
+// header at 512 (XSTATE_BV: the states not in their first state;
+// XCOMP_BV and the rest zero), then each further state where CPUID 0xD
+// puts it (AVX's upper halves of YMM0 to YMM15 at 576; AVX-512's opmask
+// registers, the upper halves of ZMM0 to ZMM15 and ZMM16 to ZMM31).
+// `size()` bytes, the same on every processor.
+//
+// A program sees it where Linux's signal frames have it (the fpstate)
+// and in brixOS's context records (192 bytes in): that area with its
+// holes zero (nothing of the kernel's stack goes out), the legacy
+// area's 48 free bytes (464) Linux's software bytes (_fpx_sw_bytes:
+// FP_XSTATE_MAGIC1, the bytes the area and FP_XSTATE_MAGIC2 take, XCR0's
+// states, the area's size) and FP_XSTATE_MAGIC2 right after the area;
+// `userBytes()` in all. Without XSAVE, FXSAVE's 512 bytes with zero
+// there.
+// How the state is kept (Sse.setUp; FXSAVE's until then): the area's
+// bytes, XCR0's states, and where each state from 2 on lies in the area
+// and its bytes (0: not kept, or not copied).
+const STATE_COUNT: usize = 8
+var stateBytes: usize = 512 // (per run)
+var stateMask: usize = 0 // (per run)
+var stateOffsets: [STATE_COUNT]usize = undefined // (per run)
+var stateSizes: [STATE_COUNT]usize = undefined // (per run)
+
 pub const Sse = struct {
-    pub const SIZE: usize = 512
+    pub const LEGACY: usize = 512
+    pub const ALIGN_64: usize = 0xFFFFFFFFFFFFFFC0
+    const HEADER: usize = 512
+    const HEADER_SIZE: usize = 64
+    const EXTENDED: usize = 576
     const CONTROL_WORD: usize = 0
     const MXCSR: usize = 24
+    // (MXCSR's bits a program may set: XRSTOR and FXRSTOR fault on the
+    // others.)
+    const MXCSR_BITS: usize = 0xFFFF
+    pub const SOFTWARE: usize = 464
+    const SOFTWARE_SIZE: usize = 48
+    pub const MAGIC1: usize = 0x46505853
+    pub const MAGIC2: usize = 0x46505845
+    // x87 and SSE: the legacy area's two states.
+    const FP_SSE: usize = 3
+    // The states XCR0 may have here (code64's 0xE7: x87, SSE, AVX,
+    // opmask, ZMM_Hi256, Hi16_ZMM).
+    const STATES: usize = STATE_COUNT
+
+    // What the blob's code64 chose (the first processor's block; the
+    // others keep the same), and where each state lies (CPUID 0xD).
+    pub fn setUp() -> void {
+        stateBytes = cpu.BootInfo.perCpu(layout.PerCpu.STATE_SIZE)
+        stateMask = cpu.BootInfo.perCpu(layout.PerCpu.STATE_MASK)
+        if stateBytes < LEGACY { stateBytes = LEGACY }
+        var k: usize = 0
+        while k < STATES {
+            stateOffsets[k] = 0
+            stateSizes[k] = 0
+            if k >= 2 && stateMask & (@intCast(usize, 1) << @intCast(u6, k)) != 0 {
+                stateOffsets[k] = cpu.Cpu.identify(0xD, k) & 0xFFFFFFFF
+                stateSizes[k] = cpu.Cpu.identifyMore(0xD, k) & 0xFFFFFFFF
+                // (A state CPUID puts outside the area is not copied.)
+                if stateOffsets[k] < EXTENDED || stateOffsets[k] + stateSizes[k] > stateBytes { stateSizes[k] = 0 }
+            }
+            k += 1
+        }
+    }
+
+    // The bytes of the area (512: FXSAVE's image).
+    pub fn size() -> usize { return stateBytes }
+
+    // XCR0's states (0: FXSAVE without XSAVE).
+    pub fn mask() -> usize { return stateMask }
+
+    // The bytes a program's copy takes (store's): the area and
+    // FP_XSTATE_MAGIC2 with XSAVE, FXSAVE's 512 without.
+    pub fn userBytes() -> usize { return if stateMask == 0 { LEGACY } else { stateBytes + 4 } }
+
+    // A thread's area in a table of them: its size up to 64 bytes.
+    pub fn stride() -> usize { return (stateBytes + 63) & ALIGN_64 }
+
+    // The boot's line: how the state is kept.
+    pub fn say() -> void {
+        const out = console.out
+        if stateMask == 0 {
+            out.write("brixOS: x87 and SSE state by FXSAVE (no XSAVE), 512 bytes a thread\n")
+            return
+        }
+        out.write("brixOS: x87, SSE and AVX state by XSAVE, ")
+        out.decimal(stateBytes)
+        out.write(" bytes a thread, XCR0 ")
+        out.hex(stateMask)
+        out.write(" (x87, SSE")
+        if stateMask & 4 != 0 { out.write(", AVX") }
+        if stateMask & 0xE0 != 0 { out.write(", AVX-512") }
+        out.write(")\n")
+    }
 
     // A program's start: every exception masked, round to nearest,
-    // registers zero.
+    // registers zero (x87 and SSE as their image says, the other states
+    // in their first state: XSTATE_BV says only the two).
     pub fn reset(area: [*]u8) -> void {
-        Bytes.fill(area, SIZE, 0)
+        Bytes.fill(area, stateBytes, 0)
         Bytes.write16(area, CONTROL_WORD, 0x037F)
         Bytes.write32(area, MXCSR, 0x1F80)
+        if stateMask != 0 { Bytes.write64(area, HEADER, FP_SSE) }
+    }
+
+    // One area into another (a thread's and a frame's): the legacy area
+    // and the header, then the states XSTATE_BV says are not in their
+    // first state (XRSTOR sets the others to it without reading theirs,
+    // as XSAVEOPT would leave them out).
+    pub fn copy(into: [*]u8, from: [*]const u8) -> void {
+        if stateMask == 0 {
+            Bytes.copy(into, from, LEGACY)
+            return
+        }
+        Bytes.copy(into, from, EXTENDED)
+        const used = Bytes.read64(from, HEADER) & stateMask
+        var k: usize = 2
+        while k < STATES {
+            if used & (@intCast(usize, 1) << @intCast(u6, k)) != 0 && stateSizes[k] != 0 { Bytes.copy(Bytes.pointer(@intFromPtr(into) + stateOffsets[k]), Bytes.pointer(@intFromPtr(from) + stateOffsets[k]), stateSizes[k]) }
+            k += 1
+        }
+    }
+
+    // `area` for a program at `to` (writable for userBytes()): the
+    // legacy area, the software bytes, the header (XSTATE_BV with x87
+    // and SSE always, as Linux's frames: a handler's change to the legacy
+    // area is taken back), each state XSTATE_BV names at its offset, and
+    // zero elsewhere (a state in its first state is zero: what the area
+    // held there may be another thread's, copy's).
+    pub fn store(to: usize, area: [*]const u8) -> void {
+        User.store(to, area, SOFTWARE)
+        User.fill(to + SOFTWARE, SOFTWARE_SIZE, 0)
+        if stateMask == 0 { return }
+        User.write32(to + SOFTWARE, MAGIC1)
+        User.write32(to + SOFTWARE + 4, stateBytes + 4)
+        User.write64(to + SOFTWARE + 8, stateMask)
+        User.write32(to + SOFTWARE + 16, stateBytes)
+        User.fill(to + HEADER, stateBytes - HEADER, 0)
+        const used = Bytes.read64(area, HEADER) & stateMask
+        User.write64(to + HEADER, used | FP_SSE)
+        var k: usize = 2
+        while k < STATES {
+            if used & (@intCast(usize, 1) << @intCast(u6, k)) != 0 && stateSizes[k] != 0 { User.store(to + stateOffsets[k], Bytes.pointer(@intFromPtr(area) + stateOffsets[k]), stateSizes[k]) }
+            k += 1
+        }
+        User.write32(to + stateBytes, MAGIC2)
+    }
+
+    // Whether the copy at `at` (a program's, its legacy area readable)
+    // says it is a whole one of this kernel's states (store's software
+    // bytes): then load takes all of it (userBytes() readable there).
+    pub fn whole(at: usize) -> bool {
+        if stateMask == 0 { return false }
+        return User.read32(at + SOFTWARE) == MAGIC1 && User.read32(at + SOFTWARE + 4) == stateBytes + 4 && User.read32(at + SOFTWARE + 16) == stateBytes
+    }
+
+    // A program's copy at `at` into `area`, for FXRSTOR or XRSTOR to take
+    // without a fault: MXCSR's reserved bits clear; XSTATE_BV only of
+    // XCR0's states, XCOMP_BV and the rest of the header zero. `whole`
+    // (whole's answer, userBytes() readable): every state, when
+    // FP_XSTATE_MAGIC2 is after the area too; else the legacy area alone
+    // (Linux's fx_only: a frame without the software bytes), the other
+    // states to their first state.
+    pub fn load(area: [*]u8, at: usize, whole: bool) -> void {
+        if whole && User.read32(at + stateBytes) == MAGIC2 {
+            User.fetch(area, at, stateBytes)
+            Bytes.write64(area, HEADER, Bytes.read64(area, HEADER) & stateMask)
+            Bytes.fill(Bytes.pointer(@intFromPtr(area) + HEADER + 8), HEADER_SIZE - 8, 0)
+        } else {
+            User.fetch(area, at, LEGACY)
+            if stateMask != 0 {
+                Bytes.write64(area, HEADER, FP_SSE)
+                Bytes.fill(Bytes.pointer(@intFromPtr(area) + HEADER + 8), HEADER_SIZE - 8, 0)
+            }
+        }
+        Bytes.write32(area, MXCSR, Bytes.read32(area, MXCSR) & MXCSR_BITS)
     }
 }
 

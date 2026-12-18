@@ -40,14 +40,11 @@
 #   BRIX_VOYAGER_MEMORY   QEMU's -m (6G: the program's 690 MB are read
 #                         into memory and its segments copied)
 #   BRIX_VOYAGER_SMP      processors (4)
-#   BRIX_VOYAGER_CPU      QEMU's -cpu (max). brixOS's kernel keeps a
-#                         thread's SSE registers alone (FXSAVE) and does
-#                         not turn on AVX's state (CR4.OSXSAVE, XCR0);
-#                         QEMU's max says AVX all the same, and
-#                         JavaScriptCore's JIT (YARR's SIMD searches) uses
-#                         AVX where CPUID's AVX bit says so, without
-#                         looking at OSXSAVE: such a regular expression
-#                         ends Voyager with an illegal instruction.
+#   BRIX_VOYAGER_CPU      QEMU's -cpu (max). brixOS's kernel turns on
+#                         AVX's state where CPUID says XSAVE (CR4.OSXSAVE,
+#                         XCR0) and keeps each thread's YMM registers, so
+#                         JavaScriptCore's JIT may use AVX (YARR's SIMD
+#                         searches look at CPUID's AVX bit alone).
 #                         max,-avx,-avx2,-fma,-f16c is a CPU without AVX
 #   BRIX_VOYAGER_SIZE     the window (1000x680, on the 1024x768 desktop)
 #   BRIX_VOYAGER_ENV      more NAME=VALUE words for Voyager's environment

@@ -89,7 +89,15 @@
 #     brixOS's native read and write wait, so O_NONBLOCK is mlxlibc's own
 #     (pipe2, fcntl's F_SETFL and F_GETFL, socketpair's SOCK_NONBLOCK,
 #     FIONBIO, MSG_DONTWAIT, a copy by dup): a read or write that would
-#     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs.
+#     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs;
+#   - the vector registers of a C program's threads (tests/threads/
+#     libc_vector_state_brixos.c): six pthreads keep values of their own
+#     in YMM0 to YMM15 through spins, sleeps and SIGUSR1 after SIGUSR1,
+#     and the handler's ucontext_t has them in fpregs as Linux's fpstate
+#     (XSAVE's area with the software bytes and FP_XSTATE_MAGIC2,
+#     UC_FP_XSTATE in uc_flags); then a boot more on a processor without
+#     XSAVE (QEMU's qemu64), where the kernel keeps x87 and SSE by FXSAVE
+#     and fpregs holds FXSAVE's 512 bytes.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -156,6 +164,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cnonblock" tests/threads/libc_nonblocking_brixos.c 2> "$work/cc.err" || fail "mlx-cc non-blocking test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cvector" tests/threads/libc_vector_state_brixos.c 2> "$work/cc.err" || fail "mlx-cc vector state test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -176,7 +185,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock"
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" "cvector=$work/cvector"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -322,10 +331,33 @@ printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe
 diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.diff" || fail "non-blocking descriptors: $(cat "$work/nonblocking.diff")" "$work/nonblocking.out"
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
+run vector "cvector" 3000
+grep -q '^brixOS: x87, SSE and AVX state by XSAVE, ' <(output) || fail "the kernel did not keep the vector state by XSAVE on -cpu max"
+grep -qE '^XSAVE: XCR0 0x[0-9a-f]+, [0-9]+ bytes of state, UC_FP_XSTATE and the software bytes in fpregs$' "$work/vector.out" && grep -qE '^6 threads kept their YMM registers through 400 rounds each of spins and sleeps and [0-9]+ signals \([1-9][0-9]* inside the vector code' "$work/vector.out" && grep -qx 'vector state ok' "$work/vector.out" && grep -qx 'exit 0' "$work/vector.out" || fail "a C program's YMM registers through switches, sleeps and signals" "$work/vector.out"
+echo "ok   a C program's six pthreads keep YMM0 to YMM15 through spins, sleeps and signals; fpregs is Linux's XSAVE fpstate ($(sed -n 's/^6 threads kept their YMM registers through 400 rounds each of spins and sleeps and //p' "$work/vector.out"))"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock|cvector) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
+
+# A processor without XSAVE (qemu64): FXSAVE's 512 bytes in fpregs.
+exec 3>&-
+kill "$qemu_pid" 2> /dev/null || true
+wait "$qemu_pid" 2> /dev/null || true
+qemu_pid=
+rm -f "$work/input"
+mkfifo "$work/input"
+: > "$work/serial.txt"
+qemu-system-x86_64 -m 256M -smp 2 -display none -monitor none -no-reboot -cpu qemu64 \
+    -serial stdio -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+qemu_pid=$!
+exec 3> "$work/input"
+prompts=0
+wait_for '^brixOS: x87 and SSE state by FXSAVE (no XSAVE), 512 bytes a thread$' 1 600
+run fxsave "cvector" 3000
+grep -qx 'FXSAVE: 512 bytes of state in fpregs' "$work/fxsave.out" && grep -qE '^6 threads kept their XMM registers through 400 rounds each of spins and sleeps and [0-9]+ signals \([1-9][0-9]* inside the vector code' "$work/fxsave.out" && grep -qx 'vector state ok' "$work/fxsave.out" && grep -qx 'exit 0' "$work/fxsave.out" || fail "qemu64 (no XSAVE): a C program's XMM registers through switches, sleeps and signals" "$work/fxsave.out"
+echo "ok   qemu64 (no XSAVE): the kernel keeps x87 and SSE by FXSAVE; a C program's pthreads keep XMM0 to XMM15, fpregs holds FXSAVE's 512 bytes"
 
 printf 'exit\r' >&3
 echo "PASS mlxlibc on brixOS: C programs on the native interface, through PT_INTERP and run directly"

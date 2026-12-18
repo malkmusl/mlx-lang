@@ -98,9 +98,16 @@ pub const Change = struct {
 pub const Events = struct {
     pub const QUEUE: usize = 16
     // The context record an upcall gets: the registers (a Frame), the
-    // last fault's address (8 bytes, then 8 more), then the SSE registers
-    // (16-aligned).
-    pub const CONTEXT_SIZE: usize = 176 + 16 + Sse.SIZE
+    // last fault's address (8 bytes), the call the upcall interrupted (8
+    // bytes), then from SSE (192, 64-aligned: the record is) the x87, SSE
+    // and AVX state as Sse.store gives it to a program (XSAVE's standard
+    // form with Linux's software bytes and FP_XSTATE_MAGIC2 after it, or
+    // FXSAVE's 512 bytes without XSAVE), up to 16 bytes: contextSize(),
+    // 704 bytes without XSAVE (LEAST_CONTEXT), 1040 with AVX, 2896 with
+    // AVX-512.
+    pub const SSE: usize = 192
+    pub const LEAST_CONTEXT: usize = SSE + Sse.LEGACY
+    pub fn contextSize() -> usize { return SSE + ((Sse.userBytes() + 15) & ALIGN_16) }
     const ALIGN_16: usize = 0xFFFFFFFFFFFFFFF0
     const ALIGN_64: usize = 0xFFFFFFFFFFFFFFC0
     const USER_FLAGS: usize = 0x40DD5
@@ -255,12 +262,12 @@ pub const Events = struct {
     pub fn pending(self: *const Self) -> bool { return self.next() < self.*.count }
 
     // The upcall runs on return in the thread in `slot` (`frame`: its
-    // registers): the registers and SSE registers in a context record at
-    // the top of the upcall's stack (`base`, writable: contextAt's),
+    // registers): the registers and the x87, SSE and AVX state in a
+    // context record at the top of the upcall's stack (`base`, writable: contextAt's),
     // entry(context, 0). `call`: the number of the call the upcall
     // interrupts (NO_CALL: none), which the context says after the
     // fault's address.
-    pub fn contextAt(self: *const Self) -> usize { return ((self.*.upcallStack + self.*.upcallSize - CONTEXT_SIZE) & ALIGN_64) }
+    pub fn contextAt(self: *const Self) -> usize { return ((self.*.upcallStack + self.*.upcallSize - contextSize()) & ALIGN_64) }
 
     pub fn enter(self: *Self, frame: *Frame, base: usize, slot: u32, call: usize) -> void {
         self.write(frame, base, self.*.faultAddress, call, 0)
@@ -275,12 +282,13 @@ pub const Events = struct {
     pub const RED_ZONE: usize = 128
     // The bytes a thread's own stack takes for an upcall of an event sent
     // to it, at most: the event's record, the context, their alignment.
-    pub const THREAD_FRAME: usize = RED_ZONE + 16 + CONTEXT_SIZE + 64
+    pub fn threadFrame() -> usize { return RED_ZONE + 16 + contextSize() + 64 }
 
     // Where the context of an upcall of an event sent to a thread goes on
     // its own stack (its stack pointer `sp`): below the red zone and the
-    // event's record (contextOf + CONTEXT_SIZE, 16 bytes), 64-aligned.
-    pub fn threadContextAt(sp: usize) -> usize { return ((((sp - RED_ZONE) & ALIGN_16) - 16 - CONTEXT_SIZE) & ALIGN_64) }
+    // event's record (the context's address + contextSize(), 16 bytes),
+    // 64-aligned.
+    pub fn threadContextAt(sp: usize) -> usize { return ((((sp - RED_ZONE) & ALIGN_16) - 16 - contextSize()) & ALIGN_64) }
 
     // The upcall of an event sent to one thread runs on return on that
     // thread (`frame`: its registers), on its own stack (`base`:
@@ -289,7 +297,7 @@ pub const Events = struct {
     // it, entry(context, record). Another upcall may be under way on the
     // thread (it nests; the process's own is untouched).
     pub fn enterThread(self: *Self, frame: *Frame, base: usize, call: usize, kind: u32, detail: u32, sender: u32, reserved: u32) -> void {
-        const record = base + CONTEXT_SIZE
+        const record = base + contextSize()
         User.write32(record, @intCast(usize, kind))
         User.write32(record + 4, @intCast(usize, detail))
         User.write32(record + 8, @intCast(usize, sender))
@@ -299,11 +307,11 @@ pub const Events = struct {
 
     fn write(self: *Self, frame: *Frame, base: usize, address: usize, call: usize, record: usize) -> void {
         User.store(base, Bytes.pointer(@intFromPtr(frame)), 176)
-        // (In the 16 bytes before the SSE registers: the fault's address,
-        // and the call the upcall interrupts.)
+        // (In the 16 bytes before the x87, SSE and AVX state: the fault's
+        // address, and the call the upcall interrupts.)
         User.write64(base + 176, address)
         User.write64(base + 184, call)
-        User.store(base + 192, frame.sse(), Sse.SIZE)
+        Sse.store(base + SSE, frame.sse())
         frame.*.rsp = base - 8
         frame.*.rip = self.*.upcallEntry
         frame.*.rdi = base
@@ -313,19 +321,26 @@ pub const Events = struct {
     }
 
     // upcall_return of the process's upcall: the registers the context
-    // record at `base` (readable) holds.
-    pub fn leave(self: *Self, frame: *Frame, base: usize) -> void {
-        restore(frame, base)
+    // record at `base` (readable: LEAST_CONTEXT bytes, contextSize() when
+    // `whole`: restore's) holds.
+    pub fn leave(self: *Self, frame: *Frame, base: usize, whole: bool) -> void {
+        restore(frame, base, whole)
         self.*.upcallThread = Threads.NONE
         self.*.faultsInUpcall = 0
     }
 
+    // Whether the context record at `base` (LEAST_CONTEXT bytes readable)
+    // has the whole x87, SSE and AVX state (Sse.whole: its software bytes
+    // say so); then contextSize() bytes are to be readable there, else
+    // the legacy area alone is taken back.
+    pub fn wholeContext(base: usize) -> bool { return Sse.whole(base + SSE) }
+
     // upcall_return of an upcall of an event sent to a thread: the
-    // registers the context record at `base` (readable) holds.
-    pub fn restore(frame: *Frame, base: usize) -> void {
+    // registers the context record at `base` (readable, as leave says)
+    // holds; its x87, SSE and AVX state as Sse.load takes it.
+    pub fn restore(frame: *Frame, base: usize, whole: bool) -> void {
         User.fetch(Bytes.pointer(@intFromPtr(frame)), base, 176)
-        User.fetch(frame.sse(), base + 192, Sse.SIZE)
-        Bytes.write32(frame.sse(), 24, Bytes.read32(frame.sse(), 24) & 0xFFFF)
+        Sse.load(frame.sse(), base + SSE, whole)
         frame.*.rflags = (frame.*.rflags & USER_FLAGS) | IF_FLAG
         frame.*.cs = layout.Selector.USER_CODE
         frame.*.ss = layout.Selector.USER_DATA
