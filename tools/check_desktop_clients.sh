@@ -2197,9 +2197,13 @@ assert light_at(load("cc-shot"), 1000, 60), load("cc-shot")(1000, 60)
 # The dot on the widget while they are unread; gone once looked at.
 assert count(bar, 876, 888, 2, 14, accent) > 10, count(bar, 876, 888, 2, 14, accent)
 assert count(load("cc-closed"), 876, 888, 2, 14, accent) == 0
-# The popup down to its fourth notification and the "more" line.
+# The popup down to its fourth notification and the "more" line: seen in
+# its left margin (x 657..665, beside the notifications' rows), where the
+# aurora behind it is lighter than the popup. (At its right edge the
+# aurora is as dark as the popup: what the screen shows there without it
+# passes for it.)
 opened = load("cc-open")
-assert popup_at(opened, 1012, 600), opened(1012, 600)
+assert popup_at(opened, 661, 600) and not popup_at(bar, 661, 600), (opened(661, 600), bar(661, 600))
 # Do Not Disturb and night light glow in the accent colour.
 toggled = load("cc-toggled")
 assert count(toggled, 851, 883, 103, 135, accent) > 300 and count(toggled, 682, 714, 167, 199, accent) > 300, (count(toggled, 851, 883, 103, 135, accent), count(toggled, 682, 714, 167, 199, accent))
