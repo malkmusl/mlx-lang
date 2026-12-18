@@ -27,11 +27,14 @@
 #   tools/brix_voyager_shots.sh [OUTDIR [URL]]
 #
 # OUTDIR (default mlx-out/shots/voyager-brix) gets NN-MMm.png (every
-# BRIX_VOYAGER_EVERY minutes, default 5), loaded.png and final.png,
-# serial.txt (the serial line: the desktop's log, Voyager's trace, a crash
-# report), klog.txt (the kernel's log at the end) and, after a crash,
-# frames.txt (the report's frames in the stripped program named from its
-# twin in mlx-out/webkit/brix/symbols). URL defaults to
+# BRIX_VOYAGER_EVERY minutes, default 5), loaded.png and final.png, for a
+# page that loaded scrolled.png (twelve lines further down: Down on QEMU's
+# keyboard, which kepler gives Voyager, WebKit's 40 pixels a line; GitHub's
+# narrow layout has a repository's files under its About), serial.txt (the
+# serial line: the desktop's log, Voyager's trace, a crash report),
+# klog.txt (the kernel's log at the end) and, after a crash, frames.txt
+# (the report's frames in the stripped program named from its twin in
+# mlx-out/webkit/brix/symbols). URL defaults to
 # https://github.com/malkmusl/mlx-lang. Also:
 #   BRIX_VOYAGER_DISK     the disk (mlx-out/brix/voyager-disk.img; made or
 #                         brought up to date first by brix_voyager_disk.sh)
@@ -263,6 +266,13 @@ case $state in
 esac
 if kill -0 "$qemu_pid" 2> /dev/null; then
     shot final
+    if [[ $state == loaded ]]; then
+        keys=()
+        for _ in $(seq 1 12); do keys+=("sendkey down"); done
+        monitor "${keys[@]}"
+        sleep 30
+        shot scrolled
+    fi
     # The kernel's log: what the run did through the Linux layer.
     printf 'echo @@ klog; cat /devices/klog; echo @@ klog ended\r' >&3
     for _ in $(seq 1 600); do (( $(output | grep -c '^@@ klog ended$' || true) > 0 )) && break; sleep 0.1; done

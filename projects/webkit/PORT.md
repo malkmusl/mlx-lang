@@ -1905,10 +1905,11 @@ tools/brix_voyager_shots.sh boots the build's image to the desktop,
 starts Voyager from the serial shell on the CPU compositor with its
 trace, the network's and the page's console (VOYAGER_TRACE: WebKit's
 "URL:LINE:COLUMN: CONSOLE ..." lines), and dumps the screen as PNG while
-it opens https://github.com/malkmusl/mlx-lang (the default). The page's
-requests go out by std.http and std.tls on brixOS's sockets, it loads in
-1 to 3 minutes under TCG and is painted: the repository's view. What it
-took: std.turns keeps no plugin
+it opens https://github.com/malkmusl/mlx-lang (the default), and
+twelve lines further down once it loaded. The page's requests go out by
+std.http and std.tls on brixOS's sockets, it loads in 1 to 3 minutes
+under TCG and is painted: the repository's view, its files under the
+About of GitHub's narrow layout. What it took: std.turns keeps no plugin
 export's per-call arena as the program's (std.live read it after its
 unmap); std.live's bus path is read into pages of its own, not into
 --stack-arena's 64 KiB; mlxlibc's O_NONBLOCK (sys_calls.brixos.mlx's
