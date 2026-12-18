@@ -101,7 +101,10 @@ pub fn main(init: std.process.Init) !u8 {
     // Stages 1-4: recursively load, lex and parse the complete module graph.
     progress(show_progress, 1, progress_steps, "load and parse module graph");
     const modules = @import("modules/root.zig");
-    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{ .std_root = "std/src" });
+    var module_loader = modules.loader.Loader.init(allocator, io, &source_manager, &engine, .{
+        .std_root = "std/src",
+        .builtin = .{ .runtime_safety = runtime_safety },
+    });
     defer module_loader.deinit();
     const root_module_id = module_loader.loadRoot(path) catch |err| {
         std.debug.print("Fatal parse error: {}\n", .{err});
@@ -365,4 +368,5 @@ test {
     _ = @import("platform/linux/posix.zig");
     _ = @import("modules/root.zig");
     _ = @import("modules/resolver.zig");
+    _ = @import("modules/builtin_module.zig");
 }
