@@ -188,6 +188,39 @@ else
     failures=$((failures + 1))
 fi
 
+# std.turns.locate in a plugin's export: the export's own arena is not
+# the program's (it is unmapped when the call returns), so none is found
+# and none kept, by /proc/self/maps and, where a mount namespace can hide
+# /proc (unshare), by mincore alone.
+if ! command -v python3 > /dev/null; then
+    echo "skip std.turns in a plugin (no python3)"
+elif "$compiler" --quiet --plugin tests/support/plugin_locate.mlx -o "$work/liblocate.so" 2> "$work/errors"; then
+    cat > "$work/locate.py" <<'PY'
+import ctypes, sys
+library = ctypes.CDLL(sys.argv[1])
+library.mlx_plugin_locate.restype = ctypes.c_uint64
+found = [library.mlx_plugin_locate() for _ in range(2)]
+assert found == [0, 0], [hex(address) for address in found]
+PY
+    if ! python3 -I "$work/locate.py" "$work/liblocate.so" > "$work/output" 2>&1; then
+        echo "FAIL std.turns in a plugin: an export's arena located (/proc/self/maps)"
+        cat "$work/output"
+        failures=$((failures + 1))
+    elif ! command -v unshare > /dev/null || ! unshare -rm --propagation private sh -c 'mount -t tmpfs none /proc' 2> /dev/null; then
+        echo "ok   std.turns in a plugin: an export's arena is not the program's (/proc/self/maps; no mount namespace to hide /proc)"
+    elif ! unshare -rm --propagation private sh -c 'mount -t tmpfs none /proc && exec python3 -I "$1" "$2"' locate "$work/locate.py" "$work/liblocate.so" > "$work/output" 2>&1; then
+        echo "FAIL std.turns in a plugin: an export's arena located (no /proc: mincore)"
+        cat "$work/output"
+        failures=$((failures + 1))
+    else
+        echo "ok   std.turns in a plugin: an export's arena is not the program's, by /proc/self/maps and by mincore"
+    fi
+else
+    echo "FAIL (compile) tests/support/plugin_locate.mlx"
+    cat "$work/errors"
+    failures=$((failures + 1))
+fi
+
 # A plugin without a C library (--plugin --stack-arena --no-libc): no
 # DT_NEEDED at all, and its exports take their arena from their own stack,
 # so a call makes no system call (strace sees no arena mapping, where it
