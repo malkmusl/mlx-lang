@@ -515,6 +515,19 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
             if (op == .mem) try enc.emitMovMemReg(op.mem, .rax);
         },
 
+        // ── global_addr: the address of a module variable's storage ──────
+        .global_addr => {
+            const op = try self.allocateOp(inst_idx);
+            const address: i64 = @bitCast(self.data_vaddr + self.global_offsets.items[inst.data.global_addr]);
+            switch (op) {
+                .reg => |register| try enc.emitMovRegImm64(nameToReg(register), address),
+                .mem => |slot| {
+                    try enc.emitMovRegImm64(.rax, address);
+                    try enc.emitMovMemReg(slot, .rax);
+                },
+            }
+        },
+
         // ── function label + prologue ────────────────────────────────────
         .label => {
             const fn_name = self.lir.symbols.items[inst.data.label];

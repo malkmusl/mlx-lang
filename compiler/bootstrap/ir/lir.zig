@@ -31,6 +31,7 @@ pub const Opcode = enum {
     alloca,
     gep,
     func_sym,
+    global_addr,
     label,
 
     // Control Flow
@@ -102,6 +103,7 @@ pub const Inst = struct {
         alloca: struct { id: u32, size: u32, alignment: u32 },
         gep: struct { base: Index, index: Index, stride: i32 },
         func_sym: u32, // ID of function identifier node
+        global_addr: u32, // index into Lir.globals
         label: u32, // ID of function identifier node
 
         br: struct { dest: BasicBlock.Index },
@@ -147,8 +149,20 @@ pub const BasicBlock = struct {
     }
 };
 
+/// Storage of a module-level variable or constant, zeroed at load (the
+/// program's .bss); its module's initializer writes its value before main.
+pub const Global = struct {
+    size: u32,
+    alignment: u32,
+};
+
 pub const Lir = struct {
     allocator: std.mem.Allocator,
+    globals: std.ArrayList(Global) = .empty,
+    /// The functions that initialize the modules' storage, in the order they
+    /// run: every imported module before the root's.
+    init_symbols: std.ArrayList(u32) = .empty,
+    root_init: ?u32 = null,
     insts: std.ArrayList(Inst),
     blocks: std.ArrayList(BasicBlock),
     extra_data: std.ArrayList(u32), // Stores argument lists, etc.
@@ -214,7 +228,15 @@ pub const Lir = struct {
         return id;
     }
 
+    pub fn addGlobal(self: *Lir, size: u32, alignment: u32) !u32 {
+        const index: u32 = @intCast(self.globals.items.len);
+        try self.globals.append(self.allocator, .{ .size = @max(size, 1), .alignment = @max(alignment, 1) });
+        return index;
+    }
+
     pub fn deinit(self: *Lir) void {
+        self.globals.deinit(self.allocator);
+        self.init_symbols.deinit(self.allocator);
         for (self.blocks.items) |*blk| {
             blk.deinit(self.allocator);
         }

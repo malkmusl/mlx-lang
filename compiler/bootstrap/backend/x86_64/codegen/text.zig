@@ -289,6 +289,17 @@ pub fn emit(self: anytype, writer: anytype, inst_idx: lir.Inst.Index) !void {
                 try writer.print("  lea {s}, [rel {s}]\n", .{ op.reg, fn_name });
             }
         },
+        .global_addr => {
+            const op = try self.allocateOp(inst_idx);
+            if (op == .mem) {
+                try writer.print("  lea rax, [rel mlx0_global_{d}]\n", .{inst.data.global_addr});
+                try writer.print("  mov ", .{});
+                try printOp(writer, op);
+                try writer.print(", rax\n", .{});
+            } else {
+                try writer.print("  lea {s}, [rel mlx0_global_{d}]\n", .{ op.reg, inst.data.global_addr });
+            }
+        },
         .label => {
             const fn_name = self.lir.symbols.items[inst.data.label];
             try writer.print("global {s}\n{s}:\n", .{ fn_name, fn_name });

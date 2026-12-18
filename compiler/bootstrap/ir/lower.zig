@@ -21,6 +21,7 @@ const return_lowering = @import("lowering/returns.zig");
 const binding_lowering = @import("lowering/bindings.zig");
 const builtin_lowering = @import("lowering/builtins.zig");
 const slices = @import("lowering/slices.zig");
+const globals = @import("lowering/globals.zig");
 
 const LoopTargets = struct {
     label_token: u32,
@@ -50,6 +51,8 @@ pub const LirBuilder = struct {
     lir: Lir,
     current_block: ?u32,
     var_addresses: std.StringHashMap(u32),
+    /// The modules' variables' storage, by declaration (lowering/globals.zig).
+    global_slots: std.AutoHashMap(globals.Key, globals.Slot),
     drop_flags: std.StringHashMap(Inst.Index),
     slice_lengths: std.AutoHashMap(Inst.Index, Inst.Index),
     synthetic_local_counter: u32,
@@ -68,6 +71,7 @@ pub const LirBuilder = struct {
             .lir = Lir.init(allocator),
             .current_block = null,
             .var_addresses = std.StringHashMap(u32).init(allocator),
+            .global_slots = std.AutoHashMap(globals.Key, globals.Slot).init(allocator),
             .drop_flags = std.StringHashMap(Inst.Index).init(allocator),
             .slice_lengths = std.AutoHashMap(Inst.Index, Inst.Index).init(allocator),
             .synthetic_local_counter = std.math.maxInt(u32),
@@ -81,6 +85,7 @@ pub const LirBuilder = struct {
 
     pub fn deinit(self: *LirBuilder) void {
         self.var_addresses.deinit();
+        self.global_slots.deinit();
         self.drop_flags.deinit();
         self.slice_lengths.deinit();
         self.loop_stack.deinit(self.allocator);
@@ -98,34 +103,71 @@ pub const LirBuilder = struct {
         try self.lir.blocks.append(self.allocator, @import("lir.zig").BasicBlock.init());
         self.current_block = 0;
 
-        try self.generateCurrentModule();
+        try self.generateCurrentModule(true);
     }
 
     pub fn generateModule(self: *LirBuilder, module_sema: *Sema) !void {
         const previous = self.sema;
         self.sema = module_sema;
         defer self.sema = previous;
-        try self.generateCurrentModule();
+        try self.generateCurrentModule(false);
     }
 
-    fn generateCurrentModule(self: *LirBuilder) !void {
+    fn generateCurrentModule(self: *LirBuilder, is_root: bool) !void {
         const root_node = self.sema.ast_tree.nodes.get(self.sema.ast_tree.nodes.len - 1);
         if (root_node.tag != .root) return error.InvalidAst;
 
         const extra_start = root_node.data.lhs;
         const extra_end = root_node.data.rhs;
 
+        // The module's variables have storage before any function names them.
+        var has_globals = false;
         var i: u32 = extra_start;
+        while (i < extra_end) : (i += 1) {
+            if (try globals.slot(self, self.sema, self.sema.ast_tree.extra_data[i]) != null) has_globals = true;
+        }
+
+        i = extra_start;
         while (i < extra_end) : (i += 1) {
             const child_idx = self.sema.ast_tree.extra_data[i];
             if (generic_definition.isGeneric(&self.sema.ast_tree, child_idx)) continue;
-            _ = try self.lowerNode(child_idx);
+            if (globals.storageType(self.sema, child_idx) == null) _ = try self.lowerNode(child_idx);
             try self.lowerAggregateMethods(child_idx);
         }
         var instance_id: u32 = 0;
         while (instance_id < self.sema.generic_instances.items.len) : (instance_id += 1) {
             try self.lowerGenericInstance(instance_id);
         }
+        if (has_globals) try self.lowerInitializer(is_root, extra_start, extra_end);
+    }
+
+    /// The function that writes the module's variables, in the order they
+    /// are declared (lowering/globals.zig); _start calls it before main.
+    fn lowerInitializer(self: *LirBuilder, is_root: bool, extra_start: u32, extra_end: u32) !void {
+        const block = try self.newBlock();
+        self.current_block = block;
+        self.param_counter = 0;
+        self.var_addresses.clearRetainingCapacity();
+        self.drop_flags.clearRetainingCapacity();
+        self.slice_lengths.clearRetainingCapacity();
+        self.loop_stack.clearRetainingCapacity();
+        self.cleanup_stack.clearRetainingCapacity();
+        const void_type = try self.sema.type_pool.internPrimitive(.void_type);
+        const symbol = try self.lir.internModuleSymbol(self.sema.module_id orelse 0, "__mlx0_initialize");
+        _ = try self.emitInst(.{ .opcode = .label, .type_id = void_type, .data = .{ .label = symbol } });
+        self.current_return_type = void_type;
+        var i = extra_start;
+        while (i < extra_end) : (i += 1) {
+            const child_idx = self.sema.ast_tree.extra_data[i];
+            if (globals.storageType(self.sema, child_idx) == null) continue;
+            try globals.initialize(self, child_idx);
+        }
+        if (!self.currentBlockTerminated()) {
+            _ = try self.emitInst(.{ .opcode = .ret, .type_id = void_type, .data = .{ .ret = null } });
+        }
+        self.current_return_type = null;
+        self.current_block = null;
+        if (is_root) self.lir.root_init = symbol else try self.lir.init_symbols.append(self.allocator, symbol);
     }
 
     fn lowerAggregateMethods(self: *LirBuilder, declaration_index: Node.Index) !void {
@@ -376,6 +418,11 @@ pub const LirBuilder = struct {
                         .type_id = self.sema.node_types.get(node_idx) orelse 0,
                         .data = .{ .const_i = value },
                     });
+                }
+                if (try globals.named(self, node_idx)) |global| {
+                    // Another module's variable.
+                    const type_id = self.sema.node_types.get(node_idx) orelse return null;
+                    return try slices.loadValue(self, try globals.address(self, global.word, type_id), type_id);
                 }
                 if (self.sema.node_types.get(node.data.lhs)) |base_type| {
                     if (slices.isSlice(self, base_type) and self.sema.type_pool.aggregateField(base_type, self.tokenText(node.main_token)) == null) {

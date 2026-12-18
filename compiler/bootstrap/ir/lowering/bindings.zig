@@ -2,6 +2,7 @@ const std = @import("std");
 const Node = @import("../../syntax/ast.zig").Node;
 const Inst = @import("../lir.zig").Inst;
 const slices = @import("slices.zig");
+const globals = @import("globals.zig");
 
 pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?Inst.Index {
     return switch (builder.sema.ast_tree.nodes.get(node_idx).tag) {
@@ -94,6 +95,9 @@ fn lowerIdentifier(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Err
         });
     }
 
+    if (try globals.named(builder, node_idx)) |global| {
+        return try slices.loadValue(builder, try globals.address(builder, global.word, type_id), type_id);
+    }
     const address = builder.var_addresses.get(name) orelse return null;
     return try slices.loadValue(builder, address, type_id);
 }

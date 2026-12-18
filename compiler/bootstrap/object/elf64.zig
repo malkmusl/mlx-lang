@@ -8,12 +8,15 @@
 ///   [0x040]  Program header – PT_LOAD  (56 bytes)
 ///   [0x078]  Padding to page offset
 ///   [0x1000] .text section             (machine code)
+///   [page]   .rodata section           (string literals, when there are any)
 ///   [after]  .shstrtab
 ///   [align8] Section header table
 ///
 /// Virtual memory map (LOAD_VADDR = 0x400000):
 ///   0x400000       = file offset 0  (headers)
 ///   0x401000       = .text start
+///   (page after)   = .rodata, then .bss: the modules' variables, zeroed
+///                    at load and written by their initializers
 const std = @import("std");
 const Encoder = @import("../backend/x86_64/encoder.zig").Encoder;
 
@@ -41,6 +44,7 @@ const PF_R: u32 = 4;
 const SHT_NULL: u32 = 0;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
+const SHT_NOBITS: u32 = 8;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 
@@ -103,11 +107,16 @@ pub const Elf64Shdr = extern struct {
 /// Build the entire ELF64 binary into a byte buffer.
 /// Caller owns the returned slice (free with allocator.free).
 /// `rodata` may be empty — it is embedded as a .rodata section if non-empty.
+/// `bss` is the zero-filled writable storage of the modules' variables, at
+/// the virtual address the code was generated for (none when its size is 0).
+pub const Bss = struct { vaddr: u64 = 0, size: u64 = 0 };
+
 pub fn buildExecutable(
     allocator: std.mem.Allocator,
     encoder: *Encoder,
     entry_symbol: []const u8,
     rodata: []const u8,
+    bss: Bss,
 ) ![]u8 {
     const entry_code_offset = encoder.symbols.get(entry_symbol) orelse {
         return error.EntrySymbolNotFound;
@@ -118,6 +127,7 @@ pub fn buildExecutable(
     const code_size: u64 = code.len;
 
     const has_rodata = rodata.len > 0;
+    const has_bss = bss.size > 0;
 
     // .shstrtab entries
     var shstrtab = std.ArrayList(u8).empty;
@@ -127,6 +137,8 @@ pub fn buildExecutable(
     try appendStr(&shstrtab, allocator, ".text");
     const rodata_name_off: u32 = @as(u32, @intCast(shstrtab.items.len));
     try appendStr(&shstrtab, allocator, ".rodata");
+    const bss_name_off: u32 = @as(u32, @intCast(shstrtab.items.len));
+    try appendStr(&shstrtab, allocator, ".bss");
     const shstrtab_name_off: u32 = @as(u32, @intCast(shstrtab.items.len));
     try appendStr(&shstrtab, allocator, ".shstrtab");
 
@@ -141,8 +153,8 @@ pub fn buildExecutable(
     const shstrtab_size: u64 = shstrtab.items.len;
     const shdr_off: u64 = alignUp(shstrtab_off + shstrtab_size, 8);
 
-    const num_phdrs: u16 = if (has_rodata) 2 else 1;
-    const num_shdrs: u16 = if (has_rodata) 4 else 3;
+    const num_phdrs: u16 = 1 + @as(u16, @intFromBool(has_rodata)) + @as(u16, @intFromBool(has_bss));
+    const num_shdrs: u16 = 3 + @as(u16, @intFromBool(has_rodata)) + @as(u16, @intFromBool(has_bss));
     const shstrndx: u16 = num_shdrs - 1;
 
     const load_filesz: u64 = text_off + code_size;
@@ -194,6 +206,18 @@ pub fn buildExecutable(
         .p_align = 0x1000,
     };
 
+    // Program header for .bss (RW, nothing in the file: zero-filled pages)
+    const phdr_bss = Elf64Phdr{
+        .p_type = PT_LOAD,
+        .p_flags = PF_R | PF_W,
+        .p_offset = 0,
+        .p_vaddr = bss.vaddr,
+        .p_paddr = bss.vaddr,
+        .p_filesz = 0,
+        .p_memsz = bss.size,
+        .p_align = 0x1000,
+    };
+
     // Section headers
     const shdr_null = Elf64Shdr{
         .sh_name = 0,
@@ -231,6 +255,18 @@ pub fn buildExecutable(
         .sh_addralign = 1,
         .sh_entsize = 0,
     };
+    const shdr_bss = Elf64Shdr{
+        .sh_name = bss_name_off,
+        .sh_type = SHT_NOBITS,
+        .sh_flags = SHF_ALLOC | SHF_WRITE,
+        .sh_addr = bss.vaddr,
+        .sh_offset = 0,
+        .sh_size = bss.size,
+        .sh_link = 0,
+        .sh_info = 0,
+        .sh_addralign = 16,
+        .sh_entsize = 0,
+    };
     const shdr_shstrtab = Elf64Shdr{
         .sh_name = shstrtab_name_off,
         .sh_type = SHT_STRTAB,
@@ -254,13 +290,23 @@ pub fn buildExecutable(
     @memcpy(out[0..ehdr_bytes.len], ehdr_bytes);
 
     // Write program headers
-    const phdr_base = @sizeOf(Elf64Ehdr);
-    const phdr_text_bytes = std.mem.asBytes(&phdr_text);
-    @memcpy(out[phdr_base .. phdr_base + phdr_text_bytes.len], phdr_text_bytes);
+    var phdrs: [3]Elf64Phdr = undefined;
+    var phdr_count: usize = 0;
+    phdrs[phdr_count] = phdr_text;
+    phdr_count += 1;
     if (has_rodata) {
-        const phdr_ro_off = phdr_base + @sizeOf(Elf64Phdr);
-        const phdr_rodata_bytes = std.mem.asBytes(&phdr_rodata);
-        @memcpy(out[phdr_ro_off .. phdr_ro_off + phdr_rodata_bytes.len], phdr_rodata_bytes);
+        phdrs[phdr_count] = phdr_rodata;
+        phdr_count += 1;
+    }
+    if (has_bss) {
+        phdrs[phdr_count] = phdr_bss;
+        phdr_count += 1;
+    }
+    const phdr_base = @sizeOf(Elf64Ehdr);
+    for (phdrs[0..phdr_count], 0..) |phdr, i| {
+        const off = phdr_base + i * @sizeOf(Elf64Phdr);
+        const phdr_bytes = std.mem.asBytes(&phdr);
+        @memcpy(out[off .. off + phdr_bytes.len], phdr_bytes);
     }
 
     // Write .text
@@ -275,12 +321,22 @@ pub fn buildExecutable(
     @memcpy(out[shstrtab_off .. shstrtab_off + shstrtab.items.len], shstrtab.items);
 
     // Write section headers
-    const shdrs_to_write: []const Elf64Shdr = if (has_rodata)
-        &[_]Elf64Shdr{ shdr_null, shdr_text, shdr_rodata, shdr_shstrtab }
-    else
-        &[_]Elf64Shdr{ shdr_null, shdr_text, shdr_shstrtab };
+    var shdrs: [5]Elf64Shdr = undefined;
+    var shdr_count: usize = 0;
+    for ([_]?Elf64Shdr{
+        shdr_null,
+        shdr_text,
+        if (has_rodata) shdr_rodata else null,
+        if (has_bss) shdr_bss else null,
+        shdr_shstrtab,
+    }) |candidate| {
+        if (candidate) |shdr| {
+            shdrs[shdr_count] = shdr;
+            shdr_count += 1;
+        }
+    }
 
-    for (shdrs_to_write, 0..) |shdr, i| {
+    for (shdrs[0..shdr_count], 0..) |shdr, i| {
         const off = @as(usize, shdr_off) + i * @sizeOf(Elf64Shdr);
         const shdr_bytes = std.mem.asBytes(&shdr);
         @memcpy(out[off .. off + shdr_bytes.len], shdr_bytes);
@@ -297,8 +353,9 @@ pub fn writeExecutable(
     entry_symbol: []const u8,
     out_path: []const u8,
     rodata: []const u8,
+    bss: Bss,
 ) !void {
-    const bytes = try buildExecutable(allocator, encoder, entry_symbol, rodata);
+    const bytes = try buildExecutable(allocator, encoder, entry_symbol, rodata, bss);
     defer allocator.free(bytes);
     try std.Io.Dir.writeFile(.cwd(), io, .{
         .sub_path = out_path,
@@ -358,7 +415,7 @@ test "ELF magic bytes in built binary" {
     try enc.emitSyscall();
     try enc.applyFixups();
 
-    const bytes = try buildExecutable(std.testing.allocator, &enc, "_start", &.{});
+    const bytes = try buildExecutable(std.testing.allocator, &enc, "_start", &.{}, .{});
     defer std.testing.allocator.free(bytes);
 
     // Check ELF magic

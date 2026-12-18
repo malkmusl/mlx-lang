@@ -308,10 +308,15 @@ pub fn main(init: std.process.Init) !u8 {
         traceValue(trace_enabled, "first-pass text bytes: ", @intCast(text_size));
         traceHex(trace_enabled, "rodata virtual address: ", @intCast(rodata_vaddr));
 
+        // The modules' variables follow .rodata on a page of their own.
+        const data_vaddr: u64 = elf64_mod.alignUp(rodata_vaddr + x86_gen.rodata.items.len, 0x1000);
+
         progress(show_progress, 6, progress_steps, "finalize layout and backend fixups");
-        if (x86_gen.rodata.items.len > 0) {
-            // Phase 2: set rodata_vaddr and regenerate with correct string addresses.
+        if (x86_gen.rodata.items.len > 0 or x86_gen.lir.globals.items.len > 0) {
+            // Phase 2: set rodata_vaddr and data_vaddr and regenerate with
+            // the strings' and the globals' addresses.
             x86_gen.rodata_vaddr = rodata_vaddr;
+            x86_gen.data_vaddr = data_vaddr;
             // Reset encoder and virtual register allocator for clean re-generation.
             enc.buf.clearRetainingCapacity();
             enc.fixups.clearRetainingCapacity();
@@ -338,7 +343,7 @@ pub fn main(init: std.process.Init) !u8 {
 
         // writeExecutable with rodata slice
         progress(show_progress, 7, progress_steps, "write ELF64 executable");
-        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items) catch |err| {
+        elf64_mod.writeExecutable(allocator, io, &enc, "_start", out_path, x86_gen.rodata.items, .{ .vaddr = data_vaddr, .size = x86_gen.data_size }) catch |err| {
             std.debug.print("ELF64 write failed: {}\n", .{err});
             return 1;
         };
