@@ -5,6 +5,16 @@
 // nothing); a claimed one waits in the process's queue for the program,
 // which takes it, or the kernel runs the program's one upcall for it.
 //
+// An event can also be sent to one thread of the process (thread_event:
+// the C library's pthread_kill, with the signal's number as the detail).
+// It waits in that thread's own short queue (Thread.post) and the upcall
+// runs for it on that thread, on the thread's own stack below its red
+// zone (enterThread: the context, the record above it), nested in an
+// upcall the thread is in already, a call the thread waited in ended
+// interrupted (trap.mlx's deliverThread); the context says that call
+// (CALL), which the upcall can make anew. A kind the process no longer
+// routes to its upcall is the process's.
+//
 // A process that never claimed a kind nor set an upcall sees events
 // through the Linux layer's view instead (linux/signals.mlx: signal
 // numbers, handlers, masks): the scheduler hands its events there.
@@ -162,6 +172,16 @@ pub const Events = struct {
     // Whether the upcall runs for `kind` (claimed and routed to it).
     pub fn forUpcall(self: *const Self, kind: u32) -> bool { return self.*.routed & Event.bit(kind) != 0 }
 
+    // Whether an event of `kind` sent to one thread runs the upcall on
+    // that thread (an upcall is set, and the kind claimed and routed to
+    // it); else it is the process's, as event_send's.
+    pub fn forThread(self: *const Self, kind: u32) -> bool { return self.*.upcallEntry != 0 && self.isClaimed(kind) && self.forUpcall(kind) }
+
+    // Whether `kind` may be sent to one thread (thread_event): a kind
+    // the program may claim but the fault, which is the faulting
+    // thread's own.
+    pub fn sendableToThread(kind: u32) -> bool { return Event.claimable(kind) && kind != Event.FAULT }
+
     // (A program that claims the fault alone, std.crash's report, keeps
     // the Linux layer's view of its other events: its signal handlers.)
     pub fn claim(self: *Self, kinds: u32) -> void {
@@ -237,32 +257,77 @@ pub const Events = struct {
     // The upcall runs on return in the thread in `slot` (`frame`: its
     // registers): the registers and SSE registers in a context record at
     // the top of the upcall's stack (`base`, writable: contextAt's),
-    // entry(context).
+    // entry(context, 0). `call`: the number of the call the upcall
+    // interrupts (NO_CALL: none), which the context says after the
+    // fault's address.
     pub fn contextAt(self: *const Self) -> usize { return ((self.*.upcallStack + self.*.upcallSize - CONTEXT_SIZE) & ALIGN_64) }
 
-    pub fn enter(self: *Self, frame: *Frame, base: usize, slot: u32) -> void {
+    pub fn enter(self: *Self, frame: *Frame, base: usize, slot: u32, call: usize) -> void {
+        self.write(frame, base, self.*.faultAddress, call, 0)
+        self.*.upcallThread = slot
+    }
+
+    // A call an upcall interrupted: none (the context's word after the
+    // fault's address).
+    pub const NO_CALL: usize = 0xFFFFFFFFFFFFFFFF
+    // Below a thread's stack pointer, what its code may still use there
+    // (the System V red zone): an upcall on its own stack starts below.
+    pub const RED_ZONE: usize = 128
+    // The bytes a thread's own stack takes for an upcall of an event sent
+    // to it, at most: the event's record, the context, their alignment.
+    pub const THREAD_FRAME: usize = RED_ZONE + 16 + CONTEXT_SIZE + 64
+
+    // Where the context of an upcall of an event sent to a thread goes on
+    // its own stack (its stack pointer `sp`): below the red zone and the
+    // event's record (contextOf + CONTEXT_SIZE, 16 bytes), 64-aligned.
+    pub fn threadContextAt(sp: usize) -> usize { return ((((sp - RED_ZONE) & ALIGN_16) - 16 - CONTEXT_SIZE) & ALIGN_64) }
+
+    // The upcall of an event sent to one thread runs on return on that
+    // thread (`frame`: its registers), on its own stack (`base`:
+    // threadContextAt's, writable with the record above it): the context
+    // record there, the event's record (`event`'s four words) right above
+    // it, entry(context, record). Another upcall may be under way on the
+    // thread (it nests; the process's own is untouched).
+    pub fn enterThread(self: *Self, frame: *Frame, base: usize, call: usize, kind: u32, detail: u32, sender: u32, reserved: u32) -> void {
+        const record = base + CONTEXT_SIZE
+        User.write32(record, @intCast(usize, kind))
+        User.write32(record + 4, @intCast(usize, detail))
+        User.write32(record + 8, @intCast(usize, sender))
+        User.write32(record + 12, @intCast(usize, reserved))
+        self.write(frame, base, 0, call, record)
+    }
+
+    fn write(self: *Self, frame: *Frame, base: usize, address: usize, call: usize, record: usize) -> void {
         User.store(base, Bytes.pointer(@intFromPtr(frame)), 176)
-        // (In the 16 bytes before the SSE registers: the fault's address.)
-        User.write64(base + 176, self.*.faultAddress)
+        // (In the 16 bytes before the SSE registers: the fault's address,
+        // and the call the upcall interrupts.)
+        User.write64(base + 176, address)
+        User.write64(base + 184, call)
         User.store(base + 192, frame.sse(), Sse.SIZE)
         frame.*.rsp = base - 8
         frame.*.rip = self.*.upcallEntry
         frame.*.rdi = base
+        frame.*.rsi = record
         frame.*.rflags = frame.*.rflags & ~@intCast(usize, 0x500)
         Sse.reset(frame.sse())
-        self.*.upcallThread = slot
     }
 
-    // upcall_return: the registers the context record at `base`
-    // (readable) holds.
+    // upcall_return of the process's upcall: the registers the context
+    // record at `base` (readable) holds.
     pub fn leave(self: *Self, frame: *Frame, base: usize) -> void {
+        restore(frame, base)
+        self.*.upcallThread = Threads.NONE
+        self.*.faultsInUpcall = 0
+    }
+
+    // upcall_return of an upcall of an event sent to a thread: the
+    // registers the context record at `base` (readable) holds.
+    pub fn restore(frame: *Frame, base: usize) -> void {
         User.fetch(Bytes.pointer(@intFromPtr(frame)), base, 176)
         User.fetch(frame.sse(), base + 192, Sse.SIZE)
         Bytes.write32(frame.sse(), 24, Bytes.read32(frame.sse(), 24) & 0xFFFF)
         frame.*.rflags = (frame.*.rflags & USER_FLAGS) | IF_FLAG
         frame.*.cs = layout.Selector.USER_CODE
         frame.*.ss = layout.Selector.USER_DATA
-        self.*.upcallThread = Threads.NONE
-        self.*.faultsInUpcall = 0
     }
 }

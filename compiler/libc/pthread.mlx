@@ -132,12 +132,20 @@ pub export fn pthread_getattr_np(thread: usize, attributes: usize) -> i32 {
 pub var mainStackEnd: usize = 0
 
 // The main thread's stack described as glibc describes it: its top is the
-// end of the mapping holding the first stack pointer (/proc/self/maps), its
-// size the stack's resource limit, made smaller when the mapping below
-// comes nearer, in whole pages; its lowest address is the top less that.
+// end of the mapping holding the first stack pointer (/proc/self/maps;
+// on brixOS the kernel's memory_region, which answers the start stack's
+// whole window), its size the stack's resource limit, made smaller when
+// the mapping below comes nearer, in whole pages; its lowest address is
+// the top less that.
 fn mainStack(attributes: usize) -> void {
     var probe: usize = 0
     const near = if mainStackEnd != 0 { mainStackEnd } else { @intFromPtr(&probe) }
+    if comptime builtin.os == builtin.Os.brixos {
+        var region: [2]usize = [2]usize{ 0, 0 }
+        if brix.memoryRegion(near, &region) < 0 { return }
+        mainStackOf(attributes, region[1], region[0])
+        return
+    }
     const fd = sys.syscall4(sys.SYS_openat, @bitCast(usize, @intCast(isize, -100)), sys.literal("/proc/self/maps"), sys.O_RDONLY | sys.O_CLOEXEC, 0)
     if sys.failed(fd) { return }
     var buffer: [4096]u8 = undefined
@@ -177,6 +185,12 @@ fn mainStack(attributes: usize) -> void {
         }
     }
     _ = sys.syscall1(sys.SYS_close, @bitCast(usize, fd))
+    mainStackOf(attributes, top, previousEnd)
+}
+
+// The stack below `top` as long as its resource limit, and no lower than
+// `previousEnd` (where the mapping below it ends).
+fn mainStackOf(attributes: usize, top: usize, previousEnd: usize) -> void {
     if top == 0 { return }
     // struct rlimit: the soft limit first; RLIM_INFINITY is all ones.
     var limit: [2]usize = undefined
@@ -197,6 +211,12 @@ pub export fn pthread_attr_setaffinity_np(attributes: usize, size: usize, set: u
 pub export fn __mlxlibc_thread_start(block: usize) -> usize {
     const alternate: [3]usize = [3]usize{ sys.getPointer(block + tcb.STACK), 0, SIGNAL_STACK }
     _ = sys.syscall2(sys.SYS_sigaltstack, @intFromPtr(&alternate), 0)
+    // brixOS: the masks are the C library's, one a thread (its creator's
+    // first, as Linux's kernel gives it).
+    if comptime builtin.os == builtin.Os.brixos {
+        var mask: [1]u64 = [1]u64{ sys.get64(block + tcb.SIGNAL_MASK) }
+        _ = sys.syscall4(sys.SYS_rt_sigprocmask, 2, @intFromPtr(&mask), 0, 8)
+    }
     const result = sys.call1Result(sys.getPointer(block + tcb.START), sys.getPointer(block + tcb.ARGUMENT))
     finishThread(block, result)
     if comptime builtin.os == builtin.Os.brixos { brix.threadExit(0, 0, 0) }
@@ -297,6 +317,11 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
     }
     const parent = tcb.current()
     if parent != 0 { sys.put64(block + tcb.CANARY, sys.get64(parent + tcb.CANARY)) }
+    if comptime builtin.os == builtin.Os.brixos {
+        var mask: [1]u64 = [1]u64{ 0 }
+        _ = sys.syscall4(sys.SYS_rt_sigprocmask, 0, 0, @intFromPtr(&mask), 8)
+        sys.put64(block + tcb.SIGNAL_MASK, mask[0])
+    }
     sys.putPointer(block + tcb.START, start)
     sys.putPointer(block + tcb.ARGUMENT, argument)
     sys.putPointer(block + tcb.STACK, mapping)
@@ -407,8 +432,15 @@ pub export fn pthread_kill(thread: usize, signal: i32) -> i32 {
     if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
         tid = @atomicLoad(u32, sys.word(block + tcb.TID), acquire)
         if tid == 0 { return sys.ESRCH }
+        // (brixOS: the kernel wrote the thread's native id; gettid and
+        // tgkill say it with OTHER_THREAD.)
+        if comptime builtin.os == builtin.Os.brixos { tid |= sys.OTHER_THREAD }
     } else if thread == @threadPointer() {
         tid = sys.getTid()
+    } else if block != 0 && tcb.isOurs(block) && block == thread && sys.get32(block + tcb.TID) != 0 {
+        // The main thread, from another: its block holds its gettid
+        // (start.mlx), the pid.
+        tid = sys.get32(block + tcb.TID)
     } else {
         return sys.ESRCH
     }
@@ -418,7 +450,12 @@ pub export fn pthread_kill(thread: usize, signal: i32) -> i32 {
 fn threadId(thread: usize) -> u32 {
     const block = tcb.find(thread)
     if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 { return @atomicLoad(u32, sys.word(block + tcb.TID), acquire) }
-    if thread == @threadPointer() { return sys.getTid() }
+    if thread == @threadPointer() {
+        // (brixOS: the native id, as every other way here says it;
+        // gettid's is Linux's, the pid on the first thread.)
+        if comptime builtin.os == builtin.Os.brixos { return brix.threadSelf() }
+        return sys.getTid()
+    }
     if comptime builtin.os == builtin.Os.brixos {
         // The one block of this library that it did not start a thread
         // on is the first thread's. The kernel says that thread's id as
@@ -524,16 +561,24 @@ pub export fn pthread_getname_np(thread: usize, name: usize, size: usize) -> i32
     return 0
 }
 
+// The id sched_setaffinity and sched_getaffinity take for the thread
+// threadId says: on brixOS its native id with bit 30, as gettid says a
+// thread (no pid has it, so no native id is taken for the process's).
+fn affinityId(tid: u32) -> usize {
+    if comptime builtin.os == builtin.Os.brixos { return @intCast(usize, tid | sys.OTHER_THREAD) }
+    return @intCast(usize, tid)
+}
+
 pub export fn pthread_setaffinity_np(thread: usize, size: usize, set: usize) -> i32 {
     const tid = threadId(thread)
     if tid == 0 { return sys.ESRCH }
-    return errno.code(sys.syscall3(sys.SYS_sched_setaffinity, @intCast(usize, tid), size, set))
+    return errno.code(sys.syscall3(sys.SYS_sched_setaffinity, affinityId(tid), size, set))
 }
 
 pub export fn pthread_getaffinity_np(thread: usize, size: usize, set: usize) -> i32 {
     const tid = threadId(thread)
     if tid == 0 { return sys.ESRCH }
-    const got = sys.syscall3(sys.SYS_sched_getaffinity, @intCast(usize, tid), size, set)
+    const got = sys.syscall3(sys.SYS_sched_getaffinity, affinityId(tid), size, set)
     if sys.failed(got) { return @intCast(i32, 0 - got) }
     if @bitCast(usize, got) < size { sys.fill(set + @bitCast(usize, got), 0, size - @bitCast(usize, got)) }
     return 0

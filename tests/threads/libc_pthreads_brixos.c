@@ -1,4 +1,7 @@
-/* Native brixOS pthreads: independent TLS/errno, mutexes, heap and files. */
+/* Native brixOS pthreads: independent TLS/errno, mutexes, heap and files;
+   the main thread's identity (gettid is the pid there, as on Linux, and
+   another thread's is none) and its stack (pthread_getattr_np gives the
+   kernel's 8 MiB window holding it, which WebKit's StackBounds needs). */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -8,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,6 +25,8 @@ static int failures;
 static int detached_done;
 static volatile sig_atomic_t handled;
 static void *stack_bases[4];
+static long thread_ids[4];
+static pthread_t main_thread;
 
 static void notice(int signal_number) {
     if (signal_number == SIGUSR1) handled = 1;
@@ -52,6 +58,9 @@ static void *worker(void *argument) {
     if (pthread_getattr_np(pthread_self(), &attributes) != 0) return (void *)10;
     if (pthread_attr_getstack(&attributes, &stack, &stack_size) != 0) return (void *)11;
     stack_bases[id] = stack;
+    thread_ids[id] = syscall(SYS_gettid);
+    if (thread_ids[id] == getpid() || thread_ids[id] <= 0) return (void *)21;
+    if (pthread_kill(main_thread, 0) != 0) return (void *)22;
     pthread_barrier_wait(&stack_barrier);
     pthread_barrier_wait(&stack_barrier);
     pthread_attr_destroy(&attributes);
@@ -111,6 +120,17 @@ int main(int argc, char **argv) {
         for (;;) sched_yield();
     }
     if (argc != 2 || sysconf(_SC_NPROCESSORS_ONLN) != atoi(argv[1])) return 4;
+    main_thread = pthread_self();
+    if (syscall(SYS_gettid) != getpid()) return 25;
+    pthread_attr_t main_attributes;
+    void *main_stack = 0;
+    size_t main_size = 0;
+    volatile int local = 0;
+    if (pthread_getattr_np(pthread_self(), &main_attributes) != 0) return 26;
+    if (pthread_attr_getstack(&main_attributes, &main_stack, &main_size) != 0) return 27;
+    pthread_attr_destroy(&main_attributes);
+    if ((char *)&local < (char *)main_stack || (char *)&local >= (char *)main_stack + main_size) return 28;
+    if (main_size < (7u << 20) || main_size > (8u << 20)) return 29;
     struct timespec process_time, thread_time;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process_time) != 0) return 9;
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_time) != 0) return 10;
@@ -141,6 +161,12 @@ int main(int argc, char **argv) {
             if (mapped != MAP_FAILED) munmap(mapped, 4096);
         }
     }
+    for (int i = 0; i < 4; i++) {
+        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != 0) failures++;
+        for (int j = 0; j < i; j++) {
+            if (thread_ids[j] == thread_ids[i]) failures++;
+        }
+    }
     pthread_barrier_wait(&stack_barrier);
     for (int i = 0; i < 4; i++) {
         void *result = 0;
@@ -158,6 +184,10 @@ int main(int argc, char **argv) {
         } else if (munmap(mapped, 4096) != 0) {
             failures++;
         }
+    }
+    for (int i = 0; i < 4; i++) {
+        errno = 0;
+        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != -1 || errno != ESRCH) failures++;
     }
     if (count != 800 || failures != 0) return 3;
     if (raise(SIGUSR1) != 0 || !handled) return 8;

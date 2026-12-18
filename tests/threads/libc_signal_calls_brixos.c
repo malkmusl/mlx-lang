@@ -1,0 +1,186 @@
+/* What a signal sent to one thread does to the call that thread waits in,
+   and to a process that branches or ends by one, as on Linux
+   (tools/check_brix_libc.sh, beside libc_signals_brixos.c):
+     - a read of an empty pipe, and a futex wait, are not ended by a
+       signal the thread blocks nor by one it ignores (SIG_IGN): the read
+       goes on and returns the byte written later, the wait the wake;
+     - a handler with SA_RESTART: the read goes on after the handler
+       (without SA_RESTART Linux says EINTR; brixOS's std makes a read
+       anew after any upcall, so that is not looked at);
+     - a handler that forks: the child returns from the handler (on
+       brixOS: from the upcall of an event sent to its thread) and goes
+       on, as the parent does;
+     - a process that ends by a signal's default: its parent's wait says
+       that signal (WTERMSIG), SIGUSR2 and SIGABRT too, which brixOS sends
+       as the same kind of event (user) with the number as the detail
+       (abort: or exit 128 + 6, when a crash report took it).
+   Prints "signal calls ok" and exits 0; on a failure, what failed. */
+#include <errno.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(condition, ...) do { if (!(condition)) { printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
+
+static volatile long usr1, usr2, hups;
+static volatile int forked_child;
+
+static void on_usr1(int number) { (void)number; usr1++; }
+static void on_usr2(int number) { (void)number; usr2++; }
+
+/* A reader of a pipe; its result. */
+struct reader {
+    int pipe[2];
+    int block;            /* the signal it blocks (0: none) */
+    volatile int started;
+    volatile long result;
+    volatile int error;
+    volatile int done;
+    int futex;            /* a futex wait instead of the read */
+    volatile int word;
+    pthread_t thread;
+};
+
+static void *read_one(void *argument) {
+    struct reader *r = argument;
+    if (r->block) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, r->block);
+        pthread_sigmask(SIG_BLOCK, &set, 0);
+    }
+    char byte = 0;
+    r->started = 1;
+    long got = r->futex ? syscall(SYS_futex, &r->word, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0) : read(r->pipe[0], &byte, 1);
+    /* (Woken, or the word changed before the wait was made anew.) */
+    if (r->futex && (got == 0 || errno == EAGAIN)) got = 1;
+    r->error = got < 0 ? errno : 0;
+    r->result = got;
+    r->done = 1;
+    if (r->block) {
+        /* What it held back runs as it lets it in. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, r->block);
+        pthread_sigmask(SIG_UNBLOCK, &set, 0);
+    }
+    return 0;
+}
+
+/* The reader started and in its read, `signal` sent to it, `before` the
+   handlers' count to see grow (0: none runs), then a byte written. */
+static void reading(struct reader *r, int futex, int block, int signal, volatile long *count) {
+    memset(r, 0, sizeof(*r));
+    r->futex = futex;
+    r->block = block;
+    if (pipe(r->pipe) != 0) { printf("pipe failed\n"); exit(2); }
+    pthread_create(&r->thread, 0, read_one, r);
+    while (!r->started) sched_yield();
+    usleep(20000);   /* in its read */
+    long before = count ? *count : 0;
+    pthread_kill(r->thread, signal);
+    if (count && !block) {
+        for (int i = 0; i < 100000 && *count == before; i++) sched_yield();
+    } else {
+        usleep(20000);
+    }
+    if (!r->done && futex) {
+        r->word = 1;
+        syscall(SYS_futex, &r->word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    } else if (!r->done) {
+        char byte = 'x';
+        if (write(r->pipe[1], &byte, 1) != 1) { printf("write failed\n"); exit(2); }
+    }
+    pthread_join(r->thread, 0);
+    close(r->pipe[0]);
+    close(r->pipe[1]);
+}
+
+static void on_usr1_forking(int number) {
+    (void)number;
+    usr1++;
+    pid_t child = fork();
+    if (child == 0) forked_child = 1;
+    else forked_child = child;
+}
+
+int main(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_usr1;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR1, &action, 0);
+    action.sa_handler = on_usr2;
+    action.sa_flags = 0;
+    sigaction(SIGUSR2, &action, 0);
+    action.sa_handler = SIG_IGN;
+    sigaction(SIGHUP, &action, 0);
+
+    struct reader r;
+    for (int futex = 0; futex < 2; futex++) {
+        const char *what = futex ? "a futex wait" : "a read";
+        /* Blocked: the call goes on, the handler runs once it is let in. */
+        long before = usr2;
+        reading(&r, futex, SIGUSR2, SIGUSR2, &usr2);
+        CHECK(r.result == 1, "%s in a thread that blocks the signal: %ld (errno %d)", what, r.result, r.error);
+        CHECK(usr2 == before + 1, "%s: the blocked signal's handler ran %ld times after it was let in", what, usr2 - before);
+        printf("a blocked signal does not end %s ok\n", what);
+
+        /* Ignored. */
+        reading(&r, futex, 0, SIGHUP, 0);
+        CHECK(r.result == 1, "%s in a thread sent an ignored signal: %ld (errno %d)", what, r.result, r.error);
+        printf("an ignored signal does not end %s ok\n", what);
+
+        /* SA_RESTART. */
+        before = usr1;
+        reading(&r, futex, 0, SIGUSR1, &usr1);
+        CHECK(usr1 == before + 1, "%s, SA_RESTART: the handler ran %ld times", what, usr1 - before);
+        CHECK(r.result == 1, "%s whose handler has SA_RESTART: %ld (errno %d)", what, r.result, r.error);
+        printf("SA_RESTART makes %s anew ok\n", what);
+    }
+
+    /* A handler that forks: the child goes on past the handler. */
+    action.sa_handler = on_usr1_forking;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &action, 0);
+    raise(SIGUSR1);
+    if (forked_child == 1) _exit(7);
+    int status = 0;
+    pid_t waited = forked_child > 0 ? waitpid(forked_child, &status, 0) : -1;
+    CHECK(waited == forked_child && WIFEXITED(status) && WEXITSTATUS(status) == 7, "a child forked in a handler: wait %d, status 0x%x (exited %d with %d)", (int)waited, status, WIFEXITED(status), WEXITSTATUS(status));
+    printf("a handler that forks returns in the child ok\n");
+
+    /* Ended by a signal's default: the parent's wait says which. */
+    int signals[3] = { SIGUSR2, SIGABRT, SIGTERM };
+    for (int i = 0; i < 3; i++) {
+        pid_t child = fork();
+        if (child == 0) {
+            action.sa_handler = SIG_DFL;
+            action.sa_flags = 0;
+            sigaction(SIGUSR1, &action, 0);
+            sigaction(SIGUSR2, &action, 0);
+            if (signals[i] == SIGABRT) abort();
+            raise(signals[i]);
+            _exit(9);
+        }
+        status = 0;
+        waited = waitpid(child, &status, 0);
+        /* (abort: mlxlibc's crash report may end it with 128 + 6.) */
+        int said = WIFSIGNALED(status) ? WTERMSIG(status) : signals[i] == SIGABRT && WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT ? SIGABRT : 0;
+        CHECK(waited == child && said == signals[i], "a child ended by signal %d: wait %d, status 0x%x (signaled %d by %d)", signals[i], (int)waited, status, WIFSIGNALED(status), WTERMSIG(status));
+    }
+    printf("a child's end by a signal says the signal ok\n");
+
+    if (failures) return 1;
+    printf("signal calls ok\n");
+    return 0;
+}

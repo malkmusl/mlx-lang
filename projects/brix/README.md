@@ -276,7 +276,12 @@ exact-address map inside one anonymous mapping gives back its pages and
 keeps it whole. The mappings whose place the kernel chooses take
 addresses from 16 TiB up and end a page below the start stack (at 128
 TiB less 8 MiB): a map, a reserve or a memory object's mapping that
-would run into it answers no_memory.
+would run into it answers no_memory. memory_region (call 66) says the
+start and end of the mapping that holds an address, and for one in the
+start stack its whole window (the 8 MiB below 128 TiB, made as the stack
+grows into it): mlxlibc's pthread_getattr_np gives the first thread that
+stack, the bounds WebKit's StackBounds stops a script at
+(tests/threads/libc_pthreads_brixos.c, tools/check_brix_libc.sh).
 projects/brix/tools/regions maps 20,000 regions and cuts them at random
 on a machine whose memory was filled and emptied once, fills the table,
 and holds 40 memory objects at once (tools/check_brix_regions.sh).
@@ -332,8 +337,12 @@ gives a 128-byte record for every thread of a process, or of every
 process the caller may see. A thread is named by a handle, by its id
 (with 0x100 in `what`: the detached threads of std and of the C library
 have no handle), or by 0 for the caller. While no program holds a
-thread to a set the scheduler reads no set. `sysinfo threads [PID]`
-prints the list:
+thread to a set the scheduler reads no set. mlxlibc says a C program's
+threads by the ids Linux would: gettid is the pid on the process's first
+thread (its record says so: FIRST) and the native id with bit 30 set on
+any other, which is no pid; tgkill, tkill and sched_setaffinity take
+both back (ESRCH for a thread that ended), and pthread_kill reaches the
+first thread from another. `sysinfo threads [PID]` prints the list:
 
     threads: 3
     process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events
@@ -3396,6 +3405,62 @@ handler it has there for the fault's signal, so a program that takes
 some kinds itself (the compositor its terminate event) keeps the crash
 report std.crash installed (tools/check_brix_crash.sh).
 projects/brix/tools/events shows the native side.
+
+A process has one upcall, and one table of handlers behind it
+(std/bootstrap/os/upcalls.mlx), even when several modules carry std. In
+a C program mlxlibc owns both (its signals are events: sigaction puts a
+handler in the table); a plugin of Mlx it loads (libvoyager.so, whose
+DT_INIT installs std.crash) or a program of Mlx it runs has its own copy
+of upcalls.mlx, which the loader joins to mlxlibc's before the module's
+constructors run (`__mlx_upcalls_join`, given mlxlibc's
+`__mlxlibc_upcall_handle`, `_release`, `_queue` and `_handles`): the
+module's handlers go into mlxlibc's table, which brings each of their
+events back to the module (its `mlxUpcallJoined`), instead of the module
+setting an upcall over mlxlibc's that took the C program's signals and
+overwrote the routed and claimed kinds. A handler set later wins, as
+sigaction's does, and its release gives the kind back to the module's
+handler it took it from: C sees SIG_DFL where a module's handler is, so
+a C fault handler set over libvoyager's std.crash that puts that SIG_DFL
+back and returns (JavaScriptCore's way with a fault it does not know)
+faults again into std.crash's report, and SIG_DFL for a signal C never
+handled leaves a module's handler of its kind alone
+(tests/threads/libc_upcall_plugin_brixos.c, tools/check_brix_libc.sh).
+
+An event can go to one thread (thread_event, call 100; event_send with
+DETAILED gives a process's event a detail too): it waits in that
+thread's own queue (eight) and the upcall runs for it on that thread,
+on the thread's own stack below its red zone (the context there, the
+record above it, entry(context, record)), nested in an upcall the
+thread is in already; a word wait the thread is in ends interrupted, a
+thread on another processor is interrupted at once (an IPI), and the
+context says the call the upcall interrupted (its number at byte 184),
+which the upcall can make anew (rip back by 2, rax that number). A
+branch made in an upcall (a fork in a signal handler) leaves the child's
+thread in its copy of it, so the child returns from the handler as the
+parent does. The kernel has no masks. mlxlibc's signals are built on it
+(sys_calls.brixos.mlx): a signal is an event of its kind with the
+signal's number in the detail (Event.SIGNAL | number, as the Linux
+layer's view sends and reads its signals: a SIGUSR2 from a program of
+either reaches the other's SIGUSR2 handler, and a parent's wait says
+the signal a child ended by), so the signals of one kind (SIGUSR1,
+SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
+own handler; kill is event_send with the detail, tgkill, tkill,
+pthread_kill and raise are thread_event; each thread's mask and the
+signals it holds back are the library's (sigprocmask, sigsuspend,
+sigpending and sigtimedwait per thread, a new pthread starts with its
+creator's mask, a process's signal every thread blocks waits for one
+that unblocks it), and so are sa_mask, SA_RESTART (a futex wait made
+anew; a wait for handles, poll's, says EINTR as on Linux), SA_NODEFER,
+SA_RESETHAND and the handler's ucontext_t (Linux's layout, registers
+and SSE state from the upcall's context and back). That is what
+JavaScriptCore's collector needs to suspend a thread (WTF's
+Thread::suspend: pthread_kill(SIGUSR1), the handler on the target's own
+stack reads its registers and waits in sigsuspend inside itself until a
+second pthread_kill): tests/threads/libc_signals_brixos.c in
+tools/check_brix_libc.sh runs thousands of those cycles, and
+tests/threads/libc_signal_calls_brixos.c checks what such a signal does
+to a read and a futex wait (blocked, ignored, SA_RESTART), a fork in a
+handler and a child's end.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and

@@ -11,9 +11,9 @@
 
    The parts: the calling thread's set (every processor that runs, a set
    of none refused, held to each processor in turn and found there, the
-   process's id naming its first thread); two threads another thread
-   holds to a processor and names, which find themselves there and read
-   that name; the first thread named by another; a thread's clock read
+   process's id naming its first thread, and so its gettid); two threads
+   another thread holds to a processor and names, which find themselves
+   there (also by their gettid) and read that name; the first thread named by another; a thread's clock read
    by itself and by another thread through pthread_getcpuclockid. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -75,6 +76,11 @@ static void *held(void *argument) {
     memset(name, 'x', sizeof(name));
     if (prctl(PR_GET_NAME, name) != 0 || strcmp(name, expected) != 0) return (void *)2;
     if (index == 0 && pthread_setname_np(main_thread, "c-main") != 0) return (void *)3;
+    /* (Its set, named by its gettid, which is no pid.) */
+    cpu_set_t own;
+    CPU_ZERO(&own);
+    if (sched_getaffinity((pid_t)syscall(SYS_gettid), sizeof(own), &own) != 0) return (void *)5;
+    if (CPU_COUNT(&own) != 1 || !CPU_ISSET(want, &own)) return (void *)6;
     return sum != 0 ? (void *)0 : (void *)4;
 }
 
@@ -152,6 +158,8 @@ int main(int argc, char **argv) {
     if (sched_setaffinity(0, sizeof(first), &first) != 0) return 11;
     CPU_ZERO(&read_back);
     if (sched_getaffinity(0, sizeof(read_back), &read_back) != 0 || memcmp(&read_back, &first, sizeof(first)) != 0) return 12;
+    CPU_ZERO(&read_back);
+    if (sched_getaffinity((pid_t)syscall(SYS_gettid), sizeof(read_back), &read_back) != 0 || memcmp(&read_back, &first, sizeof(first)) != 0) return 13;
     puts("sets ok");
 
     /* Two threads held and named from outside. */

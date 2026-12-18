@@ -13,9 +13,31 @@
 #     back, errno, the environment, stdio), and neither the library nor
 #     the program made a call of the Linux layer (the kernel's log names
 #     each such call: "linux call: PROGRAM ...");
+#   - the main thread's identity and stack (tests/threads/
+#     libc_pthreads_brixos.c): gettid is the pid on the first thread (as
+#     on Linux; WebKit's StackBounds tells its main thread so) and none on
+#     another, tgkill takes those ids back (ESRCH once a thread ended),
+#     pthread_kill reaches the main thread from another, and
+#     pthread_getattr_np gives the main thread the kernel's stack window
+#     (memory_region), holding a local, about 8 MiB;
+#   - one table of upcall handlers a process (tests/threads/
+#     libc_upcall_plugin_brixos.c and .mlx): a C program linked with a
+#     plugin of Mlx whose DT_INIT installs std.crash, as Voyager's
+#     libvoyager.so does; the plugin's copy of std's upcalls.mlx joins
+#     mlxlibc's table (the loader gives it mlxlibc's registration before
+#     the plugin's init runs) instead of setting an upcall over it, so a
+#     SIGUSR1 handler the program sets afterwards runs, the plugin sees
+#     it, and a store through address 0 in the plugin is reported once
+#     (the plugin is built with --stack-arena, as mlxlibc is: an export's
+#     mapped arena is still a Linux mmap on brixOS, which the check of
+#     the Linux layer below would see); SIG_DFL for SIGSEGV leaves the
+#     plugin's std.crash in place, and a C fault handler that finds
+#     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
+#     fault it does not know) faults again into the plugin's report;
 #   - a thread's control through the C library (Smart Threads step 11,
 #     tests/threads/libc_thread_control_brixos.c): sched_setaffinity and
-#     sched_getaffinity, pthread_setaffinity_np, sched_getcpu, the names
+#     sched_getaffinity (also of a thread its gettid names),
+#     pthread_setaffinity_np, sched_getcpu, the names
 #     of pthread_setname_np and prctl, a thread's clock, all on
 #     thread_set and thread_get; and the system's list of threads
 #     (thread_list, "sysinfo threads") shows the C program's threads
@@ -46,9 +68,28 @@
 #     std::thread with an exception thrown and caught on each thread, and
 #     a thread_local int of each thread's own;
 #   - neither of them made a call of the Linux layer.
+#   - signals to one thread (tests/threads/libc_signals_brixos.c), as
+#     JavaScriptCore's collector suspends and resumes threads (WTF's
+#     Thread::suspend): pthread_kill is a thread_event with the signal's
+#     number as its detail, the handler runs on the target's own stack
+#     (its ucontext_t's REG_RSP there too) and waits in sigsuspend inside
+#     itself until a second pthread_kill: thousands of cycles of a busy
+#     thread, of one blocked in a futex (SA_RESTART: no EINTR) and of the
+#     main thread; SIGUSR1 and SIGUSR2 (both Event.USER) stay apart; a
+#     futex wait without SA_RESTART says EINTR; masks, sigpending and
+#     sigsuspend are a thread's own;
+#   - what such a signal does to a call and a process (tests/threads/
+#     libc_signal_calls_brixos.c): a read of a pipe and a futex wait go on
+#     through a signal the thread blocks or ignores, and after a handler
+#     with SA_RESTART; a handler that forks returns in the child too (the
+#     kernel's branch leaves the child in its copy of the upcall); a child
+#     that ends by SIGUSR2, abort or SIGTERM is said ended by that signal
+#     (the event's detail says the number, as the Linux layer's does).
 #
 #   tools/check_brix_libc.sh [compiler]
-# BRIX_LIBC_SMP selects the QEMU processor count (default 1).
+# BRIX_LIBC_SMP selects the QEMU processor count (default 1),
+# BRIX_LIBC_SIGNAL_CYCLES the signal test's suspend and resume cycles
+# (default 4000).
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -83,6 +124,8 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init \
     compiler/libc/libc.mlx -o "$work/libmlxc.so.1"
 "$compiler" --quiet $brix tests/threads/libc_futex_brixos.mlx -o "$work/libcfutex"
+"$compiler" --quiet $brix --plugin --stack-arena --soname=libupcallplugin.so --init=upcall_plugin_initialize \
+    tests/threads/libc_upcall_plugin_brixos.mlx -o "$work/libupcallplugin.so"
 "$compiler" --quiet $brix projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet $brix projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx compiler/libc/api/sched.mlx
@@ -102,8 +145,11 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthread" tests/threads/libc_pthreads_brixos.c 2> "$work/cc.err" || fail "mlx-cc pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" -nostdlib++ --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppthread" tests/threads/libc_pthreads_brixos.cpp 2> "$work/cc.err" || fail "mlx-cc C++ pthread test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cthreadctl" tests/threads/libc_thread_control_brixos.c 2> "$work/cc.err" || fail "mlx-cc thread control test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cupcall" tests/threads/libc_upcall_plugin_brixos.c "$work/libupcallplugin.so" 2> "$work/cc.err" || fail "mlx-cc upcall plugin test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -123,7 +169,8 @@ for library in libmlxz.so.1 libm.so.6 libmlxsqlite3.so.0; do
 done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
-    "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite"
+    "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -136,23 +183,25 @@ exec 3> "$work/input"
 
 # The serial output with the line editor's redraws taken out.
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
-# Waits (up to 30 s) until the output has $2 (default 1) lines matching $1.
+# Waits (up to $3 tenths of a second, default 30 s) until the output has
+# $2 (default 1) lines matching $1.
 wait_for() {
-    local tries=0 want=${2:-1}
+    local tries=0 want=${2:-1} limit=${3:-300}
     while (( $(output | grep -c -- "$1" || true) < want )); do
-        (( tries++ < 300 )) || fail "no \"$1\" (x$want) on the serial line"
+        (( tries++ < limit )) || fail "no \"$1\" (x$want) on the serial line"
         kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
         sleep 0.1
     done
 }
 prompts=0
-# Runs the command line $2 at the next prompt as the case $1: what it
-# printed goes to $work/$1.out (its exit status as the last line).
+# Runs the command line $2 at the next prompt as the case $1 (for up to
+# $3 tenths of a second, default 30 s): what it printed goes to
+# $work/$1.out (its exit status as the last line).
 run() {
     prompts=$((prompts + 1))
     wait_for '^root@brix:[^#]*# $' "$prompts"
     printf '%s\r' "echo @@ $1; $2; echo exit \$?; echo @@ $1 ended" >&3
-    wait_for "^@@ $1 ended\$"
+    wait_for "^@@ $1 ended\$" 1 "${3:-300}"
     output | sed -n "/^@@ $1\$/,/^@@ $1 ended/p" | sed '1d;$d' | grep -v '^$' | grep -v '^root@brix' > "$work/$1.out"
 }
 expected() { sed "s/^argc 2 arg\$/argc 2 $1/" compiler/cc/tests/libc.expected; }
@@ -177,7 +226,7 @@ echo "ok   libc futex waits and wakes on native brixOS, including deadlines and 
 
 run pthread "cpthread ${BRIX_LIBC_SMP:-1}"
 grep -qx 'native pthreads ok' "$work/pthread.out" && grep -qx 'exit 0' "$work/pthread.out" || fail "native pthreads" "$work/pthread.out"
-echo "ok   native pthreads: four threads, errno, mutexes, heap and files"
+echo "ok   native pthreads: four threads, errno, mutexes, heap and files; gettid is the pid on the main thread, tgkill takes thread ids back, and the main thread's stack is the kernel's 8 MiB window"
 
 run exitgroup "cpthread exitgroup"
 grep -qx 'exit 47' "$work/exitgroup.out" || fail "_exit from a pthread did not end the process" "$work/exitgroup.out"
@@ -191,6 +240,23 @@ run pthreadcheck "cpthreadcheck"
 printf '== pthread\n20006 20026426 7 0\n9 1\n7 7 100\nserial 1\n0 1 0 1 | 0 0 1 0 | 1\nexit 0\n' > "$work/pthreadcheck.expected"
 diff "$work/pthreadcheck.expected" "$work/pthreadcheck.out" > "$work/pthreadcheck.diff" || fail "pthread comparison differs: $(cat "$work/pthreadcheck.diff")" "$work/pthreadcheck.out"
 echo "ok   mlxlibc_check.c pthread section matches the host"
+
+run upcallsignal "cupcall signal"
+printf 'C handler ran 2\nexit 0\n' > "$work/upcallsignal.expected"
+diff "$work/upcallsignal.expected" "$work/upcallsignal.out" > "$work/upcallsignal.diff" || fail "a C SIGUSR1 handler beside a plugin of Mlx that installed std.crash: $(cat "$work/upcallsignal.diff")" "$work/upcallsignal.out"
+echo "ok   a plugin of Mlx registers in mlxlibc's one table of upcall handlers: the C program's SIGUSR1 handler set after the plugin's init runs, and the plugin sees it"
+
+run upcallfault "cupcall fault"
+grep -qx 'exit 139' "$work/upcallfault.out" || fail "a fault in the plugin did not end the program with 139" "$work/upcallfault.out"
+[[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || true) == 1 ]] || fail "a fault in the plugin is not reported exactly once" "$work/upcallfault.out"
+grep -q '^cupcall: crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || fail "the plugin's fault is not reported by the program's name" "$work/upcallfault.out"
+echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table) and ends the program with 139"
+
+run upcallchain "cupcall chain"
+grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts SIG_DFL back over the plugin's std.crash: the program did not end with 139" "$work/upcallchain.out"
+[[ $(grep -c '^C fault handler ran$' "$work/upcallchain.out" || true) == 1 ]] || fail "the C fault handler did not run exactly once" "$work/upcallchain.out"
+[[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
+echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
 
 run threadcontrol "cthreadctl ${BRIX_LIBC_SMP:-1}"
 printf 'sets ok\nthreads ok\nnames ok\nclocks ok\nthread control ok\nexit 0\n' > "$work/threadcontrol.expected"
@@ -233,8 +299,19 @@ printf 'caught deep 42\ncaught a string\nmain'"'"'s thread_local 5\nthe threads'
 diff "$work/cppruntime.expected" "$work/cppruntime.out" > "$work/cppruntime.diff" || fail "a C++ program with mlxlibcpp on brixOS (< expected, > brixOS): $(cat "$work/cppruntime.diff")" "$work/cppruntime.out"
 echo "ok   C++ with mlxlibcpp on brixOS: exceptions through several frames and on threads, std::thread, a thread_local per thread"
 
+# (Up to 10 minutes: thousands of cycles under TCG.)
+run signals "csignals ${BRIX_LIBC_SIGNAL_CYCLES:-4000}" 6000
+printf 'suspend and resume: busy thread ok\nSIGUSR1 and SIGUSR2 apart ok\nsuspend and resume: thread in a futex ok\na futex wait interrupted ok\nmasks per thread, sigpending and sigsuspend ok\nsuspend and resume: main thread ok\nsignals ok\nexit 0\n' > "$work/signals.expected"
+diff "$work/signals.expected" "$work/signals.out" > "$work/signals.diff" || fail "signals to one thread: $(cat "$work/signals.diff")" "$work/signals.out"
+echo "ok   signals to one thread: ${BRIX_LIBC_SIGNAL_CYCLES:-4000} suspend and resume cycles (WTF's) of a busy thread, $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 2 )) of one in a futex and $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 4 + 1 )) of the main thread, each handler on the target's stack; SIGUSR1 and SIGUSR2 apart; EINTR without SA_RESTART; masks, sigpending and sigsuspend per thread"
+
+run signalcalls "csigcalls"
+printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
+diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
+echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler; a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 
