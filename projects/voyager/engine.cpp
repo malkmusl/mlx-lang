@@ -31,7 +31,8 @@
 // (VoyagerBuild.h). about:about and about:version (any about: but blank
 // and srcdoc) are voyager://about and voyager://version.
 //
-//     voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] FILE|URL
+//     voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]
+//     (with neither, the start page: voyager://about)
 //
 // Built by ./mlx build webkit-mlx-voyager (mlx-out/webkit/mlx/bin/voyager);
 // tools/check_voyager.sh runs it on the compositor.
