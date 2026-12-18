@@ -3419,8 +3419,10 @@ record above it, entry(context, record)), nested in an upcall the
 thread is in already; a word wait the thread is in ends interrupted, a
 thread on another processor is interrupted at once (an IPI), and the
 context says the call the upcall interrupted (its number at byte 184),
-which the upcall can make anew (rip back by 2, rax that number). The
-kernel has no masks. mlxlibc's signals are built on it
+which the upcall can make anew (rip back by 2, rax that number). A
+branch made in an upcall (a fork in a signal handler) leaves the child's
+thread in its copy of it, so the child returns from the handler as the
+parent does. The kernel has no masks. mlxlibc's signals are built on it
 (sys_calls.brixos.mlx): a signal is an event of its kind with the
 signal's number as the detail, so the signals of one kind (SIGUSR1,
 SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
