@@ -56,7 +56,14 @@
 #     thread, of one blocked in a futex (SA_RESTART: no EINTR) and of the
 #     main thread; SIGUSR1 and SIGUSR2 (both Event.USER) stay apart; a
 #     futex wait without SA_RESTART says EINTR; masks, sigpending and
-#     sigsuspend are a thread's own.
+#     sigsuspend are a thread's own;
+#   - what such a signal does to a call and a process (tests/threads/
+#     libc_signal_calls_brixos.c): a read of a pipe and a futex wait go on
+#     through a signal the thread blocks or ignores, and after a handler
+#     with SA_RESTART; a handler that forks returns in the child too (the
+#     kernel's branch leaves the child in its copy of the upcall); a child
+#     that ends by SIGUSR2, abort or SIGTERM is said ended by that signal
+#     (the event's detail says the number, as the Linux layer's does).
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -112,6 +119,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguard" tests/threads/libc_guard_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cguardreuse" tests/threads/libc_guard_reuse_brixos.c 2> "$work/cc.err" || fail "mlx-cc guard after reuse test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -119,7 +127,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
     printf 'int main(void) { check_pthread(); return 0; }\n'
 } > "$work/pthread-check.c"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -233,8 +241,13 @@ printf 'suspend and resume: busy thread ok\nSIGUSR1 and SIGUSR2 apart ok\nsuspen
 diff "$work/signals.expected" "$work/signals.out" > "$work/signals.diff" || fail "signals to one thread: $(cat "$work/signals.diff")" "$work/signals.out"
 echo "ok   signals to one thread: ${BRIX_LIBC_SIGNAL_CYCLES:-4000} suspend and resume cycles (WTF's) of a busy thread, $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 2 )) of one in a futex and $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 4 + 1 )) of the main thread, each handler on the target's stack; SIGUSR1 and SIGUSR2 apart; EINTR without SA_RESTART; masks, sigpending and sigsuspend per thread"
 
+run signalcalls "csigcalls"
+printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
+diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
+echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler; a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|cupcall|csignals) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|cupcall|csignals|csigcalls) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

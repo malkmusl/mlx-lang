@@ -3424,7 +3424,10 @@ branch made in an upcall (a fork in a signal handler) leaves the child's
 thread in its copy of it, so the child returns from the handler as the
 parent does. The kernel has no masks. mlxlibc's signals are built on it
 (sys_calls.brixos.mlx): a signal is an event of its kind with the
-signal's number as the detail, so the signals of one kind (SIGUSR1,
+signal's number in the detail (Event.SIGNAL | number, as the Linux
+layer's view sends and reads its signals: a SIGUSR2 from a program of
+either reaches the other's SIGUSR2 handler, and a parent's wait says
+the signal a child ended by), so the signals of one kind (SIGUSR1,
 SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
 own handler; kill is event_send with the detail, tgkill, tkill,
 pthread_kill and raise are thread_event; each thread's mask and the
@@ -3439,7 +3442,10 @@ JavaScriptCore's collector needs to suspend a thread (WTF's
 Thread::suspend: pthread_kill(SIGUSR1), the handler on the target's own
 stack reads its registers and waits in sigsuspend inside itself until a
 second pthread_kill): tests/threads/libc_signals_brixos.c in
-tools/check_brix_libc.sh runs thousands of those cycles.
+tools/check_brix_libc.sh runs thousands of those cycles, and
+tests/threads/libc_signal_calls_brixos.c checks what such a signal does
+to a read and a futex wait (blocked, ignored, SA_RESTART), a fork in a
+handler and a child's end.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and
