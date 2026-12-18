@@ -3164,7 +3164,9 @@ The pieces:
   (layout.mlx `Info`), GDT, TSSs, IDT, the 32-bit entry (page tables for
   the first GiB at 0 and at 0xFFFF800000000000, long mode), the 64-bit
   start (higher half, IDT, TSS, SYSCALL MSRs, SSE), the SYSCALL entry
-  and a stub per vector. Then
+  and a stub per vector (interrupt gates of DPL 0, but the breakpoint's,
+  DPL 3 as on Linux: a program's int3 is the fault event with vector 3,
+  SIGTRAP, not a general protection fault). Then
   the kernel's segments (at 2 MiB) and the archive of files
   (`BRIXFS01`: name, offset, size; `NAME=FILE` and `DIRECTORY/`
   arguments, sorted by name), up to the kernel's arena at 64 MiB.
@@ -3425,6 +3427,27 @@ back and returns (JavaScriptCore's way with a fault it does not know)
 faults again into std.crash's report, and SIG_DFL for a signal C never
 handled leaves a module's handler of its kind alone
 (tests/threads/libc_upcall_plugin_brixos.c, tools/check_brix_libc.sh).
+A kind is shared by its events, not only by its signals: a user event
+with no signal's number in its detail (std.live's wake by the bus) goes
+to the module registered for the kind, whether a C handler of SIGUSR1 or
+SIGUSR2 came before it or after (WTF suspends threads with SIGUSR1 in
+Voyager), and one with a number to the C program's handler of that
+signal (tools/check_brix_live.sh's case 7, clive). The faults' signals
+share the fault event too (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP):
+a processor's fault whose own signal has no C handler while another of
+them has one goes to a module's std.crash, else to mlxlibc's own (the
+handler the kind had before sigaction took it: upcalls.toBefore), so it
+is still the crash report it is on Linux (csigcalls fpe-segv in
+tools/check_brix_libc.sh). dlclose of the last
+handle of a module a dlopen named takes the module's handlers out of the
+table (its `__mlx_upcalls_leave`; a later dlopen puts them back, as its
+constructors put them there once): no event goes to a module the
+program let go of. The upcall's stack is 1 MiB (pages made when
+touched): a crash report runs on it below the arenas the entries on the
+way reserve (64 KiB each for mlxlibc's mlxUpcall, the module's
+mlxUpcallJoined and std.crash's handler in copies built with
+--stack-arena; a module built with a larger --stack-arena has no room
+for an upcall: libvoyager.so maps its exports' arenas instead).
 
 A plugin of Mlx built for brixOS without --stack-arena (libvoyager.so
 and libmlxwebport.so are) maps each export's arena on entry and unmaps
@@ -3451,13 +3474,17 @@ layer's view sends and reads its signals: a SIGUSR2 from a program of
 either reaches the other's SIGUSR2 handler, and a parent's wait says
 the signal a child ended by), so the signals of one kind (SIGUSR1,
 SIGUSR2, SIGALRM, ... are all Event.USER) stay apart and each has its
-own handler; kill is event_send with the detail, tgkill, tkill,
+own handler; the kind is the Linux layer's (std.os.brix Event.ofSignal
+and Event.signalOf, which mlxlibc and flux's kill use too: SIGILL,
+SIGFPE, SIGBUS and SIGTRAP are faults, as the processor's own come,
+SIGURG a notice); kill is event_send with the detail, tgkill, tkill,
 pthread_kill and raise are thread_event; each thread's mask and the
 signals it holds back are the library's (sigprocmask, sigsuspend,
 sigpending and sigtimedwait per thread, a new pthread starts with its
 creator's mask, a process's signal every thread blocks waits for one
-that unblocks it), and so are sa_mask, SA_RESTART (a futex wait made
-anew; a wait for handles, poll's, says EINTR as on Linux), SA_NODEFER,
+that unblocks it), and so are sa_mask, SA_RESTART (a futex wait and
+wait4's wait for a child made anew; a wait for handles, poll's, says
+EINTR as on Linux), SA_NODEFER,
 SA_RESETHAND and the handler's ucontext_t (Linux's layout, registers
 and SSE state from the upcall's context and back). That is what
 JavaScriptCore's collector needs to suspend a thread (WTF's
@@ -3466,8 +3493,8 @@ stack reads its registers and waits in sigsuspend inside itself until a
 second pthread_kill): tests/threads/libc_signals_brixos.c in
 tools/check_brix_libc.sh runs thousands of those cycles, and
 tests/threads/libc_signal_calls_brixos.c checks what such a signal does
-to a read and a futex wait (blocked, ignored, SA_RESTART), a fork in a
-handler and a child's end.
+to a read, a futex wait and a wait for a child (blocked, ignored,
+SA_RESTART), a fork in a handler and a child's end.
 
 std on brixOS: a program built with --target=x86_64-brixos reads and
 writes its files by brixOS's own calls (std/bootstrap/fs.mlx and

@@ -33,6 +33,16 @@
 #     handler that finds
 #     SIG_DFL, puts it back and returns (JavaScriptCore's way with a
 #     fault it does not know) faults again into the plugin's report;
+#     each report is read whole (its lines a reason, the registers and
+#     frames, the C program's main among them named, and nothing that
+#     failed while it was made: the handler ran out of the upcall's stack
+#     once, naming the frames); a second plugin opened with dlopen
+#     (tests/threads/libc_upcall_dl_brixos.mlx) registers for the user
+#     event as std.live's wake by the bus does: such an event (no signal
+#     in its detail) reaches it alone and the C program's SIGUSR1 and
+#     SIGUSR2 their own handlers alone, whichever registered first, and
+#     dlclose of its last handle takes it out of the table (opened again,
+#     it is back);
 #   - plugins of Mlx built without --stack-arena, as libvoyager.so and
 #     libmlxwebport.so are (tests/threads/libc_plugin_arena_brixos.c and
 #     .mlx, plugin_arena_switch.mlx): each export maps its arena on entry
@@ -89,9 +99,19 @@
 #     libc_signal_calls_brixos.c): a read of a pipe and a futex wait go on
 #     through a signal the thread blocks or ignores, and after a handler
 #     with SA_RESTART; a handler that forks returns in the child too (the
-#     kernel's branch leaves the child in its copy of the upcall); a child
+#     kernel's branch leaves the child in its copy of the upcall); a wait
+#     for a child (waitpid) is made anew after a handler with SA_RESTART
+#     (SIGUSR1's, SIGCHLD's) and says EINTR after one without; a child
 #     that ends by SIGUSR2, abort or SIGTERM is said ended by that signal
 #     (the event's detail says the number, as the Linux layer's does);
+#     a processor's fault reaches its own signal's handler, not SIGSEGV's
+#     (ud2 SIGILL's, a division by zero SIGFPE's, int3 SIGTRAP's: the
+#     fault event, its vector the signal, as the kernel's Linux layer's
+#     table has them; int3 is the breakpoint, the IDT's gate for it DPL
+#     3), and kill of SIGBUS its handler as a sent signal; with a SIGFPE
+#     handler alone (it takes the fault event), a store through address 0
+#     is still the C library's crash report (std.crash, the handler the
+#     fault had before sigaction took it), as on Linux;
 #   - non-blocking descriptors (tests/threads/libc_nonblocking_brixos.c):
 #     brixOS's native read and write wait, so O_NONBLOCK is mlxlibc's own
 #     (pipe2, fcntl's F_SETFL and F_GETFL, socketpair's SOCK_NONBLOCK,
@@ -141,6 +161,8 @@ brix=--target=x86_64-brixos
 # (Without --stack-arena: each export's arena mapped for its call.)
 "$compiler" --quiet $brix --plugin --soname=libarenaplugin.so tests/threads/libc_plugin_arena_brixos.mlx -o "$work/libarenaplugin.so"
 "$compiler" --quiet $brix --plugin --soname=libswitchplugin.so tests/threads/plugin_arena_switch.mlx -o "$work/libswitchplugin.so"
+"$compiler" --quiet $brix --plugin --stack-arena --soname=libupcalldl.so --init=upcall_dl_initialize \
+    tests/threads/libc_upcall_dl_brixos.mlx -o "$work/libupcalldl.so"
 "$compiler" --quiet $brix projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet $brix projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx compiler/libc/api/sched.mlx
@@ -187,7 +209,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" \
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "libupcalldl.so=$work/libupcalldl.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" \
     "carena=$work/carena" "libarenaplugin.so=$work/libarenaplugin.so" "libswitchplugin.so=$work/libswitchplugin.so"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
@@ -264,18 +286,43 @@ printf 'C handler ran 2\nexit 0\n' > "$work/upcallsignal.expected"
 diff "$work/upcallsignal.expected" "$work/upcallsignal.out" > "$work/upcallsignal.diff" || fail "a C SIGUSR1 handler beside a plugin of Mlx that installed std.crash: $(cat "$work/upcallsignal.diff")" "$work/upcallsignal.out"
 echo "ok   a plugin of Mlx registers in mlxlibc's one table of upcall handlers: the C program's SIGUSR1 handler set after the plugin's init runs, and the plugin sees it"
 
+# A crash report read whole: the reason ($3) once, then only its own
+# lines (the registers, "while ...", the thread, the frames "  at ..."
+# and "  from ...") up to flux's line of the signal and the exit status:
+# nothing failed while it was made ("the report failed naming the
+# frames ...": a fault in the handler), no line of another's in it.
+whole_report() {
+    local out=$1 what=$2
+    ! grep -q 'failed' "$out" || fail "$what: the report failed: $(grep 'failed' "$out")" "$out"
+    awk -v reason="$3" '
+        found && /^(flux: ended by signal [0-9]+|exit [0-9]+)$/ { done = 1; next }
+        found && !done && !/^  (at|from|registers|while|on thread) [^ ]/ { bad = bad $0 "\n" }
+        $0 ~ reason { found++ }
+        END { if (found != 1 || !done || bad != "") { printf "%s", bad; exit 1 } }
+    ' "$out" > "$work/report.bad" || fail "$what: the report is not its reason and its lines: $(cat "$work/report.bad")" "$out"
+    grep -q '^  at ' "$out" || fail "$what: the report has no frame" "$out"
+}
+
 run upcallfault "cupcall fault"
 grep -qx 'exit 139' "$work/upcallfault.out" || fail "a fault in the plugin did not end the program with 139" "$work/upcallfault.out"
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || true) == 1 ]] || fail "a fault in the plugin is not reported exactly once" "$work/upcallfault.out"
 grep -q '^cupcall: crashed: segmentation fault touching 0x0$' "$work/upcallfault.out" || fail "the plugin's fault is not reported by the program's name" "$work/upcallfault.out"
 grep -q '^  at tests/threads/libc_upcall_plugin_brixos\.mlx:[0-9]*:upcall_plugin_fault+0x' "$work/upcallfault.out" || fail "the plugin's fault is not placed in its function (the loader's libraries among the report's mappings)" "$work/upcallfault.out"
-echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table), named in the plugin's function, and ends the program with 139"
+whole_report "$work/upcallfault.out" "a fault in the plugin" 'crashed: segmentation fault touching 0x0$'
+grep -q '^  from main+0x[0-9a-f]*' "$work/upcallfault.out" || fail "a fault in the plugin: the report does not name the C program's main" "$work/upcallfault.out"
+echo "ok   a store through address 0 in the plugin is reported once (its std.crash in mlxlibc's table), named in the plugin's function, the report whole, and ends the program with 139"
 
 run upcallchain "cupcall chain"
 grep -qx 'exit 139' "$work/upcallchain.out" || fail "a C fault handler that puts SIG_DFL back over the plugin's std.crash: the program did not end with 139" "$work/upcallchain.out"
 [[ $(grep -c '^C fault handler ran$' "$work/upcallchain.out" || true) == 1 ]] || fail "the C fault handler did not run exactly once" "$work/upcallchain.out"
 [[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/upcallchain.out" || true) == 1 ]] || fail "the fault given back by the C handler's SIG_DFL is not reported exactly once (the plugin's std.crash)" "$work/upcallchain.out"
-echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once"
+whole_report "$work/upcallchain.out" "a fault given back by a C handler" 'crashed: segmentation fault touching 0x0$'
+echo "ok   SIG_DFL for a signal C never handled leaves the plugin's std.crash; a C fault handler that puts its SIG_DFL back and returns faults again into it, reported once and whole"
+
+run upcalldl "cupcall dl"
+printf 'C handlers first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed: wake 0 SIGUSR1 1\nclosed, SIG_DFL: user handled 0\nopened again: user handled 1\nplugin first: wake 1 SIGUSR1 1 SIGUSR2 1\nclosed again, SIG_DFL: user handled 0\nexit 0\n' > "$work/upcalldl.expected"
+diff "$work/upcalldl.expected" "$work/upcalldl.out" > "$work/upcalldl.diff" || fail "a plugin registered for the user event as std.live's wake is, beside C's SIGUSR1 and SIGUSR2 handlers, and its dlclose: $(cat "$work/upcalldl.diff")" "$work/upcalldl.out"
+echo "ok   a user event that is no signal (std.live's wake by the bus) reaches the plugin registered for it, SIGUSR1 and SIGUSR2 the C program's handlers, whichever came first; dlclose takes the plugin out of the table, dlopen puts it back"
 
 # (Up to 2 minutes: 400 MiB of pages made and given back under TCG.)
 run pluginarena "carena" 1200
@@ -331,9 +378,16 @@ diff "$work/signals.expected" "$work/signals.out" > "$work/signals.diff" || fail
 echo "ok   signals to one thread: ${BRIX_LIBC_SIGNAL_CYCLES:-4000} suspend and resume cycles (WTF's) of a busy thread, $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 2 )) of one in a futex and $(( ${BRIX_LIBC_SIGNAL_CYCLES:-4000} / 4 + 1 )) of the main thread, each handler on the target's stack; SIGUSR1 and SIGUSR2 apart; EINTR without SA_RESTART; masks, sigpending and sigsuspend per thread"
 
 run signalcalls "csigcalls"
-printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
+printf 'a blocked signal does not end a read ok\nan ignored signal does not end a read ok\nSA_RESTART makes a read anew ok\na blocked signal does not end a futex wait ok\nan ignored signal does not end a futex wait ok\nSA_RESTART makes a futex wait anew ok\nSA_RESTART makes a wait for a child anew ok\na wait for a child through a handler without SA_RESTART says EINTR ok\na handler that forks returns in the child ok\na child'"'"'s end by a signal says the signal ok\na processor'"'"'s fault comes to its own signal'"'"'s handler ok\nsignal calls ok\nexit 0\n' > "$work/signalcalls.expected"
 diff "$work/signalcalls.expected" "$work/signalcalls.out" > "$work/signalcalls.diff" || fail "what a signal does to a call and a process: $(cat "$work/signalcalls.diff")" "$work/signalcalls.out"
-echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler; a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it"
+echo "ok   a read and a futex wait go on through a blocked or ignored signal and after an SA_RESTART handler, a wait for a child after one (EINTR without SA_RESTART); a handler that forks returns in the child; a child ended by SIGUSR2, abort or SIGTERM is said ended by it; ud2, a division by zero and int3 reach the SIGILL, SIGFPE and SIGTRAP handlers, kill of SIGBUS its handler as a sent signal"
+
+run segvreport "csigcalls fpe-segv"
+grep -qx 'exit 139' "$work/segvreport.out" || fail "a store through address 0 beside a SIGFPE handler did not end the program with 139" "$work/segvreport.out"
+[[ $(grep -c 'crashed: segmentation fault touching 0x0$' "$work/segvreport.out" || true) == 1 ]] || fail "a store through address 0 beside a SIGFPE handler (the fault event's) is not the C library's crash report, once" "$work/segvreport.out"
+grep -q '^csigcalls: crashed: segmentation fault touching 0x0$' "$work/segvreport.out" || fail "the crash report beside a SIGFPE handler does not name the program" "$work/segvreport.out"
+whole_report "$work/segvreport.out" "a fault beside a SIGFPE handler" 'crashed: segmentation fault touching 0x0$'
+echo "ok   a SIGFPE handler takes the fault event, and a store through address 0 (SIGSEGV, no handler) is still the C library's crash report, whole"
 
 run nonblocking "cnonblock"
 printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe2 O_NONBLOCK: a full pipe says EAGAIN, its bytes read back ok\nF_SETFL without O_NONBLOCK: the read waits ok\ndup, FIONBIO, SOCK_NONBLOCK and MSG_DONTWAIT ok\na file opened O_NONBLOCK reads ok\nnon-blocking ok\nexit 0\n' > "$work/nonblocking.expected"
