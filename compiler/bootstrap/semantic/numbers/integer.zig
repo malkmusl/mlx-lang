@@ -36,3 +36,17 @@ fn signedValueFits(bits: u16, value: u64) bool {
     const negative_min: i64 = -(@as(i64, 1) << @intCast(bits - 1));
     return @as(i64, @bitCast(value)) >= negative_min and @as(i64, @bitCast(value)) < 0;
 }
+
+/// `value` as `target` holds it at compile time: its low bits, zero-extended
+/// when unsigned, sign-extended when signed (the 64-bit envelope constants
+/// are carried in); a value of another type as it is.
+pub fn wrapped(target: Type, value: u64) u64 {
+    const integer = switch (target.data) {
+        .integer => |integer| integer,
+        else => return value,
+    };
+    if (integer.bits == 0 or integer.bits >= 64) return value;
+    const shift: u6 = @intCast(64 - integer.bits);
+    if (integer.is_signed) return @bitCast(@as(i64, @bitCast(value << shift)) >> shift);
+    return (value << shift) >> shift;
+}
