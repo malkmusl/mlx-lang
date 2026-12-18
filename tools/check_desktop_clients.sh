@@ -1759,13 +1759,14 @@ def lit(x0, x1): return sum(1 for x in range(x0, x1) for y in range(8, 22) if mi
 # the middle the workspace controls (workspace 1's button at 453..476 and
 # the floating half of the mode button at 515..542 lit, the tiling half
 # dim above its white glyph) and nothing around them; the terminal's
-# title bar starts below the bar.
+# title bar starts below the bar: its first two rows (30 and 31) are the
+# prism line a focused window's glass bar carries along its top.
 assert lit(40, 110) > 20, lit(40, 110)
 assert lit(890, 1010) > 40, lit(890, 1010)
 assert lit(455, 475) > 20 and lit(517, 541) > 20, (lit(455, 475), lit(517, 541))
 assert min(at(520, 7)) > 200 and min(at(566, 7)) <= 200, (at(520, 7), at(566, 7))
 assert lit(300, 440) == 0 and lit(600, 860) == 0, (lit(300, 440), lit(600, 860))
-assert min(at(300, 40)) > 80, at(300, 40)
+assert max(at(300, 28)) < 150 and max(at(300, 30)) > 150 and max(at(300, 31)) > 150, (at(300, 28), at(300, 30), at(300, 31))
 PY
     echo "ok   the top bar is along the top, reserves it, and shows the app and the time"
     # The zone arithmetic against python's zoneinfo, where it is there.
@@ -1911,7 +1912,7 @@ pointer 100 180
 press 272
 release 272
 wait 600
-pointer 200 164
+pointer 200 206
 wait 200
 press 272
 release 272
@@ -1967,7 +1968,7 @@ SCRIPT
     done
     [[ "$(tr '\n' ' ' < "$work/services.log")" == "registered PlayPause Paused Next Event 3 clicked Activate 769 30 " ]] || fail "topbar on the bus: the player and the item were not asked as they should: $(tr '\n' ' ' < "$work/services.log")" "$log"
     python3 - "$work" <<'PY' || fail "topbar on the bus: the bar or its popups do not look right" "$log"
-import sys
+import re, sys
 work = sys.argv[1]
 def load(name):
     data = open(f"{work}/{name}.ppm", 'rb').read()
@@ -1976,9 +1977,17 @@ def load(name):
     return lambda x, y: tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
 def near(pixel, want, slack=12): return all(abs(a - b) <= slack for a, b in zip(pixel, want))
 def count(at, x0, x1, y0, y1, want): return sum(1 for x in range(x0, x1) for y in range(y0, y1) if near(at(x, y), want))
-popup = (30, 33, 42)
-accent = (90, 160, 255)
+# The desktop's accent: since e61cbe1b3 taken from the background's
+# colours (the compositor says which), no longer a fixed blue.
+accent = tuple(bytes.fromhex(re.search(r"^background: accent #([0-9a-f]{6})", open(f"{work}/topbar-bus.log").read(), re.M).group(1)))
 bar = load("bus-bar")
+# A popup's background at (x, y) of `shot`: the popups are translucent
+# (shared/palette.mlx: (26, 29, 38) at 200 of 255 over what the compositor
+# blurs behind them), so it is that over what bus-bar shows there (since
+# e61cbe1b3 the aurora's blue right of the terminal, no longer a dark
+# gradient everywhere).
+def over(behind): return tuple((a * 200 + b * 55) // 255 for a, b in zip((26, 29, 38), behind))
+def popup_at(shot, x, y): return near(shot(x, y), over(bar(x, y)))
 # The tray's icon (the item's blue 32x32 pixmap made 20x20), the speaker
 # and the battery in white, the title's text.
 assert count(bar, 759, 779, 5, 25, (40, 90, 230)) > 300, count(bar, 759, 779, 5, 25, (40, 90, 230))
@@ -1988,12 +1997,12 @@ assert sum(1 for x in range(620, 740) for y in range(8, 22) if min(bar(x, y)) > 
 media = load("bus-media")
 # The popup (479..859 x 36..), under its header, with its cover's tile (no
 # art).
-assert near(media(679, 84), popup) and near(media(519, 104), (58, 64, 82)), (media(679, 84), media(519, 104))
+assert popup_at(media, 679, 84) and near(media(519, 104), (58, 64, 82)), (media(679, 84), media(519, 104))
 menu = load("bus-menu")
-assert near(menu(690, 120), (30, 33, 42)), menu(690, 120)
+assert popup_at(menu, 690, 120), (menu(690, 120), over(bar(690, 120)))
 sound = load("bus-sound")
 # The sound popup (620..980): its background, the output's slider lit.
-assert near(sound(630, 140), popup) and near(sound(700, 106), accent), (sound(630, 140), sound(700, 106))
+assert popup_at(sound, 630, 140) and near(sound(700, 106), accent), (sound(630, 140), sound(700, 106))
 battery = load("bus-battery")
 # 84 % of the line lit, the rest not.
 assert near(battery(800, 143), accent) and not near(battery(950, 143), accent), (battery(800, 143), battery(950, 143))
@@ -2001,17 +2010,17 @@ assert near(battery(800, 143), accent) and not near(battery(950, 143), accent), 
 before = load("bus-calendar")
 after = load("bus-calendar-next")
 assert count(before, 728, 1016, 148, 328, accent) > 100, count(before, 728, 1016, 148, 328, accent)
-assert count(after, 728, 1016, 148, 328, accent) == 0 and near(after(740, 300), popup)
+assert count(after, 728, 1016, 148, 328, accent) == 0 and popup_at(after, 740, 300), (after(740, 300), over(bar(740, 300)))
 # Arranged anew: the time on the left of what plays, no speaker, the tray's
 # icon and the battery at the right edge.
 arranged = load("bus-arranged")
 assert sum(1 for x in range(595, 710) for y in range(8, 22) if min(arranged(x, y)) > 180) > 40
 assert count(arranged, 920, 940, 5, 25, (40, 90, 230)) > 300, count(arranged, 920, 940, 5, 25, (40, 90, 230))
 assert count(arranged, 950, 1010, 9, 21, (255, 255, 255)) > 40
-# The session menu under the mark (8..278 x 36..206), then the lock over
+# The session menu under the mark (8..278 x 36..278), then the lock over
 # everything.
 session = load("bus-session")
-assert near(session(150, 70), popup) and near(session(250, 120), popup), (session(150, 70), session(250, 120))
+assert popup_at(session, 150, 70) and popup_at(session, 250, 120), (session(150, 70), session(250, 120))
 locked = load("bus-locked")
 assert near(locked(10, 10), (30, 110, 90)) and near(locked(800, 600), (30, 110, 90)), (locked(10, 10), locked(800, 600))
 PY
@@ -2160,7 +2169,7 @@ SCRIPT
     [[ "$(cat "$work/notify-action.log")" == "default" ]] || fail "control centre: the click on the bubble did not answer mlx-notify -w ($(cat "$work/notify-action.log"))" "$work/notifyd.log"
     grep -qx "night-light = on" "$work/cc-config/mlx/compositor.conf" || fail "control centre: night light did not reach compositor.conf" "$log"
     python3 - "$work" <<'PY' || fail "control centre: the bubble, the widget or the popup do not look right" "$log"
-import sys
+import re, sys
 work = sys.argv[1]
 def load(name):
     data = open(f"{work}/{name}.ppm", 'rb').read()
@@ -2169,28 +2178,36 @@ def load(name):
     return lambda x, y: tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
 def near(pixel, want, slack=12): return all(abs(a - b) <= slack for a, b in zip(pixel, want))
 def count(at, x0, x1, y0, y1, want): return sum(1 for x in range(x0, x1) for y in range(y0, y1) if near(at(x, y), want))
-popup = (30, 33, 42)
-light = (246, 246, 249)
-accent = (90, 160, 255)
+# The desktop's accent: since e61cbe1b3 taken from the background's
+# colours (the compositor says which), no longer a fixed blue.
+accent = tuple(bytes.fromhex(re.search(r"^background: accent #([0-9a-f]{6})", open(f"{work}/cc.log").read(), re.M).group(1)))
+# The bubbles and the popup are translucent (shared/palette.mlx, more so
+# since e61cbe1b3: dark (26, 29, 38) at 200 of 255, light (248, 248, 251)
+# at 214, over what the compositor blurs behind them): their background at
+# (x, y) of `shot` is that over what cc-bar shows there (no bubble, no
+# popup: the terminal, or the aurora right of it).
+bar = load("cc-bar")
+def over(color, alpha, behind): return tuple((a * alpha + b * (255 - alpha)) // 255 for a, b in zip(color, behind))
+def popup_at(shot, x, y): return near(shot(x, y), over((26, 29, 38), 200, bar(x, y)))
+def light_at(shot, x, y): return near(shot(x, y), over((248, 248, 251), 214, bar(x, y)))
 # The bubble at the top right, under the bar (dark), and after the light
 # look came (the screenshot's).
-assert near(load("cc-bubble")(1000, 60), popup), load("cc-bubble")(1000, 60)
-assert near(load("cc-shot")(1000, 60), light), load("cc-shot")(1000, 60)
+assert popup_at(load("cc-bubble"), 1000, 60), load("cc-bubble")(1000, 60)
+assert light_at(load("cc-shot"), 1000, 60), load("cc-shot")(1000, 60)
 # The dot on the widget while they are unread; gone once looked at.
-bar = load("cc-bar")
 assert count(bar, 876, 888, 2, 14, accent) > 10, count(bar, 876, 888, 2, 14, accent)
 assert count(load("cc-closed"), 876, 888, 2, 14, accent) == 0
 # The popup down to its fourth notification and the "more" line.
 opened = load("cc-open")
-assert near(opened(1012, 600), popup), opened(1012, 600)
+assert popup_at(opened, 1012, 600), opened(1012, 600)
 # Do Not Disturb and night light glow in the accent colour.
 toggled = load("cc-toggled")
 assert count(toggled, 851, 883, 103, 135, accent) > 300 and count(toggled, 682, 714, 167, 199, accent) > 300, (count(toggled, 851, 883, 103, 135, accent), count(toggled, 682, 714, 167, 199, accent))
 # Cleared: the popup shrank to "Keine Mitteilungen".
 cleared = load("cc-cleared")
-assert near(cleared(700, 400), popup) and not near(cleared(700, 520), popup), (cleared(700, 400), cleared(700, 520))
+assert popup_at(cleared, 700, 400) and not popup_at(cleared, 700, 520), (cleared(700, 400), cleared(700, 520))
 # Light: the popup's background.
-assert near(load("cc-light")(1005, 300), light), load("cc-light")(1005, 300)
+assert light_at(load("cc-light"), 1005, 300), load("cc-light")(1005, 300)
 PY
     echo "ok   notifications and the control centre: a bubble's click answers, the list on the bus, dismissing, the volume, Do Not Disturb, night light, clearing, the light look, a screenshot"
 }
