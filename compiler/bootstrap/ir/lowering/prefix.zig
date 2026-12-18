@@ -82,6 +82,19 @@ fn lowerNegate(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const node = builder.sema.ast_tree.nodes.get(node_index);
     const operand = try builder.lowerNode(node.data.lhs) orelse return null;
     const result_type = builder.sema.node_types.get(node_index) orelse return null;
+    const literal = builder.lir.insts.items[operand];
+    if (literal.opcode == .const_f) {
+        // A negative literal is a literal (its width is the reader's).
+        return try builder.emitInst(.{ .opcode = .const_f, .type_id = literal.type_id, .data = .{ .const_f = -literal.data.const_f } });
+    }
+    const value_type = builder.sema.type_pool.get(result_type);
+    if (value_type.data == .primitive and (value_type.data.primitive == .f32_type or value_type.data.primitive == .f64_type)) {
+        // A float's negation flips its sign bit (IEEE 754): -(0.0) is -0.0,
+        // which 0.0 - x is not. (A float's bits are its register's.)
+        const sign: u64 = if (value_type.data.primitive == .f32_type) 0x8000_0000 else 0x8000_0000_0000_0000;
+        const mask = try builder.emitInst(.{ .opcode = .const_i, .type_id = result_type, .data = .{ .const_i = sign } });
+        return try builder.emitInst(.{ .opcode = .bit_xor, .type_id = result_type, .data = .{ .bit_xor = .{ .lhs = operand, .rhs = mask } } });
+    }
     const zero = try builder.emitInst(.{ .opcode = .const_i, .type_id = result_type, .data = .{ .const_i = 0 } });
     const result = try builder.emitInst(.{ .opcode = .sub, .type_id = result_type, .data = .{ .sub = .{ .lhs = zero, .rhs = operand } } });
     return result;

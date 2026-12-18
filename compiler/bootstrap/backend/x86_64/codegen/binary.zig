@@ -46,12 +46,30 @@ fn storeFloatOperand(enc: *Encoder, operand: anytype, xmm: u8, bits: u8) !void {
     }
 }
 
+/// The bits of a float literal (held as an f64) at the width `bits`.
+fn floatLiteralBits(value: f64, bits: u8) u64 {
+    return if (bits == 32) @as(u32, @bitCast(@as(f32, @floatCast(value)))) else @bitCast(value);
+}
+
+/// Loads float operand `index` into `xmm` at `bits`. A literal (typed
+/// comptime_float when an f32 operation takes it) is materialized at the
+/// width the operation reads, not as the f64 it is held as.
+fn loadFloatValue(self: anytype, enc: *Encoder, index: lir.Inst.Index, xmm: u8, bits: u8) !void {
+    const instruction = self.lir.insts.items[index];
+    if (instruction.opcode == .const_f) {
+        try enc.emitMovRegImm64(.rax, @bitCast(floatLiteralBits(instruction.data.const_f, bits)));
+        try enc.emitMovXmmGp(xmm, .rax, bits);
+        return;
+    }
+    try loadFloatOperand(enc, try self.allocateOp(index), xmm, bits);
+}
+
 fn emitFloatArithmetic(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index, lhs_idx: lir.Inst.Index, rhs_idx: lir.Inst.Index, opcode: u8) !void {
     const instruction = self.lir.insts.items[inst_idx];
     const bits = floatBits(self, instruction.type_id);
     const destination = try self.allocateOp(inst_idx);
-    try loadFloatOperand(enc, try self.allocateOp(lhs_idx), 0, bits);
-    try loadFloatOperand(enc, try self.allocateOp(rhs_idx), 1, bits);
+    try loadFloatValue(self, enc, lhs_idx, 0, bits);
+    try loadFloatValue(self, enc, rhs_idx, 1, bits);
     try enc.emitFloatBinary(opcode, 0, 1, bits);
     try storeFloatOperand(enc, destination, 0, bits);
 }
@@ -190,7 +208,7 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
 
         .const_f => {
             const op = try self.allocateOp(inst_idx);
-            const bits: u64 = @bitCast(inst.data.const_f);
+            const bits: u64 = floatLiteralBits(inst.data.const_f, floatBits(self, inst.type_id));
             switch (op) {
                 .reg => |register| try enc.emitMovRegImm64(nameToReg(register), @bitCast(bits)),
                 .mem => |slot| {
@@ -294,9 +312,11 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
 
         .fcmp => {
             const lhs_instruction = self.lir.insts.items[inst.data.fcmp.lhs];
-            const bits = floatBits(self, lhs_instruction.type_id);
-            try loadFloatOperand(enc, try self.allocateOp(inst.data.fcmp.lhs), 0, bits);
-            try loadFloatOperand(enc, try self.allocateOp(inst.data.fcmp.rhs), 1, bits);
+            // (A literal compared with a value takes the value's width.)
+            const sized = if (lhs_instruction.opcode == .const_f) self.lir.insts.items[inst.data.fcmp.rhs] else lhs_instruction;
+            const bits = floatBits(self, sized.type_id);
+            try loadFloatValue(self, enc, inst.data.fcmp.lhs, 0, bits);
+            try loadFloatValue(self, enc, inst.data.fcmp.rhs, 1, bits);
             try enc.emitFloatCompare(0, 1, bits);
             try emitFloatPredicate(enc, inst.data.fcmp.predicate);
             const destination = try self.allocateOp(inst_idx);

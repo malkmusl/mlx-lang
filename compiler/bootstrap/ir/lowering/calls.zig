@@ -56,7 +56,10 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     while (i < num_args) : (i += 1) {
         if (generic_instance != null and argumentIsComptime(builder, target, i)) continue;
         const argument_node = builder.sema.ast_tree.extra_data[extra_start + 1 + i];
-        const argument = try builder.lowerNode(argument_node);
+        const argument = if (parameterType(builder, target, i)) |parameter|
+            try builder.lowerTyped(argument_node, parameter)
+        else
+            try builder.lowerNode(argument_node);
         const argument_type = builder.sema.node_types.get(argument_node) orelse 0;
         const abi_argument = if (isAggregate(builder, argument_type))
             try builder.emitInst(.{
@@ -173,4 +176,23 @@ fn isSliceErrorUnion(builder: anytype, type_id: Type.Id) bool {
     if (ty.data != .error_union) return false;
     const payload = builder.sema.type_pool.get(ty.data.error_union.payload);
     return payload.data == .pointer and payload.data.pointer.size == .Slice;
+}
+
+/// The type of parameter `index` of the function `target` names (not
+/// counting a receiver passed implicitly), when it is a float: a float
+/// literal passed to it has that type's bits (lowerTyped).
+fn parameterType(builder: anytype, target: Node.Index, index: u32) ?u32 {
+    const function_type = builder.sema.node_types.get(target) orelse return null;
+    const value = builder.sema.type_pool.get(function_type);
+    if (value.data != .function) return null;
+    const function = value.data.function;
+    const offset: u32 = @intFromBool(implicitMethodReceiver(builder, target) != null);
+    if (index + offset >= function.params_len) return null;
+    const parameter = builder.sema.type_pool.extra_type_ids.items[function.params_start + index + offset];
+    const parameter_value = builder.sema.type_pool.get(parameter);
+    if (parameter_value.data != .primitive) return null;
+    return switch (parameter_value.data.primitive) {
+        .f32_type, .f64_type => parameter,
+        else => null,
+    };
 }

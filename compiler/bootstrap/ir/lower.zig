@@ -454,7 +454,16 @@ pub const LirBuilder = struct {
     /// of its own; it takes the type of the place it initializes.
     pub fn lowerTyped(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
         if (self.sema.ast_tree.nodes.get(node_idx).tag == .undefined_literal) return self.lowerUndefined(node_idx, expected_type);
-        return self.lowerNode(node_idx);
+        const value = try self.lowerNode(node_idx) orelse return null;
+        // A float literal (comptime_float) stored as an f32 or an f64 has
+        // the bits of that type.
+        const expected = self.sema.type_pool.get(expected_type);
+        if (self.lir.insts.items[value].opcode == .const_f and expected.data == .primitive and
+            (expected.data.primitive == .f32_type or expected.data.primitive == .f64_type))
+        {
+            self.lir.insts.items[value].type_id = expected_type;
+        }
+        return value;
     }
 
     /// An undefined value of `type_id`. An aggregate value is the address of
