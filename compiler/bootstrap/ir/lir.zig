@@ -225,7 +225,25 @@ pub const Lir = struct {
         defer decoded.deinit(self.allocator);
         var index: usize = 0;
         while (index < content.len) : (index += 1) {
-            if (content[index] == '\\' and index + 1 < content.len) {
+            if (content[index] == '\\' and index + 2 < content.len and content[index + 1] == 'x') {
+                // \xHH: the byte.
+                const high = std.fmt.charToDigit(content[index + 2], 16) catch 0;
+                const low = if (index + 3 < content.len) std.fmt.charToDigit(content[index + 3], 16) catch 0 else 0;
+                try decoded.append(self.allocator, high * 16 + low);
+                index += 3;
+            } else if (content[index] == '\\' and index + 2 < content.len and content[index + 1] == 'u' and content[index + 2] == '{') {
+                // \u{H...H}: the scalar as UTF-8 (the lexer checked the
+                // digits and the closing brace).
+                var scalar: u21 = 0;
+                var at = index + 3;
+                while (at < content.len and content[at] != '}') : (at += 1) {
+                    scalar = scalar *% 16 +% (std.fmt.charToDigit(content[at], 16) catch 0);
+                }
+                var encoded: [4]u8 = undefined;
+                const count = std.unicode.utf8Encode(scalar, &encoded) catch 0;
+                try decoded.appendSlice(self.allocator, encoded[0..count]);
+                index = at;
+            } else if (content[index] == '\\' and index + 1 < content.len) {
                 index += 1;
                 const value: u8 = switch (content[index]) {
                     'n' => '\n',
