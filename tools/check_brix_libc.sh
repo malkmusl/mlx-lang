@@ -27,7 +27,20 @@
 #     come and go around them and none lies over a living thread's guard
 #     or stack, a fresh mapping reads zero where another was, a stack
 #     overflow still faults in the guard and writes nothing below it,
-#     and only the program's own MAP_FIXED at a guard replaces it.
+#     and only the program's own MAP_FIXED at a guard replaces it;
+#   - the libraries in Mlx built for brixOS (build step brix-libraries,
+#     mlx-out/lib/brix; here zlib's and libm built from the tree as it
+#     does): tests/brix_libraries/zlib_math.c, linked by soname
+#     (-l:libmlxz.so.1 -lm: it needs libmlxz.so.1 and libm.so.6, which
+#     the image has beside libmlxc.so.1, the loader's own directory),
+#     gives a text back through compress2 and uncompress and prints
+#     zlib's crc32 and libm's sin and cos as on the host;
+#   - a C++ program with mlxlibcpp (tests/brix_libraries/cpp_runtime.cpp,
+#     -fexceptions -lmlxcpp: the host's libmlxcpp.a, whose objects call
+#     the C library): exceptions caught by type through several frames,
+#     std::thread with an exception thrown and caught on each thread, and
+#     a thread_local int of each thread's own;
+#   - neither of them made a call of the Linux layer.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1).
@@ -68,6 +81,12 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet $brix projects/brix/tools/threadtest/main.mlx -o "$work/threadtest"
 "$compiler" --quiet $brix projects/brix/tools/sysinfo/main.mlx -o "$work/sysinfo"
 "$repo_root/mlx-out/bin/mlx-cheaders" "$work/include" compiler/libc/api/pthread.mlx compiler/libc/api/sched.mlx
+# zlib and libm for brixOS as brix-libraries builds them (mlx-out/lib/
+# brix), and zlib's header made of its API's modules.
+mkdir -p "$work/lib"
+"$compiler" --quiet $brix --plugin --stack-arena --soname=libmlxz.so.1 compiler/libc/zlib/zlib.mlx -o "$work/lib/libmlxz.so.1"
+"$compiler" --quiet $brix --plugin --stack-arena --no-libc --soname=libm.so.6 compiler/libc/libm.mlx -o "$work/lib/libm.so.6"
+"$repo_root/mlx-out/bin/mlx-cheaders" "$work/zlib" compiler/libc/zlib/api/*.mlx
 # The host's test program, its file in brixOS's /temporary (/tmp is the
 # Linux layer's name for it).
 sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tests/libc.c > "$work/libc.c"
@@ -84,7 +103,17 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
     printf 'int main(void) { check_pthread(); return 0; }\n'
 } > "$work/pthread-check.c"
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo"
+"$cc" -I"$work/zlib" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/czlibmath" tests/brix_libraries/zlib_math.c -L"$work/lib" -l:libmlxz.so.1 -lm 2> "$work/cc.err" || fail "mlx-cc zlib and libm test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" -fexceptions --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppruntime" tests/brix_libraries/cpp_runtime.cpp -lmlxcpp 2> "$work/cc.err" || fail "mlx-cc C++ runtime test: $(head -3 "$work/cc.err")" "$work/cc.err"
+readelf -dW "$work/czlibmath" > "$work/czlibmath.dynamic"
+needed=$(sed -n 's/.*(NEEDED) *Shared library: \[\(.*\)\]$/\1/p' "$work/czlibmath.dynamic" | tr '\n' ' ')
+[[ "$needed" == "libc.so.6 libmlxz.so.1 libm.so.6 " ]] || fail "zlib_math.c's program needs $needed, not libc.so.6 libmlxz.so.1 libm.so.6 by soname" "$work/czlibmath.dynamic"
+for library in libmlxz.so.1 libm.so.6; do
+    readelf -dW "$work/lib/$library" > "$work/$library.dynamic"
+    grep -q "Library soname: \[$library\]" "$work/$library.dynamic" || fail "$library for brixOS has another soname" "$work/$library.dynamic"
+done
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
+    "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -179,8 +208,18 @@ grep -qE '^mappings placed where one had been: [1-9][0-9]* of 4500$' "$work/guar
 grep -qE '^stacks placed where one had been: [1-9][0-9]* of 200$' "$work/guardreuse.out" || fail "no stack was placed where one had been" "$work/guardreuse.out"
 echo "ok   after heavy reuse of addresses ($(sed -n 's/^mappings placed where one had been: //p' "$work/guardreuse.out") mappings, $(sed -n 's/^stacks placed where one had been: //p' "$work/guardreuse.out") stacks where one had been) a pthread stack overflow still faults in its guard, the thread beside it is intact, and MAP_FIXED alone replaces a guard"
 
+run zlibmath "czlibmath"
+printf 'zlib round trip: 2486 bytes, packed smaller: 1\ncrc32 7abd6fff\nsin(0.5) 0.479425538604 cos(0.5) 0.877582561890\nsin(2) 0.909297426826 cos(2) -0.416146836547\nsin^2 + cos^2 = 1.000000000000\nzlib and libm ok\nexit 0\n' > "$work/zlibmath.expected"
+diff "$work/zlibmath.expected" "$work/zlibmath.out" > "$work/zlibmath.diff" || fail "a C program on libmlxz.so.1 and libm.so.6 for brixOS (< expected, > brixOS): $(cat "$work/zlibmath.diff")" "$work/zlibmath.out"
+echo "ok   a C program linked by soname with libmlxz.so.1 and libm.so.6 for brixOS: zlib's round trip and crc32, libm's sin and cos as on the host"
+
+run cppruntime "cppruntime"
+printf 'caught deep 42\ncaught a string\nmain'"'"'s thread_local 5\nthe threads'"'"' sum 226\nC++ runtime ok\nexit 0\n' > "$work/cppruntime.expected"
+diff "$work/cppruntime.expected" "$work/cppruntime.out" > "$work/cppruntime.diff" || fail "a C++ program with mlxlibcpp on brixOS (< expected, > brixOS): $(cat "$work/cppruntime.diff")" "$work/cppruntime.out"
+echo "ok   C++ with mlxlibcpp on brixOS: exceptions through several frames and on threads, std::thread, a thread_local per thread"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|cppruntime) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 
