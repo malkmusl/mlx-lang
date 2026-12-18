@@ -741,9 +741,6 @@ its own):
   run time (spec operators.xml: a constant invalid count is MLX-E4012),
   and a run-time left shift that loses bits does not trap. The evaluator
   refuses both where it works a value out.
-- `@intFromEnum` of an enum(i8) value of -1 compared with 0 at run time is
-  false (`if @intFromEnum(s) < 0` with s a var); through an i8 local it is
-  right, and at compile time too.
 - The grammar's `[*]align(A) T` and `[*:S]align(A) T` do not parse
   (`MLX-E2001`), and a many-item pointer's node holds one of sentinel and
   alignment only.
