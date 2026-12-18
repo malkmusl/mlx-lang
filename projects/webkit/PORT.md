@@ -1854,6 +1854,23 @@ that holds. Its C header, `port/MlxWebPort.h`, is made by mlx-cheaders of
 port/mlx/api/MlxWebPort.mlx into the port's generated directory
 (`webkit-mlx-port-headers`), as every C header of the repository is.
 
+### On brixOS
+
+The port's C++ is target-neutral: mlx-cc's objects call the C library,
+and mlxlibc answers them on brixOS's native interface. So the programs
+run on brixOS from the host's objects and archives, linked again
+(`./mlx build webkit-brix`, projects/webkit/build.mlx's `Link`):
+wtf-runloop, jsc and Voyager name the image's loader
+(`/system/programs/libmlxc.so.1`) as their interpreter and the libraries
+in Mlx built for brixOS (`./mlx build brix-libraries`, mlx-out/lib/brix:
+libmlxwebport.so and libvoyager.so among them) by their sonames, found
+through the run path `$ORIGIN/lib` or in the loader's own directory.
+They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
+690 MB instead of 1.6 GB), and the same links with it to
+mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
+crash report from brixOS are names there. Nothing of WebKit is compiled
+a second time.
+
 ## Milestones
 
 | | Milestone | Done when | Check |
