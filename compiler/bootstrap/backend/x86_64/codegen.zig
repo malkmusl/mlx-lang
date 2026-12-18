@@ -266,6 +266,12 @@ pub const X86Gen = struct {
         return switch (self.type_pool.get(type_id).data) {
             .integer => |integer| integer.is_signed,
             .size_int => |integer| integer.is_signed,
+            // An enum is read as its backing integer: a member of
+            // enum(i32) is sign-extended, as its constant is.
+            .@"enum" => if (self.type_pool.aggregateInfo(type_id)) |info|
+                (if (info.backing_type) |backing| self.isSignedType(backing) else false)
+            else
+                false,
             else => false,
         };
     }
