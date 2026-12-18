@@ -91,7 +91,9 @@ that builds it. `std.platform` (`platform.linux.mlx`,
 where its users, groups, programs, resolv.conf, hosts and trusted
 certificates files are (`USERS`, `GROUPS`, `PROGRAMS`, `RESOLV_CONF`,
 `HOSTS`, `CA_CERTIFICATES`: /etc's on Linux, /system/settings's on
-brixOS), and `std.ui.host` is how a
+brixOS), with `PROXY` the HTTP proxy's settings (std.http.proxy:
+/system/settings/proxy on brixOS, none on Linux, where the environment
+says them), and `std.ui.host` is how a
 std.ui app runs on each (see [UI](ui.md)), so a program's own source is the
 same for every target (`tests/290_platform_module_runtime.mlx`).
 
@@ -2347,15 +2349,58 @@ https:// for hosts an enforcer knows (`setHsts`), reads bodies framed by
 Content-Length, chunks (trailers passed over) or the connection's end,
 passes over informational responses, and reads no body for HEAD, 1xx,
 204 and 304. https:// runs on std.tls with ALPN http/1.1, the server's
-chain verified against the system's CA bundle
-(`/etc/ssl/certs/ca-certificates.crt`, loaded when first needed) or a
+chain verified against the system's CA bundle (std.platform's
+`CA_CERTIFICATES`: `/etc/ssl/certs/ca-certificates.crt` on Linux,
+`/system/settings/certificates` on brixOS, loaded when first needed) or a
 trust store given (`setTrustStore`), and refused otherwise unless
-`insecure` is set. Each wait on the network takes at most `timeoutMs`
-(30 s); a body past `maxBody` (64 MiB) is `Error.tooLarge`. The errors
-name what went wrong: `badUrl`, `resolve`, `connect`, `tls`, `send`,
-`receive`, `malformed`, `tooManyRedirects`, `noMemory`. Everything is
-synchronous. `tests/382_http_client_runtime.mlx` runs a session against
-a server of its own in a child process on the loopback.
+`insecure` is set (why in `tlsFailure` and `certificateFlags`). https://
+goes through an HTTP proxy by CONNECT when the session is given one
+(`setProxy`, `clearProxy`; `std.http.proxy` below): the TLS handshake,
+its server name the origin's, runs in the tunnel, and the connection is
+kept by the origin as any other. A session reads no proxy settings by
+itself: a program opts in. Each wait on the network takes at most
+`timeoutMs` (30 s); a body past `maxBody` (64 MiB) is `Error.tooLarge`.
+The errors name what went wrong: `badUrl`, `resolve`, `connect`, `tls`,
+`send`, `receive`, `malformed`, `tooManyRedirects`, `noMemory`,
+`stopped`, and `proxy` (the proxy did not open the tunnel: its status in
+`proxyStatus`, 407 when it wants credentials, 0 when its answer was not
+HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
+runs a session against a server of its own in a child process on the
+loopback.
+
+### Proxies (`std.http.proxy`)
+
+`std/src/http/proxy.mlx` is the HTTP proxy that connections to TLS
+origins (https:, wss:) go through by CONNECT (RFC 9110, 9.3.6). `parse`
+reads curl's `https_proxy` form, `http://[user:password@]host[:port]`
+(the scheme may be left out, the port is then 1080, the user and
+password are percent-decoded into a Basic token sent as
+Proxy-Authorization; https:// and SOCKS proxies are refused).
+`setBypass` takes no_proxy's list as curl and GLib's
+GSimpleProxyResolver read it (`compiler/libc/glib/proxyresolver.mlx`):
+entries apart by commas or blanks; `*` alone is every host; a name is
+that host and its subdomains (a leading `.` or `*.` changes nothing),
+with `:PORT` only on that port; an IPv4 or IPv6 address (with or without
+brackets) is that address, with `/BITS` a CIDR range; names are compared
+without regard to case and never looked up. `bypasses` and `appliesTo`
+answer for a host and port. `fromEnvironment` reads `https_proxy` (else
+`HTTPS_PROXY`) and `no_proxy` (else `NO_PROXY`) from an environment;
+`fromSystem` is the system's settings: on brixOS its own file first,
+std.platform's `PROXY` (`/system/settings/proxy`, lines `https URL` and
+`none LIST`, `#` a comment; `readSettings`), then the environment over
+it; on Linux the environment alone. `open(p, host, port, timeoutMs,
+&opened)` makes a connection: to the host itself when `p` is null or
+does not apply, else to the proxy with the tunnel asked for (`CONNECT
+host:port`, a `Host` of the same, the credentials) and its answer read
+to its blank line and no further; the `Outcome` is `connected` (with
+`tunnelled`), `resolve`, `connect` or `proxy` (the answer's status in
+`status`). std.http.client, the WebKit port's https and wss
+(`projects/webkit/port/mlx/proxy.mlx`) and brixOS's wget use it.
+`tests/547_http_proxy_runtime.mlx` checks the parsing, the lists, the
+environment and the settings file, then a session through a CONNECT
+relay of its own (credentials, 407, 405, an answer that is not HTTP,
+hosts that go direct, a TLS server that asks for P-384 by a
+HelloRetryRequest).
 
 ### Authentication (`std.http.auth`)
 

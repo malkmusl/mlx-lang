@@ -221,7 +221,12 @@ downloads' list) is `~/.local/share/voyager`, its HTTP cache
 It trusts the system's CA bundle (`/etc/ssl/certs/ca-certificates.crt`
 on Linux, `/system/settings/certificates` on brixOS: std.platform's
 `CA_CERTIFICATES`); `MLXWEB_CA_FILE=PATH` adds the certificates of a PEM
-bundle to them.
+bundle to them. https and wss go through the system's HTTP proxy by
+CONNECT when there is one: `https_proxy` (or `HTTPS_PROXY`,
+`http://[user:password@]host:port`) and `no_proxy`'s hosts direct, on
+brixOS `/system/settings/proxy` (lines `https URL` and `none LIST`) first
+with the environment over it (std.http.proxy); http goes direct.
+`MLX_NETWORK_TRACE=1` says on standard error which proxy it is.
 
 `libvoyager.so` installs `std.crash` from its `DT_INIT`, before the
 engine starts and installs its JIT signal handlers. Fatal faults are

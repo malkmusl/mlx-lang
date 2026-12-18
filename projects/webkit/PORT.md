@@ -194,7 +194,10 @@ mlx-cc compiles both as released now:
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
-  http.mlx and websocket.mlx) and gives the response, the data and
+  http.mlx and websocket.mlx; https and wss through the system's proxy
+  by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
+  settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
+  first) and gives the response, the data and
   the end to WebCore's ResourceLoader on the main thread; redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
   cookie jar std.http's (with its public suffix list) behind
@@ -213,7 +216,9 @@ mlx-cc compiles both as released now:
   std/src/tls/server.mlx, with a test root and certificate it makes at
   start with std.asn1's DER writer and Ed25519) and compares what
   webcore-dump prints of 16 pages (the user agent's among them), then
-  that an unknown root is refused: 17 of 17. tools/check_voyager.sh types an address and goes back and
+  that an unknown root is refused: 17 of 17 (later also the https pages
+  through the server's CONNECT proxy, https_proxy set, each connection
+  a tunnel). tools/check_voyager.sh types an address and goes back and
   forward. https://example.com loads headless (its text printed) when
   this machine reaches it; no check depends on the network. M6 found
   mlx-cc's generic lambda converted to a function pointer (the closure's

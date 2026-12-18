@@ -2624,6 +2624,14 @@ The kernel's stack (kernel/net) runs on it:
   options) on AF_INET: std.net, std.net.dns (resolv.conf and hosts at
   std.platform's paths) and std.http.client run unchanged, so does
   wget (projects/wget: `wget URL [-O FILE]`, http and https).
+- /system/settings/proxy (std.platform's `PROXY`, read by std.http.proxy's
+  `fromSystem`; none in the image): the HTTP proxy that https and wss go
+  through by CONNECT, a line `https http://[USER:PASSWORD@]HOST:PORT`,
+  and a line `none LIST` of the hosts that go direct (no_proxy's form:
+  names and their subdomains, addresses, CIDR ranges), `#` a comment; a
+  program's https_proxy and no_proxy are taken over it. wget and Voyager
+  (the WebKit port's https and wss) use it; logpush does not. Under
+  QEMU's user network the host's proxy is at 10.0.2.2.
 
 - lease.mlx, dhcp.mlx: unless the settings give an address, DHCP asks
   for one (RFC 2131). lease.mlx is the client and knows no kernel (its
