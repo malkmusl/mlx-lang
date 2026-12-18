@@ -35,10 +35,10 @@ software that needs it and for comparing with it, as the checks do.
     mlx-cc [-o OUT] [-std=VARIANT] [-E] [-c] [-I DIR] [-D NAME[=VALUE]] [-U NAME]
            [-L DIR] [-lNAME] [--dynamic-linker PATH] [--host-libc]
            [-MD|-MMD] [-MF DEP] [-MT TARGET]
-           [-s] [-Wl,-Map=FILE] FILE.c... [FILE.o...] [LIB.a...]
+           [-s] [-Wl,-Map=FILE] [-Wl,-rpath,DIR] FILE.c... [FILE.o...] [LIB.a...]
     mlx-ar rcs LIB.a FILE.o...  |  mlx-ar t LIB.a  |  mlx-ar x LIB.a
-    mlx-ld [-o OUT] [--dynamic-linker PATH] [-s] [-Map FILE] [-L DIR] [-lNAME] [-l:FILE]
-           FILE.o... LIB.a... LIB.so...
+    mlx-ld [-o OUT] [--dynamic-linker PATH] [-rpath DIR] [-s] [-Map FILE] [-L DIR]
+           [-lNAME] [-l:FILE] FILE.o... LIB.a... LIB.so...
 
 The `.c` files given together are compiled as one, each a translation
 unit of its own (its own macros and scope), their names linked by name,
@@ -63,7 +63,13 @@ before the link starts), handing it the object as it is in memory
 same sections, symbols and relocations in the same order, so the
 program is byte for byte what the linker inside mlx-cc made) followed
 by the `.o` and `.a` files in order, `-l:SONAME` for each library the
-program needs, `--dynamic-linker`, `-s` and `-Map`. mlx-ld is `$MLX_LD`,
+program needs, `--dynamic-linker`, `-s`, `-Map` and the `-Wl,-rpath`
+options as they were given. `-rpath DIR` (`-Wl,-rpath,DIR` to mlx-cc;
+`-rpath=DIR`, `--rpath`) writes DT_RUNPATH, where the dynamic linker
+looks for the program's libraries first: the directories of each
+`-rpath` after those before, `$ORIGIN` the program's own directory
+(`-Wl,-rpath,'$ORIGIN/lib'` for a program with its libraries in `lib/`
+beside it; mlxlibc's loader honours it, `tools/check_cc.sh`). mlx-ld is `$MLX_LD`,
 else `mlx-ld` beside mlx-cc (`mlx build cc` puts both in mlx-out/bin).
 `mlx-cc -c` never runs it. Being two programs is what lets `mlx build`
 keep them apart: an object step's result depends on mlx-cc alone, a link

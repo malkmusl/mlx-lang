@@ -25,6 +25,10 @@
 #     built with --dynamic-linker naming mlxlibc starts on it by itself;
 #     without mlxlibc beside it and without --host-libc, mlx-cc refuses to
 #     link (it never falls back on the host's C library);
+#   - -Wl,-rpath,'$ORIGIN/lib' (mlx-ld's -rpath): the program has that
+#     DT_RUNPATH and finds its library (an Mlx plugin) in lib/ beside
+#     it, run from anywhere and moved elsewhere, with no
+#     LD_LIBRARY_PATH; mlx-ld joins its -rpath options in order;
 #   - tests/pasconfig.c, libpas's shape (a configuration built as a
 #     compound literal, passed by value down always_inline calls): in the
 #     LIR of `allocate` after optimization there is no copy of it and no
@@ -173,6 +177,45 @@ status=0
 echo "exit $status" >> "$work/own.out"
 cmp -s "$tests/libc.expected" "$work/own.out" || fail "the program with mlxlibc as interpreter prints otherwise: $(diff "$tests/libc.expected" "$work/own.out" | to_end head -8)"
 echo "ok   --dynamic-linker: a program naming libmlxc.so.1 as its interpreter runs on its own"
+
+# -Wl,-rpath (mlx-ld's -rpath, DT_RUNPATH): a program finds its library
+# in lib/ beside it through $ORIGIN, from any directory and moved
+# elsewhere, with no LD_LIBRARY_PATH; without the runpath it does not.
+mkdir -p "$work/rpath/app/lib"
+cat > "$work/rpath/triple.mlx" <<'EOF_MLX'
+// The library of the runpath check: a function with the C ABI.
+export fn triple_plus_one(x: i32) -> i32 {
+    return x * 3 + 1
+}
+EOF_MLX
+cat > "$work/rpath/main.c" <<'EOF_C'
+#include <stdio.h>
+int triple_plus_one(int x);
+int main(void) { printf("triple %d\n", triple_plus_one(4)); return 0; }
+EOF_C
+"$compiler" --quiet --plugin --soname=libtriple.so.1 "$work/rpath/triple.mlx" -o "$work/rpath/app/lib/libtriple.so.1" || fail "the runpath check's library does not build"
+"$cc" -o "$work/rpath/app/prog" "$work/rpath/main.c" -l:libtriple.so.1 '-Wl,-rpath,$ORIGIN/lib' 2> "$work/rpath/cc.err" || fail "-Wl,-rpath: $(head -3 "$work/rpath/cc.err")"
+"$cc" -o "$work/rpath/app/plain" "$work/rpath/main.c" -l:libtriple.so.1 2> "$work/rpath/cc.err" || fail "the program without a runpath: $(head -3 "$work/rpath/cc.err")"
+if command -v readelf > /dev/null; then
+    readelf -d "$work/rpath/app/prog" > "$work/rpath/prog.dynamic"
+    grep -qF '(RUNPATH)            Library runpath: [$ORIGIN/lib]' "$work/rpath/prog.dynamic" || fail "-Wl,-rpath wrote no DT_RUNPATH \$ORIGIN/lib: $(grep -E 'RPATH|RUNPATH' "$work/rpath/prog.dynamic")"
+    readelf -d "$work/rpath/app/plain" > "$work/rpath/plain.dynamic"
+    grep -q 'RUNPATH' "$work/rpath/plain.dynamic" && fail "a program linked without -rpath has a runpath"
+fi
+[[ "$(cd / && env -i "$work/rpath/app/prog")" == "triple 13" ]] || fail "the program does not find its library through \$ORIGIN/lib: $(cd / && env -i "$work/rpath/app/prog" 2>&1 | to_end head -3)"
+cp -r "$work/rpath/app" "$work/rpath/moved"
+[[ "$(cd "$work/run" && env -i "$work/rpath/moved/prog")" == "triple 13" ]] || fail "the program moved with its lib/ does not find its library: $(cd "$work/run" && env -i "$work/rpath/moved/prog" 2>&1 | to_end head -3)"
+answer=$(cd / && env -i "$work/rpath/app/plain" 2>&1) && fail "the program without a runpath found its library: $answer"
+# mlx-ld itself: -rpath DIR, --rpath=DIR and -rpath=DIR, each after the
+# one before.
+"$cc" -c -o "$work/rpath/main.o" "$work/rpath/main.c" || fail "-c of the runpath check's program"
+"$tool/mlx-ld" -o "$work/rpath/app/linked" --dynamic-linker "$lib" -rpath /first --rpath=/second '-rpath=$ORIGIN/lib' "$work/rpath/main.o" -l:libtriple.so.1 || fail "mlx-ld -rpath does not link"
+if command -v readelf > /dev/null; then
+    readelf -d "$work/rpath/app/linked" > "$work/rpath/linked.dynamic"
+    grep -qF 'Library runpath: [/first:/second:$ORIGIN/lib]' "$work/rpath/linked.dynamic" || fail "mlx-ld's runpaths are not joined in order: $(grep RUNPATH "$work/rpath/linked.dynamic")"
+fi
+[[ "$(cd / && env -i "$work/rpath/app/linked")" == "triple 13" ]] || fail "mlx-ld -rpath: the program does not find its library"
+echo "ok   -Wl,-rpath and mlx-ld -rpath: DT_RUNPATH, and a program finds its library through \$ORIGIN/lib from anywhere"
 
 # Separate compilation: the programs from objects and archives.
 mkdir -p "$work/sep"
