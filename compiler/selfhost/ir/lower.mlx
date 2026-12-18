@@ -109,6 +109,12 @@ const LoopTarget = struct {
     continueBlock: usize
     resultAddress: usize
     deferDepth: usize
+    // The type of the first value a `break` of the loop gives that can be
+    // the loop's (loopValueType); 0 while none is met.
+    valueType: usize
+    // The slot of the second word of a value of two words (a ?u32, a
+    // slice), as an `if`'s value has one; lir.NONE for one of one word.
+    secondaryAddress: usize
 }
 
 const CleanupKind = enum(u8) {
@@ -2546,6 +2552,8 @@ fn pushLoopTarget(builder: *LirBuilder, label_token: usize, break_block: usize, 
         .continueBlock = continue_block,
         .resultAddress = result_address,
         .deferDepth = builder.*.deferredNodes.*.length,
+        .valueType = 0,
+        .secondaryAddress = lir.NONE,
     }
     unsafe {
         const appended = vector.Vector.appendAt(builder.*.loopTargets, @ptrCast([*]const u8, &target))
@@ -3400,7 +3408,7 @@ fn emitParameterStorage(builder: *LirBuilder, parameter_node: usize, parameter: 
         parameter_store.arg0 = bindingComponentAt(builder, components_start + component_index)
         parameter_store.arg1 = parameter_value
         if isTaggedOptional(builder, type_id) { parameter_store.arg2 = componentWidth(builder, type_id, component_index, component_count) }
-        lir.addInst(builder.*.lir, parameter_store)
+        addStore(builder, parameter_store)
         builder.*.paramCounter += 1
         component_index += 1
     }
@@ -3559,7 +3567,15 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
     }
     if n.tag == ast.Tag.return_statement {
         const returned_type = returnValueType(builder, n.rhs)
-        const val = returnedValue(builder, n.rhs, widenToType(builder, narrowFloat(builder, lowerNode(builder, n.rhs), returned_type), returned_type))
+        var val = returnedValue(builder, n.rhs, widenToType(builder, narrowFloat(builder, lowerNode(builder, n.rhs), returned_type), returned_type))
+        // What `return` gives is the value as the return reaches it, before
+        // the cleanups run (a `defer` runs on the way out, spec
+        // control-flow.xml). A struct, union or array (an error union's
+        // payload: one handed back in the caller's storage is copied there
+        // first, lowerSlotReturn) is its address until the union is put
+        // together after them: `defer p.x = 50` then `return p` from a
+        // `-> Failure!Point` gave the 50. It is copied into the frame first.
+        if val != lir.NONE && builder.*.deferredNodes.*.length > 0 { val = copiedBeforeCleanups(builder, val, returned_type) }
         emitDefersTo(builder, 0)
         if builder.*.currentReturnType != lir.NONE {
             const return_type = types_store.Store.get(builder.*.typeStore, builder.*.currentReturnType)
@@ -3634,11 +3650,43 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
         const target = findLoopTarget(builder, n.lhs)
         if @intFromPtr(target) != 0 {
             if n.rhs != ast.NONE {
-                const value = lowerNode(builder, n.rhs)
+                var value = lowerNode(builder, n.rhs)
+                const cleanups = builder.*.deferredNodes.*.length > target.*.deferDepth
+                if value != lir.NONE && (target.*.valueType == 0 || cleanups || target.*.secondaryAddress != lir.NONE) {
+                    const value_type = expressionType(builder, n.rhs)
+                    // (The value's type is known here, where the locals it
+                    // names are bound; the loop's value is loaded with it.
+                    // One of two words keeps the second in a slot of its
+                    // own: a ?u32's tag, a slice's length. Stored as one
+                    // word, a ?u32 of 0 read as null and a slice had no
+                    // length.)
+                    if target.*.valueType == 0 && isLoopValueType(builder, value_type) {
+                        target.*.valueType = value_type
+                        if loopValueHasSecondWord(builder, value_type) { target.*.secondaryAddress = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE)) }
+                    }
+                    // (The value as the break reaches it, before the
+                    // cleanups between it and the loop run, as for
+                    // `return`: a struct, union or array is its address,
+                    // copied first.)
+                    if cleanups { value = copiedBeforeCleanups(builder, value, value_type) }
+                    // (`break 7` or `break null` of a loop of a ?u32: the
+                    // optional, its two words.)
+                    if target.*.secondaryAddress != lir.NONE && value_type != target.*.valueType { value = widenToType(builder, value, target.*.valueType) }
+                }
                 var store = lir.initInst(lir.Opcode.store, lir.NONE)
                 store.arg0 = target.*.resultAddress
                 store.arg1 = value
                 lir.addInst(builder.*.lir, store)
+                if target.*.secondaryAddress != lir.NONE && value != lir.NONE {
+                    var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+                    extract.arg0 = value
+                    extract.arg1 = 1
+                    var secondary_store = lir.initInst(lir.Opcode.store, lir.NONE)
+                    secondary_store.arg0 = target.*.secondaryAddress
+                    secondary_store.arg1 = lir.addInst(builder.*.lir, extract)
+                    secondary_store.arg2 = 8
+                    lir.addInst(builder.*.lir, secondary_store)
+                }
             }
             emitDefersTo(builder, target.*.deferDepth)
             return lir.addInst(builder.*.lir, lir.branch(target.*.breakBlock))
@@ -3997,8 +4045,8 @@ fn storeAggregateValue(builder: *LirBuilder, address: usize, stored: usize, type
         var store = lir.initInst(lir.Opcode.store, type_id)
         store.arg0 = component_address
         store.arg1 = component_value
-        store.arg2 = if component == 0 { storageWidth(builder, type_id) } else if tagged && component == word_count - 1 { 1 } else { 8 }
-        lir.addInst(builder.*.lir, store)
+        store.arg2 = if component == 0 { storageWidth(builder, type_id) } else if tagged && component == word_count - 1 { 1 } else if component == word_count - 1 { wideTopWidth(builder, type_id) } else { 8 }
+        addStore(builder, store)
         component += 1
     }
 }
@@ -4058,7 +4106,7 @@ fn lowerAggregateLiteral(builder: *LirBuilder, node_index: usize) -> usize {
                 tag_store.arg0 = base
                 tag_store.arg1 = tag_value
                 tag_store.arg2 = storageWidth(builder, aggregate_type.*.backing)
-                lir.addInst(builder.*.lir, tag_store)
+                addStore(builder, tag_store)
             }
             const initializer_value_node = ast_store.Store.get(nodes, initializer.rhs)
             const field_is_undefined_memory_type = initializer_value_node.tag == ast.Tag.undefined_literal && aggregate_copy.isMemoryType(builder.*.typeStore, metadata.typeId)
@@ -4578,7 +4626,7 @@ fn lowerMemoryValue(builder: *LirBuilder, address: usize, type_id: usize) -> usi
         load.arg0 = address
         load.arg1 = storageWidth(builder, type_id)
         load.arg2 = if isSignedIntegerType(builder, type_id) { 1 } else { 0 }
-        return lir.addInst(builder.*.lir, load)
+        return addLoad(builder, load)
     }
     const tagged = isTaggedOptional(builder, type_id)
     const extra_start = builder.*.lir.*.extraData.*.length
@@ -4597,9 +4645,13 @@ fn lowerMemoryValue(builder: *LirBuilder, address: usize, type_id: usize) -> usi
         }
         var load = lir.initInst(lir.Opcode.load, lir.NONE)
         load.arg0 = component_address
-        load.arg1 = if is_tag { 1 } else if tagged && component == 0 { storageWidth(builder, type_id) } else { 8 }
+        load.arg1 = if is_tag { 1 } else if tagged && component == 0 { storageWidth(builder, type_id) } else if component + 1 == word_count { wideTopWidth(builder, type_id) } else { 8 }
         if tagged && component == 0 && loadsSigned(builder, type_id) { load.arg2 = 1 }
-        lir.addExtra(builder.*.lir, lir.addInst(builder.*.lir, load))
+        // (A wide integer's top word, its bytes past the last whole word,
+        // extended as its sign: an i72 is 9 bytes, and the 7 after them
+        // are not its.)
+        if !tagged && component + 1 == word_count && isWideType(builder, type_id) && isSignedIntegerType(builder, type_id) { load.arg2 = 1 }
+        lir.addExtra(builder.*.lir, addLoad(builder, load))
         component += 1
     }
     var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
@@ -5127,7 +5179,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         load.arg0 = base
         load.arg1 = storageWidth(builder, value_type.*.backing)
         if isSignedIntegerType(builder, value_type.*.backing) { load.arg2 = 1 }
-        return lir.addInst(builder.*.lir, load)
+        return addLoad(builder, load)
     }
     var argument = node.lhs
     if kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt || kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.enumFromInt || kind == builtins.Kind.floatCast || kind == builtins.Kind.floatFromInt || kind == builtins.Kind.intFromFloat || kind == builtins.Kind.alignCast {
@@ -5198,7 +5250,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
                 word_load.arg0 = value
                 word_load.arg1 = storageWidth(builder, result_type_id)
                 word_load.arg2 = if isSignedIntegerType(builder, result_type_id) { 1 } else { 0 }
-                return lir.addInst(builder.*.lir, word_load)
+                return addLoad(builder, word_load)
             }
             if aggregate_copy.isMemoryType(builder.*.typeStore, result_type_id) && isIntegerKind(builder, source_type_id) {
                 var allocation_size = types_store.Store.sizeOf(builder.*.typeStore, result_type_id)
@@ -5210,7 +5262,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
                 word_store.arg0 = base
                 word_store.arg1 = value
                 word_store.arg2 = storageWidth(builder, source_type_id)
-                lir.addInst(builder.*.lir, word_store)
+                addStore(builder, word_store)
                 return base
             }
         }
@@ -5443,6 +5495,11 @@ fn lowerSymbolValue(builder: *LirBuilder, symbol_index: usize, symbol: *symbol_m
         const wide_integer = symbol.*.flags & symbol_module.FLAG_COMPTIME_WIDE != 0
         const constant = lir.addInst(builder.*.lir, lir.constI(if wide_integer { types_store.Store.integer(builder.*.typeStore, false, 64) } else { lir.NONE }, @bitCast(usize, symbol.*.comptimeInteger)))
         if symbol.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) && isWideType(builder, symbol.*.typeId) { return widenToType(builder, constant, symbol.*.typeId) }
+        // (An optional's constant, `const ZERO: ?u32 = 0`, holds its
+        // payload's value: it is that optional, its tag present. The bare
+        // number had no tag word, which read as null: `ZERO == null` was
+        // true and `ZERO.?` trapped.)
+        if isTaggedOptional(builder, symbol.*.typeId) { return widenToType(builder, constant, symbol.*.typeId) }
         return constant
     }
     if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
@@ -5478,6 +5535,11 @@ fn lowerConstantInitializer(builder: *LirBuilder, symbol: *symbol_module.Symbol,
             const initializer = ast_store.Store.get(nodes, declaration.rhs)
             if initializer.tag == ast.Tag.string_literal {
                 result = lowerStringLiteral(builder, initializer.mainToken)
+            } else if initializer.tag == ast.Tag.null_literal {
+                // (`const NONE: ?u32 = null`: the optional's null, its tag
+                // absent. It had no value here and ended as an unresolved
+                // backend symbol `.m0.NONE`.)
+                result = widenToType(builder, lowerNode(builder, declaration.rhs), type_id)
             } else if initializer.tag == ast.Tag.float_literal || initializer.tag == ast.Tag.integer_literal || initializer.tag == ast.Tag.character_literal || initializer.tag == ast.Tag.unary_expression || initializer.tag == ast.Tag.binary_expression || initializer.tag == ast.Tag.aggregate_literal || initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.tuple_literal || initializer.tag == ast.Tag.identifier || initializer.tag == ast.Tag.field_expression || initializer.tag == ast.Tag.index_expression {
                 // (A name, `NAME` or `module.NAME`, is another constant:
                 // its value, lowered as it lowers.)
@@ -5486,7 +5548,24 @@ fn lowerConstantInitializer(builder: *LirBuilder, symbol: *symbol_module.Symbol,
                 const saved_bindings = builder.*.bindings
                 const components_length = builder.*.bindingComponents.*.length
                 builder.*.bindings = &own_bindings
+                // (A constant of an aggregate's namespace names that
+                // aggregate's members first, as its methods do: `pub const
+                // UNIT = Point.{ .x = 1, .y = ZERO }` names Point's ZERO,
+                // which was looked for in the using function's module and
+                // owner and ended as an unresolved backend symbol
+                // `.m0.ZERO`. A module's constant names no member of the
+                // aggregate whose method uses it, as a global's
+                // initializer does not.)
+                const saved_owner = builder.*.currentMethodOwner
+                const saved_enclosing = builder.*.enclosingOwnerCount
+                const constant_owner = if symbol.*.ownerTypeId != 0 { symbol.*.ownerTypeId } else { lir.NONE }
+                if constant_owner != saved_owner {
+                    builder.*.currentMethodOwner = constant_owner
+                    builder.*.enclosingOwnerCount = 0
+                }
                 result = widenToType(builder, narrowFloat(builder, lowerNode(builder, declaration.rhs), type_id), type_id)
+                builder.*.currentMethodOwner = saved_owner
+                builder.*.enclosingOwnerCount = saved_enclosing
                 builder.*.bindings = saved_bindings
                 builder.*.bindingComponents.*.length = components_length
                 vector.Vector.deinit(own_bindings)
@@ -5868,6 +5947,16 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt || kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.enumFromInt || kind == builtins.Kind.floatCast || kind == builtins.Kind.floatFromInt || kind == builtins.Kind.intFromFloat || kind == builtins.Kind.alignCast {
             return resolveTypeNode(builder, node.lhs)
         }
+        // `@intFromEnum(e)` is a number of e's tag type, as sema types it
+        // (declarations.mlx): an enum(i8)'s -2 is an i8, compared signed.
+        // (It was a usize here: `@intFromEnum(e) > 0` of that -2 was true.)
+        if kind == builtins.Kind.intFromEnum {
+            const operand_type = expressionType(builder, node.lhs)
+            if operand_type != 0 {
+                const operand = types_store.Store.get(builder.*.typeStore, operand_type)
+                if operand.*.kind == types_store.Kind.enum_type && operand.*.backing != types_store.NONE { return operand.*.backing }
+            }
+        }
         if kind == builtins.Kind.intFromPtr || kind == builtins.Kind.intFromEnum || kind == builtins.Kind.popCount || kind == builtins.Kind.byteMask64 || kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.offsetOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.languageVersion {
             return types_store.Store.sizeInteger(builder.*.typeStore, false)
         }
@@ -6051,7 +6140,112 @@ fn storageWidth(builder: *LirBuilder, type_id: usize) -> usize {
     }
     const size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
     if size == 1 || size == 2 || size == 4 { return size }
+    if isPieceWidth(size) && (value.*.kind == types_store.Kind.integer || value.*.kind == types_store.Kind.enum_type) { return size }
     return 8
+}
+
+// An integer of 3, 5, 6 or 7 bytes (an i24, a u40, an i48: its @sizeOf
+// is its bits' bytes, spec operators.xml) is loaded and stored as those
+// bytes, in pieces of 4, 2 and 1 (addLoad, addStore). As the word around
+// it, a load read the bytes after it into the value (a module's `var g:
+// i40 = -5`, whose image has its 5 bytes, read as 2^40 - 5, not
+// negative) and a store wrote over what follows it (the next field of a
+// struct, the next element of an array).
+fn isPieceWidth(width: usize) -> bool {
+    return width == 3 || width == 5 || width == 6 || width == 7
+}
+
+// `load` (its address, width and sign set) added: of a piece width, as
+// its pieces put together, the low ones zero-extended and the highest
+// extended as the load says.
+fn addLoad(builder: *LirBuilder, load: lir.Inst) -> usize {
+    if !isPieceWidth(load.arg1) { return lir.addInst(builder.*.lir, load) }
+    return loadPieces(builder, load.arg0, load.arg1, load.arg2 == 1, load.typeId)
+}
+
+fn loadPieces(builder: *LirBuilder, address: usize, width: usize, signed: bool, type_id: usize) -> usize {
+    const low_width: usize = if width > 4 { 4 } else { 2 }
+    var low = lir.initInst(lir.Opcode.load, lir.NONE)
+    low.arg0 = address
+    low.arg1 = low_width
+    low.arg2 = 0
+    const low_value = lir.addInst(builder.*.lir, low)
+    const high_address = pieceAddress(builder, address, low_width)
+    const high_width = width - low_width
+    var high_value: usize = lir.NONE
+    if isPieceWidth(high_width) {
+        high_value = loadPieces(builder, high_address, high_width, signed, lir.NONE)
+    } else {
+        var high = lir.initInst(lir.Opcode.load, lir.NONE)
+        high.arg0 = high_address
+        high.arg1 = high_width
+        high.arg2 = if signed { 1 } else { 0 }
+        high_value = lir.addInst(builder.*.lir, high)
+    }
+    const word_type = types_store.Store.sizeInteger(builder.*.typeStore, false)
+    const shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, low_width * 8))
+    const shifted = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shl, word_type, high_value, shift))
+    const result_type = if type_id == lir.NONE || type_id == 0 { word_type } else { type_id }
+    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, result_type, shifted, low_value))
+}
+
+// `store` (its address, value and width set) added: of a piece width,
+// as its pieces, each the value's bytes at its place.
+fn addStore(builder: *LirBuilder, store: lir.Inst) -> void {
+    if !isPieceWidth(store.arg2) {
+        lir.addInst(builder.*.lir, store)
+        return
+    }
+    storePieces(builder, store.arg0, store.arg1, store.arg2)
+}
+
+fn storePieces(builder: *LirBuilder, address: usize, value: usize, width: usize) -> void {
+    const low_width: usize = if width > 4 { 4 } else { 2 }
+    var low = lir.initInst(lir.Opcode.store, lir.NONE)
+    low.arg0 = address
+    low.arg1 = value
+    low.arg2 = low_width
+    lir.addInst(builder.*.lir, low)
+    var high_value = value
+    if value != lir.NONE {
+        const shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, low_width * 8))
+        high_value = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shr, types_store.Store.sizeInteger(builder.*.typeStore, false), value, shift))
+    }
+    const high_address = pieceAddress(builder, address, low_width)
+    const high_width = width - low_width
+    if isPieceWidth(high_width) {
+        storePieces(builder, high_address, high_value, high_width)
+        return
+    }
+    var high = lir.initInst(lir.Opcode.store, lir.NONE)
+    high.arg0 = high_address
+    high.arg1 = high_value
+    high.arg2 = high_width
+    lir.addInst(builder.*.lir, high)
+}
+
+// The bytes of a wide integer's top word in memory: its @sizeOf past the
+// whole words below it (1 of an i72's 9, 4 of an i96's 12; 8 of an i128).
+// Read or written as 8, they were what follows it: a module's `var g:
+// i96 = -5` read the 4 bytes after its 12 as the top word's, so it was
+// not negative, and a store wrote over the next field. Any other type's
+// word is 8.
+fn wideTopWidth(builder: *LirBuilder, type_id: usize) -> usize {
+    if !isWideType(builder, type_id) { return 8 }
+    const size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
+    const words = typeWordCount(builder, type_id)
+    if words < 2 || size <= (words - 1) * 8 || size >= words * 8 { return 8 }
+    return size - (words - 1) * 8
+}
+
+// `address` and `offset` bytes.
+fn pieceAddress(builder: *LirBuilder, address: usize, offset: usize) -> usize {
+    const offset_value = lir.addInst(builder.*.lir, lir.constI(lir.NONE, offset))
+    var gep = lir.initInst(lir.Opcode.gep, lir.NONE)
+    gep.arg0 = address
+    gep.arg1 = offset_value
+    gep.arg2 = 1
+    return lir.addInst(builder.*.lir, gep)
 }
 
 fn isIntegerKind(builder: *LirBuilder, type_id: usize) -> bool {
@@ -6338,7 +6532,7 @@ fn lowerIdentifier(builder: *LirBuilder, main_token: usize) -> usize {
             load.arg0 = component_address
             load.arg1 = componentWidth(builder, type_id, component, component_count)
             if component == 0 && loadsSigned(builder, type_id) { load.arg2 = 1 }
-            const loaded = lir.addInst(builder.*.lir, load)
+            const loaded = addLoad(builder, load)
             if component == 0 { primary = loaded }
             lir.addExtra(builder.*.lir, loaded)
             component += 1
@@ -7205,7 +7399,7 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
                     component_store.arg0 = bindingComponentAt(builder, binding.*.componentsStart + component)
                     component_store.arg1 = component_value
                     component_store.arg2 = if component == 0 { width } else { componentWidth(builder, target_type, component, binding.*.componentCount) }
-                    lir.addInst(builder.*.lir, component_store)
+                    addStore(builder, component_store)
                     component += 1
                 }
                 setBindingDropFlag(builder, n.lhs, 1)
@@ -7227,14 +7421,14 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
             // any load of it (zero-extended, -5 of an i32 was 4294967291
             // to the operation and its overflow check).
             if loadsSigned(builder, target_type) { load.arg2 = 1 }
-            const current = lir.addInst(builder.*.lir, load)
+            const current = addLoad(builder, load)
             result = lowerValueOperator(builder, assignmentOperator(kind), current, rhs_value, target_type)
         }
         var store = lir.initInst(lir.Opcode.store, lir.NONE)
         store.arg0 = address
         store.arg1 = result
         store.arg2 = width
-        lir.addInst(builder.*.lir, store)
+        addStore(builder, store)
         if kind == lexer.Kind.equal { setBindingDropFlag(builder, n.lhs, 1) }
         return result
     }
@@ -7743,7 +7937,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
         then_store.arg0 = result_address
         then_store.arg1 = then_value
         then_store.arg2 = storageWidth(builder, result_type_id)
-        lir.addInst(builder.*.lir, then_store)
+        addStore(builder, then_store)
         if has_secondary_result {
             var then_extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
             then_extract.arg0 = then_value
@@ -7768,7 +7962,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
             else_store.arg0 = result_address
             else_store.arg1 = else_value
             else_store.arg2 = storageWidth(builder, result_type_id)
-            lir.addInst(builder.*.lir, else_store)
+            addStore(builder, else_store)
             if has_secondary_result {
                 var else_extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
                 else_extract.arg0 = else_value
@@ -7792,7 +7986,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
     result_load.arg1 = storageWidth(builder, result_type_id)
     // A narrow signed result comes back sign-extended, as any load of it.
     if isSignedIntegerType(builder, result_type_id) { result_load.arg2 = 1 }
-    const primary_result = lir.addInst(builder.*.lir, result_load)
+    const primary_result = addLoad(builder, result_load)
     if !has_secondary_result { return primary_result }
 
     var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
@@ -7932,7 +8126,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
             var tag_load = lir.initInst(lir.Opcode.load, subject_type.*.backing)
             tag_load.arg0 = subject
             tag_load.arg1 = storageWidth(builder, subject_type.*.backing)
-            subject = lir.addInst(builder.*.lir, tag_load)
+            subject = addLoad(builder, tag_load)
         }
     }
 
@@ -8007,7 +8201,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
     result_load.arg1 = storageWidth(builder, result_type_id)
     // A narrow signed result comes back sign-extended, as any load of it.
     if isSignedIntegerType(builder, result_type_id) { result_load.arg2 = 1 }
-    const primary_result = lir.addInst(builder.*.lir, result_load)
+    const primary_result = addLoad(builder, result_load)
     if !has_secondary_result { return primary_result }
     var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
     secondary_load.arg0 = secondary_result_address
@@ -8037,7 +8231,7 @@ fn storeMatchResult(builder: *LirBuilder, address: usize, secondary_address: usi
     result_store.arg0 = address
     result_store.arg1 = value
     result_store.arg2 = width
-    lir.addInst(builder.*.lir, result_store)
+    addStore(builder, result_store)
     if secondary_address == lir.NONE { return }
     var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
     extract.arg0 = value
@@ -8094,6 +8288,8 @@ fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
     lir.addInst(builder.*.lir, lir.blockLabelInst(body_block))
     pushLoopTarget(builder, n.endToken, end_block, update_block, result_address)
     lowerNode(builder, n.rhs)
+    const break_type = currentLoopValueType(builder)
+    const break_secondary = currentLoopSecondaryAddress(builder)
     popLoopTarget(builder)
     lir.addInst(builder.*.lir, lir.branch(update_block))
 
@@ -8104,9 +8300,78 @@ fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
 
     // End
     lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
-    var result_load = lir.initInst(lir.Opcode.load, expressionType(builder, node_index))
+    var result_type = expressionType(builder, node_index)
+    if result_type == 0 { result_type = break_type }
+    var result_load = lir.initInst(lir.Opcode.load, result_type)
     result_load.arg0 = result_address
-    return lir.addInst(builder.*.lir, result_load)
+    // (The value a break gave, of the type its first typed one has: a
+    // narrow one read at its width, a signed one sign-extended, a struct
+    // as its address. The loop's value had no type here: a struct's field
+    // read from it was no field, and a local holding it was one word.)
+    if break_type != 0 && result_type == break_type {
+        result_load.arg1 = storageWidth(builder, result_type)
+        if loadsSigned(builder, result_type) { result_load.arg2 = 1 }
+    }
+    const primary_result = addLoad(builder, result_load)
+    if break_secondary == lir.NONE || result_type != break_type { return primary_result }
+    // (And the second word of one of two, as an `if`'s value.)
+    var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
+    secondary_load.arg0 = break_secondary
+    secondary_load.arg1 = 8
+    const secondary_result = lir.addInst(builder.*.lir, secondary_load)
+    const result_extra_start = builder.*.lir.*.extraData.*.length
+    lir.addExtra(builder.*.lir, primary_result)
+    lir.addExtra(builder.*.lir, secondary_result)
+    var tuple_result = lir.initInst(lir.Opcode.tuple_literal, result_type)
+    tuple_result.arg0 = result_extra_start
+    tuple_result.arg1 = 2
+    return lir.addInst(builder.*.lir, tuple_result)
+}
+
+// Whether a break value of `type_id` can give its loop its type in the
+// lowering: one word that a `store` of the value and a load at the type's
+// width carry whole (an integer, a bool, an enum, a pointer, a struct,
+// union, array or optional of one by its address), or two words an `if`'s
+// value has too (loopValueHasSecondWord). A compile-time number (`break
+// 11`) takes the type of a typed break if one comes, and a float or a
+// value of more words leaves the loop's value an untyped word, as before.
+fn isLoopValueType(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const words = typeWordCount(builder, type_id)
+    if words == 2 { return loopValueHasSecondWord(builder, type_id) }
+    if words != 1 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    if isTaggedOptional(builder, type_id) { return aggregate_copy.isMemoryType(builder.*.typeStore, type_id) }
+    return kind != types_store.Kind.comptime_int_type && kind != types_store.Kind.comptime_float_type && kind != types_store.Kind.float && kind != types_store.Kind.void_type && kind != types_store.Kind.null_type
+}
+
+// Whether a loop's value of `type_id` is two words kept in two slots, as
+// lowerIf keeps an `if`'s: a slice, an optional slice, a tagged optional
+// of a one-word payload (a ?u32: the payload and the tag), a tuple of two
+// words.
+fn loopValueHasSecondWord(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 || typeWordCount(builder, type_id) != 2 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    return kind == types_store.Kind.slice || kind == types_store.Kind.tuple || isOptionalSlice(builder, type_id) || isTaggedOptional(builder, type_id)
+}
+
+// The slot of the second word the breaks of the innermost loop gave
+// (lir.NONE when none).
+fn currentLoopSecondaryAddress(builder: *LirBuilder) -> usize {
+    if builder.*.loopTargets.*.length == 0 { return lir.NONE }
+    unsafe {
+        const target = @ptrCast(*LoopTarget, vector.Vector.at(builder.*.loopTargets.*, builder.*.loopTargets.*.length - 1))
+        return target.*.secondaryAddress
+    }
+}
+
+// The type the breaks of the innermost loop gave (0 when none).
+fn currentLoopValueType(builder: *LirBuilder) -> usize {
+    if builder.*.loopTargets.*.length == 0 { return 0 }
+    unsafe {
+        const target = @ptrCast(*LoopTarget, vector.Vector.at(builder.*.loopTargets.*, builder.*.loopTargets.*.length - 1))
+        return target.*.valueType
+    }
 }
 
 fn lowerFor(builder: *LirBuilder, node_index: usize) -> usize {
@@ -8301,7 +8566,7 @@ fn lowerIterableFor(builder: *LirBuilder, node_index: usize) -> usize {
         capture_store.arg0 = bindingComponentAt(builder, capture_components + capture_component)
         capture_store.arg1 = component_value
         capture_store.arg2 = componentWidth(builder, capture_type, capture_component, capture_words)
-        lir.addInst(builder.*.lir, capture_store)
+        addStore(builder, capture_store)
         capture_component += 1
     }
 
@@ -8363,6 +8628,61 @@ fn copyAggregate(builder: *LirBuilder, source: usize, type_id: usize, in_frame: 
     const storage = lir.addInst(builder.*.lir, allocation)
     aggregate_copy.emit(builder.*.lir, builder.*.typeStore, storage, source, type_id)
     return storage
+}
+
+// `value` of `type_id` as a `return` or a `break` reaches it, kept from
+// the cleanups that run after it: a struct, union or array (held by its
+// address) copied into the frame, and so each such element of a tuple
+// (`defer p.x = 50` then `return -> (p, 3)` gave the 50 as the tuple's
+// p; its other words are values already).
+fn copiedBeforeCleanups(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
+    if value == lir.NONE || type_id == 0 || type_id == lir.NONE { return value }
+    if aggregate_copy.isMemoryType(builder.*.typeStore, type_id) { return copyAggregate(builder, value, type_id, true) }
+    const tuple_type = types_store.Store.get(builder.*.typeStore, type_id)
+    if tuple_type.*.kind != types_store.Kind.tuple { return value }
+    const word_count = typeWordCount(builder, type_id)
+    var memory_elements: usize = 0
+    var memory_type: usize = 0
+    var element: usize = 0
+    while element < tuple_type.*.extraLength {
+        const element_type = types_store.Store.extraAt(builder.*.typeStore, tuple_type.*.extraStart + element)
+        if aggregate_copy.isMemoryType(builder.*.typeStore, element_type) {
+            memory_elements += 1
+            memory_type = element_type
+        }
+        element += 1
+    }
+    if memory_elements == 0 || word_count > 16 { return value }
+    // (A tuple of one word is that word: the element's address.)
+    if word_count == 1 { return copyAggregate(builder, value, memory_type, true) }
+    var words: [16]usize = undefined
+    var word: usize = 0
+    while word < word_count {
+        var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+        extract.arg0 = value
+        extract.arg1 = word
+        words[word] = lir.addInst(builder.*.lir, extract)
+        word += 1
+    }
+    element = 0
+    while element < tuple_type.*.extraLength {
+        const element_type = types_store.Store.extraAt(builder.*.typeStore, tuple_type.*.extraStart + element)
+        if aggregate_copy.isMemoryType(builder.*.typeStore, element_type) {
+            const at = tupleFieldWordOffset(builder, tuple_type, element)
+            words[at] = copyAggregate(builder, words[at], element_type, true)
+        }
+        element += 1
+    }
+    const extra_start = builder.*.lir.*.extraData.*.length
+    word = 0
+    while word < word_count {
+        lir.addExtra(builder.*.lir, words[word])
+        word += 1
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
+    result.arg0 = extra_start
+    result.arg1 = word_count
+    return lir.addInst(builder.*.lir, result)
 }
 
 // A `var` of aggregate type, or an aggregate assigned to a variable, gets
@@ -8553,6 +8873,12 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
         bool_plain = builder.*.plainLocalReads != plain_reads || !isLocalComptimeExpression(builder, n.rhs)
     }
     var init_val = widenToType(builder, narrowFloat(builder, lowerBindingInitializer(builder, n.rhs, local_type), local_type), local_type)
+    // (A loop's value has the type its breaks gave it, known once the loop
+    // is lowered: lowerWhile.)
+    if local_type == 0 && n.lhs == ast.NONE && init_val != lir.NONE {
+        const initializer_tag = ast_store.Store.get(nodes, n.rhs).tag
+        if initializer_tag == ast.Tag.while_statement || initializer_tag == ast.Tag.inline_while_statement { local_type = valueType(builder, init_val) }
+    }
     // A `const` of aggregate type is a value too: a copy in the frame, so
     // that a later store to what it was made from (an array element or a
     // field reached through a pointer, say) does not change what it reads.
@@ -8581,7 +8907,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
         component_store.arg0 = component_address
         component_store.arg1 = component_value
         component_store.arg2 = componentWidth(builder, local_type, component, component_count)
-        lir.addInst(builder.*.lir, component_store)
+        addStore(builder, component_store)
         component += 1
     }
     pushBindingComponents(builder, name_ptr, name_len, components_start, component_count, local_type)
