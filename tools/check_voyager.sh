@@ -263,6 +263,22 @@ lightness_of() {
     else echo neither; fi
 }
 
+# Whether a hex colour of the window's glass is dark. The toolbar is the
+# glass (since ae253c859) in the desktop's colours (since e61cbe1b3, the
+# compositor writes them to appearance.conf): std.ui.scheme.glassOf, the
+# desktop's tint at an HSL lightness of 22.5% (its saturation up to 32%)
+# by night, 92.5% by day, 214/255 over the blurred desktop. The default
+# accent's blue tint puts the dark glass's blue channel above 0x40
+# (#304258 over the check's desktop), so the glass is dark by its
+# lightness ((max + min) / 2): below 0x50.
+glass_is_dark() {
+    local r=$((16#${1:0:2})) g=$((16#${1:2:2})) b=$((16#${1:4:2}))
+    local max=$r min=$r
+    (( g > max )) && max=$g; (( b > max )) && max=$b
+    (( g < min )) && min=$g; (( b < min )) && min=$b
+    (( (max + min) / 2 < 0x50 ))
+}
+
 # 1: where the page is (its link box, 200x40 at (20, 20) of the page).
 cat > "$work/show.script" << EOF
 wait 12000
@@ -475,7 +491,7 @@ x0=$(( link_x - 20 ))
 y0=$(( link_y - 20 ))
 grep -q "^voyager: title scheme:dark$" "$log" || { cat "$log" >&2; fail "the page does not see prefers-color-scheme: dark"; }
 toolbar=$(pixel_of "$work/dark.ppm" $(( x0 + 300 )) $(( y0 - 38 )))
-[[ $(lightness_of "$toolbar") == dark ]] || fail "the toolbar is not drawn dark for a dark desktop (found #$toolbar)"
+glass_is_dark "$toolbar" || fail "the toolbar is not drawn dark for a dark desktop (found #$toolbar)"
 canvas=$(pixel_of "$work/dark.ppm" $(( x0 + 500 )) $(( y0 + 300 )))
 [[ $canvas == 1a1c24 ]] || fail "the page's canvas is not the dark Canvas #1a1c24 (std.ui.theme's dark background; found #$canvas)"
 scheme=$(pixel_of "$work/dark.ppm" $(( x0 + 70 )) $(( y0 + 100 )))
