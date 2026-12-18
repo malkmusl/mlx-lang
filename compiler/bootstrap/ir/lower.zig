@@ -252,13 +252,26 @@ pub const LirBuilder = struct {
             }
         }
 
+        // A value is a word here: an integer wider than 64 bits (u128,
+        // i96, ...) has no lowering, and is refused, not cut to a word.
+        if (self.sema.node_types.get(node_idx)) |value_type| {
+            const value = self.sema.type_pool.get(value_type);
+            if (value.data == .integer and value.data.integer.bits > 64) {
+                try self.refuse(node_idx, "Stage 0 cannot lower integers wider than 64 bits");
+                return null;
+            }
+        }
+
         switch (node.tag) {
             .integer_literal => {
                 const type_id = self.sema.node_types.get(node_idx) orelse return null;
                 const src = self.sema.diags.source_manager.getFile(self.sema.source_id).?.content;
                 const tok = self.sema.ast_tree.tokens[node.main_token];
                 const text = src[tok.start..tok.end];
-                const val = std.fmt.parseInt(u64, text, 0) catch 0;
+                const val = std.fmt.parseInt(u64, text, 0) catch {
+                    try self.refuse(node_idx, "Stage 0 cannot lower an integer literal wider than 64 bits");
+                    return null;
+                };
 
                 result = try self.emitInst(.{
                     .opcode = .const_i,
