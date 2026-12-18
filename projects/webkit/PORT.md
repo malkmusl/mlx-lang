@@ -1884,8 +1884,19 @@ and tar and loads with its lib/. It stopped in every script in
 sanitizeStackForVMImpl, writing at 0x800000, while the main thread's
 stack bounds were not known (pthread_getattr_np read /proc/self/maps,
 which brixOS has not); they now come from the kernel's memory_region
-(tools/check_brix_libc.sh), and check_brix_webkit.sh's scripts have not
-been run again since.
+(tools/check_brix_libc.sh). Run again on a processor without AVX
+(BRIX_WEBKIT_CPU=max,-avx,-avx2,-fma,-f16c: AVX below), eight of the
+nine scripts print what they print on the host, intl.js with
+mlx-unicode's cldr.dat in jsc's archive. wasm.js's out-of-bounds
+accesses were no traps: mlxlibc's mprotect did nothing and mmap's
+PROT_NONE was memory like any other (the kernel's pages are always
+readable and writable), so a wasm memory's guard did not fault. They are
+memory_map's reservations now (sys_calls.brixos.mlx's `protect`; the
+PROT_NONE case of check_brix_libc.sh): a touch faults at its address,
+and JavaScriptCore's fault handler makes it the RuntimeError it is on
+the host. What wasm.js still prints otherwise is its SIMD part: without
+AVX, JavaScriptCore turns wasm's SIMD off ("CompileError: ... wasm-simd
+is not enabled"), and with AVX brixOS cannot run it yet.
 
 Voyager runs on brixOS in QEMU: tools/brix_voyager_disk.sh puts it, its
 ten libraries and mlx-unicode's cldr.dat on a brixfs disk (fetched by
@@ -1923,7 +1934,9 @@ answered 200 (on the host too, MLX_UNICODE_DATA naming no file). Open:
   aligned area with AVX's state, and the copies of a thread's registers
   (events, the Linux layer's signal frames) of that size. Until then
   brix_voyager_shots.sh runs on BRIX_VOYAGER_CPU=max,-avx,-avx2,-fma,-f16c
-  to show the page.
+  to show the page, and check_brix_webkit.sh on BRIX_WEBKIT_CPU's same
+  value, where wasm.js's SIMD part fails (JavaScriptCore's wasm SIMD
+  wants AVX).
 
 ## Milestones
 

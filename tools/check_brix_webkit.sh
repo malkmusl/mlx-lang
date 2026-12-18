@@ -28,6 +28,9 @@
 #
 #   tools/check_brix_webkit.sh [--no-build] [compiler]
 # BRIX_WEBKIT_SMP selects the QEMU processor count (default 2);
+# BRIX_WEBKIT_CPU QEMU's -cpu (default max; max,-avx,-avx2,-fma,-f16c is
+# one without AVX, whose state brixOS's kernel does not keep yet while
+# JavaScriptCore uses AVX where CPUID says so: PORT.md's "On brixOS");
 # BRIX_WEBKIT_KEEP=DIR keeps the serial line and each case's output there.
 # A case that prints otherwise is reported and the next one runs; the
 # check fails at the end (a program that hangs ends it at once).
@@ -138,7 +141,7 @@ done
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
-qemu-system-x86_64 -m 2G -smp "${BRIX_WEBKIT_SMP:-2}" -display none -monitor none -no-reboot -cpu max -serial stdio \
+qemu-system-x86_64 -m 2G -smp "${BRIX_WEBKIT_SMP:-2}" -display none -monitor none -no-reboot -cpu "${BRIX_WEBKIT_CPU:-max}" -serial stdio \
     -kernel "$work/brix.img" -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
     -drive "file=$work/disk0.img,format=raw,if=virtio" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!

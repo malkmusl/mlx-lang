@@ -89,7 +89,13 @@
 #     brixOS's native read and write wait, so O_NONBLOCK is mlxlibc's own
 #     (pipe2, fcntl's F_SETFL and F_GETFL, socketpair's SOCK_NONBLOCK,
 #     FIONBIO, MSG_DONTWAIT, a copy by dup): a read or write that would
-#     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs.
+#     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs;
+#   - PROT_NONE (tests/threads/libc_protection_brixos.c): mmap's and
+#     mprotect's PROT_NONE are memory_map's reservations, so a touch
+#     faults at its address (a wasm memory's guard: JavaScriptCore makes
+#     the fault a trap), mprotect maps them again, MADV_DONTNEED leaves
+#     them reserved, a MAP_FIXED mapping inside one and a JIT's mprotect
+#     between other protections keep their bytes.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -156,6 +162,7 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cnonblock" tests/threads/libc_nonblocking_brixos.c 2> "$work/cc.err" || fail "mlx-cc non-blocking test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cprotect" tests/threads/libc_protection_brixos.c 2> "$work/cc.err" || fail "mlx-cc protection test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -176,7 +183,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock"
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" "cprotect=$work/cprotect"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
 rm -f "$work/input"
@@ -322,8 +329,20 @@ printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe
 diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.diff" || fail "non-blocking descriptors: $(cat "$work/nonblocking.diff")" "$work/nonblocking.out"
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
+run protection "cprotect"
+printf 'mprotect PROT_NONE in a mapping: a touch faults at its address, the rest keeps its bytes ok
+mmap PROT_NONE: a reservation, mprotect maps its pages, its end still faults ok
+MADV_DONTNEED leaves a reserved range reserved, gives back an accessible one'"'"'s pages ok
+a MAP_FIXED mapping inside a reservation keeps its bytes through mprotect ok
+mprotect between other protections keeps a mapping'"'"'s bytes ok
+protection ok
+exit 0
+' > "$work/protection.expected"
+diff "$work/protection.expected" "$work/protection.out" > "$work/protection.diff" || fail "PROT_NONE: $(cat "$work/protection.diff")" "$work/protection.out"
+echo "ok   PROT_NONE: mmap's and mprotect's are reservations that fault at the address touched, mprotect maps them again, MADV_DONTNEED keeps them, MAP_FIXED and a JIT's protections keep their bytes"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock|cprotect) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

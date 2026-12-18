@@ -474,6 +474,166 @@ fn selectSets(count: usize, reads: usize, writes: usize, excepts: usize, timeout
 const MAP_FIXED: usize = 16
 const MAP_ANONYMOUS: usize = 32
 const MAP_FIXED_NOREPLACE: usize = 1048576
+const PROT_NONE: usize = 0
+const PAGE_SIZE: usize = 4096
+
+// PROT_NONE, which the kernel's pages do not have: memory_map's
+// reservations (flag 4: addresses with no pages, which fault when
+// touched). mmap's anonymous PROT_NONE memory is reserved, and mprotect's
+// PROT_NONE reserves a range of one anonymous mapping (its pages given
+// back: what a decommit wants); another protection maps what is reserved
+// again (memory_map at the address: pages given when touched, zero). So a
+// wasm memory's guard and what it has not grown into fault, which
+// JavaScriptCore's fault handler makes a wasm trap, as on Linux. The
+// ranges reserved are noted here: mprotect maps only those (a JIT's code
+// made writable keeps its bytes), madvise's MADV_DONTNEED leaves them
+// reserved, munmap and a fixed mmap forget them. Where mprotect cannot
+// reserve (not inside one anonymous mapping, the program's segments, its
+// break or the start stack, the table full), PROT_NONE is what it was:
+// the pages stay accessible. A reserved range is never missing from the
+// table (what cannot be noted is mapped).
+const RESERVED: usize = 1024
+var reservedStarts: [RESERVED]usize = undefined // (per run)
+var reservedEnds: [RESERVED]usize = undefined // (per run)
+var reservedCount: usize = 0 // (per run)
+var reservedLock: u32 = 0 // (per run)
+// memory_region's answer in the start stack: its window, which is no
+// mapping.
+const START_STACK_WINDOW: usize = 8 * 1024 * 1024
+
+fn lockReserved() -> void {
+    while @atomicRmw(u32, &reservedLock, xchg, 1, acquire) != 0 { _ = brix.threadYield(0) }
+}
+
+fn unlockReserved() -> void { @atomicStore(u32, &reservedLock, 0, release) }
+
+fn pageEnd(address: usize, size: usize) -> usize { return (address + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1) }
+
+// The reserved range that holds [start, end) whole: its index, or
+// reservedCount when none does.
+fn holdingReserved(start: usize, end: usize) -> usize {
+    var k: usize = 0
+    while k < reservedCount {
+        if reservedStarts[k] <= start && reservedEnds[k] >= end { return k }
+        k += 1
+    }
+    return reservedCount
+}
+
+// [start, end) noted as reserved.
+fn noteReserved(start: usize, end: usize) -> void {
+    reservedStarts[reservedCount] = start
+    reservedEnds[reservedCount] = end
+    reservedCount += 1
+}
+
+// [start, end) no longer reserved (mapped, unmapped, mapped anew): a
+// range cut in two with no room for its upper part is mapped from `end`
+// to its end.
+fn forgetReserved(start: usize, end: usize) -> void {
+    var k = holdingReserved(start, end)
+    if k != reservedCount && reservedStarts[k] < start && reservedEnds[k] > end {
+        if reservedCount == RESERVED {
+            _ = brix.call3(brix.MEMORY_MAP, end, reservedEnds[k] - end, 1)
+            reservedEnds[k] = start
+        } else {
+            noteReserved(end, reservedEnds[k])
+            reservedEnds[k] = start
+        }
+        return
+    }
+    k = 0
+    while k < reservedCount {
+        if reservedStarts[k] >= end || reservedEnds[k] <= start {
+            k += 1
+        } else if reservedStarts[k] >= start && reservedEnds[k] <= end {
+            reservedCount -= 1
+            reservedStarts[k] = reservedStarts[reservedCount]
+            reservedEnds[k] = reservedEnds[reservedCount]
+        } else {
+            if reservedStarts[k] < start { reservedEnds[k] = start } else { reservedStarts[k] = end }
+            k += 1
+        }
+    }
+}
+
+// Anonymous memory just mapped at [start, end) reserved (mmap's
+// PROT_NONE); left accessible when the table is full.
+fn reserveMapped(start: usize, end: usize) -> void {
+    if reservedCount == RESERVED { return }
+    if brix.memoryReserve(start, end - start) < 0 { return }
+    noteReserved(start, end)
+}
+
+// mprotect: PROT_NONE reserves [address, end) when it is part of one
+// anonymous mapping; any other protection maps what is reserved there.
+// (The kernel's pages are readable, writable and executable.)
+fn protect(address: usize, size: usize, protection: usize) -> isize {
+    if address & (PAGE_SIZE - 1) != 0 { return EINVAL }
+    if size == 0 { return 0 }
+    const end = pageEnd(address, size)
+    lockReserved()
+    defer unlockReserved()
+    if protection == PROT_NONE {
+        if holdingReserved(address, end) != reservedCount || reservedCount == RESERVED { return 0 }
+        // A mapping that holds it (not a page of the program's segments
+        // or break, which memory_region answers alone, nor the start
+        // stack's window); the kernel reserves only inside one anonymous
+        // mapping.
+        var region: [2]usize = [2]usize{ 0, 0 }
+        if brix.memoryRegion(address, &region) < 0 || region[0] > address || region[1] < end { return 0 }
+        if region[1] - region[0] == PAGE_SIZE || region[1] - region[0] == START_STACK_WINDOW { return 0 }
+        if brix.memoryReserve(address, end - address) < 0 { return 0 }
+        noteReserved(address, end)
+        return 0
+    }
+    // The reserved parts mapped one by one, each forgotten once it is.
+    while true {
+        var k: usize = 0
+        while k < reservedCount && (reservedStarts[k] >= end || reservedEnds[k] <= address) { k += 1 }
+        if k == reservedCount { return 0 }
+        const from = if reservedStarts[k] > address { reservedStarts[k] } else { address }
+        const to = if reservedEnds[k] < end { reservedEnds[k] } else { end }
+        if brix.call3(brix.MEMORY_MAP, from, to - from, 1) < 0 { return ENOMEM }
+        forgetReserved(from, to)
+    }
+    return 0
+}
+
+// munmap: what was reserved there is forgotten with it.
+fn unmap(address: usize, size: usize) -> isize {
+    if address & (PAGE_SIZE - 1) != 0 { return EINVAL }
+    lockReserved()
+    defer unlockReserved()
+    if size != 0 { forgetReserved(address, pageEnd(address, size)) }
+    return host.asErrno(brix.unmap(address, size))
+}
+
+// madvise's MADV_DONTNEED: the pages of [address, end) given back (fresh
+// ones made when touched), the reserved parts left reserved.
+fn dontNeed(address: usize, size: usize) -> void {
+    const end = pageEnd(address & ~(PAGE_SIZE - 1), size)
+    lockReserved()
+    defer unlockReserved()
+    var at = address & ~(PAGE_SIZE - 1)
+    while at < end {
+        // The reserved range at `at`, or the nearest one above it.
+        var next = end
+        var skip: usize = 0
+        var k: usize = 0
+        while k < reservedCount {
+            if reservedStarts[k] <= at && reservedEnds[k] > at { skip = reservedEnds[k] }
+            if reservedStarts[k] > at && reservedStarts[k] < next { next = reservedStarts[k] }
+            k += 1
+        }
+        if skip != 0 {
+            at = skip
+        } else {
+            pages.release(at, next - at)
+            at = next
+        }
+    }
+}
 
 // ioctl: a session's modes (TCGETS, TCSETS*: the kernel's 36-byte
 // termios) and size (TIOCGWINSZ), through std.terminal.tty's view of
@@ -533,6 +693,12 @@ fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor
         at = brix.call3(brix.MEMORY_MAP, 0, size, 0)
     }
     if at < 0 { return ENOMEM }
+    // (What was there before, or a place given again: no notes of it.)
+    const end = pageEnd(@bitCast(usize, at), size)
+    lockReserved()
+    forgetReserved(@bitCast(usize, at), end)
+    if protection == PROT_NONE && flags & MAP_ANONYMOUS != 0 { reserveMapped(@bitCast(usize, at), end) }
+    unlockReserved()
     // A file's bytes read into memory of its own (a fixed place, or one
     // node_map would not give).
     if flags & MAP_ANONYMOUS == 0 {
@@ -1571,10 +1737,11 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     }
     // Memory.
     if number == 9 { return mmap(a1, a2, a3, a4, a5, a6) }
-    if number == 11 { return host.asErrno(brix.unmap(a1, a2)) }
-    if number == 10 || number == 26 { return 0 }
+    if number == 11 { return unmap(a1, a2) }
+    if number == 10 { return protect(a1, a2, a3) }
+    if number == 26 { return 0 }
     if number == 28 {
-        if a3 == 4 { pages.release(a1, a2) }
+        if a3 == 4 { dontNeed(a1, a2) }
         return 0
     }
     if number == 27 { return if host.pageMapped(a1) { 0 } else { ENOMEM } }

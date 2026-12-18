@@ -282,6 +282,13 @@ start stack its whole window (the 8 MiB below 128 TiB, made as the stack
 grows into it): mlxlibc's pthread_getattr_np gives the first thread that
 stack, the bounds WebKit's StackBounds stops a script at
 (tests/threads/libc_pthreads_brixos.c, tools/check_brix_libc.sh).
+The kernel's pages have no protection to change, so mlxlibc's mprotect
+to PROT_NONE and mmap's anonymous PROT_NONE are reservations (a
+memory_map with flag 4 inside one anonymous mapping: a touch faults at
+its address), which another protection maps again at the exact address
+(sys_calls.brixos.mlx's `protect`, a table of the ranges reserved):
+a wasm memory's guard faults, and JavaScriptCore makes that a trap
+(tests/threads/libc_protection_brixos.c, tools/check_brix_libc.sh).
 projects/brix/tools/regions maps 20,000 regions and cuts them at random
 on a machine whose memory was filled and emptied once, fills the table,
 and holds 40 memory objects at once (tools/check_brix_regions.sh).
