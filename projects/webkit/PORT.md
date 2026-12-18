@@ -192,7 +192,9 @@ mlx-cc compiles both as released now:
   a work queue of its own) runs each request with std.http's client on
   the Mlx side (port/mlx/http.mlx: keep-alive, chunked, gzip and deflate;
   https with std.tls, the chain checked by std.x509 against the system's
-  CA bundle and `MLXWEB_CA_FILE`) and gives the response, the data and
+  CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
+  on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
+  http.mlx and websocket.mlx) and gives the response, the data and
   the end to WebCore's ResourceLoader on the main thread; redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
   cookie jar std.http's (with its public suffix list) behind

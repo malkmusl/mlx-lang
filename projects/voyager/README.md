@@ -218,8 +218,10 @@ memory allows). Voyager runs on any Wayland compositor, the desktop's
 own among them. Its profile (local storage, IndexedDB, cookies, the
 downloads' list) is `~/.local/share/voyager`, its HTTP cache
 `~/.cache/voyager`; `--profile DIR` puts both elsewhere.
-`MLXWEB_CA_FILE=PATH` adds the certificates of a PEM bundle to the ones
-it trusts.
+It trusts the system's CA bundle (`/etc/ssl/certs/ca-certificates.crt`
+on Linux, `/system/settings/certificates` on brixOS: std.platform's
+`CA_CERTIFICATES`); `MLXWEB_CA_FILE=PATH` adds the certificates of a PEM
+bundle to them.
 
 `libvoyager.so` installs `std.crash` from its `DT_INIT`, before the
 engine starts and installs its JIT signal handlers. Fatal faults are
