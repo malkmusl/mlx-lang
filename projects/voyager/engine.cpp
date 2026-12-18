@@ -40,6 +40,7 @@
 #include "Chrome.h"
 #include "DeprecatedGlobalSettings.h"
 #include "Document.h"
+#include "DocumentLoader.h"
 #include "Element.h"
 #include "HTMLElement.h"
 #include "FrameSelection.h"
@@ -656,8 +657,15 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
             RefPtr document = tab->frame->document();
             if (document && succeeded)
                 fprintf(stderr, "voyager: tab %d loaded: %s %s\n", tab->id, document->url().string().utf8().data(), document->title().utf8().data());
-            else if (document)
-                fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, document->url().string().utf8().data());
+            else if (!succeeded) {
+                // A load that failed before it was committed (no answer, a
+                // TLS handshake refused) is its provisional loader's: the
+                // document is still the one before it (about:blank at
+                // first), the address asked for the loader's.
+                RefPtr provisional = tab->frame->loader().provisionalDocumentLoader();
+                URL failed = provisional ? provisional->url() : document ? document->url() : URL();
+                fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, failed.string().utf8().data());
+            }
             RefPtr body = document ? document->bodyOrFrameset() : nullptr;
             if (!body || !document->url().protocolIs("voyager"_s))
                 return;
