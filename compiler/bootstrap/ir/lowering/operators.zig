@@ -8,6 +8,7 @@ const lir = @import("../lir.zig");
 const Inst = lir.Inst;
 const lvalue = @import("lvalue.zig");
 const slices = @import("slices.zig");
+const globals = @import("globals.zig");
 const lvalue_semantics = @import("../../semantic/expressions/lvalue.zig");
 
 const Core = enum { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr };
@@ -70,7 +71,7 @@ fn lowerAssignment(builder: anytype, node_index: Node.Index, assignment: Tag) !?
         // An aggregate is assigned by copying its bytes into the target's
         // storage. A field, an element and a pointer's target are that
         // storage; a variable holds its address.
-        const destination = if (isMemoryAggregateTarget(builder, node.data.lhs, target_type))
+        const destination = if (try isMemoryAggregateTarget(builder, node.data.lhs, target_type))
             address
         else
             try builder.emitInst(.{ .opcode = .load, .type_id = target_type, .data = .{ .load = .{ .ptr = address } } });
@@ -107,11 +108,14 @@ fn emitPointerStep(builder: anytype, base: Inst.Index, index: Inst.Index, type_i
     });
 }
 
-fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Type.Id) bool {
+fn isMemoryAggregateTarget(builder: anytype, node_index: Node.Index, type_id: Type.Id) !bool {
     const node = builder.sema.ast_tree.nodes.get(node_index);
     const addressesInlineStorage = node.tag == .field_access or node.tag == .array_access or
         (node.tag == .unary_op and builder.sema.ast_tree.tokens[node.main_token].tag == .dot_asterisk);
     if (!addressesInlineStorage) return false;
+    // Another module's variable named through its module (`other.state =
+    // ...`) is a variable: its word holds the address of its bytes.
+    if (node.tag == .field_access and (try globals.named(builder, node_index)) != null) return false;
     return isMemoryAggregate(builder, type_id);
 }
 
