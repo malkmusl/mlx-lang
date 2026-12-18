@@ -1878,11 +1878,45 @@ and WTF seed from /dev/urandom, which mlxlibc gives foreign software on
 brixOS as the kernel's Linux layer gives Linux programs their paths
 (/dev, /tmp, /etc's accounts and names: sys_calls.brixos.mlx's `named`),
 its reads random_fill's. jsc (185 MB) comes onto a brixfs disk by wget
-and tar, loads with its lib/ and stops in every script in
-sanitizeStackForVMImpl, writing at 0x800000: the main thread's stack
-bounds are not known yet (pthread_getattr_np reads /proc/self/maps,
-which brixOS has not, so the stack is taken as 0 to 8 MiB), which is the
-kernel's and mlxlibc's work on the main thread's identity and stack.
+and tar and loads with its lib/. It stopped in every script in
+sanitizeStackForVMImpl, writing at 0x800000, while the main thread's
+stack bounds were not known (pthread_getattr_np read /proc/self/maps,
+which brixOS has not); they now come from the kernel's memory_region
+(tools/check_brix_libc.sh), and check_brix_webkit.sh's scripts have not
+been run again since.
+
+Voyager runs on brixOS in QEMU: tools/brix_voyager_disk.sh puts it and
+its ten libraries on a brixfs disk (fetched by wget, unpacked by tar,
+checked by sha256sum in brixOS), and tools/brix_voyager_shots.sh boots
+the build's image to the desktop, starts Voyager from the serial shell
+on the CPU compositor with its trace and the network's, and dumps the
+screen as PNG while it opens https://github.com/malkmusl/mlx-lang (the
+default). The page's requests go out by std.http and std.tls on
+brixOS's sockets, it loads in 2 to 3 minutes under TCG and is painted.
+What it took: std.turns keeps no plugin
+export's per-call arena as the program's (std.live read it after its
+unmap); std.live's bus path is read into pages of its own, not into
+--stack-arena's 64 KiB; mlxlibc's O_NONBLOCK (sys_calls.brixos.mlx's
+nonBlocking: the native read waits, and Voyager drains its wake-up pipe
+until EAGAIN); and std.crash names frames in the loader's libraries
+(r_debug's list). Open:
+
+- AVX. brixOS's kernel keeps a thread's SSE registers alone (FXSAVE and
+  FXRSTOR in the trap path, projects/brix/image/blob.mlx; frame.mlx's
+  512-byte Sse) and never turns AVX's state on (CR4.OSXSAVE, XCR0).
+  JavaScriptCore uses AVX where CPUID's AVX bit says so, without looking
+  at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and YARR's SIMD
+  searches are AVX: on a processor with AVX (QEMU's max, any recent
+  machine) the first such regular expression ends Voyager with an
+  illegal instruction. The kernel's part: XSAVE and XRSTOR of a 64-byte
+  aligned area with AVX's state, and the copies of a thread's registers
+  (events, the Linux layer's signal frames) of that size. Until then
+  brix_voyager_shots.sh runs on BRIX_VOYAGER_CPU=max,-avx,-avx2,-fma,-f16c
+  to show the page.
+- GitHub's repository view says "Unable to load page" under its tabs
+  (its React part failed; every request was answered 200): Voyager has no
+  trace of the console's messages yet (its ChromeClient is
+  EmptyChromeClient's), which is where that error would show.
 
 ## Milestones
 
