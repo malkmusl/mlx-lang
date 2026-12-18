@@ -211,6 +211,30 @@ pub const Sema = struct {
         return null;
     }
 
+    /// A method of `owner_type`, wherever the aggregate was declared: a
+    /// module that meets a value of an imported aggregate (a field's, a
+    /// call's result) calls its methods without naming its module.
+    pub fn findAggregateMethod(self: *Sema, owner_type: Type.Id, name: []const u8) std.mem.Allocator.Error!?AggregateMethod {
+        if (self.aggregateMethod(owner_type, name)) |method| return method;
+        const info = self.type_pool.aggregateInfo(owner_type) orelse return null;
+        if (info.owner == 0 or info.owner == @intFromPtr(self)) return null;
+        const owner: *Sema = @ptrFromInt(info.owner);
+        const method = owner.aggregateMethod(owner_type, name) orelse return null;
+        try self.registerExternalAggregateMethod(method);
+        return self.aggregateMethod(owner_type, name);
+    }
+
+    /// A constant of `owner_type`, wherever the aggregate was declared.
+    pub fn findAggregateConstant(self: *Sema, owner_type: Type.Id, name: []const u8) std.mem.Allocator.Error!?AggregateConstant {
+        if (self.aggregateConstant(owner_type, name)) |constant| return constant;
+        const info = self.type_pool.aggregateInfo(owner_type) orelse return null;
+        if (info.owner == 0 or info.owner == @intFromPtr(self)) return null;
+        const owner: *Sema = @ptrFromInt(info.owner);
+        const constant = owner.aggregateConstant(owner_type, name) orelse return null;
+        try self.registerAggregateConstant(constant);
+        return constant;
+    }
+
     pub fn registerAggregateConstant(self: *Sema, constant: AggregateConstant) !void {
         for (self.aggregate_constants.items) |existing| {
             if (existing.owner_type == constant.owner_type and std.mem.eql(u8, existing.name, constant.name)) return;

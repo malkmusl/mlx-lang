@@ -223,6 +223,10 @@ pub const TypePool = struct {
         /// False while the aggregate's fields are being resolved
         /// (reserveAggregate): it has no layout yet.
         complete: bool = true,
+        /// The analysis that declared it (its address; 0: none), which
+        /// holds its methods and constants for any module that meets a
+        /// value of it.
+        owner: usize = 0,
     };
 
     allocator: std.mem.Allocator,
@@ -559,7 +563,9 @@ pub const TypePool = struct {
             inline .@"struct", .@"enum", .@"union", .error_set, .tuple => |aggregate| aggregate.id,
             else => unreachable,
         };
+        const owner = self.aggregates.items[aggregate_id].owner;
         self.aggregates.items[aggregate_id] = .{
+            .owner = owner,
             .kind = kind,
             .fields_start = fields_start,
             .fields_len = @intCast(field_inputs.len),
@@ -570,6 +576,14 @@ pub const TypePool = struct {
             .complete = true,
         };
         self.types.items[type_id].copyability = copyability;
+    }
+
+    pub fn setAggregateOwner(self: *TypePool, type_id: Type.Id, owner: usize) void {
+        const aggregate_id = switch (self.get(type_id).data) {
+            inline .@"struct", .@"enum", .@"union", .error_set, .tuple => |aggregate| aggregate.id,
+            else => return,
+        };
+        self.aggregates.items[aggregate_id].owner = owner;
     }
 
     pub fn aggregateInfo(self: *const TypePool, type_id: Type.Id) ?AggregateInfo {

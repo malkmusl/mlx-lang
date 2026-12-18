@@ -38,6 +38,7 @@ pub fn analyze(sema: anytype, node_index: Node.Index, scope: *Scope) !Type.Id {
     // `Self`, the name it is bound to, and the constants are known to the
     // field types (`bytes: [SIZE]u8`, `next: ?*Self`) and the methods.
     const aggregate_type = try sema.type_pool.reserveAggregate(kind);
+    sema.type_pool.setAggregateOwner(aggregate_type, @intFromPtr(sema));
     try sema.type_values.put(node_index, aggregate_type);
     const result_type = try sema.type_pool.internPrimitive(.type_type);
     try sema.node_types.put(node_index, result_type);
