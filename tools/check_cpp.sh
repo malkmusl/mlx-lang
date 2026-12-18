@@ -82,6 +82,34 @@ printf '#include <stdio.h>\nint first();\nint second();\nint main() { printf("%%
 [[ "$("$work/anon")" == "41 42" ]] || fail "the files' unnamed namespaces: $("$work/anon")"
 echo "ok   the unnamed namespaces of two files of one prefix are apart"
 
+# Two C++ files in one run: the second's bodies wait for the end of its
+# unit as the first's do. A nested class's virtual members, needed at the
+# end of that class while the enclosing class is still incomplete, read
+# there (the first unit's end left the run reading bodies at once) were
+# "incomplete struct or union" (<sstream>'s istringstream::reader in the
+# second file of check_lattice_emit.sh's references).
+cat > "$work/units_first.cpp" << 'EOF'
+#include <stdio.h>
+int nested();
+int streamed();
+int main() { printf("%d %d\n", nested(), streamed()); return 0; }
+EOF
+cat > "$work/units_second.cpp" << 'EOF'
+#include <sstream>
+struct Base { virtual ~Base() {} virtual int read() { return -1; } };
+struct Outer {
+    struct Inner : Base { Outer *owner = 0; int read() override { return owner->value; } };
+    Inner inner;
+    int value = 7;
+    Outer() { inner.owner = this; }
+};
+int nested() { Outer o; Base &b = o.inner; return b.read(); }
+int streamed() { std::istringstream s("12 30"); int a = 0, b = 0; s >> a >> b; return a + b; }
+EOF
+"$cc" -o "$work/units" "$work/units_first.cpp" "$work/units_second.cpp" 2> "$work/units.err" || fail "two C++ files in one run: $(head -3 "$work/units.err")"
+[[ "$("$work/units")" == "7 42" ]] || fail "two C++ files in one run: $("$work/units")"
+echo "ok   two C++ files in one run: the second's bodies wait for its end (a nested class's virtual members)"
+
 # A call whose result is a class declared only is an error (its size,
 # and so how the result comes back, is not known), but not in decltype.
 cat > "$work/incompleteresult.cpp" << 'EOF'
