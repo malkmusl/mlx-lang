@@ -40,6 +40,15 @@
 #   BRIX_VOYAGER_MEMORY   QEMU's -m (6G: the program's 690 MB are read
 #                         into memory and its segments copied)
 #   BRIX_VOYAGER_SMP      processors (4)
+#   BRIX_VOYAGER_CPU      QEMU's -cpu (max). brixOS's kernel keeps a
+#                         thread's SSE registers alone (FXSAVE) and does
+#                         not turn on AVX's state (CR4.OSXSAVE, XCR0);
+#                         QEMU's max says AVX all the same, and
+#                         JavaScriptCore's JIT (YARR's SIMD searches) uses
+#                         AVX where CPUID's AVX bit says so, without
+#                         looking at OSXSAVE: such a regular expression
+#                         ends Voyager with an illegal instruction.
+#                         max,-avx,-avx2,-fma,-f16c is a CPU without AVX
 #   BRIX_VOYAGER_SIZE     the window (1000x680, on the 1024x768 desktop)
 #   BRIX_VOYAGER_ENV      more NAME=VALUE words for Voyager's environment
 #   BRIX_VOYAGER_LIBRARIES  a directory of libraries (files named by their
@@ -49,8 +58,8 @@
 #                         starts (into the snapshot: the disk stays as it
 #                         was made), to try a library without a new disk
 # QEMU without KVM is slow: loading Voyager takes minutes, a page more.
-# Exits 0 when the page loaded, 1 otherwise (the shots are written
-# either way).
+# Exits 0 when the page loaded and Voyager still ran at the last shot,
+# 1 otherwise (the shots are written either way).
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -65,6 +74,7 @@ every_minutes=${BRIX_VOYAGER_EVERY:-5}
 settle=${BRIX_VOYAGER_SETTLE:-120}
 memory=${BRIX_VOYAGER_MEMORY:-6G}
 smp=${BRIX_VOYAGER_SMP:-4}
+cpu=${BRIX_VOYAGER_CPU:-max}
 size=${BRIX_VOYAGER_SIZE:-1000x680}
 symbols=mlx-out/webkit/brix/symbols/voyager
 
@@ -177,7 +187,7 @@ PY
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
-qemu-system-x86_64 -m "$memory" -smp "$smp" -accel tcg,thread=multi -cpu max -vga std -display none \
+qemu-system-x86_64 -m "$memory" -smp "$smp" -accel tcg,thread=multi -cpu "$cpu" -vga std -display none \
     -monitor "unix:$work/monitor,server,nowait" -no-reboot -serial stdio \
     -kernel "$work/brix.img" -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
     -drive "file=$disk,format=raw,if=virtio,snapshot=on" < "$work/input" > "$work/serial.txt" 2>&1 &
@@ -236,6 +246,11 @@ case $state in
         echo "ok   $(output | grep -o 'voyager: tab [0-9]* loaded: .*' | head -n 1) ($minutes min)"
         shot loaded
         sleep "$settle"
+        # (A crash while the page settles fails the run too.)
+        if (( $(output | grep -cE 'voyager: (crashed|failed): ' || true) > 0 )); then
+            echo "FAIL Voyager ended after the page loaded: $(output | grep -oE 'voyager: (crashed|failed): .*' | head -n 1)"
+            state=ended
+        fi
         ;;
     failed) echo "FAIL $(output | grep -o 'voyager: tab [0-9]* failed: .*' | head -n 1) ($minutes min)" ;;
     crashed)
