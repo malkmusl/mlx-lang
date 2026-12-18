@@ -37,7 +37,9 @@ pub const DiagnosticEngine = struct {
     diagnostics: std.ArrayList(Diagnostic),
     source_manager: *const sm.SourceManager,
     error_count: u32 = 0,
-    max_errors: u32 = 100,
+    max_errors: u32 = default_max_errors,
+
+    pub const default_max_errors: u32 = 100;
 
     pub fn init(allocator: std.mem.Allocator, source_manager: *const sm.SourceManager) DiagnosticEngine {
         return .{

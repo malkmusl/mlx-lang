@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer allocator.free(args);
 
     if (args.len < 2) {
-        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm]\n", .{});
+        std.debug.print("Usage: mlx0 <source.mlx> [-o output] [--progress|--quiet] [--trace|--verbose] [--safety=on|off] [--emit=asm] [--max-errors=N]\n", .{});
         return 1;
     }
     const path = args[1];
@@ -46,6 +46,12 @@ pub fn main(init: std.process.Init) !u8 {
     var runtime_safety = true;
     var dump_ast = false;
     var out_path: []const u8 = "out";
+    // The error cap: 100 by default, MLX0_MAX_ERRORS or --max-errors=N
+    // replace it, and 0 lifts it so the whole list can be seen.
+    var max_errors: u32 = diag.DiagnosticEngine.default_max_errors;
+    if (init.environ_map.get("MLX0_MAX_ERRORS")) |text| {
+        max_errors = std.fmt.parseInt(u32, text, 10) catch max_errors;
+    }
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -66,6 +72,11 @@ pub fn main(init: std.process.Init) !u8 {
             runtime_safety = false;
         } else if (std.mem.eql(u8, arg, "--dump-ast")) {
             dump_ast = true;
+        } else if (std.mem.startsWith(u8, arg, "--max-errors=")) {
+            max_errors = std.fmt.parseInt(u32, arg["--max-errors=".len..], 10) catch {
+                std.debug.print("mlx0: --max-errors takes a number (0: no cap)\n", .{});
+                return 1;
+            };
         } else if (std.mem.startsWith(u8, arg, "-o")) {
             if (arg.len == 2) {
                 i += 1;
@@ -85,6 +96,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var engine = diag.DiagnosticEngine.init(allocator, &source_manager);
     defer engine.deinit();
+    engine.max_errors = if (max_errors == 0) std.math.maxInt(u32) else max_errors;
 
     // Stages 1-4: recursively load, lex and parse the complete module graph.
     progress(show_progress, 1, progress_steps, "load and parse module graph");
