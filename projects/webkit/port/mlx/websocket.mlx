@@ -51,7 +51,14 @@ const Socket = struct {
     protocol: [256]u8
     extensions: [256]u8
     closeSent: bool
+    // Set by shutdown (1): the reading thread's next wait returns false.
+    stopping: u32
 }
+
+// How long the reading thread waits on the socket before it looks at
+// `stopping` again (brixOS has no shutdown that wakes it: std.net's
+// shutdown).
+const WAIT_SLICE_MS: isize = 200
 
 // A message on the C heap.
 const Message = struct {
@@ -127,11 +134,27 @@ fn flushTls(socket: *Socket) -> bool {
     return true
 }
 
+// Whether the socket has bytes (or its end) to receive: waited for in
+// slices of WAIT_SLICE_MS until it has, false once shutdown was called.
+fn waitReadable(socket: *Socket) -> bool {
+    while true {
+        if @atomicLoad(u32, &socket.*.stopping, acquire) != 0 { return false }
+        if net.readable(socket.*.fd, WAIT_SLICE_MS) { return @atomicLoad(u32, &socket.*.stopping, acquire) == 0 }
+    }
+    return false
+}
+
 // More of the socket into the TLS client's input (the reading thread's
 // alone: no lock).
 fn fillTls(socket: *Socket) -> bool {
     const room = tls.inputRoom(socket.*.tlsClient)
     if room == 0 { return false }
+    if !waitReadable(socket) {
+        lockTls(socket)
+        _ = tls.endOfInput(socket.*.tlsClient)
+        unlockTls(socket)
+        return false
+    }
     const got = net.receive(socket.*.fd, tls.inputSpace(socket.*.tlsClient), room)
     if got <= 0 {
         lockTls(socket)
@@ -220,6 +243,7 @@ fn fill(socket: *Socket) -> bool {
         }
         return false
     }
+    if !waitReadable(socket) { return false }
     const got = net.receive(socket.*.fd, into, ROOM - socket.*.end)
     if got <= 0 { return false }
     socket.*.end += @intCast(usize, got)
@@ -259,6 +283,7 @@ pub fn connect(url: usize, protocols: usize) -> usize {
     socket.*.start = 0
     socket.*.end = 0
     socket.*.closeSent = false
+    socket.*.stopping = 0
     deflate.init(&socket.*.extension, allocator())
     if secure && !handshake(socket, uri.hostName(&u)) {
         release(@intFromPtr(socket))
@@ -534,9 +559,12 @@ pub fn release(socket: usize) -> void {
     allocator().free(unsafe { @ptrFromInt([*]u8, socket) }, @sizeOf(Socket), 16)
 }
 
-// Shuts the connection so a blocked receive returns (the reading thread
-// then ends, and the owner releases it).
+// Stops the reading thread: a blocked receive returns (an error) within
+// WAIT_SLICE_MS, at once on Linux where std.net's shutdown ends the
+// connection both ways; the owner then releases the socket.
 pub fn shutdown(socket: usize) -> void {
     if socket == 0 { return }
-    _ = std.linux.syscall2(std.linux.SYS_shutdown, @bitCast(usize, socketAt(socket).*.fd), 2)
+    const s = socketAt(socket)
+    @atomicStore(u32, &s.*.stopping, 1, release)
+    net.shutdown(s.*.fd)
 }

@@ -2553,7 +2553,9 @@ and a `%scope`) and written back as inet_ntop writes it
 `connect(&address, timeoutMs)` (non-blocking until connected, then
 blocking, TCP_NODELAY set), `listen`, `accept`, `localAddress` (the port
 the system picked), `send` (all of it), `receive`, `readable` (with a
-timeout), `shutdownWrite`, `close`. `resolve(name, port, found, max,
+timeout), `shutdownWrite`, `shutdown` (both ways, waking a reader
+blocked on Linux; brixOS has no such call, so a reader to be stopped
+waits in slices and looks at a flag of its own), `close`. `resolve(name, port, found, max,
 timeoutMs)` is `std/src/net/dns.mlx`'s (mlxlibc's `getaddrinfo` too):
 an address literal and "localhost" answered at once (127.0.0.1, and ::1
 only where there are IPv6 sockets), then `/etc/hosts`, then the name servers
