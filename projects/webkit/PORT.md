@@ -1871,6 +1871,19 @@ mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
 crash report from brixOS are names there. Nothing of WebKit is compiled
 a second time.
 
+tools/check_brix_webkit.sh runs them in QEMU (not yet one of
+tools/brix_checks.expected's): wtf-runloop, in the boot archive, prints
+what it prints on the host, without a call of the Linux layer. bmalloc
+and WTF seed from /dev/urandom, which mlxlibc gives foreign software on
+brixOS as the kernel's Linux layer gives Linux programs their paths
+(/dev, /tmp, /etc's accounts and names: sys_calls.brixos.mlx's `named`),
+its reads random_fill's. jsc (185 MB) comes onto a brixfs disk by wget
+and tar, loads with its lib/ and stops in every script in
+sanitizeStackForVMImpl, writing at 0x800000: the main thread's stack
+bounds are not known yet (pthread_getattr_np reads /proc/self/maps,
+which brixOS has not, so the stack is taken as 0 to 8 MiB), which is the
+kernel's and mlxlibc's work on the main thread's identity and stack.
+
 ## Milestones
 
 | | Milestone | Done when | Check |
