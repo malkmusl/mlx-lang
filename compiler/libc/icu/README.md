@@ -56,7 +56,9 @@ The data the formatters read at run time is `cldr.dat`
 (`mlx-out/share/mlx-unicode/cldr.dat`, made by `cldr-data`): the library
 looks for it as `$MLX_UNICODE_DATA`, else `../share/mlx-unicode/cldr.dat`
 beside its own directory (where the loader found it, dladdr's path, so on
-brixOS too, which has no /proc/self/maps), else
+brixOS too, which has no /proc/self/maps; then /proc/self/maps's, for a
+library loaded by a relative path when the program has changed its
+directory since: compiler/libc/icu/tests/datadirectory.c), else
 `/usr/share/mlx-unicode/cldr.dat`. A program that takes the library
 elsewhere takes the file with it: Voyager's disk for brixOS has
 `voyager/share/mlx-unicode/cldr.dat` beside `voyager/lib`

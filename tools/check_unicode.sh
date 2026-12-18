@@ -54,6 +54,10 @@
 #       cldr.dat), ... tests/numbers.c, tests/units.c (measure units),
 #       tests/sets.c (uset.h's sets from patterns, u_strToTitle)
 #                                       print what NAME.expected says
+#       tests/datadirectory.c  cldr.dat found beside the library when
+#                              it was loaded by a relative path and the
+#                              program changed its directory before the
+#                              first lookup
 #
 #   tools/check_unicode.sh
 set -euo pipefail
@@ -146,5 +150,12 @@ for test in properties strings calendar calendars charsets locales bundles lists
     diff -u "$tests/$test.expected" "$work/$test.out" || fail "tests/$test.c prints otherwise"
     echo "ok   tests/$test.c"
 done
+
+# The loader's path of the library is relative here (LD_LIBRARY_PATH
+# mlx-out/lib): after a chdir the data is found by /proc/self/maps.
+cc $tests/datadirectory.c -o "$work/datadirectory" || fail "tests/datadirectory.c does not build"
+found=$(run "$work/datadirectory" /) || fail "tests/datadirectory.c fails"
+[ "$found" = "allemand U_ZERO_ERROR" ] || fail "cldr.dat not found after a chdir (a relative path of the library): $found"
+echo "ok   tests/datadirectory.c: cldr.dat found beside a library loaded by a relative path after a chdir"
 
 echo "check_unicode.sh: all checks passed"
