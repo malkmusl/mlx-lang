@@ -232,7 +232,11 @@ process keeps its registers across the timer's preemptions; and
 projects/brix/tools/signals, a line for each step of what signals do
 (handlers, masks, sigtimedwait, EINTR and SA_RESTART, sigsuspend, a
 fault on the alternate stack), which must print what it prints on the
-host.
+host; and projects/brix/tools/pipes, built for Linux as a static
+program: pipe2's and F_SETFL's O_NONBLOCK and a FIFO opened with it (a
+read or write that would wait is EAGAIN, a non-blocking write writes
+what fits, a drain reads until EAGAIN), which must print the host's
+lines too.
 
 ## Memory and the machine's figures
 
@@ -3260,7 +3264,9 @@ The pieces:
     while it does not run; a new program starts with the default ones.
   - pipe.mlx: `Pipe`s (4 KiB ring buffers, their readers and writers
     counted by the descriptors); files.mlx: `Descriptors` (of nodes or
-    pipe ends, with their access mode, O_APPEND, close-on-exec).
+    pipe ends, with their access mode, O_APPEND, O_NONBLOCK,
+    close-on-exec: a pipe's or FIFO's read or write that would wait is
+    EAGAIN with O_NONBLOCK, from pipe2, open or F_SETFL).
   - linux/system.mlx, files.mlx, terminal.mlx, clock.mlx: `System` answers
     Linux's system call numbers (`Number`) and structures for what a
     shell on a terminal needs: read, write, the termios of the serial
