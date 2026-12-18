@@ -559,11 +559,13 @@ pub fn emit(self: anytype, enc: *Encoder, inst_idx: lir.Inst.Index) !void {
             // return or a jump, and the address's low bits are free to say
             // something (a C++ pointer to a member function is an even
             // function address or an odd place in a table).
+            self.finishFrame(enc);
             try enc.alignCode(16);
             try enc.defineSymbol(fn_name);
             try enc.emitPushRbp();
             try enc.emitMovRbpRsp();
             try enc.emitSubRspImm32(self.beginFunction(inst_idx));
+            self.frame_size_at = enc.pos() - 4;
             self.current_function_return_type = inst.type_id;
             const argument_registers = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
             for (argument_registers, 0..) |argument_register, parameter_index| {

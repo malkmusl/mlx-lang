@@ -43,6 +43,10 @@ pub const X86Gen = struct {
     data_size: u64 = 0,
     current_function_return_type: ?u32,
     current_hidden_payload_slot: ?i32,
+    /// Where the current function's `sub rsp, imm32` keeps its size: the
+    /// estimate beginFunction gave, patched to what the function's slots
+    /// took once its code is written (finishFrame).
+    frame_size_at: ?u32 = null,
     verbose: bool,
 
     pub fn init(
@@ -149,6 +153,20 @@ pub const X86Gen = struct {
         }
         bytes = (bytes + 15) & ~@as(u64, 15);
         return @intCast(@min(bytes, std.math.maxInt(u32)));
+    }
+
+    /// The function whose code was written last takes the frame its slots
+    /// need, not beginFunction's estimate: a recursion of large functions
+    /// (the self-hosted compiler's checker) would run out of stack with
+    /// frames sized by their instruction count.
+    pub fn finishFrame(self: *X86Gen, enc: *Encoder) void {
+        const at = self.frame_size_at orelse return;
+        self.frame_size_at = null;
+        const used: u64 = @intCast(@max(self.next_stack_slot, 8));
+        const bytes: u32 = @intCast((used + 16 + 15) & ~@as(u64, 15));
+        const estimate = std.mem.readInt(u32, enc.buf.items[at..][0..4], .little);
+        if (bytes >= estimate) return;
+        std.mem.writeInt(u32, enc.buf.items[at..][0..4], bytes, .little);
     }
 
     // ── stack frame helpers ──────────────────────────────────────────────────
@@ -470,6 +488,7 @@ pub const X86Gen = struct {
                 try self.emitInstBinary(enc, inst_idx);
             }
         }
+        self.finishFrame(enc);
 
         if (self.verbose) std.debug.print("[X86Gen] Binary code generation complete — applying fixups\n", .{});
         try enc.applyFixups();
