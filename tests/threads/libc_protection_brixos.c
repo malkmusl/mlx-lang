@@ -18,14 +18,21 @@
      - a MAP_FIXED mapping inside a reservation is no reservation any more:
        mprotect of the whole range keeps its bytes;
      - mprotect between other protections (a JIT's PROT_READ | PROT_EXEC
-       and back to writable) keeps a mapping's bytes.
+       and back to writable) keeps a mapping's bytes;
+     - fork while another thread changes protections all the time (the
+       table of reserved ranges is under a lock that thread holds most of
+       the time): each child maps, reserves and unmaps, and exits, none
+       is left waiting for a lock no thread of its own will give back.
    Prints a line each and "protection ok", exits 0; on a failure, what
    failed. */
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PAGE 4096
@@ -143,6 +150,63 @@ static void other_protections(void)
     puts("mprotect between other protections keeps a mapping's bytes ok");
 }
 
+static volatile int changing = 1;
+
+/* mprotect of one page to PROT_NONE and back, as fast as it goes. */
+static void *change_protections(void *page)
+{
+    while (changing) {
+        mprotect(page, PAGE, PROT_NONE);
+        mprotect(page, PAGE, PROT_READ | PROT_WRITE);
+    }
+    return 0;
+}
+
+static void fork_while_changing(void)
+{
+    char *page = mmap(0, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED, "mmap for the changing thread failed");
+    if (page == MAP_FAILED)
+        return;
+    pthread_t thread;
+    CHECK(pthread_create(&thread, 0, change_protections, page + PAGE) == 0, "pthread_create failed");
+    int stuck = 0;
+    for (int round = 0; round < 20 && !stuck; round++) {
+        pid_t child = fork();
+        if (child == 0) {
+            char *mine = mmap(0, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mine == MAP_FAILED || mprotect(mine, PAGE, PROT_NONE) != 0 || mprotect(mine, PAGE, PROT_READ | PROT_WRITE) != 0 || munmap(mine, 2 * PAGE) != 0)
+                _exit(4);
+            _exit(0);
+        }
+        CHECK(child > 0, "fork %d failed", round);
+        if (child <= 0)
+            break;
+        /* Up to 10 seconds (QEMU without KVM); a child still there then
+           waits for the lock. */
+        int status = 0;
+        pid_t waited = 0;
+        for (int tries = 0; tries < 1000 && waited == 0; tries++) {
+            waited = waitpid(child, &status, WNOHANG);
+            if (waited == 0) {
+                struct timespec pause = { 0, 10 * 1000 * 1000 };
+                nanosleep(&pause, 0);
+            }
+        }
+        if (waited == 0) {
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+            stuck = 1;
+        }
+        CHECK(!stuck, "the child of fork %d did not end: it waits for the lock of the reserved ranges", round);
+        CHECK(stuck || (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0), "the child of fork %d: wait %d, status 0x%x", round, (int)waited, status);
+    }
+    changing = 0;
+    pthread_join(thread, 0);
+    munmap(page, 4 * PAGE);
+    puts("fork while another thread changes protections: each child maps and protects ok");
+}
+
 int main(void)
 {
     struct sigaction action;
@@ -157,6 +221,7 @@ int main(void)
     dont_need();
     fixed_inside();
     other_protections();
+    fork_while_changing();
     if (failures)
         return 1;
     puts("protection ok");

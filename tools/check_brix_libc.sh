@@ -95,7 +95,8 @@
 #     faults at its address (a wasm memory's guard: JavaScriptCore makes
 #     the fault a trap), mprotect maps them again, MADV_DONTNEED leaves
 #     them reserved, a MAP_FIXED mapping inside one and a JIT's mprotect
-#     between other protections keep their bytes.
+#     between other protections keep their bytes, and a fork while
+#     another thread changes protections leaves the child no lock held.
 #
 #   tools/check_brix_libc.sh [compiler]
 # BRIX_LIBC_SMP selects the QEMU processor count (default 1),
@@ -329,17 +330,18 @@ printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe
 diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.diff" || fail "non-blocking descriptors: $(cat "$work/nonblocking.diff")" "$work/nonblocking.out"
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
-run protection "cprotect"
+run protection "cprotect" 1200
 printf 'mprotect PROT_NONE in a mapping: a touch faults at its address, the rest keeps its bytes ok
 mmap PROT_NONE: a reservation, mprotect maps its pages, its end still faults ok
 MADV_DONTNEED leaves a reserved range reserved, gives back an accessible one'"'"'s pages ok
 a MAP_FIXED mapping inside a reservation keeps its bytes through mprotect ok
 mprotect between other protections keeps a mapping'"'"'s bytes ok
+fork while another thread changes protections: each child maps and protects ok
 protection ok
 exit 0
 ' > "$work/protection.expected"
 diff "$work/protection.expected" "$work/protection.out" > "$work/protection.diff" || fail "PROT_NONE: $(cat "$work/protection.diff")" "$work/protection.out"
-echo "ok   PROT_NONE: mmap's and mprotect's are reservations that fault at the address touched, mprotect maps them again, MADV_DONTNEED keeps them, MAP_FIXED and a JIT's protections keep their bytes"
+echo "ok   PROT_NONE: mmap's and mprotect's are reservations that fault at the address touched, mprotect maps them again, MADV_DONTNEED keeps them, MAP_FIXED and a JIT's protections keep their bytes, a fork's child maps while another thread protected"
 
 run log "cat /devices/klog"
 grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|csignals|csigcalls|cnonblock|cprotect) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
