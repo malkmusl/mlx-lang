@@ -203,6 +203,17 @@ grep -q '^  from middle+0x[0-9a-f]* defined at tests/support/crash_report_cc.c:1
 grep -q '^  from main+0x[0-9a-f]* defined at tests/support/crash_report_cc.c:12$' "$work/crash_c.out" || fail "main (line 12) is not among the C probe's callers" "$work/crash_c.out"
 grep -q '^  from _start+0x' "$work/crash_c.out" || fail "_start is not named" "$work/crash_c.out"
 echo "ok   a crash of mlx-cc's C program names its functions and where they were defined"
+# A frameless leaf whose caller is reached from code without a frame
+# pointer: the leaf's caller from rsp, then the words on the stack that
+# point into code, as for any chain that ends at once.
+"$work/cc/mlx-cc" -fno-inline tests/support/crash_report_chain.c -o "$work/cc/crash_chain" --dynamic-linker="$loader" 2> "$work/cc_chain.err" || fail "the chain probe does not build" "$work/cc_chain.err"
+run_cc crash_chain
+grep -q '^  at leaf+0x[0-9a-f]* defined at tests/support/crash_report_chain.c:9$' "$work/crash_chain.out" || fail "the chain probe's crash is not placed in leaf (line 9)" "$work/crash_chain.out"
+grep -q '^  from trampoline+0x[0-9a-f]* defined at tests/support/crash_report_chain.c:11$' "$work/crash_chain.out" || fail "trampoline (line 11), the leaf's caller, is not named" "$work/crash_chain.out"
+grep -q '^  from outer+0x[0-9a-f]* defined at tests/support/crash_report_chain.c:17$' "$work/crash_chain.out" || fail "outer (line 17) is not found on the stack past a caller without a frame pointer" "$work/crash_chain.out"
+grep -q '^  from main+0x[0-9a-f]* defined at tests/support/crash_report_chain.c:19$' "$work/crash_chain.out" || fail "main (line 19) is not found on the stack past a caller without a frame pointer" "$work/crash_chain.out"
+[[ $(grep -c '^  from trampoline+' "$work/crash_chain.out") -eq 1 ]] || fail "the leaf's caller is said twice" "$work/crash_chain.out"
+echo "ok   past a leaf's caller reached without a frame pointer, the words on the stack still name the callers"
 run_cc crash_cpp
 grep -q '^  at _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/crash_cpp.out" || fail "the C++ crash is not placed in Holder<int>::poke (line 12), mangled and demangled" "$work/crash_cpp.out"
 grep -q '^  from _ZN8geometry7measureEPN8geometry5ShapeE+0x[0-9a-f]* (geometry::measure(geometry::Shape\*)) defined at tests/support/crash_report_cc.cpp:14$' "$work/crash_cpp.out" || fail "geometry::measure (line 14) is not among the callers" "$work/crash_cpp.out"
