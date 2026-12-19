@@ -169,6 +169,90 @@ still call the kernel by Linux's system call numbers.
     37627 free
     37617 free
 
+## The live medium (brixos.iso)
+
+`./mlx build brix` (or `./mlx build brix-iso` for these alone) also makes
+mlx-out/bin/brix/brixos.iso, the system as a live ISO image: everything
+is in EFI/BOOT/BOOTX64.EFI (the loader, the kernel and the boot archive
+with the desktop, its apps and Voyager.app), so brixOS needs nothing
+more of the medium once it started. brixos-lean.iso is the same without
+Voyager (from esp-lean). Today 175 MiB and 39 MiB. Each is
+brix-image --iso (image/iso.mlx, image/fat.mlx) written from its EFI
+application again whenever that changed; it takes under a second.
+
+On a USB stick: write the image to the whole stick, not to a partition
+of it (everything on the stick is lost; `lsblk` names the stick):
+
+    sudo dd if=mlx-out/bin/brix/brixos.iso of=/dev/sdX bs=4M conv=fsync status=progress
+
+(macOS: `of=/dev/rdiskN bs=4m`; on Windows a writer in its "DD image"
+mode, Rufus or balenaEtcher.) Then start the machine from the stick in
+its UEFI boot menu. In a virtual machine, as a CD:
+
+    qemu-system-x86_64 -machine q35 -m 4G -cpu max -serial stdio \
+        -bios /usr/share/ovmf/OVMF.fd -cdrom mlx-out/bin/brix/brixos.iso
+
+or as the stick (`-device qemu-xhci -drive if=none,id=stick,format=raw,file=mlx-out/bin/brix/brixos.iso
+-device usb-storage,drive=stick`), or as a disk (`-drive
+file=...,format=raw,if=virtio`). VirtualBox, VMware and the rest: a
+machine with UEFI firmware ("Enable EFI"), the ISO as its CD. It starts
+from UEFI only: there is no BIOS (legacy) start yet (a BIOS that starts
+it anyway shows "brixOS starts from UEFI only" and halts), and the
+loader is not signed for Secure Boot, which has to be off.
+
+The image, in ISO blocks of 2048 bytes (512-byte sectors in brackets):
+
+    0-15     (0-63)   system area: protective MBR (one partition of type
+                      EE over the image), GPT header (sector 1) and its
+                      128 entries (2-33)
+    16       (64)     primary volume descriptor, volume BRIXOS
+    17                El Torito boot record
+    18                terminator
+    19                boot catalog: validation entry for platform EF
+                      (UEFI), default entry: no emulation, the FAT image
+    20, 21            path tables L and M
+    22-25             directories: /, BOOT, EFI, EFI/BOOT
+    26                README.TXT
+    512      (2048)   the FAT image, the EFI system partition, whole MiB
+                      (BOOT/EFIBOOT.IMG in the ISO's tree)
+    after it          1 MiB; the backup GPT in its last 33 sectors
+
+The GPT's partitions: 1, basic data, read-only, the ISO data from sector
+64 to the FAT image; 2, the EFI system partition, exactly the FAT image.
+They do not overlap (xorriso's layout for an ESP as a GPT partition, as
+Ubuntu's images have it). The MBR is protective, not hybrid: a UEFI
+firmware has to read a GPT, and the protective MBR is what the UEFI
+spec asks of a GPT disk; an MBR partition for the ESP would serve only
+firmware that reads nothing but MBRs, and make the disk's tools
+disagree about it. As a CD a firmware sees no GPT (it looks for one in
+the medium's block 1, 2048 bytes in) and takes the El Torito entry; its
+sector count is the FAT image's sectors where they fit 16 bits, else 0,
+which the UEFI spec makes "from the image to the end of the medium"
+(xorriso writes the same; OVMF reads the count in blocks of the medium,
+so 65535 would be too short for 173 MiB: tried). The FAT is FAT16 or
+FAT32 as its count of clusters (2 KiB, an ISO block each) makes it:
+brixos-lean.iso's is FAT16, brixos.iso's FAT32. Its EFI/BOOT/BOOTX64.EFI
+is also EFI/BOOT/BOOTX64.EFI in the ISO's tree (the same blocks), so
+the ISO's files copied onto a FAT stick start too.
+
+The same EFI application makes the same image, here and in brixOS
+(tools/check_brix_build.sh compares them): the dates are a constant
+(2026-01-01 12:00 UTC), the GUIDs and the FAT's serial number come from
+the content (SHA-256 of what each is for and the application's size and
+wyhash; RFC 9562's version 8). `brix-image --iso-check ISO EFI` reads an
+image back: the MBR, both GPTs and their CRCs, the descriptors, the
+catalog and the tree, the FAT as a reader takes it (its type by the
+count of clusters, both FATs, FAT32's backup boot sector and FSInfo),
+and the loader in the FAT and in the ISO's tree against EFI.
+tools/check_brix_iso.sh reads two images back that way and with the
+readers it finds (xorriso, isoinfo, sgdisk, sfdisk, fdisk, fsck.fat,
+mtools), and boots each under OVMF as a CD, as a USB stick and as a
+virtio or NVMe disk, and each way alone (without the MBR and the GPT as
+a CD, without the El Torito record as a disk).
+
+Not yet: a BIOS start, a loader signed for Secure Boot, and writing the
+image to a stick from brixOS itself.
+
 ## The system on the disk
 
 The boot image holds the kernel and an archive (flux, the tools, the
