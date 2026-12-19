@@ -2263,8 +2263,9 @@ P-384 and P-521); std.asn1 and std.x509 on a small PKI in
 cross-signed copy, expired, after the root's intermediate; two
 intermediates of one name, the first leading nowhere; a root's
 distrust-after date; authorities that all sign one another, whose
-search stops after `x509.SIGNATURES_MAX` signatures; what `x509.explain`
-says of each) in `558_x509_paths_runtime.mlx`; std.sql, the SQLite-compatible engine under
+search stops after `x509.SIGNATURES_MAX` signatures; a root's own basic
+constraints, key usage and path length; what `x509.explain` says of
+each) in `558_x509_paths_runtime.mlx`; std.sql, the SQLite-compatible engine under
 mlx-sqlite3, in `372_sql_runtime.mlx`
 
 **Normative source:** none yet (RFC 8017 for RSA; `tools/check_gcrypt.sh`
