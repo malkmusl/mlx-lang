@@ -28,7 +28,9 @@
 #     no AIA fetching); TLS 1.3-only and 1.2-only servers on X25519 and
 #     P-256 (a HelloRetryRequest), a version not in common (the alert
 #     named); a wildcard, 283 names, addresses; a clock not set. The
-#     reasons as tls.explainCertificate words them.
+#     reasons as tls.explainCertificate words them;
+#   - wget (projects/wget, std.http.client) saying why the handshake
+#     failed: the authority not trusted, named; the server's alert.
 #
 # Skips (exit 0) when openssl is not installed.
 #
@@ -52,6 +54,7 @@ failures=0
 
 compiler=$(tools/ensure_compiler.sh)
 "$compiler" --quiet tools/tls-test/client.mlx -o "$work/client" || { echo "FAIL tools/tls-test/client.mlx does not compile"; exit 1; }
+"$compiler" --quiet projects/wget/main.mlx -o "$work/wget" || { echo "FAIL projects/wget/main.mlx does not compile"; exit 1; }
 tools/tls-test/make_certs.sh "$work/certs"
 certs=$work/certs
 head -c 1048576 /dev/urandom > "$certs/big.bin"
@@ -259,6 +262,30 @@ check "an address not among them" "flags: 2" -- $(on_world leaf-p256 chain-ec) -
 # shellcheck disable=SC2046
 check "a clock before the certificate (unset)" "flags: 4
 failed: bad certificate" -- $(on_world leaf-p256 chain-ec) -- "${google[@]}" --time 1
+
+# wget (std.http.client) says why: check_wget NAME "TEXT" -- SERVER
+# ARGUMENTS; TEXT must be in what it says. Its trust store is the
+# machine's (std.platform's CA_CERTIFICATES), which has none of these
+# throwaway roots; no proxy.
+check_wget() {
+    local name=$1 expected=$2
+    shift 3
+    serve "$@"
+    env -u https_proxy -u HTTPS_PROXY -u http_proxy -u HTTP_PROXY -u no_proxy -u NO_PROXY \
+        timeout 60 "$work/wget" "https://127.0.0.1:$port/" -O "$work/wget.out" > /dev/null 2> "$work/err" || true
+    finish_server
+    if ! grep -qF -- "$expected" "$work/err"; then
+        echo "FAIL $name: not \"$expected\""
+        cat "$work/err"
+        failures=$((failures + 1))
+        return
+    fi
+    echo "ok   $name"
+}
+# shellcheck disable=SC2046
+check_wget "wget: the root not trusted, named" ": the TLS handshake failed (certificate: unknown authority (Mlx Old Root CA))" -- $(on_world leaf-rsa chain-cross)
+# shellcheck disable=SC2046
+check_wget "wget: the server's alert, named" ": the TLS handshake failed (the server sent alert 40 handshake_failure)" -- $(on_world leaf-rsa chain-cross -tls1_3 -ciphersuites TLS_AES_128_CCM_SHA256)
 
 # A megabyte in many records, with its digest compared.
 serve -cert p384.pem -key p384.key -cert_chain intermediate.pem -WWW

@@ -2359,7 +2359,8 @@ chain verified against the system's CA bundle (std.platform's
 `CA_CERTIFICATES`: `/etc/ssl/certs/ca-certificates.crt` on Linux,
 `/system/settings/certificates` on brixOS, loaded when first needed) or a
 trust store given (`setTrustStore`), and refused otherwise unless
-`insecure` is set (why in `tlsFailure` and `certificateFlags`). https://
+`insecure` is set (why in `tlsFailure` and `certificateFlags`, in words
+in `tlsReason`: "certificate: unknown authority (GTS Root R1)"). https://
 goes through an HTTP proxy by CONNECT when the session is given one
 (`setProxy`, `clearProxy`; `std.http.proxy` below): the TLS handshake,
 its server name the origin's, runs in the tunnel, and the connection is
