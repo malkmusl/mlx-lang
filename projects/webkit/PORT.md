@@ -1871,7 +1871,12 @@ They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 690 MB instead of 1.6 GB), and the same links with it to
 mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
 crash report from brixOS are names there. Nothing of WebKit is compiled
-a second time.
+a second time. mlx-ld gives both the same build id (a hash of the bytes
+before the symbol table), which the crash report of a stripped program
+says after its frames (`voyager build-id 8ecc...`); `mlx-name-frames
+REPORT` (`./mlx build mlx-name-frames`) names the report's
+voyager+0xOFFSET frames from the twin in mlx-out/webkit/brix/symbols
+that says the same id, demangled, with where each function was defined.
 
 tools/check_brix_webkit.sh runs them in QEMU (not yet one of
 tools/brix_checks.expected's): wtf-runloop, in the boot archive, prints

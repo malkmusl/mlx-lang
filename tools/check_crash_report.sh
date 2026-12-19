@@ -223,6 +223,29 @@ echo "ok   a crash of mlx-cc's C++ program names its functions mangled and as wr
 run_cc crash_cpp_stripped
 grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*$' "$work/crash_cpp_stripped.out" || fail "the stripped program's frames are not named by the file and offset" "$work/crash_cpp_stripped.out"
 echo "ok   a stripped program's frames are the file and the offset"
+# The build id mlx-ld writes (a GNU build-id note, the same with -s and
+# without): the stripped program's report says it after the frames, and
+# mlx-name-frames names its frames from the twin with the symbols that
+# says the same id, as the twin's own report names them.
+id_line=$(grep -E '^  crash_cpp_stripped build-id [0-9a-f]{32} ' "$work/crash_cpp_stripped.out") || fail "the stripped program's report does not say its build id" "$work/crash_cpp_stripped.out"
+if command -v readelf > /dev/null; then
+    stripped_id=$(readelf -n "$work/cc/crash_cpp_stripped" | awk '/Build ID:/ { print $3 }')
+    twin_id=$(readelf -n "$work/cc/crash_cpp" | awk '/Build ID:/ { print $3 }')
+    [[ -n $stripped_id && $stripped_id == "$twin_id" ]] || fail "the stripped program's build id ($stripped_id) is not its twin's ($twin_id)"
+    [[ $id_line == *" $stripped_id "* ]] || fail "the report's build id is not the program's ($stripped_id): $id_line"
+fi
+"$compiler" --quiet tools/name-frames/main.mlx -o "$work/mlx-name-frames" || fail "mlx-name-frames does not build"
+mkdir -p "$work/twins"
+cp "$work/cc/crash_cpp" "$work/twins/crash_cpp_stripped"
+"$work/mlx-name-frames" "$work/crash_cpp_stripped.out" --symbols="$work/twins" > "$work/named.out" 2> "$work/named.err" || fail "mlx-name-frames left frames unnamed" "$work/named.err"
+grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*: _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/named.out" || fail "mlx-name-frames does not name the stripped program's crash in Holder<int>::poke" "$work/named.out"
+grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/named.out" || fail "mlx-name-frames does not name outer(int) among the callers" "$work/named.out"
+# A twin of another build names nothing.
+mkdir -p "$work/twins/other"
+"$work/cc/mlx-cc" -fno-inline tests/support/crash_report_cc.c -o "$work/twins/other/crash_cpp_stripped" --dynamic-linker="$loader" 2> "$work/other.err" || fail "the C probe does not build as another program" "$work/other.err"
+if "$work/mlx-name-frames" "$work/crash_cpp_stripped.out" --symbols="$work/twins/other" > "$work/other.out" 2> "$work/other.err"; then fail "mlx-name-frames named frames from a twin of another build" "$work/other.out"; fi
+grep -q 'is of another build' "$work/other.err" || fail "mlx-name-frames does not say the twin is of another build" "$work/other.err"
+echo "ok   a stripped program's report says its build id, and mlx-name-frames names its frames from the twin that says the same"
 
 # An inline function's copy in an object whose definition another
 # object's replaced is still called by its own object, and still named

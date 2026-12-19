@@ -47,8 +47,9 @@
 # narrow layout has a repository's files under its About), serial.txt (the
 # serial line: the desktop's log, Voyager's trace, a crash report),
 # klog.txt (the kernel's log at the end) and, after a crash, frames.txt
-# (the report's frames in the stripped program named from its twin in
-# mlx-out/webkit/brix/symbols). URL defaults to
+# (the report's frames in the stripped program named by mlx-name-frames
+# from its twin in mlx-out/webkit/brix/symbols: ./mlx build
+# mlx-name-frames). URL defaults to
 # https://github.com/malkmusl/mlx-lang. Also:
 #   BRIX_VOYAGER_DISK     Voyager from this disk (made or brought up to
 #                         date first by brix_voyager_disk.sh;
@@ -101,7 +102,7 @@ memory=${BRIX_VOYAGER_MEMORY:-6G}
 smp=${BRIX_VOYAGER_SMP:-4}
 cpu=${BRIX_VOYAGER_CPU:-max}
 size=${BRIX_VOYAGER_SIZE:-1000x680}
-symbols=mlx-out/webkit/brix/symbols/voyager
+name_frames=mlx-out/bin/mlx-name-frames
 
 for tool in qemu-system-x86_64 python3; do
     command -v "$tool" > /dev/null || { echo "FAIL no $tool" >&2; exit 1; }
@@ -375,59 +376,16 @@ if kill -0 "$qemu_pid" 2> /dev/null; then
 fi
 keep_serial
 
-# A crash report's frames in the stripped program (voyager+0xOFFSET, an
-# offset in the file) named from its twin with the symbol table: "at" the
-# faulting instruction, "from" a return address (named by the byte before
-# it, the call's).
-if grep -qE '(at|from) voyager\+0x[0-9a-f]+' "$out/serial.txt" && [[ -f $symbols ]]; then
-    grep -oE '(at|from) voyager\+0x[0-9a-f]+' "$out/serial.txt" | awk '!seen[$0]++' > "$work/frames"
-    cat > "$work/frames.py" <<'PY'
-import bisect, struct, sys
-def elf(path):
-    f = open(path, "rb")
-    head = f.read(64)
-    phoff, shoff = struct.unpack_from("<QQ", head, 0x20)
-    phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<HHHHH", head, 0x36)
-    f.seek(phoff)
-    loads = []
-    for i in range(phnum):
-        kind, flags, offset, vaddr, paddr, filesz = struct.unpack("<IIQQQQ", f.read(phentsize)[:40])
-        if kind == 1: loads.append((offset, vaddr, filesz))
-    f.seek(shoff)
-    sections = [struct.unpack("<IIQQQQIIQQ", f.read(shentsize)) for _ in range(shnum)]
-    return f, loads, sections
-_, loads, _ = elf(sys.argv[1])
-f, _, sections = elf(sys.argv[2])
-symtab = next(s for s in sections if s[1] == 2)
-strtab = sections[symtab[6]]
-f.seek(symtab[4])
-data = f.read(symtab[5])
-functions = []
-for name, info, other, shndx, value, size in struct.iter_unpack("<IBBHQQ", data):
-    if info & 15 == 2 and value: functions.append((value, size, name))
-functions.sort()
-starts = [entry[0] for entry in functions]
-def name(offset):
-    f.seek(strtab[4] + offset)
-    text = b""
-    while not text.endswith(b"\0"): text += f.read(256)
-    return text.split(b"\0")[0].decode(errors="replace")
-for line in open(sys.argv[3]):
-    kind, word = line.split()
-    offset = int(word.split("+0x")[1], 16)
-    vaddr = next((v + offset - o for o, v, s in loads if o <= offset < o + s), None)
-    if vaddr is None:
-        print(kind, word, "(in no segment)")
-        continue
-    look = vaddr - 1 if kind == "from" else vaddr
-    at = bisect.bisect_right(starts, look) - 1
-    if at < 0 or look >= functions[at][0] + max(functions[at][1], 1):
-        print(kind, word, "0x%x" % vaddr, "(in no function)")
-        continue
-    print(kind, word, "0x%x" % vaddr, "%s+0x%x" % (name(functions[at][2]), vaddr - functions[at][0]))
-PY
-    python3 -I "$work/frames.py" mlx-out/webkit/brix/bin/voyager "$symbols" "$work/frames" > "$out/frames.txt" || true
-    echo "     the crash's frames named from $symbols: $out/frames.txt"
+# A crash report's frames in a stripped program (voyager+0xOFFSET, an
+# offset in the file: "at" the faulting instruction, "from" a return
+# address) named by mlx-name-frames from the twin with the symbols that
+# says the report's build id (mlx-out/webkit/brix/symbols).
+frame_pattern='(at|from) [^ /:(]+\+0x[0-9a-f]+'
+if grep -qE "$frame_pattern" "$out/serial.txt" && [[ -x $name_frames ]]; then
+    grep -E "$frame_pattern| build-id [0-9a-f]+" "$out/serial.txt" > "$work/report" || true
+    "$name_frames" "$work/report" > "$out/frames.txt" 2> "$work/frames.log" || true
+    sed 's/^/     /' "$work/frames.log"
+    echo "     the crash's frames named: $out/frames.txt"
     head -n 30 "$out/frames.txt" | sed 's/^/       /'
 fi
 [[ $state == loaded ]] || exit 1
