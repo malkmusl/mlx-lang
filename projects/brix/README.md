@@ -3887,6 +3887,12 @@ the open documents in the sidebar, the text in a card with its line
 numbers, Mlx's tokens in the prism's colours, Find, Save and Save as in
 the header, std.ui.chooser for Open. tools/check_brix.sh's native test
 lists the processes and opens itself.
+**Voyager.app** (projects/desktop/apps/Voyager.app, the web browser of
+projects/voyager) ships as a bundle too, so the top bar names Voyager's
+window (app id org.mlx.voyager) "Voyager" and the dock shows its icon,
+and web pages have an app to open with (defaults.conf below). Its
+program does not ship in the image: Voyager and its libraries (690 MB)
+are on a disk of their own (tools/brix_voyager_disk.sh).
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds
