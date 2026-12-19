@@ -1942,8 +1942,9 @@ is 164 MiB with brix-image's packing (raw deflate, std.flate; Voyager's
 from 144 MiB on (projects/brix/README.md). The kernel unpacks
 voyager into pages of its own where it is first started, in 15 to 17
 seconds under TCG; from the launcher's Enter to the start page took 25
-to 32 seconds in QEMU, and Voyager 1.4 GiB of memory by then. The launcher and the dock start the bundle's own
-program, /system/share/apps/Voyager.app/voyager, by that path, from
+to 32 seconds in QEMU, and Voyager 1.4 GiB of memory by then. The
+launcher and the dock start the bundle's own program,
+/system/share/apps/Voyager.app/voyager, by that path, from
 which the loader takes $ORIGIN (projects/desktop/shared/apps.mlx's
 bundleCommand). A bundle's program in neither the bundle nor a PATH
 directory is looked for on the mounted volumes as

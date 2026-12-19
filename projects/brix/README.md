@@ -3208,7 +3208,13 @@ The pieces:
   the kernel's part: from 144 MiB (`Memory.FREE`) on in the Multiboot
   image, after a hole of the file; where the firmware loaded the file
   under the EFI loader, which copies only the blob and the kernel to
-  1 MiB. The kernel keeps its pages out of the frames it hands out.
+  1 MiB (and moves the archive into pages the firmware gives when the
+  file lies within the kernel's part or beyond the 64 GiB the kernel
+  maps). That may be beyond the first GiB, the only one the boot tables
+  map: the kernel maps all of memory first, before anything reads the
+  archive, and keeps the archive's pages out of the frames it hands out.
+  A packed file whose unpacking fails (no memory, damaged bytes) stays
+  the archive's, its pages given back, and the log says why.
 - **The kernel** (projects/brix/kernel), Mlx without std (but
   std.flate, for the archive's packed files), written as
   types that hold their functions and constants (`Space.map`,
