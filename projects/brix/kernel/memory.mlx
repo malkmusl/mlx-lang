@@ -2,7 +2,8 @@
 // Memory.FREE to the end of memory (the Multiboot information's; beyond
 // the GiB the boot tables map, the kernel maps the rest itself at its
 // start, a page directory of 2 MiB pages a GiB under the boot PDPT that
-// every space shares); freed ones are kept on a list. A frame can be shared
+// every space shares), but for the boot archive's pages where it lies
+// there (Frames.archiveStart); freed ones are kept on a list. A frame can be shared
 // (by address spaces after a fork, by files): it counts who holds it and
 // is free when the last one lets it go; a shared page is copied when one
 // of them writes to it (copy on write). Page tables are reached through
@@ -57,7 +58,9 @@ pub const Span = struct {
 pub const Frames = struct {
     // A frame is held by at most this many (sharing more copies it).
     pub const MAX_HOLDERS: usize = 0xFFFF
-    pub const MAX_SPANS: usize = 8
+    // (Room for a firmware's map of many pieces, and for the one more a
+    // boot archive among them makes, cut out of the middle of one.)
+    pub const MAX_SPANS: usize = 16
 
     // The RAM from Memory.FREE on, in spans (the Multiboot memory map's
     // available regions: the one below the hole under 4 GiB, and the ones
@@ -68,8 +71,17 @@ pub const Frames = struct {
     span: usize
     next: usize
     end: usize
-    // The RAM in all (the kernel's own part before FREE included).
+    // The RAM in all (the kernel's own part before FREE included, and
+    // the boot archive's beyond it).
     total: usize
+    // The boot archive's pages where it lies beyond the kernel's own part
+    // (an archive too large for the room below the arena: brix-image puts
+    // it at Memory.FREE in a Multiboot image, the EFI loader leaves it
+    // where the firmware loaded the file): kept out of the spans, mapped
+    // in the kernel's view, never handed out. Both 0 for an archive in
+    // the kernel's own part.
+    archiveStart: usize
+    archiveEnd: usize
     // How many bytes of the kernel's own part (the image and the arena,
     // from Memory.BLOB to Memory.FREE) the firmware's map does not call
     // memory: 0 on every machine the layout suits, and without a map.
@@ -97,6 +109,13 @@ pub const Frames = struct {
         self.*.freeCount = 0
         self.*.spanCount = 0
         self.*.outside = 0
+        self.*.archiveStart = 0
+        self.*.archiveEnd = 0
+        const archive = cpu.BootInfo.get(layout.Info.ARCHIVE_PHYS)
+        if archive >= layout.Memory.FREE {
+            self.*.archiveStart = Page.down(archive)
+            self.*.archiveEnd = Page.up(archive + cpu.BootInfo.get(layout.Info.ARCHIVE_SIZE))
+        }
         var end: usize = 160 * 1024 * 1024
         const mbi = cpu.BootInfo.get(layout.Info.MBI)
         if mbi != 0 {
@@ -108,7 +127,7 @@ pub const Frames = struct {
                 self.readMap(Bytes.read32(info, 48), Bytes.read32(info, 44))
             }
         }
-        if self.*.spanCount == 0 { self.addSpan(self.*.next, Page.down(end)) }
+        if self.*.spanCount == 0 { self.addRam(self.*.next, Page.down(end)) }
         // (Only what the kernel's view reaches.)
         var k: usize = 0
         while k < self.*.spanCount {
@@ -128,6 +147,9 @@ pub const Frames = struct {
             self.*.total += self.*.spans[k].end - self.*.spans[k].start
             k += 1
         }
+        // (The archive's pages are RAM too; below the first span they are
+        // counted with it already.)
+        if self.*.archiveStart > self.*.spans[0].start { self.*.total += self.*.archiveEnd - self.*.archiveStart }
         self.mapRest()
         // The counts first, taken from the start of the free frames.
         const countBytes = Page.up(self.*.end / Page.SIZE * 2)
@@ -156,10 +178,21 @@ pub const Frames = struct {
                 var start = Page.up(base)
                 const stop = Page.down(base + bytes)
                 if start < self.*.next { start = self.*.next }
-                if start < stop { self.addSpan(start, stop) }
+                if start < stop { self.addRam(start, stop) }
             }
             at += size + 4
         }
+    }
+
+    // RAM from `start` to `stop` to hand out: as a span, but for the boot
+    // archive's pages (the parts before and after them).
+    fn addRam(self: *Self, start: usize, stop: usize) -> void {
+        if self.*.archiveEnd <= start || self.*.archiveStart >= stop {
+            self.addSpan(start, stop)
+            return
+        }
+        if start < self.*.archiveStart { self.addSpan(start, self.*.archiveStart) }
+        if self.*.archiveEnd < stop { self.addSpan(self.*.archiveEnd, stop) }
     }
 
     fn addSpan(self: *Self, start: usize, stop: usize) -> void {
@@ -176,27 +209,34 @@ pub const Frames = struct {
     // with some, a page directory (a frame from the start of the free
     // ones) of 2 MiB pages under the boot PDPT, entries another mapping
     // made (the local APIC's) left as they are; nothing for the hole.
+    // (The boot archive's pages too, where they lie beyond the GiB: the
+    // kernel reads its files there.)
     fn mapRest(self: *Self) -> void {
-        const pdpt = Bytes.pointer(layout.Memory.virtual(layout.Memory.BLOB + layout.Blob.PDPT))
         var k: usize = 0
         while k < self.*.spanCount {
-            var physical = self.*.spans[k].start & ~(layout.Memory.HUGE - 1)
-            if physical < layout.Memory.GIB { physical = layout.Memory.GIB }
-            while physical < self.*.spans[k].end {
-                const gib = physical / layout.Memory.GIB
-                if Bytes.read64(pdpt, gib * 8) & Page.PRESENT == 0 {
-                    const directory = self.*.next
-                    self.*.next += Page.SIZE
-                    Bytes.zeroWords(layout.Memory.virtual(directory), Page.SIZE)
-                    Bytes.write64(pdpt, gib * 8, directory | Page.PRESENT | Page.WRITABLE)
-                }
-                const table = Bytes.pointer(layout.Memory.virtual(Bytes.read64(pdpt, gib * 8) & Page.ADDRESS))
-                const slot = (physical / layout.Memory.HUGE) % 512
-                // Present, writable, a 2 MiB page.
-                if Bytes.read64(table, slot * 8) & Page.PRESENT == 0 { Bytes.write64(table, slot * 8, physical | 0x83) }
-                physical += layout.Memory.HUGE
-            }
+            self.mapRange(self.*.spans[k].start, self.*.spans[k].end)
             k += 1
+        }
+        if self.*.archiveEnd > self.*.archiveStart { self.mapRange(self.*.archiveStart, self.*.archiveEnd) }
+    }
+
+    fn mapRange(self: *Self, start: usize, end: usize) -> void {
+        const pdpt = Bytes.pointer(layout.Memory.virtual(layout.Memory.BLOB + layout.Blob.PDPT))
+        var physical = start & ~(layout.Memory.HUGE - 1)
+        if physical < layout.Memory.GIB { physical = layout.Memory.GIB }
+        while physical < end && physical < layout.Memory.MAPPED_LIMIT {
+            const gib = physical / layout.Memory.GIB
+            if Bytes.read64(pdpt, gib * 8) & Page.PRESENT == 0 {
+                const directory = self.*.next
+                self.*.next += Page.SIZE
+                Bytes.zeroWords(layout.Memory.virtual(directory), Page.SIZE)
+                Bytes.write64(pdpt, gib * 8, directory | Page.PRESENT | Page.WRITABLE)
+            }
+            const table = Bytes.pointer(layout.Memory.virtual(Bytes.read64(pdpt, gib * 8) & Page.ADDRESS))
+            const slot = (physical / layout.Memory.HUGE) % 512
+            // Present, writable, a 2 MiB page.
+            if Bytes.read64(table, slot * 8) & Page.PRESENT == 0 { Bytes.write64(table, slot * 8, physical | 0x83) }
+            physical += layout.Memory.HUGE
         }
     }
 

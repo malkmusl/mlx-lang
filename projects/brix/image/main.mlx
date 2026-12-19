@@ -24,7 +24,15 @@
 //               system call stack (to 0x00180000)
 //   0x00200000  the kernel's segments, as linked (from 0x400000)
 //   after it    the archive (page aligned), up to the kernel's arena
-//   0x04000000  the kernel's arena (32 MiB), then the frames it hands out
+//   0x07000000  the kernel's arena (32 MiB), then the frames it hands out
+//   0x09000000  (an archive larger than the room below the arena)
+//
+// An archive that does not fit below the arena (Voyager's 700 MB) lies
+// beyond the kernel's own part: in a Multiboot image from 0x09000000 on,
+// after a gap that is a hole of the file (QEMU reads it as zeros); in an
+// EFI application right after the kernel, the loader leaving it where the
+// firmware loaded the file (efi.mlx). The kernel reads where it is from
+// the boot info and keeps its pages out of the frames (memory.mlx).
 //
 // The kernel runs in the higher half: virtual 0xFFFF800000000000 + the
 // physical address (all of the first GiB), so that user programs keep the
@@ -47,23 +55,18 @@ fn fail(text: []const u8) -> u8 {
     return 1
 }
 
-// The archive ends beyond the kernel's arena: said with the numbers (what
-// has to go, or how far the arena has to move, is the first question).
-fn tooLarge(archivePhys: usize, archiveSize: usize) -> u8 {
-    var text: [256]u8 = undefined
-    const bytes: [*]u8 = &text
-    var length = std.text.append(bytes, 0, 256, "brix-image: the archive does not fit below the kernel's arena: its ")
-    length = std.text.appendUnsigned(bytes, length, 256, archiveSize)
-    length = std.text.append(bytes, length, 256, " bytes from ")
-    length = std.text.appendUnsigned(bytes, length, 256, archivePhys)
-    length = std.text.append(bytes, length, 256, " end ")
-    length = std.text.appendUnsigned(bytes, length, 256, archivePhys + archiveSize - layout.Memory.ARENA)
-    length = std.text.append(bytes, length, 256, " bytes past the arena's start at ")
-    length = std.text.appendUnsigned(bytes, length, 256, layout.Memory.ARENA)
-    length = std.text.append(bytes, length, 256, "\n")
-    say(bytes[0..length])
-    return 1
+// Where the archive goes in memory: right after the kernel (`headEnd`,
+// where it has always been) when it fits below the kernel's arena, else
+// beyond the kernel's own part, from Memory.FREE on (the kernel keeps its
+// pages out of the frames it hands out, memory.mlx).
+fn archivePlace(headEnd: usize, archiveSize: usize) -> usize {
+    if headEnd + archiveSize <= layout.Memory.ARENA { return headEnd }
+    return layout.Memory.FREE
 }
+
+// The most an archive may hold: an EFI application's sizes are 32-bit
+// words, and the memory of a machine that boots it has to hold it whole.
+const ARCHIVE_MOST: usize = 0xC0000000
 
 fn u16At(bytes: [*]const u8, at: usize) -> usize { return @intCast(usize, bytes[at]) | (@intCast(usize, bytes[at + 1]) << 8) }
 fn u32At(bytes: [*]const u8, at: usize) -> usize { return u16At(bytes, at) | (u16At(bytes, at + 2) << 16) }
@@ -344,9 +347,16 @@ fn modeNamed(text: []const u8, width: *usize, height: *usize) -> bool {
 
 // The image written to the file `output` names: as it is, or, the name
 // ending in .efi, inside an EFI application that loads it as a Multiboot
-// loader would (efi.mlx).
-fn writeOut(output: std.string.String, image: [*]u8, total: usize, list: *const Files, testEdid: []const u8) -> u8 {
+// loader would (efi.mlx). `image` holds the head (the blob and the
+// kernel, `head` bytes) and the archive right after it, `total` bytes in
+// all; the archive is to lie at `archivePhys` in memory: right after the
+// head, or (an archive beyond the kernel's own part) at Memory.FREE, after
+// a gap in a Multiboot image (a hole of the file), where the firmware
+// loaded the file under the EFI loader.
+fn writeOut(output: std.string.String, image: [*]u8, head: usize, total: usize, archivePhys: usize, list: *const Files, testEdid: []const u8) -> u8 {
     const outputName = std.string.asSlice(output)
+    const info = layout.Blob.BOOT_INFO
+    const beyond = archivePhys - layout.Memory.BLOB != head
     if outputName.length > 4 && isEfi(outputName[outputName.length - 4..outputName.length]) {
         // The display mode the loader sets, on every display the
         // firmware has: what the archive's settings/display says
@@ -362,8 +372,11 @@ fn writeOut(output: std.string.String, image: [*]u8, total: usize, list: *const 
             }
             f += 1
         }
+        Bytes.put64(image, info + layout.Info.ARCHIVE_AT, head)
         var fileSize: usize = 0
-        const application = efi.build(image, total, &fileSize, displayWidth, displayHeight, testEdid)
+        // (The loader copies the head to where Multiboot would have put
+        // it; the whole image when the archive is part of that.)
+        const application = efi.build(image, total, if beyond { head } else { total }, &fileSize, displayWidth, displayHeight, testEdid)
         if application == null {
             say("brix-image: the EFI loader: ")
             say(assemble.problem())
@@ -373,14 +386,27 @@ fn writeOut(output: std.string.String, image: [*]u8, total: usize, list: *const 
         if !std.fs.writeFile(output.pointer, application.?, fileSize, 420) { return fail("cannot write the EFI application") }
         return 0
     }
-    if !std.fs.writeFile(output.pointer, image, total, 420) { return fail("cannot write the image") }
+    Bytes.put64(image, info + layout.Info.ARCHIVE_AT, archivePhys - layout.Memory.BLOB)
+    if !beyond {
+        if !std.fs.writeFile(output.pointer, image, total, 420) { return fail("cannot write the image") }
+        return 0
+    }
+    // The head, the gap as a hole, the archive from Memory.FREE on.
+    const file = std.fs.open(output.pointer, std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE, 420)
+    if !std.fs.isValid(file) { return fail("cannot write the image") }
+    const at = archivePhys - layout.Memory.BLOB
+    var written = std.fs.writeAllBytes(file, image, head)
+    if written { written = std.fs.seek(file, @bitCast(isize, at), 0) == @bitCast(isize, at) }
+    if written { written = std.fs.writeAllBytes(file, unsafe { @ptrFromInt([*]const u8, @intFromPtr(image) + head) }, total - head) }
+    const closed = std.fs.close(file)
+    if !written || !closed { return fail("cannot write the image") }
     return 0
 }
 
 // brix-image --add IN OUT [NAME=FILE | DIRECTORY/ ...]: IN's image (an
-// EFI application's payload, or a Multiboot image) up to its archive as
-// it is (the blob, the kernel), then an archive of IN's files and the
-// ones named, and the archive's new size in the boot info.
+// EFI application's payload, or a Multiboot image) up to the kernel's end
+// as it is (the blob, the kernel), then an archive of IN's files and the
+// ones named, and the archive's new place and size in the boot info.
 fn addTo(arguments: [][*]const u8) -> u8 {
     const allocator = std.heap.allocator()
     if std.process.count(arguments) < 4 { return fail("usage: brix-image --add IN OUT [NAME=FILE | DIRECTORY/ ...]") }
@@ -406,10 +432,17 @@ fn addTo(arguments: [][*]const u8) -> u8 {
     oldLength -= begins
     const info = layout.Blob.BOOT_INFO
     if oldLength < layout.Memory.KERNEL - layout.Memory.BLOB { return fail("the image to add to is no brix-image") }
-    const archivePhys = u64At(old, info + layout.Info.ARCHIVE_PHYS)
+    // The archive: where the image says it wrote it (Info.ARCHIVE_AT),
+    // else, in an image from before that word, at its place in memory.
+    const oldPhys = u64At(old, info + layout.Info.ARCHIVE_PHYS)
     const oldSize = u64At(old, info + layout.Info.ARCHIVE_SIZE)
-    if archivePhys < layout.Memory.KERNEL || archivePhys - layout.Memory.BLOB + oldSize > oldLength { return fail("the image to add to has no archive where it says") }
-    const archive = archivePhys - layout.Memory.BLOB
+    var archive = u64At(old, info + layout.Info.ARCHIVE_AT)
+    if archive == 0 {
+        if oldPhys < layout.Memory.KERNEL { return fail("the image to add to has no archive where it says") }
+        archive = oldPhys - layout.Memory.BLOB
+    }
+    const head = u64At(old, info + layout.Info.KERNEL_PHYS) + u64At(old, info + layout.Info.KERNEL_SIZE) - layout.Memory.BLOB
+    if head < layout.Memory.KERNEL - layout.Memory.BLOB || head > archive || archive + oldSize > oldLength { return fail("the image to add to has no archive where it says") }
     if old[archive] != 66 || old[archive + 1] != 82 { return fail("the image to add to has no archive where it says") }
 
     // Its files as they are, then the ones named (one of a name that is
@@ -434,11 +467,12 @@ fn addTo(arguments: [][*]const u8) -> u8 {
     if problem != null { return fail(problem.?) }
 
     const archiveSize = list.archiveSize()
-    if archivePhys + archiveSize > layout.Memory.ARENA { return tooLarge(archivePhys, archiveSize) }
-    const total = archive + archiveSize
+    if archiveSize > ARCHIVE_MOST { return fail("the archive holds more than 3 GiB") }
+    const archivePhys = archivePlace(layout.Memory.BLOB + head, archiveSize)
+    const total = head + archiveSize
     const image = allocator.alloc(total, 16).?
     var k: usize = 0
-    while k < archive {
+    while k < head {
         image[k] = old[k]
         k += 1
     }
@@ -446,10 +480,11 @@ fn addTo(arguments: [][*]const u8) -> u8 {
         image[k] = 0
         k += 1
     }
-    list.write(image, archive)
+    list.write(image, head)
+    Bytes.put64(image, info + layout.Info.ARCHIVE_PHYS, archivePhys)
     Bytes.put64(image, info + layout.Info.ARCHIVE_SIZE, archiveSize)
     if !assemble.init() { return fail("no memory for the assembler") }
-    return writeOut(std.process.argument(arguments, 3), image, total, &list, "")
+    return writeOut(std.process.argument(arguments, 3), image, head, total, archivePhys, &list, "")
 }
 
 pub fn main(arguments: [][*]const u8) -> u8 {
@@ -507,10 +542,13 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     const problem = list.addArguments(allocator, arguments, first + 2)
     if problem != null { return fail(problem.?) }
     const archiveSize = list.archiveSize()
+    if archiveSize > ARCHIVE_MOST { return fail("the archive holds more than 3 GiB") }
 
-    const archivePhys = layout.Memory.KERNEL + kernelSize
-    if archivePhys + archiveSize > layout.Memory.ARENA { return tooLarge(archivePhys, archiveSize) }
-    const total = archivePhys + archiveSize - layout.Memory.BLOB
+    // In memory the head (the blob, the kernel) and the archive after it;
+    // where the archive lies at boot, archivePlace says.
+    const head = layout.Memory.KERNEL + kernelSize - layout.Memory.BLOB
+    const archivePhys = archivePlace(layout.Memory.KERNEL + kernelSize, archiveSize)
+    const total = head + archiveSize
     const image = allocator.alloc(total, 16).?
     var z: usize = 0
     while z < total {
@@ -536,7 +574,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         k += 1
     }
 
-    list.write(image, archivePhys - layout.Memory.BLOB)
+    list.write(image, head)
 
     // The blob.
     const virtualEntry = layout.Memory.KERNEL_VIRTUAL + layout.Memory.KERNEL + entry - layout.Memory.LINK_BASE
@@ -555,5 +593,5 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         return 1
     }
 
-    return writeOut(std.process.argument(arguments, first + 1), image, total, &list, testEdid)
+    return writeOut(std.process.argument(arguments, first + 1), image, head, total, archivePhys, &list, testEdid)
 }
