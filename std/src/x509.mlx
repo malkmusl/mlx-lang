@@ -22,7 +22,9 @@
 // ones passed over, a root of the store ending the path even when the
 // server sends a cross-signed copy of it, another issuer tried when the
 // first leads nowhere, and of several paths the one with the fewest
-// flags (verifyPath gives it). An anchor read from a file may carry
+// flags (verifyPath gives it), at most SIGNATURES_MAX signatures
+// checked (a chain made to have too many paths is refused, not searched
+// for hours). An anchor read from a file may carry
 // Mozilla's distrust-after date (distrustAfterIn): it ends no path for
 // a server certificate issued after it. x509.explain says in words what
 // is wrong ("unknown authority (GTS Root R1)").
@@ -1133,6 +1135,14 @@ fn sameCertificate(a: *Certificate, b: *Certificate) -> bool {
 // The most certificates of a chain looked at, and the longest path.
 const CHAIN_MAX: usize = 16
 const DEPTH_MAX: usize = 10
+// The most signatures one search checks. A server can send certificates
+// that all sign one another (one name, one key): their orders are the
+// paths, 7 of them already 13699 paths, and each costs signatures. A
+// chain as servers send them takes a few (2 for Google's); Go's
+// crypto/x509 stops at 100 too (CVE-2018-16875). Once spent, the search
+// ends with the best path found so far, or none (UNKNOWN_CA): a path is
+// never accepted for it.
+pub const SIGNATURES_MAX: usize = 100
 
 // The path verifyPath found from the server's certificate up, for saying
 // what is wrong with a chain (explain).
@@ -1146,6 +1156,9 @@ pub const Path = struct {
     // certificates issued when the server's was.
     anchor: isize
     distrusted: isize
+    // The search spent its SIGNATURES_MAX signatures before it found a
+    // path without a flag (this path is the best before then).
+    gaveUp: bool
 }
 
 // A search for a path (verifyPath): depth first, an anchor tried before
@@ -1169,6 +1182,21 @@ const Search = struct {
     longestFlags: u32
     distrusted: Path
     distrustedFlags: u32
+    // The signatures checked so far; true once SIGNATURES_MAX were and
+    // another was asked for.
+    signatures: usize
+    gaveUp: bool
+}
+
+// Whether `issuer`'s key signed `cert`, out of the search's budget:
+// false once it is spent (gaveUp; the search then ends).
+fn signedBy(search: *Search, cert: *Certificate, issuer: *Certificate) -> bool {
+    if search.*.signatures >= SIGNATURES_MAX {
+        search.*.gaveUp = true
+        return false
+    }
+    search.*.signatures += 1
+    return verifySignedBy(cert, issuer)
 }
 
 fn bitCount(flags: u32) -> usize {
@@ -1190,11 +1218,12 @@ fn keep(search: *Search, into: *Path, depth: usize, anchor: isize, distrusted: i
     into.*.length = depth + 1
     into.*.anchor = anchor
     into.*.distrusted = distrusted
+    into.*.gaveUp = false
 }
 
 // Goes on from the chain's certificate `at`, the path's `depth`th, with
 // the flags of the path below it: true once a path without a flag is
-// found (the search is over).
+// found or the signatures are spent (the search is over).
 fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
     const current: *Certificate = &search.*.chain[at]
     search.*.indices[depth] = at
@@ -1213,7 +1242,7 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
         var total = flags
         if sameCertificate(anchor, current) {
             ends = true
-        } else if mayHaveIssued(anchor, current) && verifySignedBy(current, anchor) {
+        } else if mayHaveIssued(anchor, current) && signedBy(search, current, anchor) {
             ends = true
             if current.*.signatureHash == hash.Algorithm.sha1 { total = total | INSECURE }
             total = total | validityFlags(anchor, search.*.moment)
@@ -1231,6 +1260,7 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
                 if total == 0 { return true }
             }
         }
+        if search.*.gaveUp { return true }
         index += 1
     }
     if depth + 1 >= DEPTH_MAX { return false }
@@ -1240,12 +1270,13 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
     while index < search.*.count && index < CHAIN_MAX {
         if !search.*.used[index] {
             const candidate: *Certificate = &search.*.chain[index]
-            if mayHaveIssued(candidate, current) && mayActAsCa(candidate, depth) && verifySignedBy(current, candidate) {
+            if mayHaveIssued(candidate, current) && mayActAsCa(candidate, depth) && signedBy(search, current, candidate) {
                 search.*.used[index] = true
                 const done = extend(search, index, depth + 1, if sha1 { flags | INSECURE } else { flags })
                 search.*.used[index] = false
                 if done { return true }
             }
+            if search.*.gaveUp { return true }
         }
         index += 1
     }
@@ -1276,11 +1307,15 @@ pub fn verifyChain(store: *TrustStore, chain: [*]Certificate, count: usize, host
 // expired cross-signed copy of a root does not spoil a chain that the
 // root itself ends. An anchor whose distrust-after date is before the
 // server's certificate was issued ends no path (UNKNOWN_CA, path's
-// `distrusted` naming it when no other anchor does).
+// `distrusted` naming it when no other anchor does). At most
+// SIGNATURES_MAX signatures are checked (path's `gaveUp` once they were
+// spent): a chain made to have too many paths is refused, not searched
+// for hours.
 pub fn verifyPath(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, path: *Path) -> u32 {
     path.*.length = 0
     path.*.anchor = -1
     path.*.distrusted = -1
+    path.*.gaveUp = false
     if count == 0 { return GENERIC_ERROR }
     const flags = leafFlags(&chain[0], host)
     var search: Search = undefined
@@ -1300,16 +1335,21 @@ pub fn verifyPath(store: *TrustStore, chain: [*]Certificate, count: usize, host:
     search.longestFlags = 0
     search.distrusted.distrusted = -1
     search.distrustedFlags = 0
+    search.signatures = 0
+    search.gaveUp = false
     _ = extend(&search, 0, 0, 0)
     if search.found {
         path.* = search.best
+        path.*.gaveUp = search.gaveUp
         return flags | search.bestFlags
     }
     if search.distrusted.distrusted >= 0 {
         path.* = search.distrusted
+        path.*.gaveUp = search.gaveUp
         return flags | search.distrustedFlags | UNKNOWN_CA
     }
     path.* = search.longest
+    path.*.gaveUp = search.gaveUp
     return flags | search.longestFlags | UNKNOWN_CA
 }
 
@@ -1492,6 +1532,11 @@ pub fn explain(store: *TrustStore, chain: [*]Certificate, count: usize, host: []
             sayName(&words, top, top.*.issuer)
             if sameBytes(bytesOf(top, top.*.issuer), bytesOf(top, top.*.subject)) { say(&words, ", self-signed") }
             say(&words, ")")
+        }
+        if path.gaveUp {
+            say(&words, "; the search for a path stopped after ")
+            sayNumber(&words, @intCast(i64, SIGNATURES_MAX), 0)
+            say(&words, " signatures")
         }
     }
     if (flags & BAD_IDENTITY) != 0 {
