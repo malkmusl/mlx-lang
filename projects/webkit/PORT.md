@@ -1926,6 +1926,14 @@ the following error during render") and its repository view said
 "Unable to load page" under its tabs, although every request was
 answered 200 (on the host too, MLX_UNICODE_DATA naming no file).
 
+The image ships Voyager.app (projects/desktop/apps), so the top bar
+names Voyager's window "Voyager" and the dock shows its icon; its
+program stays on the disk. The launcher and the dock start it from
+there: a bundle's program in no PATH directory is looked for on the
+mounted volumes as /volumes/VOLUME/PROGRAM/PROGRAM, the layout of the
+disk's voyager/voyager, and started by that path, from which the loader
+takes $ORIGIN (projects/desktop/shared/apps.mlx's programOnVolumes).
+
 AVX: JavaScriptCore uses AVX where CPUID's AVX bit says so, without
 looking at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and
 YARR's SIMD searches are AVX. While brixOS's kernel kept a thread's SSE

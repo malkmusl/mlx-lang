@@ -3892,7 +3892,13 @@ projects/voyager) ships as a bundle too, so the top bar names Voyager's
 window (app id org.mlx.voyager) "Voyager" and the dock shows its icon,
 and web pages have an app to open with (defaults.conf below). Its
 program does not ship in the image: Voyager and its libraries (690 MB)
-are on a disk of their own (tools/brix_voyager_disk.sh).
+are on a disk of their own (tools/brix_voyager_disk.sh). So apps.mlx
+looks for a program that is in no PATH directory (/system/programs) on
+the mounted volumes, as /volumes/VOLUME/PROGRAM/PROGRAM, the layout of a
+self-contained program's disk (voyager/voyager, its libraries in
+voyager/lib through its run path $ORIGIN/lib), and starts it by that
+path: brixOS's loader takes $ORIGIN from the name a program is started
+by.
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds

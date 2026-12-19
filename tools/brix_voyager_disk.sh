@@ -24,6 +24,13 @@
 # No fonts.conf: std.fontconfig's fallback reads std.platform's FONTS,
 # /system/fonts on brixOS, where the image has DejaVu Sans and Sans Mono.
 #
+# The image ships Voyager.app (its name and icon for the launcher, the
+# dock and the top bar; Exec voyager), and the desktop starts Voyager
+# from this disk: a program in no PATH directory is looked for on the
+# mounted volumes as /volumes/VOLUME/PROGRAM/PROGRAM and started by that
+# path (projects/desktop/shared/apps.mlx), so voyager/voyager on any
+# volume will do.
+#
 # There is no host tool that writes files into a brixfs image (the
 # writer is the kernel's), so brixOS writes them, as
 # tools/check_brix_selfhost.sh moves its payload in: our tar packs the
