@@ -2259,7 +2259,11 @@ std.crypto against its standards' vectors in `362_crypto_symmetric_runtime.mlx`
 (HMAC, HKDF, PBKDF2, AES, GCM, key wrap, ChaCha20-Poly1305) and
 `363_crypto_public_key_runtime.mlx` (X25519, Ed25519, ECDSA and ECDH on P-256,
 P-384 and P-521); std.asn1 and std.x509 on a small PKI in
-`364_x509_runtime.mlx`; std.sql, the SQLite-compatible engine under
+`364_x509_runtime.mlx`, and on chains as servers send them (a root's
+cross-signed copy, expired, after the root's intermediate; two
+intermediates of one name, the first leading nowhere; a root's
+distrust-after date; what `x509.explain` says of each) in
+`558_x509_paths_runtime.mlx`; std.sql, the SQLite-compatible engine under
 mlx-sqlite3, in `372_sql_runtime.mlx`
 
 **Normative source:** none yet (RFC 8017 for RSA; `tools/check_gcrypt.sh`
