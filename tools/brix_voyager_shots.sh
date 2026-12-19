@@ -3,16 +3,28 @@
 # "On brixOS"): the build's boot image (mlx-out/bin/brix/brix.img) boots
 # to the desktop, kepler as the screen service (desktop.service enabled,
 # the login disabled, its log on the serial line), and Voyager linked for
-# brixOS starts from the serial shell, from the disk of
-# tools/brix_voyager_disk.sh (/volumes/disk0/voyager, its libraries
-# through $ORIGIN/lib), on the CPU compositor (QEMU has no card of ours:
-# --no-gpu-compositing), with VOYAGER_TRACE and MLX_NETWORK_TRACE (each
-# request, the page's end and its console's messages, "CONSOLE ...", on
-# the serial line) and JSC_usePollingTraps
-# (VMTraps by polling: JavaScriptCore stops its thread without a signal),
-# and opens URL. The screen is dumped through QEMU's monitor as PNG every
-# few minutes, when the trace says the page loaded (or failed), and a
-# while after that; a crash report of Voyager's ends the wait.
+# brixOS starts on the CPU compositor (QEMU has no card of ours), with
+# VOYAGER_TRACE and MLX_NETWORK_TRACE (each request, the page's end and
+# its console's messages, "CONSOLE ...", on the serial line) and
+# JSC_usePollingTraps (VMTraps by polling: JavaScriptCore stops its
+# thread without a signal), and opens URL.
+#
+# Where the image carries Voyager.app whole (the build's brix.img does
+# where WebKit's tree is: /system/share/apps/Voyager.app with voyager,
+# its libraries in lib/ and cldr.dat in share/), Voyager starts from
+# there as a user starts it, no disk needed: Super opens the launcher,
+# "voyager" is typed and Enter starts the bundle's program
+# (projects/desktop/shared/apps.mlx), the desktop's environment carrying
+# the settings above (desktop.service's env lines, MLX_COMPOSITING=cpu);
+# when its start page (voyager://about) is up, Ctrl+L and URL typed into
+# its address bar and Enter open the page. BRIX_VOYAGER_DISK, or an image
+# without Voyager.app (brix-lean.img), starts it from the serial shell
+# from the disk of tools/brix_voyager_disk.sh instead
+# (/volumes/disk0/voyager, its libraries through $ORIGIN/lib,
+# --no-gpu-compositing), with URL on its command line. The screen is
+# dumped through QEMU's monitor as PNG every few minutes, when the trace
+# says the page loaded (or failed), and a while after that; a crash
+# report of Voyager's ends the wait.
 #
 # The guest reaches the site directly (QEMU's user network). Where TLS
 # is intercepted on the way, the interceptor's CA must be in the guest's
@@ -20,13 +32,15 @@
 # settings/certificates being projects/brix/settings/certificates and the
 # PEM file $BRIX_EXTRA_CA_FILE (default $SSL_CERT_FILE) after it. That
 # copy lives in a temporary directory (TMPDIR) for the run and is
-# deleted with it; nothing of it goes into the output directory. The
-# disk is used with QEMU's snapshot=on: the run's writes (the profile,
-# the cache) are dropped, and the disk stays as it was made.
+# deleted with it; nothing of it goes into the output directory. A disk
+# is used with QEMU's snapshot=on: the run's writes (the profile, the
+# cache) are dropped, and the disk stays as it was made.
 #
 #   tools/brix_voyager_shots.sh [OUTDIR [URL]]
 #
-# OUTDIR (default mlx-out/shots/voyager-brix) gets NN-MMm.png (every
+# OUTDIR (default mlx-out/shots/voyager-brix) gets 00-desktop.png, from
+# the image's Voyager.app launcher.png (the launcher with "voyager"
+# typed) and started.png (Voyager's start page), NN-MMm.png (every
 # BRIX_VOYAGER_EVERY minutes, default 5), loaded.png and final.png, for a
 # page that loaded scrolled.png (twelve lines further down: Down on QEMU's
 # keyboard, which kepler gives Voyager, WebKit's 40 pixels a line; GitHub's
@@ -36,13 +50,15 @@
 # (the report's frames in the stripped program named from its twin in
 # mlx-out/webkit/brix/symbols). URL defaults to
 # https://github.com/malkmusl/mlx-lang. Also:
-#   BRIX_VOYAGER_DISK     the disk (mlx-out/brix/voyager-disk.img; made or
-#                         brought up to date first by brix_voyager_disk.sh)
+#   BRIX_VOYAGER_DISK     Voyager from this disk (made or brought up to
+#                         date first by brix_voyager_disk.sh;
+#                         mlx-out/brix/voyager-disk.img for an image
+#                         without Voyager.app), not from the image
 #   BRIX_VOYAGER_IMAGE    the boot image (mlx-out/bin/brix/brix.img)
 #   BRIX_VOYAGER_TIMEOUT  minutes to wait for the page (60)
 #   BRIX_VOYAGER_SETTLE   seconds from the page's end to the last shot (120)
-#   BRIX_VOYAGER_MEMORY   QEMU's -m (6G: the program's 690 MB are read
-#                         into memory and its segments copied)
+#   BRIX_VOYAGER_MEMORY   QEMU's -m (6G: the program's 690 MB are read or
+#                         unpacked into memory and its segments copied)
 #   BRIX_VOYAGER_SMP      processors (4)
 #   BRIX_VOYAGER_CPU      QEMU's -cpu (max). brixOS's kernel turns on
 #                         AVX's state where CPUID says XSAVE (CR4.OSXSAVE,
@@ -50,7 +66,9 @@
 #                         JavaScriptCore's JIT may use AVX (YARR's SIMD
 #                         searches look at CPUID's AVX bit alone).
 #                         max,-avx,-avx2,-fma,-f16c is a CPU without AVX
-#   BRIX_VOYAGER_SIZE     the window (1000x680, on the 1024x768 desktop)
+#   BRIX_VOYAGER_SIZE     the window from the disk (1000x680, on the
+#                         1024x768 desktop; from the launcher Voyager
+#                         takes its own)
 #   BRIX_VOYAGER_ENV      more NAME=VALUE words for Voyager's environment
 #   BRIX_VOYAGER_LIBRARIES  a directory of libraries (files named by their
 #                         sonames) to use over the disk's: they go into the
@@ -58,7 +76,9 @@
 #                         over /volumes/disk0/voyager/lib before Voyager
 #                         starts (into the snapshot: the disk stays as it
 #                         was made), to try a library without a new disk
-# QEMU without KVM is slow: loading Voyager takes minutes, a page more.
+#                         (with the disk only)
+# QEMU without KVM is slow: loading Voyager takes a minute or more (the
+# kernel unpacks the image's 690 MB in about 15 s), a page more.
 # Exits 0 when the page loaded and Voyager still ran at the last shot,
 # 1 otherwise (the shots are written either way).
 set -euo pipefail
@@ -71,8 +91,8 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 out=${1:-mlx-out/shots/voyager-brix}
 url=${2:-https://github.com/malkmusl/mlx-lang}
-disk=${BRIX_VOYAGER_DISK:-mlx-out/brix/voyager-disk.img}
 image=${BRIX_VOYAGER_IMAGE:-mlx-out/bin/brix/brix.img}
+disk=${BRIX_VOYAGER_DISK:-}
 extra_ca=${BRIX_EXTRA_CA_FILE:-${SSL_CERT_FILE:-}}
 timeout_minutes=${BRIX_VOYAGER_TIMEOUT:-60}
 every_minutes=${BRIX_VOYAGER_EVERY:-5}
@@ -93,8 +113,15 @@ if [[ -n $extra_ca && ! -r $extra_ca ]]; then
     echo "FAIL the extra CA file $extra_ca cannot be read" >&2
     exit 1
 fi
-# The disk, made or brought up to date (nothing to do while it is).
-tools/brix_voyager_disk.sh --no-build "$disk"
+# Voyager from the image's Voyager.app, or from a disk: the one named,
+# made or brought up to date (nothing to do while it is).
+if [[ -z $disk ]] && LC_ALL=C grep -qaF 'share/apps/Voyager.app/voyager' "$image"; then
+    source=image
+else
+    source=disk
+    disk=${disk:-mlx-out/brix/voyager-disk.img}
+    tools/brix_voyager_disk.sh --no-build "$disk"
+fi
 
 mkdir -p "$out"
 work=$(mktemp -d)
@@ -120,16 +147,28 @@ fi
 services=projects/brix/settings/init/services
 sed -e 's/^exec = kepler$/exec = kepler --verbose/' -e '/^disabled = yes$/d' -e '$a log = console' -e '$a env = MLX_COMPOSITOR_LOG=-' "$services/desktop.service" > "$work/desktop.service"
 grep -q '^exec = kepler --verbose$' "$work/desktop.service" || fail "desktop.service is not the shipped one"
+if [[ $source == image ]]; then
+    # What the launcher's Voyager is started with: the desktop's
+    # environment (each word of BRIX_VOYAGER_ENV a line too).
+    for word in VOYAGER_TRACE=1 MLX_NETWORK_TRACE=1 JSC_usePollingTraps=true MLX_COMPOSITING=cpu ${BRIX_VOYAGER_ENV:-}; do
+        echo "env = $word" >> "$work/desktop.service"
+    done
+fi
 { cat "$services/login.service"; echo 'disabled = yes'; } > "$work/login.service"
 libraries=()
 copy=
 if [[ -n ${BRIX_VOYAGER_LIBRARIES:-} ]]; then
+    [[ $source == disk ]] || fail "BRIX_VOYAGER_LIBRARIES goes with a disk (BRIX_VOYAGER_DISK)"
     for library in "$BRIX_VOYAGER_LIBRARIES"/*.so*; do
         libraries+=("share/voyager/lib/$(basename "$library")=$library")
         copy="$copy /system/share/voyager/lib/$(basename "$library")"
     done
     (( ${#libraries[@]} > 0 )) || fail "no libraries in $BRIX_VOYAGER_LIBRARIES"
     copy="cp$copy /volumes/disk0/voyager/lib/ || exit 1"
+fi
+start=()
+if [[ $source == disk ]]; then
+    start=("share/voyager/run=$work/run")
 fi
 cat > "$work/run" <<EOF
 # Voyager from the disk of tools/brix_voyager_disk.sh, on the desktop.
@@ -141,8 +180,8 @@ exec /volumes/disk0/voyager/voyager --no-gpu-compositing --size $size --profile 
 EOF
 mlx-out/bin/brix-image --add "$image" "$work/brix.img" "settings/certificates=$work/certificates" \
     "settings/init/services/desktop.service=$work/desktop.service" "settings/init/services/login.service=$work/login.service" \
-    "share/voyager/run=$work/run" "${libraries[@]}" > /dev/null
-echo "ok   a copy of $image: the desktop as the screen service, $(grep -c 'BEGIN CERTIFICATE' "$work/certificates") certificates in its trust store, Voyager's start in /system/share/voyager/run"
+    "${start[@]}" "${libraries[@]}" > /dev/null
+echo "ok   a copy of $image: the desktop as the screen service, $(grep -c 'BEGIN CERTIFICATE' "$work/certificates") certificates in its trust store, Voyager $(if [[ $source == image ]]; then echo "from its Voyager.app, by the launcher"; else echo "from $disk, by /system/share/voyager/run"; fi)"
 (( ${#libraries[@]} == 0 )) || echo "     with ${#libraries[@]} libraries of $BRIX_VOYAGER_LIBRARIES over those of the disk"
 
 # The QEMU monitor on a socket.
@@ -192,10 +231,12 @@ PY
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
+drive=()
+[[ $source == disk ]] && drive=(-drive "file=$disk,format=raw,if=virtio,snapshot=on")
 qemu-system-x86_64 -m "$memory" -smp "$smp" -accel tcg,thread=multi -cpu "$cpu" -vga std -display none \
     -monitor "unix:$work/monitor,server,nowait" -no-reboot -serial stdio \
     -kernel "$work/brix.img" -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-    -drive "file=$disk,format=raw,if=virtio,snapshot=on" < "$work/input" > "$work/serial.txt" 2>&1 &
+    "${drive[@]}" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/input"
 # wait_for PATTERN [COUNT [TENTHS]]: COUNT lines matching PATTERN within
@@ -211,16 +252,62 @@ wait_for() {
 for _ in $(seq 1 100); do [[ -S $work/monitor ]] && break; sleep 0.1; done
 booted=$SECONDS
 wait_for '^brixOS: net0 is 10.0.2.15, gateway 10.0.2.2, name server 10.0.2.3 (DHCP)$' 1 3000
-wait_for '^brixOS: /devices/disk0, ' 1 3000
+[[ $source == image ]] || wait_for '^brixOS: /devices/disk0, ' 1 3000
 wait_for '^root@brix:[^#]*# ' 1 3000
 wait_for '^layer: horizon ' 1 6000
 sleep 5
-echo "ok   brixOS is up with the desktop ($(( SECONDS - booted )) s): net0 by DHCP, the disk, the serial shell, kepler with its top bar"
+echo "ok   brixOS is up with the desktop ($(( SECONDS - booted )) s): net0 by DHCP,$([[ $source == image ]] || echo " the disk,") the serial shell, kepler with its top bar"
 shot 00-desktop
 
-printf 'flux /system/share/voyager/run &\r' >&3
-started=$SECONDS
-echo "ok   Voyager started from the serial shell: $url"
+# keys TEXT: TEXT typed on QEMU's keyboard (a URL's characters).
+keys() {
+    local text=$1 names=() c i
+    for (( i = 0; i < ${#text}; i++ )); do
+        c=${text:i:1}
+        case $c in
+            [a-z0-9]) names+=("sendkey $c") ;;
+            [A-Z]) names+=("sendkey shift-${c,,}") ;;
+            .) names+=("sendkey dot") ;;
+            /) names+=("sendkey slash") ;;
+            :) names+=("sendkey shift-semicolon") ;;
+            -) names+=("sendkey minus") ;;
+            _) names+=("sendkey shift-minus") ;;
+            =) names+=("sendkey equal") ;;
+            \?) names+=("sendkey shift-slash") ;;
+            \&) names+=("sendkey shift-7") ;;
+            %) names+=("sendkey shift-5") ;;
+            \#) names+=("sendkey shift-3") ;;
+            +) names+=("sendkey shift-equal") ;;
+            *) fail "no key for \"$c\" in the URL" ;;
+        esac
+    done
+    monitor "${names[@]}"
+}
+if [[ $source == image ]]; then
+    # As a user starts it: the launcher (Super), its name, Enter; then
+    # the URL in its address bar (Ctrl+L) once its start page is up.
+    monitor "sendkey meta_l"
+    sleep 5
+    keys voyager
+    sleep 5
+    shot launcher
+    monitor "sendkey ret"
+    started=$SECONDS
+    echo "ok   Voyager started from the launcher (Super, \"voyager\", Enter): /system/share/apps/Voyager.app/voyager"
+    wait_for '^voyager: tab [0-9]* loaded: voyager://about' 1 18000
+    echo "ok   its start page is up ($(( SECONDS - started )) s; $(output | grep -o 'vfs: share/apps/Voyager.app/voyager unpacked .*' | to_end head -n 1))"
+    sleep 10
+    shot started
+    monitor "sendkey ctrl-l"
+    sleep 2
+    keys "$url"
+    monitor "sendkey ret"
+    echo "ok   $url typed into its address bar"
+else
+    printf 'flux /system/share/voyager/run &\r' >&3
+    started=$SECONDS
+    echo "ok   Voyager started from the serial shell: $url"
+fi
 # The wait: the page's end, a crash, QEMU's end or the time.
 state=timeout
 shots=1
@@ -229,7 +316,7 @@ seen=0
 while (( SECONDS - started < timeout_minutes * 60 )); do
     if ! kill -0 "$qemu_pid" 2> /dev/null; then state=qemu; break; fi
     text=$(output)
-    if grep -q 'voyager: tab [0-9]* loaded: ' <<< "$text"; then state=loaded; break; fi
+    if grep 'voyager: tab [0-9]* loaded: ' <<< "$text" | to_end grep -qv 'loaded: voyager:'; then state=loaded; break; fi
     if grep -q 'voyager: tab [0-9]* failed: ' <<< "$text"; then state=failed; break; fi
     if grep -qE 'voyager: (crashed|failed): |voyager: the page has no main frame|voyager: .* is no URL' <<< "$text"; then state=crashed; break; fi
     # Progress: the trace's lines so far.
@@ -248,7 +335,7 @@ done
 minutes=$(( (SECONDS - started) / 60 ))
 case $state in
     loaded)
-        echo "ok   $(output | grep -o 'voyager: tab [0-9]* loaded: .*' | to_end head -n 1) ($minutes min)"
+        echo "ok   $(output | grep -o 'voyager: tab [0-9]* loaded: .*' | grep -v 'loaded: voyager:' | to_end head -n 1) ($minutes min)"
         shot loaded
         sleep "$settle"
         # (A crash while the page settles fails the run too.)
