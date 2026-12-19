@@ -17,7 +17,19 @@
 //
 // verifyChain answers with the flags GIO's GTlsCertificateFlags has
 // (UNKNOWN_CA, BAD_IDENTITY, NOT_ACTIVATED, EXPIRED, INSECURE,
-// GENERIC_ERROR), 0 for a chain that is good.
+// GENERIC_ERROR), 0 for a chain that is good. The path is searched for
+// as browsers do: the certificates the server sent in any order, extra
+// ones passed over, a root of the store ending the path even when the
+// server sends a cross-signed copy of it, another issuer tried when the
+// first leads nowhere, an anchor held to its own basic constraints, key
+// usage and path length as an intermediate is, and of several paths the
+// one with the fewest flags (verifyPath gives it), at most SIGNATURES_MAX
+// signatures checked (a chain made to have too many paths is refused,
+// not searched for hours). An anchor read from a file may carry
+// Mozilla's distrust-after date (distrustAfterIn): it ends no path for
+// a server certificate issued after it. x509.explain says in words what
+// is wrong ("unknown authority (GTS Root R1)"), a control character of a
+// certificate's names (the server's text) written "?".
 
 const std = @import("std")
 const asn1 = @import("./asn1.mlx")
@@ -57,6 +69,7 @@ pub const KeyType = enum(u8) {
     p256,
     p384,
     ed25519,
+    p521,
 }
 
 pub const SignatureType = enum(u8) {
@@ -102,6 +115,11 @@ pub const Certificate = struct {
     subjectKeyId: Range
     authorityKeyId: Range
     unknownCritical: bool
+    // An anchor's distrust-after (Mozilla's CKA_NSS_SERVER_DISTRUST_AFTER,
+    // from the store's text, storeAddPem): server certificates issued
+    // after this time (their notBefore) are not trusted under it; 0 for
+    // none (and for every certificate that is not an anchor).
+    distrustAfter: i64
 }
 
 fn rangeOf(element: *asn1.Element) -> Range {
@@ -261,6 +279,7 @@ fn publicKeyInfo(data: []const u8, element: *asn1.Element, cert: *Certificate) -
         if asn1.next(&ids, &named) {
             if asn1.contentsAre(data, &named, "\x2a\x86\x48\xce\x3d\x03\x01\x07") { cert.*.keyType = KeyType.p256 }
             if asn1.contentsAre(data, &named, "\x2b\x81\x04\x00\x22") { cert.*.keyType = KeyType.p384 }
+            if asn1.contentsAre(data, &named, "\x2b\x81\x04\x00\x23") { cert.*.keyType = KeyType.p521 }
         }
     } else if asn1.contentsAre(data, &oid, "\x2b\x65\x70") {
         if length == 32 { cert.*.keyType = KeyType.ed25519 }
@@ -362,6 +381,7 @@ pub fn parse(cert: *Certificate, der: []const u8) -> bool {
     cert.*.subjectKeyId = Range.{ .start = 0, .length = 0 }
     cert.*.authorityKeyId = Range.{ .start = 0, .length = 0 }
     cert.*.unknownCritical = false
+    cert.*.distrustAfter = 0
     var whole: asn1.Element = undefined
     if !asn1.read(der, 0, &whole) || whole.tag != asn1.TAG_SEQUENCE || whole.end != der.length { return false }
     var top: asn1.Reader = undefined
@@ -481,6 +501,8 @@ pub fn verifyWithKey(cert: *Certificate, signatureType: SignatureType, algorithm
             ecc.curveInit(&curve, ecc.CurveName.p256)
         } else if cert.*.keyType == KeyType.p384 {
             ecc.curveInit(&curve, ecc.CurveName.p384)
+        } else if cert.*.keyType == KeyType.p521 {
+            ecc.curveInit(&curve, ecc.CurveName.p521)
         } else {
             return false
         }
@@ -884,6 +906,12 @@ pub fn matchesHostname(cert: *Certificate, host: []const u8) -> bool {
 // into `out` (room for `room` bytes): its length, 0 when there is none
 // more; `at` moves past it.
 pub fn nextPemCertificate(pem: []const u8, at: *usize, out: [*]u8, room: usize) -> usize {
+    var began: usize = 0
+    return nextPemBlock(pem, at, out, room, &began)
+}
+
+// The same, and where the block's BEGIN line starts (`began`).
+fn nextPemBlock(pem: []const u8, at: *usize, out: [*]u8, room: usize, began: *usize) -> usize {
     const begin = "-----BEGIN CERTIFICATE-----"
     const end = "-----END CERTIFICATE-----"
     var position = at.*
@@ -895,6 +923,7 @@ pub fn nextPemCertificate(pem: []const u8, at: *usize, out: [*]u8, room: usize) 
         at.* = pem.length
         return 0
     }
+    began.* = position
     const bodyStart = position + begin.length
     var bodyEnd = bodyStart
     while bodyEnd + end.length <= pem.length {
@@ -910,6 +939,61 @@ pub fn nextPemCertificate(pem: []const u8, at: *usize, out: [*]u8, room: usize) 
     const decoded = base64.decode(base64.Encoding.base64, pem[bodyStart..bodyEnd], out, false)
     if !decoded.ok { return 0 }
     return decoded.length
+}
+
+// The number of `count` digits at `text[at]`, -1 when they are not all
+// digits.
+fn digitsAt(text: []const u8, at: usize, count: usize) -> i64 {
+    if at + count > text.length { return -1 }
+    var value: i64 = 0
+    var index: usize = 0
+    while index < count {
+        const byte = text[at + index]
+        if byte < 48 || byte > 57 { return -1 }
+        value = value * 10 + @intCast(i64, byte - 48)
+        index += 1
+    }
+    return value
+}
+
+// A time written "YYYY-MM-DD HH:MM:SS UTC" at `text[at]`, as seconds
+// since 1970; -1 when it is not one.
+fn writtenTime(text: []const u8, at: usize) -> i64 {
+    const year = digitsAt(text, at, 4)
+    const month = digitsAt(text, at + 5, 2)
+    const day = digitsAt(text, at + 8, 2)
+    const hour = digitsAt(text, at + 11, 2)
+    const minute = digitsAt(text, at + 14, 2)
+    const second = digitsAt(text, at + 17, 2)
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return -1 }
+    if text[at + 4] != 45 || text[at + 7] != 45 || text[at + 10] != 32 || text[at + 13] != 58 || text[at + 16] != 58 { return -1 }
+    if at + 23 > text.length || !sameBytes(text[at + 19 .. at + 23], " UTC") { return -1 }
+    return asn1.daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+// The distrust-after date the text before a certificate in a store's
+// file gives it (`text`: from the end of the certificate before, or the
+// file's start, to its BEGIN line): a line that starts, spaces aside,
+// with "Distrust after YYYY-MM-DD HH:MM:SS UTC" (what
+// tools/update_ca_certificates.sh writes for Mozilla's
+// CKA_NSS_SERVER_DISTRUST_AFTER); 0 when there is none. Other readers of
+// the file (OpenSSL's) take it for the text between certificates that it
+// is, and trust the certificate as of old.
+pub fn distrustAfterIn(text: []const u8) -> i64 {
+    const marker = "Distrust after "
+    var line: usize = 0
+    var found: i64 = 0
+    while line < text.length {
+        var at = line
+        while at < text.length && (text[at] == 32 || text[at] == 9) { at += 1 }
+        if at + marker.length <= text.length && sameBytes(text[at .. at + marker.length], marker) {
+            const moment = writtenTime(text, at + marker.length)
+            if moment > 0 { found = moment }
+        }
+        while line < text.length && text[line] != 10 { line += 1 }
+        line += 1
+    }
+    return found
 }
 
 // ---------------------------------------------------------------------------
@@ -961,7 +1045,9 @@ pub fn storeAddDer(store: *TrustStore, der: []const u8) -> bool {
     return true
 }
 
-// Adds every certificate of PEM text; how many were added.
+// Adds every certificate of PEM text; how many were added. A
+// certificate's distrust-after date is taken from the text before it
+// (distrustAfterIn).
 pub fn storeAddPem(store: *TrustStore, pem: []const u8) -> usize {
     // The decoding buffer from the allocator: a local this large would
     // come from the aggregate arena (see std.crypto.bignum).
@@ -971,8 +1057,13 @@ pub fn storeAddPem(store: *TrustStore, pem: []const u8) -> usize {
     var at: usize = 0
     var added: usize = 0
     while at < pem.length {
-        const length = nextPemCertificate(pem, &at, out, 16384)
-        if length > 0 && storeAddDer(store, out[0..length]) { added += 1 }
+        const before = at
+        var began: usize = 0
+        const length = nextPemBlock(pem, &at, out, 16384, &began)
+        if length > 0 && storeAddDer(store, out[0..length]) {
+            store.*.certificates[store.*.count - 1].distrustAfter = distrustAfterIn(pem[before..began])
+            added += 1
+        }
     }
     store.*.allocator.free(out, 16384, 8)
     return added
@@ -1043,66 +1134,549 @@ fn sameCertificate(a: *Certificate, b: *Certificate) -> bool {
     return sameBytes(derOf(a), derOf(b))
 }
 
+// The most certificates of a chain looked at, and the longest path.
+const CHAIN_MAX: usize = 16
+const DEPTH_MAX: usize = 10
+// The most signatures one search checks. A server can send certificates
+// that all sign one another (one name, one key): their orders are the
+// paths, 7 of them already 13699 paths, and each costs signatures. A
+// chain as servers send them takes a few (2 for Google's); Go's
+// crypto/x509 stops at 100 too (CVE-2018-16875). Once spent, the search
+// ends with the best path found so far, or none (UNKNOWN_CA): a path is
+// never accepted for it.
+pub const SIGNATURES_MAX: usize = 100
+
+// The path verifyPath found from the server's certificate up, for saying
+// what is wrong with a chain (explain).
+pub const Path = struct {
+    // The chain's certificates on it (their indices), the server's first.
+    indices: [16]usize
+    length: usize
+    // The anchor it ends at (an index in the store); -1 when it reached
+    // none: then the issuer of its last certificate is the authority not
+    // found, or (`distrusted` not -1) the anchor it reached distrusts
+    // certificates issued when the server's was.
+    anchor: isize
+    distrusted: isize
+    // The search spent its SIGNATURES_MAX signatures before it found a
+    // path without a flag (this path is the best before then).
+    gaveUp: bool
+    // An anchor that signed a certificate of the chain but may not have
+    // (its basic constraints, key usage or path length; an index in the
+    // store, -1 for none), when no anchor ends the path.
+    constrained: isize
+}
+
+// A search for a path (verifyPath): depth first, an anchor tried before
+// the certificates that came with the chain at every step, so that a
+// root the store has ends the path even when the server sends a copy of
+// it signed by another (a cross-signed root, which may have expired, or
+// whose issuer the store does not have).
+const Search = struct {
+    store: *TrustStore
+    chain: [*]Certificate
+    count: usize
+    moment: i64
+    used: [16]bool
+    indices: [16]usize
+    // The best path to an anchor so far (fewest flags), the longest that
+    // reached none, the first that reached a distrusting anchor.
+    best: Path
+    bestFlags: u32
+    found: bool
+    longest: Path
+    longestFlags: u32
+    distrusted: Path
+    distrustedFlags: u32
+    // The signatures checked so far; true once SIGNATURES_MAX were and
+    // another was asked for.
+    signatures: usize
+    gaveUp: bool
+    // The first anchor that signed a certificate it may not sign there.
+    constrained: isize
+}
+
+// Whether `issuer`'s key signed `cert`, out of the search's budget:
+// false once it is spent (gaveUp; the search then ends).
+fn signedBy(search: *Search, cert: *Certificate, issuer: *Certificate) -> bool {
+    if search.*.signatures >= SIGNATURES_MAX {
+        search.*.gaveUp = true
+        return false
+    }
+    search.*.signatures += 1
+    return verifySignedBy(cert, issuer)
+}
+
+fn bitCount(flags: u32) -> usize {
+    var count: usize = 0
+    var rest = flags
+    while rest != 0 {
+        count += @intCast(usize, rest & 1)
+        rest = rest >> 1
+    }
+    return count
+}
+
+fn keep(search: *Search, into: *Path, depth: usize, anchor: isize, distrusted: isize) -> void {
+    var index: usize = 0
+    while index <= depth {
+        into.*.indices[index] = search.*.indices[index]
+        index += 1
+    }
+    into.*.length = depth + 1
+    into.*.anchor = anchor
+    into.*.distrusted = distrusted
+    into.*.gaveUp = false
+    into.*.constrained = -1
+}
+
+// Goes on from the chain's certificate `at`, the path's `depth`th, with
+// the flags of the path below it: true once a path without a flag is
+// found or the signatures are spent (the search is over).
+fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
+    const current: *Certificate = &search.*.chain[at]
+    search.*.indices[depth] = at
+    const flags = below | validityFlags(current, search.*.moment)
+    if search.*.longest.length < depth + 1 {
+        keep(search, &search.*.longest, depth, -1, -1)
+        search.*.longestFlags = flags
+    }
+    const store = search.*.store
+    const issued = search.*.chain[0].notBefore
+    // An anchor: the certificate itself, or one that signed it.
+    var index: usize = 0
+    while index < store.*.count {
+        const anchor: *Certificate = &store.*.certificates[index]
+        var ends = false
+        var total = flags
+        if sameCertificate(anchor, current) {
+            ends = true
+        } else if mayHaveIssued(anchor, current) && signedBy(search, current, anchor) {
+            // The anchor's own constraints hold as an intermediate's do
+            // (mozilla::pkix's and OpenSSL's rule too): a CA, keyCertSign,
+            // its path length.
+            if mayActAsCa(anchor, depth) {
+                ends = true
+                if current.*.signatureHash == hash.Algorithm.sha1 { total = total | INSECURE }
+                total = total | validityFlags(anchor, search.*.moment)
+            } else if search.*.constrained < 0 {
+                search.*.constrained = @intCast(isize, index)
+            }
+        }
+        if ends {
+            if anchor.*.distrustAfter != 0 && issued > anchor.*.distrustAfter {
+                if search.*.distrusted.distrusted < 0 {
+                    keep(search, &search.*.distrusted, depth, -1, @intCast(isize, index))
+                    search.*.distrustedFlags = total
+                }
+            } else if !search.*.found || bitCount(total) < bitCount(search.*.bestFlags) {
+                keep(search, &search.*.best, depth, @intCast(isize, index), -1)
+                search.*.bestFlags = total
+                search.*.found = true
+                if total == 0 { return true }
+            }
+        }
+        if search.*.gaveUp { return true }
+        index += 1
+    }
+    if depth + 1 >= DEPTH_MAX { return false }
+    // A certificate that came with the chain and signed it.
+    const sha1 = current.*.signatureHash == hash.Algorithm.sha1
+    index = 1
+    while index < search.*.count && index < CHAIN_MAX {
+        if !search.*.used[index] {
+            const candidate: *Certificate = &search.*.chain[index]
+            if mayHaveIssued(candidate, current) && mayActAsCa(candidate, depth) && signedBy(search, current, candidate) {
+                search.*.used[index] = true
+                const done = extend(search, index, depth + 1, if sha1 { flags | INSECURE } else { flags })
+                search.*.used[index] = false
+                if done { return true }
+            }
+            if search.*.gaveUp { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+// What the server's own certificate is wrong in, whatever its path: not
+// `host`'s, or not one for a server.
+fn leafFlags(leaf: *Certificate, host: []const u8) -> u32 {
+    var flags: u32 = 0
+    if host.length > 0 && !matchesHostname(leaf, host) { flags = flags | BAD_IDENTITY }
+    if leaf.*.unknownCritical { flags = flags | GENERIC_ERROR }
+    if leaf.*.hasExtendedKeyUsage && !leaf.*.serverAuth { flags = flags | GENERIC_ERROR }
+    return flags
+}
+
 // Verifies `chain` (the server's certificate first, then what came with
 // it, in any order) up to an anchor of `store`, at the time `moment`,
 // and that it is `host`'s (unless host is empty): the flags of what is
 // wrong, 0 for nothing.
 pub fn verifyChain(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64) -> u32 {
+    var path: Path = undefined
+    return verifyPath(store, chain, count, host, moment, &path)
+}
+
+// The same, and the path it found (or the one that came nearest) in
+// `path`. Of the paths to an anchor the one with the fewest flags: an
+// expired cross-signed copy of a root does not spoil a chain that the
+// root itself ends. An anchor whose distrust-after date is before the
+// server's certificate was issued ends no path (UNKNOWN_CA, path's
+// `distrusted` naming it when no other anchor does). At most
+// SIGNATURES_MAX signatures are checked (path's `gaveUp` once they were
+// spent): a chain made to have too many paths is refused, not searched
+// for hours.
+pub fn verifyPath(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, path: *Path) -> u32 {
+    path.*.length = 0
+    path.*.anchor = -1
+    path.*.distrusted = -1
+    path.*.gaveUp = false
+    path.*.constrained = -1
     if count == 0 { return GENERIC_ERROR }
-    var flags: u32 = 0
-    const leaf: *Certificate = &chain[0]
-    if host.length > 0 && !matchesHostname(leaf, host) { flags = flags | BAD_IDENTITY }
-    if leaf.*.unknownCritical { flags = flags | GENERIC_ERROR }
-    if leaf.*.hasExtendedKeyUsage && !leaf.*.serverAuth { flags = flags | GENERIC_ERROR }
-    var used: [16]bool = [16]bool{ false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false }
-    used[0] = true
-    var current: *Certificate = leaf
-    var depth: usize = 0
-    var anchored = false
-    while depth < 10 {
-        flags = flags | validityFlags(current, moment)
-        // The certificate itself an anchor.
-        var index: usize = 0
-        while index < store.*.count {
-            if sameCertificate(&store.*.certificates[index], current) {
-                anchored = true
-                break
-            }
-            index += 1
-        }
-        if anchored { break }
-        // An anchor that signed it.
-        index = 0
-        while index < store.*.count {
-            const anchor: *Certificate = &store.*.certificates[index]
-            if mayHaveIssued(anchor, current) && verifySignedBy(current, anchor) {
-                if current.*.signatureHash == hash.Algorithm.sha1 { flags = flags | INSECURE }
-                flags = flags | validityFlags(anchor, moment)
-                anchored = true
-                break
-            }
-            index += 1
-        }
-        if anchored { break }
-        // A certificate that came with the chain and signed it.
-        var found = false
-        index = 1
-        while index < count && index < 16 {
-            if !used[index] {
-                const candidate: *Certificate = &chain[index]
-                if mayHaveIssued(candidate, current) && mayActAsCa(candidate, depth) && verifySignedBy(current, candidate) {
-                    if current.*.signatureHash == hash.Algorithm.sha1 { flags = flags | INSECURE }
-                    used[index] = true
-                    current = candidate
-                    found = true
-                    break
-                }
-            }
-            index += 1
-        }
-        if !found { break }
-        depth += 1
+    const flags = leafFlags(&chain[0], host)
+    var search: Search = undefined
+    search.store = store
+    search.chain = chain
+    search.count = count
+    search.moment = moment
+    var index: usize = 0
+    while index < CHAIN_MAX {
+        search.used[index] = false
+        index += 1
     }
-    if !anchored { flags = flags | UNKNOWN_CA }
-    return flags
+    search.used[0] = true
+    search.found = false
+    search.bestFlags = 0
+    search.longest.length = 0
+    search.longestFlags = 0
+    search.distrusted.distrusted = -1
+    search.distrustedFlags = 0
+    search.signatures = 0
+    search.gaveUp = false
+    search.constrained = -1
+    _ = extend(&search, 0, 0, 0)
+    if search.found {
+        path.* = search.best
+        path.*.gaveUp = search.gaveUp
+        path.*.constrained = -1
+        return flags | search.bestFlags
+    }
+    if search.distrusted.distrusted >= 0 {
+        path.* = search.distrusted
+        path.*.gaveUp = search.gaveUp
+        path.*.constrained = search.constrained
+        return flags | search.distrustedFlags | UNKNOWN_CA
+    }
+    path.* = search.longest
+    path.*.gaveUp = search.gaveUp
+    path.*.constrained = search.constrained
+    return flags | search.longestFlags | UNKNOWN_CA
+}
+
+// ---------------------------------------------------------------------------
+// Why a chain did not verify, in words.
+
+// Text put into a buffer, cut at its room.
+const Words = struct {
+    out: [*]u8
+    room: usize
+    length: usize
+}
+
+// Whether a character is shown as it is in the words: not a control
+// character (C0, DEL, C1), a line or paragraph separator, or a mark or
+// override of the text's direction.
+fn shown(code: u32) -> bool {
+    if code < 0x20 || (code >= 0x7f && code < 0xa0) { return false }
+    if code == 0x061c || code == 0x200e || code == 0x200f { return false }
+    if (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) { return false }
+    return true
+}
+
+// Text put into the words. Names come from the server's certificates and
+// the words go to a terminal, a log, a page: UTF-8 is kept, a character
+// not shown (an escape, a new line) and a byte that is not UTF-8 are
+// each written "?". Cut at the room, never inside a character, and
+// nothing more after the cut.
+fn say(words: *Words, text: []const u8) -> void {
+    var index: usize = 0
+    while index < text.length {
+        const lead = text[index]
+        var size: usize = 0
+        var code: u32 = 0
+        if lead < 0x80 {
+            size = 1
+            code = @intCast(u32, lead)
+        } else if lead >= 0xc2 && lead <= 0xdf {
+            size = 2
+            code = @intCast(u32, lead & 0x1f)
+        } else if lead >= 0xe0 && lead <= 0xef {
+            size = 3
+            code = @intCast(u32, lead & 0x0f)
+        } else if lead >= 0xf0 && lead <= 0xf4 {
+            size = 4
+            code = @intCast(u32, lead & 0x07)
+        }
+        var whole = size > 0 && index + size <= text.length
+        var part: usize = 1
+        while whole && part < size {
+            const next = text[index + part]
+            if (next & 0xc0) != 0x80 {
+                whole = false
+            } else {
+                code = (code << 6) | @intCast(u32, next & 0x3f)
+            }
+            part += 1
+        }
+        // (Overlong forms, surrogates, past U+10FFFF.)
+        if whole && size == 3 && (code < 0x800 || (code >= 0xd800 && code < 0xe000)) { whole = false }
+        if whole && size == 4 && (code < 0x10000 || code > 0x10ffff) { whole = false }
+        if whole && shown(code) {
+            if words.*.length + size > words.*.room {
+                words.*.room = words.*.length
+                return
+            }
+            var copied: usize = 0
+            while copied < size {
+                words.*.out[words.*.length] = text[index + copied]
+                words.*.length += 1
+                copied += 1
+            }
+            index += size
+        } else {
+            if words.*.length >= words.*.room { return }
+            words.*.out[words.*.length] = 63
+            words.*.length += 1
+            index += if whole { size } else { 1 }
+        }
+    }
+}
+
+fn sayNumber(words: *Words, value: i64, width: usize) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var rest = if value < 0 { -value } else { value }
+    while count < 20 && (rest != 0 || count < width || count == 0) {
+        digits[19 - count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    if value < 0 { say(words, "-") }
+    say(words, digits[20 - count .. 20])
+}
+
+// A time as "YYYY-MM-DD HH:MM UTC".
+fn sayTime(words: *Words, moment: i64) -> void {
+    var days = moment / 86400
+    var seconds = moment % 86400
+    if seconds < 0 {
+        seconds += 86400
+        days -= 1
+    }
+    var year: i64 = 0
+    var month: i64 = 0
+    var day: i64 = 0
+    asn1.civilFromDays(days, &year, &month, &day)
+    sayNumber(words, year, 4)
+    say(words, "-")
+    sayNumber(words, month, 2)
+    say(words, "-")
+    sayNumber(words, day, 2)
+    say(words, " ")
+    sayNumber(words, seconds / 3600, 2)
+    say(words, ":")
+    sayNumber(words, (seconds / 60) % 60, 2)
+    say(words, " UTC")
+}
+
+// The value of the last attribute `oid` (contents) of a Name, as it is.
+fn attributeText(cert: *Certificate, name: Range, oid: []const u8, out: [*]u8, room: usize) -> usize {
+    const data = derOf(cert)
+    var element: asn1.Element = undefined
+    if !asn1.readWithin(data.pointer, name.start, name.start + name.length, &element) { return 0 }
+    var written: usize = 0
+    var rdns: asn1.Reader = undefined
+    asn1.readerInit(&rdns, data, &element)
+    var rdn: asn1.Element = undefined
+    while asn1.next(&rdns, &rdn) {
+        var attributes: asn1.Reader = undefined
+        asn1.readerInit(&attributes, data, &rdn)
+        var attribute: asn1.Element = undefined
+        while asn1.next(&attributes, &attribute) {
+            var parts: asn1.Reader = undefined
+            asn1.readerInit(&parts, data, &attribute)
+            var kind: asn1.Element = undefined
+            var value: asn1.Element = undefined
+            if !asn1.next(&parts, &kind) || !asn1.next(&parts, &value) { continue }
+            if asn1.contentsAre(data, &kind, oid) && asn1.isString(value.tag) {
+                written = 0
+                putString(data, &value, out, room, &written, false)
+            }
+        }
+    }
+    return if written < room { written } else { room }
+}
+
+// A Name as a person knows it: its common name ("GTS Root R1"), else its
+// organization's, else the whole of it.
+fn sayName(words: *Words, cert: *Certificate, name: Range) -> void {
+    var buffer: [160]u8 = undefined
+    const text: [*]u8 = &buffer
+    var length = attributeText(cert, name, "\x55\x04\x03", text, 160)
+    if length == 0 { length = attributeText(cert, name, "\x55\x04\x0b", text, 160) }
+    if length == 0 { length = attributeText(cert, name, "\x55\x04\x0a", text, 160) }
+    if length == 0 { length = nameText(cert, name, text, 160) }
+    if length > 160 { length = 160 }
+    say(words, text[0..length])
+}
+
+// The names a certificate is for: its first DNS names (or its common
+// name, when it has none), "and N more".
+fn sayHostNames(words: *Words, cert: *Certificate) -> void {
+    var name: Range = undefined
+    var count: usize = 0
+    while altName(cert, 130, count, &name) {
+        if count < 3 {
+            if count > 0 { say(words, ", ") }
+            say(words, bytesOf(cert, name))
+        }
+        count += 1
+    }
+    var address: usize = 0
+    while altName(cert, 135, address, &name) { address += 1 }
+    if count == 0 && address == 0 {
+        var buffer: [160]u8 = undefined
+        const text: [*]u8 = &buffer
+        const length = commonName(cert, text, 160)
+        if length == 0 {
+            say(words, "no name")
+            return
+        }
+        say(words, text[0..if length > 160 { 160 } else { length }])
+        return
+    }
+    if count == 0 { say(words, "addresses") }
+    if count > 3 || (count > 0 && address > 0) {
+        say(words, " and ")
+        sayNumber(words, @intCast(i64, (if count > 3 { count - 3 } else { 0 }) + address), 0)
+        say(words, " more")
+    }
+}
+
+fn separate(words: *Words) -> void {
+    if words.*.length > 0 { say(words, "; ") }
+}
+
+// The first certificate of the path (or its anchor) whose validity does
+// not hold at `moment` for `flag` (EXPIRED or NOT_ACTIVATED).
+fn outOfTime(store: *TrustStore, chain: [*]Certificate, path: *Path, moment: i64, flag: u32) -> ?*Certificate {
+    var index: usize = 0
+    while index < path.*.length {
+        const cert: *Certificate = &chain[path.*.indices[index]]
+        if validityFlags(cert, moment) == flag { return cert }
+        index += 1
+    }
+    if path.*.anchor >= 0 {
+        const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.*.anchor)]
+        if validityFlags(anchor, moment) == flag { return anchor }
+    }
+    return null
+}
+
+// Why `chain` does not verify (as verifyChain takes it), in words, into
+// `out` (room for `room` bytes): "unknown authority (GTS Root R1)",
+// "for other names (*.example.com, example.com)", "expired on 2025-01-01
+// 00:00 UTC (example.com); the clock says ...", "; " between reasons.
+// The length; 0 when it verifies.
+pub fn explain(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, out: [*]u8, room: usize) -> usize {
+    var words = Words.{ .out = out, .room = room, .length = 0 }
+    if count == 0 {
+        say(&words, "no certificate")
+        return words.length
+    }
+    var path: Path = undefined
+    const flags = verifyPath(store, chain, count, host, moment, &path)
+    if flags == 0 { return 0 }
+    const leaf: *Certificate = &chain[0]
+    if (flags & UNKNOWN_CA) != 0 {
+        if path.distrusted >= 0 {
+            const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.distrusted)]
+            say(&words, "authority not trusted for certificates issued after ")
+            sayTime(&words, anchor.*.distrustAfter)
+            say(&words, " (")
+            sayName(&words, anchor, anchor.*.subject)
+            say(&words, ")")
+        } else if path.constrained >= 0 {
+            const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.constrained)]
+            say(&words, "authority not allowed to issue this chain (")
+            sayName(&words, anchor, anchor.*.subject)
+            say(&words, ")")
+        } else {
+            const top: *Certificate = &chain[path.indices[if path.length > 0 { path.length - 1 } else { 0 }]]
+            say(&words, "unknown authority (")
+            sayName(&words, top, top.*.issuer)
+            if sameBytes(bytesOf(top, top.*.issuer), bytesOf(top, top.*.subject)) { say(&words, ", self-signed") }
+            say(&words, ")")
+        }
+        if path.gaveUp {
+            say(&words, "; the search for a path stopped after ")
+            sayNumber(&words, @intCast(i64, SIGNATURES_MAX), 0)
+            say(&words, " signatures")
+        }
+    }
+    if (flags & BAD_IDENTITY) != 0 {
+        separate(&words)
+        say(&words, "not for ")
+        say(&words, host)
+        say(&words, " but for ")
+        sayHostNames(&words, leaf)
+    }
+    if (flags & (EXPIRED | NOT_ACTIVATED)) != 0 {
+        if (flags & EXPIRED) != 0 {
+            const cert = outOfTime(store, chain, &path, moment, EXPIRED)
+            separate(&words)
+            if cert != null {
+                say(&words, "expired on ")
+                sayTime(&words, cert.?.*.notAfter)
+                say(&words, " (")
+                sayName(&words, cert.?, cert.?.*.subject)
+                say(&words, ")")
+            } else {
+                say(&words, "expired")
+            }
+        }
+        if (flags & NOT_ACTIVATED) != 0 {
+            const cert = outOfTime(store, chain, &path, moment, NOT_ACTIVATED)
+            separate(&words)
+            if cert != null {
+                say(&words, "not valid before ")
+                sayTime(&words, cert.?.*.notBefore)
+                say(&words, " (")
+                sayName(&words, cert.?, cert.?.*.subject)
+                say(&words, ")")
+            } else {
+                say(&words, "not valid yet")
+            }
+        }
+        say(&words, "; the clock says ")
+        sayTime(&words, moment)
+        // (2020: before any certificate a server shows now was issued.)
+        if moment < 1577836800 { say(&words, ", it is not set") }
+    }
+    if (flags & INSECURE) != 0 {
+        separate(&words)
+        say(&words, "signed with SHA-1")
+    }
+    if (flags & GENERIC_ERROR) != 0 {
+        separate(&words)
+        if leaf.*.hasExtendedKeyUsage && !leaf.*.serverAuth {
+            say(&words, "not a certificate for a server")
+        } else if leaf.*.unknownCritical {
+            say(&words, "a critical extension this system does not know")
+        } else {
+            say(&words, "not usable")
+        }
+    }
+    return words.length
 }

@@ -224,6 +224,12 @@ pub const Session = struct {
     // program that says more than "the TLS handshake failed".
     tlsFailure: tls.Failure
     certificateFlags: u32
+    // The same in words, for a person (tlsReason): what std.x509 says of
+    // the refused chain (x509.explain: "unknown authority (GTS Root
+    // R1)"), the alert the server sent.
+    certificateReason: [192]u8
+    certificateReasonLength: usize
+    tlsAlert: u64
     // The proxy https:// connections go through (setProxy), when its
     // list does not send the host direct.
     proxy: *const proxy_module.Proxy
@@ -266,6 +272,8 @@ pub fn init(session: *Session, allocator: Allocator) -> void {
     session.*.connectError = 0
     session.*.tlsFailure = tls.Failure.none
     session.*.certificateFlags = 0
+    session.*.certificateReasonLength = 0
+    session.*.tlsAlert = 0
     session.*.hasProxy = false
     session.*.proxyStatus = 0
 }
@@ -454,12 +462,19 @@ fn handshake(session: *Session, connection: *Connection, host: []const u8) -> Er
     if loadStore(session) { tls.setTrustStore(client, storeOf(session)) }
     _ = tls.start(client)
     session.*.certificateFlags = 0
+    session.*.certificateReasonLength = 0
+    session.*.tlsAlert = 0
     while true {
         if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
         const state = tls.process(client)
         if state == tls.State.connected { return Error.none }
         if state == tls.State.checkCertificate {
             const flags = client.*.peerFlags
+            if !session.*.insecure {
+                // (While the client still has the chain.)
+                const reason: [*]u8 = &session.*.certificateReason
+                session.*.certificateReasonLength = tls.explainCertificate(client, reason, 192)
+            }
             _ = tls.acceptCertificate(client, session.*.insecure)
             if !session.*.insecure {
                 _ = flushTls(connection)
@@ -483,7 +498,64 @@ fn handshake(session: *Session, connection: *Connection, host: []const u8) -> Er
 // none of a handshake's).
 fn handshakeFailed(session: *Session, client: *tls.Client, otherwise: tls.Failure) -> Error {
     session.*.tlsFailure = if client.*.failure != tls.Failure.none { client.*.failure } else { otherwise }
+    session.*.tlsAlert = client.*.peerAlert
     return Error.tls
+}
+
+// Why the last TLS handshake that failed did, in words for a person
+// (written to out, at most room bytes; its length, 0 when none failed):
+// "certificate: unknown authority (GTS Root R1)", "certificate: not for
+// example.org but for *.example.com, example.com", "the server sent
+// alert 70 protocol_version", "nothing in common with the server (TLS
+// version, cipher suite, group or signature)", "the connection ended
+// during the handshake", ...
+pub fn tlsReason(session: *const Session, out: [*]u8, room: usize) -> usize {
+    var length: usize = 0
+    const failure = session.*.tlsFailure
+    if failure == tls.Failure.none { return 0 }
+    if failure == tls.Failure.badCertificate {
+        length = put(out, room, length, "certificate: ")
+        if session.*.certificateReasonLength > 0 {
+            return put(out, room, length, session.*.certificateReason[0..session.*.certificateReasonLength])
+        }
+        return put(out, room, length, "refused")
+    }
+    if failure == tls.Failure.alertReceived {
+        length = put(out, room, length, "the server sent alert ")
+        var digits: [20]u8 = undefined
+        var count: usize = 0
+        var n = session.*.tlsAlert
+        while true {
+            digits[19 - count] = @intCast(u8, 48 + n % 10)
+            count += 1
+            n /= 10
+            if n == 0 { break }
+        }
+        length = put(out, room, length, digits[20 - count..20])
+        const name = tls.alertName(session.*.tlsAlert)
+        if name.length > 0 {
+            length = put(out, room, length, " ")
+            length = put(out, room, length, name)
+        }
+        return length
+    }
+    if failure == tls.Failure.handshake { return put(out, room, length, "nothing in common with the server (TLS version, cipher suite, group or signature)") }
+    if failure == tls.Failure.badSignature { return put(out, room, length, "the server's signature does not verify") }
+    if failure == tls.Failure.protocol || failure == tls.Failure.badRecord { return put(out, room, length, "the server's messages are not TLS as expected") }
+    if failure == tls.Failure.eof { return put(out, room, length, "the connection ended during the handshake") }
+    if failure == tls.Failure.internal { return put(out, room, length, "no memory or no random numbers") }
+    return 0
+}
+
+fn put(out: [*]u8, room: usize, at: usize, text: []const u8) -> usize {
+    var length = at
+    var index: usize = 0
+    while index < text.length && length < room {
+        out[length] = text[index]
+        length += 1
+        index += 1
+    }
+    return length
 }
 
 fn flushTls(connection: *Connection) -> bool {

@@ -200,7 +200,11 @@ mlx-cc compiles both as released now:
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and
-  the end to WebCore's ResourceLoader on the main thread; redirects are
+  the end to WebCore's ResourceLoader on the main thread (a load with no
+  response a ResourceError of org.mlx.network whose description ends
+  with the Mlx side's reason, mlxweb_http_reason: "The secure connection
+  failed: certificate: unknown authority (GTS Root R1)"; the frame loader
+  client keeps the last, lastError, for the embedder); redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
   cookie jar std.http's (with its public suffix list) behind
   NetworkStorageSessionMlx and the page's CookieJar. Forms (GET, POST,

@@ -21,6 +21,7 @@
 #include <pal/SessionID.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wtf/FileSystem.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/HashMap.h>
@@ -31,6 +32,7 @@
 #include <wtf/threads/BinarySemaphore.h>
 #include <atomic>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
@@ -130,6 +132,10 @@ struct Answer {
     // (-1: none).
     uintptr_t stream { 0 };
     int64_t streamLength { -1 };
+    // Why there is no response, in the Mlx side's words (UTF-8;
+    // mlxweb_http_reason: "certificate: unknown authority (GTS Root R1)",
+    // "the host refused the connection"), empty when it says no more.
+    Vector<uint8_t> reason;
 };
 
 }
@@ -224,6 +230,8 @@ static Answer run(const Outgoing& outgoing)
     if (!handle)
         return answer;
     answer.error = mlxweb_http_error(handle);
+    if (auto* reason = mlxweb_http_reason(handle))
+        answer.reason.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(reason), strlen(reason)));
     answer.status = mlxweb_http_status(handle);
     answer.source = mlxweb_http_source(handle);
     if (auto* head = mlxweb_http_head(handle))
@@ -239,22 +247,34 @@ static Answer run(const Outgoing& outgoing)
     return answer;
 }
 
-static ResourceError errorFor(const URL& url, uint32_t error)
+// The error of a load the Mlx side answered with ERROR: its words for it,
+// then, after a colon, the Mlx side's reason when it gave one ("The secure
+// connection failed: certificate: unknown authority (GTS Root R1)").
+static ResourceError errorFor(const URL& url, uint32_t error, std::span<const uint8_t> reason = { })
 {
+    ASCIILiteral words = "The load failed"_s;
     switch (error) {
     case MLXWEB_HTTP_BAD_URL:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "The URL is not one the network loads"_s);
+        words = "The URL is not one the network loads"_s;
+        break;
     case MLXWEB_HTTP_CONNECT:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "Could not connect to the server"_s);
+        words = "Could not connect to the server"_s;
+        break;
     case MLXWEB_HTTP_TLS:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "The secure connection failed (the server's certificate did not verify)"_s);
+        words = reason.empty() ? "The secure connection failed (the server's certificate did not verify)"_s : "The secure connection failed"_s;
+        break;
     case MLXWEB_HTTP_RECEIVE:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "The connection ended before the response was whole"_s);
+        words = "The connection ended before the response was whole"_s;
+        break;
     case MLXWEB_HTTP_NOT_CACHED:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "The response is not in the cache"_s);
+        words = "The response is not in the cache"_s;
+        break;
     default:
-        return ResourceError(String(errorDomain), static_cast<int>(error), url, "The load failed"_s);
+        break;
     }
+    if (reason.empty())
+        return ResourceError(String(errorDomain), static_cast<int>(error), url, String(words));
+    return ResourceError(String(errorDomain), static_cast<int>(error), url, makeString(words, ": "_s, String::fromUTF8(reason)));
 }
 
 // MLX_NETWORK_TRACE in the environment: each request and what came back,
@@ -574,7 +594,7 @@ static void deliver(Ref<ResourceLoader>&& loader, const ResourceRequest& request
         return;
     }
     if (answer.error) {
-        loader->didFail(errorFor(request.url(), answer.error));
+        loader->didFail(errorFor(request.url(), answer.error, answer.reason.span()));
         return;
     }
     auto response = responseFor(request.url(), answer);
@@ -645,7 +665,7 @@ void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceErro
             answer = run(outgoing);
         });
         if (answer.error) {
-            error = errorFor(request.url(), answer.error);
+            error = errorFor(request.url(), answer.error, answer.reason.span());
             return;
         }
         response = responseFor(request.url(), answer);
@@ -670,7 +690,7 @@ static void fetchFrom(ResourceRequest&& request, unsigned redirects, MlxNetwork:
         auto answer = run(outgoing);
         RunLoop::mainSingleton().dispatch([request = WTF::move(request), answer = WTF::move(answer), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
             if (answer.error) {
-                handler(errorFor(request.url(), answer.error), { });
+                handler(errorFor(request.url(), answer.error, answer.reason.span()), { });
                 return;
             }
             auto response = responseFor(request.url(), answer);

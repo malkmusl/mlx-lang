@@ -18,7 +18,19 @@
 #     many records;
 #   - chains that do not verify: another name (BAD_IDENTITY, 2), an
 #     unknown authority (UNKNOWN_CA, 1), a time after the certificate's
-#     (EXPIRED, 8), refused unless accepted.
+#     (EXPIRED, 8), refused unless accepted;
+#   - chains as big sites send them (make_certs.sh's world/): the root's
+#     copy cross-signed by an older root after the intermediate (Google's
+#     GTS Root R1 by GlobalSign), expired, with the old root, or only the
+#     old root trusted; ECDSA P-256 and P-384 and RSA 4096 certificates,
+#     PKCS #1 v1.5, RSA-PSS and ECDSA signatures; the chain out of order
+#     with an unrelated certificate; the intermediate left out (refused:
+#     no AIA fetching); TLS 1.3-only and 1.2-only servers on X25519 and
+#     P-256 (a HelloRetryRequest), a version not in common (the alert
+#     named); a wildcard, 283 names, addresses; a clock not set. The
+#     reasons as tls.explainCertificate words them;
+#   - wget (projects/wget, std.http.client) saying why the handshake
+#     failed: the authority not trusted, named; the server's alert.
 #
 # Skips (exit 0) when openssl is not installed.
 #
@@ -42,6 +54,7 @@ failures=0
 
 compiler=$(tools/ensure_compiler.sh)
 "$compiler" --quiet tools/tls-test/client.mlx -o "$work/client" || { echo "FAIL tools/tls-test/client.mlx does not compile"; exit 1; }
+"$compiler" --quiet projects/wget/main.mlx -o "$work/wget" || { echo "FAIL projects/wget/main.mlx does not compile"; exit 1; }
 tools/tls-test/make_certs.sh "$work/certs"
 certs=$work/certs
 head -c 1048576 /dev/urandom > "$certs/big.bin"
@@ -177,6 +190,102 @@ check "an unknown authority" "flags: 1
 failed: bad certificate" -- -cert p256.pem -key p256.key "${common[@]}" -- localhost /etc/ssl/certs/ca-certificates.crt
 check "an expired certificate" "flags: 8
 failed: bad certificate" -- -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --time 4102444800
+
+# Chains as big sites send them (make_certs.sh's world/): the store has
+# the new root only (as GTS Root R1), the server sends its intermediate
+# and the root's copy cross-signed by the old root (as GlobalSign's).
+world=$certs/world
+on_world() { local cert=$1 chain=$2; shift 2; echo -cert "world/$cert.pem" -key "world/$cert.key" -cert_chain "world/$chain.pem" -www "$@"; }
+google=(mail.google.test "$world/store.pem")
+# shellcheck disable=SC2046
+check "a root's cross-signed copy after the intermediate, the root trusted" "flags: 0
+version: TLSv1.3" -- $(on_world leaf-rsa chain-cross) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "the cross-signed copy expired (as DST Root CA X3's of ISRG Root X1)" "flags: 0" -- $(on_world leaf-rsa chain-cross-expired) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "the cross-signed copy and the old root sent too" "flags: 0" -- $(on_world leaf-rsa chain-cross-old) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "only the old root trusted: the path through the cross-signed copy" "flags: 0" -- $(on_world leaf-rsa chain-cross) -- mail.google.test "$world/store-old.pem"
+# shellcheck disable=SC2046
+check "P-256 server < P-256 (ECDSA SHA-384) < P-384 < RSA 4096 root" "flags: 0" -- $(on_world leaf-p256 chain-ec) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "P-384 server certificate (ECDSA SHA-384)" "flags: 0" -- $(on_world leaf-p384 chain-ec) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "RSA 4096 server certificate signed with RSA-PSS SHA-512" "flags: 0" -- $(on_world leaf-rsa4096 chain-cross) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "P-256 server certificate signed with RSA-PSS SHA-384, salt 48" "flags: 0" -- $(on_world leaf-p256-pss chain-cross) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "the chain out of order, an unrelated root among it" "flags: 0" -- $(on_world leaf-p384 chain-ec-shuffled) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "the intermediate left out (no AIA fetching)" "flags: 1
+reason: unknown authority (WR2)
+failed: bad certificate" -- $(on_world leaf-rsa chain-missing) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "a TLS 1.3 server, X25519" "version: TLSv1.3
+group: x25519
+flags: 0" -- $(on_world leaf-p256 chain-ec -tls1_3 -groups X25519) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "a TLS 1.2 server, ECDHE-RSA on X25519" "version: TLSv1.2
+group: x25519
+flags: 0" -- $(on_world leaf-rsa chain-cross -tls1_2 -groups X25519) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "a TLS 1.3 server of P-256 alone (HelloRetryRequest), RSA" "version: TLSv1.3
+group: secp256r1
+flags: 0" -- $(on_world leaf-rsa chain-cross -tls1_3 -groups P-256) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "a TLS 1.2 server, ECDHE-ECDSA on P-256" "version: TLSv1.2
+group: secp256r1
+flags: 0" -- $(on_world leaf-p256 chain-ec -tls1_2 -groups P-256) -- "${google[@]}"
+# shellcheck disable=SC2046
+check "a TLS 1.3 server, a client of TLS 1.2 only: the alert named" "failed: alert received 70 protocol_version" -- $(on_world leaf-p256 chain-ec -tls1_3) -- "${google[@]}" --tls12
+# shellcheck disable=SC2046
+check "*.google.test for mail.google.test" "flags: 0" -- $(on_world leaf-p256 chain-ec) -- mail.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "google.test, a name of its own" "flags: 0" -- $(on_world leaf-p256 chain-ec) -- google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "*.google.test is not for a.b.google.test" "flags: 2
+reason: not for a.b.google.test but for *.google.test, google.test, localhost and 3 more" -- $(on_world leaf-p256 chain-ec) -- a.b.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "283 names: site77.google.test" "flags: 0" -- $(on_world leaf-many chain-ec) -- site77.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "283 names: x.site140.google.test" "flags: 0" -- $(on_world leaf-many chain-ec) -- x.site140.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "283 names: mail.google.test, the last" "flags: 0" -- $(on_world leaf-many chain-ec) -- mail.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "283 names, not site141.google.test" "flags: 2" -- $(on_world leaf-many chain-ec) -- site141.google.test "$world/store.pem"
+# shellcheck disable=SC2046
+check "an address among the names (10.0.2.2)" "flags: 0" -- $(on_world leaf-p256 chain-ec) -- 10.0.2.2 "$world/store.pem"
+# shellcheck disable=SC2046
+check "an IPv6 address among the names (::1)" "flags: 0" -- $(on_world leaf-p256 chain-ec) -- ::1 "$world/store.pem"
+# shellcheck disable=SC2046
+check "an address not among them" "flags: 2" -- $(on_world leaf-p256 chain-ec) -- 10.0.2.3 "$world/store.pem"
+# shellcheck disable=SC2046
+check "a clock before the certificate (unset)" "flags: 4
+failed: bad certificate" -- $(on_world leaf-p256 chain-ec) -- "${google[@]}" --time 1
+
+# wget (std.http.client) says why: check_wget NAME "TEXT" -- SERVER
+# ARGUMENTS; TEXT must be in what it says. Its trust store is the
+# machine's (std.platform's CA_CERTIFICATES), which has none of these
+# throwaway roots; no proxy.
+check_wget() {
+    local name=$1 expected=$2
+    shift 3
+    serve "$@"
+    env -u https_proxy -u HTTPS_PROXY -u http_proxy -u HTTP_PROXY -u no_proxy -u NO_PROXY \
+        timeout 60 "$work/wget" "https://127.0.0.1:$port/" -O "$work/wget.out" > /dev/null 2> "$work/err" || true
+    finish_server
+    if ! grep -qF -- "$expected" "$work/err"; then
+        echo "FAIL $name: not \"$expected\""
+        cat "$work/err"
+        failures=$((failures + 1))
+        return
+    fi
+    echo "ok   $name"
+}
+# shellcheck disable=SC2046
+check_wget "wget: the root not trusted, named" ": the TLS handshake failed (certificate: unknown authority (Mlx Old Root CA))" -- $(on_world leaf-rsa chain-cross)
+# shellcheck disable=SC2046
+check_wget "wget: the server's alert, named" ": the TLS handshake failed (the server sent alert 40 handshake_failure)" -- $(on_world leaf-rsa chain-cross -tls1_3 -ciphersuites TLS_AES_128_CCM_SHA256)
 
 # A megabyte in many records, with its digest compared.
 serve -cert p384.pem -key p384.key -cert_chain intermediate.pem -WWW

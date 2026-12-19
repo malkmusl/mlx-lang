@@ -19,6 +19,7 @@
 
 #include "IntSize.h"
 #include "LocalFrameLoaderClient.h"
+#include "ResourceError.h"
 
 namespace WebCore {
 
@@ -30,6 +31,10 @@ public:
     // Called once the frame's load has finished (or failed): the main
     // frame's dispatchDidFinishLoad or dispatchDidFailLoad.
     void setLoadFinishedCallback(Function<void(bool succeeded)>&& callback) { m_loadFinished = WTF::move(callback); }
+    // Why the last load that failed did (its ResourceError: domain, code,
+    // description, "The secure connection failed: certificate: unknown
+    // authority (GTS Root R1)"); null after one that succeeded.
+    const ResourceError& lastError() const { return m_lastError; }
 
     // The size of the views made for the frame's next documents (the
     // embedder's window resized: the view shown is resized by the
@@ -175,6 +180,7 @@ private:
     // the frame's).
     bool m_downloadStarted { false };
     Function<void(bool)> m_loadFinished;
+    ResourceError m_lastError;
 };
 
 } // namespace WebCore

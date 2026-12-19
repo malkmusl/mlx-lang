@@ -140,13 +140,16 @@ void MlxFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceError& e
     // the frame's: the page shown stays.)
     if (std::exchange(m_downloadStarted, false))
         return;
-    if (willContinueLoading == WillContinueLoading::No)
+    if (willContinueLoading == WillContinueLoading::No) {
+        m_lastError = error;
         loadFinished(false);
+    }
 }
 
 void MlxFrameLoaderClient::dispatchDidFailLoad(const ResourceError& error)
 {
     MLX_TRACE("load failed: %s", error.localizedDescription().utf8().data());
+    m_lastError = error;
     loadFinished(false);
 }
 
@@ -154,6 +157,7 @@ void MlxFrameLoaderClient::dispatchDidFinishDocumentLoad() { }
 
 void MlxFrameLoaderClient::dispatchDidFinishLoad()
 {
+    m_lastError = { };
     loadFinished(true);
 }
 
