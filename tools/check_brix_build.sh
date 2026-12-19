@@ -7,8 +7,9 @@
 # in the image; WebKit's steps are left out without its tree, the
 # conformance suite's without its sources), fetched as a gzip tar archive
 # made by our tar on the host. The boot image built in brixOS is byte for
-# byte the one the host builds from the same files. QEMU without KVM:
-# minutes.
+# byte the one the host builds from the same files, and so are the live
+# ISO images it makes of them (brixos.iso, brixos-lean.iso: brix-image
+# --iso, std's file calls only). QEMU without KVM: minutes.
 #
 # What the boot image takes from the system that builds it, its fonts and
 # its keymaps (build.mlx: brixFont, brixKeymapEntry), the check gives the
@@ -95,10 +96,14 @@ mkdir -p "$work/host"
 (cd "$work/host" && MLX_BUILD_CACHE=off "$OLDPWD/$compiler" build brix -j 4 > "$work/host-build.txt" 2>&1) || { cat "$work/host-build.txt" >&2; fail "the host cannot build the brix group from the archive's files"; }
 grep -q "WebKit's steps are left out" "$work/host-build.txt" || fail "the host's build did not leave WebKit out"
 image_sum=$(sha256sum "$work/host/mlx-out/bin/brix/brix.img" | cut -d' ' -f1)
+iso_sum=$(sha256sum "$work/host/mlx-out/bin/brix/brixos.iso" | cut -d' ' -f1)
+lean_iso_sum=$(sha256sum "$work/host/mlx-out/bin/brix/brixos-lean.iso" | cut -d' ' -f1)
 kernel_sum=$(sha256sum "$work/host/mlx-out/bin/brix/kernel" | cut -d' ' -f1)
 steps=$(grep -o '[0-9]* built' "$work/host-build.txt" | tail -n 1)
-"$work/brixfs-host" create "$work/disk0.img" 512 > /dev/null
-echo "ok   the archive ($members members, $size bytes) builds the brix group on the host ($steps); a 512 MiB brixfs disk"
+# (1 GiB: the sources, and what the group makes of them, the boot
+# images, the EFI applications and the ISO images among it.)
+"$work/brixfs-host" create "$work/disk0.img" 1024 > /dev/null
+echo "ok   the archive ($members members, $size bytes) builds the brix group on the host ($steps); a 1024 MiB brixfs disk"
 
 # The system that builds: a boot image with the programs above and with
 # what the host's build of the image took from the host itself. brixOS's
@@ -153,7 +158,7 @@ type_line() {
     printf '%s\r' "$1" >&3
 }
 wait_for '^brixOS: net0 is 10.0.2.15, gateway 10.0.2.2, name server 10.0.2.3 (DHCP)$'
-wait_for '^brixOS: /devices/disk0, 524288 KiB'
+wait_for '^brixOS: /devices/disk0, 1048576 KiB'
 type_line "cd /volumes/disk0 && wget http://10.0.2.2:$port/mlx.tar.gz -O mlx.tar.gz"
 wait_for "^wget: mlx.tar.gz: $size bytes$" 1 1800
 type_line 'tar -xzf mlx.tar.gz; echo tar $?'
@@ -166,13 +171,16 @@ wait_for '^build 0$' 1 36000
 wait_for "^mlx build: WebKit's steps are left out" 0 || true
 grep -q "WebKit's steps are left out" <(output) || fail "the build in brixOS did not say WebKit is left out"
 built=$(output | grep -o 'mlx build: [0-9]* built[^)]*)' | tail -n 1)
-type_line 'sha256sum mlx-out/bin/brix/kernel mlx-out/bin/brix/brix.img; echo summed'
+type_line 'sha256sum mlx-out/bin/brix/kernel mlx-out/bin/brix/brix.img mlx-out/bin/brix/brixos.iso mlx-out/bin/brix/brixos-lean.iso; echo summed'
 wait_for '^summed$'
 their_kernel=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/kernel$|\1|p' | tail -n 1)
 their_image=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/brix.img$|\1|p' | tail -n 1)
+their_iso=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/brixos.iso$|\1|p' | tail -n 1)
+their_lean_iso=$(output | sed -n 's|^\([0-9a-f]\{64\}\)  mlx-out/bin/brix/brixos-lean.iso$|\1|p' | tail -n 1)
 [[ $their_kernel == "$kernel_sum" ]] || fail "the kernel brixOS builds is not the host's (sha256 ${their_kernel:-none} there, $kernel_sum here)"
 [[ $their_image == "$image_sum" ]] || fail "the boot image brixOS builds is not the host's, with the same kernel in it (sha256 ${their_image:-none} there, $image_sum here): what the image takes from the system it is built on (build.mlx: the fonts, the keymaps) is not what the host's build took from the host"
+[[ $their_iso == "$iso_sum" && $their_lean_iso == "$lean_iso_sum" ]] || fail "the ISO images brixOS makes are not the host's (sha256 ${their_iso:-none} and ${their_lean_iso:-none} there, $iso_sum and $lean_iso_sum here) of the same boot image"
 type_line 'sync; echo synced'
 wait_for '^synced$'
-echo "ok   mlx build runs in brixOS ($built): the kernel and the boot image it makes are byte for byte the host's"
+echo "ok   mlx build runs in brixOS ($built): the kernel, the boot image and the ISO images it makes are byte for byte the host's"
 echo PASS
