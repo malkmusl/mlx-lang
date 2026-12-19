@@ -1604,6 +1604,7 @@ the Mlx side's port/mlx/crypto.mlx (MlxWebPort.h's `mlxweb_crypto_*`):
 | Logging, shared memory | `platform/unix/LoggingUnix.cpp`, `SharedMemoryUnix.cpp` (memfd on mlxlibc) |
 | Editing | the port's `EditorMlx.cpp` (`Editor`'s pasteboard functions over the port's Pasteboard: plain text, and the selection as text and HTML); EditorGLib.cpp's `WebContentReader` is GTK's and WPE's |
 | Localized strings | `LocalizedStringsMlx.cpp` (English first) |
+| Platform images | `ImageAdapterMlx.cpp`: `ImageAdapter::loadPlatformResource` over WebCore's own Resources/ pictures (`missingImage` and its @2x and @3x, `textAreaResizeCorner`, `panIcon`), put into the program with `#embed` as GTK and WPE put them into GResources; ImageAdapter.cpp's generic one (an empty image and "WARNING: trying to load platform resource") is left out of the bundles and compiled after it with WPE's selection |
 | Memory pressure | WTF's Unix handler; the compositor's memory notices later |
 
 ### Media
