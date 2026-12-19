@@ -14,7 +14,10 @@
 #      fsck.fat and mtools on the EFI system partition cut out at the
 #      GPT's sectors; BOOTX64.EFI taken out of the FAT and out of the ISO's
 #      tree is the application, byte for byte. The same application makes
-#      the same image; another one other GUIDs.
+#      the same image; another one other GUIDs. Damaged images (another
+#      application, a GPT entry, a path table or FAT32's root directory
+#      beyond the image, no MBR, no El Torito record) --iso-check refuses
+#      with its reason, never crashing on what it reads.
 #   2. Booted by OVMF in QEMU (q35) three ways, each to the shell, which
 #      answers: as a CD on the AHCI controller (-cdrom), as a USB stick
 #      (qemu-xhci, usb-storage) and as a disk (virtio, NVMe), the
@@ -73,12 +76,28 @@ grep -q '^iso-check: FAT16 of ' "$work/small.check" || fail "the small image's E
 grep -q '^iso-check: FAT32 of ' "$work/large.check" || fail "the large image's EFI system partition is not FAT32"
 grep -q 'sector count 0$' "$work/small.check" && fail "the small image's El Torito count is 0, not its FAT image's sectors"
 grep -q 'sector count 0$' "$work/large.check" || fail "the large image's El Torito count is not 0"
-"$work/brix-image" --iso-check "$work/small.iso" "$work/large.efi" > /dev/null 2>&1 && fail "brix-image --iso-check takes another application for the image's"
-cp "$work/small.iso" "$work/damaged.iso"
-printf '\x01' | dd of="$work/damaged.iso" bs=1 seek=$((1024 + 40)) conv=notrunc status=none
-"$work/brix-image" --iso-check "$work/damaged.iso" "$work/small.efi" > /dev/null 2>&1 && fail "brix-image --iso-check does not see a GPT entry changed"
+# refuses ISO EFI WHAT: brix-image --iso-check says what is wrong with ISO
+# (status 1 and its reason), not crashing on what it reads there.
+refuses() {
+    local status=0
+    "$work/brix-image" --iso-check "$1" "$2" > "$work/refusal.txt" 2>&1 || status=$?
+    [[ $status == 1 ]] && grep -q '^brix-image: ' "$work/refusal.txt" || fail "brix-image --iso-check does not refuse $3 (status $status): $(head -c 300 "$work/refusal.txt")"
+}
+# damaged NAME OFFSET BYTES: a copy of NAME's image with BYTES (printf's
+# escapes) at OFFSET.
+damaged() {
+    cp "$work/$1.iso" "$work/damaged.iso"
+    printf "$3" | dd of="$work/damaged.iso" bs=1 seek="$2" conv=notrunc status=none
+}
+refuses "$work/small.iso" "$work/large.efi" "another application than the image's"
+damaged small $((1024 + 40)) '\x01'
+refuses "$work/damaged.iso" "$work/small.efi" "a GPT entry changed"
+damaged small $((16 * 2048 + 140)) '\xff\xff\xff\x7f'
+refuses "$work/damaged.iso" "$work/small.efi" "a path table far beyond the image"
+damaged large $((1048576 + 44)) '\xf0\xff\xff\x0f'
+refuses "$work/damaged.iso" "$work/large.efi" "a FAT32 root directory past the volume's clusters"
 rm -f "$work/damaged.iso"
-echo "ok   brix-image --iso-check reads both back: $(grep -o 'FAT16 of [0-9]* clusters' "$work/small.check"), El Torito count $(grep -o 'sector count [0-9]*' "$work/small.check" | grep -o '[0-9]*'); $(grep -o 'FAT32 of [0-9]* clusters' "$work/large.check"), count 0; it finds another application and a changed GPT entry wrong"
+echo "ok   brix-image --iso-check reads both back: $(grep -o 'FAT16 of [0-9]* clusters' "$work/small.check"), El Torito count $(grep -o 'sector count [0-9]*' "$work/small.check" | grep -o '[0-9]*'); $(grep -o 'FAT32 of [0-9]* clusters' "$work/large.check"), count 0; it refuses another application, a changed GPT entry, a path table and a FAT32 root beyond the image, without crashing"
 
 "$work/brix-image" --iso "$work/small.efi" "$work/again.iso"
 cmp -s "$work/small.iso" "$work/again.iso" || fail "the same application makes another image"
@@ -226,12 +245,12 @@ done
 cp "$work/small.iso" "$work/cd-only.iso"
 dd if=/dev/zero of="$work/cd-only.iso" bs=2048 count=16 conv=notrunc status=none
 dd if=/dev/zero of="$work/cd-only.iso" bs=512 seek=$(( $(stat -c %s "$work/cd-only.iso") / 512 - 33 )) count=33 conv=notrunc status=none
-"$work/brix-image" --iso-check "$work/cd-only.iso" "$work/small.efi" > /dev/null 2>&1 && fail "brix-image --iso-check does not miss the MBR"
+refuses "$work/cd-only.iso" "$work/small.efi" "an image without its MBR"
 start -cdrom "$work/cd-only.iso"
 boots "CD by El Torito alone" "UEFI QEMU DVD-ROM"
 cp "$work/small.iso" "$work/disk-only.iso"
 dd if=/dev/zero of="$work/disk-only.iso" bs=2048 seek=17 count=1 conv=notrunc status=none
-"$work/brix-image" --iso-check "$work/disk-only.iso" "$work/small.efi" > /dev/null 2>&1 && fail "brix-image --iso-check does not miss the El Torito boot record"
+refuses "$work/disk-only.iso" "$work/small.efi" "an image without its El Torito boot record"
 start -drive "file=$work/disk-only.iso,format=raw,if=virtio,snapshot=on"
 boots "disk by the GPT alone" "UEFI Misc Device"
 echo "ok   each way alone: without MBR and GPT the image boots as a CD (El Torito), without the El Torito boot record as a disk (the GPT's EFI system partition)"
