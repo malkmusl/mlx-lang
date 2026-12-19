@@ -1707,4 +1707,7 @@ WebKit's tree is, so brixOS boots to a desktop with a web browser from
 one file: Super, "voyager", Enter (tools/brix_voyager_shots.sh). Give
 QEMU a few GiB for that: Voyager took 1.4 GiB by its start page, and the
 shots run with -m 6G. mlx-out/bin/brix/brix-lean.img is the image
-without it.
+without it. mlx-out/bin/brix/brixos.iso (brixos-lean.iso without
+Voyager) is the same system as a live medium that starts from UEFI:
+written to a USB stick with dd, or as a CD in a virtual machine
+(projects/brix/README.md, "The live medium"; tools/check_brix_iso.sh).
