@@ -126,7 +126,9 @@ for name in small large; do
         dd if="$iso" of="$work/esp.img" bs=512 skip="$start" count="$size" status=none
     else
         echo "note no sfdisk: the ESP is cut out at sector 2048 by the image's layout"
-        dd if="$iso" of="$work/esp.img" bs=1M skip=1 status=none
+        # (Whole MiB: the first one before it, the tail with the backup
+        # GPT after it.)
+        dd if="$iso" of="$work/esp.img" bs=1M skip=1 count=$(( $(stat -c %s "$iso") / 1048576 - 2 )) status=none
     fi
     if has fdisk; then
         fdisk -l "$iso" > "$work/fdisk.txt" 2>&1 || fail "fdisk -l fails on the $name image"
