@@ -21,10 +21,15 @@ as processes of their own, on a file system in memory with brixOS's own
 layout and copy on write:
 
     ./mlx build brix           # also mlx-out/bin/brix/disk.img (64 MiB)
-    qemu-system-x86_64 -m 512M -cpu max -display none -serial stdio \
+    qemu-system-x86_64 -m 1G -cpu max -display none -serial stdio \
         -kernel mlx-out/bin/brix/brix.img \
         -drive file=mlx-out/bin/brix/disk.img,format=raw,if=virtio
     tools/check_brix.sh        # the same, typed at, checked
+
+(brix.img carries Voyager.app where WebKit's tree is: its archive lies
+from 144 MiB to about 310, so 1 GiB leaves some 700 MiB to the system,
+and Voyager takes 1.4 GiB more by its start page; brix-lean.img beside
+it is the image without the browser, 36 MiB, that boots in 256 MiB.)
 
 With `-smp N`, the kernel finds the processors in ACPI's MADT
 (kernel/processors.mlx reads its local APIC and x2APIC entries) and
@@ -130,7 +135,7 @@ usual).
 or from UEFI (OVMF's firmware in QEMU; on a machine, the same file as
 EFI/BOOT/BOOTX64.EFI on a FAT partition):
 
-    qemu-system-x86_64 -m 512M -cpu max -display none -serial stdio \
+    qemu-system-x86_64 -m 1G -cpu max -display none -serial stdio \
         -bios /usr/share/ovmf/OVMF.fd \
         -drive format=raw,file=fat:rw:mlx-out/bin/brix/esp
     tools/check_brix_efi.sh    # the same, checked
@@ -3901,15 +3906,24 @@ lists the processes and opens itself.
 **Voyager.app** (projects/desktop/apps/Voyager.app, the web browser of
 projects/voyager) ships as a bundle too, so the top bar names Voyager's
 window (app id org.mlx.voyager) "Voyager" and the dock shows its icon,
-and web pages have an app to open with (defaults.conf below). Its
-program does not ship in the image: Voyager and its libraries (690 MB)
-are on a disk of their own (tools/brix_voyager_disk.sh). So apps.mlx
-looks for a program that is in no PATH directory (/system/programs) on
-the mounted volumes, as /volumes/VOLUME/PROGRAM/PROGRAM, the layout of a
-self-contained program's disk (voyager/voyager, its libraries in
-voyager/lib through its run path $ORIGIN/lib), and starts it by that
-path: brixOS's loader takes $ORIGIN from the name a program is started
-by.
+and web pages have an app to open with (defaults.conf below). Where
+WebKit's tree is, the build makes it whole in the boot image (build.mlx's
+brixImages: brix.img and BOOTX64.EFI are brix-lean.img with it added):
+/system/share/apps/Voyager.app holds the program (656 MiB, packed into
+124 in the archive), the ten libraries it names in lib/ (found through
+its run path $ORIGIN/lib) and mlx-unicode's cldr.dat in
+share/mlx-unicode/ (found from lib/ as ../share). apps.mlx starts a
+bundle's program from the bundle first, as NAME.app/PROGRAM, by that
+path (bundleCommand): brixOS's loader takes $ORIGIN from the name a
+program is started by. A program in neither the bundle nor a PATH
+directory (/system/programs) is looked for on the mounted volumes, as
+/volumes/VOLUME/PROGRAM/PROGRAM, the layout of a self-contained
+program's disk (tools/brix_voyager_disk.sh's voyager/voyager, for the
+lean image or one built without WebKit's tree). Voyager wants memory:
+one at its start page took 1.4 GiB in QEMU, the 656 MiB the kernel
+unpacks the program into where it first starts among them, and the
+loader copies its segments (tools/brix_voyager_shots.sh gives QEMU 6
+GiB).
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds

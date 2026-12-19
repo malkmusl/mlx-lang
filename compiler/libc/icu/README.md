@@ -60,7 +60,9 @@ brixOS too, which has no /proc/self/maps; then /proc/self/maps's, for a
 library loaded by a relative path when the program has changed its
 directory since: compiler/libc/icu/tests/datadirectory.c), else
 `/usr/share/mlx-unicode/cldr.dat`. A program that takes the library
-elsewhere takes the file with it: Voyager's disk for brixOS has
+elsewhere takes the file with it: Voyager.app in brixOS's boot image
+has `share/mlx-unicode/cldr.dat` beside its `lib` (build.mlx's
+brixImages), and Voyager's disk for brixOS
 `voyager/share/mlx-unicode/cldr.dat` beside `voyager/lib`
 (tools/brix_voyager_disk.sh). Without it JavaScriptCore's Intl
 constructors throw.

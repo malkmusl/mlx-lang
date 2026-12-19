@@ -1699,5 +1699,12 @@ spec/04-stdlib/os/brix.xml.
 To try at home:
 
     ./mlx build brix
-    qemu-system-x86_64 -m 512M -cpu max -display none -serial stdio \
+    qemu-system-x86_64 -m 1G -cpu max -display none -serial stdio \
         -kernel mlx-out/bin/brix/brix.img
+
+brix.img (and esp/EFI/BOOT/BOOTX64.EFI) carries Voyager.app whole where
+WebKit's tree is, so brixOS boots to a desktop with a web browser from
+one file: Super, "voyager", Enter (tools/brix_voyager_shots.sh). Give
+QEMU a few GiB for that: Voyager took 1.4 GiB by its start page, and the
+shots run with -m 6G. mlx-out/bin/brix/brix-lean.img is the image
+without it.

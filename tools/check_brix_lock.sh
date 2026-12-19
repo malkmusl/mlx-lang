@@ -66,11 +66,12 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "$work/serial.txt" ]] && cat -v "$work/serial.txt" | tail -n 40 >&2; exit 1; }
 
-# The image as shipped (build.mlx's brix group: brix.img and BOOTX64.EFI)
-# has the locker, its app entry and its icon; without the program the
-# lock hotkey starts nothing.
+# The image as shipped (build.mlx's brix group: brix-lean.img and its EFI
+# application, from which brix.img and BOOTX64.EFI are made) has the
+# locker, its app entry and its icon; without the program the lock
+# hotkey starts nothing.
 for entry in 'umbra=mlx-out/bin/brix/umbra' 'share/apps/Umbra.app/app.ini=projects/desktop/apps/Umbra.app/app.ini' 'share/apps/Umbra.app/icon.png=projects/desktop/apps/Umbra.app/icon.png'; do
-    (( $(grep -c -- "mlx-out/bin/brix-image .* $entry " build.mlx || true) == 2 )) || fail "the brixOS image (build.mlx: brix.img and BOOTX64.EFI) has no $entry"
+    (( $(grep -c -- "mlx-out/bin/brix-image .* $entry " build.mlx || true) == 2 )) || fail "the brixOS image (build.mlx: brix-lean.img and BOOTX64-lean.EFI) has no $entry"
 done
 grep -q '"brix/umbra", "projects/desktop/lock/main.mlx"' build.mlx || fail "build.mlx's brix group does not build umbra for brixOS"
 echo "ok   the brixOS image as shipped (build.mlx) has umbra, its app entry and its icon"

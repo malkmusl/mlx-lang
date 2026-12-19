@@ -1904,10 +1904,11 @@ Voyager runs on brixOS in QEMU: tools/brix_voyager_disk.sh puts it, its
 ten libraries and mlx-unicode's cldr.dat on a brixfs disk (fetched by
 wget, unpacked by tar, checked by sha256sum in brixOS), and
 tools/brix_voyager_shots.sh boots the build's image to the desktop,
-starts Voyager from the serial shell on the CPU compositor with its
-trace, the network's and the page's console (VOYAGER_TRACE: WebKit's
-"URL:LINE:COLUMN: CONSOLE ..." lines), and dumps the screen as PNG while
-it opens https://github.com/malkmusl/mlx-lang (the default), and
+starts Voyager (from that disk by the serial shell at first; from the
+image's Voyager.app by the launcher now, below) on the CPU compositor
+with its trace, the network's and the page's console (VOYAGER_TRACE:
+WebKit's "URL:LINE:COLUMN: CONSOLE ..." lines), and dumps the screen as
+PNG while it opens https://github.com/malkmusl/mlx-lang (the default), and
 twelve lines further down once it loaded. The page's requests go out by
 std.http and std.tls on brixOS's sockets, it loads in 1 to 3 minutes
 under TCG and is painted: the repository's view, its files under the
@@ -1927,12 +1928,36 @@ the following error during render") and its repository view said
 answered 200 (on the host too, MLX_UNICODE_DATA naming no file).
 
 The image ships Voyager.app (projects/desktop/apps), so the top bar
-names Voyager's window "Voyager" and the dock shows its icon; its
-program stays on the disk. The launcher and the dock start it from
-there: a bundle's program in no PATH directory is looked for on the
-mounted volumes as /volumes/VOLUME/PROGRAM/PROGRAM, the layout of the
-disk's voyager/voyager, and started by that path, from which the loader
-takes $ORIGIN (projects/desktop/shared/apps.mlx's programOnVolumes).
+names Voyager's window "Voyager" and the dock shows its icon. Where
+WebKit's tree is, `./mlx build brix` makes the bundle whole in the boot
+image (build.mlx's brixImages): /system/share/apps/Voyager.app holds
+voyager, the ten libraries in lib/ and cldr.dat in share/mlx-unicode/,
+the same layout as the disk's voyager/, so $ORIGIN/lib finds the
+libraries and libmlxunicode.so.1 finds ../share/mlx-unicode/cldr.dat
+from its own directory. brixOS boots to a desktop with a web browser
+from one file, mlx-out/bin/brix/brix.img (Multiboot) or
+mlx-out/bin/brix/esp/EFI/BOOT/BOOTX64.EFI (UEFI), no disk: the archive
+is 164 MiB with brix-image's packing (raw deflate, std.flate; Voyager's
+656 MiB in 124), beyond the room below the kernel's arena, so it lies
+from 144 MiB on (projects/brix/README.md). The kernel unpacks
+voyager into pages of its own where it is first started, in 15 to 17
+seconds under TCG; from the launcher's Enter to the start page took 25
+to 32 seconds in QEMU, and Voyager 1.4 GiB of memory by then. The launcher and the dock start the bundle's own
+program, /system/share/apps/Voyager.app/voyager, by that path, from
+which the loader takes $ORIGIN (projects/desktop/shared/apps.mlx's
+bundleCommand). A bundle's program in neither the bundle nor a PATH
+directory is looked for on the mounted volumes as
+/volumes/VOLUME/PROGRAM/PROGRAM (programOnVolumes), the layout of the
+disk's voyager/voyager: the disk stays for the lean image
+(mlx-out/bin/brix/brix-lean.img and esp-lean/, made without the bundle)
+and for a library tried without a new image. brix_voyager_shots.sh
+starts Voyager as a user does when the image has it: Super, "voyager"
+typed into the launcher, Enter, then the URL into its address bar
+(Ctrl+L); BRIX_VOYAGER_DISK takes the disk and the serial shell instead.
+The first launcher start opened two windows: the launcher's key repeat
+(std.ui.wayland.panel, the compositor's 600 ms) took Enter for a held
+key while its own start of Voyager waited for the kernel, and repeated
+it; the delay now counts from the end of the press's work.
 
 AVX: JavaScriptCore uses AVX where CPUID's AVX bit says so, without
 looking at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and

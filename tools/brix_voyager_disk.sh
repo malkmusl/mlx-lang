@@ -4,8 +4,7 @@
 # tools/brix_voyager_shots.sh and anyone who boots brixOS with it as
 # /devices/disk0 (mounted at /volumes/disk0):
 #
-#   voyager/voyager   mlx-out/webkit/brix/bin/voyager (stripped, ~690 MB:
-#                     far beyond the boot archive's room, so on a disk)
+#   voyager/voyager   mlx-out/webkit/brix/bin/voyager (stripped, ~690 MB)
 #   voyager/lib/      the libraries it names by soname, found through its
 #                     run path $ORIGIN/lib (mlx-out/lib/brix: libmlxunicode,
 #                     libmlxz, libmlxxml2, libmlxsqlite3, libmlxharfbuzz,
@@ -24,12 +23,16 @@
 # No fonts.conf: std.fontconfig's fallback reads std.platform's FONTS,
 # /system/fonts on brixOS, where the image has DejaVu Sans and Sans Mono.
 #
-# The image ships Voyager.app (its name and icon for the launcher, the
-# dock and the top bar; Exec voyager), and the desktop starts Voyager
-# from this disk: a program in no PATH directory is looked for on the
-# mounted volumes as /volumes/VOLUME/PROGRAM/PROGRAM and started by that
-# path (projects/desktop/shared/apps.mlx), so voyager/voyager on any
-# volume will do.
+# The build's boot image carries Voyager.app whole where WebKit's tree
+# is (/system/share/apps/Voyager.app: voyager, lib/ and share/ as here;
+# build.mlx's brixImages), and the desktop starts it from there. This
+# disk is for an image without it (mlx-out/bin/brix/brix-lean.img, or
+# one built without WebKit's tree), whose Voyager.app has only its name
+# and icon: a program in neither its bundle nor a PATH directory is
+# looked for on the mounted volumes as /volumes/VOLUME/PROGRAM/PROGRAM
+# and started by that path (projects/desktop/shared/apps.mlx), so
+# voyager/voyager on any volume will do. tools/brix_voyager_shots.sh
+# uses it with BRIX_VOYAGER_DISK, or for such an image.
 #
 # There is no host tool that writes files into a brixfs image (the
 # writer is the kernel's), so brixOS writes them, as
