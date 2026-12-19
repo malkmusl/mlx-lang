@@ -662,7 +662,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     tab->frame->init();
     tab->page->setUseColorAppearance(engine.dark, false);
     // With VOYAGER_TRACE, each page's end ("voyager: tab N loaded: URL
-    // TITLE", or "voyager: tab N failed: URL"), what a run that waits for
+    // TITLE", or "voyager: tab N failed: URL (DOMAIN CODE: WHY)"), what a run that waits for
     // a page reads (a QEMU run of brixOS's), and an internal page's text
     // once it has loaded ("voyager: tab N text LINE", each line): what
     // tools/check_voyager.sh reads of voyager://version.
@@ -678,7 +678,15 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
                 // first), the address asked for the loader's.
                 RefPtr provisional = tab->frame->loader().provisionalDocumentLoader();
                 URL failed = provisional ? provisional->url() : document ? document->url() : URL();
-                fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, failed.string().utf8().data());
+                // Then why, as the network layer said it: its domain, its
+                // code, its words ("org.mlx.network 3: The secure
+                // connection failed: certificate: unknown authority (GTS
+                // Root R1)").
+                const ResourceError& error = tab->client->lastError();
+                if (error.isNull())
+                    fprintf(stderr, "voyager: tab %d failed: %s\n", tab->id, failed.string().utf8().data());
+                else
+                    fprintf(stderr, "voyager: tab %d failed: %s (%s %d: %s)\n", tab->id, failed.string().utf8().data(), error.domain().utf8().data(), error.errorCode(), error.localizedDescription().utf8().data());
             }
             RefPtr body = document ? document->bodyOrFrameset() : nullptr;
             if (!body || !document->url().protocolIs("voyager"_s))

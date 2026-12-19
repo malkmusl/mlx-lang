@@ -217,7 +217,10 @@ With no file or address Voyager opens its start page, `voyager://about`
 when there is nothing to open).
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
-failed: URL`, and the pages' console as WebKit writes it to the
+failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it
+(`org.mlx.network 3: The secure connection failed: certificate: unknown
+authority (GTS Root R1)`; std.http.client's tlsReason for a TLS
+handshake), and the pages' console as WebKit writes it to the
 system's console: `URL:LINE:COLUMN: CONSOLE ERROR TEXT` for a script's
 `console.error` (every argument), `CONSOLE JS ERROR` for an exception no
 script caught or a promise rejected with no handler, `CONSOLE SECURITY`
