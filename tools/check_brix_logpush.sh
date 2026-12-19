@@ -53,8 +53,8 @@
 #   TLS server in front of the check's, with a root and a certificate
 #   made at its start; the image trusts that root: it is its
 #   /system/settings/certificates), with a token that is no test's: the
-#   uploads go through. With the roots the build's image has (GitHub's
-#   authorities, projects/brix/settings/certificates) the same server is
+#   uploads go through. With the roots the build's image has (Mozilla's,
+#   projects/brix/settings/certificates) the same server is
 #   not trusted: said, nothing sent. With the machine's clock at 2000
 #   the certificate cannot be judged, with it at 2036 the certificate has
 #   expired: each said with the date, nothing sent. On a processor

@@ -1,0 +1,534 @@
+// ca-certificates: the trust store brixOS ships
+// (projects/brix/settings/certificates, /system/settings/certificates),
+// made from Mozilla's certdata.txt, and checks of it.
+// tools/update_ca_certificates.sh runs it.
+//
+//   ca-certificates generate CERTDATA HEADER OUTPUT
+//       OUTPUT: HEADER's text, then every certificate of CERTDATA whose
+//       trust object has CKA_TRUST_SERVER_AUTH CKT_NSS_TRUSTED_DELEGATOR
+//       (Mozilla's roots for websites, what Firefox trusts for TLS), in
+//       certdata.txt's order, each after a few lines: its label, its
+//       SHA-256 fingerprint, when it expires, and its
+//       CKA_NSS_SERVER_DISTRUST_AFTER as "Distrust after DATE" (the line
+//       std.x509's distrustAfterIn reads). Each certificate is checked:
+//       std.x509 reads it, its trust object's SHA-1 is its own. The
+//       counts on standard output.
+//   ca-certificates check FILE
+//       Every certificate of FILE is read by std.x509's store
+//       (storeAddPem, as std.http.client and Voyager load it), its
+//       written fingerprint is its own, its key one std.x509 checks
+//       signatures with (its signature on itself holds); the count, the
+//       distrust-after dates. Exits 1 when something is not so.
+//   ca-certificates fingerprints FILE...
+//       The SHA-256 fingerprint of each certificate of each PEM file, a
+//       line each ("AA:BB:... FILE"), for comparing stores.
+const std = @import("std")
+const crash = @import("std.crash")
+const hash = @import("std.crypto.hash")
+const base64 = @import("std.base64")
+const asn1 = @import("std.asn1")
+const x509 = @import("std.x509")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+fn complain(text: []const u8) -> void { _ = std.io.writeAll(std.io.stderr(), text) }
+
+fn sayNumber(value: usize) -> void { _ = std.io.writeUnsigned(std.io.stdout(), value) }
+
+fn cString(text: [*]const u8) -> []const u8 {
+    var length: usize = 0
+    while text[length] != 0 { length += 1 }
+    return text[0..length]
+}
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var index: usize = 0
+    while index < a.length {
+        if a[index] != b[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+fn startsWith(text: []const u8, prefix: []const u8) -> bool {
+    return text.length >= prefix.length && same(text[0..prefix.length], prefix)
+}
+
+// A file's bytes appended to `out` (a NUL-terminated copy of the path
+// made here); false when it cannot be read.
+fn readWhole(path: []const u8, out: *std.ArrayList(u8)) -> bool {
+    var name = std.ArrayList(u8).init(std.heap.allocator())
+    _ = name.appendSlice(path)
+    _ = name.append(0)
+    const contents = std.fs.readFileAlloc(name.items().pointer, std.heap.allocator())
+    name.deinit()
+    if contents == null { return false }
+    var list = contents.?
+    _ = out.*.appendSlice(list.items[0..list.length])
+    list.deinit()
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Text.
+
+const HEX = "0123456789ABCDEF"
+
+fn putHexColons(out: *std.ArrayList(u8), bytes: []const u8) -> void {
+    var index: usize = 0
+    while index < bytes.length {
+        if index > 0 { _ = out.*.append(58) }
+        _ = out.*.append(HEX[@intCast(usize, bytes[index] >> 4)])
+        _ = out.*.append(HEX[@intCast(usize, bytes[index] & 15)])
+        index += 1
+    }
+}
+
+fn putNumber(out: *std.ArrayList(u8), value: i64, width: usize) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while count < 20 && (rest != 0 || count < width || count == 0) {
+        digits[19 - count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    _ = out.*.appendSlice(digits[20 - count .. 20])
+}
+
+// A time as "YYYY-MM-DD HH:MM:SS UTC" (what x509.distrustAfterIn reads).
+fn putTime(out: *std.ArrayList(u8), moment: i64) -> void {
+    var year: i64 = 0
+    var month: i64 = 0
+    var day: i64 = 0
+    asn1.civilFromDays(moment / 86400, &year, &month, &day)
+    const seconds = moment % 86400
+    putNumber(out, year, 4)
+    _ = out.*.append(45)
+    putNumber(out, month, 2)
+    _ = out.*.append(45)
+    putNumber(out, day, 2)
+    _ = out.*.append(32)
+    putNumber(out, seconds / 3600, 2)
+    _ = out.*.append(58)
+    putNumber(out, (seconds / 60) % 60, 2)
+    _ = out.*.append(58)
+    putNumber(out, seconds % 60, 2)
+    _ = out.*.appendSlice(" UTC")
+}
+
+fn fingerprint(der: []const u8, out: *std.ArrayList(u8)) -> void {
+    var digest: [32]u8 = undefined
+    const d: [*]u8 = &digest
+    hash.digest(hash.Algorithm.sha256, der, d)
+    putHexColons(out, d[0..32])
+}
+
+// A certificate as PEM, 64 symbols a line.
+fn putPem(out: *std.ArrayList(u8), der: []const u8) -> void {
+    _ = out.*.appendSlice("-----BEGIN CERTIFICATE-----\n")
+    var encoded = std.ArrayList(u8).init(std.heap.allocator())
+    var room = base64.encodedLength(base64.Encoding.base64, der.length, true) + 4
+    while room > 0 {
+        _ = encoded.append(0)
+        room -= 1
+    }
+    const length = base64.encode(base64.Encoding.base64, der, encoded.items().pointer, true)
+    const text = encoded.items()[0..length]
+    var at: usize = 0
+    while at < length {
+        const end = if at + 64 < length { at + 64 } else { length }
+        _ = out.*.appendSlice(text[at..end])
+        _ = out.*.append(10)
+        at = end
+    }
+    encoded.deinit()
+    _ = out.*.appendSlice("-----END CERTIFICATE-----\n")
+}
+
+// ---------------------------------------------------------------------------
+// certdata.txt: objects of attributes ("CKA_NAME TYPE VALUE", or
+// "CKA_NAME MULTILINE_OCTAL" and lines of \ooo up to "END"), each
+// beginning with its CKA_CLASS.
+
+const Object = struct {
+    // 1 a certificate, 2 a trust object, 0 another.
+    class: u8
+    label: []const u8
+    // CKA_VALUE, CKA_ISSUER, CKA_SERIAL_NUMBER, CKA_CERT_SHA1_HASH and
+    // CKA_NSS_SERVER_DISTRUST_AFTER (a UTCTime's text), decoded: where
+    // they are in the bytes of the octal data.
+    value: Span
+    issuer: Span
+    serial: Span
+    sha1: Span
+    distrust: Span
+    serverTrust: []const u8
+}
+
+const Span = struct {
+    start: usize
+    length: usize
+}
+
+const NO_SPAN = Span.{ .start = 0, .length = 0 }
+
+fn emptyObject() -> Object {
+    return Object.{ .class = 0, .label = "", .value = NO_SPAN, .issuer = NO_SPAN, .serial = NO_SPAN, .sha1 = NO_SPAN, .distrust = NO_SPAN, .serverTrust = "" }
+}
+
+// The next line from `at` (its end of line taken off); `at` moves past it.
+fn nextLine(text: []const u8, at: *usize) -> []const u8 {
+    const start = at.*
+    var end = start
+    while end < text.length && text[end] != 10 { end += 1 }
+    at.* = if end < text.length { end + 1 } else { end }
+    var stop = end
+    if stop > start && text[stop - 1] == 13 { stop -= 1 }
+    return text[start..stop]
+}
+
+// The words of a line: the first, the second, the rest.
+fn word(line: []const u8, at: *usize) -> []const u8 {
+    while at.* < line.length && (line[at.*] == 32 || line[at.*] == 9) { at.* += 1 }
+    const start = at.*
+    while at.* < line.length && line[at.*] != 32 && line[at.*] != 9 { at.* += 1 }
+    return line[start..at.*]
+}
+
+fn octal(byte: u8) -> i64 {
+    if byte >= 48 && byte <= 55 { return @intCast(i64, byte - 48) }
+    return -1
+}
+
+const Certdata = struct {
+    text: []const u8
+    data: std.ArrayList(u8)
+    objects: std.ArrayList(Object)
+}
+
+fn dataOf(certdata: *Certdata, span: Span) -> []const u8 {
+    return certdata.*.data.items()[span.start .. span.start + span.length]
+}
+
+fn parseCertdata(certdata: *Certdata) -> bool {
+    const text = certdata.*.text
+    var at: usize = 0
+    var current = emptyObject()
+    var open = false
+    while at < text.length {
+        const line = nextLine(text, &at)
+        if line.length == 0 || line[0] == 35 || startsWith(line, "BEGINDATA") { continue }
+        var position: usize = 0
+        const name = word(line, &position)
+        const kind = word(line, &position)
+        while position < line.length && (line[position] == 32 || line[position] == 9) { position += 1 }
+        const rest = line[position..line.length]
+        if same(name, "CKA_CLASS") {
+            if open { _ = certdata.*.objects.append(current) }
+            current = emptyObject()
+            open = true
+            if same(rest, "CKO_CERTIFICATE") { current.class = 1 }
+            if same(rest, "CKO_NSS_TRUST") { current.class = 2 }
+            continue
+        }
+        if !open { continue }
+        if same(kind, "MULTILINE_OCTAL") {
+            const start = certdata.*.data.length
+            while at < text.length {
+                const part = nextLine(text, &at)
+                if same(part, "END") { break }
+                var index: usize = 0
+                while index + 4 <= part.length {
+                    if part[index] != 92 { return false }
+                    const a = octal(part[index + 1])
+                    const b = octal(part[index + 2])
+                    const c = octal(part[index + 3])
+                    if a < 0 || b < 0 || c < 0 { return false }
+                    _ = certdata.*.data.append(@intCast(u8, a * 64 + b * 8 + c))
+                    index += 4
+                }
+                if index != part.length { return false }
+            }
+            const span = Span.{ .start = start, .length = certdata.*.data.length - start }
+            if same(name, "CKA_VALUE") { current.value = span }
+            if same(name, "CKA_ISSUER") { current.issuer = span }
+            if same(name, "CKA_SERIAL_NUMBER") { current.serial = span }
+            if same(name, "CKA_CERT_SHA1_HASH") { current.sha1 = span }
+            if same(name, "CKA_NSS_SERVER_DISTRUST_AFTER") { current.distrust = span }
+            continue
+        }
+        if same(name, "CKA_LABEL") && rest.length >= 2 && rest[0] == 34 && rest[rest.length - 1] == 34 {
+            current.label = rest[1 .. rest.length - 1]
+        }
+        if same(name, "CKA_TRUST_SERVER_AUTH") { current.serverTrust = rest }
+    }
+    if open { _ = certdata.*.objects.append(current) }
+    return true
+}
+
+// A UTCTime's text (YYMMDDHHMMSSZ) as seconds since 1970; -1 when it is
+// not one.
+fn utcTime(text: []const u8) -> i64 {
+    if text.length != 13 || text[12] != 90 { return -1 }
+    var values: [6]i64 = [6]i64{ 0, 0, 0, 0, 0, 0 }
+    var index: usize = 0
+    while index < 6 {
+        const high = text[index * 2]
+        const low = text[index * 2 + 1]
+        if high < 48 || high > 57 || low < 48 || low > 57 { return -1 }
+        values[index] = @intCast(i64, high - 48) * 10 + @intCast(i64, low - 48)
+        index += 1
+    }
+    const year = if values[0] < 50 { 2000 + values[0] } else { 1900 + values[0] }
+    return asn1.daysFromCivil(year, values[1], values[2]) * 86400 + values[3] * 3600 + values[4] * 60 + values[5]
+}
+
+fn generate(certdataPath: []const u8, headerPath: []const u8, outputPath: []const u8) -> u8 {
+    var certdata = Certdata.{ .text = "", .data = std.ArrayList(u8).init(std.heap.allocator()), .objects = std.ArrayList(Object).init(std.heap.allocator()) }
+    var source = std.ArrayList(u8).init(std.heap.allocator())
+    if !readWhole(certdataPath, &source) {
+        complain("ca-certificates: cannot read the certdata file\n")
+        return 1
+    }
+    var header = std.ArrayList(u8).init(std.heap.allocator())
+    if !readWhole(headerPath, &header) {
+        complain("ca-certificates: cannot read the header file\n")
+        return 1
+    }
+    certdata.text = source.items()
+    if !parseCertdata(&certdata) {
+        complain("ca-certificates: the certdata file is not certdata.txt's format\n")
+        return 1
+    }
+    var out = std.ArrayList(u8).init(std.heap.allocator())
+    _ = out.appendSlice(header.items())
+    const objects = certdata.objects.items()
+    var certificates: usize = 0
+    var trusted: usize = 0
+    var distrusted: usize = 0
+    var index: usize = 0
+    while index < objects.length {
+        const cert = objects[index]
+        index += 1
+        if cert.class != 1 { continue }
+        certificates += 1
+        // Its trust object: the one of the same issuer and serial.
+        var found = false
+        var serverAuth = false
+        var trust: usize = 0
+        while trust < objects.length {
+            const t = objects[trust]
+            trust += 1
+            if t.class != 2 || !same(dataOf(&certdata, t.issuer), dataOf(&certdata, cert.issuer)) || !same(dataOf(&certdata, t.serial), dataOf(&certdata, cert.serial)) { continue }
+            found = true
+            serverAuth = same(t.serverTrust, "CKT_NSS_TRUSTED_DELEGATOR")
+            // The trust object's hash is the certificate's.
+            var digest: [20]u8 = undefined
+            const d: [*]u8 = &digest
+            hash.digest(hash.Algorithm.sha1, dataOf(&certdata, cert.value), d)
+            if !same(d[0..20], dataOf(&certdata, t.sha1)) {
+                complain("ca-certificates: the trust object of ")
+                complain(cert.label)
+                complain(" has another certificate's SHA-1\n")
+                return 1
+            }
+            break
+        }
+        if !found {
+            complain("ca-certificates: no trust object for ")
+            complain(cert.label)
+            complain("\n")
+            return 1
+        }
+        if !serverAuth { continue }
+        const der = dataOf(&certdata, cert.value)
+        var parsed: x509.Certificate = undefined
+        if !x509.parse(&parsed, der) {
+            complain("ca-certificates: std.x509 cannot read ")
+            complain(cert.label)
+            complain("\n")
+            return 1
+        }
+        trusted += 1
+        _ = out.appendSlice("\n")
+        _ = out.appendSlice(cert.label)
+        _ = out.appendSlice("\n  SHA-256 ")
+        fingerprint(der, &out)
+        _ = out.appendSlice("\n  valid until ")
+        putTime(&out, parsed.notAfter)
+        _ = out.appendSlice("\n")
+        if cert.distrust.length > 0 {
+            const moment = utcTime(dataOf(&certdata, cert.distrust))
+            if moment < 0 {
+                complain("ca-certificates: the distrust-after date of ")
+                complain(cert.label)
+                complain(" is not a UTCTime\n")
+                return 1
+            }
+            _ = out.appendSlice("  Distrust after ")
+            putTime(&out, moment)
+            _ = out.appendSlice(": its servers' certificates issued later are not trusted\n")
+            distrusted += 1
+        }
+        putPem(&out, der)
+    }
+    const written = out.items()
+    var name = std.ArrayList(u8).init(std.heap.allocator())
+    _ = name.appendSlice(outputPath)
+    _ = name.append(0)
+    if !std.fs.writeFile(name.items().pointer, written.pointer, written.length, 420) {
+        complain("ca-certificates: cannot write the output\n")
+        return 1
+    }
+    sayNumber(certificates)
+    say(" certificates, ")
+    sayNumber(trusted)
+    say(" trusted for servers, ")
+    sayNumber(distrusted)
+    say(" of them with a distrust-after date\n")
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Checking a store's file.
+
+// The fingerprint written in `text` ("SHA-256 " and 95 characters), or "".
+// The fingerprint written last before a block ("SHA-256 AA:BB:..."; the
+// file's header may name other SHA-256s before the first).
+fn writtenFingerprint(text: []const u8) -> []const u8 {
+    const marker = "SHA-256 "
+    var found: []const u8 = ""
+    var at: usize = 0
+    while at + marker.length + 95 <= text.length {
+        if same(text[at .. at + marker.length], marker) { found = text[at + marker.length .. at + marker.length + 95] }
+        at += 1
+    }
+    return found
+}
+
+fn check(path: []const u8) -> u8 {
+    var file = std.ArrayList(u8).init(std.heap.allocator())
+    if !readWhole(path, &file) {
+        complain("ca-certificates: cannot read the store\n")
+        return 1
+    }
+    const text = file.items()
+    // Through the store, as std.http.client and Voyager read it.
+    var store: x509.TrustStore = undefined
+    x509.storeInit(&store, std.heap.allocator())
+    const added = x509.storeAddPem(&store, text)
+    // Block by block, the text before each.
+    var buffer = std.ArrayList(u8).init(std.heap.allocator())
+    var room: usize = 16384
+    while room > 0 {
+        _ = buffer.append(0)
+        room -= 1
+    }
+    var blocks: usize = 0
+    var wrong: usize = 0
+    var distrusted: usize = 0
+    var at: usize = 0
+    while at < text.length {
+        const before = at
+        const length = x509.nextPemCertificate(text, &at, buffer.items().pointer, 16384)
+        if length == 0 { continue }
+        blocks += 1
+        var computed = std.ArrayList(u8).init(std.heap.allocator())
+        fingerprint(buffer.items()[0..length], &computed)
+        // (The text before this block is the gap since the last one.)
+        var gapEnd = at
+        while gapEnd > before && !(gapEnd + 27 <= text.length && same(text[gapEnd .. gapEnd + 27], "-----BEGIN CERTIFICATE-----")) { gapEnd -= 1 }
+        const gap = text[before..gapEnd]
+        if !same(writtenFingerprint(gap), computed.items()) {
+            complain("ca-certificates: the fingerprint written before certificate ")
+            _ = std.io.writeUnsigned(std.io.stderr(), blocks)
+            complain(" is not its own (")
+            complain(computed.items())
+            complain(")\n")
+            wrong += 1
+        }
+        if x509.distrustAfterIn(gap) != 0 { distrusted += 1 }
+        computed.deinit()
+    }
+    // Each root's key is one std.x509 checks signatures with: its own
+    // signature on itself holds (a root of a key type std.x509 does not
+    // know would end no path).
+    var index: usize = 0
+    var marked: usize = 0
+    var unchecked: usize = 0
+    while index < store.count {
+        if store.certificates[index].distrustAfter != 0 { marked += 1 }
+        if !x509.verifySignedBy(&store.certificates[index], &store.certificates[index]) {
+            var name: [512]u8 = undefined
+            const out: [*]u8 = &name
+            const length = x509.nameText(&store.certificates[index], store.certificates[index].subject, out, 512)
+            complain("ca-certificates: std.x509 cannot check the signature of ")
+            complain(out[0..length])
+            complain(" on itself\n")
+            unchecked += 1
+        }
+        index += 1
+    }
+    say(path)
+    say(": ")
+    sayNumber(blocks)
+    say(" certificates, ")
+    sayNumber(added)
+    say(" read by std.x509, ")
+    sayNumber(marked)
+    say(" with a distrust-after date, ")
+    sayNumber(store.count - unchecked)
+    say(" whose signature on itself std.x509 checks\n")
+    if added != blocks || wrong != 0 || marked != distrusted || unchecked != 0 || blocks == 0 { return 1 }
+    return 0
+}
+
+fn fingerprints(path: []const u8) -> u8 {
+    var file = std.ArrayList(u8).init(std.heap.allocator())
+    if !readWhole(path, &file) {
+        complain("ca-certificates: cannot read ")
+        complain(path)
+        complain("\n")
+        return 1
+    }
+    const text = file.items()
+    var buffer = std.ArrayList(u8).init(std.heap.allocator())
+    var room: usize = 16384
+    while room > 0 {
+        _ = buffer.append(0)
+        room -= 1
+    }
+    var at: usize = 0
+    while at < text.length {
+        const length = x509.nextPemCertificate(text, &at, buffer.items().pointer, 16384)
+        if length == 0 { continue }
+        var line = std.ArrayList(u8).init(std.heap.allocator())
+        fingerprint(buffer.items()[0..length], &line)
+        _ = line.appendSlice(" ")
+        _ = line.appendSlice(path)
+        _ = line.appendSlice("\n")
+        say(line.items())
+        line.deinit()
+    }
+    return 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    if arguments.length >= 5 && same(cString(arguments[1]), "generate") {
+        return generate(cString(arguments[2]), cString(arguments[3]), cString(arguments[4]))
+    }
+    if arguments.length == 3 && same(cString(arguments[1]), "check") { return check(cString(arguments[2])) }
+    if arguments.length >= 3 && same(cString(arguments[1]), "fingerprints") {
+        var index: usize = 2
+        var status: u8 = 0
+        while index < arguments.length {
+            if fingerprints(cString(arguments[index])) != 0 { status = 1 }
+            index += 1
+        }
+        return status
+    }
+    complain("usage: ca-certificates generate CERTDATA HEADER OUTPUT | check FILE | fingerprints FILE...\n")
+    return 2
+}

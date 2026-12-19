@@ -2985,8 +2985,9 @@ staying for askers (its log has the uploads, `impulsectl status` says
     the certificate of api.github.com is not trusted: ...
         what answered is not GitHub as the image knows it: a root that
         is not in /system/settings/certificates (a proxy that opens
-        TLS, or GitHub with a new authority: then the file needs that
-        root), another host's certificate (a network's login page), or
+        TLS, or GitHub with an authority Mozilla's roots do not have
+        yet: tools/update_ca_certificates.sh brings the file up to
+        Mozilla's), another host's certificate (a network's login page), or
         one that is expired or not valid yet by the machine's clock
         (the date is said: set the clock). Nothing was sent
     this machine's clock is not set (it says 2000-01-01)
@@ -3056,10 +3057,12 @@ processor's registers, and a register may hold eight bytes of what the
 program had in hand at that moment, the token too while a request is
 made: a log with a crash report in it is not to be passed on whole.
 The chain of certificates must lead to a root in
-/system/settings/certificates (the image carries six: the roots of the
-two authorities that sign and signed for GitHub, Sectigo's and
-DigiCert's; projects/brix/settings/certificates says which, with their
-fingerprints) and the certificate must be api.github.com's; nothing in
+/system/settings/certificates (the image carries Mozilla's roots for
+websites, the ones Firefox trusts for TLS servers, made by
+tools/update_ca_certificates.sh from Mozilla's certdata.txt;
+projects/brix/settings/certificates names the NSS release and lists
+each root with its fingerprint) and the certificate must be
+api.github.com's; nothing in
 the program switches that off, and a redirect is never followed. The
 key of the TLS connection is made of the kernel's random numbers
 (kernel/random.mlx: ChaCha20 under a key from the processor's own
