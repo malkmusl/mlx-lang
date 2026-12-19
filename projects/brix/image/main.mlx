@@ -45,6 +45,7 @@ const assemble = @import("./assemble.mlx")
 const efi = @import("./efi.mlx")
 const ap = @import("./ap.mlx")
 const blob = @import("./blob.mlx")
+const flate = @import("std.flate")
 
 fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stderr(), text) }
 
@@ -112,15 +113,37 @@ fn symbol(elf: [*]const u8, length: usize, name: []const u8) -> usize {
     return 0
 }
 
-// The archive's layout: the magic and the count, then a record per file
-// (its name, NUL padded, then its offset and size).
+// The archive's layout: the magic ("BRIXFS02") and the count, then a
+// record per file (its name, NUL padded, then its offset, its size and
+// the bytes it is packed into, 0 for a file stored as it is). A packed
+// file is raw deflate (std.flate, RFC 1951), which the kernel unpacks
+// the first time the file is used (kernel/archive.mlx). Images made
+// before packing ("BRIXFS01") have records without the last word.
 const Archive = struct {
     pub const RECORDS: usize = 16
-    // A record: the name (NUL-padded), then the offset and the size. The
-    // name holds the hicolor icon paths (share/icons/hicolor/NxN/apps/...).
+    // A record: the name (NUL-padded), then the offset, the size and the
+    // packed bytes. The name holds the hicolor icon paths
+    // (share/icons/hicolor/NxN/apps/...).
     pub const NAME_CAPACITY: usize = 72
-    pub const RECORD: usize = NAME_CAPACITY + 16
+    pub const RECORD: usize = NAME_CAPACITY + 24
+    pub const RECORD_STORED: usize = NAME_CAPACITY + 16
     pub const MAX_FILES: usize = 256
+    // What is packed: a file of at least PACK_LEAST bytes that packs
+    // into at most 7/8 of them (programs, libraries, data; not an image
+    // already packed), but for what the kernel takes from the archive in
+    // place at its start, before it hands out memory (the GPU's firmware,
+    // settings/display and settings/gpu): firmware/ and settings/ stay
+    // as they are. zlib's default level (6): Voyager's 690 MB pack into
+    // 131 MB in about 20 seconds.
+    pub const PACK_LEAST: usize = 65536
+    pub const PACK_LEVEL: i32 = 6
+}
+
+// Whether the file `name` is one to pack (Archive.PACK_LEAST).
+fn packable(name: []const u8, length: usize) -> bool {
+    if length < Archive.PACK_LEAST { return false }
+    if name.length >= 9 && std.text.same(name[0..9], "firmware/") { return false }
+    return !(name.length >= 9 && std.text.same(name[0..9], "settings/"))
 }
 
 // Whether `left` sorts after `right` (bytewise).
@@ -136,8 +159,15 @@ fn after(left: []const u8, right: []const u8) -> bool {
 // The files for the archive, sorted by name.
 const Files = struct {
     names: [Archive.MAX_FILES][]const u8
+    // The bytes the archive stores of each file (`lengths` of them: its
+    // packed bytes when packed), and its size.
     contents: [Archive.MAX_FILES][*]const u8
     lengths: [Archive.MAX_FILES]usize
+    sizes: [Archive.MAX_FILES]usize
+    // Whether it is packed; whether it came as it is from a file (one to
+    // pack, `pack`), not from an image's archive (kept as it was there).
+    deflated: [Archive.MAX_FILES]bool
+    fresh: [Archive.MAX_FILES]bool
     count: usize
     // Whether a file of a name that is there takes that one's place
     // (brix-image --add's files); else it is one more of the name, after
@@ -150,17 +180,21 @@ const Files = struct {
         if name.length >= Archive.NAME_CAPACITY { return false }
         const data = std.fs.readFileAlloc(path, allocator)
         if data == null { return false }
-        return self.put(name, unsafe { @ptrCast([*]const u8, data.?.items) }, data.?.length)
+        return self.put(name, unsafe { @ptrCast([*]const u8, data.?.items) }, data.?.length, data.?.length, false, true)
     }
 
-    // `length` bytes as the file `name`; when `replacing`, the first of
-    // that name that is there is replaced.
-    pub fn put(self: *Self, name: []const u8, content: [*]const u8, length: usize) -> bool {
+    // The file `name` of `size` bytes, stored as `length` bytes (packed
+    // into them when `deflated`); `fresh`: from a file, to pack. When
+    // `replacing`, the first of that name that is there is replaced.
+    pub fn put(self: *Self, name: []const u8, content: [*]const u8, length: usize, size: usize, deflated: bool, fresh: bool) -> bool {
         var k: usize = 0
         while self.*.replacing && k < self.*.count {
             if std.text.same(self.*.names[k], name) {
                 self.*.contents[k] = content
                 self.*.lengths[k] = length
+                self.*.sizes[k] = size
+                self.*.deflated[k] = deflated
+                self.*.fresh[k] = fresh
                 return true
             }
             k += 1
@@ -172,12 +206,50 @@ const Files = struct {
             self.*.names[at] = self.*.names[at - 1]
             self.*.contents[at] = self.*.contents[at - 1]
             self.*.lengths[at] = self.*.lengths[at - 1]
+            self.*.sizes[at] = self.*.sizes[at - 1]
+            self.*.deflated[at] = self.*.deflated[at - 1]
+            self.*.fresh[at] = self.*.fresh[at - 1]
             at -= 1
         }
         self.*.names[at] = name
         self.*.contents[at] = content
         self.*.lengths[at] = length
+        self.*.sizes[at] = size
+        self.*.deflated[at] = deflated
+        self.*.fresh[at] = fresh
         self.*.count += 1
+        return true
+    }
+
+    // The fresh files that are packable packed (raw deflate), where that
+    // makes them at most 7/8 of their size; false when memory is out.
+    pub fn pack(self: *Self, allocator: std.heap.Allocator) -> bool {
+        var k: usize = 0
+        while k < self.*.count {
+            const size = self.*.sizes[k]
+            if self.*.fresh[k] && !self.*.deflated[k] && packable(self.*.names[k], size) {
+                const room = flate.compressBound(size, flate.Format.raw)
+                const buffer = allocator.alloc(room, 16)
+                if buffer == null { return false }
+                const made = flate.compress(self.*.contents[k], size, buffer.?, room, Archive.PACK_LEVEL, flate.Format.raw, allocator)
+                if made != 0 && made <= size / 8 * 7 {
+                    // (Kept in a buffer of its size; the large one given back.)
+                    const kept = allocator.alloc(made, 16)
+                    if kept == null { return false }
+                    var c: usize = 0
+                    while c < made {
+                        kept.?[c] = buffer.?[c]
+                        c += 1
+                    }
+                    self.*.contents[k] = kept.?
+                    self.*.lengths[k] = made
+                    self.*.deflated[k] = true
+                }
+                allocator.free(buffer.?, room, 16)
+            }
+            self.*.fresh[k] = false
+            k += 1
+        }
         return true
     }
 
@@ -216,11 +288,12 @@ const Files = struct {
         return size
     }
 
-    // The archive written into `image` at `archive`: "BRIXFS01", the
-    // count, then per file its name, offset (from the archive's start)
-    // and size; the files page aligned after the records' pages.
+    // The archive written into `image` at `archive`: "BRIXFS02", the
+    // count, then per file its name, offset (from the archive's start),
+    // size and packed bytes; the files page aligned after the records'
+    // pages.
     pub fn write(self: *const Self, image: [*]u8, archive: usize) -> void {
-        const magic = "BRIXFS01"
+        const magic = "BRIXFS02"
         var m: usize = 0
         while m < 8 {
             image[archive + m] = magic[m]
@@ -238,7 +311,8 @@ const Files = struct {
                 c += 1
             }
             Bytes.put64(image, record + Archive.NAME_CAPACITY, dataAt)
-            Bytes.put64(image, record + Archive.NAME_CAPACITY + 8, self.*.lengths[f])
+            Bytes.put64(image, record + Archive.NAME_CAPACITY + 8, self.*.sizes[f])
+            Bytes.put64(image, record + Archive.NAME_CAPACITY + 16, if self.*.deflated[f] { self.*.lengths[f] } else { 0 })
             const source = self.*.contents[f]
             c = 0
             while c < self.*.lengths[f] {
@@ -450,21 +524,27 @@ fn addTo(arguments: [][*]const u8) -> u8 {
     var list: Files = undefined
     list.count = 0
     list.replacing = false
+    // (An archive of packed files has a word more a record.)
     const files = u64At(old, archive + 8)
+    const packing = old[archive + 7] != 49
+    const recordSize = if packing { Archive.RECORD } else { Archive.RECORD_STORED }
     var f: usize = 0
     while f < files {
-        const record = archive + Archive.RECORDS + f * Archive.RECORD
+        const record = archive + Archive.RECORDS + f * recordSize
         var length: usize = 0
         while length < Archive.NAME_CAPACITY && old[record + length] != 0 { length += 1 }
         const at = u64At(old, record + Archive.NAME_CAPACITY)
         const size = u64At(old, record + Archive.NAME_CAPACITY + 8)
-        if at + size > oldSize { return fail("a file of the image to add to lies outside its archive") }
-        if !list.put(old[record..record + length], unsafe { @ptrFromInt([*]const u8, @intFromPtr(old) + archive + at) }, size) { return fail("too many files") }
+        const deflated = if packing { u64At(old, record + Archive.NAME_CAPACITY + 16) } else { 0 }
+        const stored = if deflated != 0 { deflated } else { size }
+        if at + stored > oldSize { return fail("a file of the image to add to lies outside its archive") }
+        if !list.put(old[record..record + length], unsafe { @ptrFromInt([*]const u8, @intFromPtr(old) + archive + at) }, stored, size, deflated != 0, false) { return fail("too many files") }
         f += 1
     }
     list.replacing = true
     const problem = list.addArguments(allocator, arguments, 4)
     if problem != null { return fail(problem.?) }
+    if !list.pack(allocator) { return fail("no memory to pack the files") }
 
     const archiveSize = list.archiveSize()
     if archiveSize > ARCHIVE_MOST { return fail("the archive holds more than 3 GiB") }
@@ -541,6 +621,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     list.replacing = false
     const problem = list.addArguments(allocator, arguments, first + 2)
     if problem != null { return fail(problem.?) }
+    if !list.pack(allocator) { return fail("no memory to pack the files") }
     const archiveSize = list.archiveSize()
     if archiveSize > ARCHIVE_MOST { return fail("the archive holds more than 3 GiB") }
 

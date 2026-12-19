@@ -3192,9 +3192,20 @@ The pieces:
   DPL 3 as on Linux: a program's int3 is the fault event with vector 3,
   SIGTRAP, not a general protection fault). Then
   the kernel's segments (at 2 MiB) and the archive of files
-  (`BRIXFS01`: name, offset, size; `NAME=FILE` and `DIRECTORY/`
-  arguments, sorted by name), up to the kernel's arena at 64 MiB.
-- **The kernel** (projects/brix/kernel), Mlx without std, written as
+  (`BRIXFS02`: name, offset, size and packed bytes; `NAME=FILE` and
+  `DIRECTORY/` arguments, sorted by name), up to the kernel's arena at
+  112 MiB. A file of 64 KiB or more is packed (raw deflate, std.flate at
+  level 6) where that saves an eighth of it, but for firmware/ and
+  settings/, which the kernel takes in place at its start; the kernel
+  unpacks a packed file into pages of its own where it is first read or
+  mapped (vfs.mlx `unpackUp`, archive.mlx `Unpacker`). An archive larger
+  than the room below the arena (one with Voyager.app in it) lies beyond
+  the kernel's part: from 144 MiB (`Memory.FREE`) on in the Multiboot
+  image, after a hole of the file; where the firmware loaded the file
+  under the EFI loader, which copies only the blob and the kernel to
+  1 MiB. The kernel keeps its pages out of the frames it hands out.
+- **The kernel** (projects/brix/kernel), Mlx without std (but
+  std.flate, for the archive's packed files), written as
   types that hold their functions and constants (`Space.map`,
   `Process.load`, `Terminal.read`, `layout.Op.OUTB`); the state is a few
   module variables of those types (the frames, the process, the

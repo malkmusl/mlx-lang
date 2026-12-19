@@ -1,18 +1,25 @@
-// The boot image's file archive (brix-image): "BRIXFS01", the count, per
-// file a record of its name (NAME_CAPACITY bytes, NUL padded), offset and size.
+// The boot image's file archive (brix-image): "BRIXFS02", the count, per
+// file a record of its name (NAME_CAPACITY bytes, NUL padded), offset,
+// size and packed bytes (0 for a file stored as it is). A packed file is
+// raw deflate, unpacked with std.flate where it is first used (the
+// vfs's copyUp makes it a file of pages of its own: Unpacker). Images
+// made before packing ("BRIXFS01") have records without the last word.
 const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
+const flate = @import("std.flate")
 
 pub const File = struct {
     data: [*]const u8
     size: usize
+    // How many bytes at `data` hold the file packed; 0 when `data` holds
+    // its `size` bytes as they are.
+    deflated: usize
 }
 
 pub const Archive = struct {
     pub const NAME_CAPACITY: usize = 72
     const RECORDS: usize = 16
-    const RECORD_SIZE: usize = NAME_CAPACITY + 16
 
     base: [*]const u8
 
@@ -24,9 +31,12 @@ pub const Archive = struct {
         return Bytes.read64(self.base, 8)
     }
 
-    fn record(index: usize) -> usize { return RECORDS + index * RECORD_SIZE }
+    // Whether its records have the packed bytes ("BRIXFS02" on).
+    fn packing(self: Self) -> bool { return self.base[7] != 49 }
 
-    pub fn name(self: Self, index: usize) -> [*]const u8 { return unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + record(index)) } }
+    fn record(self: Self, index: usize) -> usize { return RECORDS + index * (if self.packing() { NAME_CAPACITY + 24 } else { NAME_CAPACITY + 16 }) }
+
+    pub fn name(self: Self, index: usize) -> [*]const u8 { return unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + self.record(index)) } }
 
     pub fn nameLength(self: Self, index: usize) -> usize {
         const text = self.name(index)
@@ -39,7 +49,8 @@ pub const Archive = struct {
     // amdgpu/polaris10_rlc.bin"); one of no bytes when there is none.
     // Its bytes are in one piece in memory (the archive is, each file on
     // a page of its own), whatever / is mounted from: a driver's
-    // firmware is taken from here.
+    // firmware is taken from here. brix-image packs nothing under
+    // firmware/ and settings/; a packed file is none here.
     pub fn find(self: Self, name: []const u8) -> File {
         const files = self.count()
         var k: usize = 0
@@ -52,15 +63,87 @@ pub const Archive = struct {
                     if text[c] != name[c] { same = false }
                     c += 1
                 }
-                if same { return self.file(k) }
+                if same && self.file(k).deflated == 0 { return self.file(k) }
             }
             k += 1
         }
-        return File.{ .data = self.base, .size = 0 }
+        return File.{ .data = self.base, .size = 0, .deflated = 0 }
     }
 
     pub fn file(self: Self, index: usize) -> File {
-        const at = record(index)
-        return File.{ .data = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + Bytes.read64(self.base, at + NAME_CAPACITY)) }, .size = Bytes.read64(self.base, at + NAME_CAPACITY + 8) }
+        const at = self.record(index)
+        return File.{
+            .data = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + Bytes.read64(self.base, at + NAME_CAPACITY)) },
+            .size = Bytes.read64(self.base, at + NAME_CAPACITY + 8),
+            .deflated = if self.packing() { Bytes.read64(self.base, at + NAME_CAPACITY + 16) } else { 0 },
+        }
     }
 }
+
+// A packed file's bytes, unpacked in order a piece at a time (into a
+// file's pages, which need not be next to each other). One at a time:
+// its memory (the inflater's state and window, about 40 KiB) is
+// `space`, under the kernel's lock.
+pub const Unpacker = struct {
+    inflater: flate.Inflater
+    input: [*]const u8
+    left: usize
+    broken: bool
+
+    pub fn start(file: File) -> Unpacker {
+        var unpacker: Unpacker = undefined
+        unpacker.input = file.data
+        unpacker.left = file.deflated
+        spaceUsed = 0
+        const allocator = flate.Allocator.{
+            .context = unsafe { @ptrCast(*anyopaque, &spaceUsed) },
+            .allocFn = spaceTake,
+            .resizeFn = spaceResize,
+            .remapFn = spaceRemap,
+            .freeFn = spaceGive,
+        }
+        unpacker.broken = flate.inflaterInit(&unpacker.inflater, allocator, flate.Format.raw) != flate.Status.ok
+        return unpacker
+    }
+
+    // The next `capacity` bytes into `into`: how many there were (fewer
+    // at the end, or where the data is damaged: `broken`).
+    pub fn next(self: *Self, into: [*]u8, capacity: usize) -> usize {
+        var made: usize = 0
+        while made < capacity && !self.*.broken {
+            var progress: flate.Progress = undefined
+            const status = flate.inflaterRun(&self.*.inflater, self.*.input, self.*.left, unsafe { @ptrFromInt([*]u8, @intFromPtr(into) + made) }, capacity - made, &progress)
+            self.*.input = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.*.input) + progress.consumed) }
+            self.*.left -= progress.consumed
+            made += progress.produced
+            if status == flate.Status.done { break }
+            if status != flate.Status.ok || (progress.produced == 0 && progress.consumed == 0) { self.*.broken = true }
+        }
+        return made
+    }
+
+    pub fn finish(self: *Self) -> void {
+        if !self.*.broken { flate.inflaterEnd(&self.*.inflater) }
+        spaceUsed = 0
+    }
+}
+
+// The unpacker's memory: taken from the start, all given back at once.
+const SPACE_SIZE: usize = 0x10000
+var space: [SPACE_SIZE]u8 = undefined
+var spaceUsed: usize = 0
+
+fn spaceTake(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    const base = @intFromPtr(&space)
+    var at = base + spaceUsed
+    if alignment > 1 { at = (at + alignment - 1) & ~(alignment - 1) }
+    if at + length > base + SPACE_SIZE { return null }
+    spaceUsed = at + length - base
+    return unsafe { @ptrFromInt([*]u8, at) }
+}
+
+fn spaceResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> bool { return newLength <= length }
+
+fn spaceRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> ?[*]u8 { return null }
+
+fn spaceGive(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {}
