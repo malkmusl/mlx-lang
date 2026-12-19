@@ -1,0 +1,311 @@
+// The EFI system partition of brixOS's live medium (iso.mlx): a FAT file
+// system holding one file, EFI/BOOT/BOOTX64.EFI, where a UEFI firmware
+// looks for a medium's loader (the removable media path). Its layout is
+// planned from the file's size (`plan`); `writeHead` writes everything
+// before the file's data (the reserved sectors, both FATs, the root
+// directory and the directories' clusters), and the file's bytes follow
+// it as they are, in clusters one after another, then free clusters to
+// the volume's end.
+//
+// After Microsoft's FAT specification (fatgen103): 512-byte sectors and
+// clusters of 2 KiB (CLUSTER), one ISO block each, so that the file's
+// data starts on a block of the ISO and the ISO's own tree can name the
+// same bytes as its EFI/BOOT/BOOTX64.EFI. The type is the one the number
+// of clusters makes, as every reader decides it: FAT16 below 65525
+// clusters, FAT32 from there (brixOS's lean image is FAT16, the one with
+// Voyager FAT32); a volume keeps MARGIN clusters away from the bounds.
+// FAT16 has 512 root entries in their region, FAT32 its root directory in
+// cluster 2, the FSInfo sector (1) and the backup boot sector (6) with
+// its FSInfo (7). Both FATs the same; 8.3 names in upper case; the label
+// BRIXOS in the boot sector and as the root's volume entry. The volume's
+// serial number and its dates are given (iso.mlx derives them from the
+// content and a constant), so the same file makes the same bytes.
+const Bytes = @import("./bytes.mlx").Bytes
+
+pub const SECTOR: usize = 512
+pub const CLUSTER_SECTORS: usize = 4
+pub const CLUSTER: usize = CLUSTER_SECTORS * SECTOR
+// The type by the count of clusters: FAT12 below FAT16_LEAST, FAT16 below
+// FAT32_LEAST, FAT32 from there.
+const FAT16_LEAST: usize = 4085
+const FAT32_LEAST: usize = 65525
+const MARGIN: usize = 16
+// FAT16's root region: the number of entries the spec gives for the most
+// readers.
+const ROOT_ENTRIES: usize = 512
+// The volume is whole MiB (its partition's end aligned), the clusters
+// start on 4 KiB.
+const VOLUME_STEP: usize = 2048
+const DATA_STEP: usize = 8
+// FAT32's sectors in the reserved region: the FSInfo, the backup boot
+// sector and its FSInfo.
+const FSINFO: usize = 1
+const BACKUP: usize = 6
+// The label, in the boot sector and in the root directory.
+const LABEL = "BRIXOS     "
+
+// The volume's layout. Sectors from the volume's start; clusters as FAT
+// numbers them (the first is 2).
+pub const Plan = struct {
+    fat32: bool
+    total: usize
+    reserved: usize
+    fatSectors: usize
+    rootSectors: usize
+    dataStart: usize
+    clusters: usize
+    // The directories' clusters (FAT32's root; EFI and EFI/BOOT), then
+    // the file's, `fileClusters` from `fileCluster` on.
+    rootCluster: usize
+    efiCluster: usize
+    bootCluster: usize
+    fileCluster: usize
+    fileClusters: usize
+    fileSize: usize
+    // The sectors before the volume on its medium (BPB_HiddSec: the
+    // partition's start), its serial number, and its dates in FAT's form.
+    hidden: usize
+    serial: usize
+    date: usize
+    time: usize
+
+    // The bytes the volume takes.
+    pub fn bytes(self: *const Self) -> usize { return self.*.total * SECTOR }
+    // The bytes before the file's data (what writeHead writes): where
+    // the file starts in the volume.
+    pub fn headBytes(self: *const Self) -> usize { return self.clusterAt(self.*.fileCluster) }
+    // Where cluster `cluster` starts in the volume, in bytes.
+    pub fn clusterAt(self: *const Self, cluster: usize) -> usize { return (self.*.dataStart + (cluster - 2) * CLUSTER_SECTORS) * SECTOR }
+    // The free clusters, and the first of them.
+    pub fn freeClusters(self: *const Self) -> usize { return self.*.clusters - (self.*.fileCluster - 2) - self.*.fileClusters }
+    pub fn firstFree(self: *const Self) -> usize { return self.*.fileCluster + self.*.fileClusters }
+}
+
+fn roundUp(value: usize, step: usize) -> usize { return (value + step - 1) / step * step }
+
+// The layout of a volume for a file of `fileSize` bytes as FAT32 or not:
+// null when that type does not fit the clusters it takes.
+fn planAs(fat32: bool, fileSize: usize, hidden: usize, serial: usize, date: usize, time: usize) -> ?Plan {
+    const directories: usize = if fat32 { 3 } else { 2 }
+    const fileClusters = (fileSize + CLUSTER - 1) / CLUSTER
+    var wanted = directories + fileClusters
+    const least = if fat32 { FAT32_LEAST + MARGIN } else { FAT16_LEAST + MARGIN }
+    if wanted < least { wanted = least }
+    if !fat32 && wanted >= FAT32_LEAST - MARGIN { return null }
+    const entry: usize = if fat32 { 4 } else { 2 }
+    const rootSectors = if fat32 { 0 } else { ROOT_ENTRIES * 32 / SECTOR }
+    const reservedLeast: usize = if fat32 { 32 } else { 1 }
+    var fatSectors = ((wanted + 2) * entry + SECTOR - 1) / SECTOR
+    var total = roundUp(roundUp(reservedLeast + 2 * fatSectors + rootSectors, DATA_STEP) + wanted * CLUSTER_SECTORS, VOLUME_STEP)
+    // The FATs map every cluster the volume has; more FAT is fewer
+    // clusters, too few clusters a larger volume.
+    var tries: usize = 0
+    while tries < 1000000 {
+        tries += 1
+        const dataStart = roundUp(reservedLeast + 2 * fatSectors + rootSectors, DATA_STEP)
+        const clusters = (total - dataStart) / CLUSTER_SECTORS
+        if (clusters + 2) * entry > fatSectors * SECTOR {
+            fatSectors += 1
+            continue
+        }
+        if clusters < wanted {
+            total += VOLUME_STEP
+            continue
+        }
+        if !fat32 && clusters >= FAT32_LEAST - MARGIN { return null }
+        const first: usize = 2 + directories
+        return Plan.{
+            .fat32 = fat32,
+            .total = total,
+            .reserved = dataStart - 2 * fatSectors - rootSectors,
+            .fatSectors = fatSectors,
+            .rootSectors = rootSectors,
+            .dataStart = dataStart,
+            .clusters = clusters,
+            .rootCluster = if fat32 { 2 } else { 0 },
+            .efiCluster = first - 2,
+            .bootCluster = first - 1,
+            .fileCluster = first,
+            .fileClusters = fileClusters,
+            .fileSize = fileSize,
+            .hidden = hidden,
+            .serial = serial,
+            .date = date,
+            .time = time,
+        }
+    }
+    return null
+}
+
+// The volume for a file of `fileSize` bytes (more than none, less than
+// 4 GiB: FAT's sizes are 32-bit): FAT16 where its clusters fit that, else
+// FAT32. `hidden`: the sectors before it on the medium; `serial`: its
+// serial number; `date` and `time` in FAT's form (dateOf, timeOf).
+pub fn plan(fileSize: usize, hidden: usize, serial: usize, date: usize, time: usize) -> ?Plan {
+    if fileSize == 0 || fileSize > 0xFFFFFFFF { return null }
+    const small = planAs(false, fileSize, hidden, serial, date, time)
+    if small != null { return small }
+    return planAs(true, fileSize, hidden, serial, date, time)
+}
+
+// A date and a time in FAT's form (years from 1980; seconds by two).
+pub fn dateOf(year: usize, month: usize, day: usize) -> usize { return ((year - 1980) << 9) | (month << 5) | day }
+pub fn timeOf(hour: usize, minute: usize, second: usize) -> usize { return (hour << 11) | (minute << 5) | (second / 2) }
+
+// A real-mode program for a BIOS that starts this sector (at 0x7C00) by
+// mistake: it says that brixOS starts from UEFI only and halts. At
+// `code` in the sector at `at` of `into` (the boot code's place), the
+// text after it.
+pub fn putBiosNote(into: [*]u8, at: usize, code: usize) -> void {
+    // cli; xor ax,ax; mov ds,ax; mov ss,ax; mov sp,0x7C00; sti;
+    // mov si,TEXT; cld; then lodsb; test al,al; jz +9; mov ah,0x0E;
+    // mov bx,7; int 0x10; jmp -14; hlt; jmp -3.
+    const program = [32]u8{ 0xFA, 0x31, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x00, 0x7C, 0xFB, 0xBE, 0x00, 0x00, 0xFC,
+        0xAC, 0x84, 0xC0, 0x74, 0x09, 0xB4, 0x0E, 0xBB, 0x07, 0x00, 0xCD, 0x10, 0xEB, 0xF2, 0xF4, 0xEB, 0xFD }
+    var k: usize = 0
+    while k < 32 {
+        into[at + code + k] = program[k]
+        k += 1
+    }
+    Bytes.put16(into, at + code + 12, 0x7C00 + code + 32)
+    const text = "brixOS starts from UEFI only: this computer started it the old way (BIOS).\r\n"
+    k = 0
+    while k < text.length {
+        into[at + code + 32 + k] = text[k]
+        k += 1
+    }
+    into[at + code + 32 + text.length] = 0
+}
+
+fn putText(into: [*]u8, at: usize, text: []const u8) -> void {
+    var k: usize = 0
+    while k < text.length {
+        into[at + k] = text[k]
+        k += 1
+    }
+}
+
+// The boot sector (BPB and its extension, the code that says this is no
+// BIOS's to start, 0x55AA).
+fn bootSector(p: *const Plan, into: [*]u8, at: usize) -> void {
+    into[at] = 0xEB
+    into[at + 1] = if p.*.fat32 { 0x58 } else { 0x3C }
+    into[at + 2] = 0x90
+    putText(into, at + 3, "BRIXOS  ")
+    Bytes.put16(into, at + 11, SECTOR)
+    into[at + 13] = @intCast(u8, CLUSTER_SECTORS)
+    Bytes.put16(into, at + 14, p.*.reserved)
+    into[at + 16] = 2
+    Bytes.put16(into, at + 17, if p.*.fat32 { 0 } else { ROOT_ENTRIES })
+    if !p.*.fat32 && p.*.total < 65536 {
+        Bytes.put16(into, at + 19, p.*.total)
+    } else {
+        Bytes.put32(into, at + 32, p.*.total)
+    }
+    into[at + 21] = 0xF8
+    if !p.*.fat32 { Bytes.put16(into, at + 22, p.*.fatSectors) }
+    Bytes.put16(into, at + 24, 63)
+    Bytes.put16(into, at + 26, 255)
+    Bytes.put32(into, at + 28, p.*.hidden)
+    // The extension (FAT32's after its own fields).
+    var extension = at + 36
+    if p.*.fat32 {
+        Bytes.put32(into, at + 36, p.*.fatSectors)
+        Bytes.put16(into, at + 40, 0)
+        Bytes.put16(into, at + 42, 0)
+        Bytes.put32(into, at + 44, p.*.rootCluster)
+        Bytes.put16(into, at + 48, FSINFO)
+        Bytes.put16(into, at + 50, BACKUP)
+        extension = at + 64
+    }
+    into[extension] = 0x80
+    into[extension + 2] = 0x29
+    Bytes.put32(into, extension + 3, p.*.serial)
+    putText(into, extension + 7, LABEL)
+    putText(into, extension + 18, if p.*.fat32 { "FAT32   " } else { "FAT16   " })
+    putBiosNote(into, at, extension - at + 26)
+    into[at + 510] = 0x55
+    into[at + 511] = 0xAA
+}
+
+// FAT32's FSInfo sector: the free clusters and the first of them.
+fn fsInfo(p: *const Plan, into: [*]u8, at: usize) -> void {
+    Bytes.put32(into, at, 0x41615252)
+    Bytes.put32(into, at + 484, 0x61417272)
+    Bytes.put32(into, at + 488, p.*.freeClusters())
+    Bytes.put32(into, at + 492, p.*.firstFree())
+    Bytes.put32(into, at + 508, 0xAA550000)
+}
+
+// A directory entry: an 8.3 name of 11 bytes (blank padded, upper case),
+// its attributes, first cluster and size; the volume's dates.
+fn entry(p: *const Plan, into: [*]u8, at: usize, name: []const u8, attributes: u8, cluster: usize, size: usize) -> void {
+    putText(into, at, name)
+    into[at + 11] = attributes
+    Bytes.put16(into, at + 14, p.*.time)
+    Bytes.put16(into, at + 16, p.*.date)
+    Bytes.put16(into, at + 18, p.*.date)
+    Bytes.put16(into, at + 20, cluster >> 16)
+    Bytes.put16(into, at + 22, p.*.time)
+    Bytes.put16(into, at + 24, p.*.date)
+    Bytes.put16(into, at + 26, cluster & 0xFFFF)
+    Bytes.put32(into, at + 28, size)
+}
+
+const DIRECTORY: u8 = 0x10
+const ARCHIVE: u8 = 0x20
+const VOLUME: u8 = 0x08
+
+// FAT entry `cluster` of the FAT at `base` set to `value`.
+fn link(p: *const Plan, into: [*]u8, base: usize, cluster: usize, value: usize) -> void {
+    if p.*.fat32 {
+        Bytes.put32(into, base + cluster * 4, value & 0x0FFFFFFF)
+    } else {
+        Bytes.put16(into, base + cluster * 2, value & 0xFFFF)
+    }
+}
+
+// Everything before the file's data into `into`: headBytes() bytes, all
+// zero when given.
+pub fn writeHead(p: *const Plan, into: [*]u8) -> void {
+    bootSector(p, into, 0)
+    if p.*.fat32 {
+        fsInfo(p, into, FSINFO * SECTOR)
+        bootSector(p, into, BACKUP * SECTOR)
+        fsInfo(p, into, (BACKUP + FSINFO) * SECTOR)
+    }
+    // Both FATs: the media byte and the clean bits, the directories'
+    // single clusters, the file's chain.
+    const end: usize = if p.*.fat32 { 0x0FFFFFFF } else { 0xFFFF }
+    var copy: usize = 0
+    while copy < 2 {
+        const base = (p.*.reserved + copy * p.*.fatSectors) * SECTOR
+        link(p, into, base, 0, if p.*.fat32 { 0x0FFFFFF8 } else { 0xFFF8 })
+        link(p, into, base, 1, end)
+        if p.*.fat32 { link(p, into, base, p.*.rootCluster, end) }
+        link(p, into, base, p.*.efiCluster, end)
+        link(p, into, base, p.*.bootCluster, end)
+        var k: usize = 0
+        while k < p.*.fileClusters {
+            const cluster = p.*.fileCluster + k
+            link(p, into, base, cluster, if k + 1 == p.*.fileClusters { end } else { cluster + 1 })
+            k += 1
+        }
+        copy += 1
+    }
+    // The root: the label and EFI.
+    const root = if p.*.fat32 { p.clusterAt(p.*.rootCluster) } else { (p.*.reserved + 2 * p.*.fatSectors) * SECTOR }
+    entry(p, into, root, LABEL, VOLUME, 0, 0)
+    entry(p, into, root + 32, "EFI        ", DIRECTORY, p.*.efiCluster, 0)
+    // EFI: itself, its parent (the root, cluster 0 by the spec also on
+    // FAT32) and BOOT.
+    const efi = p.clusterAt(p.*.efiCluster)
+    entry(p, into, efi, ".          ", DIRECTORY, p.*.efiCluster, 0)
+    entry(p, into, efi + 32, "..         ", DIRECTORY, 0, 0)
+    entry(p, into, efi + 64, "BOOT       ", DIRECTORY, p.*.bootCluster, 0)
+    // EFI/BOOT: itself, EFI, the loader.
+    const boot = p.clusterAt(p.*.bootCluster)
+    entry(p, into, boot, ".          ", DIRECTORY, p.*.bootCluster, 0)
+    entry(p, into, boot + 32, "..         ", DIRECTORY, p.*.efiCluster, 0)
+    entry(p, into, boot + 64, "BOOTX64 EFI", ARCHIVE, p.*.fileCluster, p.*.fileSize)
+}

@@ -1,0 +1,941 @@
+// brix-image --iso EFI OUT: brixOS's live medium, an ISO 9660 image that
+// boots from UEFI as a CD (El Torito) and, written to a USB stick or a
+// disk as it is, from its GPT's EFI system partition. EFI is brix-image's
+// EFI application (EFI/BOOT/BOOTX64.EFI: the loader, the kernel and the
+// boot archive with the whole system), and brixOS needs nothing else of
+// the medium once it started. brix-image --iso-check OUT EFI reads such
+// an image back (`check` below): its MBR and both GPTs, the ISO's
+// descriptors, boot catalog and tree, the FAT file system, and the
+// loader's bytes the FAT and the ISO's tree hold, against EFI.
+//
+// The image, in ISO blocks of 2048 bytes (512-byte sectors in brackets):
+//
+//   0-15     (0-63)  the system area: the protective MBR (sector 0: one
+//                    partition of type EE over the image, and a note for
+//                    a BIOS that starts it), the GPT's header (1) and its
+//                    128 entries (2-33)
+//   16       (64)    the primary volume descriptor (volume BRIXOS)
+//   17               the El Torito boot record, naming the catalog
+//   18               the descriptors' terminator
+//   19               the boot catalog: the validation entry (platform EF,
+//                    UEFI) and the default entry, the FAT image without
+//                    emulation
+//   20, 21           the path tables, L and M
+//   22-25            the directories: the root, BOOT, EFI, EFI/BOOT
+//   26               README.TXT
+//   512      (2048)  the FAT image (fat.mlx), whole MiB: the EFI system
+//                    partition; in the ISO's tree BOOT/EFIBOOT.IMG, its
+//                    file EFI/BOOT/BOOTX64.EFI also EFI/BOOT/BOOTX64.EFI
+//                    there (the same bytes: clusters are ISO blocks)
+//   after it         1 MiB, the backup GPT in its last 33 sectors
+//
+// The GPT has two partitions, as the hybrid images of distributions
+// have them (xorriso's appended partition as GPT, Ubuntu's): 1, the ISO
+// data, from sector 64 (the volume descriptors) to the FAT image, a
+// basic data partition read-only (attributes 0x1000000000000001, as
+// xorriso sets them); 2, the EFI system partition, the FAT image exactly.
+// They do not overlap. The MBR is protective, not hybrid: a UEFI firmware
+// is bound to read the GPT (EDK2 does once an EE partition starts at
+// sector 1), the protective MBR is what the UEFI spec asks of a GPT disk,
+// and an MBR partition of the ESP besides would only serve firmware that
+// reads MBRs alone, which a GPT disk's tools then disagree about; there
+// is no BIOS start to serve with it. As a CD (2048-byte blocks) the GPT
+// is not where a firmware looks for one (block 1), and the El Torito
+// entry is the way in; its sector count is the FAT image's 512-byte
+// sectors when they fit 16 bits, else 0, which the UEFI spec makes "from
+// the image to the end of the medium" (EDK2 reads counts in blocks of
+// the medium, so a count of the 32 MiB that fit would be too short;
+// xorriso writes 0 there too); the image's end is the FAT image and the
+// tail after it.
+//
+// The same EFI makes the same image, byte for byte, here and in brixOS
+// (tools/check_brix_build.sh): the dates are a constant (DATE), the GUIDs
+// and the FAT's serial number come from the content (`derived`: SHA-256 of
+// what they are for, EFI's size and its wyhash).
+const std = @import("std")
+const sha2 = @import("std.sha2")
+const crc = @import("std.crc")
+const hash = @import("std.hash")
+const Bytes = @import("./bytes.mlx").Bytes
+const fat = @import("./fat.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stderr(), text) }
+
+fn fail(text: []const u8) -> u8 {
+    say("brix-image: ")
+    say(text)
+    say("\n")
+    return 1
+}
+
+const SECTOR: usize = 512
+const BLOCK: usize = 2048
+const MIB: usize = 1048576
+const PER_BLOCK: usize = BLOCK / SECTOR
+// The ISO's blocks before the FAT image.
+const PRIMARY_BLOCK: usize = 16
+const BOOT_RECORD_BLOCK: usize = 17
+const TERMINATOR_BLOCK: usize = 18
+const CATALOG_BLOCK: usize = 19
+const PATH_L_BLOCK: usize = 20
+const PATH_M_BLOCK: usize = 21
+const ROOT_BLOCK: usize = 22
+const BOOT_BLOCK: usize = 23
+const EFI_BLOCK: usize = 24
+const EFI_BOOT_BLOCK: usize = 25
+const README_BLOCK: usize = 26
+// The GPT: 128 entries of 128 bytes from sector 2, its partitions from
+// sector 64 on (where the ISO's descriptors are); the tail after the FAT
+// image, with the backup GPT at its end.
+const GPT_ENTRIES: usize = 128
+const GPT_ENTRY: usize = 128
+const GPT_ENTRY_SECTORS: usize = GPT_ENTRIES * GPT_ENTRY / SECTOR
+const FIRST_USABLE: usize = 64
+const TAIL: usize = MIB
+const BACKUP_BYTES: usize = (GPT_ENTRY_SECTORS + 1) * SECTOR
+// The partitions' types (as GPT stores GUIDs: the first three fields
+// little-endian): the EFI system partition, C12A7328-F81F-11D2-BA4B-
+// 00A0C93EC93B, and basic data, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7.
+const ESP_TYPE = [16]u8{ 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B }
+const DATA_TYPE = [16]u8{ 0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 }
+// The ISO data partition's attributes: required, read-only (60).
+const DATA_ATTRIBUTES: usize = 0x1000000000000001
+// The image's dates, all the same: 2026-01-01 12:00:00 UTC (no build
+// time: the host's build and brixOS's make the same image).
+const DATE_TEXT = "2026010112000000"
+const YEAR: usize = 2026
+const MONTH: usize = 1
+const DAY: usize = 1
+const HOUR: usize = 12
+// What the ISO's tree shows beside the boot files, a line each.
+const README_LINES = [23][]const u8{
+    "brixOS live medium",
+    "",
+    "This starts brixOS on a 64-bit x86 computer with UEFI firmware.",
+    "Everything brixOS needs is in EFI/BOOT/BOOTX64.EFI: its loader, the",
+    "kernel and the whole system. Once started, brixOS needs nothing more",
+    "from the medium.",
+    "",
+    "A USB stick: write the image to the whole stick (not to a partition of",
+    "it), on Linux for example",
+    "",
+    "    dd if=brixos.iso of=/dev/sdX bs=4M conv=fsync",
+    "",
+    "which overwrites everything on the stick. The firmware boots its EFI",
+    "system partition. Copying the ISO's files onto a FAT stick works too:",
+    "the firmware looks for EFI/BOOT/BOOTX64.EFI.",
+    "",
+    "A DVD or a virtual machine: the image is an El Torito CD for UEFI.",
+    "",
+    "There is no BIOS (legacy) start, and the loader is not signed for",
+    "Secure Boot: turn Secure Boot off to start it.",
+    "",
+    "BOOT/EFIBOOT.IMG is the EFI system partition: a FAT file system with",
+    "EFI/BOOT/BOOTX64.EFI.",
+}
+
+// README.TXT into `into` (when given) at `at`; its length.
+fn readme(into: ?[*]u8, at: usize) -> usize {
+    var length: usize = 0
+    for line in README_LINES {
+        if into != null {
+            field(into.?, at + length, line.length, line, 0)
+            into.?[at + length + line.length] = 10
+        }
+        length += line.length + 1
+    }
+    return length
+}
+
+// Where everything goes, from EFI's size.
+const Layout = struct {
+    plan: fat.Plan
+    // The FAT image's first block and its blocks; the loader's first
+    // block (inside the FAT image); README's blocks; all blocks.
+    espBlock: usize
+    espBlocks: usize
+    fileBlock: usize
+    readmeBlocks: usize
+    totalBlocks: usize
+    // EFI's wyhash (`derived`).
+    digest: usize
+
+    pub fn totalSectors(self: *const Self) -> usize { return self.*.totalBlocks * PER_BLOCK }
+    pub fn espSector(self: *const Self) -> usize { return self.*.espBlock * PER_BLOCK }
+    pub fn espSectors(self: *const Self) -> usize { return self.*.espBlocks * PER_BLOCK }
+}
+
+fn roundUp(value: usize, step: usize) -> usize { return (value + step - 1) / step * step }
+
+// 16 bytes for `what` from EFI's size and digest: the start of SHA-256 of
+// "brixOS live medium: WHAT", the size and the digest (eight bytes each).
+fn derived(what: []const u8, size: usize, digest: usize, into: [*]u8) -> void {
+    var hashing: sha2.Sha256 = undefined
+    sha2.sha256Init(&hashing)
+    sha2.sha256Update(&hashing, "brixOS live medium: ")
+    sha2.sha256Update(&hashing, what)
+    var words: [16]u8 = undefined
+    Bytes.put64(&words, 0, size)
+    Bytes.put64(&words, 8, digest)
+    sha2.sha256Absorb(&hashing, &words, 16)
+    var sum: [32]u8 = undefined
+    sha2.sha256Final(&hashing, &sum)
+    var k: usize = 0
+    while k < 16 {
+        into[k] = sum[k]
+        k += 1
+    }
+}
+
+// A GUID for `what` (derived; version 8, RFC 9562's for a GUID made its
+// own way, and its variant), as GPT stores it.
+fn guid(what: []const u8, layout: *const Layout, into: [*]u8) -> void {
+    derived(what, layout.*.plan.fileSize, layout.*.digest, into)
+    into[7] = (into[7] & 0x0F) | 0x80
+    into[8] = (into[8] & 0x3F) | 0x80
+}
+
+fn layoutFor(fileSize: usize, digest: usize) -> ?Layout {
+    const readmeBlocks = (readme(null, 0) + BLOCK - 1) / BLOCK
+    const espBlock = roundUp((README_BLOCK + readmeBlocks) * BLOCK, MIB) / BLOCK
+    var serial: [16]u8 = undefined
+    derived("FAT serial number", fileSize, digest, &serial)
+    const planned = fat.plan(fileSize, espBlock * PER_BLOCK, @intCast(usize, serial[0]) | (@intCast(usize, serial[1]) << 8) | (@intCast(usize, serial[2]) << 16) | (@intCast(usize, serial[3]) << 24), fat.dateOf(YEAR, MONTH, DAY), fat.timeOf(HOUR, 0, 0))
+    if planned == null { return null }
+    const plan = planned.?
+    // The ISO's sizes are 32-bit words.
+    if plan.bytes() > 0xFFFFFFFF { return null }
+    const espBlocks = plan.bytes() / BLOCK
+    return Layout.{
+        .plan = plan,
+        .espBlock = espBlock,
+        .espBlocks = espBlocks,
+        .fileBlock = espBlock + plan.headBytes() / BLOCK,
+        .readmeBlocks = readmeBlocks,
+        .totalBlocks = espBlock + espBlocks + TAIL / BLOCK,
+        .digest = digest,
+    }
+}
+
+// ---- ISO 9660 (ECMA-119) ----
+
+// Both byte orders: little-endian, then big-endian.
+fn big16(into: [*]u8, at: usize, value: usize) -> void {
+    into[at] = @intCast(u8, (value >> 8) & 255)
+    into[at + 1] = @intCast(u8, value & 255)
+}
+fn big32(into: [*]u8, at: usize, value: usize) -> void {
+    big16(into, at, (value >> 16) & 0xFFFF)
+    big16(into, at + 2, value & 0xFFFF)
+}
+fn both16(into: [*]u8, at: usize, value: usize) -> void {
+    Bytes.put16(into, at, value)
+    big16(into, at + 2, value)
+}
+fn both32(into: [*]u8, at: usize, value: usize) -> void {
+    Bytes.put32(into, at, value)
+    big32(into, at + 4, value)
+}
+
+// `text` at `at`, then `pad` to `width` bytes.
+fn field(into: [*]u8, at: usize, width: usize, text: []const u8, pad: u8) -> void {
+    var k: usize = 0
+    while k < width {
+        into[at + k] = if k < text.length { text[k] } else { pad }
+        k += 1
+    }
+}
+
+// A volume descriptor's date (17 bytes: the digits and the offset from
+// GMT), and a directory record's (7 bytes).
+fn longDate(into: [*]u8, at: usize) -> void {
+    field(into, at, 16, DATE_TEXT, 48)
+    into[at + 16] = 0
+}
+fn noDate(into: [*]u8, at: usize) -> void {
+    field(into, at, 16, "", 48)
+    into[at + 16] = 0
+}
+fn shortDate(into: [*]u8, at: usize) -> void {
+    into[at] = @intCast(u8, YEAR - 1900)
+    into[at + 1] = @intCast(u8, MONTH)
+    into[at + 2] = @intCast(u8, DAY)
+    into[at + 3] = @intCast(u8, HOUR)
+    into[at + 4] = 0
+    into[at + 5] = 0
+    into[at + 6] = 0
+}
+
+// The identifiers of a directory's own records ("." and "..").
+const SELF = [1]u8{ 0 }
+const PARENT = [1]u8{ 1 }
+
+// A directory record at `at`: its length (even), the extent and its
+// size, the date, the flags (a directory or not), the identifier.
+fn record(into: [*]u8, at: usize, name: []const u8, extent: usize, size: usize, directory: bool) -> usize {
+    const length = 33 + name.length + (if name.length % 2 == 0 { 1 } else { 0 })
+    into[at] = @intCast(u8, length)
+    both32(into, at + 2, extent)
+    both32(into, at + 10, size)
+    shortDate(into, at + 18)
+    into[at + 25] = if directory { 2 } else { 0 }
+    both16(into, at + 28, 1)
+    into[at + 32] = @intCast(u8, name.length)
+    field(into, at + 33, name.length, name, 0)
+    return length
+}
+
+// A directory's block: ".", "..", then its entries (in the order of
+// their identifiers, the caller's).
+fn directoryStart(into: [*]u8, block: usize, parent: usize) -> usize {
+    const at = block * BLOCK
+    var used = record(into, at, SELF[0..1], block, BLOCK, true)
+    used += record(into, at + used, PARENT[0..1], parent, BLOCK, true)
+    return at + used
+}
+
+fn directories(into: [*]u8, layout: *const Layout) -> void {
+    var at = directoryStart(into, ROOT_BLOCK, ROOT_BLOCK)
+    at += record(into, at, "BOOT", BOOT_BLOCK, BLOCK, true)
+    at += record(into, at, "EFI", EFI_BLOCK, BLOCK, true)
+    at += record(into, at, "README.TXT;1", README_BLOCK, readme(null, 0), false)
+    at = directoryStart(into, BOOT_BLOCK, ROOT_BLOCK)
+    at += record(into, at, "EFIBOOT.IMG;1", layout.*.espBlock, layout.*.plan.bytes(), false)
+    at = directoryStart(into, EFI_BLOCK, ROOT_BLOCK)
+    at += record(into, at, "BOOT", EFI_BOOT_BLOCK, BLOCK, true)
+    at = directoryStart(into, EFI_BOOT_BLOCK, EFI_BLOCK)
+    at += record(into, at, "BOOTX64.EFI;1", layout.*.fileBlock, layout.*.plan.fileSize, false)
+}
+
+// A path table's entry: the identifier's length, the extent, the
+// parent's number (`big`: the M table's byte order), the identifier.
+fn pathEntry(into: [*]u8, at: usize, name: []const u8, extent: usize, parent: usize, big: bool) -> usize {
+    into[at] = @intCast(u8, name.length)
+    if big {
+        big32(into, at + 2, extent)
+        big16(into, at + 6, parent)
+    } else {
+        Bytes.put32(into, at + 2, extent)
+        Bytes.put16(into, at + 6, parent)
+    }
+    field(into, at + 8, name.length, name, 0)
+    return 8 + name.length + name.length % 2
+}
+
+// The path table (the directories by level, then parent, then name: 1
+// the root, 2 BOOT, 3 EFI, 4 EFI/BOOT); its size.
+fn pathTable(into: [*]u8, block: usize, big: bool) -> usize {
+    const at = block * BLOCK
+    var used = pathEntry(into, at, SELF[0..1], ROOT_BLOCK, 1, big)
+    used += pathEntry(into, at + used, "BOOT", BOOT_BLOCK, 1, big)
+    used += pathEntry(into, at + used, "EFI", EFI_BLOCK, 1, big)
+    used += pathEntry(into, at + used, "BOOT", EFI_BOOT_BLOCK, 3, big)
+    return used
+}
+
+fn descriptorHead(into: [*]u8, at: usize, kind: u8) -> void {
+    into[at] = kind
+    field(into, at + 1, 5, "CD001", 0)
+    into[at + 6] = 1
+}
+
+// The primary volume descriptor.
+fn primary(into: [*]u8, layout: *const Layout, pathSize: usize) -> void {
+    const at = PRIMARY_BLOCK * BLOCK
+    descriptorHead(into, at, 1)
+    field(into, at + 8, 32, "BRIXOS", 32)
+    field(into, at + 40, 32, "BRIXOS", 32)
+    both32(into, at + 80, layout.*.totalBlocks)
+    both16(into, at + 120, 1)
+    both16(into, at + 124, 1)
+    both16(into, at + 128, BLOCK)
+    both32(into, at + 132, pathSize)
+    Bytes.put32(into, at + 140, PATH_L_BLOCK)
+    big32(into, at + 148, PATH_M_BLOCK)
+    _ = record(into, at + 156, SELF[0..1], ROOT_BLOCK, BLOCK, true)
+    field(into, at + 190, 128, "BRIXOS", 32)
+    field(into, at + 318, 128, "", 32)
+    field(into, at + 446, 128, "BRIX-IMAGE", 32)
+    field(into, at + 574, 128, "BRIXOS LIVE MEDIUM", 32)
+    field(into, at + 702, 37, "", 32)
+    field(into, at + 739, 37, "", 32)
+    field(into, at + 776, 37, "", 32)
+    longDate(into, at + 813)
+    longDate(into, at + 830)
+    noDate(into, at + 847)
+    noDate(into, at + 864)
+    into[at + 881] = 1
+}
+
+// El Torito's boot record (at block 17, naming the catalog), and the
+// terminator.
+fn bootRecord(into: [*]u8) -> void {
+    const at = BOOT_RECORD_BLOCK * BLOCK
+    descriptorHead(into, at, 0)
+    field(into, at + 7, 32, "EL TORITO SPECIFICATION", 0)
+    Bytes.put32(into, at + 71, CATALOG_BLOCK)
+    descriptorHead(into, TERMINATOR_BLOCK * BLOCK, 255)
+}
+
+// The El Torito sector count of the FAT image: its 512-byte sectors, or
+// 0 ("to the end of the medium") when they do not fit the 16 bits.
+fn bootSectors(layout: *const Layout) -> usize {
+    const sectors = layout.*.espSectors()
+    if sectors > 0xFFFF { return 0 }
+    return sectors
+}
+
+// The boot catalog: the validation entry (platform EF, UEFI; the words'
+// sum 0, then 55 AA) and the default entry (bootable, no emulation,
+// load segment 0, the FAT image).
+fn catalog(into: [*]u8, layout: *const Layout) -> void {
+    const at = CATALOG_BLOCK * BLOCK
+    into[at] = 1
+    into[at + 1] = 0xEF
+    into[at + 30] = 0x55
+    into[at + 31] = 0xAA
+    var sum: usize = 0
+    var k: usize = 0
+    while k < 32 {
+        sum += @intCast(usize, into[at + k]) | (@intCast(usize, into[at + k + 1]) << 8)
+        k += 2
+    }
+    Bytes.put16(into, at + 28, (0x10000 - (sum & 0xFFFF)) & 0xFFFF)
+    into[at + 32] = 0x88
+    into[at + 33] = 0
+    Bytes.put16(into, at + 34, 0)
+    into[at + 36] = 0
+    Bytes.put16(into, at + 38, bootSectors(layout))
+    Bytes.put32(into, at + 40, layout.*.espBlock)
+}
+
+// ---- the system area: MBR and GPT ----
+
+// A partition entry: its type, its GUID (for `what`), its sectors, its
+// attributes and its name (UTF-16).
+fn partition(into: [*]u8, at: usize, kind: [*]const u8, what: []const u8, layout: *const Layout, first: usize, last: usize, attributes: usize, name: []const u8) -> void {
+    var k: usize = 0
+    while k < 16 {
+        into[at + k] = kind[k]
+        k += 1
+    }
+    guid(what, layout, unsafe { @ptrFromInt([*]u8, @intFromPtr(into) + at + 16) })
+    Bytes.put64(into, at + 32, first)
+    Bytes.put64(into, at + 40, last)
+    Bytes.put64(into, at + 48, attributes)
+    k = 0
+    while k < name.length {
+        into[at + 56 + 2 * k] = name[k]
+        k += 1
+    }
+}
+
+// The partition entries at `at`: 1 the ISO data (from FIRST_USABLE to
+// the FAT image), 2 the EFI system partition (the FAT image).
+fn partitions(into: [*]u8, at: usize, layout: *const Layout) -> void {
+    partition(into, at, &DATA_TYPE, "ISO data partition", layout, FIRST_USABLE, layout.espSector() - 1, DATA_ATTRIBUTES, "ISO9660")
+    partition(into, at + GPT_ENTRY, &ESP_TYPE, "EFI system partition", layout, layout.espSector(), layout.espSector() + layout.espSectors() - 1, 0, "EFI system partition")
+}
+
+// A GPT header at `at`: its own sector, the other header's, where its
+// entries are, and their CRC.
+fn gptHeader(into: [*]u8, at: usize, layout: *const Layout, mine: usize, other: usize, entries: usize, entriesCrc: usize) -> void {
+    field(into, at, 8, "EFI PART", 0)
+    Bytes.put32(into, at + 8, 0x00010000)
+    Bytes.put32(into, at + 12, 92)
+    Bytes.put64(into, at + 24, mine)
+    Bytes.put64(into, at + 32, other)
+    Bytes.put64(into, at + 40, FIRST_USABLE)
+    Bytes.put64(into, at + 48, layout.totalSectors() - GPT_ENTRY_SECTORS - 2)
+    guid("disk", layout, unsafe { @ptrFromInt([*]u8, @intFromPtr(into) + at + 56) })
+    Bytes.put64(into, at + 72, entries)
+    Bytes.put32(into, at + 80, GPT_ENTRIES)
+    Bytes.put32(into, at + 84, GPT_ENTRY)
+    Bytes.put32(into, at + 88, entriesCrc)
+    Bytes.put32(into, at + 16, @intCast(usize, crc.crc32(0, unsafe { @ptrFromInt([*]const u8, @intFromPtr(into) + at) }, 92)))
+}
+
+// The protective MBR: one partition of type EE from sector 1 over the
+// image (at most what 32 bits count), not bootable; the BIOS's note.
+fn protectiveMbr(into: [*]u8, layout: *const Layout) -> void {
+    fat.putBiosNote(into, 0, 0)
+    const entry: usize = 446
+    into[entry + 2] = 2
+    into[entry + 4] = 0xEE
+    into[entry + 5] = 0xFF
+    into[entry + 6] = 0xFF
+    into[entry + 7] = 0xFF
+    Bytes.put32(into, entry + 8, 1)
+    const sectors = layout.totalSectors() - 1
+    Bytes.put32(into, entry + 12, if sectors > 0xFFFFFFFF { 0xFFFFFFFF } else { sectors })
+    into[510] = 0x55
+    into[511] = 0xAA
+}
+
+// `length` bytes, all zero; null when memory is out.
+fn zeroed(allocator: std.heap.Allocator, length: usize) -> ?[*]u8 {
+    const made = allocator.alloc(length, 16)
+    if made == null { return null }
+    var k: usize = 0
+    while k < length {
+        made.?[k] = 0
+        k += 1
+    }
+    return made
+}
+
+// Everything before the FAT image: the system area, the descriptors,
+// the catalog, the path tables, the directories and README.
+fn front(into: [*]u8, layout: *const Layout) -> void {
+    const entries = 2 * SECTOR
+    partitions(into, entries, layout)
+    const entriesCrc = @intCast(usize, crc.crc32(0, unsafe { @ptrFromInt([*]const u8, @intFromPtr(into) + entries) }, GPT_ENTRIES * GPT_ENTRY))
+    protectiveMbr(into, layout)
+    gptHeader(into, SECTOR, layout, 1, layout.totalSectors() - 1, 2, entriesCrc)
+    const pathSize = pathTable(into, PATH_L_BLOCK, false)
+    _ = pathTable(into, PATH_M_BLOCK, true)
+    primary(into, layout, pathSize)
+    bootRecord(into)
+    catalog(into, layout)
+    directories(into, layout)
+    _ = readme(into, README_BLOCK * BLOCK)
+}
+
+// The backup GPT (its entries, then its header in the image's last
+// sector) into `into`, BACKUP_BYTES long.
+fn backup(into: [*]u8, layout: *const Layout) -> void {
+    partitions(into, 0, layout)
+    const entriesCrc = @intCast(usize, crc.crc32(0, into, GPT_ENTRIES * GPT_ENTRY))
+    const last = layout.totalSectors() - 1
+    gptHeader(into, GPT_ENTRY_SECTORS * SECTOR, layout, last, 1, last - GPT_ENTRY_SECTORS, entriesCrc)
+}
+
+// The file being written and how far it is.
+const Out = struct {
+    file: std.fs.File
+    written: usize
+    good: bool
+
+    pub fn put(self: *Self, bytes: [*]const u8, length: usize) -> void {
+        if self.*.good { self.*.good = std.fs.writeAllBytes(self.*.file, bytes, length) }
+        self.*.written += length
+    }
+
+    pub fn zeros(self: *Self, nothing: [*]const u8, room: usize, length: usize) -> void {
+        var left = length
+        while left > 0 {
+            const now = if left < room { left } else { room }
+            self.put(nothing, now)
+            left -= now
+        }
+    }
+}
+
+// brix-image --iso EFI OUT.
+pub fn make(arguments: [][*]const u8) -> u8 {
+    if std.process.count(arguments) != 4 { return fail("usage: brix-image --iso EFI OUT") }
+    const allocator = std.heap.allocator()
+    const loaded = std.fs.readFileAlloc(std.process.argument(arguments, 2).pointer, allocator)
+    if loaded == null { return fail("cannot read the EFI application") }
+    const efi: [*]const u8 = unsafe { @ptrCast([*]const u8, loaded.?.items) }
+    const size = loaded.?.length
+    if size < 2 || efi[0] != 77 || efi[1] != 90 { return fail("the EFI application is no PE file") }
+    const planned = layoutFor(size, @intCast(usize, hash.wyhash(efi[0..size], 0)))
+    if planned == null { return fail("the EFI application is too large for a FAT file (4 GiB) or the ISO's sizes") }
+    const layout = planned.?
+    const frontBytes = layout.espBlock * BLOCK
+    const head = layout.plan.headBytes()
+    const frontPart = zeroed(allocator, frontBytes)
+    const headPart = zeroed(allocator, head)
+    const backupPart = zeroed(allocator, BACKUP_BYTES)
+    const room: usize = 65536
+    const nothing = zeroed(allocator, room)
+    if frontPart == null || headPart == null || backupPart == null || nothing == null { return fail("no memory for the ISO's parts") }
+    front(frontPart.?, &layout)
+    fat.writeHead(&layout.plan, headPart.?)
+    backup(backupPart.?, &layout)
+
+    const path = std.process.argument(arguments, 3).pointer
+    var out = Out.{ .file = std.fs.open(path, std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE, 420), .written = 0, .good = true }
+    if !std.fs.isValid(out.file) { return fail("cannot write the ISO") }
+    out.put(frontPart.?, frontBytes)
+    out.put(headPart.?, head)
+    out.put(efi, size)
+    out.zeros(nothing.?, room, layout.plan.bytes() - head - size)
+    out.zeros(nothing.?, room, TAIL - BACKUP_BYTES)
+    out.put(backupPart.?, BACKUP_BYTES)
+    const closed = std.fs.close(out.file)
+    if !out.good || !closed { return fail("cannot write the ISO") }
+    if out.written != layout.totalBlocks * BLOCK { return fail("the ISO's parts do not add up to its size") }
+    return 0
+}
+
+// ---- reading an image back (brix-image --iso-check ISO EFI) ----
+
+fn u16At(bytes: [*]const u8, at: usize) -> usize { return @intCast(usize, bytes[at]) | (@intCast(usize, bytes[at + 1]) << 8) }
+fn u32At(bytes: [*]const u8, at: usize) -> usize { return u16At(bytes, at) | (u16At(bytes, at + 2) << 16) }
+fn u64At(bytes: [*]const u8, at: usize) -> usize { return u32At(bytes, at) | (u32At(bytes, at + 4) << 32) }
+fn big16At(bytes: [*]const u8, at: usize) -> usize { return (@intCast(usize, bytes[at]) << 8) | @intCast(usize, bytes[at + 1]) }
+fn big32At(bytes: [*]const u8, at: usize) -> usize { return (big16At(bytes, at) << 16) | big16At(bytes, at + 2) }
+
+// Whether `length` bytes at `at` of `bytes` are `text`, and are all of
+// `other`'s at `from`.
+fn textAt(bytes: [*]const u8, at: usize, text: []const u8) -> bool {
+    var k: usize = 0
+    while k < text.length {
+        if bytes[at + k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+fn sameBytes(left: [*]const u8, right: [*]const u8, length: usize) -> bool {
+    var k: usize = 0
+    while k < length {
+        if left[k] != right[k] { return false }
+        k += 1
+    }
+    return true
+}
+fn offset(bytes: [*]const u8, at: usize) -> [*]const u8 { return unsafe { @ptrFromInt([*]const u8, @intFromPtr(bytes) + at) } }
+
+// What the check found, for its report.
+const Found = struct {
+    sectors: usize
+    espFirst: usize
+    espLast: usize
+    dataFirst: usize
+    dataLast: usize
+    catalogCount: usize
+    fat32: bool
+    clusters: usize
+}
+
+// A GPT header at sector `mine` whose other is `other`: its CRCs, where
+// its entries are; null, or what is wrong.
+fn gptProblem(image: [*]const u8, sectors: usize, mine: usize, other: usize) -> ?[]const u8 {
+    const at = mine * SECTOR
+    if !textAt(image, at, "EFI PART") || u32At(image, at + 8) != 0x00010000 || u32At(image, at + 12) != 92 { return "a GPT header is not one (signature, revision, size)" }
+    var header: [92]u8 = undefined
+    var k: usize = 0
+    while k < 92 {
+        header[k] = image[at + k]
+        k += 1
+    }
+    header[16] = 0
+    header[17] = 0
+    header[18] = 0
+    header[19] = 0
+    if @intCast(usize, crc.crc32(0, &header, 92)) != u32At(image, at + 16) { return "a GPT header's CRC is wrong" }
+    if u64At(image, at + 24) != mine || u64At(image, at + 32) != other { return "a GPT header does not say where it and the other one are" }
+    if u32At(image, at + 80) != GPT_ENTRIES || u32At(image, at + 84) != GPT_ENTRY { return "a GPT header's entries are not 128 of 128 bytes" }
+    const entries = u64At(image, at + 72)
+    if entries + GPT_ENTRY_SECTORS > sectors { return "a GPT's entries lie beyond the image" }
+    if @intCast(usize, crc.crc32(0, offset(image, entries * SECTOR), GPT_ENTRIES * GPT_ENTRY)) != u32At(image, at + 88) { return "a GPT's entries' CRC is wrong" }
+    if u64At(image, at + 40) < 34 || u64At(image, at + 48) >= sectors - GPT_ENTRY_SECTORS - 1 { return "a GPT's usable sectors reach its entries" }
+    return null
+}
+
+// The MBR and both GPTs, the partitions: an ESP and the ISO data's, not
+// overlapping, within the usable sectors.
+fn checkPartitions(image: [*]const u8, sectors: usize, found: *Found) -> ?[]const u8 {
+    if image[510] != 0x55 || image[511] != 0xAA { return "the MBR has no signature" }
+    if image[446 + 4] != 0xEE || u32At(image, 446 + 8) != 1 { return "the MBR's first partition is not a protective one from sector 1" }
+    const covered = if sectors - 1 > 0xFFFFFFFF { 0xFFFFFFFF } else { sectors - 1 }
+    if u32At(image, 446 + 12) != covered { return "the protective partition does not cover the image" }
+    if image[446] != 0 { return "the protective partition is bootable" }
+    var p: usize = 1
+    while p < 4 {
+        if image[446 + 16 * p + 4] != 0 { return "the MBR has partitions beside the protective one" }
+        p += 1
+    }
+    const last = sectors - 1
+    const primaryProblem = gptProblem(image, sectors, 1, last)
+    if primaryProblem != null { return primaryProblem }
+    const backupProblem = gptProblem(image, sectors, last, 1)
+    if backupProblem != null { return backupProblem }
+    if u64At(image, SECTOR + 72) != 2 || u64At(image, last * SECTOR + 72) != last - GPT_ENTRY_SECTORS { return "the GPTs' entries are not right after the primary header and right before the backup header" }
+    if !sameBytes(offset(image, 2 * SECTOR), offset(image, (last - GPT_ENTRY_SECTORS) * SECTOR), GPT_ENTRIES * GPT_ENTRY) { return "the backup GPT's entries are not the primary's" }
+    if !sameBytes(offset(image, SECTOR + 40), offset(image, last * SECTOR + 40), 32) { return "the backup GPT's usable sectors or disk GUID are not the primary's" }
+    const firstUsable = u64At(image, SECTOR + 40)
+    const lastUsable = u64At(image, SECTOR + 48)
+    var count: usize = 0
+    var e: usize = 0
+    while e < GPT_ENTRIES {
+        const at = 2 * SECTOR + e * GPT_ENTRY
+        var used = false
+        var k: usize = 0
+        while k < 16 {
+            if image[at + k] != 0 { used = true }
+            k += 1
+        }
+        if used {
+            const first = u64At(image, at + 32)
+            const end = u64At(image, at + 40)
+            if first < firstUsable || end > lastUsable || end < first { return "a partition lies outside the usable sectors" }
+            if sameBytes(offset(image, at), &ESP_TYPE, 16) {
+                found.*.espFirst = first
+                found.*.espLast = end
+            } else if sameBytes(offset(image, at), &DATA_TYPE, 16) {
+                found.*.dataFirst = first
+                found.*.dataLast = end
+            } else {
+                return "a partition is neither the EFI system partition nor the ISO data's"
+            }
+            count += 1
+        }
+        e += 1
+    }
+    if count != 2 || found.*.espLast == 0 || found.*.dataLast == 0 { return "the GPT does not have the two partitions" }
+    if found.*.dataLast >= found.*.espFirst { return "the ISO data's partition reaches into the EFI system partition" }
+    return null
+}
+
+// The ISO's descriptors and the boot catalog: the El Torito image is the
+// EFI system partition.
+fn checkVolume(image: [*]const u8, sectors: usize, found: *Found) -> ?[]const u8 {
+    const pvd = PRIMARY_BLOCK * BLOCK
+    if image[pvd] != 1 || !textAt(image, pvd + 1, "CD001") || image[pvd + 6] != 1 { return "there is no primary volume descriptor at block 16" }
+    if u32At(image, pvd + 80) != sectors / PER_BLOCK || big32At(image, pvd + 84) != sectors / PER_BLOCK { return "the volume's size is not the image's" }
+    if u16At(image, pvd + 128) != BLOCK || big16At(image, pvd + 130) != BLOCK { return "the volume's blocks are not 2048 bytes" }
+    if !textAt(image, pvd + 40, "BRIXOS ") { return "the volume is not BRIXOS" }
+    const pathSize = u32At(image, pvd + 132)
+    if pathSize != big32At(image, pvd + 136) || pathSize == 0 || pathSize > BLOCK { return "the path tables' size is wrong" }
+    const pathL = u32At(image, pvd + 140) * BLOCK
+    const pathM = big32At(image, pvd + 148) * BLOCK
+    if u32At(image, pathL + 2) != u32At(image, pvd + 156 + 2) || big32At(image, pathM + 2) != u32At(image, pvd + 156 + 2) { return "the path tables' first entry is not the root" }
+    const record = BOOT_RECORD_BLOCK * BLOCK
+    if image[record] != 0 || !textAt(image, record + 1, "CD001") || !textAt(image, record + 7, "EL TORITO SPECIFICATION") { return "there is no El Torito boot record at block 17" }
+    // The descriptors end with a terminator.
+    var block = PRIMARY_BLOCK
+    while image[block * BLOCK] != 255 {
+        block += 1
+        if block * BLOCK >= sectors * SECTOR || !textAt(image, block * BLOCK + 1, "CD001") { return "the volume descriptors have no terminator" }
+    }
+    const at = u32At(image, record + 71) * BLOCK
+    if at + 64 > sectors * SECTOR { return "the boot catalog lies beyond the image" }
+    if image[at] != 1 || image[at + 1] != 0xEF || image[at + 30] != 0x55 || image[at + 31] != 0xAA { return "the boot catalog's validation entry is not one for UEFI" }
+    var sum: usize = 0
+    var k: usize = 0
+    while k < 32 {
+        sum += u16At(image, at + k)
+        k += 2
+    }
+    if sum & 0xFFFF != 0 { return "the boot catalog's validation entry's checksum is wrong" }
+    if image[at + 32] != 0x88 || image[at + 33] != 0 || u16At(image, at + 34) != 0 { return "the boot catalog's default entry is not a bootable one without emulation" }
+    if u32At(image, at + 40) * PER_BLOCK != found.*.espFirst { return "the El Torito image is not the EFI system partition" }
+    found.*.catalogCount = u16At(image, at + 38)
+    const espSectors = found.*.espLast + 1 - found.*.espFirst
+    const exact = if espSectors > 0xFFFF { 0 } else { espSectors }
+    if found.*.catalogCount != exact { return "the El Torito sector count is not the EFI system partition's (0 when more than 16 bits)" }
+    return null
+}
+
+// The FAT file system of the EFI system partition, read as a reader
+// does: the type from the count of clusters.
+const FatView = struct {
+    image: [*]const u8
+    base: usize
+    fat32: bool
+    clusterBytes: usize
+    fatAt: usize
+    fatBytes: usize
+    rootAt: usize
+    rootEntries: usize
+    dataAt: usize
+    clusters: usize
+    rootCluster: usize
+
+    // The FAT's entry for `cluster`.
+    pub fn next(self: *const Self, cluster: usize) -> usize {
+        if self.*.fat32 { return u32At(self.*.image, self.*.fatAt + cluster * 4) & 0x0FFFFFFF }
+        return u16At(self.*.image, self.*.fatAt + cluster * 2)
+    }
+    pub fn isEnd(self: *const Self, value: usize) -> bool { return if self.*.fat32 { value >= 0x0FFFFFF8 } else { value >= 0xFFF8 } }
+    pub fn clusterAt(self: *const Self, cluster: usize) -> usize { return self.*.dataAt + (cluster - 2) * self.*.clusterBytes }
+}
+
+// The entry `name` (11 bytes) in the directory at `cluster` (0: FAT16's
+// root region): its first cluster and size, or null.
+fn fatFind(view: *const FatView, cluster: usize, name: []const u8, firstCluster: *usize, size: *usize) -> bool {
+    var current = cluster
+    var steps: usize = 0
+    while steps <= view.*.clusters {
+        const at = if current == 0 { view.*.rootAt } else { view.clusterAt(current) }
+        const count = if current == 0 { view.*.rootEntries } else { view.*.clusterBytes / 32 }
+        var e: usize = 0
+        while e < count {
+            const entry = at + e * 32
+            if view.*.image[entry] == 0 { return false }
+            if view.*.image[entry + 11] & 0x08 == 0 && textAt(view.*.image, entry, name) {
+                firstCluster.* = (u16At(view.*.image, entry + 20) << 16) | u16At(view.*.image, entry + 26)
+                size.* = u32At(view.*.image, entry + 28)
+                return true
+            }
+            e += 1
+        }
+        if current == 0 { return false }
+        current = view.next(current)
+        if view.isEnd(current) || current < 2 || current >= view.*.clusters + 2 { return false }
+        steps += 1
+    }
+    return false
+}
+
+fn checkFat(image: [*]const u8, efi: [*]const u8, efiSize: usize, found: *Found) -> ?[]const u8 {
+    const base = found.*.espFirst * SECTOR
+    const espSectors = found.*.espLast + 1 - found.*.espFirst
+    if image[base + 510] != 0x55 || image[base + 511] != 0xAA || u16At(image, base + 11) != SECTOR { return "the EFI system partition has no FAT boot sector" }
+    const perCluster = @intCast(usize, image[base + 13])
+    const reserved = u16At(image, base + 14)
+    const rootEntries = u16At(image, base + 17)
+    const total = if u16At(image, base + 19) != 0 { u16At(image, base + 19) } else { u32At(image, base + 32) }
+    if image[base + 16] != 2 || perCluster == 0 || reserved == 0 { return "the FAT's boot sector is not one of two FATs" }
+    if total != espSectors { return "the FAT's size is not its partition's" }
+    if u32At(image, base + 28) != found.*.espFirst { return "the FAT's hidden sectors are not where its partition starts" }
+    const fat16Size = u16At(image, base + 22)
+    const fatSectors = if fat16Size != 0 { fat16Size } else { u32At(image, base + 36) }
+    const rootSectors = (rootEntries * 32 + SECTOR - 1) / SECTOR
+    const dataSectors = total - reserved - 2 * fatSectors - rootSectors
+    const clusters = dataSectors / perCluster
+    // The type the count makes, and the boot sector agreeing.
+    const fat32 = clusters >= 65525
+    if fat32 != (fat16Size == 0) || (fat32 && rootEntries != 0) { return "the FAT's boot sector does not agree with the type its count of clusters makes" }
+    if clusters < 4085 { return "the FAT has too few clusters for FAT16" }
+    const extension = base + (if fat32 { 64 } else { 36 })
+    if image[extension + 2] != 0x29 || !textAt(image, extension + 7, "BRIXOS     ") || !textAt(image, extension + 18, if fat32 { "FAT32   " } else { "FAT16   " }) { return "the FAT's label or type is not in its boot sector" }
+    const view = FatView.{
+        .image = image,
+        .base = base,
+        .fat32 = fat32,
+        .clusterBytes = perCluster * SECTOR,
+        .fatAt = base + reserved * SECTOR,
+        .fatBytes = fatSectors * SECTOR,
+        .rootAt = base + (reserved + 2 * fatSectors) * SECTOR,
+        .rootEntries = rootEntries,
+        .dataAt = base + (reserved + 2 * fatSectors + rootSectors) * SECTOR,
+        .clusters = clusters,
+        .rootCluster = if fat32 { u32At(image, base + 44) } else { 0 },
+    }
+    if (clusters + 2) * (if fat32 { 4 } else { 2 }) > view.fatBytes { return "the FAT does not map every cluster" }
+    if !sameBytes(offset(image, view.fatAt), offset(image, view.fatAt + view.fatBytes), view.fatBytes) { return "the two FATs differ" }
+    // FAT32: the backup boot sector and the FSInfo's free count.
+    if fat32 {
+        const backupAt = base + u16At(image, base + 50) * SECTOR
+        if !sameBytes(offset(image, base), offset(image, backupAt), SECTOR) { return "the FAT32's backup boot sector is not its boot sector" }
+        const info = base + u16At(image, base + 48) * SECTOR
+        if u32At(image, info) != 0x41615252 || u32At(image, info + 484) != 0x61417272 || u32At(image, info + 508) != 0xAA550000 { return "the FAT32's FSInfo sector is not one" }
+        var free: usize = 0
+        var c: usize = 2
+        while c < clusters + 2 {
+            if view.next(c) == 0 { free += 1 }
+            c += 1
+        }
+        if u32At(image, info + 488) != free { return "the FAT32's FSInfo does not count its free clusters" }
+    }
+    // EFI/BOOT/BOOTX64.EFI, along its chain.
+    var cluster: usize = 0
+    var size: usize = 0
+    if !fatFind(&view, view.rootCluster, "EFI        ", &cluster, &size) { return "the FAT has no EFI" }
+    if !fatFind(&view, cluster, "BOOT       ", &cluster, &size) { return "the FAT has no EFI/BOOT" }
+    if !fatFind(&view, cluster, "BOOTX64 EFI", &cluster, &size) { return "the FAT has no EFI/BOOT/BOOTX64.EFI" }
+    if size != efiSize { return "the FAT's EFI/BOOT/BOOTX64.EFI is not as large as the EFI application" }
+    var done: usize = 0
+    while done < size {
+        if cluster < 2 || cluster >= clusters + 2 { return "the FAT's chain of EFI/BOOT/BOOTX64.EFI leaves the volume" }
+        const now = if size - done < view.clusterBytes { size - done } else { view.clusterBytes }
+        if !sameBytes(offset(image, view.clusterAt(cluster)), offset(efi, done), now) { return "the FAT's EFI/BOOT/BOOTX64.EFI is not the EFI application" }
+        done += now
+        cluster = view.next(cluster)
+        if done < size && view.isEnd(cluster) { return "the FAT's chain of EFI/BOOT/BOOTX64.EFI ends early" }
+    }
+    if !view.isEnd(cluster) { return "the FAT's chain of EFI/BOOT/BOOTX64.EFI goes on after its end" }
+    found.*.fat32 = fat32
+    found.*.clusters = clusters
+    return null
+}
+
+// The ISO directory record `name` in the directory of `extent` and
+// `size`: its extent and size, or false.
+fn isoFind(image: [*]const u8, length: usize, extent: usize, size: usize, name: []const u8, foundExtent: *usize, foundSize: *usize) -> bool {
+    var at = extent * BLOCK
+    const end = at + size
+    if end > length { return false }
+    while at < end {
+        const recordLength = @intCast(usize, image[at])
+        if recordLength == 0 {
+            at = (at / BLOCK + 1) * BLOCK
+            continue
+        }
+        const nameLength = @intCast(usize, image[at + 32])
+        if nameLength == name.length && textAt(image, at + 33, name) {
+            foundExtent.* = u32At(image, at + 2)
+            foundSize.* = u32At(image, at + 10)
+            if foundExtent.* != big32At(image, at + 6) || foundSize.* != big32At(image, at + 14) { return false }
+            return true
+        }
+        at += recordLength
+    }
+    return false
+}
+
+fn checkTree(image: [*]const u8, length: usize, efi: [*]const u8, efiSize: usize, found: *Found) -> ?[]const u8 {
+    const root = PRIMARY_BLOCK * BLOCK + 156
+    var extent = u32At(image, root + 2)
+    var size = u32At(image, root + 10)
+    const rootExtent = extent
+    const rootSize = size
+    if !isoFind(image, length, extent, size, "EFI", &extent, &size) { return "the ISO's tree has no EFI" }
+    if !isoFind(image, length, extent, size, "BOOT", &extent, &size) { return "the ISO's tree has no EFI/BOOT" }
+    if !isoFind(image, length, extent, size, "BOOTX64.EFI;1", &extent, &size) { return "the ISO's tree has no EFI/BOOT/BOOTX64.EFI" }
+    if size != efiSize || extent * BLOCK + size > length || !sameBytes(offset(image, extent * BLOCK), efi, size) { return "the ISO's EFI/BOOT/BOOTX64.EFI is not the EFI application" }
+    if !isoFind(image, length, rootExtent, rootSize, "BOOT", &extent, &size) { return "the ISO's tree has no BOOT" }
+    if !isoFind(image, length, extent, size, "EFIBOOT.IMG;1", &extent, &size) { return "the ISO's tree has no BOOT/EFIBOOT.IMG" }
+    if extent * PER_BLOCK != found.*.espFirst || size != (found.*.espLast + 1 - found.*.espFirst) * SECTOR { return "the ISO's BOOT/EFIBOOT.IMG is not the EFI system partition" }
+    if !isoFind(image, length, rootExtent, rootSize, "README.TXT;1", &extent, &size) { return "the ISO's tree has no README.TXT" }
+    return null
+}
+
+fn sayNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    const length = std.text.appendUnsigned(&digits, 0, 24, value)
+    _ = std.io.writeAll(std.io.stdout(), digits[0..length])
+}
+fn sayOut(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+// brix-image --iso-check ISO EFI.
+pub fn check(arguments: [][*]const u8) -> u8 {
+    if std.process.count(arguments) != 4 { return fail("usage: brix-image --iso-check ISO EFI") }
+    const allocator = std.heap.allocator()
+    const loaded = std.fs.readFileAlloc(std.process.argument(arguments, 2).pointer, allocator)
+    if loaded == null { return fail("cannot read the ISO") }
+    const given = std.fs.readFileAlloc(std.process.argument(arguments, 3).pointer, allocator)
+    if given == null { return fail("cannot read the EFI application") }
+    const image: [*]const u8 = unsafe { @ptrCast([*]const u8, loaded.?.items) }
+    const length = loaded.?.length
+    const efi: [*]const u8 = unsafe { @ptrCast([*]const u8, given.?.items) }
+    if length % BLOCK != 0 || length < 64 * BLOCK { return fail("the ISO is not whole blocks of 2048 bytes") }
+    var found = Found.{ .sectors = length / SECTOR, .espFirst = 0, .espLast = 0, .dataFirst = 0, .dataLast = 0, .catalogCount = 0, .fat32 = false, .clusters = 0 }
+    var problem = checkPartitions(image, found.sectors, &found)
+    if problem == null { problem = checkVolume(image, found.sectors, &found) }
+    if problem == null { problem = checkFat(image, efi, given.?.length, &found) }
+    if problem == null { problem = checkTree(image, length, efi, given.?.length, &found) }
+    if problem != null { return fail(problem.?) }
+    sayOut("iso-check: protective MBR; GPT and its backup good (CRCs, entries the same): ISO data sectors ")
+    sayNumber(found.dataFirst)
+    sayOut("-")
+    sayNumber(found.dataLast)
+    sayOut(", EFI system partition sectors ")
+    sayNumber(found.espFirst)
+    sayOut("-")
+    sayNumber(found.espLast)
+    sayOut("\niso-check: ISO 9660 volume BRIXOS of ")
+    sayNumber(length / BLOCK)
+    sayOut(" blocks; El Torito for UEFI: the EFI system partition at block ")
+    sayNumber(found.espFirst / PER_BLOCK)
+    sayOut(", sector count ")
+    sayNumber(found.catalogCount)
+    sayOut(if found.fat32 { "\niso-check: FAT32 of " } else { "\niso-check: FAT16 of " })
+    sayNumber(found.clusters)
+    sayOut(" clusters; EFI/BOOT/BOOTX64.EFI in the FAT and in the ISO's tree is the EFI application\n")
+    return 0
+}
