@@ -245,7 +245,16 @@ mkdir -p "$work/twins/other"
 "$work/cc/mlx-cc" -fno-inline tests/support/crash_report_cc.c -o "$work/twins/other/crash_cpp_stripped" --dynamic-linker="$loader" 2> "$work/other.err" || fail "the C probe does not build as another program" "$work/other.err"
 if "$work/mlx-name-frames" "$work/crash_cpp_stripped.out" --symbols="$work/twins/other" > "$work/other.out" 2> "$work/other.err"; then fail "mlx-name-frames named frames from a twin of another build" "$work/other.out"; fi
 grep -q 'is of another build' "$work/other.err" || fail "mlx-name-frames does not say the twin is of another build" "$work/other.err"
-echo "ok   a stripped program's report says its build id, and mlx-name-frames names its frames from the twin that says the same"
+# A report without the id (of a program linked before mlx-ld wrote them,
+# or its frames copied alone from a photo) is named from the first copy
+# whose code agrees with it, a call before each of its return addresses:
+# the copy of another build is passed over, and alone names nothing.
+grep -v ' build-id ' "$work/crash_cpp_stripped.out" > "$work/noid.out"
+"$work/mlx-name-frames" "$work/noid.out" --symbols="$work/twins/other" --symbols="$work/twins" > "$work/noid.named" 2> "$work/noid.err" || fail "mlx-name-frames left the frames of a report without a build id unnamed" "$work/noid.err"
+grep -q 'twins/other/crash_cpp_stripped is of another build: [0-9]* of the report.s [0-9]* return addresses follow a call there' "$work/noid.err" || fail "mlx-name-frames does not pass over the copy of another build for a report without an id" "$work/noid.err"
+grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/noid.named" || fail "mlx-name-frames does not name a report without an id from the twin whose code agrees" "$work/noid.named"
+if "$work/mlx-name-frames" "$work/noid.out" --symbols="$work/twins/other" > "$work/noid.other" 2>&1; then fail "mlx-name-frames named a report without an id from a copy of another build" "$work/noid.other"; fi
+echo "ok   a stripped program's report says its build id, and mlx-name-frames names its frames from the twin that says the same (without an id: whose code agrees)"
 
 # An inline function's copy in an object whose definition another
 # object's replaced is still called by its own object, and still named

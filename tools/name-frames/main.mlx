@@ -30,9 +30,13 @@
 // and mlx-out/libc, under the current directory) whose copy has a symbol
 // table and says the report's build id. A copy whose id differs names nothing (its code is
 // not the code that crashed: rebuild, or name the frames with the twin of
-// the build that crashed); a report without an id (from a program linked
-// before mlx-ld wrote them) is named from the first copy found, with a
-// warning on stderr. Which twin named which file goes to stderr.
+// the build that crashed). A report without an id (from a program linked
+// before mlx-ld wrote them, or the frames alone, copied from a photo) is
+// named from the first copy found whose code agrees with it: each of the
+// report's return addresses ("from") follows a call there. A copy of
+// another build has other code at those offsets and is passed over (said
+// on stderr); the names of the one used come with a warning on stderr.
+// Which twin named which file goes to stderr.
 //
 // Exits 0, 1 when a frame could not be named, 2 for a usage error.
 const std = @import("std")
@@ -67,7 +71,8 @@ fn same(first: [*]const u8, first_length: usize, second: [*]const u8, second_len
 
 // A file the report names: its name (in the report's text), the build id
 // it says (`idLength` 0: none), and its twin once looked for (`state`:
-// 0 not yet, 1 found, 2 none that names it).
+// 0 not yet, 1 found, 2 none that names it, 3 none whose code agrees
+// with a report without an id: copies of other builds only).
 const File = struct {
     nameAt: usize
     nameLength: usize
@@ -182,13 +187,100 @@ fn sayHex(bytes: [*]const u8, length: usize) -> void {
     }
 }
 
+fn warnNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var at: usize = 24
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    const digit_bytes: [*]const u8 = &digits
+    warnBytes(digit_bytes + at, 24 - at)
+}
+
+// Whether the 8 bytes before a return address (`before[7]` the last)
+// end in an x86_64 call: E8 and its 32-bit displacement, or FF /2 (a call
+// through a register or memory, a REX byte before it or not) with its
+// ModRM, SIB and displacement.
+fn endsInCall(before: [*]const u8) -> bool {
+    if before[3] == 232 { return true }
+    var at: usize = 0
+    while at < 7 {
+        const modrm = @intCast(usize, before[at + 1])
+        if before[at] == 255 && ((modrm >> 3) & 7) == 2 {
+            const mode = modrm >> 6
+            const rm = modrm & 7
+            var length: usize = 2
+            if mode != 3 {
+                if rm == 4 {
+                    length += 1
+                    if mode == 0 && at + 2 < 8 && (@intCast(usize, before[at + 2]) & 7) == 5 { length += 4 }
+                }
+                if mode == 0 && rm == 5 { length += 4 }
+                if mode == 1 { length += 1 }
+                if mode == 2 { length += 4 }
+            }
+            if at + length == 8 { return true }
+        }
+        at += 1
+    }
+    return false
+}
+
+// The offset of a frame's token (FILE+0xHEX from `token` to `finish`)
+// and where its '+' is.
+fn frameOffset(text: [*]const u8, token: usize, finish: usize) -> [2]usize {
+    var plus = token
+    while text[plus] != 43 { plus += 1 }
+    var offset: usize = 0
+    var digit = plus + 3
+    while digit < finish {
+        offset = offset * 16 + hexDigit(text[digit])
+        digit += 1
+    }
+    return [2]usize{ plus, offset }
+}
+
+// For a report that gives `file` no build id: how many of its return
+// addresses in the report ("from" frames) follow a call in the copy at
+// `path`, and of how many. A copy of the build that crashed has a call
+// before each; one of another build has other code there.
+fn callsFollowed(run: *Run, file: *File, path: [*]const u8) -> [2]usize {
+    var followed: usize = 0
+    var total: usize = 0
+    const handle = std.fs.open(path, std.fs.READ_ONLY, 0)
+    if !std.fs.isValid(handle) { return [2]usize{ 0, 0 } }
+    var before: [8]u8 = undefined
+    const before_bytes: [*]u8 = &before
+    const text = run.*.text
+    var start: usize = 0
+    while start < run.*.length {
+        var end = start
+        while end < run.*.length && text[end] != 10 { end += 1 }
+        var from = false
+        const found = frameIn(text, start, end, &from)
+        if found[1] != 0 && from {
+            const place = frameOffset(text, found[0], found[1])
+            if same(text + file.*.nameAt, file.*.nameLength, text + found[0], place[0] - found[0]) && place[1] >= 8 {
+                total += 1
+                if std.fs.pread(handle, before_bytes, 8, place[1] - 8) == 8 && endsInCall(before_bytes) { followed += 1 }
+            }
+        }
+        start = end + 1
+    }
+    _ = std.fs.close(handle)
+    return [2]usize{ followed, total }
+}
+
 // Looks for the twin of `file` (once): the first copy in the directories
 // that says its build id.
 fn findTwin(run: *Run, file: *File) -> void {
     if file.*.state != 0 { return }
     file.*.state = 2
-    var first_found = false
-    var other: [4096]u8 = undefined
+    var rejected = false
     var directory: usize = 0
     while directory < run.*.directoryCount {
         var path: [4096]u8 = undefined
@@ -225,6 +317,22 @@ fn findTwin(run: *Run, file: *File) -> void {
             warn("): not used\n")
             continue
         }
+        // (No id to go by: the code at the report's return addresses.)
+        var calls: [2]usize = [2]usize{ 0, 0 }
+        if file.*.idLength == 0 {
+            calls = callsFollowed(run, file, path_bytes)
+            if calls[1] > 0 && calls[0] * 4 < calls[1] * 3 {
+                warn("mlx-name-frames: ")
+                warnBytes(path_bytes, length)
+                warn(" is of another build: ")
+                warnNumber(calls[0])
+                warn(" of the report's ")
+                warnNumber(calls[1])
+                warn(" return addresses follow a call there (the report says no build id): not used\n")
+                rejected = true
+                continue
+            }
+        }
         index = 0
         while index <= length {
             file.*.path[index] = path[index]
@@ -240,13 +348,21 @@ fn findTwin(run: *Run, file: *File) -> void {
             sayHex(file_id, file.*.idLength)
             warn(")\n")
         } else {
-            warn(" (the report says no build id: the names are right only if this is the build that crashed)\n")
+            warn(" (the report says no build id; ")
+            warnNumber(calls[0])
+            warn(" of its ")
+            warnNumber(calls[1])
+            warn(" return addresses follow a call there: the names are right only if this is the build that crashed)\n")
         }
         return
     }
     // (A name the report gives no id for may be a function's, named
-    // already: said once at the end, when nothing named it.)
-    if file.*.idLength == 0 { return }
+    // already: said once at the end, when nothing named it. Copies of
+    // it there were: a file, its frames unnamed.)
+    if file.*.idLength == 0 {
+        if rejected { file.*.state = 3 }
+        return
+    }
     warn("mlx-name-frames: no twin of ")
     warnBytes(run.*.text + file.*.nameAt, file.*.nameLength)
     warn(" with symbols and build-id ")
@@ -294,19 +410,14 @@ fn nameLine(run: *Run, start: usize, end: usize) -> void {
         sayBytes(text + start, end - start)
         return
     }
-    var plus = found[0]
-    while text[plus] != 43 { plus += 1 }
-    var offset: usize = 0
-    var digit = plus + 3
-    while digit < found[1] {
-        offset = offset * 16 + hexDigit(text[digit])
-        digit += 1
-    }
+    const place = frameOffset(text, found[0], found[1])
+    const plus = place[0]
+    const offset = place[1]
     const index = fileOf(run, found[0], plus - found[0])
     if index < MAX_FILES { findTwin(run, &run.*.files[index]) }
     // A frame named already (a function's name, which no file with
     // symbols is called and the report gives no id for): as it is.
-    if index == MAX_FILES || (run.*.files[index].state != 1 && run.*.files[index].idLength == 0) {
+    if index == MAX_FILES || (run.*.files[index].state != 1 && run.*.files[index].state != 3 && run.*.files[index].idLength == 0) {
         sayBytes(text + start, end - start)
         return
     }
