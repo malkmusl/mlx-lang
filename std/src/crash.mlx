@@ -229,6 +229,17 @@ var withoutNames: bool = false
 // see the report survive it.
 pub var faultWhileNaming: bool = false
 
+// The files a crash's frames were left unnamed in (a stripped program's:
+// FILE+0xOFFSET), their paths' places in the mappings' text: after the
+// frames the report says each one's build id (the GNU build-id note
+// mlx-ld writes), which names the twin with the symbols that names them
+// (mlx-name-frames). Only the handler's own frames are gathered.
+const UNNAMED_FILES: usize = 4
+var unnamedAt: [4]usize = undefined
+var unnamedLength: [4]usize = undefined
+var unnamedCount: usize = 0
+var gatherUnnamed: bool = false
+
 // A byte buffer in the scratch memory: `at` is where the bytes are, the
 // length is kept in the word `length` points to.
 fn put(at: [*]u8, length: *usize, text: []const u8) -> void {
@@ -573,6 +584,8 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     }
     reportFrameCount = frame_count
     reportFirstFrame = first_frame
+    unnamedCount = 0
+    gatherUnnamed = true
     var index = first_frame
     while index < frame_count {
         // (Should this frame's naming fail, the report so far.)
@@ -602,6 +615,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         }
         put(message, &message_length, "\n")
         index += 1
+    }
+    gatherUnnamed = false
+    var unnamed: usize = 0
+    while unnamed < unnamedCount {
+        sayBuildId(maps, maps_length, unnamedAt[unnamed], unnamedLength[unnamed], message, &message_length)
+        unnamed += 1
     }
     _ = io.writeAllBytes(io.stderr(), message, message_length)
     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
@@ -1236,6 +1255,7 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
                 }
                 path[index] = 0
                 if !withoutNames && nameInFile(path, in_file, exact, out, out_length) { return }
+                if gatherUnnamed { rememberUnnamed(maps, at, line_end - at) }
                 // The file's name and the offset in it.
                 var base = at
                 var scan = at
@@ -1253,6 +1273,210 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
         line = line_end + 1
     }
     putHex(out, out_length, shown)
+}
+
+// Keeps the path at `at` in the mappings (`length` bytes) among the files
+// a frame was left unnamed in, once.
+fn rememberUnnamed(maps: [*]const u8, at: usize, length: usize) -> void {
+    var known: usize = 0
+    while known < unnamedCount {
+        if unnamedLength[known] == length && sameText(maps, unnamedAt[known], at, length) { return }
+        known += 1
+    }
+    if unnamedCount == UNNAMED_FILES { return }
+    unnamedAt[unnamedCount] = at
+    unnamedLength[unnamedCount] = length
+    unnamedCount += 1
+}
+
+fn sameText(text: [*]const u8, first: usize, second: usize, length: usize) -> bool {
+    var index: usize = 0
+    while index < length {
+        if text[first + index] != text[second + index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The build id of the file whose path is at `path_at` in the mappings
+// (`path_length` bytes), a line of the report:
+//
+//     voyager build-id 8ecc15b1745a440842f9487aa6445715
+//
+// read from its GNU build-id note (NT_GNU_BUILD_ID, in a PT_NOTE
+// segment) where the file's first page is mapped: the mapping of its
+// offset 0 holds its ELF header, its program headers and (mlx-ld puts
+// it there) the note. Nothing when the file has none, or the pages are
+// not there.
+fn sayBuildId(maps: [*]const u8, maps_length: usize, path_at: usize, path_length: usize, out: [*]u8, out_length: *usize) -> void {
+    var line: usize = 0
+    while line < maps_length {
+        var at = line
+        var start: usize = 0
+        while at < maps_length && hexValue(maps[at]) < 16 {
+            start = start * 16 + hexValue(maps[at])
+            at += 1
+        }
+        at += 1
+        var end: usize = 0
+        while at < maps_length && hexValue(maps[at]) < 16 {
+            end = end * 16 + hexValue(maps[at])
+            at += 1
+        }
+        var line_end = at
+        while line_end < maps_length && maps[line_end] != 10 { line_end += 1 }
+        const readable = at + 1 < line_end && maps[at + 1] == 114
+        // perms, the offset in the file, device and inode, the path.
+        at += 6
+        var file_offset: usize = 0
+        while at < line_end && hexValue(maps[at]) < 16 {
+            file_offset = file_offset * 16 + hexValue(maps[at])
+            at += 1
+        }
+        var fields: usize = 0
+        while at < line_end && fields < 2 {
+            while at < line_end && maps[at] == 32 { at += 1 }
+            while at < line_end && maps[at] != 32 { at += 1 }
+            fields += 1
+        }
+        while at < line_end && maps[at] == 32 { at += 1 }
+        if readable && file_offset == 0 && end > start && line_end - at == path_length && sameText(maps, at, path_at, path_length) {
+            if buildIdAt(start, end - start, maps, path_at, path_length, out, out_length) { return }
+        }
+        line = line_end + 1
+    }
+}
+
+const PT_NOTE: usize = 4
+const NT_GNU_BUILD_ID: usize = 3
+// The longest id said (GNU's are 20 bytes at most; mlx-ld's 16).
+pub const BUILD_ID_LONGEST: usize = 64
+
+// The note in the image mapped at `start` (`size` bytes from its offset
+// 0), said as sayBuildId does; whether it had one.
+fn buildIdAt(start: usize, size: usize, maps: [*]const u8, path_at: usize, path_length: usize, out: [*]u8, out_length: *usize) -> bool {
+    if size < 64 || !pageMapped(start) || !pageMapped(start + 63) { return false }
+    const magic = bytesAt(start)
+    if magic[0] != 127 || magic[1] != 69 || magic[2] != 76 || magic[3] != 70 || magic[4] != 2 { return false }
+    const headers = read64(start, 32)
+    var count = read16(start, 56)
+    if count > PROGRAM_HEADERS { count = PROGRAM_HEADERS }
+    if count == 0 || headers + count * 56 > size || !pageMapped(start + headers) || !pageMapped(start + headers + count * 56 - 1) { return false }
+    var index: usize = 0
+    while index < count {
+        const header = start + headers + index * 56
+        index += 1
+        if read32(header, 0) != PT_NOTE { continue }
+        const offset = read64(header, 8)
+        const length = read64(header, 32)
+        if offset >= size || length > size - offset || length < 12 || !pageMapped(start + offset) || !pageMapped(start + offset + length - 1) { continue }
+        var at = start + offset
+        const notes_end = at + length
+        while at + 12 <= notes_end {
+            const name_size = read32(at, 0)
+            const id_size = read32(at, 4)
+            const kind = read32(at, 8)
+            const name = at + 12
+            const id = name + ((name_size + 3) & 18446744073709551612)
+            const next = id + ((id_size + 3) & 18446744073709551612)
+            if name_size > length || id_size > length || next > notes_end { break }
+            const name_bytes = bytesAt(name)
+            if kind == NT_GNU_BUILD_ID && name_size == 4 && name_bytes[0] == 71 && name_bytes[1] == 78 && name_bytes[2] == 85 && name_bytes[3] == 0 && id_size > 0 && id_size <= BUILD_ID_LONGEST {
+                // The file's name, as the frames say it.
+                var base = path_at
+                var scan = path_at
+                while scan < path_at + path_length {
+                    if maps[scan] == 47 { base = scan + 1 }
+                    scan += 1
+                }
+                put(out, out_length, "  ")
+                putBytes(out, out_length, bytesAt(@intFromPtr(maps) + base), path_at + path_length - base)
+                put(out, out_length, " build-id ")
+                const id_bytes = bytesAt(id)
+                var byte: usize = 0
+                while byte < id_size {
+                    const value = @intCast(usize, id_bytes[byte])
+                    putByte(out, out_length, if value >> 4 < 10 { @intCast(u8, 48 + (value >> 4)) } else { @intCast(u8, 87 + (value >> 4)) })
+                    putByte(out, out_length, if value & 15 < 10 { @intCast(u8, 48 + (value & 15)) } else { @intCast(u8, 87 + (value & 15)) })
+                    byte += 1
+                }
+                put(out, out_length, " (its frames named from the twin with symbols: mlx-name-frames REPORT)\n")
+                return true
+            }
+            at = next
+        }
+    }
+    return false
+}
+
+// For mlx-name-frames (tools/name-frames): a crash report's frame named
+// from the ELF file at `path` (NUL-ended), `in_file` an offset in it, the
+// place itself (`exact`) or a return address moved back into its call:
+// name+0xOFFSET, the C++ name as it is written, where it was defined, as
+// the report names frames, into `out` (NAMED_SIZE bytes). Whether the
+// file has a function there.
+pub const NAMED_SIZE: usize = TEXT_SIZE
+
+pub fn nameInProgramFile(path: [*]const u8, in_file: usize, exact: bool, out: [*]u8, out_length: *usize) -> bool {
+    const claimed = takeGate(os.threadId())
+    const named = nameInFile(path, in_file, exact, out, out_length)
+    if claimed { releaseGate() }
+    return named
+}
+
+// The build id of the ELF file at `path` (its GNU build-id note, as
+// sayBuildId reads it from memory) into `into` (BUILD_ID_LONGEST bytes);
+// its length, 0 when it has none or cannot be read.
+pub fn buildIdOfFile(path: [*]const u8, into: [*]u8) -> usize {
+    const file = os.openFile(path)
+    if file < 0 { return 0 }
+    var header_bytes: [64]u8 = undefined
+    var headers_bytes: [3584]u8 = undefined
+    var notes_bytes: [4096]u8 = undefined
+    const header_buffer: [*]u8 = &header_bytes
+    const headers_buffer: [*]u8 = &headers_bytes
+    const notes_buffer: [*]u8 = &notes_bytes
+    const header = @intFromPtr(header_buffer)
+    const headers = @intFromPtr(headers_buffer)
+    const notes = @intFromPtr(notes_buffer)
+    var found: usize = 0
+    if readAt(file, header, 64, 0) && header_bytes[0] == 127 && header_bytes[1] == 69 && header_bytes[2] == 76 && header_bytes[3] == 70 && header_bytes[4] == 2 {
+        var count = read16(header, 56)
+        if count > PROGRAM_HEADERS { count = PROGRAM_HEADERS }
+        if !readAt(file, headers, count * 56, read64(header, 32)) { count = 0 }
+        var index: usize = 0
+        while index < count && found == 0 {
+            const segment = headers + index * 56
+            index += 1
+            if read32(segment, 0) != PT_NOTE { continue }
+            var length = read64(segment, 32)
+            if length > 4096 { length = 4096 }
+            if !readAt(file, notes, length, read64(segment, 8)) { continue }
+            var at = notes
+            while at + 12 <= notes + length {
+                const name_size = read32(at, 0)
+                const id_size = read32(at, 4)
+                const name = at + 12
+                const id = name + ((name_size + 3) & 18446744073709551612)
+                const next = id + ((id_size + 3) & 18446744073709551612)
+                if name_size > length || id_size > length || next > notes + length { break }
+                const name_text = bytesAt(name)
+                if read32(at, 8) == NT_GNU_BUILD_ID && name_size == 4 && name_text[0] == 71 && name_text[1] == 78 && name_text[2] == 85 && name_text[3] == 0 && id_size > 0 && id_size <= BUILD_ID_LONGEST {
+                    const id_bytes = bytesAt(id)
+                    var byte: usize = 0
+                    while byte < id_size {
+                        into[byte] = id_bytes[byte]
+                        byte += 1
+                    }
+                    found = id_size
+                    break
+                }
+                at = next
+            }
+        }
+    }
+    os.closeFile(file)
+    return found
 }
 
 // A return address named as a crash's frames are (path:line:name+0xOFFSET,

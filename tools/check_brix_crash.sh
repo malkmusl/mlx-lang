@@ -17,6 +17,11 @@
 #     left out when its memory is gone (mincore says so);
 #   - a fault in the handler itself still reports the original crash, its
 #     frames as the file and the offset;
+#   - a program mlx-cc linked with -s (as Voyager is in brixOS's image), on
+#     mlxlibc, says its build id after its frames (read from its first
+#     page, which the report's own lines of its segments say where it is),
+#     and mlx-name-frames names them from its twin with the symbols (left
+#     out without mlx-out/bin/mlx-cc);
 #   - each ends with the status it has on the host, and none made a
 #     system call brixOS lacks.
 #
@@ -26,6 +31,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+cc=${MLX_CC:-mlx-out/bin/mlx-cc}
 
 if ! command -v qemu-system-x86_64 > /dev/null; then
     echo "skip brixOS: no qemu-system-x86_64"
@@ -47,7 +53,20 @@ brix=--target=x86_64-brixos
 "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
 "$compiler" --quiet $brix projects/shell/main.mlx -o "$work/flux"
 "$compiler" --quiet $brix tests/support/crash_report.mlx -o "$work/crashy"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "crashy=$work/crashy"
+# mlx-cc's C++ probe linked with -s, and its twin with the symbols (in
+# twins/, under the stripped one's name, for mlx-name-frames).
+stripped=()
+if [[ -x $cc ]]; then
+    "$compiler" --quiet $brix --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init \
+        compiler/libc/libc.mlx -o "$work/libmlxc.so.1"
+    mkdir -p "$work/twins"
+    "$cc" -fno-inline -c tests/support/crash_report_cc.cpp -o "$work/crash_cpp.o" 2> "$work/cc.err" || fail "the C++ probe does not compile" "$work/cc.err"
+    "$cc" "$work/crash_cpp.o" -o "$work/twins/crash_cpp_stripped" --dynamic-linker=/system/programs/libmlxc.so.1 2> "$work/cc.err" || fail "the C++ probe does not link" "$work/cc.err"
+    "$cc" "$work/crash_cpp.o" -s -o "$work/crash_cpp_stripped" --dynamic-linker=/system/programs/libmlxc.so.1 2> "$work/cc.err" || fail "the C++ probe does not link with -s" "$work/cc.err"
+    "$compiler" --quiet tools/name-frames/main.mlx -o "$work/mlx-name-frames"
+    stripped=("libmlxc.so.1=$work/libmlxc.so.1" "crash_cpp_stripped=$work/crash_cpp_stripped")
+fi
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "crashy=$work/crashy" ${stripped[@]+"${stripped[@]}"}
 echo "ok   the kernel, flux and the crashing program for brixOS, and a boot image build"
 
 rm -f "$work/input"
@@ -158,7 +177,32 @@ grep -q '^  from crashy+0x[0-9a-f]*$' "$work/broken.out" || fail "a fault in the
 grep -q '^  (the report failed naming the frames: signal 11 at [^ ]* in the crash handler; the frames from there are unnamed)$' "$work/broken.out" || fail "a fault in the handler is not said" "$work/broken.out"
 echo "ok   a fault in the crash handler itself still reports the original crash, its frames unnamed"
 
-# The shell is still there after nine programs crashed under it.
+# A stripped program's frames are the file and the offset, and its build
+# id after them (no /proc here: the report's lines of the program's
+# segments, from its file, say where its first page is) names the twin
+# with the symbols, which names them as on the host.
+if [[ -x $cc ]]; then
+    prompts=$((prompts + 1))
+    wait_for '^root@brix:[^#]*# $' "$prompts"
+    printf '%s\r' "echo @@ stripped; crash_cpp_stripped; echo @@ stripped ended \$?" >&3
+    wait_for '^@@ stripped ended [0-9]*$'
+    output | sed -n '/^@@ stripped$/,/^@@ stripped ended /p' | sed '1d' | grep -v '^$' > "$work/stripped.out"
+    [[ $(tail -n 1 "$work/stripped.out") == "@@ stripped ended 139" ]] || fail "the stripped program did not end with status 139" "$work/stripped.out"
+    grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*$' "$work/stripped.out" || fail "the stripped program's frames are not the file and the offset" "$work/stripped.out"
+    id_line=$(grep -E '^  crash_cpp_stripped build-id [0-9a-f]{32} ' "$work/stripped.out") || fail "the stripped program's report does not say its build id in brixOS" "$work/stripped.out"
+    if command -v readelf > /dev/null; then
+        id=$(readelf -n "$work/crash_cpp_stripped" | awk '/Build ID:/ { print $3 }')
+        [[ -n $id && $id_line == *" $id "* ]] || fail "the report's build id is not the program's ($id): $id_line" "$work/stripped.out"
+    fi
+    "$work/mlx-name-frames" "$work/stripped.out" --symbols="$work/twins" > "$work/stripped.named" 2> "$work/stripped.err" || fail "mlx-name-frames left the frames of brixOS's report unnamed" "$work/stripped.err"
+    grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*: _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/stripped.named" || fail "mlx-name-frames does not name brixOS's report in Holder<int>::poke" "$work/stripped.named"
+    grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/stripped.named" || fail "mlx-name-frames does not name outer(int) among the callers" "$work/stripped.named"
+    echo "ok   a program linked with -s says its build id after its frames, and mlx-name-frames names them from its twin"
+else
+    echo "skip a stripped program's build id: no mlx-cc ($cc; ./mlx build cc)"
+fi
+
+# The shell is still there after its programs crashed under it.
 prompts=$((prompts + 1))
 wait_for '^root@brix:[^#]*# $' "$prompts"
 printf '%s\r' 'echo still $((6 * 7))' >&3
