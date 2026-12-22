@@ -1,0 +1,1803 @@
+From 95f5d1e4752d4ef4122b6ebace69f124c09110bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:54:25 +0000
+Subject: [PATCH 1/2] tests: the kernel's packed files on the host, four
+ threads as its processors
+
+722 runs the kernel's own Store (archive.mlx) and Frames (memory.mlx), 723
+its file tree (vfs.mlx, names.mlx), over memory the test maps.
+tests/run_std_modules.sh builds both in a copy of projects/brix's modules
+with two things changed (kernel_memory): Memory.KERNEL_VIRTUAL, which no
+program can map as it is, and cpu.mlx's privileged operations, whose
+SYSCALL Linux would take for one of its own (15, the processor's number,
+is its rt_sigreturn).
+
+722: every chunk's bytes; a flipped byte, tables and sizes that lie, a
+file of 4 GiB, one past the archive's end, two records of the same bytes;
+memory out in fetch and claim; a claim left lying and taken back; a chunk
+made by a fetch while its claim is under way; and twelve times four
+threads at the same chunks by both ways while they take frames and write
+over them. Each time the free frames are what the store holds and gave
+back, and none is on the list twice.
+
+723: what wants says and how often; a read, a copy, a write and a cut at
+a damaged chunk, and that they change nothing; a file without a table;
+memory out; a write makes pages of the file's own; rename onto another
+volume leaves what had the name there.
+
+Before 9c9394ace and c43788899 (the magic taken) 722 ends at its check
+46, the second record's bytes given back and written over, 723 at 25, a
+copy that begins at a damaged chunk says 0, and at 28, a write there says
+no_space. Of eleven mistakes planted in the kernel's code each is found.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ tests/722_kernel_archive_store_runtime.mlx    | 552 ++++++++++++++++++
+ tests/723_kernel_vfs_packed_files_runtime.mlx | 279 +++++++++
+ tests/run_std_modules.sh                      |  45 ++
+ 3 files changed, 876 insertions(+)
+ create mode 100644 tests/722_kernel_archive_store_runtime.mlx
+ create mode 100644 tests/723_kernel_vfs_packed_files_runtime.mlx
+
+diff --git a/tests/722_kernel_archive_store_runtime.mlx b/tests/722_kernel_archive_store_runtime.mlx
+new file mode 100644
+index 000000000..6e2c35c36
+--- /dev/null
++++ b/tests/722_kernel_archive_store_runtime.mlx
+@@ -0,0 +1,552 @@
++// The kernel's store of packed files (projects/brix/kernel/archive.mlx,
++// Store) over the kernel's own frames (memory.mlx, Frames), on the host:
++// real threads are the processors, a lock is the kernel's. The kernel
++// sees physical memory at Memory.KERNEL_VIRTUAL, the upper half, where no
++// program has any: tests/run_std_modules.sh builds this test in a copy of
++// the sources whose KERNEL_VIRTUAL is 0x100000000000 (nothing else is
++// changed), and the test maps its "physical memory" there. 16 MiB from
++// Memory.FREE on, an archive at its start as brix-image puts a large one.
++//
++// 1. One processor: every chunk of a file unpacked is the file's bytes;
++//    the pages its chunks were packed in come back, as many as lie wholly
++//    in them (small chunks share a page: it comes back with the last);
++//    the free frames are what was free, less what the store holds, plus
++//    those, and none is free twice.
++// 2. An archive that lies: a chunk with a flipped byte, a table's word
++//    past the end, chunks that overlap (a table that goes back), a file
++//    said to be larger and smaller than its chunks unpack to, one of
++//    4 GiB, one whose bytes lie past the archive's end: each is DAMAGED,
++//    again when it is asked again, its other chunks are read where it has
++//    any, no frame is lost. Two records of the same bytes: both read,
++//    nothing given back.
++// 3. Memory out: NO_MEMORY by either way (fetch, claim), no frame lost;
++//    with memory, READY.
++// 4. Four processors, ROUNDS times over a fresh archive: at the same
++//    chunks by claim (unpacked with the lock let go) and by fetch (with
++//    it held), claims that are left lying as by a processor that halts,
++//    and programs that take frames, write over them and give them back.
++//    Every byte is right, every chunk is unpacked once, no claim is left,
++//    the free frames add up as in 1.
++// Exits 13.
++const std = @import("std")
++const threads = @import("std.thread")
++const layout = @import("../projects/brix/layout.mlx")
++const chunks = @import("../projects/brix/chunks.mlx")
++const archive = @import("../projects/brix/kernel/archive.mlx")
++const memory = @import("../projects/brix/kernel/memory.mlx")
++const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
++const Chunk = archive.Chunk
++const Page = memory.Page
++const linux = std.os.linux
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++const VIEW: usize = 0x100000000000
++const END: usize = 160 * 1024 * 1024
++const ROOM: usize = 6 * 1024 * 1024
++const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
++const CHUNKS: usize = 14
++const SIZE: usize = (CHUNKS - 1) * chunks.CHUNK + 5000
++const ROUNDS: usize = 12
++const WORKERS: usize = 4
++const FRAMES: usize = END / Page.SIZE
++
++// The files.
++const GOOD: usize = 0
++const FLIPPED: usize = 1
++const TWICE: usize = 2
++const AGAIN: usize = 3
++const FAR_WORD: usize = 4
++const OVERLAP: usize = 5
++const LARGER: usize = 6
++const SMALLER: usize = 7
++const HUGE: usize = 8
++const PAST: usize = 9
++const FILES: usize = 10
++
++var plain: [SIZE]u8 = undefined
++var image: [ROOM]u8 = undefined
++var filled: usize = 0
++var seen: [FRAMES]u8 = undefined
++
++fn at(bytes: [*]u8, offset: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + offset) } }
++
++fn record(index: usize, offset: usize, length: usize, deflated: usize) -> void {
++    const place = 16 + index * RECORD
++    image[place] = @intCast(u8, 97 + index)
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, length)
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, deflated)
++}
++
++// The first `size` bytes of `plain` packed at the next page of the image:
++// where; 0 when they do not fit.
++var packedBytes: usize = 0
++fn put(size: usize) -> usize {
++    const offset = Page.up(filled)
++    packedBytes = chunks.pack(&plain, size, at(&image, offset), ROOM - offset, 6, std.heap.allocator())
++    if packedBytes == 0 { return 0 }
++    filled = offset + packedBytes
++    return offset
++}
++
++fn makeImage() -> bool {
++    // Chunks that pack to 130 KB and more, and some (4 to 8) to a few
++    // hundred bytes: those share a page.
++    var state: usize = 88172645463325252
++    var k: usize = 0
++    while k < SIZE {
++        state = state ^ (state << 13)
++        state = state ^ (state >> 7)
++        state = state ^ (state << 17)
++        const chunk = k / chunks.CHUNK
++        plain[k] = if chunk >= 4 && chunk <= 8 { @intCast(u8, chunk + (k & 1)) } else { @intCast(u8, (state >> 20) & (if chunk % 2 == 0 { 0x0F } else { 0x1F })) }
++        k += 1
++    }
++    Bytes.fill(&image, ROOM, 0)
++    const magic = "BRIXFS03"
++    k = 0
++    while k < 8 {
++        image[k] = magic[k]
++        k += 1
++    }
++    Bytes.write64(&image, 8, FILES)
++    filled = 16 + FILES * RECORD
++    const good = put(SIZE)
++    if good == 0 { return false }
++    record(GOOD, good, SIZE, packedBytes)
++    const small = 3 * chunks.CHUNK + 77
++    var offset = put(small)
++    if offset == 0 { return false }
++    record(FLIPPED, offset, small, packedBytes)
++    const flip = offset + chunks.start(at(&image, offset), small, 1) + 9000
++    image[flip] = image[flip] ^ 0x10
++    offset = put(small)
++    if offset == 0 { return false }
++    record(TWICE, offset, small, packedBytes)
++    record(AGAIN, offset, small, packedBytes)
++    const two = chunks.CHUNK + 4097
++    offset = put(two)
++    if offset == 0 { return false }
++    record(FAR_WORD, offset, two, packedBytes)
++    Bytes.write32(at(&image, offset), 0, 0x7FFFFFFF)
++    offset = put(small)
++    if offset == 0 { return false }
++    record(OVERLAP, offset, small, packedBytes)
++    Bytes.write32(at(&image, offset), 4, chunks.end(at(&image, offset), 0) - 100)
++    // (The same count of chunks, so that the table is one.)
++    offset = put(two)
++    if offset == 0 { return false }
++    record(LARGER, offset, two + 1, packedBytes)
++    offset = put(two)
++    if offset == 0 { return false }
++    record(SMALLER, offset, two - 1, packedBytes)
++    offset = put(two)
++    if offset == 0 { return false }
++    record(HUGE, offset, 0x100000000, packedBytes)
++    record(PAST, filled - 10, two, packedBytes)
++    return true
++}
++
++// The machine's start: the archive's bytes at Memory.FREE, the frames
++// and the store made anew.
++fn boot() -> void {
++    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(filled))
++    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
++    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
++    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, filled)
++    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
++    Bytes.write64(info, layout.Info.MBI, 0)
++    memory.allFrames().init()
++    archive.files().init()
++}
++
++// Whether what the store has of chunk `chunk` of `file` is what was
++// packed (the rest of the last page zero).
++fn right(file: usize, size: usize, chunk: usize) -> bool {
++    const length = chunks.chunkSize(size, chunk)
++    var done: usize = 0
++    while done < Page.up(length) {
++        const page = archive.files().page(file, (chunk * chunks.CHUNK + done) / Page.SIZE)
++        if page == 0 { return false }
++        const bytes = Bytes.pointer(layout.Memory.virtual(page))
++        var k: usize = 0
++        while k < Page.SIZE {
++            const wanted = if done + k < length { plain[chunk * chunks.CHUNK + done + k] } else { 0 }
++            if bytes[k] != wanted { return false }
++            k += 1
++        }
++        done += Page.SIZE
++    }
++    return true
++}
++
++// The pages wholly in the stored bytes of a file at `offset`, but for
++// its table's.
++fn whole(size: usize, deflated: usize) -> usize {
++    return (Page.down(deflated) - Page.up(chunks.tableSize(size))) / Page.SIZE
++}
++
++// Whether the list of free frames names each once, none that is held,
++// as many as are counted.
++fn listGood() -> bool {
++    const frames = memory.allFrames()
++    var k: usize = 0
++    while k < FRAMES {
++        seen[k] = 0
++        k += 1
++    }
++    var count: usize = 0
++    var frame = frames.*.freeList
++    while frame != 0 {
++        if frame % Page.SIZE != 0 || frame >= END || seen[frame / Page.SIZE] != 0 || frames.holderCount(frame) != 0 { return false }
++        seen[frame / Page.SIZE] = 1
++        count += 1
++        frame = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
++    }
++    return count == frames.*.freeCount
++}
++
++fn free() -> usize { return memory.allFrames().freeBytes() / Page.SIZE }
++
++fn pagesOf(size: usize) -> usize { return Page.up(size) / Page.SIZE }
++
++fn deflatedOf(file: usize) -> usize { return archive.Archive.boot().file(file).deflated }
++
++fn one() -> u8 {
++    boot()
++    const store = archive.files()
++    const before = free()
++    var k: usize = 0
++    while k < CHUNKS {
++        // (From the middle on, then the first half: pages two chunks
++        // share come back whichever is unpacked last.)
++        const chunk = (k + 6) % CHUNKS
++        if store.state(GOOD, chunk) != Chunk.MISSING || store.fetch(GOOD, chunk) != Chunk.READY { return 20 }
++        if !right(GOOD, SIZE, chunk) { return 21 }
++        k += 1
++    }
++    k = 0
++    while k < CHUNKS {
++        if store.fetch(GOOD, k) != Chunk.READY || !right(GOOD, SIZE, k) { return 22 }
++        k += 1
++    }
++    if store.*.freedPages != whole(SIZE, deflatedOf(GOOD)) || store.*.freedPages == 0 { return 23 }
++    // (A directory frame and one of page numbers.)
++    if free() != before - pagesOf(SIZE) - 2 + store.*.freedPages { return 24 }
++    if store.*.unpackedChunks != CHUNKS || store.*.say != archive.Say.NOTHING { return 25 }
++    if !listGood() { return 26 }
++    return 0
++}
++
++// The processor `id`'s way out of the kernel, the lock held throughout.
++fn wayOut(id: usize) -> void {
++    const store = archive.files()
++    if store.begin(id) {
++        store.unpackFor(id)
++        store.publishFor(id)
++    }
++}
++
++fn lies() -> u8 {
++    boot()
++    const store = archive.files()
++    const small = 3 * chunks.CHUNK + 77
++    var before = free()
++    var k: usize = 0
++    while k < 4 {
++        const wanted = if k == 1 { Chunk.DAMAGED } else { Chunk.READY }
++        if store.fetch(FLIPPED, k) != wanted || store.state(FLIPPED, k) != wanted { return 30 }
++        if k != 1 && !right(FLIPPED, small, k) { return 31 }
++        if k == 1 && (store.*.say != archive.Say.CHUNK || store.*.sayFile != FLIPPED || store.*.sayChunk != 1) { return 32 }
++        k += 1
++    }
++    if store.fetch(FLIPPED, 1) != Chunk.DAMAGED || store.claim(FLIPPED, 1, 0) != Chunk.DAMAGED || store.page(FLIPPED, archive.PAGES) != 0 { return 33 }
++    if !store.damaged(FLIPPED) || store.damaged(GOOD) { return 34 }
++    // (The damaged chunk's packed pages stay.)
++    if store.*.freedPages == 0 || store.*.freedPages >= whole(small, deflatedOf(FLIPPED)) { return 35 }
++    if free() != before - pagesOf(small) + archive.PAGES - 2 + store.*.freedPages || !listGood() { return 36 }
++
++    // No table: nothing is tried, by either way; one word in the log.
++    before = free()
++    const none = [6]usize{ FAR_WORD, OVERLAP, HUGE, PAST, FILES, 999 }
++    k = 0
++    while k < 6 {
++        store.*.say = archive.Say.NOTHING
++        if store.fetch(none[k], 0) != Chunk.DAMAGED || store.claim(none[k], 1, 0) != Chunk.DAMAGED { return 37 }
++        if none[k] < FILES && (store.*.say != archive.Say.TABLE || store.*.sayFile != none[k]) { return 38 }
++        if !store.damaged(none[k]) || store.*.claims != 0 { return 39 }
++        k += 1
++    }
++    if free() != before { return 40 }
++
++    // A size that is not the chunks': the last chunk is damaged (by a
++    // claim as by a fetch), the first is read.
++    k = LARGER
++    while k <= SMALLER {
++        if store.claim(k, 1, 2) != Chunk.CLAIMED { return 41 }
++        wayOut(2)
++        if store.claim(k, 1, 2) != Chunk.DAMAGED || store.fetch(k, 1) != Chunk.DAMAGED || store.fetch(k, 0) != Chunk.READY { return 42 }
++        if !right(k, chunks.CHUNK, 0) || store.*.claims != 0 { return 43 }
++        k += 1
++    }
++    if !listGood() { return 44 }
++
++    // Two records of the same bytes.
++    const freed = store.*.freedPages
++    k = 0
++    while k < 4 {
++        if store.fetch(TWICE, k) != Chunk.READY || !right(TWICE, small, k) { return 45 }
++        k += 1
++    }
++    // (What was free is written over, as programs do.)
++    while memory.allFrames().*.freeCount > 0 { Bytes.fill(Bytes.pointer(layout.Memory.virtual(memory.allFrames().allocateUnzeroed())), Page.SIZE, 0xA5) }
++    k = 0
++    while k < 4 {
++        if store.fetch(AGAIN, k) != Chunk.READY || !right(AGAIN, small, k) || !right(TWICE, small, k) { return 46 }
++        k += 1
++    }
++    if store.*.freedPages != freed { return 47 }
++    return 0
++}
++
++fn out() -> u8 {
++    boot()
++    const store = archive.files()
++    const frames = memory.allFrames()
++    // The tables of the file are made, then all but 40 frames are held.
++    if store.fetch(GOOD, 5) != Chunk.READY { return 50 }
++    var held: usize = 0
++    while free() > 40 {
++        const frame = frames.allocateUnzeroed()
++        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
++        held = frame
++    }
++    var k: usize = 0
++    while k < 3 {
++        store.*.say = archive.Say.NOTHING
++        if store.fetch(GOOD, k) != Chunk.NO_MEMORY || store.*.say != archive.Say.MEMORY { return 51 }
++        if store.claim(GOOD, k, 1) != Chunk.NO_MEMORY || store.*.claims != 0 || store.begin(1) { return 52 }
++        if free() != 40 || store.state(GOOD, k) != Chunk.MISSING { return 53 }
++        k += 1
++    }
++    // No frame at all: not even a table.
++    while free() > 0 {
++        const frame = frames.allocateUnzeroed()
++        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
++        held = frame
++    }
++    if store.fetch(FLIPPED, 0) != Chunk.NO_MEMORY || store.claim(FLIPPED, 0, 1) != Chunk.NO_MEMORY { return 54 }
++    while held != 0 {
++        const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(held)), 0)
++        frames.free(held)
++        held = next
++    }
++    if store.claim(GOOD, 0, 1) != Chunk.CLAIMED { return 55 }
++    wayOut(1)
++    if !right(GOOD, SIZE, 0) || store.fetch(GOOD, 1) != Chunk.READY || !right(GOOD, SIZE, 1) || !listGood() { return 56 }
++
++    // A claim its processor never began is taken back by the next that
++    // claims, whichever chunk that wants: its frames are free again.
++    const before = free()
++    if store.claim(GOOD, 9, 0) != Chunk.CLAIMED || store.*.claims != 1 { return 57 }
++    if store.claim(GOOD, 10, 1) != Chunk.CLAIMED || store.*.claims != 1 || store.begin(0) { return 58 }
++    if free() != before - archive.PAGES { return 59 }
++    // One that began is not: BUSY for the same chunk; and when a fetch
++    // makes the chunk meanwhile, the claim's frames go back.
++    if !store.begin(1) || store.claim(GOOD, 10, 0) != Chunk.BUSY || store.*.claims != 1 { return 60 }
++    if store.fetch(GOOD, 10) != Chunk.READY { return 61 }
++    const made = store.page(GOOD, 10 * archive.PAGES)
++    store.unpackFor(1)
++    store.publishFor(1)
++    if store.*.claims != 0 || store.page(GOOD, 10 * archive.PAGES) != made || !right(GOOD, SIZE, 10) || !listGood() { return 62 }
++    return 0
++}
++
++// ---- four processors ----
++
++var lockWord: u32 = 0
++var go: u32 = 0
++var wrong: usize = 0
++var busy: usize = 0
++var left: usize = 0
++
++fn lock() -> void {
++    while !@cmpxchgStrong(u32, &lockWord, 0, 1, acquire, monotonic).0 { _ = linux.syscall0(24) }
++}
++
++fn unlock() -> void { @atomicStore(u32, &lockWord, 0, release) }
++
++fn bad(what: usize) -> void { _ = @atomicRmw(usize, &wrong, or, what, seq_cst) }
++
++const SMALL: usize = 3 * chunks.CHUNK + 77
++
++fn sizeOf(file: usize) -> usize { return if file == GOOD { SIZE } else { SMALL } }
++
++// One processor: what trap.mlx does around the calls, over and over.
++fn processor(id: usize) -> void {
++    const store = archive.files()
++    const frames = memory.allFrames()
++    while @atomicLoad(u32, &go, acquire) == 0 {}
++    var random = 0x9E3779B97F4A7C15 *% (id + 1) +% @cycles()
++    var mine: [24]usize = undefined
++    var have: usize = 0
++    var turn: usize = 0
++    while turn < 160 {
++        random = random ^ (random << 13)
++        random = random ^ (random >> 7)
++        random = random ^ (random << 17)
++        const pick = (random >> 8) % 8
++        const file = if pick < 5 { GOOD } else if pick == 5 { FLIPPED } else if pick == 6 { TWICE } else { AGAIN }
++        // (All go through the chunks in the same order, a little apart:
++        // they are at the same ones.)
++        const chunk = if (random >> 16) % 4 == 0 { (random >> 24) % chunks.count(sizeOf(file)) } else { turn / 11 % chunks.count(sizeOf(file)) }
++        const damaged = file == FLIPPED && chunk == 1
++        lock()
++        const way = (random >> 40) % 8
++        if way < 2 {
++            if store.fetch(file, chunk) != (if damaged { Chunk.DAMAGED } else { Chunk.READY }) { bad(1) }
++            unlock()
++        } else if way == 2 {
++            // The thread that asks ends, the processor halts: the claim
++            // lies there (or the processor comes back to it later).
++            if store.claim(file, chunk, id) == Chunk.CLAIMED { left += 1 }
++            unlock()
++        } else {
++            var tries: usize = 0
++            while true {
++                const got = store.claim(file, chunk, id)
++                if got == Chunk.READY || got == Chunk.DAMAGED {
++                    if (got == Chunk.DAMAGED) != damaged { bad(2) }
++                    break
++                }
++                if got != Chunk.CLAIMED && got != Chunk.BUSY {
++                    bad(4)
++                    break
++                }
++                if got == Chunk.BUSY { busy += 1 }
++                if store.begin(id) {
++                    unlock()
++                    store.unpackFor(id)
++                    lock()
++                    store.publishFor(id)
++                } else {
++                    unlock()
++                    _ = linux.syscall0(24)
++                    lock()
++                }
++                tries += 1
++                if tries > 1000000 {
++                    bad(8)
++                    break
++                }
++            }
++            unlock()
++        }
++        // What is there stays, read without the lock (a mapping's reader).
++        if !damaged && store.state(file, chunk) == Chunk.READY && !right(file, sizeOf(file), chunk) { bad(16) }
++        // A program: frames taken, written over and given back.
++        lock()
++        while have > 0 {
++            have -= 1
++            frames.free(mine[have])
++        }
++        while have < mine.length {
++            mine[have] = frames.allocateUnzeroed()
++            if mine[have] == 0 { break }
++            have += 1
++        }
++        unlock()
++        var k: usize = 0
++        while k < have {
++            Bytes.fill(Bytes.pointer(layout.Memory.virtual(mine[k])), Page.SIZE, 0x5A)
++            k += 1
++        }
++        turn += 1
++    }
++    lock()
++    while have > 0 {
++        have -= 1
++        frames.free(mine[have])
++    }
++    // (The claim it may have left lying.)
++    if store.begin(id) {
++        unlock()
++        store.unpackFor(id)
++        lock()
++        store.publishFor(id)
++    }
++    unlock()
++}
++
++fn together() -> u8 {
++    const store = archive.files()
++    var round: usize = 0
++    while round < ROUNDS {
++        boot()
++        const before = free()
++        @atomicStore(u32, &go, 0, release)
++        var made: [WORKERS]threads.RawThread = undefined
++        var k: usize = 0
++        while k < WORKERS {
++            if unsafe { threads.spawnRawInto(threads.Start.default(processor, k), &made[k]) } != threads.Spawned.started { return 70 }
++            k += 1
++        }
++        @atomicStore(u32, &go, 1, release)
++        k = 0
++        while k < WORKERS {
++            made[k].join()
++            k += 1
++        }
++        if wrong != 0 { return @intCast(u8, 80 + wrong) }
++        if store.*.claims != 0 { return 71 }
++        // Every chunk now (the ones nobody came to), then the sum.
++        var chunksMade: usize = 0
++        var pagesHeld: usize = 0
++        var file: usize = 0
++        while file <= AGAIN {
++            k = 0
++            while k < chunks.count(sizeOf(file)) {
++                const damaged = file == FLIPPED && k == 1
++                if store.fetch(file, k) != (if damaged { Chunk.DAMAGED } else { Chunk.READY }) { return 72 }
++                if !damaged {
++                    if !right(file, sizeOf(file), k) { return 73 }
++                    chunksMade += 1
++                    pagesHeld += pagesOf(chunks.chunkSize(sizeOf(file), k))
++                }
++                k += 1
++            }
++            pagesHeld += 2
++            file += 1
++        }
++        if store.*.unpackedChunks != chunksMade { return 74 }
++        if store.*.freedPages <= whole(SIZE, deflatedOf(GOOD)) { return 75 }
++        if free() != before - pagesHeld + store.*.freedPages { return 76 }
++        if !listGood() { return 77 }
++        round += 1
++    }
++    // (That they met at all.)
++    if busy == 0 || left == 0 { return 78 }
++    return 0
++}
++
++pub fn main() -> u8 {
++    if layout.Memory.KERNEL_VIRTUAL != VIEW {
++        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
++        return 1
++    }
++    // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
++    // | MAP_FIXED_NOREPLACE.
++    if linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) != @bitCast(isize, VIEW) { return 2 }
++    if !makeImage() { return 3 }
++    var status = one()
++    if status != 0 { return status }
++    status = lies()
++    if status != 0 { return status }
++    status = out()
++    if status != 0 { return status }
++    status = together()
++    if status != 0 { return status }
++    say("Store: packed files unpacked by four processors at once, lies refused, every frame accounted for\n")
++    return 13
++}
+diff --git a/tests/723_kernel_vfs_packed_files_runtime.mlx b/tests/723_kernel_vfs_packed_files_runtime.mlx
+new file mode 100644
+index 000000000..7cdc35064
+--- /dev/null
++++ b/tests/723_kernel_vfs_packed_files_runtime.mlx
+@@ -0,0 +1,279 @@
++// The kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive
++// with a damaged packed file, on the host: what a call answers when a
++// chunk does not unpack, and what is left then. Built by
++// tests/run_std_modules.sh (kernel_memory) in a copy of the sources
++// whose Memory.KERNEL_VIRTUAL a program can map, as test 722 is.
++//
++// - what a call asks before it does anything (wants, wantsWhole,
++//   wantsTree) is AGAIN once for each chunk that is packed, the chunk
++//   unpacked on the way out of the kernel each time, then READY, or
++//   FAILED at a chunk that does not unpack;
++// - a read up to the damaged chunk gives the bytes before it, one that
++//   begins in it is io_error, one at the file's end 0;
++// - a copy (copyRange: cp, a clone) ends before it, and one that begins
++//   at it is io_error: as the 0 of a copy at the end, cp of a damaged
++//   file ended well with the file cut short;
++// - a write, and a cut behind the damaged chunk, are io_error and leave
++//   the file what it was, its good chunks read, no frame lost; a cut
++//   before the damaged chunk is made, and the rest can be written to;
++// - a file whose table is none: io_error, but for being emptied;
++// - with memory out a write is no_space and changes nothing; with memory
++//   it is made in pages of the file's own: the store's, which another
++//   reader or a program's image may hold, keep the archive's bytes.
++//   A cut costs the pages before it, not the file;
++// - rename onto another volume is cross_volume with what had the new name
++//   there left alone (it was removed first).
++// Exits 13.
++const std = @import("std")
++const layout = @import("../projects/brix/layout.mlx")
++const chunks = @import("../projects/brix/chunks.mlx")
++const archive = @import("../projects/brix/kernel/archive.mlx")
++const memory = @import("../projects/brix/kernel/memory.mlx")
++const vfs = @import("../projects/brix/kernel/vfs.mlx")
++const names = @import("../projects/brix/kernel/names.mlx")
++const Status = @import("../projects/brix/kernel/status.mlx").Status
++const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
++const Page = memory.Page
++const linux = std.os.linux
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++const VIEW: usize = 0x100000000000
++const END: usize = 160 * 1024 * 1024
++const ROOM: usize = 3 * 1024 * 1024
++const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
++const CHUNK: usize = chunks.CHUNK
++const SIZE: usize = 3 * CHUNK + 4097
++const FILES: usize = 6
++
++var plain: [SIZE]u8 = undefined
++var image: [ROOM]u8 = undefined
++var got: [SIZE + 4096]u8 = undefined
++var filled: usize = 0
++
++fn at(bytes: [*]u8, offset: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + offset) } }
++
++// `plain` packed as the archive's file `index`: where it begins.
++fn put(index: usize, name: []const u8) -> usize {
++    const offset = Page.up(filled)
++    const made = chunks.pack(&plain, SIZE, at(&image, offset), ROOM - offset, 6, std.heap.allocator())
++    if made == 0 { return 0 }
++    filled = offset + made
++    const place = 16 + index * RECORD
++    var k: usize = 0
++    while k < name.length {
++        image[place + k] = name[k]
++        k += 1
++    }
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, SIZE)
++    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, made)
++    return offset
++}
++
++fn damage(offset: usize, chunk: usize) -> void {
++    const place = offset + chunks.start(at(&image, offset), SIZE, chunk) + 3000
++    image[place] = image[place] ^ 1
++}
++
++fn program(name: []const u8) -> usize {
++    const tree = vfs.fileSystem()
++    const system = tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6)
++    return tree.lookup(tree.lookup(system, "programs".pointer, 8), name.pointer, name.length)
++}
++
++// Whether the node's bytes from `offset` on are `count` of plain's from
++// there, and no more when `count` is what is asked for less.
++fn reads(node: usize, offset: usize, asked: usize, count: usize) -> bool {
++    Bytes.fill(&got, SIZE + 4096, 0xEE)
++    if vfs.fileSystem().readOrError(node, offset, &got, asked) != @bitCast(isize, count) { return false }
++    var k: usize = 0
++    while k < count {
++        if got[k] != plain[offset + k] { return false }
++        k += 1
++    }
++    return got[count] == 0xEE
++}
++
++// The calls' way with what wants says: how many times it was AGAIN, the
++// claimed chunk unpacked each time as trap.mlx does on the way out;
++// `said` what it said then. 99 when an AGAIN left nothing to unpack.
++var said: usize = 0
++const Ask = enum(u8) { range, whole, tree }
++fn asked(ask: Ask, node: usize, offset: usize, length: usize) -> usize {
++    const tree = vfs.fileSystem()
++    const store = archive.files()
++    var turns: usize = 0
++    while turns < 50 {
++        said = if ask == Ask.range { tree.wants(node, offset, length) } else if ask == Ask.whole { tree.wantsWhole(node) } else { tree.wantsTree(node) }
++        if said != vfs.Vfs.AGAIN { return turns }
++        if !store.begin(0) { return 99 }
++        store.unpackFor(0)
++        store.publishFor(0)
++        turns += 1
++    }
++    return turns
++}
++
++fn free() -> usize { return memory.allFrames().freeBytes() / Page.SIZE }
++
++pub fn main() -> u8 {
++    if layout.Memory.KERNEL_VIRTUAL != VIEW {
++        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
++        return 1
++    }
++    if linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) != @bitCast(isize, VIEW) { return 2 }
++    var state: usize = 88172645463325252
++    var k: usize = 0
++    while k < SIZE {
++        state = state ^ (state << 13)
++        state = state ^ (state >> 7)
++        state = state ^ (state << 17)
++        plain[k] = @intCast(u8, (state >> 20) & 0x0F)
++        k += 1
++    }
++    const magic = "BRIXFS03"
++    k = 0
++    while k < 8 {
++        image[k] = magic[k]
++        k += 1
++    }
++    Bytes.write64(&image, 8, FILES)
++    filled = 16 + FILES * RECORD
++    const called = [6][]const u8{ "whole", "broken", "written", "lying", "cut", "late" }
++    var offsets: [FILES]usize = undefined
++    k = 0
++    while k < FILES {
++        offsets[k] = put(k, called[k])
++        if offsets[k] == 0 { return 3 }
++        k += 1
++    }
++    damage(offsets[1], 2)
++    damage(offsets[2], 0)
++    damage(offsets[5], 1)
++    Bytes.write32(at(&image, offsets[3]), 8, 1)
++    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(filled))
++    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
++    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
++    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, filled)
++    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
++    Bytes.write64(info, layout.Info.MBI, 0)
++    memory.allFrames().init()
++    const tree = vfs.fileSystem()
++    tree.init()
++    const whole = program("whole")
++    const broken = program("broken")
++    const written = program("written")
++    const lying = program("lying")
++    const cut = program("cut")
++    if whole == vfs.Vfs.NONE || broken == vfs.Vfs.NONE || written == vfs.Vfs.NONE || lying == vfs.Vfs.NONE || cut == vfs.Vfs.NONE { return 4 }
++
++    // Before a call.
++    if asked(Ask.range, whole, 2 * CHUNK - 1, 2) != 2 || said != vfs.Vfs.READY { return 14 }
++    if asked(Ask.whole, whole, 0, 0) != 2 || said != vfs.Vfs.READY || asked(Ask.whole, whole, 0, 0) != 0 { return 15 }
++    if asked(Ask.range, whole, SIZE, 9) != 0 || asked(Ask.range, whole, 0, 0) != 0 || said != vfs.Vfs.READY { return 16 }
++    if asked(Ask.whole, broken, 0, 0) != 3 || said != vfs.Vfs.FAILED || asked(Ask.range, broken, 3 * CHUNK, SIZE) != 1 || said != vfs.Vfs.READY { return 17 }
++    if archive.files().*.unpackedChunks != 7 || archive.files().*.claims != 0 { return 18 }
++
++    // Reads.
++    if !reads(whole, 0, SIZE + 1, SIZE) || !reads(whole, CHUNK - 3, 7, 7) || !reads(whole, SIZE, 10, 0) { return 20 }
++    if !reads(broken, 0, SIZE, 2 * CHUNK) || !reads(broken, 2 * CHUNK - 5, 10, 5) || !reads(broken, 3 * CHUNK, 4097, 4097) { return 21 }
++    if tree.readOrError(broken, 2 * CHUNK, &got, 1) != Status.io_error || tree.readOrError(broken, 3 * CHUNK - 1, &got, 9) != Status.io_error { return 22 }
++    if !reads(broken, SIZE, 1, 0) { return 23 }
++
++    // Copies.
++    const copy = tree.create(vfs.NodeKind.file, 0x1A4)
++    if copy == vfs.Vfs.NONE { return 24 }
++    var done: usize = 0
++    var last: isize = 0
++    while done < SIZE {
++        last = tree.copyRange(broken, done, copy, done, SIZE - done)
++        if last <= 0 { break }
++        done += @bitCast(usize, last)
++    }
++    if done != 2 * CHUNK || last != Status.io_error || !reads(copy, 0, SIZE, 2 * CHUNK) { return 25 }
++    if tree.copyRange(broken, SIZE, copy, 0, 10) != 0 { return 26 }
++    if tree.copyRange(broken, 2 * CHUNK + 1, copy, 0, 10) != Status.io_error { return 27 }
++
++    // Changes behind and in the damaged chunk.
++    const word = "more"
++    var before = free()
++    if tree.write(broken, SIZE, word.pointer, 4) != Status.io_error { return 28 }
++    if tree.truncate(broken, 2 * CHUNK + 1) != Status.io_error || tree.truncate(broken, SIZE + 1) != Status.io_error { return 29 }
++    if tree.node(broken).*.size != SIZE || tree.node(broken).*.kind != vfs.NodeKind.archive || free() != before { return 30 }
++    if !reads(broken, 0, SIZE, 2 * CHUNK) { return 31 }
++    if tree.wantsWhole(broken) != vfs.Vfs.FAILED || tree.wantsWhole(whole) != vfs.Vfs.READY { return 32 }
++    if tree.wants(broken, 0, 2 * CHUNK) != vfs.Vfs.READY || tree.wants(broken, 0, 2 * CHUNK + 1) != vfs.Vfs.FAILED { return 33 }
++    // Before it.
++    if tree.truncate(broken, CHUNK + 10) != 0 || !reads(broken, 0, SIZE, CHUNK + 10) { return 34 }
++    if tree.write(broken, 0, plain[8..12].pointer, 4) != 4 || tree.write(whole, 3 * CHUNK, plain[0..4].pointer, 4) != 4 { return 35 }
++    // (Its first bytes are its own now; the same bytes of the other's
++    // pages stay.)
++    if tree.read(broken, 0, &got, 4) != 4 || got[0] != plain[8] || got[3] != plain[11] { return 36 }
++    if !reads(whole, 0, 100, 100) { return 37 }
++
++    // The first chunk damaged: nothing but its end can be had.
++    before = free()
++    if tree.write(written, 0, word.pointer, 4) != Status.io_error || tree.truncate(written, 1) != Status.io_error { return 38 }
++    // (The file's directory and one frame of page numbers.)
++    if free() != before - 2 || !reads(written, CHUNK, 10, 10) || tree.node(written).*.size != SIZE { return 39 }
++    if tree.truncate(written, 0) != 0 || !reads(written, 0, 10, 0) || tree.write(written, 0, plain[0..4].pointer, 4) != 4 || !reads(written, 0, 10, 4) { return 40 }
++
++    // No table.
++    before = free()
++    if tree.readOrError(lying, 0, &got, 1) != Status.io_error || tree.write(lying, 0, word.pointer, 4) != Status.io_error { return 41 }
++    if tree.truncate(lying, 5) != Status.io_error || tree.wants(lying, 0, 1) != vfs.Vfs.FAILED || free() != before { return 42 }
++    if tree.truncate(lying, 0) != 0 || tree.write(lying, 0, plain[0..4].pointer, 4) != 4 || !reads(lying, 0, 10, 4) { return 43 }
++
++    // A tree that is to become a disk's: every file of it that is packed
++    // still (the two others' chunks are there, the written ones have
++    // pages of their own), the worst answer of all. (`cut` is not in it.)
++    const kept = tree.addDirectory(vfs.Vfs.ROOT, "kept", 0x1ED)
++    if kept == vfs.Vfs.NONE || tree.link(kept, "whole".pointer, 5, whole) < 0 || tree.link(kept, "written".pointer, 7, written) < 0 { return 51 }
++    if asked(Ask.tree, kept, 0, 0) != 0 || said != vfs.Vfs.READY { return 52 }
++    if tree.link(kept, "late".pointer, 4, program("late")) < 0 || tree.link(kept, "broken".pointer, 6, broken) < 0 { return 53 }
++    if asked(Ask.tree, kept, 0, 0) != 2 || said != vfs.Vfs.FAILED { return 54 }
++
++    // A directory of another volume (the first disk's; its nodes are as
++    // if read from it).
++    const system = tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6)
++    const programs = tree.lookup(system, "programs".pointer, 8)
++    tree.node(kept).*.volume = 1
++    tree.node(kept).*.loaded = true
++    const moved = names.rename(programs, "cut", kept, "written", false)
++    const there = tree.lookup(kept, "written".pointer, 7)
++    tree.node(kept).*.volume = 0
++    if moved != Status.cross_volume || there != written || program("cut") != cut { return 55 }
++
++    // Memory out.
++    var held: usize = 0
++    while free() > 20 {
++        const frame = memory.allFrames().allocateUnzeroed()
++        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
++        held = frame
++    }
++    if tree.write(cut, 5, word.pointer, 4) != Status.no_space || tree.truncate(cut, CHUNK) != Status.no_space { return 44 }
++    if tree.node(cut).*.size != SIZE || tree.node(cut).*.kind != vfs.NodeKind.archive || free() != 18 { return 45 }
++    while held != 0 {
++        const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(held)), 0)
++        memory.allFrames().free(held)
++        held = next
++    }
++    // A cut to a byte more than a chunk: two chunks, no third; the pages
++    // are shared but for the last, which is the file's own for its zeros.
++    if tree.truncate(cut, CHUNK + 1) != 0 { return 46 }
++    const store = archive.files()
++    const index = tree.node(cut).*.archiveIndex
++    if store.state(index, 1) != archive.Chunk.READY || store.state(index, 2) != archive.Chunk.MISSING || store.state(index, 3) != archive.Chunk.MISSING { return 47 }
++    if tree.truncate(cut, CHUNK + 4) != 0 || tree.read(cut, CHUNK, &got, 10) != 4 || got[0] != plain[CHUNK] || got[1] != 0 || got[3] != 0 { return 48 }
++    if tree.write(cut, 0, word.pointer, 4) != 4 { return 49 }
++    // The store's pages are the archive's bytes still.
++    k = 0
++    while k < CHUNK + Page.SIZE {
++        const page = store.page(index, k / Page.SIZE)
++        if page == 0 || Bytes.pointer(layout.Memory.virtual(page))[k % Page.SIZE] != plain[k] { return 50 }
++        k += 1
++    }
++    say("packed files: a damaged chunk is an error to every call and changes nothing; a write makes pages of its own\n")
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 8581ba2e7..d3d7b1d3e 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -376,6 +376,14 @@
+ #   tests/721_kernel_elf_whole_pages_runtime.mlx
+ #                                       brixOS's ELF loading: what of a
+ #                                       packed program its start copies
++#   tests/722_kernel_archive_store_runtime.mlx
++#                                       brixOS's store of packed files
++#                                       (Store) over the kernel's frames,
++#                                       four threads as its processors
++#                                       (kernel_memory below)
++#   tests/723_kernel_vfs_packed_files_runtime.mlx
++#                                       brixOS's file tree over damaged
++#                                       packed files (kernel_memory)
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -589,6 +597,43 @@ run 701_kernel_channel_receive_directory_runtime "brixOS's channel_receive (file
+ run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, handle_duplicate_at and channel_send (native/objects.mlx, mayDuplicate and mayMove), built for the host: a full handle copied with its rights, a subset or 0, not with a right it lacks, and moved; a copy narrowed to read and wait neither copied nor moved; one narrowed to read, duplicate and transfer copied with read or 0, not with write, and moved"
+ run 720_brix_archive_chunks_runtime "brixOS's boot archive with packed files in chunks (archive.mlx and chunks.mlx), built for the host over an archive made here: BRIXFS03 counted and read, every chunk of a packed file through its record, BRIXFS04 no files; Archive.apart no for a file whose bytes another record or the records themselves lie in, by one byte at either end, yes beside them; a table of chunks for a file of 4 GiB none and nothing packed, a byte less taken"
+ run 721_kernel_elf_whole_pages_runtime "brixOS's ELF loading (elf.mlx, Segment.wholePages, which Process.loadSegments and Elf.wants apply), built for the host: the whole pages of a segment that lies in memory as in its file, none for another, one within a page or one of no bytes; what is before and after them is less than a page, for beginnings and lengths around two pages"
++# The kernel's code over memory of the test's own: a copy of projects/brix's
++# modules in which two things are changed, each in one place. The kernel's
++# view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
++# map something, and the privileged operations (cpu.mlx's op1 and op2, a
++# SYSCALL into the boot blob: Linux would take it for one of its own) do
++# nothing: this is processor 0, a port reads as with no device there.
++kernel_memory() {
++    local test=$1 words=$2 dir=$work/kernel_memory status=0
++    if [[ ! -d $dir ]]; then
++        mkdir -p "$dir/tests" "$dir/projects/brix"
++        cp -r projects/brix/kernel "$dir/projects/brix/"
++        cp projects/brix/*.mlx "$dir/projects/brix/"
++        sed -i 's/^    pub const KERNEL_VIRTUAL: usize = 0xFFFF800000000000$/    pub const KERNEL_VIRTUAL: usize = 0x100000000000/' "$dir/projects/brix/layout.mlx"
++        sed -i -e 's/^extern("syscall") fn op1(number: usize, a1: usize) -> isize {}$/fn op1(number: usize, a1: usize) -> isize { return if number == layout.Op.CPU_ID { 0 } else { 0xFF } }/' \
++            -e 's/^extern("syscall") fn op2(number: usize, a1: usize, a2: usize) -> isize {}$/fn op2(number: usize, a1: usize, a2: usize) -> isize { return 0 }/' "$dir/projects/brix/kernel/cpu.mlx"
++    fi
++    if ! grep -q 'KERNEL_VIRTUAL: usize = 0x100000000000$' "$dir/projects/brix/layout.mlx" || grep -q '^extern("syscall")' "$dir/projects/brix/kernel/cpu.mlx"; then
++        echo "FAIL $test: layout.mlx or cpu.mlx is written another way than kernel_memory (tests/run_std_modules.sh) expects"
++        failures=$((failures + 1))
++        return
++    fi
++    cp "tests/$test.mlx" "$dir/tests/"
++    if ! "$compiler" --quiet "$dir/tests/$test.mlx" -o "$work/$test"; then
++        echo "FAIL $test did not compile"
++        failures=$((failures + 1))
++        return
++    fi
++    "$work/$test" || status=$?
++    if [[ $status -eq 13 ]]; then
++        echo "ok   $test: $words"
++    else
++        echo "FAIL $test: check $status failed"
++        failures=$((failures + 1))
++    fi
++}
++kernel_memory 722_kernel_archive_store_runtime "the kernel's store of packed files (projects/brix/kernel/archive.mlx, Store) over its own frames (memory.mlx), real threads as four processors: every chunk's bytes, a chunk with a flipped byte, tables and sizes that lie, two records of the same bytes, memory out, claims left lying and taken back, chunks made by a claim and a fetch at once while other programs write over what came back; every frame accounted for, none free twice"
++kernel_memory 723_kernel_vfs_packed_files_runtime "the kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive with damaged packed files: reads, copies, writes and cuts at a damaged chunk are io_error and change nothing, what lies before it is had, memory out is no_space, a write makes pages of the file's own"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+-- 
+2.43.0
+
+
+From 0135cd44d12dda6384c639ac9535c54fbe72ce0e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:54:26 +0000
+Subject: [PATCH 2/2] check_brix_unpack: four processors, kills, cuts, disks,
+ memory out, lies
+
+chunkprobe gets race and own (threads, and branches, at the same chunks),
+storm (programs killed while they unpack), tight (memory out in the
+middle), cut, clone, append, and on the host record and table (an archive
+that lies). The check runs them: the race three times on four processors,
+a cut, a clone and a snapshot onto a disk, a refused rename, memory out in
+a read and in a program, more at a damaged chunk (cp, clone, write, cut),
+a boot of an archive whose records and tables lie, and brix-image --add
+to each lie.
+
+What ran in QEMU: all up to and with memory out, on this kernel, and by
+hand the damaged file's cp, clone and cut. What did not (QEMU runs were
+ended before): the damaged image's part from the write on, whose question
+was wrong (flux's echo ends well when its write failed) and is chunkprobe
+append's now, and the boot of the archive that lies. tests 722 and 723
+hold the kernel's side of both on the host.
+
+README: how the calls that need many chunks ask for them, the figures and
+which version they are of, what the check and the tests hold.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/README.md                 |  39 ++-
+ projects/brix/tools/chunkprobe/main.mlx | 358 +++++++++++++++++++++++-
+ tools/check_brix_unpack.sh              | 225 ++++++++++++++-
+ 3 files changed, 596 insertions(+), 26 deletions(-)
+
+diff --git a/projects/brix/README.md b/projects/brix/README.md
+index fb1ee968c..afad585bf 100644
+--- a/projects/brix/README.md
++++ b/projects/brix/README.md
+@@ -720,22 +720,43 @@ longest wait meanwhile), before the chunks and with them:
+ | free memory that start cost | 287 MiB | 14 MiB |
+ | the program started again | 4,750 ms | 34 ms |
+ 
+-(Every byte of the file took a seventh longer on two processors: the
+-chunks' checksums, and a call made twice a chunk. On one processor the
++(These are of the first version of the chunks; the calls that were
++brought to unpack without the kernel after it were not measured at this
++size again. Every byte of the file took a seventh longer on two
++processors: the chunks' checksums, and a call made twice a chunk.
++Unpacking alone, on the host in the thread's own processor time, takes
++18 to 22 percent longer in chunks than from one stream: 139 ms against
++117 for 48 MiB, 48 against 40 for 16 MiB. On one processor the
+ read shares it with the second program from the first chunk on, where
+ before that program stood still for the whole unpacking. QEMU's times
+ are the host's: with the host busy enough to make QEMU seven times
+ slower, the two images one after the other, two processors, gave
+ 129,202 ms against 79 ms to the first byte, 129,268 ms against 130 ms
+ for the second program's longest wait and 151,401 ms against 1,762 ms
+-for the program's start, at the same memory.)
++for the program's start, at the same memory. A snapshot of a file of 25
++MiB onto a disk held the kernel for 18,387 ms in one piece before
++`Vfs.wantsTree`, for 90 ms at most with it, four processors; the disk's
++commit after it, which writes the file, holds the kernel as it did.)
+ tools/check_brix_unpack.sh holds this in QEMU with a file of 48 MiB
+-and a program of 16 MiB (the bytes as on the host, the first byte and
+-the second program's wait under a second, the memory, a damaged chunk
+-in a file and in a program), and that brix-image makes the same image
+-of the same files twice, on the host and run in brixOS, whose files
+-unpack on the host to what they were (`chunkprobe extract`);
+-tests/559_brix_chunks_runtime.mlx holds the format on the host.
++and a program of 16 MiB: the bytes as on the host, the first byte and
++the second program's wait under a second, the memory; threads and
++branches at the same chunks on four processors, readers and programs
++killed while they unpack; a cut, a clone, a snapshot onto a disk;
++memory out in the middle of a read and of a program; a damaged chunk in
++a file and in a program, and an archive whose records and tables lie.
++And that brix-image makes the same image of the same files twice, on
++the host and run in brixOS, whose files unpack on the host to what they
++were (`chunkprobe extract`), and that `--add` refuses such an archive.
++On the host, in tests/run_std_modules.sh: the format
++(tests/559_brix_chunks_runtime.mlx), the records and what may be given
++back (tests/720_brix_archive_chunks_runtime.mlx), which of a program's
++bytes stay in the file (tests/721_kernel_elf_whole_pages_runtime.mlx);
++and with the kernel's sources over memory a test maps (its view of
++physical memory moved, `kernel_memory` there) `Store` and `Frames`
++themselves, four threads as the processors, damaged and lying files,
++memory out, every frame accounted for
++(tests/722_kernel_archive_store_runtime.mlx), and the file tree's calls
++at a damaged chunk (tests/723_kernel_vfs_packed_files_runtime.mlx).
+ 
+ ## Snapshots
+ 
+diff --git a/projects/brix/tools/chunkprobe/main.mlx b/projects/brix/tools/chunkprobe/main.mlx
+index 95d9e87b5..5def801de 100644
+--- a/projects/brix/tools/chunkprobe/main.mlx
++++ b/projects/brix/tools/chunkprobe/main.mlx
+@@ -15,6 +15,29 @@
+ //                               BLOB_AT): one byte every STEP bytes
+ //   chunkprobe time PROGRAM ARGUMENT...  PROGRAM run to its end: how
+ //                               long that took (its start included)
++//   chunkprobe race FILE WORKERS  WORKERS threads at the same chunks of
++//                               FILE at the same time, one byte a page:
++//                               the even ones by pread, the odd ones
++//                               through a mapping of their own; the sum
++//                               they all have, or that they differ
++//   chunkprobe own WORKERS      the same over the blob of a program made
++//                               by `graft` (page faults in one address
++//                               space); on brixOS the process branches
++//                               when the first of them is a quarter
++//                               through, twice, and the branches read
++//                               the blob too (a line of their own)
++//   chunkprobe storm ROUNDS PROGRAM ARGUMENT...  in each round four of
++//                               PROGRAM started and killed some
++//                               milliseconds later, wherever they are
++//   chunkprobe tight MIB PROGRAM ARGUMENT...  on brixOS: PROGRAM run to
++//                               its end while this program holds the
++//                               memory but for MIB MiB
++//   chunkprobe cut FILE SIZE    FILE cut (or grown) to SIZE bytes
++//   chunkprobe append FILE TEXT TEXT written after FILE's last byte (the
++//                               error's number said when it is not)
++//   chunkprobe clone FROM TO    TO made a clone of FROM (FICLONE of the
++//                               Linux layer: what is no brixOS program
++//                               calls)
+ //   chunkprobe graft IN OUT BLOB  on the host: the program IN (a static
+ //                               ELF of mlx4's, this one) with the file
+ //                               BLOB as a third, read-only segment
+@@ -24,6 +47,14 @@
+ //   chunkprobe damage IMAGE NAME CHUNK  on the host: one byte of the
+ //                               packed bytes of chunk CHUNK of the file
+ //                               NAME in the boot image IMAGE changed
++//   chunkprobe record IMAGE NAME WORD VALUE  on the host: word WORD of
++//                               the file's record in the boot image set
++//                               (0: its offset, 1: its size, 2: its
++//                               packed bytes; TO+NAME: as NAME's is;
++//                               3: the archive's count of files)
++//   chunkprobe table IMAGE NAME CHUNK VALUE  on the host: the word of
++//                               chunk CHUNK in the packed file's table
++//                               set
+ //   chunkprobe extract IMAGE NAME OUT  on the host: the file NAME of the
+ //                               boot image IMAGE, unpacked, into OUT
+ //
+@@ -31,6 +62,7 @@
+ // the same call on the same file says what brixOS's must.
+ const std = @import("std")
+ const spawn = @import("std.spawn")
++const threads = @import("std.thread")
+ const chunks = @import("../../chunks.mlx")
+ 
+ // Where a grafted program's blob lies (congruent with its place in the
+@@ -301,6 +333,274 @@ fn get64(bytes: [*]const u8, at: usize) -> usize {
+     return value
+ }
+ 
++// ---- several at once ----
++
++const MOST_WORKERS: usize = 16
++// What the workers of a race read: a file (its path) or the blob, how
++// long, and the sum each has at its end (0: it failed).
++const Race = struct {
++    path: ?std.string.String
++    length: usize
++    sums: [MOST_WORKERS]usize
++    // The workers wait for this, so that they start together.
++    go: u32
++    // How far the first of them is.
++    at: usize
++}
++var race = Race.{ .path = null, .length = 0, .sums = undefined, .go = 0, .at = 0 } // (atomic: go and at; the rest per run)
++
++const EVERY: usize = 4096
++
++// One byte a page of `length` bytes at `address`.
++fn pagesSum(address: usize, length: usize, first: bool) -> usize {
++    const bytes = unsafe { @ptrFromInt([*]const u8, address) }
++    var sum = FNV_START
++    var at: usize = 0
++    while at < length {
++        sum = (sum ^ @intCast(usize, bytes[at])) *% FNV_PRIME
++        at += EVERY
++        if first { @atomicStore(usize, &race.at, at, release) }
++    }
++    return sum
++}
++
++fn worker(which: usize) -> void {
++    while @atomicLoad(u32, &race.go, acquire) == 0 {}
++    if race.path == null {
++        race.sums[which] = pagesSum(BLOB_AT + 8, race.length, which == 0)
++        return
++    }
++    const file = std.fs.open(race.path.?.pointer, std.fs.READ_ONLY, 0)
++    if !std.fs.isValid(file) { return }
++    if which % 2 == 1 {
++        const address = std.fs.mapFile(file, race.length)
++        if address != 0 {
++            race.sums[which] = pagesSum(address, race.length, false)
++            std.fs.unmapFile(address, race.length)
++        }
++    } else {
++        var sum = FNV_START
++        var at: usize = 0
++        while at < race.length {
++            var one: [1]u8 = undefined
++            if std.fs.pread(file, &one, 1, at) != 1 { return }
++            sum = (sum ^ @intCast(usize, one[0])) *% FNV_PRIME
++            at += EVERY
++        }
++        race.sums[which] = sum
++    }
++    _ = std.fs.close(file)
++}
++
++// The branch's part: the whole blob, whatever of it was unpacked when it
++// was made.
++fn branched() -> void {
++    const sum = pagesSum(BLOB_AT + 8, race.length, false)
++    say("branch: sum ")
++    hexadecimal(sum)
++    say("\n")
++    std.os.brix.exit(0)
++}
++
++fn together(path: ?std.string.String, workers: usize) -> u8 {
++    if workers == 0 || workers > MOST_WORKERS { return 2 }
++    race.path = path
++    if path != null {
++        var status: std.fs.Stat = undefined
++        if std.fs.status(path.?.pointer, &status) < 0 {
++            say("chunkprobe: cannot find the file\n")
++            return 1
++        }
++        race.length = @intCast(usize, status.size)
++    } else {
++        race.length = get64(unsafe { @ptrFromInt([*]const u8, BLOB_AT) }, 0)
++    }
++    var made: [MOST_WORKERS]threads.RawThread = undefined
++    var k: usize = 0
++    while k < workers {
++        race.sums[k] = 0
++        // (The workers read `race`, which is not written while they run
++        // but for each one's own sum.)
++        if unsafe { threads.spawnRawInto(threads.Start.default(worker, k), &made[k]) } != threads.Spawned.started {
++            say("chunkprobe: cannot start the threads\n")
++            return 1
++        }
++        k += 1
++    }
++    const started = std.time.monotonicNanoseconds()
++    @atomicStore(u32, &race.go, 1, release)
++    var children: [2]spawn.Child = [2]spawn.Child{ spawn.Child.none(), spawn.Child.none() }
++    if path == null {
++        k = 0
++        while k < children.length {
++            while @atomicLoad(usize, &race.at, acquire) < race.length / 4 * (k + 1) {}
++            const child = std.os.brix.branch()
++            if child == 0 { branched() }
++            if child > 0 { children[k] = spawn.Child.{ .id = child, .handle = true } }
++            k += 1
++        }
++    }
++    k = 0
++    while k < workers {
++        made[k].join()
++        k += 1
++    }
++    var failed = false
++    k = 0
++    while k < children.length {
++        if children[k].started() && spawn.wait(children[k]).status() != 0 { failed = true }
++        k += 1
++    }
++    k = 0
++    while k < workers {
++        if race.sums[k] == 0 || race.sums[k] != race.sums[0] { failed = true }
++        k += 1
++    }
++    if failed {
++        say("chunkprobe: the threads did not all read the same\n")
++        return 1
++    }
++    say("race: ")
++    decimal(workers)
++    say(" threads after ")
++    milliseconds(std.time.monotonicNanoseconds() - started)
++    say(", sum ")
++    hexadecimal(race.sums[0])
++    say("\n")
++    return 0
++}
++
++// The options to start the program the arguments from `from` on name.
++fn program(arguments: [][*]const u8, from: usize) -> spawn.Options {
++    var spec = spawn.options(arguments[from], unsafe { @ptrFromInt([*][*]const u8, @intFromPtr(arguments.pointer) + from * 8) }, std.process.environmentEntries(arguments))
++    spec.searchPath = true
++    return spec
++}
++
++fn storm(arguments: [][*]const u8, rounds: usize) -> u8 {
++    var spec = program(arguments, 3)
++    var killed: usize = 0
++    var round: usize = 0
++    while round < rounds {
++        var children: [4]spawn.Child = undefined
++        var k: usize = 0
++        while k < children.length {
++            children[k] = spawn.start(&spec)
++            if !children[k].started() {
++                say("chunkprobe: cannot start the program\n")
++                return 1
++            }
++            k += 1
++        }
++        _ = std.time.sleepNanoseconds((3 + round * 7 % 41) * 1000000)
++        k = 0
++        while k < children.length {
++            _ = spawn.kill(children[k])
++            k += 1
++        }
++        k = 0
++        while k < children.length {
++            if !spawn.wait(children[k]).exited { killed += 1 }
++            k += 1
++        }
++        round += 1
++    }
++    say("storm: ")
++    decimal(killed)
++    say(" of ")
++    decimal(rounds * 4)
++    say(" killed on their way\n")
++    return 0
++}
++
++fn tight(arguments: [][*]const u8, left: usize) -> u8 {
++    const brix = std.os.brix
++    var info: brix.SystemInfo = undefined
++    const BLOCK: usize = 1048576
++    if brix.systemInfo(&info) < 0 || left == 0 {
++        say("chunkprobe: no memory to hold here\n")
++        return 1
++    }
++    const most = info.free / BLOCK
++    if most <= left { return 1 }
++    const held = brix.map((most - left) * BLOCK)
++    if held < 0 {
++        say("chunkprobe: no address for the memory to hold\n")
++        return 1
++    }
++    const bytes = unsafe { @ptrFromInt([*]u8, @bitCast(usize, held)) }
++    var taken: usize = 0
++    while taken < most - left {
++        if brix.systemInfo(&info) < 0 || info.free / BLOCK <= left { break }
++        var k: usize = 0
++        while k < BLOCK {
++            bytes[taken * BLOCK + k] = 1
++            k += 4096
++        }
++        taken += 1
++    }
++    _ = brix.systemInfo(&info)
++    const free = info.free / BLOCK
++    var spec = program(arguments, 3)
++    const child = spawn.start(&spec)
++    var status: usize = 255
++    if child.started() { status = spawn.wait(child).status() }
++    say("tight: ")
++    decimal(taken)
++    say(" MiB held, ")
++    decimal(free)
++    say(" free, status ")
++    decimal(status)
++    say("\n")
++    return 0
++}
++
++fn cut(path: std.string.String, size: usize) -> u8 {
++    const file = std.fs.open(path.pointer, std.fs.READ_WRITE, 0)
++    if !std.fs.isValid(file) || !std.fs.truncate(file, size) {
++        say("chunkprobe: cannot cut the file\n")
++        return 1
++    }
++    _ = std.fs.close(file)
++    return 0
++}
++
++fn append(path: std.string.String, text: std.string.String) -> u8 {
++    const file = std.fs.open(path.pointer, std.fs.WRITE_ONLY | std.fs.APPEND, 0)
++    if !std.fs.isValid(file) {
++        say("chunkprobe: cannot open the file\n")
++        return 1
++    }
++    const written = std.fs.write(file, text.pointer, text.length)
++    _ = std.fs.close(file)
++    if written == @bitCast(isize, text.length) { return 0 }
++    say("chunkprobe: not written: ")
++    decimal(if written < 0 { @bitCast(usize, -written) } else { 0 })
++    say("\n")
++    return 1
++}
++
++fn clone(from: std.string.String, to: std.string.String) -> u8 {
++    const IOCTL: usize = 16
++    const FICLONE: usize = 0x40049409
++    const source = std.fs.open(from.pointer, std.fs.READ_ONLY, 0)
++    const target = std.fs.open(to.pointer, std.fs.WRITE_ONLY | std.fs.CREATE, 420)
++    if !std.fs.isValid(source) || !std.fs.isValid(target) {
++        say("chunkprobe: cannot open the files\n")
++        return 1
++    }
++    const answer = std.os.linux.syscall3(IOCTL, @bitCast(usize, target.descriptor), FICLONE, @bitCast(usize, source.descriptor))
++    if answer != 0 {
++        say("chunkprobe: no clone: ")
++        decimal(@bitCast(usize, -answer))
++        say("\n")
++        return 1
++    }
++    return 0
++}
++
++// ---- on the host ----
++
+ // IN with BLOB after it, on a page of its own, as one more loadable
+ // segment (read-only, at BLOB_AT): a program header more in the room
+ // after IN's (mlx4 leaves the rest of the first page empty), the blob's
+@@ -408,6 +708,10 @@ fn make(path: std.string.String, size: usize) -> u8 {
+ // its size and how many bytes hold it packed (0: stored as it is).
+ const Found = struct {
+     there: bool
++    // The archive, and its record in it (the name; the three words are
++    // 72 bytes on).
++    archive: usize
++    record: usize
+     at: usize
+     size: usize
+     stored: usize
+@@ -417,7 +721,7 @@ const Found = struct {
+ // on one of the image's half-KiB boundaries, then the count and the
+ // records: a name of 72 bytes, the offset, the size, the packed bytes).
+ fn find(image: [*]const u8, length: usize, name: std.string.String) -> Found {
+-    var none = Found.{ .there = false, .at = 0, .size = 0, .stored = 0 }
++    var none = Found.{ .there = false, .archive = 0, .record = 0, .at = 0, .size = 0, .stored = 0 }
+     const magic = "BRIXFS03"
+     var archive: usize = 0
+     var found = false
+@@ -446,11 +750,13 @@ fn find(image: [*]const u8, length: usize, name: std.string.String) -> Found {
+             c += 1
+         }
+         if same && (name.length == 72 || image[record + name.length] == 0) {
++            none.archive = archive
++            none.record = record
+             none.at = archive + get64(image, record + 72)
+             none.size = get64(image, record + 80)
+             none.stored = get64(image, record + 88)
+             const held = if none.stored != 0 { none.stored } else { none.size }
+-            none.there = none.at + held <= length
++            none.there = none.at <= length && held <= length - none.at
+             if !none.there { say("chunkprobe: the file's bytes are not in the image\n") }
+             return none
+         }
+@@ -485,6 +791,40 @@ fn damage(path: std.string.String, name: std.string.String, chunk: usize) -> u8
+     return 0
+ }
+ 
++// Word `word` of the record of the file `name` of the boot image made
++// `value`, or what the same word of another file's record is.
++fn setRecord(path: std.string.String, name: std.string.String, word: usize, value: std.string.String) -> u8 {
++    const loaded = std.fs.readFileAlloc(path.pointer, std.heap.allocator())
++    if loaded == null || word > 3 { return 1 }
++    const image = unsafe { @ptrCast([*]u8, loaded.?.items) }
++    const file = find(image, loaded.?.length, name)
++    if file.record == 0 { return 1 }
++    var set = number(value)
++    if value.length > 3 && value.pointer[0] == 84 && value.pointer[1] == 79 && value.pointer[2] == 43 {
++        const other = find(image, loaded.?.length, std.string.fromParts(unsafe { @ptrFromInt([*]const u8, @intFromPtr(value.pointer) + 3) }, value.length - 3))
++        if other.record == 0 { return 1 }
++        set = get64(image, other.record + 72 + word * 8)
++    }
++    put64(image, if word == 3 { file.archive + 8 } else { file.record + 72 + word * 8 }, set)
++    return if writeWhole(path, image, loaded.?.length) { 0 } else { 1 }
++}
++
++// The word of chunk `chunk` in the table of the packed file `name` of
++// the boot image made `value`.
++fn setTable(path: std.string.String, name: std.string.String, chunk: usize, value: usize) -> u8 {
++    const loaded = std.fs.readFileAlloc(path.pointer, std.heap.allocator())
++    if loaded == null { return 1 }
++    const image = unsafe { @ptrCast([*]u8, loaded.?.items) }
++    const file = find(image, loaded.?.length, name)
++    if !file.there || file.stored == 0 || chunk >= chunks.count(file.size) { return 1 }
++    var k: usize = 0
++    while k < 4 {
++        image[file.at + chunk * 4 + k] = @intCast(u8, (value >> @intCast(u6, k * 8)) & 0xFF)
++        k += 1
++    }
++    return if writeWhole(path, image, loaded.?.length) { 0 } else { 1 }
++}
++
+ // The file `name` of the boot image as it is unpacked, into the file
+ // `out`: what the kernel must read of it.
+ fn extract(path: std.string.String, name: std.string.String, out: std.string.String) -> u8 {
+@@ -525,8 +865,7 @@ fn extract(path: std.string.String, name: std.string.String, out: std.string.Str
+ // The program the arguments from the third on name, run to its end.
+ fn timed(arguments: [][*]const u8) -> u8 {
+     const started = std.time.monotonicNanoseconds()
+-    var spec = spawn.options(arguments[2], unsafe { @ptrFromInt([*][*]const u8, @intFromPtr(arguments.pointer) + 16) }, std.process.environmentEntries(arguments))
+-    spec.searchPath = true
++    var spec = program(arguments, 2)
+     const child = spawn.start(&spec)
+     if !child.started() {
+         say("chunkprobe: cannot start the program\n")
+@@ -549,13 +888,22 @@ pub fn main(arguments: [][*]const u8) -> u8 {
+         if std.text.same(what, "read") { return readAll(std.process.argument(arguments, 2)) }
+         if std.text.same(what, "gap") { return gap(number(std.process.argument(arguments, 2))) }
+         if std.text.same(what, "self") { return self(number(std.process.argument(arguments, 2))) }
++        if std.text.same(what, "own") { return together(null, number(std.process.argument(arguments, 2))) }
++        if count >= 4 && std.text.same(what, "race") { return together(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
++        if count >= 4 && std.text.same(what, "storm") { return storm(arguments, number(std.process.argument(arguments, 2))) }
++        if count >= 4 && std.text.same(what, "tight") { return tight(arguments, number(std.process.argument(arguments, 2))) }
++        if count >= 4 && std.text.same(what, "cut") { return cut(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
++        if count >= 4 && std.text.same(what, "append") { return append(std.process.argument(arguments, 2), std.process.argument(arguments, 3)) }
++        if count >= 4 && std.text.same(what, "clone") { return clone(std.process.argument(arguments, 2), std.process.argument(arguments, 3)) }
+         if count >= 4 && std.text.same(what, "sparse") { return sparse(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
+         if count >= 4 && std.text.same(what, "map") { return mapped(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
+         if count >= 4 && std.text.same(what, "make") { return make(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
+         if count >= 5 && std.text.same(what, "extract") { return extract(std.process.argument(arguments, 2), std.process.argument(arguments, 3), std.process.argument(arguments, 4)) }
++        if count >= 6 && std.text.same(what, "record") { return setRecord(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4)), std.process.argument(arguments, 5)) }
++        if count >= 6 && std.text.same(what, "table") { return setTable(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4)), number(std.process.argument(arguments, 5))) }
+         if count >= 5 && std.text.same(what, "damage") { return damage(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4))) }
+         if count >= 5 && std.text.same(what, "graft") { return graft(std.process.argument(arguments, 2), std.process.argument(arguments, 3), std.process.argument(arguments, 4)) }
+     }
+-    say("usage: chunkprobe read FILE | sparse FILE STEP | map FILE STEP | gap MS | self STEP | time PROGRAM ARGUMENT... | graft IN OUT BLOB | make FILE SIZE | damage IMAGE NAME CHUNK | extract IMAGE NAME OUT\n")
++    say("usage: chunkprobe read FILE | sparse FILE STEP | map FILE STEP | gap MS | self STEP | time PROGRAM ARGUMENT... | race FILE WORKERS | own WORKERS | storm ROUNDS PROGRAM ARGUMENT... | tight MIB PROGRAM ARGUMENT... | cut FILE SIZE | append FILE TEXT | clone FROM TO | graft IN OUT BLOB | make FILE SIZE | damage IMAGE NAME CHUNK | record IMAGE NAME WORD VALUE | table IMAGE NAME CHUNK VALUE | extract IMAGE NAME OUT\n")
+     return 2
+ }
+diff --git a/tools/check_brix_unpack.sh b/tools/check_brix_unpack.sh
+index 0c74963f2..24c4a0486 100755
+--- a/tools/check_brix_unpack.sh
++++ b/tools/check_brix_unpack.sh
+@@ -25,11 +25,31 @@
+ # - brix-image run in brixOS (reading the kernel and the large file from
+ #   their packed files) makes of the same files the image the host makes,
+ #   byte for byte;
++# - on four processors, three times over: six threads read the large file
++#   at the same time, by pread and through mappings of their own, and four
++#   threads the program's blob while the process branches twice, each at a
++#   chunk nobody has yet: every one of them reads the file's bytes;
++# - processes killed wherever they are, forty-eight of them reading the
++#   large file and as many touching the program's blob: the chunks are
++#   there after it, all of them, and the memory is what one read costs;
++# - the calls that need many chunks at once unpack them on their way out
++#   too: a file cut to a fifth (ftruncate) costs that fifth, one is cloned
++#   (FICLONE), and one goes onto a disk with a snapshot of its directory,
++#   and a second program runs meanwhile; the host reads the disk;
++# - memory runs out in the middle of a read and of the program: they end
++#   with an error, and with the memory back both read as on the host;
+ # - a damaged chunk (a bit of its packed bytes turned over in the image):
+ #   the read fails there with an error and the kernel's log names the file
+ #   and the chunk, the bytes before it read, a mapping of the file fails,
+-#   a program whose chunk is damaged ends when it touches it and runs when
+-#   it does not; and the system goes on.
++#   a copy of it (cp, FICLONE) and a write to it fail and change nothing, cut
++#   before the chunk it is whole, a program whose chunk is damaged ends
++#   when it touches it and runs when it does not; and the system goes on;
++# - an archive whose records and tables lie: a file on another's bytes is
++#   read and nothing of the two given back, a size a byte too large or too
++#   small damages the last chunk, a table that is none and a size of 2^64
++#   less one fail every read, an offset or packed bytes past the archive's
++#   end give a file of no bytes; brix-image --add refuses each of them and
++#   a count of files past the end.
+ #
+ #   tools/check_brix_unpack.sh [compiler]
+ set -euo pipefail
+@@ -75,10 +95,14 @@ brix=--target=x86_64-brixos
+ "$compiler" --quiet $brix projects/brix/image/main.mlx -o "$work/brix-image.brix"
+ "$compiler" --quiet $brix projects/coreutils/sha256sum/main.mlx -o "$work/sha256sum"
+ "$compiler" --quiet projects/coreutils/sha256sum/main.mlx -o "$work/sha256sum.host"
++for name in cat cp mv ln mkdir sync; do "$compiler" --quiet $brix "projects/coreutils/$name/main.mlx" -o "$work/$name"; done
++"$compiler" --quiet $brix projects/brix/tools/brixfs/main.mlx -o "$work/brixfs"
++"$compiler" --quiet projects/brix/tools/brixfs/main.mlx -o "$work/brixfs.host"
++"$compiler" --quiet $brix projects/brix/tools/snapshot/main.mlx -o "$work/snapshot"
+ 
+ # The files: 192 chunks and 777 bytes; a program with a blob of 64 chunks
+ # and 5 bytes as a segment of its own; 64 KiB exactly and a byte less;
+-# noise, which does not pack.
++# noise, which does not pack; a second large file for the disk.
+ CHUNK=262144
+ "$work/probe" make "$work/big.bin" $((192 * CHUNK + 777))
+ "$work/probe" make "$work/blob.bin" $((64 * CHUNK + 5))
+@@ -86,11 +110,15 @@ CHUNK=262144
+ head -c 65536 "$work/big.bin" > "$work/edge"
+ head -c 65535 "$work/big.bin" > "$work/below"
+ head -c 300000 /dev/urandom > "$work/noise"
++"$work/probe" make "$work/moved.bin" $((100 * CHUNK + 99))
++head -c 10000001 "$work/big.bin" > "$work/big.cut"
++head -c 1300000 "$work/big.bin" > "$work/big.short"
+ { cat "$work/edge"; echo more; } > "$work/edge.more"
+ (( $(stat -c %s "$work/noise") == 300000 )) || fail "the noise file is not 300000 bytes"
+ 
+ files=("flux=$work/flux" "sysinfo=$work/sysinfo" "chunkprobe=$work/chunkprobe" "bigprog=$work/bigprog" "big.bin=$work/big.bin" "edge=$work/edge" "below=$work/below" "noise=$work/noise"
+-    "brix-image=$work/brix-image.brix" "sha256sum=$work/sha256sum" "kernel=$work/kernel")
++    "brix-image=$work/brix-image.brix" "sha256sum=$work/sha256sum" "kernel=$work/kernel" "moved.bin=$work/moved.bin"
++    "cat=$work/cat" "cp=$work/cp" "mv=$work/mv" "ln=$work/ln" "mkdir=$work/mkdir" "sync=$work/sync" "brixfs=$work/brixfs" "snapshot=$work/snapshot")
+ "$work/brix-image" "$work/kernel" "$work/brix.img" "${files[@]}"
+ "$work/brix-image" "$work/kernel" "$work/again.img" "${files[@]}"
+ cmp -s "$work/brix.img" "$work/again.img" || fail "the same files gave another image the second time"
+@@ -98,7 +126,7 @@ rm -f "$work/again.img"
+ grep -q -a 'BRIXFS03' "$work/brix.img" || fail "the image's archive is not BRIXFS03"
+ # (Packed: the image is smaller than the large file and the program.)
+ image_size=$(stat -c %s "$work/brix.img")
+-(( image_size < 44 * 1024 * 1024 )) || fail "the image is $image_size bytes: the large files are not packed"
++(( image_size < 54 * 1024 * 1024 )) || fail "the image is $image_size bytes: the large files are not packed"
+ # What the image holds, unpacked on the host: the files as they were
+ # given (the packed ones and the ones stored as they are).
+ held() {
+@@ -119,6 +147,37 @@ if "$work/probe" damage "$work/bad.img" below 0 2> /dev/null > /dev/null; then f
+ if "$work/probe" damage "$work/bad.img" noise 0 2> /dev/null > /dev/null; then fail "noise is packed"; fi
+ echo "ok   brix-image packs in chunks (BRIXFS03), the same image twice; its files unpack to what they were, also after --add; a damaged chunk does not"
+ 
++# The image that lies (one lie a file), and what --add says to each lie.
++cp "$work/brix.img" "$work/evil.img"
++lie() {
++    cp "$work/brix.img" "$work/lie.img"
++    "$work/probe" "${@:1:1}" "$work/lie.img" "${@:2}" || fail "chunkprobe $* on the image"
++    [[ -n "${only_add:-}" ]] || "$work/probe" "${@:1:1}" "$work/evil.img" "${@:2}" || fail "chunkprobe $* on the image that lies"
++}
++refused() {
++    local status=0
++    "$work/brix-image" --add "$work/lie.img" "$work/out.img" > "$work/said" 2>&1 || status=$?
++    (( status == 1 )) && grep -q 'the image to add to' "$work/said" || fail "brix-image --add to an image with $1: status $status, $(cat "$work/said")"
++}
++kernel_size=$(stat -c %s "$work/kernel")
++kernel_last=$(((kernel_size - 1) / CHUNK))
++lie record below 0 TO+big.bin
++lie record moved.bin 1 $((100 * CHUNK + 100))
++lie record kernel 1 $((kernel_size - 1))
++lie table brix-image 1 4294967295; refused "a table that is none"
++lie record noise 0 18446744073709551000; refused "an offset of 2^64"
++lie record sha256sum 1 18446744073709551615; refused "a packed file of 2^64 bytes"
++lie record edge 2 99999999999; refused "packed bytes past its end"
++only_add=1
++lie record noise 1 18446744073709551615; refused "a stored file of 2^64 bytes"
++lie record edge 3 1099511627776; refused "a count of 2^40"
++lie record edge 3 100000; refused "a count of 100000"
++only_add=
++want_other=$(sed -n 's/.*sum \([0-9a-f]*\)$/\1/p' <<< "$("$work/probe" extract "$work/evil.img" below "$work/extracted" && "$work/probe" read "$work/extracted")")
++[[ -n "$want_other" ]] || fail "the file on another's bytes is not read on the host"
++rm -f "$work/lie.img" "$work/out.img"
++echo "ok   brix-image --add refuses an archive whose records or tables lie"
++
+ # What the host says of the same bytes.
+ sum_of() { sed -n 's/.*sum \([0-9a-f]*\)$/\1/p' <<< "$1"; }
+ want_big=$(sum_of "$("$work/probe" read "$work/big.bin")")
+@@ -130,17 +189,22 @@ want_noise=$(sum_of "$("$work/probe" read "$work/noise")")
+ want_more=$(sum_of "$("$work/probe" read "$work/edge.more")")
+ want_few=$(sum_of "$("$work/probe" sparse "$work/blob.bin" 4194304)")
+ want_all=$(sum_of "$("$work/probe" sparse "$work/blob.bin" 4096)")
+-[[ -n "$want_big" && -n "$want_sparse" && -n "$want_map" && -n "$want_few" && -n "$want_all" ]] || fail "the host's run of chunkprobe gave no sums"
++want_cut=$(sum_of "$("$work/probe" read "$work/big.cut")")
++want_short=$(sum_of "$("$work/probe" read "$work/big.short")")
++want_moved=$(sum_of "$("$work/probe" read "$work/moved.bin")")
++[[ -n "$want_big" && -n "$want_sparse" && -n "$want_map" && -n "$want_few" && -n "$want_all" && -n "$want_cut" && -n "$want_short" && -n "$want_moved" ]] || fail "the host's run of chunkprobe gave no sums"
+ 
++# boot IMAGE PROCESSORS [QEMU'S OPTION...]
+ boot() {
+     rm -f "$work/input"
+     mkfifo "$work/input"
+     : > "$work/serial.txt"
+-    qemu-system-x86_64 -m 512M -smp 2 -display none -monitor none -no-reboot -cpu max \
+-        -serial stdio -kernel "$1" < "$work/input" > "$work/serial.txt" 2>&1 &
++    qemu-system-x86_64 -m 512M -smp "$2" -display none -monitor none -no-reboot -cpu max \
++        -serial stdio -kernel "$1" "${@:3}" < "$work/input" > "$work/serial.txt" 2>&1 &
+     qemu_pid=$!
+     exec 3> "$work/input"
+     marks=0
++    wait_for '^root@brix:[^#]*# $'
+ }
+ stop() {
+     exec 3>&-
+@@ -181,8 +245,7 @@ free_now() {
+ }
+ whole_ms() { sed -n "s/.*$1 \\([0-9]*\\)\\.[0-9]* ms.*/\\1/p" <<< "$2"; }
+ 
+-boot "$work/brix.img"
+-wait_for '^root@brix:[^#]*# $'
++boot "$work/brix.img" 2
+ free_now
+ free_start=$free
+ 
+@@ -255,9 +318,101 @@ said "^$want_image " || fail "the image brix-image made in brixOS is not the one
+ echo "ok   brix-image in brixOS makes of the same files the host's image, byte for byte ($(stat -c %s "$work/small.img") bytes)"
+ stop
+ 
++# Four processors, everybody at the same chunks. (A line of a branch may
++# come after another's text: both write to the one terminal.)
++sums() { output | grep -a -o -- "$1[^,]*sum [0-9a-f]*" | grep -c -- "sum $2\$" || true; }
++for round in 1 2 3; do
++    boot "$work/brix.img" 4
++    free_now
++    free_start=$free
++    run 'chunkprobe race /system/programs/big.bin 6'
++    [[ "$(status_of "$marks")" == 0 && "$(sum_of "$(last 'race: ')")" == "$want_map" ]] || fail "six threads at the large file: $(last 'race: ')"
++    run 'bigprog own 4'
++    [[ "$(status_of "$marks")" == 0 && "$(sum_of "$(last 'race: ')")" == "$want_all" ]] || fail "four threads at the program's blob: $(last 'race: ')"
++    (( $(sums 'branch: ' "$want_all") == 2 )) || fail "a branch of the program read its blob otherwise"
++    run 'chunkprobe read /system/programs/big.bin'
++    [[ "$(sum_of "$(last 'read: ')")" == "$want_big" ]] || fail "the large file after the threads: $(last 'read: ')"
++    free_now
++    (( free_start - free > 30 && free_start - free < 58 )) || fail "the large file and the program cost $((free_start - free)) MiB on four processors (64 unpacked, less 20 packed)"
++    stop
++done
++echo "ok   four processors, three times: threads and branches at the same chunks at the same time all read the files' bytes, for $((free_start - free)) MiB"
++
++# Killed on their way.
++boot "$work/brix.img" 4
++free_now
++free_start=$free
++run 'chunkprobe storm 12 chunkprobe read /system/programs/big.bin'
++run 'chunkprobe storm 12 bigprog self 4096'
++said '^storm: [1-9][0-9]* of 48 killed on their way' || fail "the storm killed nobody: $(last 'storm: ')"
++run 'chunkprobe read /system/programs/big.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_big" ]] || fail "the large file after its readers were killed: $(last 'read: ')"
++run 'bigprog self 4096'
++[[ "$(sum_of "$(last 'self: ')")" == "$want_all" ]] || fail "the program after others of it were killed: $(last 'self: ')"
++free_now
++(( free_start - free > 30 && free_start - free < 58 )) || fail "after the storm the two files cost $((free_start - free)) MiB"
++stop
++echo "ok   readers and programs killed while their chunks were unpacked: the files read as before, for $((free_start - free)) MiB"
++
++# Calls that need many chunks; a disk of 256 MiB.
++truncate -s 256M "$work/disk.img"
++boot "$work/brix.img" 4 -drive "file=$work/disk.img,format=raw,if=virtio"
++free_now
++free_start=$free
++printf 'chunkprobe gap 6000 &\r' >&3
++run 'chunkprobe cut /system/programs/big.bin 10000001'
++[[ "$(status_of "$marks")" == 0 ]] || fail "the packed file was not cut"
++run 'chunkprobe read /system/programs/big.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_cut" ]] || fail "the packed file cut to 10000001 bytes: $(last 'read: ')"
++free_now
++(( free_start - free < 16 )) || fail "cutting the packed file to 10 MB cost $((free_start - free)) MiB: more than those were unpacked"
++cost=$((free_start - free))
++run 'chunkprobe clone /system/programs/bigprog /temporary/clone && chunkprobe read /temporary/clone'
++[[ "$(sum_of "$(last 'read: ')")" == "$(sum_of "$("$work/probe" read "$work/bigprog")")" ]] || fail "the clone of the packed program: $(last 'read: ')"
++wait_for 'gap: the longest'
++gap=$(whole_ms 'the longest' "$(output | grep -a 'gap: the longest' | tail -n 1)")
++(( gap < 1000 )) || fail "a second program stood still for $gap ms while a file was cut and one cloned"
++run 'brixfs format /devices/disk0'
++[[ "$(status_of "$marks")" == 0 ]] || fail "the disk was not formatted"
++printf 'chunkprobe gap 6000 &\r' >&3
++run 'mkdir /temporary/tree && ln /system/programs/moved.bin /temporary/tree/moved.bin && snapshot /temporary/tree /volumes/disk0/tree'
++[[ "$(status_of "$marks")" == 0 ]] || fail "no snapshot of a directory with a packed file on the disk"
++wait_for 'gap: the longest' 2
++taking=$(whole_ms 'the longest' "$(output | grep -a 'gap: the longest' | tail -n 1)")
++(( taking < 1000 )) || fail "a second program stood still for $taking ms while a snapshot with a packed file of 25 MiB was made on the disk"
++run 'chunkprobe read /volumes/disk0/tree/moved.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_moved" ]] || fail "the packed file in the snapshot on the disk: $(last 'read: ')"
++# (A name in the memory's tree does not go to a disk: refused, and what
++# the disk has under the new name stays.)
++run 'echo kept > /volumes/disk0/there; mv /system/programs/edge /volumes/disk0/there'
++[[ "$(status_of "$marks")" != 0 ]] || fail "a file of the memory's tree was renamed onto the disk"
++run 'echo there-$(cat /volumes/disk0/there); sync' 3000
++said '^there-kept$' || fail "the rename that was refused took what the disk had there"
++stop
++"$work/brixfs.host" cat "$work/disk.img" tree/moved.bin > "$work/extracted"
++cmp -s "$work/extracted" "$work/moved.bin" || fail "the disk's snapshot holds another file than the packed one"
++echo "ok   a packed file cut to a fifth ($cost MiB of memory), one cloned, one in a snapshot on a disk: right, a second program never still for more than $((gap > taking ? gap : taking)) ms"
++
++# Memory that ends in the middle.
++boot "$work/brix.img" 2
++free_now
++free_start=$free
++run 'chunkprobe tight 12 chunkprobe read /system/programs/big.bin'
++said '^chunkprobe: read error at byte [0-9]*$' || fail "a read of 48 MiB with 12 free did not fail: $(last 'tight: ')"
++run 'chunkprobe tight 3 bigprog self 4096'
++[[ "$(last 'tight: ')" == *", status "* && "$(last 'tight: ')" != *", status 0" ]] || fail "a program of 16 MiB with 3 free did not end: $(last 'tight: ')"
++run 'chunkprobe read /system/programs/big.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_big" ]] || fail "the large file once there was memory again: $(last 'read: ')"
++run 'bigprog self 4096'
++[[ "$(sum_of "$(last 'self: ')")" == "$want_all" ]] || fail "the program once there was memory again: $(last 'self: ')"
++if said 'is damaged'; then fail "chunks there was no memory for are called damaged"; fi
++free_now
++(( free_start - free > 30 && free_start - free < 58 )) || fail "after the memory was out the two files cost $((free_start - free)) MiB"
++stop
++echo "ok   memory out in the middle of a read and of a program: errors, then with memory both as on the host"
++
+ # The damaged image.
+-boot "$work/bad.img"
+-wait_for '^root@brix:[^#]*# $'
++boot "$work/bad.img" 2
+ run 'chunkprobe read /system/programs/edge'
+ [[ "$(sum_of "$(last 'read: ')")" == "$want_edge" ]] || fail "a packed file after --add: $(last 'read: ')"
+ run 'chunkprobe read /system/programs/big.bin'
+@@ -267,6 +422,16 @@ run 'chunkprobe sparse /system/programs/big.bin 300007'
+ said "^chunkprobe: read error at byte $((5 * 300007))\$" || fail "one byte in 300007 of the damaged file did not fail in chunk 5"
+ run 'chunkprobe map /system/programs/big.bin 4096'
+ said '^chunkprobe: cannot map the file$' || fail "the damaged file was mapped"
++run 'cp /system/programs/big.bin /temporary/copied'
++[[ "$(status_of "$marks")" != 0 ]] || fail "cp of the damaged file said that it copied it"
++run 'echo kept > /temporary/target; chunkprobe clone /system/programs/big.bin /temporary/target'
++[[ "$(status_of "$marks")" != 0 ]] && said '^chunkprobe: no clone: 5$' || fail "a clone of the damaged file did not fail as a damaged one: $(last 'chunkprobe: ')"
++run 'echo of-$(cat /temporary/target)'
++said '^of-kept$' || fail "the clone that failed emptied its target"
++run 'chunkprobe append /system/programs/big.bin more'
++said '^chunkprobe: not written: 5$' || fail "a write to the damaged file did not fail as one to a damaged one: $(last 'chunkprobe: ')"
++run 'chunkprobe cut /system/programs/big.bin 1300000; chunkprobe read /system/programs/big.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_short" ]] || fail "the damaged file cut before its damaged chunk: $(last 'read: ')"
+ run 'bigprog self 4194304'
+ [[ "$(sum_of "$(last 'self: ')")" == "$want_few" ]] || fail "the damaged program, where it is whole: $(last 'self: ')"
+ selfs=$(output | grep -a -c '^self: ' || true)
+@@ -279,4 +444,40 @@ run 'chunkprobe read /system/programs/below'
+ (( $(output | grep -a -c 'is damaged') == 2 )) || fail "a damaged chunk is said more than once, or another is"
+ stop
+ echo "ok   a damaged chunk: the read fails there, the log names it, the program that touches it ends, the rest goes on"
++
++# The image that lies.
++boot "$work/evil.img" 2
++free_now
++free_start=$free
++run 'chunkprobe read /system/programs/big.bin'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_big" ]] || fail "a packed file whose bytes another record names too: $(last 'read: ')"
++free_now
++(( free_start - free > 44 )) || fail "pages another file's bytes are in were given back: the read cost $((free_start - free)) MiB"
++run 'chunkprobe read /system/programs/below'
++[[ "$(sum_of "$(last 'read: ')")" == "$want_other" ]] || fail "the file on the packed one's bytes: $(last 'read: ')"
++run 'chunkprobe read /system/programs/moved.bin'
++said "^chunkprobe: read error at byte $((100 * CHUNK))\$" && said '^archive: moved.bin: chunk 100 is damaged' || fail "a chunk that unpacks to a byte less than its file's size: $(last 'read: ')"
++run 'chunkprobe read /system/programs/kernel'
++said "^chunkprobe: read error at byte $((kernel_last * CHUNK))\$" && said "^archive: kernel: chunk $kernel_last is damaged" || fail "a chunk that unpacks to a byte more: $(last 'read: ')"
++refusals=0
++for name in brix-image sha256sum; do
++    run "chunkprobe read /system/programs/$name"
++    refusals=$((refusals + 1))
++    (( $(output | grep -a -c '^chunkprobe: read error at byte 0$' || true) == refusals )) || fail "$name, whose table of chunks is none, was read: $(last 'read: ')"
++    said "^archive: $name: its table of chunks is damaged" || fail "the kernel's log does not name $name's table"
++    run "chunkprobe map /system/programs/$name 4096"
++    [[ "$(status_of "$marks")" != 0 ]] || fail "$name, whose table of chunks is none, was mapped"
++    run "chunkprobe append /system/programs/$name more"
++    [[ "$(status_of "$marks")" != 0 ]] || fail "$name, whose table of chunks is none, was written to"
++    run "$name"
++    [[ "$(status_of "$marks")" != 0 ]] || fail "$name, whose table of chunks is none, was started"
++done
++for name in noise edge; do
++    run "chunkprobe read /system/programs/$name"
++    [[ "$(last 'read: ')" == *" all 0 bytes "* ]] || fail "$name, whose record leaves the archive, has bytes: $(last 'read: ')"
++done
++run 'bigprog self 4096'
++[[ "$(sum_of "$(last 'self: ')")" == "$want_all" ]] || fail "after the lies: $(last 'self: ')"
++stop
++echo "ok   an archive whose records and tables lie: errors and lines in the log, nothing given back that another file reads, the rest goes on"
+ echo "ok   brixOS's packed files in chunks"
+-- 
+2.43.0
+

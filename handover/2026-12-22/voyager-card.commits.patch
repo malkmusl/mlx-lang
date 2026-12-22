@@ -1,7 +1,7 @@
 From 4c2ceea44cd2f713be2225b24dab0c9c2254271c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 22 Dec 2026 22:26:03 +0000
-Subject: [PATCH 1/3] webkit: glyph masks in whole words on the CPU
+Subject: [PATCH 1/7] webkit: glyph masks in whole words on the CPU
 
 SkOpts's blit_mask_d32_a8 (a glyph's coverage, a colour through it) is the
 port's own integer version, set beside its row blends: two channels a
@@ -358,7 +358,7 @@ index 000000000..c71b09ece
 From ede38264bcdad15e01a6fae0a60f4f03c2e98f98 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 22 Dec 2026 22:39:19 +0000
-Subject: [PATCH 2/3] voyager: the compositor's trace line says what a frame
+Subject: [PATCH 2/7] voyager: the compositor's trace line says what a frame
  costs, and no rate when idle
 
 "fps 1.9" was read as the browser's speed; it was a blinking caret, two
@@ -897,7 +897,7 @@ index 51ca579c4..5698a46ea 100644
 From 0fe43f3fbbd1bf6fa76a132f906bd47e987f0bc4 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 22 Dec 2026 22:40:45 +0000
-Subject: [PATCH 3/3] webkit: Skia's blur in whole words on the CPU
+Subject: [PATCH 3/7] webkit: Skia's blur in whole words on the CPU
 
 The port has a blur engine of its own (SkiaBlurMlx.cpp) for 8888 and
 alpha pictures up to a sigma of 135: Skia's three boxes and, below a
@@ -1817,6 +1817,2598 @@ index 000000000..8d2e3b541
 +void timeMasks();
 +void testBlurs();
 +void timeBlurs();
+-- 
+2.43.0
+
+
+From a3099644a7718cc6c17bb907f470f8bb55bf2399 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:04:37 +0000
+Subject: [PATCH 4/7] webkit: the compositor paints its frames without the
+ frame's lock
+
+A frame was painted into the pixels the window takes, under the lock it
+takes them with: the main thread waited for the whole of a frame that
+painted. Now the compositor paints into a buffer of its own and exchanges
+it for the last frame's under the lock; the part that one lacks (what the
+frame before painted) is copied at the frame's first drawing, when its
+damage is known, less what it paints itself: nothing for a scroll, whose
+frames paint everything. The rule and every member both threads touch
+stand beside m_frameLock. A frame wanted whole while one paints (shown
+again, forced dark switched) is no longer lost to the one that ends; a
+frame that painted nothing, or could not (no surface, the GPU's context
+lost), is not handed over; the first frame read back after a direct
+presentation failed is a whole one; a hidden page's compositor lets its
+buffer go.
+
+Checked: the hand-over's own text under g++ -fsanitize=thread with random
+takes, sizes, whole frames, hides, lost surfaces and an end while it
+paints: 37469 frames taken compared pixel by pixel, none wrong, no race
+(five mistakes put in on purpose are found). In Voyager on a page of an
+animated backdrop blur and a busy script, taking a frame: 728 ms before
+(the median, 1038 the longest), 0.3 now, and twice the script's ticks. Pages
+resized, hidden, shown and closed while they paint show what they show
+without that, on the CPU and (lavapipe) in the GPU's three ways of
+reading a frame.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  10 +-
+ .../webkit/port/embed/MlxLayerTreeHost.cpp    | 339 ++++++++++++------
+ projects/webkit/port/embed/MlxLayerTreeHost.h |  69 +++-
+ 3 files changed, 305 insertions(+), 113 deletions(-)
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 4ffc2f601..ee0ba8f36 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -893,7 +893,15 @@ port takes:
+   the main thread; the compositor (a `WorkQueue`, "MlxCompositor") paints
+   the committed scene into the frame's pixels (`SkSurfaces::WrapPixels`)
+   with `SkiaCompositingLayer::paint` and the frame's damage, and tells
+-  the embedder a frame is ready. Two modes: **Threaded** (Voyager) and
++  the embedder a frame is ready. A frame is painted with no lock held,
++  into a buffer of the compositor's own, and handed over by exchanging
++  that and the last frame's under `m_frameLock` (the rule, and what each
++  thread may touch, stand beside it in the header); what the buffer it
++  gets back lacks, the damage it has just painted, is copied when the
++  next frame starts to draw, less what that paints itself. So taking a
++  frame waits for a copy at most, not for the frame that paints: with a
++  page of a large animated backdrop blur and a busy script, 0.3 ms
++  instead of 728 (medians). Two modes: **Threaded** (Voyager) and
+   **Synchronous** (webcore-dump: `composite()` flushes and paints on the
+   calling thread, for tests; on the GPU on the compositor's thread,
+   waited for, since the GL context is that thread's).
+diff --git a/projects/webkit/port/embed/MlxLayerTreeHost.cpp b/projects/webkit/port/embed/MlxLayerTreeHost.cpp
+index c666731e3..33e96575f 100644
+--- a/projects/webkit/port/embed/MlxLayerTreeHost.cpp
++++ b/projects/webkit/port/embed/MlxLayerTreeHost.cpp
+@@ -1046,13 +1046,21 @@ void MlxLayerTreeHost::setSize(const IntSize& size)
+ 
+ void MlxLayerTreeHost::setVisible(bool visible)
+ {
+-    if (m_visible.exchange(visible) == visible || !visible)
++    if (m_visible.exchange(visible) == visible)
++        return;
++    if (!visible) {
++        // (No frame is made until it is shown again: the target let go,
++        // between two frames.)
++        if (m_compositorQueue) {
++            m_compositorQueue->dispatch([this, alive = m_alive] {
++                if (alive->load())
++                    m_target = { };
++            });
++        }
+         return;
+-    // (Shown again: the whole frame composed afresh.)
+-    {
+-        Locker locker { m_frameLock };
+-        m_frameValid = false;
+     }
++    // (Shown again: the whole frame composed afresh.)
++    wantWholeFrame();
+     Locker locker { m_stateLock };
+     addReasonLocked(CompositionReason::RenderingUpdate, MonotonicTime::now());
+     // (What was wanted while nothing was shown waited for that.)
+@@ -1069,8 +1077,17 @@ void MlxLayerTreeHost::setForcedDark(bool dark)
+         page->forceRepaintAllFrames();
+         page->scheduleRenderingUpdate({ });
+     }
++    wantWholeFrame();
++}
++
++// The next frame painted whole, whatever one is painted now, and no frame
++// taken before it (read back asynchronously: the last one still is).
++void MlxLayerTreeHost::wantWholeFrame()
++{
+     Locker locker { m_frameLock };
+     m_frameValid = false;
++    if (!m_asynchronousReads)
++        m_frameReadable = false;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1412,16 +1429,50 @@ bool MlxLayerTreeHost::paintFrameOnGPU(const IntSize& size, std::optional<Damage
+ // registers): a whole image at whole pixels is a sprite, rows copied or
+ // blended (SkSpriteBlitter, the port's row blends: SkiaRoutinesMlx.cpp).
+ // What shows is the same.
++//
++// A frame's first drawing is the fill of all that it paints (paint(): the
++// damage is complete by then; nothing is drawn when there is none):
++// WILLPAINT is told of it before, the region in the target's pixels, null
++// for the whole.
+ class MlxCompositingCanvas final : public SkNWayCanvas {
+ public:
+-    explicit MlxCompositingCanvas(SkCanvas& target)
++    MlxCompositingCanvas(SkCanvas& target, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+         : SkNWayCanvas(target.imageInfo().width(), target.imageInfo().height())
++        , m_willPaint(willPaint)
+     {
+         addCanvas(&target);
+         setMatrix(target.getLocalToDevice());
+     }
+ 
+ private:
++    void begin(const SkRegion* region)
++    {
++        if (!std::exchange(m_begun, true) && m_willPaint)
++            m_willPaint(region);
++    }
++
++    void onDrawPaint(const SkPaint& paint) override
++    {
++        begin(nullptr);
++        SkNWayCanvas::onDrawPaint(paint);
++    }
++
++    void onDrawRegion(const SkRegion& region, const SkPaint& paint) override
++    {
++        begin(&region);
++        SkNWayCanvas::onDrawRegion(region, paint);
++    }
++
++    // (A region of one rectangle is drawn as that.)
++    void onDrawRect(const SkRect& rect, const SkPaint& paint) override
++    {
++        if (!m_begun) {
++            SkRegion region(rect.roundOut());
++            begin(&region);
++        }
++        SkNWayCanvas::onDrawRect(rect, paint);
++    }
++
+     static bool whole(const SkRect& rect)
+     {
+         return rect.fLeft == std::floor(rect.fLeft) && rect.fTop == std::floor(rect.fTop) && rect.fRight == std::floor(rect.fRight) && rect.fBottom == std::floor(rect.fBottom);
+@@ -1484,11 +1535,14 @@ private:
+             drawPart(entry.fImage.get(), preView, entry.fSrcRect, entry.fDstRect, plain);
+         }
+     }
++
++    const Function<void(const SkRegion*)>& m_willPaint;
++    bool m_begun { false };
+ };
+ 
+-bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid)
++bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+ {
+-    MlxCompositingCanvas canvas(frameCanvas);
++    MlxCompositingCanvas canvas(frameCanvas, willPaint);
+     auto& root = m_rootLayer->ensureSkiaTarget();
+     root.setTransform({ });
+     mlxPrepareRasterMasks(root);
+@@ -1510,6 +1564,114 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>&
+     return running;
+ }
+ 
++MlxLayerTreeHost::Frame MlxLayerTreeHost::Frame::ofSize(const IntSize& size)
++{
++    return { Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u), size };
++}
++
++// The frame to be painted: its SIZE, and whether it may paint only what
++// changed since the last one. (A whole frame wanted from here on is the
++// next one.)
++bool MlxLayerTreeHost::beginFrame(IntSize& size)
++{
++    bool valid;
++    {
++        Locker locker { m_frameLock };
++        size = m_size;
++        valid = std::exchange(m_frameValid, true);
++    }
++    if (size.isEmpty()) {
++        Locker root { m_rootLayer->lock() };
++        size = IntSize(m_rootLayer->size());
++    }
++    if (size.isEmpty()) {
++        Locker locker { m_frameLock };
++        m_frame = { };
++        m_target = { };
++        m_frameValid = false;
++        m_frameReadable = false;
++    }
++    return valid && m_frame.size == size;
++}
++
++// A frame of SIZE painted into the target, only its damage when the last
++// one is VALID; false when it painted nothing (the last frame is this one
++// too).
++bool MlxLayerTreeHost::paintTarget(const IntSize& size, bool valid, std::optional<Damage>& damage, bool& running)
++{
++    if (m_target.size != size) {
++        m_target = Frame::ofSize(size);
++        m_targetStale.setRect(SkIRect::MakeWH(size.width(), size.height()));
++    }
++    auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
++    auto surface = SkSurfaces::WrapPixels(info, m_target.pixels.mutableSpan().data(), static_cast<size_t>(size.width()) * 4);
++    if (!surface) {
++        Locker locker { m_frameLock };
++        m_frameValid = false;
++        return false;
++    }
++    bool painted = false;
++    running = paintFrame(*surface->getCanvas(), damage, valid, [&](const SkRegion* region) {
++        painted = true;
++        completeTarget(region);
++    });
++    return painted;
++}
++
++// PAINTED (null: all of it) is painted next into the target: what else in
++// it is not the last frame's is copied from there, and once this frame is
++// handed over the pixels that were the last one's lack what was painted.
++void MlxLayerTreeHost::completeTarget(const SkRegion* painted)
++{
++    SkRegion whole(SkIRect::MakeWH(m_target.size.width(), m_target.size.height()));
++    if (painted) {
++        m_targetStale.op(*painted, SkRegion::kDifference_Op);
++        size_t width = m_target.size.width();
++        for (SkRegion::Iterator each(m_targetStale); !each.done(); each.next()) {
++            const auto& rect = each.rect();
++            for (int y = rect.fTop; y < rect.fBottom; ++y)
++                memcpy(m_target.pixels.mutableSpan().data() + y * width + rect.fLeft, m_frame.pixels.span().data() + y * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
++        }
++        whole.op(*painted, SkRegion::kIntersect_Op);
++    }
++    m_targetStale = whole;
++}
++
++template<typename Rects>
++void MlxLayerTreeHost::addDamageLocked(const Rects& rects)
++{
++    for (const auto& rect : rects) {
++        if (m_frameDamage.size() >= 32) {
++            m_frameDamageFull = true;
++            break;
++        }
++        if (!rect.isEmpty())
++            m_frameDamage.append(rect);
++    }
++}
++
++// The frame painted made the last one by FINISH, under the lock, its
++// DAMAGE (none: all of it) added to what the embedder has not taken yet.
++// (Not to be taken when a whole one was wanted meanwhile: that one
++// follows.) How long the lock was waited for.
++Seconds MlxLayerTreeHost::handOver(const std::optional<Damage>& damage, NOESCAPE const Function<void()>& finish)
++{
++    auto asked = MonotonicTime::now();
++    Locker locker { m_frameLock };
++    Seconds waited = MonotonicTime::now() - asked;
++    finish();
++    if (damage)
++        addDamageLocked(*damage);
++    else
++        m_frameDamageFull = true;
++    if (m_frameValid) {
++        m_frameReadable = true;
++        m_newFrame = true;
++    }
++    m_hasFrame = true;
++    return waited;
++}
++
+ void MlxLayerTreeHost::renderFrame()
+ {
+     OptionSet<CompositionReason> reasons;
+@@ -1548,60 +1710,49 @@ void MlxLayerTreeHost::renderFrame()
+     auto flushed = MonotonicTime::now();
+ 
+     bool running = false;
++    bool handedOver = true;
+     MonotonicTime locked;
+     MonotonicTime composed;
+     if (m_asynchronousReads)
+         renderFrameOnGPU(running, locked, composed, record);
+     else {
+-        Locker locker { m_frameLock };
++        IntSize size;
++        bool valid = beginFrame(size);
+         locked = MonotonicTime::now();
+-        IntSize size = m_size;
+-        if (size.isEmpty()) {
+-            Locker root { m_rootLayer->lock() };
+-            size = IntSize(m_rootLayer->size());
+-        }
+-        if (size != m_frameSize) {
+-            m_frameSize = size;
+-            m_framePixels = Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u);
+-            m_frameValid = false;
+-            m_frameReadable = false;
+-        }
+-        if (!size.isEmpty()) {
+-            std::optional<Damage> damage = Damage(size);
+-            bool valid = m_frameValid;
+-            if (m_onGPU) {
++        std::optional<Damage> damage = Damage(size);
++        Function<void()> finish;
++        if (size.isEmpty())
++            handedOver = false;
++        else if (m_onGPU) {
++            handedOver = paintFrameOnGPU(size, damage, valid, running);
++            composed = MonotonicTime::now();
++            if (!handedOver) {
++                // (Its context is lost: the last frame stays.)
++                Locker locker { m_frameLock };
++                m_frameValid = false;
++            }
++            finish = [&] {
++                if (m_frame.size != size)
++                    m_frame = Frame::ofSize(size);
+                 // (What changed read back into the frame, all of it when it
+                 // was not valid: in one read, the damage's bounds, since
+-                // each read waits for the GPU.)
+-                if (!paintFrameOnGPU(size, damage, valid, running))
+-                    valid = false;
+-                IntRect changed = valid && damage ? damage->bounds() : IntRect({ }, size);
+-                composed = MonotonicTime::now();
+-                // (Presented directly: the embedder's take of the frame
+-                // copies it on the GPU into the window's buffer.)
++                // each read waits for the GPU. Presented directly: the
++                // embedder's take of the frame copies it on the GPU into
++                // the window's buffer.)
+                 if (!m_presentsDirectly)
+-                    m_gpu->read(changed, m_framePixels.mutableSpan().data(), size.width());
+-            } else {
+-                auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
+-                auto surface = SkSurfaces::WrapPixels(info, m_framePixels.mutableSpan().data(), static_cast<size_t>(size.width()) * 4);
+-                running = paintFrame(*surface->getCanvas(), damage, valid);
+-            }
+-            record.painted(size, valid ? damage : std::nullopt);
+-            m_frameValid = true;
+-            m_frameReadable = true;
+-            if (!valid)
+-                m_frameDamageFull = true;
+-            else if (damage) {
+-                for (const auto& rect : *damage) {
+-                    if (m_frameDamage.size() >= 32) {
+-                        m_frameDamageFull = true;
+-                        break;
+-                    }
+-                    if (!rect.isEmpty())
+-                        m_frameDamage.append(rect);
+-                }
+-            }
+-            m_hasFrame = true;
++                    m_gpu->read(valid && damage ? damage->bounds() : IntRect({ }, size), m_frame.pixels.mutableSpan().data(), size.width());
++            };
++        } else {
++            handedOver = paintTarget(size, valid, damage, running);
++            finish = [&] {
++                std::swap(m_frame, m_target);
++            };
++        }
++        if (!valid)
++            damage = std::nullopt;
++        if (handedOver) {
++            record.painted(size, damage);
++            record.wait = handOver(damage, finish);
+         }
+     }
+     auto painted = MonotonicTime::now();
+@@ -1622,8 +1773,8 @@ void MlxLayerTreeHost::renderFrame()
+     }
+     static bool traceFrames = getenv("MLX_TRACE_COMPOSITOR");
+     record.flush = flushed - started;
+-    record.wait = locked - flushed;
+-    record.paint = painted - locked;
++    record.paint = painted - locked - record.wait;
++    record.wait += locked - flushed;
+     if (traceFrames) {
+         if (m_onGPU)
+             fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f), tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), (painted - composed).milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+@@ -1631,11 +1782,8 @@ void MlxLayerTreeHost::renderFrame()
+             fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+     }
+     countFrame(WTF::move(record));
+-    if (!m_asynchronousReads) {
+-        m_newFrame = true;
+-        if (m_frameReady)
+-            m_frameReady();
+-    }
++    if (!m_asynchronousReads && handedOver && m_frameReady)
++        m_frameReady();
+     {
+         Locker locker { m_stateLock };
+         m_frameInProgress = false;
+@@ -1662,30 +1810,24 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
+ {
+     takeReads(false);
+     IntSize size;
+-    bool valid;
+-    {
++    bool valid = beginFrame(size);
++    if (size != m_frame.size) {
++        auto frame = Frame::ofSize(size);
+         Locker locker { m_frameLock };
+-        size = m_size;
+-        if (size.isEmpty()) {
+-            Locker root { m_rootLayer->lock() };
+-            size = IntSize(m_rootLayer->size());
+-        }
+-        if (size != m_frameSize) {
+-            m_frameSize = size;
+-            m_framePixels = Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u);
+-            m_frameValid = false;
+-            m_frameReadable = false;
+-        }
+-        valid = m_frameValid;
+-        m_frameValid = true;
++        m_frame = WTF::move(frame);
++        m_frameReadable = false;
+     }
+     locked = MonotonicTime::now();
+     composed = locked;
+     if (size.isEmpty() || !m_gpu)
+         return;
+     std::optional<Damage> damage = Damage(size);
+-    if (!paintFrameOnGPU(size, damage, valid, running))
+-        valid = false;
++    if (!paintFrameOnGPU(size, damage, valid, running)) {
++        // (Its context is lost: the last frame stays.)
++        Locker locker { m_frameLock };
++        m_frameValid = false;
++        return;
++    }
+     composed = MonotonicTime::now();
+     bool full = !valid || !damage;
+     Vector<IntRect> rects;
+@@ -1718,21 +1860,14 @@ void MlxLayerTreeHost::takeReads(bool wait)
+         return;
+     auto take = [this](const GPUCompositor::Read& read, const uint32_t* pixels) {
+         Locker locker { m_frameLock };
+-        if (read.frameSize != m_frameSize)
++        if (read.frameSize != m_frame.size)
+             return;
+         if (pixels)
+-            GPUCompositor::copySwapped(pixels, read.rect, m_framePixels.mutableSpan().data(), m_frameSize.width());
++            GPUCompositor::copySwapped(pixels, read.rect, m_frame.pixels.mutableSpan().data(), m_frame.size.width());
+         if (read.full)
+             m_frameDamageFull = true;
+-        else {
+-            for (const auto& rect : read.damage) {
+-                if (m_frameDamage.size() >= 32) {
+-                    m_frameDamageFull = true;
+-                    break;
+-                }
+-                m_frameDamage.append(rect);
+-            }
+-        }
++        else
++            addDamageLocked(read.damage);
+         m_frameReadable = true;
+         m_hasFrame = true;
+     };
+@@ -1772,16 +1907,16 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
+     auto started = MonotonicTime::now();
+     Locker locker { m_frameLock };
+     m_newFrame = false;
+-    if (!(m_asynchronousReads ? m_frameReadable : m_frameValid) || m_frameSize.isEmpty())
++    if (!m_frameReadable || m_frame.size.isEmpty())
+         return false;
+-    if (intact && !m_frameDamageFull && m_frameSize == IntSize(width, height)) {
++    if (intact && !m_frameDamageFull && m_frame.size == IntSize(width, height)) {
+         // The pixels hold the frame taken before: what changed since, the
+         // damage of the frames composed since, is copied.
+-        IntRect whole({ }, m_frameSize);
++        IntRect whole({ }, m_frame.size);
+         for (auto rect : m_frameDamage) {
+             rect.intersect(whole);
+             for (int y = rect.y(); y < rect.maxY(); ++y)
+-                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_framePixels.span().data() + static_cast<size_t>(y) * m_frameSize.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
++                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
+         }
+         damage = WTF::move(m_frameDamage);
+         m_frameDamage = { };
+@@ -1793,12 +1928,12 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
+         }
+         return true;
+     }
+-    int copyWidth = std::min(width, m_frameSize.width());
+-    int copyHeight = std::min(height, m_frameSize.height());
++    int copyWidth = std::min(width, m_frame.size.width());
++    int copyHeight = std::min(height, m_frame.size.height());
+     for (int y = 0; y < height; ++y) {
+         uint32_t* row = pixels + static_cast<size_t>(y) * stride;
+         if (y < copyHeight) {
+-            memcpy(row, m_framePixels.span().data() + static_cast<size_t>(y) * m_frameSize.width(), static_cast<size_t>(copyWidth) * 4);
++            memcpy(row, m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width(), static_cast<size_t>(copyWidth) * 4);
+             for (int x = copyWidth; x < width; ++x)
+                 row[x] = 0xFFFFFFFF;
+         } else {
+@@ -1806,7 +1941,7 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
+                 row[x] = 0xFFFFFFFF;
+         }
+     }
+-    if (m_frameDamageFull || m_frameSize != IntSize(width, height))
++    if (m_frameDamageFull || m_frame.size != IntSize(width, height))
+         damage = { IntRect(0, 0, width, height) };
+     else
+         damage = WTF::move(m_frameDamage);
+@@ -1829,10 +1964,10 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
+     m_compositorQueue->dispatchSync([&] {
+         Locker locker { m_frameLock };
+         m_newFrame = false;
+-        if (!m_frameValid || m_frameSize.isEmpty() || !m_gpu || !m_gpu->context->makeContextCurrent())
++        if (!m_frameReadable || m_frame.size.isEmpty() || !m_gpu || !m_gpu->context->makeContextCurrent())
+             return;
+-        int copyWidth = std::min(width, m_frameSize.width());
+-        int copyHeight = std::min(height, m_frameSize.height());
++        int copyWidth = std::min(width, m_frame.size.width());
++        int copyHeight = std::min(height, m_frame.size.height());
+         auto started = MonotonicTime::now();
+         if (!m_gpu->present(pixels, copyWidth, copyHeight, stride)) {
+             m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride);
+@@ -1840,8 +1975,10 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
+             // pages on amdgpu: this frame read synchronously, the next
+             // ones read asynchronously as without a presenter, instead of
+             // a synchronous read of every frame, 60 ms each on an RX 580.)
++            // (The next frame a whole one: m_frame's pixels hold none yet.)
+             m_presentsDirectly = false;
+             m_asynchronousReads = m_gpu->asynchronous;
++            m_frameValid = false;
+             if (getenv("MLX_TRACE_COMPOSITOR"))
+                 fprintf(stderr, "compositor: the window's buffer could not be presented on the GPU: frames %s\n", m_asynchronousReads ? "read back asynchronously" : "read back");
+         }
+@@ -1851,7 +1988,7 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
+             for (int x = y < copyHeight ? copyWidth : 0; x < width; ++x)
+                 row[x] = 0xFFFFFFFF;
+         }
+-        if (m_frameDamageFull || m_frameSize != IntSize(width, height))
++        if (m_frameDamageFull || m_frame.size != IntSize(width, height))
+             damage = { IntRect(0, 0, width, height) };
+         else
+             damage = WTF::move(m_frameDamage);
+@@ -1892,7 +2029,7 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
+         });
+     } else {
+         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
+-        m_animationsRunning = paintFrame(canvas, frameDamage, false);
++        m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
+     }
+     record.painted(size, std::nullopt);
+     record.paint = MonotonicTime::now() - record.asked;
+diff --git a/projects/webkit/port/embed/MlxLayerTreeHost.h b/projects/webkit/port/embed/MlxLayerTreeHost.h
+index 5698a46ea..433e3fd86 100644
+--- a/projects/webkit/port/embed/MlxLayerTreeHost.h
++++ b/projects/webkit/port/embed/MlxLayerTreeHost.h
+@@ -22,7 +22,8 @@
+ // (Threaded: asynchronously, the frame ready when its read is done).
+ // On the CPU (no Vulkan device, setGPUCompositingAllowed(false),
+ // MLX_COMPOSITING=cpu): SkiaCompositingLayer composes the layers straight
+-// into the raster frame.
++// into a raster frame of the compositor's own, exchanged for the last one
++// when it is done (m_frameLock: the rule).
+ //
+ // Threaded (Voyager): a compositor thread composes when something asks for
+ // a frame (a rendering update, a scroll of the scrolling thread, a running
+@@ -60,6 +61,9 @@
+ #include <wtf/WeakPtr.h>
+ #include <wtf/WorkQueue.h>
+ #include <wtf/text/WTFString.h>
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include <skia/core/SkRegion.h>
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+ 
+ class SkCanvas;
+ 
+@@ -251,7 +255,7 @@ private:
+     void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord&);
+     void takeReads(bool wait);
+     void scheduleReadPoll();
+-    bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
++    bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
+     // The GPU's compositor (its GL context, TextureMapper and framebuffer,
+     // on the compositor thread): the frame of SIZE composed (only its
+     // damage when TARGETVALID), the damage in FRAMEDAMAGE; false when its
+@@ -272,8 +276,7 @@ private:
+     GraphicsLayer* m_overlayCompositingLayer { nullptr };
+     std::unique_ptr<SkiaPaintingEngine> m_paintingEngine;
+     HashMap<uint64_t, Ref<CoordinatedImageBackingStore>> m_imageBackingStores;
+-    // (Written on the main thread under m_frameLock, which the compositor
+-    // reads it under.)
++    // (Written on the main thread, under m_frameLock.)
+     IntSize m_size;
+     std::atomic<bool> m_forcedDark { false };
+     std::atomic<bool> m_visible { true };
+@@ -337,17 +340,61 @@ private:
+     // view's coordinates, shared by all, as LayerTreeHost's.)
+     std::shared_ptr<Damage> m_globalDamage;
+ 
+-    // The frame (the compositor's target): its pixels, whether they hold
+-    // the last frame, the damage not yet taken.
++    // The frames between the compositor, which paints them, and the
++    // embedder, which takes them (takeFrame, main thread).
++    //
++    // The rule: m_frameLock is held to hand a frame over or to copy it,
++    // never while one is painted (nor while layers are flushed or a lock
++    // of a layer is waited for). So the main thread waits for the
++    // exchange of two buffers at most, however long a frame paints, and
++    // the compositor for the copy of a frame.
++    //
++    // Under m_frameLock, by either thread: m_size (written by the main
++    // thread only, which reads it without), m_frameDamage,
++    // m_frameDamageFull, m_frameValid, m_frameReadable. m_frame is
++    // written by the compositor thread only, under the lock; so the
++    // compositor thread reads it without, the main thread under it.
++    // The compositor thread's own, with no lock: m_target, m_targetStale,
++    // the layers' targets, m_gpu. Atomic: m_newFrame, m_hasFrame,
++    // m_forcedDark, m_visible, the counts. m_asynchronousReads and
++    // m_presentsDirectly change only while the main thread waits for the
++    // compositor thread (the constructor, presentFrame). m_frameReady is
++    // set before the first rendering update.
++    //
++    // What the main thread does while a frame paints is for the next one:
++    // a new size (setSize) finds m_frame of another size then; a wish for
++    // a whole frame (wantWholeFrame) is m_frameValid cleared, which the
++    // frame that paints took when it began and does not set again. A page
++    // that goes away (invalidate) waits on the compositor's queue for the
++    // frame that paints, and none follows.
++    struct Frame {
++        Vector<uint32_t> pixels;
++        IntSize size;
++
++        // A frame of SIZE, transparent.
++        static Frame ofSize(const IntSize&);
++    };
++    void wantWholeFrame();
++    bool beginFrame(IntSize&);
++    bool paintTarget(const IntSize&, bool valid, std::optional<Damage>&, bool& running);
++    void completeTarget(const SkRegion* painted);
++    Seconds handOver(const std::optional<Damage>&, NOESCAPE const Function<void()>& finish);
++    template<typename Rects> void addDamageLocked(const Rects&) WTF_REQUIRES_LOCK(m_frameLock);
+     Lock m_frameLock;
+-    Vector<uint32_t> m_framePixels WTF_GUARDED_BY_LOCK(m_frameLock);
+-    IntSize m_frameSize WTF_GUARDED_BY_LOCK(m_frameLock);
+-    bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
+-    // (Asynchronous reads: whether a frame of its size has been read.)
+-    bool m_frameReadable WTF_GUARDED_BY_LOCK(m_frameLock) { false };
++    // The last frame finished, and its damage since the embedder took one.
++    Frame m_frame;
+     Vector<IntRect> m_frameDamage WTF_GUARDED_BY_LOCK(m_frameLock);
+     bool m_frameDamageFull WTF_GUARDED_BY_LOCK(m_frameLock) { true };
++    // Whether the next frame may paint only what changed since the last.
++    bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
++    // Whether m_frame is to be taken.
++    bool m_frameReadable WTF_GUARDED_BY_LOCK(m_frameLock) { false };
+     std::atomic<bool> m_newFrame { false };
++    // On the CPU, the frame that is painted: handed over, it is the last
++    // frame and that one's pixels the next target; they hold the last
++    // frame too, except in m_targetStale.
++    Frame m_target;
++    SkRegion m_targetStale;
+     std::atomic<bool> m_hasFrame { false };
+ 
+     std::atomic<unsigned> m_paints { 0 };
+-- 
+2.43.0
+
+
+From a837fa6fd0859eaea46f010c195c3ca99d563ad7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:07:05 +0000
+Subject: [PATCH 5/7] webkit: the CPU paints tiles on the processors but two
+
+A rendering update's frame waits for the last of its tiles, which half the
+processors painted, while the rest had nothing to do but the main thread's
+and the compositor's work. Now all but two, still 1 to 8 (6 instead of 4
+of 8 processors; 4 processors keep 2); WEBKIT_SKIA_CPU_PAINTING_THREADS
+sets it as before.
+
+Checked: the threads that start with WTF_numberOfProcessorCores 1, 2, 3, 8
+and 16 are 1, 1, 1, 6 and 8, and 3 of 8 with the variable at 3.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                                    | 5 +++--
+ .../port/platform/graphics/mlx/SkiaPaintingEngineMlx.cpp   | 7 ++++---
+ 2 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index ee0ba8f36..c0c7f2880 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -858,8 +858,9 @@ port takes:
+   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
+   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
+   plays the recording back into each dirty tile's raster buffer on a
+-  `WorkerPool` (half the cores, 1 to 8, `WEBKIT_SKIA_CPU_PAINTING_THREADS`
+-  as WebKit reads it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
++  `WorkerPool` (the processors but two, the main thread's and the
++  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
++  it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
+   `SkSurface`s on the compositor's side, copying in a buffer's dirty
+   rectangle when its painting is complete, and draws them (with the
+   damage's culling) for `SkiaCompositingLayer`. On the GPU's compositor
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaPaintingEngineMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaPaintingEngineMlx.cpp
+index 5fbb8e562..7abc0a8db 100644
+--- a/projects/webkit/port/platform/graphics/mlx/SkiaPaintingEngineMlx.cpp
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaPaintingEngineMlx.cpp
+@@ -67,12 +67,13 @@ std::unique_ptr<SkiaPaintingEngine> SkiaPaintingEngine::create(sk_sp<GrContextTh
+     return makeUnique<SkiaPaintingEngine>(WTF::move(threadSafeGrContext));
+ }
+ 
+-// Half the processor's cores, 1 to 8 (WEBKIT_SKIA_CPU_PAINTING_THREADS, as
+-// WebKit's engine reads it, sets it).
++// The processors but two, the main thread's and the compositor's, 1 to 8
++// (WEBKIT_SKIA_CPU_PAINTING_THREADS, as WebKit's engine reads it, sets it):
++// a rendering update's frame waits for the last of its tiles.
+ unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
+ {
+     static unsigned count = [] {
+-        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() / 2));
++        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() - 2));
+         if (const char* variable = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
+             auto value = parseInteger<unsigned>(StringView::fromLatin1(variable));
+             if (value && *value >= 1 && *value <= 8)
+-- 
+2.43.0
+
+
+From 6c967c1e76cb9d6649e6e515170e94f405aca7aa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:09:49 +0000
+Subject: [PATCH 6/7] webkit: Skia's raster pipeline in integers on the CPU
+
+Built for no vector registers Skia has its pipeline's stages in floats
+alone, a pixel at a time and a call a stage. SkiaPipelineMlx.cpp has the
+36 stages that real pages ask for as its lowp stages: up to 64 pixels at
+a time, a colour as the picture's bytes for as long as it is one, else
+in 15 bits a channel. A pipeline with another stage, or with colours out
+of 0 to 1 in a gradient, runs in the floats as before.
+
+tests/skia/check.sh compares both over random pipelines of every stage,
+every premultiplied byte over every byte, and pictures drawn on a canvas:
+no channel is more than 1 of 255 beside the floats', 5 of 1000 pixels at
+most are at all. CPU time a pixel (--times), rows of 400: a picture over
+the target 185 to 7.7 ns, copied 160 to 0.9, moved by parts of a pixel
+276 to 12.6, scaled 268 to 28, as a tinted mask 189 to 9.2, a gradient
+155 to 21.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  22 +-
+ projects/webkit/lists/webcore-mlx-sources.txt |   4 +-
+ .../platform/graphics/mlx/MlxSkiaPipeline.h   |  14 +
+ .../platform/graphics/mlx/SkiaBlurMlx.cpp     |   4 +
+ .../platform/graphics/mlx/SkiaPipelineMlx.cpp | 809 ++++++++++++++++++
+ .../platform/graphics/mlx/SkiaRoutinesMlx.cpp |   3 +
+ projects/webkit/tests/skia/check.sh           |   9 +-
+ projects/webkit/tests/skia/pipeline.cpp       | 561 ++++++++++++
+ projects/webkit/tests/skia/routines.cpp       |  10 +-
+ projects/webkit/tests/skia/routines.expected  |  15 +
+ projects/webkit/tests/skia/test.h             |   7 +-
+ 11 files changed, 1446 insertions(+), 12 deletions(-)
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
+ create mode 100644 projects/webkit/tests/skia/pipeline.cpp
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index c0c7f2880..ecc0d8dd3 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1022,10 +1022,19 @@ pipeline: the port sets SkOpts's glyph masks, row blends and fills to
+ plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
+ with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
+ Gaussians, a line equal to the last one copied), both with the same
+-results: tests/skia/check.sh compares them with Skia's (`--times`: their
+-CPU time a pixel). The blur has no pointer to set: skia.mlx compiles
++results. The blur has no pointer to set: skia.mlx compiles
+ Skia's SkBlurEngine.cpp with its engine under another name, and the port
+-defines `SkBlurEngine::GetRasterBlurEngine()`. The compositor
++defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
++the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
++64 pixels a stage) where each stage of a pipeline is one of the 36 the
++port has: those that github.com, Wikipedia and the saved pages ask for
++(pictures at whole pixels, moved, scaled or turned; gradients; tints;
++coverage, clips and masks; source over, multiply, screen and the
++destination's two). Any other stage (repeated pictures, colour matrices,
++the rarer blends, floats loaded or stored) leaves the whole pipeline to
++Skia's floats. Its colours are the floats' or 1 of 255 beside, in 5 of
++1000 of the test's pixels at most. tests/skia/check.sh compares all of
++them with Skia's (`--times`: their CPU time a pixel). The compositor
+ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+ tile at whole pixels as the whole tile under a clip (a sprite: rows
+ copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+@@ -2241,8 +2250,11 @@ What M2 found, and how the port meets it without a patch:
+     the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
+     compositor's sprites (MlxCompositingCanvas) make translated layers
+     cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
+-    but a scaled or rotated layer's tiles, filters and masks still go
+-    through the raster pipeline a pixel at a time.
++    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
++    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
++    a pixel, was 270). Colour filters by a matrix, repeated background
++    pictures and the blends without a stage of the port's still go
++    through its floats a pixel at a time.
+   - 103 of the 374 tests of compositing/ that dump a layer tree pass
+     (tests/layout/compositing.txt). The others: functions of
+     `internals` webcore-dump's shim does not have (its settings,
+diff --git a/projects/webkit/lists/webcore-mlx-sources.txt b/projects/webkit/lists/webcore-mlx-sources.txt
+index 550c3408c..fba4d3abb 100644
+--- a/projects/webkit/lists/webcore-mlx-sources.txt
++++ b/projects/webkit/lists/webcore-mlx-sources.txt
+@@ -21,5 +21,7 @@ platform/unix/LoggingUnix.cpp
+ platform/unix/SharedMemoryUnix.cpp
+ 
+ // The port's own beside SkiaRoutinesMlx.cpp (port/SourcesMlx.txt has the
+-// rest of them): Skia's blur in whole words.
++// rest of them): Skia's blur in whole words, its raster pipeline in
++// integers.
+ port/platform/graphics/mlx/SkiaBlurMlx.cpp @no-unify
++port/platform/graphics/mlx/SkiaPipelineMlx.cpp @no-unify
+diff --git a/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h b/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
+new file mode 100644
+index 000000000..e4834e2f1
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
+@@ -0,0 +1,14 @@
++// The port's integer stages of Skia's raster pipeline (SkiaPipelineMlx.cpp).
++#pragma once
++
++#if USE(SKIA)
++
++namespace WebCore {
++
++// Sets them in SkOpts; Skia's pipelines of those stages alone run in them
++// from then on. (Part of installMlxSkiaRoutines().)
++void installMlxSkiaPipeline();
++
++} // namespace WebCore
++
++#endif // USE(SKIA)
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
+index f12a48498..c1b58dcca 100644
+--- a/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
+@@ -33,6 +33,8 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+ 
+ namespace WebCore {
+ 
++namespace {
++
+ // The largest sigma whose sums fit 32 bits a channel (SkBlurEngine.cpp's
+ // ThreeBoxApproxPass), and the smallest blurred by boxes.
+ static constexpr float maximumSigma = 135;
+@@ -414,6 +416,8 @@ private:
+     BlurAlgorithm<uint8_t> m_alpha;
+ };
+ 
++} // namespace
++
+ } // namespace WebCore
+ 
+ const SkBlurEngine* SkBlurEngine::GetRasterBlurEngine()
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
+new file mode 100644
+index 000000000..7379ac0aa
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
+@@ -0,0 +1,809 @@
++// Skia's raster pipeline in integers for the port (PORT.md,
++// "Compositing"). What Skia does not blit with a routine of its own
++// (SkiaRoutinesMlx.cpp) it paints with a pipeline of stages: coordinates, a
++// picture's pixels or a gradient's colours at them, coverage, a blend, the
++// store. Its processors' versions have two of each stage, in floats and in
++// 16 bits a channel ("lowp"); built for no vector registers
++// (projects/webkit/skia.mlx) it has the floats alone, a pixel at a time and
++// a call a stage: 200 to 500 ns a pixel.
++//
++// These are the port's lowp stages: those that the pages of the web ask
++// for most, on up to 64 pixels at a time. A pipeline with any other stage
++// runs in Skia's floats as before (SkRasterPipeline::buildLowpPipeline),
++// and so do the pixels of one whose numbers these do not cover
++// (Batch::unsupported).
++//
++// A colour is the floats' or, where the rounding to bytes lies between the
++// two, 1 of 255 beside it, never more: the places in a picture and in a
++// gradient's stops come from the same floats and are equal, a stage rounds
++// a channel by 2^-16 of 1.0 at most and the weights of bilinear pixels by
++// 2^-12, which after a dozen stages is a tenth of 1 of 255. Bytes blended
++// over bytes are the floats' own. (tests/skia/check.sh compares them.)
++#include "config.h"
++#include "MlxSkiaPipeline.h"
++
++#if USE(SKIA)
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include "src/core/SkOpts.h"
++#include "src/core/SkRasterPipeline.h"
++#include "src/core/SkRasterPipelineOpContexts.h"
++#include "src/core/SkRasterPipelineOpList.h"
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#include <algorithm>
++#include <bit>
++#include <cfloat>
++#include <cmath>
++#include <cstring>
++#include <memory>
++
++namespace WebCore {
++
++namespace {
++
++using namespace SkRasterPipelineContexts;
++
++// A colour between two stages: four channels of 32 bits, two a word, 1.0
++// is 2^15. A channel times a factor (1.0 at most) fits its 32 bits, a
++// channel itself 17: a sum may pass 1.0, as the floats' does where a pixel
++// is not premultiplied, until clamp_01 or the store takes it back. An
++// alpha never does.
++struct Channels {
++    uint64_t redBlue;
++    uint64_t greenAlpha;
++
++    uint32_t alpha() const { return greenAlpha >> 32; }
++};
++
++static constexpr uint32_t one = 1 << 15;
++static constexpr uint64_t each = 0x0000000100000001;
++static constexpr uint64_t channelMask = 0x1FFFF * each;
++
++// A word of products of 15 bits as channels again.
++static inline uint64_t rounded(uint64_t products) { return ((products + one / 2 * each) >> 15) & channelMask; }
++
++// Bytes, two in a word, as channels: times 2^15 / 255.
++static inline uint64_t fromBytes(uint64_t bytes) { return ((bytes * 0x8081 + 0x40 * each) >> 8) & channelMask; }
++
++static inline Channels fromPixel(uint32_t pixel)
++{
++    uint64_t wide = pixel;
++    return { fromBytes((wide | wide << 16) & 0xFF * each), fromBytes((wide >> 8 | wide << 8) & 0xFF * each) };
++}
++
++// The bytes, two in a word, of channels times 255: beyond 1.0 it is 255.
++static inline uint64_t toBytes(uint64_t scaled)
++{
++    uint64_t bytes = ((scaled + one / 2 * each) >> 15) & channelMask;
++    if (uint64_t over = (bytes >> 8) & 0x1FF * each) [[unlikely]] {
++        for (int shift = 0; shift < 64; shift += 32) {
++            if (over >> shift & 0x1FF)
++                bytes = (bytes & ~(static_cast<uint64_t>(0xFFFFFFFF) << shift)) | static_cast<uint64_t>(255) << shift;
++        }
++    }
++    return bytes;
++}
++
++static inline uint32_t toPixel(uint64_t redBlue, uint64_t greenAlpha)
++{
++    uint64_t halves = redBlue | greenAlpha << 8;
++    return static_cast<uint32_t>(halves | halves >> 16);
++}
++
++static inline uint32_t exchangeRedBlue(uint32_t pixel)
++{
++    return (pixel & 0xFF00FF00) | (pixel >> 16 & 0xFF) | (pixel & 0xFF) << 16;
++}
++
++static inline uint32_t fixed(float value) { return static_cast<uint32_t>(value * one + 0.5f); }
++
++// One of the two colours of a batch (Skia's r g b a and dr dg db da): as
++// the pixels are in memory, or as channels, one for all pixels (STEP 0) or
++// one each.
++struct BatchColor {
++    const uint32_t* pixels { nullptr };
++    const Channels* channels { nullptr };
++    size_t step { 0 };
++    // Red and blue are to be exchanged still.
++    bool exchanged { false };
++
++    Channels at(size_t i) const { return pixels ? fromPixel(pixels[i]) : channels[i * step]; }
++    uint32_t alphaAt(size_t i) const { return pixels ? static_cast<uint32_t>((pixels[i] >> 24) * 0x8081 + 0x40) >> 8 : channels[i * step].alpha(); }
++};
++
++// The pixels a pipeline works on at once: some of a row.
++struct Batch {
++    static constexpr size_t maximum = 64;
++
++    size_t x;
++    size_t y;
++    size_t count;
++    BatchColor source;
++    BatchColor destination;
++    // The numbers are none that these stages compute with: this batch and
++    // what follows it go to Skia's floats.
++    bool unsupported { false };
++    // The coordinates: while SEEDED, pixel I's are X + I + 0.5 and Y + 0.5
++    // moved by the translation; else they are in the arrays.
++    bool seeded { false };
++    float translateX { 0 };
++    float translateY { 0 };
++    float across[maximum];
++    float down[maximum];
++    // The two colours, each in one of these (move_src_dst makes the source
++    // of before the destination).
++    Channels channels[2][maximum];
++    uint32_t pixels[2][maximum];
++    Channels constants[2];
++
++    // Where the next source goes; it may be where the present one is.
++    Channels* channelTarget() { return channels[destination.channels == channels[0]]; }
++    uint32_t* pixelTarget() { return pixels[destination.pixels == pixels[0]]; }
++
++    // Skia's floats, in their order: the coordinates are the same bits.
++    float seedX(size_t i) const { return (static_cast<float>(static_cast<uint32_t>(x + i)) + 0.5f) + translateX; }
++    float seedY() const { return (static_cast<float>(static_cast<uint32_t>(y)) + 0.5f) + translateY; }
++    void computeCoordinates()
++    {
++        if (!seeded)
++            return;
++        seeded = false;
++        const float row = seedY();
++        for (size_t i = 0; i < count; ++i) {
++            across[i] = seedX(i);
++            down[i] = row;
++        }
++    }
++};
++
++using Program = const SkRasterPipelineStage*;
++
++template<typename Context> static const Context& contextOf(Program stage) { return *static_cast<const Context*>(stage->ctx); }
++
++template<typename Pixel> static Pixel* rowOf(Program stage, const Batch& batch)
++{
++    const auto& memory = contextOf<MemoryCtx>(stage);
++    return static_cast<Pixel*>(memory.pixels) + static_cast<ptrdiff_t>(batch.y) * memory.stride + batch.x;
++}
++
++// Coordinates.
++
++static void seedShader(Batch& batch, Program&)
++{
++    batch.seeded = true;
++    batch.translateX = batch.translateY = 0;
++}
++
++static void matrixTranslate(Batch& batch, Program& stage)
++{
++    const float* matrix = &contextOf<float>(stage);
++    if (batch.seeded && !batch.translateX && !batch.translateY) {
++        batch.translateX = matrix[0];
++        batch.translateY = matrix[1];
++        return;
++    }
++    batch.computeCoordinates();
++    for (size_t i = 0; i < batch.count; ++i) {
++        batch.across[i] += matrix[0];
++        batch.down[i] += matrix[1];
++    }
++}
++
++static void matrixScaleTranslate(Batch& batch, Program& stage)
++{
++    const float* matrix = &contextOf<float>(stage);
++    batch.computeCoordinates();
++    for (size_t i = 0; i < batch.count; ++i) {
++        batch.across[i] = matrix[2] + batch.across[i] * matrix[0];
++        batch.down[i] = matrix[3] + batch.down[i] * matrix[1];
++    }
++}
++
++static void matrix2x3(Batch& batch, Program& stage)
++{
++    const float* matrix = &contextOf<float>(stage);
++    batch.computeCoordinates();
++    for (size_t i = 0; i < batch.count; ++i) {
++        float x = batch.across[i], y = batch.down[i];
++        batch.across[i] = (matrix[2] + y * matrix[1]) + x * matrix[0];
++        batch.down[i] = (matrix[5] + y * matrix[4]) + x * matrix[3];
++    }
++}
++
++static inline float clamped(float value, float least, float most)
++{
++    value = value > least ? value : least;
++    return value < most ? value : most;
++}
++
++static void clampX1(Batch& batch, Program&)
++{
++    batch.computeCoordinates();
++    for (size_t i = 0; i < batch.count; ++i)
++        batch.across[i] = clamped(batch.across[i], 0, 1);
++}
++
++static void xyToRadius(Batch& batch, Program&)
++{
++    batch.computeCoordinates();
++    for (size_t i = 0; i < batch.count; ++i) {
++        float x = batch.across[i], y = batch.down[i];
++        batch.across[i] = std::sqrt(x * x + y * y);
++    }
++}
++
++// A picture's pixels.
++
++// The place of coordinates in a picture of SIZE pixels one way, as Skia's
++// ix_and_ptr() has it: within the picture, and with DOWN the pixel before
++// at a whole number.
++class Places {
++public:
++    Places(float size, bool down)
++        : m_most(std::bit_cast<float>(std::bit_cast<uint32_t>(size) - 1))
++        , m_last(static_cast<int>(size) - 1)
++        , m_down(down)
++    {
++    }
++
++    int of(float value) const
++    {
++        value = clamped(value, FLT_MIN, m_most);
++        return static_cast<int>(std::bit_cast<float>(std::bit_cast<uint32_t>(value) - m_down));
++    }
++    int within(int place) const { return place < 0 ? 0 : place > m_last ? m_last : place; }
++    int last() const { return m_last; }
++
++    // Whether the coordinates of BATCH moved by OFFSET are each one place
++    // after the last: then sets FIRST, the first one's (perhaps outside the
++    // picture). The floats round, which matters close to a whole number:
++    // below 8192 they are exact for a translation of whole 2048ths, and
++    // otherwise a 64th is far enough.
++    bool areConsecutive(const Batch& batch, double offset, int& first) const
++    {
++        if (!batch.seeded)
++            return false;
++        double start = static_cast<double>(batch.x) + 0.5 + batch.translateX + offset;
++        if (!(start > -8192 && start + batch.count < 8191))
++            return false;
++        double whole = std::floor(start), rest = start - whole;
++        double steps = static_cast<double>(batch.translateX) * 2048;
++        if (!(rest > 1 / 64.0 && rest < 63 / 64.0) && steps != std::floor(steps))
++            return false;
++        first = static_cast<int>(whole) - (m_down && !rest);
++        return true;
++    }
++
++private:
++    float m_most;
++    int m_last;
++    uint32_t m_down;
++};
++
++static void gather8888(Batch& batch, Program& stage)
++{
++    const auto& picture = contextOf<GatherCtx>(stage);
++    const auto* pixels = static_cast<const uint32_t*>(picture.pixels);
++    const Places columns(picture.width, picture.roundDownAtInteger), rows(picture.height, picture.roundDownAtInteger);
++    const size_t count = batch.count;
++    int first;
++    if (columns.areConsecutive(batch, 0, first)) {
++        const uint32_t* row = pixels + static_cast<ptrdiff_t>(rows.of(batch.seedY())) * picture.stride;
++        if (first >= 0 && first + static_cast<int>(count) - 1 <= columns.last()) {
++            batch.source = { row + first };
++            return;
++        }
++        uint32_t* target = batch.pixelTarget();
++        for (size_t i = 0; i < count; ++i)
++            target[i] = row[columns.within(first + static_cast<int>(i))];
++        batch.source = { target };
++        return;
++    }
++    batch.computeCoordinates();
++    uint32_t* target = batch.pixelTarget();
++    for (size_t i = 0; i < count; ++i)
++        target[i] = pixels[static_cast<ptrdiff_t>(rows.of(batch.down[i])) * picture.stride + columns.of(batch.across[i])];
++    batch.source = { target };
++}
++
++// Two pixels one above the other, mixed: 8 bits of fraction a channel.
++static inline Channels mixedColumn(const uint32_t* top, const uint32_t* bottom, int x, uint32_t weight)
++{
++    uint64_t above = top[x], below = bottom[x];
++    auto mixed = [weight](uint64_t above, uint64_t below) {
++        return ((above * (one - weight) + below * weight + 64 * each) >> 7) & 0xFFFF * each;
++    };
++    return { mixed((above | above << 16) & 0xFF * each, (below | below << 16) & 0xFF * each),
++        mixed((above >> 8 | above << 8) & 0xFF * each, (below >> 8 | below << 8) & 0xFF * each) };
++}
++
++// Two such columns beside each other, mixed.
++static inline Channels mixed(const Channels& left, const Channels& right, uint32_t weight)
++{
++    auto channels = [weight](uint64_t left, uint64_t right) {
++        uint64_t both = ((left * (one - weight) + right * weight + one / 2 * each) >> 15) & 0xFFFF * each;
++        return ((both * 0x8081 + 0x8000 * each) >> 16) & 0xFFFF * each;
++    };
++    return { channels(left.redBlue, right.redBlue), channels(left.greenAlpha, right.greenAlpha) };
++}
++
++static inline float fraction(float value) { return value - std::floor(value); }
++
++static void bilerpClamp8888(Batch& batch, Program& stage)
++{
++    const auto& picture = contextOf<GatherCtx>(stage);
++    const auto* pixels = static_cast<const uint32_t*>(picture.pixels);
++    const Places columns(picture.width, picture.roundDownAtInteger), rows(picture.height, picture.roundDownAtInteger);
++    const size_t count = batch.count;
++    Channels* target = batch.channelTarget();
++    int first;
++    if (columns.areConsecutive(batch, -0.5, first)) {
++        const float y = batch.seedY();
++        const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
++        const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
++        const uint32_t weightDown = fixed(fraction(y + 0.5f)), weightAcross = fixed(fraction(batch.seedX(0) + 0.5f));
++        Channels left = mixedColumn(top, bottom, columns.within(first), weightDown);
++        for (size_t i = 0; i < count; ++i) {
++            Channels right = mixedColumn(top, bottom, columns.within(first + static_cast<int>(i) + 1), weightDown);
++            target[i] = mixed(left, right, weightAcross);
++            left = right;
++        }
++        batch.source = { nullptr, target, 1 };
++        return;
++    }
++    batch.computeCoordinates();
++    for (size_t i = 0; i < count; ++i) {
++        const float x = batch.across[i], y = batch.down[i];
++        const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
++        const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
++        const uint32_t weightDown = fixed(fraction(y + 0.5f));
++        target[i] = mixed(mixedColumn(top, bottom, columns.of(x - 0.5f), weightDown), mixedColumn(top, bottom, columns.of(x + 0.5f), weightDown), fixed(fraction(x + 0.5f)));
++    }
++    batch.source = { nullptr, target, 1 };
++}
++
++// Gradients: the colour at T, FACTOR * T + BIAS a channel. One out of 0 to
++// 1 by more than the floats' rounding (a wide gamut's) is left to the
++// floats, which keep it as it is up to clamp_01.
++class GradientColor {
++public:
++    bool set(float t, const float* const factors[4], const float* const biases[4], size_t stop)
++    {
++        uint32_t channels[4];
++        uint32_t outside = 0;
++        for (int i = 0; i < 4; ++i) {
++            int value = static_cast<int>((t * factors[i][stop] + biases[i][stop]) * one + 0.5f);
++            outside |= static_cast<uint32_t>(value + 8) > one + 16;
++            channels[i] = value < 0 ? 0 : value > static_cast<int>(one) ? one : value;
++        }
++        color = { channels[0] | static_cast<uint64_t>(channels[2]) << 32, channels[1] | static_cast<uint64_t>(channels[3]) << 32 };
++        return !outside;
++    }
++
++    Channels color;
++};
++
++// The colours at BATCH's x coordinates; STOPAT gives the stop before one.
++template<typename StopAt> static void paintGradient(Batch& batch, const float* const factors[4], const float* const biases[4], StopAt stopAt)
++{
++    batch.computeCoordinates();
++    Channels* target = batch.channelTarget();
++    GradientColor gradient;
++    for (size_t i = 0; i < batch.count; ++i) {
++        const float t = batch.across[i];
++        // (Across the gradient's direction one colour is the next's.)
++        if ((!i || t != batch.across[i - 1]) && !gradient.set(t, factors, biases, stopAt(t))) {
++            batch.unsupported = true;
++            return;
++        }
++        target[i] = gradient.color;
++    }
++    batch.source = { nullptr, target, 1 };
++}
++
++static void gradient(Batch& batch, Program& stage)
++{
++    const auto& stops = contextOf<GradientCtx>(stage);
++    size_t stop = 0;
++    paintGradient(batch, stops.factors, stops.biases, [&](float t) {
++        // (The stops ascend; the next pixel's is close to the last one's.)
++        while (stop + 1 < stops.stopCount && t >= stops.ts[stop + 1])
++            ++stop;
++        while (stop && !(t >= stops.ts[stop]))
++            --stop;
++        return stop;
++    });
++}
++
++static void evenlySpacedGradient(Batch& batch, Program& stage)
++{
++    const auto& stops = contextOf<GradientCtx>(stage);
++    const float last = static_cast<float>(stops.stopCount - 1);
++    paintGradient(batch, stops.factors, stops.biases, [last](float t) { return static_cast<size_t>(t * last); });
++}
++
++static void evenlySpaced2StopGradient(Batch& batch, Program& stage)
++{
++    const auto& stops = contextOf<EvenlySpaced2StopGradientCtx>(stage);
++    const float* const factors[4] = { &stops.factor[0], &stops.factor[1], &stops.factor[2], &stops.factor[3] };
++    const float* const biases[4] = { &stops.bias[0], &stops.bias[1], &stops.bias[2], &stops.bias[3] };
++    paintGradient(batch, factors, biases, [](float) { return 0; });
++}
++
++// Colours.
++
++static void setConstant(Batch& batch, Channels color)
++{
++    Channels& constant = batch.constants[batch.destination.channels == &batch.constants[0]];
++    constant = color;
++    batch.source = { nullptr, &constant, 0 };
++}
++
++static void blackColor(Batch& batch, Program&) { setConstant(batch, { 0, static_cast<uint64_t>(one) << 32 }); }
++static void whiteColor(Batch& batch, Program&) { setConstant(batch, { one * each, one * each }); }
++
++// (One out of 0 to 1 has a stage of its own, the floats' alone.)
++static void uniformColor(Batch& batch, Program& stage)
++{
++    const auto& color = contextOf<UniformColorCtx>(stage);
++    setConstant(batch, { fixed(color.r) | static_cast<uint64_t>(fixed(color.b)) << 32, fixed(color.g) | static_cast<uint64_t>(fixed(color.a)) << 32 });
++}
++
++static void swapRb(Batch& batch, Program&) { batch.source.exchanged = !batch.source.exchanged; }
++static void swapRbDst(Batch& batch, Program&) { batch.destination.exchanged = !batch.destination.exchanged; }
++static void moveSrcDst(Batch& batch, Program&) { batch.destination = batch.source; }
++static void load8888(Batch& batch, Program& stage) { batch.source = { rowOf<const uint32_t>(stage, batch) }; }
++static void load8888Dst(Batch& batch, Program& stage) { batch.destination = { rowOf<const uint32_t>(stage, batch) }; }
++
++static inline uint64_t atMostOne(uint64_t word)
++{
++    // (A channel above 2^15: with 2^15 - 1 more it has bit 16 or 17.)
++    if ((word + (one - 1) * each) & 0x30000 * each) [[unlikely]] {
++        uint64_t low = std::min<uint64_t>(word & 0xFFFFFFFF, one), high = std::min<uint64_t>(word >> 32, one);
++        return low | high << 32;
++    }
++    return word;
++}
++
++static void clamp01(Batch& batch, Program&)
++{
++    const BatchColor source = batch.source;
++    if (source.pixels || !source.step)
++        return;
++    Channels* target = batch.channelTarget();
++    for (size_t i = 0; i < batch.count; ++i)
++        target[i] = { atMostOne(source.channels[i].redBlue), atMostOne(source.channels[i].greenAlpha) };
++    batch.source.channels = target;
++}
++
++// Coverage: the source times a factor a pixel (SCALEAT gives it), or
++// between the destination and the source by it.
++
++template<typename ScaleAt> static void scale(Batch& batch, ScaleAt scaleAt)
++{
++    const BatchColor source = batch.source;
++    Channels* target = batch.channelTarget();
++    for (size_t i = 0; i < batch.count; ++i) {
++        const Channels color = source.at(i);
++        const uint32_t factor = scaleAt(i);
++        target[i] = { rounded(color.redBlue * factor), rounded(color.greenAlpha * factor) };
++    }
++    batch.source = { nullptr, target, 1, source.exchanged };
++}
++
++// The word of a colour whose red and blue are exchanged against another's.
++static inline uint64_t turned(uint64_t redBlue, bool exchanged)
++{
++    return exchanged ? redBlue << 32 | redBlue >> 32 : redBlue;
++}
++
++template<typename ScaleAt> static void lerp(Batch& batch, ScaleAt scaleAt)
++{
++    const BatchColor source = batch.source, destination = batch.destination;
++    const bool exchanged = source.exchanged != destination.exchanged;
++    Channels* target = batch.channelTarget();
++    for (size_t i = 0; i < batch.count; ++i) {
++        const Channels from = destination.at(i), to = source.at(i);
++        const uint32_t factor = scaleAt(i);
++        target[i] = { rounded(turned(from.redBlue, exchanged) * (one - factor) + to.redBlue * factor), rounded(from.greenAlpha * (one - factor) + to.greenAlpha * factor) };
++    }
++    batch.source = { nullptr, target, 1, source.exchanged };
++}
++
++static inline uint32_t byteScale(uint8_t byte) { return (byte * 0x8081u + 0x40) >> 8; }
++
++static void scale1Float(Batch& batch, Program& stage)
++{
++    scale(batch, [factor = fixed(contextOf<float>(stage))](size_t) { return factor; });
++}
++static void lerp1Float(Batch& batch, Program& stage)
++{
++    lerp(batch, [factor = fixed(contextOf<float>(stage))](size_t) { return factor; });
++}
++static void scaleU8(Batch& batch, Program& stage)
++{
++    scale(batch, [mask = rowOf<const uint8_t>(stage, batch)](size_t i) { return byteScale(mask[i]); });
++}
++static void lerpU8(Batch& batch, Program& stage)
++{
++    lerp(batch, [mask = rowOf<const uint8_t>(stage, batch)](size_t i) { return byteScale(mask[i]); });
++}
++
++// A clip's coverage, from the first of these stages to the others in the
++// pipeline's memory: room for kMaxStride numbers of 32 bits.
++static void storeSrcA(Batch& batch, Program& stage)
++{
++    auto* alphas = static_cast<uint32_t*>(stage->ctx);
++    for (size_t i = 0; i < batch.count; ++i)
++        alphas[i] = batch.source.alphaAt(i);
++}
++static void scaleNative(Batch& batch, Program& stage)
++{
++    scale(batch, [alphas = &contextOf<uint32_t>(stage)](size_t i) { return alphas[i]; });
++}
++static void lerpNative(Batch& batch, Program& stage)
++{
++    lerp(batch, [alphas = &contextOf<uint32_t>(stage)](size_t i) { return alphas[i]; });
++}
++
++static void premul(Batch& batch, Program&)
++{
++    const BatchColor source = batch.source;
++    Channels* target = batch.channelTarget();
++    for (size_t i = 0; i < batch.count; ++i) {
++        const Channels color = source.at(i);
++        const uint64_t alpha = color.alpha();
++        target[i] = { rounded(color.redBlue * alpha), ((color.greenAlpha & 0xFFFFFFFF) * alpha + one / 2) >> 15 | alpha << 32 };
++    }
++    batch.source = { nullptr, target, 1, source.exchanged };
++}
++
++// Blends.
++
++// Each pixel's source and destination through BLEND, red and blue in the
++// source's order.
++template<typename Blend> static void blend(Batch& batch, Blend blend)
++{
++    const BatchColor source = batch.source, destination = batch.destination;
++    const bool exchanged = source.exchanged != destination.exchanged;
++    Channels* target = batch.channelTarget();
++    for (size_t i = 0; i < batch.count; ++i) {
++        Channels below = destination.at(i);
++        below.redBlue = turned(below.redBlue, exchanged);
++        target[i] = blend(source.at(i), below);
++    }
++    batch.source = { nullptr, target, 1, source.exchanged };
++}
++
++// The source times the destination's alpha.
++static void srcin(Batch& batch, Program&)
++{
++    scale(batch, [destination = batch.destination](size_t i) { return destination.alphaAt(i); });
++}
++
++static void dstin(Batch& batch, Program&)
++{
++    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
++        return { rounded(destination.redBlue * source.alpha()), rounded(destination.greenAlpha * source.alpha()) };
++    });
++}
++
++static void dstout(Batch& batch, Program&)
++{
++    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
++        const uint32_t rest = one - source.alpha();
++        return { rounded(destination.redBlue * rest), rounded(destination.greenAlpha * rest) };
++    });
++}
++
++// Two words' channels, each times the other's: at most 1.0 * 1.0 each.
++static inline uint64_t product(uint64_t first, uint64_t second)
++{
++    return (first & 0xFFFFFFFF) * (second & 0xFFFFFFFF) + ((first >> 32) * (second >> 32) << 32);
++}
++
++static void multiply(Batch& batch, Program&)
++{
++    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
++        const uint32_t sourceRest = one - source.alpha(), destinationRest = one - destination.alpha();
++        return { rounded(product(source.redBlue, destination.redBlue) + source.redBlue * destinationRest + destination.redBlue * sourceRest),
++            rounded(product(source.greenAlpha, destination.greenAlpha) + source.greenAlpha * destinationRest + destination.greenAlpha * sourceRest) };
++    });
++}
++
++static void screen(Batch& batch, Program&)
++{
++    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
++        return { rounded((source.redBlue + destination.redBlue) * one - product(source.redBlue, destination.redBlue)),
++            rounded((source.greenAlpha + destination.greenAlpha) * one - product(source.greenAlpha, destination.greenAlpha)) };
++    });
++}
++
++// The store, by itself and with the blend before it.
++
++static void store8888(Batch& batch, Program& stage)
++{
++    const BatchColor source = batch.source;
++    auto* pixels = rowOf<uint32_t>(stage, batch);
++    if (source.pixels) {
++        if (!source.exchanged)
++            memmove(pixels, source.pixels, batch.count * sizeof(uint32_t));
++        else {
++            for (size_t i = 0; i < batch.count; ++i)
++                pixels[i] = exchangeRedBlue(source.pixels[i]);
++        }
++        return;
++    }
++    for (size_t i = 0; i < batch.count; ++i) {
++        const Channels color = source.at(i);
++        pixels[i] = toPixel(toBytes(turned(color.redBlue, source.exchanged) * 255), toBytes(color.greenAlpha * 255));
++    }
++}
++
++// SOURCE over PIXELS, whose red and blue are its own exchanged with
++// EXCHANGED.
++static void storeOver(const BatchColor& source, bool exchanged, uint32_t* pixels, size_t count)
++{
++    if (source.pixels) {
++        // Bytes: 16 bits a channel hold the product, rounded as the floats
++        // round it (a 255th is never halfway).
++        constexpr uint64_t bytes = 0x00FF00FF00FF00FF;
++        auto wide = [](uint32_t pixel) { return (pixel & 0xFF00FFull) | (pixel & 0xFF00FF00ull) << 24; };
++        for (size_t i = 0; i < count; ++i) {
++            uint32_t pixel = source.pixels[i];
++            if (!pixel)
++                continue;
++            if (exchanged)
++                pixel = exchangeRedBlue(pixel);
++            const uint32_t rest = 255 - (pixel >> 24);
++            if (!rest) {
++                pixels[i] = pixel;
++                continue;
++            }
++            uint64_t below = wide(pixels[i]) * rest + 0x0080008000800080;
++            uint64_t sum = ((below + (below >> 8 & bytes)) >> 8 & bytes) + wide(pixel);
++            if (uint64_t over = sum & 0x0100010001000100) [[unlikely]]
++                sum = (sum | (over - (over >> 8))) & bytes;
++            pixels[i] = static_cast<uint32_t>(sum | sum >> 24);
++        }
++        return;
++    }
++    for (size_t i = 0; i < count; ++i) {
++        const Channels color = source.at(i);
++        const uint64_t below = pixels[i];
++        const uint32_t rest = one - color.alpha();
++        pixels[i] = toPixel(toBytes(turned(color.redBlue, exchanged) * 255 + ((below | below << 16) & 0xFF * each) * rest),
++            toBytes(color.greenAlpha * 255 + ((below >> 8 | below << 8) & 0xFF * each) * rest));
++    }
++}
++
++static void srcoverRgba8888(Batch& batch, Program& stage)
++{
++    storeOver(batch.source, batch.source.exchanged, rowOf<uint32_t>(stage, batch), batch.count);
++}
++
++static bool isStage(Program, SkRasterPipelineOp);
++static bool isLast(Program);
++
++static void srcover(Batch& batch, Program& stage)
++{
++    // Over the pixels that the pipeline ends with a store to, as most do:
++    // one step.
++    const bool exchanged = isStage(stage + 1, SkRasterPipelineOp::swap_rb);
++    const Program store = stage + 1 + exchanged;
++    if (isStage(store, SkRasterPipelineOp::store_8888) && isLast(store) && batch.destination.pixels == rowOf<const uint32_t>(store, batch) && batch.destination.exchanged == exchanged) {
++        storeOver(batch.source, batch.source.exchanged != exchanged, rowOf<uint32_t>(store, batch), batch.count);
++        stage = store;
++        return;
++    }
++    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
++        const uint32_t rest = one - source.alpha();
++        return { source.redBlue + rounded(destination.redBlue * rest), source.greenAlpha + rounded(destination.greenAlpha * rest) };
++    });
++}
++
++// A stage as a pipeline has it: Skia keeps a function for each, the port
++// the address of one of these.
++struct Stage {
++    SkRasterPipelineOp op;
++    void (*run)(Batch&, Program&);
++    // It keeps numbers for others in memory for kMaxStride pixels.
++    bool isNarrow { false };
++};
++
++static const Stage stages[] = {
++    { SkRasterPipelineOp::seed_shader, seedShader },
++    { SkRasterPipelineOp::matrix_translate, matrixTranslate },
++    { SkRasterPipelineOp::matrix_scale_translate, matrixScaleTranslate },
++    { SkRasterPipelineOp::matrix_2x3, matrix2x3 },
++    { SkRasterPipelineOp::clamp_x_1, clampX1 },
++    { SkRasterPipelineOp::xy_to_radius, xyToRadius },
++    { SkRasterPipelineOp::gather_8888, gather8888 },
++    { SkRasterPipelineOp::bilerp_clamp_8888, bilerpClamp8888 },
++    { SkRasterPipelineOp::gradient, gradient },
++    { SkRasterPipelineOp::evenly_spaced_gradient, evenlySpacedGradient },
++    { SkRasterPipelineOp::evenly_spaced_2_stop_gradient, evenlySpaced2StopGradient },
++    { SkRasterPipelineOp::black_color, blackColor },
++    { SkRasterPipelineOp::white_color, whiteColor },
++    { SkRasterPipelineOp::uniform_color, uniformColor },
++    { SkRasterPipelineOp::swap_rb, swapRb },
++    { SkRasterPipelineOp::swap_rb_dst, swapRbDst },
++    { SkRasterPipelineOp::move_src_dst, moveSrcDst },
++    { SkRasterPipelineOp::load_8888, load8888 },
++    { SkRasterPipelineOp::load_8888_dst, load8888Dst },
++    { SkRasterPipelineOp::clamp_01, clamp01 },
++    { SkRasterPipelineOp::premul, premul },
++    { SkRasterPipelineOp::scale_1_float, scale1Float },
++    { SkRasterPipelineOp::lerp_1_float, lerp1Float },
++    { SkRasterPipelineOp::scale_u8, scaleU8 },
++    { SkRasterPipelineOp::lerp_u8, lerpU8 },
++    { SkRasterPipelineOp::store_src_a, storeSrcA, true },
++    { SkRasterPipelineOp::scale_native, scaleNative, true },
++    { SkRasterPipelineOp::lerp_native, lerpNative, true },
++    { SkRasterPipelineOp::srcin, srcin },
++    { SkRasterPipelineOp::dstin, dstin },
++    { SkRasterPipelineOp::dstout, dstout },
++    { SkRasterPipelineOp::srcover, srcover },
++    { SkRasterPipelineOp::multiply, multiply },
++    { SkRasterPipelineOp::screen, screen },
++    { SkRasterPipelineOp::srcover_rgba_8888, srcoverRgba8888 },
++    { SkRasterPipelineOp::store_8888, store8888 },
++};
++// (just_return.)
++static const Stage endStage { SkRasterPipelineOp::seed_shader, nullptr };
++
++static const Stage& stageOf(Program stage) { return *reinterpret_cast<const Stage*>(stage->fn); }
++static SkOpts::StageFn functionOf(const Stage& stage) { return reinterpret_cast<SkOpts::StageFn>(const_cast<Stage*>(&stage)); }
++static bool isStage(Program stage, SkRasterPipelineOp op) { return stageOf(stage).run && stageOf(stage).op == op; }
++static bool isLast(Program stage) { return !stageOf(stage + 1).run; }
++
++// The same pipeline in Skia's floats.
++static void runInFloats(size_t left, size_t top, size_t right, size_t bottom, Program program, size_t length, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++{
++    if (left >= right || top >= bottom)
++        return;
++    std::unique_ptr<SkRasterPipelineStage[]> copy(new SkRasterPipelineStage[length + 1]);
++    for (size_t i = 0; i < length; ++i)
++        copy[i] = { SkOpts::ops_highp[static_cast<int>(stageOf(program + i).op)], program[i].ctx };
++    copy[length] = { SkOpts::just_return_highp, nullptr };
++    SkOpts::start_pipeline_highp(left, top, right, bottom, copy.get(), patches, tail);
++}
++
++static void startPipeline(size_t left, size_t top, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++{
++    size_t length = 0, width = Batch::maximum;
++    for (; stageOf(program + length).run; ++length) {
++        if (stageOf(program + length).isNarrow)
++            width = kMaxStride;
++    }
++    static constexpr Channels transparent { 0, 0 };
++    for (size_t y = top; y < bottom; ++y) {
++        for (size_t x = left; x < right; x += width) {
++            Batch batch;
++            batch.x = x;
++            batch.y = y;
++            batch.count = std::min(width, right - x);
++            batch.source = batch.destination = { nullptr, &transparent, 0 };
++            for (Program stage = program; stage < program + length && !batch.unsupported; ++stage)
++                stageOf(stage).run(batch, stage);
++            if (batch.unsupported) {
++                runInFloats(x, y, right, y + 1, program, length, patches, tail);
++                runInFloats(left, y + 1, right, bottom, program, length, patches, tail);
++                return;
++            }
++        }
++    }
++}
++
++} // namespace
++
++void installMlxSkiaPipeline()
++{
++    for (const Stage& stage : stages)
++        SkOpts::ops_lowp[static_cast<int>(stage.op)] = functionOf(stage);
++    SkOpts::just_return_lowp = functionOf(endStage);
++    SkOpts::start_pipeline_lowp = startPipeline;
++}
++
++} // namespace WebCore
++
++#endif // USE(SKIA)
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
+index 01a0c4fe6..f5ca66d14 100644
+--- a/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
+@@ -15,6 +15,8 @@
+ #include "config.h"
+ #include "MlxSkiaRoutines.h"
+ 
++#include "MlxSkiaPipeline.h"
++
+ #if USE(SKIA)
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include "src/core/SkBlitMask.h"
+@@ -148,6 +150,7 @@ void installMlxSkiaRoutines()
+         SkOpts::rect_memset16 = rectMemset16;
+         SkOpts::rect_memset32 = rectMemset32;
+         SkOpts::rect_memset64 = rectMemset64;
++        installMlxSkiaPipeline();
+         return true;
+     }();
+     (void)installed;
+diff --git a/projects/webkit/tests/skia/check.sh b/projects/webkit/tests/skia/check.sh
+index eeac71bc6..e728c7154 100755
+--- a/projects/webkit/tests/skia/check.sh
++++ b/projects/webkit/tests/skia/check.sh
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env bash
+-# The port's versions of Skia's raster routines and of its blur
+-# (projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp and
+-# SkiaBlurMlx.cpp) against Skia's portable ones: builds the sources here
++# The port's versions of Skia's raster routines, of its blur and of its
++# raster pipeline's stages (projects/webkit/port/platform/graphics/mlx:
++# SkiaRoutinesMlx.cpp, SkiaBlurMlx.cpp, SkiaPipelineMlx.cpp) against
++# Skia's portable ones: builds the sources here
+ # with them and libSkia.a, by mlx-cc with the flags Skia is built with
+ # (projects/webkit/skia.mlx), runs the program and compares what it prints
+ # with routines.expected. Needs `./mlx build webkit-skia`.
+@@ -53,8 +54,10 @@ compile() { # SOURCE [FLAG...]
+ }
+ compile "$here/routines.cpp"
+ compile "$here/blur.cpp"
++compile "$here/pipeline.cpp"
+ compile "$routines/SkiaRoutinesMlx.cpp"
+ compile "$routines/SkiaBlurMlx.cpp"
++compile "$routines/SkiaPipelineMlx.cpp"
+ # (Skia's engine under its other name: skia.mlx's sourceFlags(). In front
+ # of a libSkia.a that may still have it under its own.)
+ compile "$source/src/core/SkBlurEngine.cpp" -DGetRasterBlurEngine=SkiaRasterBlurEngine
+diff --git a/projects/webkit/tests/skia/pipeline.cpp b/projects/webkit/tests/skia/pipeline.cpp
+new file mode 100644
+index 000000000..471d6fbd3
+--- /dev/null
++++ b/projects/webkit/tests/skia/pipeline.cpp
+@@ -0,0 +1,561 @@
++// The port's integer stages of Skia's raster pipeline (port/platform/
++// graphics/mlx/SkiaPipelineMlx.cpp) against Skia's floats
++// (gForceHighPrecisionRasterPipeline): pipelines of every stage the port
++// has, as Skia's blitter puts them together, and pictures drawn through a
++// canvas. A channel may be 1 of 255 beside the floats', not more.
++#include "config.h"
++#include "MlxSkiaRoutines.h"
++#include "test.h"
++
++#include "include/core/SkBitmap.h"
++#include "include/core/SkCanvas.h"
++#include "include/core/SkColorFilter.h"
++#include "include/core/SkImage.h"
++#include "include/core/SkPaint.h"
++#include "include/core/SkRRect.h"
++#include "include/core/SkShader.h"
++#include "include/core/SkSurface.h"
++#include "include/effects/SkGradient.h"
++#include "src/core/SkArenaAlloc.h"
++#include "src/core/SkOpts.h"
++#include "src/core/SkRasterPipeline.h"
++#include "src/core/SkRasterPipelineOpContexts.h"
++#include "src/core/SkRasterPipelineOpList.h"
++#include <algorithm>
++#include <cmath>
++#include <functional>
++#include <string.h>
++#include <vector>
++
++extern bool gForceHighPrecisionRasterPipeline;
++
++using namespace SkRasterPipelineContexts;
++using Op = SkRasterPipelineOp;
++
++// How the pipelines ran: in the port's stages, and in floats while they
++// were to run in the port's.
++static long inIntegers, inFloats;
++static decltype(SkOpts::start_pipeline_lowp) lowp;
++static decltype(SkOpts::start_pipeline_highp) highp;
++static void countLowp(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++{
++    ++inIntegers;
++    lowp(x, y, right, bottom, program, patches, tail);
++}
++static void countHighp(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++{
++    inFloats += !gForceHighPrecisionRasterPipeline;
++    highp(x, y, right, bottom, program, patches, tail);
++}
++
++struct Comparison {
++    long pixels { 0 };
++    long different { 0 };
++    int most { 0 };
++
++    void add(const uint32_t* floats, const uint32_t* integers, size_t count)
++    {
++        pixels += count;
++        for (size_t i = 0; i < count; ++i) {
++            if (floats[i] == integers[i])
++                continue;
++            ++different;
++            for (int shift = 0; shift < 32; shift += 8)
++                most = std::max(most, std::abs(static_cast<int>(floats[i] >> shift & 0xFF) - static_cast<int>(integers[i] >> shift & 0xFF)));
++        }
++    }
++    void report(const char* what)
++    {
++        printf("%s: %ld of %ld pixels beside the floats', by %d at most; %ld runs in integers, %ld in floats\n", what, different, pixels, most, inIntegers, inFloats);
++        if (most > 1)
++            fail();
++        inIntegers = inFloats = 0;
++    }
++};
++
++static float unit() { return (random32() >> 8) / 16777216.0f; }
++static bool chance(int percent) { return static_cast<int>(random32() % 100) < percent; }
++
++// A premultiplied pixel, often transparent or opaque.
++static uint32_t premultiplied()
++{
++    uint32_t pixel = random32(), kind = random32() % 8;
++    uint32_t alpha = !kind ? 0 : kind < 4 ? 255 : random32() & 0xFF, result = alpha << 24;
++    for (int shift = 0; shift < 24; shift += 8)
++        result |= ((pixel >> shift & 0xFF) * alpha + 127) / 255 << shift;
++    return result;
++}
++
++static constexpr int width = 150, height = 5, stride = width + 9;
++static constexpr int pictureWidth = 61, pictureHeight = 23, pictureStride = 64;
++
++// The memory of a pipeline: a picture's pixels and a target's, a mask's
++// coverage, all of them new for each.
++struct Memory {
++    uint32_t picture[pictureStride * pictureHeight];
++    uint32_t loaded[stride * height];
++    uint32_t before[stride * height];
++    uint32_t target[stride * height];
++    uint8_t mask[stride * height];
++    float alphas[kMaxStride];
++
++    explicit Memory(bool anyBytes)
++    {
++        for (uint32_t& pixel : picture)
++            pixel = anyBytes ? random32() : premultiplied();
++        for (uint32_t& pixel : loaded)
++            pixel = anyBytes ? random32() : premultiplied();
++        for (uint32_t& pixel : before)
++            pixel = anyBytes ? random32() : premultiplied();
++        for (uint8_t& coverage : mask)
++            coverage = chance(40) ? (chance(50) ? 255 : 0) : random32();
++    }
++};
++
++// A gradient's stops as Skia's shader sets them up: F * T + B between two.
++static void addStop(GradientCtx& context, size_t stop, float t, const float factor[4], const float bias[4])
++{
++    context.ts[stop] = t;
++    for (int i = 0; i < 4; ++i) {
++        context.factors[i][stop] = factor[i];
++        context.biases[i][stop] = bias[i];
++    }
++}
++
++enum Source { Load, Gather, Bilinear, TwoStops, EvenStops, AnyStops, Uniform, SourceCount };
++
++static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, float spreadX, float spreadY)
++{
++    pipeline.append(Op::seed_shader);
++    float* matrix = memory.makeArrayDefault<float>(6);
++    int kind = random32() % 8;
++    // (Places a little outside the picture too.)
++    float x = (unit() * 1.4f - 0.2f) * spreadX, y = (unit() * 1.4f - 0.2f) * spreadY;
++    if (kind < 5) {
++        // Moved: by whole pixels, halves, a hair beside them, or anything;
++        // by much, where the floats are coarse.
++        x -= unit() * width, y -= unit() * height;
++        if (kind < 2)
++            x = std::floor(x), y = std::floor(y);
++        else if (kind == 2)
++            x = std::floor(x) + 0.5f, y = std::floor(y) + (chance(50) ? 0.5f : 0.25f);
++        else if (kind == 3)
++            x = std::floor(x) + (chance(50) ? 0.5f : 0) + (unit() - 0.5f) * 1e-5f, y = std::floor(y) + (unit() - 0.5f) * 1e-5f;
++        matrix[0] = x, matrix[1] = y;
++        pipeline.append(Op::matrix_translate, matrix);
++    } else if (kind < 7) {
++        matrix[0] = (unit() * 2 - (chance(20) ? 1 : 0)) * spreadX / width * 1.3f, matrix[1] = unit() * 2 * spreadY / height;
++        matrix[2] = x, matrix[3] = y;
++        if (chance(25))
++            matrix[0] = spreadX / 64, matrix[2] = std::floor(x);
++        pipeline.append(Op::matrix_scale_translate, matrix);
++    } else {
++        float angle = unit() * 6.3f, scale = unit() * 2;
++        matrix[0] = std::cos(angle) * scale * spreadX / width, matrix[1] = -std::sin(angle) * scale * spreadX / width, matrix[2] = x;
++        matrix[3] = std::sin(angle) * scale * spreadY / width, matrix[4] = std::cos(angle) * scale * spreadY / width, matrix[5] = y;
++        if (chance(30))
++            matrix[0] = 0;
++        pipeline.append(Op::matrix_2x3, matrix);
++    }
++}
++
++static void appendGradient(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Source kind, bool premultiply, bool wide)
++{
++    // Colours in range, or (WIDE) one that is not.
++    auto color = [&](float channels[4]) {
++        channels[3] = chance(50) ? 1 : chance(20) ? 0 : unit();
++        for (int i = 0; i < 3; ++i)
++            channels[i] = (chance(30) ? chance(50) : unit()) * (premultiply ? 1 : channels[3]);
++        if (wide)
++            channels[random32() % 3] = chance(50) ? 1.2f : -0.1f;
++    };
++    float last[4], next[4], factor[4], bias[4];
++    const float flat[4] = { };
++    color(last);
++    if (kind == TwoStops) {
++        auto* context = memory.make<EvenlySpaced2StopGradientCtx>();
++        color(next);
++        for (int i = 0; i < 4; ++i)
++            context->factor[i] = next[i] - last[i], context->bias[i] = last[i];
++        pipeline.append(Op::clamp_x_1);
++        pipeline.append(Op::evenly_spaced_2_stop_gradient, context);
++    } else {
++        auto* context = memory.make<GradientCtx>();
++        const int count = kind == EvenStops ? 2 + random32() % 5 : 1 + random32() % 7;
++        for (int i = 0; i < 4; ++i) {
++            context->factors[i] = memory.makeArrayDefault<float>(count + 3);
++            context->biases[i] = memory.makeArrayDefault<float>(count + 3);
++        }
++        context->ts = memory.makeArrayDefault<float>(count + 3);
++        size_t stop = 0;
++        float t = 0;
++        if (kind == AnyStops)
++            addStop(*context, stop++, 0, flat, last);
++        for (int i = 0; i < count; ++i) {
++            // (Two stops at one place: a hard edge.)
++            float until = kind == EvenStops ? static_cast<float>(i + 1) / count : i + 1 == count ? 1 : chance(20) ? t : t + (1 - t) * unit();
++            color(next);
++            if (until > t) {
++                for (int j = 0; j < 4; ++j)
++                    factor[j] = (next[j] - last[j]) / (until - t), bias[j] = last[j] - factor[j] * t;
++                addStop(*context, stop++, t, factor, bias);
++            }
++            t = until;
++            memcpy(last, next, sizeof(last));
++        }
++        addStop(*context, stop++, 1, flat, last);
++        context->stopCount = stop;
++        if (kind == EvenStops)
++            pipeline.append(Op::clamp_x_1);
++        pipeline.append(kind == EvenStops ? Op::evenly_spaced_gradient : Op::gradient, context);
++    }
++    if (premultiply)
++        pipeline.append(Op::premul);
++}
++
++// One pipeline, as SkRasterPipelineBlitter puts them together: a source,
++// perhaps a colour filter, coverage, a blend, the store.
++static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Memory& pixels, Source source, bool wide)
++{
++    auto context = [&](void* memoryPixels) {
++        auto* result = memory.make<MemoryCtx>();
++        *result = { memoryPixels, stride };
++        return result;
++    };
++    auto constant = [&] {
++        float alpha = chance(30) ? 1 : chance(10) ? 0 : unit();
++        SkColor4f color { unit() * alpha, chance(20) ? alpha : unit() * alpha, chance(20) ? 0 : unit() * alpha, alpha };
++        pipeline.appendConstantColor(&memory, color);
++    };
++    auto* picture = memory.make<GatherCtx>();
++    picture->pixels = pixels.picture;
++    picture->stride = pictureStride;
++    picture->width = pictureWidth;
++    picture->height = pictureHeight;
++    picture->roundDownAtInteger = chance(30);
++    // A clip of a picture's alpha.
++    const bool clip = chance(15);
++    if (clip) {
++        appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
++        pipeline.append(chance(50) ? Op::gather_8888 : Op::bilerp_clamp_8888, picture);
++        pipeline.append(Op::store_src_a, pixels.alphas);
++    }
++    auto append = [&](Source source) {
++        switch (source) {
++        case Load:
++            pipeline.append(Op::load_8888, context(pixels.loaded));
++            break;
++        case Gather:
++        case Bilinear:
++            appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
++            pipeline.append(source == Gather ? Op::gather_8888 : Op::bilerp_clamp_8888, picture);
++            break;
++        case Uniform:
++            constant();
++            break;
++        default:
++            appendCoordinates(pipeline, memory, 1, 1);
++            if (chance(30))
++                pipeline.append(Op::xy_to_radius);
++            appendGradient(pipeline, memory, source, chance(50), wide);
++        }
++        if (chance(40))
++            pipeline.append(Op::swap_rb);
++    };
++    append(source);
++    static const Op blends[] = { Op::srcover, Op::srcover, Op::srcover, Op::srcin, Op::dstin, Op::dstout, Op::multiply, Op::screen };
++    if (chance(25)) {
++        // Tinted by its alpha.
++        pipeline.append(Op::move_src_dst);
++        if (chance(20))
++            pipeline.append(chance(50) ? Op::black_color : Op::white_color);
++        else
++            constant();
++        pipeline.append(Op::srcin);
++        if (chance(30)) {
++            pipeline.append(Op::move_src_dst);
++            constant();
++            pipeline.append(Op::srcin);
++        }
++    } else if (chance(20)) {
++        // Under a second source.
++        pipeline.append(Op::move_src_dst);
++        append(static_cast<Source>(random32() % SourceCount));
++        pipeline.append(blends[random32() % 8]);
++    }
++    const float scales[] = { 0, 1, 128 / 255.0f, 3 / 255.0f, unit(), unit() };
++    auto* coverage = memory.make<float>(scales[random32() % 6]);
++    if (chance(20))
++        pipeline.append(Op::scale_1_float, coverage);
++    pipeline.append(Op::clamp_01);
++    const bool swapped = chance(50);
++    int blend = random32() % 12;
++    if (blend < 2) {
++        if (clip)
++            pipeline.append(Op::scale_native, pixels.alphas);
++        if (swapped)
++            pipeline.append(Op::swap_rb);
++        pipeline.append(Op::srcover_rgba_8888, context(pixels.target));
++        return;
++    }
++    if (blend < 10) {
++        const bool before = chance(50);
++        if (before && chance(50))
++            pipeline.append(Op::scale_u8, context(pixels.mask));
++        if (before && clip)
++            pipeline.append(Op::scale_native, pixels.alphas);
++        pipeline.append(Op::load_8888_dst, context(pixels.target));
++        if (swapped)
++            pipeline.append(Op::swap_rb_dst);
++        pipeline.append(blends[blend - 2]);
++        if (!before) {
++            if (chance(30))
++                pipeline.append(Op::lerp_1_float, coverage);
++            else if (chance(50))
++                pipeline.append(Op::lerp_u8, context(pixels.mask));
++            if (clip)
++                pipeline.append(Op::lerp_native, pixels.alphas);
++        }
++    }
++    if (swapped)
++        pipeline.append(Op::swap_rb);
++    pipeline.append(Op::store_8888, context(pixels.target));
++}
++
++static void testStages(const char* what, Source source, int rounds, bool anyBytes, bool wide = false)
++{
++    Comparison comparison;
++    for (int round = 0; round < rounds; ++round) {
++        Memory pixels(anyBytes);
++        SkSTArenaAlloc<4096> memory;
++        SkRasterPipeline pipeline(&memory);
++        appendPipeline(pipeline, memory, pixels, source, wide);
++        // Any part of the target, whole rows more often than not.
++        int left = chance(60) ? 0 : random32() % 40, top = random32() % 2;
++        int count = chance(60) ? width - left : 1 + random32() % (width - left), rows = 1 + random32() % (height - top);
++        std::vector<uint32_t> results[2];
++        for (bool floats : { true, false }) {
++            memcpy(pixels.target, pixels.before, sizeof(pixels.target));
++            gForceHighPrecisionRasterPipeline = floats;
++            pipeline.run(left, top, count, rows);
++            results[floats].assign(pixels.target, pixels.target + stride * height);
++        }
++        comparison.add(results[true].data(), results[false].data(), results[true].size());
++        if (comparison.most > 1) {
++            printf("%s, round %d:", what, round);
++            pipeline.dump();
++            break;
++        }
++    }
++    gForceHighPrecisionRasterPipeline = false;
++    comparison.report(what);
++}
++
++// Every premultiplied source byte and alpha over every byte below, as
++// bytes and as channels (a source times 1.0): one row an alpha.
++static void testEveryByte()
++{
++    Comparison comparisons[2];
++    std::vector<uint32_t> source, below, results[2];
++    float whole = 1;
++    for (uint32_t alpha = 0; alpha < 256; ++alpha) {
++        source.clear();
++        below.clear();
++        for (uint32_t color = 0; color <= alpha; color += 3) {
++            for (uint32_t byte = 0; byte < 256; ++byte) {
++                source.push_back(alpha << 24 | std::min(color + 2, alpha) << 16 | std::min(color + 1, alpha) << 8 | color);
++                below.push_back(byte * 0x01010101);
++            }
++        }
++        for (bool scaled : { false, true }) {
++            Comparison& comparison = comparisons[scaled];
++            for (bool floats : { true, false }) {
++                results[floats] = below;
++                MemoryCtx from { source.data(), 0 }, to { results[floats].data(), 0 };
++                SkSTArenaAlloc<256> memory;
++                SkRasterPipeline pipeline(&memory);
++                pipeline.append(Op::load_8888, &from);
++                if (scaled)
++                    pipeline.append(Op::scale_1_float, &whole);
++                pipeline.append(Op::srcover_rgba_8888, &to);
++                gForceHighPrecisionRasterPipeline = floats;
++                pipeline.run(0, 0, source.size(), 1);
++            }
++            comparison.add(results[true].data(), results[false].data(), source.size());
++        }
++    }
++    gForceHighPrecisionRasterPipeline = false;
++    report("pipeline, every byte over every byte", comparisons[false].different, comparisons[false].pixels);
++    comparisons[true].report("pipeline, every byte over every byte as channels");
++}
++
++// A picture of rounds of drawing, each over what the floats have drawn
++// before it.
++static void testCanvas()
++{
++    constexpr int size = 200;
++    auto info = SkImageInfo::MakeN32Premul(size, size);
++    auto draw = [&](const char* what, int rounds, const std::function<void(SkCanvas&)>& body) {
++        Comparison comparison;
++        std::vector<uint32_t> before(size * size), results[2];
++        for (uint32_t& pixel : before)
++            pixel = 0xFFFFFFFF;
++        for (int round = 0; round < rounds; ++round) {
++            const uint32_t seed = random32();
++            for (bool floats : { true, false }) {
++                auto& result = results[floats];
++                result = before;
++                auto canvas = SkCanvas::MakeRasterDirect(info, result.data(), size * 4);
++                gForceHighPrecisionRasterPipeline = floats;
++                setRandom(seed);
++                body(*canvas);
++            }
++            comparison.add(results[true].data(), results[false].data(), size * size);
++            before = results[true];
++        }
++        gForceHighPrecisionRasterPipeline = false;
++        comparison.report(what);
++    };
++
++    SkBitmap bitmap;
++    bitmap.allocPixels(SkImageInfo::MakeN32Premul(90, 70));
++    for (int y = 0; y < 70; ++y) {
++        for (int x = 0; x < 90; ++x)
++            *bitmap.getAddr32(x, y) = (x / 9 + y / 7) % 3 ? premultiplied() : 0xFF000000 | x * 0x020103;
++    }
++    bitmap.setImmutable();
++    auto image = SkImages::RasterFromBitmap(bitmap);
++    auto place = [] { return SkPoint { unit() * 180 - 40, unit() * 180 - 40 }; };
++    auto paint = [] {
++        SkPaint paint;
++        paint.setAntiAlias(chance(70));
++        paint.setAlpha(chance(50) ? 255 : random32());
++        static const SkBlendMode modes[] = { SkBlendMode::kSrcOver, SkBlendMode::kSrcOver, SkBlendMode::kSrcOver, SkBlendMode::kDstIn, SkBlendMode::kDstOut, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kSrc };
++        paint.setBlendMode(modes[random32() % 8]);
++        if (chance(20))
++            paint.setColorFilter(SkColorFilters::Blend(random32(), SkBlendMode::kSrcIn));
++        return paint;
++    };
++    draw("pictures on a canvas", 1500, [&](SkCanvas& canvas) {
++        SkSamplingOptions sampling(chance(50) ? SkFilterMode::kLinear : SkFilterMode::kNearest);
++        if (chance(40))
++            canvas.clipRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(10, 10, 170, 150), 30, 20), true);
++        SkPoint at = place();
++        if (chance(30))
++            canvas.rotate(unit() * 90 - 45, 100, 100);
++        SkPaint how = paint();
++        if (chance(50))
++            canvas.drawImage(image, at.x(), at.y(), sampling, &how);
++        else
++            canvas.drawImageRect(image, SkRect::MakeXYWH(at.x(), at.y(), unit() * 200, unit() * 150), sampling, &how);
++    });
++    draw("gradients on a canvas", 1500, [&](SkCanvas& canvas) {
++        SkColor4f colors[5];
++        float stops[5] = { 0, unit(), 1, 1, 1 };
++        for (SkColor4f& color : colors)
++            color = { unit(), unit(), unit(), chance(50) ? 1 : unit() };
++        const int count = 2 + random32() % 4;
++        for (int i = 2; i < count; ++i)
++            stops[i] = chance(30) ? stops[i - 1] : stops[i - 1] + (1 - stops[i - 1]) * unit();
++        SkPoint ends[2] = { place(), place() };
++        if (chance(30))
++            ends[1].fX = ends[0].fX;
++        const bool even = chance(50);
++        SkGradient gradient({ { colors, static_cast<size_t>(count) }, even ? SkSpan<const float> { } : SkSpan<const float> { stops, static_cast<size_t>(count) }, SkTileMode::kClamp }, { });
++        auto shader = chance(60) ? SkShaders::LinearGradient(ends, gradient) : SkShaders::RadialGradient(ends[0], 1 + unit() * 90, gradient);
++        SkPaint how = paint();
++        how.setShader(shader);
++        SkPoint at = place();
++        SkRect rect = SkRect::MakeXYWH(at.x(), at.y(), unit() * 170, unit() * 120);
++        if (chance(50))
++            canvas.drawRect(rect, how);
++        else
++            canvas.drawRoundRect(rect, 12, 9, how);
++    });
++    draw("shapes and layers on a canvas", 1500, [&](SkCanvas& canvas) {
++        SkPaint how = paint();
++        SkPoint at = place();
++        SkRect rect = SkRect::MakeXYWH(at.x(), at.y(), unit() * 170, unit() * 120);
++        const bool layer = chance(40);
++        if (layer) {
++            canvas.saveLayer(nullptr, &how);
++            how = paint();
++        }
++        how.setColor(random32());
++        canvas.drawRoundRect(rect, 12, 9, how);
++        if (layer)
++            canvas.restore();
++    });
++}
++
++void testPipelines()
++{
++    lowp = SkOpts::start_pipeline_lowp;
++    highp = SkOpts::start_pipeline_highp;
++    SkOpts::start_pipeline_lowp = countLowp;
++    SkOpts::start_pipeline_highp = countHighp;
++    static const char* const names[] = { "pipeline, loaded pixels", "pipeline, nearest pixels", "pipeline, bilinear", "pipeline, two stops", "pipeline, even stops", "pipeline, any stops", "pipeline, one colour" };
++    for (int source = 0; source < SourceCount; ++source)
++        testStages(names[source], static_cast<Source>(source), 8000, false);
++    testStages("pipeline, nearest pixels of any bytes", Gather, 3000, true);
++    testStages("pipeline, bilinear of any bytes", Bilinear, 3000, true);
++    testStages("pipeline, colours out of range", AnyStops, 2000, false, true);
++    testEveryByte();
++    testCanvas();
++    SkOpts::start_pipeline_lowp = lowp;
++    SkOpts::start_pipeline_highp = highp;
++}
++
++void timePipelines()
++{
++    constexpr int size = 512;
++    std::vector<uint32_t> picture(size * size), target(size * size, 0xFFFFFFFF);
++    for (uint32_t& pixel : picture)
++        pixel = premultiplied();
++    MemoryCtx memory { target.data(), size };
++    GatherCtx gather { };
++    gather.pixels = picture.data();
++    gather.stride = size;
++    gather.width = gather.height = size;
++    float whole[] = { 3, 2 }, part[] = { 3.3f, 2.6f }, scaled[] = { 0.7f, 0.8f, 3.3f, 2.6f }, turned[] = { 0.0011f, 0.0007f, 0.1f, 0.001f, 0.0011f, 0.1f }, half = 0.5f;
++    EvenlySpaced2StopGradientCtx stops { { 0.5f, -0.3f, 0.2f, 0 }, { 0.1f, 0.9f, 0.3f, 1 } };
++    using Stages = std::vector<std::pair<Op, void*>>;
++    const std::pair<Op, void*> tint { Op::uniform_color, nullptr };
++    struct { const char* name; Stages stages; } const pipelines[] = {
++        { "picture moved by pixels, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::swap_rb, nullptr }, { Op::clamp_01, nullptr }, { Op::swap_rb, nullptr }, { Op::srcover_rgba_8888, &memory } } },
++        { "picture moved by pixels, copied", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::clamp_01, nullptr }, { Op::store_8888, &memory } } },
++        { "picture moved by parts of one, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, part }, { Op::bilerp_clamp_8888, &gather }, { Op::swap_rb, nullptr }, { Op::clamp_01, nullptr }, { Op::swap_rb, nullptr }, { Op::srcover_rgba_8888, &memory } } },
++        { "picture scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gather }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
++        { "picture as a tinted mask, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::swap_rb, nullptr }, { Op::move_src_dst, nullptr }, tint, { Op::srcin, nullptr }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
++        { "gradient, over", { { Op::seed_shader, nullptr }, { Op::matrix_2x3, turned }, { Op::clamp_x_1, nullptr }, { Op::evenly_spaced_2_stop_gradient, &stops }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
++        { "colour at half coverage, over", { tint, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::lerp_1_float, &half }, { Op::store_8888, &memory } } },
++    };
++    for (const auto& pipeline : pipelines) {
++        for (int columns : { 400, 100, 12 }) {
++            SkSTArenaAlloc<4096> arena;
++            SkRasterPipeline stages(&arena);
++            for (auto [op, context] : pipeline.stages) {
++                if (op == Op::uniform_color)
++                    stages.appendConstantColor(&arena, SkColor4f { 0.2f, 0.4f, 0.1f, 0.8f });
++                else
++                    stages.append(op, context);
++            }
++            double times[2];
++            for (bool floats : { true, false }) {
++                gForceHighPrecisionRasterPipeline = floats;
++                auto run = stages.compile();
++                const int rows = 400, rounds = floats ? 1 : 12;
++                double start = milliseconds();
++                for (int round = 0; round < rounds; ++round) {
++                    for (int y = 0; y < rows; ++y)
++                        run(5, y, columns, 1);
++                }
++                times[floats] = (milliseconds() - start) / (static_cast<double>(rounds) * rows * columns);
++            }
++            char what[80];
++            snprintf(what, sizeof(what), "%s, %d a row", pipeline.name, columns);
++            time(what, times[true], times[false]);
++        }
++    }
++    gForceHighPrecisionRasterPipeline = false;
++}
+diff --git a/projects/webkit/tests/skia/routines.cpp b/projects/webkit/tests/skia/routines.cpp
+index 4f16b343f..00ee86878 100644
+--- a/projects/webkit/tests/skia/routines.cpp
++++ b/projects/webkit/tests/skia/routines.cpp
+@@ -21,6 +21,8 @@ uint32_t random32()
+     return state ^ (state >> 15);
+ }
+ 
++void setRandom(uint32_t seed) { state = seed; }
++
+ double milliseconds()
+ {
+     timespec time;
+@@ -29,10 +31,12 @@ double milliseconds()
+ }
+ 
+ static int failures;
++void fail() { ++failures; }
+ void report(const char* what, long different, long pixels)
+ {
+     printf("%s: %ld of %ld pixels differ\n", what, different, pixels);
+-    failures += different != 0;
++    if (different)
++        fail();
+ }
+ 
+ using BlitMask = void (*)(SkPMColor*, size_t, const SkAlpha*, size_t, SkColor, int, int);
+@@ -87,7 +91,7 @@ void testMasks()
+ 
+ void time(const char* what, double before, double after)
+ {
+-    printf("%-52s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
++    printf("%-56s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
+ }
+ 
+ void timeMasks()
+@@ -128,9 +132,11 @@ int main(int count, char** arguments)
+     if (count > 1 && !strcmp(arguments[1], "--times")) {
+         timeMasks();
+         timeBlurs();
++        timePipelines();
+         return 0;
+     }
+     testMasks();
+     testBlurs();
++    testPipelines();
+     return failures != 0;
+ }
+diff --git a/projects/webkit/tests/skia/routines.expected b/projects/webkit/tests/skia/routines.expected
+index 426d68a41..6b30f5eb1 100644
+--- a/projects/webkit/tests/skia/routines.expected
++++ b/projects/webkit/tests/skia/routines.expected
+@@ -12,3 +12,18 @@ blur filter, clamped: 0 of 112000 pixels differ
+ blur filter, repeated: 0 of 112000 pixels differ
+ blur filter, mirrored: 0 of 112000 pixels differ
+ blur filter, transparent beside: 0 of 112000 pixels differ
++pipeline, loaded pixels: 10404 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, nearest pixels: 9262 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, bilinear: 28773 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, two stops: 14396 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, even stops: 12867 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, any stops: 13218 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, one colour: 16160 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, nearest pixels of any bytes: 4753 of 2385000 pixels beside the floats', by 1 at most; 3000 runs in integers, 0 in floats
++pipeline, bilinear of any bytes: 10529 of 2385000 pixels beside the floats', by 1 at most; 3000 runs in integers, 0 in floats
++pipeline, colours out of range: 48 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 3469 in floats
++pipeline, every byte over every byte: 0 of 2829056 pixels differ
++pipeline, every byte over every byte as channels: 7153 of 2829056 pixels beside the floats', by 1 at most; 512 runs in integers, 0 in floats
++pictures on a canvas: 39453 of 60000000 pixels beside the floats', by 1 at most; 153710 runs in integers, 0 in floats
++gradients on a canvas: 42258 of 60000000 pixels beside the floats', by 1 at most; 37253 runs in integers, 0 in floats
++shapes and layers on a canvas: 17708 of 60000000 pixels beside the floats', by 1 at most; 38285 runs in integers, 1309 in floats
+diff --git a/projects/webkit/tests/skia/test.h b/projects/webkit/tests/skia/test.h
+index 8d2e3b541..12a1335f2 100644
+--- a/projects/webkit/tests/skia/test.h
++++ b/projects/webkit/tests/skia/test.h
+@@ -7,9 +7,12 @@
+ 
+ // The same numbers in every run.
+ uint32_t random32();
++void setRandom(uint32_t seed);
+ // This thread's CPU time.
+ double milliseconds();
+-// Prints how many of PIXELS differ, and counts a failure if any does.
++// Counts a failure: the program's exit status.
++void fail();
++// Prints how many of PIXELS differ; if any does, it is a failure.
+ void report(const char* what, long different, long pixels);
+ // Prints the CPU time a pixel in milliseconds, Skia's and the port's.
+ void time(const char* what, double before, double after);
+@@ -18,3 +21,5 @@ void testMasks();
+ void timeMasks();
+ void testBlurs();
+ void timeBlurs();
++void testPipelines();
++void timePipelines();
+-- 
+2.43.0
+
+
+From b6332a6f8cc0d479207e9cc8235aa39c6191475a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:16:10 +0000
+Subject: [PATCH 7/7] webkit: the least and greatest of two floats inline in
+ Skia's pipeline
+
+What the port's integer stages do not cover runs in Skia's floats, which
+called the C library's fminf and fmaxf several times a stage. SkOpts.cpp
+is compiled with the port's inline ones (MlxSkiaFloats.h, -include): the
+same results, bit for bit over 27.9 million words of random pipelines'
+results. CPU time a pixel: bilinear pictures 253 to 129 ns, a repeated
+picture 162 to 68, a gradient 148 to 47, overlay 127 to 41.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  3 +-
+ .../platform/graphics/mlx/MlxSkiaFloats.h     | 22 +++++++++++++
+ projects/webkit/skia.mlx                      | 11 +++++--
+ projects/webkit/tests/skia/check.sh           |  2 ++
+ projects/webkit/tests/skia/pipeline.cpp       | 32 +++++++++++++++++++
+ projects/webkit/tests/skia/routines.expected  |  1 +
+ 6 files changed, 68 insertions(+), 3 deletions(-)
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/MlxSkiaFloats.h
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index ecc0d8dd3..d6824d8d9 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1032,7 +1032,8 @@ port has: those that github.com, Wikipedia and the saved pages ask for
+ coverage, clips and masks; source over, multiply, screen and the
+ destination's two). Any other stage (repeated pictures, colour matrices,
+ the rarer blends, floats loaded or stored) leaves the whole pipeline to
+-Skia's floats. Its colours are the floats' or 1 of 255 beside, in 5 of
++Skia's floats, whose least and greatest of two are the port's inline ones
++(MlxSkiaFloats.h, included first by skia.mlx). Its colours are the floats' or 1 of 255 beside, in 5 of
+ 1000 of the test's pixels at most. tests/skia/check.sh compares all of
+ them with Skia's (`--times`: their CPU time a pixel). The compositor
+ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+diff --git a/projects/webkit/port/platform/graphics/mlx/MlxSkiaFloats.h b/projects/webkit/port/platform/graphics/mlx/MlxSkiaFloats.h
+new file mode 100644
+index 000000000..e3a28a7b2
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/MlxSkiaFloats.h
+@@ -0,0 +1,22 @@
++// Included first in Skia's SkOpts.cpp, the raster pipeline's stages in
++// floats (projects/webkit/skia.mlx's sourceFlags(), -include). Built for no
++// vector registers they take the least and the greatest of two floats from
++// the C library, several times a stage; these are its results without the
++// call.
++#pragma once
++
++#include <math.h>
++
++// Of a number and a NaN it is the number; of the two zeros, the second.
++static inline float mlxSkiaLeast(float first, float second)
++{
++    return first < second || second != second ? first : second;
++}
++
++static inline float mlxSkiaGreatest(float first, float second)
++{
++    return first > second || second != second ? first : second;
++}
++
++#define fminf mlxSkiaLeast
++#define fmaxf mlxSkiaGreatest
+diff --git a/projects/webkit/skia.mlx b/projects/webkit/skia.mlx
+index ea55085f9..78b20b070 100644
+--- a/projects/webkit/skia.mlx
++++ b/projects/webkit/skia.mlx
+@@ -60,10 +60,17 @@ const CPU_DISPATCH = [15][]const u8{
+ // name, by which the port's asks it for what it does not cover.
+ const BLUR_ENGINE: []const u8 = "src/core/SkBlurEngine.cpp"
+ 
++// Skia's raster pipeline in floats (one of CPU_DISPATCH): compiled with
++// the port's least and greatest of two floats in place of the C library's
++// (port/platform/graphics/mlx/MlxSkiaFloats.h): the same colours in a third
++// to a half of the time.
++const PIPELINE: []const u8 = "src/core/SkOpts.cpp"
++
+ // The flags the source PATH adds to flags(): " -DSK_ENABLE_OPTIMIZE_SIZE"
+-// for the processor-dependent routines, the blur engine's other name, ""
+-// for the others.
++// for the processor-dependent routines (for the pipeline the port's header
++// first besides), the blur engine's other name, "" for the others.
+ pub fn sourceFlags(path: []const u8) -> []const u8 {
++    if std.text.same(PIPELINE, path) { return " -DSK_ENABLE_OPTIMIZE_SIZE -include projects/webkit/port/platform/graphics/mlx/MlxSkiaFloats.h" }
+     for source in CPU_DISPATCH {
+         if std.text.same(source, path) { return " -DSK_ENABLE_OPTIMIZE_SIZE" }
+     }
+diff --git a/projects/webkit/tests/skia/check.sh b/projects/webkit/tests/skia/check.sh
+index e728c7154..4fbd9824d 100755
+--- a/projects/webkit/tests/skia/check.sh
++++ b/projects/webkit/tests/skia/check.sh
+@@ -61,6 +61,8 @@ compile "$routines/SkiaPipelineMlx.cpp"
+ # (Skia's engine under its other name: skia.mlx's sourceFlags(). In front
+ # of a libSkia.a that may still have it under its own.)
+ compile "$source/src/core/SkBlurEngine.cpp" -DGetRasterBlurEngine=SkiaRasterBlurEngine
++# (And its pipeline in floats with the port's header.)
++compile "$source/src/core/SkOpts.cpp" -DSK_ENABLE_OPTIMIZE_SIZE -include "$routines/MlxSkiaFloats.h"
+ 
+ libraries=()
+ for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
+diff --git a/projects/webkit/tests/skia/pipeline.cpp b/projects/webkit/tests/skia/pipeline.cpp
+index 471d6fbd3..76f0c95c8 100644
+--- a/projects/webkit/tests/skia/pipeline.cpp
++++ b/projects/webkit/tests/skia/pipeline.cpp
+@@ -22,6 +22,7 @@
+ #include "src/core/SkRasterPipelineOpContexts.h"
+ #include "src/core/SkRasterPipelineOpList.h"
+ #include <algorithm>
++#include <bit>
+ #include <cmath>
+ #include <functional>
+ #include <string.h>
+@@ -29,6 +30,11 @@
+ 
+ extern bool gForceHighPrecisionRasterPipeline;
+ 
++// The C library's, then the port's in place of them.
++static float (*const libraryLeast)(float, float) = fminf;
++static float (*const libraryGreatest)(float, float) = fmaxf;
++#include "MlxSkiaFloats.h"
++
+ using namespace SkRasterPipelineContexts;
+ using Op = SkRasterPipelineOp;
+ 
+@@ -488,6 +494,31 @@ static void testCanvas()
+     });
+ }
+ 
++// The floats' least and greatest of two against the C library's: every
++// pair of the numbers at the edges, and any bits.
++static void testFloats()
++{
++    static const uint32_t edges[] = { 0, 0x80000000, 1, 0x80000001, 0x007FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x3F7FFFFF, 0x3F800001, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001 };
++    constexpr size_t count = std::size(edges);
++    long pairs = 0, different = 0;
++    auto compare = [&](uint32_t firstBits, uint32_t secondBits) {
++        const float first = std::bit_cast<float>(firstBits), second = std::bit_cast<float>(secondBits);
++        // (Any NaN is as good as another.)
++        auto same = [](float one, float other) { return std::bit_cast<uint32_t>(one) == std::bit_cast<uint32_t>(other) || (one != one && other != other); };
++        different += !same(libraryLeast(first, second), fminf(first, second)) || !same(libraryGreatest(first, second), fmaxf(first, second));
++        ++pairs;
++    };
++    for (size_t i = 0; i < count * count; ++i)
++        compare(edges[i / count], edges[i % count]);
++    for (int i = 0; i < 1000000; ++i) {
++        uint32_t first = random32();
++        compare(first, random32() & 1 ? random32() : first ^ (random32() & 3));
++    }
++    printf("least and greatest of two floats: %ld of %ld pairs differ\n", different, pairs);
++    if (different)
++        fail();
++}
++
+ void testPipelines()
+ {
+     lowp = SkOpts::start_pipeline_lowp;
+@@ -502,6 +533,7 @@ void testPipelines()
+     testStages("pipeline, colours out of range", AnyStops, 2000, false, true);
+     testEveryByte();
+     testCanvas();
++    testFloats();
+     SkOpts::start_pipeline_lowp = lowp;
+     SkOpts::start_pipeline_highp = highp;
+ }
+diff --git a/projects/webkit/tests/skia/routines.expected b/projects/webkit/tests/skia/routines.expected
+index 6b30f5eb1..f19cd767d 100644
+--- a/projects/webkit/tests/skia/routines.expected
++++ b/projects/webkit/tests/skia/routines.expected
+@@ -27,3 +27,4 @@ pipeline, every byte over every byte as channels: 7153 of 2829056 pixels beside
+ pictures on a canvas: 39453 of 60000000 pixels beside the floats', by 1 at most; 153710 runs in integers, 0 in floats
+ gradients on a canvas: 42258 of 60000000 pixels beside the floats', by 1 at most; 37253 runs in integers, 0 in floats
+ shapes and layers on a canvas: 17708 of 60000000 pixels beside the floats', by 1 at most; 38285 runs in integers, 1309 in floats
++least and greatest of two floats: 0 of 1000324 pairs differ
 -- 
 2.43.0
 
