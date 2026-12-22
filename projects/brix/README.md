@@ -615,7 +615,117 @@ A physical page counts who holds it (`Frames.share`, `Frames.free`):
   std) tries copy_file_range first, which on Linux gives reflinks on
   btrfs and XFS. A copy of a 570 KB file costs a few pages instead of
   139.
-- The archive's programs are pages of the boot image until written.
+- The archive's programs are pages of the boot image until written; a
+  packed file's pages are its unpacked chunks' (archive.mlx `Store`),
+  shared the same way by every program that runs, maps or copies it.
+
+## Packed files
+
+The boot archive holds every file of the live system, the large ones
+packed. A packed file is its bytes in chunks of 256 KiB
+(projects/brix/chunks.mlx): a table of little-endian 32-bit words, one
+a chunk, each where that chunk's packed bytes end (counted from the
+table's start), then the chunks, each a zlib stream of its own. So any
+chunk is unpacked without the ones before it, and a damaged one is
+found by its checksum and costs only itself. Packing in chunks costs
+about half a percent of size against one stream (64 MiB of mixed data:
+18,982,590 bytes against 18,900,092) and no time.
+
+The kernel (archive.mlx `Store`) keeps, per packed file, the pages of
+the chunks that were needed so far, under a directory frame of leaf
+frames of frame numbers. A chunk is unpacked where it is first read
+(`Vfs.read`), mapped (node_map), copied (`Vfs.copyRange`) or run (a
+page fault in a program's image), by the thread that needs it:
+
+- **Without the kernel.** The call or fault that finds a chunk missing
+  (`Vfs.wants`, asked by `Descriptors.read`, node_map and the copies;
+  `Process.imagePage`) claims it (`Store.claim`: its pages and one of
+  four unpacking buffers) and ends as a call to make again
+  (`wait.AGAIN`), or as a fault whose access is made again. On the way
+  out to the program (trap.mlx `unpackClaimed`) the processor lets the
+  kernel go, unpacks the chunk into its buffer and its pages, takes
+  the kernel again and publishes the chunk. Every other processor runs
+  the kernel meanwhile; the processor that unpacks is away, its
+  interrupts off, for one chunk (about 11 ms under QEMU's TCG, where
+  the whole of a 400 MiB file took 17 to 20 s), then its timer shares
+  it as before. A second thread that needs the same chunk finds it
+  claimed and comes again; whoever publishes first is kept. A claim
+  whose processor found nothing to run on its way out (the thread
+  that asked ended) and halts is taken back by the next processor
+  that claims: no chunk waits for a processor that sleeps. Where the
+  kernel itself needs a chunk (an ELF header and the pages a segment
+  starts and ends in, a page the kernel prepares for a call) it
+  unpacks that one with the kernel held (`Store.fetch`).
+- **The memory.** When a chunk is published, the pages of the archive
+  that its packed bytes lay in, and no other chunk's that is not
+  unpacked yet, go back to the frames (`Store.reclaim`,
+  `Frames.reclaim`): a file that was read whole costs its size less
+  its packed size (but the table's pages and the page its packed bytes
+  end in), not both. The unpacked chunks stay: they are the file from
+  then on, and nothing is unpacked twice. (An archive the firmware
+  loaded beyond the frames the kernel counts keeps its pages.)
+- **A program** started from a packed file costs what it touches: its
+  whole pages are regions of kind `IMAGE` (regions.mlx; the file and
+  the page in the region's word), filled from the store at the first
+  touch, the text shared read-only with the store's frames, a writable
+  segment's pages copy-on-write; only a segment's partial first and
+  last pages and its bss are made at the start. fork shares them like
+  any page, and a second start of the program finds its chunks there.
+  (A write to such a page of a segment its ELF says is not to be
+  written is the program's fault. The pages the loader copies, those
+  of a program from any other file among them, are writable whatever
+  the segment says, as they were, and mprotect changes neither: our
+  compilers and mlx-ld put nothing a program or its loader writes,
+  relocations among it, into such a segment.)
+- **A damaged chunk** (its packed bytes do not unpack to its size with
+  its checksum) is marked and said once in the log (`archive: NAME:
+  chunk K is damaged (its packed bytes do not unpack): a read of it
+  fails`): a read gives the bytes before it and then `io_error` (EIO),
+  a mapping of the file fails, a program that touches it ends by the
+  fault (SIGSEGV), and everything else goes on. No memory for a chunk
+  is the same error for that call, and tried again by the next.
+- A packed file that is written to becomes a file of its own that
+  shares the chunks' pages until they are written (copy on write, as
+  between files; `Vfs.copyUp`): the write is put off the same way
+  until every chunk is unpacked (`Descriptors.write`), so the
+  writer pays for them and nobody else. A file emptied (opened to be
+  written anew) unpacks nothing.
+
+Measured in QEMU (TCG, 2 GiB; a file of 400 MiB that packs into 113
+and a program of 286 MiB that packs into 81 and touches 74 pages of
+itself: projects/brix/tools/chunkprobe reads the file, is that program
+with a blob grafted on as a segment, and times a second program's
+longest wait meanwhile), before the chunks and with them:
+
+| | whole (`BRIXFS02`) | in chunks (`BRIXFS03`) |
+|---|---|---|
+| first byte of the file, one processor | 16,717 ms | 16 ms |
+| first byte of the file, two processors | 19,900 ms | 12 ms |
+| a second program's longest wait while it is read, one processor | 16,720 ms | 46 ms |
+| the same, two processors | 19,898 ms | 8 ms |
+| every byte of the file, two processors | 25,059 ms | 28,777 ms |
+| free memory the read cost | 401 MiB | 287 MiB |
+| the program started, 74 pages touched | 18,764 ms | 1,009 ms |
+| a second program's longest wait at that start | 18,701 ms | 34 ms |
+| free memory that start cost | 287 MiB | 14 MiB |
+| the program started again | 4,750 ms | 34 ms |
+
+(Every byte of the file took a seventh longer on two processors: the
+chunks' checksums, and a call made twice a chunk. On one processor the
+read shares it with the second program from the first chunk on, where
+before that program stood still for the whole unpacking. QEMU's times
+are the host's: with the host busy enough to make QEMU seven times
+slower, the two images one after the other, two processors, gave
+129,202 ms against 79 ms to the first byte, 129,268 ms against 130 ms
+for the second program's longest wait and 151,401 ms against 1,762 ms
+for the program's start, at the same memory.)
+tools/check_brix_unpack.sh holds this in QEMU with a file of 48 MiB
+and a program of 16 MiB (the bytes as on the host, the first byte and
+the second program's wait under a second, the memory, a damaged chunk
+in a file and in a program), and that brix-image makes the same image
+of the same files twice, on the host and run in brixOS, whose files
+unpack on the host to what they were (`chunkprobe extract`);
+tests/559_brix_chunks_runtime.mlx holds the format on the host.
 
 ## Snapshots
 
@@ -3284,13 +3394,15 @@ The pieces:
   DPL 3 as on Linux: a program's int3 is the fault event with vector 3,
   SIGTRAP, not a general protection fault). Then
   the kernel's segments (at 2 MiB) and the archive of files
-  (`BRIXFS02`: name, offset, size and packed bytes; `NAME=FILE` and
+  (`BRIXFS03`: name, offset, size and packed bytes; `NAME=FILE` and
   `DIRECTORY/` arguments, sorted by name), up to the kernel's arena at
-  112 MiB. A file of 64 KiB or more is packed (raw deflate, std.flate at
-  level 6) where that saves an eighth of it, but for firmware/ and
-  settings/, which the kernel takes in place at its start; the kernel
-  unpacks a packed file into pages of its own where it is first read or
-  mapped (vfs.mlx `unpackUp`, archive.mlx `Unpacker`). An archive larger
+  112 MiB. A file of 64 KiB or more is packed where that saves an eighth
+  of it, but for firmware/ and settings/, which the kernel takes in
+  place at its start: in chunks of 256 KiB, each packed on its own (a
+  zlib stream, std.flate at level 6, with its checksum), behind a table
+  of where each chunk's packed bytes end (projects/brix/chunks.mlx, the
+  one description brix-image and the kernel share; "Packed files"
+  below). The kernel never unpacks a packed file as a whole. An archive larger
   than the room below the arena (one with Voyager.app in it) lies beyond
   the kernel's part: from 144 MiB (`Memory.FREE`) on in the Multiboot
   image, after a hole of the file; where the firmware loaded the file
@@ -3300,8 +3412,9 @@ The pieces:
   maps). That may be beyond the first GiB, the only one the boot tables
   map: the kernel maps all of memory first, before anything reads the
   archive, and keeps the archive's pages out of the frames it hands out.
-  A packed file whose unpacking fails (no memory, damaged bytes) stays
-  the archive's, its pages given back, and the log says why.
+  A file an older brix-image packed in one piece (`BRIXFS02`) is not
+  read by this kernel (the log says so); `brix-image --add` to such an
+  image packs it again in chunks.
 - **The kernel** (projects/brix/kernel), Mlx without std (but
   std.flate, for the archive's packed files), written as
   types that hold their functions and constants (`Space.map`,
@@ -3336,9 +3449,11 @@ The pieces:
     chdir, mkdir, rmdir, unlink, rename, link, truncate, chmod, utimensat,
     statfs, getdents64, copy_file_range; `Compat`, Linux's paths onto
     brixOS's; /proc/self/exe (a shell runs scripts by it).
-  - archive.mlx, elf.mlx: the boot archive's files; a static ELF
-    program in any file of the file system, its segments copied into an
-    address space.
+  - archive.mlx, elf.mlx: the boot archive's files, and `Store`, the
+    unpacked chunks of its packed files ("Packed files" below); a
+    static ELF program in any file of the file system, its segments
+    copied into an address space (a packed file's: left where they are
+    until touched, process.mlx `imagePage`).
   - process.mlx: `Process`: a program from the archive (a static ELF, as
     mlx4 and mlx-ld write them) in its own `Space`, its stack (argv,
     envp, auxv) and break, its mappings as regions (regions.mlx:
@@ -4013,10 +4128,12 @@ directory (/system/programs) is looked for on the mounted volumes, as
 /volumes/VOLUME/PROGRAM/PROGRAM, the layout of a self-contained
 program's disk (tools/brix_voyager_disk.sh's voyager/voyager, for the
 lean image or one built without WebKit's tree). Voyager wants memory:
-one at its start page took 1.4 GiB in QEMU, the 656 MiB the kernel
-unpacks the program into where it first starts among them, and the
-loader copies its segments (tools/brix_voyager_shots.sh gives QEMU 6
-GiB).
+one at its start page took 1.4 GiB in QEMU when the kernel unpacked
+the whole program (656 MiB) where it first started and the loader
+copied its segments; now the kernel unpacks the chunks of it that are
+touched and the program's pages are those ("Packed files" above), a
+figure that is to be measured again (tools/brix_voyager_shots.sh gives
+QEMU 6 GiB).
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds
