@@ -432,7 +432,12 @@ tests/threads/e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of `list
 tests/threads/e6007_assign_borrow.mlx:42:11: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
 tests/threads/e6007_owner_from_borrow.mlx:31:33: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
 tests/threads/e6007_owner_wraps_borrow.mlx:78:13: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
+tests/threads/e6007_dropped_at_end.mlx:18:18: error: MLX-E6007: a borrow of `guard` cannot be returned: `guard` is dropped when this function ends
 ```
+
+The last one is a view of what a mutex guards, returned by the function
+that locked: the guard's drop unlocks, so return the value
+(`guard.read().*`), or the guard itself (`return @move(guard)`).
 
 A call that passes a borrow to a function that keeps it is found on the
 lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
