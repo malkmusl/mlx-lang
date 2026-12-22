@@ -157,6 +157,24 @@
 // the ring's time counts it). The sums, the counts and the longest of each
 // are kept for every context and for the card; a submit that never ends
 // (a ring left down) is in none of them.
+// THE LOG'S PERIODS (`periods`, from the tick). What the card did over
+// time, for a log that is read afterwards: while the card works, one line
+// every PERIOD_NS (10 s) with the uptime, of the submits seen done since
+// the line before: how many (and how many of them were the display's
+// process's), the time the ring had work, the waits and the runs of the
+// display's and of the others' (sums and longest), the order in force
+// with how many of the others' went behind work in flight, the clocks the
+// kernel keeps and the temperature the watch read last. The same moments
+// as above, summed a second time from period to period (`Period`); no
+// register is read for it. Nothing is said of a period in which no submit
+// was seen done, so an idle card adds no line; one that ends with work in
+// flight and none seen done goes on until one is. The lines go to the
+// log alone (`Hands.aside`): a serial line would hold the tick for 30 ms
+// each. The log keeps the first 256 KiB of a boot and drops the rest, so
+// the lines get rarer: after SAID_PERIODS (180, half an hour of work) one
+// a minute, after SAID_MINUTES (60) of those one in ten minutes. That is
+// some 90 KB for the first hour and a half of work and 2 KB for each hour
+// after it.
 // THE RING'S ORDER (`feed`). The card runs compute ring 0 in the order the
 // work was written to it, so the order is made before that: a submit taken
 // (its streams copied and checked) is given to the ring at once, or WAITS
@@ -422,6 +440,12 @@ pub const AWAY_NS: usize = 500000000
 // for the card's heat (the watchdog does not count that time: nothing is
 // expected to move). After it the contexts that still wait are lost.
 pub const TOO_WARM_NS: usize = 30000000000
+// How long a period of the card's work is that the log has a line of
+// (THE LOG'S PERIODS), how many lines come that often, and how many after
+// them come every sixth time as often; the rest come every sixtieth.
+pub const PERIOD_NS: usize = 10000000000
+pub const SAID_PERIODS: usize = 180
+pub const SAID_MINUTES: usize = 60
 // Why the record lists no compute ring once the ring was left down (the
 // spec's why 4).
 pub const WHY_RING_DOWN: u32 = 4
@@ -470,12 +494,15 @@ fn little(bytes: [*]const u8, at: usize, count: usize) -> usize {
 // What the kernel lends the calls beside the engines' hands: a zeroed
 // frame of the system's memory for the card (its physical address, below
 // 2^40; 0: none), a frame let go (one holder less), the kernel's address
-// of a frame's bytes. (gpu_memory_of is given its own hand: a process's
-// page at an address held for the card.)
+// of a frame's bytes; and whether what is said goes to the kernel's log
+// alone, not to the serial line and the screen (true before such a line,
+// false after it). (gpu_memory_of is given its own hand: a process's page
+// at an address held for the card.)
 pub const Hands = struct {
     frame: fn() -> usize
     free: fn(usize) -> void
     view: fn(usize) -> usize
+    aside: fn(bool) -> void
 }
 
 // A page of process `caller` at an address, held for the card: its frame
@@ -531,6 +558,20 @@ pub const Timed = struct {
 }
 
 const NO_TIMES: Timed = Timed.{ .counted = 0, .waited = 0, .ran = 0, .waitedMost = 0, .ranMost = 0 }
+
+// The period of the card's work the log's next line is of (THE LOG'S
+// PERIODS): when it began; the submits seen done since, those of the
+// process that has the display and the others'; the ring's time and the
+// count of the others' submits that went behind work in flight
+// (`Work.beside`) as they stood then; and how many lines were said.
+pub const Period = struct {
+    from: usize
+    display: Timed
+    others: Timed
+    busy: usize
+    beside: usize
+    said: usize
+}
 
 pub const Memory = struct {
     used: bool
@@ -708,11 +749,13 @@ pub const Work = struct {
     working: bool
     ownFence: usize
     passedAt: usize
-    // The times of all submits seen done; the clocks the card runs at as
-    // it said them once the engines were up (kHz; `clocksKnown` false:
-    // never read), and when; the process that has the display as the
-    // kernel's display side said it last (NONE: none).
+    // The times of all submits seen done, and those of the period the
+    // log's next line is of; the clocks the card runs at as it said them
+    // once the engines were up (kHz; `clocksKnown` false: never read), and
+    // when; the process that has the display as the kernel's display side
+    // said it last (NONE: none).
     times: Timed
+    period: Period
     clocksKnown: bool
     engineClock: usize
     memoryClock: usize
@@ -935,6 +978,7 @@ pub fn begin(w: *Work, hands: *const Hands, systemMost: usize) -> void {
     w.*.ownFence = NONE
     w.*.passedAt = 0
     w.*.times = NO_TIMES
+    w.*.period = Period.{ .from = 0, .display = NO_TIMES, .others = NO_TIMES, .busy = 0, .beside = 0, .said = 0 }
     w.*.clocksKnown = false
     w.*.engineClock = 0
     w.*.memoryClock = 0
@@ -997,6 +1041,7 @@ pub fn serve(w: *Work, e: *engines.Engines, l: *loaded.Loaded, c: *compute.Compu
     w.*.entriesAt = c.*.compute.entries
     w.*.counted = fenceWord(w) == c.*.compute.sent & 0xFFFFFFFF
     w.*.serving = true
+    periodBegins(w, now(w))
     say(w, "gpu: programs' work on compute ring 0: ")
     decimal(w, (bytes - view) / (1024 * 1024))
     say(w, " MiB of the card's memory and ")
@@ -1071,6 +1116,10 @@ fn rested(w: *Work, at: usize) -> void {
     w.*.working = false
 }
 
+// The time the ring had work in flight up to `at`, the stretch that runs
+// counted in.
+fn busyUntil(w: *const Work, at: usize) -> usize { return w.*.busyNs + (if w.*.working && at > w.*.busySince { at - w.*.busySince } else { 0 }) }
+
 // Whether the kernel's own fill in flight was given to the ring before
 // fence `fence` (so the ring passed it first).
 fn fillBefore(w: *Work, fence: usize) -> bool { return w.*.ownFence != NONE && w.*.ownFence != fence && later(w, w.*.ownFence, fence) == fence }
@@ -1102,6 +1151,7 @@ fn timed(w: *Work, q: *const Queued, at: usize) -> void {
     if begun > at { begun = at }
     const waited = if begun > q.*.taken { begun - q.*.taken } else { 0 }
     tally(&w.*.times, waited, at - begun)
+    tally(if ofDisplay(w, q.*.context) { &w.*.period.display } else { &w.*.period.others }, waited, at - begun)
     if w.*.contexts[q.*.context].used { tally(&w.*.contexts[q.*.context].times, waited, at - begun) }
 }
 
@@ -2946,12 +2996,104 @@ fn take(w: *Work) -> void {
     }
 }
 
-// The timer's tick: the entries looked at (Linux's fence fallback), and
-// the watchdog: work in flight whose fence has not moved for HANG_NS
-// leaves the ring down.
+// ---- The log's periods (the header's THE LOG'S PERIODS).
+
+// The next period begins at `at`, nothing seen done in it yet.
+fn periodBegins(w: *Work, at: usize) -> void {
+    const d = &w.*.period
+    d.*.from = at
+    d.*.display = NO_TIMES
+    d.*.others = NO_TIMES
+    d.*.busy = busyUntil(w, at)
+    d.*.beside = w.*.beside
+}
+
+// How long a period is, `said` lines after the boot's first.
+fn periodOf(said: usize) -> usize {
+    if said < SAID_PERIODS { return PERIOD_NS }
+    return if said < SAID_PERIODS + SAID_MINUTES { PERIOD_NS * 6 } else { PERIOD_NS * 60 }
+}
+
+// "; the display's waited 310 ms (4100 us the longest) and ran 4020 ms
+// (31000 us the longest)"; nothing for submits there are none of.
+fn sayGroup(w: *Work, whose: []const u8, t: *const Timed) -> void {
+    if t.*.counted == 0 { return }
+    say(w, whose)
+    say(w, " waited ")
+    decimal(w, t.*.waited / 1000000)
+    say(w, " ms (")
+    decimal(w, t.*.waitedMost / 1000)
+    say(w, " us the longest) and ran ")
+    decimal(w, t.*.ran / 1000000)
+    say(w, " ms (")
+    decimal(w, t.*.ranMost / 1000)
+    say(w, " us the longest)")
+}
+
+// The period that is over by now said in one line in the log, and the
+// next one begun.
+fn periods(w: *Work) -> void {
+    const d = &w.*.period
+    const at = now(w)
+    if at < d.*.from + periodOf(d.*.said) { return }
+    const counted = d.*.display.counted + d.*.others.counted
+    if counted == 0 {
+        if !w.*.working { periodBegins(w, at) }
+        return
+    }
+    const aside = w.*.hands.aside
+    aside(true)
+    say(w, "gpu: work, ")
+    decimal(w, (at - d.*.from + 500000000) / 1000000000)
+    say(w, " s to ")
+    decimal(w, at / 1000000000)
+    say(w, " s: ")
+    decimal(w, counted)
+    say(w, if counted == 1 { " submit seen done (the display's " } else { " submits seen done (the display's " })
+    decimal(w, d.*.display.counted)
+    say(w, "), the ring at work ")
+    decimal(w, (busyUntil(w, at) - d.*.busy) / 1000000)
+    say(w, " ms")
+    sayGroup(w, "; the display's", &d.*.display)
+    sayGroup(w, "; the others'", &d.*.others)
+    if !ordering(w) {
+        say(w, "; no order (the display's process has no context on the card)")
+    } else if w.*.budget == 0 {
+        say(w, "; the order one")
+    } else {
+        say(w, "; the order budget, ")
+        decimal(w, w.*.beside - d.*.beside)
+        say(w, " of the others' behind work in flight")
+    }
+    // (The clocks as the kernel keeps them: 0, one it does not know.)
+    if w.*.clocksKnown && w.*.engineClock != 0 {
+        say(w, "; engine ")
+        decimal(w, w.*.engineClock / 1000)
+        say(w, " MHz")
+    }
+    if w.*.clocksKnown && w.*.memoryClock != 0 {
+        say(w, if w.*.engineClock != 0 { ", memory " } else { "; memory " })
+        decimal(w, w.*.memoryClock / 1000)
+        say(w, " MHz")
+    }
+    if heatKnown(w, at) {
+        say(w, "; ")
+        decimal(w, w.*.c.*.watchDegrees)
+        say(w, " C")
+    }
+    say(w, "\n")
+    aside(false)
+    d.*.said += 1
+    periodBegins(w, at)
+}
+
+// The timer's tick: the entries looked at (Linux's fence fallback), the
+// log's line of a period that is over, and the watchdog: work in flight
+// whose fence has not moved for HANG_NS leaves the ring down.
 pub fn tick(w: *Work) -> void {
     if !w.*.serving || w.*.down { return }
     interrupted(w)
+    periods(w)
     const r = ringOf(w)
     // Work that waits while the ring takes none for the card's heat waits
     // TOO_WARM_NS at the most: a card that does not cool in that time
@@ -3088,6 +3230,13 @@ pub fn listed(w: *const Work) -> usize {
     return if count > record.MOST_PROCESSES { record.MOST_PROCESSES } else { count }
 }
 
+// Whether the engines' watch read the temperature lately at `at` (its
+// reading is `watchDegrees`).
+fn heatKnown(w: *const Work, at: usize) -> bool {
+    const watch = w.*.c
+    return watch.*.watchLast != 0 && at >= watch.*.watchLast && at - watch.*.watchLast < HEAT_FRESH_NS
+}
+
 // The card's work now into `into`, and into `processes` (room for
 // record.MOST_PROCESSES) a record for each process that holds a context,
 // the busiest first, as many as `into.processes` says. `into.served` is
@@ -3102,8 +3251,7 @@ pub fn figures(w: *Work, into: *record.Work, processes: [*]record.ProcessWork) -
     const at = now(w)
     into.*.served = true
     into.*.at = at
-    into.*.busy = w.*.busyNs
-    if w.*.working && at > w.*.busySince { into.*.busy += at - w.*.busySince }
+    into.*.busy = busyUntil(w, at)
     into.*.submits = w.*.submitted
     into.*.cardUsed = w.*.cardUsed
     into.*.cardMost = w.*.cardEnd - w.*.cardStart
@@ -3115,10 +3263,9 @@ pub fn figures(w: *Work, into: *record.Work, processes: [*]record.ProcessWork) -
     // whole degrees; not known when the watch has no reading or stopped
     // reading. The fan's turns the kernel reads nowhere while the system
     // runs: never known.
-    const watch = w.*.c
-    if watch.*.watchLast != 0 && at >= watch.*.watchLast && at - watch.*.watchLast < HEAT_FRESH_NS {
+    if heatKnown(w, at) {
         into.*.known |= record.Known.TEMPERATURE
-        into.*.temperature = @intCast(i32, watch.*.watchDegrees * 1000)
+        into.*.temperature = @intCast(i32, w.*.c.*.watchDegrees * 1000)
     }
     into.*.contexts = @intCast(u32, living(w))
     into.*.lost = @intCast(u32, w.*.lostCount)
