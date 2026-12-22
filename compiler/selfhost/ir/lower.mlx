@@ -26,6 +26,7 @@ const type_names = @import("../sema/type_names.mlx")
 const borrows = @import("../sema/borrows.mlx")
 const borrow_types = @import("../sema/borrow_types.mlx")
 const functions = @import("../sema/functions.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
 const loader_module = @import("../modules/loader.mlx")
@@ -1065,6 +1066,53 @@ fn isLiteralTyped(builder: *LirBuilder, type_id: usize) -> bool {
 
 const INITIAL_CALL_ARGUMENTS: usize = 16
 
+// The comptimeTag of a parameter that stands for the bytes of a value
+// (writeInitialCall): its comptimeInteger is their address. No kind of a
+// comptime value (comptime/value.mlx), so nothing else reads it as one.
+const INITIAL_IMAGE: u8 = 255
+
+// Whether an argument for a parameter of `type_id` is worked out as bytes
+// (initialImage) and not as a scalar first.
+fn takesImage(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    return kind == types_store.Kind.struct_type || kind == types_store.Kind.array || kind == types_store.Kind.optional || kind == types_store.Kind.float
+}
+
+// The bytes of the argument at `node_index`, a value of `type_id` known
+// when the program is built and holding no address (null apart): where
+// they are; 0 for every other value.
+fn initialImage(builder: *LirBuilder, node_index: usize, type_id: usize) -> usize {
+    if type_id == 0 { return 0 }
+    const size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
+    const image = builder.*.allocator.alloc(if size == 0 { 8 } else { size }, 8)
+    if image == null { return 0 }
+    var target = image.?
+    var index: usize = 0
+    while index < size {
+        target[index] = 0
+        index += 1
+    }
+    const inits_before = builder.*.globalInits.*.length
+    const written = writeInitialBytes(builder, node_index, type_id, target)
+    if builder.*.globalInits.*.length != inits_before {
+        builder.*.globalInits.*.length = inits_before
+        return 0
+    }
+    return if written { @intFromPtr(target) } else { 0 }
+}
+
+// The binding of the parameter that `node_index` names when it stands for
+// a value's bytes; 0 for every other expression.
+fn imageBinding(builder: *LirBuilder, node_index: usize) -> *Binding {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.named_type {
+        const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
+        if @intFromPtr(binding) != 0 && binding.*.comptimeTag == INITIAL_IMAGE { return binding }
+    }
+    unsafe { return @ptrFromInt(*Binding, 0) }
+}
+
 // A module-level variable's initializer that is a call of no literal's
 // (MLX-E9001 with the rule). The driver says the first failure of a
 // build; each later one of these is said here, so every such variable is
@@ -1101,16 +1149,27 @@ fn writeInitialCall(builder: *LirBuilder, call_index: usize, type_id: usize, tar
     if function_type.*.lhs != type_id && function_type.*.lhs != types_store.Store.placeContent(builder.*.typeStore, type_id) { return false }
     const candidate = inline_module.singleReturn(builder.*.loader, builder.*.symbolStore, symbol_index, call.extra)
     if !candidate.eligible || inlineSymbolActive(builder, symbol_index) { return false }
-    // The arguments, as the variable's module has them.
+    // The arguments, as the variable's module has them: a scalar by its
+    // value, every other (a literal, a call of a literal's, a float) as
+    // the bytes of a value of its parameter's type, copied where the
+    // literal names the parameter.
     var tags: [INITIAL_CALL_ARGUMENTS]u8 = undefined
     var integers: [INITIAL_CALL_ARGUMENTS]isize = undefined
     var argument = call.rhs
     var count: usize = 0
     while argument != ast.NONE && count < call.extra {
-        const given = lowerComptimeValue(builder, argument)
-        if given.kind != comptime_value.Kind.integer && given.kind != comptime_value.Kind.boolean { return false }
-        tags[count] = @intCast(u8, @intFromEnum(given.kind))
-        integers[count] = given.integer
+        const parameter_type = types_store.Store.extraAt(builder.*.typeStore, function_type.*.extraStart + count)
+        var given = comptime_value.invalid()
+        if !takesImage(builder, parameter_type) { given = lowerComptimeValue(builder, argument) }
+        if given.kind == comptime_value.Kind.integer || given.kind == comptime_value.Kind.boolean {
+            tags[count] = @intCast(u8, @intFromEnum(given.kind))
+            integers[count] = given.integer
+        } else {
+            const image = initialImage(builder, argument, parameter_type)
+            if image == 0 { return false }
+            tags[count] = INITIAL_IMAGE
+            integers[count] = @bitCast(isize, image)
+        }
         argument = ast_store.Store.get(getNodes(builder), argument).next
         count += 1
     }
@@ -1219,8 +1278,27 @@ fn writeInitialBytes(builder: *LirBuilder, given_index: usize, type_id: usize, t
         node_index = ast_store.Store.get(nodes, node_index).lhs
     }
     if node_index == ast.NONE { return false }
+    // (So is `@move(value)` the value, of an initializer's parameter.)
+    const moved = ast_store.Store.get(nodes, node_index)
+    if moved.tag == ast.Tag.builtin_call && moved.lhs != ast.NONE && namesLocalBinding(builder, moved.lhs, 0) && builtins.lookup(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, moved.mainToken) == builtins.Kind.move { node_index = moved.lhs }
     const node = ast_store.Store.get(nodes, node_index)
     const value_type = types_store.Store.get(builder.*.typeStore, type_id)
+    // A parameter that stands for an argument's bytes: those bytes. (As a
+    // `?T`'s payload they are written further down.)
+    const bound = imageBinding(builder, node_index)
+    if @intFromPtr(bound) != 0 {
+        if bound.*.typeId == type_id || bound.*.typeId == types_store.Store.placeContent(builder.*.typeStore, type_id) {
+            const width = types_store.Store.sizeOf(builder.*.typeStore, bound.*.typeId)
+            const source = unsafe { @ptrFromInt([*]const u8, @bitCast(usize, bound.*.comptimeInteger)) }
+            var copied: usize = 0
+            while copied < width {
+                target[copied] = source[copied]
+                copied += 1
+            }
+            return true
+        }
+        if !isTaggedOptional(builder, type_id) { return false }
+    }
     // A tagged optional: its payload's bytes and then the tag, 1 (null and
     // undefined leave it zeroed: absent). A `?f64` holding 0.0 is all zero
     // bytes but the tag.
@@ -3730,6 +3808,7 @@ fn lowerFunction(builder: *LirBuilder, node_index: usize) -> usize {
     const returns_in_memory = aggregate_copy.isMemoryType(builder.*.typeStore, return_type)
     var label = lir.labelInst(return_type, function_symbol)
     if returns_in_memory { label.flags = lir.FLAG_RETURN_SLOT }
+    if name_len == 4 && thread_table.handsBack(currentPath(builder), unsafe { name_ptr[0..name_len] }) { label.flags = label.flags | lir.FLAG_HANDS_BACK }
     lir.addInst(builder.*.lir, label)
     const bindings_len = builder.*.bindings.*.length
     const binding_components_len = builder.*.bindingComponents.*.length

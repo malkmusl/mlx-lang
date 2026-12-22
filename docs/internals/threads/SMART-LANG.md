@@ -846,8 +846,12 @@ A **`@shared` place** is a global, local or field whose type is
    global's bytes (`globalIndexFor`, `ir/lower.mlx:594`). The `init`
    of `Mutex`, `Atomic`, `Once`, `Lazy` and the like has that shape (IF
    5.3). Anything else stays E9001. As built (step 16): the arguments
-   are integers and bools known at compile time; a field or an element
-   of the literal may itself be made by such a call; a literal that
+   are integers and bools known at compile time; since the join of step
+   19 also floats, null, struct and array literals and calls of this
+   form, whose bytes are written once and copied where the literal names
+   the parameter, plainly or as `@move(value)` (`Mutex(Queue,
+   1).init(Queue.{ ... })`, IF 2.1, was E9001 for both reasons); a field
+   or an element of the literal may itself be made by such a call; a literal that
    holds an address (a string, a function, another global's address) is
    E9001 too, because an address word of a variable is written at
    program start from the expression as the variable's module reads it,
@@ -1553,6 +1557,18 @@ Details:
   function's own storage is followed whatever its type, so an address
   laundered through a local integer is still seen
   (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
+- *A system call keeps nothing* (step 19). The solve took it for a call
+  into code the compiler does not see, so every lock of a borrowed object
+  was refused: `m.lock()` hands the address of its word to a futex. A
+  system call is given numbers, and the kernel is done with the memory
+  they name when it returns; the calls that do keep an address (a
+  mapping, an upcall's handler) are T2 rows, called inside `unsafe`.
+- *`WaitList.link` keeps nothing* (step 19; `thread_table.handsBack`,
+  T1): the parking lot links a waiter's record into the object's list,
+  with the address of both, and the wait takes the record out before it
+  returns, whoever wins. Without the row a `Condition`, a `Channel` or a
+  `Latch` could only be used at module level. **The owner's to confirm,
+  with `SharedAllocator`'s row.**
 - *T1's trusted parameters are not exempt yet*: the table arrives with
   step 21.
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
