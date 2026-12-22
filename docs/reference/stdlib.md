@@ -2638,8 +2638,10 @@ chunks, the connection's end, 404, too large, slow, cut short,
 redirects) and a session against a TLS server that sends only its own
 certificate; `tests/730_issuer_reach_runtime.mlx` checks which addresses
 are near, and that a listener on 127.0.0.1 gets no connection for a
-server that is not on this machine; `tools/check_tls.sh` runs std.tls
-against `openssl s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
+server that is not on this machine;
+`tests/731_x509_answer_hostile_runtime.mlx` reads answers with hostile
+bytes in them, nothing mapped past them; `tools/check_tls.sh` runs
+std.tls against `openssl s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
 127.0.0.1 offering the issuer (found as DER, PEM and PKCS #7 and behind
 a redirect, missing, too large, slow, another certificate, a
 certificate that names its own address, a redirect in a circle, https
