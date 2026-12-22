@@ -38,6 +38,7 @@
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const page_allocator = @import("../../../std/bootstrap/page_allocator.mlx")
 const lir = @import("./lir.mlx")
+const types_store = @import("../sema/types/store.mlx")
 
 pub const Result = struct {
     regions: usize
@@ -1023,13 +1024,63 @@ fn callArguments(a: *Analysis, inst: *lir.Inst) -> bool {
 // remembers the instruction it began at (the store, or the call into
 // unseen code), so that the refusal can name the place.
 //
-// It reads values as `step` does, without their types: an integer read
-// through a parameter and stored counts as an address would.
+// It asks one thing more than `step`, the type of what is read
+// (readTypes): a number is no borrow (sema/borrow_types.mlx, ADDRESS), so
+// a number read from memory, the length of a slice and a call's result of
+// a number's type hold nothing of what they were read from, and
+// `count = v.length` keeps nothing of `v`. An address made a number in
+// the function itself (`@intFromPtr`) is followed on: into a local of the
+// function and out of it again (HELD_NUMBERS: an integer read from the
+// allocation is kept). An instruction without a type, and a program made
+// by hand without a type store, are read as `step` reads them.
+//
+// A system call keeps nothing: it is given numbers, and the kernel is done
+// with the memory they name when the call returns (`wait` on a lock's
+// word, a write of a list's items). The few that do keep an address (a
+// mapping, an upcall's handler) are the wrapper's author's to answer for:
+// a call of one stands inside `unsafe` (spec/00-language/unsafe.xml).
+//
+// And a function whose label says so (lir.FLAG_HANDS_BACK, table T1)
+// keeps nothing: what it stores is taken out again before the wait it
+// belongs to returns.
 //
 // The first solve's flags are not touched: what `move` does is the same
 // with and without this.
 const HELD: u8 = 1
 const HELD_CONTENTS: u8 = 2
+// Of an allocation of the function: a number read from it is kept.
+const HELD_NUMBERS: u8 = 4
+
+// The type store of the program the next `run` reads (the driver).
+var types: *types_store.Store = undefined
+var has_types = false
+
+pub fn readTypes(store: *types_store.Store) -> void {
+    types = store
+    has_types = true
+}
+
+fn isNumberType(type_id: usize) -> bool {
+    if !has_types || type_id == lir.NONE || type_id == 0 || type_id >= types_store.Store.count(types) { return false }
+    const kind = types_store.Store.get(types, type_id).*.kind
+    return kind == types_store.Kind.integer || kind == types_store.Kind.float || kind == types_store.Kind.bool_type || kind == types_store.Kind.enum_type || kind == types_store.Kind.error_set || kind == types_store.Kind.void_type
+}
+
+fn isAddressType(type_id: usize) -> bool {
+    if !has_types || type_id == lir.NONE || type_id == 0 || type_id >= types_store.Store.count(types) { return false }
+    const kind = types_store.Store.get(types, type_id).*.kind
+    return kind == types_store.Kind.pointer || kind == types_store.Kind.many_pointer || kind == types_store.Kind.slice
+}
+
+fn isSliceType(type_id: usize) -> bool {
+    return isAddressType(type_id) && types_store.Store.get(types, type_id).*.kind == types_store.Kind.slice
+}
+
+// Whether the instruction takes the length out of a slice.
+fn isLength(a: *Analysis, inst: *lir.Inst) -> bool {
+    if inst.*.opcode != lir.Opcode.tuple_element || inst.*.arg0 >= a.*.count || inst.*.arg1 != 1 { return false }
+    return isSliceType(lir.instAt(a.*.ir, inst.*.arg0).*.typeId)
+}
 
 fn hold(a: *Analysis, allocator: allocator_module.Allocator) -> void {
     const count = a.*.count
@@ -1057,10 +1108,10 @@ fn hold(a: *Analysis, allocator: allocator_module.Allocator) -> void {
 
 inline fn keep(a: *Analysis, value: usize, bit: u8, by: usize) -> void {
     if value == lir.NONE || value >= a.*.count { return }
-    if a.*.held[value] & bit != 0 { return }
+    if a.*.held[value] & bit != 0 || (bit == HELD_NUMBERS && a.*.held[value] & HELD_CONTENTS != 0) { return }
     a.*.held[value] = a.*.held[value] | bit
     if bit == HELD { a.*.heldBy[value] = by } else { a.*.contentsBy[value] = by }
-    if value > a.*.cursor || bit == HELD_CONTENTS { a.*.again = true }
+    if value > a.*.cursor || bit != HELD { a.*.again = true }
 }
 
 inline fn keeps(a: *Analysis, value: usize, bit: u8) -> bool {
@@ -1075,6 +1126,7 @@ fn isResultSlot(a: *Analysis, root: usize) -> bool {
 }
 
 fn holdFunction(a: *Analysis, function: usize) -> bool {
+    if lir.instAt(a.*.ir, a.*.functionStarts[function]).*.flags & lir.FLAG_HANDS_BACK != 0 { return false }
     const start = a.*.functionStarts[function] + 1
     const end = functionEnd(a, function)
     const before = heldParams(a, function)
@@ -1113,9 +1165,9 @@ fn holdStep(a: *Analysis, index: usize) -> void {
     const by = a.*.heldBy[index]
     const inst = lir.instAt(a.*.ir, index)
     if kind == KIND_UNARY {
-        keep(a, inst.*.arg0, HELD, by)
+        if !isLength(a, inst) { keep(a, inst.*.arg0, HELD, by) }
     } else if kind == KIND_LOAD {
-        keepLoaded(a, inst.*.arg0, by)
+        keepLoaded(a, inst.*.arg0, isNumberRead(inst), by)
     } else if kind == KIND_BINARY {
         keep(a, inst.*.arg0, HELD, by)
         keep(a, inst.*.arg1, HELD, by)
@@ -1125,7 +1177,7 @@ fn holdStep(a: *Analysis, index: usize) -> void {
         keepExtras(a, inst.*.arg0, inst.*.arg1, by)
     } else if kind == KIND_STORE {
         if a.*.flags[index] & BINDING != 0 {
-            if keeps(a, inst.*.arg0, HELD_CONTENTS) { keep(a, inst.*.arg1, HELD, a.*.contentsBy[inst.*.arg0]) }
+            if keepsValue(a, inst.*.arg0, inst.*.arg1) { keep(a, inst.*.arg1, HELD, a.*.contentsBy[inst.*.arg0]) }
         } else {
             keepStored(a, inst.*.arg0, inst.*.arg1, index)
         }
@@ -1138,13 +1190,14 @@ fn holdStep(a: *Analysis, index: usize) -> void {
         // Handed back: the caller's to watch.
     } else if kind == KIND_RMW {
         keepStored(a, inst.*.arg0, inst.*.arg1, index)
-        if held { keepLoaded(a, inst.*.arg0, by) }
+        if held { keepLoaded(a, inst.*.arg0, isNumberType(inst.*.typeId), by) }
     } else if kind == KIND_CMPXCHG {
         keepStored(a, inst.*.arg0, inst.*.arg2, index)
-        if held { keepLoaded(a, inst.*.arg0, by) }
+        if held { keepLoaded(a, inst.*.arg0, isNumberType(inst.*.typeId), by) }
     } else if kind == KIND_CALL {
         // A call through a pointer keeps what it is given, but for the
-        // storage for its result.
+        // storage for its result. (A system call keeps nothing.)
+        if inst.*.opcode == lir.Opcode.syscall { return }
         keep(a, inst.*.arg0, HELD, index)
         if returnsIntoSlot(inst) {
             keepExtras(a, inst.*.arg1 + 1, inst.*.arg2 - 1, index)
@@ -1169,10 +1222,31 @@ fn keepExtras(a: *Analysis, start: usize, length: usize, by: usize) -> void {
     }
 }
 
+// Whether what is kept of the allocation `root` takes in `value`, stored
+// there: anything once an address read from it is kept; a number, or a
+// value of no known type, when a number is.
+fn keepsValue(a: *Analysis, root: usize, value: usize) -> bool {
+    if keeps(a, root, HELD_CONTENTS) { return true }
+    if !keeps(a, root, HELD_NUMBERS) || value >= a.*.count { return false }
+    return !isAddressType(lir.instAt(a.*.ir, value).*.typeId)
+}
+
+// Whether a load reads a number: by its type, its flag, or its width
+// (no address is shorter than 8 bytes).
+fn isNumberRead(inst: *lir.Inst) -> bool {
+    if isNumberType(inst.*.typeId) { return true }
+    return has_types && inst.*.opcode == lir.Opcode.load && inst.*.typeId == lir.NONE && (inst.*.flags & lir.FLAG_NUMBER != 0 || (inst.*.arg1 != 0 && inst.*.arg1 < 8))
+}
+
 // A value read through `address` is kept: so is what the memory it was
-// read from holds.
-fn keepLoaded(a: *Analysis, address: usize, by: usize) -> void {
+// read from holds. (A number read from memory that is not the function's
+// own is a number.)
+fn keepLoaded(a: *Analysis, address: usize, number: bool, by: usize) -> void {
     const root = rootOf(a, address)
+    if number {
+        if root != lir.NONE && isLocal(a, root) { keep(a, root, HELD_NUMBERS, by) }
+        return
+    }
     if root != lir.NONE {
         keep(a, root, HELD_CONTENTS, by)
     } else {
@@ -1189,7 +1263,7 @@ fn keepStored(a: *Analysis, address: usize, value: usize, at: usize) -> void {
     if root == lir.NONE {
         keep(a, value, HELD, at)
     } else if isLocal(a, root) {
-        if keeps(a, root, HELD_CONTENTS) { keep(a, value, HELD, a.*.contentsBy[root]) }
+        if keepsValue(a, root, value) { keep(a, value, HELD, a.*.contentsBy[root]) }
     } else if !isResultSlot(a, root) {
         keep(a, value, HELD, at)
     }
@@ -1197,16 +1271,21 @@ fn keepStored(a: *Analysis, address: usize, value: usize, at: usize) -> void {
 
 fn keepCopied(a: *Analysis, destination: usize, source: usize, at: usize) -> void {
     const target = rootOf(a, destination)
+    const origin = rootOf(a, source)
     var by = at
     if target != lir.NONE {
         if isLocal(a, target) {
-            if !keeps(a, target, HELD_CONTENTS) { return }
             by = a.*.contentsBy[target]
+            if !keeps(a, target, HELD_CONTENTS) {
+                // (The numbers of another allocation of the function may
+                // be addresses it made numbers.)
+                if keeps(a, target, HELD_NUMBERS) && origin != lir.NONE && isLocal(a, origin) { keep(a, origin, HELD_NUMBERS, by) }
+                return
+            }
         } else if isResultSlot(a, target) {
             return
         }
     }
-    const origin = rootOf(a, source)
     if origin != lir.NONE {
         keep(a, origin, HELD_CONTENTS, by)
     } else {
@@ -1233,7 +1312,9 @@ fn heldOfParameter(a: *Analysis, cursor: usize, end: usize, out: *ParameterFacts
     out.*.contents = false
     var at = cursor
     var more = at < end
-    while more {
+    // (A slice's second word is its length, a number.)
+    const slice = more && isSliceType(lir.instAt(a.*.ir, a.*.params[cursor]).*.typeId)
+    while more && !(slice && at > cursor) {
         const param = a.*.params[at]
         if out.*.heldBy == lir.NONE && a.*.held[param] & HELD != 0 { out.*.heldBy = a.*.heldBy[param] }
         if out.*.contentsBy == lir.NONE && a.*.held[param] & HELD_CONTENTS != 0 { out.*.contentsBy = a.*.contentsBy[param] }
@@ -1243,6 +1324,7 @@ fn heldOfParameter(a: *Analysis, cursor: usize, end: usize, out: *ParameterFacts
         // The parameter's words: its first, then those without a type.
         more = at < end && lir.instAt(a.*.ir, a.*.params[at]).*.typeId == lir.NONE
     }
+    while at < end && lir.instAt(a.*.ir, a.*.params[at]).*.typeId == lir.NONE { at += 1 }
     return at
 }
 
@@ -1255,7 +1337,7 @@ fn keepArguments(a: *Analysis, inst: *lir.Inst, index: usize) -> void {
     const slot = returnsIntoSlot(inst)
     // Through what this function keeps the call's result, if it does.
     var result_by = lir.NONE
-    if a.*.held[index] & HELD != 0 { result_by = a.*.heldBy[index] }
+    if a.*.held[index] & HELD != 0 && !isNumberType(inst.*.typeId) { result_by = a.*.heldBy[index] }
     if slot && result_by == lir.NONE {
         const storage = lir.getExtra(a.*.ir, inst.*.arg1)
         const root = rootOf(a, storage)

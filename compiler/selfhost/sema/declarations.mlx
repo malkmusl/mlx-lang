@@ -353,9 +353,15 @@ pub fn immutableWrite(source: []const u8, path: []const u8, tokens: Buffer, node
     return false
 }
 
-// Whether the place at `node_index` is memory of a module-level `const`:
-// the constant named alone, or a field or an element of an array of it
-// (no step through an address).
+// Whether the symbol is a constant that is a value (no function).
+fn isValueConstant(symbols: *SymbolStore, symbol_index: usize) -> bool {
+    const flags = symbols_module.symbolAt(symbols, symbol_index).*.flags
+    return flags & symbols_module.FLAG_CONSTANT != 0 && flags & (symbols_module.FLAG_FUNCTION | symbols_module.FLAG_EXTERN | symbols_module.FLAG_PARAMETER) == 0
+}
+
+// Whether the place at `node_index` is memory of a module-level `const`,
+// this module's or an imported one's: the constant named alone, or a field
+// or an element of an array of it (no step through an address).
 fn isStaticConstant(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> bool {
     if node_index == ast.NONE { return false }
     const node = ast_store.Store.get(nodes, node_index)
@@ -363,7 +369,7 @@ fn isStaticConstant(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         const token = lexer.tokenAt(tokens, node.mainToken)
         const pointer = tokenPointer(source, tokens, node.mainToken)
         const found = symbols_module.lookup(scope, pointer, token.length)
-        if !found.0 || symbols_module.symbolAt(symbols, found.1).*.flags & symbols_module.FLAG_CONSTANT == 0 { return false }
+        if !found.0 || !isValueConstant(symbols, found.1) { return false }
         // (Declared by the module, not by a function: found in the scope
         // that has no parent.)
         var root = scope
@@ -379,6 +385,10 @@ fn isStaticConstant(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         const base = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if base.0 == 0 { return false }
         const kind = types_module.get(types, base.0).*.kind
+        if kind == types_module.Kind.module {
+            const member = moduleMemberSymbol(source, path, tokens, nodes, types, symbols, scope, node)
+            return member.0 && isValueConstant(symbols, member.1)
+        }
         if kind != types_module.Kind.struct_type && kind != types_module.Kind.tuple { return false }
         return isStaticConstant(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
     }
@@ -392,12 +402,14 @@ fn isStaticConstant(source: []const u8, path: []const u8, tokens: Buffer, nodes:
 
 // LOCAL to IMMUTABLE (spec/00-language/threads.xml, Conversions): whether
 // the value at `node_index`, of the unqualified address type `found`, is
-// given where the `@immutable` address `expected` is wanted and is
-// constant, static memory: a string literal, or the address of a
-// module-level `const` (of a field or an element of one). Nothing else
-// becomes immutable by being given.
-pub fn liftsToImmutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, found: TypeId, expected: TypeId, return_type: TypeId) -> bool {
-    if found == 0 || expected == 0 || node_index == ast.NONE || node_index >= nodes.*.length { return false }
+// given where the `@immutable` address `wanted` is taken (or an optional of
+// one) and is constant, static memory: a string literal, or the address of
+// a module-level `const` (of a field or an element of one, or a slice of
+// its elements). Nothing else becomes immutable by being given. The
+// constant is noted, so that it has static memory (classes.noteLift).
+pub fn liftsToImmutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, found: TypeId, wanted: TypeId, return_type: TypeId) -> bool {
+    if found == 0 || wanted == 0 || node_index == ast.NONE || node_index >= nodes.*.length { return false }
+    const expected = classes.wantedAddress(types, wanted)
     if types_module.addressClass(types, expected) != types_module.FLAG_IMMUTABLE || types_module.addressClass(types, found) != 0 { return false }
     const found_kind = types_module.get(types, found).*.kind
     if found_kind != types_module.Kind.pointer && found_kind != types_module.Kind.slice && found_kind != types_module.Kind.many_pointer { return false }
@@ -405,10 +417,13 @@ pub fn liftsToImmutable(source: []const u8, path: []const u8, tokens: Buffer, no
     if !types_module.isCoercible(types, types_module.qualify(types, found, types_module.MARK_IMMUTABLE), expected) { return false }
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.string_literal || node.tag == ast.Tag.byte_string_literal { return true }
-    if node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.ampersand {
-        return isStaticConstant(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+    var of_constant = node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.ampersand
+    if node.tag == ast.Tag.slice_expression {
+        const sliced = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+        of_constant = sliced.0 != 0 && types_module.get(types, sliced.0).*.kind == types_module.Kind.array
     }
-    return false
+    if !of_constant || !isStaticConstant(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) { return false }
+    return classes.noteLift(types, nodes, node_index)
 }
 
 // Whether a value of type `found` at `node_index` goes where `expected`
@@ -1916,12 +1931,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     if node.tag == ast.Tag.float_literal { return -> (types_module.primitive(types, types_module.Kind.comptime_float_type), 0) }
     if node.tag == ast.Tag.boolean_literal { return -> (types_module.primitive(types, types_module.Kind.bool_type), 0) }
     if node.tag == ast.Tag.unsafe_expression {
-        // (`unsafe { expression }`: what is typed in it is inside unsafe.)
-        const outside = scope.*.insideUnsafe
-        scope.*.insideUnsafe = true
-        const inside = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
-        scope.*.insideUnsafe = outside
-        return inside
+        return expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
     }
     if node.tag == ast.Tag.null_literal { return -> (types_module.primitive(types, types_module.Kind.null_type), 0) }
     if node.tag == ast.Tag.undefined_literal { return -> (types_module.primitive(types, types_module.Kind.undefined_type), 0) }
@@ -2016,7 +2026,8 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             }
             if atomic_arguments.computesAddress(types, builtin_kind, first_value_type, atomic_operation) { unsafe_boundary.atomicAddress(source, path, tokens, node.mainToken, atomic_operation_token) }
         }
-        if builtin_kind == builtins.Kind.bitCast { unsafe_boundary.bitCast(source, path, tokens, types, node.mainToken, first_value_type, second_type) }
+        const class_refused = (builtin_kind == builtins.Kind.bitCast || builtin_kind == builtins.Kind.alignCast) && classes.cast(source, path, tokens, types, symbols, node.mainToken, builtin_kind == builtins.Kind.alignCast, first_value_type, second_type)
+        const bitcast_refused = builtin_kind == builtins.Kind.bitCast && !class_refused && unsafe_boundary.bitCast(source, path, tokens, types, node.mainToken, first_value_type, second_type)
         if builtin_kind == builtins.Kind.import {
             if !module_model.hasImportType(node.extra) { return -> (0, 0) }
             return -> (module_model.decodeImportType(node.extra), 0)
@@ -2040,8 +2051,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             }
         }
         // `@bitCast` from or to a non-copyable type makes a second owner
-        // or takes one apart: it needs `unsafe` (said by the walk).
-        if builtin_kind == builtins.Kind.bitCast && !scope.*.insideUnsafe {
+        // or takes one apart: it needs `unsafe` (said by the walk, unless
+        // the raw boundary refused the place for the address it holds).
+        if builtin_kind == builtins.Kind.bitCast && !class_refused && !bitcast_refused && !unsafe_boundary.tokenInside(source, tokens, node.mainToken) {
             const target_copyable = first_value_type == 0 || types_module.get(types, first_value_type).*.copyability == types_module.Copyability.copyable
             const source_copyable = second_type == 0 || types_module.get(types, second_type).*.copyability == types_module.Copyability.copyable
             if !target_copyable || !source_copyable { ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.BITCAST_OUTSIDE_UNSAFE) }
@@ -2158,7 +2170,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         // is taken, `&place.field`; read, it is read through the place.)
         var in_place = false
         if types_module.get(types, base_type).*.flags & types_module.FLAG_SHARED_PLACE != 0 {
-            if classes.afterAmpersand(tokens, nodes, node_index) {
+            if classes.afterAmpersand(tokens, nodes, node_index) && !classes.isAddress(types, base_type) {
                 base_type = types_module.placeContent(types, base_type)
                 in_place = true
             } else {
@@ -2184,6 +2196,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                         const analyzed = symbols_module.symbolAt(symbols, symbol_index)
                         return -> (analyzed.*.typeId, analyzed.*.valueTypeId)
                     }
+                    // (Another module's value: the ownership walk asks
+                    // which one a name stands for.)
+                    ownership_table.noteSymbol(@intFromPtr(nodes), node_index, symbol_index)
                     return -> (declaration.*.typeId, declaration.*.valueTypeId)
                 }
                 declaration_index += 1
@@ -2250,7 +2265,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                 if base_type_value.*.kind == types_module.Kind.slice && sameName(field_pointer, field_token.length, @ptrCast([*]const u8, "pointer"), 7) {
                     const element = base_type_value.*.lhs
                     const constant = base_type_value.*.flags & types_module.FLAG_CONSTANT != 0
-                    return -> (types_module.pointer(types, element, constant, false, true), 0)
+                    return -> (types_module.derivedFrom(types, types_module.pointer(types, element, constant, false, true), types_module.addressClass(types, base_type)), 0)
                 }
             }
         }
@@ -2365,7 +2380,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         var container_type = held.0
         var shared_element = false
         if types_module.get(types, held.0).*.flags & types_module.FLAG_SHARED_PLACE != 0 {
-            if classes.afterAmpersand(tokens, nodes, node_index) {
+            // (A place that holds a slice or a many-pointer is read to reach
+            // an element: `&view[i]` reads `view`.)
+            if classes.afterAmpersand(tokens, nodes, node_index) && !classes.isAddress(types, held.0) {
                 container_type = types_module.placeContent(types, held.0)
                 shared_element = true
             } else {
@@ -2409,8 +2426,15 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         // call's result) is a slice of constants. (A parameter's array is
         // the caller's own storage: a `[]T` of it would write there.)
         var is_const = container_type.*.flags & types_module.FLAG_CONSTANT != 0
-        if container_type.*.kind == types_module.Kind.array { is_const = !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
-        return -> (types_module.slice(types, child_type, is_const), 0)
+        const of_array = container_type.*.kind == types_module.Kind.array
+        if of_array { is_const = !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
+        const made = types_module.slice(types, child_type, is_const)
+        if !types.*.classesMade { return -> (made, 0) }
+        // (A slice of an `@immutable` or a `@shared` address is one, and
+        // so is the slice of an array reached through an `@immutable` one.)
+        if !of_array { return -> (types_module.derivedFrom(types, made, types_module.addressClass(types, container.0)), 0) }
+        if is_const && throughImmutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) { return -> (types_module.derivedFrom(types, made, types_module.FLAG_IMMUTABLE), 0) }
+        return -> (made, 0)
     }
     if node.tag == ast.Tag.range_expression {
         const lower = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
@@ -2439,6 +2463,8 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         }
         if operator == lexer.Kind.dot_question {
             if operand_type.*.kind != types_module.Kind.optional { return -> (0, 0) }
+            // (`&place.?` reads whether the place holds one.)
+            if operand_type.*.flags & types_module.FLAG_SHARED_PLACE != 0 { return -> (types_module.get(types, classes.placeRead(source, path, tokens, nodes, types, node.lhs, operand.0)).*.lhs, 0) }
             return -> (operand_type.*.lhs, 0)
         }
         if operator == lexer.Kind.ampersand {
@@ -2454,8 +2480,12 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             if operand_type.*.flags & types_module.FLAG_SHARED_PLACE != 0 {
                 return -> (types_module.qualify(types, types_module.pointer(types, types_module.placeContent(types, operand.0), false, false, false), types_module.MARK_SHARED), 0)
             }
+            // (The address of what is reached through an `@immutable`
+            // address is one: `&v[0]`, `&p.*.field`.)
             const is_const = !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
-            return -> (types_module.pointer(types, operand.0, is_const, false, false), 0)
+            const made = types_module.pointer(types, operand.0, is_const, false, false)
+            if is_const && types.*.classesMade && throughImmutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) { return -> (types_module.derivedFrom(types, made, types_module.FLAG_IMMUTABLE), 0) }
+            return -> (made, 0)
         }
         if operator == lexer.Kind.bang {
             if operand_type.*.kind != types_module.Kind.bool_type { return -> (0, 0) }

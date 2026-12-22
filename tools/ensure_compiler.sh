@@ -7,7 +7,8 @@
 # every machine, so a crash address from one machine finds its place on
 # another). When only the bootstrap-built zig-out/bin/mlx1 is there (or
 # nothing: then zig builds mlx0, which builds it), mlx4 is built from it in two stages
-# (mlx1 builds the compiler, which builds itself). When mlx4 is older than
+# (mlx1 builds the compiler, which builds itself); an mlx1 too old for the
+# sources is built anew the same way first. When mlx4 is older than
 # the compiler's sources and
 # lacks something they added since (each feature below has a probe), it is
 # rebuilt in two stages (mlx4 builds the new compiler, which builds itself;
@@ -1471,6 +1472,30 @@ types_memory_classes() {
     [[ $works == 1 ]]
 }
 
+# Whether $1 follows the borrows (Smart Threads step L4;
+# spec/00-language/ownership.xml, Borrows): the walk over a typed body,
+# over a generic function's instance, and the rule of a call that keeps
+# what it is given, each by one place it refuses; std.owned, a program
+# whose borrows are all in order, and one whose generic instances take
+# part exit 13. tests/run_borrows.sh holds every fixture.
+follows_borrows() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/owned_box_runtime threads/borrow_binding_runtime threads/borrow_generic_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
+        "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
+        "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1480,8 +1505,8 @@ passes_tests() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for name in "$@"; do
         status=0
-        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
-            "$probe/$name" > /dev/null 2>&1 || status=$?
+        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/${name##*/}" > /dev/null 2>&1; then
+            "$probe/${name##*/}" > /dev/null 2>&1 || status=$?
         else
             status=1
         fi
@@ -1713,6 +1738,7 @@ probes=(
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
@@ -1793,39 +1819,65 @@ rebuild_with() {
     return 0
 }
 
-# The bootstrap compiler zig-out/bin/mlx1 (built when missing: zig builds
-# mlx0 from compiler/bootstrap, mlx0 builds the self-hosted compiler; what
-# build.mlx's bootstrap group does too); its path on stdout, or failure.
+# The bootstrap compiler zig-out/bin/mlx1: zig builds mlx0 from
+# compiler/bootstrap, mlx0 builds the self-hosted compiler (what
+# build.mlx's bootstrap group does too). It is built when missing, and
+# with "fresh" also when there is one: that one may be months older than
+# the sources and not know their syntax. mlx0 is built again only when a
+# source of its own is newer (without zig the one there is used as it
+# is). The path on stdout, or failure, which leaves an older mlx1 there.
 bootstrap_seed() {
-    if [[ ! -x zig-out/bin/mlx1 ]]; then
-        if [[ ! -x zig-out/bin/mlx0 ]]; then
-            if ! command -v zig > /dev/null; then
-                echo "ensure_compiler.sh: no bootstrap compiler (zig-out/bin/mlx1) and no zig to build one" >&2
+    if [[ "${1:-}" == fresh || ! -x zig-out/bin/mlx1 ]]; then
+        local sources=missing
+        if [[ -x zig-out/bin/mlx0 ]]; then
+            sources=$(find compiler/bootstrap -name '*.zig' -newer zig-out/bin/mlx0 | to_end head -n 1)
+        fi
+        if [[ -n "$sources" ]]; then
+            if command -v zig > /dev/null; then
+                echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
+                mkdir -p zig-out/bin
+                zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
+            elif [[ ! -x zig-out/bin/mlx0 ]]; then
+                echo "ensure_compiler.sh: no bootstrap compiler that builds these sources (zig-out/bin/mlx1), no zig-out/bin/mlx0 and no zig to build one" >&2
                 return 1
             fi
-            echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
-            mkdir -p zig-out/bin
-            zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
         fi
         echo "building the bootstrap compiler zig-out/bin/mlx1 with mlx0" >&2
         tools/version_module.sh >&2 || return 1
-        zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1 >&2 || return 1
+        if ! zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1.next >&2; then
+            rm -f zig-out/bin/mlx1.next
+            return 1
+        fi
+        mv zig-out/bin/mlx1.next zig-out/bin/mlx1
     fi
     echo zig-out/bin/mlx1
 }
 
-if [[ ! -x $canonical ]]; then
-    seed=$(bootstrap_seed) || exit 1
+# The canonical compiler built from the bootstrap compiler: from the mlx1
+# that is there, and when that one cannot (it is older than what the
+# sources use), from one built anew.
+rebuild_from_bootstrap() {
+    local seed had=no
+    if [[ -x zig-out/bin/mlx1 ]]; then had=yes; fi
+    seed=$(bootstrap_seed) || return 1
     echo "building the canonical compiler $canonical from $seed" >&2
-    rebuild_with "$seed" || exit 1
+    if rebuild_with "$seed"; then return 0; fi
+    if [[ $had == no ]]; then return 1; fi
+    echo "$seed is older than the sources: building it anew" >&2
+    seed=$(bootstrap_seed fresh) || return 1
+    echo "building the canonical compiler $canonical from $seed" >&2
+    rebuild_with "$seed"
+}
+
+if [[ ! -x $canonical ]]; then
+    rebuild_from_bootstrap || exit 1
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
         echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
-            seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }
-            rebuild_with "$seed" || { echo "ensure_compiler.sh: $canonical stays as it is" >&2; exit 1; }
+            rebuild_from_bootstrap || { echo "ensure_compiler.sh: $canonical stays as it is; the bootstrap compiler needs zig (./mlx build bootstrap)" >&2; exit 1; }
         fi
     fi
 fi

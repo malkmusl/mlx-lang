@@ -2,8 +2,9 @@
 // constant as they lie in memory, (N + 63) / 64 words of 64 bits, the
 // lowest first, the top word's bits above N sign- or zero-extended
 // (canonical), as include/__mlxcc_wide.c keeps them at run time. The
-// parser's constants and the initializers of globals are made here; the
-// arithmetic of a program runs in that C runtime.
+// parser's constants, the constant expressions (eval.wideValue) and the
+// initializers of globals are made here; the arithmetic of a program runs
+// in that C runtime.
 const base = @import("./base.mlx")
 const types = @import("./types.mlx")
 
@@ -44,7 +45,8 @@ pub fn convert(address: usize, to: usize, source: usize, from: usize) -> void {
     const toCount = types.limbs(to)
     const topWord = word(source + @intCast(usize, (fromCount - 1) * 8))
     const fill: u64 = if !types.isUnsigned(from) && (topWord >> 63) != 0 { ~@intCast(u64, 0) } else { 0 }
-    const buffer = base.alloc(@intCast(usize, toCount * 8))
+    const mark = base.scratchMark()
+    const buffer = base.scratch(@intCast(usize, toCount * 8))
     var index: i64 = 0
     while index < toCount {
         const v = if index < fromCount { word(source + @intCast(usize, index * 8)) } else { fill }
@@ -52,6 +54,7 @@ pub fn convert(address: usize, to: usize, source: usize, from: usize) -> void {
         index += 1
     }
     base.copy(address, buffer, @intCast(usize, toCount * 8))
+    base.releaseScratch(mark)
     canon(address, to)
 }
 
@@ -77,4 +80,212 @@ pub fn payloadFrom64(v: u64, from: usize, ty: usize) -> usize {
     const signed = !types.isUnsigned(from) && types.kind(from) != types.BOOL && types.kind(from) != types.PTR
     from64(payload, v, signed, ty)
     return payload
+}
+
+// --- arithmetic of constants: the limbs of `ty` at `to` made from those at `a`
+// and `b`, canonical and of the same type -------------------------------------------
+
+fn at(address: usize, index: i64) -> usize { return address + @intCast(usize, index * 8) }
+
+pub fn add(to: usize, a: usize, b: usize, ty: usize) -> void {
+    const count = types.limbs(ty)
+    var carry: u64 = 0
+    var index: i64 = 0
+    while index < count {
+        const x = word(at(a, index))
+        const v = x +% word(at(b, index))
+        const s = v +% carry
+        carry = if v < x || s < v { 1 } else { 0 }
+        setWord(at(to, index), s)
+        index += 1
+    }
+    canon(to, ty)
+}
+
+pub fn subtract(to: usize, a: usize, b: usize, ty: usize) -> void {
+    const count = types.limbs(ty)
+    var borrow: u64 = 0
+    var index: i64 = 0
+    while index < count {
+        const x = word(at(a, index))
+        const y = word(at(b, index))
+        const v = x -% y
+        setWord(at(to, index), v -% borrow)
+        borrow = if x < y || v < borrow { 1 } else { 0 }
+        index += 1
+    }
+    canon(to, ty)
+}
+
+// (`to` is neither `a` nor `b`.)
+pub fn multiply(to: usize, a: usize, b: usize, ty: usize) -> void {
+    const halves = types.limbs(ty) * 2
+    clear(to, ty)
+    var i: i64 = 0
+    while i < halves {
+        const x = half(a, i)
+        var carry: u64 = 0
+        var j: i64 = 0
+        while i + j < halves {
+            const v = x * half(b, j) + half(to, i + j) + carry
+            setHalf(to, i + j, v & 4294967295)
+            carry = v >> 32
+            j += 1
+        }
+        i += 1
+    }
+    canon(to, ty)
+}
+
+// The low 64 bits.
+pub fn low(a: usize) -> i64 { return @bitCast(i64, word(a)) }
+
+fn half(address: usize, index: i64) -> u64 {
+    const v = word(at(address, index / 2))
+    return if index % 2 == 0 { v & 4294967295 } else { v >> 32 }
+}
+
+fn setHalf(address: usize, index: i64, v: u64) -> void {
+    const place = at(address, index / 2)
+    if index % 2 == 0 { setWord(place, word(place) & 18446744069414584320 | v) } else { setWord(place, word(place) & 4294967295 | (v << 32)) }
+}
+
+pub fn clear(to: usize, ty: usize) -> void {
+    var index: i64 = 0
+    while index < types.limbs(ty) {
+        setWord(at(to, index), 0)
+        index += 1
+    }
+}
+
+pub fn isZero(a: usize, ty: usize) -> bool {
+    var index: i64 = 0
+    while index < types.limbs(ty) {
+        if word(at(a, index)) != 0 { return false }
+        index += 1
+    }
+    return true
+}
+
+fn isNegative(a: usize, ty: usize) -> bool { return !types.isUnsigned(ty) && word(at(a, types.limbs(ty) - 1)) >> 63 != 0 }
+
+// Whether a < b, as values of `ty`.
+pub fn less(a: usize, b: usize, ty: usize) -> bool {
+    if isNegative(a, ty) != isNegative(b, ty) { return isNegative(a, ty) }
+    return below(a, b, ty)
+}
+
+// Whether a < b, as unsigned limbs.
+fn below(a: usize, b: usize, ty: usize) -> bool {
+    var index = types.limbs(ty)
+    while index > 0 {
+        index -= 1
+        const x = word(at(a, index))
+        const y = word(at(b, index))
+        if x != y { return x < y }
+    }
+    return false
+}
+
+// a / b, or a % b when `remainder` (truncated, as C's); b is not 0.
+pub fn divide(to: usize, a: usize, b: usize, ty: usize, remainder: bool) -> void {
+    const size = @intCast(usize, types.limbs(ty) * 8)
+    const limbs = types.limbs(ty)
+    // The magnitudes: of the most negative value too, as unsigned limbs.
+    const mark = base.scratchMark()
+    const rest = base.scratch(size)
+    const by = base.scratch(size)
+    const quotient = base.scratch(size)
+    const work = base.scratch(size)
+    base.copy(rest, a, size)
+    base.copy(by, b, size)
+    if isNegative(a, ty) { negate(rest, ty) }
+    if isNegative(b, ty) { negate(by, ty) }
+    var bit = limbs * 64
+    while bit > 0 {
+        bit -= 1
+        // work = work * 2 + the next bit of the dividend.
+        const out = word(at(work, limbs - 1)) >> 63 != 0
+        var index = limbs - 1
+        while index > 0 {
+            setWord(at(work, index), (word(at(work, index)) << 1) | (word(at(work, index - 1)) >> 63))
+            index -= 1
+        }
+        setWord(work, (word(work) << 1) | ((word(at(rest, bit / 64)) >> @intCast(u6, bit % 64)) & 1))
+        if out || !below(work, by, ty) {
+            var borrow: u64 = 0
+            index = 0
+            while index < limbs {
+                const x = word(at(work, index))
+                const y = word(at(by, index))
+                const v = x -% y
+                setWord(at(work, index), v -% borrow)
+                borrow = if x < y || v < borrow { 1 } else { 0 }
+                index += 1
+            }
+            setWord(at(quotient, bit / 64), word(at(quotient, bit / 64)) | (@intCast(u64, 1) << @intCast(u6, bit % 64)))
+        }
+    }
+    const negative = if remainder { isNegative(a, ty) } else { isNegative(a, ty) != isNegative(b, ty) }
+    base.copy(to, if remainder { work } else { quotient }, size)
+    base.releaseScratch(mark)
+    canon(to, ty)
+    if negative { negate(to, ty) }
+}
+
+pub const AND: u8 = 0
+pub const OR: u8 = 1
+pub const XOR: u8 = 2
+
+pub fn bitwise(to: usize, a: usize, b: usize, ty: usize, operation: u8) -> void {
+    var index: i64 = 0
+    while index < types.limbs(ty) {
+        const x = word(at(a, index))
+        const y = word(at(b, index))
+        setWord(at(to, index), if operation == AND { x & y } else if operation == OR { x | y } else { x ^ y })
+        index += 1
+    }
+}
+
+// The limbs at `to` inverted in place.
+pub fn invert(to: usize, ty: usize) -> void {
+    var index: i64 = 0
+    while index < types.limbs(ty) {
+        setWord(at(to, index), ~word(at(to, index)))
+        index += 1
+    }
+    canon(to, ty)
+}
+
+// a << count (`to` is not `a`; a count below 0 or of the width and more
+// is undefined: all bits out).
+pub fn shiftLeft(to: usize, a: usize, count: i64, ty: usize) -> void {
+    clear(to, ty)
+    if count < 0 || count >= types.at(ty).*.bits { return }
+    const whole = count / 64
+    const bits = @intCast(u6, count % 64)
+    var index = whole
+    while index < types.limbs(ty) {
+        const low = if bits != 0 && index > whole { word(at(a, index - whole - 1)) >> @intCast(u6, 64 - @intCast(u32, bits)) } else { 0 }
+        setWord(at(to, index), (word(at(a, index - whole)) << bits) | low)
+        index += 1
+    }
+    canon(to, ty)
+}
+
+// a >> count, by the sign of a signed type.
+pub fn shiftRight(to: usize, a: usize, count: i64, ty: usize) -> void {
+    const limbs = types.limbs(ty)
+    const fill: u64 = if isNegative(a, ty) { ~@intCast(u64, 0) } else { 0 }
+    const by = if count < 0 || count >= limbs * 64 { limbs * 64 } else { count }
+    const whole = by / 64
+    const bits = @intCast(u6, by % 64)
+    var index: i64 = 0
+    while index < limbs {
+        const low = if index + whole < limbs { word(at(a, index + whole)) } else { fill }
+        const high = if index + whole + 1 < limbs { word(at(a, index + whole + 1)) } else { fill }
+        setWord(at(to, index), if bits == 0 { low } else { (low >> bits) | (high << @intCast(u6, 64 - @intCast(u32, bits))) })
+        index += 1
+    }
+    canon(to, ty)
 }

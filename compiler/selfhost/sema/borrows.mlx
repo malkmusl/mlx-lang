@@ -6,8 +6,9 @@
 // bound where it is declared and never assigned, so the rules need no
 // flow analysis: one reading of a function's body in the order of its
 // text, with the bindings that are in scope. This module is that reading's
-// memory and its judgement. The walk over a function's typed nodes tells
-// it what it meets (a binding something can be borrowed from, a value
+// memory and its judgement. The walk over a function's typed nodes
+// (borrow_walk.mlx, which asks borrow_types.mlx what a type is to the
+// rules) tells it what it meets (a binding something can be borrowed from, a value
 // made from a borrow, a declaration, a mutable use, a move, an
 // assignment, a return, an argument list); the module keeps the borrow
 // bindings with what each was made from, and refuses:
@@ -30,20 +31,11 @@
 // themselves (tests/threads/borrow_rules_model.mlx).
 //
 // The second half is the table of marks: which call arguments are
-// borrows, by module, generic instance and argument node. The lowering
+// borrows, by module (its node store), generic instance and argument node. The lowering
 // reads it for each call it makes (ir/lower.mlx, noteBorrowArguments) and
 // sets lir.BorrowMark; ir/escape.mlx and ir/thread_check.mlx decide the
 // rest on the lowered program. A program in which nothing is marked has
 // an empty table, and the lowering asks one question of it per call.
-//
-// JOIN (docs/internals/threads/SMART-THREADS.md, step 17). What is not
-// here yet is the walk itself: it reads what typing left for each node
-// (step 14's sema/ownership_table.mlx: a node's type, its symbol, its
-// receiver flags) and asks the classes of step 16 (is this type
-// class-qualified, an owner, of a @local type; which classes of address
-// it holds), neither of which this branch has. `resultOf` and the events
-// below are what it calls; `ResultShape` and `ARGUMENT_*` are the
-// questions it answers from the types.
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 
 pub const NONE: usize = 18446744073709551615
@@ -51,7 +43,7 @@ pub const MAX_BINDINGS: usize = 128
 pub const MAX_PARENTS: usize = 6
 pub const MAX_REFUSALS: usize = 64
 pub const MAX_WORDS: usize = 200
-const MAX_BLOCKS: usize = 64
+const MAX_BLOCKS: usize = 256
 const MAX_LISTS: usize = 16
 const MAX_ENTRIES: usize = 64
 
@@ -71,6 +63,12 @@ pub const PARAMETER: u8 = 4
 // The binding's type is an owner: as a borrow binding it stays in the
 // function that built it.
 pub const OWNER: u8 = 8
+// The anchor stands for what a value read from memory points at (root 2,
+// last clause): an address of a class-qualified type read from a field, an
+// element or a module's variable, or given by a call that took no borrow.
+// The function that reads it does not know whose it is. Its name is what
+// it was read through.
+pub const LOADED: u8 = 16
 
 // How an anchor stops standing still.
 pub const MOVED: u8 = 0
@@ -135,6 +133,9 @@ pub fn refusalCount() -> usize { return refusal_count }
 pub fn refusalAt(index: usize) -> *Refusal { return &refusals[index] }
 pub fn bindingCount() -> usize { return binding_count }
 
+// The walk met more than it follows (loops within loops): as `over`.
+pub fn tooMany() -> void { over = true }
+
 pub fn enterBlock() -> void {
     if block_depth == MAX_BLOCKS {
         over = true
@@ -172,7 +173,7 @@ fn nameOf(binding: usize) -> []const u8 {
 
 // A binding something can be borrowed from comes into scope.
 pub fn anchor(symbol: usize, name: []const u8, flags: u8) -> usize {
-    return declare(symbol, name, ANCHOR | (flags & (PARAMETER | OWNER)))
+    return declare(symbol, name, ANCHOR | (flags & (PARAMETER | OWNER | LOADED)))
 }
 
 // The binding of `symbol` that is in scope (the innermost), NONE when the
@@ -270,15 +271,37 @@ pub fn resultOf(shape: ResultShape, arguments: Value, classes: u8) -> Value {
     return none()
 }
 
+var reached: [MAX_BINDINGS]bool = undefined
+
+// Notes in `reached` what `binding` was made from, down to the binding
+// `least`. (A parent is declared before its child: one pass from the
+// child down meets each binding once, whatever ways lead to it.)
+fn reach(binding: usize, least: usize) -> void {
+    var index: usize = 0
+    while index <= binding {
+        reached[index] = false
+        index += 1
+    }
+    reached[binding] = true
+    var at = binding + 1
+    while at > least {
+        at -= 1
+        if reached[at] {
+            index = 0
+            while index < binding_parent_count[at] {
+                reached[binding_parents[at * MAX_PARENTS + index]] = true
+                index += 1
+            }
+        }
+    }
+}
+
 // Whether `ancestor` is `binding` or something it was made from.
 fn comesFrom(binding: usize, ancestor: usize) -> bool {
     if binding == ancestor { return true }
-    var index: usize = 0
-    while index < binding_parent_count[binding] {
-        if comesFrom(binding_parents[binding * MAX_PARENTS + index], ancestor) { return true }
-        index += 1
-    }
-    return false
+    if ancestor > binding { return false }
+    reach(binding, ancestor)
+    return reached[ancestor]
 }
 
 // The anchor a binding was first made from: what a message calls
@@ -294,13 +317,20 @@ fn rootName(value: Value) -> []const u8 {
     return nameOf(rootOf(value.parents[0]))
 }
 
+// What a message calls the anchor of `value`.
+pub fn anchorName(value: Value) -> []const u8 { return rootName(value) }
+
+// The flags of a binding (ANCHOR, BORROW, PARAMETER, OWNER, LOADED).
+pub fn flagsOf(binding: usize) -> u8 { return binding_flags[binding] }
+
 // Whether every anchor `binding` comes from is a parameter.
 fn fromParameters(binding: usize) -> bool {
-    if binding_flags[binding] & BORROW == 0 || binding_parent_count[binding] == 0 { return binding_flags[binding] & PARAMETER != 0 }
-    var index: usize = 0
-    while index < binding_parent_count[binding] {
-        if !fromParameters(binding_parents[binding * MAX_PARENTS + index]) { return false }
-        index += 1
+    reach(binding, 0)
+    var at: usize = 0
+    while at <= binding {
+        const last = binding_flags[at] & BORROW == 0 || binding_parent_count[at] == 0
+        if reached[at] && last && binding_flags[at] & PARAMETER == 0 { return false }
+        at += 1
     }
     return true
 }
@@ -492,11 +522,16 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
         if !fromParameters(value.parents[index]) {
             const refusal = refuse(E6007, node)
             if refusal == null { return }
+            const root = rootOf(value.parents[index])
             put(refusal.?, "a borrow of ")
-            putName(refusal.?, nameOf(rootOf(value.parents[index])))
+            putName(refusal.?, nameOf(root))
             put(refusal.?, " cannot be returned: ")
-            putName(refusal.?, nameOf(rootOf(value.parents[index])))
-            put(refusal.?, " ends with this function")
+            if binding_flags[root] & LOADED != 0 {
+                put(refusal.?, "what it points at was read from memory, and this function does not know how long that lives")
+            } else {
+                putName(refusal.?, nameOf(root))
+                put(refusal.?, " ends with this function")
+            }
             return
         }
         index += 1
@@ -505,6 +540,54 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
         const refusal = refuse(E6007, node)
         if refusal != null { put(refusal.?, "this value borrows more owners than the compiler follows and cannot be returned") }
     }
+}
+
+// `value` leaves the blocks entered since there were `base` bindings, by a
+// `break` at `node`: what it borrows, told in the bindings that stay. A
+// borrow binding that goes stands for what it was made from; an anchor
+// that goes is refused. (LOADED anchors among them: `loadedLeft`.)
+pub fn leaving(value: Value, base: usize, node: usize) -> Value {
+    loaded_left = NONE
+    var kept = none()
+    kept.wide = value.wide
+    var index: usize = 0
+    while index < value.count {
+        kept = join(kept, staying(value.parents[index], base, node))
+        index += 1
+    }
+    return kept
+}
+
+var loaded_left: usize = NONE
+
+// The LOADED anchor the last `leaving` met among the bindings that go
+// (NONE: none): the walk declares it again where the value arrives.
+pub fn loadedLeft() -> usize { return loaded_left }
+
+fn staying(binding: usize, base: usize, node: usize) -> Value {
+    if binding < base { return of(binding) }
+    var value = none()
+    reach(binding, base)
+    var at = binding + 1
+    while at > 0 {
+        at -= 1
+        if !reached[at] { continue }
+        if at < base {
+            value = join(value, of(at))
+        } else if binding_flags[at] & LOADED != 0 {
+            loaded_left = at
+        } else if binding_flags[at] & BORROW == 0 {
+            const refusal = refuse(E6007, node)
+            if refusal != null {
+                put(refusal.?, "a borrow of ")
+                putName(refusal.?, nameOf(at))
+                put(refusal.?, " cannot leave the loop: ")
+                putName(refusal.?, nameOf(at))
+                put(refusal.?, " ends with its block")
+            }
+        }
+    }
+    return value
 }
 
 // An argument list begins: a call's (CALL) or a literal's members
@@ -596,10 +679,15 @@ pub fn listEnd(node: usize) -> void {
 // ---------------------------------------------------------------------------
 // The marks: which call arguments are borrows.
 
+// lir.MARK_CONTENTS, which this module does not import: what the callee
+// reads through the argument is asked too.
+pub const CONTENTS: usize = 1
+
 pub const Mark = struct {
-    // The argument's expression: its module, the generic instance whose
-    // body it is read in (NONE: none), its node.
-    moduleId: usize
+    // The argument's expression: its module (the address of its node
+    // store, which semantic analysis and the lowering both hold), the
+    // generic instance whose body it is read in (NONE: none), its node.
+    module: usize
     instance: usize
     node: usize
     // lir.MARK_CONTENTS, lir.MARK_BLOCK_CALL.
@@ -642,33 +730,35 @@ pub fn markAt(index: usize) -> *Mark {
     unsafe { return @ptrFromInt(*Mark, @intFromPtr(marks) + index * @sizeOf(Mark)) }
 }
 
-fn markKey(module_id: usize, instance: usize, node: usize) -> usize {
-    return (module_id * 1000003 + instance * 8191 + node) * 2654435761
+fn markKey(module: usize, instance: usize, node: usize) -> usize {
+    // (Kept to 64 bits: a product of 32-bit words.)
+    const word = (((module >> 4) & 16777215) * 1021 + (instance & 16777215) * 8191 + node) & 4294967295
+    return (word * 2654435761) >> 8
 }
 
 fn markInsert(number: usize) -> void {
     const entry = markAt(number)
-    var bucket = markKey(entry.*.moduleId, entry.*.instance, entry.*.node) & (mark_index_capacity - 1)
+    var bucket = markKey(entry.*.module, entry.*.instance, entry.*.node) & (mark_index_capacity - 1)
     while mark_index[bucket] != 0 { bucket = (bucket + 1) & (mark_index_capacity - 1) }
     mark_index[bucket] = number + 1
 }
 
 // The mark of this argument, NONE when it has none.
-pub fn findMark(module_id: usize, instance: usize, node: usize) -> usize {
+pub fn findMark(module: usize, instance: usize, node: usize) -> usize {
     if mark_count == 0 { return NONE }
-    var bucket = markKey(module_id, instance, node) & (mark_index_capacity - 1)
+    var bucket = markKey(module, instance, node) & (mark_index_capacity - 1)
     while mark_index[bucket] != 0 {
         const entry = markAt(mark_index[bucket] - 1)
-        if entry.*.moduleId == module_id && entry.*.instance == instance && entry.*.node == node { return mark_index[bucket] - 1 }
+        if entry.*.module == module && entry.*.instance == instance && entry.*.node == node { return mark_index[bucket] - 1 }
         bucket = (bucket + 1) & (mark_index_capacity - 1)
     }
     return NONE
 }
 
 // Notes that the argument written at `node` is a borrow of `name`.
-pub fn mark(module_id: usize, instance: usize, node: usize, flags: usize, name: []const u8) -> void {
+pub fn mark(module: usize, instance: usize, node: usize, flags: usize, name: []const u8) -> void {
     if !mark_has_allocator { return }
-    const known = findMark(module_id, instance, node)
+    const known = findMark(module, instance, node)
     if known != NONE {
         markAt(known).*.flags = markAt(known).*.flags | flags
         return
@@ -709,7 +799,7 @@ pub fn mark(module_id: usize, instance: usize, node: usize, flags: usize, name: 
         }
     }
     const added = markAt(mark_count)
-    added.*.moduleId = module_id
+    added.*.module = module
     added.*.instance = instance
     added.*.node = node
     added.*.flags = flags

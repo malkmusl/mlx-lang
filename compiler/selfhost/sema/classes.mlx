@@ -20,6 +20,8 @@ const symbols_module = @import("../symbols.mlx")
 const diagnostic = @import("../diagnostic.mlx")
 const literal_fit = @import("./literal_fit.mlx")
 const type_names = @import("./type_names.mlx")
+const unsafe_boundary = @import("./unsafe_boundary.mlx")
+const borrow_types = @import("./borrow_types.mlx")
 
 const Buffer = lexer.Buffer
 const NodeStore = ast_store.Store
@@ -40,8 +42,8 @@ var said_count: usize = 0
 // The depth checks that wait for a layout: the pointee names a struct or
 // a union that is still being laid out where the address type is formed
 // (`Link { next: ?@owned(*Link) }`). settle() judges them when every
-// declaration is typed.
-const WAITING: usize = 256
+// declaration is typed. None is left out: a program may have any number
+// of such types, so the table grows (tests/run_classes.sh, `linked`).
 const Waiting = struct {
     sourcePointer: [*]const u8
     sourceLength: usize
@@ -52,7 +54,8 @@ const Waiting = struct {
     judged: usize
     what: usize
 }
-var waiting: [WAITING]Waiting = undefined
+var waiting: [*]Waiting = undefined
+var waiting_capacity: usize = 0
 var waiting_count: usize = 0
 
 // What holds the LOCAL address, for the message.
@@ -80,9 +83,11 @@ fn hashOf(path: []const u8, start: usize, code: diagnostic.Code, message: []cons
     return hash | 1
 }
 
-// `message` with `code` at the bytes `start` to `end` of the file, once.
+// `message` with `code` at the bytes `start` to `end` of the file, once;
+// of what is wrong with one use of a `@shared` place, the first that is
+// found (a copy of `rows[i]` is a read of `rows[i]` and of `rows`).
 pub fn failAt(source: []const u8, path: []const u8, start: usize, end: usize, code: diagnostic.Code, message: []const u8) -> void {
-    const hash = hashOf(path, start, code, message)
+    const hash = hashOf(path, start, code, if code == diagnostic.Code.unsynchronized_shared_access { "" } else { message })
     var index: usize = 0
     while index < said_count {
         if said[index] == hash { return }
@@ -175,7 +180,7 @@ fn addName(text: [*]u8, length: *usize, pointer: [*]const u8, name_length: usize
 // value.
 fn describeLocal(types: *TypeStore, symbols: *SymbolStore, id: usize, text: [*]u8, length: *usize, depth: usize) -> void {
     const leaf = carried(types, id)
-    if leaf == 0 || depth > 16 { return }
+    if leaf == 0 || depth > types_module.MAX_VALUE_DEPTH { return }
     const value = types_module.get(types, leaf)
     if value.*.kind == Kind.tuple && value.*.flags & types_module.FLAG_LOCAL == 0 {
         var element: usize = 0
@@ -223,7 +228,7 @@ fn describeLocal(types: *TypeStore, symbols: *SymbolStore, id: usize, text: [*]u
 // complete yet: its class is not known.
 fn layoutPending(types: *TypeStore, id: usize, depth: usize) -> bool {
     const leaf = carried(types, id)
-    if leaf == 0 || depth > 16 { return false }
+    if leaf == 0 || depth > types_module.MAX_VALUE_DEPTH { return false }
     const value = types_module.get(types, leaf)
     if value.*.kind == Kind.tuple {
         var element: usize = 0
@@ -256,6 +261,27 @@ fn sayDepth(source: []const u8, path: []const u8, start: usize, end: usize, type
     failAt(source, path, start, end, diagnostic.Code.shared_placement, bytes[0..length])
 }
 
+// Room for one more depth check that waits; false when there is no memory
+// for it.
+fn roomToWait(types: *TypeStore) -> bool {
+    if waiting_count < waiting_capacity { return true }
+    const capacity = if waiting_capacity == 0 { 64 } else { waiting_capacity * 2 }
+    const memory = types.*.allocator.alloc(capacity * @sizeOf(Waiting), @alignOf(Waiting))
+    if memory == null { return false }
+    unsafe {
+        const grown = @ptrCast([*]Waiting, memory.?)
+        var index: usize = 0
+        while index < waiting_count {
+            grown[index] = waiting[index]
+            index += 1
+        }
+        if waiting_capacity != 0 { types.*.allocator.free(@ptrCast([*]u8, waiting), waiting_capacity * @sizeOf(Waiting), @alignOf(Waiting)) }
+        waiting = grown
+    }
+    waiting_capacity = capacity
+    return true
+}
+
 // The depth check of the type a constructor made: `judged` (the pointee,
 // or a place's content) holds no LOCAL address.
 fn checkDepth(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, judged: usize, what: usize) -> void {
@@ -265,11 +291,15 @@ fn checkDepth(source: []const u8, path: []const u8, tokens: Buffer, types: *Type
         sayDepth(source, path, token.start, token.start + token.length, types, symbols, judged, what)
         return
     }
-    if !layoutPending(types, judged, 0) || waiting_count >= WAITING { return }
+    if !layoutPending(types, judged, 0) { return }
     var index: usize = 0
     while index < waiting_count {
-        if waiting[index].start == token.start && waiting[index].judged == judged && waiting[index].pathLength == path.length { return }
+        if waiting[index].start == token.start && waiting[index].judged == judged && @intFromPtr(waiting[index].pathPointer) == @intFromPtr(path.pointer) { return }
         index += 1
+    }
+    if !roomToWait(types) {
+        failAt(source, path, token.start, token.start + token.length, diagnostic.Code.shared_placement, "the compiler has no memory left to judge what this address reaches")
+        return
     }
     unsafe {
         waiting[waiting_count] = Waiting.{
@@ -513,35 +543,6 @@ pub fn atHome(types: *TypeStore, id: usize, path: []const u8) -> bool {
     return true
 }
 
-// The lexical rule of `unsafe` (sema/unsafe_boundary.mlx): whether the
-// token lies in the braces of an `unsafe { ... }`, block or expression.
-// Step 14 (L0) keeps the same rule on the scope while a body is typed
-// (Scope.insideUnsafe: an `unsafe` block and an `unsafe` expression, no
-// more); this one asks the tokens, so the lowering can ask it too in a
-// generic function's body, where no scope is.
-pub fn insideUnsafe(tokens: Buffer, token_index: usize) -> bool {
-    var depth: usize = 0
-    var inside = false
-    var inside_depth: usize = 0
-    var index: usize = 0
-    while index < tokens.length && index < token_index {
-        const kind = lexer.tokenAt(tokens, index).kind
-        if kind == lexer.Kind.left_brace {
-            depth += 1
-        } else if kind == lexer.Kind.right_brace {
-            if depth > 0 { depth -= 1 }
-            if inside && depth == inside_depth { inside = false }
-        } else if kind == lexer.Kind.keyword_unsafe {
-            if !inside && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == lexer.Kind.left_brace {
-                inside = true
-                inside_depth = depth
-            }
-        }
-        index += 1
-    }
-    return inside
-}
-
 // A literal of the sealed type `id`, or one of its fields read, stored,
 // taken the address of or named by `@field`, at the token: refused
 // outside the type's home.
@@ -602,7 +603,7 @@ pub fn sealedMethod(source: []const u8, path: []const u8, tokens: Buffer, types:
 // address, 3 a pointer to a sealed type, 4 a pointer to a class-qualified
 // type; 0 nothing. `culprit` is the type the message names.
 fn undefinedFault(types: *TypeStore, id: usize, path: []const u8, culprit: *usize, depth: usize) -> usize {
-    if id == 0 || depth > 12 { return 0 }
+    if id == 0 || depth > types_module.MAX_VALUE_DEPTH { return 0 }
     const value = types_module.get(types, id)
     const kind = value.*.kind
     if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
@@ -640,6 +641,35 @@ fn undefinedFault(types: *TypeStore, id: usize, path: []const u8, culprit: *usiz
     return 0
 }
 
+// `@bitCast(T, value)` or (`aligned`) `@alignCast(T, value)` at the
+// token: from or to a class-qualified type, or a type that holds an
+// address of one, it makes an owner, an immutable address or a sealed
+// value nobody made, or takes one apart. It needs `unsafe` from the first
+// day (MLX-E7004, whatever --raw-boundary says): no type written before the
+// classes is one. Answers whether it was refused.
+pub fn cast(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, aligned: bool, target: usize, from: usize) -> bool {
+    const to_class = castsClass(types, target)
+    if !to_class && !castsClass(types, from) { return false }
+    if unsafe_boundary.tokenInside(source, tokens, token_index) { return false }
+    // (Every `@alignCast` outside `unsafe` was refused by the scan before.)
+    if aligned && unsafe_boundary.enforcing() { return true }
+    var bytes: [320]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, if aligned { "`@alignCast" } else { "`@bitCast" })
+    literal_fit.put(text, &length, if to_class { "` to `" } else { "` from `" })
+    type_names.write(types, symbols, if to_class { target } else { from }, text, &length, 160)
+    literal_fit.put(text, &length, if types_module.isClassQualified(types, if to_class { target } else { from }) { "`, a class-qualified type," } else { "`, which points at a class-qualified type," })
+    literal_fit.put(text, &length, if to_class { " requires unsafe: only its type's own functions make such a value" } else { " requires unsafe: it takes the value apart" })
+    fail(source, path, tokens, token_index, diagnostic.Code.unsafe_operation_outside_unsafe_block, bytes[0..length])
+    return true
+}
+
+fn castsClass(types: *TypeStore, id: usize) -> bool {
+    return id != 0 && (types_module.isClassQualified(types, id) || borrow_types.has(types, id, borrow_types.TYPED))
+}
+
 fn isUndefined(nodes: *NodeStore, node_index: usize) -> bool {
     if node_index == ast.NONE || node_index >= nodes.*.length { return false }
     var node = ast_store.Store.get(nodes, node_index)
@@ -672,7 +702,7 @@ pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
         fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
         return
     }
-    if insideUnsafe(tokens, token_index + 1) { return }
+    if unsafe_boundary.tokenInside(source, tokens, token_index) { return }
     if fault == 2 {
         const flags = types_module.get(types, culprit).*.flags
         if flags & types_module.FLAG_OWNED != 0 {
@@ -703,7 +733,7 @@ pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, type
     const sealed = isSealed(types, element)
     if sealed && atHome(types, element, path) { return }
     if !sealed && !types_module.isClassQualified(types, element) { return }
-    if insideUnsafe(tokens, token_index + 1) { return }
+    if unsafe_boundary.tokenInside(source, tokens, token_index) { return }
     var bytes: [256]u8 = undefined
     var text: [*]u8 = undefined
     unsafe { text = @ptrCast([*]u8, &bytes) }
@@ -783,14 +813,21 @@ fn placeText(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: 
 pub fn placeRead(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, place: usize) -> usize {
     const content = types_module.placeContent(types, place)
     const first = firstToken(tokens, nodes, node_index)
-    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return content }
+    if first == ast.NONE || unsafe_boundary.tokenInside(source, tokens, first) { return content }
     var bytes: [256]u8 = undefined
     var text: [*]u8 = undefined
     unsafe { text = @ptrCast([*]u8, &bytes) }
     var length: usize = 0
     literal_fit.put(text, &length, "`")
     placeText(source, tokens, nodes, node_index, text, &length, 120, 0)
-    literal_fit.put(text, &length, "` is a `@shared` place: read it with an atomic or through a guard")
+    // (No name to say: `@field(stats, "hits")`.)
+    if length == 1 {
+        length = 0
+        literal_fit.put(text, &length, "this")
+    } else {
+        literal_fit.put(text, &length, "`")
+    }
+    literal_fit.put(text, &length, " is a `@shared` place: read it with an atomic or through a guard")
     fail(source, path, tokens, first, diagnostic.Code.unsynchronized_shared_access, bytes[0..length])
     return content
 }
@@ -798,7 +835,7 @@ pub fn placeRead(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
 // The way from a value of `id` to the first `@shared` place it holds, as
 // it would be written after the value: `.hits`, `.rows[..].count`.
 fn placeWay(types: *TypeStore, id: usize, text: [*]u8, length: *usize, limit: usize, depth: usize) -> bool {
-    if id == 0 || depth > 12 { return false }
+    if id == 0 || depth > types_module.MAX_VALUE_DEPTH { return false }
     const value = types_module.get(types, id)
     if value.*.flags & types_module.FLAG_SHARED_PLACE != 0 { return true }
     const kind = value.*.kind
@@ -837,7 +874,7 @@ fn placeWay(types: *TypeStore, id: usize, text: [*]u8, length: *usize, limit: us
 fn copiesPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize) -> void {
     if !isPlaceExpression(tokens, nodes, node_index) || !types_module.holdsSharedPlace(types, found) { return }
     const first = firstToken(tokens, nodes, node_index)
-    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return }
+    if first == ast.NONE || unsafe_boundary.tokenInside(source, tokens, first) { return }
     var bytes: [384]u8 = undefined
     var text: [*]u8 = undefined
     unsafe { text = @ptrCast([*]u8, &bytes) }
@@ -870,8 +907,9 @@ pub fn ownedAtomic(source: []const u8, path: []const u8, tokens: Buffer, token_i
 // said, with MLX-E7010: an `@immutable` address given where a writable one
 // is taken, a LOCAL address given where a class-qualified one is. False
 // where the class is not what stands between them.
-pub fn conversion(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize, expected: usize) -> bool {
-    if found == 0 || expected == 0 { return false }
+pub fn conversion(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize, wanted: usize) -> bool {
+    if found == 0 || wanted == 0 { return false }
+    const expected = wantedAddress(types, wanted)
     const from = types_module.get(types, found)
     const to = types_module.get(types, expected)
     if !isAddressKind(from.*.kind) || !isAddressKind(to.*.kind) { return false }
@@ -893,6 +931,97 @@ pub fn conversion(source: []const u8, path: []const u8, tokens: Buffer, nodes: *
     if token_index == ast.NONE { return false }
     fail(source, path, tokens, token_index, diagnostic.Code.invalid_class_conversion, message)
     return true
+}
+
+// The places whose address became `@immutable` by the one lift there is
+// (`&LIMIT`, `&TABLE[1]`, `TABLE[a..b]` of a module-level `const`): the
+// node stores and the nodes in them. A module-level `const` is a value
+// made where it is used, and only a table has an image; the lowering
+// gives one to every constant named here, because an `@immutable` address
+// is of static memory, whoever holds it and however long
+// (ir/lower.mlx, lowerStaticAddress).
+const Lift = struct {
+    nodes: usize
+    node: usize
+}
+var lifts: [*]Lift = undefined
+var lift_capacity: usize = 0
+var lift_count: usize = 0
+
+fn liftBucket(nodes: usize, node: usize) -> usize {
+    const word = (((nodes >> 4) & 16777215) * 8191 + (node & 16777215)) & 4294967295
+    var bucket = ((word * 2654435761) >> 8) & (lift_capacity - 1)
+    while lifts[bucket].nodes != 0 && (lifts[bucket].nodes != nodes || lifts[bucket].node != node) { bucket = (bucket + 1) & (lift_capacity - 1) }
+    return bucket
+}
+
+// Whether the value at `node_index` was lifted (noteLift).
+pub fn isLifted(nodes: *NodeStore, node_index: usize) -> bool {
+    if lift_count == 0 { return false }
+    return lifts[liftBucket(@intFromPtr(nodes), node_index)].nodes != 0
+}
+
+// Notes that the value at `node_index` was lifted; false when there is no
+// memory for the note.
+pub fn noteLift(types: *TypeStore, nodes: *NodeStore, node_index: usize) -> bool {
+    if (lift_count + 1) * 2 > lift_capacity {
+        const capacity = if lift_capacity == 0 { 64 } else { lift_capacity * 2 }
+        const memory = types.*.allocator.alloc(capacity * @sizeOf(Lift), @alignOf(Lift))
+        if memory == null { return false }
+        const before = lifts
+        const before_capacity = lift_capacity
+        unsafe { lifts = @ptrCast([*]Lift, memory.?) }
+        lift_capacity = capacity
+        var index: usize = 0
+        while index < capacity {
+            lifts[index] = Lift.{ .nodes = 0, .node = 0 }
+            index += 1
+        }
+        index = 0
+        while index < before_capacity {
+            if before[index].nodes != 0 { lifts[liftBucket(before[index].nodes, before[index].node)] = before[index] }
+            index += 1
+        }
+        if before_capacity != 0 { unsafe { types.*.allocator.free(@ptrCast([*]u8, before), before_capacity * @sizeOf(Lift), @alignOf(Lift)) } }
+    }
+    const bucket = liftBucket(@intFromPtr(nodes), node_index)
+    if lifts[bucket].nodes == 0 {
+        lifts[bucket] = Lift.{ .nodes = @intFromPtr(nodes), .node = node_index }
+        lift_count += 1
+    }
+    return true
+}
+
+// The address type a value given where `expected` is wanted becomes: the
+// type itself, or the payload of an optional or an error union of it
+// (`?@immutable(P)`), which any value of the payload's type becomes.
+pub fn wantedAddress(types: *TypeStore, expected: usize) -> usize {
+    var wanted = expected
+    var steps: usize = 0
+    while wanted != 0 && steps < 8 {
+        const value = types_module.get(types, wanted)
+        if value.*.kind == Kind.optional {
+            wanted = value.*.lhs
+        } else if value.*.kind == Kind.error_union {
+            wanted = value.*.rhs
+        } else {
+            return wanted
+        }
+        steps += 1
+    }
+    return expected
+}
+
+// `&LIMIT` given as `@immutable` for a constant that has no static memory:
+// its value is not known when the program is compiled (MLX-E7010).
+pub fn noStaticMemory(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: usize) -> void {
+    const token_index = firstToken(tokens, nodes, node_index)
+    fail(source, path, tokens, token_index, diagnostic.Code.invalid_class_conversion, "a LOCAL address does not become `@immutable` here: this constant's value is not known when the program is compiled, so it has no static memory")
+}
+
+// Whether the type is an address, a place that holds one included.
+pub fn isAddress(types: *TypeStore, id: usize) -> bool {
+    return id != 0 && isAddressKind(types_module.get(types, id).*.kind)
 }
 
 fn isAddressKind(kind: Kind) -> bool {

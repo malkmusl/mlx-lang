@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7 and
-# 11): the kernel runs several threads of one process on several
+# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7, 11
+# and 18): the kernel runs several threads of one process on several
 # processors, with waits on words of memory (calls 88 to 95), flushes of
-# a space that is changed while other processors have it loaded, and a
-# thread's control (calls 96, 97 and 99). QEMU boots with 1, 4,
+# a space that is changed while other processors have it loaded, a
+# thread's control (calls 96, 97 and 99) and the rest of the word calls
+# (a word handed over, a wait for its holder, thread_alert, call 101).
+# QEMU boots with 1, 4,
 # 16 and 64 processors (multi-threaded TCG), and threadtest
 # (projects/brix/tools/threadtest: raw calls only) runs at each: threads
 # until the kernel's bound, joins, a word handed back and forth, a
@@ -20,7 +22,18 @@
 # processor that runs is invalid; a thread's name, its record and the
 # list of threads; a thread made suspended, suspended while it runs and
 # in a wait, the caller suspended, a kill to a suspended process;
-# another thread that takes the process's events; a thread's times. And
+# another thread that takes the process's events; a thread's times;
+# then step 18's (threadtest's part 2): memory_wake's hand-over (with no
+# waiter the word is left 0; the word names the thread that waited
+# longest, with the bit that others wait; a hand-over, then an alert and
+# an event before the waiter runs: its wait answers 0 and it holds the
+# word), memory_wait's flag owner (the holder's record says that it is
+# lent a priority while threads wait for it; owner_gone when it ended,
+# at once or while the wait lasts; not_found for another process's
+# thread), thread_alert (one whose word moved on does nothing; it ends a
+# wait that takes alerts and no other; a thread in no such wait keeps
+# it), a waiter moved to another word in the order of its wait's
+# beginning, and a word of 64 bits. And
 # "sysinfo threads [PID]" says the program's three named threads, and
 # std.thread's setAffinity, setName and times do the same through std
 # (tests/threads/thread_control.mlx). The vector registers
@@ -227,8 +240,14 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 66 : 62 ))
+    lines=$(( n <= 8 ? 85 : 81 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
+    # (Step 18's three: a hand-over then an alert and an event before the
+    # waiter runs, a hand-over with no waiter, an alert whose word moved
+    # on.)
+    grep -aq '^ok   handover: handed the word, then sent an alert and an event before it runs, the waiter.s wait answers 0 and it holds the word; the event.s upcall runs and the alert ends its next wait$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a waiter handed its word holds it whatever comes before it runs"
+    grep -aq '^ok   handover: with no waiter the word is left 0$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a hand-over with no waiter leaves 0"
+    grep -aq '^ok   alert: one whose word moved on does nothing$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that an alert whose word moved on does nothing"
     # (Step 12: with every thread slot parked on a word, the scheduler's
     # passes visit no more entries a kernel entry than with none, and
     # the kernel's audit of its thread table finds nothing.)

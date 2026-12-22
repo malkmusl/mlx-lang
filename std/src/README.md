@@ -144,7 +144,8 @@ CONNECT, curl's https_proxy and no_proxy, brixOS's
 /system/settings/proxy; test 547 through a relay of its own) and
 `http/issuers.mlx` (`std.http.issuers`: the fetcher of an intermediate
 certificate a server left out, one GET to the http:// address the
-certificate names, bounded in bytes and time; test 559) on
+certificate names, bounded in bytes and time, at no address nearer to
+this machine than the server's; tests 559 and 730) on
 `net.mlx` (`std.net`: TCP over IPv4 and IPv6, addresses, `std.net.dns`'s
 resolver over /etc/hosts and /etc/resolv.conf; test 381),
 `http/auth.mlx` (RFC 7235's challenges told apart, Basic tokens, Digest

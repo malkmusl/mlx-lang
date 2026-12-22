@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted. Since the join of steps 14 to 17 the test goes to 64 levels, as `classOf` and `isClassQualified` do, so that program is refused; what is done beyond 64 is the open half.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -829,7 +829,11 @@ A **`@shared` place** is a global, local or field whose type is
    `const_shared_local_runtime`, `e7007_const_shared_local_read`).
 6. **Module-level values.** A module-level binding of a class-qualified
    non-copyable type must be of class `shared` (**E7011** for an owner:
-   V4), and it is never moved, reassigned or deinitialized (**E6008**).
+   V4), and it is never moved, reassigned or deinitialized (**E6008**;
+   as built, the ownership walk says it, `refuseModuleValue`, of the
+   module's own value and of an imported one, `e6008_module_value`; a
+   field or an element of such a binding that is assigned anew is not
+   refused, which this text does not decide).
    Borrows anchored at it therefore never dangle, and no whole-program
    analysis is needed for them.
 7. **Initializing one.** A module-level `var` takes a literal today; a
@@ -842,8 +846,12 @@ A **`@shared` place** is a global, local or field whose type is
    global's bytes (`globalIndexFor`, `ir/lower.mlx:594`). The `init`
    of `Mutex`, `Atomic`, `Once`, `Lazy` and the like has that shape (IF
    5.3). Anything else stays E9001. As built (step 16): the arguments
-   are integers and bools known at compile time; a field or an element
-   of the literal may itself be made by such a call; a literal that
+   are integers and bools known at compile time; since the join of step
+   19 also floats, null, struct and array literals and calls of this
+   form, whose bytes are written once and copied where the literal names
+   the parameter, plainly or as `@move(value)` (`Mutex(Queue,
+   1).init(Queue.{ ... })`, IF 2.1, was E9001 for both reasons); a field
+   or an element of the literal may itself be made by such a call; a literal that
    holds an address (a string, a function, another global's address) is
    E9001 too, because an address word of a variable is written at
    program start from the expression as the variable's module reads it,
@@ -879,7 +887,7 @@ A **`@shared` place** is a global, local or field whose type is
 
 | From → to | How | Checked |
 |---|---|---|
-| LOCAL → IMMUTABLE | (a) **string literals** and the addresses of **module-level `const`s** coerce implicitly: they are constant data, static. The address of a *local* aggregate literal does not: it is a fresh frame or arena value per evaluation (§1.4), LOCAL like any local's; (b) `std.sync.freeze(T, allocator, @move(x))` or `Frozen(T).fromBox(@move(box))` gives a `Frozen(T)` owner, whose `get()` is a borrow; (c) `frozen.forever()` gives a static `@immutable(*const T)`, never freed; (d) `std.sync.freezeCopy(T, allocator, slice)` copies plain data into a `FrozenSlice(T)`. Every allocator here is a `SharedAllocator`: an arena's `Allocator` does not coerce to it, so an "immutable" copy cannot die with a task's arena | any other route: E7010 |
+| LOCAL → IMMUTABLE | (a) **string literals** and the addresses of **module-level `const`s** coerce implicitly: they are constant data, static. (As built, step 16: also a slice of a constant table, an imported module's constant, and where an optional of the address is taken. A constant that is no table is a value made where it is used, and `&LIMIT` the address of a copy in the frame or the arena; one that is lifted therefore gets an image of its own, and one whose value only the run makes is refused, E7010.) The address of a *local* aggregate literal does not: it is a fresh frame or arena value per evaluation (§1.4), LOCAL like any local's; (b) `std.sync.freeze(T, allocator, @move(x))` or `Frozen(T).fromBox(@move(box))` gives a `Frozen(T)` owner, whose `get()` is a borrow; (c) `frozen.forever()` gives a static `@immutable(*const T)`, never freed; (d) `std.sync.freezeCopy(T, allocator, slice)` copies plain data into a `FrozenSlice(T)`. Every allocator here is a `SharedAllocator`: an arena's `Allocator` does not coerce to it, so an "immutable" copy cannot die with a task's arena | any other route: E7010 |
 | IMMUTABLE → LOCAL read-only view | implicit: `@immutable([]const T)` → `[]const T`; the result is LOCAL and keeps the extent of its source | — |
 | IMMUTABLE → writable | never; copy it | E7009 / E7010 |
 | LOCAL → TRANSFERABLE | allocate an owner and copy in (`Box.init(allocator, value)`), or assert uniqueness of raw memory in `unsafe` | E7010 outside unsafe (E7004 for the cast) |
@@ -904,14 +912,16 @@ in every program:
    constructors and markers; E7011's depth check.
 3. **`unsafe` in sema.** The token scan (`unsafe_boundary.mlx:15`)
    stays for what needs no type: it gains `@alignCast`, `@spawnThread`
-   and `@arenaSwitch` (L1). Everything that needs a type asks sema's
-   scope, which gets an "inside `unsafe`" bit **in L0**: set on the
-   child scope the `unsafe_block` case opens (`control_flow.mlx:429`),
-   set and restored around the `unsafe_expression` case
-   (`declarations.mlx:1270`). About 15 lines; no token ranges are
-   recorded (round 2's plan), and L0 does not wait for L1. Lowering
-   marks LIR instructions from the same two nodes, which it already
-   sees (`lower.mlx:2633`).
+   and `@arenaSwitch` (L1), and records the byte range of every
+   `unsafe { }` of the module. Everything that needs a type asks
+   `unsafe_boundary.insideUnsafe(source, offset)` (or `tokenInside`),
+   which searches these ranges: sema where it types, the class rules,
+   the walks over a typed body, and the lowering. *(Corrected when steps
+   14 to 17 were joined. The text said "a bit of sema's scope, no token
+   ranges are recorded"; step 14 built the bit, step 15 the ranges, and
+   step 16 a third answer from the tokens. The ranges are the one answer
+   now: they need no scope, so a generic function's body and the
+   lowering have them too.)*
 4. `declarations` (`declarations.mlx:384-600`): E7011.
 5. Function bodies (`sema/functions.mlx:64`, `control_flow.mlx:260`,
    `declarations.mlx:1262`): L0's copy rule, drop rule and move states
@@ -1129,7 +1139,12 @@ and none adds code:
    runs after this move").
 
 `@bitCast` from or to a non-copyable or class-qualified type needs
-`unsafe` (E7004; sema's own "inside `unsafe`" bit, §3.7).
+`unsafe` (E7004; the "inside `unsafe`" answer of §3.7). As built: for a
+class-qualified type, or one that holds a pointer to such a type, an
+error in every program (`classes.cast`, with `@alignCast` too, which
+drops a class as it drops `const`; `e7004_class_cast`,
+`e7004_class_cast_generic`); for another non-copyable type W6002 until
+the tree counts none, and only one of the two codes at a place.
 
 **The move states (R1.4).** Sema carries, for every non-copyable local
 and by-value parameter, a state per program point: *initialized*,
@@ -1473,6 +1488,35 @@ Details:
 
 **As built (step 17), where it differs from the text above.**
 
+- *The walk* is `sema/borrow_walk.mlx`. It reads a function's body once
+  after it is typed and after the ownership walk (`sema/functions.mlx`,
+  `analyzeBody`), in the order of the text, with the types and symbols
+  typing noted for each node (`sema/ownership_table.mlx`); it tells
+  `sema/borrows.mlx` what it meets, says what that refused, and marks the
+  borrow arguments. A place has two answers: what `&place` borrows, and
+  what an address read from the place borrows; the type of what is read
+  decides last. `sema/borrow_types.mlx` keeps, a word a type, what a type
+  is to the rules. A body in which no class-qualified type takes part is
+  not walked, and in a program that forms no such type nothing is asked
+  at all.
+- *Generic bodies.* Sema does not type the body of a generic function;
+  the lowering does, for each instance. For an instance a class-qualified
+  type is met in (`ir/lower.mlx`, `classTypeMet`) sema types the body
+  once more with the instance's bindings and walks it, before the
+  lowering lowers it (`functions.analyzeGenericInstance`; the methods of
+  a type that is made while lowering, `analyzeLateInstance`). The error
+  is said once for a place, whatever number of instances it is true of,
+  and the compile ends with exit status 10. So the class rules of step 16
+  and the move states hold in these bodies too.
+- *What the walk does not follow it refuses*: more than 128 owners and
+  borrow bindings in scope at once, loops nested deeper than 32 (E6007 at
+  the function's name, "split it"). `overflowed()` is never read as "no
+  error".
+- *`SharedAllocator` is never a borrow* (`thread_table.mlx`, T1). By its
+  type it holds a `@shared(*anyopaque)`; followed like any address it
+  would make every owner that keeps its allocator a borrow of the binding
+  the allocator was read from. Only its home makes one, of static
+  addresses. **The owner's to confirm.**
 - *The marks.* `sema/borrows.mlx` keeps the marked arguments by module,
   instance word and argument node. The instance word is the lowering's
   number of a generic function's instance, or else the type whose method
@@ -1506,13 +1550,25 @@ Details:
   pointers, which keep what they are given), `list.append()` among them.
   **Unreviewed: this narrows the rule of the paragraph above and is the
   owner's to confirm.**
-- *What a callee keeps is read without types, as the first solve reads
-  values.* A number read through a parameter and stored counts as an
-  address: `fn size(v: []const u64) -> void { count = v.length }` and
-  `last = v[0]` are refused for a borrow today, which the rule does not
-  ask. To be narrowed with the types of the loads and of a slice's
-  second word (the instructions carry their type ids; the type store has
-  to be handed to the solve) before the rule meets real code.
+- *What a callee keeps is asked of addresses.* The second solve has the
+  type store: a load whose type holds no address, and a slice
+  parameter's length word, are not followed, so `count = v.length` and
+  `last = v[0]` of a `[]const u64` are accepted. A load from the
+  function's own storage is followed whatever its type, so an address
+  laundered through a local integer is still seen
+  (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
+- *A system call keeps nothing* (step 19). The solve took it for a call
+  into code the compiler does not see, so every lock of a borrowed object
+  was refused: `m.lock()` hands the address of its word to a futex. A
+  system call is given numbers, and the kernel is done with the memory
+  they name when it returns; the calls that do keep an address (a
+  mapping, an upcall's handler) are T2 rows, called inside `unsafe`.
+- *`WaitList.link` keeps nothing* (step 19; `thread_table.handsBack`,
+  T1): the parking lot links a waiter's record into the object's list,
+  with the address of both, and the wait takes the record out before it
+  returns, whoever wins. Without the row a `Condition`, a `Channel` or a
+  `Latch` could only be used at module level. **The owner's to confirm,
+  with `SharedAllocator`'s row.**
 - *T1's trusted parameters are not exempt yet*: the table arrives with
   step 21.
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
@@ -2692,7 +2748,7 @@ step 3).
   `defer` uses.
 - The move states per path, with `&&`/`||` and the loop head's merge;
   the stray E6001 at a reinitialization removed.
-- Sema's "inside `unsafe`" bit; `@bitCast` of non-copyable types.
+- The "inside `unsafe`" answer (§3.7); `@bitCast` of non-copyable types.
 - W6002 for today's types; `tools/check_copies.sh` counts it over every
   program in `build.mlx`; std's explicit `deinit` calls (110 were
   estimated; as counted when L0 was built, std/src has 78 `.deinit()`
@@ -2803,7 +2859,8 @@ for x86_64-freestanding and aarch64-linux.
 | refused | `threads/e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx` (R1.7: an `@owned(*Node)` with `Node = struct { view: []u8 }`), `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx` | E7011 |
 | refused | `threads/e7011_union_member.mlx` (C2.2: `union { a: []u8, b: @immutable([]const u8) }`, `union { bytes: [16]u8, s: Sealed }`, a union with an owner member, `critic2/p_unionowner`), `e7011_owned_many_pointer.mlx` (an `@owned([*]u8)` field in an unsealed type) | E7011 |
 | refused | `threads/e7013_sealed_literal.mlx` (probe `priv/main1.mlx` with `@sealed`), `e7013_sealed_undefined.mlx` (`var h: Sealed = undefined` outside its home), `e7013_sealed_method.mlx` (C2.1: `critic2/mod/main2.mlx` with `@sealed`: a non-`pub` method and associated function from another module; the same from a file under the type's directory compiles), `e7010_owned_undefined.mlx` | E7013, E7010 |
-| refused | `threads/e6002_class_qualified.mlx` (R1.7: `keep(box); keep(box)` with a test owner; `g.deinit(); g.deinit()`; `_ = lock()`) | E6002 / E6001, not W6002 |
+| refused | `threads/e6002_class_qualified.mlx` (R1.7: `keep(box); keep(box)` with a test owner; `g.deinit(); g.deinit()`; `_ = lock()`), `e6002_class_qualified_rules.mlx` (each of L0's rules, added at the join: the rules of `deinit`, of a receiver by value and of a loop still warned, or said nothing, there) | E6002 / E6001, not W6002 |
+| refused | `threads/e6008_module_value.mlx` (§3.4 (6)), `e7004_class_cast.mlx` and `e7004_class_cast_generic.mlx` (§4.2), added at the join | E6008, E7004 |
 | runs | `threads/shared_atomic_runtime.mlx`: `@atomicRmw` on `&hits`; a `const` struct with a `@shared(u32)` field changed through `*const` | exits 13 |
 | runs | `threads/global_init_runtime.mlx`: a module-level `var m = TestLock(u64).init(5)` whose `init` is one `return` of a literal (probe `p_globalinit` is E9001 today) | exits 13 |
 | runs | `threads/thread_class_runtime.mlx`: `@threadClass` of 14 types, among them a block type and `@local(struct { x: u64 })` (local), `std.ArrayList(u32)` (local: its Allocator), a test owner over a `SharedAllocator` (transferable) | exits 13 |

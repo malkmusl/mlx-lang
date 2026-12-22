@@ -87,6 +87,29 @@
 //   ready after it: it is not starved by those. A suspend takes it off
 //   the queue (`mark`), a resume puts it at the tail (`unmark`).
 // (Step 27 gives the queue and the heap a lock of their own.)
+//
+// The waits on words (step 18 of the plan, K3). A thread that waits on a
+// word is in the bucket its word's key and address hash to, and a
+// bucket is in the order its threads are woken in: the one served by
+// the highest rank first, and among equals the one whose wait began
+// first (`waited`, the table's count of waits: a thread that is moved to
+// another word, or whose rank changes while it waits, keeps it). A
+// thread's rank is its own (`rank`: every thread's is Thread.RANK until
+// the scheduler has classes, step 31) or the one lent to it when that is
+// higher (`lent`): a thread that waits with memory_wait's flag owner
+// lends what it is served by to the thread the word names as its holder
+// (`owner`, and the holder's list of `lenders`), so the holder is served
+// as the best of those that wait for it, where it waits itself, and
+// lends that on to the holder of the word it waits for, CHAIN threads on
+// at most (a ring of threads that wait for each other ends there). A
+// holder's lenders are in the order of what they are served by, so what
+// is lent is its first lender's, found in one look where a lender comes
+// or goes: `lend`, `dequeue`, and `inherit`, by which the waiters of a
+// word that was handed over lend to its new holder. A wake of every
+// waiter, a hand-over and a holder's end so take a step or two a waiter
+// under the kernel's lock while the waiters are served by one rank, and
+// not a look at every other waiter for each. The audit holds the
+// buckets' order and the lists'.
 const wait = @import("./wait.mlx")
 const layout = @import("../layout.mlx")
 const frame_module = @import("./frame.mlx")
@@ -292,7 +315,33 @@ pub const Thread = struct {
     // runs there says it as the call it interrupted, as of one it waited
     // in (trap.mlx's endCall); NO_ENDED_CALL else.
     endedCall: u16
+    // What it is served by among the threads that wait on a word (the
+    // head of this file): its own rank, and the highest that the threads
+    // lend it which wait for a word it holds (0: none does). The thread
+    // it lends to itself while it waits with the flag owner (`owner`: a
+    // slot + 1; 0: none), its neighbours among that thread's lenders, and
+    // the first of its own, the one served by the highest rank (slots + 1;
+    // 0: none). When its wait on a word
+    // began (Threads.waits then), and that wait's flags (WaitFlags).
+    rank: u8
+    lent: u8
+    waitFlags: u8
+    owner: u32
+    lendNext: u32
+    lendPrev: u32
+    lenders: u32
+    waited: u64
+    // The alert kept for it (thread_alert found it in no wait an alert
+    // ends): the address of the word it was sent with (0: none is kept)
+    // and the ticket, which are compared where the thread next begins a
+    // wait an alert ends.
+    alertWord: usize
+    alertTicket: u32
 
+    // Every thread's own rank until the scheduler has classes (step 31
+    // of the plan): one in the middle, so that a test of the table can
+    // set threads above it and below.
+    pub const RANK: u8 = 8
     // A name's bytes, the zero that ends it among them.
     pub const NAME_SIZE: usize = 16
     // The events that wait for it at most (once for a kind and detail).
@@ -327,12 +376,18 @@ pub const Thread = struct {
         return event
     }
 
-    // Nothing sent waits and it is in no upcall (a new program in it).
+    // Nothing sent waits, no alert is kept and it is in no upcall (a new
+    // program in it).
     pub fn forgetSent(self: *Self) -> void {
         self.*.sentCount = 0
         self.*.upcalls = 0
         self.*.endedCall = NO_ENDED_CALL
+        self.*.alertWord = 0
     }
+
+    // What it is served by among the waiters of a word: its own rank, or
+    // the one lent to it when that is higher.
+    pub fn served(self: *const Self) -> u8 { return if self.*.lent > self.*.rank { self.*.lent } else { self.*.rank } }
 
     // Its slot in the table.
     pub fn slot(self: *const Self) -> usize { return @intCast(usize, self.*.id & Threads.SLOT_MASK) - 1 }
@@ -365,14 +420,25 @@ pub const Thread = struct {
         self.*.sentCount = 0
         self.*.upcalls = 0
         self.*.endedCall = NO_ENDED_CALL
+        self.*.rank = RANK
+        self.*.lent = 0
+        self.*.waitFlags = 0
+        self.*.owner = 0
+        self.*.lendNext = 0
+        self.*.lendPrev = 0
+        self.*.lenders = 0
+        self.*.waited = 0
+        self.*.alertWord = 0
+        self.*.alertTicket = 0
     }
 
     // What the call a decided wait was in answers (0 or a Status), and
     // for a call that waited for something else, which an upcall or a
     // handler ends: interrupted.
     pub fn callResult(self: *const Self) -> isize {
-        if self.*.outcome == Outcome.WOKEN { return 0 }
+        if self.*.outcome == Outcome.WOKEN || self.*.outcome == Outcome.HANDED { return 0 }
         if self.*.outcome == Outcome.TIMED_OUT { return Status.timed_out }
+        if self.*.outcome == Outcome.OWNER_GONE { return Status.owner_gone }
         return Status.interrupted
     }
 
@@ -422,19 +488,34 @@ pub const Notice = struct {
 }
 
 // How a wait on a word ended (Thread.outcome). It is decided once, under
-// the kernel's lock, by whoever ends the wait: a wake, the deadline, an
-// event the process can take, the thread's or the process's end. The
-// first wins, and takes the thread out of its bucket and makes it ready;
-// a wait a wake reached answers 0 whatever comes after.
+// the kernel's lock, by whoever ends the wait: a wake, a hand-over (the
+// wake wrote the thread's id into the word: it holds what the word
+// guards), the deadline, an event the process can take, an alert (for a
+// wait that asked for it), the end of the thread the word named as its
+// holder (a wait with the flag owner), the thread's or the process's
+// end. The first wins, and takes the thread out of its bucket and makes
+// it ready; a wait a wake or a hand-over reached answers 0 whatever
+// comes after.
 pub const Outcome = struct {
     pub const NONE: u8 = 0
     pub const WOKEN: u8 = 1
     pub const TIMED_OUT: u8 = 2
     pub const INTERRUPTED: u8 = 3
+    pub const HANDED: u8 = 4
+    pub const OWNER_GONE: u8 = 5
 }
 
-// The threads that wait on words whose key and address hash here, the
-// longest waiting first (their slots + 1; 0: none).
+// The flags of a wait on a word the kernel keeps while the thread waits
+// (memory_wait's own numbers): the word names its holder, to whom the
+// waiter lends its rank; a thread_alert ends the wait.
+pub const WaitFlags = struct {
+    pub const OWNER: u8 = 2
+    pub const ALERTABLE: u8 = 16
+}
+
+// The threads that wait on words whose key and address hash here, in
+// the order they are woken in: the highest rank first, the longest
+// waiting among equals (their slots + 1; 0: none).
 pub const Bucket = struct {
     first: u32
     last: u32
@@ -489,6 +570,15 @@ pub const Broken = struct {
     // on a word, a bucket's links, or a thread that says it is in
     // one and is in none.
     pub const WORDS: usize = 11
+    // A bucket's order: a thread before one that is served by a higher
+    // rank, or by the same and has waited longer.
+    pub const RANKS: usize = 12
+    // What is lent: a thread that lends and waits on no word, or lends
+    // to a slot that is not in use or to itself; a list of lenders whose
+    // links or whose threads do not say that list, or that has a thread
+    // before one served by a higher rank; a thread that is lent a rank
+    // and has no lender.
+    pub const LENT: usize = 13
 }
 
 // The table: a record and a brief a slot, and the counts its bounds are
@@ -511,6 +601,9 @@ pub const Threads = struct {
     pub const NONE: u32 = 0xFFFFFFFF
     // The buckets of the words waited on (a power of two).
     pub const BUCKETS: usize = 256
+    // How far what is lent is handed on: from a thread to the holder of
+    // the word it waits for, and so on, this many threads at most.
+    pub const CHAIN: usize = 8
 
     briefs: [*]Brief
     records: [*]Thread
@@ -551,6 +644,13 @@ pub const Threads = struct {
     // looks like to a program).
     used: usize
     worded: usize
+    // How many waits on words began (a wait's place among those served
+    // by the same rank: Thread.waited), and how many times a thread that
+    // waited took another place in its bucket because of what it was lent
+    // (a walk along a bucket that ended a wait looks at it: the thread it
+    // would go on with may be elsewhere).
+    waits: u64
+    places: u64
 
     // The slots of a table for `processors` running the kernel (one at
     // least), within what an id's slot field holds.
@@ -588,6 +688,8 @@ pub const Threads = struct {
 
     fn emptyBuckets(self: *Self) -> void {
         self.*.worded = 0
+        self.*.waits = 0
+        self.*.places = 0
         var k: usize = 0
         while k < BUCKETS {
             self.*.buckets[k] = Bucket.{ .first = 0, .last = 0 }
@@ -821,24 +923,44 @@ pub const Threads = struct {
     fn bucketOf(key: usize, address: usize) -> usize { return ((key >> 12) ^ (address >> 2) ^ (address >> 10)) & (BUCKETS - 1) }
 
     // The thread in `slot` waits on the word at `address` of the space
-    // `key` from now on: the last of its bucket.
+    // `key` from now on, a new wait: in its bucket behind every thread
+    // that is served by its rank or a higher one.
     pub fn enqueue(self: *Self, slot: usize, key: usize, address: usize) -> void {
+        self.*.records[slot].waited = self.*.waits
+        self.*.waits += 1
+        self.place(slot, key, address)
+    }
+
+    // The thread in `slot` into the bucket of the word at `address` of
+    // the space `key`, where its rank and the time its wait began put
+    // it: from the bucket's end, past the threads that are served after
+    // it. (The threads of a system that sets no rank are all served by
+    // one: a new wait stops at the bucket's last.)
+    fn place(self: *Self, slot: usize, key: usize, address: usize) -> void {
         const t = &self.*.records[slot]
         const b = &self.*.buckets[bucketOf(key, address)]
+        const rank = t.served()
+        var after: u32 = 0
+        var before = b.*.last
+        while before != 0 {
+            const other = &self.*.records[@intCast(usize, before) - 1]
+            const theirs = other.served()
+            if theirs > rank || (theirs == rank && other.*.waited < t.*.waited) { break }
+            after = before
+            before = other.*.wordPrev
+        }
         t.*.wordKey = key
         t.*.wordAddress = address
-        t.*.wordNext = 0
-        t.*.wordPrev = b.*.last
-        if b.*.last != 0 { self.*.records[@intCast(usize, b.*.last) - 1].wordNext = @intCast(u32, slot + 1) } else { b.*.first = @intCast(u32, slot + 1) }
-        b.*.last = @intCast(u32, slot + 1)
+        t.*.wordPrev = before
+        t.*.wordNext = after
+        if before != 0 { self.*.records[@intCast(usize, before) - 1].wordNext = @intCast(u32, slot + 1) } else { b.*.first = @intCast(u32, slot + 1) }
+        if after != 0 { self.*.records[@intCast(usize, after) - 1].wordPrev = @intCast(u32, slot + 1) } else { b.*.last = @intCast(u32, slot + 1) }
         self.*.worded += 1
     }
 
-    // The thread in `slot` out of its bucket (nothing when it is in
-    // none).
-    pub fn dequeue(self: *Self, slot: usize) -> void {
+    // The thread in `slot` out of the bucket it is in (it is in one).
+    fn unplace(self: *Self, slot: usize) -> void {
         const t = &self.*.records[slot]
-        if t.*.wordKey == 0 { return }
         const b = &self.*.buckets[bucketOf(t.*.wordKey, t.*.wordAddress)]
         if t.*.wordPrev != 0 { self.*.records[@intCast(usize, t.*.wordPrev) - 1].wordNext = t.*.wordNext } else { b.*.first = t.*.wordNext }
         if t.*.wordNext != 0 { self.*.records[@intCast(usize, t.*.wordNext) - 1].wordPrev = t.*.wordPrev } else { b.*.last = t.*.wordPrev }
@@ -846,6 +968,156 @@ pub const Threads = struct {
         t.*.wordNext = 0
         t.*.wordPrev = 0
         if self.*.worded > 0 { self.*.worded -= 1 }
+    }
+
+    // The thread in `slot` out of its bucket (nothing when it is in
+    // none): its wait on the word is over, and it lends its rank to
+    // nobody any more.
+    pub fn dequeue(self: *Self, slot: usize) -> void {
+        const t = &self.*.records[slot]
+        if t.*.wordKey == 0 { return }
+        self.unplace(slot)
+        if t.*.owner != 0 { self.unlend(slot) }
+    }
+
+    // The thread in `slot`, which waits on a word, waits on the word at
+    // `address` of the space `key` instead (memory_requeue): the same
+    // wait, so it keeps its place among the threads served by its rank,
+    // and goes on lending to the thread it lends to.
+    pub fn move(self: *Self, slot: usize, key: usize, address: usize) -> void {
+        if self.*.records[slot].wordKey == 0 { return }
+        self.unplace(slot)
+        self.place(slot, key, address)
+    }
+
+    // The thread in `slot`, which waits on a word, lends what it is
+    // served by to the thread in `to` from now on (the word names that
+    // one as its holder: memory_wait's flag owner), until its wait is
+    // over or the word is handed to another (`inherit`).
+    pub fn lend(self: *Self, slot: usize, to: usize) -> void {
+        const rank = self.*.records[slot].served()
+        self.joinLenders(slot, to)
+        if rank > self.*.records[to].lent { self.relend(to) }
+    }
+
+    // The thread in `slot` among the lenders of the one in `to`: before
+    // the first that is served by no higher rank than it (their order
+    // among equals says nothing).
+    fn joinLenders(self: *Self, slot: usize, to: usize) -> void {
+        const t = &self.*.records[slot]
+        const holder = &self.*.records[to]
+        const rank = t.served()
+        var before: u32 = 0
+        var after = holder.*.lenders
+        while after != 0 {
+            const other = &self.*.records[@intCast(usize, after) - 1]
+            if other.served() <= rank { break }
+            before = after
+            after = other.*.lendNext
+        }
+        t.*.owner = @intCast(u32, to + 1)
+        t.*.lendPrev = before
+        t.*.lendNext = after
+        if before != 0 { self.*.records[@intCast(usize, before) - 1].lendNext = @intCast(u32, slot + 1) } else { holder.*.lenders = @intCast(u32, slot + 1) }
+        if after != 0 { self.*.records[@intCast(usize, after) - 1].lendPrev = @intCast(u32, slot + 1) }
+    }
+
+    // The thread in `slot` out of the lenders of the one it lends to:
+    // that one's slot (what it was lent is `relend`'s to find).
+    fn quitLenders(self: *Self, slot: usize) -> usize {
+        const t = &self.*.records[slot]
+        const to = @intCast(usize, t.*.owner) - 1
+        if t.*.lendPrev != 0 { self.*.records[@intCast(usize, t.*.lendPrev) - 1].lendNext = t.*.lendNext } else { self.*.records[to].lenders = t.*.lendNext }
+        if t.*.lendNext != 0 { self.*.records[@intCast(usize, t.*.lendNext) - 1].lendPrev = t.*.lendPrev }
+        t.*.owner = 0
+        t.*.lendNext = 0
+        t.*.lendPrev = 0
+        return to
+    }
+
+    // The thread in `slot` (one that lends) lends no more.
+    fn unlend(self: *Self, slot: usize) -> void {
+        const to = self.quitLenders(slot)
+        // (Only the best of its lenders is what a holder was lent.)
+        if self.*.records[slot].served() >= self.*.records[to].lent { self.relend(to) }
+    }
+
+    // What is lent to the thread in `slot` found anew: the rank its first
+    // lender is served by. Where that changes what the thread is served
+    // by itself, it takes its new place in the bucket it waits in
+    // (`places` counts that) and among the lenders of the thread it lends
+    // to, and what it lends in its turn is found anew, CHAIN threads on at
+    // most.
+    fn relend(self: *Self, slot: usize) -> void {
+        var at = slot
+        var depth: usize = 0
+        while depth < CHAIN {
+            const t = &self.*.records[at]
+            const lent: u8 = if t.*.lenders == 0 { 0 } else { self.*.records[@intCast(usize, t.*.lenders) - 1].served() }
+            if lent == t.*.lent { break }
+            const before = t.served()
+            t.*.lent = lent
+            if t.served() == before { break }
+            if t.*.wordKey != 0 {
+                const key = t.*.wordKey
+                const address = t.*.wordAddress
+                self.unplace(at)
+                self.place(at, key, address)
+                self.*.places += 1
+            }
+            if t.*.owner == 0 { break }
+            const to = self.quitLenders(at)
+            self.joinLenders(at, to)
+            at = to
+            depth += 1
+        }
+    }
+
+    // The word at `address` of the space `key` was handed to the thread
+    // in `to` (memory_wake's hand-over wrote its id there): the threads
+    // that wait on the word and lend, lend to that one from now on. (From
+    // the bucket's end, the lowest rank first: each then goes before the
+    // ones that went before it, in one look.)
+    pub fn inherit(self: *Self, key: usize, address: usize, to: usize) -> void {
+        const b = &self.*.buckets[bucketOf(key, address)]
+        var at = b.*.last
+        while at != 0 {
+            const slot = @intCast(usize, at) - 1
+            const t = &self.*.records[slot]
+            at = t.*.wordPrev
+            if t.*.wordKey != key || t.*.wordAddress != address || t.*.owner == 0 || @intCast(usize, t.*.owner) == to + 1 || slot == to { continue }
+            const placed = self.*.places
+            self.unlend(slot)
+            self.joinLenders(slot, to)
+            // (A thread that changed its place may be the one to go on
+            // with: from the bucket's end again, past those that lend to
+            // the new holder already.)
+            if self.*.places != placed { at = b.*.last }
+        }
+        self.relend(to)
+    }
+
+    // The first of the threads that lend to the one in `slot`, the one
+    // served by the highest rank (its slot + 1; 0: none does).
+    pub fn lender(self: *const Self, slot: usize) -> u32 { return self.*.records[slot].lenders }
+
+    // The thread in `slot` out of its bucket, and the threads that lend
+    // to it lend to nobody (it ends with its process, or with every
+    // other thread of it: those threads end too, or are the one that
+    // ends them, which waits for no word).
+    pub fn leave(self: *Self, slot: usize) -> void {
+        self.dequeue(slot)
+        const t = &self.*.records[slot]
+        var k = t.*.lenders
+        while k != 0 {
+            const lender = &self.*.records[@intCast(usize, k) - 1]
+            k = lender.*.lendNext
+            lender.*.owner = 0
+            lender.*.lendNext = 0
+            lender.*.lendPrev = 0
+        }
+        t.*.lenders = 0
+        t.*.lent = 0
     }
 
     // The first thread (its slot + 1; 0: none) that waits on the word at
@@ -861,6 +1133,16 @@ pub const Threads = struct {
         return 0
     }
 
+    // The waiter of the word at `address` of the space `key` to go on
+    // with once one has left its bucket: from `following` on, which came
+    // behind it; from the bucket's start when a thread took another place
+    // in a bucket since `placed` was read (the one that went lent it its
+    // rank: it may be `following`, or stand before it now).
+    pub fn waiterAfter(self: *const Self, key: usize, address: usize, following: u32, placed: u64) -> u32 {
+        if self.*.places != placed { return self.waiter(key, address, 0, true) }
+        return self.waiter(key, address, following, false)
+    }
+
     // Every slot free (the ids stay: the generations go on).
     pub fn clear(self: *Self) -> void {
         var k: usize = 0
@@ -872,6 +1154,9 @@ pub const Threads = struct {
             self.*.records[k].prev = 0
             self.*.records[k].heapAt = 0
             self.*.records[k].wordKey = 0
+            self.*.records[k].owner = 0
+            self.*.records[k].lenders = 0
+            self.*.records[k].lent = 0
             k += 1
         }
         self.*.top = 0
@@ -985,6 +1270,7 @@ pub const Threads = struct {
         var others: usize = 0
         var timed: usize = 0
         var worded: usize = 0
+        var lending: usize = 0
         var used: usize = 0
         var top: usize = 0
         k = 0
@@ -1015,6 +1301,14 @@ pub const Threads = struct {
                     if b.*.state != ThreadState.blocked || b.*.waiting != wait.WaitKind.memory { return broken(Broken.WORDS, k) }
                     worded += 1
                 }
+                // (One that lends waits on a word, and lends to another
+                // thread in use.)
+                if t.*.owner != 0 {
+                    const to = @intCast(usize, t.*.owner) - 1
+                    if t.*.wordKey == 0 || to >= self.*.capacity || to == k || self.*.briefs[to].state == ThreadState.free { return broken(Broken.LENT, k) }
+                    lending += 1
+                }
+                if t.*.lenders == 0 && t.*.lent != 0 { return broken(Broken.LENT, k) }
             }
             k += 1
         }
@@ -1053,7 +1347,9 @@ pub const Threads = struct {
             k += 1
         }
         // The buckets: every thread on one says the bucket's key, and as
-        // many are on them as say they wait on a word.
+        // many are on them as say they wait on a word; no thread stands
+        // before one that is woken first (a higher rank, or the same and
+        // a wait that began before its own).
         var linked: usize = 0
         k = 0
         while k < BUCKETS {
@@ -1063,6 +1359,10 @@ pub const Threads = struct {
                 if @intCast(usize, at) > self.*.capacity || linked == worded { return (Broken.WORDS << 16) | 0x8000 | k }
                 const t = &self.*.records[@intCast(usize, at) - 1]
                 if t.*.wordKey == 0 || bucketOf(t.*.wordKey, t.*.wordAddress) != k || t.*.wordPrev != before { return broken(Broken.WORDS, @intCast(usize, at) - 1) }
+                if before != 0 {
+                    const ahead = &self.*.records[@intCast(usize, before) - 1]
+                    if ahead.served() < t.served() || (ahead.served() == t.served() && ahead.*.waited > t.*.waited) { return broken(Broken.RANKS, @intCast(usize, at) - 1) }
+                }
                 linked += 1
                 before = at
                 at = t.*.wordNext
@@ -1071,6 +1371,27 @@ pub const Threads = struct {
             k += 1
         }
         if linked != worded { return Broken.WORDS << 16 }
+        // What is lent: every thread that lends is on the list of the
+        // thread it lends to, once, and the lists have no other and no
+        // thread before one served by a higher rank.
+        var listed: usize = 0
+        k = 0
+        while k < self.*.capacity {
+            if self.*.briefs[k].state != ThreadState.free {
+                var before: u32 = 0
+                var at = self.*.records[k].lenders
+                while at != 0 {
+                    if @intCast(usize, at) > self.*.capacity || listed == lending { return broken(Broken.LENT, k) }
+                    const t = &self.*.records[@intCast(usize, at) - 1]
+                    if @intCast(usize, t.*.owner) != k + 1 || t.*.lendPrev != before || (before != 0 && self.*.records[@intCast(usize, before) - 1].served() < t.served()) { return broken(Broken.LENT, @intCast(usize, at) - 1) }
+                    listed += 1
+                    before = at
+                    at = t.*.lendNext
+                }
+            }
+            k += 1
+        }
+        if listed != lending { return Broken.LENT << 16 }
         return 0
     }
 

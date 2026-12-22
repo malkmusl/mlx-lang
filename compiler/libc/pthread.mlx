@@ -734,12 +734,33 @@ pub export fn __pthread_once(control: usize, routine: usize) -> i32 { return pth
 // Word 0 the futex (0 free, 1 taken, 2 taken with waiters), word 1 the
 // recursion count, word 2 the owner, word 4 the kind (0 normal, 1
 // recursive, 2 error-checking), as glibc lays them out.
+//
+// A mutex whose protocol is PTHREAD_PRIO_INHERIT (the kind's bit
+// KIND_INHERIT, as glibc has it) is on brixOS one the kernel knows the
+// holder of: word 0 is 0 when it is free and else the native id of the
+// thread that holds it, with bit 31 while threads wait for it. A thread
+// that finds it held waits with memory_wait's flag owner, so that the
+// holder is served by the highest priority among those that wait for
+// it (and whoever that holder waits for in turn); the unlock of a mutex
+// with waiters is memory_wake's hand-over, by which the kernel writes
+// the next holder's id into the word and wakes exactly that thread,
+// the one with the highest priority that waited longest. No thread
+// that comes by in between can take the mutex from it. On Linux the
+// protocol is kept and the mutex is a plain one.
 
 const KIND_NORMAL: i32 = 0
 const KIND_RECURSIVE: i32 = 1
 const KIND_ERRORCHECK: i32 = 2
+const KIND_INHERIT: i32 = 32
+// A mutex attribute's protocol, above its kind (glibc's place for it).
+const PROTOCOL_SHIFT: u5 = 28
 
 fn mutexKind(mutex: usize) -> i32 { return sys.getI32(mutex + 16) & 3 }
+
+fn inherits(mutex: usize) -> bool {
+    if comptime builtin.os == builtin.Os.brixos { return sys.getI32(mutex + 16) & KIND_INHERIT != 0 }
+    return false
+}
 
 fn relativeTimeout(deadline: usize, clock: i32, relative: *[2]i64) -> bool {
     var now: [2]i64 = [2]i64{ 0, 0 }
@@ -788,7 +809,80 @@ fn unlockWord(word: *u32) -> void {
     if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, false) }
 }
 
+// brixOS, a mutex that inherits: taken by the calling thread, waiting
+// until `deadline` for it (0: without end; `attempt`: not at all).
+fn inheritLock(mutex: usize, deadline: usize, clock: i32, attempt: bool) -> i32 {
+    const kind = mutexKind(mutex)
+    const word = sys.word(mutex)
+    const me = brix.threadSelf()
+    // (Whether the kernel is asked to serve the holder: not when the
+    // word names no thread it can, which is one that ended with the
+    // mutex or one of the process this one branched from. Such a mutex
+    // is never unlocked, and the wait for it a plain one.)
+    var lends = true
+    while true {
+        const seen = @atomicLoad(u32, word, acquire)
+        const holder = seen & brix.MemoryWait.HOLDER
+        if holder == 0 {
+            const taken = @cmpxchgStrong(u32, word, seen, me | (seen & ~brix.MemoryWait.HOLDER), acquire, monotonic)
+            if taken.0 { break }
+            continue
+        }
+        if holder == me && kind != KIND_NORMAL {
+            if kind == KIND_ERRORCHECK { return if attempt { sys.EBUSY } else { sys.EDEADLK } }
+            sys.put32(mutex + 4, sys.get32(mutex + 4) + 1)
+            return 0
+        }
+        if attempt { return sys.EBUSY }
+        var marked = seen
+        if seen & brix.MemoryWait.OTHERS_WAIT == 0 {
+            marked = seen | brix.MemoryWait.OTHERS_WAIT
+            if !@cmpxchgStrong(u32, word, seen, marked, acquire, monotonic).0 { continue }
+        }
+        var until = brix.MemoryWait.FOREVER
+        if deadline != 0 {
+            var relative: [2]i64 = [2]i64{ 0, 0 }
+            if !relativeTimeout(deadline, clock, &relative) { return sys.ETIMEDOUT }
+            until = brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, relative[0]) * 1000000000 + @bitCast(usize, relative[1])
+        }
+        const waited = brix.memoryWait(word, marked, until, if lends && holder != me { brix.MemoryWait.OWNER } else { 0 })
+        if waited == 0 {
+            // (Woken: by a hand-over, and then the word names this
+            // thread. Any other wake: look again.)
+            if @atomicLoad(u32, word, acquire) & brix.MemoryWait.HOLDER == me { break }
+            continue
+        }
+        if waited == -brix.Status.timed_out { return sys.ETIMEDOUT }
+        if waited == -brix.Status.owner_gone || waited == -brix.Status.not_found || waited == -brix.Status.invalid { lends = false }
+    }
+    sys.put32(mutex + 8, me)
+    sys.put32(mutex + 4, 1)
+    return 0
+}
+
+fn inheritUnlock(mutex: usize) -> i32 {
+    const kind = mutexKind(mutex)
+    const word = sys.word(mutex)
+    const seen = @atomicLoad(u32, word, acquire)
+    if kind != KIND_NORMAL {
+        if seen & brix.MemoryWait.HOLDER != brix.threadSelf() { return sys.EPERM }
+        const count = sys.get32(mutex + 4)
+        if count > 1 {
+            sys.put32(mutex + 4, count - 1)
+            return 0
+        }
+    }
+    sys.put32(mutex + 8, 0)
+    sys.put32(mutex + 4, 0)
+    if seen & brix.MemoryWait.OTHERS_WAIT == 0 && @cmpxchgStrong(u32, word, seen, 0, release, monotonic).0 { return 0 }
+    // (Threads wait, or one is about to: the kernel names the next
+    // holder, or writes 0 when none waits after all.)
+    _ = brix.memoryWake(word, 1, brix.MemoryWake.HAND_OVER)
+    return 0
+}
+
 fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
+    if inherits(mutex) { return inheritLock(mutex, deadline, clock, false) }
     const kind = mutexKind(mutex)
     const me = sys.getTid()
     if kind != KIND_NORMAL && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
@@ -805,7 +899,10 @@ fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
 
 pub export fn pthread_mutex_init(mutex: usize, attributes: usize) -> i32 {
     sys.fill(mutex, 0, 40)
-    if attributes != 0 { sys.putI32(mutex + 16, sys.getI32(attributes) & 3) }
+    if attributes != 0 {
+        const asked = sys.getI32(attributes)
+        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }))
+    }
     return 0
 }
 pub export fn pthread_mutex_destroy(mutex: usize) -> i32 { return 0 }
@@ -814,6 +911,7 @@ pub export fn pthread_mutex_timedlock(mutex: usize, deadline: usize) -> i32 { re
 pub export fn pthread_mutex_clocklock(mutex: usize, clock: i32, deadline: usize) -> i32 { return mutexLock(mutex, deadline, clock) }
 
 pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
+    if inherits(mutex) { return inheritLock(mutex, 0, 0, true) }
     const kind = mutexKind(mutex)
     const me = sys.getTid()
     if kind == KIND_RECURSIVE && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
@@ -828,6 +926,7 @@ pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
 }
 
 pub export fn pthread_mutex_unlock(mutex: usize) -> i32 {
+    if inherits(mutex) { return inheritUnlock(mutex) }
     const kind = mutexKind(mutex)
     if kind != KIND_NORMAL {
         if @atomicLoad(u32, sys.word(mutex), acquire) == 0 || sys.get32(mutex + 8) != sys.getTid() { return sys.EPERM }
@@ -851,7 +950,7 @@ pub export fn pthread_mutexattr_init(attributes: usize) -> i32 {
 pub export fn pthread_mutexattr_destroy(attributes: usize) -> i32 { return 0 }
 pub export fn pthread_mutexattr_settype(attributes: usize, kind: i32) -> i32 {
     if kind < 0 || kind > 3 { return sys.EINVAL }
-    sys.putI32(attributes, if kind == 3 { 0 } else { kind })
+    sys.putI32(attributes, (sys.getI32(attributes) & ~@intCast(i32, 3)) | (if kind == 3 { 0 } else { kind }))
     return 0
 }
 pub export fn pthread_mutexattr_gettype(attributes: usize, kind: usize) -> i32 {
@@ -863,7 +962,18 @@ pub export fn pthread_mutexattr_getpshared(attributes: usize, shared: usize) -> 
     sys.putI32(shared, 0)
     return 0
 }
-pub export fn pthread_mutexattr_setprotocol(attributes: usize, protocol: i32) -> i32 { return 0 }
+// PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1); a priority ceiling
+// (PTHREAD_PRIO_PROTECT, 2) is not supported.
+pub export fn pthread_mutexattr_setprotocol(attributes: usize, protocol: i32) -> i32 {
+    if protocol == 2 { return sys.ENOTSUP }
+    if protocol != 0 && protocol != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~(@intCast(i32, 3) << PROTOCOL_SHIFT)) | (protocol << PROTOCOL_SHIFT))
+    return 0
+}
+pub export fn pthread_mutexattr_getprotocol(attributes: usize, protocol: usize) -> i32 {
+    sys.putI32(protocol, (sys.getI32(attributes) >> PROTOCOL_SHIFT) & 3)
+    return 0
+}
 pub export fn pthread_mutexattr_setrobust(attributes: usize, robust: i32) -> i32 { return 0 }
 
 // --- condition variables --------------------------------------------------------------

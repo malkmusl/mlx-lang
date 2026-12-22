@@ -505,18 +505,18 @@ that takes one. Full flags and record layouts: IF 8, RT 1.2.
 |---|---|---|---|---|
 | 88 | `thread_create` | `start*`, `size` (64 or 96) | a thread handle, or with flag 1 the id | K2 (flags suspended 2: K4a; counted 4: K4b) |
 | 89 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | K2 |
-| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted` | K2 (owner 2, wide 4, alertable 16: K3; idle 8: K4b; shared 1: X1) |
-| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3) |
+| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted`; with owner: `owner_gone`, `not_found`, `invalid` | K2 (owner 2, wide 4, alertable 16: K3, built in step 18; idle 8: K4b; shared 1: X1) |
+| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3, built in step 18) |
 | 92 | `thread_self` | — | the id: `(slot + 1) \| generation << 12`, never 0 | K2 |
 | 93 | `thread_yield` | `id` or 0 | 0 | K2 |
 | 94 | `thread_info` | thread handle, `into*` (32 bytes) | the state | K2 |
-| 95 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | K3 |
+| 95 | `memory_requeue` (this plan's `memory_move`; the name as built, step 10) | `from`, `to`, `wake`, `move`, `expected`, `flags` (compare 2) | woken + moved | X0 (step 10); a wake's order, and a moved waiter keeps its wait's start and what it lends: K3 (step 18) |
 | 96 | `thread_set` | handle, id (with `what \| 0x100`) or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
 | 97 | `thread_get` | handle, id (with `what \| 0x100`) or 0, `what`, `into*`, `capacity` | bytes, or the answer | K4a (as 96, read; the record and the times) |
 | 98 | `system_topology` | `into*`, `capacity` | bytes | K4b |
 | 99 | `thread_list` | `records*`, `capacity`, process handle or 0 | count (128-byte records) | K4a (the accounting beyond the times: K4b) |
-| 100 | `thread_trace` | `capacity` | a memory handle (a ring of switch records) | O2 |
-| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found` | K3 |
+| 100 | `thread_event` as built (an event to one thread; step 10's signals). `thread_trace` (`capacity`; a memory handle, a ring of switch records) takes the number O2 gives it | | | O2 |
+| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found`; `invalid`, `bad_address` for the word | K3 (built in step 18) |
 | 102 | `clock_info` | `into*`, `capacity` | bytes | K2b |
 | 103 | `pool_watch` | `block*` (32 bytes) | 0 | K4b |
 | 16 | `memory_map` (exists) | no new flag | — | K2: with flag 1 over mapped pages it returns only when every processor that runs the process dropped its translations |
@@ -851,10 +851,10 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
 | 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
-| 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
-| 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
-| 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
-| 18 | K3 | hand-over, priority inheritance, `memory_move`, `thread_alert` | K2 | medium | yes |
+| 15 (built up to G1, 2026-12-22: the rules count, `--raw-boundary=enforce` refuses; the wrapping waits for G1) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
+| 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
+| 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
+| 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
 | 19 | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
@@ -4127,8 +4127,10 @@ brixOS runs over the closure's os modules
 - **What arrives later, and what C code gets until then.** Native
   `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` now wake and move waiters
   atomically; shared futexes and other futex operations remain
-  unsupported. A `PTHREAD_PRIO_INHERIT` mutex is still a plain mutex
-  until the kernel has priority inheritance. `sched_getaffinity` answers
+  unsupported. A `PTHREAD_PRIO_INHERIT` mutex was a plain mutex until
+  the kernel had priority inheritance (step 18: it is one on
+  `memory_wait`'s owner and `memory_wake`'s hand over now).
+  `sched_getaffinity` answers
   every running processor (today: one), `pthread_setname_np` keeps the name in the
   TCB, and a thread's CPU-time clock answers the process's, until K4a
   (step 11) gives each its call.
@@ -4160,8 +4162,8 @@ brixOS runs over the closure's os modules
   requested), wakes and moves waiters atomically under the kernel's
   wait-queue synchronization. Shared futexes and other futex operations
   are unsupported. The generated pthread header declares
-  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`, but the
-  protocol still selects a plain mutex. Names are in the TCB, affinity
+  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`; the
+  protocol selected a plain mutex until step 18. Names are in the TCB, affinity
   reports all online processors,
   and the thread CPU clock reads process CPU time until K4a. Concurrent
   C signal registrations are serialized, and the fault upcall supplies
@@ -4649,7 +4651,7 @@ copying form (arguments, assignment, literals, `p.*`, `a[i]`, `o.?`,
 by-value receivers, `for o in`); the drop rule (a fresh value with a
 `deinit` is bound; an explicit `x.deinit()` is a move; assignment needs
 an empty target; no `try` after a moved argument); a move state per
-path (branches, `&&`/`||`, loops); sema's own "inside `unsafe`" bit.
+path (branches, `&&`/`||`, loops); one "inside `unsafe`" answer.
 For types that exist today every new refusal is **W6002**, always a
 warning in this step; for class-qualified types (from L3) an error at
 once. *Decided for K7*: (a) an explicit `deinit` on a whole local
@@ -4736,8 +4738,9 @@ Medium, then a migration whose size is part 2's count.
     second reading of its body. K7 (a): an explicit `x.deinit()` on a
     whole local is recorded as a move of `x`, and `ir/lower.mlx` clears
     the binding's drop flag after the call. K7 (b) and (c) as decided.
-    Sema's "inside `unsafe`" is the walk's own depth: there an explicit
-    `deinit` and a `@bitCast` of a non-copyable type are not spoken of.
+    Inside `unsafe` (`unsafe_boundary.insideUnsafe`, since the join of
+    steps 14 to 17 the compiler's one answer) an explicit `deinit` and a
+    `@bitCast` of a non-copyable type are not spoken of.
   - *Staging.* What the compiler refused before is an error as before:
     a use after `@move` in the order of the text is MLX-E6001, now with
     the path's message when the path states refuse it too ("`o` is
@@ -5044,8 +5047,14 @@ W7004 RULE PATH:LINE:COLUMN FUNCTION`), and `tools/check_raw_boundary.sh`
 counts them over `tools/check_threads_identity.sh`'s list. The join
 after G1's wrapping flips the default in `driver/options.mlx`
 (`enforceRawBoundary`). `@ptrCast` and `@ptrFromInt` outside unsafe, and
-an `unsafe fn` where a `fn` is wanted, are errors in every mode. The
-symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
+an `unsafe fn` where a `fn` is wanted, are errors in every mode, and so
+are `@bitCast` and `@alignCast` from or to a class-qualified type (step
+16). Since the join of steps 14 to 17 `unsafe_boundary.insideUnsafe` is
+the compiler's one answer to "inside `unsafe`" (step 14's scope bit,
+step 16's token scan and the walks' own depths are gone), and a
+`@bitCast` outside it is said with one code: E7004 where this step
+refuses the place, else step 14's W6002 for a non-copyable type
+(`w6002_bitcast_once`). The symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
 report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
 and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
 `tests/run_raw_boundary.sh`.
@@ -5082,6 +5091,31 @@ runs `shared_atomic_runtime`, `global_init_runtime`,
 `thread_class_runtime`. *Single-threaded*: (Ic): no type that exists
 is class-qualified. Large.
 
+*As built*: `sema/classes.mlx` says every class error and keeps the
+homes; the computed class, `isClassQualified` and the coercions are the
+type store's; `thread_class_runtime` holds the table of classes. The
+module is `std.shared` (`SharedAllocator`, `heap`, `ThreadClass`,
+`classOf`), not `std.mem.SharedAllocator` (3.6 #16). W7005 goes through
+step 14's channel. Fixtures the text does not name: the two rules in
+generic bodies (`e7007_shared_generic`, `e7010_generic`,
+`e7013_sealed_generic`), K9 (`e7011_container_element`,
+`e7013_many_pointer_index`, `e7010_undefined_pointer_to_sealed`), K11
+(`e7013_shared_allocator_literal`), `global_init_refused`,
+`sealed_home_runtime`, `shared_heap_runtime`, `unsafe_undefined_runtime`.
+*Added when steps 14 to 17 were joined, because LANG 3.4 (6) and 4.2
+name them and the tree had them not*: MLX-E6008 for a module-level value
+of a class-qualified type that is moved, assigned anew or deinitialized
+(`e6008_module_value`); MLX-E7004 for `@bitCast` and `@alignCast` from or
+to a class-qualified type outside `unsafe`, in every program
+(`e7004_class_cast`, `e7004_class_cast_generic`); step 14's rules as
+errors for class-qualified types where the rule is about another value
+than the expression's (`x.deinit()`, a receiver by value, `for o in`,
+a move in a loop, a value lost by a `try`:
+`e6002_class_qualified_rules`); and one depth, 64, for every question
+about what a type holds by value (`undefined` was judged to 12). Open: a
+field or an element of a module-level value that is assigned anew.
+Runner: `tests/run_classes.sh`.
+
 **17. L4: borrows** (LANG 4.3). `sema/borrows.mlx` (new),
 `ir/escape.mlx` (`RETURNED`), `ir/thread_check.mlx` (new; its
 borrow-argument part), `std/src/owned.mlx` (new: `Box`, `List`). With
@@ -5103,33 +5137,229 @@ arrives with step 20, so the runner lists it as waiting until then);
 runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
 (Ic), and no new diagnostic for any existing program. Large.
 
-*As built so far* (on steps 14 and 16 as merged; LANG 4.3, "As built"):
-the call rule from the lowering to the diagnostic (`lir.BorrowMark`,
-`escape.mlx`'s second solve for what a function keeps, which is
-`RETURNED` as its inverse, `thread_check.mlx`, the inlining limit);
-`sema/borrows.mlx`, the borrow bindings of a body, the judgement of
-what is done with them and the table of marked arguments;
-`std/src/owned.mlx`. **Not built: the walk over a function's typed body
-that tells `sema/borrows.mlx` what it meets** (step 14's
-`ownership_table` gives it a node's type and symbol, step 16's classes
-what a type is), so no program has a marked argument yet and the
-refused fixtures wait; `tests/run_borrows.sh` lists each with what it
-waits for, and runs the rules without it (`borrow_rules_model.mlx`,
-told by hand; `borrow_arguments_lir.mlx`, a program made by hand).
-Three refused fixtures and `borrow_binding_runtime` also wait for step
-16's coercions into a class (LANG 3.6), which the merged branch does
-not have. `tools/check_borrows.sh` counts MLX-E6007 and MLX-E6008 over
-the identity list's programs.
+*As built* (on steps 14 to 16 as merged; LANG 4.3, "As built"): the
+borrow bindings of a body and the judgement of what is done with them
+(`sema/borrows.mlx`); the walk over a typed body that finds them
+(`sema/borrow_walk.mlx`, `sema/borrow_types.mlx`), for generic functions
+and the methods of generic types per instance; the call rule from the
+marks to the diagnostic (`lir.BorrowMark`, `escape.mlx`'s second solve
+for what a function keeps, which is `RETURNED` as its inverse,
+`thread_check.mlx`, the inlining limit); `std/src/owned.mlx`, which std
+names as `std.owned`. A body with more than the walk follows is refused.
+`tests/run_borrows.sh` holds every fixture, each refused one at the
+default level, -O0 and -O3 with the same words; `e6008_block_same_call` alone waits, for step 20's block
+literal. Fixtures the text does not name: `e6007_borrow_as_number`,
+`e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
+`e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
+`borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
+program made by hand), tests/574. `tools/check_borrows.sh` counts
+MLX-E6007 and MLX-E6008 over the identity list's programs;
+`tools/ensure_compiler.sh` asks a compiler for the rules
+(`follows_borrows`). Two faults of the lowering that had nothing to do
+with borrows came up on the way and are fixed: a method of a generic
+type that is made late had two symbols ("unresolved backend symbol"),
+and a module's constant named in such a method was looked up in the
+instance's scope. MLX-E6007 was given twice: the overwriting of an
+initialized value (`OverwriteOfInitializedValue`, which no compiler
+emits) is MLX-E6010 in the spec now; E6009 stays reserved for the
+captures of step 21.
 
-**18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
+*Proof for steps 15 to 17* (2026-12-22, the compiler of 67e4faf70 at its
+fixed point, 2,496,256 bytes). Three compilers were compared with it: one
+built from 988ffb08b's own sources (2,133,408 bytes); one with step 14
+and without 15 to 17 (from the merge d05fb7687); and the final one with
+95e9b716a alone taken out.
+
+- **(Ic) on the tree of 988ffb08b, against 988ffb08b's compiler**: 744
+  items, 736 the same (50 refused by both), 8 differ: `control` and
+  `nebula` (host and brixOS), tests/387, 388, 389 and 413. For all eight
+  the compiler with step 14 alone and the final one without 95e9b716a
+  give the same bytes, so none is of 15 to 17: they are step 14's copy
+  rule (K7 (a)), and in `nebula` 95e9b716a as well (a load is forwarded
+  to a load of its own register class only: a miscompile fixed in another
+  lane).
+- **The 169 Mlx steps of build.mlx that list does not have**, the same
+  two compilers and tree: 168 the same bytes; `mlx-build-number` is step
+  14's.
+- **(Ic) on the tree as merged, against the compiler with step 14 alone**
+  (run with the compiler of 848b0a763, one commit earlier: 67e4faf70
+  changes the words of one MLX-E7004 only): 804 items, 786 the same, 18 differ. 14 of them that compiler cannot
+  read (`unsafe fn` in std); they are the same bytes as with the merged
+  compiler ebc6634bf. tests/574 is the fault of the lowering fixed on the
+  way. `nebula` (twice) and tests/559_loads_by_class are 95e9b716a.
+- **(Is)** for `std.owned` in std.mlx: 804 items, 804 the same.
+- **What is said**: the 50 refused items are refused in the same words by
+  988ffb08b's compiler, by step 14's and by the final one; every other
+  item, and the 169 steps, build without a word, but tests/387 (step 14's
+  W6002). `tools/check_borrows.sh`: no E6007 or E6008.
+- `tools/check_bootstrap.sh` after `./mlx build bootstrap`; run_threads
+  87, run_ownership, run_raw_boundary, run_classes; run_borrows with the
+  one fixture that waits.
+
+*The review of steps 15 to 17 as joined* (about 250 small programs the
+implementer had not written, each rule accepted and refused, at the
+default level and -O0). Wrong, and put right with a fixture each:
+
+- **Step 16, the depth check forgot types.** The check of a type that
+  names itself waits for its layout; more than 256 waiting checks, or a
+  layout more than 16 structs down, were dropped without a word, and a
+  `[]u8` behind an `@owned` address was accepted. The table grows and the
+  depth is 64, as everywhere (`linked` in `tests/run_classes.sh`).
+- **Step 16, `&LIMIT` was no static memory.** LANG 3.6 calls the address
+  of a module-level `const` static; a constant that is no table is a
+  value made where it is used, so the address that was lifted into
+  `@immutable` was one of a fresh copy in the thread's arena, another at
+  every evaluation, and gone with its thread. A constant whose address is
+  lifted has an image now, one the compiler cannot compute is refused
+  (E7010), and nothing else about constants changes
+  (`immutable_static_runtime`, `e7010_constant_unknown`). The lift also
+  takes what it was meant to and did not: an imported module's constant,
+  a slice of a constant table, and an optional of the address as the
+  target.
+- **Step 16, `&view[i]` of a `@shared` place that holds a slice** gave a
+  `@shared` address of an element by a plain read of the two words of
+  `view`; so did a field, `.*` and `.?` after `&`: E7007
+  (`e7007_shared_view`, `e7007_shared_generic`).
+- **Older than the steps: `&o.?` had no address.** `next.?.get()`, the
+  way a list of `Box`es is walked, and `&o.?` handed the callee what the
+  register held (`optional_payload_address_runtime`).
+
+**18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
+`memory_requeue` as built),
 wake by priority, hand-over, flag `owner` (priority inheritance,
-`owner_gone`, decided at the owner's end), `thread_alert` (99) and flag
+`owner_gone`, decided at the owner's end), `thread_alert` (101) and flag
 `alertable`. *Files*: `thread.mlx`, `native/threads.mlx`,
 `scheduler.mlx`, the spec; mlxlibc's requeue and PI mutexes go onto
 them. *Tests*: `threadtest` part 2 (a hand-over then an alert and an
 event before the waiter runs: it returns 0 and holds the lock; a
 hand-over with no waiter leaves 0; an alert whose word moved on does
 nothing). *Single-threaded*: nothing (P). Medium.
+
+- **As built** (on 988ffb08b, 2026-12-22; branch `wt-threads-kernel`).
+  **The numbers**: the flags are new on `memory_wait` (90) and
+  `memory_wake` (91); this plan's `memory_move` is call 95,
+  **`memory_requeue` as step 10 built it** (the result woken + moved,
+  not `woken | moved << 32`; flag compare 2), and gets a wake's order
+  here; **`thread_alert` is call 101** (99 is `thread_list`, and 100 is
+  `thread_event`, merged since: `thread_trace` takes the number O2
+  gives it); status 28 is `owner_gone`. The spec
+  (`spec/04-stdlib/os/brix.xml`: calls 90, 91, 95, 99 and 101, the code
+  28 and four rules of `<Threads>`) and `std.os.brix`
+  (`MemoryWait.OWNER`, `WIDE`, `ALERTABLE`, `HOLDER`, `OTHERS_WAIT`,
+  `MemoryWake.HAND_OVER`, `memoryWaitWide`, `threadAlert`,
+  `ThreadRecord.LENT`) have them.
+- **`memory_wait`'s flags.** *Owner* (2): the word names the thread
+  that holds what it guards, **its id in the low 30 bits; bit 31 says
+  that threads wait; bit 30 is the program's own**. The waiter lends
+  the holder what it is served by (`Threads.lend`), and a holder that
+  waits for a word with the flag itself lends that on, 8 threads on at
+  most (`Threads.CHAIN`; a cycle, which is a deadlock of the program's,
+  is not looked for). The answers: `invalid` when the bits are 0 or the
+  caller's own id, `not_found` for a thread of another process,
+  **`owner_gone` when the thread has ended**: at once when the id
+  names no thread or an ended one, and for every thread that lends to
+  it at its end (`Scheduler.endThread` decides them there, 3.6 #14).
+  A thread threads lend to says so in its record (flag 16 of
+  `thread_get`'s and `thread_list`'s record; `sysinfo threads` writes
+  it). *Wide* (4): the word is a u64 at an address of 8 bytes'
+  alignment, compared whole; not with owner. *Alertable* (16): below.
+  8 (idle) and every other bit answer `invalid`, 1 (shared)
+  `unsupported`, as before.
+- **A wake's order** (`memory_wake`, `memory_requeue`): the thread
+  served by the highest rank first (its own, or the one lent to it
+  when that is higher), the longest waiting among equals. A bucket's
+  list is kept in that order (`Threads.place`), so a wake takes the
+  first that waits on the word. **Every thread's rank is 8 until step
+  31 sets priorities**: on brixOS the order is the waits' order, as
+  before, and what is lent shows in the record's flag only; the order
+  by rank and its change by lending are proven on the host
+  (`tests/threads/thread_table.mlx`, which sets ranks).
+- **Hand over** (`memory_wake`'s flag 2; a count of 0 is `invalid`, a
+  word the caller may not write `bad_address`): the word is set to the
+  first woken thread's id, with bit 31 while others still wait on it,
+  before any of them runs; that thread's wait answers 0 whatever comes
+  after (a deadline, an alert, an event: `Outcome.HANDED`, which a
+  call answers as a wake). The threads that still wait for the word
+  with owner lend to the new holder from then on (`Threads.inherit`).
+  With no waiter the word is set to 0. **`memory_requeue`** wakes in
+  that order and moves the next ones; a moved waiter keeps the start of
+  its wait (its place among its rank's on the new word) and goes on
+  lending to the thread it lent to.
+- **`thread_alert(id, word*, ticket)`**: for a thread of the caller's
+  own process (`not_found` for any other id and for one that ended).
+  The word (a u32; `invalid` when it is not aligned or the ticket has
+  more than 32 bits, `bad_address` when it cannot be read) is compared
+  with the ticket: **another value, and nothing happens**, the wait
+  the alert was meant for is over. Else a wait an alert ends, which is
+  undecided, ends `interrupted`: `memory_wait` with the flag alertable,
+  and **the native calls that wait for something outside the program,
+  `wait`, `read` and `write`** (every wait of theirs: they take no
+  flag). A thread in no such wait keeps the alert, one a thread (a new
+  one takes the old one's place), and the word is compared again where
+  the thread next begins such a wait; an alert whose word moved on by
+  then is dropped. An alert is no event: no upcall runs, and a wait on
+  a word without the flag is not ended and leaves a kept alert kept.
+  `process_replace` drops it.
+- **mlxlibc**: a mutex with `PTHREAD_PRIO_INHERIT` is one on these
+  calls on brixOS (`compiler/libc/pthread.mlx`, `inheritLock` and
+  `inheritUnlock`): its word is 0 or the holder's native id, with bit
+  31 once a thread waits; a lock that finds it held waits with owner,
+  an unlock of a word with bit 31 is a hand over, and normal,
+  recursive and error-checking kinds, try and timed locks work on it.
+  A mutex whose holder ended stays held (the waits go on as plain
+  ones, as for a plain mutex; robust mutexes are X1's). `PTHREAD_PRIO_
+  PROTECT` answers `ENOTSUP`. On a Linux host the protocol is kept and
+  the mutex is a plain one, as before. mlxlibc's requeue was on call
+  95 since step 10; the Linux layer's `FUTEX_*_PI` stay `ENOSYS` (X1).
+- **Tests.** `tests/threads/thread_table.mlx` on the host (exit 13):
+  the order by rank, lending along a chain and back, a hand-over's new
+  lenders, a moved waiter's place, an owner's end, and two random
+  runs of 120,000 steps against a model (the table's audit,
+  `Threads.check`, holds the order in every bucket and both ends of
+  every lender list now; `system_info` gives its answer, at most a
+  second old, and `threadtest` and `sysinfo` read it). `threadtest`
+  part 2, 19 lines (hand-over 6, owner 3, alert 8, requeue 1, wide 1),
+  among them the three this step names (a hand-over, then an alert and
+  an event before the waiter runs: 0, and it holds the word; a
+  hand-over with no waiter: 0 in the word; an alert whose word moved
+  on: nothing); `tools/check_brix_threads.sh 1 2 4`: 85 lines at each
+  count, and the qemu64 run. Mutants: 11 of `thread.mlx` on the host
+  test and 14 of the kernel on part 2 at 2 processors (KMUT_LINE).
+  `tests/threads/libc_pthreads_brixos.c` (`inheriting`: the kinds, a
+  try and a timed lock on a held mutex, the word before, while a
+  thread waits and after the hand-over, four threads that count under
+  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, at 1
+  and at 4 processors (LIBC_LINE).
+- **(P), single-threaded.** `tools/check_brix_costs.sh` (guest
+  instructions a call at `-smp 1`), this tree against 988ffb08b with
+  one compiler: **a call that makes no thread costs the same to the
+  instruction** (umask 1,984, region 2,272, map 2,038, fault 6,273,
+  unmap 2,852, the four reads 3,437, 3,405, 7,416 and 17,446, the two
+  other faults 75,962 and 10,279); a branch and a spawn take 20 more
+  (316,077 to 316,097 and 99,013 to 99,033: a thread's record has ten
+  more fields to set), a spawn with its run 55 more (394,535 to
+  394,590). `tools/check_brix_passes.sh`, the two trees the same way:
+  the `-smp 1` call 5,361 to 5,366 cycles (0.09%: a call that blocks
+  looks for a kept alert, 8 instructions, and the records above), a
+  fault 8,687 and an idle take 4,531 the same, the user cycles of one
+  `floats` the same (430,312,448), `-smp 4`'s call 9,065 to 9,069.
+  **The check itself fails at 988ffb08b, before this step, on the same
+  figures** (the `-smp 1` call 5,361 against the bound 3,631, the
+  interrupt and the idle take, `-smp 4`'s call): its record is
+  80af14b30's, older than the kernel's XSAVE state and `thread_event`.
+  Nothing was recorded here: a record of (P) is the owner's (it would
+  raise bounds). `tools/check_brix_fetch.sh` failed at 988ffb08b too
+  (six places of those two commits unjudged, a line twice); the audit
+  has them now, in a commit of its own, and this step's four places.
+- **Limits.** No thread has a priority before step 31, so nothing
+  observable is inherited yet but the order of the host test. A waiter
+  that a requeue moves onto a word does not become one that lends
+  there. A hand-over hands the word to the first waiter, a plain one
+  too. A mutex that is handed over goes from waiter to waiter, each of
+  them woken for its turn: under contention that is a switch a lock,
+  the price of the order. After `process_branch` a mutex the parent's
+  thread held names a thread the child does not have: `not_found`, and
+  mlxlibc waits plainly.
 
 **19. S2: the typed layer** (IF 5.3). `Mutex(T, level)`, `Guard`,
 `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,
@@ -5974,7 +6204,7 @@ preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
 | F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stops at 12 levels of nesting and accepts deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`) | L3 (16) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): since the join of steps 14 to 17 it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`); what lies deeper is still accepted | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
 | F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
