@@ -850,7 +850,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
-| 14 (parts 1 and 2 built, 2026-12-22; part 3 waits at G1) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
+| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 waits at G1) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
@@ -4669,9 +4669,9 @@ changed `driver/options.mlx`, `sema/functions.mlx`,
 `threads/warning_channel.mlx`
 (exit 0, the summary line, the same lines from std.build's cache);
 refused `threads/e6002_*.mlx` and `e6001_*.mlx` (LANG 8 lists 15; 16 as
-built, with `e6002_bitcast_outside_unsafe`);
-runs `move_branches_runtime`, `drop_once_runtime`; `tests/219` prints
-no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
+built, with `e6002_bitcast_outside_unsafe`; 22 after the review, below);
+runs `move_branches_runtime`, `drop_once_runtime` (and the review's
+`move_first_met_runtime`); `tests/219` prints no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
 program but those with one of the eight places: (Ic) for the rest;
 part 3 is (Is).
 Medium, then a migration whose size is part 2's count.
@@ -4692,7 +4692,8 @@ Medium, then a migration whose size is part 2's count.
     PATH:LINE:COLUMN FUNCTION`, and builds nothing: it is what
     `tools/check_copies.sh` reads and what step 21 can read. The rules'
     names: `copy`, `drop`, `deinit`, `assign`, `moved`, `loop`, `try`,
-    `defer`, `bitcast`.
+    `defer`, `bitcast`, and `limit` (the review's: the walk says where
+    it stops following).
   - *std.build.* An Mlx step's warnings (its log's lines with
     `: warning: ` and the compiler's counting line, at most the last
     64 KiB) are shown when its job ends, under `warned NAME:`, kept in
@@ -4742,7 +4743,13 @@ Medium, then a migration whose size is part 2's count.
     own type declares `deinit`; the drop rule also holds a struct or
     tuple that holds one by value. A module's variable keeps the order
     of the text. A function's walk tracks 96 bindings and 32 nested
-    loops; one with more is not tracked beyond them. A by-value
+    loops; one with more is not tracked beyond them, and is told so
+    (MLX-W6002, the rule `limit`, once a function, since the review:
+    as first built it said nothing, and a use after a move of the 97th
+    binding, which the base compiler refuses, compiled in silence). The
+    tree is far from it: no function of build.mlx's 323 compile lines
+    holds 12 such bindings at once, the deepest nest is 6 loops, and
+    the most fields one `deinit` drops is 12 of 32. A by-value
     parameter is a constant: `o.deinit()` on it is MLX-E4001 already,
     as is `make(1).peek()` with `self: *Self`.
   - *The counts* (`tools/check_copies.sh`, which takes every Mlx step
@@ -4812,6 +4819,92 @@ Medium, then a migration whose size is part 2's count.
     Not run: (S) and (P) (no program but those excepted changed, and
     the kernel's bytes are the same), `tools/check_brix_all.sh` as a
     whole.
+
+  - *Review* (2026-12-22, independent, against this text and LANG 4.2
+    sentence by sentence, with about 140 programs the implementer did
+    not write, each compiled by the base compiler at its fixed point
+    and by the new one). The channel, std.build's part and the rules
+    held as written above. Six things did not, and are changed, each
+    with a fixture that fails on the compiler as first built (seven
+    fixtures):
+    - **A program the base compiler accepts was refused.** A binding
+      the walk first meets at its `@move` (a copyable local, a loop's
+      capture) inside a loop whose body it reads twice kept the first
+      reading's move, and the second reading said MLX-E6001 at that
+      very `@move`. The second reading now starts from the bindings
+      the loop's head had (`move_first_met_runtime`).
+    - **Two refusals of the base compiler had become warnings only.**
+      A use (or a second `@move`) after a loop that moved the binding:
+      the head was kept initialized so that the move is said once, and
+      the state after the loop was the head's, so the use compiled and
+      one value was dropped three times. The state after the loop is
+      now LANG 4.2's (the head merged with the back-edge: *maybe*), so
+      the use is MLX-E6001 "moved on one path only"
+      (`e6001_after_loop_move`). And a use after a `defer` or
+      `errdefer` whose body moved the binding: the body leaves the
+      state as it is, so the use compiled; the binding now carries
+      that a `defer` written before moved it, and the use is MLX-E6001
+      as it was (`e6001_after_defer_move`).
+    - **The type's own `deinit` was known by its name alone**, so a
+      module's function named `deinit` could drop a field of a value
+      it was given without a word. It is the method named `deinit`
+      whose first parameter points to its type (`functions.mlx` hands
+      the method's owner type to the walk; `e6002_deinit_not_own`).
+    - **The fields a `deinit` has dropped were kept in the order of
+      the text**, so a field dropped in each arm of an `if` or a
+      `match` (a tagged struct's `deinit`) was warned as dropped a
+      second time. They are kept for each path, as the states are
+      (`e6002_field_by_path`).
+    - **An explicit `deinit` at two places of one loop**, refused as a
+      move in a loop: only the last place lost its mark, so the other
+      still cleared the drop flag and the program ran one `deinit`
+      fewer than before although the rule says it stays as it was.
+      The loop's body is read again for it, and no place of that loop
+      is a move (`e6002_deinit_twice_in_loop`: no `deinit-move`, exit
+      status 3 as with the base compiler).
+    - **The walk's limit was silent** (above; `e6002_binding_limit`).
+    - `tools/ensure_compiler.sh`'s probe `warns_of_ownership` also
+      compiles and runs `move_first_met_runtime`, so a tree with the
+      compiler as first built gets the corrected one.
+
+    The spec says each (`ownership.xml`: the loop's state after it, a
+    `defer`'s move for what follows, the type's own `deinit`, a field
+    once on each path, `x.deinit()` inside `unsafe` an ordinary call,
+    `<FirstMet>`, `<Limits>`). Looked at and left: a current step of
+    `mlx build` shows its warnings only with `--verbose` (the owner's
+    to confirm; the text of part 1 says "shows them again from its
+    cache", which the cache's hits do); `--verbose` shows a current
+    step's warnings from its log, so none when the log was deleted;
+    more than 64 KiB of a step's warnings are shown from a line's
+    start, the last ones, under the full count; a warning in a generic
+    type's method is said once a place, without the instance (LANG 4.2
+    asks for the instantiation chain in the error); a use after
+    `x.deinit()` is W6002, not E6001, as every new refusal is.
+    *Run with the corrected compiler* (2,206,904 bytes at its fixed
+    point, the same bytes built from the base compiler and from the
+    one first built): `tests/run_ownership.sh` 49 checks (of the 10 new
+    ones 9 fail with the compiler as first built, the tenth being the
+    warning both give; with the base compiler 5 checks pass, the ones
+    of what did not change); `tools/check_bootstrap.sh`
+    47 checks (the previous compiler builds the sources, mlx0 builds
+    mlx1, mlx3 == mlx4, `mlx-codemap layers`) and `./mlx build
+    bootstrap`; `tools/check_copies.sh`: 351 programs, none refused,
+    **the counts as above: 110 places in 30 files, all `deinit`, 5
+    explicit `deinit` calls that became moves** (132 and 8 with the
+    numbered tests, 912 programs); **(Ic)** against a base compiler
+    built for the review from 988ffb08b (2,133,408 bytes at its fixed
+    point): 744 items, 736 the same (50 refused by both), 0 differ, 8
+    excepted; (Ic) between the compiler as first built and the
+    corrected one, nothing excepted: 744 the same, so the programs the
+    runners and the brixOS checks above ran are the programs the
+    corrected compiler builds, byte for byte, and those were not run
+    again; the 323 compile lines of build.mlx's Mlx steps, each built
+    whole by the base compiler and by the corrected one: 318 the same
+    bytes, the 5 that differ control and nebula (host and brixOS) and
+    mlx-build-number; `tools/check_build.sh`,
+    `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
+    `mlx-codemap layers` 0, `unresolved` on the two files of the walk
+    nothing. Not run: (S), (P), QEMU.
 
 **15. L1: the raw boundary** (LANG 4.7, 6.1). *Delivers*: `unsafe fn`
 and its function type; `@spawnThread`, `@arenaSwitch`, `@alignCast`
