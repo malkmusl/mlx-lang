@@ -866,7 +866,8 @@ bool MediaPlayerPrivateMlx::nextAudioSample(Vector<uint8_t>& bytes, MediaTime& p
         m_audioEnded = true;
         return false;
     }
-    if (sample.offset + sample.size > m_fileBytes.size())
+    // Not offset + size: that uint64 sum wraps for an offset near 2^64.
+    if (sample.offset > m_fileBytes.size() || sample.size > m_fileBytes.size() - sample.offset)
         return false;
     bytes = Vector<uint8_t>(m_fileBytes.subspan(sample.offset, sample.size));
     presentationTime = MediaTime(sample.pts - static_cast<int64_t>(m_audioTrack->editMediaTime), m_audioTrack->timescale);
@@ -1012,7 +1013,8 @@ bool MediaPlayerPrivateMlx::nextVideoSample(Vector<uint8_t>& bytes, MediaTime& p
         m_videoEnded = true;
         return false;
     }
-    if (sample.offset + sample.size > m_fileBytes.size())
+    // Not offset + size: that uint64 sum wraps for an offset near 2^64.
+    if (sample.offset > m_fileBytes.size() || sample.size > m_fileBytes.size() - sample.offset)
         return false;
     bytes = Vector<uint8_t>(m_fileBytes.subspan(sample.offset, sample.size));
     presentationTime = MediaTime(sample.pts - static_cast<int64_t>(m_videoTrack->editMediaTime), m_videoTrack->timescale);
