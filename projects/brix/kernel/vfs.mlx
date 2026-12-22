@@ -2,7 +2,9 @@
 // layout, by what things are rather than by Unix's history:
 //
 //   /system/programs   the boot archive's programs (nodes over its bytes,
-//                      copied into pages of their own when written)
+//                      copied into pages of their own when written; a
+//                      packed one read from its unpacked chunks:
+//                      archive.mlx's Store)
 //   /system/settings   the system's settings (users, groups)
 //   /devices           console, tty, null, zero, disk0 (a virtio disk)
 //   /users/root        the user's home
@@ -29,13 +31,39 @@ const clock = @import("./clock.mlx")
 const console = @import("./console.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 const Status = @import("./status.mlx").Status
+const chunks = @import("../chunks.mlx")
+const cpu = @import("./cpu.mlx")
 const volume = @import("./volume.mlx")
 const ext2 = @import("./ext2.mlx")
 const Page = memory.Page
 
-// A packed archive file of at least this many bytes says in the log how
-// long unpacking it took (vfs: NAME unpacked ...).
-const UNPACK_TOLD: usize = 16 * 1024 * 1024
+// What the boot archive's packed files have to say is written to the log
+// (archive.mlx's Store notes it; the console is not its to write to):
+// after a chunk was unpacked in the kernel (packedPage) and after one was
+// on a processor's way out of it (trap.mlx).
+pub fn archiveSaid() -> void {
+    const store = archive.files()
+    const what = store.*.say
+    if what == archive.Say.NOTHING { return }
+    store.*.say = archive.Say.NOTHING
+    const files = archive.Archive.boot()
+    const out = console.out
+    out.write("archive: ")
+    out.write(files.name(store.*.sayFile)[0..files.nameLength(store.*.sayFile)])
+    if what == archive.Say.CHUNK {
+        out.write(": chunk ")
+        out.decimal(store.*.sayChunk)
+        out.write(" is damaged (its packed bytes do not unpack): a read of it fails\n")
+    } else if what == archive.Say.TABLE {
+        out.write(": its table of chunks is damaged: a read of it fails\n")
+    } else if what == archive.Say.OLD {
+        out.write(": packed by a brix-image from before the chunks (BRIXFS02): not read; build the image again\n")
+    } else {
+        out.write(": no memory to unpack chunk ")
+        out.decimal(store.*.sayChunk)
+        out.write("\n")
+    }
+}
 
 // A symbolic link holds its target as its data; a FIFO (named pipe) a
 // pipe while it is open.
@@ -567,9 +595,21 @@ pub const Vfs = struct {
                 Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(source.data) + offset) }, count)
                 return count
             }
-            // A packed file is unpacked into pages of its own where it
-            // is first read (a program at its start).
-            if !self.copyUp(index) { return 0 }
+            // A packed file's bytes are those of its chunks' pages, a
+            // chunk unpacked where it is first read (up to one that
+            // cannot be: fewer bytes, none at it).
+            var taken: usize = 0
+            while taken < count {
+                const at = offset + taken
+                const within = at % Page.SIZE
+                var part = Page.SIZE - within
+                if part > count - taken { part = count - taken }
+                const page = self.packedPage(n.*.archiveIndex, at / Page.SIZE)
+                if page == 0 { break }
+                Bytes.copy(unsafe { @ptrFromInt([*]u8, @intFromPtr(into) + taken) }, Bytes.pointer(layout.Memory.virtual(page) + within), part)
+                taken += part
+            }
+            return taken
         }
         var done: usize = 0
         while done < count {
@@ -590,9 +630,97 @@ pub const Vfs = struct {
         return count
     }
 
-    // An archive's file as a file of pages (copyUp), to map them; false
-    // when memory is out.
-    pub fn ownPages(self: *Self, index: usize) -> bool { return self.copyUp(index) }
+    // read, for a caller that tells an error from the end: io_error
+    // where not one byte could be read before the node's end (a packed
+    // file's chunk that is damaged, or no memory to unpack it).
+    pub fn readOrError(self: *Self, index: usize, offset: usize, into: [*]u8, length: usize) -> isize {
+        const count = self.read(index, offset, into, length)
+        if count == 0 && length != 0 {
+            const n = self.node(index)
+            if n.*.kind == NodeKind.archive && offset < n.*.size { return Status.io_error }
+        }
+        return @intCast(isize, count)
+    }
+
+    // The packed file of the boot archive the node is (its number
+    // there); NONE when it is none (another node, a file stored as it
+    // is, one that was written and has pages of its own).
+    pub fn packedOf(self: *Self, index: usize) -> usize {
+        const n = self.node(index)
+        if n.*.kind != NodeKind.archive { return NONE }
+        return if archive.Archive.boot().file(n.*.archiveIndex).deflated != 0 { n.*.archiveIndex } else { NONE }
+    }
+
+    // The frame of page `k` of the boot archive's packed file `file`,
+    // its chunk unpacked now when it was not (the kernel held for the
+    // one chunk: archive.mlx's fetch); 0 when it cannot be, which the
+    // log says. The frame is the store's: read, or shared copy on write.
+    pub fn packedPage(self: *Self, file: usize, k: usize) -> usize {
+        const store = archive.files()
+        var frame = store.page(file, k)
+        if frame == 0 {
+            const got = store.fetch(file, k / archive.PAGES)
+            archiveSaid()
+            if got != archive.Chunk.READY { return 0 }
+            frame = store.page(file, k)
+        }
+        return frame
+    }
+
+    // What wants says.
+    pub const READY: usize = 0
+    pub const AGAIN: usize = 1
+    pub const FAILED: usize = 2
+
+    // Before a call reads or maps [offset, offset + length) of the node
+    // and has done nothing yet: READY when the bytes are there to be
+    // read (any node but a packed file of the boot archive; one whose
+    // chunks in the range are unpacked). AGAIN when a chunk is not: this
+    // processor unpacks it (the first that is missing) on its way out of
+    // the kernel, the kernel let go (or another processor is at it), and
+    // the call is to be made again, as often as the range has chunks to
+    // unpack; so a read of a large file holds the kernel for no chunk's
+    // unpacking. FAILED when a chunk cannot be unpacked (damaged, no
+    // memory): the read finds that itself, a mapping fails.
+    pub fn wants(self: *Self, index: usize, offset: usize, length: usize) -> usize {
+        const n = self.node(index)
+        if n.*.kind != NodeKind.archive || length == 0 || offset >= n.*.size { return READY }
+        if archive.Archive.boot().file(n.*.archiveIndex).deflated == 0 { return READY }
+        const store = archive.files()
+        const end = if length > n.*.size - offset { n.*.size } else { offset + length }
+        var chunk = offset / chunks.CHUNK
+        while chunk <= (end - 1) / chunks.CHUNK {
+            const state = store.state(n.*.archiveIndex, chunk)
+            if state == archive.Chunk.DAMAGED { return FAILED }
+            if state == archive.Chunk.MISSING {
+                const got = store.claim(n.*.archiveIndex, chunk, cpu.Cpu.id())
+                archiveSaid()
+                if got == archive.Chunk.CLAIMED || got == archive.Chunk.BUSY { return AGAIN }
+                if got != archive.Chunk.READY { return FAILED }
+            }
+            chunk += 1
+        }
+        return READY
+    }
+
+    // wants for every byte of the node: before its first change (copyUp
+    // shares every chunk's pages).
+    pub fn wantsWhole(self: *Self, index: usize) -> usize { return self.wants(index, 0, self.node(index).*.size) }
+
+    // The frame of page `which` of a regular node's data to map (shared,
+    // copy on write): a packed file's from its chunks (wants said READY:
+    // they are there), any other's its own page; 0 for a hole.
+    pub fn mapPage(self: *Self, index: usize, which: usize) -> usize {
+        const file = self.packedOf(index)
+        if file == NONE { return self.block(index, which, false) }
+        if which * Page.SIZE >= self.node(index).*.size { return 0 }
+        return self.packedPage(file, which)
+    }
+
+    // An archive's file stored as it is as a file of pages (copyUp), to
+    // map them; false when memory is out. (A packed one's pages are its
+    // chunks': mapPage.)
+    pub fn ownPages(self: *Self, index: usize) -> bool { return self.packedOf(index) != NONE || self.copyUp(index) }
 
     // An archive's file becomes a file of pages of its own, with the same
     // bytes (before its first change; a packed one's unpacked); false when
@@ -627,50 +755,25 @@ pub const Vfs = struct {
         return true
     }
 
-    // copyUp of a packed file: its bytes unpacked a page at a time. A
-    // large one (a web browser: 690 MB from 131) says how long it took;
-    // any says when its packed bytes are damaged (wrong, or fewer than
-    // its size) or memory ran out on the way.
+    // copyUp of a packed file: its pages are its chunks' (shared: the
+    // first write to one copies it), every chunk that was not unpacked
+    // yet unpacked now. False when a chunk cannot be (the log says) or
+    // memory is out.
     fn unpackUp(self: *Self, index: usize, source: archive.File) -> bool {
-        const started = clock.system().monotonic()
-        var unpacker = archive.Unpacker.start(source)
-        var done: usize = 0
-        var damaged = unpacker.broken
-        var memoryOut = false
-        while done < source.size && !damaged && !memoryOut {
-            const page = self.block(index, done / Page.SIZE, true)
-            const chunk = if source.size - done > Page.SIZE { Page.SIZE } else { source.size - done }
-            if page == 0 {
-                memoryOut = true
-            } else if unpacker.next(Bytes.pointer(layout.Memory.virtual(page)), chunk) != chunk {
-                damaged = true
-            } else {
-                done += chunk
+        const file = self.node(index).*.archiveIndex
+        var k: usize = 0
+        while k * Page.SIZE < source.size {
+            const frame = self.packedPage(file, k)
+            if frame == 0 { return false }
+            if !self.shareBlock(index, k, frame) {
+                // (Held by as many as a frame's count can say: a copy.)
+                const page = self.block(index, k, true)
+                if page == 0 { return false }
+                Bytes.copyWords(layout.Memory.virtual(page), layout.Memory.virtual(frame), Page.SIZE)
             }
+            k += 1
         }
-        unpacker.finish()
-        if damaged || memoryOut || source.size >= UNPACK_TOLD {
-            const name = archive.Archive.boot().name(self.node(index).*.archiveIndex)
-            const out = console.out
-            out.write("vfs: ")
-            out.write(name[0..archive.Archive.boot().nameLength(self.node(index).*.archiveIndex)])
-            if damaged {
-                out.write(": its packed bytes are damaged\n")
-            } else if memoryOut {
-                out.write(": no memory to unpack it (")
-                out.decimal(source.size / (1024 * 1024))
-                out.write(" MiB)\n")
-            } else {
-                out.write(" unpacked (")
-                out.decimal(source.deflated / (1024 * 1024))
-                out.write(" MiB into ")
-                out.decimal(source.size / (1024 * 1024))
-                out.write(" MiB) in ")
-                out.decimal((clock.system().monotonic() - started) / 1000000)
-                out.write(" ms\n")
-            }
-        }
-        return !damaged && !memoryOut
+        return true
     }
 
     // `length` bytes from `from` into the node's data at `offset`: how
@@ -706,7 +809,16 @@ pub const Vfs = struct {
         self.ready(index)
         self.touch(index, true)
         const n = self.node(index)
-        if n.*.kind == NodeKind.archive && !self.copyUp(index) { return Status.no_space }
+        if n.*.kind == NodeKind.archive {
+            // (Emptied: nothing of the archive's bytes is wanted, and a
+            // packed file is not unpacked for it.)
+            if size == 0 {
+                n.*.kind = NodeKind.file
+                n.*.unpacked = true
+            } else if !self.copyUp(index) {
+                return Status.no_space
+            }
+        }
         if size < n.*.size {
             self.freeBlocks(index, Page.up(size) / Page.SIZE)
             // The rest of the last page reads zeros.
@@ -733,6 +845,9 @@ pub const Vfs = struct {
         const source = self.node(from)
         const target = self.node(to)
         if target.*.kind == NodeKind.archive && !self.copyUp(to) { return Status.no_space }
+        // (A packed file of the boot archive: its chunks' pages are
+        // shared as a file's own are.)
+        const chunked = self.packedOf(from)
         var done: usize = 0
         var buffer: [512]u8 = undefined
         while done < length {
@@ -742,9 +857,10 @@ pub const Vfs = struct {
             const left = if length - done < source.*.size - at { length - done } else { source.*.size - at }
             // A whole page (or the source's last, at or past the target's
             // end): shared.
-            if source.*.kind == NodeKind.file && at % Page.SIZE == 0 && into % Page.SIZE == 0 && (left >= Page.SIZE || into + left >= target.*.size) {
+            if (source.*.kind == NodeKind.file || chunked != NONE) && at % Page.SIZE == 0 && into % Page.SIZE == 0 && (left >= Page.SIZE || into + left >= target.*.size) {
                 const chunk = if left > Page.SIZE { Page.SIZE } else { left }
-                if self.shareBlock(to, into / Page.SIZE, self.block(from, at / Page.SIZE, false)) {
+                const page = if chunked != NONE { self.packedPage(chunked, at / Page.SIZE) } else { self.block(from, at / Page.SIZE, false) }
+                if (chunked == NONE || page != 0) && self.shareBlock(to, into / Page.SIZE, page) {
                     done += chunk
                     if into + chunk > target.*.size { target.*.size = into + chunk }
                     continue
@@ -1469,6 +1585,7 @@ pub const Vfs = struct {
         const system = self.addDirectory(ROOT, "system", 0x1ED)
         const bin = self.addDirectory(system, "programs", 0x1ED)
         const files = archive.Archive.boot()
+        archive.files().init()
         var f: usize = 0
         while f < files.count() {
             const made = self.create(NodeKind.archive, 0x1ED)
