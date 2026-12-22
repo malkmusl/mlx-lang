@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What Smart Threads step 19 (S2) changes in std's existing sources, counted
-from the code graph before anything is migrated (gate G1).
+from the code graph: what is migrated and what is not.
 
 Two counts, both made from `mlx-out/bin/mlx-codemap json` (every symbol and
 every use of the repository) and the sources' own lines:
@@ -9,14 +9,23 @@ every use of the repository) and the sources' own lines:
             as docs/internals/threads/SMART-RUNTIME.md 5.1 and Appendix A do:
             C never written, I never assigned but its address leaves as an
             integer, L a lock word, A written with atomics, O a once flag,
-            K a cache, M other written state. The ones a program's own
-            synchronization already guards (L, A, O, K) outside the
-            compiler's import closure are what the step redeclares
-            `@shared(T)` (L: what the lock guards; O: a `Lazy(T)` or `Once`).
+            K a cache, M other written state, and S for one that is
+            declared `@shared(T)`: its own module synchronizes it, and
+            says so. What the step looks at is L, A, O and K outside the
+            compiler's import closure; those left there are not
+            synchronized (a plain once flag, a cache without a lock, state
+            of the one thread that draws), or hold an address (an
+            Allocator), which a `@shared` place cannot.
   waits     std's functions that wait, by the kind each declares
             (SMART-INTERFACE.md 6): `bounded`, `sibling` and `raw` are
             std.sync's and std.thread's own; `kernel` is every function
-            that calls one of the kernel's waiting calls directly.
+            that calls one of the kernel's waiting calls directly, and
+            declares it (`blocking(kernel)`) unless it is in the closure.
+            One that does not is listed as unmarked, and the exit status
+            is 1.
+
+The closure is the compiler's on both systems: a module's brixOS side
+(`x.brixos.mlx`) and what that imports are in it when the module is.
 
 The classes are made by rule, as the plan's own scripts made them, and a
 rule reads names: a class is a candidate list for the person who migrates,
@@ -94,6 +103,12 @@ class Graph:
         for symbol, file_index, _, _, kind, _ in self.uses:
             if kind == "import" and self.symbols[symbol][0] == "file":
                 edges[file_index].add(self.symbols[symbol][2])
+        # (The side of a module that brixOS builds instead of it.)
+        places = {path: index for index, path in enumerate(self.files)}
+        for path, index in places.items():
+            other = places.get(path[:-len(".mlx")] + ".brixos.mlx") if path.endswith(".mlx") else None
+            if other is not None:
+                edges[index].add(other)
         start = self.files.index(root)
         seen, todo = set(), [start]
         while todo:
@@ -139,7 +154,9 @@ def globals_report(graph, closure, listing):
     classes = collections.defaultdict(list)
     for index, facts in wanted.items():
         _, name, file_index, _, _, _ = graph.symbols[index]
-        if facts["lock"] or LOCK.search(name):
+        if "@shared(" in graph.line(file_index, graph.symbols[index][3]).split("=")[0]:
+            letter = "S"
+        elif facts["lock"] or LOCK.search(name):
             letter = "L"
         elif facts["atomic"]:
             letter = "A"
@@ -155,7 +172,7 @@ def globals_report(graph, closure, listing):
     total = sum(len(entries) for entries in classes.values())
     files = len({path for entries in classes.values() for path, _, _ in entries})
     print(f"std's module-level vars: {total} in {files} files")
-    for letter in "CILAOKM":
+    for letter in "CILAOKMS":
         entries = classes[letter]
         inside = sum(1 for _, _, closed in entries if closed)
         print(f"  {letter} {len(entries):4d}   in the compiler's closure {inside:3d}, outside it {len(entries) - inside:4d}")
@@ -163,10 +180,9 @@ def globals_report(graph, closure, listing):
     by_file = collections.defaultdict(list)
     for path, name, letter in shared:
         by_file[path].append(f"{letter} {name}")
-    print(f"step 19 redeclares (L, A, O, K outside the closure): {len(shared)} vars in {len(by_file)} files")
-    guarded = sorted({path for path, _, letter in shared if letter == "L"})
-    beside = sum(1 for path, name, closed in classes["M"] if not closed and path in guarded)
-    print(f"  and reads by hand: {beside} other written vars (M) in the {len(guarded)} files that have a lock word of their own")
+    redeclared = classes["S"]
+    print(f"declared @shared(T): {len(redeclared)} vars in {len({path for path, _, _ in redeclared})} files")
+    print(f"L, A, O and K outside the closure that are not: {len(shared)} vars in {len(by_file)} files")
     if listing:
         for path in sorted(by_file):
             print(f"  {path}: {'; '.join(sorted(by_file[path]))}")
@@ -181,24 +197,24 @@ def find(graph, path, name):
             if symbol[0] == "function" and symbol[1] == name and symbol[2] == file_index]
 
 
-# The lines of `path` that define a function `name` (the methods of a
+# The lines of `path` that define a function `name` of a kind (the methods of a
 # generic type are not symbols of the graph, so the source is read); with
 # `having`, only those lines that have that text (a lock's `read`, not its
 # guards').
-def defined(path, name, having=""):
+def defined(kind, path, name, having=""):
     try:
         with open(os.path.join(ROOT, path), errors="replace") as handle:
             lines = handle.read().split("\n")
     except OSError:
         return []
-    pattern = re.compile(r"^\s*(pub\s+)?(inline\s+)?fn\s+" + re.escape(name) + r"\(")
+    pattern = re.compile(r"^\s*(pub\s+)?(inline\s+|noinline\s+)?(unsafe\s+)?(blocking\(" + kind + r"\)\s+)fn\s+" + re.escape(name) + r"\(")
     return [number + 1 for number, line in enumerate(lines) if pattern.search(line) and having in line]
 
 
 def waits_report(graph, closure, listing):
     print("std's functions that wait, by the kind each declares (SMART-INTERFACE 6):")
     for kind in ("raw", "bounded", "sibling"):
-        found = [(entry[0], entry[1], line) for entry in DECLARED[kind] for line in defined(*entry)]
+        found = [(entry[0], entry[1], line) for entry in DECLARED[kind] for line in defined(kind, *entry)]
         print(f"  {kind:8s} {len(found):3d} functions of std.sync, std.thread and the wait seam")
         if listing:
             for path, name, line in found:
@@ -224,15 +240,20 @@ def waits_report(graph, closure, listing):
     inside_closure = [index for index in callers if graph.symbols[index][2] in closure]
     outside = [index for index in callers if graph.symbols[index][2] not in closure]
     files = len({graph.symbols[index][2] for index in callers})
+    marked = lambda index: "blocking(kernel) fn" in graph.line(graph.symbols[index][2], graph.symbols[index][3])
+    unmarked = [index for index in outside if not marked(index)]
     print(f"  kernel   {len(callers):3d} functions in {files} files call one of the {len(primitives)} waiting calls of the kernel directly:")
-    print(f"           {len(outside)} outside the compiler's closure, {len(inside_closure)} in it")
+    print(f"           {len(outside)} outside the compiler's closure, {len(outside) - len(unmarked)} of them marked, {len(inside_closure)} in it")
     if missing:
         print(f"  (not in the graph, not counted: {', '.join(missing)})")
     if listing:
         for index in sorted(callers, key=lambda at: (graph.files[graph.symbols[at][2]], graph.symbols[at][3])):
             _, name, file_index, line, _, _ = graph.symbols[index]
-            mark = "closure" if file_index in closure else "       "
+            mark = "closure" if file_index in closure else "marked " if marked(index) else "UNMARKED"
             print(f"    {mark} {graph.files[file_index]}:{line}:{name}  <- {', '.join(sorted(callers[index]))}")
+    for index in unmarked:
+        print(f"  unmarked: {graph.files[graph.symbols[index][2]]}:{graph.symbols[index][3]}:{graph.symbols[index][1]} calls {', '.join(sorted(callers[index]))}")
+    return 1 if unmarked else 0
 
 
 def main(arguments):
@@ -246,9 +267,8 @@ def main(arguments):
     print(f"the compiler's import closure: {len(closure)} modules")
     if "globals" in which:
         globals_report(graph, closure, listing)
-    if "waits" in which:
-        waits_report(graph, closure, listing)
+    return waits_report(graph, closure, listing) if "waits" in which else 0
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))
