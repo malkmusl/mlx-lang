@@ -885,7 +885,7 @@ numbered step:
 | L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
 | K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
-| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below, with what is measured of (P)) | K2 | medium | step 7 |
+| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below; reviewed, but its check in its last form and (P) on the newest tree are still to run) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
 
 **K6, as built** (branch `wt-threads-k6`, on 988ffb08b; 2026-12-22).
@@ -927,12 +927,33 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   255, do the same work as before (handles up to slot 255), so
   `tools/check_brix_passes.sh`'s workload is what it was recorded with;
   what a full table answers is `tools/check_brix_handles.sh`'s now.
-  Measured: `tools/check_brix_costs.sh` passes, every figure at or
-  below its bound (the least with one region: umask 1,984, a branch
-  315,638, a spawn 98,693, a spawn that runs 393,887, a file's read
-  3,264 instructions). `tools/check_brix_passes.sh`: not run yet when
-  this was written (the machine's lock); the step is not closed before
-  it.
+  Measured on the merged tree (ebc6634bf with the review's fixes):
+  `tools/check_brix_costs.sh` passes, every figure at or below its
+  bound (the least with one region: umask 1,999, a branch 319,343, a
+  spawn 100,648, a spawn that runs 395,946, a file's read 3,320
+  instructions). At K6's own tip, before the merge, they were 1,984,
+  315,638, 98,693, 393,887 and 3,264; step 18 measured K6's base
+  (988ffb08b) at 1,984, 316,077, 99,013, 394,535 and 3,437: by these
+  K6 made none of them dearer.
+  **`tools/check_brix_passes.sh` fails** on the merged tree, on five
+  figures: `-smp 1` a call 4,625 (bound 3,631), a fault 8,972 (8,811),
+  an interrupt 11,536 (10,277); `-smp 4` a call 8,056 (7,387), a fault
+  9,554 (9,386). Every count of passes, entries and nested holds is
+  within its bound. The calls are not K6's doing: step 18's run at
+  988ffb08b, before K6, has 5,361 for the `-smp 1` call. That is 1,441
+  million cycles over the record in the workload's 816,191 calls, about
+  what unpacking the programs takes: since 03224db5a (after the
+  record's 80af14b30) the image's programs are packed, and a program was
+  unpacked inside the call that started it. The workload starts the 73
+  packed coreutils programs, 25,145,376 bytes; unpacking one of them
+  (`true`, 293,592 bytes, `chunks.unpack` on the host, its instructions
+  counted one by one) takes 17,180,539 instructions, 58.5 a byte, so
+  1,471 million for all. What the fault and the interrupt have more is
+  not taken apart (6 million cycles in all; K6 changes nothing on
+  either's way). c43788899 (merged since) unpacks a start's chunks
+  without the kernel held, which should take the calls down again; the
+  check has not run on a tree with it. No bound was raised and nothing
+  was recorded: a record of (P) is the owner's.
 - **Outside the kernel** a handle is taken apart in one place,
   `std.os.brix.slotOf` (`brix.SLOTS` = 4,095): std's host layer
   (`host.brixos.mlx`), the shell's (`projects/shell/host.brixos.mlx`),
@@ -981,6 +1002,30 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range, poll of 100 and select
   of 99 descriptors, closed descriptors, a program given descriptor
   3000 by execve).
+- **Reviewed on the merged tree** (2026-12-22). Found and fixed, a
+  test with each: an open with the create or truncate flag made or
+  emptied the file, and an accept took the connection, before they found
+  the table full (the program could not see either afterwards);
+  `thread_create` said `too_many` where memory was out; F_DUPFD from
+  4,095 on said EMFILE; mlxlibc's poll and select looked at the first 64
+  descriptors only; and the kernel took no archive of the packed form
+  `brix-image` writes. **Ran on QEMU and passed:** `check_brix.sh`, on
+  the tree merged with wt-integ at 5edd3f736; `check_brix_threads.sh`
+  and `check_brix_costs.sh`, on ebc6634bf with the fixes; there too the
+  handles tool, its older cases at 1 processor, the new ones at 1 and 4
+  (at 2 all of these but `messages` and `replace`), but for the last
+  part of `memory`; and the extended `libc_descriptors_brixos.c` at 1, 2
+  and 4.
+  **Did not run, and must before the step is closed** (QEMU was switched
+  off on the machine, on the owner's word): `check_brix_handles.sh` as a
+  whole in its present form (its one full run, at 1 processor, failed in
+  `memory` alone, for the tool's own pages and the order of its cases;
+  the branches that are refused and the one that is made after them were
+  written again since and have only been compiled);
+  `check_brix_libc.sh` with the review's library (it stopped at the
+  non-blocking pipe that a3397ff0b has put right, before the
+  descriptors' test); `check_brix_costs.sh` and `check_brix_passes.sh`
+  on the tree with c43788899 and step 18.
 - **Not changed, and open** (6.1): one `wait` takes 64 items
   (`wait.HandleWait.MAX`, in the thread record); the tables behind the
   handles are what they were (32 streams, 32 channels, 32 timers,

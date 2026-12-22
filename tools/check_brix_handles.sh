@@ -118,8 +118,8 @@ ok   memory: the slot after them (no memory)
 ok   memory: a node opened (no memory)
 ok   memory: the frame is there again, the table what it was
 ok   memory: the table with all its frames
-ok   memory: branches, each with a frame more, until one is made: every frame back each time
-ok   memory: the one that was made
+ok   memory: branches, each with a frame more: every frame back each time
+ok   memory: with enough of them one is made
 ok   memory: no write end is left in the stream
 ok   memory: the process that used it up ended
 ok   memory: the machine's free memory is what it was
