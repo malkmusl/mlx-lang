@@ -249,6 +249,28 @@ EOF_S
     refused badlink "not a relocatable object: badlink.o" badlink.o
     refused badnames "not a relocatable object: badnames.o" badnames.o
     echo "ok   an object whose section links lie outside it is refused"
+
+    # .preinit_array, .init_array by priority (.init_array.00101 before
+    # .init_array.00300 before .init_array) across objects, .fini_array
+    # at exit in reverse: in the order gcc's own link runs them.
+    cat > "$work/order_a.c" <<'EOF_C'
+#include <stdio.h>
+__attribute__((constructor)) static void a_plain(void) { printf("a plain\n"); }
+__attribute__((constructor(300))) static void a_300(void) { printf("a 300\n"); }
+__attribute__((destructor)) static void a_fini(void) { printf("a fini\n"); }
+__attribute__((destructor(200))) static void a_fini200(void) { printf("a fini 200\n"); }
+static void pre(void) { printf("a preinit\n"); }
+__attribute__((section(".preinit_array"), used)) static void (*pre_entry)(void) = pre;
+EOF_C
+    cat > "$work/order_b.c" <<'EOF_C'
+#include <stdio.h>
+__attribute__((constructor(101))) static void b_101(void) { printf("b 101\n"); }
+__attribute__((destructor(300))) static void b_fini300(void) { printf("b fini 300\n"); }
+int main(void) { printf("main\n"); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 order_a.c order_b.c && gcc -o order_reference order_a.o order_b.o) || fail "gcc does not compile the init order test"
+    linked order "$(cd "$work" && ./order_reference) 0" order_a.o order_b.o
+    echo "ok   preinit, init by priority and fini at exit run in gcc's order"
 else
     echo "skip gcc objects: no gcc"
 fi
