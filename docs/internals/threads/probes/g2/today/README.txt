@@ -21,3 +21,23 @@ byvalue_guard_return.mlx  exits 13  finding F1, the lock form: the caller writes
 row5_lexical_extent.mlx   exits 173 finding F2 as a sequence: the owner is dropped
                                     inside the scope after the block that declared the
                                     captured view, before the "task" reads it.
+
+Added by the check of the preparation (the same script, the same bound;
+each run finished in well under a second; -O0 and -O2 alike):
+
+for_operand_mutated.mlx   exits 173 finding G1: the view a `for` takes in its head
+                                    is held by no binding; the body changes the owner
+                                    and the next iteration reads the old block.
+index_borrow_then_mutable exits 173 finding G2: a view and a mutable use of its owner
+                                    in one index expression (not an argument list).
+k1_other_aggregates.mlx   exits 2   finding G3: a by-value tuple parameter is the
+                                    caller's storage, as a struct is; an optional is
+                                    copied (bit 1 clear). K1 names structs and arrays.
+const_from_global.mlx     exits 0   row 7's premise holds today: `const a = global`,
+                                    `= arr[1]` and `= p.*` are copies, not names of
+                                    the source's storage.
+generic_double_move.mlx   exits 2   finding G4: a second `@move` of a by-value
+                                    parameter inside a generic function is accepted
+                                    and the value is dropped twice.
+generic_double_move_plain refused   the same in a function that is not generic:
+                                    MLX-E6001 "value moved here" (build fails, rc 7).
