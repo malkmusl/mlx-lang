@@ -907,11 +907,13 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   the same with 3 open descriptors and with 3,000.
 - **The limit.** At 4,095 open slots an open answers `too_many` (the
   Linux layer: EMFILE). When the frame of a slot cannot be made it is
-  `no_memory` (ENOMEM), for a branch and a spawn too
-  (`Descriptors.room`); `thread_create` still says `too_many` for both
-  (`hasRoom`: `native/threads.mlx` is step 18's file).
-  `handle_duplicate_at`, dup2 and F_DUPFD reach every slot, and make
-  the frames up to the one they name.
+  `no_memory` (ENOMEM), for a branch, a spawn and `thread_create` too
+  (`Descriptors.room`). A call that would make, empty or take what the
+  handle is to name asks for the slot first: `node_open` and open with
+  the create or truncate flag make and empty no file, an accept leaves
+  the connection queued. `handle_duplicate_at`, dup2 and F_DUPFD reach
+  every slot, and make the frames up to the one they name; F_DUPFD from
+  4,095 on is EINVAL.
 - **What a branch copies:** the slots up to the parent's `top`, each
   with its generation, into frames of its own. `Process.forkFrom` does
   it before anything else of the child is made, and the branch answers
@@ -942,11 +944,15 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   is one `handle_duplicate_at` whatever lies between the two
   descriptors, and its F_DUPFD holds the copies below the descriptor
   asked for (a bit each) until one is not, however many there are (64
-  at the most before, and then a wrong answer); `close_range` goes as
-  far as the program was given descriptors; getrlimit's RLIMIT_NOFILE
-  and sysconf's `_SC_OPEN_MAX` say 4,095 (they said no limit for every
-  resource: the library's prlimit64 read the resource from the
-  argument that names the process).
+  at the most before, and then a wrong answer); its poll looks at up to
+  4,095 items and its select at every descriptor of its sets, more than
+  one `wait` takes in lots of 64 (looked at in turn, a wait of 10 ms on
+  one lot at a time while none is ready; it took the first 64 and left
+  the rest unanswered); `close_range` goes as far as the program has
+  descriptors, those it began with included (`host.descriptorsEnd`);
+  getrlimit's RLIMIT_NOFILE and sysconf's `_SC_OPEN_MAX` say 4,095
+  (they said no limit for every resource: the library's prlimit64 read
+  the resource from the argument that names the process).
 - **Checked by** `tools/check_brix_handles.sh` (in
   `tools/brix_checks.expected`): `projects/brix/tools/handles` keeps a
   model of the table and asks of every handle that its slot is the
@@ -959,18 +965,27 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   them); a spawn with sixteen handles from all over the table; waits
   of 64 items over 488 handles beyond the record's slots; the Linux
   layer's open, dup, dup2, dup3, F_DUPFD, pipe2, poll, fstat and close
-  up to descriptor 4,094; std's files beyond its first 64 descriptors.
-  mlxlibc's descriptors beyond 64 are
+  up to descriptor 4,094; std's files beyond its first 64 descriptors;
+  20,000 of those calls in a random order; four threads at the table at
+  once, branches while they are, children that end while they are;
+  handles sent over a channel, also into a table that is full; what a
+  call without a slot must not have made or taken; another program in
+  the place of one with 902 handles; the machine's memory used up, and
+  a branch that runs out at each of the table's frames. The table by
+  itself, against a model and with memory that runs out where the test
+  wants it, is `tests/740_kernel_handle_table_runtime.mlx`, on the
+  host. mlxlibc's descriptors beyond 64 are
   `tests/threads/libc_descriptors_brixos.c` in
   `tools/check_brix_libc.sh` (500 opens, pipe2's O_NONBLOCK there, dup2
   to descriptor 3000 and past the table, F_DUPFD from 700,
-  RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range).
+  RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range, poll of 100 and select
+  of 99 descriptors, closed descriptors, a program given descriptor
+  3000 by execve).
 - **Not changed, and open** (6.1): one `wait` takes 64 items
-  (`wait.HandleWait.MAX`, in the thread record: step 18's file), so
-  mlxlibc's poll and select look at the first 64 of theirs; the
-  tables behind the handles are what they were (32 streams,
-  32 channels, 32 timers, 4,096 memory objects in the whole system,
-  which two processes can hold between them now).
+  (`wait.HandleWait.MAX`, in the thread record); the tables behind the
+  handles are what they were (32 streams, 32 channels, 32 timers,
+  4,096 memory objects in the whole system, which two processes can
+  hold between them now).
 
 **What can run side by side.** Steps 1 and 2 first. Then three lines
 that do not wait for each other: the kernel (4, 5, 7, 11 to 13), std
@@ -6032,7 +6047,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
 | **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
 | **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
-| **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select look at the first 64 items |
+| **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select of more than 64 wait on one lot of 64 at a time, 10 ms each, so a descriptor of another lot is seen up to 10 ms late and the program wakes a hundred times a second while it waits |
 | **The tables behind the handles** did not grow with K6: 32 streams, 32 channels and 32 timers in the whole system, 4,096 memory objects | one process could not hold 4,096 memory objects before K6 (63, then 254, a process); two can between them now, and `memory_object` answers `no_memory` to everyone until one lets go |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
 | **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |

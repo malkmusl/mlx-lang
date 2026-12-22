@@ -26,7 +26,22 @@
 #     past it;
 #   - the Linux layer's descriptors on the same slots (open, dup, dup2,
 #     dup3, F_DUPFD, pipe2, poll, fstat, close, EMFILE at the end);
-#   - std's files with descriptors beyond its first 64.
+#   - std's files with descriptors beyond its first 64;
+#   - 20,000 of those calls in a random order, native ones and the Linux
+#     layer's, against the tool's model of the table;
+#   - four threads that open and close at once; branches while the others
+#     do: each child has one moment's table; children that end while four
+#     of their threads are at the table;
+#   - handles sent over a channel from and into any slot, and into a
+#     table that is full (what they name is let go); a right taken from
+#     a copy stays taken;
+#   - the table full: no file is made or emptied by the open that has no
+#     slot, and a connection that cannot be accepted waits;
+#   - another program in the place of one with 902 handles;
+#   - the machine's memory used up: every way to a slot whose frame
+#     cannot be made says no_memory (the Linux layer: ENOMEM) and leaves
+#     the table as it was; a branch that runs out at each of the table's
+#     frames gives back what it had.
 #
 # What is checked is results and counts, never times: every line of the
 # tool against the lines below, and no line of the kernel about a fault
@@ -37,7 +52,8 @@
 # PROCESSORS: the counts to boot with (1 4 without any).
 # BRIX_HANDLES_SCALE is the share of the generation loop that runs, in
 # percent (100 without it; below 100 the line of the value that comes
-# again is not there, and the lines are not compared one by one).
+# again is not there, and the lines are not compared one by one) and of
+# the random calls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
@@ -84,6 +100,30 @@ wait_for() {
 cat > "$work/expected" <<'END'
 handles
 handles at the start, with the file's and the program's: 7
+ok   memory: the machine's memory used up
+ok   memory: a copy (no memory)
+ok   memory: a stream (no memory)
+ok   memory: a handle placed far up (no memory)
+ok   memory: a branch (no memory)
+ok   memory: a thread (no memory)
+ok   memory: the Linux layer's dup (ENOMEM)
+ok   memory: its dup2 (ENOMEM)
+ok   memory: its fcntl F_DUPFD (ENOMEM)
+ok   memory: the table is what it was
+ok   memory: a slot of the record closed: the next handle is in it
+ok   memory: with five frames a handle placed far up (no memory)
+ok   memory: the five are the table's
+ok   memory: and their 320 slots can be used
+ok   memory: the slot after them (no memory)
+ok   memory: a node opened (no memory)
+ok   memory: the frame is there again, the table what it was
+ok   memory: the table with all its frames
+ok   memory: branches, each with a frame more, until one is made: every frame back each time
+ok   memory: the one that was made
+ok   memory: no write end is left in the stream
+ok   memory: the process that used it up ended
+ok   memory: the machine's free memory is what it was
+ok   memory: the table here is what it was
 ok   fill: handles until the table is full, 4,095 with those it had
 ok   fill: each in the lowest closed slot
 ok   fill: one more (too many)
@@ -177,6 +217,9 @@ ok   linux: and again (EBADF)
 ok   linux: its handle names nothing
 ok   linux: a descriptor whose handle was closed (EBADF)
 ok   linux: dup2 past the table (EBADF)
+ok   linux: dup2 of a closed descriptor to itself (EBADF)
+ok   linux: fcntl F_DUPFD from past the table (EINVAL)
+ok   linux: and from a negative number (EINVAL)
 ok   linux: dup2 to the last descriptor
 ok   linux: dup until the table is full, each the lowest closed descriptor
 ok   linux: one more (EMFILE)
@@ -202,6 +245,45 @@ ok   std: a copy past the table (EBADF)
 ok   std: every descriptor closed
 ok   std: a close of one of them again (EBADF)
 ok   std: what is left is what was opened before it
+ok   mixed: 20,000 calls in a random order, native ones and the Linux layer's, as the model has it
+ok   mixed: every handle closed
+ok   threads: four open and close at once, some far up: each handle its own
+ok   threads: the table is what it was before them
+ok   threads: twelve branches while three open and close: each child has one moment's table
+ok   threads: the three went on with theirs
+ok   threads: the table is what it was, and fills from its lowest closed slot
+ok   threads: every handle closed
+ok   ends: children with four threads at the table end in the middle
+ok   ends: no write end of theirs is left in the stream
+ok   ends: the machine's free memory is what it was
+ok   ends: the table is what it was
+ok   messages: a channel and a stream beyond the record's slots
+ok   messages: four handles sent
+ok   messages: they are not the sender's any more
+ok   messages: received
+ok   messages: each in the lowest closed slot, and what it was
+ok   messages: received with the table full
+ok   messages: no handle came, the table is what it was
+ok   messages: the stream's last write end went with them
+ok   messages: a copy with the read right alone, at slot 3000
+ok   messages: a copy of it (no right)
+ok   messages: placed elsewhere (no right)
+ok   messages: sent (no right)
+ok   messages: every handle closed
+ok   refused: a file of five bytes, a connection that waits to be accepted
+ok   refused: the table full
+ok   refused: an open that would empty the file (too_many)
+ok   refused: an open that would make one (too_many)
+ok   refused: the Linux layer's, O_TRUNC (EMFILE)
+ok   refused: the Linux layer's, O_CREAT (EMFILE)
+ok   refused: an accept (too_many)
+ok   refused: the Linux layer's (EMFILE)
+ok   refused: the file is what it was
+ok   refused: no file was made (not_found)
+ok   refused: the connection still waits, and is accepted
+ok   refused: every handle closed
+ok   replace: a program in the place of one with 902 handles has those that were not marked
+ok   replace: the table here is what it was
 handles: 0 failures
 END
 
