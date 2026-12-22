@@ -199,10 +199,11 @@ added or taken for the unsigned ones), is passed in memory and returned
 in `st0` as the ABI says (`va_arg` reads it from the stack, 16-byte
 aligned), and a struct holding one goes in memory too. A constant's
 digits are turned into the format by the compiler itself
-(`extended.mlx`: 256-bit integer arithmetic, then rounding to 64 bits;
-double constants come from the same conversion, which keeps DBL_MAX
-finite), and a global's initializer that is not a constant alone (`1.0L
-/ 3.0L`) is computed by `__mlxcc_init` when the program starts.
+(`extended.mlx`: integers of any size, then one rounding to the 64
+bits; float and double constants come from the same digits, rounded once
+to their 24 and 53), and a global's initializer that is not a constant
+alone (`1.0L / 3.0L`) is computed by `__mlxcc_init` when the program
+starts.
 `float.h` has the real limits (`LDBL_MANT_DIG` 64, `LDBL_MAX`
 1.19e4932L). `tests/ldouble.c` compares all of it with gcc, and SQLite's
 conversion of doubles to text, which computes in `long double`, now
