@@ -276,3 +276,208 @@ away if it did:
 Change: delete it, or make it an MLX-E2001 "captures are not supported
 yet", so that a binding is never silently dropped if the expression
 parser ever stops at `|`.
+
+## LEX-1: `\u{...}` escapes are not checked to be Unicode scalars; malformed character and number literals
+
+Rule (lexical.xml): `\u{H..H}` is "a Unicode scalar", character literals
+are "Unicode scalar values only", underscores in numbers are "allowed
+between digits"; comptime.xml: the length of a literal counts the bytes
+its escapes produce.
+
+    const S = "\u{110000}"
+    fn main() -> u8 {
+        var buf: [S.length]u8 = undefined
+        var n: usize = buf.length
+        var s: []const u8 = S
+        if n != s.length { return @intCast(u8, n * 10 + s.length) }
+        return 13
+    }
+
+mlx4: exits 43: the compile-time length of `S` is 4 while its bytes are 3
+(U+FFFD). Also accepted: `"\u{D800}"` (emitted as ED A0 80, a surrogate,
+not UTF-8), `'\u{110000}'` (the value 0x110000), `''` (0), `'ab'` (equal
+to `'a'`), and the numbers `1__0`, `10_` and `0x_10`.
+
+Where: compiler/selfhost/lexer/scanner.mlx `skipEscape` takes any one
+to six hex digits; the character-literal scan takes any length;
+`scanNumberInto` takes `_` anywhere. Downstream,
+sema/comptime/evaluate.mlx `stringLength` counts 4 bytes above 0xFFFF
+(`else { count += 4 }`) while ir/lir.mlx `appendUtf8` writes U+FFFD
+past 0x10FFFF (`const scalar = if given > 1114111 { 65533 } else { given }`),
+and `characterValue` makes a short literal 0 (`if length < 3 { return 0 }`).
+
+Change: in `skipEscape`, decode the hex and refuse (MLX-E1001) a value
+above 0x10FFFF or in D800..DFFF, so string literals, character literals
+and the evaluator all inherit it; require exactly one scalar or escape
+in a character literal; in `scanNumberInto` refuse `_` without a digit
+on both sides. `appendUtf8`'s U+FFFD can then go, so that it and
+`stringLength` cannot drift apart again.
+
+## OPS-4: i64 minimum `%` -1 faults at run time; at compile time it is 0
+
+Rule (operators.xml): `%` is checked, and its overflow rule names only
+`+ - *`, unary `-` and `/`; the exact result of `MIN % -1` is 0, in
+range. ComptimeAndSafety: identical at comptime and run time.
+
+    fn id(x: i64) -> i64 { return x }
+    fn main() -> u8 {
+        const r = id(-9223372036854775807 - 1) % id(-1)
+        if r == 0 { return 13 }
+        return 1
+    }
+
+mlx4 on x86_64: dies with SIGFPE (status 136). The same expression with
+constants is 0 (exits 13); i32 is correct, its value being in a 64-bit
+register.
+
+Where: compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
+`emitDivision`: `cqo` and a signed `idiv`, which faults on
+INT64_MIN / -1 even when only the remainder is wanted. AArch64's
+SDIV/MSUB gives 0 and needs nothing.
+
+Change: for a signed 64-bit remainder (`%` and `%=`) whose divisor is
+not a constant other than -1, compare the divisor with -1 and use 1 in
+its place (x % 1 == 0 == x % -1), or give 0 without the `idiv`. Signed
+`/` of MIN by -1 at 64 bits faults the same way: a trap, but not the
+uniform one; it belongs with OPS-2's check.
+
+## ERR-1: an unhandled error union is MLX-E4001, not MLX-E4008 or MLX-E4009
+
+Rule (errors.xml): "A complete expression statement whose value has
+error-union type is compile error MLX-E4008", and "`_ =
+error_union_expression` is compile error MLX-E4009"
+(spec/02-compiler/diagnostics/codes.xml: UnhandledErrorUnion,
+InvalidDiscardedError).
+
+    fn f() -> !u8 { return 1 }
+    fn main() -> u8 {
+        f()
+        return 13
+    }
+
+mlx4: refused, but as "MLX-E4001: error union value must be handled";
+`_ = f()` gets the same. `@discardError(f())` is accepted, as it must
+be. Only the code differs.
+
+Where: compiler/selfhost/diagnostic.mlx `Code` has no 4008 or 4009;
+sema/control_flow.mlx reports both forms with `reportAt(source, path,
+tokens, node, "error union value must be handled")`, which uses
+`type_mismatch`.
+
+Change: add `unhandled_error_union = 4008` and
+`discarded_error_union = 4009` to `diagnostic.Code`, and report the
+statement form and the `_ =` form with `reportCodeAt` under each. mlx0
+uses MLX-E4008 for these and also for `try` outside an error-capable
+function (compiler/bootstrap/semantic/expressions/prefix.zig), which
+docs/guide/07-errors.md and the guide/11 table follow
+(tests/36_try_requires_error_function.mlx); mlx4 reports that case as
+MLX-E4001 "return value does not match function type". Which code the
+`try` case gets is the compiler owner's choice; the guide follows mlx0
+until then.
+
+## OWN-1: assigning over an initialized value that has deinit loses it
+
+Rule (ownership.xml, LocalStateMachine, `NoOverwriteOfInitialized`,
+written down with this finding; before it the spec said how a Moved
+local is reinitialized and that an initialized local is "deinitialized
+exactly once", but nothing about assigning to an Initialized one):
+assigning to an Initialized local, owned parameter or field of one whose
+type has automatic deinitialization is MLX-E6007
+(OverwriteOfInitializedValue, added to spec/02-compiler's codes.xml).
+
+    var trace: u64 = 0
+    fn note(d: u64) -> void { trace = trace * 10 + d }
+    const R = @noncopy(struct) {
+        id: u64
+        fn deinit(self: *Self) -> void { note(self.*.id) }
+    }
+    fn make(id: u64) -> R { return R.{ .id = id } }
+    fn main() -> u8 {
+        {
+            var a = make(4)
+            a = make(5)
+        }
+        if trace != 45 { return @intCast(u8, trace % 256) }
+        return 13
+    }
+
+mlx4: compiles and exits 5: only `deinit(5)` ran; resource 4 was dropped
+without its deinit. Under the rule, `a = make(5)` is refused (and
+`var old = @move(a)` before it makes it valid, with both deinits run).
+
+Where: the ownership checks of compiler/selfhost/sema (the Moved-state
+tracking that reports use after move, MLX-E6001) do not look at an
+assignment's target state.
+
+Change: where an assignment to a local, parameter or field path is
+checked, refuse it with MLX-E6007 (a new `Code` entry) when the target
+is Initialized and its type has a `deinit` (or contains a field that
+does). Places reached through a pointer stay unchecked.
+
+## TYPE-1: a run-time `@intCast` that does not fit truncates silently
+
+Rule (types.xml, Conversions, `IntCastChecked`, written down with this
+finding; before it only the compile-time case was normative, comptime.xml:
+"@intCast(T, x) of an x known at compile time that T does not hold is
+MLX-E4002", while docs/guide/08-comptime-and-generics.md calls @intCast
+a "range-checked integer conversion" and unsafe.xml counts "checked
+casts" as safe): a run-time value that T does not hold traps in safe
+modes.
+
+    fn id(x: u32) -> u32 { return x }
+    fn main() -> u8 {
+        const a = @intCast(u8, id(300))
+        if a == 44 { return 7 }
+        return 13
+    }
+
+mlx4: exits 7: 300 is cut to 44 without a trap. `@intCast(u32, id(-1))`
+(an i32) gives 0xffffffff. With a constant operand both are refused with
+MLX-E4002, as the rule says.
+
+Where: compiler/selfhost/ir/lower.mlx, the builtin lowering: the
+compile-time check is there (`if kind == builtins.Kind.intCast &&
+node.rhs == 2 { const known = lowerComptimeValue(builder, node_index)`),
+and the run-time value goes through the group of casts
+(`kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt ||
+kind == builtins.Kind.intCast || ...`) without a check.
+
+Change: under `runtimeSafety`, for a narrowing compare the value with
+`extendedAs(value, T)` and `emitTrapIf` when they differ; from signed to
+unsigned also trap on a negative value, and from unsigned to a signed T
+of the same or smaller width on a value above T's maximum. Run the
+tree's tests first: callers may rely on the truncation and need a mask
+before the cast.
+
+## CF-2: arms after `else` and duplicate arms are accepted and ignored
+
+Rule (control-flow.xml, Match, `NoUnreachableArm`, written down with
+this finding; the spec was silent): `else` is the last arm and there is
+one; an arm wholly covered by the arms before it is MLX-E4005, as are an
+arm after `else` and a second `else`.
+
+    fn id(x: u8) -> u8 { return x }
+    fn main() -> u8 {
+        return match id(3) {
+            1 => 1
+            else => 13
+            3 => 7
+        }
+    }
+
+mlx4: compiles and exits 13: the `3 => 7` arm after `else` is dropped
+without a word. `match id(3) { 3 => 13  3 => 7  else => 1 }` compiles
+too, its second `3` arm never reachable. Under the rule both are
+refused. (Exits 13 either way: the program shows the dropped arm, not a
+wrong result.)
+
+Where: compiler/selfhost/ir/lower.mlx `lowerMatch` stops at the `else`
+arm (`has_else = true`, then `break`), so later arms are never lowered;
+sema (sema/control_flow.mlx, the `ast.Tag.match_statement` branch, and
+the match expression in sema/declarations.mlx) checks each arm's pattern
+on its own and never against the arms before it. mlx0 refuses a second
+`else` (compiler/bootstrap/semantic/control_flow/match.zig).
+
+Change: in the same sema pass as the CF-1 exhaustiveness check, refuse
+an arm after `else`, a second `else`, and an arm whose value, member or
+range the earlier arms already cover, with MLX-E4005.
