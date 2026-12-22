@@ -428,10 +428,10 @@ sees neither code.
 names what is borrowed and where the borrow would go:
 
 ```text
-tests/threads/e6007_assign_borrow.mlx:22:5: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
-tests/threads/e6007_assign_borrow.mlx:42:5: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
-tests/threads/e6007_owner_from_borrow.mlx:34:15: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
-tests/threads/e6007_owner_wraps_borrow.mlx:76:12: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
+tests/threads/e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
+tests/threads/e6007_assign_borrow.mlx:42:11: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
+tests/threads/e6007_owner_from_borrow.mlx:31:33: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
+tests/threads/e6007_owner_wraps_borrow.mlx:78:13: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
 ```
 
 A call that passes a borrow to a function that keeps it is found on the
@@ -445,7 +445,7 @@ keeps the value: a module's variable by name, any other place by its
 line:
 
 ```text
-tests/threads/e6007_borrow_escapes_call.mlx:40:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
+tests/threads/e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
 tests/threads/e6007_generic_instance.mlx:20:30: error: MLX-E6007: a borrow of `list` cannot be kept by `keep` (it stores it at tests/threads/e6007_generic_instance.mlx:12)
 ```
 
@@ -454,10 +454,10 @@ the borrow is in scope, or is borrowed twice in one argument list, once
 to be changed:
 
 ```text
-tests/threads/e6008_mutate_while_borrowed.mlx:30:9: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
-tests/threads/e6008_move_while_borrowed.mlx:22:22: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
-tests/threads/e6008_through_other_borrow.mlx:15:9: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
-tests/threads/e6008_same_call.mlx:27:14: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
+tests/threads/e6008_move_while_borrowed.mlx:23:23: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
+tests/threads/e6008_through_other_borrow.mlx:16:13: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
+tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
 ```
 
 It is also what a module-level value of a class-qualified type gets when
@@ -469,7 +469,13 @@ as the program runs, so that an address into it is no borrow
 tests/threads/e6008_module_value.mlx:16:11: error: MLX-E6008: `cell` is moved: it is a module-level value of a class-qualified type, which stays where it is as long as the program runs
 ```
 
-The way out is to end the borrow first: declare the view in a block of
+A function with more than the compiler follows (128 owners and borrows in
+scope at once, loops nested deeper than 32) is refused at its name, with
+MLX-E6007: split it. A number is never a borrow: `v.length` and `v[0]` of
+a `[]const u64` are stored where they are wanted
+(`tests/threads/borrow_numbers_runtime.mlx`).
+
+The way out of a refusal is to end the borrow first: declare the view in a block of
 its own, or after the change. `tests/run_borrows.sh` holds every place
 and message of the fixtures.
 
@@ -485,6 +491,17 @@ once, whatever typing does with the expression afterwards.
 
 ```text
 tests/14_unsafe_ptr_builtin.mlx:3:17: error: MLX-E7004: `@ptrFromInt` outside unsafe: an address made from an integer has no provenance, so it needs an unsafe block or `unsafe { expression }`
+```
+
+`@bitCast` and `@alignCast` from or to a class-qualified type
+(`spec/00-language/threads.xml`: an address with a memory class, a
+`@sealed` or `@local` type, or a type that holds one) need `unsafe` too:
+they would make an owner, an immutable address or a sealed value nobody
+made. This one needs types, so it is said when the body is typed
+(`tests/threads/e7004_class_cast.mlx`):
+
+```text
+tests/threads/e7004_class_cast.mlx:14:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
 ```
 
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
@@ -506,6 +523,9 @@ tests/threads/warning_channel.mlx:21:35: warning: MLX-W6002: a non-copyable valu
 tests/threads/warning_channel.mlx:21:35: help: pass the pointer, or take the value out with a method of its owner
 warnings: 2 (W6002: 2)
 ```
+
+A `@bitCast` that the raw boundary refuses as MLX-E7004 is not said again
+as MLX-W6002 (`tests/threads/w6002_bitcast_once.mlx`).
 
 Every warning is recorded with the rule it is of and the function it
 lies in. `mlx4 --report=ownership FILE` prints them on stdout, a line
