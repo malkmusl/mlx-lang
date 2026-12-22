@@ -609,7 +609,7 @@ task.parallel_map(S, T, source: []const S, target: []T, size, |at, source, chunk
                                            // every run reads the whole source; chunk: a distinct part of target
 task.checkpoint() -> Error!void            task.pipeline (step 32)
 std.sync: Mutex(T, level) / Guard, RwLock, Atomic, AtomicOwner, Once, Lazy, Condition, Channel(T), Shared(T), Frozen(T)
-std.owned: Box(T), List(T);  std.Region;  std.shared.heap : std.shared.SharedAllocator
+std.owned: Box(T), List(T);  std.sync.Region;  std.shared.heap : std.shared.SharedAllocator
 std.thread: spawnRaw(start) (unsafe), RawThread, Turns, Options, current(), id(), topology()
 ```
 
@@ -4629,6 +4629,64 @@ classified from the code graph); the run-time checks (held count,
 levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap.
 *Single-threaded*: (S), (Is). Large.
+
+*Step 19 as built before its join* (`spec/04-stdlib/sync.xml` is the
+text; `tools/check_std_sync.sh` runs the eight fixtures on the host):
+
+- The typed layer is the files of `std/src/sync/`, named through
+  `std.sync`: `mutex`, `rwlock`, `atomic`, `lazy`, `signal` (Condition,
+  Latch, Event, Semaphore), `channel`, `frozen` (Shared, Frozen,
+  FrozenSlice), `region` (Region, FrozenRegion, Ref), `held` (the
+  run-time checks), `park` (S1b's parking lot), `word` (S1b's word
+  layer). The region is `std.sync.Region`, not `std.Region`.
+- **(Is) by a split.** mlx4 keeps the module-level data of every module
+  a program imports, so a std.sync that holds the typed layer's record
+  and texts would change every program that imports it. The seven
+  modules that took only the word layer from std.sync
+  (`sql/os.mlx`, `sql/os.brixos.mlx`, `unicode/collation.mlx`,
+  `http/client.mlx`, `fontconfig/mem.mlx`, `shaping/memory.mlx`, the
+  WebKit port's `http.mlx`) import `std/src/sync/word.mlx`, which has no
+  data: their programs' loaded bytes are the same as before.
+- **The held record** (decision 5.12 as recommended, (a)): 40 bytes in
+  the thread block at `HELD_AT` = 136 for a thread of std.thread. The
+  main thread has no block as built (RT 3.2 has "the main thread's is a
+  static"): its record is a static of `std/src/sync/held.mlx`, and the
+  main thread is told from its stack (`std/src/sync/main_stack.mlx`:
+  the start stack's region on brixOS; on Linux the window around the
+  frame of the first typed lock the thread whose id is the process's
+  takes). A thread std did not start is not checked. A trap is
+  std.crash's `fail`: the report, status 1.
+- **What the language has not got yet** and how the layer is written
+  until it has: no class markers and no sealing (step 16: the types are
+  `@noncopy(struct)`, their shared places written through a cast from
+  `*const Self`); no `blocking(K)` (step 15); no blocks (step 20:
+  `Once.callFn`, `Lazy.getFn`, `std.sync.lazyTryGetFn`); a method takes
+  no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
+  for the interface's `region.alloc(T)`, `region.get(ref)`); a consuming
+  method is called by the type's name (`Region.freeze(@move(region))`);
+  an `errdefer` does not run, a name for another module's generic
+  function loses its type parameter (both written out).
+- **The seam** is `std/src/sync/seam.mlx`: `SharedAllocator`,
+  `AllocError`, `heap` (step 16's std.shared, same signatures) and `Box`
+  (step 17's std.owned). At the join its importers import those. Two
+  things the join decides: std.owned's Box as built has no header before
+  its value, so `Frozen.fromBox` with no copy needs one there (or moves
+  the value and can fail); and `AtomicOwner` needs `intoRaw`/`fromRaw`
+  of Box as `unsafe fn`s.
+- **Not built before the join**: `PiMutex` (K3's owner words, step 18),
+  a region between processes (`initShared`, `sendTo`), the scope's
+  waiter list for sibling waits (S2b), the `@shared(T)` redeclarations
+  and the `blocking(K)` marks themselves (the next point).
+- **The counts for gate G1** (`tools/count_std_sync.py`, the code graph
+  of this tree; the tree has grown since RT 5.1 counted 657): 846
+  module-level `var`s of std in 127 files: C 322, I 94, L 18, A 53,
+  O 23, K 47, M 289. Outside the compiler's closure (166 modules) the
+  step redeclares 93 of them in 39 files (L 17, A 18, O 22, K 36), and
+  35 more written ones stand beside a lock word in 14 files and are
+  read by hand. Functions that declare a kind: `raw` 5, `bounded` 10,
+  `sibling` 11 (std.sync's and std.thread's own), `kernel` 60 in 25
+  files (47 outside the closure, 13 in it) that call one of the
+  kernel's 30 waiting calls directly. Nothing of this is migrated.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 

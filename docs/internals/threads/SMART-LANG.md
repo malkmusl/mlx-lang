@@ -1357,7 +1357,7 @@ one more thing to gate.
   calls the block function with the job's result storage as the slot.
 - **Owned heap blocks travel by moving the pointer.** `std.heap` is one
   process heap, so a block freed by the receiver goes back correctly.
-- **Arena-shaped data travels as a `std.Region`** (IF 5.3): values link
+- **Arena-shaped data travels as a `std.sync.Region`** (IF 5.3): values link
   by offsets, `alloc(T)` requires a plain `T`, and sending a region to
   another process unmaps the sender's view first (CP12).
 - **A task's context** is copied by the primitive into the job (IF
