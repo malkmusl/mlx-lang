@@ -5147,6 +5147,37 @@ initialized value (`OverwriteOfInitializedValue`, which no compiler
 emits) is MLX-E6010 in the spec now; E6009 stays reserved for the
 captures of step 21.
 
+*Proof for steps 15 to 17* (2026-12-22, the compiler of 67e4faf70 at its
+fixed point, 2,496,256 bytes). Three compilers were compared with it: one
+built from 988ffb08b's own sources (2,133,408 bytes); one with step 14
+and without 15 to 17 (from the merge d05fb7687); and the final one with
+95e9b716a alone taken out.
+
+- **(Ic) on the tree of 988ffb08b, against 988ffb08b's compiler**: 744
+  items, 736 the same (50 refused by both), 8 differ: `control` and
+  `nebula` (host and brixOS), tests/387, 388, 389 and 413. For all eight
+  the compiler with step 14 alone and the final one without 95e9b716a
+  give the same bytes, so none is of 15 to 17: they are step 14's copy
+  rule (K7 (a)), and in `nebula` 95e9b716a as well (a load is forwarded
+  to a load of its own register class only: a miscompile fixed in another
+  lane).
+- **The 169 Mlx steps of build.mlx that list does not have**, the same
+  two compilers and tree: 168 the same bytes; `mlx-build-number` is step
+  14's.
+- **(Ic) on the tree as merged, against the compiler with step 14 alone**:
+  804 items, 786 the same, 18 differ. 14 of them that compiler cannot
+  read (`unsafe fn` in std); they are the same bytes as with the merged
+  compiler ebc6634bf. tests/574 is the fault of the lowering fixed on the
+  way. `nebula` (twice) and tests/559_loads_by_class are 95e9b716a.
+- **(Is)** for `std.owned` in std.mlx: 804 items, 804 the same.
+- **What is said**: the 50 refused items are refused in the same words by
+  988ffb08b's compiler, by step 14's and by the final one; every other
+  item, and the 169 steps, build without a word, but tests/387 (step 14's
+  W6002). `tools/check_borrows.sh`: no E6007 or E6008.
+- `tools/check_bootstrap.sh` after `./mlx build bootstrap`; run_threads
+  87, run_ownership, run_raw_boundary, run_classes; run_borrows with the
+  one fixture that waits.
+
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
 wake by priority, hand-over, flag `owner` (priority inheritance,
 `owner_gone`, decided at the owner's end), `thread_alert` (99) and flag
