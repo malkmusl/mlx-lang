@@ -110,6 +110,7 @@ for n in "${counts[@]}"; do
     ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     for name in syncmutex syncrwlock synccondition frozenshare channelmpmc channelcancel regionsend allowed; do said "$name" 13; done
     grep -aqE '^channel_cancel: 100000 rounds on 16 threads: [0-9]+ received, [0-9]+ cancelled, none both, none neither$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its rounds went"
+    grep -aqE '^channel_cancel: storm: 60000 numbers to 6 receivers under [0-9]+ cancels, each number once$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its storm went"
     for name in regionforeign order same leaf thread join once try; do said "$name" 1; done
     report "regionsend: failed: std.sync: a Ref outside the region it is used with (another region's, or none)"
     report 'synclockorder: failed: std.sync: a typed lock at level 3 taken while one at level 5 is held (a lock'"'"'s level is above every held one)' 2
@@ -119,7 +120,7 @@ for n in "${counts[@]}"; do
     report 'synclockorder: failed: std.sync: a wait for another thread while a typed lock is held (level 3)'
     report 'synclockorder: failed: std.sync: TryGuard.data() of a lock that is not held'
     grep -aq '^  from tests/threads/sync_lock_order.mlx:[0-9]*:invertedThread+0x' "$work/serial.txt" || fail "-smp $n: the thread's entry is not among the frames"
-    cancel=$(grep -a '^channel_cancel: ' "$work/serial.txt" | sed 's/^channel_cancel: //')
+    cancel=$(grep -a '^channel_cancel: 100000 rounds' "$work/serial.txt" | sed 's/^channel_cancel: //')
     kept "$n"
     echo "ok   -smp $n: the typed layer's seven fixtures exit 13; $cancel"
     echo "ok   -smp $n: the eight mistakes (a lock out of order, a wait under a lock, a guard not held, a Ref outside its region) each end with one report and status 1"

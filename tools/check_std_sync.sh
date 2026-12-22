@@ -23,7 +23,8 @@
 #   - channel_cancel: a receive cancelled while a sender races, 100,000
 #     rounds on 16 threads: the number is received or the receive
 #     answers Cancelled and the number is still in the channel, never
-#     both, never neither;
+#     both, never neither; then 6 receivers on one channel under two
+#     threads cancelling them, 60,000 numbers, each received once;
 #   - region_send: 100 regions, each a list of 6,000 to 8,400 nodes
 #     linked by Refs, built by 4 threads and sent through a Channel to 4
 #     that own them from then on (no node copied: the same addresses);
@@ -98,8 +99,10 @@ while [[ $run_index -lt $runs ]]; do
     run condition 13 "$work/sync_condition"
     run mpmc 13 "$work/channel_mpmc"
     run cancel 13 "$work/channel_cancel"
-    [[ $(cat "$work/cancel.out") =~ ^channel_cancel:\ 100000\ rounds\ on\ 16\ threads:\ [0-9]+\ received,\ [0-9]+\ cancelled,\ none\ both,\ none\ neither$ ]] || fail "run $run_index: channel_cancel does not say how its rounds went" "$work/cancel.out"
-    cancel_line=$(cat "$work/cancel.out")
+    grep -qE '^channel_cancel: 100000 rounds on 16 threads: [0-9]+ received, [0-9]+ cancelled, none both, none neither$' "$work/cancel.out" || fail "run $run_index: channel_cancel does not say how its rounds went" "$work/cancel.out"
+    grep -qE '^channel_cancel: storm: 60000 numbers to 6 receivers under [0-9]+ cancels, each number once$' "$work/cancel.out" || fail "run $run_index: channel_cancel does not say how its storm went" "$work/cancel.out"
+    cancel_line=$(grep '^channel_cancel: 100000 rounds' "$work/cancel.out")
+    storm_line=$(grep '^channel_cancel: storm: ' "$work/cancel.out")
     run region 13 "$work/region_send"
     run region-foreign 1 "$work/region_send" foreign
     [[ $(sed -n 1p "$work/region-foreign.out") == "region_send: failed: std.sync: a Ref outside the region it is used with (another region's, or none)" ]] || fail "run $run_index: region_send foreign: the report's first line is not the failure" "$work/region-foreign.out"
@@ -121,7 +124,7 @@ echo "ok   Mutex, Guard and TryGuard: 8 threads, 800,000 additions under one mut
 echo "ok   RwLock, Atomic, Lazy and AtomicOwner under 8 threads: exact counts, every box dropped once ($runs runs)"
 echo "ok   Condition, Latch, Event and Semaphore: 80,000 numbers through a queue of 8; a cancelled wait answers Cancelled ($runs runs)"
 echo "ok   Channel: 200,000 numbers from 8 senders to 8 receivers, each once; the try forms, close, owners dropped ($runs runs)"
-echo "ok   ${cancel_line#channel_cancel: } ($runs runs; the last one's numbers)"
+echo "ok   ${cancel_line#channel_cancel: }; ${storm_line#channel_cancel: storm: } ($runs runs; the last one's numbers)"
 echo "ok   Region: 100 regions of 6,000 to 8,400 linked nodes sent between threads, no copy; a Ref outside its region ends the program ($runs runs)"
 echo "ok   Frozen, FrozenSlice, FrozenRegion and Shared: 80,000 handles each made and ended by 8 threads; the value ended once ($runs runs)"
 echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"

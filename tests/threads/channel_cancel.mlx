@@ -7,9 +7,15 @@
 // the number is still in the channel: never both (a number taken and
 // Cancelled answered), never neither (the test would not end). The
 // cancel won exactly as often as Cancelled was answered. 20,000 rounds
-// a group: 100,000 rounds on 16 threads. On Linux and on brixOS
-// (tools/check_std_sync.sh, check_brix_sync.sh). Exits 13 and says how
-// the rounds went.
+// a group: 100,000 rounds on 16 threads.
+//
+// Then many waiters on one channel under cancels (`storm`): 6 threads
+// receive from a channel of 4 places that 2 threads send 30,000 numbers
+// each into, while 2 threads cancel the receivers' park records over
+// and over. A cancelled receive is made again; every number still
+// arrives exactly once, and the receivers end when the channel is
+// closed. On Linux and on brixOS (tools/check_std_sync.sh,
+// check_brix_sync.sh). Exits 13 and says how the rounds went.
 const std = @import("std")
 const sync = @import("std.sync")
 const thread = @import("std.thread")
@@ -138,6 +144,123 @@ fn makeGroups() -> shared.AllocError!void {
     }
 }
 
+// The storm: many waiters in one list while cancels and grants race.
+const RECEIVERS: usize = 6
+const SENDERS: usize = 2
+const CANCELLERS: usize = 2
+const EACH: u64 = 30000
+
+var stormChannel: usize = 0
+var stormRecords: [6]usize = [6]usize{ 0, 0, 0, 0, 0, 0 }
+var stormMarks: [60000]u8 = undefined
+var stormFailed: u32 = 0
+var stormReceived: u64 = 0
+var stormCancelled: u64 = 0
+var stormWins: u64 = 0
+var stormOver: u32 = 0
+
+fn storm() -> *const Numbers { return unsafe { @ptrFromInt(*const Numbers, stormChannel) } }
+
+fn stormTakes(into: *u64) -> sync.ChannelError!void { into.* = try storm().receive() }
+
+fn stormReceiver(argument: usize) -> void {
+    const record = thread.parkRecord()
+    if record == null {
+        @atomicStore(u32, &stormFailed, 1, release)
+        return
+    }
+    @atomicStore(usize, &stormRecords[argument], @intFromPtr(record.?), release)
+    while true {
+        var number: u64 = 0
+        const outcome = stormTakes(&number)
+        if outcome == sync.ChannelError.Closed { return }
+        if outcome == sync.ChannelError.Cancelled {
+            _ = @atomicRmw(u64, &stormCancelled, add, 1, acq_rel)
+            continue
+        }
+        if number >= SENDERS * EACH {
+            @atomicStore(u32, &stormFailed, 2, release)
+            return
+        }
+        if @atomicRmw(u8, &stormMarks[@intCast(usize, number)], xchg, 1, acq_rel) != 0 { @atomicStore(u32, &stormFailed, 3, release) }
+        _ = @atomicRmw(u64, &stormReceived, add, 1, acq_rel)
+    }
+}
+
+fn stormSends(from: u64) -> sync.ChannelError!void {
+    var index: u64 = 0
+    while index < EACH {
+        try storm().send(from * EACH + index)
+        index += 1
+    }
+}
+
+fn stormSender(argument: usize) -> void {
+    const outcome = stormSends(@intCast(u64, argument))
+    if outcome == sync.ChannelError.Closed || outcome == sync.ChannelError.Cancelled { @atomicStore(u32, &stormFailed, 4, release) }
+}
+
+fn stormCanceller(argument: usize) -> void {
+    var at: usize = argument
+    while @atomicLoad(u32, &stormOver, acquire) == 0 {
+        const record = @atomicLoad(usize, &stormRecords[at % RECEIVERS], acquire)
+        if record != 0 {
+            if sync.cancel(unsafe { @ptrFromInt(*sync.Parked, record) }) { _ = @atomicRmw(u64, &stormWins, add, 1, acq_rel) }
+        }
+        at += 1
+        if at % 64 == 0 { sync.yield() }
+    }
+}
+
+fn runStorm() -> shared.AllocError!void {
+    var made = try Numbers.init(shared.heap, 4)
+    stormChannel = @intFromPtr(&made)
+    var index: usize = 0
+    while index < 60000 {
+        stormMarks[index] = 0
+        index += 1
+    }
+    var receivers: [6]thread.RawThread = undefined
+    var senders: [2]thread.RawThread = undefined
+    var cancellers: [2]thread.RawThread = undefined
+    index = 0
+    while index < RECEIVERS {
+        if thread.spawnRawInto(thread.Start.default(stormReceiver, index), &receivers[index]) != thread.Spawned.started { stormFailed = 5 }
+        index += 1
+    }
+    index = 0
+    while index < CANCELLERS {
+        if thread.spawnRawInto(thread.Start.default(stormCanceller, index * 3), &cancellers[index]) != thread.Spawned.started { stormFailed = 5 }
+        index += 1
+    }
+    index = 0
+    while index < SENDERS {
+        if thread.spawnRawInto(thread.Start.default(stormSender, index), &senders[index]) != thread.Spawned.started { stormFailed = 5 }
+        index += 1
+    }
+    index = 0
+    while index < SENDERS {
+        senders[index].join()
+        index += 1
+    }
+    // Everything sent is taken before the close: a receiver that was
+    // cancelled comes back for it.
+    while @atomicLoad(u64, &stormReceived, acquire) != SENDERS * EACH && @atomicLoad(u32, &stormFailed, acquire) == 0 { sync.yield() }
+    made.close()
+    index = 0
+    while index < RECEIVERS {
+        receivers[index].join()
+        index += 1
+    }
+    @atomicStore(u32, &stormOver, 1, release)
+    index = 0
+    while index < CANCELLERS {
+        cancellers[index].join()
+        index += 1
+    }
+    if made.length() != 0 { stormFailed = 6 }
+}
+
 pub fn main() -> u8 {
     if makeGroups() == shared.AllocError.OutOfMemory { return 1 }
     var threads: [15]thread.RawThread = undefined
@@ -175,6 +298,23 @@ pub fn main() -> u8 {
     at = std.text.append(&line, at, 128, " received, ")
     at = std.text.appendUnsigned(&line, at, 128, @intCast(usize, cancelled))
     at = std.text.append(&line, at, 128, " cancelled, none both, none neither\n")
+    _ = std.io.writeAll(std.io.stdout(), line[0..at])
+
+    if runStorm() == shared.AllocError.OutOfMemory { return 7 }
+    if @atomicLoad(u32, &stormFailed, acquire) != 0 { return 30 + @intCast(u8, stormFailed) }
+    if @atomicLoad(u64, &stormReceived, acquire) != SENDERS * EACH { return 8 }
+    var index2: usize = 0
+    while index2 < 60000 {
+        if stormMarks[index2] != 1 { return 9 }
+        index2 += 1
+    }
+    // A cancel that won ended a receive with Cancelled, one for one
+    // (but a cancel that reaches a thread on its way out of a grant's
+    // wait and finds it waiting again in the next: also one for one).
+    if @atomicLoad(u64, &stormWins, acquire) != @atomicLoad(u64, &stormCancelled, acquire) { return 10 }
+    at = std.text.append(&line, 0, 128, "channel_cancel: storm: 60000 numbers to 6 receivers under ")
+    at = std.text.appendUnsigned(&line, at, 128, @intCast(usize, @atomicLoad(u64, &stormWins, acquire)))
+    at = std.text.append(&line, at, 128, " cancels, each number once\n")
     _ = std.io.writeAll(std.io.stdout(), line[0..at])
     return 13
 }
