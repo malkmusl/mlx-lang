@@ -1576,6 +1576,43 @@ On 988ffb08b, branch wt-threads-kernel, 2026-12-22. QEMU only.
   part of it and after: its four workers' 800 `madvise` calls each
   wait for every processor (LOAD_LINE).
 
+## Smart Threads, phase B: step 19, S2 (std.sync's typed layer)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 19 ("Step 19 as
+built"); spec/04-stdlib/sync.xml is the text. Branch wt-threads-s2,
+2026-12-22, on steps 15 to 18.
+
+- `std.sync`: `Mutex(T, level)` with `LEAF`, `Guard`, `TryGuard`,
+  `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,
+  `AtomicOwner`, `Once`, `Lazy`, `Channel`, `Shared`, `Frozen`,
+  `FrozenSlice`, `Region`, `FrozenRegion`, `Ref`; outside the safe API
+  `PiMutex`, `PiCondition`, `wait`, `wake` and `move`. The types are
+  sealed owners over `@shared` places, the guards `@local`.
+- The run-time checks: levels rise, and no wait for another thread
+  under a typed lock; each mistake is one crash report and status 1
+  (std/src/sync/held.mlx, decision 5.12 (a)).
+- A region of memory objects goes to another process
+  (`Region.initShared`, `sendTo`, `receiveFrom`): memory objects over a
+  native channel, on Linux memfds over a SOCK_SEQPACKET socket.
+- std's own globals: 150 variables in 39 files are `@shared(T)`; 47
+  functions that call a waiting call of the kernel are
+  `blocking(kernel)` (`tools/count_std_sync.py`).
+- mlx4: a cast between an address's classes makes no instruction; a
+  value made by reading stands for itself; a borrow does not leave the
+  scope whose end drops what it was made through (E6007).
+- Two races of std found on the way: std.unicode's table of the Han
+  characters' places was read before it was filled (wrong collation
+  primaries for the threads that came second), std.fontconfig's destroy
+  cleared the current configuration with no lock. Eight locks of
+  std.unicode wait instead of spinning.
+
+**What is not there.** The wrapping of the calls of `unsafe fn`s waits
+for gate G1. The two traps' compile-time forms are step 25's, blocks for
+`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
+24's. 25 of std's once flags and caches in 18 files stay plain: nothing
+synchronizes them, and step 23's strict R5 will refuse them to a task.
+`Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and
