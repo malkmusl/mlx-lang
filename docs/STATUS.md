@@ -1475,7 +1475,7 @@ tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
 smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
 projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
 gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
-system_graphics' what 2 to 10 (spec/04-stdlib/os/brix.xml, call 87;
+system_graphics' what 2 to 12 (spec/04-stdlib/os/brix.xml, call 87;
 kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
 
 What a default boot does (stage 8, as before this work): P1 reads the
@@ -1544,6 +1544,21 @@ log:
                              run of the ROM's table and no timing is
                              made up; the memory clock is NOT switched
     gpuclock memory boot     that taken back
+    gpuclock order one       no matter of the clock: the order of the
+                             programs' work on compute ring 0 while the
+                             display's process works on the card
+                             (kernel/gpu_work.mlx, THE RING'S ORDER):
+                             the other programs' submits one at a time,
+                             as before the budget
+    gpuclock order budget    a boot's order: up to three of the others'
+                             submits in flight while their contexts'
+                             last submits ran 4 ms together at the most;
+                             a context not yet measured or above the
+                             budget goes alone. Nothing of the card is
+                             written for either; one line in the log
+                             ("gpu: the ring's order: ..."); `show`
+                             says the order (tests/517's order cases,
+                             tests/543 for the request)
 
 Every way back gives the fan back first and takes the memory side back
 before the stage's own tables; the guard takes the memory side back
@@ -1676,7 +1691,12 @@ What remains:
   no line "renderer: ...; composing on the processor from now on" (the
   card left, with its reason, in the kernel's log too), and the `perf:`
   line's `composed N of 1000 pixels`, `blurs N made M kept`, `bars N
-  drawn M kept`, `blurs in part N` and `stall N`.
+  drawn M kept`, `blurs in part N` and `stall N`. The line's end says
+  what the loop did and who asked for the frames (`turns N (M for
+  nothing, ...)`, `processor A ms of B ms`, `dispatches N a frame`,
+  `buffers imported N uploaded M`, `asked by: ...`; the compositor's
+  README says how to read them), and the loop says a spin and a wait
+  that fails by itself (`loop: ...`), whether frames come or not.
 - Frame callbacks and presentation feedback of a commit that arrives
   while a frame is with the card go out at that frame's end, one frame
   early (not lost and not twice).

@@ -1,0 +1,507 @@
+// What the compositor's loop does, counted, and the lines that say it:
+// worked out apart from the compositor so that the host's tests hold the
+// tallies and the rules (tests/559_compositor_loop_count_runtime.mlx).
+//
+// - A turn of the loop is everything from one wait's end to the next
+//   wait's beginning: what the wait woke it for is dispatched, a frame is
+//   landed or begun. The loop notes each wait (`woke`: how long it was to
+//   last and did, what it answered, which of the watched things were
+//   ready, by kind) and closes the turn before the next wait (`turned`:
+//   whether anything was served in it).
+// - A turn is for nothing when its wait did not last its time (something
+//   was ready, the wait failed, it came back sooner than it said, or it
+//   was asked not to wait at all) and nothing was served after it: no
+//   request of a client, no message of a helper, no byte of the keyboard
+//   or the mouse, no frame landed or begun. A loop at rest turns a few
+//   times a second and none of them is for nothing; thousands of turns
+//   for nothing are a spin, and the kind that was ready in them names
+//   what the loop does not take.
+// - The spin line (`window`): the loop says it by itself, with --verbose
+//   or without, when a period of SPIN_MS held more than SPIN_TURNS turns
+//   for nothing (a spin that draws no frame has no perf line to show in):
+//   the first SPIN_LINES such periods each, then every SPIN_EVERYth.
+// - A wait that fails (`rest`, `firstTime`, `sayError`): the loop rests
+//   for the time the wait was to last, REST_MS at most, instead of coming
+//   straight back to a wait that fails again, and says the answer once
+//   for each different one.
+// - Who asked for a frame (`mark`, `asked`): where damage is raised the
+//   frame is marked with who raises it (a client's commit, the pointer,
+//   the compositor's own animation, the frames-per-second counter; anyone
+//   else is "other"), and the frame that takes the damage is counted for
+//   each: a commit, an animation or the counter whenever it is among
+//   them, the pointer when it alone asked, other when none of the four
+//   did or the pointer was not alone with it.
+// - The perf line's end (`sayPerf`; windows.mlx's countFrame says the
+//   line): the period's turns and those for nothing, the waits that
+//   failed and what was ready, the compositor's own processor time, the
+//   card's dispatches a frame, the clients' buffers imported and
+//   uploaded, and who asked for the frames.
+const std = @import("std")
+
+// What the loop watches, by kind: the brixOS backend's keyboard and mouse,
+// the end of the frame that is with the card and the settings program
+// asking for another mode; the clients; the dock's and the top bar's
+// channels, the X window manager's connection and the clipboard's pipes;
+// and the Linux backend's own (an input device, the session's bus, the
+// devices coming and going; the card's flips are its frame end).
+pub const KEYBOARD: u8 = 0
+pub const MOUSE: u8 = 1
+pub const FRAME_END: u8 = 2
+pub const MODE_ASKER: u8 = 3
+pub const CLIENTS: u8 = 4
+pub const DOCK: u8 = 5
+pub const TOP_BAR: u8 = 6
+pub const X: u8 = 7
+pub const CLIPBOARD: u8 = 8
+pub const INPUT: u8 = 9
+pub const SESSION: u8 = 10
+pub const DEVICES: u8 = 11
+pub const KINDS: usize = 12
+
+pub fn kindName(kind: usize) -> []const u8 {
+    if kind == @intCast(usize, KEYBOARD) { return "keyboard" }
+    if kind == @intCast(usize, MOUSE) { return "mouse" }
+    if kind == @intCast(usize, FRAME_END) { return "frame end" }
+    if kind == @intCast(usize, MODE_ASKER) { return "mode asker" }
+    if kind == @intCast(usize, CLIENTS) { return "clients" }
+    if kind == @intCast(usize, DOCK) { return "dock" }
+    if kind == @intCast(usize, TOP_BAR) { return "top bar" }
+    if kind == @intCast(usize, X) { return "X" }
+    if kind == @intCast(usize, CLIPBOARD) { return "clipboard" }
+    if kind == @intCast(usize, INPUT) { return "input" }
+    if kind == @intCast(usize, SESSION) { return "session" }
+    if kind == @intCast(usize, DEVICES) { return "devices" }
+    return "?"
+}
+
+// Who asks for a frame: the flags a frame is marked with.
+pub const COMMIT: u8 = 1
+pub const POINTER: u8 = 2
+pub const ANIMATION: u8 = 4
+pub const COUNTER: u8 = 8
+pub const OTHER: u8 = 16
+
+// The spin line: a period's length (milliseconds), the turns for nothing
+// it takes more than, how many such periods are each said, and after them
+// every which one.
+pub const SPIN_MS: usize = 5000
+pub const SPIN_TURNS: usize = 1000
+pub const SPIN_LINES: usize = 10
+pub const SPIN_EVERY: usize = 12
+
+// The longest rest after a wait that failed (milliseconds), and how many
+// different answers of a failed wait are said.
+pub const REST_MS: isize = 10
+pub const MOST_ERRORS: usize = 8
+
+// (The tallies are added to wrapping: they are counts for a line of the
+// log, and counting must not trap, not even on a record nobody began.)
+pub const Count = struct {
+    // Whether a loop counts its turns here at all (the freestanding one
+    // does; the perf line says turns only then).
+    counts: bool
+    // Since the perf line was said last: the turns, those for nothing,
+    // the waits that failed, and how often each kind was ready.
+    turns: usize
+    nothing: usize
+    failed: usize
+    ready: [KINDS]usize
+    // The frames begun since then, by who asked.
+    commits: usize
+    pointer: usize
+    animation: usize
+    counter: usize
+    other: usize
+    // The turn under way: whether a wait was noted, how long it was to
+    // last (milliseconds) and did (microseconds), what it answered, and
+    // the kinds that were ready (a bit each).
+    open: bool
+    wait: isize
+    result: isize
+    lasted: usize
+    woken: u32
+    // The spin watch's period: when it began (milliseconds; 0: not yet),
+    // its turns, those for nothing, the kinds ready in those, and how
+    // many of those had a wait of no time, how many one that failed and
+    // how many one that said its time had passed before it had.
+    windowStart: usize
+    windowTurns: usize
+    windowNothing: usize
+    windowReady: [KINDS]usize
+    windowAtOnce: usize
+    windowFailed: usize
+    windowEarly: usize
+    // The periods that spun, and those not said since the last line.
+    spins: usize
+    unsaid: usize
+    // The answers of failed waits said so far.
+    errors: [MOST_ERRORS]isize
+    errorCount: usize
+}
+
+fn zeroKinds(kinds: *[KINDS]usize) -> void {
+    var k: usize = 0
+    while k < KINDS {
+        kinds.*[k] = 0
+        k += 1
+    }
+}
+
+// Everything at nothing, and `counts` as given (a loop that counts its
+// turns begins with true).
+pub fn begin(count: *Count, counts: bool) -> void {
+    count.*.counts = counts
+    count.*.open = false
+    count.*.wait = 0
+    count.*.result = 0
+    count.*.lasted = 0
+    count.*.woken = 0
+    count.*.windowStart = 0
+    count.*.windowTurns = 0
+    count.*.windowNothing = 0
+    zeroKinds(&count.*.windowReady)
+    count.*.windowAtOnce = 0
+    count.*.windowFailed = 0
+    count.*.windowEarly = 0
+    count.*.spins = 0
+    count.*.unsaid = 0
+    count.*.errorCount = 0
+    restart(count)
+}
+
+// The perf line's period begins again (countFrame, when it said the
+// line or would have).
+pub fn restart(count: *Count) -> void {
+    restartTurns(count)
+    count.*.commits = 0
+    count.*.pointer = 0
+    count.*.animation = 0
+    count.*.counter = 0
+    count.*.other = 0
+}
+
+// The period's turns alone begin again (countFrame at the first frame,
+// where the first period begins: the turns before it are not its own; the
+// frame itself is, and who asked for it stays counted).
+pub fn restartTurns(count: *Count) -> void {
+    count.*.turns = 0
+    count.*.nothing = 0
+    count.*.failed = 0
+    zeroKinds(&count.*.ready)
+}
+
+// ---------------------------------------------------------------------------
+// The rules
+
+// Whether a wait came back before its time: it was to last `wait`
+// milliseconds and lasted `lasted` microseconds, and answered `result`
+// (how many were ready, 0 for its time passed, below 0 an error). One
+// asked not to wait at all did not rest either.
+pub fn early(wait: isize, result: isize, lasted: usize) -> bool {
+    if result != 0 || wait <= 0 { return true }
+    return lasted < @bitCast(usize, wait) * 1000
+}
+
+// Whether a turn was for nothing: its wait did not last its time, and
+// nothing was served after it.
+pub fn forNothing(wait: isize, result: isize, lasted: usize, served: bool) -> bool {
+    if served { return false }
+    return early(wait, result, lasted)
+}
+
+// How long (milliseconds) the loop rests after a wait that failed: as
+// long as the wait was to last, REST_MS at most (a wait of no time rests
+// no time: a frame that landed is not held up).
+pub fn rest(wait: isize) -> isize {
+    if wait <= 0 { return 0 }
+    return if wait < REST_MS { wait } else { REST_MS }
+}
+
+// Whether a failed wait's answer is said: the first time it is seen (and
+// it is noted), for the first MOST_ERRORS different answers.
+pub fn firstTime(count: *Count, status: isize) -> bool {
+    var k: usize = 0
+    while k < count.*.errorCount {
+        if count.*.errors[k] == status { return false }
+        k += 1
+    }
+    if count.*.errorCount >= MOST_ERRORS { return false }
+    count.*.errors[count.*.errorCount] = status
+    count.*.errorCount += 1
+    return true
+}
+
+// A frame's mark with `asking` added: who is raising damage now (0:
+// nobody the compositor names, which is OTHER).
+pub fn mark(flags: u8, asking: u8) -> u8 {
+    return flags | (if asking == 0 { OTHER } else { asking })
+}
+
+// A frame begins that `flags` asked for (scene.takeDamage; 0: nobody
+// marked it).
+pub fn asked(count: *Count, flags: u8) -> void {
+    var named = false
+    if flags & COMMIT != 0 {
+        count.*.commits +%= 1
+        named = true
+    }
+    if flags & ANIMATION != 0 {
+        count.*.animation +%= 1
+        named = true
+    }
+    if flags & COUNTER != 0 {
+        count.*.counter +%= 1
+        named = true
+    }
+    if named { return }
+    if flags == POINTER { count.*.pointer +%= 1 } else { count.*.other +%= 1 }
+}
+
+// ---------------------------------------------------------------------------
+// The turns
+
+// A wait ended: it was to last `wait` milliseconds, lasted `lasted`
+// microseconds and answered `result`. The turn it begins is closed by
+// `turned`.
+pub fn woke(count: *Count, wait: isize, result: isize, lasted: usize) -> void {
+    count.*.open = true
+    count.*.wait = wait
+    count.*.result = result
+    count.*.lasted = lasted
+    count.*.woken = 0
+    if result < 0 { count.*.failed +%= 1 }
+}
+
+// One of the watched things was ready at that wait's end.
+pub fn wokenBy(count: *Count, kind: u8) -> void {
+    if @intCast(usize, kind) >= KINDS { return }
+    count.*.ready[@intCast(usize, kind)] +%= 1
+    count.*.woken |= @intCast(u32, 1) << @intCast(u5, kind)
+}
+
+// The turn the last wait began is over (the next wait is about to begin):
+// `served`, whether anything was served in it. Nothing before the first
+// wait.
+pub fn turned(count: *Count, served: bool) -> void {
+    if !count.*.open { return }
+    count.*.open = false
+    count.*.turns +%= 1
+    count.*.windowTurns +%= 1
+    if !forNothing(count.*.wait, count.*.result, count.*.lasted, served) { return }
+    count.*.nothing +%= 1
+    count.*.windowNothing +%= 1
+    if count.*.result < 0 {
+        count.*.windowFailed +%= 1
+    } else if count.*.result == 0 {
+        if count.*.wait <= 0 { count.*.windowAtOnce +%= 1 } else { count.*.windowEarly +%= 1 }
+    }
+    var kind: usize = 0
+    while kind < KINDS {
+        if count.*.woken & (@intCast(u32, 1) << @intCast(u5, kind)) != 0 { count.*.windowReady[kind] +%= 1 }
+        kind += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lines
+
+// A line of the log, made here and said in one write.
+pub const LINE_BYTES: usize = 640
+pub const Line = struct {
+    bytes: [640]u8
+    length: usize
+}
+
+pub fn text(line: *const Line) -> []const u8 { return line.*.bytes[0..line.*.length] }
+
+fn put(line: *Line, words: []const u8) -> void {
+    const bytes: [*]u8 = &line.*.bytes
+    line.*.length = std.text.append(bytes, line.*.length, LINE_BYTES, words)
+}
+
+fn number(line: *Line, value: usize) -> void {
+    const bytes: [*]u8 = &line.*.bytes
+    line.*.length = std.text.appendUnsigned(bytes, line.*.length, LINE_BYTES, value)
+}
+
+fn signed(line: *Line, value: isize) -> void {
+    const bytes: [*]u8 = &line.*.bytes
+    line.*.length = std.text.appendSigned(bytes, line.*.length, LINE_BYTES, value)
+}
+
+// The spin watch, asked once a turn with the time (`now`, milliseconds):
+// when its period is over, whether that period spun, and the line that
+// says so into `line` (true: say it). A new period begins either way.
+//
+//     loop: 48211 turns in 5003 ms, 48200 of them for nothing (the wait came back before its time and nothing was served); ready most in those: dock, 48200 times; 0 had a wait of no time, 0 a wait that failed, 0 a wait that said its time had passed before it had
+pub fn window(count: *Count, now: usize, line: *Line) -> bool {
+    line.*.length = 0
+    if count.*.windowStart == 0 {
+        count.*.windowStart = if now == 0 { 1 } else { now }
+        return false
+    }
+    if now < count.*.windowStart + SPIN_MS { return false }
+    const elapsed = now - count.*.windowStart
+    const spun = count.*.windowNothing > SPIN_TURNS
+    var said = false
+    if spun {
+        count.*.spins +%= 1
+        said = count.*.spins <= SPIN_LINES || count.*.unsaid + 1 >= SPIN_EVERY
+        if said {
+            put(line, "loop: ")
+            number(line, count.*.windowTurns)
+            put(line, " turns in ")
+            number(line, elapsed)
+            put(line, " ms, ")
+            number(line, count.*.windowNothing)
+            put(line, " of them for nothing (the wait came back before its time and nothing was served); ready most in those: ")
+            var most: usize = 0
+            var kind: usize = 1
+            while kind < KINDS {
+                if count.*.windowReady[kind] > count.*.windowReady[most] { most = kind }
+                kind += 1
+            }
+            if count.*.windowReady[most] == 0 {
+                put(line, "nothing")
+            } else {
+                put(line, kindName(most))
+                put(line, ", ")
+                number(line, count.*.windowReady[most])
+                put(line, if count.*.windowReady[most] == 1 { " time" } else { " times" })
+            }
+            put(line, "; ")
+            number(line, count.*.windowAtOnce)
+            put(line, " had a wait of no time, ")
+            number(line, count.*.windowFailed)
+            put(line, " a wait that failed, ")
+            number(line, count.*.windowEarly)
+            put(line, " a wait that said its time had passed before it had")
+            if count.*.unsaid != 0 {
+                put(line, " (")
+                number(line, count.*.unsaid)
+                put(line, if count.*.unsaid == 1 { " such period since the last line was not said)" } else { " such periods since the last line were not said)" })
+            }
+            put(line, "\n")
+            count.*.unsaid = 0
+        } else {
+            count.*.unsaid +%= 1
+        }
+    }
+    count.*.windowStart = now
+    count.*.windowTurns = 0
+    count.*.windowNothing = 0
+    zeroKinds(&count.*.windowReady)
+    count.*.windowAtOnce = 0
+    count.*.windowFailed = 0
+    count.*.windowEarly = 0
+    return said
+}
+
+// What a failed wait's answer means, where the transport's waits give it
+// one meaning (std.wayland's transport answers with Linux's numbers on
+// brixOS too): "" for the others.
+pub fn meaning(status: isize) -> []const u8 {
+    if status == -9 { return " (a handle the system does not know or does not let be waited on)" }
+    if status == -90 { return " (more things than one wait takes)" }
+    return ""
+}
+
+// The line of a wait that failed with `status` (said the first time each
+// answer is seen: firstTime), on `watched` things; `alone`: the kinds of
+// those that, waited on one by one, fail too (`aloneCount` of them, their
+// answers in `answers`), which names what cannot be waited on.
+//
+//     loop: the wait on 9 things answered -9 (a handle the system does not know or does not let be waited on); alone, dock answers -9; the loop rests up to 10 ms a turn while the wait fails (said once for each answer)
+pub fn sayError(line: *Line, status: isize, watched: usize, alone: [*]const u8, answers: [*]const isize, aloneCount: usize) -> void {
+    line.*.length = 0
+    put(line, "loop: the wait on ")
+    number(line, watched)
+    put(line, if watched == 1 { " thing answered " } else { " things answered " })
+    signed(line, status)
+    put(line, meaning(status))
+    if aloneCount == 0 {
+        put(line, "; each of them alone can be waited on")
+    } else {
+        put(line, "; alone, ")
+        var k: usize = 0
+        while k < aloneCount {
+            if k != 0 { put(line, ", ") }
+            put(line, kindName(@intCast(usize, alone[k])))
+            put(line, " answers ")
+            signed(line, answers[k])
+            k += 1
+        }
+    }
+    put(line, "; the loop rests up to ")
+    number(line, @bitCast(usize, REST_MS))
+    put(line, " ms a turn while the wait fails (said once for each answer)\n")
+}
+
+// What the perf line says of a period beside the loop's tallies: whether
+// the compositor's own processor time is known and what it was
+// (milliseconds) of the period's (milliseconds), the card's dispatches a
+// frame, and the clients' buffers imported and uploaded.
+pub const Period = struct {
+    processorKnown: bool
+    processor: usize
+    elapsed: usize
+    dispatches: usize
+    imported: usize
+    uploaded: usize
+}
+
+// The perf line's end, from its last field on (no newline):
+//
+//     ; turns 131 (0 for nothing, 0 waits failed; ready: mouse 60, frame end 30, clients 41), processor 12 ms of 1003 ms, dispatches 52 a frame, buffers imported 0 uploaded 3, asked by: commits 40, pointer 12, animation 0, counter 1, other 0
+//
+// The turns only of a loop that counts them; the processor's time only
+// where the system says it.
+pub fn sayPerf(line: *Line, count: *const Count, period: *const Period) -> void {
+    line.*.length = 0
+    put(line, ";")
+    if count.*.counts {
+        put(line, " turns ")
+        number(line, count.*.turns)
+        put(line, " (")
+        number(line, count.*.nothing)
+        put(line, " for nothing, ")
+        number(line, count.*.failed)
+        put(line, if count.*.failed == 1 { " wait failed" } else { " waits failed" })
+        var any = false
+        var kind: usize = 0
+        while kind < KINDS {
+            if count.*.ready[kind] != 0 {
+                put(line, if any { ", " } else { "; ready: " })
+                put(line, kindName(kind))
+                put(line, " ")
+                number(line, count.*.ready[kind])
+                any = true
+            }
+            kind += 1
+        }
+        put(line, "),")
+    }
+    if period.*.processorKnown {
+        put(line, " processor ")
+        number(line, period.*.processor)
+        put(line, " ms of ")
+        number(line, period.*.elapsed)
+        put(line, " ms,")
+    }
+    put(line, " dispatches ")
+    number(line, period.*.dispatches)
+    put(line, " a frame, buffers imported ")
+    number(line, period.*.imported)
+    put(line, " uploaded ")
+    number(line, period.*.uploaded)
+    put(line, ", asked by: commits ")
+    number(line, count.*.commits)
+    put(line, ", pointer ")
+    number(line, count.*.pointer)
+    put(line, ", animation ")
+    number(line, count.*.animation)
+    put(line, ", counter ")
+    number(line, count.*.counter)
+    put(line, ", other ")
+    number(line, count.*.other)
+}

@@ -170,6 +170,66 @@ or more after the last line's, so it can span a rest; past five seconds
 it gives no rate (`perf: 3 frames in 12034 ms with a rest, a frame takes
 ...`).
 
+The line ends with what the compositor's loop did in the period and who
+asked for its frames (`loop_count.mlx`). The freestanding loop, which is
+the one brixOS runs, counts its turns; nested in another compositor the
+turns are not counted and the line's end begins at `dispatches`:
+
+```
+...; 7027 us at most; turns 131 (0 for nothing, 0 waits failed; ready: mouse 60, frame end 30, clients 41), processor 12 ms of 1003 ms, dispatches 52 a frame, buffers imported 0 uploaded 3, asked by: commits 40, pointer 12, animation 0, counter 1, other 0
+```
+
+- `turns N`: how often the loop came back from its wait. `M for
+  nothing`: the turns whose wait came back before its time and that then
+  served nothing: no request of a client, no message of the dock, the top
+  bar or X, no byte of the keyboard or the mouse, no frame landed or
+  begun. At rest the loop turns a few times a second and none of them is
+  for nothing. `K waits failed`: the waits that answered an error.
+  `ready:` what woke the loop, by kind, each as often as it was ready
+  (`keyboard`, `mouse`, `frame end`, `mode asker`, `clients`, `dock`,
+  `top bar`, `X`, `clipboard`; on Linux also `input`, `session`,
+  `devices`).
+- `processor A ms of B ms`: the compositor's own processor time in the
+  period, all its threads (on brixOS the kernel's record of the process,
+  on Linux the process's clock).
+- `dispatches N a frame`: what the card's renderer asks the card for, a
+  frame on average. `buffers imported N uploaded M`: clients' memory the
+  card took in to show as it is (once for a client's memory; one a frame
+  is a client that makes its memory anew every frame) and clients'
+  buffers copied for the card.
+- `asked by:` who raised the damage the period's frames took: `commits`
+  (a client's commit), `animation` (the compositor's own: wobbling and
+  opening windows, the dock's steps, the opening fade) and `counter` (the
+  frames-per-second counter in the title bars) count every frame they
+  took part in; `pointer` the frames the pointer alone asked for (a
+  moved cursor, a dragged window); `other` the rest (keys, the helpers'
+  messages, the settings).
+
+Read together: thousands of turns for nothing are a spin, and the kind
+that was ready names what the loop does not take; few turns with a
+processor time near the period's are long calls inside a turn (`stall`
+says the longest); a low processor time while the machine is busy means
+the load is not the compositor's own.
+
+Two more lines come from the loop itself, `--verbose` or not (they are
+rare). A spin that draws no frame has no `perf:` line to show in, so
+when five seconds held more than a thousand turns for nothing the loop
+says (the first ten such periods each, then every twelfth):
+
+```
+loop: 48211 turns in 5003 ms, 48200 of them for nothing (the wait came back before its time and nothing was served); ready most in those: dock, 48200 times; 0 had a wait of no time, 0 a wait that failed, 0 a wait that said its time had passed before it had
+```
+
+And a wait that fails is said once for each different answer, with the
+kinds that cannot be waited on alone either; the loop then rests as long
+as the wait was to last, 10 ms at most, and asks everything it watches
+as if all were ready, instead of coming straight back to a wait that
+fails again:
+
+```
+loop: the wait on 9 things answered -9 (a handle the system does not know or does not let be waited on); alone, dock answers -9; the loop rests up to 10 ms a turn while the wait fails (said once for each answer)
+```
+
 ### The card's renderer, part by part
 
 On brixOS the card's renderer is built of parts, each of which can be

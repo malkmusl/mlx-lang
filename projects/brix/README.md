@@ -2516,20 +2516,52 @@ longest)"), the way down the boot's ("gpu: all programs' submits at this
 boot: ..."). While the process that has the display (the compositor: the one
 that mapped the display's pixels last) has a context on the card, the
 kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
-process's submits go to the ring at once; the others' go while nothing is
-in flight, one at a time and each context in its turn (the one given the
-ring longest ago first), so the compositor's next submit has one submit of
-another's in front of it at the most; after four of its submits that went
-in front of waiting work one of the others goes first. A submit that
+process's submits go to the ring at once; a submit of another process
+goes at once while nothing is in flight, and each of the other contexts
+in its turn (the one given the ring longest ago first, its turn never
+passed over); after four of the compositor's submits that went in front
+of waiting work one of the others goes first. Behind work in flight
+another's submit goes by a budget, which is for programs whose submits
+are short: the kernel keeps for each context how long the card ran its
+last two submits at the most (from the look that saw one begun to the
+look that saw it done; where no look saw the beginning, all the time it
+can have run) and takes the next one to run the longer of the two; it
+goes while fewer than three of the others' are in flight and they and it
+are taken to run 4 ms of the card's time together at the most. A context
+none of whose submits was seen done yet, one whose submits run longer
+than the budget, and anything beside such a submit wait for the empty
+ring. So the compositor's next submit has in front of it one submit of
+another's, however long, or up to three that are taken to run 4 ms
+together; with a compositor that draws frame after frame, three programs
+whose frames take the card a millisecond each have the compositor's rate
+each (on the model's clock, the compositor's frame 16 ms: 51 frames a
+second each with the compositor at 52, where one at a time gave each 19
+with the compositor at 58), and programs whose frames are long are
+ordered as before. The figure is a guess from what was: a submit that
+runs longer than its context's did holds the compositor's next one back
+once, and its context goes alone until two of its submits were short
+again. The budget is a switch while the system runs: `gpuclock order
+one` at the serial console's shell lets the others' submits go one at a
+time only (the order before there was a budget, to compare on the real
+machine without a restart), `gpuclock order budget` is a boot's order
+again (system_graphics' what 11 and 12; for user 0 and the first
+process); nothing of the card is written for either, the log has one
+line ("gpu: the ring's order: the others' submits one at a time from
+here (asked for while the system runs); ..."), and `gpuclock show` says
+the order. A submit that
 waits is given at the next look at the ring, which is the card's
 interrupt for the work before it. The log says once when that begins
 ("gpu: the ring's order is the kernel's from here: process 41 has the
-display and works on the card; ...") and on the way down what it did
-("gpu: the ring's order at this boot: 5120 submits waited for their turn,
-310 of the display's went in front of waiting work, 0 dropped with their
-contexts"); the record's pending and flying say how many submits are not
-done and how many of them are on the ring. While the compositor does not
-work on the card, submits go to the ring as they come, as before. A
+display and works on the card; its submits go to compute ring 0 first,
+the others' up to 3 in flight while they are taken to run 4 ms together
+at the most (else one at a time), each context in its turn") and on the
+way down what it did ("gpu: the ring's order at this boot: 5120 submits
+waited for their turn, 310 of the display's went in front of waiting
+work, 2900 of the others' went to the ring behind work in flight, 0
+dropped with their contexts"); the record's pending and flying say how
+many submits are not done and how many of them are on the ring. While
+the compositor does not work on the card, submits go to the ring as they
+come, as before. A
 submit that waits while the ring takes no work for the card's heat is
 kept thirty seconds; a card still too warm then loses the contexts that
 wait ("... lost: its work waited for a card too warm to take it"), so
