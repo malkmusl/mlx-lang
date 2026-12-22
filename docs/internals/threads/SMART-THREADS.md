@@ -4926,8 +4926,15 @@ step under the queue's lock that marks the thread asleep, and `on` is
 cleared in that step's hold (part (1)'s finding 7, and the R5 bullet
 below). The alternative (b), writes after that step and a taker that
 passes over a thread a processor is `on`, holds only when `on` is
-cleared under the queue's lock after the last write and the taker reads
-it under that lock (`probes/g4/f7_take.mlx`: each taken away is caught).
+cleared after the old processor's last write to the record and before
+its own take of its next thread under the queue's lock (it takes the
+thread itself when it finds it queued), and the taker reads `on` in its
+hold of that lock: cleared after that take, the thread a taker passed
+over stays in the queue with nobody to take it. Cleared in a hold of
+the queue's lock is one way; a store ordered after the last write (a
+release store; x86 keeps two stores in order) is enough
+(`probes/g4/f7_take.mlx`: each taken away is caught; the taker that
+passes over and `take_first` were added by the follow-up's check).
 From here
 `counters`' kind `WORD` (step 26) counts the word calls that went the
 old way.
@@ -5031,8 +5038,9 @@ named here:
   lender's (L1). Under a bucket's lock a winner only unlinks the lender
   and notes the holder; the holder's `relend` comes after that bucket
   is let go, under the big lock, one bucket at a time. (Modelled,
-  `probes/g4/l1_relend.mlx`: the deadlock is found when the holder's
-  bucket has the lower address, and only then; the rule finds nothing
+  `probes/g4/l1_relend.mlx`: the deadlock is found when a bucket the
+  chain re-places in has a lower address than the lender's, and only
+  then; the rule finds nothing
   with chains of two re-places and a move of a holder meanwhile, which
   the look again follows. Keeping the lender's bucket only while the
   next bucket's address is above it, and letting it go first otherwise,
