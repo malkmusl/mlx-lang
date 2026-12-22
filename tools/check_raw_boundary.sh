@@ -64,11 +64,12 @@ trap 'rm -rf -- "$work"' EXIT
 
 tools/check_threads_identity.sh list > "$work/list.all" || { echo "check_raw_boundary.sh: tools/check_threads_identity.sh list failed" >&2; exit 2; }
 # GROUP <tab> ITEM <tab> COMPILER ARGUMENTS; an item two groups build
-# with the same arguments is analyzed once. Without arguments (an item
-# that is not one compile of mlx4: libmlxcpp.a) there is nothing to read.
+# with the same arguments is analyzed once. An item that is not one
+# compile of mlx4 (libmlxcpp.a: mlx-cc and mlx-ar) has no source in Mlx
+# as its last argument, and nothing to read.
 awk -F'\t' -v tests="$with_tests" -v wanted="${groups[*]:-}" '
     BEGIN { n = split(wanted, names, " "); for (i = 1; i <= n; i++) want[names[i]] = 1 }
-    /^#/ || NF < 3 || $3 == "" { next }
+    /^#/ || NF < 3 || $3 !~ /\.mlx$/ { next }
     $1 == "tests" && !tests && !("tests" in want) { next }
     n > 0 && !($1 in want) { next }
     !seen[$3]++ { print }

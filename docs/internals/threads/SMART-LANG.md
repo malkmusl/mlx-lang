@@ -2065,11 +2065,14 @@ The raw boundary is `unsafe` (R8):
   function that hands out raw power (`std.thread.spawnRaw`, the word
   layer's `wait`, an "assume this memory is exclusive" constructor, a
   function that makes an address from its caller's integer) is declared
-  `unsafe fn`. The symbol gets `FLAG_UNSAFE` (`symbol.mlx:13-28` ends at
-  `FLAG_MODULE_ASSIGNED = 1024`, so 2048), set in `collect.mlx`. Its
+  `unsafe fn`. The symbol gets `FLAG_UNSAFE` (as built: 8192; 2048 is
+  `FLAG_COMPTIME_WIDE` and 4096 L0's `FLAG_LOCAL`), set in `collect.mlx`
+  and, for a method and a T2 function, in `declarations.mlx`. Its
   body is not implicitly unsafe. A call outside `unsafe` is E7004,
-  checked in sema's call path against its scope's `unsafe` bit
-  (§3.7). A closure function of table T2 is treated the same way
+  checked in sema's call path (as built: against the module's `unsafe`
+  ranges from the token scan, which serve the builtins of the scan and
+  sema's places alike; the scope's `unsafe` bit of §3.7 says the same).
+  A closure function of table T2 is treated the same way
   without the modifier (§4.7).
 - **`unsafe fn` has its own function type (CP17).** `unsafe fn(...) ->
   R` is a type expression; coercing an `unsafe fn` to a plain `fn` type

@@ -219,6 +219,33 @@ else
     fail "the compiler's closure has T3 sites or unsafe fn calls: $(grep -E '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report" | to_end head -5)"
 fi
 
+# The audit (--report=raw-wrappers): a function of table T2 is found by
+# the report itself, with the chain to where the address is made, and an
+# allocator that rounds its own mapping is not listed. The whole list for
+# std is tools/check_raw_wrappers.sh's (minutes, so it is not run here).
+wrappers=$("$compiler" --quiet --report=raw-wrappers tools/codemap/main.mlx 2> /dev/null) || wrappers="failed"
+if grep -qE '^function std/src/turns\.mlx:[0-9]+:fillWord parameter 1 -> address made at std/src/turns\.mlx:[0-9]+ \(table T2\)$' <<< "$wrappers"; then
+    pass "--report=raw-wrappers lists fillWord with its chain and the table's mark"
+else
+    fail "--report=raw-wrappers does not list fillWord: $(grep -F 'fillWord' <<< "$wrappers" | to_end head -3)"
+fi
+if grep -qE '^function [^ ]*:heapAlloc ' <<< "$wrappers"; then
+    fail "--report=raw-wrappers lists heapAlloc: $(grep -E '^function [^ ]*:heapAlloc ' <<< "$wrappers" | to_end head -3)"
+else
+    pass "--report=raw-wrappers does not list heapAlloc"
+fi
+if [[ "$(tail -1 <<< "$wrappers")" =~ ^raw\ wrappers:\ [0-9]+\ functions\ \(and\ [0-9]+\ of\ table\ T2\),\ [0-9]+\ fields,\ [0-9]+\ returned\ addresses$ ]]; then
+    pass "--report=raw-wrappers ends with its counts ($(tail -1 <<< "$wrappers"))"
+else
+    fail "--report=raw-wrappers ends with: $(tail -1 <<< "$wrappers")"
+fi
+# Alone, the report makes no code: a module that is no program is read.
+if "$compiler" --quiet --report=raw-wrappers std/src/turns.mlx > "$work/wrappers.out" 2> "$work/wrappers.err" && grep -q '^raw wrappers: ' "$work/wrappers.out" && [[ ! -e a.out ]]; then
+    pass "--report=raw-wrappers reads a module that is no program and writes no file"
+else
+    fail "--report=raw-wrappers on std/src/turns.mlx: $(head -2 "$work/wrappers.err")"
+fi
+
 if [[ $failures -ne 0 ]]; then
     echo "run_raw_boundary.sh: $failures failure(s)"
     exit 1
