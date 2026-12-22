@@ -28,7 +28,8 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 "$compiler" --quiet compiler/selfhost/object/relocatable_check.mlx -o "$work/relocatable_check" || fail "relocatable_check does not build"
 "$compiler" --quiet compiler/selfhost/object/link_check.mlx -o "$work/link_check" || fail "link_check does not build"
 "$compiler" --quiet compiler/cc/ar.mlx -o "$work/mlx-ar" || fail "mlx-ar does not build"
-echo "ok   relocatable_check, link_check and mlx-ar build"
+"$compiler" --quiet compiler/ld/main.mlx -o "$work/mlx-ld" || fail "mlx-ld does not build"
+echo "ok   relocatable_check, link_check, mlx-ar and mlx-ld build"
 
 (cd "$work" && ./relocatable_check > roundtrip.out) || fail "relocatable_check exited $?: $(tail -3 "$work/roundtrip.out")"
 grep -q "^sections 4 symbols 8 relocations 3$" "$work/roundtrip.out" || fail "the object read back differs: $(head -3 "$work/roundtrip.out")"
@@ -349,6 +350,24 @@ EOF_S
     (cd "$work" && gcc -c -fPIE -O1 libvar.c) || fail "gcc does not compile libvar.c"
     refused libvar "compile with -fPIC" libvar.o
     echo "ok   GOT references with an addend link; a library's variable read in place is refused with the remedy"
+
+    # mlx-ld takes a library by the file's own name (libz.so, libz.so.1.3),
+    # not by a directory's (meson's libfoo.so.1.2.p/) or a .so.o object's.
+    mkdir -p "$work/v1.so.d"
+    printf 'int main(void) { return 5; }\n' > "$work/sodir.c"
+    (cd "$work" && gcc -c -fPIE sodir.c -o v1.so.d/m.o && cp v1.so.d/m.o x.so.o) || fail "gcc does not compile sodir.c"
+    for input in v1.so.d/m.o x.so.o; do
+        (cd "$work" && ./mlx-ld -o sodir v1.so.d/../$input > sodir.link 2>&1) || fail "mlx-ld does not link $input: $(head -3 "$work/sodir.link")"
+        status=0
+        (cd "$work" && timeout 20 ./sodir) || status=$?
+        [[ $status == 5 ]] || fail "mlx-ld's program of $input exits $status, not 5"
+        rm -f -- "$work/sodir"
+    done
+    if command -v readelf > /dev/null; then
+        (cd "$work" && ./mlx-ld -o sodir v1.so.d/m.o libfoo.so.1.2 > sodir.link 2>&1) || fail "mlx-ld does not link with libfoo.so.1.2: $(head -3 "$work/sodir.link")"
+        readelf -d "$work/sodir" | to_end grep -q 'NEEDED.*\[libfoo\.so\.1\.2\]' || fail "libfoo.so.1.2 is not a needed library"
+    fi
+    echo "ok   mlx-ld tells a library from an object by the file's own name"
 else
     echo "skip gcc objects: no gcc"
 fi
