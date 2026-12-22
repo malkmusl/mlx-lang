@@ -179,7 +179,7 @@ for name in e7009_write_immutable e7009_owned_through_const \
     e7011_shared_holds_local e7011_shared_in_const e7011_owned_pointee_local e7011_global_owner \
     e7011_guard_in_field e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
-    e7013_shared_allocator_literal e6002_class_qualified global_init_refused; do
+    e7013_shared_allocator_literal e7013_sealed_generic e6002_class_qualified global_init_refused; do
     refused "$name"
 done
 warns w7005_atomic_through_const
