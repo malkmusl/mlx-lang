@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010); for plain address types and T3 types: O2 (c) |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did); for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -690,7 +690,19 @@ pub fn Guard(comptime T: type, comptime level: u16) -> type {
   weakest member, in the order `local` < `transferable` <
   `shared`/`immutable` < `plain`; a non-copyable aggregate whose
   addresses are all qualified is `transferable`; one with a `@shared`
-  place is `shared`.
+  place is `shared`. *(G2's F8 and its follow-up: the two clauses gave
+  a struct with a `@shared` place and an owner two classes. Step 16 as
+  built decides it (`threads-l3`, `threads.xml` "ComputedClass", the
+  weakest member in the order local, transferable, shared, immutable,
+  plain; `store.mlx` `classAt`): such a struct is `transferable`, and
+  `shared` comes before `immutable`. The code is the fact; both
+  readings are sound (G2-REVIEW.md, F8). Proposed by G2's review, not
+  decided, as the sentence here: "A tuple, struct or union takes its
+  weakest member in the order local < transferable < shared < immutable
+  < plain; a `@shared` place is a shared member like any other, so a
+  non-copyable struct that holds a `@shared` place and an owner is
+  transferable." Fixtures `e6009_mixed_struct_in_each`,
+  `thread_class_mixed_runtime`.)*
 - **Depth (R1.7).** The class recursion stops at pointers, but a
   *qualified* pointer is checked when its type is formed: the pointee
   of `@owned(P)`, `@immutable(P)` and `@shared(P)`, and the content of
@@ -786,6 +798,12 @@ A **`@shared` place** is a global, local or field whose type is
    `var`").
 5. **Contents.** A `@shared(T)` holds no LOCAL address, at depth
    (**E7011**).
+   *(Proposed by G2's review, F9; not decided.)* "A local `const` of a type that holds a
+   `@shared` place is a place: it lies in the frame, its reads are
+   loads, and it is never folded into its initializer or kept as a
+   constant." K5's diagnostic tells the user to write such a `const`
+   (probe `25`; `today/const_atomic_fold.mlx` exits 1 today; fixtures
+   `const_shared_local_runtime`, `e7007_const_shared_local_read`).
 6. **Module-level values.** A module-level binding of a class-qualified
    non-copyable type must be of class `shared` (**E7011** for an owner:
    V4), and it is never moved, reassigned or deinitialized (**E6008**).
@@ -1005,7 +1023,22 @@ bound; **a by-value receiver without `@move`** (`o.consume()` with
 each by value: write `for *o in xs`, which binds by pointer today,
 §1.4). A field of a copyable type (`o.data: u64`) is read as usual. In
 generic code the rule applies per instance, and the error names the
-instantiation chain.
+instantiation chain. *(G2's follow-up, G4: not so in the code. The
+compiler as merged and step 14 as built (`threads-lang` 2ef2dc259,
+"MoveStates", "Generic") analyze the methods of a generic type per
+instance but not the body of a generic function, so neither this rule
+nor the move states reach it: `probes/g2/today/generic_copy_owner.mlx`
+drops one value three times, `generic_double_move.mlx` twice,
+`generic_use_after_move.mlx` reads a dropped value. Proposed by G2's
+review, not decided, "way (b)" first: "In a function sema does not
+analyze before it is instantiated (a generic function), no expression
+outside `unsafe` has a non-copyable or class-qualified type or an
+address of one, and no block literal is written; the lowering checks it
+for each instance (MLX-W6002, rule `generic`: an error in the
+safe-thread regime, as every W6002)." "Way (a)", the lift: "L0's move
+states, its copy and drop rules and R4's walk run on each instance of a
+generic function, as they run on each instance of a generic type's
+methods." G2-REVIEW.md, "G4 in the compiler as merged", has the costs.)*
 
 **The drop rule (new in round 3).** It applies to types with an
 automatic drop: non-copyable types that declare `deinit`, and
@@ -1173,7 +1206,11 @@ again and is not stored a second time outside `unsafe`.
   one, although kept storage holds only static ones, I3; a load through
   a block parameter or through the address of a borrow binding can read
   a borrow, and the first version does not tell the cases apart);
-- an aggregate, tuple or optional built from a borrow;
+- an aggregate, tuple or optional built from a borrow; *(Proposed by G2's review, G6; not decided.)* "Any value
+  built from a borrow is a borrow of the same anchors: an aggregate, a
+  tuple, an optional, an error union or a union, whether by a literal or
+  by a coercion." (probe `114`; fixtures `e6008_union_from_borrow`,
+  `union_from_borrow_scoped_runtime`);
 - **the result of a call that received a borrow argument**, decided by
   the result's type alone. An *owner* is a non-copyable class-qualified
   type of class `immutable`, `shared` or `transferable`. The result is
@@ -1222,6 +1259,13 @@ again and is not stored a second time outside `unsafe`.
 
 **(b) Where a borrow may live.**
 
+- *(Proposed by G2's review, G1; not decided.)* "A borrow that is the operand of a `for`, or the
+  subject of an `if`, `while` or `match` that binds a capture, is held
+  by a borrow binding the statement declares, in scope for the
+  statement's body and `else`; the item, index and payload captures are
+  borrow bindings with it as their parent. A borrow in a condition that
+  binds nothing ends with the condition." (probes `89` to `91`, `94`;
+  fixtures `e6008_for_operand_changed`, `statement_head_view_runtime`);
 - in the local **declared with it** as its initializer (`const v =
   list.items()`, `var g = m.lock()`, `const pair = Pair.{ .x = v, .n =
   1 }`): a *borrow binding*, of any type, whose declaring block is
@@ -1236,6 +1280,18 @@ again and is not stored a second time outside `unsafe`.
   (`fn items(self: *const Self) -> []const T`): the caller treats the
   result as derived from its arguments (clauses 1 and 2 above see every
   such type).
+  *(Proposed by G2's review, F1; not decided.)* "A borrow made from a by-value
+  parameter's own storage is, for this rule, a borrow of a local of the
+  function and is no result (MLX-E6007, "a borrow of `b`, a parameter
+  taken by value, dies with the call"): an address into the parameter's
+  bytes or into what a non-copyable parameter owns, that is r1, the
+  first clause of r2 or r3 applied to the parameter or to a part of it
+  reached without a pointer or a slice, r7 for a parameter of a `@local`
+  type, and what is derived from these. A borrow loaded through an
+  address or a slice the parameter holds (the `f` of a by-value `ctx`, a
+  part of a by-value `@immutable([]const u8)`) is the caller's and may be
+  the result." (probes `01` to `03`, `95` to `97`; fixtures
+  `e6007_return_byvalue_param`, `borrow_return_through_byvalue_param_runtime`)
 
 **(c) Where a borrow may not go** (**E6007**): the right side of any
 assignment (`x = v`, `a[i] = s.spawn { ... }`, `g.data().*.name =
@@ -1281,7 +1337,11 @@ state in `@shared` places, so `const a = s.spawn { ... }; const b =
 s.spawn { ... }` is fine. Two borrows of one owner, one of them
 mutable, in one argument list or one literal are E6008 (`f(&o,
 o.items())`), and so are a borrow of `o` and a move of `o`
-(`f(o.view(), @move(o))`).
+(`f(o.view(), @move(o))`). *(Proposed by G2's review, G2; not decided.)* "Two borrows of one owner, one of them mutable,
+or a borrow of an owner and a move of it, in one full expression are
+MLX-E6008: an argument list with its receiver, a literal, an index or a
+slice bound with what it indexes, the operands of an operator." (probes
+`92`, `93`; fixtures `e6008_index_mutable`, `index_view_const_runtime`)
 
 This is sound for local and parameter anchors: a class-qualified owner
 is reachable only through borrows (r2), borrows are never kept (c), so
@@ -1293,7 +1353,20 @@ code of the enclosing function, run during the call that receives it: a
 captured name is the binding itself, so (d) and (d′) apply to uses
 inside the body exactly as outside it (R1.5): a `@Block` that calls
 `list.append` while `const v = list.items()` is in scope around the
-call is E6008.
+call is E6008. The critic's K4 and G2's F3,
+in the words that close both (proposed by G2's review; the step 17 head
+start's spec text, `threads-l4` "Frozen", says its first half, "a
+captured name is the binding itself, and its use counts as a borrow in
+the argument list of that call"): "A sequential literal's use of any
+captured name (a class-qualified binding, a borrow binding of pointer
+type such as `const p = &list`, any other) is a borrow of that binding
+in the argument list of the call that receives the literal, mutable
+when the body uses it mutably; a mutable use stands for a mutable use of
+every ancestor (d′), so the two-borrows rule compares ancestors, not
+only owners." So `each(&list, |x| { list.append(...) })` (K4) and
+`each(list.items(), |x| { p.*.append(...) })` with `const p = &list`
+(F3, probe `53`) are both E6008 (fixtures `e6008_block_same_call` and
+`e6008_block_same_call_ancestors`, `block_const_use_beside_view_runtime`).
 
 **Calls.** Sema records, per call, which arguments are borrows, in a
 side table keyed by **generic instance and AST node**: a generic
@@ -1339,7 +1412,15 @@ r4-r6 only for blocks and borrow bindings, which are new. No type that
 exists today is class-qualified, so **R4 cannot refuse an existing
 program**. A `Guard` is `@local` and `@sealed`: `g.data()` is a borrow
 (CP11: `keep = g.data()` is an assignment of a borrow, E6007), and it is
-LOCAL, so it cannot be sent (E7006).
+LOCAL, so it cannot be sent (E7006). *(Proposed by G2's review, G5; not decided.)* "For R4 and the capture table a type is
+non-copyable when it is, or holds by value (a field, an element, a
+payload, an optional's or error union's value), a non-copyable type,
+whatever copyability the type store gives it." Step 14 as built keeps
+an array, an optional and an error union of a non-copyable type
+copyable to the type store (`threads-lang`, `ownership.xml`), so
+without the sentence `&boxes[0]` of a `[2]owned.Box(u64)` is no borrow
+by r2 (probes `49`, `106`; fixtures `e6008_owner_array_element_viewed`,
+`owner_array_moved_into_task_runtime`).
 
 R4 leaves `std.ArrayList` as it is: LOCAL (its `Allocator`), not
 class-qualified, its 322 uses and 739 `.items()` calls untouched by the
@@ -1507,6 +1588,17 @@ module global unless:
   function whose body is one `unsafe { }` block is exempt as a whole:
   SMART-RUNTIME 5.2 relies on it for the closure's 86 written globals,
   which cannot be declared `@shared` for two compiler generations).
+
+**Thread entries** are the literal bodies of the task kinds and, with
+K11, their `__drop` and `__result_drop`. *(Proposed by G2's review, F5; not decided.)* "A function value
+given to a parameter of function type of a T1 primitive (today
+`combine` of `parallel_reduce`) is a thread entry, as a literal body
+is: R5 (W7002 from step 21, E7008 from step 23), E7012 and D3 start
+from it. std may call `combine` on any worker, in the tree order of the
+splits." (probe `38`; fixtures `e7008_reduce_combine`,
+`reduce_combine_pure_runtime`.) The other choice, that std combines on
+the calling thread only after the last run, needs no rule and costs a
+serial merge; the owner picks one.
 
 **Outside the closure modules `unsafe` exempts nothing here (C2.8).**
 Round 2 let any `unsafe` block lift R5, which handed the exemption to
@@ -1769,6 +1861,17 @@ extent (§5.4).
   before it.
 - A name captured by an enclosing task literal keeps the row of its
   original binding when a nested literal captures it again.
+- **By-value parameters (K1).** *(Proposed by G2's review, G3; not decided.)* "A by-value parameter (a
+  struct, an array, a tuple, an optional, a union, the receiver `self:
+  Self`) is captured by copy, never by reference: it may be the
+  caller's storage." K1 named structs and arrays; a tuple is passed the
+  same way (`today/k1_other_aggregates.mlx` exits 2). Probes `22`, `23`,
+  `102`; fixtures `w7001_byvalue_tuple_param_copied`,
+  `param_alias_capture_runtime`.
+- **Generic code.** The rows are decided for each generic instance, as
+  §5.3 decides block kinds (`T = []const u8` is row 2, `T = u64` row 7,
+  probe `104`); until sema analyzes generic functions per instance, a
+  generic function holds no block literal in the regime (G4, §4.2).
 - **What row 2 costs (V12).** A task reads nothing LOCAL of its parent,
   not even read-only inside the extent that joins it: a `[]const u8`, a
   string in a plain `const` (type it `@immutable([]const u8)` and it is
@@ -1787,12 +1890,18 @@ outside `unsafe` (§2.1; the critic's `p_constcapture` wrote the table
 through a union of `*const T` and `*T`, which is now E7004). Row 4's is
 reached only through atomics or guards (I5); row 5's referent is
 immutable or shared while its anchors stand still, which R4 (d)
-enforces for the extent. *(G2's preparation, F2: as written R4 (d)
-holds the anchors only while the borrow binding is in scope lexically,
-and r5 covers captures by reference only; a view declared in an inner
-block of the scope body leaves its anchor free before the extent ends.
-The sentence holds once a capture by value of a borrow is a borrow of
-its anchors until the extent ends, as G2-REVIEW.md proposes.)*
+enforces for the extent. *(G2's preparation, F2:
+as written R4 (d) holds the anchors only while the borrow binding is in
+scope lexically, and r5 covers captures by reference only; a view
+declared in an inner block of the scope body leaves its anchor free
+before the extent ends.)* *(Proposed by G2's review, F2; not decided.)* "A capture of a borrow by
+value (row 5) is a borrow of every anchor it carries until the extent X
+ends, as a by-reference capture is (r5): R4 (d) and (d′) hold those
+anchors still in the whole body of S (or P) after the literal, whatever
+block the captured binding was declared in. A `parallel_*` call needs
+nothing more: its extent lies inside the block of the view." (probes
+`27` to `29`, `80`, `98`, `99`; fixtures `e6008_capture_inner_block`,
+`capture_view_inner_block_runtime`.)
 
 ### 5.6 Lowering: a function plus a context record
 
@@ -2070,6 +2179,15 @@ The raw boundary is `unsafe` (R8):
   R` is a type expression; coercing an `unsafe fn` to a plain `fn` type
   is **E7004**, and calling through an `unsafe fn` type needs `unsafe`.
   A safe `fn` coerces to an `unsafe fn` type freely.
+- **System and C calls (K3, F7).** A function declared
+  `extern("syscall")` is called only inside `unsafe` (W7006, an error in
+  the regime, SMART-THREADS 3.6 #1). *(Proposed by G2's review, F7; not decided.)*  For the owner to
+  weigh: "W7006 is given for every call of an `extern` function outside
+  `unsafe` (a C function as much as `extern("syscall")`), a warning on
+  step 14's channel and an error in the safe-thread regime where the
+  call is reachable." A C `munmap` called from the main thread is the
+  same tool as the system call (probe `81`; fixtures
+  `w7006_c_extern_outside_unsafe`, `c_extern_in_unsafe_runtime`).
 - **Native first: `@spawnThread` on brixOS.** On
   `--target=x86_64-brixos` the builtin still issues Linux's clone
   (syscall 56, `codegen/memory.mlx:140-171`, with no target test), which
@@ -3133,6 +3251,18 @@ is a borrow of it in the call's argument list, mutable when the body
 uses it mutably; the two-borrows rule then gives E6008. Fixture:
 `each(&list, |x| { list.append(...) })` and the same with a method
 receiver.
+
+*(G2's review, F3, and its follow-up: as worded here the fix misses a
+captured borrow binding of pointer type, `const p = &list; each(list.items(),
+|x| { p.*.append(...) })` (probe `53`; `q` two levels down, `55`). The
+wording that closes it, the one the plan now uses (§4.3 "Sequential
+literals", SMART-THREADS 2.2, 4.6 and step 17): "A sequential literal's
+use of any captured name (a class-qualified binding, a borrow binding of
+pointer type such as `const p = &list`, any other) is a borrow of that
+binding in the argument list of the call that receives the literal,
+mutable when the body uses it mutably; a mutable use stands for a
+mutable use of every ancestor (d′), so the two-borrows rule compares
+ancestors, not only owners." The critic's text is kept above as written.)*
 
 **K5.** Row 4 captures by reference only a `const` binding; a `var` is
 E6009 ("declare it `const` to share it"). Nothing is lost: std's shared
