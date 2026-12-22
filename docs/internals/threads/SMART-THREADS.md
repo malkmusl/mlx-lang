@@ -5133,7 +5133,12 @@ and touches nothing of the record after it but the wake's address; a
 deque entry holds the record's index and its 32-bit generation; every
 take claims, and reads nothing of a job but its word before its claim; a
 deque's indices are never set back; the deque keeps Chase-Lev's three
-orders (push, pop, steal). std.crash's report of a full arena on a task
+orders (push, pop, steal); every buffer a grow replaced is kept until
+the pool has no thread, and an outside slot is given back after its
+owner's last pop (G3-MODELS.md 6); help claims what it takes and reads
+its own job's word again after each, and a task help runs whose
+`kernel` wait has the joining frame at its other end hangs (G3.10:
+stated as not covered unless the owner narrows step 3). std.crash's report of a full arena on a task
 names the arena's size and, when the task's scope belongs to a thread
 whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
 *Tests*, host and QEMU set: step 21's and 25's fixtures run
@@ -5653,6 +5658,10 @@ outside the closure: `@cycles()` scaled by call 100's record;
 `std.time`, a closure module, keeps its system call) and with it the
 adaptive grain in cycles, `task.pipeline`, `MLX_TASK_CHECK=1` (the
 wait-for graph that reports the deadlocks the rules do not prevent).
+With the rules gate G3's follow-up added (G3-MODELS.md 6, RT 2.5): a
+theft of half the deque is that many steals of one entry, never one
+compare-exchange of `top` by n (G3.8); a start that finds the pool's
+bound used retires another group's parked worker first (G3.9).
 Large.
 
 **33. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
@@ -5805,7 +5814,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |

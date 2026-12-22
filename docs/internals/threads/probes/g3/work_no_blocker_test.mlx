@@ -34,9 +34,22 @@
 //   S1, S2  spares, started for the group whose test or push starts them
 //   Y   opens the gate.
 //
-// Faults: STUCK (no thread can move and a task has not run), and the
+// Scenario C, S4's groups when the other group's worker is RUNNING at the
+// blocker's test (the check of the follow-up): bound 2, each group's target
+// 1.
+//   W   a worker of group 1 that runs Z, as in B
+//   R   a worker of group 0 that runs U (a task of one step), then finds
+//       nothing, parks and may retire
+//   So when Z's test is made R may be running: no parked worker of another
+//   group to retire, the bound used; R parks later, and its park or its
+//   retirement is the last step that can give group 1 its worker.
+//
+// Faults: STUCK (no thread can move and a task has not run), HIDDEN (a
+// blocker's test read WORK clear with a task of its group queued while no
+// worker of that group that cleared WORK has its second look to come: RT
+// 2.5's claim for the WORK flag, checked at every test), and the
 // model's own (a count below zero, an inline run the scenarios do not
-// have). Exits 13 when every state of both scenarios passes, 2 at the
+// have). Exits 13 when every state of the three scenarios passes, 2 at the
 // first fault with the interleaving, 3 when the room for states is full.
 //
 // The switches (one off at a time in run.sh):
@@ -51,6 +64,16 @@
 //                  worker retires that one first (pops it from its group's
 //                  stack and wakes it to end), then starts its own; off:
 //                  the design as RT 2.5 wrote it
+//   PARK_TESTS     (scenario C, the check of the follow-up) a worker whose
+//                  second look found nothing, at the pool's bound, reads the
+//                  other group's WORK and counts: WORK set, too few running
+//                  and nobody parked there, it takes itself off its stack,
+//                  is counted out and starts a worker of that group (off: it
+//                  parks; with RETIRE_OTHER alone scenario C hangs)
+//   RETIRE_TESTS   (the owner's other choice for G3.9, off as written) a
+//                  retirement, once counted out, makes every group's
+//                  blocker's test; run.sh runs it with RETIRE_OTHER and
+//                  PARK_TESTS off
 const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
 const linux = bootstrap.linux
 
@@ -59,6 +82,8 @@ const CLEAR_FIRST: bool = true
 const LOOK_SETS: bool = true
 const BLOCKER_TEST: bool = false
 const RETIRE_OTHER: bool = true
+const PARK_TESTS: bool = true
+const RETIRE_TESTS: bool = false
 
 const WORKERS: usize = 4
 const THREADS: usize = 8          // 4 workers, then each worker's retirement
@@ -95,12 +120,14 @@ const PARK1: u8 = 4
 const PARK2: u8 = 5
 const PARK3: u8 = 6
 const PARK2B: u8 = 7
+const PARK2C: u8 = 8              // (PARK_TESTS) the other group's need
 
 // The tasks.
 const T0: u8 = 1
 const X: u8 = 2
 const Y: u8 = 3
 const Z: u8 = 4
+const U: u8 = 5
 
 var fault: usize = 0
 var states: usize = 0
@@ -113,6 +140,8 @@ var retires: usize = 0
 var toldToRetire: usize = 0
 var staleTests: usize = 0         // a blocker's test that started or woke one with nothing queued
 var clearHides: usize = 0         // a blocker's test that read WORK clear while a task was queued
+var handOffs: usize = 0           // (PARK_TESTS) a parking worker that retired to start one for the other group
+var fewSkips: usize = 0           // a blocker's test that read WORK set and enough running
 
 const TABLE: usize = 1 << 21
 const CAP: usize = 1 << 20
@@ -135,8 +164,10 @@ fn down(s: *[N]u8, i: usize) -> void {
     s.*[i] -= 1
 }
 
+// What group g's workers can take: group 1 its inbox (scenarios B and C),
+// group 0 A's deque (scenario A; empty in B and C).
 fn queued(s: *[N]u8, g: u8) -> bool {
-    if g == 1 && s.*[INBOX] != 0 { return true }
+    if g == 1 { return s.*[INBOX] != 0 }
     return s.*[DQ] != 0
 }
 
@@ -209,10 +240,34 @@ fn stepB(s: *[N]u8, g: u8) -> void {
     if s.*[ACT + gi] - s.*[BLK + gi] == 0 && fault == 0 { fault = 10 }
 }
 
+// A worker of group g that cleared WORK and has its second look to come.
+fn lookToCome(s: *[N]u8, g: u8) -> bool {
+    var k: usize = 0
+    while k < WORKERS {
+        const w = at(k)
+        if s.*[w + GRP] == g && s.*[w + PC] == PARK2 && CLEAR_FIRST { return true }
+        k += 1
+    }
+    return false
+}
+
 fn blockerTest(s: *[N]u8, g: u8) -> void {
     if !BLOCKER_TEST { return }
     if s.*[WORK + @intCast(usize, g)] == 0 {
-        if queued(s, g) { clearHides += 1 }
+        if queued(s, g) {
+            clearHides += 1
+            // RT 2.5's claim: a clear WORK with a task queued only while the
+            // worker that cleared it has its second look to come.
+            if !lookToCome(s, g) && fault == 0 { fault = 11 }
+        }
+        return
+    }
+    // RT 2.5: "when the raise leaves too few while WORK is set, it wakes a
+    // parked worker or starts a spare": too few is the test's condition for
+    // the wake as well as for the start.
+    const gi = @intCast(usize, g)
+    if s.*[ACT + gi] - s.*[BLK + gi] >= s.*[TARGET + gi] {
+        fewSkips += 1
         return
     }
     if wakeOrStart(s, g) && !queued(s, g) { staleTests += 1 }
@@ -224,6 +279,13 @@ fn taskStep(s: *[N]u8, w: usize) -> bool {
     const tpc = s.*[w + TPC]
     const g = s.*[w + GRP]
     const gi = @intCast(usize, g)
+    if task == U {
+        if tpc == 0 {
+            s.*[w + TPC] = 1
+            return false
+        }
+        return true
+    }
     if task == Y {
         if tpc == 0 {
             s.*[GATE] = 1
@@ -389,6 +451,26 @@ fn workerStep(s: *[N]u8, k: usize) -> void {
             s.*[w + PC] = LOOK
             return
         }
+        if PARK_TESTS {
+            s.*[w + PC] = PARK2C
+            return
+        }
+        s.*[w + PC] = if CLEAR_FIRST { PARK3 } else { PARK2B }
+        return
+    }
+    if pc == PARK2C {
+        // At the bound, still on its own stack (no waker popped it, nobody
+        // told it to retire): the other group's need.
+        const h: u8 = 1 - g
+        const hi = @intCast(usize, h)
+        if s.*[STARTED] >= s.*[BOUND] && (s.*[STACK + gi] & bit(k)) != 0 && s.*[WORK + hi] != 0 && s.*[ACT + hi] - s.*[BLK + hi] < s.*[TARGET + hi] && s.*[STACK + hi] == 0 {
+            s.*[STACK + gi] &= ~bit(k)
+            down(s, STARTED)
+            s.*[w + PC] = IDLE
+            handOffs += 1
+            _ = start(s, h)
+            return
+        }
         s.*[w + PC] = if CLEAR_FIRST { PARK3 } else { PARK2B }
         return
     }
@@ -417,6 +499,13 @@ fn retireStep(s: *[N]u8, k: usize) -> void {
     down(s, STARTED)
     s.*[w + PC] = IDLE
     retires += 1
+    if RETIRE_TESTS {
+        var g: u8 = 0
+        while g < 2 {
+            blockerTest(s, g)
+            g += 1
+        }
+    }
 }
 
 fn enabled(s: *[N]u8, who: usize) -> bool {
@@ -504,7 +593,9 @@ fn explore(s: *[N]u8, depth: usize) -> void {
     }
     if !any {
         ends += 1
-        const want = if s.*[SCEN] == 0 { bit(@intCast(usize, T0)) | bit(@intCast(usize, X)) | bit(@intCast(usize, Y)) } else { bit(@intCast(usize, Z)) | bit(@intCast(usize, Y)) }
+        var want = bit(@intCast(usize, Z)) | bit(@intCast(usize, Y))
+        if s.*[SCEN] == 0 { want = bit(@intCast(usize, T0)) | bit(@intCast(usize, X)) | bit(@intCast(usize, Y)) }
+        if s.*[SCEN] == 2 { want |= bit(@intCast(usize, U)) }
         if s.*[DONE] != want {
             fault = 1
             found(depth)
@@ -514,12 +605,13 @@ fn explore(s: *[N]u8, depth: usize) -> void {
 
 const whoA: [4][]const u8 = [4][]const u8{ "A", "P", "S1", "S2" }
 const whoB: [4][]const u8 = [4][]const u8{ "W (group 1)", "P1 (group 0)", "S1", "S2" }
-const pcName: [8][]const u8 = [8][]const u8{ "", "looks for work", "took a task: leaves the searchers (the last one does step b)", "", "parks: on the stack, off active and the searchers", "its second look", "its park returns", "clears WORK (after its look)" }
-const taskName: [5][]const u8 = [5][]const u8{ "", "T0", "X", "Y", "Z" }
-const faultName: [11][]const u8 = [11][]const u8{ "", "STUCK: nothing can move and a task has not run", "", "", "", "", "", "", "", "model: a count below zero", "model: an inline run" }
+const whoC: [4][]const u8 = [4][]const u8{ "W (group 1)", "R (group 0)", "S1", "S2" }
+const pcName: [9][]const u8 = [9][]const u8{ "", "looks for work", "took a task: leaves the searchers (the last one does step b)", "", "parks: on the stack, off active and the searchers", "its second look", "its park returns", "clears WORK (after its look)", "reads the other group's need" }
+const taskName: [6][]const u8 = [6][]const u8{ "", "T0", "X", "Y", "Z", "U" }
+const faultName: [12][]const u8 = [12][]const u8{ "", "STUCK: nothing can move and a task has not run", "", "", "", "", "", "", "", "model: a count below zero", "model: an inline run", "HIDDEN: a blocker's test read WORK clear with a task queued and no second look to come" }
 
 fn found(depth: usize) -> void {
-    write(if current == 0 { "scenario A (WORK): " } else { "scenario B (groups): " })
+    write(if current == 0 { "scenario A (WORK): " } else if current == 1 { "scenario B (groups): " } else { "scenario C (groups, the other running): " })
     write("fault ")
     write(faultName[fault])
     write("\ninterleaving:\n")
@@ -528,7 +620,7 @@ fn found(depth: usize) -> void {
         const who = @intCast(usize, pathWho[k])
         const kk = if who < WORKERS { who } else { who - WORKERS }
         write("  ")
-        write(if current == 0 { whoA[kk] } else { whoB[kk] })
+        write(if current == 0 { whoA[kk] } else if current == 1 { whoB[kk] } else { whoC[kk] })
         write(": ")
         const p = pathPc[k]
         if who >= WORKERS {
@@ -581,6 +673,8 @@ fn report() -> void {
     say("parked workers of another group told to retire ", toldToRetire)
     say("blockers' tests that read WORK clear with a task queued ", clearHides)
     say("blockers' tests that woke or started one with nothing queued ", staleTests)
+    say("blockers' tests that read WORK set and enough running ", fewSkips)
+    say("parking workers that retired to start one for the other group ", handOffs)
 }
 
 fn scenario(which: u8) -> void {
@@ -599,6 +693,8 @@ fn scenario(which: u8) -> void {
     toldToRetire = 0
     staleTests = 0
     clearHides = 0
+    fewSkips = 0
+    handOffs = 0
     current = which
     var s: [N]u8 = undefined
     k = 0
@@ -616,7 +712,7 @@ fn scenario(which: u8) -> void {
         s[at(0) + PC] = RUN
         s[at(0) + TASK] = T0
         s[at(1) + PC] = LOOK
-    } else {
+    } else if which == 1 {
         s[TARGET] = 1
         s[TARGET + 1] = 1
         s[BOUND] = 2
@@ -627,16 +723,29 @@ fn scenario(which: u8) -> void {
         s[at(0) + GRP] = 1
         s[at(1) + PC] = PARK3
         s[STACK] = bit(1)
+    } else {
+        s[TARGET] = 1
+        s[TARGET + 1] = 1
+        s[BOUND] = 2
+        s[STARTED] = 2
+        s[ACT + 1] = 1
+        s[ACT] = 1
+        s[at(0) + PC] = RUN
+        s[at(0) + TASK] = Z
+        s[at(0) + GRP] = 1
+        s[at(1) + PC] = RUN
+        s[at(1) + TASK] = U
     }
     _ = insert(&s)
     explore(&s, 0)
-    write(if which == 0 { "scenario A (the WORK flag):\n" } else { "scenario B (two groups, one bound):\n" })
+    write(if which == 0 { "scenario A (the WORK flag):\n" } else if which == 1 { "scenario B (two groups, one bound):\n" } else { "scenario C (two groups, the other group's worker running at the test):\n" })
     report()
 }
 
 pub fn main() -> u8 {
     scenario(0)
     scenario(1)
+    scenario(2)
     _ = linux.syscall1(231, 13)
     return 13
 }

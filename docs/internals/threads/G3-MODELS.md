@@ -16,7 +16,11 @@ pass flag `idle`), step 26's text (it names the rules), RT 0.2's row of
 the park model. Each is said where it is made below. Section 5 is the
 independent check of this preparation: what it confirmed, what it
 corrected, and what it added (two more rules, G3.6 and G3.7, with five
-more fault variants and one more check in the models).
+more fault variants and one more check in the models). Section 6 is the
+follow-up to what the check left open: the WORK flag, the join's help,
+S4's groups and half thefts, a second grow, a slot handed to another
+thread, and the states kept whole; three more models, two faults of the
+design (G3.8, G3.9) and a hang that help adds (G3.10).
 
 ## 1. The models
 
@@ -185,9 +189,12 @@ steal loads `top` before `bottom`) are checked as orders: each has a
 switch that takes its two accesses the other way round, which is what a
 missing fence lets the machine do (section 5). The machines' own
 reorderings beyond these are not modelled. (RT named only the push's
-fence, in 2.4's table; the pop's and the steal's are now in RT 2.3.) A state is kept as a 64-bit fingerprint; two
+fence, in 2.4's table; the pop's and the steal's are now in RT 2.3.) A state was kept as a 64-bit fingerprint; two
 states with the same fingerprint would hide the second one's subtree
 (at 1.8 million states the chance of any such pair is about 10^-7).
+Since section 6 the model keeps every state whole (48 bytes) and
+compares them byte for byte: the counts are the same, so no collision
+hid a state in these runs.
 
 ### 1.4 The runs
 
@@ -253,7 +260,8 @@ with one rule off:
 | `steal_wide` (three steals a thief, a table of 2^25) | `all_on` | 13 | 7,529,533 (13,326 final, longest 75); 233,158 thief claims, 531,722 tried in the window | 9.9 s |
 
 The chance that two of 7.5 million states share a 64-bit fingerprint
-(and one subtree went unexplored) is about 1.5 x 10^-6.
+(and one subtree went unexplored) was about 1.5 x 10^-6; kept whole
+(section 6), the counts are the same, 1,836,143 and 7,529,533.
 
 The interleavings the variants print (in the `.txt` beside each program)
 are the ones section 2 tells. Two of them in the model's own terms:
@@ -316,9 +324,8 @@ Smaller, not changed in the documents:
   not say; if it can, the free goes to the pool's list of that class
   (H3), not to the retired worker's.
 - The WORK flag (RT 2.5) replaces the park model's global count, as H1's
-  fix says; neither model has the flag. A model of it is a small
-  addition to `rt3/park.mlx` (a bit set by a push, cleared in step 1 of a
-  park, set again by a second look that finds work) and is not done.
+  fix says; neither model had the flag. Section 6: `g3/work.mlx` has it,
+  every interleaving (`rt3/park.mlx` keeps its count).
 - Memory order: every model takes sequential consistency or x86's. The
   deque's three orders are checked as orders (section 5); the park
   protocol's full barriers (RT 2.3) are assumed; aarch64 is serial until
@@ -404,9 +411,13 @@ would have changed the criterion's consequence, not only its measure).
   26, since Nebula's blur will not show the lock.
 - 5.14: recommendation (b): the filter's own time, 3 x and 5%; the whole
   run recorded beside it.
-- Not modelled: the WORK flag, helping (step 3 of the join), S4's
+- Not modelled here: the WORK flag, helping (step 3 of the join), S4's
   groups and half-deque steals, the machines' memory orders beyond the
   deque's three orders, a second grow, a slot taken by another thread.
+  Section 6 models all but the memory orders; for the owner there:
+  G3.8 and G3.9 (faults of S4's design, fixed in RT 2.5 with a rule
+  each) and G3.10 (help hangs a task whose `kernel` wait has the joining
+  frame at its other end: stated in RT, narrowing step 3 is a decision).
 
 ## 5. The check of this preparation
 
@@ -511,3 +522,143 @@ model; T: the text corrected; R: reasoned, no change):
 | 23 | 5.8's premise that Nebula's scratch takes no heap lock: blocks of 1 MiB and more (`scratch.mlx` SMALLEST), the large path lockless (`general_purpose_allocator.mlx`, step 6, S1a) | R: confirmed |
 | 24 | 5.14's bound: 1 / (1/3 + 2/3 / 4) = 2 | R: confirmed |
 
+
+## 6. The follow-up: what the check left open
+
+The check (section 5) left five things not modelled and one doubt about
+the method. This section is their follow-up: three more models in
+`probes/g3`, each explored in full like `joinword` and `steal` (a
+depth-first search over the states, every order of the threads' steps
+taken), and `steal.mlx` changed. Like the rest of this page it is
+preparation: it passes no gate and takes no decision.
+
+**The method.** Every model of this section keeps each state whole and
+compares states byte for byte, so no collision can hide a state.
+`steal.mlx` does too now (its 48 bytes a state in a store of 2^21, 2^23
+for the wider run, about 100 and 400 MB): its counts are exactly those
+of the fingerprints, 1,836,143 and 7,529,533, so the earlier runs lost
+nothing to a collision. (`joinword.mlx` keeps its fingerprints: at 643
+states the chance of a pair is about 10^-14.)
+
+`probes/g3/run.sh` runs everything: with no argument every model of
+`g3` and every variant, then `rt3/run.sh` (the park model, three runs a
+variant, up to an hour on a loaded machine); `run.sh deque work help`
+runs those alone.
+
+### 6.1 The models
+
+| Model | What it holds | Bound | As written | Rules out, one at a time |
+|---|---|---|---|---|
+| `g3/deque.mlx` | O1, an outside thread with slot 1: three jobs pushed (the buffer of 1 grows to 2, then to 4: **a second grow**), a pop, three joins, the drain, the scope's end, the slot given back. O2, **another thread that then takes the same slot** (a compare-exchange on its word) with the deque and the slabs: two jobs on records 0 and 1 again (one generation more; index 4 wraps in the buffer of 4), two joins, the drain, the end. Thief 1: two local steals. Thief 2: one **theft of half the deque** (n = (bottom - top + 1) / 2, at most 2), its entries then claimed and run in turn | 4 threads, 3 records, 5 jobs, buffers of 1, 2 and 4 | exits 13: 1,442,508 states | 6, each caught |
+| `g3/work.mlx` | A: **the WORK flag**. A worker runs T0, which pushes X and Y onto its deque (each push: the entry, WORK set, step b), then waits in the kernel for a gate; P searches and parks (on the stack, off `active` and the searchers, WORK cleared, the second look, the wait, or the retire deadline); two spares; X waits for the gate, Y opens it. B: **S4's groups**: a worker of group 1 runs Z, which pushes Y into group 1's inbox and waits in the kernel for the gate Y opens; a worker of group 0 is parked and may retire; two spares; each group its own counts and WORK, one bound for both | A: target 2, bound 4, 4 worker slots; B: targets 1, bound 2. Deques and the inbox as atomic queues | exits 13: A 6,454 states, B 161 | A: 4, each caught; B: 1 (the fix G3.9), caught |
+| `g3/help.mlx` | A: **the join's step 3 against a steal and a scope's end**. J runs a parent: scope S spawns A and B, joins both, ends; scope S2 spawns D on A's record (one generation more), joins it. V runs another parent: C, joined. A thief with three takes (the oldest of J's deque, else V's; the take, then the claim). A join: done? claim? help (own deque, then the other's: take, claim, run, finish, back to the load)? park (bit 31 by compare-exchange, the wait, the word read again). B: **help and a `kernel` wait on the joiner**: J's parent spawns A and C, joins A, writes a pipe, joins C; C reads the pipe; a thief | 3 threads; help 1 deep (helped jobs do not join) | A exits 13 (63,799 states); B exits 2: STUCK (G3.10) | A: 2, each caught; step 3 out, A and B pass |
+
+The switches, each off in a variant of `run.sh`:
+
+| Model | Switch | Off means | Exits, states |
+|---|---|---|---|
+| `deque` | KEEP_BUFFER | a grow gives the buffer it replaced back at once | 2: FREED, 630,536 |
+| | KEEP_ALL | the second grow gives the first buffer back, keeping only the one it replaced | 2: FREED, 939,074 |
+| | KEEP_INDEX | the slot's next owner, the other thread, sets the header up anew (both indices 0) | 2: DOUBLE, 20,395 |
+| | GIVE_LAST | O1 gives the slot back before its drain | 2: a third grow (bottom written by two threads), 81,885 |
+| | HALF_SINGLE | a half theft takes its n entries by one compare-exchange of `top` from t to t + n | 2: DOUBLE, 238,692 |
+| | HALF_CLAIMS | the entries a half theft took run without their claims | 2: TWICE, 1,706 |
+| `work` | PUSH_SETS | a push does not set WORK | 2: STUCK in A, 573 |
+| | CLEAR_FIRST | a parking worker clears WORK after its second look found nothing (a step of its own), not before it | 2: STUCK in A, 21,524 |
+| | LOOK_SETS | a second look that finds a task does not set WORK again | 2: STUCK in A, 6,294 |
+| | BLOCKER_TEST | no blocker's test | 2: STUCK in A, 573 |
+| | RETIRE_OTHER | the design as RT 2.5 wrote it: a start that finds the bound used starts nothing | 2: STUCK in B (A passes), 6 |
+| `help` | (none: as written) | | 2: STUCK in B (A passes, 63,799) |
+| | SCENARIO_B | scenario A only | 13, 63,799 |
+| | HELP | no step 3: a join whose job runs elsewhere parks | 13: A 25,568, B 625 |
+| | HELP_CLAIMS | help runs what it took without the claim | 2: TWICE, 312 |
+| | HELP_RECHECK | after a helped job the join returns | 2: EARLY, 629 |
+
+Each run took under 4 s (`steal_wide`, kept whole, 29 s), one at a
+time under `nice -n 15` on the shared machine. The figures of the
+passing runs: `deque` 86 second grows while thief 1 held the first
+buffer's pointer, 20,124 half thefts that took two entries, 16,012
+pushes into a slot an earlier index used; `work` A: 17 blockers' tests
+read WORK clear while a task was queued (each time the parker that had
+cleared it was still to make its second look, which found the task), 36
+tests woke or started a worker with nothing queued (a stale WORK: a
+spare that finds nothing, the cost the design accepts); `help` A: 1,727
+jobs run by help, 1,303 of them of another scope than the joined job's,
+17 wakes for a record's earlier job that reached a joiner and were read
+again.
+
+### 6.2 What the models found in the design
+
+| # | What | The interleaving (the model's) | Written into |
+|---|---|---|---|
+| G3.8 | **A theft of half the deque by one compare-exchange breaks Chase-Lev** (a fault of the design: RT 2.5 said "remote ones half the deque" on a Chase-Lev deque, and that is how half is taken in one step). The owner's pop takes every index above `top` without a compare-exchange (only the last entry is contended), so a thief that read `top` = t and `bottom` = b and then moves `top` to t + n claims indices the owner popped meanwhile | O1 pushes jobs 1, 2, 3 (indices 0 to 2); thief 2 reads `top` 0 and `bottom` 3: half is 2, indices 0 and 1. O1 pops index 2 (job 3) and runs it, joins jobs 2 and 1 (claims and runs each), drains: pops index 1 (job 2's entry, no compare-exchange since 0 < 1), starts its pop of index 0. Thief 2 reads the buffer and entries 0 and 1, compare-exchanges `top` from 0 to 2: nobody changed `top`, it succeeds, and job 2's entry is taken twice (DOUBLE); O1's pop of index 0 would then lose `top` and put `bottom` back to 1, below `top`: the deque broken from then on (the model stops at the first fault). The claims keep each job to one run | RT 2.5: a theft of half is that many steals, each `top` by one; the entries go to the thief's deque as they are and are claimed when taken (HALF_CLAIMS); SMART-THREADS step 32 |
+| G3.9 | **Groups under one bound hang** (a fault of the design: RT 2.5 gives each group the park protocol "with counts of its own" and the pool one bound). A group's push and its blocker's test can only wake its own parked workers or start one; another group's parked workers hold the bound, and their retirement makes no test again | W (group 1) runs Z; Z pushes Y into group 1's inbox: no group-1 searcher, none parked, `active - blocked` = 1, the target: no start, and W runs, so no inline run. Z waits in the kernel for Y's gate: `blocked` raised, the test: WORK set, 0 < 1, but the bound of 2 is held by W and P1, parked in group 0: nothing. P1 retires at its deadline; nobody tests again: Y stays in the inbox, Z waits for ever (STUCK, 6 states). Not RT 2.5's stated gap (a pool whose workers all wait in the kernel): here one is idle | RT 2.5: a start that finds the bound (or the grant) used retires a parked worker of another group first (pops it, counts it out, wakes it to end), then starts its own (RETIRE_OTHER; the model then passes, 161 states). A retirement that tests every group again would also end it, a retire deadline (1 s) later: the owner's choice. SMART-THREADS step 32 |
+| G3.10 | **Help can run a task above the frame its `kernel` wait waits for.** Step 3 runs any task it can take on the joiner's stack; the joining frame goes on only after it. Not a fault of the rules (each is needed, scenario A), but a hang the design did not state: RT 2.5 stated the inline run at a spawn and the pool at its bound | J's parent spawns A and C onto J's deque and joins A; T takes A (the oldest) and claims it; J's claim fails; help pops C from J's own deque and claims it; T runs A, ends it (no bit 31: nobody to wake). C would read the pipe that the parent writes after its join of A: J cannot go on, T finds nothing: STUCK. Without step 3 the program ends in every order (625 states): J parks, T ends A and wakes J, the parent writes, then J claims C or T, which took C, reads the pipe | RT 2.3 step 3 and 2.5's "not covered": stated, as LANG O4's "`kernel` wait whose other end is this program". Narrowing step 3 is the owner's decision (6.4); SMART-THREADS step 26 |
+| G3.11 | **Every buffer a grow replaced is kept**, not only the last, until the pool has no thread. H3's fix said so; RT 2.3 had not taken it (it named only the indices and the fixed table) | thief 1 reads `top`, `bottom` and the pointer of the buffer of 1; O1's second and third push grow it to 2, then to 4, and the second grow gives the first buffer back (KEEP_ALL off); the scopes run on; thief 1 reads its entry from the buffer given back (FREED) | RT 2.3 (rules KEEP_BUFFER, KEEP_ALL); SMART-THREADS step 26 |
+| G3.12 | **An outside slot is given back after its owner's last pop.** RT 2.3 said the owner "pops what is left of its deque first", for the chunks' sake; the deque needs it as an order: the store that frees the slot after the drain, nothing of the deque touched after it | O1 gives the slot back, then drains; O2 takes the slot and pushes job 4 at index 1 while O1's drain, which still sees `bottom` above `top`, pops index 1: O1 takes job 4's entry and runs another thread's job, and O2's next push reads `top` and `bottom` in the middle of O1's pop (`bottom` below `top`) and takes the deque for full: a third grow the model has no buffer for (the indices are broken) | RT 2.3 (GIVE_LAST; KEEP_INDEX with the slot taken by another thread: DOUBLE as in `steal`); SMART-THREADS step 26 |
+
+What the models confirm as RT now reads: **WORK** (RT 2.5): the push
+sets it, a parking worker clears it in step 1 before its second look,
+a look that finds a task sets it again, the blocker's test reads it; with
+the four rules it never hides a task, and each one taken out hangs. For
+CLEAR_FIRST the interleaving: P's second look finds nothing; T0 pushes X
+(WORK set, no searcher: P, still on the stack, is popped and woken) and
+Y (P counts as searching now: nothing); P clears WORK; P takes X, the
+last searcher with Y queued: step b finds no one parked and `active -
+blocked` at the target; A blocks: its test reads WORK clear; P runs X,
+which blocks: WORK clear again. Y is queued with every worker blocked on
+its gate. **Help** (RT 2.3 step 3) against steals, a record used again
+and the scopes' ends, with two parents that help each other: help claims
+what it takes (else J helps itself to C's entry, which V's join had
+claimed and run: TWICE) and reads its job's word again after each helped
+job (else J's join of D returns while D runs on the thief: EARLY). **A
+slot handed to another thread** behaves as the same thread going on,
+given G3.12 and KEEP_INDEX: nothing of the owner's identity is in the
+deque, the slabs' free list has one writer at a time, and the records
+stay type-stable (H3).
+
+### 6.3 What each model does not cover
+
+- `deque`: one local and one remote thief; a half theft of at most two
+  entries, run by the thief in turn: not pushed into a deque that others
+  steal from (their entries are as any deque's: index and generation,
+  claimed when taken); no third grow; two owners of one scope each; the
+  free list's own operations (one writer at a time, RT 2.3); the inbox
+  (RT does not say its structure: a queue of entries that claims like a
+  deque is covered by these rules only if it is one; any other needs a
+  model of its own).
+- `work`: the deque and the inbox as atomic queues (their races are
+  `steal`'s and `deque`'s); the last searcher's "more is queued" by a
+  look, as RT 2.3 says (the critic's H1 fix proposed "WORK is set", which
+  RT did not take; it would start more spares, not fewer); no inline run
+  is reachable in the scenarios; no K4 (the kernel's count and the spare
+  parked ahead: with groups, RT does not say whether the spare word is
+  the pool's or a group's); two groups; no interactive headroom or
+  pinned workers (at most 8 at once: a ninth affinity's tasks wait like
+  G3.9's, and RT says nothing of it).
+- `help`: help one level deep (helped jobs do not join); the limits of
+  32 levels and a quarter of the stack are not modelled (they only
+  choose between help and park); no counts (`joinword` and `work` have
+  them); one thief. Scenario B holds for a thread that is not a worker
+  too (it helps from its own outside deque, where C is).
+- All: memory sequentially consistent, as sections 1 and 5 say.
+
+### 6.4 For the owner
+
+- G3.8 and G3.9 are faults of S4's design (step 32), not of S3: each
+  model fails as RT 2.5 wrote it and passes with the rule now in RT
+  2.5. For G3.9 the owner chooses between the rule written (a start
+  retires another group's parked worker at once) and a retirement that
+  tests every group again (a second's delay).
+- G3.10 is a hang that the join's step 3 adds to LANG O4's open case;
+  RT now states it. The choice: (a) keep step 3 as it is, stated (the
+  plan as it stands); (b) help only within the awaited job's own subtree
+  (for example from the deque of the worker that runs it, entries pushed
+  since it started; not modelled, and a helper that claims after that
+  worker ended the job and pushed other work needs a rule of its own);
+  (c) no help: the joiner parks, counted as blocked (H1), and a spare
+  runs the work (`help_no_help` passes A and B; it costs threads up to
+  the bound and a park and a wake a join).
+- G3.11 and G3.12 are rules H3's fix and RT's text implied and RT 2.3
+  now states; each taken out fails.
+- Nothing here passes gate G3.

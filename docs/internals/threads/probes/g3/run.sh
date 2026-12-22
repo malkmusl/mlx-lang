@@ -1,17 +1,19 @@
 #!/bin/bash
-# usage: run.sh [joinword|steal]... : builds the gate G3 models as written and
-# with one rule off each, runs each once (they are exhaustive: one run takes
-# every interleaving of the model), each bounded to 300 s, and prints the
-# exit codes (13: every state passes; 2: a fault, with its interleaving in
-# the .txt; 3: the table of states was full). rt3/run.sh runs the park model
-# with its join round. The variants' sources are written next to the models
+# usage: run.sh [joinword|steal|deque|work|help|rt3]... : builds the gate G3
+# models as written and with one rule off each, runs each once (they are
+# exhaustive: one run takes every interleaving of the model), each bounded to
+# 300 s, and prints the exit codes (13: every state passes; 2: a fault, with
+# its interleaving in the .txt; 3: the room for states was full). With no
+# argument it runs all of them, rt3 last: rt3 is ../rt3/run.sh, the park model
+# with its join round on host threads, every variant three times (up to an
+# hour on a loaded machine). The variants' sources are written next to the models
 # (their imports are relative); the programs and their output go to $OUT
 # (default: here).
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 out="${OUT:-$here}"
 mkdir -p "$out"
-models="${*:-joinword steal}"
+models="${*:-joinword steal deque work help rt3}"
 variant() {
     model="$1"; name="$2"; rule="$3"
     if [ -z "$rule" ]; then cp "$model.mlx" "${model}_$name.mlx"
@@ -25,6 +27,9 @@ variant() {
 }
 for model in $models; do
     case "$model" in
+    rt3)
+        OUT="$out" ../rt3/run.sh
+        ;;
     joinword)
         variant joinword all_on
         variant joinword no_join_counts JOIN_COUNTS
@@ -68,6 +73,21 @@ for model in $models; do
         variant work no_look_sets LOOK_SETS
         variant work no_blocker_test BLOCKER_TEST
         variant work no_retire_other RETIRE_OTHER
+        # the check of the follow-up: scenario C (the other group's worker
+        # running at the blocker's test) hangs with RETIRE_OTHER alone; the
+        # owner's other choice, a retirement that tests every group, alone
+        variant work no_park_tests PARK_TESTS
+        sed -e "s/^const RETIRE_OTHER: bool = true/const RETIRE_OTHER: bool = false/" -e "s/^const PARK_TESTS: bool = true/const PARK_TESTS: bool = false/" -e "s/^const RETIRE_TESTS: bool = false/const RETIRE_TESTS: bool = true/" work.mlx > work_retire_tests.mlx
+        variant work_retire_tests all_on
+        ;;
+    help)
+        # section 6: the join's step 3. As written it exits 2 in scenario B
+        # (the finding G3.10); scenario A alone, and both without step 3, 13
+        variant help all_on
+        variant help scenario_a SCENARIO_B
+        variant help no_help HELP
+        variant help no_help_claims HELP_CLAIMS
+        variant help no_help_recheck HELP_RECHECK
         ;;
     esac
 done
