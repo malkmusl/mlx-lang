@@ -5414,7 +5414,19 @@ nothing). *Single-threaded*: nothing (P). Medium.
   each thread a wake takes is the one the model names from the ranks
   alone). The first two make 250 waits that lend and never two for one
   holder: mutants of the lender lists passed them, and the third finds
-  them. The table's audit, `Threads.check`, holds the order in every
+  them. The third keeps its rows of lenders shorter than `CHAIN` and has
+  no ring, since its model lends without an end; the step's review added
+  the two that go past that: `rows` (rows of 1 to 15 lenders, from both
+  ends) and `ringRun` (200,000 steps with rows of any length and rings;
+  no model, but the audit after every step, whom each thread lends to,
+  and nothing lent once every wait has ended). They found that **a
+  holder more than `CHAIN` threads down a row kept a rank with the last
+  of its lenders gone**, for good, and the audit (`LENT`) named it:
+  `Threads.unlend` looked again at what the holder is lent only when the
+  lender that left had been served by as much. It looks always now. No
+  program could meet it while every rank is 8. What stays, by the bound
+  itself: more than `CHAIN` threads down, what is lent can be too high
+  or too low while the lenders still wait. The table's audit, `Threads.check`, holds the order in every
   bucket and in every lender list now; `system_info` gives its answer,
   at most a second old, and `threadtest` and `sysinfo` read it. `threadtest`
   part 2, 19 lines (hand-over 6, owner 3, alert 8, requeue 1, wide 1),
