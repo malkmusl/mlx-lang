@@ -385,6 +385,9 @@
 #                                       holds refused
 #   tests/772_hash_float_keys_runtime.mlx  std.hash: floats as keys, hashed
 #                                       and compared by their bits
+#   tests/773_unicode_reserve_memory_runtime.mlx  std.unicode: a buffer
+#                                       that gets no memory to grow freed
+#                                       once
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -431,6 +434,7 @@ run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
 run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
+run 773_unicode_reserve_memory_runtime "std.unicode.reserve, produce, transform and toUpper with the first, second, ... allocation failing: every block freed once, with its length, the buffer as it was"
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
