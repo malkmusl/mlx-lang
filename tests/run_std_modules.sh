@@ -383,6 +383,8 @@
 #                                       memory holds refused
 #   tests/771_hash_map_capacity_runtime.mlx  std.HashMap: counts no memory
 #                                       holds refused
+#   tests/772_hash_float_keys_runtime.mlx  std.hash: floats as keys, hashed
+#                                       and compared by their bits
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -471,6 +473,7 @@ run 383_mime_xml_text_runtime "media types by a file's extension and first bytes
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
+run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
 run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
 run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, a block taken out and given back; 100000 appends and pops with every block given back"
 run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"

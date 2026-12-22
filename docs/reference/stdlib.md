@@ -1244,7 +1244,8 @@ block given back (`tests/run_std_modules.sh`).
 ## Hashing (`std.hash`)
 
 **Implementation:** `std/src/hash.mlx`
-**Source tests:** `386_hash_runtime.mlx` (`tests/run_std_modules.sh`),
+**Source tests:** `386_hash_runtime.mlx`,
+`772_hash_float_keys_runtime.mlx` (`tests/run_std_modules.sh`),
 `391_hash_aggregates_runtime.mlx`
 
 ```mlx
@@ -1263,8 +1264,8 @@ word, and `combine(seed, hash)` folds a hash into a running one, in
 order. `autoHash(T, value)` and `autoEql(T, a, b)` derive a hash and an
 equality from the type by reflection: integers (masked to their width and
 sign-extended, so a value hashes alike at every width), bools, enums,
-floats by their bits, pointers by address, optionals (null apart from
-any value), slices and arrays (plain elements as bytes in one wyhash
+floats by their bits (0.0 and -0.0 are two keys, a NaN is equal to
+itself), pointers by address, optionals (null apart from any value), slices and arrays (plain elements as bytes in one wyhash
 call, others element by element), structs and tuples field by field.
 `StringContext` is the context `std.StringHashMap` takes;
 `AutoContext(K)` is in `std/src/containers/hash_map.mlx` until the
