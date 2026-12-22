@@ -4,7 +4,8 @@
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647
-#define MB_CUR_MAX 1
+/* mlxlibc encodes UTF-8 in every locale: up to 4 bytes a character. */
+#define MB_CUR_MAX ((size_t)4)
 typedef struct { int quot; int rem; } div_t;
 typedef struct { long quot; long rem; } ldiv_t;
 typedef struct { long long quot; long long rem; } lldiv_t;
