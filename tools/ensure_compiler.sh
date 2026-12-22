@@ -1587,8 +1587,12 @@ warns_of_ownership() {
 # declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
 # R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
 # names the calls of an `unsafe fn` outside unsafe in
-# tests/threads/e7004_unsafe_fn_call.mlx. Earlier compilers refused
-# `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew no such report.
+# tests/threads/e7004_unsafe_fn_call.mlx, and `--report=raw-wrappers`
+# reads std/src/turns.mlx, which is no program, names its `fillWord` as
+# a function of table T2 and ends with its counts
+# (tests/run_raw_boundary.sh reads both reports). Earlier compilers
+# refused `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew neither
+# report; the first with the audit wanted a `main` for it.
 keeps_the_raw_boundary() {
     local probe status=0 ok=0 report
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1601,6 +1605,11 @@ keeps_the_raw_boundary() {
     if [[ $ok -eq 0 ]]; then
         report=$("$1" --quiet --report=raw-boundary tests/threads/e7004_unsafe_fn_call.mlx 2> /dev/null) || ok=1
         grep -q '^E7004 unsafe-fn-call tests/threads/e7004_unsafe_fn_call.mlx:' <<< "$report" || ok=1
+    fi
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-wrappers std/src/turns.mlx 2> /dev/null) || ok=1
+        [[ "$(tail -1 <<< "$report")" == "raw wrappers: "* ]] || ok=1
+        grep -q ':fillWord parameter 1 -> .* (table T2)$' <<< "$report" || ok=1
     fi
     rm -rf -- "$probe"
     return $ok
@@ -1710,7 +1719,7 @@ probes=(
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
     "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
-    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, and --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce)"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce) and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
 )
 
