@@ -639,6 +639,12 @@ fn memoryCases() -> void {
     expect(work.pageOf(&w, @bitCast(usize, mine), 1) == userFrames[1] && word(userFrames[1], 0) == 0x55500001, "its own frames, its own words")
     work.releaseMemory(&w, @bitCast(usize, mine))
     expect(holders[frameIndex(userFrames[0])] == 1 && holders[frameIndex(userFrames[1])] == 1, "let go with the object")
+    // What gpu_memory_of refuses before the process's pages are made
+    // present (native/gpucalls.mlx asks first): a range of any size was
+    // made present under the kernel's lock and only then refused.
+    expect(work.memoryOfFits(&w, 0, 2 * 4096) == 0, "a range that fits: nothing refused before")
+    expect(work.memoryOfFits(&w, 0, SYSTEM_MOST / 2 + 4096) == Status.no_memory && work.memoryOfFits(&w, 0, 64 * 1024 * 1024 * 1024) == Status.no_memory && work.memoryOfFits(&w, 0, 0xFFFFFFFFFFFFF000) == Status.no_memory, "more than the process may have, 64 GiB, past the card's addresses: no_memory before")
+    expect(work.memoryOfFits(&w, 7, 4096) == work.memoryOf(&w, 7, pinPage, 100, USER_AT, 4096) && work.memoryOfFits(&w, 7, 4096) < 0, "a context that is not there: the same answer before")
     // The objects a process may have.
     var made: [work.MEMORY_PER_PROCESS]usize = undefined
     var k: usize = 0
@@ -649,6 +655,7 @@ fn memoryCases() -> void {
         k += 1
     }
     expect(all && work.memory(&w, 0, 4096, work.CARD) == Status.too_many, "512 objects, the 513th too_many")
+    expect(work.memoryOfFits(&w, 0, 4096) == Status.too_many, "and gpu_memory_of's too_many before its pages are made")
     k = 0
     while k < work.MEMORY_PER_PROCESS {
         work.releaseMemory(&w, made[k])
@@ -3045,6 +3052,74 @@ fn orderMany() -> void {
     expect(orderMs == 3200 && orderMost == 1 && orderWait == 0, "the display's process alone: 200 frames in 3200 ms")
 }
 
+// ---- A fault the kernel has not taken yet when its context ends.
+
+// Process 100's work writes where nothing is mapped and its fence passes;
+// its handles close before the card's interrupt is taken. The context is
+// not finished on its fence alone: the interrupt ring is read first, so
+// the fault is its own. (Before, it ended "all of its work run", and
+// process 200's next context, with the same number, space and pasid,
+// was lost for that fault when the interrupt was taken.)
+fn lateFaultCases() -> void {
+    expect(boot(7), "served")
+    const m = withBuffer(0, 100, 1)
+    const stray = [_]usize{ 0xC0033700, 0x00100500, 0x7654000, 0, 0x1 }
+    expect(submitWords(0, m, 0, stray[0..], NONE) == 1, "a write where nothing is mapped, submitted")
+    work.releaseMemory(&w, m)
+    work.end(&w, 0)
+    expect(work.living(&w) == 0, "the context ended")
+    line("gpu: context 0 (process 100) lost: a fault in its address space")
+    noLine("gpu: context 0 (process 100) ended: 1 submit, all of its work run")
+    expect(work.open(&w, 0, 200) == 0, "process 200's context 0")
+    work.interrupted(&w)
+    expect(!work.lost(&w, 0), "process 200's context not lost for process 100's fault")
+    noLine("gpu: context 0 (process 200) lost")
+    work.end(&w, 0)
+}
+
+// ---- The page-table pool shared by every space.
+
+// One process maps a page at a new 4 MiB block and unmaps it again, over
+// and over: each map takes a table (an unmap leaves it), so without a
+// limit one context took the whole pool (7903 pairs) and every other
+// process's map in a new block, and every new context, was refused. A
+// program's space takes spaces.TABLES_PER_SPACE tables at most, one of
+// them kept for its bottom block (its own mappings there and the copy
+// area of its first submit); the others' maps and contexts go on, and
+// the pool comes back when the context ends.
+fn poolCases() -> void {
+    expect(boot(7), "served")
+    const victim = withBuffer(1, 200, 1)
+    expect(work.open(&w, 0, 100) == 0, "the hungry context")
+    const made = work.memory(&w, 0, 4096, work.SYSTEM | work.PROCESSOR)
+    expect(made >= 0, "its page")
+    const m = @bitCast(usize, made)
+    var block: usize = 1
+    var maps: usize = 0
+    var last: isize = 0
+    while block < 16384 {
+        const at = block * 0x400000
+        last = work.map(&w, 0, m, 0, 4096, at, work.READ)
+        if last != 0 { break }
+        maps += 1
+        expect(work.unmap(&w, 0, at, 4096) == 0, "unmapped again")
+        block += 1
+    }
+    expect(spaces.TABLES_PER_SPACE == 108, "108 tables a space")
+    expect(last == Status.no_memory && maps == spaces.TABLES_PER_SPACE - 1, "the hungry context refused past its share of tables, one kept for its bottom block")
+    expect(spaces.poolTaken(&s) < spaces.POOL_PAGES / 8, "most of the pool still free")
+    expect(work.map(&w, 0, m, 0, 4096, BASE, work.READ | work.EXECUTE) == 0, "its bottom block mapped all the same")
+    const nops = [_]usize{ NOP }
+    expect(submitWords(0, m, 0, nops[0..], NONE) >= 1, "and its first submit's copy area made")
+    expect(work.map(&w, 1, victim, 0, 4096, 0x100000000, work.READ | work.WRITE) == 0, "another process's map in a new block")
+    expect(work.open(&w, 2, 300) == 0, "a third process's context")
+    work.interrupted(&w)
+    const taken = spaces.poolTaken(&s)
+    work.end(&w, 0)
+    work.interrupted(&w)
+    expect(spaces.poolTaken(&s) + spaces.TABLES_PER_SPACE * 2 <= taken, "its tables back in the pool")
+}
+
 // ---- The way down.
 
 fn wayDown() -> void {
@@ -3108,6 +3183,8 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     orderAway()
     orderMany()
     manyContexts()
+    lateFaultCases()
+    poolCases()
     wayDown()
     if failed != 0 { return failed }
     return 13

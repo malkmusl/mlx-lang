@@ -17,6 +17,7 @@ const files = @import("../files.mlx")
 const vfs = @import("../vfs.mlx")
 const FileCalls = @import("./filecalls.mlx").FileCalls
 const SocketCalls = @import("./socketcalls.mlx").SocketCalls
+const SocketNumber = @import("./socketcalls.mlx").Number
 const sockets = @import("../net/sockets.mlx")
 const terminal = @import("../terminal.mlx")
 const clock = @import("../clock.mlx")
@@ -34,6 +35,7 @@ const Errno = @import("./errno.mlx").Errno
 const Status = @import("../status.mlx").Status
 const Process = process.Process
 const Thread = @import("../thread.mlx").Thread
+const Page = @import("../memory.mlx").Page
 const NANOSECONDS = clock.Clock.NANOSECONDS
 // readv's and writev's most iovecs (Linux's UIO_MAXIOV).
 const IOV_MOST: usize = 1024
@@ -123,6 +125,18 @@ pub const Number = struct {
     pub const CLONE3: usize = 435
     pub const LIMIT: usize = 512
 
+    const MSG_NOSIGNAL: usize = 0x4000
+
+    // Whether call `call` that answered `result` raises SIGPIPE as well:
+    // a write (write, writev, pwrite64; sendto unless `flags`, its
+    // fourth argument, has MSG_NOSIGNAL) whose pipe or socket has lost
+    // its reader (EPIPE).
+    pub fn raisesBrokenPipe(call: usize, flags: usize, result: isize) -> bool {
+        if Errno.ofStatus(result) != Errno.EPIPE { return false }
+        if call == WRITE || call == WRITEV || call == PWRITE64 { return true }
+        return call == SocketNumber.SENDTO && flags & MSG_NOSIGNAL == 0
+    }
+
     // The calls a signal's handler ends with EINTR whatever SA_RESTART
     // says (signal(7)): the waits for a signal, the sleeps, poll and
     // rt_sigtimedwait (made anew, they would start their whole timeout
@@ -178,6 +192,8 @@ pub const System = struct {
     const TIOCGWINSZ: usize = 0x5413
     const TIOCSWINSZ: usize = 0x5414
     const FIONBIO: usize = 0x5421
+    const FIONCLEX: usize = 0x5450
+    const FIOCLEX: usize = 0x5451
     const TIOCGSID: usize = 0x5429
     // A file becomes a clone of another (its pages shared).
     const FICLONE: usize = 0x40049409
@@ -233,6 +249,9 @@ pub const System = struct {
             return self.*.outcome
         }
         if result == wait.BLOCKED && self.*.outcome.kind == OutcomeKind.done { self.*.outcome.kind = OutcomeKind.blocked }
+        // A write whose reader is gone: EPIPE and SIGPIPE (its default
+        // ends the writer; post honours ignore and block).
+        if self.*.outcome.kind == OutcomeKind.done && Number.raisesBrokenPipe(number, frame.*.r10, result) { p.*.signals.post(linux_threads.of(t), 13, p.*.pid) }
         // What the core answered as a Status, Linux's error number.
         if self.*.outcome.kind == OutcomeKind.done { frame.*.rax = @bitCast(usize, Errno.ofStatus(result)) }
         if self.*.outcome.kind == OutcomeKind.yielded { frame.*.rax = 0 }
@@ -248,7 +267,10 @@ pub const System = struct {
 
     fn deadlineAfter(nanoseconds: isize) -> usize {
         if nanoseconds < 0 { return 0 }
-        return clock.system().monotonic() + @bitCast(usize, nanoseconds)
+        const now = clock.system().monotonic()
+        const end = now + @bitCast(usize, nanoseconds)
+        // (One past the clock's range: no deadline.)
+        return if end < now { 0 } else { end }
     }
 
     fn call(self: *Self, p: *Process, t: *Thread, frame: *Frame, number: usize, a: Arguments) -> isize {
@@ -271,7 +293,11 @@ pub const System = struct {
         }
         if number == Number.CLOSE { return p.*.files.close(fd) }
         if number == Number.POLL { return self.poll(p, a.a1, a.a2, if @bitCast(isize, a.a3) < 0 { -1 } else { @bitCast(isize, a.a3 * 1000000) }) }
-        if number == Number.PPOLL { return self.poll(p, a.a1, a.a2, timespec(p, a.a3)) }
+        if number == Number.PPOLL {
+            const nanoseconds = timespec(p, a.a3)
+            if nanoseconds < -1 { return nanoseconds }
+            return self.poll(p, a.a1, a.a2, nanoseconds)
+        }
         if number == Number.LSEEK { return p.*.files.seek(fd, @bitCast(isize, a.a2), a.a3) }
         if number == Number.MMAP {
             if a.a4 & MAP_ANONYMOUS == 0 { return Errno.ENODEV }
@@ -281,7 +307,19 @@ pub const System = struct {
             if mapped == wait.AGAIN { self.again(frame) }
             return mapped
         }
-        if number == Number.MPROTECT || number == Number.MADVISE { return 0 }
+        if number == Number.MPROTECT || number == Number.MADVISE {
+            const refused = memoryRangeError(a.a1, a.a2)
+            if refused < 0 { return refused }
+            // MADV_DONTNEED and MADV_FREE: the pages read as zero after.
+            // (mprotect is taken and does nothing: no page is made
+            // inaccessible, PROT_NONE's guard pages included.)
+            if number == Number.MADVISE && (a.a3 == MADV_DONTNEED || a.a3 == MADV_FREE) {
+                const dropped = p.dropPages(a.a1, a.a2)
+                if dropped == wait.AGAIN { self.again(frame) }
+                return dropped
+            }
+            return 0
+        }
         if number == Number.MINCORE { return residency(p, a.a1, a.a2, a.a3) }
         if number == Number.MUNMAP {
             const unmapped = p.munmap(a.a1, a.a2)
@@ -313,13 +351,21 @@ pub const System = struct {
         if number == Number.DUP { return p.*.files.duplicate(fd, 0, false) }
         if number == Number.DUP2 { return p.*.files.duplicateTo(fd, @bitCast(isize, a.a2)) }
         if number == Number.DUP3 {
-            if fd == @bitCast(isize, a.a2) { return Errno.EINVAL }
-            return p.*.files.duplicateTo(fd, @bitCast(isize, a.a2))
+            if fd == @bitCast(isize, a.a2) || a.a3 & ~files.Open.CLOSE_ON_EXEC != 0 { return Errno.EINVAL }
+            return p.*.files.duplicateToWith(fd, @bitCast(isize, a.a2), a.a3 & files.Open.CLOSE_ON_EXEC != 0)
         }
         if number == Number.NANOSLEEP || number == Number.CLOCK_NANOSLEEP {
             if self.*.timedOut { return 0 }
-            const nanoseconds = timespec(p, if number == Number.NANOSLEEP { a.a1 } else { a.a3 })
-            if nanoseconds <= 0 { return 0 }
+            const address = if number == Number.NANOSLEEP { a.a1 } else { a.a3 }
+            if address == 0 { return Errno.EFAULT }
+            var nanoseconds = timespec(p, address)
+            if nanoseconds < -1 { return nanoseconds }
+            if number == Number.CLOCK_NANOSLEEP {
+                const time = clock.system()
+                nanoseconds = sleepLength(a.a1, a.a2, nanoseconds, time.realtime(), time.monotonic())
+                if nanoseconds < -1 { return nanoseconds }
+            }
+            if nanoseconds == 0 { return 0 }
             return self.block(wait.Wait.on(wait.WaitKind.sleep, 0, deadlineAfter(nanoseconds)))
         }
         if number == Number.GETPID || number == Number.GETTID { return @intCast(isize, p.*.pid) }
@@ -377,8 +423,8 @@ pub const System = struct {
             User.write64(a.a1 + 8, now % NANOSECONDS / 1000)
             return 0
         }
-        if number == Number.GETRLIMIT { return limits(p, a.a2) }
-        if number == Number.PRLIMIT64 { return limits(p, a.a4) }
+        if number == Number.GETRLIMIT { return limits(p, a.a1, a.a2) }
+        if number == Number.PRLIMIT64 { return limits(p, a.a2, a.a4) }
         if number == Number.RT_SIGTIMEDWAIT { return self.takeSignal(p, t, a.a1, a.a2, a.a3) }
         if number == Number.RT_SIGSUSPEND {
             if a.a2 != 8 { return Errno.EINVAL }
@@ -579,6 +625,7 @@ pub const System = struct {
         }
         if self.*.timedOut { return Errno.EAGAIN }
         const nanoseconds = timespec(p, timeoutAddress)
+        if nanoseconds < -1 { return nanoseconds }
         if nanoseconds == 0 { return Errno.EAGAIN }
         return self.block(wait.Wait.on(wait.WaitKind.signal, @bitCast(isize, set), deadlineAfter(nanoseconds)))
     }
@@ -737,17 +784,50 @@ pub const System = struct {
         return p.*.files.transferAt(fd, User.payload(address), length, offset, writing, &self.*.outcome.waiting)
     }
 
-    fn randomBytes(self: *Self, p: *Process, address: usize, length: usize) -> isize {
+    // The bytes one getrandom gives at most (Linux's 32 MiB - 1 a call):
+    // the pages made present and filled in one entry are bounded, and the
+    // caller asks again for the rest, as it does on Linux.
+    pub fn randomLength(length: usize) -> usize { return if length > 33554431 { 33554431 } else { length } }
+
+    fn randomBytes(self: *Self, p: *Process, address: usize, asked: usize) -> isize {
+        const length = randomLength(asked)
         if !p.prepare(address, length, true) { return Errno.EFAULT }
         self.*.random.fill(User.payload(address), length, cpu.Cpu.timestamp())
         return @bitCast(isize, length)
     }
 
-    // A struct timespec as nanoseconds; -1 for none (wait forever).
+    // A struct timespec as nanoseconds; -1 for none (wait forever);
+    // below -1 an error (EFAULT, EINVAL: timespecValue).
     fn timespec(p: *Process, address: usize) -> isize {
         if address == 0 { return -1 }
-        if !p.prepare(address, 16, false) { return 0 }
-        return @bitCast(isize, User.read64(address) * NANOSECONDS + User.read64(address + 8))
+        if !p.prepare(address, 16, false) { return Errno.EFAULT }
+        return timespecValue(User.read64(address), User.read64(address + 8))
+    }
+
+    // tv_sec and tv_nsec as nanoseconds: EINVAL for a negative tv_sec or
+    // a tv_nsec outside 0 to 999999999; -1 (forever) for a time too long
+    // for 63 bits of nanoseconds (sleep infinity's LONG_MAX seconds), as
+    // the product would wrap.
+    pub fn timespecValue(seconds: usize, nanoseconds: usize) -> isize {
+        if @bitCast(isize, seconds) < 0 || nanoseconds >= NANOSECONDS { return Errno.EINVAL }
+        if seconds > (0x7FFFFFFFFFFFFFFF - nanoseconds) / NANOSECONDS { return -1 }
+        return @bitCast(isize, seconds * NANOSECONDS + nanoseconds)
+    }
+
+    // How long clock_nanosleep sleeps for `value` (timespecValue's) on
+    // clock `clockId` with `flags` (TIMER_ABSTIME, 1: `value` is that
+    // clock's time to wake at), the clocks reading `realtime` and
+    // `monotonic` now: nanoseconds, 0 when the time has passed, -1
+    // forever, EINVAL for another clock or flag.
+    pub fn sleepLength(clockId: usize, flags: usize, value: isize, realtime: usize, monotonic: usize) -> isize {
+        const onRealtime = clockId == 0 || clockId == 8 || clockId == 11
+        const onMonotonic = clockId == 1 || clockId == 7 || clockId == 9
+        if !onRealtime && !onMonotonic { return Errno.EINVAL }
+        if flags & ~@intCast(usize, 1) != 0 { return Errno.EINVAL }
+        if value < 0 || flags & 1 == 0 { return value }
+        const now = if onRealtime { realtime } else { monotonic }
+        const at = @bitCast(usize, value)
+        return if at <= now { 0 } else { @bitCast(isize, at - now) }
     }
 
     // poll's struct pollfd array: readiness now, else it waits for the
@@ -815,6 +895,18 @@ pub const System = struct {
     fn ioctl(p: *Process, fd: isize, request: usize, argument: usize) -> isize {
         if p.*.files.kindOf(fd) == files.Kind.none { return Errno.EBADF }
         if request == FICLONE { return FileCalls.cloneFile(p, fd, @intCast(isize, @bitCast(i32, @intCast(u32, argument & 0xFFFFFFFF)))) }
+        // O_NONBLOCK and close-on-exec, on a descriptor of any kind (libuv
+        // sets a socket's or a pipe's non-blocking mode this way).
+        if request == FIONBIO {
+            if !p.prepare(argument, 4, false) { return Errno.EFAULT }
+            const d = p.*.files.get(fd).?
+            d.*.flags = if User.read32(argument) != 0 { d.*.flags | files.O_NONBLOCK } else { d.*.flags & ~files.O_NONBLOCK }
+            return 0
+        }
+        if request == FIOCLEX || request == FIONCLEX {
+            p.*.files.get(fd).?.*.closeOnExec = request == FIOCLEX
+            return 0
+        }
         const node = p.*.files.nodeOf(fd)
         if node == vfs.Vfs.NONE || vfs.fileSystem().node(node).*.kind != vfs.NodeKind.terminal { return Errno.ENOTTY }
         const tty = terminal.at(vfs.fileSystem().node(node).*.archiveIndex)
@@ -853,7 +945,7 @@ pub const System = struct {
             tty.*.foreground = User.read32(argument)
             return 0
         }
-        if request == TIOCSCTTY || request == FIONBIO { return 0 }
+        if request == TIOCSCTTY { return 0 }
         return Errno.EINVAL
     }
 
@@ -904,11 +996,36 @@ pub const System = struct {
         return Errno.EINVAL
     }
 
-    fn limits(p: *Process, old: usize) -> isize {
+    // getrlimit's and prlimit64's struct rlimit for `resource` at `old`
+    // (none when 0): EINVAL for a resource Linux does not have.
+    fn limits(p: *Process, resource: usize, old: usize) -> isize {
+        if resource >= RLIM_NLIMITS { return Errno.EINVAL }
         if old == 0 { return 0 }
         if !p.prepare(old, 16, true) { return Errno.EFAULT }
-        User.fill(old, 16, 0xFF)
+        User.write64(old, limitOf(resource))
+        User.write64(old + 8, limitOf(resource))
         return 0
+    }
+
+    const MADV_DONTNEED: usize = 4
+    const MADV_FREE: usize = 8
+
+    // mprotect's and madvise's range: EINVAL for a start not on a page,
+    // ENOMEM for one that reaches past the user's half (or wraps).
+    pub fn memoryRangeError(start: usize, length: usize) -> isize {
+        if start & (Page.SIZE - 1) != 0 { return Errno.EINVAL }
+        if start >= process.Process.USER_LIMIT || length > process.Process.USER_LIMIT - start { return Errno.ENOMEM }
+        return 0
+    }
+
+    const RLIMIT_NOFILE: usize = 7
+    const RLIM_NLIMITS: usize = 16
+
+    // The limit (rlim_cur and rlim_max alike) of `resource`: for
+    // RLIMIT_NOFILE the descriptors a process can hold (a loop that
+    // closes every one up to it ends), RLIM_INFINITY for the rest.
+    pub fn limitOf(resource: usize) -> usize {
+        return if resource == RLIMIT_NOFILE { files.Descriptors.MAX } else { 0xFFFFFFFFFFFFFFFF }
     }
 
     fn clockTime(p: *Process, which: usize, address: usize) -> isize {
