@@ -1,0 +1,552 @@
+// Gate G4, part (4) (SMART-THREADS.md, before step 27, and step 27's part
+// (3); SMART-RUNTIME.md 1.7): with PCID, a processor keeps a space's
+// translations under the space's tag after it left the space, so the
+// loaded set no longer says who may hold them. A load made without the big
+// lock against a change made under it; a space's end; a new space on the
+// same root frame. probes/rt2/epoch.mlx's order, with tags and both sides.
+//
+//   actor 0, under the big lock (no other actor takes it): one page of
+//     space A, in frame 1, is unmapped. The change marks A's tag stale on
+//     every processor that holds it (it reads the processor's slot, then
+//     writes the mark), and only then reads A's loaded set: T. T empty:
+//     the frame is freed at once. Else the epoch is counted on, T asked
+//     and sent the interrupt, and the frame freed once T answered. Then the
+//     page is mapped again, to frame 2. Once no thread of A runs any more
+//     (the loaders are done with A), A ends: frame 2 is freed and nothing
+//     is sent for the tags. Then space B is made on A's root frame, its
+//     page in frame 1 again.
+//   actors 1 and 2, two processors, each with one tag slot (its key, its
+//     stale mark, the page's translation and the frame's generation when
+//     it was filled). Each comes to A twice and to B once. A visit: the
+//     kernel entry answers what is asked; the load (interrupts off, no
+//     answer in it): enter the space's loaded set (and leave the boot
+//     tables'), read the slot's mark and key, load: with a flush (the
+//     slot's translation dropped, the slot the space's) when the slot is
+//     another space's or marked, else keeping it; in user mode the page
+//     used twice (the translation filled from the entry when there is
+//     none; a flush interrupt taken there); then a kernel entry and the
+//     boot tables (the processor idles: out of the set, the slot kept).
+//     An answer drops the current space's translation and marks the
+//     other tags it holds stale.
+//
+// What must hold: no translation is used after its frame was freed (the
+// frame's generation moved since the translation was filled), and the
+// change's wait ends. The rules, each taken away by a variant that the
+// model must then fail:
+//   MARK_HOLDERS     marks go to every processor that holds the tag, in the
+//                    loaded set or not (variant: only those in the set)
+//   MARK_THEN_SET    the change marks, then reads the set (variant: the
+//                    set first: what a missing fence between the two
+//                    allows on x86, the marks' stores held in the buffer)
+//   MARK_EVERY       the marks are made for every change, one whose T is
+//                    empty too (variant: an empty T frees at once, as
+//                    RT 1.7's "nothing below happens" says without PCID)
+//   SET_THEN_MARK    the loader enters the set, then reads its marks
+//                    (variant: the marks first)
+//   NO_ANSWER_IN_LOAD nothing between the read of the marks and the load
+//                    answers (variant: an answer there)
+//   SERIAL_KEYS      a slot names its space by a serial number never used
+//                    twice (variant: by its root frame, which B reuses)
+//   WAIT             the frame is freed only once T answered (variant:
+//                    at once; the sanity run)
+// Bound: one unmap, one remap, one end, one new space; two loading
+// processors with one slot each, two visits of A and one of B, two uses a
+// visit; every interleaving. The model is sequentially consistent: a
+// missing fence is modelled by the order it allows (the two order
+// variants). Not covered: several slots a processor (a slot taken from
+// another space is a flush, as here), ranges and the 32-page limit (one
+// page here), the bookkeeping's self-check (each slot's change count),
+// the boot tables' own tag, the changer's own processor (its translations
+// are dropped by the change itself).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 36
+const ACTORS: usize = 3
+
+// The state's words.
+const PC0: usize = 0
+const NUMBER: usize = 1
+const TSET: usize = 2
+const EPOCH: usize = 3
+const ENTRY: usize = 4     // 4 A's page, 5 B's: the frame, 0 none
+const GEN: usize = 5       // 6 frame 1's generation, 7 frame 2's
+const MADE_B: usize = 8
+const LOADED: usize = 8    // 9 A's loaded set, 10 B's (bits 1 and 2)
+const MKEY: usize = 11
+// A loading processor's words, from 12 + (id - 1) * 12.
+const KEY: usize = 0
+const STALE: usize = 1
+const TRANS: usize = 2
+const TGEN: usize = 3
+const CUR: usize = 4
+const VISIT: usize = 5
+const STEP: usize = 6
+const WANT: usize = 7
+const AT: usize = 8
+const IRQ: usize = 9
+const NEED: usize = 10
+
+const STALE_USE: usize = 2
+const DEADLOCK: usize = 3
+
+var markHolders = true
+var markThenSet = true
+var markEvery = true
+var setThenMark = true
+var noAnswerInLoad = true
+var serialKeys = true
+var waits = true
+// (How often a step of the runs kept a translation at a load, and used
+// a kept one: that the good run is not good because nothing is kept.)
+var kept: usize = 0
+var usedKept: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == STALE_USE { return "a translation used after its frame was freed" }
+    if code == DEADLOCK { return "a wait that never ends" }
+    return "the table full"
+}
+
+fn at(id: usize, word: usize) -> usize { return 12 + (id - 1) * 12 + word }
+
+// A space's key in a slot: its serial number (A 1, B 2), or its root
+// frame, which both have.
+fn key(space: usize) -> usize {
+    if serialKeys { return space }
+    return 1
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[ENTRY] = 1
+}
+
+fn freeFrame(s: *[W]usize, frame: usize) -> void { s.*[GEN + frame] += 1 }
+
+// Processor `id` answers what is asked of it.
+fn answer(s: *[W]usize, id: usize) -> usize {
+    if s.*[at(id, WANT)] == 0 { return STAY }
+    s.*[at(id, WANT)] = 0
+    const cur = s.*[at(id, CUR)]
+    if cur != 0 && s.*[at(id, KEY)] == key(cur) {
+        s.*[at(id, TRANS)] = 0
+    } else if s.*[at(id, KEY)] != 0 {
+        s.*[at(id, STALE)] = 1
+    }
+    s.*[at(id, AT)] = s.*[EPOCH]
+    return MOVED
+}
+
+fn interrupt(s: *[W]usize, id: usize) -> usize {
+    if s.*[at(id, IRQ)] == 0 { return STAY }
+    s.*[at(id, IRQ)] = 0
+    _ = answer(s, id)
+    return MOVED
+}
+
+fn markRead(s: *[W]usize, id: usize) -> void {
+    s.*[MKEY] = s.*[at(id, KEY)]
+    if !markHolders && s.*[LOADED + 1] & (@intCast(usize, 1) << @intCast(u6, id)) == 0 { s.*[MKEY] = 0 }
+}
+
+fn markWrite(s: *[W]usize, id: usize) -> void {
+    if s.*[MKEY] == key(1) { s.*[at(id, STALE)] = 1 }
+}
+
+fn answered(s: *[W]usize) -> bool {
+    const t = s.*[TSET]
+    if t & 2 != 0 && s.*[at(1, AT)] < s.*[NUMBER] { return false }
+    if t & 4 != 0 && s.*[at(2, AT)] < s.*[NUMBER] { return false }
+    return true
+}
+
+fn change(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[PC0]
+    if pc == 0 {
+        s.*[ENTRY] = 0
+        s.*[PC0] = if markThenSet && markEvery { @intCast(usize, 1) } else { @intCast(usize, 30) }
+    } else if pc == 30 {
+        s.*[TSET] = s.*[LOADED + 1]
+        if !markEvery && s.*[TSET] == 0 {
+            freeFrame(s, 1)
+            s.*[PC0] = 10
+        } else {
+            s.*[PC0] = 1
+        }
+    } else if pc == 1 {
+        markRead(s, 1)
+        s.*[PC0] = 2
+    } else if pc == 2 {
+        markWrite(s, 1)
+        s.*[PC0] = 3
+    } else if pc == 3 {
+        markRead(s, 2)
+        s.*[PC0] = 4
+    } else if pc == 4 {
+        markWrite(s, 2)
+        s.*[PC0] = if markThenSet { @intCast(usize, 5) } else { @intCast(usize, 6) }
+    } else if pc == 5 {
+        s.*[TSET] = s.*[LOADED + 1]
+        s.*[PC0] = 6
+    } else if pc == 6 {
+        if s.*[TSET] == 0 {
+            freeFrame(s, 1)
+            s.*[PC0] = 10
+        } else {
+            s.*[EPOCH] += 1
+            s.*[NUMBER] = s.*[EPOCH]
+            if s.*[TSET] & 2 != 0 { s.*[at(1, WANT)] = 1 }
+            if s.*[TSET] & 4 != 0 { s.*[at(2, WANT)] = 1 }
+            s.*[PC0] = 7
+        }
+    } else if pc == 7 {
+        if s.*[TSET] & 2 != 0 { s.*[at(1, IRQ)] = 1 }
+        if s.*[TSET] & 4 != 0 { s.*[at(2, IRQ)] = 1 }
+        s.*[PC0] = 8
+    } else if pc == 8 {
+        if waits && !answered(s) { return STAY }
+        freeFrame(s, 1)
+        s.*[PC0] = 10
+    } else if pc == 10 {
+        s.*[ENTRY] = 2
+        s.*[PC0] = 11
+    } else if pc == 11 {
+        // (A's end, once no thread of it runs.)
+        if s.*[at(1, VISIT)] < 2 || s.*[at(2, VISIT)] < 2 || s.*[LOADED + 1] != 0 { return STAY }
+        s.*[ENTRY] = 0
+        freeFrame(s, 2)
+        s.*[PC0] = 12
+    } else if pc == 12 {
+        s.*[ENTRY + 1] = 1
+        s.*[MADE_B] = 1
+        s.*[PC0] = 13
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn use(s: *[W]usize, id: usize, space: usize) -> usize {
+    const trans = s.*[at(id, TRANS)]
+    if trans == 0 {
+        const frame = s.*[ENTRY + space - 1]
+        if frame != 0 {
+            s.*[at(id, TRANS)] = frame
+            s.*[at(id, TGEN)] = s.*[GEN + frame]
+        }
+        return MOVED
+    }
+    if s.*[GEN + trans] != s.*[at(id, TGEN)] { return STALE_USE }
+    usedKept += 1
+    return MOVED
+}
+
+fn loader(s: *[W]usize, id: usize, alt: usize) -> usize {
+    const visit = s.*[at(id, VISIT)]
+    const st = s.*[at(id, STEP)]
+    const bit = @intCast(usize, 1) << @intCast(u6, id)
+    if alt != 0 {
+        if visit == 3 || st == 0 || st == 4 || st == 5 { return interrupt(s, id) }
+        if st == 3 && !noAnswerInLoad { return answer(s, id) }
+        return STAY
+    }
+    if visit == 3 { return STAY }
+    const space: usize = if visit < 2 { @intCast(usize, 1) } else { @intCast(usize, 2) }
+    if st == 0 {
+        if space == 2 && s.*[MADE_B] == 0 { return STAY }
+        _ = answer(s, id)
+        s.*[at(id, STEP)] = if setThenMark { @intCast(usize, 1) } else { @intCast(usize, 21) }
+    } else if st == 1 {
+        s.*[LOADED + space] |= bit
+        s.*[at(id, STEP)] = 2
+    } else if st == 2 {
+        s.*[at(id, NEED)] = if s.*[at(id, KEY)] != key(space) || s.*[at(id, STALE)] != 0 { @intCast(usize, 1) } else { @intCast(usize, 0) }
+        s.*[at(id, STEP)] = 3
+    } else if st == 21 {
+        s.*[at(id, NEED)] = if s.*[at(id, KEY)] != key(space) || s.*[at(id, STALE)] != 0 { @intCast(usize, 1) } else { @intCast(usize, 0) }
+        s.*[at(id, STEP)] = 22
+    } else if st == 22 {
+        s.*[LOADED + space] |= bit
+        s.*[at(id, STEP)] = 3
+    } else if st == 3 {
+        s.*[at(id, CUR)] = space
+        if s.*[at(id, NEED)] == 0 && s.*[at(id, TRANS)] != 0 { kept += 1 }
+        if s.*[at(id, NEED)] != 0 {
+            s.*[at(id, TRANS)] = 0
+            s.*[at(id, TGEN)] = 0
+            s.*[at(id, STALE)] = 0
+            s.*[at(id, KEY)] = key(space)
+        }
+        s.*[at(id, STEP)] = 4
+    } else if st == 4 || st == 5 {
+        const r = use(s, id, space)
+        if r != MOVED { return r }
+        s.*[at(id, STEP)] = st + 1
+    } else if st == 6 {
+        _ = answer(s, id)
+        s.*[at(id, STEP)] = 7
+    } else if st == 7 {
+        s.*[LOADED + space] &= ~bit
+        s.*[at(id, CUR)] = 0
+        s.*[at(id, NEED)] = 0
+        s.*[at(id, VISIT)] = visit + 1
+        s.*[at(id, STEP)] = 0
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return change(s, alt) }
+    return loader(s, actor, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[PC0] == 13 && s.*[at(1, VISIT)] == 3 && s.*[at(2, VISIT)] == 3 { return 0 }
+    return DEADLOCK
+}
+
+fn configure() -> void {
+    markHolders = true
+    markThenSet = true
+    markEvery = true
+    setThenMark = true
+    noAnswerInLoad = true
+    serialKeys = true
+    waits = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    if !run("every rule", 0) { good = false }
+    say("  (steps that loaded a space keeping its translation: ")
+    sayNumber(kept)
+    say("; uses of a translation filled earlier: ")
+    sayNumber(usedKept)
+    say(")\n")
+    configure()
+    markHolders = false
+    if !run("MARK_HOLDERS off", STALE_USE) { good = false }
+    configure()
+    markThenSet = false
+    if !run("MARK_THEN_SET off", STALE_USE) { good = false }
+    configure()
+    markEvery = false
+    if !run("MARK_EVERY off", STALE_USE) { good = false }
+    configure()
+    setThenMark = false
+    if !run("SET_THEN_MARK off", STALE_USE) { good = false }
+    configure()
+    noAnswerInLoad = false
+    if !run("NO_ANSWER_IN_LOAD off", STALE_USE) { good = false }
+    configure()
+    serialKeys = false
+    if !run("SERIAL_KEYS off", STALE_USE) { good = false }
+    configure()
+    waits = false
+    if !run("WAIT off", STALE_USE) { good = false }
+    if good {
+        say("part 4: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("part 4: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
