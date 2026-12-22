@@ -413,3 +413,38 @@ Change: where an assignment to a local, parameter or field path is
 checked, refuse it with MLX-E6007 (a new `Code` entry) when the target
 is Initialized and its type has a `deinit` (or contains a field that
 does). Places reached through a pointer stay unchecked.
+
+## TYPE-1: a run-time `@intCast` that does not fit truncates silently
+
+Rule (types.xml, Conversions, `IntCastChecked`, written down with this
+finding; before it only the compile-time case was normative, comptime.xml:
+"@intCast(T, x) of an x known at compile time that T does not hold is
+MLX-E4002", while docs/guide/08-comptime-and-generics.md calls @intCast
+a "range-checked integer conversion" and unsafe.xml counts "checked
+casts" as safe): a run-time value that T does not hold traps in safe
+modes.
+
+    fn id(x: u32) -> u32 { return x }
+    fn main() -> u8 {
+        const a = @intCast(u8, id(300))
+        if a == 44 { return 7 }
+        return 13
+    }
+
+mlx4: exits 7: 300 is cut to 44 without a trap. `@intCast(u32, id(-1))`
+(an i32) gives 0xffffffff. With a constant operand both are refused with
+MLX-E4002, as the rule says.
+
+Where: compiler/selfhost/ir/lower.mlx, the builtin lowering: the
+compile-time check is there (`if kind == builtins.Kind.intCast &&
+node.rhs == 2 { const known = lowerComptimeValue(builder, node_index)`),
+and the run-time value goes through the group of casts
+(`kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt ||
+kind == builtins.Kind.intCast || ...`) without a check.
+
+Change: under `runtimeSafety`, for a narrowing compare the value with
+`extendedAs(value, T)` and `emitTrapIf` when they differ; from signed to
+unsigned also trap on a negative value, and from unsigned to a signed T
+of the same or smaller width on a value above T's maximum. Run the
+tree's tests first: callers may rely on the truncation and need a mask
+before the cast.
