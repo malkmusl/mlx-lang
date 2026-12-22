@@ -4889,6 +4889,68 @@ events, the passes and an idle processor's work (the disk, the polled
 list). From here `counters`' kind `WORD` (step 26) counts the word calls
 that went the old way.
 
+*What G4's models of parts (1) and (2) add to part (2)* (G4-MODELS.md,
+`probes/g4`; each rule below is one whose removal a model catches). The
+text above says who decides and in which lock order; without the common
+lock these are also needed, and none of them is in the code of step 12
+or of step 18 as it is being built, which is right under the big lock:
+- **The waiter arms before it looks.** Under the bucket's lock, taken
+  before the walk, it writes `none` into its `outcome` with a locked
+  instruction, then looks for an event or an end, then compares the word,
+  enqueues itself, enters the heap and lets the bucket go; an event's
+  sender writes the event, and an end its mark, before its
+  compare-exchange. So either the waiter sees the event or the sender's
+  compare-exchange finds `none`. Today's `waitWord` (`native/threads.mlx`)
+  looks first (`eventFor`) and arms later (`wordWait`): without the lock
+  a sender between the two finds the thread not waiting, and the thread
+  sleeps over the event. An answer the waiter gives without sleeping
+  (`would_block`, its own `interrupted`) disarms by a compare-exchange
+  `none` -> idle.
+- **A wake counts only the waits it decided.** A thread in a bucket may
+  be decided by a winner that has not taken its lock yet (the deadline
+  pass, an event, an end); a wake, a move's wake and a hand-over pass it
+  over and leave it to that winner. Step 18's `Scheduler.wake` takes such
+  a thread out and counts it as woken: without the lock a wake is then
+  spent on a thread that timed out, and a `Lock`'s waiters sleep while it
+  is free.
+- **A winner without the bucket's lock looks again.** The deadline pass
+  takes the thread out of the heap and lets the heap's lock go before its
+  compare-exchange (with the heap's lock held it would spin for a bucket
+  that a waiter holds while it spins for the heap); then it, an event or
+  an end reads the bucket from the record, takes that lock and looks for
+  the thread there again: a move may have taken it to another bucket
+  meanwhile, and the record says which.
+- **A hand-over writes the word before it makes the thread ready** (and
+  before it spins for the heap's or the queue's lock, part (3)'s rule):
+  else the thread runs, holding what the word guards, while the word
+  still names the old holder. Step 18's `wakeWord` writes after
+  `wordHand` returns, which only the big lock makes safe.
+- **Ready while still on its processor.** A winner makes a thread ready
+  under the queue's lock: one that sleeps is queued; one still on its way
+  to sleep (it armed, and its compare or its enqueue is not done) is only
+  marked readied, and its last step, under the same lock, finds the mark
+  and does not sleep. A waiter whose wait another decided before it slept
+  goes through that last step too and does not leave the call before the
+  mark: else the mark is left for its next wait, or the thread is queued
+  while it runs.
+- **A move** (`memory_move`, call 95, `memory_requeue` as built) takes
+  both buckets' locks by address, one when both words hash to one bucket,
+  and puts each thread into the destination's bucket under that bucket's
+  lock. A thread decided between the move's look and its act is moved all
+  the same (counted as moved); its winner follows it by the record.
+- **A plain wait writes its flags before it arms**, and `thread_alert`
+  reads `outcome` before the flags: an alert must never end a wait that
+  did not ask for one (a `Lock`'s, on the way to the wait it was sent
+  for).
+- **Priority inheritance re-places a holder in its bucket under that
+  bucket's lock.** When what is lent to a thread changes, step 18's
+  `relend` moves it to its new place in the bucket it waits in; that
+  bucket need not hold an owner wait (the holder may wait on a plain
+  word), so calls on it go without the big lock. `relend` (under the big
+  lock) takes that bucket's lock for the re-place, one bucket at a time
+  along the chain, and looks for the thread again under it. (Found by
+  reading, not modelled.)
+
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
 given to another space is loaded with a flush), and `Space.activate`
