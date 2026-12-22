@@ -7,7 +7,9 @@
 #     lists it and finds the members' bytes unchanged);
 #   - link_check: two objects an ordinary C compiler made (gcc -c -fPIE),
 #     one through an archive mlx-ar made, link into a program on libc
-#     that runs as gcc's own link of them does.
+#     that runs as gcc's own link of them does;
+#   - link_check at the linker's edges (weak symbols, relocations,
+#     sections of the kinds gcc writes), each program run.
 #
 #   tools/check_link.sh [compiler]
 set -euo pipefail
@@ -72,6 +74,88 @@ EOF_C
     [[ $status -eq 7 && $reference_status -eq 7 ]] || fail "the linked program exited $status (gcc's $reference_status)"
     cmp -s "$work/prog.out" "$work/reference.out" || fail "the linked program prints otherwise than gcc's: $(diff "$work/prog.out" "$work/reference.out" | to_end head -4)"
     echo "ok   two gcc -fPIE objects, one from an archive, link into a program that runs as gcc's link of them"
+
+    # The edges of the linker, each with objects gcc (or its assembler)
+    # made. linked NAME EXPECTED INPUT...: link_check links the inputs
+    # into NAME, which prints EXPECTED and then its exit status.
+    linked() {
+        local name=$1 expected=$2
+        shift 2
+        (cd "$work" && ./link_check "$name" "$@" > "$name.link" 2>&1) || fail "$name: link_check does not link: $(head -3 "$work/$name.link")"
+        local output status=0
+        output=$(cd "$work" && timeout 20 "./$name" 2>&1) || status=$?
+        [[ "$output $status" == "$expected" ]] || fail "$name: prints '$output' and exits $status, not '$expected'"
+    }
+
+    # refused NAME MESSAGE INPUT...: link_check refuses to link the
+    # inputs, saying MESSAGE.
+    refused() {
+        local name=$1 message=$2
+        shift 2
+        if (cd "$work" && ./link_check "$name" "$@" > "$name.link" 2>&1); then fail "$name: link_check links what it should refuse ($message)"; fi
+        grep -qF -- "$message" "$work/$name.link" || fail "$name: link_check refuses otherwise than with '$message': $(head -3 "$work/$name.link")"
+    }
+
+    # Undefined weak symbols: an import marked weak, bound to a library's
+    # definition when one has it (getpid), 0 when none does, from code
+    # (GOTPCREL, a call through PLT32, a lea) and from data.
+    cat > "$work/weak.c" <<'EOF_C'
+#include <stdio.h>
+extern int getpid(void) __attribute__((weak));
+extern int mlx_absent_function(void) __attribute__((weak));
+extern int mlx_absent_data __attribute__((weak));
+int (*table[2])(void) = { getpid, mlx_absent_function };
+int main(void) {
+    int (*volatile p)(void) = getpid;
+    int (*volatile q)(void) = mlx_absent_function;
+    int *volatile d = &mlx_absent_data;
+    printf("%s %s %s %s %s\n", p ? "bound" : "null", q ? "bound" : "null", d ? "bound" : "null", table[0] ? "bound" : "null", table[1] ? "bound" : "null");
+    if (mlx_absent_function) mlx_absent_function();
+    return getpid() > 0 ? 3 : 4;
+}
+EOF_C
+    cat > "$work/weaklea.s" <<'EOF_S'
+        .weak mlx_absent_lea
+        .text
+        .globl main
+        .type main, @function
+main:   leaq mlx_absent_lea(%rip), %rax
+        testq %rax, %rax
+        setne %al
+        movzbl %al, %eax
+        ret
+EOF_S
+    (cd "$work" && gcc -c -fPIE -O2 weak.c && gcc -c weaklea.s) || fail "gcc does not compile the weak test"
+    linked weak "bound null null bound null 3" weak.o
+    linked weaklea " 0" weaklea.o
+    echo "ok   undefined weak symbols: a library's definition when it has one, else 0 (code and data)"
+
+    # A displacement beyond rel32's reach (2 GiB: a code or data area that
+    # large) is refused, as GNU ld's "relocation truncated to fit", not
+    # wrapped.
+    cat > "$work/farcode.s" <<'EOF_S'
+        .text
+        .globl main
+        .type main, @function
+main:   leaq main+0x90000000(%rip), %rax
+        xorl %eax, %eax
+        ret
+EOF_S
+    cat > "$work/fardata.s" <<'EOF_S'
+        .data
+        .globl d
+d:      .quad 7
+        .text
+        .globl main
+        .type main, @function
+main:   leaq d+0x90000000(%rip), %rax
+        xorl %eax, %eax
+        ret
+EOF_S
+    (cd "$work" && gcc -c farcode.s fardata.s) || fail "gcc does not assemble the far tests"
+    refused farcode "out of reach (over 2 GiB) to main" farcode.o
+    refused fardata "out of reach (over 2 GiB)" fardata.o
+    echo "ok   a 32-bit displacement over 2 GiB is refused, not wrapped"
 else
     echo "skip gcc objects: no gcc"
 fi
