@@ -1,0 +1,1607 @@
+From 1a897ec9f3ddfb1a5d327992620d9a8942e2d5df Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:45:38 +0000
+Subject: [PATCH 1/2] mlx-cc: a jump destroys the objects it leaves (continue
+ in a switch, goto)
+
+A break and a continue took one height of the cleanup stack, which a
+switch set to its own: a continue in it left the loop body's objects
+undestroyed. The two have their own heights now.
+
+A goto destroyed nothing. Each goto and label keeps the objects in scope
+where it stands; where the function's body ends, the goto gets the
+destruction of those that are not in scope at its label, innermost
+first: of a block it leaves, and of a declaration it jumps back past.
+
+compiler/cc/tests/cpp/jumpdestructors.cpp.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/README.md                         |   2 +-
+ compiler/cc/cpp.mlx                           |  41 +++++-
+ compiler/cc/decl.mlx                          |   2 +-
+ compiler/cc/epoch.mlx                         |   9 +-
+ compiler/cc/expr.mlx                          |   2 +-
+ compiler/cc/state.mlx                         |  71 +++++++--
+ compiler/cc/stmt.mlx                          |  78 ++++++----
+ compiler/cc/tests/cpp/jumpdestructors.cpp     | 139 ++++++++++++++++++
+ .../cc/tests/cpp/jumpdestructors.expected     |  11 ++
+ 9 files changed, 298 insertions(+), 57 deletions(-)
+ create mode 100644 compiler/cc/tests/cpp/jumpdestructors.cpp
+ create mode 100644 compiler/cc/tests/cpp/jumpdestructors.expected
+
+diff --git a/compiler/cc/README.md b/compiler/cc/README.md
+index af6a2cafe..47439db1d 100644
+--- a/compiler/cc/README.md
++++ b/compiler/cc/README.md
+@@ -536,7 +536,7 @@ overloads of their own, constructors (initializer lists, member default
+ initializers, default arguments, converting constructors used
+ implicitly, the implicit default and copy constructors member by
+ member), destructors called when a scope ends (also on `return`,
+-`break` and `continue`), for temporaries at the end of their
++`break`, `continue` and `goto`), for temporaries at the end of their
+ expression, for parameters passed by value, by `delete` and
+ `delete[]`, static data members and static member functions, nested
+ classes, enums and typedefs of a class, friends (declared in the class,
+diff --git a/compiler/cc/cpp.mlx b/compiler/cc/cpp.mlx
+index fac143fc5..be0886687 100644
+--- a/compiler/cc/cpp.mlx
++++ b/compiler/cc/cpp.mlx
+@@ -3448,16 +3448,21 @@ fn destroyAbove(height: usize, skip: usize, token: usize) -> usize {
+     while index > height {
+         index -= 1
+         const o = state.cleanupAt(index)
+-        // (Off the list of objects an exception destroys first, also the
+-        // one moved out.)
+-        if ast.obj(o).*.ehListed { appendStatement(block, statementOf(unlisted(o, token), token)) }
+-        if o == skip { continue }
+-        appendStatement(block, statementOf(destroyTemporary(o, token), token))
++        appendDestruction(block, o, o == skip, token)
+     }
+     if ast.node(block).*.body == 0 { return 0 }
+     return block
+ }
+ 
++// Appends to `block` the end of the object `o` of the cleanup stack: off
++// the list of objects an exception destroys first, also when it was
++// moved out, then destroyed.
++fn appendDestruction(block: usize, o: usize, wasMovedOut: bool, token: usize) -> void {
++    if ast.obj(o).*.ehListed { appendStatement(block, statementOf(unlisted(o, token), token)) }
++    if wasMovedOut { return }
++    appendStatement(block, statementOf(destroyTemporary(o, token), token))
++}
++
+ // Leaves a scope: the destruction of its objects (0 for none), which are
+ // popped.
+ pub fn leaveScope(height: usize, token: usize) -> usize {
+@@ -3466,10 +3471,30 @@ pub fn leaveScope(height: usize, token: usize) -> usize {
+     return s
+ }
+ 
++// The goto `n` in the block made for it: the objects in scope there
++// (`leaves`, state.cleanupsHere's) and not at its label (`keeps`) are
++// destroyed first, innermost first ([stmt.jump]: also those of a
++// declaration jumped back past, made anew each time around).
++pub fn gotoStatement(block: usize, n: usize, leaves: usize, keeps: usize) -> void {
++    if leaves == 0 { return }
++    var common: usize = 0
++    const kept = if keeps == 0 { 0 } else { base.getWord(keeps) }
++    var index = base.getWord(leaves)
++    while common < index && common < kept && base.getWord(leaves + 8 + common * 8) == base.getWord(keeps + 8 + common * 8) { common += 1 }
++    if index == common { return }
++    const token = ast.tokenOf(n)
++    ast.node(block).*.body = 0
++    while index > common {
++        index -= 1
++        appendDestruction(block, base.getWord(leaves + 8 + index * 8), false, token)
++    }
++    appendStatement(block, n)
++}
++
+ // A break or continue (the JUMP `n`) destroys the objects of the scopes
+-// it leaves.
+-pub fn jumpStatement(n: usize) -> usize {
+-    const s = destroyFrom(state.loopCleanups(), ast.tokenOf(n))
++// it leaves, those of the cleanup stack above `height`.
++pub fn jumpStatement(n: usize, height: usize) -> usize {
++    const s = destroyFrom(height, ast.tokenOf(n))
+     if s == 0 { return n }
+     appendStatement(s, n)
+     return s
+diff --git a/compiler/cc/decl.mlx b/compiler/cc/decl.mlx
+index f389875f6..472596789 100644
+--- a/compiler/cc/decl.mlx
++++ b/compiler/cc/decl.mlx
+@@ -3136,6 +3136,7 @@ fn functionDefinition(fnObj: usize, declaredType: usize) -> void {
+     const bound2 = scope.bindVariable(functionName, literal)
+     const bound3 = scope.bindVariable(prettyFunctionName, literal)
+     o.*.body = stmt.compoundStatement()
++    stmt.resolveGotos()
+     // (`auto f(...) { }` with no value returned, a generic lambda's
+     // call operator among them: void, its type in decltype too.)
+     if standard.cpp && types.isAutoResult(types.baseOf(o.*.ty)) { types.at(o.*.ty).*.base = types.voidOf() }
+@@ -3151,7 +3152,6 @@ fn functionDefinition(fnObj: usize, declaredType: usize) -> void {
+     state.endFunction()
+     scope.leave()
+     if prefix != 0 { scope.leaveNamespace() }
+-    stmt.resolveGotos()
+ }
+ 
+ // The caller's buffer as the first parameter of the function `fnObj`
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index eb3a88717..277e60568 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -739,4 +739,11 @@
+ //      reference in r10 was a small integer). Parameters interfere with
+ //      each other too, and with what is live at the label.
+ //      compiler/cc/tests/parameterentry.c, cpp/parameterentry.cpp.
+-pub const CODEGEN_EPOCH: u64 = 140
++// 141: a jump destroys the objects it leaves: a `continue` in a switch
++//      those of the loop's body outside the switch too (the switch's height
++//      of the cleanup stack was taken for both of its jumps), a goto the
++//      ones in scope where it stands and not at its label (it destroyed
++//      none: an object of a block left, or of a declaration jumped back
++//      past, leaked and was made over).
++//      compiler/cc/tests/cpp/jumpdestructors.cpp.
++pub const CODEGEN_EPOCH: u64 = 141
+diff --git a/compiler/cc/expr.mlx b/compiler/cc/expr.mlx
+index 93e07b825..330cba37f 100644
+--- a/compiler/cc/expr.mlx
++++ b/compiler/cc/expr.mlx
+@@ -1927,7 +1927,7 @@ fn unary() -> usize {
+         const n = ast.make(ast.LABEL_ADDR, token)
+         ast.node(n).*.name = tokens.name(cursor.expectIdent())
+         ast.node(n).*.ty = types.pointerTo(types.voidOf())
+-        state.addGoto(n)
++        state.addGoto(n, 0)
+         return n
+     }
+     if cursor.consume(names.P_AMP) {
+diff --git a/compiler/cc/state.mlx b/compiler/cc/state.mlx
+index e20b4a97e..08d957a3a 100644
+--- a/compiler/cc/state.mlx
++++ b/compiler/cc/state.mlx
+@@ -21,12 +21,14 @@ var labelCounter: u32 = 0
+ var staticCounter: u32 = 0
+ // C++ (cpp.mlx): the class whose member function is being defined; the
+ // objects to destroy when their scopes end (a stack of locals), and how
+-// far down a break or continue destroys; the temporaries of the
++// far down a break destroys and a continue (a switch in a loop takes the
++// break, the continue goes past it to the loop); the temporaries of the
+ // expression being read (cells of object and next).
+ var currentClassType: usize = 0
+ var cleanupStack: usize = 0
+ var cleanupTop: usize = 0
+-var loopCleanupHeight: usize = 0
++var breakCleanupHeight: usize = 0
++var continueCleanupHeight: usize = 0
+ var temporaries: usize = 0
+ const MAX_CLEANUPS: usize = 65536
+ 
+@@ -62,7 +64,8 @@ pub fn startFunction(fn_obj: usize) -> void {
+     currentSwitch = 0
+     currentClassType = 0
+     cleanupTop = 0
+-    loopCleanupHeight = 0
++    breakCleanupHeight = 0
++    continueCleanupHeight = 0
+     temporaries = 0
+ }
+ 
+@@ -88,8 +91,29 @@ pub fn cleanupCount() -> usize { return cleanupTop }
+ pub fn cleanupAt(index: usize) -> usize { return base.getWord(cleanupStack + index * 8) }
+ pub fn popCleanups(height: usize) -> void { if height < cleanupTop { cleanupTop = height } }
+ 
+-pub fn loopCleanups() -> usize { return loopCleanupHeight }
+-pub fn setLoopCleanups(height: usize) -> void { loopCleanupHeight = height }
++// The objects a goto may leave, or a label has around it: the cleanup
++// stack now, as its count and its objects; 0 for none.
++pub fn cleanupsHere() -> usize {
++    if cleanupTop == 0 { return 0 }
++    const s = base.alloc(8 + cleanupTop * 8)
++    base.putWord(s, cleanupTop)
++    var index: usize = 0
++    while index < cleanupTop {
++        base.putWord(s + 8 + index * 8, cleanupAt(index))
++        index += 1
++    }
++    return s
++}
++
++pub fn breakCleanups() -> usize { return breakCleanupHeight }
++pub fn continueCleanups() -> usize { return continueCleanupHeight }
++pub fn setBreakCleanups(height: usize) -> void { breakCleanupHeight = height }
++pub fn setContinueCleanups(height: usize) -> void { continueCleanupHeight = height }
++// (A loop's body: both go no further down than `height`.)
++pub fn setLoopCleanups(height: usize) -> void {
++    breakCleanupHeight = height
++    continueCleanupHeight = height
++}
+ 
+ // The temporaries made so far in the expression being read.
+ pub fn addTemporary(obj: usize) -> void { temporaries = cell(obj, temporaries) }
+@@ -170,8 +194,26 @@ fn cell(node: usize, next: usize) -> usize {
+     return c
+ }
+ 
+-pub fn addGoto(node: usize) -> void { gotoCells = cell(node, gotoCells) }
+-pub fn addLabel(node: usize) -> void { labelCells = cell(node, labelCells) }
++// (With the statement around the goto and the objects it may leave: 0
++// for a `&&label`.)
++pub fn addGoto(node: usize, block: usize) -> void {
++    const c = base.alloc(32)
++    base.putWord(c, node)
++    base.putWord(c + 8, gotoCells)
++    base.putWord(c + 16, block)
++    if block != 0 { base.putWord(c + 24, cleanupsHere()) }
++    gotoCells = c
++}
++pub fn addLabel(node: usize) -> void {
++    const c = base.alloc(24)
++    base.putWord(c, node)
++    base.putWord(c + 8, labelCells)
++    base.putWord(c + 16, cleanupsHere())
++    labelCells = c
++}
++pub fn gotoBlock(c: usize) -> usize { return base.getWord(c + 16) }
++pub fn gotoCleanups(c: usize) -> usize { return base.getWord(c + 24) }
++pub fn labelCleanups(c: usize) -> usize { return base.getWord(c + 16) }
+ pub fn gotos() -> usize { return gotoCells }
+ pub fn labels() -> usize { return labelCells }
+ 
+@@ -189,7 +231,7 @@ pub fn setSwitchNode(node: usize) -> void { currentSwitch = node }
+ // The function being read, kept while a template is instantiated in
+ // its middle: a snapshot, and its restoration.
+ pub fn save() -> usize {
+-    const s = base.alloc(12 * 8 + cleanupTop * 8)
++    const s = base.alloc(13 * 8 + cleanupTop * 8)
+     base.putWord(s, function)
+     base.putWord(s + 8, localsHead)
+     base.putWord(s + 16, gotoCells)
+@@ -199,11 +241,12 @@ pub fn save() -> usize {
+     base.putWord(s + 48, currentSwitch)
+     base.putWord(s + 56, currentClassType)
+     base.putWord(s + 64, cleanupTop)
+-    base.putWord(s + 72, loopCleanupHeight)
++    base.putWord(s + 72, breakCleanupHeight)
+     base.putWord(s + 80, temporaries)
++    base.putWord(s + 88, continueCleanupHeight)
+     var index: usize = 0
+     while index < cleanupTop {
+-        base.putWord(s + 96 + index * 8, base.getWord(cleanupStack + index * 8))
++        base.putWord(s + 104 + index * 8, base.getWord(cleanupStack + index * 8))
+         index += 1
+     }
+     return s
+@@ -220,12 +263,13 @@ pub fn restore(s: usize) -> void {
+     currentSwitch = base.getWord(s + 48)
+     currentClassType = base.getWord(s + 56)
+     cleanupTop = base.getWord(s + 64)
+-    loopCleanupHeight = base.getWord(s + 72)
++    breakCleanupHeight = base.getWord(s + 72)
+     temporaries = base.getWord(s + 80)
++    continueCleanupHeight = base.getWord(s + 88)
+     var index: usize = 0
+     while index < cleanupTop {
+         if cleanupStack == 0 { cleanupStack = base.alloc(MAX_CLEANUPS * 8) }
+-        base.putWord(cleanupStack + index * 8, base.getWord(s + 96 + index * 8))
++        base.putWord(cleanupStack + index * 8, base.getWord(s + 104 + index * 8))
+         index += 1
+     }
+ }
+@@ -260,7 +304,8 @@ pub fn keepState() -> void {
+     base.keepState(@intFromPtr(&currentClassType), @sizeOf(@typeOf(currentClassType)))
+     base.keepState(@intFromPtr(&cleanupStack), @sizeOf(@typeOf(cleanupStack)))
+     base.keepState(@intFromPtr(&cleanupTop), @sizeOf(@typeOf(cleanupTop)))
+-    base.keepState(@intFromPtr(&loopCleanupHeight), @sizeOf(@typeOf(loopCleanupHeight)))
++    base.keepState(@intFromPtr(&breakCleanupHeight), @sizeOf(@typeOf(breakCleanupHeight)))
++    base.keepState(@intFromPtr(&continueCleanupHeight), @sizeOf(@typeOf(continueCleanupHeight)))
+     base.keepState(@intFromPtr(&temporaries), @sizeOf(@typeOf(temporaries)))
+     base.keepState(@intFromPtr(&initLocalsHead), @sizeOf(@typeOf(initLocalsHead)))
+ }
+diff --git a/compiler/cc/stmt.mlx b/compiler/cc/stmt.mlx
+index bb25c7afb..c39eb3df6 100644
+--- a/compiler/cc/stmt.mlx
++++ b/compiler/cc/stmt.mlx
+@@ -226,11 +226,13 @@ fn fullExpression(keepValue: bool) -> usize {
+     return cpp.flushTemporaries(n, keepValue, token)
+ }
+ 
+-fn jump(label: u32, token: usize, what: []const u8) -> usize {
++// A break or a continue, to `label`, leaving the objects of the cleanup
++// stack above `height`.
++fn jump(label: u32, height: usize, token: usize, what: []const u8) -> usize {
+     if label == 0 { tokens.errorAt(token, what) }
+     const n = ast.make(ast.JUMP, token)
+     ast.node(n).*.label = label
+-    if standard.cpp { return cpp.jumpStatement(n) }
++    if standard.cpp { return cpp.jumpStatement(n, height) }
+     return n
+ }
+ 
+@@ -593,7 +595,8 @@ fn constexprWithDeclaration(token: usize) -> usize {
+ fn whileDeclaration(n: usize, token: usize) -> usize {
+     const outerBreak = state.breakTarget()
+     const outerContinue = state.continueTarget()
+-    const outerCleanups = state.loopCleanups()
++    const outerBreakCleanups = state.breakCleanups()
++    const outerContinueCleanups = state.continueCleanups()
+     ast.node(n).*.breakLabel = state.newLabel()
+     ast.node(n).*.continueLabel = state.newLabel()
+     state.setBreakTarget(ast.node(n).*.breakLabel)
+@@ -610,7 +613,7 @@ fn whileDeclaration(n: usize, token: usize) -> usize {
+     const variable = expr.variableValue(scope.at(binding).*.obj, nameToken)
+     const check = ast.make(ast.IF, token)
+     ast.node(check).*.cond = ast.unary(ast.NOT, cpp.toCondition(variable), token)
+-    ast.node(check).*.then = jump(state.breakTarget(), token, "stray break")
++    ast.node(check).*.then = jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
+     const body = statement()
+     const block = ast.make(ast.BLOCK, token)
+     ast.node(block).*.body = init
+@@ -624,7 +627,8 @@ fn whileDeclaration(n: usize, token: usize) -> usize {
+     ast.node(n).*.then = block
+     state.setBreakTarget(outerBreak)
+     state.setContinueTarget(outerContinue)
+-    state.setLoopCleanups(outerCleanups)
++    state.setBreakCleanups(outerBreakCleanups)
++    state.setContinueCleanups(outerContinueCleanups)
+     return n
+ }
+ 
+@@ -723,15 +727,17 @@ fn switchOn(token: usize, given: usize) -> usize {
+         cursor.expect(names.P_RPAREN)
+         const outerSwitch = state.switchNode()
+         const outerBreak = state.breakTarget()
+-        const outerCleanups = state.loopCleanups()
++        const outerBreakCleanups = state.breakCleanups()
+         state.setSwitchNode(n)
+         ast.node(n).*.breakLabel = state.newLabel()
+         state.setBreakTarget(ast.node(n).*.breakLabel)
+-        state.setLoopCleanups(state.cleanupCount())
++        // (A continue in the switch goes on to the loop around it: it
++        // leaves the loop body's objects too.)
++        state.setBreakCleanups(state.cleanupCount())
+         ast.node(n).*.then = statement()
+         state.setSwitchNode(outerSwitch)
+         state.setBreakTarget(outerBreak)
+-        state.setLoopCleanups(outerCleanups)
++        state.setBreakCleanups(outerBreakCleanups)
+         return n
+ }
+ 
+@@ -776,7 +782,8 @@ fn statementRest(token: usize) -> usize {
+         const height = state.cleanupCount()
+         const outerBreak = state.breakTarget()
+         const outerContinue = state.continueTarget()
+-        const outerCleanups = state.loopCleanups()
++        const outerBreakCleanups = state.breakCleanups()
++        const outerContinueCleanups = state.continueCleanups()
+         ast.node(n).*.breakLabel = state.newLabel()
+         ast.node(n).*.continueLabel = state.newLabel()
+         state.setBreakTarget(ast.node(n).*.breakLabel)
+@@ -798,7 +805,8 @@ fn statementRest(token: usize) -> usize {
+             const loop = cpp.rangeFor(n, token)
+             state.setBreakTarget(outerBreak)
+             state.setContinueTarget(outerContinue)
+-            state.setLoopCleanups(outerCleanups)
++            state.setBreakCleanups(outerBreakCleanups)
++            state.setContinueCleanups(outerContinueCleanups)
+             var result = loop
+             const ending = cpp.leaveScope(height, cursor.peek())
+             if ending != 0 || rangeInit != 0 {
+@@ -842,7 +850,7 @@ fn statementRest(token: usize) -> usize {
+             const variable = expr.variableValue(scope.at(binding).*.obj, nameToken)
+             const check = ast.make(ast.IF, token)
+             ast.node(check).*.cond = ast.unary(ast.NOT, cpp.toCondition(variable), token)
+-            ast.node(check).*.then = jump(state.breakTarget(), token, "stray break")
++            ast.node(check).*.then = jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
+             const body = statement()
+             const block = ast.make(ast.BLOCK, token)
+             ast.node(block).*.body = declared
+@@ -863,7 +871,8 @@ fn statementRest(token: usize) -> usize {
+         }
+         state.setBreakTarget(outerBreak)
+         state.setContinueTarget(outerContinue)
+-        state.setLoopCleanups(outerCleanups)
++        state.setBreakCleanups(outerBreakCleanups)
++        state.setContinueCleanups(outerContinueCleanups)
+         var result = n
+         if standard.cpp {
+             // The objects declared in the for's head are destroyed after
+@@ -886,7 +895,8 @@ fn statementRest(token: usize) -> usize {
+         cursor.expect(names.P_RPAREN)
+         const outerBreak = state.breakTarget()
+         const outerContinue = state.continueTarget()
+-        const outerCleanups = state.loopCleanups()
++        const outerBreakCleanups = state.breakCleanups()
++        const outerContinueCleanups = state.continueCleanups()
+         ast.node(n).*.breakLabel = state.newLabel()
+         ast.node(n).*.continueLabel = state.newLabel()
+         state.setBreakTarget(ast.node(n).*.breakLabel)
+@@ -895,14 +905,16 @@ fn statementRest(token: usize) -> usize {
+         ast.node(n).*.then = statement()
+         state.setBreakTarget(outerBreak)
+         state.setContinueTarget(outerContinue)
+-        state.setLoopCleanups(outerCleanups)
++        state.setBreakCleanups(outerBreakCleanups)
++        state.setContinueCleanups(outerContinueCleanups)
+         return n
+     }
+     if cursor.consume(names.K_DO) {
+         const n = ast.make(ast.DO, token)
+         const outerBreak = state.breakTarget()
+         const outerContinue = state.continueTarget()
+-        const outerCleanups = state.loopCleanups()
++        const outerBreakCleanups = state.breakCleanups()
++        const outerContinueCleanups = state.continueCleanups()
+         ast.node(n).*.breakLabel = state.newLabel()
+         ast.node(n).*.continueLabel = state.newLabel()
+         state.setBreakTarget(ast.node(n).*.breakLabel)
+@@ -911,7 +923,8 @@ fn statementRest(token: usize) -> usize {
+         ast.node(n).*.then = statement()
+         state.setBreakTarget(outerBreak)
+         state.setContinueTarget(outerContinue)
+-        state.setLoopCleanups(outerCleanups)
++        state.setBreakCleanups(outerBreakCleanups)
++        state.setContinueCleanups(outerContinueCleanups)
+         cursor.expect(names.K_WHILE)
+         cursor.expect(names.P_LPAREN)
+         ast.node(n).*.cond = fullExpression(true)
+@@ -933,16 +946,19 @@ fn statementRest(token: usize) -> usize {
+         }
+         ast.node(n).*.name = tokens.name(cursor.expectIdent())
+         cursor.expect(names.P_SEMI)
+-        state.addGoto(n)
+-        return n
++        // (C++: in a block, for the objects it leaves: resolveGotos.)
++        const block = if standard.cpp && state.cleanupCount() != 0 { ast.make(ast.BLOCK, token) } else { 0 }
++        if block != 0 { ast.node(block).*.body = n }
++        state.addGoto(n, block)
++        return if block != 0 { block } else { n }
+     }
+     if cursor.consume(names.K_BREAK) {
+         cursor.expect(names.P_SEMI)
+-        return jump(state.breakTarget(), token, "stray break")
++        return jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
+     }
+     if cursor.consume(names.K_CONTINUE) {
+         cursor.expect(names.P_SEMI)
+-        return jump(state.continueTarget(), token, "stray continue")
++        return jump(state.continueTarget(), state.continueCleanups(), token, "stray continue")
+     }
+     if cursor.isIdent() && cursor.isToken(cursor.peekNext(), names.P_COLON) {
+         const n = ast.make(ast.LABEL, token)
+@@ -952,8 +968,10 @@ fn statementRest(token: usize) -> usize {
+         cursor.advance()
+         decl.stdAttributes()
+         const ignored = decl.attributes()
+-        ast.node(n).*.lhs = caseBody()
++        // (Before its statement, which may be a declaration: `again: T t;`,
++        // t not made yet at the label.)
+         state.addLabel(n)
++        ast.node(n).*.lhs = caseBody()
+         return n
+     }
+     if cursor.consume(names.P_LBRACE) { return compoundStatement() }
+@@ -972,22 +990,18 @@ fn caseBody() -> usize {
+     return statement()
+ }
+ 
+-// Points every goto of the function at its label.
++// Points every goto of the function at its label (called where the
++// function's body ends, the function still being read: C++'s gotos get
++// the destruction of the objects they leave).
+ pub fn resolveGotos() -> void {
+     var g = state.gotos()
+     while g != 0 {
+         const n = state.cellNode(g)
+         var l = state.labels()
+-        var found: u32 = 0
+-        while l != 0 {
+-            if ast.node(state.cellNode(l)).*.name == ast.node(n).*.name {
+-                found = ast.node(state.cellNode(l)).*.label
+-                break
+-            }
+-            l = state.cellNext(l)
+-        }
+-        if found == 0 { ast.errorAt(n, "use of undeclared label") }
+-        ast.node(n).*.label = found
++        while l != 0 && ast.node(state.cellNode(l)).*.name != ast.node(n).*.name { l = state.cellNext(l) }
++        if l == 0 { ast.errorAt(n, "use of undeclared label") }
++        ast.node(n).*.label = ast.node(state.cellNode(l)).*.label
++        if state.gotoBlock(g) != 0 { cpp.gotoStatement(state.gotoBlock(g), n, state.gotoCleanups(g), state.labelCleanups(l)) }
+         g = state.cellNext(g)
+     }
+ }
+diff --git a/compiler/cc/tests/cpp/jumpdestructors.cpp b/compiler/cc/tests/cpp/jumpdestructors.cpp
+new file mode 100644
+index 000000000..9d78be53d
+--- /dev/null
++++ b/compiler/cc/tests/cpp/jumpdestructors.cpp
+@@ -0,0 +1,139 @@
++// The objects a jump leaves are destroyed, each once and innermost first:
++// `continue` inside a switch inside a loop leaves the loop body's objects
++// too, a goto out of a block the block's, a goto back past a declaration
++// the declared object (made anew the next time around).
++#include <stdio.h>
++
++static int made, live;
++struct Trace {
++    int id;
++    Trace(int i) : id(i) { made++; live++; }
++    Trace(const Trace &o) : id(o.id) { made++; live++; }
++    ~Trace() { live--; printf("~%d ", id); }
++};
++
++static void continues() {
++    for (int i = 0; i < 4; i++) {
++        Trace outer(i * 10);
++        switch (i) {
++        case 1: {
++            Trace inner(i * 10 + 1);
++            continue;
++        }
++        case 2:
++            continue;
++        case 3:
++            break;
++        default:
++            break;
++        }
++        printf("end %d ", i);
++    }
++    printf("| live %d\n", live);
++    int n = 0;
++    while (n < 3) {
++        Trace t(100 + n);
++        n++;
++        switch (n) {
++        case 2:
++            switch (n) {
++            default:
++                if (Trace c = Trace(200); c.id) continue;
++            }
++        }
++        printf("tail %d ", n);
++    }
++    printf("| live %d\n", live);
++    int items[] = { 1, 2, 3 };
++    for (int item : items) {
++        Trace t(300 + item);
++        do {
++            Trace u(310 + item);
++            switch (item) {
++            case 2: continue;
++            case 3: break;
++            }
++            printf("after %d ", item);
++        } while (0);
++        switch (item) {
++        case 1: continue;
++        }
++        printf("tail %d ", item);
++    }
++    printf("| live %d\n", live);
++}
++
++static void forward(int c) {
++    Trace first(1);
++    {
++        Trace second(2);
++        for (int i = 0; i < 3; i++) {
++            Trace third(3);
++            {
++                Trace fourth(4);
++                if (i == c) goto out;
++            }
++            printf("round %d ", i);
++        }
++        if (c == 5) goto end;
++    }
++out:
++    printf("out ");
++end:
++    printf("end ");
++}
++
++static void backward(int n) {
++again:
++    Trace t(n);
++    if (--n > 0) goto again;
++    printf("done ");
++}
++
++static int retry(int n) {
++    Trace whole(50);
++    {
++    retry:
++        Trace part(60 + n);
++        if (n-- > 0) {
++            Trace extra(70 + n);
++            goto retry;
++        }
++        if (n < -1) goto finished;
++        n = -5;
++    }
++    {
++        Trace other(80);
++        goto finished;
++    }
++finished:
++    return n;
++}
++
++static int within(int n) {
++    // (A goto among objects made before both: none destroyed.)
++    Trace t(90);
++    int sum = 0;
++loop:
++    sum += n;
++    if (--n > 0) goto loop;
++    return sum;
++}
++
++int main() {
++    continues();
++    forward(0);
++    printf("| live %d\n", live);
++    forward(1);
++    printf("| live %d\n", live);
++    forward(5);
++    printf("| live %d\n", live);
++    backward(3);
++    printf("| live %d\n", live);
++    int r = retry(2);
++    printf("| %d live %d\n", r, live);
++    r = within(4);
++    printf("| %d live %d\n", r, live);
++    printf("made %d\n", made);
++    return live;
++}
+diff --git a/compiler/cc/tests/cpp/jumpdestructors.expected b/compiler/cc/tests/cpp/jumpdestructors.expected
+new file mode 100644
+index 000000000..a5573b000
+--- /dev/null
++++ b/compiler/cc/tests/cpp/jumpdestructors.expected
+@@ -0,0 +1,11 @@
++end 0 ~0 ~11 ~10 ~20 end 3 ~30 | live 0
++tail 1 ~100 ~200 ~101 tail 3 ~102 | live 0
++after 1 ~311 ~301 ~312 tail 2 ~302 after 3 ~313 tail 3 ~303 | live 0
++~4 ~3 ~2 out end ~1 | live 0
++~4 round 0 ~3 ~4 ~3 ~2 out end ~1 | live 0
++~4 round 0 ~3 ~4 round 1 ~3 ~4 round 2 ~3 ~2 end ~1 | live 0
++~3 ~2 done ~1 | live 0
++~71 ~62 ~70 ~61 ~60 ~80 ~50 | -5 live 0
++~90 | 10 live 0
++made 44
++exit 0
+-- 
+2.43.0
+
+
+From 59c62b2579c47a32e6d6d1fda4f81742fbfaeb4c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:02:47 +0000
+Subject: [PATCH 2/2] mlx-cc: a temporary lives as long as the reference bound
+ to it
+
+A reference extended only the temporary it named itself. One bound to a
+member, a base or an element of the temporary, or set as a member of an
+aggregate made by braces, was left dangling at the end of the full
+expression, and a static reference (or a static object's) pointed into
+the frame of the function that ran its initializer.
+
+typing.toReference's address is now walked down to the temporaries it
+stands on (cpp.noteBound); what the braces of an object bind is noted for
+that object and handed on when a prvalue initializes another one
+(takeBound); extendBound puts them on the cleanup stack before the
+object, or, for a static one, makes them in static objects of their own.
+`static Number n = { 6, 7 };` of a class with a `const int &` took the 6
+as the address: a reference in a static initializer is bound first.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/README.md                        |   6 +-
+ compiler/cc/cpp.mlx                          | 303 ++++++++++++++++---
+ compiler/cc/decl.mlx                         |  62 ++--
+ compiler/cc/epoch.mlx                        |   7 +-
+ compiler/cc/initializer.mlx                  |  14 +-
+ compiler/cc/state.mlx                        |  34 ++-
+ compiler/cc/tests/cpp/boundlifetime.cpp      |  88 ++++++
+ compiler/cc/tests/cpp/boundlifetime.expected |  27 ++
+ 8 files changed, 460 insertions(+), 81 deletions(-)
+ create mode 100644 compiler/cc/tests/cpp/boundlifetime.cpp
+ create mode 100644 compiler/cc/tests/cpp/boundlifetime.expected
+
+diff --git a/compiler/cc/README.md b/compiler/cc/README.md
+index 47439db1d..09a6b343e 100644
+--- a/compiler/cc/README.md
++++ b/compiler/cc/README.md
+@@ -537,8 +537,10 @@ initializers, default arguments, converting constructors used
+ implicitly, the implicit default and copy constructors member by
+ member), destructors called when a scope ends (also on `return`,
+ `break`, `continue` and `goto`), for temporaries at the end of their
+-expression, for parameters passed by value, by `delete` and
+-`delete[]`, static data members and static member functions, nested
++expression (one a reference is bound to, or whose member or element it
++is bound to, a reference member set by braces too, lives as long as the
++reference: `extendBound`, in a static object of its own for a static
++one), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
+ classes, enums and typedefs of a class, friends (declared in the class,
+ defined there too), operator functions as members or free functions
+ (argument-dependent lookup for the latter: `operator<<` of a stream's
+diff --git a/compiler/cc/cpp.mlx b/compiler/cc/cpp.mlx
+index be0886687..206b1575d 100644
+--- a/compiler/cc/cpp.mlx
++++ b/compiler/cc/cpp.mlx
+@@ -1941,6 +1941,10 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
+     const vtt = pendingVtt
+     pendingVtt = 0
+     completeIfNeeded(ty)
++    if count == 1 && state.aggregate() != 0 {
++        typing.addType(base.getWord(args))
++        if isClassType(ty) && sameClass(types.unqualified(ast.typeOf(base.getWord(args))), types.unqualified(ty)) { takeBound(base.getWord(args), state.aggregate()) }
++    }
+     if ast.kindOf(address) == ast.ADDR && ast.kindOf(ast.node(address).*.lhs) == ast.MEMBER && types.member(ast.node(ast.node(address).*.lhs).*.member).*.bitWidth > 0 && count <= 1 {
+         // A bit-field (`m_isFinalized(false)`, `Tri m : 2 { ... }`, a
+         // member copied): stored into its bits, not its unit.
+@@ -2181,20 +2185,27 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
+         if types.isReference(ty) {
+             // A reference member given `{ }` (`.symbolTable = { }` of
+             // CSSCalc::EvaluationOptions): bound to a temporary of the
+-            // referenced type, which lives as long as the block does,
+-            // like one bound to a reference variable.
++            // referenced type.
+             if !standard.cpp { tokens.errorAt(token, "a reference member needs an initializer") }
+             const made = temporaryObject(types.unqualified(types.baseOf(ty)), 0, 0, token)
+-            extendTemporary(made)
+-            return typed(ast.binary(ast.ASSIGN, target, made, token))
++            return boundMember(target, made, token)
+         }
+         return typed(ast.binary(ast.ASSIGN, target, number(0, types.intOf(), token), token))
+     }
++    if count == 1 && types.isReference(ty) { return boundMember(target, base.getWord(args), token) }
+     if count == 1 { return typed(ast.binary(ast.ASSIGN, target, base.getWord(args), token)) }
+     tokens.errorAt(token, "too many initializers")
+     return 0
+ }
+ 
++// The reference member `target` bound to `value`; a temporary it is
++// bound to lives as long as the object whose braces are read.
++fn boundMember(target: usize, value: usize, token: usize) -> usize {
++    const n = typed(ast.binary(ast.ASSIGN, target, value, token))
++    if state.aggregate() != 0 { noteBound(ast.node(n).*.rhs, true, state.aggregate()) }
++    return n
++}
++
+ // Whether the class is an aggregate: no constructors, no virtual
+ // functions, no virtual base (`T{a, b}` sets its members in order, its
+ // bases first: C++17's `Exposed<C> { color }`, Exposed's base C made of
+@@ -2557,7 +2568,10 @@ pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> us
+     const tmp = newTemp(ty, token)
+     ast.obj(tmp).*.isMadeTemporary = true
+     const before = state.currentTemporaries()
++    const outer = state.aggregate()
++    state.setAggregate(0)
+     const init = construct(addressOf(variable(tmp, token), token), ty, args, count, token)
++    state.setAggregate(outer)
+     const made = base.alloc(24)
+     base.putWord(made, args)
+     base.putWord(made + 8, count)
+@@ -2580,7 +2594,10 @@ pub fn bracedTemporary(ty: usize, token: usize) -> usize {
+     ast.obj(tmp).*.isMadeTemporary = true
+     const address = addressOf(variable(tmp, token), token)
+     const before = state.currentTemporaries()
++    const outer = state.aggregate()
++    state.setAggregate(tmp)
+     const init = braceInitializer(address, ty, token)
++    state.setAggregate(outer)
+     const madeTemporaries = state.temporariesSince(before)
+     if hasDestructor(ty) { state.addTemporary(tmp) }
+     // (Made by a constructor of the braces' arguments: an object of the
+@@ -3142,7 +3159,10 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
+         ast.node(n).*.els = indirectArgument(ast.node(value).*.els, ty, token)
+     } else {
+         const tmp = newTemp(ty, token)
++        const outer = state.aggregate()
++        state.setAggregate(0)
+         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
++        state.setAggregate(outer)
+         n = ast.binary(ast.COMMA, init, addressOf(variable(tmp, token), token), token)
+     }
+     ast.node(n).*.ty = pointer
+@@ -3171,7 +3191,10 @@ pub fn consumed(value: usize) -> usize {
+     if needsSpecialCopy(ty) && isObject {
+         const token = ast.tokenOf(value)
+         const tmp = newTemp(ty, token)
++        const outer = state.aggregate()
++        state.setAggregate(0)
+         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
++        state.setAggregate(outer)
+         const n = ast.binary(ast.COMMA, init, variable(tmp, token), token)
+         ast.node(n).*.ty = ty
+         return n
+@@ -3365,30 +3388,181 @@ fn madeByConstructor(value: usize) -> bool {
+     return ast.obj(tmp).*.isMadeTemporary && ast.obj(tmp).*.madeFrom != 0
+ }
+ 
+-// `const T &r = f();` (or `= c ? a : T()`): the temporary the reference
+-// binds to lives as long as the reference ([class.temporary]): taken off
+-// the expression's temporaries, destroyed when the block ends.
+-pub fn extendTemporary(bound: usize) -> void {
+-    var n = bound
+-    while true {
+-        const k = ast.kindOf(n)
+-        if k == ast.ADDR || k == ast.CAST {
+-            n = ast.node(n).*.lhs
+-        } else if k == ast.COMMA {
+-            n = ast.node(n).*.rhs
++// The temporaries a reference bound to `n` keeps alive, noted for the
++// object `owner` ([class.temporary]/6): the one it is bound to, or whose
++// member, base or array element it is bound to, through the casts, commas
++// and conditions around it. `address`: n is the address bound (what
++// typing.toReference makes), not the object there; what a pointer or a
++// reference read points at is no temporary's.
++fn noteBound(n: usize, address: bool, owner: usize) -> void {
++    const node = ast.node(n)
++    const k = node.*.kind
++    if k == ast.COMMA {
++        noteBound(node.*.rhs, address, owner)
++    } else if k == ast.COND {
++        noteBound(node.*.then, address, owner)
++        noteBound(node.*.els, address, owner)
++    } else if k == ast.CAST {
++        noteBound(node.*.lhs, address, owner)
++    } else if address {
++        if k == ast.ADDR {
++            noteBound(node.*.lhs, false, owner)
++        } else if k == ast.ADD {
++            noteBound(node.*.lhs, true, owner)
+         } else {
+-            break
+-        }
++            typing.addType(n)
++            const ty = ast.typeOf(n)
++            if types.kind(ty) == types.ARRAY || (k == ast.FUNCALL && isClassType(ty)) { noteBound(n, false, owner) }
++        }
++    } else if k == ast.MEMBER {
++        // (A reference member names another object.)
++        if !types.isReference(types.member(node.*.member).*.ty) { noteBound(node.*.lhs, false, owner) }
++    } else if k == ast.DEREF {
++        noteBound(node.*.lhs, true, owner)
++    } else if k == ast.FUNCALL {
++        if node.*.returnBuffer != 0 { state.addBound(owner, node.*.returnBuffer) }
++    } else if k == ast.VAR {
++        const o = node.*.variable
++        // (Not a member bound to another member of its own object.)
++        if ast.obj(o).*.name == 0 && ast.obj(o).*.isLocal && o != owner { state.addBound(owner, o) }
++    }
++}
++
++// The object `owner` made from the prvalue `value`: the temporaries bound
++// to value's reference members (its initializer_lists' arrays) are bound
++// to the owner's.
++fn takeBound(value: usize, owner: usize) -> void {
++    const node = ast.node(value)
++    const k = node.*.kind
++    if k == ast.COMMA {
++        takeBound(node.*.rhs, owner)
++    } else if k == ast.COND {
++        takeBound(node.*.then, owner)
++        takeBound(node.*.els, owner)
++    } else if k == ast.VAR && node.*.variable != owner {
++        const tmp = node.*.variable
++        if ast.obj(tmp).*.name != 0 { return }
++        const c = boundOf(tmp, state.bound())
++        if c != 0 { takeBoundCells(tmp, c, owner) }
++    }
++}
++
++// (In the order they were bound: the list has the last one first.)
++fn takeBoundCells(from: usize, c: usize, owner: usize) -> void {
++    const earlier = boundOf(from, state.cellNext(c))
++    if earlier != 0 { takeBoundCells(from, earlier, owner) }
++    if state.boundTemporary(c) != owner { state.addBound(owner, state.boundTemporary(c)) }
++}
++
++// The first cell of a temporary bound for `owner` from the cell `from`
++// on; 0 for none.
++fn boundOf(owner: usize, from: usize) -> usize {
++    var c = from
++    while c != 0 && state.cellNode(c) != owner { c = state.cellNext(c) }
++    return c
++}
++
++// The temporaries bound for `owner`, a declared object, made to live as
++// long as it: those of a local taken off the expression's temporaries and
++// put on the cleanup stack (before the object itself: they were made
++// first), those of a static object made in static objects of their own.
++// What the initializer starts with (0 for nothing).
++fn extendBound(owner: usize, token: usize) -> usize {
++    const last = boundOf(owner, state.bound())
++    if last == 0 { return 0 }
++    return extendBoundCells(owner, last, !ast.obj(owner).*.isLocal, owner, token)
++}
++
++fn extendBoundCells(from: usize, c: usize, static: bool, owner: usize, token: usize) -> usize {
++    const earlier = boundOf(from, state.cellNext(c))
++    var n: usize = 0
++    if earlier != 0 { n = extendBoundCells(from, earlier, static, owner, token) }
++    // (Done once: two objects may be bound to each other's members.)
++    state.boundDone(c)
++    const o = state.boundTemporary(c)
++    const inner = boundOf(o, state.bound())
++    if inner != 0 { n = joined(n, extendBoundCells(o, inner, static, owner, token), token) }
++    if static {
++        if ast.obj(o).*.storedAt == 0 { n = joined(n, madeStatic(o, owner, token), token) }
++        if state.isPendingTemporary(o) { state.removeTemporary(o) }
++    } else if state.isPendingTemporary(o) {
++        state.removeTemporary(o)
++        state.pushCleanup(o)
+     }
+-    var held: usize = 0
+-    if ast.kindOf(n) == ast.FUNCALL && ast.node(n).*.returnBuffer != 0 {
+-        held = ast.node(n).*.returnBuffer
+-    } else if ast.kindOf(n) == ast.VAR {
+-        held = ast.node(n).*.variable
++    return n
++}
++
++fn joined(a: usize, b: usize, token: usize) -> usize {
++    if a == 0 { return b }
++    if b == 0 { return a }
++    return sequence(a, b, token)
++}
++
++// The temporary `o` made in a static object of its type (of the thread's
++// when `owner` is), not in the frame: the pointer telling its uses so,
++// set (what the initializer starts with).
++fn madeStatic(o: usize, owner: usize, token: usize) -> usize {
++    const ty = ast.obj(o).*.ty
++    const kept = decl.newAnonymousGlobal(ty, token)
++    const size = types.size(ty)
++    ast.obj(kept).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
++    ast.obj(kept).*.isThreadLocal = ast.obj(owner).*.isThreadLocal
++    ast.obj(kept).*.runtimeInit = true
++    const place = newTemp(types.pointerTo(ty), token)
++    ast.obj(o).*.storedAt = place
++    return typed(ast.binary(ast.ASSIGN, variable(place, token), addressOf(variable(kept, token), token), token))
++}
++
++// `const T &r = f();` (or `= c ? a : T()`, `= T().member`): the reference
++// `owner` bound to the address `bound`, what it is bound to living as
++// long. What the initializer starts with (0 for nothing).
++pub fn extendReference(owner: usize, bound: usize, token: usize) -> usize {
++    noteBound(bound, true, owner)
++    return extendBound(owner, token)
++}
++
++// The statement of `init`, a declaration's initializer: what it extends
++// (`before`, extendBound's) first, its temporaries' ends after it, and
++// the ones extended (on the cleanup stack from `height` on) known to an
++// exception.
++pub fn initializerStatement(before: usize, init: usize, height: usize, token: usize) -> usize {
++    return statementOf(extended(before, init, height, token), token)
++}
++
++fn extended(before: usize, init: usize, height: usize, token: usize) -> usize {
++    var n = flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
++    var index = height
++    while index < state.cleanupCount() {
++        const o = state.cleanupAt(index)
++        if ast.obj(o).*.destroyGuard == 0 { n = listed(o, n, token) }
++        index += 1
++    }
++    return n
++}
++
++// Whether the class (or array of one) has a member that is a reference
++// or an object with one: braces may bind it to a temporary.
++pub fn hasReferenceMember(ty: usize) -> bool {
++    var plain = types.unqualified(ty)
++    while types.kind(plain) == types.ARRAY { plain = types.unqualified(types.baseOf(plain)) }
++    if types.kind(plain) != types.STRUCT && types.kind(plain) != types.UNION { return false }
++    var m = types.at(plain).*.members
++    while m != 0 {
++        const mt = types.member(m).*.ty
++        if types.isReference(mt) || hasReferenceMember(mt) { return true }
++        m = types.member(m).*.next
+     }
+-    if held == 0 || !state.isPendingTemporary(held) { return }
+-    state.removeTemporary(held)
+-    state.pushCleanup(held)
++    return false
++}
++
++// An expression within braces: what its own temporaries bind is not the
++// object's the braces make.
++fn assignWithin() -> usize {
++    const outer = state.aggregate()
++    state.setAggregate(0)
++    const e = expr.assign()
++    state.setAggregate(outer)
++    return e
+ }
+ 
+ // `c ? T(...) : object` of the class `ty` with a destructor: one result
+@@ -5717,7 +5891,10 @@ pub fn readArguments(closer: u32) -> (usize, usize) {
+     const MAX_ARGS: usize = 4096
+     const mark = base.scratchMark()
+     const given = base.scratchWords(MAX_ARGS)
++    const outer = state.aggregate()
++    state.setAggregate(0)
+     const count = expr.argumentList(closer, given, MAX_ARGS)
++    state.setAggregate(outer)
+     const kept = base.keptWords(given, count)
+     base.releaseScratch(mark)
+     return -> (kept, count)
+@@ -6500,7 +6677,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
+         const start = cursor.save()
+         const outerTemporaries = state.takeTemporaries()
+         state.setTemporaries(outerTemporaries)
+-        const e = typed(expr.assign())
++        const e = typed(assignWithin())
+         const from = ast.typeOf(e)
+         if cursor.is(names.P_ELLIPSIS) || expr.conversionRank(from, plain) > 0 || types.kind(types.referenced(from)) == types.VOID {
+             return construct(address, ty, argumentList(e, 0), 1, token)
+@@ -6509,7 +6686,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
+         cursor.restore(start)
+         return elidedAggregate(address, plain, token)
+     }
+-    return construct(address, ty, argumentList(typed(expr.assign()), 0), 1, token)
++    return construct(address, ty, argumentList(typed(assignWithin()), 0), 1, token)
+ }
+ 
+ // The aggregate class `ty` at `address` made of the elements at the
+@@ -6624,7 +6801,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
+     const seen = scope.packSeen
+     scope.packSeen = 0
+     const where = elementAddress(address, element, number(index, types.longOf(), token), token)
+-    var n = construct(where, element, argumentList(typed(expr.assign()), 0), 1, token)
++    var n = construct(where, element, argumentList(typed(assignWithin()), 0), 1, token)
+     var made: i64 = 1
+     if standard.cpp && cursor.is(names.P_ELLIPSIS) && scope.packIndex < 0 {
+         const holder = scope.packSeen
+@@ -6637,7 +6814,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
+             scope.packIndex = e
+             cursor.restore(start)
+             const at_ = elementAddress(address, element, number(index + e, types.longOf(), token), token)
+-            n = sequence(n, construct(at_, element, argumentList(typed(expr.assign()), 0), 1, token), token)
++            n = sequence(n, construct(at_, element, argumentList(typed(assignWithin()), 0), 1, token), token)
+             scope.packIndex = -1
+             e += 1
+         }
+@@ -6786,7 +6963,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
+         // not the copy.)
+         const outerTemporaries = state.takeTemporaries()
+         state.setTemporaries(outerTemporaries)
+-        const e = expr.assign()
++        const e = assignWithin()
+         typing.addType(e)
+         if sameClass(types.unqualified(types.referenced(ast.typeOf(e))), ty) && (cursor.is(names.P_RBRACE) || (cursor.is(names.P_COMMA) && cursor.isToken(cursor.peekNext(), names.P_RBRACE))) {
+             const ignored = cursor.consume(names.P_COMMA)
+@@ -6884,7 +7061,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
+     }
+     // A scalar: `{}` is zero, `{v}` is v.
+     if cursor.consumeEnd() { return construct(address, ty, 0, 0, token) }
+-    const value = expr.assign()
++    const value = assignWithin()
+     if !cursor.consumeEnd() { cursor.fail("expected '}'") }
+     return construct(address, ty, argumentList(value, 0), 1, token)
+ }
+@@ -6896,6 +7073,9 @@ pub fn localObject(local: usize, token: usize) -> usize {
+     var ty = ast.obj(local).*.ty
+     const address = addressOf(variable(local, token), token)
+     var init: usize = 0
++    const outer = state.aggregate()
++    state.setAggregate(local)
++    const height = state.cleanupCount()
+     if cursor.consume(names.P_LPAREN) {
+         const args = readArguments(names.P_RPAREN)
+         init = construct(address, ty, args.0, args.1, token)
+@@ -6908,26 +7088,41 @@ pub fn localObject(local: usize, token: usize) -> usize {
+             ast.obj(local).*.ty = ty
+         }
+     } else if cursor.consume(names.P_ASSIGN) {
+-        init = initializeFrom(local, address, ty, expr.assign(), token)
++        init = initializeFrom(local, address, ty, assignWithin(), token)
+     } else {
+         init = construct(address, ty, 0, 0, token)
+     }
+-    if hasDestructor(ty) { state.pushCleanup(local) }
+-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
++    state.setAggregate(outer)
++    return localMade(local, init, height, token)
++}
++
++// The statement making the local `local` by `init`: the temporaries bound
++// to its reference members live as long (extendBound; the cleanup stack
++// was `height` high before), and it is on the cleanup stack after them
++// when it has a destructor.
++fn localMade(local: usize, init: usize, height: usize, token: usize) -> usize {
++    const before = extendBound(local, token)
++    const made = extended(before, init, height, token)
++    if hasDestructor(ast.obj(local).*.ty) { state.pushCleanup(local) }
++    return statementOf(listed(local, made, token), token)
+ }
+ 
+ // `auto x = value`, the value read already: the statement making x
+ // (0 for none); x on the cleanup stack when it has a destructor.
+ pub fn localObjectFrom(local: usize, value: usize, token: usize) -> usize {
+     const ty = ast.obj(local).*.ty
++    const height = state.cleanupCount()
+     var init: usize = 0
+     if isObjectType(ty) {
++        const outer = state.aggregate()
++        state.setAggregate(local)
+         init = initializeFrom(local, addressOf(variable(local, token), token), ty, value, token)
+-        if hasDestructor(ty) { state.pushCleanup(local) }
++        state.setAggregate(outer)
+     } else {
++        if isClassType(ty) { takeBound(value, local) }
+         init = typed(ast.binary(ast.ASSIGN, variable(local, token), value, token))
+     }
+-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
++    return localMade(local, init, height, token)
+ }
+ 
+ // -fexceptions: after `made` (the expression making the local `local`),
+@@ -7056,6 +7251,26 @@ fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
+ // time its declaration runs (a guard beside it says so); the statement.
+ // `static T *p = f();` in a function: the assignment made the first
+ // time the declaration runs (a guard beside it says so); the statement.
++// The static object `o` made by `init`: with the temporaries bound to its
++// reference members, which live as long.
++fn staticMade(o: usize, init: usize, token: usize) -> usize {
++    const before = extendBound(o, token)
++    return flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
++}
++
++// `assigned`, a reference in the static object `o` assigned: what it is
++// bound to is static too.
++pub fn boundStatically(o: usize, assigned: usize) -> usize {
++    const token = ast.tokenOf(assigned)
++    const before = extendReference(o, ast.node(assigned).*.rhs, token)
++    return if before != 0 { typed(sequence(before, assigned, token)) } else { assigned }
++}
++
++pub fn staticReference(o: usize, bound: usize, assigned: usize, token: usize) -> usize {
++    const before = extendReference(o, bound, token)
++    return staticLocalOnce(if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
++}
++
+ pub fn staticLocalOnce(assignments: usize, token: usize) -> usize {
+     const flag = newGuard(token)
+     return onceGuarded(flag, flushTemporaries(assignments, false, token), token)
+@@ -7079,6 +7294,8 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
+     const flag = newGuard(token)
+     const address = addressOf(variable(o, token), token)
+     var init: usize = 0
++    const outer = state.aggregate()
++    state.setAggregate(o)
+     if cursor.consume(names.P_LPAREN) {
+         const args = readArguments(names.P_RPAREN)
+         init = construct(address, ty, args.0, args.1, token)
+@@ -7089,11 +7306,12 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
+         init = braceInitializer(address, ty, token)
+         staticListArrays = outerStatic
+     } else if cursor.consume(names.P_ASSIGN) {
+-        init = construct(address, ty, argumentList(expr.assign(), 0), 1, token)
++        init = construct(address, ty, argumentList(assignWithin(), 0), 1, token)
+     } else {
+         init = construct(address, ty, 0, 0, token)
+     }
+-    init = flushTemporaries(init, false, token)
++    state.setAggregate(outer)
++    init = staticMade(o, init, token)
+     if isNothing(init) { return 0 }
+     // (A constexpr one made at compile time when its constructor can be
+     // run on constants, as a global's is.)
+@@ -7259,13 +7477,15 @@ pub fn globalObject(o: usize, token: usize) -> void {
+     }
+     const address = addressOf(variable(o, token), token)
+     var init: usize = 0
++    const outer = state.aggregate()
++    state.setAggregate(o)
+     if cursor.consume(names.P_LPAREN) {
+         const args = readArguments(names.P_RPAREN)
+         init = construct(address, ty, args.0, args.1, token)
+     } else if bracedCopyAhead(ty) {
+         // `T x { f() }`, f giving a T: as `T x = f()`.
+         cursor.advance()
+-        const value = expr.assign()
++        const value = assignWithin()
+         const ignoredComma = cursor.consume(names.P_COMMA)
+         cursor.expect(names.P_RBRACE)
+         init = construct(address, ty, argumentList(value, 0), 1, token)
+@@ -7289,12 +7509,13 @@ pub fn globalObject(o: usize, token: usize) -> void {
+             if size > 0 { ast.obj(o).*.initData = base.alloc(@intCast(usize, size)) }
+         }
+     } else if cursor.consume(names.P_ASSIGN) {
+-        const value = expr.assign()
++        const value = assignWithin()
+         init = construct(address, ty, argumentList(value, 0), 1, token)
+     } else {
+         init = construct(address, ty, 0, 0, token)
+     }
+-    init = flushTemporaries(init, false, token)
++    state.setAggregate(outer)
++    init = staticMade(o, init, token)
+     if !isNothing(init) {
+         typing.addType(init)
+         // (Made at compile time when its constructor can be run on
+diff --git a/compiler/cc/decl.mlx b/compiler/cc/decl.mlx
+index 472596789..15af6982e 100644
+--- a/compiler/cc/decl.mlx
++++ b/compiler/cc/decl.mlx
+@@ -3602,52 +3602,29 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
+                 }
+                 const bound = scope.bindVariable(name, o)
+                 var given = autoValue
+-                if given == 0 {
+-                    if cursor.consume(names.P_ASSIGN) {
+-                        given = expr.assign()
+-                    } else if cursor.consume(names.P_LPAREN) {
+-                        given = expr.assign()
+-                        cursor.expect(names.P_RPAREN)
+-                    } else if cursor.consume(names.P_LBRACE) {
+-                        given = expr.assign()
+-                        cursor.expect(names.P_RBRACE)
+-                    } else {
+-                        tokens.errorAt(token, "a reference needs an initializer")
+-                    }
+-                }
++                if given == 0 { given = referenceInitializer(ty, token) }
+                 const target = ast.variableNode(o, token)
+                 ast.node(target).*.ty = ty
+-                const assigned = ast.binary(ast.ASSIGN, target, typing.toReference(given, ty), token)
++                const reached = typing.toReference(given, ty)
++                const assigned = ast.binary(ast.ASSIGN, target, reached, token)
+                 ast.node(assigned).*.ty = ty
+                 ast.obj(o).*.runtimeInit = true
+-                const statement = cpp.staticLocalOnce(assigned, token)
++                const statement = cpp.staticReference(o, reached, assigned, token)
+                 if head == 0 { head = statement } else { ast.node(tail).*.next = statement }
+                 tail = statement
+                 continue
+             }
+             const local = newLocal(name, ty, token)
+-            // (`T &r = e`, `T &r(e)`, `T &r{e}`.)
+             var given = autoValue
+-            if given == 0 {
+-                if cursor.consume(names.P_ASSIGN) {
+-                    given = expr.assign()
+-                } else if standard.cpp && cursor.consume(names.P_LPAREN) {
+-                    given = expr.assign()
+-                    cursor.expect(names.P_RPAREN)
+-                } else if standard.cpp && cursor.consume(names.P_LBRACE) {
+-                    given = expr.assign()
+-                    cursor.expect(names.P_RBRACE)
+-                } else {
+-                    tokens.errorAt(token, "a reference needs an initializer")
+-                }
+-            }
++            if given == 0 { given = referenceInitializer(ty, token) }
+             const bound = typing.toReference(given, ty)
+-            if standard.cpp { cpp.extendTemporary(bound) }
++            const height = state.cleanupCount()
++            const before = if standard.cpp { cpp.extendReference(local, bound, token) } else { 0 }
+             const target = ast.variableNode(local, token)
+             ast.node(target).*.ty = ty
+             const init = ast.binary(ast.ASSIGN, target, bound, token)
+             ast.node(init).*.ty = ty
+-            const statement = ast.unary(ast.EXPR_STMT, cpp.flushTemporaries(init, false, token), token)
++            const statement = cpp.initializerStatement(before, init, height, token)
+             if head == 0 { head = statement } else { ast.node(tail).*.next = statement }
+             tail = statement
+         } else if a.*.isExtern {
+@@ -3737,9 +3714,10 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
+                     if head == 0 { head = statement } else { ast.node(tail).*.next = statement }
+                     tail = statement
+                 }
+-            } else if standard.cpp && (cpp.completeIfNeeded(ty) || cpp.isObjectType(ty) || cursor.is(names.P_LBRACE) || (cpp.isClassType(ty) && cursor.is(names.P_LPAREN))) {
++            } else if standard.cpp && (cpp.completeIfNeeded(ty) || cpp.isObjectType(ty) || cursor.is(names.P_LBRACE) || (cpp.isClassType(ty) && cursor.is(names.P_LPAREN)) || (cursor.is(names.P_ASSIGN) && cpp.hasReferenceMember(ty))) {
+                 // (A class without constructors made with parentheses too,
+-                // `Q q(1, 2.5)`: C++20's aggregate initialization.)
++                // `Q q(1, 2.5)`: C++20's aggregate initialization; one with
++                // a reference member, which may be bound to a temporary.)
+                 const statement = cpp.localObject(local, token)
+                 if statement != 0 {
+                     if head == 0 { head = statement } else { ast.node(tail).*.next = statement }
+@@ -3813,6 +3791,24 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
+     return block
+ }
+ 
++// What the reference of type `ty` is bound to, after its declarator: `=
++// e`, `(e)`, `{e}`, and `= {...}` of a class, a temporary the braces make.
++fn referenceInitializer(ty: usize, token: usize) -> usize {
++    if cursor.consume(names.P_ASSIGN) {
++        if !cursor.is(names.P_LBRACE) { return expr.assign() }
++        if cpp.isClassType(types.unqualified(types.baseOf(ty))) { return cpp.bracedValue(cpp.bracedArgument(cursor.peek()), types.baseOf(ty)) }
++    }
++    if cursor.consume(names.P_LPAREN) {
++        const e = expr.assign()
++        cursor.expect(names.P_RPAREN)
++        return e
++    }
++    if !cursor.consume(names.P_LBRACE) { tokens.errorAt(token, "a reference needs an initializer") }
++    const e = expr.assign()
++    cursor.expect(names.P_RBRACE)
++    return e
++}
++
+ // `T x = e;` of a class T without constructors (at the `=`): whether e
+ // is of another class with a conversion to T (`VkFoo info =
+ // vk::initVulkanStructure();`, a conversion operator template); then
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index 277e60568..32f527454 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -746,4 +746,9 @@
+ //      none: an object of a block left, or of a declaration jumped back
+ //      past, leaked and was made over).
+ //      compiler/cc/tests/cpp/jumpdestructors.cpp.
+-pub const CODEGEN_EPOCH: u64 = 141
++// 142: a temporary lives as long as the reference bound to its member, base
++//      or element, or the reference member set by braces, or the static
++//      reference bound to it (made in a static object of its own); a static
++//      object's reference member set by a constant is bound to a temporary,
++//      not to the constant's value as an address.
++pub const CODEGEN_EPOCH: u64 = 142
+diff --git a/compiler/cc/initializer.mlx b/compiler/cc/initializer.mlx
+index 1697eccf8..afc4b40e1 100644
+--- a/compiler/cc/initializer.mlx
++++ b/compiler/cc/initializer.mlx
+@@ -753,6 +753,12 @@ fn writeData(variable: usize, init: usize, ty: usize, buffer: usize, offset: i64
+     }
+     var e = at(init).*.expression
+     if e == 0 { return }
++    // C++: a reference holds the address of what it is bound to (not the
++    // value of `{ 5, 6 }`'s 5 taken for one).
++    if standard.cpp && types.isReference(ty) {
++        typing.addType(e)
++        if !types.isReference(ast.typeOf(e)) { e = typing.toReference(e, ty) }
++    }
+     // C++: an object of a class for a scalar member (a lambda for a
+     // pointer to a function, in a table of callbacks): its conversion.
+     if standard.cpp && k == types.PTR && cpp.isClassType(ast.typeOf(e)) { e = typing.cast(e, ty) }
+@@ -786,7 +792,13 @@ fn writeData(variable: usize, init: usize, ty: usize, buffer: usize, offset: i64
+             target = ast.unary(ast.DEREF, at_, token)
+             typing.addType(target)
+         }
+-        const assigned = ast.binary(ast.ASSIGN, target, typing.cast(e, ty), ast.tokenOf(e))
++        const reference = types.isReference(ty)
++        var assigned = ast.binary(ast.ASSIGN, target, if reference { e } else { typing.cast(e, ty) }, ast.tokenOf(e))
++        if reference {
++            // (Bound to a temporary: that is static too.)
++            ast.node(assigned).*.ty = ty
++            assigned = cpp.boundStatically(variable, assigned)
++        }
+         typing.addType(assigned)
+         if readingStaticLocal {
+             // (A function's static: assigned the first time its
+diff --git a/compiler/cc/state.mlx b/compiler/cc/state.mlx
+index 08d957a3a..4934c4f5d 100644
+--- a/compiler/cc/state.mlx
++++ b/compiler/cc/state.mlx
+@@ -30,6 +30,12 @@ var cleanupTop: usize = 0
+ var breakCleanupHeight: usize = 0
+ var continueCleanupHeight: usize = 0
+ var temporaries: usize = 0
++// The object whose braces are read (a declared one, or a temporary; 0
++// for none), and the temporaries bound to references that keep them
++// alive (cells of the object the reference is, or is a member of, the
++// temporary and next): cpp.mlx's extendBound.
++var bracedObject: usize = 0
++var boundTemporaries: usize = 0
+ const MAX_CLEANUPS: usize = 65536
+ 
+ pub fn startFile(file: u32) -> void {
+@@ -67,6 +73,8 @@ pub fn startFunction(fn_obj: usize) -> void {
+     breakCleanupHeight = 0
+     continueCleanupHeight = 0
+     temporaries = 0
++    bracedObject = 0
++    boundTemporaries = 0
+ }
+ 
+ pub fn endFunction() -> void {
+@@ -168,6 +176,20 @@ pub fn isPendingTemporary(obj: usize) -> bool {
+     return false
+ }
+ 
++pub fn aggregate() -> usize { return bracedObject }
++pub fn setAggregate(obj: usize) -> void { bracedObject = obj }
++
++pub fn addBound(owner: usize, temporary: usize) -> void {
++    const c = base.alloc(24)
++    base.putWord(c, owner)
++    base.putWord(c + 8, boundTemporaries)
++    base.putWord(c + 16, temporary)
++    boundTemporaries = c
++}
++pub fn bound() -> usize { return boundTemporaries }
++pub fn boundDone(c: usize) -> void { base.putWord(c, 0) }
++pub fn boundTemporary(c: usize) -> usize { return base.getWord(c + 16) }
++
+ pub fn currentFunction() -> usize { return function }
+ pub fn locals() -> usize { return localsHead }
+ 
+@@ -231,7 +253,7 @@ pub fn setSwitchNode(node: usize) -> void { currentSwitch = node }
+ // The function being read, kept while a template is instantiated in
+ // its middle: a snapshot, and its restoration.
+ pub fn save() -> usize {
+-    const s = base.alloc(13 * 8 + cleanupTop * 8)
++    const s = base.alloc(14 * 8 + cleanupTop * 8)
+     base.putWord(s, function)
+     base.putWord(s + 8, localsHead)
+     base.putWord(s + 16, gotoCells)
+@@ -244,9 +266,11 @@ pub fn save() -> usize {
+     base.putWord(s + 72, breakCleanupHeight)
+     base.putWord(s + 80, temporaries)
+     base.putWord(s + 88, continueCleanupHeight)
++    base.putWord(s + 96, bracedObject)
++    base.putWord(s + 104, boundTemporaries)
+     var index: usize = 0
+     while index < cleanupTop {
+-        base.putWord(s + 104 + index * 8, base.getWord(cleanupStack + index * 8))
++        base.putWord(s + 112 + index * 8, base.getWord(cleanupStack + index * 8))
+         index += 1
+     }
+     return s
+@@ -266,10 +290,12 @@ pub fn restore(s: usize) -> void {
+     breakCleanupHeight = base.getWord(s + 72)
+     temporaries = base.getWord(s + 80)
+     continueCleanupHeight = base.getWord(s + 88)
++    bracedObject = base.getWord(s + 96)
++    boundTemporaries = base.getWord(s + 104)
+     var index: usize = 0
+     while index < cleanupTop {
+         if cleanupStack == 0 { cleanupStack = base.alloc(MAX_CLEANUPS * 8) }
+-        base.putWord(cleanupStack + index * 8, base.getWord(s + 104 + index * 8))
++        base.putWord(cleanupStack + index * 8, base.getWord(s + 112 + index * 8))
+         index += 1
+     }
+ }
+@@ -307,6 +333,8 @@ pub fn keepState() -> void {
+     base.keepState(@intFromPtr(&breakCleanupHeight), @sizeOf(@typeOf(breakCleanupHeight)))
+     base.keepState(@intFromPtr(&continueCleanupHeight), @sizeOf(@typeOf(continueCleanupHeight)))
+     base.keepState(@intFromPtr(&temporaries), @sizeOf(@typeOf(temporaries)))
++    base.keepState(@intFromPtr(&bracedObject), @sizeOf(@typeOf(bracedObject)))
++    base.keepState(@intFromPtr(&boundTemporaries), @sizeOf(@typeOf(boundTemporaries)))
+     base.keepState(@intFromPtr(&initLocalsHead), @sizeOf(@typeOf(initLocalsHead)))
+ }
+ // --- end of prefix snapshot state ---
+diff --git a/compiler/cc/tests/cpp/boundlifetime.cpp b/compiler/cc/tests/cpp/boundlifetime.cpp
+new file mode 100644
+index 000000000..9cc14f3a7
+--- /dev/null
++++ b/compiler/cc/tests/cpp/boundlifetime.cpp
+@@ -0,0 +1,88 @@
++// A temporary a reference is bound to lives as long as the reference
++// ([class.temporary]/6): also when it is bound to a member or an element
++// of the temporary, when the reference is a member of an aggregate made by
++// braces, and when it is static (until the program ends).
++#include <cstdio>
++#include <cstdlib>
++struct T {
++    const char *name;
++    int value = 42;
++    int array[2] = { 7, 8 };
++    T(const char *name) : name(name) { std::printf("+%s ", name); }
++    T(const T &) = delete;
++    ~T() { value = -1; array[1] = -1; std::printf("-%s ", name); }
++};
++struct D : T { D() : T("derived") {} };
++struct Pair { T first; T second; };
++struct Holder { const T &reference; int k; };
++struct Number { const int &n; int k; };
++struct Outer { Holder held; const T &second; };
++T make(const char *name) { return T(name); }
++// Members bound to members of the object around them.
++struct Inner { const int &r; ~Inner() { std::printf("-inner%d ", r); } };
++struct Around { int x; const Inner &inner = Inner{ x }; };
++struct Itself { int a; const int &r = a; };
++int through(const Around &a) { return a.inner.r; }
++
++// Static references, and reference members of static objects.
++const int &five() { static const int &r = 5; return r; }
++const Number &number() { static Number n = { 6, 7 }; return n; }
++const Number &braced() { static Number n{ 16, 17 }; return n; }
++const Number &referred() { static const Number &n = Number{ 26, 27 }; return n; }
++const T &named() { static const T &r = T("static"); return r; }
++const Holder &held() { static Holder r = { T("static held"), 3 }; return r; }
++inline const T &once() { static const T &r = make("inline"); return r; }
++const int global = 8;
++const int &g = 9;
++const Number gn = { 10, 11 };
++const Number gm{ 12, 13 };
++const Number gv = { global, 14 };
++const T &gt = T("global");
++Holder gh = { T("global held"), 5 };
++
++__attribute__((noinline)) int scribble() {
++    volatile char used[4096];
++    for (int i = 0; i < 4096; i++) used[i] = 77;
++    return used[100];
++}
++
++template <class F> void line(F f) { f(); std::printf("\n"); }
++
++int main() {
++    std::printf("\n");
++    named(); held(); once();
++    five(); number(); braced(); referred();
++    scribble();
++    std::printf("| %d %d %d %d %d ", five(), number().n, braced().n, referred().n, referred().k);
++    std::printf("%d %d %d %d %d %d\n", g, gn.n, gn.k, gm.n, gm.k, gv.n);
++    std::printf("%d %s %d %s %d\n", gt.value, gt.name, gh.reference.value, gh.reference.name, gh.k);
++    std::printf("%d %d %d\n", named().value, held().reference.value, once().value);
++
++    line([] { const T &r = T("whole"); std::printf("| %d ", r.value); });
++    line([] { const T &r = D(); std::printf("| %d ", r.value); });
++    line([] { const int &r = T("member").value; std::printf("| %d ", r); });
++    line([] { int &&r = make("call").value; std::printf("| %d ", r); });
++    line([] { const int &r = make("element").array[1]; std::printf("| %d ", r); });
++    line([] { const int (&r)[2] = T("array").array; std::printf("| %d ", r[1]); });
++    line([] { const T &r = Pair{ T("first"), T("second") }.second; std::printf("| %d ", r.value); });
++    line([] { const int &r = Pair{ T("first"), T("second") }.second.array[0]; std::printf("| %d ", r); });
++    line([] { const T &r = static_cast<T &&>(T("cast")); std::printf("| "); (void)r; });
++    line([] { const char *const &r = T("name").name; std::printf("| %s ", r); });
++    line([] { Holder h{ T("braces"), 1 }; std::printf("| %d ", h.reference.value); });
++    line([] { Holder h = { make("equals"), 1 }; std::printf("| %d ", h.reference.value); });
++    line([] { const Holder &h = Holder{ T("referred"), 1 }; std::printf("| %d ", h.reference.value); });
++    line([] { Outer o{ { T("a"), 1 }, T("b") }; std::printf("| %d %d ", o.held.reference.value, o.second.value); });
++    line([] { Outer o = { { T("a"), 1 }, T("b") }; std::printf("| %d %d ", o.held.reference.value, o.second.value); });
++    line([] { Holder a[2] = { { T("0"), 0 }, { T("1"), 1 } }; std::printf("| %d %d ", a[0].reference.value, a[1].reference.value); });
++    line([] { const Around &a = Around{ 2 }; std::printf("| %d ", a.inner.r); });
++    line([] { Around a{ 3 }; std::printf("| %d %d ", a.inner.r, through(Around{ 4 })); });
++    line([] { const Itself &i = Itself{ 5 }; std::printf("| %d ", i.r); });
++    // Not kept: a new object's, and a pointer's target.
++    line([] { Holder *p = new Holder{ T("new"), 2 }; std::printf("| %d ", p->k); delete p; });
++    line([] { const int &r = *&(const int &)T("gone").value; (void)r; std::printf("| "); });
++    // In a loop, made and ended each time around.
++    for (int i = 0; i < 2; i++) { const T &r = T(i ? "one" : "zero"); std::printf("| %s ", r.name); if (!i) continue; std::printf("last "); }
++    std::printf("\n");
++    std::fflush(stdout);
++    std::_Exit(0);
++}
+diff --git a/compiler/cc/tests/cpp/boundlifetime.expected b/compiler/cc/tests/cpp/boundlifetime.expected
+new file mode 100644
+index 000000000..b8a8470b8
+--- /dev/null
++++ b/compiler/cc/tests/cpp/boundlifetime.expected
+@@ -0,0 +1,27 @@
+++global +global held 
+++static +static held +inline | 5 6 16 26 27 9 10 11 12 13 8
++42 global 42 global held 5
++42 42 42
+++whole | 42 -whole 
+++derived | 42 -derived 
+++member | 42 -member 
+++call | 42 -call 
+++element | 8 -element 
+++array | 8 -array 
+++first +second | 42 -second -first 
+++first +second | 7 -second -first 
+++cast | -cast 
+++name | name -name 
+++braces | 42 -braces 
+++equals | 42 -equals 
+++referred | 42 -referred 
+++a +b | 42 42 -b -a 
+++a +b | 42 42 -b -a 
+++0 +1 | 42 42 -1 -0 
++| 2 -inner2 
++| 3 4 -inner4 -inner3 
++| 5 
+++new -new | 2 
+++gone | -gone 
+++zero | zero -zero +one | one last -one 
++exit 0
+-- 
+2.43.0
+

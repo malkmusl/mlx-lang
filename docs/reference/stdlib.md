@@ -2373,8 +2373,9 @@ each, control characters of a certificate's names written "?") in
 `558_x509_paths_runtime.mlx`, and on chains whose server left an issuer
 out, fetched from where the certificate names it (`x509.verifyFetching`,
 std.http.issuers; "Issuers a server left out" below) in
-`559_x509_aia_runtime.mlx`; std.sql, the SQLite-compatible engine under
-mlx-sqlite3, in `372_sql_runtime.mlx`
+`559_x509_aia_runtime.mlx` and `730_issuer_reach_runtime.mlx`; std.sql,
+the SQLite-compatible engine under mlx-sqlite3, in
+`372_sql_runtime.mlx`
 
 **Normative source:** none yet (RFC 8017 for RSA; `tools/check_gcrypt.sh`
 compares the libgcrypt shim, whose limb arithmetic is this module's, with
@@ -2542,8 +2543,8 @@ again. std.x509 imports no HTTP: the fetcher is an interface,
 `x509.IssuerFetcher` (a context and `fetch(context, url, &answer) ->
 Fetched`: `answer` with the bytes in the room given, `redirect` with the
 new address there, or `noConnection`, `timeout`, `noAnswer`, `status`,
-`tooLarge`, `refused`), which the layer above fills. The rules are
-std.x509's, whatever the fetcher:
+`tooLarge`, `refused`, `tooNear`), which the layer above fills. The
+rules are std.x509's, whatever the fetcher:
 
 - nothing is fetched when a path to an anchor was found, also one with
   something wrong (expired, the wrong name), nor for a certificate that
@@ -2556,7 +2557,9 @@ std.x509's, whatever the fetcher:
 - at most `FETCHES_MAX` (4) fetches for one chain, a redirect counting
   as one and held to the same rules; no address is asked twice, so a
   certificate that names its own address, two that name each other and
-  a redirect in a circle end the fetching;
+  a redirect in a circle end the fetching. The time of one is the
+  fetcher's to bound; none begins later than `FETCH_TIME_MS` (ten
+  seconds) after the chain's first;
 - an answer of at most `FETCH_BYTES_MAX` (64 KiB): a certificate in DER,
   several, or a certs-only PKCS #7 (application/pkix-cert,
   application/pkcs7-mime), PEM of either tolerated
@@ -2581,40 +2584,67 @@ not a certificate", "; the certificate fetched from pki.goog is not the
 issuer", "; the issuer's address is not http://", "; the issuer's
 address has a user or password in it", "; the issuer's address redirects
 to one asked already", "; no more than 4 issuers are fetched for a
-chain"; the host's name with control characters written "?", as the
+chain", "; fetching its issuers took too long", "; the issuer is not
+fetched from 192.168.1.1 (an address nearer to this machine than the
+server's)"; the host's name with control characters written "?", as the
 certificates' names are.
 
 std.tls checks the server's chain with it once the client has a fetcher
 (`tls.setIssuerFetcher(&client, fetcher)`; `issuerCount` says how many
 issuers joined, `explainCertificate` the words above); without one
 nothing is fetched. `std/src/http/issuers.mlx` is the fetcher over HTTP
-(`issuers.fetcher()`, or `fetcherOf(&f)` for a `Fetcher` with a time of
-its own): one GET on std.net (brixOS's own sockets there) with `Accept:
-application/pkix-cert, application/pkcs7-mime` and nothing of a
-session's state (no cookies, no credentials, no proxy), the connection
+(`issuers.fetcher()`, or `fetcherOf(&f)` for a `Fetcher` with a time and
+a `server` of its own): one GET on std.net (brixOS's own sockets there)
+with `Accept: application/pkix-cert, application/pkcs7-mime` and nothing
+of a session's state (no cookies, no credentials, no proxy), the connection
 closed after the answer; a redirect is handed back to std.x509 and not
 followed; the head at most 8 KiB, the body at most the room (a longer
 one given up at its Content-Length, unread); five seconds
-(`TIMEOUT_MS`) for the connection and the answer together.
+(`TIMEOUT_MS`) for the lookup, the connection and the answer together (a
+lookup gives each name server half of that, so only one that several
+servers leave without an answer takes longer, and nothing is asked
+after it).
+
+**Where it asks.** The host is the certificate's choice, and a
+certificate that does not verify is anybody's: whoever answers a client's
+handshake could have it send a request to a place only the client
+reaches. So `issuers.fetch` asks no address nearer to the machine than
+the server's: `reachOf(&address)` tells an address out on the network
+(`Reach.public`) from a network's own (`network`: 10/8, 172.16/12,
+192.168/16, 169.254/16 with a cloud's metadata service, 100.64/10,
+multicast; fc00::/7, fe80::/10) and this machine's (`machine`: 127/8,
+0/8, ::1), an IPv6 address that carries an IPv4 one (mapped, NAT64,
+6to4) counted as that. A server out on the network names only addresses
+out there; one on a network of its own may name addresses there too (a
+company's authority), one on this machine any. The addresses a name was
+looked up to are judged, each before a connection to it, not the name.
+`Fetcher.server` says where the server is: std.http.client sets it from
+the address it connected to, as the port's WebSockets do; through a
+proxy's tunnel the server's address is not known, and the default holds
+(`Reach.public`). And no port below 1024 but 80 is asked, so no other
+service's.
+
 std.http.client's sessions use it (`fetchIssuers`), and so do wget and
 the WebKit port's loader with no change of their own; the port's
-WebSockets set it on their std.tls client. The host that is asked is
-the certificate's choice, as in a browser: a server can make its client
-send this one GET, without a body or credentials, to an http:// address
-of its choosing, and learns nothing of the answer. A program for which
-that is too much sets `fetchIssuers` false (brixOS's logpush does) or
-no fetcher.
+WebSockets set it on their std.tls client. What is left is what a
+browser does: a server can make its client send this one GET, without a
+body or credentials, to an http:// address as far away as itself, and
+learns nothing of the answer. A program for which that is too much sets
+`fetchIssuers` false (brixOS's logpush does) or no fetcher.
 
 `tests/559_x509_aia_runtime.mlx` checks the rules with a fetcher of its
 own, std.http.issuers against a server in a child process (lengths,
 chunks, the connection's end, 404, too large, slow, cut short,
 redirects) and a session against a TLS server that sends only its own
-certificate; `tools/check_tls.sh` runs std.tls against `openssl
-s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
+certificate; `tests/730_issuer_reach_runtime.mlx` checks which addresses
+are near, and that a listener on 127.0.0.1 gets no connection for a
+server that is not on this machine; `tools/check_tls.sh` runs std.tls
+against `openssl s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
 127.0.0.1 offering the issuer (found as DER, PEM and PKCS #7 and behind
 a redirect, missing, too large, slow, another certificate, a
 certificate that names its own address, a redirect in a circle, https
-and credentials not asked), and wget against the same.
+and credentials not asked, nor an address nearer than the server's), and
+wget against the same.
 
 ### Authentication (`std.http.auth`)
 

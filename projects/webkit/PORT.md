@@ -198,7 +198,8 @@ mlx-cc compiles both as released now:
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
   http.mlx and websocket.mlx; an intermediate certificate a server
   leaves out fetched from the http:// address its certificate names, as
-  browsers do, std.http.issuers: the loader's sessions by
+  browsers do, but from none nearer to this machine than the server
+  (its own network, itself), std.http.issuers: the loader's sessions by
   std.http.client's `fetchIssuers`, websocket.mlx by
   tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's

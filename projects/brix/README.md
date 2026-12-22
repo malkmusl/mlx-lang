@@ -923,8 +923,11 @@ at its last release, and a mouse pulled out holds nothing.
   `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
   packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
   `mouse: no PS/2 controller`. The decoder keeps in step with the
-  packets: a first byte without its bit 3 is dropped, a packet begun
-  half a second ago is given up.
+  packets: a first byte without its bit 3 is dropped, a fourth byte that
+  looks like the next packet's first is taken for it (a byte was lost), a
+  packet begun half a second ago is given up. A packet of a mouse flicked
+  faster than nine bits count (its overflow bits set) says as far as a
+  packet goes and the buttons of the one before.
 - **USB** (kernel/usb.mlx; kernel/hidmouse.mlx reads the report
   descriptor). A mouse is read by what its report descriptor says, not
   by the boot protocol's three bytes: X and Y, the wheel (Generic
@@ -948,7 +951,7 @@ counts up)`, and one for the first turn sideways), so a boot.log from a
 machine says whether the wheel reached the kernel and with which sign.
 A wheel's finer steps are not asked for: the kernel sets no HID
 Resolution Multiplier, so a mouse reports whole notches (120 each).
-tests/570 to 573 hold the ring, the PS/2 decoder, the descriptor
+tests/570 to 573 and 725 hold the ring, the PS/2 decoder, the descriptor
 reader (against the descriptors of several mice, written out there, and
 thousands made up) and the PS/2 port's bring-up (against an i8042 with a
 keyboard and a mouse written out as a table, tests/support/
@@ -4305,6 +4308,36 @@ copied its segments; now the kernel unpacks the chunks of it that are
 touched and the program's pages are those ("Packed files" above), a
 figure that is to be measured again (tools/brix_voyager_shots.sh gives
 QEMU 6 GiB).
+
+**Only apps that can be started are offered.** The lean image has
+Voyager.app with its name and icon and no program; the launcher used to
+list it, and choosing it did nothing. Where a command's program is
+started from is asked in one place, apps.mlx's `programPlace` (a path;
+a name in PATH; else on a volume), which the start itself uses (`direct`)
+and the question before a start as well (`runnable`, and `startable` for
+an app: the same function, `startFor`, gives `launch` its command). Each
+entry carries the answer (`App.startable`, set by `look`): the launcher
+lists the apps that have it, the dock's first pins and "Open With" take
+only those, and a file's chosen app that cannot be started counts as
+none (the user is asked). The entry itself stays, so a window is still
+named by it and a pin is kept (drawn faint while its program is away).
+The answer is asked again when the launcher is shown, when "Open With"
+opens, and when an application directory or the set of volumes changes
+(`signature` counts /volumes's names on brixOS; the launcher looks every
+fifteen seconds while it is not shown, the dock every second, and the
+dock asks every five seconds whether its apps' programs are there). A start
+that finds no program all the same (it went after the last look) starts
+nothing and says so: the launcher keeps open with "Late cannot be
+started: its program late was not found" under its search field, the
+dock writes "Late cannot be started" above the icon for four seconds,
+Polaris puts it in its status bar, and the launcher and the dock write
+a line to the log ("launch: cannot start Late (late): no program
+late"). tools/check_brix_apps.sh has Voyager.app without its program
+(left out) and an app whose program comes on a disk formatted while the
+desktop runs, goes and comes back; tests/run_desktop_apps.sh asks the
+same of apps.mlx on the host. Which places are searched is as before; a
+program on a volume is still started because its name matches a listed
+app, whoever put it there.
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds
