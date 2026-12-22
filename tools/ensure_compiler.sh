@@ -308,6 +308,22 @@ calls_program_ends() {
     return $ok
 }
 
+# Whether $1 orders a record naming a generic container through an alias
+# (its module and the container's import one another: the import rings,
+# strongly connected components, found right). A compiler whose
+# optimizer left out a store a loop's back edge still read
+# (threadStoredBranches: `var done = false; while !done` in the
+# components' walk) could not resolve the field's type.
+resolves_aliased_generic_fields() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    printf 'const list_module = @import("std.containers.array_list")\nconst Bytes = list_module.ArrayList(u8)\n\nconst Record = struct {\n    id: i32\n    bytes: Bytes\n}\n\npub fn main() -> u8 {\n    var record: Record = undefined\n    record.id = 3\n    if record.id != 3 { return 1 }\n    return 0\n}\n' > "$probe/probe.mlx"
+    local ok=1
+    if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1 && "$probe/probe"; then ok=0; fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 lowers_globals() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1583,6 +1599,7 @@ probes=(
     "initializes_wide_globals|globals wider than 64 bits at their width (negative values, values computed at the start)"
     "switches_arenas|@arena, @arenaSwitch, @pause and @cycles, the frame probe (a plugin's stack arena too) and --report=frames, no export inlined beside a switch, no function that switches inlined (@arenaSwitch refused on aarch64 where one is left, MLX-E9001)"
     "calls_program_ends|the program's start calling mlxProgramEnds after main (std.live's end of a watched program)"
+    "resolves_aliased_generic_fields|a record's field of a generic container named through an alias (no store a loop's back edge reads left out)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"

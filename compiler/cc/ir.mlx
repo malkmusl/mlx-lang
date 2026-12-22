@@ -1422,6 +1422,12 @@ fn branchOn(n: usize, yes: usize, no: usize) -> void {
     const node = ast.node(n)
     const k = node.*.kind
     if k == ast.LOGAND || k == ast.LOGOR {
+        const set = equalitySet(n, false)
+        if set != lir.NONE {
+            // (`x != a && x != b`: the set's test holds when x is in it.)
+            if k == ast.LOGOR { condBranch(set, yes, no) } else { condBranch(set, no, yes) }
+            return
+        }
         const second = newBlock()
         if k == ast.LOGAND { branchOn(node.*.lhs, second, no) } else { branchOn(node.*.lhs, yes, second) }
         openBlock(second)
@@ -1674,6 +1680,11 @@ fn conditional(n: usize) -> usize {
 fn logical(n: usize) -> usize {
     const node = ast.node(n)
     const isAnd = node.*.kind == ast.LOGAND
+    const set = equalitySet(n, true)
+    if set != lir.NONE {
+        if isAnd { return wordCompare(lir.CmpPredicate.eq, set, zero()) }
+        return set
+    }
     const slot = joinSlot()
     const second = newBlock()
     const decided = newBlock()
@@ -1688,6 +1699,144 @@ fn logical(n: usize) -> usize {
     branchTo(done)
     openBlock(done)
     return loadWidth(slot, tI32, lir.NONE, false)
+}
+
+// The most comparisons an equality chain is read from (one bit each of a
+// word's mask).
+const SET_LEAVES: usize = 64
+var setLeaves: [SET_LEAVES]usize = undefined
+var setCount: usize = 0
+
+// `x == a || x == b || ...` (or `x != a && x != b && ...`), x one operand
+// read without side effects and a, b, ... integer constants: the test of
+// whether x is among them, as WebCore's predicates over a kind are written
+// (`display == Block || display == FlowRoot || ...`), with no branch per
+// constant. The constants span less than 64 from the least: x - least,
+// unsigned, at most the span; for three or more not consecutive, the bit
+// of that difference in their mask as well. Its value (nonzero when x is
+// among them, 0 or 1 with `canonicalValue`), or NONE when the chain is
+// none such.
+fn equalitySet(n: usize, canonicalValue: bool) -> usize {
+    const k = ast.node(n).*.kind
+    setCount = 0
+    if !collectSetLeaves(n, k, if k == ast.LOGOR { ast.EQ } else { ast.NE }) || setCount < 2 { return lir.NONE }
+    // The operand: the first comparison's side that is no constant.
+    const first = ast.node(setLeaves[0])
+    var operand = first.*.lhs
+    if setConstant(operand).0 { operand = first.*.rhs }
+    const ty = ast.typeOf(operand)
+    if ty == 0 || !types.isInteger(ty) || isWideType(ty) || types.size(ty) > 8 || types.size(ty) < 1 || !pureOperand(operand) { return lir.NONE }
+    const bits = @intCast(usize, types.size(ty) * 8)
+    const signed = !types.isUnsigned(ty)
+    var least: u64 = 0
+    var values: [SET_LEAVES]u64 = undefined
+    var at: usize = 0
+    while at < setCount {
+        const leaf = ast.node(setLeaves[at])
+        var known = setConstant(leaf.*.rhs)
+        var other = leaf.*.lhs
+        if !known.0 {
+            known = setConstant(leaf.*.lhs)
+            other = leaf.*.rhs
+        }
+        if !known.0 || !sameOperand(other, operand) { return lir.NONE }
+        // (The constant at the operand's width, extended as the operand
+        // is: the order of the values is the operand's.)
+        var value = @bitCast(u64, known.1)
+        if bits < 64 {
+            const shift = @intCast(u6, 64 - bits)
+            value = if signed { @bitCast(u64, @bitCast(i64, value << shift) >> shift) } else { (value << shift) >> shift }
+        }
+        values[at] = value
+        const below = if signed { @bitCast(i64, value) < @bitCast(i64, least) } else { value < least }
+        if at == 0 || below { least = value }
+        at += 1
+    }
+    var mask: u64 = 0
+    at = 0
+    while at < setCount {
+        const offset = values[at] - least
+        if offset > 63 { return lir.NONE }
+        mask = mask | (@intCast(u64, 1) << @intCast(u6, offset))
+        at += 1
+    }
+    // (A run of consecutive values: their range alone.)
+    const run = (mask & (mask + 1)) == 0
+    if setCount < 3 && !run { return lir.NONE }
+    var span: u64 = 0
+    while span < 63 && (mask >> @intCast(u6, span + 1)) != 0 { span += 1 }
+    var value = expression(operand)
+    if bits < 64 {
+        value = emit(lir.Opcode.extend, if signed { tI64 } else { tU64 }, value, bits, if signed { 1 } else { 0 })
+        noteCanonical(value, bits, signed)
+    }
+    const difference = if least == 0 { value } else { word(lir.Opcode.sub, value, constant(tI64, @bitCast(i64, least))) }
+    const inside = wordCompare(lir.CmpPredicate.ule, difference, constant(tI64, @bitCast(i64, span)))
+    if run { return inside }
+    const bit = word(lir.Opcode.shr, constant(tI64, @bitCast(i64, mask)), difference)
+    const among = word(lir.Opcode.bit_and, bit, inside)
+    if canonicalValue { return wordCompare(lir.CmpPredicate.ne, among, zero()) }
+    return among
+}
+
+// The comparisons of the chain `n` (of `chain`, LOGOR or LOGAND) into
+// setLeaves: each one of `relation` (EQ or NE). False when one is not.
+fn collectSetLeaves(n: usize, chain: u8, relation: u8) -> bool {
+    const node = ast.node(n)
+    if node.*.kind == chain { return collectSetLeaves(node.*.lhs, chain, relation) && collectSetLeaves(node.*.rhs, chain, relation) }
+    if node.*.kind != relation || setCount >= SET_LEAVES { return false }
+    setLeaves[setCount] = n
+    setCount += 1
+    return true
+}
+
+// An integer constant (a number, or one converted to an integer type):
+// its value.
+fn setConstant(n: usize) -> (bool, i64) {
+    const node = ast.node(n)
+    if node.*.kind == ast.NUM {
+        if !types.isInteger(node.*.ty) || isWideType(node.*.ty) { return -> (false, 0) }
+        return -> (true, node.*.value)
+    }
+    if node.*.kind == ast.NEG && types.isInteger(node.*.ty) && !isWideType(node.*.ty) {
+        // (Wrapped to the operand's width by equalitySet.)
+        const inner = setConstant(node.*.lhs)
+        if !inner.0 { return -> (false, 0) }
+        return -> (true, @bitCast(i64, 0 -% @bitCast(u64, inner.1)))
+    }
+    if node.*.kind == ast.CAST && types.isInteger(node.*.ty) && !isWideType(node.*.ty) {
+        const inner = setConstant(node.*.lhs)
+        if !inner.0 { return -> (false, 0) }
+        const size = types.size(node.*.ty)
+        if size >= 8 { return -> (true, inner.1) }
+        const shift = @intCast(u6, 64 - size * 8)
+        if types.isUnsigned(node.*.ty) { return -> (true, @bitCast(i64, (@bitCast(u64, inner.1) << shift) >> shift)) }
+        return -> (true, (inner.1 << shift) >> shift)
+    }
+    return -> (false, 0)
+}
+
+// Whether reading `n` once instead of at each comparison changes nothing:
+// a variable, a member, a dereference or a conversion of such.
+fn pureOperand(n: usize) -> bool {
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.VAR { return node.*.variable != 0 }
+    if k == ast.MEMBER || k == ast.DEREF || k == ast.CAST { return node.*.lhs != 0 && pureOperand(node.*.lhs) }
+    return false
+}
+
+// Whether `a` and `b` read the same thing (pureOperand's kinds).
+fn sameOperand(a: usize, b: usize) -> bool {
+    if a == b { return true }
+    const x = ast.node(a)
+    const y = ast.node(b)
+    if x.*.kind != y.*.kind || x.*.ty != y.*.ty { return false }
+    const k = x.*.kind
+    if k == ast.VAR { return x.*.variable == y.*.variable && x.*.variable != 0 }
+    if k == ast.MEMBER { return x.*.member == y.*.member && sameOperand(x.*.lhs, y.*.lhs) }
+    if k == ast.DEREF || k == ast.CAST { return sameOperand(x.*.lhs, y.*.lhs) }
+    return false
 }
 
 fn statementExpression(n: usize) -> usize {
@@ -1848,6 +1997,15 @@ fn pushStructWords(place: usize, size: i64) -> void {
         addStackArg(loadWord(place, at, @intCast(usize, bytes)))
         at += 8
     }
+}
+
+// A direct callee declared `_Noreturn` or `__attribute__((noreturn))`
+// (its declaration or its definition).
+fn calleeNoreturn(callee: usize) -> bool {
+    const o = functionTarget(ast.node(callee).*.variable)
+    if ast.obj(o).*.isNoreturn { return true }
+    const d = ast.obj(o).*.definition
+    return d != 0 && ast.obj(d).*.isNoreturn
 }
 
 // A callee whose prototype takes a fixed list of arguments (not `...`,
@@ -2085,6 +2243,13 @@ fn call(n: usize) -> usize {
     const flags = if fixedArguments(callee) { lir.FLAG_C_CALL | lir.FLAG_FIXED_ARGUMENTS } else { lir.FLAG_C_CALL }
     if direct {
         result = emitFlagged(lir.Opcode.direct_call, resultType, flags, symbol, start, total)
+        // (A function that does not return ends the block: what follows
+        // the call is reached by no path, its values live across no call.)
+        if types.kind(rt) == types.VOID && calleeNoreturn(callee) {
+            terminate(lir.initInst(lir.Opcode.unreachable_inst, lir.NONE))
+            openBlock(newBlock())
+            return lir.NONE
+        }
     } else {
         result = emitFlagged(lir.Opcode.call, resultType, flags, function, start, total)
     }
@@ -3852,5 +4017,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&inlineResultType), @sizeOf(@typeOf(inlineResultType)))
     base.keepState(@intFromPtr(&inlineReturnBuffer), @sizeOf(@typeOf(inlineReturnBuffer)))
     base.keepState(@intFromPtr(&inlinedLocals), @sizeOf(@typeOf(inlinedLocals)))
+    base.keepState(@intFromPtr(&setLeaves), @sizeOf(@typeOf(setLeaves)))
+    base.keepState(@intFromPtr(&setCount), @sizeOf(@typeOf(setCount)))
 }
 // --- end of prefix snapshot state ---

@@ -250,10 +250,12 @@ __MLXCC_BIN(_mm_madd_epi16, __m128i, "pmaddwd")
 __MLXCC_BIN(_mm_mul_epu32, __m128i, "pmuludq")
 static inline __m64 _mm_mul_su32(__m64 a, __m64 b) { __m64 r; r.__uq = (unsigned long long)a.__ui[0] * b.__ui[0]; return r; }
 __MLXCC_BIN(_mm_sad_epu8, __m128i, "psadbw")
-__MLXCC_BIN(_mm_and_si128, __m128i, "pand")
-__MLXCC_BIN(_mm_andnot_si128, __m128i, "pandn")
-__MLXCC_BIN(_mm_or_si128, __m128i, "por")
-__MLXCC_BIN(_mm_xor_si128, __m128i, "pxor")
+/* The bitwise ones as two words each: values the compiler keeps in
+   registers and folds, no trip through memory and the instruction. */
+static inline __m128i _mm_and_si128(__m128i a, __m128i b) { a.__q[0] &= b.__q[0]; a.__q[1] &= b.__q[1]; return a; }
+static inline __m128i _mm_andnot_si128(__m128i a, __m128i b) { a.__q[0] = ~a.__q[0] & b.__q[0]; a.__q[1] = ~a.__q[1] & b.__q[1]; return a; }
+static inline __m128i _mm_or_si128(__m128i a, __m128i b) { a.__q[0] |= b.__q[0]; a.__q[1] |= b.__q[1]; return a; }
+static inline __m128i _mm_xor_si128(__m128i a, __m128i b) { a.__q[0] ^= b.__q[0]; a.__q[1] ^= b.__q[1]; return a; }
 
 /* By a count in the vector's low quadword (a count past the lane's
    width clears it, or fills it with the sign), or in an int, which the
