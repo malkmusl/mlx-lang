@@ -369,6 +369,8 @@ a note of two lines (invalid) 10
 a note of 321 bytes (invalid) 10
 a note of 320 bytes 0
 a note past a process's most (too many) 21
+the caller's own group 0
+the group of no process (invalid handle) 1
 the note is in the kernel's log, by its process's name
 no refused note is in the kernel's log
 more than 200 handles at once

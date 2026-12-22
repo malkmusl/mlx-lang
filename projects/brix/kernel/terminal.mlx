@@ -12,6 +12,13 @@
 // a ring the control side reads, and what the control side writes is the
 // input, as typed. mlx-console holds the control side of one and draws
 // it on the screen. Each terminal has its front group and its size.
+//
+// A pair's terminal lives while a handle to one of its sides does. When
+// the control side has gone (the window was closed) its front group gets
+// a hangup, and a read of the session gives what was typed and then 0,
+// the end; when both have gone another pair may take the place. What
+// names a terminal for good is its number: no other terminal of the boot
+// has it (node_info says a session's).
 const serial = @import("./serial.mlx")
 const cpu = @import("./cpu.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
@@ -46,6 +53,10 @@ pub const Terminal = struct {
     const INTERRUPT: usize = 1
     const QUIT: usize = 2
     const SUSPEND: usize = 3
+    // The events of the terminal itself: its control side gone, its size
+    // another (events.mlx: hangup, notice).
+    const HANGUP: usize = 6
+    const NOTICE: usize = 12
     const VERASE: usize = 2
     const VKILL: usize = 3
     const VEOF: usize = 4
@@ -54,6 +65,11 @@ pub const Terminal = struct {
 
     // Whether this terminal is one (a session pair's, once opened).
     inUse: bool
+    // Its number: 0 the serial line's, a session pair's its own.
+    number: usize
+    // A session pair's sides that no handle names any more.
+    controlLost: bool
+    sessionLost: bool
     // The serial line, or a session pair's rings.
     serial: bool
     uart: serial.Uart
@@ -88,6 +104,9 @@ pub const Terminal = struct {
     // on `uart` when `onSerial`.
     pub fn init(self: *Self, onSerial: bool, uart: serial.Uart) -> void {
         self.*.inUse = true
+        self.*.number = 0
+        self.*.controlLost = false
+        self.*.sessionLost = false
         self.*.serial = onSerial
         self.*.uart = uart
         Bytes.fill(&self.*.termios, TERMIOS_SIZE, 0)
@@ -210,10 +229,10 @@ pub const Terminal = struct {
             if self.canonical() && self.flags(LOCAL_FLAGS) & ECHO != 0 {
                 self.echoText(if signal == INTERRUPT { "^C\r\n" } else if signal == QUIT { "^\\\r\n" } else { "^Z\r\n" })
             }
+            Bytes.fill(&self.*.line, self.*.lineLength, 0)
             self.*.lineLength = 0
             self.*.queueCount = 0
-            const one: usize = 1
-            self.*.signalsDue |= one << @intCast(u6, signal)
+            self.due(signal)
             return
         }
         if self.*.queueCount < QUEUE_CAPACITY {
@@ -249,6 +268,42 @@ pub const Terminal = struct {
 
     pub fn controlPending(self: *const Self) -> bool { return self.*.outCount > 0 }
 
+    // No handle names the control side any more, or the session's.
+    pub fn controlGone(self: *Self) -> void {
+        self.*.controlLost = true
+        self.due(HANGUP)
+        self.settle()
+    }
+
+    pub fn sessionGone(self: *Self) -> void {
+        self.*.sessionLost = true
+        self.settle()
+    }
+
+    // Free for another pair once both sides have gone; what was typed and
+    // written in it does not stay for that one.
+    fn settle(self: *Self) -> void {
+        if self.*.serial || !self.*.controlLost || !self.*.sessionLost { return }
+        Bytes.fill(&self.*.queue, QUEUE_CAPACITY, 0)
+        Bytes.fill(&self.*.line, LINE_CAPACITY, 0)
+        Bytes.fill(&self.*.out, OUT_CAPACITY, 0)
+        self.*.inUse = false
+    }
+
+    // The size in cells; the front group hears of another one.
+    pub fn resize(self: *Self, columns: usize, rows: usize) -> void {
+        if columns == self.*.columns && rows == self.*.rows { return }
+        self.*.columns = columns
+        self.*.rows = rows
+        self.due(NOTICE)
+    }
+
+    // An event for the front group (takeEvent gives it).
+    fn due(self: *Self, kind: usize) -> void {
+        const one: usize = 1
+        self.*.signalsDue |= one << @intCast(u6, kind)
+    }
+
     // The event `byte` stands for with ISIG; 0 for none.
     fn signalOf(self: *const Self, byte: u8) -> usize {
         if self.flags(LOCAL_FLAGS) & ISIG == 0 || byte == 0 { return 0 }
@@ -267,7 +322,9 @@ pub const Terminal = struct {
     // The next queued byte (there is one), a carriage return as "\n"
     // with ICRNL.
     fn input(self: *Self) -> u8 {
+        // (What was read is not kept here: it may be a password.)
         const byte = self.*.queue[self.*.queueHead]
+        self.*.queue[self.*.queueHead] = 0
         self.*.queueHead = (self.*.queueHead + 1) % QUEUE_CAPACITY
         self.*.queueCount -= 1
         if byte == 13 && self.flags(INPUT_FLAGS) & ICRNL != 0 { return 10 }
@@ -337,7 +394,7 @@ pub const Terminal = struct {
     pub fn read(self: *Self, into: [*]u8, capacity: usize) -> isize {
         if capacity == 0 { return 0 }
         if !self.canonical() {
-            if !self.available() { return wait.BLOCKED }
+            if !self.available() { return self.nothing() }
             var count: usize = 0
             while count < capacity && self.available() {
                 into[count] = self.input()
@@ -350,6 +407,7 @@ pub const Terminal = struct {
             var count: usize = 0
             while count < capacity && self.hasLine() {
                 into[count] = self.*.line[self.*.lineGiven]
+                self.*.line[self.*.lineGiven] = 0
                 self.*.lineGiven += 1
                 count += 1
             }
@@ -364,19 +422,24 @@ pub const Terminal = struct {
             self.*.endOfFile = false
             return 0
         }
-        return wait.BLOCKED
+        return self.nothing()
     }
+
+    // What a read gives with nothing typed: it waits, or with nobody left
+    // who could type, the end.
+    fn nothing(self: *const Self) -> isize { return if self.*.controlLost { 0 } else { wait.BLOCKED } }
 
     // Whether a read would give something now (in canonical mode, the
     // input that came is edited first).
     pub fn pending(self: *Self) -> bool {
+        if self.*.controlLost { return true }
         if !self.canonical() { return self.available() }
         self.feed()
         return self.hasLine() || self.*.endOfFile
     }
 
-    // An event ISIG's characters asked for since the last time this was
-    // asked (taken); 0 when none did.
+    // An event for the front group since the last time this was asked
+    // (taken): ISIG's characters', a hangup, another size; 0 for none.
     pub fn takeEvent(self: *Self) -> u32 {
         self.receive()
         if self.*.signalsDue == 0 { return 0 }
@@ -407,6 +470,9 @@ pub fn init() -> void {
     }
 }
 
+// How many session pairs there have been: the last one's number.
+var pairs: usize = 0 // (per run)
+
 // A session pair's terminal, made (its index), or NONE when every one is
 // in use.
 pub fn open() -> usize {
@@ -414,6 +480,8 @@ pub fn open() -> usize {
     while k < MAX {
         if !terminals[k].inUse {
             terminals[k].init(false, serial.com1)
+            pairs += 1
+            terminals[k].number = pairs
             return k
         }
         k += 1
