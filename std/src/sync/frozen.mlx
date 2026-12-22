@@ -3,189 +3,156 @@
 // SMART-INTERFACE.md 5.3, SMART-RUNTIME.md 3.3): a value in the shared
 // heap that many threads hold at once, each through a handle of its
 // own, one word. Before the value lie its count and its allocator
-// (seam.mlx's Header): `clone` makes a handle more, a handle's end one
-// less, and the last one ends the value (its `deinit`, when it has one)
-// and gives the memory back.
+// (std/src/owned/block.mlx): `clone` makes a handle more, a handle's end
+// one less, and the last one ends the value (its `deinit`, when it has
+// one) and gives the memory back.
 //
 //   - Shared(T): the value's own `@shared` places (a Mutex, an Atomic)
 //     are what its holders write; `get` gives it for reading.
 //   - Frozen(T): nothing of the value is ever written again; `get`
-//     gives an immutable view. Made by `freeze` (the value moves into
+//     gives an `@immutable` view. Made by `freeze` (the value moves into
 //     the heap), or from a Box with no copy (`fromBox`: the box's block
-//     is the frozen value's). `forever` gives the value up to the
-//     program's whole life.
+//     is the frozen value's). `@move(frozen).forever()` gives the value
+//     up to the program's whole life.
 //   - FrozenSlice(T): the same over a copy of some items (`freezeCopy`,
 //     T plain).
 //
-// `forever` consumes its handle: called by the type's name today,
-// `Frozen(T).forever(@move(frozen))`, until `@move(frozen).forever()` is
-// (JOIN(14, L0)).
-//
-// JOIN(16, L3): each is `@sealed(@noncopy(struct))` over an `@owned`
-// address; `Frozen.get`, `forever` and `FrozenSlice.get` answer
-// `@immutable(...)`; T holds no LOCAL address (the compiler's check,
-// R3/R6). `fromBox` is a `pub unsafe fn` of std.owned's home
-// (SMART-INTERFACE 2.1). JOIN(16, 17): SharedAllocator, AllocError and
-// Box are std.shared's and std.owned's (seam.mlx).
-const seam = @import("./seam.mlx")
-
-fn headerOf(pointer: usize) -> *seam.Header { unsafe { return @ptrFromInt(*seam.Header, pointer - seam.HEADER) } }
-
-// A handle more. (No order with anything: who clones holds a handle, so
-// the count is not 0.)
-fn retain(pointer: usize) -> void { _ = @atomicRmw(usize, &headerOf(pointer).*.count, add, 1, monotonic) }
-
-// A handle less: whether it was the last.
-fn release(pointer: usize) -> bool { return @atomicRmw(usize, &headerOf(pointer).*.count, sub, 1, acq_rel) == 1 }
-
-fn handlesOf(pointer: usize) -> usize { return @atomicLoad(usize, &headerOf(pointer).*.count, acquire) }
-
-// A counted block with room for `size` bytes after its header: their
-// address.
-fn block(allocator: seam.SharedAllocator, size: usize) -> seam.AllocError!usize {
-    if comptime @sizeOf(seam.Header) > seam.HEADER { @compileError("std.sync: seam.HEADER is smaller than its Header") }
-    const memory = try allocator.take(seam.HEADER + size, 16)
-    unsafe { @ptrFromInt(*seam.Header, @intFromPtr(memory)).* = seam.Header.{ .count = 1, .allocator = allocator } }
-    return @intFromPtr(memory) + seam.HEADER
-}
-
-fn free(pointer: usize, size: usize) -> void {
-    const allocator = headerOf(pointer).*.allocator
-    unsafe { allocator.free(@ptrFromInt([*]u8, pointer - seam.HEADER), seam.HEADER + size, 16) }
-}
-
-// `value` in a counted block of its own: its address.
-fn make(comptime T: type, allocator: seam.SharedAllocator, value: T) -> seam.AllocError!usize {
-    if comptime @alignOf(T) > 16 { @compileError("std.sync: a counted value's alignment is at most 16") }
-    const pointer = try block(allocator, @sizeOf(T))
-    unsafe { @ptrFromInt(*T, pointer).* = @move(value) }
-    return pointer
-}
-
-// The end of one handle of the value at `pointer`.
-fn drop(comptime T: type, pointer: usize) -> void {
-    if !release(pointer) { return }
-    if comptime @hasDecl(T, "deinit") {
-        unsafe { @ptrFromInt(*T, pointer).*.deinit() }
-    }
-    free(pointer, @sizeOf(T))
-}
+// A handle's address is 0 once it was given up (forever, fromBox's box).
+const shared = @import("../shared.mlx")
+const owned = @import("../owned.mlx")
+const blocks = @import("../owned/block.mlx")
 
 pub fn Shared(comptime T: type) -> type {
-    return @noncopy(struct) {
-        pointer: usize          // the value's address; 0: given up
+    return @sealed(@noncopy(struct) {
+        pointer: @shared(*T)
 
-        pub fn init(allocator: seam.SharedAllocator, value: T) -> seam.AllocError!Self {
-            const pointer = try make(T, allocator, @move(value))
-            return Self.{ .pointer = pointer }
+        pub fn init(allocator: shared.SharedAllocator, value: T) -> shared.AllocError!Self {
+            const address = try blocks.make(T, allocator, @move(value))
+            unsafe { return Self.{ .pointer = @ptrFromInt(@shared(*T), address) } }
         }
 
-        pub fn get(self: *const Self) -> *const T { unsafe { return @ptrFromInt(*const T, self.*.pointer) } }
+        // The value, for reading; its own `@shared` places are reached
+        // through it.
+        pub fn get(self: *const Self) -> *const T { unsafe { return @ptrCast(*const T, self.*.pointer) } }
 
         // A handle more of the same value.
         pub fn clone(self: *const Self) -> Self {
-            retain(self.*.pointer)
-            return Self.{ .pointer = self.*.pointer }
+            unsafe {
+                blocks.retain(@intFromPtr(self.*.pointer))
+                return Self.{ .pointer = @ptrCast(@shared(*T), self.*.pointer) }
+            }
         }
 
         // How many handles there are now (a moment's number).
-        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+        pub fn handles(self: *const Self) -> usize { unsafe { return blocks.handles(@intFromPtr(self.*.pointer)) } }
 
         pub fn deinit(self: *Self) -> void {
-            if self.*.pointer == 0 { return }
-            const pointer = self.*.pointer
-            self.*.pointer = 0
-            drop(T, pointer)
+            unsafe {
+                const address = @intFromPtr(self.*.pointer)
+                if blocks.release(address) { blocks.destroy(T, address) }
+            }
         }
-    }
+    })
 }
 
 pub fn Frozen(comptime T: type) -> type {
-    return @noncopy(struct) {
-        pointer: usize          // the value's address; 0: given up
+    return @sealed(@noncopy(struct) {
+        pointer: @immutable(*const T)
 
         // The box's value, frozen where it is: no copy, and nothing that
-        // can fail.
-        pub fn fromBox(box: seam.Box(T)) -> Self {
-            // (A box's block begins with the Header, its count 1:
-            // seam.mlx.)
-            const pointer = seam.Box(T).intoRaw(@move(box))
-            return Self.{ .pointer = pointer }
+        // can fail (a box's block begins as a frozen value's does, with a
+        // count of 1).
+        pub fn fromBox(box: owned.Box(T)) -> Self {
+            unsafe {
+                const pointer = owned.Box(T).intoRaw(@move(box))
+                return Self.{ .pointer = @ptrFromInt(@immutable(*const T), @intFromPtr(@ptrCast(*T, pointer))) }
+            }
         }
 
-        pub fn get(self: *const Self) -> *const T { unsafe { return @ptrFromInt(*const T, self.*.pointer) } }
+        pub fn get(self: *const Self) -> @immutable(*const T) { return self.*.pointer }
 
         // A handle more of the same value.
         pub fn clone(self: *const Self) -> Self {
-            retain(self.*.pointer)
-            return Self.{ .pointer = self.*.pointer }
+            unsafe {
+                blocks.retain(@intFromPtr(self.*.pointer))
+                return Self.{ .pointer = @ptrCast(@immutable(*const T), self.*.pointer) }
+            }
         }
 
         // The value for the program's whole life: this handle is given
         // up and its count never falls, so the value is never freed.
-        pub fn forever(self: Self) -> *const T {
+        pub fn forever(self: Self) -> @immutable(*const T) {
             var mine = @move(self)
-            const pointer = mine.pointer
-            mine.pointer = 0
-            unsafe { return @ptrFromInt(*const T, pointer) }
+            unsafe {
+                const address = @intFromPtr(mine.pointer)
+                mine.pointer = @ptrFromInt(@immutable(*const T), 0)
+                return @ptrFromInt(@immutable(*const T), address)
+            }
         }
 
         // How many handles there are now (a moment's number).
-        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+        pub fn handles(self: *const Self) -> usize { unsafe { return blocks.handles(@intFromPtr(self.*.pointer)) } }
 
         pub fn deinit(self: *Self) -> void {
-            if self.*.pointer == 0 { return }
-            const pointer = self.*.pointer
-            self.*.pointer = 0
-            drop(T, pointer)
+            unsafe {
+                const address = @intFromPtr(self.*.pointer)
+                if address != 0 && blocks.release(address) { blocks.destroy(T, address) }
+            }
         }
-    }
+
+        // `value` moved into the shared heap and frozen (std.sync.freeze).
+        pub fn make(allocator: shared.SharedAllocator, value: T) -> shared.AllocError!Self {
+            const address = try blocks.make(T, allocator, @move(value))
+            unsafe { return Self.{ .pointer = @ptrFromInt(@immutable(*const T), address) } }
+        }
+    })
 }
 
 // `value` moved into the shared heap and frozen.
-pub fn freeze(comptime T: type, allocator: seam.SharedAllocator, value: T) -> seam.AllocError!Frozen(T) {
-    const pointer = try make(T, allocator, @move(value))
-    return Frozen(T).{ .pointer = pointer }
-}
+pub fn freeze(comptime T: type, allocator: shared.SharedAllocator, value: T) -> shared.AllocError!Frozen(T) { return Frozen(T).make(allocator, @move(value)) }
 
 pub fn FrozenSlice(comptime T: type) -> type {
-    return @noncopy(struct) {
-        pointer: usize          // the first item's address; 0: given up
-        length: usize
+    return @sealed(@noncopy(struct) {
+        items: @immutable([]const T)
 
-        pub fn get(self: *const Self) -> []const T { unsafe { return @ptrFromInt([*]const T, self.*.pointer)[0..self.*.length] } }
+        pub fn get(self: *const Self) -> @immutable([]const T) { return self.*.items }
 
         // A handle more of the same items.
         pub fn clone(self: *const Self) -> Self {
-            retain(self.*.pointer)
-            return Self.{ .pointer = self.*.pointer, .length = self.*.length }
+            unsafe {
+                const address = @intFromPtr(@ptrCast([*]const T, self.*.items))
+                blocks.retain(address)
+                return Self.{ .items = @ptrCast(@immutable([]const T), @ptrFromInt([*]const T, address)[0..self.*.items.length]) }
+            }
         }
 
         // How many handles there are now (a moment's number).
-        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+        pub fn handles(self: *const Self) -> usize { unsafe { return blocks.handles(@intFromPtr(@ptrCast([*]const T, self.*.items))) } }
 
         pub fn deinit(self: *Self) -> void {
-            if self.*.pointer == 0 { return }
-            const pointer = self.*.pointer
-            self.*.pointer = 0
-            if release(pointer) { free(pointer, self.*.length * @sizeOf(T)) }
+            unsafe {
+                const address = @intFromPtr(@ptrCast([*]const T, self.*.items))
+                if blocks.release(address) { blocks.free(address, self.*.items.length * @sizeOf(T), @alignOf(T)) }
+            }
         }
-    }
+
+        // A frozen copy of `source` (std.sync.freezeCopy).
+        pub fn copyOf(allocator: shared.SharedAllocator, source: []const T) -> shared.AllocError!Self {
+            if comptime !@isCopyable(T) || !@isSendable(T) { @compileError("std.sync.freezeCopy: T is not plain (SMART-INTERFACE 5.3)") }
+            const address = try blocks.take(allocator, source.length * @sizeOf(T), @alignOf(T))
+            unsafe {
+                const into = @ptrFromInt([*]T, address)
+                var index: usize = 0
+                while index < source.length {
+                    into[index] = source[index]
+                    index += 1
+                }
+                return Self.{ .items = @ptrCast(@immutable([]const T), @ptrFromInt([*]const T, address)[0..source.length]) }
+            }
+        }
+    })
 }
 
-// A frozen copy of `items` (T plain: copied byte for byte, nothing to
+// A frozen copy of `items` (T plain: copied value for value, nothing to
 // end).
-pub fn freezeCopy(comptime T: type, allocator: seam.SharedAllocator, items: []const T) -> seam.AllocError!FrozenSlice(T) {
-    if comptime !@isCopyable(T) { @compileError("std.sync.freezeCopy: T is not plain (SMART-INTERFACE 5.3)") }
-    if comptime @alignOf(T) > 16 { @compileError("std.sync: a counted value's alignment is at most 16") }
-    const first = try block(allocator, items.length * @sizeOf(T))
-    unsafe {
-        const into = @ptrFromInt([*]T, first)
-        var index: usize = 0
-        while index < items.length {
-            into[index] = items[index]
-            index += 1
-        }
-    }
-    return FrozenSlice(T).{ .pointer = first, .length = items.length }
-}
+pub fn freezeCopy(comptime T: type, allocator: shared.SharedAllocator, items: []const T) -> shared.AllocError!FrozenSlice(T) { return FrozenSlice(T).copyOf(allocator, items) }

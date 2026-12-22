@@ -44,6 +44,7 @@ const table = @import("./ownership_table.mlx")
 const unsafe_boundary = @import("./unsafe_boundary.mlx")
 const borrows = @import("./borrows.mlx")
 const borrow_types = @import("./borrow_types.mlx")
+const classes = @import("./classes.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const NodeStore = ast_store.Store
@@ -233,6 +234,10 @@ fn walkIdentifier(node_index: usize) -> Place {
     return place
 }
 
+// Whether the place at `node_index` is declared as an `@owned` address:
+// one read through a `const` path has the `const` form of its type (R6).
+fn ownedPlace(node_index: usize) -> bool { return table.flagsOf(node_index) & table.OWNED_PLACE != 0 }
+
 fn walkField(node_index: usize) -> Place {
     const node = get(node_index)
     var place = made(borrows.none())
@@ -248,12 +253,12 @@ fn walkField(node_index: usize) -> Place {
     place = walk(node.lhs)
     const kind = kindOf(base_type)
     if kind == Kind.slice { return made(read(&place, base_type)) }
-    place.owned = false
-    if kind == Kind.struct_type || kind == Kind.union_type {
-        // (An `@owned` field read through a `const` path has the `const`
-        // form of its type, R6: what it is, its declaration says.)
-        place.owned = has(declarations.fieldTypeNamed(source, tokens, types, base_type, node.mainToken), borrow_types.OWNED)
+    // (`p.field` for `p.*.field` in a generic function's body.)
+    if types_module.isMemberPointer(types, base_type) && declarations.fieldTypeNamed(source, tokens, types, types_module.get(types, base_type).*.lhs, node.mainToken) != 0 {
+        const address = read(&place, base_type)
+        place = behind(address, &place)
     }
+    place.owned = ownedPlace(node_index)
     place.memory = true
     return place
 }
@@ -265,7 +270,7 @@ fn walkIndex(node_index: usize) -> Place {
     if base_type != 0 && (kindOf(base_type) == Kind.array || kindOf(base_type) == Kind.vector) {
         const index = walkValue(node.rhs)
         place.memory = true
-        place.owned = false
+        place.owned = ownedPlace(node_index)
         return place
     }
     const address = read(&place, base_type)
@@ -348,6 +353,7 @@ fn argumentUse(value: borrows.Value, argument: usize, mutable: bool, contents: b
 }
 
 fn useMutably(value: borrows.Value, node_index: usize) -> void {
+    if value.reading { return }
     var index: usize = 0
     while index < value.count {
         borrows.mutableUse(value.parents[index], node_index)
@@ -410,6 +416,9 @@ fn walkCall(node_index: usize) -> borrows.Value {
     var given = borrows.none()
     var classes: usize = 0
     var position: usize = 0
+    // Every borrow the call is given is the `*const` address of an owner,
+    // or was made by a call that got one (borrows.Value.reading).
+    var reading = true
     borrows.listBegin(borrows.CALL)
     if node.lhs != NONE {
         const callee = get(node.lhs)
@@ -429,6 +438,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
                 const mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { receiver_type })
                 const contents = if by_address { !has(receiver_type, borrow_types.QUALIFIED) } else { !borrow_types.isAddressOfQualified(types, receiver_type) }
                 argumentUse(value, receiver, mutable, contents, node_index)
+                if borrows.isBorrow(value) && !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
                 given = borrows.join(given, value)
                 if !by_address && borrows.isBorrow(value) { classes = classes | borrow_types.of(types, receiver_type) }
             }
@@ -446,6 +456,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
             var mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { type_id })
             if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = false }
             argumentUse(value, argument, mutable, !borrow_types.isAddressOfQualified(types, type_id), argument)
+            if !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
             given = borrows.join(given, value)
             classes = classes | borrow_types.of(types, type_id)
         }
@@ -467,7 +478,8 @@ fn walkCall(node_index: usize) -> borrows.Value {
     var argument_classes: u8 = 0
     if classes & borrow_types.HAS_IMMUTABLE != 0 { argument_classes = argument_classes | borrows.ARGUMENT_IMMUTABLE }
     if classes & borrow_types.HAS_SHARED != 0 { argument_classes = argument_classes | borrows.ARGUMENT_SHARED }
-    const value = borrows.resultOf(shape, given, argument_classes)
+    var value = borrows.resultOf(shape, given, argument_classes)
+    value.reading = reading && borrows.isBorrow(value)
     if !borrows.isBorrow(value) && answers & borrow_types.TYPED != 0 {
         // Root 2's last clause: the function that gave it may have read
         // it from anywhere.
@@ -540,7 +552,7 @@ fn walkBuiltin(node_index: usize) -> Place {
         // `@field(x, "f")`: `x.f`.
         var place = walk(node.lhs)
         place.memory = true
-        place.owned = has(table.typeOf(node_index), borrow_types.OWNED)
+        place.owned = ownedPlace(node_index)
         return place
     }
     var value = borrows.none()
@@ -659,12 +671,13 @@ fn walkIf(node_index: usize) -> borrows.Value {
 fn walkMatch(node_index: usize) -> borrows.Value {
     const node = get(node_index)
     const subject = walkValue(node.lhs)
+    const one_arm = table.flagsOf(node_index) & table.TAKEN_THEN != 0
     var value = borrows.none()
     var arm_index = node.rhs
     var count: usize = 0
     while arm_index != NONE && count < node.extra {
         const arm = get(arm_index)
-        value = borrows.join(value, walkArm(arm.rhs))
+        if !one_arm || table.flagsOf(arm_index) & table.TAKEN_THEN != 0 { value = borrows.join(value, walkArm(arm.rhs)) }
         arm_index = arm.next
         count += 1
     }
@@ -719,6 +732,7 @@ fn walkLoop(node_index: usize) -> borrows.Value {
     const node = get(node_index)
     const is_while = node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement
     const level = loop_depth
+    if table.flagsOf(node_index) & table.TAKEN_ELSE != 0 { return borrows.none() }
     if level >= MAX_LOOPS {
         borrows.tooMany()
         return borrows.none()
@@ -808,6 +822,7 @@ fn walkBlock(block_index: usize) -> void {
     var count: usize = 0
     while statement != NONE && count < block_node.rhs {
         walkStatement(statement)
+        if table.flagsOf(statement) & table.ENDS_BLOCK != 0 { break }
         statement = get(statement).next
         count += 1
     }
@@ -816,7 +831,9 @@ fn walkBlock(block_index: usize) -> void {
 
 fn say(code: u16, token_index: usize, message: []const u8) -> void {
     const token = lexer.tokenAt(tokens, token_index)
-    const rendered = diagnostic.render(diagnostic.create(if code == borrows.E6008 { diagnostic.Code.borrowed_owner_changed } else { diagnostic.Code.borrow_escapes }, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+    const name = if code == borrows.E6008 { diagnostic.Code.borrowed_owner_changed } else { diagnostic.Code.borrow_escapes }
+    if !classes.firstTime(path, token.start, name, message) { return }
+    const rendered = diagnostic.render(diagnostic.create(name, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
 }
 
 // Whether the body just typed names a type that takes part in the rules.
@@ -860,7 +877,8 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
         if found.0 {
             const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
             if has(type_id, borrow_types.QUALIFIED | borrow_types.TYPED) {
-                const flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.PARAMETER | borrows.OWNER } else { borrows.PARAMETER }
+                var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.PARAMETER | borrows.OWNER } else { borrows.PARAMETER }
+                if types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable { flags = flags | borrows.DROPS }
                 const anchor = borrows.anchor(keyOf(found.1), nameOfSymbol(found.1), flags)
             }
         }

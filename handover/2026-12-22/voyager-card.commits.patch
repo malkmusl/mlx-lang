@@ -1,0 +1,1822 @@
+From 4c2ceea44cd2f713be2225b24dab0c9c2254271c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:26:03 +0000
+Subject: [PATCH 1/3] webkit: glyph masks in whole words on the CPU
+
+SkOpts's blit_mask_d32_a8 (a glyph's coverage, a colour through it) is the
+port's own integer version, set beside its row blends: two channels a
+multiplication, where Skia's portable one goes through arrays of 16 bytes
+a call at a time. CPU time a pixel of a 9x13 glyph under mlx-cc: opaque
+539 -> 1.5 ns, black 367 -> 1.5, translucent 564 -> 1.5.
+
+The pixels are Skia's: tests/skia/check.sh compares both over every
+coverage with every alpha, random colours and destinations (3,072,000
+pixels) and glyphs of any size and stride.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |   5 +-
+ .../platform/graphics/mlx/SkiaRoutinesMlx.cpp |  36 ++++-
+ projects/webkit/tests/skia/check.sh           |  65 +++++++++
+ projects/webkit/tests/skia/config.h           |   7 +
+ projects/webkit/tests/skia/routines.cpp       | 135 ++++++++++++++++++
+ projects/webkit/tests/skia/routines.expected  |   4 +
+ 6 files changed, 248 insertions(+), 4 deletions(-)
+ create mode 100755 projects/webkit/tests/skia/check.sh
+ create mode 100644 projects/webkit/tests/skia/config.h
+ create mode 100644 projects/webkit/tests/skia/routines.cpp
+ create mode 100644 projects/webkit/tests/skia/routines.expected
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 366a95ae6..b60110d0a 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1009,8 +1009,9 @@ port takes:
+ 
+ Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
+ where they go a pixel at a time through SkVx's arrays or the raster
+-pipeline: the port sets SkOpts's row blends and fills to plain integer
+-versions (SkiaRoutinesMlx.cpp, the same results), and the compositor
++pipeline: the port sets SkOpts's glyph masks, row blends and fills to
++plain integer versions (SkiaRoutinesMlx.cpp, the same results:
++tests/skia/check.sh compares them with Skia's), and the compositor
+ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+ tile at whole pixels as the whole tile under a clip (a sprite: rows
+ copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
+index 968d0cab5..01a0c4fe6 100644
+--- a/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp
+@@ -4,17 +4,20 @@
+ // SkVx's vectors as arrays: each lane of each operation a call of
+ // templates nested a few levels deep. A translucent box composited each
+ // frame took 65 ms of an 800x600 frame that way (the compositor's profile:
+-// `mlx-profile --thread MlxCompositor`, in SkOpts's blit_row_color32).
++// `mlx-profile --thread MlxCompositor`, in SkOpts's blit_row_color32),
++// and a pixel of a glyph 540 ns, 44 % of the painting of a page of text.
+ // Skia chooses these routines at run time through the function pointers
+ // of SkOpts (SkOpts.h: what its SSE, AVX and NEON versions replace); the
+ // port sets them, once, to the same arithmetic on plain integers: two
+ // channels a multiplication (SkColorPriv.h's SkAlphaMulQ), whole words
+-// stored. The results are the portable routines', bit for bit.
++// stored. The results are the portable routines', bit for bit
++// (tests/skia/check.sh compares them).
+ #include "config.h"
+ #include "MlxSkiaRoutines.h"
+ 
+ #if USE(SKIA)
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include "src/core/SkBlitMask.h"
+ #include "src/core/SkBlitRow.h"
+ #include "src/core/SkColorPriv.h"
+ #include "src/core/SkMemset.h"
+@@ -56,6 +59,33 @@ static void blitRowS32AOpaque(SkPMColor* destination, const SkPMColor* source, i
+     }
+ }
+ 
++// COLOR through a MASK of coverage (a glyph's, 0 to 255 a pixel) over
++// DESTINATION (SkBlitMask_opts.h's blit_mask_d32_a8): the colour scaled by
++// the coverage, over the pixel. Its three cases are one: for an opaque
++// colour, black among them, the scaled colour's alpha is the coverage
++// itself. (Of 0 it leaves the pixel as it is, of 255 an opaque colour
++// replaces it: most of a glyph's pixels.)
++static void blitMaskD32A8(SkPMColor* destination, size_t destinationRowBytes, const SkAlpha* mask, size_t maskRowBytes, SkColor color, int width, int height)
++{
++    const uint32_t premultiplied = SkPreMultiplyColor(color);
++    const uint32_t full = SkGetPackedA32(premultiplied) == 255 ? 255 : 256;
++    for (; height > 0; --height) {
++        for (int i = 0; i < width; ++i) {
++            uint32_t coverage = mask[i];
++            if (!coverage)
++                continue;
++            if (coverage == full) {
++                destination[i] = premultiplied;
++                continue;
++            }
++            uint32_t source = scaled(premultiplied, coverage + 1);
++            destination[i] = source + scaled(destination[i], 256 - (source >> 24));
++        }
++        destination = reinterpret_cast<SkPMColor*>(reinterpret_cast<char*>(destination) + destinationRowBytes);
++        mask += maskRowBytes;
++    }
++}
++
+ template<typename T>
+ static void fill(T* buffer, T value, int count)
+ {
+@@ -106,8 +136,10 @@ void installMlxSkiaRoutines()
+     static bool installed = [] {
+         // (Skia's own choice first, so that a later SkGraphics::Init keeps
+         // the port's.)
++        SkOpts::Init_BlitMask();
+         SkOpts::Init_BlitRow();
+         SkOpts::Init_Memset();
++        SkOpts::blit_mask_d32_a8 = blitMaskD32A8;
+         SkOpts::blit_row_color32 = blitRowColor32;
+         SkOpts::blit_row_s32a_opaque = blitRowS32AOpaque;
+         SkOpts::memset16 = memset16;
+diff --git a/projects/webkit/tests/skia/check.sh b/projects/webkit/tests/skia/check.sh
+new file mode 100755
+index 000000000..29553ed8e
+--- /dev/null
++++ b/projects/webkit/tests/skia/check.sh
+@@ -0,0 +1,65 @@
++#!/usr/bin/env bash
++# The port's versions of Skia's raster routines (projects/webkit/port/
++# platform/graphics/mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones:
++# builds routines.cpp here with them and libSkia.a, by mlx-cc with the
++# flags Skia is built with (projects/webkit/skia.mlx), runs it and compares
++# what it prints with routines.expected. Needs `./mlx build webkit-skia`.
++#
++#   projects/webkit/tests/skia/check.sh [--times] [--toolchain DIR]
++#                                       [--skia LIBSKIA] [--work DIR]
++#     (--times: each routine's CPU time a pixel, before and after, instead;
++#     --toolchain: another mlx-out, its bin, include, lib and libc;
++#     --skia: another libSkia.a; --work: the objects kept in DIR)
++set -euo pipefail
++
++here=$(cd "$(dirname "$0")" && pwd)
++repo_root=$(cd "$here/../../../.." && pwd)
++cd "$repo_root"
++out=$repo_root/mlx-out
++skia=""
++work=""
++times=0
++while [ $# -gt 0 ]; do
++    case $1 in
++        --times) times=1 ;;
++        --toolchain) out=$2; shift ;;
++        --skia) skia=$2; shift ;;
++        --work) work=$2; shift ;;
++        *) echo "check.sh: unknown argument $1" >&2; exit 2 ;;
++    esac
++    shift
++done
++[ -n "$skia" ] || skia=$out/webkit/lib/libSkia.a
++if [ -z "$work" ]; then
++    work=$(mktemp -d /tmp/mlx-webkit-skia.XXXXXX)
++    trap 'rm -rf -- "$work"' EXIT
++fi
++mkdir -p "$work"
++
++source=projects/webkit/upstream/Source/ThirdParty/skia
++routines=projects/webkit/port/platform/graphics/mlx
++# The flags of skia.mlx: its two strings of defines and its include paths.
++constant() { sed -n "s/^\\(pub \\)\\{0,1\\}const $1: \\[\\]const u8 = \"\\(.*\\)\"\$/\\2/p" projects/webkit/skia.mlx; }
++read -ra flags <<< "$(constant DEFINES) $(constant PORTABLE)"
++flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 "-I$source" "-I$out/include/mlx-freetype" "-I$out/include/mlx-zlib" "-I$here" "-I$routines")
++
++objects=()
++compile() { # SOURCE [FLAG...]
++    local object
++    object=$work/$(basename "$1").o
++    "$out/bin/mlx-cc" "${flags[@]}" "${@:2}" -c "$1" -o "$object"
++    objects+=("$object")
++}
++compile "$here/routines.cpp"
++compile "$routines/SkiaRoutinesMlx.cpp"
++
++libraries=()
++for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
++"$out/bin/mlx-cc" -o "$work/routines" "${objects[@]}" "$skia" "${libraries[@]}" -Wl,-rpath,"$out/lib" "$out/lib/libmlxcpp.a" -lm
++
++if [ "$times" -eq 1 ]; then
++    exec "$work/routines" --times
++fi
++"$work/routines" > "$work/routines.out" || { cat "$work/routines.out"; echo "FAIL the port's Skia routines" >&2; exit 1; }
++diff "$here/routines.expected" "$work/routines.out" || { echo "FAIL routines.expected" >&2; exit 1; }
++echo "ok   the port's Skia routines paint what Skia's portable ones do"
+diff --git a/projects/webkit/tests/skia/config.h b/projects/webkit/tests/skia/config.h
+new file mode 100644
+index 000000000..68b5bae59
+--- /dev/null
++++ b/projects/webkit/tests/skia/config.h
+@@ -0,0 +1,7 @@
++// What the port's Skia routines take of WebCore's config.h, for the test
++// here, which compiles them with Skia's own flags and without WebCore.
++#pragma once
++
++#define USE(FEATURE) 1
++#define WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#define WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+diff --git a/projects/webkit/tests/skia/routines.cpp b/projects/webkit/tests/skia/routines.cpp
+new file mode 100644
+index 000000000..16a9e2a9d
+--- /dev/null
++++ b/projects/webkit/tests/skia/routines.cpp
+@@ -0,0 +1,135 @@
++// The port's versions of Skia's raster routines (port/platform/graphics/
++// mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones, which they
++// replace: both run on the same input, the pixels are compared. Prints a
++// line a routine, compared with routines.expected by check.sh here (which
++// builds it); with --times, each routine's CPU time a pixel, before and
++// after.
++#include "config.h"
++#include "MlxSkiaRoutines.h"
++
++#include "include/core/SkColor.h"
++#include "src/core/SkBlitMask.h"
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++#include <vector>
++
++static uint32_t state = 1;
++static uint32_t random32()
++{
++    state = state * 1664525 + 1013904223;
++    return state ^ (state >> 15);
++}
++
++static double milliseconds()
++{
++    timespec time;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
++    return time.tv_sec * 1e3 + time.tv_nsec / 1e6;
++}
++
++static int failures;
++static void report(const char* what, long different, long pixels)
++{
++    printf("%s: %ld of %ld pixels differ\n", what, different, pixels);
++    failures += different != 0;
++}
++
++using BlitMask = void (*)(SkPMColor*, size_t, const SkAlpha*, size_t, SkColor, int, int);
++static BlitMask skiaBlitMask;
++
++// Every coverage with every alpha of the colour, over random colours and
++// pixels (any bytes, not only premultiplied ones), then glyphs of any size
++// and place in rows of their own strides, a mask of one row repeated
++// among them: nothing beside them may change.
++static void testMasks()
++{
++    static uint32_t expected[256], got[256];
++    static uint8_t coverage[256];
++    for (int i = 0; i < 256; ++i)
++        coverage[i] = i;
++    long different[3] = {}, pixels[3] = {};
++    for (int round = 0; round < 12000; ++round) {
++        // (The colour's alpha: each of 0 to 254 in turn, then 255.)
++        int kind = round < 8000 ? 0 : round < 11500 ? 1 : 2;
++        SkColor color = kind == 2 ? SK_ColorBLACK : SkColorSetA(random32(), kind ? 255 : round % 255);
++        for (int i = 0; i < 256; ++i)
++            expected[i] = got[i] = round % 4 ? SkPreMultiplyColor(random32()) : random32();
++        skiaBlitMask(expected, sizeof(expected), coverage, 256, color, 256, 1);
++        SkOpts::blit_mask_d32_a8(got, sizeof(got), coverage, 256, color, 256, 1);
++        for (int i = 0; i < 256; ++i)
++            different[kind] += expected[i] != got[i];
++        pixels[kind] += 256;
++    }
++    report("glyph masks, translucent colours", different[0], pixels[0]);
++    report("glyph masks, opaque colours", different[1], pixels[1]);
++    report("glyph masks, black", different[2], pixels[2]);
++
++    long beside = 0, count = 0;
++    static uint32_t area[2][48 * 48];
++    static uint8_t mask[48 * 48];
++    for (int round = 0; round < 2000; ++round) {
++        for (int i = 0; i < 48 * 48; ++i) {
++            area[0][i] = area[1][i] = random32();
++            mask[i] = random32() % 3 ? random32() : random32() % 2 * 255;
++        }
++        int width = random32() % 40, height = random32() % 12, left = random32() % 8, top = random32() % 8;
++        size_t maskRowBytes = round % 7 ? 40 + round % 8 : 0;
++        SkColor color = round % 3 ? random32() | 0xFF000000 : random32();
++        skiaBlitMask(area[0] + top * 48 + left, 48 * 4, mask, maskRowBytes, color, width, height);
++        SkOpts::blit_mask_d32_a8(area[1] + top * 48 + left, 48 * 4, mask, maskRowBytes, color, width, height);
++        for (int i = 0; i < 48 * 48; ++i)
++            beside += area[0][i] != area[1][i];
++        count += 48 * 48;
++    }
++    report("glyph masks, sizes and strides", beside, count);
++}
++
++static void time(const char* what, long pixels, double before, double after)
++{
++    printf("%-44s %8.2f -> %6.2f ns/px\n", what, before * 1e6 / pixels, after * 1e6 / pixels);
++}
++
++static void timeMasks()
++{
++    static uint8_t mask[32 * 32];
++    for (int i = 0; i < 32 * 32; ++i) {
++        int part = i * 37 % 100;
++        mask[i] = part < 55 ? 0 : part < 70 ? 255 : i * 91;
++    }
++    std::vector<uint32_t> target(1000 * 1000, 0xFFFFFFFF);
++    for (SkColor color : { 0xFF1F2328, 0xFF000000, 0xB01F2328 }) {
++        double times[2];
++        long pixels = 0;
++        for (BlitMask blit : { skiaBlitMask, SkOpts::blit_mask_d32_a8 }) {
++            bool ours = blit != skiaBlitMask;
++            int rounds = ours ? 400 : 8;
++            pixels = 0;
++            double start = milliseconds();
++            for (int round = 0; round < rounds; ++round) {
++                for (int y = 0; y + 14 < 1000; y += 20) {
++                    for (int x = 0; x + 10 < 1000; x += 10) {
++                        blit(target.data() + y * 1000 + x, 4000, mask, 32, color, 9, 13);
++                        pixels += 9 * 13;
++                    }
++                }
++            }
++            times[ours] = (milliseconds() - start) / pixels;
++        }
++        time(color == 0xFF000000 ? "glyph mask, black" : color >> 24 == 255 ? "glyph mask, opaque" : "glyph mask, translucent", 1, times[0], times[1]);
++    }
++}
++
++int main(int count, char** arguments)
++{
++    SkOpts::Init_BlitMask();
++    skiaBlitMask = SkOpts::blit_mask_d32_a8;
++    WebCore::installMlxSkiaRoutines();
++    if (count > 1 && !strcmp(arguments[1], "--times")) {
++        timeMasks();
++        return 0;
++    }
++    testMasks();
++    return failures != 0;
++}
+diff --git a/projects/webkit/tests/skia/routines.expected b/projects/webkit/tests/skia/routines.expected
+new file mode 100644
+index 000000000..c71b09ece
+--- /dev/null
++++ b/projects/webkit/tests/skia/routines.expected
+@@ -0,0 +1,4 @@
++glyph masks, translucent colours: 0 of 2048000 pixels differ
++glyph masks, opaque colours: 0 of 896000 pixels differ
++glyph masks, black: 0 of 128000 pixels differ
++glyph masks, sizes and strides: 0 of 4608000 pixels differ
+-- 
+2.43.0
+
+
+From ede38264bcdad15e01a6fae0a60f4f03c2e98f98 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:39:19 +0000
+Subject: [PATCH 2/3] voyager: the compositor's trace line says what a frame
+ costs, and no rate when idle
+
+"fps 1.9" was read as the browser's speed; it was a blinking caret, two
+frames a second of 0.2 ms each. The line now has the largest paint, wait,
+flush and tiles time of the last second's frames and the damage of the one
+that painted most, and ends "fps R" only when each frame was wanted by the
+time the one before was done (or on the display's next ticks); otherwise
+"idle between, in the last second N" (MlxLayerTreeHost::lastSecond). Its
+start and its last field, a number, are as tools/check_voyager.sh reads
+them. MLX_TRACE_COMPOSITOR's line has the tiles' wait and the damage too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/voyager/engine.cpp                   |  20 ++-
+ projects/webkit/PORT.md                       |  23 ++-
+ .../webkit/port/embed/MlxLayerTreeHost.cpp    | 137 ++++++++++++++----
+ projects/webkit/port/embed/MlxLayerTreeHost.h |  66 ++++++++-
+ 4 files changed, 196 insertions(+), 50 deletions(-)
+
+diff --git a/projects/voyager/engine.cpp b/projects/voyager/engine.cpp
+index 303dad31c..baf10adc1 100644
+--- a/projects/voyager/engine.cpp
++++ b/projects/voyager/engine.cpp
+@@ -841,9 +841,13 @@ bool isForcedDark(Engine*, Tab*);
+ // rendering update runs on the frame clock: its compositor's
+ // MlxLayerTreeHost.) With VOYAGER_TRACE, the shown tab's compositor's
+ // counts when they change, twice a second at most ("voyager: compositor
+-// paints P frames F [textures T] fps R": the layers painted on the main
+-// thread, the frames composed, on the GPU the textures of the compositors'
+-// share group, the frames a second on the compositor thread).
++// paints P frames F [textures T] slowest paint A wait B flush C tiles D ms
++// damage WxH N pixels fps R": the layers painted on the main thread, the
++// frames composed, on the GPU the textures of the compositors' share
++// group; then of the frames of the last second the largest times and the
++// largest damage (MlxLayerTreeHost::LastSecond), and the frames a second.
++// When nothing changed between two of them that is no frame rate, and the
++// line ends "idle between, in the last second N": the frames made).
+ int engineCycle(Engine* engine)
+ {
+     RunLoop::cycle();
+@@ -880,10 +884,16 @@ int engineCycle(Engine* engine)
+             engine->lastTrace = now;
+             engine->tracedPaints = paints;
+             engine->tracedFrames = frames;
++            auto last = shown->host->lastSecond();
++            char textures[32] = "";
+             if (shown->host->composesOnGPU())
+-                fprintf(stderr, "voyager: compositor paints %u frames %u textures %u fps %.1f\n", paints, frames, shown->host->textures(), shown->host->framesPerSecond());
++                snprintf(textures, sizeof(textures), " textures %u", shown->host->textures());
++            char pace[64];
++            if (last.rate)
++                snprintf(pace, sizeof(pace), "fps %.1f", *last.rate);
+             else
+-                fprintf(stderr, "voyager: compositor paints %u frames %u fps %.1f\n", paints, frames, shown->host->framesPerSecond());
++                snprintf(pace, sizeof(pace), "idle between, in the last second %u", last.frames);
++            fprintf(stderr, "voyager: compositor paints %u frames %u%s slowest paint %.1f wait %.1f flush %.1f tiles %.1f ms damage %dx%d %llu pixels %s\n", paints, frames, textures, last.paint.milliseconds(), last.wait.milliseconds(), last.flush.milliseconds(), last.tiles.milliseconds(), last.damage.width(), last.damage.height(), static_cast<unsigned long long>(last.pixels), pace);
+         }
+     }
+     return shown->host->hasNewFrame() ? 1 : 0;
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index b60110d0a..c2351a8d8 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1016,16 +1016,27 @@ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+ tile at whole pixels as the whole tile under a clip (a sprite: rows
+ copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+ prints each frame's times (the flush, the wait for the frame's pixels,
+-the paint), `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
++the paint, the wait for the update's tiles) and its damage's bounds,
++`MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+ 
+ Voyager presents frames as they come: the compositor wakes the window's
+ loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),
+ and the window copies the frame and commits it. `VOYAGER_TRACE=1` prints
+-`voyager: compositor paints N frames M fps F`: N the layers' recordings
+-on the main thread, M the frames composited, F the compositor's frames in
+-the last second; tools/check_voyager.sh scrolls a long page (frames
+-composited, no recording) and runs a CSS animation (no recording, the
+-compositor at the display's rate, `requestAnimationFrame` at it too).
++`voyager: compositor paints N frames M slowest paint A wait B flush C
++tiles D ms damage WxH P pixels fps F`: N the layers' recordings on the
++main thread, M the frames composited (on the GPU ` textures T` follows);
++then, of the frames of the last second, the largest times (the painting;
++the wait for the frame's pixels; the layers' changes taken; the update's
++wait for its tiles) and the damage of the one that painted most, its
++bounds and pixels; F the frames a second. F is a rate only when each
++frame was wanted by the time the one before was done, or on the display's
++next ticks. Otherwise nothing changed in between, and the line ends `idle
++between, in the last second K` with their number: a blinking caret makes
++two frames of 0.2 ms, which says nothing of the speed
++(`MlxLayerTreeHost::lastSecond`). tools/check_voyager.sh scrolls a long
++page (frames composited, no recording) and runs a CSS animation (no
++recording, the compositor at the display's rate, `requestAnimationFrame`
++at it too).
+ 
+ webcore-dump composites too, synchronously (`--no-compositing`: the view
+ painted whole, as before M8): `--png` is the composited frame, `--layers`
+diff --git a/projects/webkit/port/embed/MlxLayerTreeHost.cpp b/projects/webkit/port/embed/MlxLayerTreeHost.cpp
+index 5e9d5eecb..c666731e3 100644
+--- a/projects/webkit/port/embed/MlxLayerTreeHost.cpp
++++ b/projects/webkit/port/embed/MlxLayerTreeHost.cpp
+@@ -940,10 +940,25 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
+             return;
+     }
+     Locker locker { m_stateLock };
+-    m_reasons.add(reason);
++    addReasonLocked(reason, MonotonicTime::now());
+     scheduleFrameLocked();
+ }
+ 
++// A frame wanted for REASON since ASKED.
++void MlxLayerTreeHost::addReasonLocked(CompositionReason reason, MonotonicTime asked)
++{
++    if (m_reasons.isEmpty())
++        m_asked = asked;
++    m_reasons.add(reason);
++}
++
++// The rendering update's frame waits for its tiles, from now on.
++void MlxLayerTreeHost::waitForTilesLocked()
++{
++    if (!std::exchange(m_waitingForTiles, true))
++        m_waitingForTilesSince = MonotonicTime::now();
++}
++
+ RunLoop* MlxLayerTreeHost::compositingRunLoop() const
+ {
+     return m_compositorQueue ? &m_compositorQueue->runLoop() : &RunLoop::mainSingleton();
+@@ -956,6 +971,7 @@ void MlxLayerTreeHost::didPaintTile()
+     Locker locker { m_stateLock };
+     if (!std::exchange(m_waitingForTiles, false))
+         return;
++    m_waitedForTiles += MonotonicTime::now() - m_waitingForTilesSince;
+     scheduleFrameLocked();
+ }
+ 
+@@ -1038,7 +1054,9 @@ void MlxLayerTreeHost::setVisible(bool visible)
+         m_frameValid = false;
+     }
+     Locker locker { m_stateLock };
+-    m_reasons.add(CompositionReason::RenderingUpdate);
++    addReasonLocked(CompositionReason::RenderingUpdate, MonotonicTime::now());
++    // (What was wanted while nothing was shown waited for that.)
++    m_asked = MonotonicTime::now();
+     scheduleFrameLocked();
+ }
+ 
+@@ -1061,7 +1079,8 @@ void MlxLayerTreeHost::setForcedDark(bool dark)
+ void MlxLayerTreeHost::triggerRenderingUpdate()
+ {
+     if (m_isWaitingForRenderer) {
+-        m_scheduledWhileWaitingForRenderer = true;
++        if (!std::exchange(m_scheduledWhileWaitingForRenderer, true))
++            m_updateWanted = MonotonicTime::now();
+         return;
+     }
+     updateRendering();
+@@ -1073,6 +1092,8 @@ void MlxLayerTreeHost::updateRendering()
+     if (!page || m_invalidated || m_isUpdatingRendering)
+         return;
+     SetForScope updating(m_isUpdatingRendering, true);
++    if (!m_updateWanted)
++        m_updateWanted = MonotonicTime::now();
+     mainThreadScrollingTree();
+     page->updateRendering();
+     if (m_overlayCompositingLayer) {
+@@ -1089,6 +1110,7 @@ void MlxLayerTreeHost::updateRendering()
+         requestCompositionForRenderingUpdate();
+     m_compositionRequired = false;
+     m_pendingResize = false;
++    m_updateWanted = { };
+     page->didUpdateRendering();
+     // (Images no layer shows any more let go.)
+     m_imageBackingStores.removeIf([](auto& entry) {
+@@ -1125,15 +1147,15 @@ void MlxLayerTreeHost::requestCompositionForRenderingUpdate()
+ {
+     if (m_mode == Mode::Synchronous) {
+         Locker locker { m_stateLock };
+-        m_reasons.add(CompositionReason::RenderingUpdate);
++        addReasonLocked(CompositionReason::RenderingUpdate, m_updateWanted);
+         return;
+     }
+     m_isWaitingForRenderer = true;
+     Locker locker { m_stateLock };
+-    m_reasons.add(CompositionReason::RenderingUpdate);
++    addReasonLocked(CompositionReason::RenderingUpdate, m_updateWanted);
+     m_notifyRenderingUpdate = true;
+     if (m_pendingTiles.load())
+-        m_waitingForTiles = true;
++        waitForTilesLocked();
+     // (Composed at once, as WebKit2's ThreadedCompositor composes a
+     // rendering update when it is committed: left to the clock's next tick,
+     // an update and its frame took two ticks at least, and a page changing
+@@ -1492,20 +1514,24 @@ void MlxLayerTreeHost::renderFrame()
+ {
+     OptionSet<CompositionReason> reasons;
+     bool notify = false;
++    FrameRecord record;
+     {
+         Locker locker { m_stateLock };
+         m_frameScheduled = false;
+         if (!m_visible.load() || m_invalidated)
+             return;
+         reasons = std::exchange(m_reasons, { });
++        record.asked = m_asked;
+         if (reasons.contains(CompositionReason::RenderingUpdate)) {
+             if (m_pendingTiles.load()) {
+                 // (Its tiles still painting: the update's frame waits.)
+-                m_waitingForTiles = true;
++                waitForTilesLocked();
+                 reasons.remove(CompositionReason::RenderingUpdate);
+-                m_reasons.add(CompositionReason::RenderingUpdate);
+-            } else
++                addReasonLocked(CompositionReason::RenderingUpdate, record.asked);
++            } else {
+                 notify = std::exchange(m_notifyRenderingUpdate, false);
++                record.tiles = std::exchange(m_waitedForTiles, 0_s);
++            }
+         }
+         m_frameInProgress = true;
+     }
+@@ -1525,7 +1551,7 @@ void MlxLayerTreeHost::renderFrame()
+     MonotonicTime locked;
+     MonotonicTime composed;
+     if (m_asynchronousReads)
+-        renderFrameOnGPU(running, locked, composed);
++        renderFrameOnGPU(running, locked, composed, record);
+     else {
+         Locker locker { m_frameLock };
+         locked = MonotonicTime::now();
+@@ -1560,6 +1586,7 @@ void MlxLayerTreeHost::renderFrame()
+                 auto surface = SkSurfaces::WrapPixels(info, m_framePixels.mutableSpan().data(), static_cast<size_t>(size.width()) * 4);
+                 running = paintFrame(*surface->getCanvas(), damage, valid);
+             }
++            record.painted(size, valid ? damage : std::nullopt);
+             m_frameValid = true;
+             m_frameReadable = true;
+             if (!valid)
+@@ -1577,6 +1604,7 @@ void MlxLayerTreeHost::renderFrame()
+             m_hasFrame = true;
+         }
+     }
++    auto painted = MonotonicTime::now();
+     m_animationsRunning = running;
+     if (m_onGPU && m_countsTextures.load() && MonotonicTime::now() - m_texturesCounted >= 500_ms) {
+         // (Texture names are handed out lowest first and reused: the
+@@ -1593,14 +1621,16 @@ void MlxLayerTreeHost::renderFrame()
+         m_textures = count;
+     }
+     static bool traceFrames = getenv("MLX_TRACE_COMPOSITOR");
++    record.flush = flushed - started;
++    record.wait = locked - flushed;
++    record.paint = painted - locked;
+     if (traceFrames) {
+-        auto painted = MonotonicTime::now();
+         if (m_onGPU)
+-            fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f)\n", (flushed - started).milliseconds(), (locked - flushed).milliseconds(), (painted - locked).milliseconds(), (painted - composed).milliseconds());
++            fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f), tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), (painted - composed).milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+         else
+-            fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms\n", (flushed - started).milliseconds(), (locked - flushed).milliseconds(), (painted - locked).milliseconds());
++            fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+     }
+-    countFrame();
++    countFrame(WTF::move(record));
+     if (!m_asynchronousReads) {
+         m_newFrame = true;
+         if (m_frameReady)
+@@ -1610,7 +1640,7 @@ void MlxLayerTreeHost::renderFrame()
+         Locker locker { m_stateLock };
+         m_frameInProgress = false;
+         if (running)
+-            m_reasons.add(CompositionReason::Animation);
++            addReasonLocked(CompositionReason::Animation, MonotonicTime::now());
+         if (!m_reasons.isEmpty())
+             scheduleFrameLocked();
+     }
+@@ -1628,7 +1658,7 @@ void MlxLayerTreeHost::renderFrame()
+ // not hold the last frame), and the reads the GPU is done with taken into
+ // the frame, each a frame ready; those still going taken the next frame,
+ // or by a poll of the compositor thread every millisecond until they are.
+-void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed)
++void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord& record)
+ {
+     takeReads(false);
+     IntSize size;
+@@ -1670,6 +1700,7 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
+         }
+     }
+     IntRect changed = full ? IntRect({ }, size) : damage->bounds();
++    record.painted(size, full ? std::nullopt : damage);
+     // (Every buffer busy: the oldest read waited for.)
+     if (m_gpu->readCount == GPUCompositor::maximumReads)
+         takeReads(true);
+@@ -1842,6 +1873,8 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
+     }
+     IntSize size(canvas.getBaseLayerSize().width(), canvas.getBaseLayerSize().height());
+     std::optional<Damage> frameDamage = Damage(size);
++    FrameRecord record;
++    record.asked = MonotonicTime::now();
+     if (m_onGPU) {
+         // (On the compositor's thread, where its context is: the whole
+         // frame composed and read back into the canvas.)
+@@ -1861,7 +1894,9 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
+         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
+         m_animationsRunning = paintFrame(canvas, frameDamage, false);
+     }
+-    countFrame();
++    record.painted(size, std::nullopt);
++    record.paint = MonotonicTime::now() - record.asked;
++    countFrame(WTF::move(record));
+     if (damage && frameDamage) {
+         damage->clear();
+         for (const auto& rect : *frameDamage)
+@@ -1913,26 +1948,64 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
+ // ---------------------------------------------------------------------------
+ // Counts
+ 
+-void MlxLayerTreeHost::countFrame()
++void MlxLayerTreeHost::FrameRecord::painted(const IntSize& size, const std::optional<Damage>& rects)
++{
++    if (!rects) {
++        damage = size;
++        pixels = static_cast<uint64_t>(size.width()) * size.height();
++        return;
++    }
++    damage = rects->isEmpty() ? IntSize() : rects->bounds().size();
++    for (const auto& rect : rects->rectsForPainting())
++        pixels += static_cast<uint64_t>(rect.width()) * rect.height();
++}
++
++// The frame made, done now. It followed the one before when it was wanted
++// by then, or within the display's next ticks: an animation of the page's
++// script asks for its next frame on the tick after the one before is
++// shown, an animation of the compositor's at once; a caret's blink half a
++// second later.
++void MlxLayerTreeHost::countFrame(FrameRecord&& record)
+ {
+     ++m_frames;
+-    auto now = MonotonicTime::now();
+-    Locker locker { m_fpsLock };
+-    m_frameTimes.append(now);
+-    while (!m_frameTimes.isEmpty() && now - m_frameTimes.first() > 1_s)
+-        m_frameTimes.removeAt(0);
++    record.ended = MonotonicTime::now();
++    Seconds ticks = 3_s / MlxDisplayLink::framesPerSecond();
++    Locker locker { m_recordsLock };
++    if (!m_records.isEmpty()) {
++        record.before = m_records.last().ended;
++        record.followed = record.asked <= record.before + ticks;
++    }
++    m_records.append(WTF::move(record));
++    auto now = m_records.last().ended;
++    while (now - m_records.first().ended > 1_s)
++        m_records.removeAt(0);
+ }
+ 
+-double MlxLayerTreeHost::framesPerSecond() const
++MlxLayerTreeHost::LastSecond MlxLayerTreeHost::lastSecond() const
+ {
+-    auto& self = const_cast<MlxLayerTreeHost&>(*this);
+-    Locker locker { self.m_fpsLock };
+-    if (self.m_frameTimes.size() < 2)
+-        return 0;
+-    auto span = self.m_frameTimes.last() - self.m_frameTimes.first();
+-    if (span <= 0_s)
+-        return 0;
+-    return (self.m_frameTimes.size() - 1) / span.seconds();
++    LastSecond last;
++    Locker locker { m_recordsLock };
++    bool followed = !m_records.isEmpty();
++    for (const auto& record : m_records) {
++        ++last.frames;
++        followed = followed && record.followed;
++        last.flush = std::max(last.flush, record.flush);
++        last.tiles = std::max(last.tiles, record.tiles);
++        last.wait = std::max(last.wait, record.wait);
++        last.paint = std::max(last.paint, record.paint);
++        if (record.pixels >= last.pixels) {
++            last.pixels = record.pixels;
++            last.damage = record.damage;
++        }
++    }
++    if (followed) {
++        // (From the end of the frame before the first of them: a frame
++        // slower than a second has a rate too.)
++        auto span = m_records.last().ended - m_records.first().before;
++        if (span > 0_s)
++            last.rate = last.frames / span.seconds();
++    }
++    return last;
+ }
+ 
+ } // namespace WebCore
+diff --git a/projects/webkit/port/embed/MlxLayerTreeHost.h b/projects/webkit/port/embed/MlxLayerTreeHost.h
+index 51ca579c4..5698a46ea 100644
+--- a/projects/webkit/port/embed/MlxLayerTreeHost.h
++++ b/projects/webkit/port/embed/MlxLayerTreeHost.h
+@@ -46,6 +46,7 @@
+ #include "PlatformWheelEvent.h"
+ #include <atomic>
+ #include <memory>
++#include <optional>
+ #include <wtf/Function.h>
+ #include <wtf/HashMap.h>
+ #include <wtf/HashSet.h>
+@@ -53,6 +54,7 @@
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/OptionSet.h>
+ #include <wtf/RefPtr.h>
++#include <wtf/Seconds.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/Vector.h>
+ #include <wtf/WeakPtr.h>
+@@ -157,11 +159,31 @@ public:
+     void handleWheelEvent(LocalFrame&, const PlatformWheelEvent&);
+ 
+     // Counts: the layers' contents recorded on the main thread (paints),
+-    // frames composed, and frames a second over the last second (on the
+-    // compositor thread).
++    // frames composed, and what the frames of the last second were (the
++    // second up to the last frame's end).
+     unsigned paints() const { return m_paints.load(); }
+     unsigned frames() const { return m_frames.load(); }
+-    double framesPerSecond() const;
++    struct LastSecond {
++        unsigned frames { 0 };
++        // Frames a second, when each of them was wanted by the time the
++        // one before was done (or on the next ticks): how fast frames are
++        // made. Without a value nothing changed between two of them (a
++        // blinking caret: two a second), and their number says nothing of
++        // the speed.
++        std::optional<double> rate;
++        // The largest of its frames: the layers' changes taken (flush),
++        // the update's wait for its tiles' painting on the workers
++        // (tiles), the wait for the frame's pixels (wait), the painting.
++        Seconds flush;
++        Seconds tiles;
++        Seconds wait;
++        Seconds paint;
++        // What was painted, in the frame that painted most: the bounds of
++        // its damage and the pixels in it.
++        IntSize damage;
++        uint64_t pixels { 0 };
++    };
++    LastSecond lastSecond() const;
+     void didPaintLayer() { ++m_paints; }
+     // On the GPU, with counting asked for (setCountsTextures): the GL
+     // textures in the compositors' share group (BitmapTexturePool's,
+@@ -199,6 +221,25 @@ private:
+     // DisplayRefreshMonitorFactory
+     RefPtr<DisplayRefreshMonitor> createDisplayRefreshMonitor(PlatformDisplayID) final;
+ 
++    // A frame made, for lastSecond().
++    struct FrameRecord {
++        MonotonicTime asked;
++        MonotonicTime ended;
++        // (The end of the frame before it, and whether it followed that
++        // one: countFrame.)
++        MonotonicTime before;
++        bool followed { false };
++        Seconds flush;
++        Seconds tiles;
++        Seconds wait;
++        Seconds paint;
++        IntSize damage;
++        uint64_t pixels { 0 };
++
++        // DAMAGE of a frame of SIZE (none: the whole of it).
++        void painted(const IntSize& size, const std::optional<Damage>&);
++    };
++
+     void updateRootChildren();
+     bool flushScene();
+     void flushPendingState();
+@@ -207,7 +248,7 @@ private:
+     void requestCompositionForRenderingUpdate();
+     void scheduleFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
+     void renderFrame();
+-    void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed);
++    void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord&);
+     void takeReads(bool wait);
+     void scheduleReadPoll();
+     bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
+@@ -219,7 +260,9 @@ private:
+     bool paintFrameOnGPU(const IntSize&, std::optional<Damage>& frameDamage, bool targetValid, bool& running);
+     void darkenSolidColors();
+     void didCompositeRenderingUpdate();
+-    void countFrame();
++    void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
++    void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
++    void countFrame(FrameRecord&&);
+     RefPtr<ScrollingTree> mainThreadScrollingTree();
+ 
+     WeakPtr<Page> m_page;
+@@ -260,15 +303,23 @@ private:
+     bool m_scheduledWhileWaitingForRenderer { false };
+     bool m_isUpdatingRendering { false };
+     bool m_pendingResize { false };
++    // (When the update that runs was wanted: when it began, or when it was
++    // due while the compositor still showed the one before.)
++    MonotonicTime m_updateWanted;
+ 
+     // The compositor (ThreadedCompositor's state).
+     RefPtr<WorkQueue> m_compositorQueue;
+     std::unique_ptr<MlxDisplayLinkObserver> m_displayLinkObserver;
+     mutable Lock m_stateLock;
+     OptionSet<CompositionReason> m_reasons WTF_GUARDED_BY_LOCK(m_stateLock);
++    // (When the first of the reasons came.)
++    MonotonicTime m_asked WTF_GUARDED_BY_LOCK(m_stateLock);
+     bool m_frameScheduled WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+     bool m_frameInProgress WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+     bool m_waitingForTiles WTF_GUARDED_BY_LOCK(m_stateLock) { false };
++    // (Since when, and how long the update to be shown next waited.)
++    MonotonicTime m_waitingForTilesSince WTF_GUARDED_BY_LOCK(m_stateLock);
++    Seconds m_waitedForTiles WTF_GUARDED_BY_LOCK(m_stateLock);
+     bool m_notifyRenderingUpdate WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
+     Function<void()> m_frameReady;
+@@ -304,8 +355,9 @@ private:
+     std::atomic<bool> m_countsTextures { false };
+     std::atomic<unsigned> m_textures { 0 };
+     MonotonicTime m_texturesCounted;
+-    Lock m_fpsLock;
+-    Vector<MonotonicTime> m_frameTimes WTF_GUARDED_BY_LOCK(m_fpsLock);
++    // The frames of the last second.
++    mutable Lock m_recordsLock;
++    Vector<FrameRecord> m_records WTF_GUARDED_BY_LOCK(m_recordsLock);
+ };
+ 
+ } // namespace WebCore
+-- 
+2.43.0
+
+
+From 0fe43f3fbbd1bf6fa76a132f906bd47e987f0bc4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:40:45 +0000
+Subject: [PATCH 3/3] webkit: Skia's blur in whole words on the CPU
+
+The port has a blur engine of its own (SkiaBlurMlx.cpp) for 8888 and
+alpha pictures up to a sigma of 135: Skia's three boxes and, below a
+sigma of 2, its Gaussian, two channels a word instead of a call a lane;
+columns are copied out sixteen at a time, and a line equal to the last
+one is copied rather than blurred. The hook: skia.mlx compiles Skia's
+SkBlurEngine.cpp with its raster engine under another name, the port
+defines SkBlurEngine::GetRasterBlurEngine() and asks Skia's for the rest.
+
+The pixels are Skia's, bit for bit: tests/skia/check.sh compares sigmas
+of 0.05 to 135, pictures of 1x1 to 900x400, and the blur filter with its
+four tile modes. CPU time a pixel, 800x390: sigma 6 167 -> 20 ns (a box's
+shadow 167 -> 9), sigma 50 228 -> 27, sigma 1 1380 -> 29.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |   9 +-
+ projects/webkit/lists/webcore-mlx-sources.txt |   4 +
+ .../port/platform/graphics/mlx/MlxSkiaBlur.h  |  20 +
+ .../platform/graphics/mlx/SkiaBlurMlx.cpp     | 425 ++++++++++++++++++
+ projects/webkit/skia.mlx                      |  10 +-
+ projects/webkit/tests/skia/blur.cpp           | 193 ++++++++
+ projects/webkit/tests/skia/check.sh           |  16 +-
+ projects/webkit/tests/skia/routines.cpp       |  31 +-
+ projects/webkit/tests/skia/routines.expected  |  10 +
+ projects/webkit/tests/skia/test.h             |  20 +
+ 10 files changed, 715 insertions(+), 23 deletions(-)
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/MlxSkiaBlur.h
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
+ create mode 100644 projects/webkit/tests/skia/blur.cpp
+ create mode 100644 projects/webkit/tests/skia/test.h
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index c2351a8d8..4ffc2f601 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1010,8 +1010,13 @@ port takes:
+ Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
+ where they go a pixel at a time through SkVx's arrays or the raster
+ pipeline: the port sets SkOpts's glyph masks, row blends and fills to
+-plain integer versions (SkiaRoutinesMlx.cpp, the same results:
+-tests/skia/check.sh compares them with Skia's), and the compositor
++plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
++with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
++Gaussians, a line equal to the last one copied), both with the same
++results: tests/skia/check.sh compares them with Skia's (`--times`: their
++CPU time a pixel). The blur has no pointer to set: skia.mlx compiles
++Skia's SkBlurEngine.cpp with its engine under another name, and the port
++defines `SkBlurEngine::GetRasterBlurEngine()`. The compositor
+ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+ tile at whole pixels as the whole tile under a clip (a sprite: rows
+ copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+diff --git a/projects/webkit/lists/webcore-mlx-sources.txt b/projects/webkit/lists/webcore-mlx-sources.txt
+index d241b71aa..550c3408c 100644
+--- a/projects/webkit/lists/webcore-mlx-sources.txt
++++ b/projects/webkit/lists/webcore-mlx-sources.txt
+@@ -19,3 +19,7 @@ platform/text/LocaleICU.cpp
+ 
+ platform/unix/LoggingUnix.cpp
+ platform/unix/SharedMemoryUnix.cpp
++
++// The port's own beside SkiaRoutinesMlx.cpp (port/SourcesMlx.txt has the
++// rest of them): Skia's blur in whole words.
++port/platform/graphics/mlx/SkiaBlurMlx.cpp @no-unify
+diff --git a/projects/webkit/port/platform/graphics/mlx/MlxSkiaBlur.h b/projects/webkit/port/platform/graphics/mlx/MlxSkiaBlur.h
+new file mode 100644
+index 000000000..2de2a4bd6
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/MlxSkiaBlur.h
+@@ -0,0 +1,20 @@
++// Skia's blur engine for the port (SkiaBlurMlx.cpp). Skia's own raster
++// engine is compiled under the name SkiaRasterBlurEngine
++// (projects/webkit/skia.mlx, sourceFlags()), and the port defines
++// SkBlurEngine::GetRasterBlurEngine(), which Skia's image filters ask, in
++// its place: the class is declared here with both.
++#pragma once
++
++#if USE(SKIA)
++#ifdef SkBlurEngine_DEFINED
++#error "MlxSkiaBlur.h comes before SkBlurEngine.h"
++#endif
++
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++// (In the class: `static const SkBlurEngine* GetRasterBlurEngine();`.)
++#define GetRasterBlurEngine GetRasterBlurEngine(); static const SkBlurEngine* SkiaRasterBlurEngine
++#include "src/core/SkBlurEngine.h"
++#undef GetRasterBlurEngine
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++
++#endif // USE(SKIA)
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
+new file mode 100644
+index 000000000..f12a48498
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaBlurMlx.cpp
+@@ -0,0 +1,425 @@
++// Skia's raster blur for the port (PORT.md, "Compositing"): the shadows,
++// the blur filters and the backdrops of a page. Skia's (SkBlurEngine.cpp)
++// approximates a Gaussian by three boxes, or below a sigma of 2 takes the
++// Gaussian itself, each line on its own, four channels a pixel in SkVx's
++// vectors. Those are arrays in our build (projects/webkit/skia.mlx: mlx-cc
++// has no vector registers), each lane of each operation a call: 184 ns a
++// pixel at a sigma of 6, a third of the painting of a page with shadows.
++//
++// Here the same sums are in whole words, two channels each, and the lines
++// of the second pass are copied out of the picture sixteen columns at a
++// time (a column's pixels are a row apart: a cache line each). A line
++// equal to the one before it is copied rather than blurred again: most
++// lines of a box's shadow. The pixels are Skia's, bit for bit
++// (tests/skia/check.sh compares them); what is not covered here (other
++// pixel formats, a sigma above 135) goes to Skia's own engine.
++#include "config.h"
++
++#if USE(SKIA)
++#include "MlxSkiaBlur.h"
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include "include/core/SkBitmap.h"
++#include "include/core/SkColor.h"
++#include "include/core/SkSurfaceProps.h"
++#include "include/core/SkTileMode.h"
++#include "src/core/SkSpecialImage.h"
++WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <memory>
++#include <type_traits>
++#include <utility>
++
++namespace WebCore {
++
++// The largest sigma whose sums fit 32 bits a channel (SkBlurEngine.cpp's
++// ThreeBoxApproxPass), and the smallest blurred by boxes.
++static constexpr float maximumSigma = 135;
++static constexpr float boxSigma = 2;
++
++// A Gaussian's weights in fixed point: a channel times one, and the sum of
++// a line's (255 at most), fit 32 bits. Skia's are floats. The two sums
++// differ by less than a thousandth: 13 weights each rounded to 2^-23 times
++// 255 at most here, and there as many products and sums rounded to 24
++// bits. So they round to the same channel, unless the sum is that close to
++// halfway between two: isExactWord() says for all channels of a word
++// (LANES: one in each) that they are a 512th or more away.
++static constexpr int weightBits = 23;
++static constexpr uint64_t weightHalf = 1 << (weightBits - 1);
++
++template<uint64_t lanes> static inline bool isExactWord(uint64_t word)
++{
++    constexpr uint64_t one = 1 << weightBits, margin = one / 512;
++    uint64_t fraction = (word + (weightHalf + margin) * lanes) & ((one - 1) * lanes);
++    return !(~(fraction + (one - 2 * margin) * lanes) & one * lanes);
++}
++
++// A pixel's channels, each in 32 bits of its own: of a colour the even
++// ones and the odd ones, a word each.
++struct ColorSums {
++    uint64_t even { 0 };
++    uint64_t odd { 0 };
++
++    ColorSums() = default;
++    explicit ColorSums(uint32_t pixel)
++        : even((pixel & 0xFF) | static_cast<uint64_t>(pixel & 0xFF0000) << 16)
++        , odd((pixel >> 8 & 0xFF) | static_cast<uint64_t>(pixel >> 24) << 32)
++    {
++    }
++    void operator+=(const ColorSums& other) { even += other.even; odd += other.odd; }
++    void operator-=(const ColorSums& other) { even -= other.even; odd -= other.odd; }
++
++    // Three boxes' sums of a line start with half of what they are divided
++    // by, for rounding (Skia's ScaledDividerU32: FACTOR is 2^32 / DIVISOR).
++    static ColorSums start(uint32_t divisor)
++    {
++        ColorSums sums;
++        sums.even = sums.odd = static_cast<uint64_t>((divisor + 1) / 2) * 0x100000001;
++        return sums;
++    }
++    uint32_t divided(uint64_t factor) const
++    {
++        return static_cast<uint32_t>((static_cast<uint32_t>(even) * factor) >> 32)
++            | static_cast<uint32_t>((static_cast<uint32_t>(odd) * factor) >> 32) << 8
++            | static_cast<uint32_t>(((even >> 32) * factor) >> 32) << 16
++            | static_cast<uint32_t>(((odd >> 32) * factor) >> 32) << 24;
++    }
++
++    // A Gaussian's sums: the channels in Weight's fixed point.
++    void add(const ColorSums& pixels, uint64_t weight) { even += pixels.even * weight; odd += pixels.odd * weight; }
++    bool isExact() const { return isExactWord<0x100000001>(even) & isExactWord<0x100000001>(odd); }
++    uint32_t rounded() const
++    {
++        return static_cast<uint32_t>(roundedWord(even) | roundedWord(odd) << 8);
++    }
++
++private:
++    static uint64_t roundedWord(uint64_t word)
++    {
++        word = (word + weightHalf * 0x100000001) >> weightBits;
++        return (word & 0xFF) | (word >> 16 & 0xFF0000);
++    }
++};
++
++// The same of a pixel that is alpha alone. (Skia rounds these after the
++// division, not before it.)
++struct AlphaSums {
++    uint64_t alpha { 0 };
++
++    AlphaSums() = default;
++    explicit AlphaSums(uint8_t pixel)
++        : alpha(pixel)
++    {
++    }
++    void operator+=(const AlphaSums& other) { alpha += other.alpha; }
++    void operator-=(const AlphaSums& other) { alpha -= other.alpha; }
++
++    static AlphaSums start(uint32_t) { return { }; }
++    uint8_t divided(uint64_t factor) const { return static_cast<uint8_t>((alpha * factor + 0x80000000) >> 32); }
++
++    void add(const AlphaSums& pixels, uint64_t weight) { alpha += pixels.alpha * weight; }
++    bool isExact() const { return isExactWord<1>(alpha); }
++    uint8_t rounded() const { return static_cast<uint8_t>((alpha + weightHalf) >> weightBits); }
++};
++
++template<typename Pixel> using Sums = std::conditional_t<sizeof(Pixel) == 1, AlphaSums, ColorSums>;
++
++// One line of an image blurred: its pixels are those LEFT to RIGHT (not
++// included) of the line written, which has COUNT; all others are
++// transparent. (LEFT may be negative, RIGHT beyond COUNT.)
++struct Line {
++    int left;
++    int right;
++    int count;
++};
++
++// The three boxes that approximate a Gaussian (the filter-effects
++// specification's feGaussianBlur): each as wide as WINDOW, for an even one
++// the first two half a pixel to each side and the last a pixel wider.
++template<typename Pixel> class Boxes {
++public:
++    explicit Boxes(int window)
++        : m_even(!(window & 1))
++        , m_border(m_even ? 3 * (window / 2) - 1 : 3 * ((window - 1) / 2))
++        , m_stepCount(m_even ? window : window - 1)
++        , m_divisor(window * window * (m_even ? window + 1 : window))
++        , m_factor(static_cast<uint32_t>(std::round((1.0 / m_divisor) * 4294967296.0)))
++        , m_steps(new Step[m_stepCount])
++    {
++    }
++
++    void blur(const Pixel* source, Pixel* destination, Line line) const
++    {
++        const int border = m_border, stepCount = m_stepCount;
++        const uint64_t factor = m_factor;
++        Step* const steps = m_steps.get();
++        memset(static_cast<void*>(steps), 0, stepCount * sizeof(Step));
++        Sums<Pixel> first, second, third = Sums<Pixel>::start(m_divisor);
++        // (The first pixel written that sees one of the source.)
++        int i = std::min(line.left - border, line.count);
++        for (int before = 0; before < i; ++before)
++            destination[before] = 0;
++        int at = 0;
++        for (; i < line.count; ++i) {
++            Sums<Pixel> pixel(static_cast<Pixel>(i + border < line.right ? source[i + border - line.left] : 0));
++            first += pixel;
++            second += first;
++            third += second;
++            if (i >= 0)
++                destination[i] = third.divided(factor);
++            // (Of an even window the last box alone reaches a step further
++            // back.)
++            int next = at + 1 == stepCount ? 0 : at + 1;
++            Step& oldest = steps[at];
++            const Step& leaving = steps[m_even ? next : at];
++            third -= oldest.second;
++            oldest.second = second;
++            second -= leaving.first;
++            Sums<Pixel> firstBefore = first;
++            first -= leaving.pixel;
++            oldest.first = firstBefore;
++            oldest.pixel = pixel;
++            at = next;
++        }
++    }
++
++private:
++    // What a step keeps for the one a window later, which takes it out of
++    // the sums again: the pixel and the first two sums.
++    struct Step {
++        Sums<Pixel> pixel;
++        Sums<Pixel> first;
++        Sums<Pixel> second;
++    };
++
++    bool m_even;
++    int m_border;
++    int m_stepCount;
++    uint32_t m_divisor;
++    uint32_t m_factor;
++    std::unique_ptr<Step[]> m_steps;
++};
++
++// The Gaussian of a sigma below 2: 13 pixels wide at most.
++template<typename Pixel> class Gaussian {
++public:
++    // (For lines of COUNT pixels.)
++    Gaussian(float sigma, int count)
++        : m_radius(SkBlurEngine::SigmaToRadius(sigma))
++        , m_line(new Sums<Pixel>[count + 2 * m_radius])
++    {
++        SkShaderBlurAlgorithm::Compute1DBlurKernel(sigma, m_radius, { m_kernel, static_cast<size_t>(2 * m_radius + 1) });
++        // (It is symmetric: the middle's weight, then those beside it.)
++        for (int i = 0; i <= m_radius; ++i)
++            m_weights[i] = static_cast<uint32_t>(m_kernel[m_radius + i] * (1 << weightBits) + 0.5f);
++    }
++
++    void blur(const Pixel* source, Pixel* destination, Line line) const
++    {
++        const int radius = m_radius;
++        Sums<Pixel>* const pixels = m_line.get() + radius;
++        for (int i = -radius; i < line.count + radius; ++i)
++            pixels[i] = Sums<Pixel>(static_cast<Pixel>(i >= line.left && i < line.right ? source[i - line.left] : 0));
++        for (int i = 0; i < line.count; ++i) {
++            Sums<Pixel> sum;
++            sum.add(pixels[i], m_weights[0]);
++            for (int j = 1; j <= radius; ++j) {
++                Sums<Pixel> both = pixels[i - j];
++                both += pixels[i + j];
++                sum.add(both, m_weights[j]);
++            }
++            destination[i] = sum.isExact() ? sum.rounded() : inFloats(source, i, line);
++        }
++    }
++
++private:
++    // Pixel I in Skia's floats and in its order (GaussianPass's convolve).
++    Pixel inFloats(const Pixel* source, int i, Line line) const
++    {
++        Pixel result = 0;
++        for (unsigned shift = 0; shift < 8 * sizeof(Pixel); shift += 8) {
++            float sum = 0;
++            for (int j = -m_radius; j <= m_radius; ++j) {
++                Pixel pixel = i + j >= line.left && i + j < line.right ? source[i + j - line.left] : 0;
++                sum += static_cast<float>(pixel >> shift & 0xFF) * (1 / 255.0f) * m_kernel[m_radius + j];
++            }
++            result |= static_cast<Pixel>(static_cast<uint8_t>(std::clamp(sum * 255.0f + 0.5f, 0.0f, 255.0f))) << shift;
++        }
++        return result;
++    }
++
++    static constexpr int maximumRadius = 6;
++    int m_radius;
++    float m_kernel[2 * maximumRadius + 1];
++    uint32_t m_weights[maximumRadius + 1];
++    std::unique_ptr<Sums<Pixel>[]> m_line;
++};
++
++// The blur of one axis: the boxes, the Gaussian, or none.
++template<typename Pixel> class Pass {
++public:
++    Pass(float sigma, int count)
++    {
++        if (sigma >= boxSigma)
++            m_boxes = std::make_unique<Boxes<Pixel>>(boxWindow(sigma));
++        else if (SkBlurEngine::SigmaToRadius(sigma))
++            m_gaussian = std::make_unique<Gaussian<Pixel>>(sigma, count);
++    }
++
++    explicit operator bool() const { return m_boxes || m_gaussian; }
++
++    void blur(const Pixel* source, Pixel* destination, Line line) const
++    {
++        if (m_boxes)
++            m_boxes->blur(source, destination, line);
++        else
++            m_gaussian->blur(source, destination, line);
++    }
++
++private:
++    static int boxWindow(float sigma)
++    {
++        // (Skia's A8Pass computes it in doubles.)
++        if constexpr (sizeof(Pixel) == 1)
++            return static_cast<int>(std::floor(sigma * 3 * std::sqrt(2 * SK_DoublePI) / 4 + 0.5));
++        return SkBlurEngine::BoxBlurWindow(sigma);
++    }
++
++    std::unique_ptr<Boxes<Pixel>> m_boxes;
++    std::unique_ptr<Gaussian<Pixel>> m_gaussian;
++};
++
++template<typename Pixel> static Pixel* addressOf(const SkBitmap& bitmap, int x, int y)
++{
++    return static_cast<Pixel*>(bitmap.getAddr(x, y));
++}
++
++// The columns of the second pass: those from LEFT to RIGHT (not included)
++// of SOURCE, whose rows LINE says, into the ones of DESTINATION from its
++// row TOP. The two may be one bitmap, the rows written then below those
++// they are blurred from.
++template<typename Pixel> static void blurColumns(const Pass<Pixel>& pass, const SkBitmap& source, int sourceLeft, const SkBitmap& destination, int destinationLeft, int top, int columns, Line line)
++{
++    constexpr int together = 16;
++    const int rows = line.right - line.left;
++    std::unique_ptr<Pixel[]> storage(new Pixel[(together + 1) * static_cast<size_t>(rows + line.count)]);
++    // (Each block's last column stays for the next one's first: line 0.)
++    auto sourceLine = [&](int i) { return storage.get() + i * static_cast<size_t>(rows); };
++    auto blurredLine = [&](int i) { return sourceLine(together + 1) + i * static_cast<size_t>(line.count); };
++    const size_t sourceStride = source.rowBytesAsPixels(), destinationStride = destination.rowBytesAsPixels();
++    for (int column = 0; column < columns; column += together) {
++        const int width = std::min(together, columns - column);
++        const Pixel* from = addressOf<Pixel>(source, sourceLeft + column, 0);
++        for (int y = 0; y < rows; ++y, from += sourceStride) {
++            Pixel* to = sourceLine(1) + y;
++            for (int x = 0; x < width; ++x, to += rows)
++                *to = from[x];
++        }
++        for (int x = 1; x <= width; ++x) {
++            if ((column || x > 1) && !memcmp(sourceLine(x), sourceLine(x - 1), rows * sizeof(Pixel)))
++                memcpy(blurredLine(x), blurredLine(x - 1), line.count * sizeof(Pixel));
++            else
++                pass.blur(sourceLine(x), blurredLine(x), line);
++        }
++        Pixel* to = addressOf<Pixel>(destination, destinationLeft + column, top);
++        for (int y = 0; y < line.count; ++y, to += destinationStride) {
++            const Pixel* blurred = blurredLine(1) + y;
++            for (int x = 0; x < width; ++x, blurred += line.count)
++                to[x] = *blurred;
++        }
++        memcpy(sourceLine(0), sourceLine(width), rows * sizeof(Pixel));
++        memcpy(blurredLine(0), blurredLine(width), line.count * sizeof(Pixel));
++    }
++}
++
++// Skia's eval_blur_passes(): the rows of SOURCE, whose bounds are
++// SOURCEBOUNDS, blurred into a bitmap of DESTINATIONBOUNDS and as many
++// rows more above and below as the columns' blur reaches, then its columns
++// in place. The image is the rows within DESTINATIONBOUNDS.
++template<typename Pixel> static sk_sp<SkSpecialImage> blurred(SkSize sigma, const SkBitmap& source, const SkIRect& sourceBounds, const SkIRect& destinationBounds)
++{
++    SkIRect bounds = destinationBounds;
++    Pass<Pixel> across(sigma.width(), destinationBounds.width());
++    Pass<Pixel> down(sigma.height(), destinationBounds.height());
++    if (across)
++        bounds.outset(0, SkBlurEngine::SigmaToRadius(sigma.height()));
++
++    SkBitmap result;
++    if (!result.tryAllocPixels(source.info().makeWH(bounds.width(), bounds.height())))
++        return nullptr;
++    result.eraseColor(SK_ColorTRANSPARENT);
++
++    if (across) {
++        const Line line { sourceBounds.left() - bounds.left(), sourceBounds.right() - bounds.left(), bounds.width() };
++        const int top = std::max(sourceBounds.top(), bounds.top()), bottom = std::min(sourceBounds.bottom(), bounds.bottom());
++        const Pixel* previous = nullptr;
++        for (int y = top; y < bottom; ++y) {
++            const Pixel* from = addressOf<Pixel>(source, 0, y - sourceBounds.top());
++            Pixel* to = addressOf<Pixel>(result, 0, y - bounds.top());
++            if (previous && !memcmp(from, previous, sourceBounds.width() * sizeof(Pixel)))
++                memcpy(to, to - result.rowBytesAsPixels(), bounds.width() * sizeof(Pixel));
++            else
++                across.blur(from, to, line);
++            previous = from;
++        }
++        if (down) {
++            const int above = destinationBounds.top() - bounds.top();
++            blurColumns(down, result, 0, result, 0, above, bounds.width(), Line { -above, bounds.height() - above, destinationBounds.height() });
++        }
++    } else if (down) {
++        const int left = std::max(sourceBounds.left(), bounds.left()), right = std::min(sourceBounds.right(), bounds.right());
++        if (left < right)
++            blurColumns(down, source, left - sourceBounds.left(), result, left - bounds.left(), 0, right - left, Line { sourceBounds.top() - bounds.top(), sourceBounds.bottom() - bounds.top(), bounds.height() });
++    }
++
++    result.setImmutable();
++    return SkSpecialImages::MakeFromRaster(destinationBounds.makeOffset(-bounds.topLeft()), result, SkSurfaceProps { });
++}
++
++template<typename Pixel> class BlurAlgorithm final : public SkBlurEngine::Algorithm {
++public:
++    float maxSigma() const final { return maximumSigma; }
++    // (Skia's image filters lay the other tile modes out themselves then.)
++    bool supportsOnlyDecalTiling() const final { return true; }
++
++    sk_sp<SkSpecialImage> blur(SkSize sigma, sk_sp<SkSpecialImage> input, const SkIRect& sourceBounds, SkTileMode tileMode, const SkIRect& destinationBounds) const final
++    {
++        SkBitmap source;
++        if (!SkSpecialImages::AsBitmap(input.get(), &source))
++            return nullptr;
++        if (tileMode != SkTileMode::kDecal || !(std::max(sigma.width(), sigma.height()) <= maximumSigma))
++            return SkBlurEngine::SkiaRasterBlurEngine()->findAlgorithm(sigma, source.colorType())->blur(sigma, std::move(input), sourceBounds, tileMode, destinationBounds);
++        return blurred<Pixel>(sigma, source, sourceBounds, destinationBounds);
++    }
++};
++
++class BlurEngine final : public SkBlurEngine {
++public:
++    const Algorithm* findAlgorithm(SkSize sigma, SkColorType colorType) const final
++    {
++        switch (colorType) {
++        case kRGBA_8888_SkColorType:
++        case kBGRA_8888_SkColorType:
++            return &m_color;
++        case kAlpha_8_SkColorType:
++            return &m_alpha;
++        default:
++            return SkiaRasterBlurEngine()->findAlgorithm(sigma, colorType);
++        }
++    }
++
++private:
++    BlurAlgorithm<uint32_t> m_color;
++    BlurAlgorithm<uint8_t> m_alpha;
++};
++
++} // namespace WebCore
++
++const SkBlurEngine* SkBlurEngine::GetRasterBlurEngine()
++{
++    static const WebCore::BlurEngine engine;
++    return &engine;
++}
++
++#endif // USE(SKIA)
+diff --git a/projects/webkit/skia.mlx b/projects/webkit/skia.mlx
+index 4dead7a5a..ea55085f9 100644
+--- a/projects/webkit/skia.mlx
++++ b/projects/webkit/skia.mlx
+@@ -54,12 +54,20 @@ const CPU_DISPATCH = [15][]const u8{
+     "src/core/SkOpts.cpp", "src/opts/SkOpts_ml3.cpp", "src/opts/SkOpts_ml4.cpp",
+ }
+ 
++// Skia's blur, whose raster engine the port has a version of its own of
++// (port/platform/graphics/mlx/SkiaBlurMlx.cpp, which defines
++// SkBlurEngine::GetRasterBlurEngine()): Skia's is compiled under another
++// name, by which the port's asks it for what it does not cover.
++const BLUR_ENGINE: []const u8 = "src/core/SkBlurEngine.cpp"
++
+ // The flags the source PATH adds to flags(): " -DSK_ENABLE_OPTIMIZE_SIZE"
+-// for the processor-dependent routines, "" for the others.
++// for the processor-dependent routines, the blur engine's other name, ""
++// for the others.
+ pub fn sourceFlags(path: []const u8) -> []const u8 {
+     for source in CPU_DISPATCH {
+         if std.text.same(source, path) { return " -DSK_ENABLE_OPTIMIZE_SIZE" }
+     }
++    if std.text.same(BLUR_ENGINE, path) { return " -DGetRasterBlurEngine=SkiaRasterBlurEngine" }
+     return ""
+ }
+ 
+diff --git a/projects/webkit/tests/skia/blur.cpp b/projects/webkit/tests/skia/blur.cpp
+new file mode 100644
+index 000000000..479d9ec38
+--- /dev/null
++++ b/projects/webkit/tests/skia/blur.cpp
+@@ -0,0 +1,193 @@
++// The port's blur (port/platform/graphics/mlx/SkiaBlurMlx.cpp) against
++// Skia's raster engine, by itself and through Skia's blur filter with each
++// tile mode.
++#include "config.h"
++#include "MlxSkiaBlur.h"
++#include "test.h"
++
++#include "include/core/SkBitmap.h"
++#include "include/core/SkColorSpace.h"
++#include "include/core/SkImage.h"
++#include "include/core/SkSurfaceProps.h"
++#include "include/core/SkTileMode.h"
++#include "include/effects/SkImageFilters.h"
++#include "src/core/SkImageFilterCache.h"
++#include "src/core/SkImageFilterTypes.h"
++#include "src/core/SkImageFilter_Base.h"
++#include "src/core/SkSpecialImage.h"
++#include <iterator>
++#include <string.h>
++
++// Any bytes; a box in a transparent picture, as a shadow's source is; a
++// few rows and columns repeated in stretches.
++enum Kind { Noise, Box, Stripes };
++
++static SkBitmap picture(int width, int height, SkColorType type, Kind kind)
++{
++    SkBitmap bitmap;
++    bitmap.allocPixels(SkImageInfo::Make(width, height, type, kPremul_SkAlphaType));
++    int bytes = bitmap.bytesPerPixel();
++    uint32_t color = random32() | 0xFF000000;
++    static uint32_t values[8][8];
++    for (auto& row : values) {
++        for (uint32_t& value : row)
++            value = random32();
++    }
++    for (int y = 0; y < height; ++y) {
++        for (int x = 0; x < width; ++x) {
++            uint32_t pixel = random32();
++            if (kind == Box)
++                pixel = x >= width / 8 && x < width - width / 8 && y >= height / 8 && y < height - height / 8 ? color : 0;
++            else if (kind == Stripes)
++                pixel = values[y / 11 % 8][x / 9 % 8];
++            memcpy(bitmap.getAddr(x, y), &pixel, bytes);
++        }
++    }
++    bitmap.setImmutable();
++    return bitmap;
++}
++
++static long differences(const SkSpecialImage* expected, const SkSpecialImage* got, long& pixels)
++{
++    if (!expected || !got)
++        return expected != got;
++    SkBitmap one, other;
++    if (expected->dimensions() != got->dimensions() || expected->subset() != got->subset() || !SkSpecialImages::AsBitmap(expected, &one) || !SkSpecialImages::AsBitmap(got, &other) || one.info() != other.info())
++        return 1;
++    long different = 0;
++    int bytes = one.bytesPerPixel();
++    for (int y = 0; y < one.height(); ++y) {
++        if (memcmp(one.getAddr(0, y), other.getAddr(0, y), one.width() * bytes)) {
++            for (int x = 0; x < one.width(); ++x)
++                different += !!memcmp(one.getAddr(x, y), other.getAddr(x, y), bytes);
++        }
++    }
++    pixels += static_cast<long>(one.width()) * one.height();
++    return different;
++}
++
++static sk_sp<SkSpecialImage> blur(const SkBlurEngine* engine, SkSize sigma, const SkBitmap& source, SkIRect destination)
++{
++    const auto* algorithm = engine->findAlgorithm(sigma, source.colorType());
++    return algorithm->blur(sigma, SkSpecialImages::MakeFromRaster(source.bounds(), source, SkSurfaceProps { }), source.bounds(), SkTileMode::kDecal, destination);
++}
++
++// Skia's raster backend for its filters with another blur engine.
++class TestBackend final : public skif::Backend {
++public:
++    explicit TestBackend(const SkBlurEngine* engine)
++        : Backend(SkImageFilterCache::Create(1 << 20), SkSurfaceProps { }, kN32_SkColorType)
++        , m_raster(skif::MakeRasterBackend(SkSurfaceProps { }, kN32_SkColorType))
++        , m_engine(engine)
++    {
++    }
++    sk_sp<SkDevice> makeDevice(SkISize size, sk_sp<SkColorSpace> space, const SkSurfaceProps* props) const final { return m_raster->makeDevice(size, std::move(space), props); }
++    sk_sp<SkSpecialImage> makeImage(const SkIRect& subset, sk_sp<SkImage> image) const final { return m_raster->makeImage(subset, std::move(image)); }
++    sk_sp<SkImage> getCachedBitmap(const SkBitmap& data) const final { return m_raster->getCachedBitmap(data); }
++    const SkBlurEngine* getBlurEngine() const final { return m_engine; }
++
++private:
++    sk_sp<skif::Backend> m_raster;
++    const SkBlurEngine* m_engine;
++};
++
++static void testEngine(const char* what, SkColorType type, Kind kind)
++{
++    static const float sigmas[] = { 0.5, 0.05, 0.7, 1, 1.4, 1.99, 2, 2.3, 3, 4, 4.5, 6, 7.7, 10, 12, 16, 20, 25.5, 33, 50, 135, 0 };
++    static const SkISize sizes[] = { { 1, 1 }, { 1, 7 }, { 9, 1 }, { 2, 3 }, { 17, 16 }, { 33, 60 }, { 100, 40 }, { 64, 150 } };
++    const int sigmaCount = std::size(sigmas);
++    long different = 0, pixels = 0;
++    for (int i = 0; i < sigmaCount; ++i) {
++        for (SkISize size : sizes) {
++            SkBitmap source = picture(size.width(), size.height(), type, kind);
++            // (The same sigma both ways, then another down, none with the
++            // last, then the two swapped.)
++            for (int round = 0; round < 3; ++round) {
++                SkSize sigma { sigmas[i], sigmas[round ? (i * 7 + 3 + size.width()) % sigmaCount : i] };
++                if (round == 2)
++                    sigma = { sigma.height(), sigma.width() };
++                if (SkBlurEngine::IsEffectivelyIdentity(sigma.width()) && SkBlurEngine::IsEffectivelyIdentity(sigma.height()))
++                    continue;
++                // All that the blur reaches; or any part, seldom beside it.
++                SkIRect destination = source.bounds().makeOutset(SkBlurEngine::SigmaToRadius(sigma.width()) + 1, SkBlurEngine::SigmaToRadius(sigma.height()) + 1);
++                if (round) {
++                    int width = destination.width(), height = destination.height();
++                    destination = SkIRect::MakeXYWH(destination.left() + static_cast<int>(random32() % (width + 4)) - 4, destination.top() + static_cast<int>(random32() % (height + 4)) - 4, 1 + random32() % (width + 9), 1 + random32() % (height + 9));
++                }
++                different += differences(blur(SkBlurEngine::SkiaRasterBlurEngine(), sigma, source, destination).get(), blur(SkBlurEngine::GetRasterBlurEngine(), sigma, source, destination).get(), pixels);
++            }
++        }
++    }
++    report(what, different, pixels);
++}
++
++void testBlurs()
++{
++    testEngine("blur, any colours", kN32_SkColorType, Noise);
++    testEngine("blur, boxes", kRGBA_8888_SkColorType, Box);
++    testEngine("blur, stripes", kN32_SkColorType, Stripes);
++    testEngine("blur, alpha alone, any", kAlpha_8_SkColorType, Noise);
++    testEngine("blur, alpha alone, boxes", kAlpha_8_SkColorType, Box);
++
++    long different = 0, pixels = 0;
++    for (SkSize size : { SkSize { 900, 400 }, SkSize { 401, 899 } }) {
++        SkBitmap noise = picture(size.width(), size.height(), kN32_SkColorType, Noise);
++        SkBitmap box = picture(size.width(), size.height(), kN32_SkColorType, Box);
++        for (float sigma : { 1.0f, 8.0f, 50.0f }) {
++            for (const SkBitmap& source : { noise, box })
++                different += differences(blur(SkBlurEngine::SkiaRasterBlurEngine(), { sigma, sigma }, source, source.bounds()).get(), blur(SkBlurEngine::GetRasterBlurEngine(), { sigma, sigma }, source, source.bounds()).get(), pixels);
++        }
++    }
++    report("blur, large pictures", different, pixels);
++
++    // Through the filter: Skia lays the tiles out, scales a picture down
++    // for a larger sigma, and crops.
++    auto theirs = sk_make_sp<TestBackend>(SkBlurEngine::SkiaRasterBlurEngine()), ours = sk_make_sp<TestBackend>(SkBlurEngine::GetRasterBlurEngine());
++    static const char* const names[] = { "blur filter, clamped", "blur filter, repeated", "blur filter, mirrored", "blur filter, transparent beside" };
++    for (int mode = 0; mode < 4; ++mode) {
++        different = pixels = 0;
++        for (float sigma : { 0.5f, 1.7f, 3.0f, 8.0f, 21.0f, 50.0f, 200.0f }) {
++            for (Kind kind : { Noise, Box }) {
++                auto image = SkImages::RasterFromBitmap(picture(120, 90, kN32_SkColorType, kind));
++                auto filter = SkImageFilters::Blur(sigma, sigma * (kind == Box ? 0.6f : 1), static_cast<SkTileMode>(mode), nullptr, SkIRect::MakeXYWH(5, 7, 100, 80));
++                auto clip = SkIRect::MakeLTRB(-30, -30, 160, 140);
++                SkIRect subsets[2];
++                SkIPoint offsets[2];
++                sk_sp<SkSpecialImage> results[2];
++                for (int i = 0; i < 2; ++i) {
++                    auto result = as_IFB(filter.get())->makeImageWithFilter(i ? ours : theirs, image, image->bounds(), clip, &subsets[i], &offsets[i]);
++                    if (result)
++                        results[i] = SkSpecialImages::MakeFromRaster(subsets[i], result, SkSurfaceProps { });
++                }
++                different += differences(results[0].get(), results[1].get(), pixels) + (offsets[0] != offsets[1]);
++            }
++        }
++        report(names[mode], different, pixels);
++    }
++}
++
++void timeBlurs()
++{
++    struct { const char* name; SkColorType type; Kind kind; int width; int height; } const pictures[] = {
++        { "picture", kN32_SkColorType, Noise, 800, 390 },
++        { "picture", kN32_SkColorType, Noise, 1280, 1000 },
++        { "box's shadow", kN32_SkColorType, Box, 800, 390 },
++        { "alpha alone", kAlpha_8_SkColorType, Noise, 800, 390 },
++    };
++    for (const auto& picture : pictures) {
++        SkBitmap source = ::picture(picture.width, picture.height, picture.type, picture.kind);
++        for (float sigma : { 1.0f, 1.9f, 6.0f, 25.0f, 50.0f }) {
++            double times[2];
++            for (int ours = 0; ours < 2; ++ours) {
++                int rounds = ours ? 5 : 1;
++                double start = milliseconds();
++                for (int round = 0; round < rounds; ++round)
++                    blur(ours ? SkBlurEngine::GetRasterBlurEngine() : SkBlurEngine::SkiaRasterBlurEngine(), { sigma, sigma }, source, source.bounds());
++                times[ours] = (milliseconds() - start) / (static_cast<double>(rounds) * picture.width * picture.height);
++            }
++            char what[80];
++            snprintf(what, sizeof(what), "blur, %s %dx%d, sigma %g", picture.name, picture.width, picture.height, sigma);
++            time(what, times[0], times[1]);
++        }
++    }
++}
+diff --git a/projects/webkit/tests/skia/check.sh b/projects/webkit/tests/skia/check.sh
+index 29553ed8e..eeac71bc6 100755
+--- a/projects/webkit/tests/skia/check.sh
++++ b/projects/webkit/tests/skia/check.sh
+@@ -1,9 +1,10 @@
+ #!/usr/bin/env bash
+-# The port's versions of Skia's raster routines (projects/webkit/port/
+-# platform/graphics/mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones:
+-# builds routines.cpp here with them and libSkia.a, by mlx-cc with the
+-# flags Skia is built with (projects/webkit/skia.mlx), runs it and compares
+-# what it prints with routines.expected. Needs `./mlx build webkit-skia`.
++# The port's versions of Skia's raster routines and of its blur
++# (projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp and
++# SkiaBlurMlx.cpp) against Skia's portable ones: builds the sources here
++# with them and libSkia.a, by mlx-cc with the flags Skia is built with
++# (projects/webkit/skia.mlx), runs the program and compares what it prints
++# with routines.expected. Needs `./mlx build webkit-skia`.
+ #
+ #   projects/webkit/tests/skia/check.sh [--times] [--toolchain DIR]
+ #                                       [--skia LIBSKIA] [--work DIR]
+@@ -51,7 +52,12 @@ compile() { # SOURCE [FLAG...]
+     objects+=("$object")
+ }
+ compile "$here/routines.cpp"
++compile "$here/blur.cpp"
+ compile "$routines/SkiaRoutinesMlx.cpp"
++compile "$routines/SkiaBlurMlx.cpp"
++# (Skia's engine under its other name: skia.mlx's sourceFlags(). In front
++# of a libSkia.a that may still have it under its own.)
++compile "$source/src/core/SkBlurEngine.cpp" -DGetRasterBlurEngine=SkiaRasterBlurEngine
+ 
+ libraries=()
+ for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
+diff --git a/projects/webkit/tests/skia/routines.cpp b/projects/webkit/tests/skia/routines.cpp
+index 16a9e2a9d..4f16b343f 100644
+--- a/projects/webkit/tests/skia/routines.cpp
++++ b/projects/webkit/tests/skia/routines.cpp
+@@ -1,28 +1,27 @@
+ // The port's versions of Skia's raster routines (port/platform/graphics/
+-// mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones, which they
+-// replace: both run on the same input, the pixels are compared. Prints a
+-// line a routine, compared with routines.expected by check.sh here (which
+-// builds it); with --times, each routine's CPU time a pixel, before and
+-// after.
++// mlx/SkiaRoutinesMlx.cpp) and of its blur (blur.cpp) against Skia's
++// portable ones, which they replace: both run on the same input, the
++// pixels are compared. Prints a line a routine, compared with
++// routines.expected by check.sh here (which builds it); with --times, each
++// routine's CPU time a pixel, before and after.
+ #include "config.h"
+ #include "MlxSkiaRoutines.h"
++#include "test.h"
+ 
+ #include "include/core/SkColor.h"
+ #include "src/core/SkBlitMask.h"
+-#include <stdint.h>
+-#include <stdio.h>
+ #include <string.h>
+ #include <time.h>
+ #include <vector>
+ 
+ static uint32_t state = 1;
+-static uint32_t random32()
++uint32_t random32()
+ {
+     state = state * 1664525 + 1013904223;
+     return state ^ (state >> 15);
+ }
+ 
+-static double milliseconds()
++double milliseconds()
+ {
+     timespec time;
+     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
+@@ -30,7 +29,7 @@ static double milliseconds()
+ }
+ 
+ static int failures;
+-static void report(const char* what, long different, long pixels)
++void report(const char* what, long different, long pixels)
+ {
+     printf("%s: %ld of %ld pixels differ\n", what, different, pixels);
+     failures += different != 0;
+@@ -43,7 +42,7 @@ static BlitMask skiaBlitMask;
+ // pixels (any bytes, not only premultiplied ones), then glyphs of any size
+ // and place in rows of their own strides, a mask of one row repeated
+ // among them: nothing beside them may change.
+-static void testMasks()
++void testMasks()
+ {
+     static uint32_t expected[256], got[256];
+     static uint8_t coverage[256];
+@@ -86,12 +85,12 @@ static void testMasks()
+     report("glyph masks, sizes and strides", beside, count);
+ }
+ 
+-static void time(const char* what, long pixels, double before, double after)
++void time(const char* what, double before, double after)
+ {
+-    printf("%-44s %8.2f -> %6.2f ns/px\n", what, before * 1e6 / pixels, after * 1e6 / pixels);
++    printf("%-52s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
+ }
+ 
+-static void timeMasks()
++void timeMasks()
+ {
+     static uint8_t mask[32 * 32];
+     for (int i = 0; i < 32 * 32; ++i) {
+@@ -117,7 +116,7 @@ static void timeMasks()
+             }
+             times[ours] = (milliseconds() - start) / pixels;
+         }
+-        time(color == 0xFF000000 ? "glyph mask, black" : color >> 24 == 255 ? "glyph mask, opaque" : "glyph mask, translucent", 1, times[0], times[1]);
++        time(color == 0xFF000000 ? "glyph mask, black" : color >> 24 == 255 ? "glyph mask, opaque" : "glyph mask, translucent", times[0], times[1]);
+     }
+ }
+ 
+@@ -128,8 +127,10 @@ int main(int count, char** arguments)
+     WebCore::installMlxSkiaRoutines();
+     if (count > 1 && !strcmp(arguments[1], "--times")) {
+         timeMasks();
++        timeBlurs();
+         return 0;
+     }
+     testMasks();
++    testBlurs();
+     return failures != 0;
+ }
+diff --git a/projects/webkit/tests/skia/routines.expected b/projects/webkit/tests/skia/routines.expected
+index c71b09ece..426d68a41 100644
+--- a/projects/webkit/tests/skia/routines.expected
++++ b/projects/webkit/tests/skia/routines.expected
+@@ -2,3 +2,13 @@ glyph masks, translucent colours: 0 of 2048000 pixels differ
+ glyph masks, opaque colours: 0 of 896000 pixels differ
+ glyph masks, black: 0 of 128000 pixels differ
+ glyph masks, sizes and strides: 0 of 4608000 pixels differ
++blur, any colours: 0 of 10436600 pixels differ
++blur, boxes: 0 of 9786709 pixels differ
++blur, stripes: 0 of 10102276 pixels differ
++blur, alpha alone, any: 0 of 9909593 pixels differ
++blur, alpha alone, boxes: 0 of 9783743 pixels differ
++blur, large pictures: 0 of 4322994 pixels differ
++blur filter, clamped: 0 of 112000 pixels differ
++blur filter, repeated: 0 of 112000 pixels differ
++blur filter, mirrored: 0 of 112000 pixels differ
++blur filter, transparent beside: 0 of 112000 pixels differ
+diff --git a/projects/webkit/tests/skia/test.h b/projects/webkit/tests/skia/test.h
+new file mode 100644
+index 000000000..8d2e3b541
+--- /dev/null
++++ b/projects/webkit/tests/skia/test.h
+@@ -0,0 +1,20 @@
++// What the parts of the port's Skia test (check.sh here) share: each
++// compares the port's version of something with Skia's own.
++#pragma once
++
++#include <stdint.h>
++#include <stdio.h>
++
++// The same numbers in every run.
++uint32_t random32();
++// This thread's CPU time.
++double milliseconds();
++// Prints how many of PIXELS differ, and counts a failure if any does.
++void report(const char* what, long different, long pixels);
++// Prints the CPU time a pixel in milliseconds, Skia's and the port's.
++void time(const char* what, double before, double after);
++
++void testMasks();
++void timeMasks();
++void testBlurs();
++void timeBlurs();
+-- 
+2.43.0
+

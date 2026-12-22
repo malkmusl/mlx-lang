@@ -1,0 +1,366 @@
+// An xHCI controller played by a thread, for projects/brix/kernel/usb.mlx
+// built for the host (tests/756_kernel_xhci_runtime.mlx): its registers in
+// pages of the test's, the command ring, the event ring and the transfer
+// rings read and written in the driver's own memory as the xHCI
+// specification has them (TRBs, their cycle bit, link TRBs, doorbells, the
+// input and device contexts). On its ports high-speed mice (three buttons,
+// x and y, by their descriptors). What a test asks of it besides: a mouse
+// that moves (a report as often as the driver asks, eight milliseconds of
+// the clock each), a command at which it stands still until it is let go
+// on, a device that does not answer its control transfers. Every page it
+// reads or writes for the driver is looked up first: one that belongs to
+// nobody any more, or none at all, is counted (`strays`).
+const device_memory = @import("./device_memory.mlx")
+const memory = @import("../../projects/brix/kernel/memory.mlx")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+
+const PAGES: usize = 32
+const PORTS: usize = 4
+const SLOTS: usize = 8
+const OPERATIONAL: usize = 0x40
+const RUNTIME: usize = 0x2000
+const DOORBELLS: usize = 0x3000
+// (What a doorbell holds until the driver rings it: the command ring's is
+// rung with 0.)
+const QUIET: u32 = 0xFFFFFFFF
+
+pub var registers: usize = 0 // (per run)
+
+// What the test asks (written by it, read by the controller's thread): a
+// device on a port; the TRB type of the command to stand still at (0:
+// none), and whether it still stands; the slot whose control transfers get
+// no answer; how many reports the mice still have to say; the completion
+// code Address Device ends with; the scratchpad buffers wanted.
+pub var plugged: [PORTS + 1]u32 = undefined // (per run)
+pub var stand: u32 = 0 // (per run)
+pub var mute: u32 = 0 // (per run)
+pub var moves: u32 = 0 // (per run)
+pub var addressCode: u32 = 1 // (per run)
+
+// What it saw: pages it was sent to that nobody has, commands done,
+// reports said, the slots it gave.
+pub var strays: u32 = 0 // (per run)
+pub var commands: u32 = 0 // (per run)
+pub var said: u32 = 0 // (per run)
+pub var slots: u32 = 0 // (per run)
+pub var disabled: u32 = 0 // (per run)
+// Whether it stands at a command.
+pub var standing: u32 = 0 // (per run)
+var turns: u32 = 0 // (per run)
+var stopping: u32 = 0 // (per run)
+
+const configuration = [_]u8{
+    9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
+    9, 4, 0, 0, 1, 3, 1, 2, 0,
+    9, 0x21, 0x11, 1, 0, 1, 0x22, 50, 0,
+    7, 5, 0x81, 3, 4, 0, 7
+}
+const description = [_]u8{ 0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0 }
+
+// A ring the controller reads: where it is in it, and the cycle bit of
+// what is there for it (at 0: none).
+const Reader = struct {
+    at: usize
+    cycle: u32
+}
+
+const Trb = struct {
+    low: usize // the first two words
+    status: usize
+    control: usize
+    address: usize
+}
+
+const Slot = struct {
+    enabled: bool
+    context: usize
+    control: Reader
+    reports: Reader
+}
+
+var commandRing: Reader = undefined // (per run)
+var nowhere: usize = 0 // (per run)
+var slot: [SLOTS + 1]Slot = undefined // (per run)
+var eventAt: usize = 0 // (per run)
+var eventCycle: u32 = 1 // (per run)
+var running = false // (per run)
+var shown: [PORTS + 1]u32 = undefined // (per run)
+
+fn get(offset: usize) -> u32 { return @atomicLoad(u32, device_memory.wordAt(registers + offset), acquire) }
+fn set(offset: usize, value: u32) -> void { @atomicStore(u32, device_memory.wordAt(registers + offset), value, release) }
+fn wide(offset: usize) -> usize { return @intCast(usize, get(offset)) | (@intCast(usize, get(offset + 4)) << 32) }
+
+// The bytes at a physical address the driver named; a page of no use, and
+// one more stray, when its page is nobody's.
+fn reach(address: usize) -> [*]u8 {
+    if address < 4096 || memory.allFrames().holderCount(address) == 0 {
+        _ = @atomicRmw(u32, &strays, add, 1, acq_rel)
+        return device_memory.bytesAt(device_memory.physical(nowhere))
+    }
+    return device_memory.bytesAt(address)
+}
+
+fn field(address: usize) -> usize {
+    const at = reach(address)
+    return @intCast(usize, @atomicLoad(u32, device_memory.wordAt(@intFromPtr(at)), acquire))
+}
+fn longField(address: usize) -> usize { return field(address) | (field(address + 4) << 32) }
+
+// The next TRB of a ring, past its link; whether there is one.
+fn next(ring: *Reader, out: *Trb) -> bool {
+    var links: usize = 0
+    while ring.*.at != 0 && links < 2 {
+        const control = field(ring.*.at + 12)
+        if @intCast(u32, control & 1) != ring.*.cycle { return false }
+        if (control >> 10) & 0x3F == 6 {
+            const base = longField(ring.*.at)
+            if control & 2 != 0 { ring.*.cycle = ring.*.cycle ^ 1 }
+            ring.*.at = base & ~@intCast(usize, 0xF)
+            links += 1
+            continue
+        }
+        out.*.low = longField(ring.*.at)
+        out.*.status = field(ring.*.at + 8)
+        out.*.control = control
+        out.*.address = ring.*.at
+        ring.*.at += 16
+        return true
+    }
+    return false
+}
+
+// An event for the driver, its last word (the cycle bit in it) last.
+fn post(low: usize, status: usize, control: usize) -> void {
+    const table = wide(RUNTIME + 0x30)
+    const at = longField(table) + eventAt * 16
+    const words = reach(at)
+    const base = @intFromPtr(words)
+    @atomicStore(u32, device_memory.wordAt(base), @intCast(u32, low & 0xFFFFFFFF), release)
+    @atomicStore(u32, device_memory.wordAt(base + 4), @intCast(u32, low >> 32), release)
+    @atomicStore(u32, device_memory.wordAt(base + 8), @intCast(u32, status), release)
+    @atomicStore(u32, device_memory.wordAt(base + 12), @intCast(u32, control) | eventCycle, release)
+    eventAt += 1
+    if eventAt == 256 {
+        eventAt = 0
+        eventCycle = eventCycle ^ 1
+    }
+}
+
+fn ringOf(context: usize) -> Reader {
+    const dequeue = longField(context + 8)
+    return Reader.{ .at = dequeue & ~@intCast(usize, 0xF), .cycle = @intCast(u32, dequeue & 1) }
+}
+
+// A slot's context written where the driver said it goes.
+fn answerContext(number: usize) -> void {
+    const context = longField(wide(OPERATIONAL + 0x30) + number * 8)
+    slot[number].context = context
+    const at = reach(context)
+    at[0] = 0x5A
+}
+
+fn command(trb: *const Trb) -> void {
+    const kind = (trb.*.control >> 10) & 0x3F
+    var number = (trb.*.control >> 24) & 0xFF
+    var code: usize = 1
+    if kind == 9 {
+        number = @intCast(usize, slots) + 1
+        slots += 1
+        slot[number].enabled = true
+        slot[number].control = Reader.{ .at = 0, .cycle = 0 }
+        slot[number].reports = Reader.{ .at = 0, .cycle = 0 }
+    } else if number == 0 || number > SLOTS || !slot[number].enabled {
+        code = 11
+    } else if kind == 10 {
+        slot[number].enabled = false
+        slot[number].control.at = 0
+        slot[number].reports.at = 0
+        _ = @atomicRmw(u32, &disabled, add, 1, acq_rel)
+    } else if kind == 11 {
+        code = @intCast(usize, @atomicLoad(u32, &addressCode, acquire))
+        // (The input context's third entry: the control endpoint's.)
+        slot[number].control = ringOf(trb.*.low + 2 * 32)
+        answerContext(number)
+    } else if kind == 12 {
+        if field(trb.*.low + 4) & 8 != 0 { slot[number].reports = ringOf(trb.*.low + 4 * 32) }
+        answerContext(number)
+    }
+    _ = @atomicRmw(u32, &commands, add, 1, acq_rel)
+    post(trb.*.address, code << 24, (33 << 10) | (number << 24))
+}
+
+// The control transfers of a slot: a setup stage, a data stage where there
+// is one, and the status stage's event.
+fn serveControl(number: usize) -> void {
+    if !slot[number].enabled || @intCast(usize, @atomicLoad(u32, &mute, acquire)) == number { return }
+    var trb: Trb = undefined
+    var setup: usize = 0
+    while next(&slot[number].control, &trb) {
+        const kind = (trb.control >> 10) & 0x3F
+        if kind == 2 { setup = trb.low }
+        if kind == 3 {
+            const length = trb.status & 0x1FFFF
+            const into = reach(trb.low)
+            const reported = (setup >> 16) & 0xFFFF == 0x2200
+            const text = if reported { description[0..description.length] } else { configuration[0..configuration.length] }
+            var k: usize = 0
+            while k < length && k < text.length {
+                into[k] = text[k]
+                k += 1
+            }
+        }
+        if kind == 4 { post(trb.address, 1 << 24, (32 << 10) | (number << 24) | (1 << 16)) }
+    }
+}
+
+// A report of a mouse that moves, where one is asked for: the clock goes
+// on by eight milliseconds with each (as often as many a mouse reports).
+fn report(number: usize) -> void {
+    if !slot[number].enabled || @atomicLoad(u32, &moves, acquire) == 0 { return }
+    var trb: Trb = undefined
+    if !next(&slot[number].reports, &trb) { return }
+    const into = reach(trb.low)
+    into[0] = 0
+    into[1] = 1
+    into[2] = 1
+    _ = @atomicRmw(u32, &moves, sub, 1, acq_rel)
+    _ = @atomicRmw(u32, &said, add, 1, acq_rel)
+    device_memory.pass(8)
+    post(trb.address, (13 << 24) | ((trb.status & 0x1FFFF) - 3), (32 << 10) | (number << 24) | (3 << 16))
+}
+
+// The port registers: what the driver wrote taken (a reset, changes
+// cleared), what is plugged in shown.
+fn port(number: usize) -> void {
+    const offset = OPERATIONAL + 0x400 + (number - 1) * 0x10
+    const now = get(offset)
+    var value = shown[number]
+    if now != value {
+        value = value & ~(now & 0x00FE0000)
+        if now & 0x10 != 0 && value & 1 != 0 { value = value | 2 | 0x00200000 }
+    }
+    const there = @atomicLoad(u32, &plugged[number], acquire) != 0
+    if there && value & 1 == 0 { value = value | 1 | 0x00020000 | (3 << 10) }
+    if !there && value & 1 != 0 { value = (value & ~@intCast(u32, 3)) | 0x00020000 }
+    // (Unless the driver wrote meanwhile: that is taken the next time.)
+    if value == now || @cmpxchgStrong(u32, device_memory.wordAt(registers + offset), now, value, acq_rel, acquire).0 { shown[number] = value }
+}
+
+fn reset() -> void {
+    running = false
+    eventAt = 0
+    eventCycle = 1
+    commandRing = Reader.{ .at = 0, .cycle = 0 }
+    slots = 0
+    @atomicStore(u32, &standing, 0, release)
+    var k: usize = 0
+    while k <= SLOTS {
+        slot[k] = Slot.{ .enabled = false, .context = 0, .control = Reader.{ .at = 0, .cycle = 0 }, .reports = Reader.{ .at = 0, .cycle = 0 } }
+        set(DOORBELLS + k * 4, QUIET)
+        k += 1
+    }
+    k = 1
+    while k <= PORTS {
+        shown[k] = 0x200
+        set(OPERATIONAL + 0x400 + (k - 1) * 0x10, 0x200)
+        k += 1
+    }
+    set(OPERATIONAL + 4, 1)
+    set(OPERATIONAL, 0)
+}
+
+fn rung(number: usize) -> u32 { return @atomicRmw(u32, device_memory.wordAt(registers + DOORBELLS + number * 4), xchg, QUIET, acq_rel) }
+
+fn step() -> void {
+    const order = get(OPERATIONAL)
+    if order & 2 != 0 {
+        reset()
+        return
+    }
+    if order & 1 == 0 {
+        running = false
+        if get(OPERATIONAL + 4) & 1 == 0 { set(OPERATIONAL + 4, 1) }
+        return
+    }
+    if !running {
+        const control = wide(OPERATIONAL + 0x18)
+        commandRing = Reader.{ .at = control & ~@intCast(usize, 0x3F), .cycle = @intCast(u32, control & 1) }
+        running = true
+        set(OPERATIONAL + 4, 0)
+    }
+    var k: usize = 1
+    while k <= PORTS {
+        port(k)
+        k += 1
+    }
+    // The commands, one after the other: standing at one, it does none of
+    // those after it either.
+    if rung(0) != QUIET || (@atomicLoad(u32, &standing, acquire) != 0 && @atomicLoad(u32, &stand, acquire) == 0) {
+        @atomicStore(u32, &standing, 0, release)
+        while true {
+            const before = commandRing
+            var trb: Trb = undefined
+            if !next(&commandRing, &trb) { break }
+            const at = @atomicLoad(u32, &stand, acquire)
+            if at != 0 && (trb.control >> 10) & 0x3F == @intCast(usize, at) || @atomicLoad(u32, &standing, acquire) != 0 {
+                commandRing = before
+                @atomicStore(u32, &standing, 1, release)
+                break
+            }
+            command(&trb)
+        }
+    }
+    k = 1
+    while k <= SLOTS {
+        if rung(k) == 1 { serveControl(k) }
+        report(k)
+        k += 1
+    }
+    // (Nothing moves and somebody waits: the clock goes on all the same.)
+    if @atomicLoad(u32, &moves, acquire) == 0 && (@atomicLoad(u32, &standing, acquire) != 0 || @atomicLoad(u32, &mute, acquire) != 0) { device_memory.pass(1) }
+}
+
+fn run(unused: usize) -> void {
+    while @atomicLoad(u32, &stopping, acquire) == 0 {
+        step()
+        const turn = @atomicRmw(u32, &turns, add, 1, acq_rel)
+        if turn % 64 == 0 { sync.yield() } else { @pause() }
+    }
+}
+
+// Until the controller has seen all that was asked of it and written to
+// its registers so far.
+pub fn settle() -> void {
+    const from = @atomicLoad(u32, &turns, acquire)
+    while @atomicLoad(u32, &turns, acquire) - from < 3 { sync.yield() }
+}
+
+// The scratchpad buffers it wants (HCSPARAMS2, two fields of five bits).
+pub fn wantScratchpads(count: usize) -> void { set(0x08, @intCast(u32, ((count >> 5) << 21) | ((count & 0x1F) << 27))) }
+
+var worker: thread.RawThread = undefined // (per run)
+
+pub fn start() -> bool {
+    registers = device_memory.pages(PAGES)
+    nowhere = device_memory.pages(2)
+    if registers == 0 || nowhere == 0 { return false }
+    set(0x00, @intCast(u32, OPERATIONAL))
+    set(0x04, @intCast(u32, SLOTS | (PORTS << 24)))
+    set(0x08, 0)
+    set(0x10, 0)
+    set(0x14, @intCast(u32, DOORBELLS))
+    set(0x18, @intCast(u32, RUNTIME))
+    var k: usize = 0
+    while k <= PORTS {
+        plugged[k] = 0
+        k += 1
+    }
+    reset()
+    return thread.spawnRawInto(thread.Start.default(run, 0), &worker) == thread.Spawned.started
+}
+
+pub fn stop() -> void {
+    @atomicStore(u32, &stopping, 1, release)
+    worker.join()
+}

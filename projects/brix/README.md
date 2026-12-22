@@ -76,10 +76,14 @@ runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
 and a system told to run two, processors without CPUID's leaf 0xB, 128
 processors on 176 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
-(Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
-most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
-for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
-for each further processor). An idle
+(Scheduler.LEAST + PER_PROCESSOR for each further processor) and one for
+every 4 MiB free at the boot, 240 at most (Scheduler.moreFor: 256
+processes with one processor and 1 GiB, 270 with eight; 766 at most,
+std.os.brix.PROCESSES_MOST: what a reader of process_list has room for),
+and beside it a thread table of 1,201 (thread.Threads: 256 and 15 for
+each further processor) and the first threads of the processes memory
+added. A walk over the processes ends at the highest place in use
+(Scheduler.top), not at the table's end. An idle
 processor, which stays in the kernel, releases each round of its loop's
 arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
 the count from system_info (std.os.processorCount; `nproc`, and `nproc
@@ -806,6 +810,24 @@ CRC32s checked) is /devices/diskN with its partitions /devices/diskNpM
 is then no volume); `brixfs partition /devices/disk3 2 1` writes a GPT
 with partitions of those sizes (MiB) on a device or an image (a boot
 later sees them).
+
+Everyone may put files on a volume that has no system on it: its own
+directory is mounted as /temporary is (mode 1777, `Store.settleRoot`),
+since the desktop runs as the person who logged in and not as root.
+In such a directory the kernel lets an entry be removed, renamed or
+replaced by its owner, the directory's owner or root alone
+(`Vfs.mayTake`), and follows a symbolic link only for who made it, or
+for everyone when the directory's owner did (`Vfs.mayFollow`): klogsave
+writes boot.log there as root. A volume whose directory has other bits
+or another owner than `brixfs format` gives it (0755, root) keeps them:
+`chmod 700 /volumes/disk1` closes one. A volume with a system on it is
+root's alone to write on (`install` sees to it), and the machine starts
+only from a system whose /system, /system/programs, flux and /users are
+root's and nobody else's to write; the boot says so when one is not. The
+desktop starts a program found on a volume by its name when it and its
+directory are root's or the user's own. tools/check_brix_volume_rights.sh
+holds all this.
+
 tools/check_brix_disks.sh boots with three disks (a brixfs system, an
 empty one formatted and written in brixOS, an ext2 image). The driver (`VirtioBlock`, virtio.mlx)
 uses the legacy PCI transport (registers in an I/O BAR), one virtqueue in
@@ -853,12 +875,24 @@ PS/2 there). Each wait is a deadline on the clock (clock.Deadline), never
 a count of register reads, which is a blink on one machine and minutes
 on another, and each step that fails says so with what it saw ("ahci:
 port 4: the device stays busy (SSTS ... TFD ...)", "usb: port 3.2: the
-device takes no address (completion code 4)"). A controller is taken
+device takes no address (completion code 4)"). What a controller that
+gave no answer may still write to stays its own: a USB slot's pages go
+back when the controller let go of the slot. A controller is taken
 from the firmware first where it says it holds it (AHCI's BOHC, xHCI's
 USB Legacy Support). A device's registers are mapped by
 `memory.Device.map`: below 511 GiB at the kernel's direct offset, beyond
 (a 64-bit BAR the firmware put high, as OVMF does with the xHCI's) in a
 window of the kernel's own.
+
+An NVMe command that has no answer within 30 seconds ("nvme: a command
+got no answer") may still be finished, and still write its data, later:
+the driver gives the controller nothing more until it was reset ("its
+controller was reset, the disk goes on": that one access failed, as on a
+SATA disk). When the reset does not come about, or the next command has
+no answer either, the disk is taken offline: every access fails at once.
+A namespace whose format has metadata beside its blocks is not driven,
+and the log says so. Before the power goes every NVMe disk's controller
+is told and waited for (system_power, kernel/disk.mlx's shutdown).
 
 The network controller and the USB controllers raise their interrupts as
 messages (MSI, or MSI-X where a controller has only that: `Pci.enableMsi`,
@@ -3778,7 +3812,7 @@ The pieces:
     the first process (impulse, or flux without it), started again
     (every other process ending) when it exits or faults; power.mlx:
     system_power (the volumes committed, the other processors stopped,
-    then halt, power off or restart); acpi.mlx: the firmware's tables
+    the NVMe disks told, then halt, power off or restart); acpi.mlx: the firmware's tables
     read (never run), for smp.mlx's processors and for the system's end.
 
 The machine is powered off by ACPI's soft off (S5): the sleep type the

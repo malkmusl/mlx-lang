@@ -23,7 +23,8 @@
 # exist; what the compiler refused before is an error as before):
 #
 #   - the copy rule: tests/threads/e6002_argument.mlx, e6002_deref.mlx,
-#     e6002_index.mlx, e6002_assign_literal.mlx, e6002_optional_payload.mlx,
+#     e6002_index.mlx, e6002_field_builtin.mlx (`@field` is a field read),
+#     e6002_assign_literal.mlx, e6002_optional_payload.mlx,
 #     e6002_receiver_by_value.mlx and e6002_for_by_value.mlx, each warned
 #     at each copy with its message;
 #   - the drop rule: e6002_explicit_deinit.mlx (every explicit `deinit`
@@ -270,6 +271,8 @@ warned e6002_assign_literal \
     22:9 '`other` still holds a value: call `other.deinit()` or move it first' \
     23:30 "$copy" 24:32 "$copy" 24:35 "$copy" \
     26:19 'a field of a non-copyable type is copied: a field is not moved out of its owner'
+member='a field of a non-copyable type is copied: a field is not moved out of its owner'
+warned e6002_field_builtin 19:19 "$member" 20:30 "$member" 20:56 "$member" 23:45 "$member"
 payload='the payload of an optional of a non-copyable type is copied'
 warned e6002_optional_payload 21:19 "$payload" 22:19 "$payload"
 receiver='`consume` takes `self` by value: the receiver is copied'

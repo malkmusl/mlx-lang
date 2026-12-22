@@ -477,9 +477,22 @@ pub const shared: SharedAllocator       // the process heap; a constant (its fun
 // std.sync, the word layer and the untyped layer (S1; marks and `unsafe fn` from L1)
 pub blocking(raw) unsafe fn wait(word: *const u32, expected: u32, deadline: u64) -> WaitResult      // Word.wait: call 88 / futex
 pub unsafe fn wake(word: *const u32, count: u32) -> u32                                             // Word.wake: call 89
-pub blocking(raw) unsafe fn move(...)                                                              // Word.move: call 93 (after K3)
+pub unsafe fn move(from, expected: u32, to, wakes: u32, moves: u32) -> ?u32                         // call 95, FUTEX_CMP_REQUEUE; it does not wait
 pub const LEAF: u16 = 0xFFFF
 ```
+
+As built (steps 8 and 19; `spec/04-stdlib/sync.xml` is the text): a word
+is a `@shared(*u32)`; `wait` has no deadline and answers nothing (its
+caller looks at the word again), `wake` answers nothing and is a plain
+function. A method takes no `comptime` parameter and there are no blocks
+yet, so `Region.alloc(T)` and `get(ref)` are `Ref(T).alloc(&region)`,
+`ref.get(&region)`, `getMut` and, of a FrozenRegion, `getFrozen`; `call`,
+`get` and `tryGet` are `Once.callFn`, `Lazy.getFn` and
+`std.sync.lazyTryGetFn` until step 20. `Mutex`, `RwLock` and `Lazy` have
+a `deinit` that ends the value they hold. A `Box` is one word, and its
+block begins with a count and its `SharedAllocator`, as `Shared`'s and
+`Frozen`'s do. `PiMutex` and `PiCondition` are `unsafe fn`s with no
+level.
 
 | Type | Markers | Class | Members | Kind, level |
 |---|---|---|---|---|
@@ -497,9 +510,9 @@ pub const LEAF: u16 = 0xFFFF
 | `Shared(T)` | `@sealed(@noncopy(struct))`, one atomic count, `deinit` | shared | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T` (a borrow; T's own `@shared` places are reached through it); `clone(self: *const Self) -> Self` | T holds no LOCAL address |
 | `Frozen(T)` | `@sealed(@noncopy(struct))`, one atomic count, `deinit` | immutable | `std.sync.freeze(comptime T: type, allocator: SharedAllocator, value: T) -> AllocError!Frozen(T)`; `Frozen(T).fromBox(box: Box(T)) -> Frozen(T)` (no copy); `get(self: *const Self) -> @immutable(*const T)` (a borrow of the handle); `clone(self: *const Self) -> Self`; `forever(self: Self) -> @immutable(*const T)` (static; never freed) | — |
 | `FrozenSlice(T)` | the same | immutable | `std.sync.freezeCopy(comptime T: type, allocator: SharedAllocator, items: []const T) -> AllocError!FrozenSlice(T)` (T plain); `get(self: *const Self) -> @immutable([]const T)`; `clone` | — |
-| `std.owned.Box(T)` | `@sealed(@noncopy(struct))`: `pointer: @owned(*T)`, a `SharedAllocator` | transferable | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T`; `getMut(self: *Self) -> *T`; `deinit` | T holds no LOCAL address |
+| `std.owned.Box(T)` | `@sealed(@noncopy(struct))`: `pointer: @owned(*T)`; the count and the `SharedAllocator` lie before the value | transferable | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T`; `getMut(self: *Self) -> *T`; `deinit` | T holds no LOCAL address |
 | `std.owned.List(T)` | `@sealed(@noncopy(struct))`: `@owned([*]T)` storage | transferable | `init(allocator: SharedAllocator) -> Self`; `append(self: *Self, item: T) -> AllocError!void`; `items(self: *const Self) -> []const T`; `itemsMut(self: *Self) -> []T`; `clear`; `deinit` | — |
-| `Region`, `FrozenRegion` | `@sealed(@noncopy(struct))` | transferable / immutable | `Region.alloc(self: *Self, comptime T: type) -> AllocError!Ref(T)` (T plain); `get(self: *const Self, ref: Ref(T)) -> *const T` (bounds checked: a `Ref` is an integer); `freeze(self: Self) -> FrozenRegion`; `sendTo(self: Self, channel) -> ...` unmaps the sender's views first (SMART-RUNTIME 3.3) | — |
+| `Region`, `FrozenRegion` | `@sealed(@noncopy(struct))` | transferable / immutable | `Region.alloc(self: *Self, comptime T: type) -> AllocError!Ref(T)` (T plain); `get(self: *const Self, ref: Ref(T)) -> *const T` (bounds checked: a `Ref` is an integer); `freeze(self: Self) -> FrozenRegion`; between processes `initShared(allocator) -> AllocError!Self`, `blocking(kernel) sendTo(self: Self, channel: isize, note: u64) -> RegionError!void`, which unmaps the sender's views first (SMART-RUNTIME 3.3), and `unsafe blocking(kernel) receiveFrom(allocator, channel: isize) -> RegionError!Self` | — |
 
 Module-level bindings: a module-level `var` or `const` of a
 class-qualified non-copyable type must be of class `shared`, is
