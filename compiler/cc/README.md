@@ -772,13 +772,18 @@ a `T &` parameter; a constructor template's brace initializers
 names the expanded parameter pack (`-> decltype(f(as...))`)
 (`tests/cpp/members.cpp`). Pointers to members (`int P::*`, `int
 (P::*)(int) const`, `&P::x`, `&P::f`, `obj.*pm`, `p->*pm`, calls
-through them, `R T::*` deduced in templates; a data member's pointer
-is its offset plus one, a member function's its address (functions
-start at 16), a virtual one's its vtable entry's offset plus one, odd,
-called through the object's vtable as Itanium has it;
-`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`). The
-detection idiom (`struct has_size<T, void_t<decltype(declval<T>()
-.size())>>`): a partial specialization's arguments that deduction
+through them, `R T::*` deduced in templates; one of a base's member
+converted to a derived class's, and back; a data member's pointer is
+its offset plus one, a member function's its address (functions start
+at 16), a virtual one's its vtable entry's offset plus one, odd, called
+through the object's vtable as Itanium has it, either with what is
+added to `this` for a base after the class's first in the high 16 bits:
+8 bytes, where Itanium's pair takes 16, so a `sizeof` differs and no
+such pointer is passed to code of another compiler;
+`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`,
+`tests/cpp/memberconversions.cpp`, `tests/cpp/memberfunctionpointers.cpp`,
+`tests/cpp/memberfunctionconstants.cpp`). The detection idiom
+(`struct has_size<T, void_t<decltype(declval<T>().size())>>`): a partial specialization's arguments that deduction
 passes over are read again with the parameters deduced and must name
 what was given (`tests/cpp/detection.cpp`); in a pattern a dependent
 `decltype(...)` and a trailing return type are known per instance
