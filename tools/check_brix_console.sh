@@ -87,8 +87,8 @@ wait_for '^brixOS: display 1024x768 pitch 4096 format 1 at 0x[0-9a-f]* (Bochs VB
 wait_for '^root@brix:[^#]*# $'
 printf 'ls -l /devices/framebuffer /devices/keyboard\r' >&3
 wait_for '^crw-rw-rw- .* 29, *0 .* /devices/framebuffer$'
-wait_for '^crw-rw-rw- .* 13, *64 .* /devices/keyboard$'
-echo "ok   the display is found (1024x768, the Bochs adapter), /devices/framebuffer and /devices/keyboard are there"
+wait_for '^crw------- .* 13, *64 .* /devices/keyboard$'
+echo "ok   the display is found (1024x768, the Bochs adapter), /devices/framebuffer and /devices/keyboard are there, the keyboard for its user alone"
 wait_for '^root@brix:[^#]*# $' 2
 # The console in the background: it takes the screen and starts flux on
 # a session pair; the serial shell stays ours.

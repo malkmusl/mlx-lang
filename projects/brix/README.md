@@ -786,7 +786,11 @@ copy is built before anything names it, so a snapshot may go inside its
 source: `snapshot -r / /users/root/before`. Restoring is a snapshot back.
 The tool calls brixOS's own system calls 1000 (SNAPSHOT) and 1001
 (REMOVE_SNAPSHOT), past Linux's numbers. (Hard links inside a tree become
-separate files in its snapshot.)
+separate files in its snapshot.) Each copy is its original's owner's with
+its mode, and a listener node is left out. REMOVE_SNAPSHOT takes out
+whatever tree it is given, so for anyone but root the directory must be
+one they may write and the whole tree theirs; a disk's snapshots are
+root's to make and to take out, and so is mounting a disk.
 
 ## The disks
 
@@ -2823,7 +2827,10 @@ node to the session's person (node_own). The login does that: sentinel
 gives every display's node to the person whose session (or to the
 greeter's account, whose greeter) it starts, before that program takes
 its identity (projects/desktop/login/native.mlx, `giveDisplays`), so the
-person before keeps nothing of it. Nobody else.
+person before keeps nothing of it. Nobody else. The keyboard and the
+mouse go the same way (`giveInput`), and those two nobody but their
+node's user and root can open at all (mode 0600): what is typed there is
+a password now and then.
 
 From a shell, as root, that is the image's tool `display`:
 
@@ -4569,7 +4576,15 @@ the right and the wrong password, the exit status, pipes, Ctrl-C, Ctrl-Z
 and fg, the environment, a false service (told nothing), the log, and
 that the password is nowhere on the line; projects/brix/tools/privtest
 does there what needs terminals of its own (the five minutes, a changed
-size, a window's end).
+size, a window's end), and, as a user in no rule, what would end the
+service or take its place, take out the rules or the logs' directory, or
+read what is typed (each refused).
+
+What it does not hold against: a program of the caller's own user, which
+can draw the same question, read that user's keyboard and use the five
+minutes on a terminal it has a handle to, as with sudo; and the system's
+tables, which have no share for each user (32 channels, 7 session pairs):
+who takes them all keeps priv, and everything else, from working.
 
 ## Next
 
