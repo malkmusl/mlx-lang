@@ -1449,7 +1449,7 @@ tells_thread_locals() {
 types_memory_classes() {
     local probe status name output works=1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    for name in thread_class_runtime sealed_home_runtime shared_heap_runtime; do
+    for name in thread_class_runtime sealed_home_runtime shared_heap_runtime shared_atomic_runtime global_init_runtime; do
         status=0
         if "$1" --quiet -O2 "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
             "$probe/$name" > /dev/null 2>&1 || status=$?
@@ -1461,6 +1461,11 @@ types_memory_classes() {
     if [[ $works == 1 ]]; then
         output=$("$1" --quiet tests/threads/e7011_shared_holds_local.mlx -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/e7011_shared_holds_local.mlx:20:11: error: MLX-E7011: a \`@shared\` place holds a LOCAL address"* ]] || works=0
+    fi
+    # (The rules a generic function's body is held to by the lowering.)
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7010_generic.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7010_generic.mlx:14:10: error: MLX-E7010: an \`@immutable\` address does not become writable"* ]] || works=0
     fi
     rm -rf -- "$probe"
     [[ $works == 1 ]]
@@ -1629,7 +1634,7 @@ probes=(
     "resolves_aliased_generic_fields|a record's field of a generic container named through an alias (no store a loop's back edge reads left out)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
-    "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared (MLX-E7011)"
+    "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
