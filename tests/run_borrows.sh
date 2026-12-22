@@ -16,8 +16,11 @@
 #     another borrow of the same owner), e6008_same_call.mlx (two borrows
 #     of one owner in one argument list or one literal, one of them
 #     mutable; a borrow beside a move), e6008_two_mutable.mlx (a second
-#     mutable view), and e6008_block_same_call.mlx (a sequential block
-#     that changes an owner another argument of its call borrows);
+#     mutable view), e6008_change_by_value.mlx (an owner changed through a
+#     value that holds its mutable address), e6008_given_back.mlx (a
+#     borrow given back over a `defer` or a drop that changes its owner)
+#     and e6008_block_same_call.mlx (a sequential block that changes an
+#     owner another argument of its call borrows);
 #   - MLX-E6007, a borrow is bound where it is declared:
 #     e6007_assign_borrow.mlx (assigned to a local, an element, a field, a
 #     module's variable), e6007_owner_from_borrow.mlx (a member of an
@@ -44,7 +47,8 @@
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
 # keeps numbers it read through a borrow), borrow_generic_runtime.mlx
-# (the instances of generic functions) and
+# (the instances of generic functions), borrow_guard_runtime.mlx (a
+# borrow that is not copied, passed and returned with `@move`) and
 # optional_payload_address_runtime.mlx (a view of an owner in an
 # optional: `next.?.get()`) compile without a word and exit 13 at -O0 and
 # -O2.
@@ -299,6 +303,22 @@ refused classes,walk e6008_two_mutable E6008 \
     '    const b = list.itemsMut()' '`list` is changed while `a`, '"$view" \
     '    const m = list.itemsMut()' '`list` is changed while `view`, '"$view" \
     '    swapFirst(&list, &list)' "$twice"
+refused classes,walk e6008_change_by_value E6008 \
+    '    byValue(Writer.{ .list = &list })' '`list` is changed while `view`, '"$view" \
+    '    byValue(writer)' '`list` is changed through `writer` while `view`, '"$view" \
+    '    byAddress(&writer)' '`list` is changed through `writer` while `view`, '"$view" \
+    '    byBinding(&direct)' '`list` is changed through `direct` while `view`, '"$view" \
+    '    writer.end()' '`list` is changed through `writer` while `view`, '"$view" \
+    '    byOptional(writer)' '`list` is changed through `writer` while `view`, '"$view" \
+    '    return both(Writer.{ .list = &list }, list.items())' "$twice"
+refused classes,walk e6008_given_back E6008 \
+    '    return all' '`list` is changed by a `defer` that runs after this borrow of it is returned' \
+    '        return view[1..]' '`list` is changed by a `defer` that runs after this borrow of it is returned' \
+    '    return list.*.items()[0..1]' '`list` is changed by the drop of `clearing`, which runs after this borrow of `list` is returned' \
+    '        break :found list.items()' '`list` is changed by a `defer` that runs after this borrow of it has left the loop' \
+    '        break :found &list.items()[0]' '`list` is changed by the drop of `clearing`, which runs after this borrow of `list` has left the loop' \
+    '    clearing.deinit()' '`list` is changed by the drop of `clearing` while `view`, '"$view" \
+    '        var ending = Clearing.{ .list = &list }' '`list` is changed by the drop of `ending` while `view`, '"$view"
 # (The critic's K4: a block's use of what it captures is a borrow in the
 # argument list of the call that receives the block.)
 refused classes,walk,blocks e6008_block_same_call E6008 \
@@ -402,6 +422,7 @@ fi
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
 runs classes borrow_generic_runtime
+runs classes borrow_guard_runtime
 runs classes optional_payload_address_runtime
 runs classes,coercions borrow_binding_runtime
 

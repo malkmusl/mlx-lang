@@ -92,6 +92,7 @@ var returns_owner = false
 var loop_depth: usize = 0
 var loop_label: [MAX_LOOPS]usize = undefined
 var loop_base: [MAX_LOOPS]usize = undefined
+var loop_deferred: [MAX_LOOPS]usize = undefined
 var loop_value: [MAX_LOOPS]borrows.Value = undefined
 // (A LOADED anchor a `break` value borrows, that ended with the block.)
 var loop_loaded: [MAX_LOOPS]bool = undefined
@@ -418,13 +419,14 @@ fn walkCall(node_index: usize) -> borrows.Value {
             position = 1
             if flags & table.RECEIVER_POINTER != 0 && isDrop(callee, receiver) {
                 const binding = borrows.find(keyOf(table.symbolOf(receiver).1))
+                borrows.dropped(binding, node_index)
                 borrows.moved(binding, node_index, borrows.DROPPED)
             } else {
                 var place = walk(receiver)
                 const by_address = flags & table.RECEIVER_POINTER != 0
                 const value = if by_address { place.address } else { read(&place, receiver_type) }
                 const parameter = parameterType(function_type, 0)
-                const mutable = borrow_types.isMutableAddress(types, if parameter != 0 { parameter } else { receiver_type })
+                const mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { receiver_type })
                 const contents = if by_address { !has(receiver_type, borrow_types.QUALIFIED) } else { !borrow_types.isAddressOfQualified(types, receiver_type) }
                 argumentUse(value, receiver, mutable, contents, node_index)
                 given = borrows.join(given, value)
@@ -441,7 +443,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
         if borrows.isBorrow(value) {
             const type_id = table.typeOf(argument)
             const parameter = parameterType(function_type, position)
-            var mutable = borrow_types.isMutableAddress(types, if parameter != 0 { parameter } else { type_id })
+            var mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { type_id })
             if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = false }
             argumentUse(value, argument, mutable, !borrow_types.isAddressOfQualified(types, type_id), argument)
             given = borrows.join(given, value)
@@ -486,14 +488,14 @@ fn walkMove(node_index: usize) -> borrows.Value {
     if binding == NONE { return borrows.none() }
     const flags = borrows.flagsOf(binding)
     borrows.moved(binding, node_index, borrows.MOVED)
-    borrows.listMove(binding)
     const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
-    // (An owner that holds a borrow was refused just now.)
-    if flags & borrows.BORROW != 0 { return if flags & borrows.OWNER != 0 { borrows.none() } else { borrows.of(binding) } }
-    // A `@local` parameter is a borrow of what its caller holds; a value
-    // read back from memory stays one.
-    if flags & borrows.PARAMETER != 0 && has(type_id, borrow_types.LOCAL | borrow_types.TYPED) { return borrows.of(binding) }
-    return borrows.none()
+    // The value goes on as a borrow: a borrow binding's (an owner that
+    // holds one was refused just now); a `@local` parameter's, which
+    // borrows what its caller holds; one read back from memory.
+    var goes_on = flags & borrows.BORROW != 0 && flags & borrows.OWNER == 0
+    if flags & borrows.BORROW == 0 && flags & borrows.PARAMETER != 0 && has(type_id, borrow_types.LOCAL | borrow_types.TYPED) { goes_on = true }
+    borrows.listMove(binding, goes_on)
+    return if goes_on { borrows.of(binding) } else { borrows.none() }
 }
 
 fn argumentAt(node: ast.Node, index: usize) -> usize {
@@ -571,7 +573,7 @@ fn walkLiteral(node_index: usize) -> borrows.Value {
         const given = walkValue(initializer)
         if borrows.isBorrow(given) {
             const member_type = if aggregate { declarations.fieldTypeNamed(source, tokens, types, type_id, written.mainToken) } else { table.typeOf(initializer) }
-            borrows.listBorrow(given, borrow_types.isMutableAddress(types, member_type))
+            borrows.listBorrow(given, borrow_types.changesOrigin(types, member_type))
             if owner { borrows.ownerMember(given, initializer) } else { value = borrows.join(value, given) }
         }
         member = written.next
@@ -673,7 +675,11 @@ fn walkMatch(node_index: usize) -> borrows.Value {
 // is to the rules.
 fn bindLocal(symbol: usize, value: borrows.Value, node_index: usize) -> void {
     const type_id = symbols_module.symbolAt(symbols, symbol).*.typeId
-    const flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.OWNER } else { 0 }
+    var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.OWNER } else { 0 }
+    if type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable {
+        flags = flags | borrows.DROPS
+        if has(type_id, borrow_types.CHANGES) { flags = flags | borrows.CHANGES }
+    }
     const kept = if type_id != 0 && !has(type_id, borrow_types.ADDRESS | borrow_types.OWNER) { borrows.none() } else { value }
     if borrows.bind(keyOf(symbol), nameOfSymbol(symbol), kept, flags, node_index) != NONE { return }
     if has(type_id, borrow_types.QUALIFIED) { const anchor = borrows.anchor(keyOf(symbol), nameOfSymbol(symbol), flags) }
@@ -703,6 +709,7 @@ fn walkBreak(node_index: usize) -> void {
     const value = walkValue(node.rhs)
     const level = loopOf(node.lhs)
     if level == NONE || !borrows.isBorrow(value) { return }
+    borrows.givenBack(value, node.rhs, loop_deferred[level], loop_base[level], true)
     loop_value[level] = borrows.join(loop_value[level], borrows.leaving(value, loop_base[level], node_index))
     if borrows.loadedLeft() != NONE { loop_loaded[level] = true }
 }
@@ -718,6 +725,7 @@ fn walkLoop(node_index: usize) -> borrows.Value {
     }
     loop_label[level] = node.endToken
     loop_base[level] = borrows.bindingCount()
+    loop_deferred[level] = borrows.deferredCount()
     loop_value[level] = borrows.none()
     loop_loaded[level] = false
     borrows.enterBlock()
@@ -764,6 +772,7 @@ fn walkStatement(node_index: usize) -> void {
         if node.rhs != NONE {
             const value = walkValue(node.rhs)
             borrows.returned(value, node.rhs, returns_owner)
+            borrows.givenBack(value, node.rhs, 0, 0, false)
         }
     } else if node.tag == ast.Tag.break_statement {
         walkBreak(node_index)
@@ -775,8 +784,13 @@ fn walkStatement(node_index: usize) -> void {
         walkBlock(node.lhs)
     } else if node.tag == ast.Tag.defer_statement || node.tag == ast.Tag.error_defer_statement {
         // (Its body runs when the scope ends: what it changes is changed
-        // while the borrows declared before it are in scope.)
+        // while the borrows declared before it are in scope, and after a
+        // borrow is given back by a `return` or a `break` behind it. An
+        // `errdefer` runs when an error is returned, which is no borrow.)
+        const runs_after = node.tag == ast.Tag.defer_statement
+        if runs_after { borrows.deferBegin() }
         walkStatement(node.lhs)
+        if runs_after { borrows.deferEnd() }
     } else if node.tag != ast.Tag.continue_statement {
         const value = walkValue(node_index)
     }
@@ -858,6 +872,10 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
         const refusal = borrows.refusalAt(index)
         say(refusal.*.code, placeToken(refusal.*.node), refusal.*.words[0..refusal.*.length])
         index += 1
+    }
+    if borrows.marksLost() {
+        say(borrows.E6007, node.mainToken, "the compiler has no memory left to follow the borrows of this function")
+        return borrows.refusalCount() + 1
     }
     if borrows.overflowed() {
         say(borrows.E6007, node.mainToken, "this function has more borrows and owners in scope at once than the compiler follows: split it")
