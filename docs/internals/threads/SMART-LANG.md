@@ -1401,6 +1401,22 @@ const n = q.*.names.items() // parent: q
 q.*.names.clear()           // E6008: `q` is changed while `n` is in use
 ```
 
+*(As built, step 19.)* **A value made by reading stands for itself
+alone.** When a binding's initializer is a call that was given its
+borrows only as `*const` addresses of owners, a mutable use of the
+binding, or of what is made from it, is no use of those owners. Nothing
+is written through such an address: an `@owned` address read through it
+is a const view, an owner holds no plain address (E7011), and a `@shared`
+place is written by atomics whoever reads it. Without it (d′) refused
+what the typed layer is for: with a mutex and a condition in one struct,
+`board.*.changed.wait(&guard)` gives `board` and a mutable borrow made
+from `board` in one argument list, and the guards of two mutexes of one
+struct could not both be written through. What stays refused: a move of
+`board` while the guard is in scope, a change of the guard under a view
+of its data, and a change of a value that a call made from a `*List`
+(fixtures `borrow_reading_call_runtime`, `e6008_reading_call`).
+**Unreviewed; the owner's to confirm.**
+
 Borrows of one parent that are all used as `const` coexist. std types
 whose methods must work while borrows of them are live (`Scope.spawn`,
 `Mutex.lock`, `Channel.send`) take `*const Self` and keep their mutable
@@ -1553,7 +1569,9 @@ Details:
 - *What a callee keeps is asked of addresses.* The second solve has the
   type store: a load whose type holds no address, and a slice
   parameter's length word, are not followed, so `count = v.length` and
-  `last = v[0]` of a `[]const u64` are accepted. A load from the
+  `last = v[0]` of a `[]const u64` are accepted; nor is a value of an
+  aggregate type that holds none, the `ChannelError!u64` of
+  `into.* = try channel.receive()` (step 19). A load from the
   function's own storage is followed whatever its type, so an address
   laundered through a local integer is still seen
   (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
