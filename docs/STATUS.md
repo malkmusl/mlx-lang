@@ -1590,6 +1590,15 @@ log:
                              says the order (tests/517's order cases,
                              tests/543 for the request)
 
+Read afterwards, without a word typed: while the card works the kernel's
+log has a line every ten seconds ("gpu: work, 10 s to 734 s: ... submits
+seen done (the display's ...), ..."), the display's and the others' waits
+and runs, the order in force, the clocks and the temperature
+(kernel/gpu_work.mlx, THE LOG'S PERIODS; tests/517's period cases; one a
+minute after half an hour of work, one in ten minutes after an hour more;
+none while the card is idle), and Pulsar's GPU tab has the last minute in
+two lines under its cards (tests/541). Both have run on the models only.
+
 Every way back gives the fan back first and takes the memory side back
 before the stage's own tables; the guard takes the memory side back
 before it lowers the clock.
