@@ -867,7 +867,8 @@ address and the byte immediately below the guard, and the pthread test
 checks that another mapping cannot take the reserved guard. The
 `pthread_mutexattr_setprotocol` declaration and `PTHREAD_PRIO_INHERIT`
 constant come from the generated `compiler/libc/api/pthread.mlx` header;
-the protocol still selects a plain mutex, pending priority inheritance.
+the protocol selected a plain mutex until step 18 (below: it is a mutex
+the kernel knows the holder of and hands over now).
 K2d must preserve reserved regions when it later reuses addresses.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
@@ -1494,6 +1495,86 @@ so beyond them, MLX-W6002 `limit`); a
 module's variable keeps the order of the text; (S), (P) and
 tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
 check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
+
+## Smart Threads, phase B: step 18, K3 (a word's holder, the hand-over, alerts)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 18 (its "As built"
+says the calls as they are; where it and the designs differ, it wins).
+On 988ffb08b, branch wt-threads-kernel, 2026-12-22. QEMU only.
+
+- The calls: `memory_wait` (90) has the flags owner 2, wide 4 and
+  alertable 16; `memory_wake` (91) wakes by priority and has the flag
+  hand over 2; `memory_requeue` (95; the plan's `memory_move`, the name
+  and the result as step 10 built them) wakes in the same order;
+  `thread_alert` is call 101; status 28 is `owner_gone`. Files:
+  projects/brix/kernel/thread.mlx (the order in a bucket, what is
+  lent, the audit), scheduler.mlx (`wordWait`, `wordWake`, `wordHand`,
+  `wordRequeue`, `alert`, `disown`), native/threads.mlx and
+  native/calls.mlx, status.mlx; spec/04-stdlib/os/brix.xml;
+  std/bootstrap/os/brix.mlx and host.brixos.mlx.
+- Owner: the word's low 30 bits name the thread that holds what the
+  word guards, bit 31 says that threads wait, bit 30 is the program's.
+  A waiter lends the holder what it is served by, along a chain of
+  holders 8 threads on at most. `invalid` for no id or the caller's
+  own, `not_found` for another process's thread, `owner_gone` when the
+  thread ended, at once or at its end for every thread that lends to
+  it. A thread that is lent to has flag 16 in its record (`sysinfo
+  threads`: "threads wait for a word it holds").
+- Hand over: the word gets the first woken thread's id (with bit 31
+  while others wait) before any of them runs, and 0 with no waiter;
+  the woken thread's wait answers 0 whatever comes after; the others
+  that wait with owner lend to the new holder.
+- `thread_alert(id, word*, ticket)`: nothing when the word holds
+  another value than the ticket; else it ends a `memory_wait` with the
+  flag alertable and the waits of the native `wait`, `read` and
+  `write` as `interrupted`, or is kept for the thread (one a thread)
+  and compared again where it next begins such a wait. No upcall runs.
+- mlxlibc on brixOS: a `PTHREAD_PRIO_INHERIT` mutex is on these calls
+  (compiler/libc/pthread.mlx); `PTHREAD_PRIO_PROTECT` is `ENOTSUP`.
+- Checks run on this tree: tests/threads/thread_table.mlx (exit 13),
+  `tools/check_brix_threads.sh 1 2 4` (85 lines a count, part 2's 19
+  among them; the qemu64 run), tools/check_brix_libc.sh
+  (LIBC_LINE), tools/check_brix.sh (37 lines),
+  tools/check_brix_costs.sh, tools/check_brix_fetch.sh,
+  tools/check_bootstrap.sh and `./mlx build bootstrap`.
+
+**What is not there, and what the owner has to see.**
+
+- **No thread has a priority before step 31** (every rank is 8): on
+  brixOS a wake's order is the waits' order as before, and what is
+  lent changes nothing a program can time. The order by rank and the
+  lending are proven on the host only (thread_table.mlx sets ranks).
+- **`tools/check_brix_passes.sh` fails, and failed at 988ffb08b before
+  this step, on the same figures**: its record is 80af14b30's, older
+  than the kernel's XSAVE state (855b6a0b7) and `thread_event`
+  (814a56977). `-smp 1`: a call 5,361 cycles at 988ffb08b against the
+  bound 3,631, an interrupt 11,485 against 10,277, an idle take 4,531
+  against 4,516; `-smp 4`: a call 9,065 against 7,387.
+  tools/brix_checks.expected still says the check passes. Nothing was
+  recorded: a record would raise bounds, which is the owner's word.
+  This step against 988ffb08b, one compiler: the `-smp 1` call 5,361
+  to 5,366 cycles (a call that blocks looks for a kept alert, 8
+  instructions; a new thread's record has ten more fields), a fault,
+  an idle take and the user cycles the same; by
+  tools/check_brix_costs.sh every call that makes no thread costs the
+  same to the guest instruction, a branch and a spawn 20 more, a
+  spawn with its run 55 more.
+- **tools/check_brix_fetch.sh failed at 988ffb08b too**: six places of
+  those two commits were not in tools/brix_fetch.audit and one line
+  was there twice. They are judged in a commit of their own (the
+  XSAVE area's two sizes in `signalReturn`, the upcall context's two
+  sizes in `dispatch` and in trap.mlx's two deliveries); this step's
+  four places are in its own commit.
+- A mutex that inherits is handed from waiter to waiter, each woken
+  for its turn: under contention every lock is a switch. A mutex whose
+  holder ended stays held (robust mutexes: step 34). The Linux layer's
+  `FUTEX_*_PI` stay `ENOSYS` (step 34).
+- A waiter a requeue moves onto a word does not lend to that word's
+  holder; a cycle of holders is not looked for (the chain stops at 8).
+- `tools/check_brix_libc.sh`'s pthread test takes most of the check's
+  30 seconds at four processors on a loaded host, before this step's
+  part of it and after: its four workers' 800 `madvise` calls each
+  wait for every processor (LOAD_LINE).
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 

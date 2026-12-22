@@ -19,7 +19,11 @@
 #     another, tgkill takes those ids back (ESRCH once a thread ended),
 #     pthread_kill reaches the main thread from another, and
 #     pthread_getattr_np gives the main thread the kernel's stack window
-#     (memory_region), holding a local, about 8 MiB;
+#     (memory_region), holding a local, about 8 MiB; a mutex with
+#     PTHREAD_PRIO_INHERIT is one the kernel knows the holder of
+#     (memory_wait's flag owner) and hands over (memory_wake's flag): its
+#     word names the holder, says that a thread waits, and names the next
+#     one after the unlock;
 #   - one table of upcall handlers a process (tests/threads/
 #     libc_upcall_plugin_brixos.c and .mlx): a C program linked with a
 #     plugin of Mlx whose DT_INIT installs std.crash, as Voyager's
@@ -290,7 +294,7 @@ echo "ok   libc futex waits and wakes on native brixOS, including deadlines and 
 
 run pthread "cpthread ${BRIX_LIBC_SMP:-1}"
 grep -qx 'native pthreads ok' "$work/pthread.out" && grep -qx 'exit 0' "$work/pthread.out" || fail "native pthreads" "$work/pthread.out"
-echo "ok   native pthreads: four threads, errno, mutexes, heap and files; gettid is the pid on the main thread, tgkill takes thread ids back, and the main thread's stack is the kernel's 8 MiB window"
+echo "ok   native pthreads: four threads, errno, mutexes, heap and files; gettid is the pid on the main thread, tgkill takes thread ids back, and the main thread's stack is the kernel's 8 MiB window; a mutex that inherits is held by the thread its word names and handed over by the kernel"
 
 run exitgroup "cpthread exitgroup"
 grep -qx 'exit 47' "$work/exitgroup.out" || fail "_exit from a pthread did not end the process" "$work/exitgroup.out"

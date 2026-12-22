@@ -505,18 +505,18 @@ that takes one. Full flags and record layouts: IF 8, RT 1.2.
 |---|---|---|---|---|
 | 88 | `thread_create` | `start*`, `size` (64 or 96) | a thread handle, or with flag 1 the id | K2 (flags suspended 2: K4a; counted 4: K4b) |
 | 89 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | K2 |
-| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted` | K2 (owner 2, wide 4, alertable 16: K3; idle 8: K4b; shared 1: X1) |
-| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3) |
+| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic ns), `flags` | 0; `would_block`, `timed_out`, `interrupted`; with owner: `owner_gone`, `not_found`, `invalid` | K2 (owner 2, wide 4, alertable 16: K3, built in step 18; idle 8: K4b; shared 1: X1) |
+| 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | K2 (priority order, hand over 2: K3, built in step 18) |
 | 92 | `thread_self` | — | the id: `(slot + 1) \| generation << 12`, never 0 | K2 |
 | 93 | `thread_yield` | `id` or 0 | 0 | K2 |
 | 94 | `thread_info` | thread handle, `into*` (32 bytes) | the state | K2 |
-| 95 | `memory_move` | `from`, `to`, `wake`, `move`, `expected`, `flags` | woken \| moved << 32 | K3 |
+| 95 | `memory_requeue` (this plan's `memory_move`; the name as built, step 10) | `from`, `to`, `wake`, `move`, `expected`, `flags` (compare 2) | woken + moved | X0 (step 10); a wake's order, and a moved waiter keeps its wait's start and what it lends: K3 (step 18) |
 | 96 | `thread_set` | handle, id (with `what \| 0x100`) or 0, `what`, `value` | 0 | K4a: affinity, name, event thread, suspend, resume; K4b: priority, energy, domain, counted |
 | 97 | `thread_get` | handle, id (with `what \| 0x100`) or 0, `what`, `into*`, `capacity` | bytes, or the answer | K4a (as 96, read; the record and the times) |
 | 98 | `system_topology` | `into*`, `capacity` | bytes | K4b |
 | 99 | `thread_list` | `records*`, `capacity`, process handle or 0 | count (128-byte records) | K4a (the accounting beyond the times: K4b) |
-| 100 | `thread_trace` | `capacity` | a memory handle (a ring of switch records) | O2 |
-| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found` | K3 |
+| 100 | `thread_event` as built (an event to one thread; step 10's signals). `thread_trace` (`capacity`; a memory handle, a ring of switch records) takes the number O2 gives it | | | O2 |
+| 101 | `thread_alert` | `id`, `word*`, `ticket` | 0, `not_found`; `invalid`, `bad_address` for the word | K3 (built in step 18) |
 | 102 | `clock_info` | `into*`, `capacity` | bytes | K2b |
 | 103 | `pool_watch` | `block*` (32 bytes) | 0 | K4b |
 | 16 | `memory_map` (exists) | no new flag | — | K2: with flag 1 over mapped pages it returns only when every processor that runs the process dropped its translations |
@@ -854,7 +854,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
-| 18 | K3 | hand-over, priority inheritance, `memory_move`, `thread_alert` | K2 | medium | yes |
+| 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
 | 19 | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
@@ -4112,8 +4112,10 @@ brixOS runs over the closure's os modules
 - **What arrives later, and what C code gets until then.** Native
   `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` now wake and move waiters
   atomically; shared futexes and other futex operations remain
-  unsupported. A `PTHREAD_PRIO_INHERIT` mutex is still a plain mutex
-  until the kernel has priority inheritance. `sched_getaffinity` answers
+  unsupported. A `PTHREAD_PRIO_INHERIT` mutex was a plain mutex until
+  the kernel had priority inheritance (step 18: it is one on
+  `memory_wait`'s owner and `memory_wake`'s hand over now).
+  `sched_getaffinity` answers
   every running processor (today: one), `pthread_setname_np` keeps the name in the
   TCB, and a thread's CPU-time clock answers the process's, until K4a
   (step 11) gives each its call.
@@ -4145,8 +4147,8 @@ brixOS runs over the closure's os modules
   requested), wakes and moves waiters atomically under the kernel's
   wait-queue synchronization. Shared futexes and other futex operations
   are unsupported. The generated pthread header declares
-  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`, but the
-  protocol still selects a plain mutex. Names are in the TCB, affinity
+  `pthread_mutexattr_setprotocol` and `PTHREAD_PRIO_INHERIT`; the
+  protocol selected a plain mutex until step 18. Names are in the TCB, affinity
   reports all online processors,
   and the thread CPU clock reads process CPU time until K4a. Concurrent
   C signal registrations are serialized, and the fault upcall supplies
@@ -5106,15 +5108,142 @@ Three refused fixtures and `borrow_binding_runtime` also wait for step
 not have. `tools/check_borrows.sh` counts MLX-E6007 and MLX-E6008 over
 the identity list's programs.
 
-**18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
+**18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
+`memory_requeue` as built),
 wake by priority, hand-over, flag `owner` (priority inheritance,
-`owner_gone`, decided at the owner's end), `thread_alert` (99) and flag
+`owner_gone`, decided at the owner's end), `thread_alert` (101) and flag
 `alertable`. *Files*: `thread.mlx`, `native/threads.mlx`,
 `scheduler.mlx`, the spec; mlxlibc's requeue and PI mutexes go onto
 them. *Tests*: `threadtest` part 2 (a hand-over then an alert and an
 event before the waiter runs: it returns 0 and holds the lock; a
 hand-over with no waiter leaves 0; an alert whose word moved on does
 nothing). *Single-threaded*: nothing (P). Medium.
+
+- **As built** (on 988ffb08b, 2026-12-22; branch `wt-threads-kernel`).
+  **The numbers**: the flags are new on `memory_wait` (90) and
+  `memory_wake` (91); this plan's `memory_move` is call 95,
+  **`memory_requeue` as step 10 built it** (the result woken + moved,
+  not `woken | moved << 32`; flag compare 2), and gets a wake's order
+  here; **`thread_alert` is call 101** (99 is `thread_list`, and 100 is
+  `thread_event`, merged since: `thread_trace` takes the number O2
+  gives it); status 28 is `owner_gone`. The spec
+  (`spec/04-stdlib/os/brix.xml`: calls 90, 91, 95, 99 and 101, the code
+  28 and four rules of `<Threads>`) and `std.os.brix`
+  (`MemoryWait.OWNER`, `WIDE`, `ALERTABLE`, `HOLDER`, `OTHERS_WAIT`,
+  `MemoryWake.HAND_OVER`, `memoryWaitWide`, `threadAlert`,
+  `ThreadRecord.LENT`) have them.
+- **`memory_wait`'s flags.** *Owner* (2): the word names the thread
+  that holds what it guards, **its id in the low 30 bits; bit 31 says
+  that threads wait; bit 30 is the program's own**. The waiter lends
+  the holder what it is served by (`Threads.lend`), and a holder that
+  waits for a word with the flag itself lends that on, 8 threads on at
+  most (`Threads.CHAIN`; a cycle, which is a deadlock of the program's,
+  is not looked for). The answers: `invalid` when the bits are 0 or the
+  caller's own id, `not_found` for a thread of another process,
+  **`owner_gone` when the thread has ended**: at once when the id
+  names no thread or an ended one, and for every thread that lends to
+  it at its end (`Scheduler.endThread` decides them there, 3.6 #14).
+  A thread threads lend to says so in its record (flag 16 of
+  `thread_get`'s and `thread_list`'s record; `sysinfo threads` writes
+  it). *Wide* (4): the word is a u64 at an address of 8 bytes'
+  alignment, compared whole; not with owner. *Alertable* (16): below.
+  8 (idle) and every other bit answer `invalid`, 1 (shared)
+  `unsupported`, as before.
+- **A wake's order** (`memory_wake`, `memory_requeue`): the thread
+  served by the highest rank first (its own, or the one lent to it
+  when that is higher), the longest waiting among equals. A bucket's
+  list is kept in that order (`Threads.place`), so a wake takes the
+  first that waits on the word. **Every thread's rank is 8 until step
+  31 sets priorities**: on brixOS the order is the waits' order, as
+  before, and what is lent shows in the record's flag only; the order
+  by rank and its change by lending are proven on the host
+  (`tests/threads/thread_table.mlx`, which sets ranks).
+- **Hand over** (`memory_wake`'s flag 2; a count of 0 is `invalid`, a
+  word the caller may not write `bad_address`): the word is set to the
+  first woken thread's id, with bit 31 while others still wait on it,
+  before any of them runs; that thread's wait answers 0 whatever comes
+  after (a deadline, an alert, an event: `Outcome.HANDED`, which a
+  call answers as a wake). The threads that still wait for the word
+  with owner lend to the new holder from then on (`Threads.inherit`).
+  With no waiter the word is set to 0. **`memory_requeue`** wakes in
+  that order and moves the next ones; a moved waiter keeps the start of
+  its wait (its place among its rank's on the new word) and goes on
+  lending to the thread it lent to.
+- **`thread_alert(id, word*, ticket)`**: for a thread of the caller's
+  own process (`not_found` for any other id and for one that ended).
+  The word (a u32; `invalid` when it is not aligned or the ticket has
+  more than 32 bits, `bad_address` when it cannot be read) is compared
+  with the ticket: **another value, and nothing happens**, the wait
+  the alert was meant for is over. Else a wait an alert ends, which is
+  undecided, ends `interrupted`: `memory_wait` with the flag alertable,
+  and **the native calls that wait for something outside the program,
+  `wait`, `read` and `write`** (every wait of theirs: they take no
+  flag). A thread in no such wait keeps the alert, one a thread (a new
+  one takes the old one's place), and the word is compared again where
+  the thread next begins such a wait; an alert whose word moved on by
+  then is dropped. An alert is no event: no upcall runs, and a wait on
+  a word without the flag is not ended and leaves a kept alert kept.
+  `process_replace` drops it.
+- **mlxlibc**: a mutex with `PTHREAD_PRIO_INHERIT` is one on these
+  calls on brixOS (`compiler/libc/pthread.mlx`, `inheritLock` and
+  `inheritUnlock`): its word is 0 or the holder's native id, with bit
+  31 once a thread waits; a lock that finds it held waits with owner,
+  an unlock of a word with bit 31 is a hand over, and normal,
+  recursive and error-checking kinds, try and timed locks work on it.
+  A mutex whose holder ended stays held (the waits go on as plain
+  ones, as for a plain mutex; robust mutexes are X1's). `PTHREAD_PRIO_
+  PROTECT` answers `ENOTSUP`. On a Linux host the protocol is kept and
+  the mutex is a plain one, as before. mlxlibc's requeue was on call
+  95 since step 10; the Linux layer's `FUTEX_*_PI` stay `ENOSYS` (X1).
+- **Tests.** `tests/threads/thread_table.mlx` on the host (exit 13):
+  the order by rank, lending along a chain and back, a hand-over's new
+  lenders, a moved waiter's place, an owner's end, and two random
+  runs of 120,000 steps against a model (the table's audit,
+  `Threads.check`, holds the order in every bucket and both ends of
+  every lender list now; `system_info` gives its answer, at most a
+  second old, and `threadtest` and `sysinfo` read it). `threadtest`
+  part 2, 19 lines (hand-over 6, owner 3, alert 8, requeue 1, wide 1),
+  among them the three this step names (a hand-over, then an alert and
+  an event before the waiter runs: 0, and it holds the word; a
+  hand-over with no waiter: 0 in the word; an alert whose word moved
+  on: nothing); `tools/check_brix_threads.sh 1 2 4`: 85 lines at each
+  count, and the qemu64 run. Mutants: 11 of `thread.mlx` on the host
+  test and 14 of the kernel on part 2 at 2 processors (KMUT_LINE).
+  `tests/threads/libc_pthreads_brixos.c` (`inheriting`: the kinds, a
+  try and a timed lock on a held mutex, the word before, while a
+  thread waits and after the hand-over, four threads that count under
+  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, at 1
+  and at 4 processors (LIBC_LINE).
+- **(P), single-threaded.** `tools/check_brix_costs.sh` (guest
+  instructions a call at `-smp 1`), this tree against 988ffb08b with
+  one compiler: **a call that makes no thread costs the same to the
+  instruction** (umask 1,984, region 2,272, map 2,038, fault 6,273,
+  unmap 2,852, the four reads 3,437, 3,405, 7,416 and 17,446, the two
+  other faults 75,962 and 10,279); a branch and a spawn take 20 more
+  (316,077 to 316,097 and 99,013 to 99,033: a thread's record has ten
+  more fields to set), a spawn with its run 55 more (394,535 to
+  394,590). `tools/check_brix_passes.sh`, the two trees the same way:
+  the `-smp 1` call 5,361 to 5,366 cycles (0.09%: a call that blocks
+  looks for a kept alert, 8 instructions, and the records above), a
+  fault 8,687 and an idle take 4,531 the same, the user cycles of one
+  `floats` the same (430,312,448), `-smp 4`'s call 9,065 to 9,069.
+  **The check itself fails at 988ffb08b, before this step, on the same
+  figures** (the `-smp 1` call 5,361 against the bound 3,631, the
+  interrupt and the idle take, `-smp 4`'s call): its record is
+  80af14b30's, older than the kernel's XSAVE state and `thread_event`.
+  Nothing was recorded here: a record of (P) is the owner's (it would
+  raise bounds). `tools/check_brix_fetch.sh` failed at 988ffb08b too
+  (six places of those two commits unjudged, a line twice); the audit
+  has them now, in a commit of its own, and this step's four places.
+- **Limits.** No thread has a priority before step 31, so nothing
+  observable is inherited yet but the order of the host test. A waiter
+  that a requeue moves onto a word does not become one that lends
+  there. A hand-over hands the word to the first waiter, a plain one
+  too. A mutex that is handed over goes from waiter to waiter, each of
+  them woken for its turn: under contention that is a switch a lock,
+  the price of the order. After `process_branch` a mutex the parent's
+  thread held names a thread the child does not have: `not_found`, and
+  mlxlibc waits plainly.
 
 **19. S2: the typed layer** (IF 5.3). `Mutex(T, level)`, `Guard`,
 `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,

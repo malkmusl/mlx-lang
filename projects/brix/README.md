@@ -440,6 +440,40 @@ unmaps 200 TiB with threads and holds a single-threaded program's
 addresses to what they were, with 1, 4, 16 and 64 processors
 (tools/check_brix_places.sh).
 
+A word can say who holds what it guards, and a wait can be ended by
+one thread for another (step 18 of the same plan; kernel/thread.mlx:
+`lend`, `inherit`; native/threads.mlx). The threads that wait on a word
+are woken by priority, the highest first and the longest waiting among
+equals; every thread has the same priority until a program can set one,
+so today that is the order of the waits. memory_wait with the flag owner
+(2) reads the word's low 30 bits as the id of the thread that holds what
+the word guards (bit 31 is the waiters' to set, bit 30 the program's):
+while the wait lasts that thread is served by the caller's priority
+where its own is lower, and so is the thread it waits for in turn, 8
+threads on at most. When the holder ends, the threads that wait for it
+answer owner_gone (status 28). memory_wake with the flag hand over (2)
+releases such a word: the kernel writes the first waiter's id into it,
+with bit 31 while others still wait, before any thread runs again, and
+that thread's wait answers 0 whatever comes between the wake and its
+run; with no waiter the word is set to 0. The other waiters lend to the
+new holder from then on. No thread that comes by takes the lock in
+between. memory_requeue moves waiters in a wake's order, and a moved
+waiter keeps its wait's start and what it lends. With the flag wide (4)
+the word is a u64 compared whole. thread_alert (101) ends another
+thread's wait: the thread that will wait stores a ticket in a word and
+the alert names both; when the word still holds the ticket, a
+memory_wait with the flag alertable (16), or a wait, read or write that
+waits, ends interrupted, and a thread in no such wait keeps the alert
+for its next one, where the word is looked at again. An alert sent with
+an old ticket finds the word changed and does nothing. It is no event:
+no upcall runs. A thread's record says with flag 16 that threads wait
+for a word it holds (`sysinfo threads`: "threads wait for a word it
+holds"). mlxlibc's PTHREAD_PRIO_INHERIT mutexes are such words (its
+plain ones are as before), and its futex requeue is memory_requeue.
+threadtest's cases handover, owner, alert, requeue and wide run with 1,
+2 and 4 processors (tools/check_brix_threads.sh), and the table's order
+and lending on the host (tests/threads/thread_table.mlx).
+
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
 caller's process the set of processors it may run on (the scheduler
