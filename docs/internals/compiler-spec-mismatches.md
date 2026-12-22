@@ -276,3 +276,39 @@ away if it did:
 Change: delete it, or make it an MLX-E2001 "captures are not supported
 yet", so that a binding is never silently dropped if the expression
 parser ever stops at `|`.
+
+## LEX-1: `\u{...}` escapes are not checked to be Unicode scalars; malformed character and number literals
+
+Rule (lexical.xml): `\u{H..H}` is "a Unicode scalar", character literals
+are "Unicode scalar values only", underscores in numbers are "allowed
+between digits"; comptime.xml: the length of a literal counts the bytes
+its escapes produce.
+
+    const S = "\u{110000}"
+    fn main() -> u8 {
+        var buf: [S.length]u8 = undefined
+        var n: usize = buf.length
+        var s: []const u8 = S
+        if n != s.length { return @intCast(u8, n * 10 + s.length) }
+        return 13
+    }
+
+mlx4: exits 43: the compile-time length of `S` is 4 while its bytes are 3
+(U+FFFD). Also accepted: `"\u{D800}"` (emitted as ED A0 80, a surrogate,
+not UTF-8), `'\u{110000}'` (the value 0x110000), `''` (0), `'ab'` (equal
+to `'a'`), and the numbers `1__0`, `10_` and `0x_10`.
+
+Where: compiler/selfhost/lexer/scanner.mlx `skipEscape` takes any one
+to six hex digits; the character-literal scan takes any length;
+`scanNumberInto` takes `_` anywhere. Downstream,
+sema/comptime/evaluate.mlx `stringLength` counts 4 bytes above 0xFFFF
+(`else { count += 4 }`) while ir/lir.mlx `appendUtf8` writes U+FFFD
+past 0x10FFFF (`const scalar = if given > 1114111 { 65533 } else { given }`),
+and `characterValue` makes a short literal 0 (`if length < 3 { return 0 }`).
+
+Change: in `skipEscape`, decode the hex and refuse (MLX-E1001) a value
+above 0x10FFFF or in D800..DFFF, so string literals, character literals
+and the evaluator all inherit it; require exactly one scalar or escape
+in a character literal; in `scanNumberInto` refuse `_` without a digit
+on both sides. `appendUtf8`'s U+FFFD can then go, so that it and
+`stringLength` cannot drift apart again.
