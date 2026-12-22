@@ -647,7 +647,8 @@ fn isUndefined(nodes: *NodeStore, node_index: usize) -> bool {
 // class-qualified address or of a pointer to a sealed or class-qualified
 // type (MLX-E7010): a made-up owner, a made-up sealed value behind a
 // pointer.
-pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node_index: usize, target: usize) -> void {
+pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node_index: usize, found: usize, target: usize) -> void {
+    if found != 0 && node_index != ast.NONE && node_index < nodes.*.length { copiesPlace(source, path, tokens, nodes, types, node_index, found) }
     if target == 0 || !isUndefined(nodes, node_index) { return }
     var culprit: usize = 0
     const fault = undefinedFault(types, target, path, &culprit, 0)
@@ -712,4 +713,145 @@ pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, type
         literal_fit.put(text, &length, "` is class-qualified")
     }
     fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// ---- `@shared` places (spec/00-language/threads.xml, SharedPlaces) ----
+
+// Whether the expression at `node_index` is written right after `&`: the
+// operand of an address-of, or the start of its operand.
+pub fn afterAmpersand(tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || first == 0 { return false }
+    if lexer.tokenAt(tokens, first - 1).kind != lexer.Kind.ampersand { return false }
+    if first == 1 { return true }
+    // (The `&` of an address, not the one between two operands: nothing
+    // that ends an expression stands before it.)
+    const before = lexer.tokenAt(tokens, first - 2).kind
+    if before == lexer.Kind.identifier || before == lexer.Kind.integer || before == lexer.Kind.float || before == lexer.Kind.string || before == lexer.Kind.byte_string || before == lexer.Kind.character { return false }
+    if before == lexer.Kind.right_parenthesis || before == lexer.Kind.right_bracket || before == lexer.Kind.right_brace || before == lexer.Kind.dot_asterisk || before == lexer.Kind.dot_question { return false }
+    if before == lexer.Kind.keyword_true || before == lexer.Kind.keyword_false || before == lexer.Kind.keyword_null || before == lexer.Kind.keyword_undefined { return false }
+    return true
+}
+
+fn isPlaceExpression(tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression { return true }
+    return node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.dot_asterisk
+}
+
+// The place at `node_index` as it is written: `stats.hits`, `pointer.*`,
+// `table[..]`.
+fn placeText(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: usize, text: [*]u8, length: *usize, limit: usize, depth: usize) -> void {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 24 { return }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.index_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 4 < limit { literal_fit.put(text, length, "[..]") }
+        return
+    }
+    if node.tag == ast.Tag.unary_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 2 < limit { literal_fit.put(text, length, ".*") }
+        return
+    }
+    if node.tag == ast.Tag.field_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 1 < limit { literal_fit.put(text, length, ".") }
+    }
+    if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.identifier && node.tag != ast.Tag.named_type { return }
+    const token = lexer.tokenAt(tokens, node.mainToken)
+    var index: usize = 0
+    while index < token.length && length.* < limit {
+        text[length.*] = source[token.start + index]
+        length.* += 1
+        index += 1
+    }
+}
+
+// The expression at `node_index` is a `@shared` place of type `place`,
+// used as a value: read, assigned, or the base of a field or an element.
+// A place is used through its address only (`&place`, for an atomic or a
+// guard), so this is MLX-E7007 outside `unsafe`; the expression is typed
+// as what the place holds, which is what comes back.
+pub fn placeRead(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, place: usize) -> usize {
+    const content = types_module.placeContent(types, place)
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return content }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    placeText(source, tokens, nodes, node_index, text, &length, 120, 0)
+    literal_fit.put(text, &length, "` is a `@shared` place: read it with an atomic or through a guard")
+    fail(source, path, tokens, first, diagnostic.Code.unsynchronized_shared_access, bytes[0..length])
+    return content
+}
+
+// The way from a value of `id` to the first `@shared` place it holds, as
+// it would be written after the value: `.hits`, `.rows[..].count`.
+fn placeWay(types: *TypeStore, id: usize, text: [*]u8, length: *usize, limit: usize, depth: usize) -> bool {
+    if id == 0 || depth > 12 { return false }
+    const value = types_module.get(types, id)
+    if value.*.flags & types_module.FLAG_SHARED_PLACE != 0 { return true }
+    const kind = value.*.kind
+    if kind == Kind.array || kind == Kind.vector {
+        const before = length.*
+        if length.* + 4 < limit { literal_fit.put(text, length, "[..]") }
+        if placeWay(types, value.*.lhs, text, length, limit, depth + 1) { return true }
+        length.* = before
+        return false
+    }
+    if kind == Kind.optional {
+        const before = length.*
+        if length.* + 2 < limit { literal_fit.put(text, length, ".?") }
+        if placeWay(types, value.*.lhs, text, length, limit, depth + 1) { return true }
+        length.* = before
+        return false
+    }
+    if kind == Kind.struct_type || kind == Kind.union_type {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const member = types_module.fieldAt(types, value.*.extraStart + index)
+            const before = length.*
+            if length.* + 1 < limit { literal_fit.put(text, length, ".") }
+            addName(text, length, member.*.namePointer, member.*.nameLength)
+            if placeWay(types, member.*.typeId, text, length, limit, depth + 1) { return true }
+            length.* = before
+            index += 1
+        }
+    }
+    return false
+}
+
+// A value of type `found` that holds a `@shared` place, given from a
+// place (a name, a field, an element, `p.*`): that would copy the place
+// (MLX-E7007). A literal, a call's result and `@move(x)` are not copies.
+fn copiesPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize) -> void {
+    if !isPlaceExpression(tokens, nodes, node_index) || !types_module.holdsSharedPlace(types, found) { return }
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return }
+    var bytes: [384]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "copying `")
+    placeText(source, tokens, nodes, node_index, text, &length, 120, 0)
+    literal_fit.put(text, &length, "` copies `")
+    placeText(source, tokens, nodes, node_index, text, &length, 240, 0)
+    const reached = placeWay(types, found, text, &length, 340, 0)
+    literal_fit.put(text, &length, "`, a `@shared` place")
+    fail(source, path, tokens, first, diagnostic.Code.unsynchronized_shared_access, bytes[0..length])
+}
+
+// An atomic on a type that holds an `@owned` word: only `xchg` moves an
+// owner (it consumes the new one and gives the old one). `what` is 1 a
+// load, 2 a store, 3 a compare-exchange, 4 a read-modify-write that is
+// not `xchg`.
+pub fn ownedAtomic(source: []const u8, path: []const u8, tokens: Buffer, token_index: usize, what: usize) -> void {
+    var message: []const u8 = "only `xchg` moves an owner: another operation on an `@owned` word makes an address nobody owns"
+    if what == 1 { message = "an atomic load would copy an owner; use `xchg`" }
+    if what == 2 { message = "an atomic store would drop an owner without its `deinit`; use `xchg`" }
+    if what == 3 { message = "a compare-exchange would copy an owner; use `xchg`" }
+    fail(source, path, tokens, token_index, diagnostic.Code.unsynchronized_shared_access, message)
 }
