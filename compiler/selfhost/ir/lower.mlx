@@ -15,6 +15,7 @@ const types_store = @import("../sema/types/store.mlx")
 const type_resolve = @import("../sema/types/resolve.mlx")
 const symbols_store = @import("../sema/symbols/store.mlx")
 const symbol_module = @import("../sema/symbols/symbol.mlx")
+const diagnostic = @import("../diagnostic.mlx")
 const scope_module = @import("../sema/symbols/scope.mlx")
 const comptime_value = @import("../sema/comptime/value.mlx")
 const comptime_module = @import("../comptime.mlx")
@@ -298,6 +299,7 @@ pub const Failure = enum(u8) {
     // A rule of the memory classes broken in a body sema did not read (a
     // generic function's): sema/classes.mlx said it there, with its code.
     class_rule
+    global_initializer
 }
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
@@ -863,7 +865,7 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
             const initializer = ast_store.Store.get(nodes, declaration.rhs)
             // (A tagged optional of a scalar is bytes too: the payload and
             // then its tag, writeInitialBytes.)
-            if initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.aggregate_literal || (isTaggedOptional(builder, symbol.*.typeId) && initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal) {
+            if initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.aggregate_literal || (initializer.tag == ast.Tag.call_expression && isLiteralTyped(builder, symbol.*.typeId)) || (isTaggedOptional(builder, symbol.*.typeId) && initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal) {
                 // An aggregate of compile-time scalars: its bytes.
                 const image = builder.*.allocator.alloc(size, 8)
                 if image != null {
@@ -898,7 +900,9 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                     builder.*.bindings = &own_bindings
                     builder.*.initImageBase = @intFromPtr(target)
                     builder.*.initSymbolIndex = symbol_index
-                    const written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+                    // (A call of a function whose body is one `return` of a
+                    // literal over its arguments is that literal.)
+                    const written = if initializer.tag == ast.Tag.call_expression { writeInitialCall(builder, declaration.rhs, symbol.*.typeId, target) } else { writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target) }
                     builder.*.scopeOverride = saved_scope
                     builder.*.currentMethodOwner = saved_owner
                     builder.*.staticImageBase = saved_static_base
@@ -910,7 +914,7 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                         byte_count = size
                     } else {
                         builder.*.globalInits.*.length = inits_before
-                        recordUnsupportedBuiltin(builder, initializer.mainToken)
+                        if initializer.tag == ast.Tag.call_expression { globalInitializerRefused(builder, initializer.mainToken) } else { recordUnsupportedBuiltin(builder, initializer.mainToken) }
                     }
                     builder.*.initImageBase = saved_base
                     builder.*.initSymbolIndex = saved_symbol
@@ -977,6 +981,9 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                 } else {
                     recordUnsupportedBuiltin(builder, initializer.mainToken)
                 }
+            } else if initializer.tag == ast.Tag.call_expression {
+                // (A call that is not a literal's: said with the rule.)
+                globalInitializerRefused(builder, initializer.mainToken)
             } else if initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal {
                 recordUnsupportedBuiltin(builder, initializer.mainToken)
             }
@@ -1019,6 +1026,119 @@ fn isConstantExpression(builder: *LirBuilder, node_index: usize, depth: usize) -
 
 fn isScalarInitializer(tag: ast.Tag) -> bool {
     return tag == ast.Tag.integer_literal || tag == ast.Tag.character_literal || tag == ast.Tag.boolean_literal || tag == ast.Tag.identifier || tag == ast.Tag.named_type || tag == ast.Tag.unary_expression || tag == ast.Tag.binary_expression || tag == ast.Tag.builtin_call || tag == ast.Tag.field_expression
+}
+
+// Whether a value of `type_id` is written as a struct or an array literal
+// (a `@shared` place of one too).
+fn isLiteralTyped(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    return kind == types_store.Kind.struct_type || kind == types_store.Kind.array
+}
+
+const INITIAL_CALL_ARGUMENTS: usize = 16
+
+// A module-level variable's initializer that is a call of no literal's
+// (MLX-E9001 with the rule). The driver says the first failure of a
+// build; each later one of these is said here, so every such variable is
+// named in one build.
+fn globalInitializerRefused(builder: *LirBuilder, token_index: usize) -> void {
+    if builder.*.unsupportedLoweringCount != 0 {
+        unsafe { classes.fail(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, token_index, diagnostic.Code.unsupported_instruction_lowering, GLOBAL_INITIALIZER_RULE) }
+        const said = classes.takeErrors()
+    }
+    recordFailure(builder, token_index, Failure.global_initializer)
+}
+
+pub const GLOBAL_INITIALIZER_RULE: []const u8 = "a module-level variable is initialized by a literal, or by a call of a function whose body is one `return` of a literal over its arguments"
+
+// A module-level variable initialized by a call (spec/00-language/
+// modules.xml): of a function whose body is one `return` of a literal
+// over its arguments (`Mutex.init()`, `Atomic(u32).init(0)`,
+// `Pair.make(2, 3)`), with arguments known when the program is built.
+// The literal's bytes are written into `target` as the variable's own
+// literal would be, the parameters being the arguments' values; the
+// function is not called. False for every other call.
+fn writeInitialCall(builder: *LirBuilder, call_index: usize, type_id: usize, target: [*]u8) -> bool {
+    const call = ast_store.Store.get(getNodes(builder), call_index)
+    if call.tag != ast.Tag.call_expression || call.extra > INITIAL_CALL_ARGUMENTS { return false }
+    const referenced = referencedSymbolIndex(builder, call.lhs)
+    if !referenced.0 { return false }
+    const symbol_index = referenced.1
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+    if symbol.*.flags & symbol_module.FLAG_FUNCTION == 0 || symbol.*.typeId == 0 { return false }
+    const function_type = types_store.Store.get(builder.*.typeStore, symbol.*.typeId)
+    if function_type.*.kind != types_store.Kind.function || function_type.*.extraLength != call.extra { return false }
+    // (What it returns is what the variable holds: the place's content
+    // for a `@shared` one.)
+    if function_type.*.lhs != type_id && function_type.*.lhs != types_store.Store.placeContent(builder.*.typeStore, type_id) { return false }
+    const candidate = inline_module.singleReturn(builder.*.loader, builder.*.symbolStore, symbol_index, call.extra)
+    if !candidate.eligible || inlineSymbolActive(builder, symbol_index) { return false }
+    // The arguments, as the variable's module has them.
+    var tags: [INITIAL_CALL_ARGUMENTS]u8 = undefined
+    var integers: [INITIAL_CALL_ARGUMENTS]isize = undefined
+    var argument = call.rhs
+    var count: usize = 0
+    while argument != ast.NONE && count < call.extra {
+        const given = lowerComptimeValue(builder, argument)
+        if given.kind != comptime_value.Kind.integer && given.kind != comptime_value.Kind.boolean { return false }
+        tags[count] = @intCast(u8, @intFromEnum(given.kind))
+        integers[count] = given.integer
+        argument = ast_store.Store.get(getNodes(builder), argument).next
+        count += 1
+    }
+    if count != call.extra { return false }
+    // The literal, read where the function is (expandInlineCall's
+    // setting): its module, its type's members, a generic type
+    // instance's scope and salt, the parameters and nothing else in sight.
+    const caller_module = builder.*.currentModuleId
+    const saved_bindings = builder.*.bindings.*.length
+    const saved_owner = builder.*.currentMethodOwner
+    const saved_floor = builder.*.bindingFloor
+    const saved_scope = builder.*.scopeOverride
+    switchToModule(builder, candidate.moduleId)
+    builder.*.currentMethodOwner = if symbol.*.ownerTypeId != 0 { symbol.*.ownerTypeId } else { lir.NONE }
+    var salt: usize = 0
+    if symbol.*.ownerTypeId != 0 {
+        const declaring = types_store.Store.instanceDeclaring(builder.*.typeStore, symbol.*.ownerTypeId)
+        if declaring != types_store.NONE {
+            builder.*.scopeOverride = types_store.Store.instanceAt(builder.*.typeStore, declaring).*.scopeAddress
+            salt = declaring + 1
+        }
+    }
+    const saved_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, salt)
+    pushInlineSymbol(builder, symbol_index)
+    builder.*.bindingFloor = saved_bindings
+    const declaration = ast_store.Store.get(getNodes(builder), candidate.declaration)
+    var parameter = declaration.lhs
+    var parameter_index: usize = 0
+    while parameter != ast.NONE && parameter_index < count {
+        const value = ast_store.Store.get(getNodes(builder), parameter)
+        pushComptimeBinding(builder, tokenPointer(builder, value.mainToken), tokenLength(builder, value.mainToken), types_store.Store.extraAt(builder.*.typeStore, function_type.*.extraStart + parameter_index), 0, tags[parameter_index], integers[parameter_index])
+        parameter = value.next
+        parameter_index += 1
+    }
+    const returned = ast_store.Store.get(getNodes(builder), candidate.returnExpression)
+    var written = false
+    if returned.tag == ast.Tag.aggregate_literal || returned.tag == ast.Tag.array_literal {
+        // (No address in it: an address word of a variable is written
+        // when the program starts, from the expression as the variable's
+        // module reads it, and this one is the function's.)
+        const inits_before = builder.*.globalInits.*.length
+        written = writeInitialBytes(builder, candidate.returnExpression, function_type.*.lhs, target)
+        if builder.*.globalInits.*.length != inits_before {
+            builder.*.globalInits.*.length = inits_before
+            written = false
+        }
+    }
+    builder.*.bindings.*.length = saved_bindings
+    builder.*.bindingFloor = saved_floor
+    builder.*.inlineStack.*.length -= 1
+    builder.*.currentMethodOwner = saved_owner
+    builder.*.scopeOverride = saved_scope
+    const restored_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, saved_salt)
+    switchToModule(builder, caller_module)
+    return written
 }
 
 // A global's aggregate initializer written into `target` (zeroed, the
@@ -1099,6 +1219,11 @@ fn writeInitialBytes(builder: *LirBuilder, given_index: usize, type_id: usize, t
             index += 1
         }
         return true
+    }
+    // In a variable's image, a field or an element made by such a call
+    // (`.state = Atomic(u32).init(0)`): that call's literal, in its place.
+    if node.tag == ast.Tag.call_expression && builder.*.initImageBase != 0 && builder.*.staticImageBase == 0 && isLiteralTyped(builder, type_id) {
+        return writeInitialCall(builder, node_index, type_id, target)
     }
     if node.tag == ast.Tag.aggregate_literal {
         if value_type.*.kind != types_store.Kind.struct_type { return false }

@@ -58,8 +58,6 @@ t=tests/threads
 # head start orders them.)
 own="this step's own compiler change, which follows on this branch"
 declare -A WAITING=(
-    [global_init_refused]="$own"
-    [global_init_runtime]="$own"
     [w7005_atomic_through_const]="step 14 (L0): MLX-W7005 goes out on the warning channel (diagnostic.warn), which is not on this branch yet"
     [e6002_class_qualified]="step 14 (L0): the copy rule, the drop rule and the move states are its walk (sema/ownership.mlx); this step gives it types.isClassQualified to turn W6002 into E6002"
 )
