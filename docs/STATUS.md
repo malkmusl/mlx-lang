@@ -1480,6 +1480,11 @@ gate G1 (below).
   second, empty `clearAndFree`. Built: nebula, nebula-icon, control,
   comet, libvoyager.so, libmlxwebport.so (host and brixOS; the WebKit
   link not run); nebula's 63 tests; tests 411, 412, 525, 546.
+  Its review (SMART-THREADS.md, "Review of part 3") found each place
+  dropped once on every exit and nothing silenced, and 107 more places
+  the counts did not see: projects/nebula/test.sh's programs are in
+  neither of check_copies.sh's lists. They went the same way; the
+  report on every module of std, projects and tools now names none.
 
 Open: the body of a generic function is not read; arrays, optionals
 and error unions of non-copyable types are copyable to the type store
