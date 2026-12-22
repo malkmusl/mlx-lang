@@ -45,4 +45,10 @@ int clock_getres(clockid_t, struct timespec *);
 int nanosleep(const struct timespec *, struct timespec *);
 int timespec_get(struct timespec *, int);
 void tzset(void);
+/* What tzset sets: the zone's abbreviations (standard, daylight saving
+   time), its standard offset in seconds west of UTC, and whether it has
+   daylight saving time. */
+extern char *tzname[2];
+extern long timezone;
+extern int daylight;
 #endif
