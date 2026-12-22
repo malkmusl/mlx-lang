@@ -1721,8 +1721,10 @@ The gate asks for no decision. The owner sees:
   kill) is in step 27's text; an alert racing a wake and a suspend on a
   thread on its way to sleep find nothing with the rules as proposed.
   An independent check of the follow-up ("The check of the follow-up")
-  corrected F7's way (b) (the rule is an order, not the queue's lock)
-  and added the runs that L1's second order and a passing-over taker
-  had lacked.
+  corrected F7's way (b) (the rule is an order, not the queue's lock),
+  found F7's case again for a thread that gives way ready (a yield: its
+  turn charged after it is queued; step 27's rule covers it now), and
+  added the runs that L1's second order and a passing-over taker had
+  lacked.
 - **For later**: F6 (an answer's marking of the other tags, kept as
   written: a choice for when the tags are switched on).
