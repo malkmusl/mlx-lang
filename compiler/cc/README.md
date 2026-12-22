@@ -222,7 +222,9 @@ stack machine of gen.mlx but as the Mlx compiler's own intermediate
 representation, LIR (`compiler/selfhost/ir`),
 which mlx4's optimizer (constants folded, loads of locals forwarded and
 locals held as values, copies propagated, a load of what the block
-loaded already a copy of it, stores and dead values dropped,
+loaded already a copy of it (in the same register class: a struct's word
+and a double read from the same bytes stay two values,
+`tests/classreads.c`), stores and dead values dropped,
 blocks only fallen into joined to the block before them, the most used
 locals and parameters of a function in rbx, r12, r13, r14 and r15,
 `int`, `unsigned` and byte locals among them, each register kept

@@ -1606,6 +1606,15 @@ keeps_the_raw_boundary() {
     return $ok
 }
 
+# Whether $1 forwards a load to a load of its own register class only
+# (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
+# one value of a float and an integer read from the same bytes one after
+# the other (an extern union's f64 and u64), and a call passed both from
+# the first one's register.
+forwards_loads_by_class() {
+    passes_tests "$1" 559_loads_by_class_runtime
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1702,6 +1711,7 @@ probes=(
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
     "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, and --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce)"
+    "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
