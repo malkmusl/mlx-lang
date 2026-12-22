@@ -432,8 +432,8 @@ echo "ok   a C program's six pthreads keep YMM0 to YMM15 through spins, sleeps a
 
 # compiler/cc/tests/clocks.c, which prints the same on the host.
 run clocks "cclocks"
-diff compiler/cc/tests/clocks.expected "$work/clocks.out" > "$work/clocks.diff" || fail "clocks by id (< expected, > brixOS): $(cat "$work/clocks.diff")" "$work/clocks.out"
-echo "ok   clocks by id: the wall clocks read the time of day, an unknown id is EINVAL, as on the host"
+diff compiler/cc/tests/clocks.expected "$work/clocks.out" > "$work/clocks.diff" || fail "clocks by id and clock_nanosleep (< expected, > brixOS): $(cat "$work/clocks.diff")" "$work/clocks.out"
+echo "ok   clocks by id: the wall clocks read the time of day, an unknown id is EINVAL; clock_nanosleep sleeps to a TIMER_ABSTIME deadline; as on the host"
 
 run log "cat /devices/klog"
 grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|carena|csignals|csigcalls|cnonblock|cprotect|cvector|cclocks) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"

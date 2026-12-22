@@ -28,6 +28,7 @@ struct tm {
 #define CLOCK_MONOTONIC_COARSE 6
 #define CLOCK_BOOTTIME 7
 #define TIME_UTC 1
+#define TIMER_ABSTIME 1
 time_t time(time_t *);
 clock_t clock(void);
 double difftime(time_t, time_t);
@@ -43,6 +44,7 @@ size_t strftime(char *, size_t, const char *, const struct tm *);
 int clock_gettime(clockid_t, struct timespec *);
 int clock_getres(clockid_t, struct timespec *);
 int nanosleep(const struct timespec *, struct timespec *);
+int clock_nanosleep(clockid_t, int, const struct timespec *, struct timespec *);
 int timespec_get(struct timespec *, int);
 void tzset(void);
 /* What tzset sets: the zone's abbreviations (standard, daylight saving
