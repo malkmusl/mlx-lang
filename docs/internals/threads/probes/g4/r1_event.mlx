@@ -1,0 +1,477 @@
+// Gate G4, the follow-up of the review of the lock order (G4-MODELS.md,
+// R1): an event sent between a waiter's arm and its enqueue, against the
+// gates the code puts before a decision.
+//
+// Part (1)'s winners decide by compare-exchange alone. The code gates the
+// decision on what the waiter writes after it arms: `sendThread` and
+// `tell` decide only when the thread's brief says blocked (and memory),
+// step 18's `alert` looks at the state first, and `decide` refuses while
+// the record's `wordKey` is 0, which `enqueue` writes; and `outcome`'s
+// `NONE` is both the idle value and the armed one. Off the big lock:
+//
+//   actor 0, W, the waiter (memory_wait on the fast path): the bucket's
+//     lock; the word's key into the record (KEY_EARLY: here, before the
+//     arm; else at the enqueue, as `place` writes it); armed (`none`); the
+//     look for an event: one there, it disarms by compare-exchange (none
+//     -> idle) and answers interrupted, or, when that fails (another
+//     decided), lets the bucket go and goes to its last step; the word
+//     compared (another value: disarmed the same way, would_block); into
+//     the bucket; the bucket let go; its last step under the queue's lock
+//     (`readied`: it runs on; else asleep); asleep until queued.
+//   actor 1, E, the event's sender (`sendThread`, under the big lock): the
+//     event posted; the decision (the run's gates, then the
+//     compare-exchange none -> interrupted); the bucket read from the
+//     record (none: nothing to take out), its lock, W taken out when it is
+//     there; under the queue's lock W queued (asleep) or `readied`.
+//   actor 2, K, a wake (in some runs): the word stored; under the bucket's
+//     lock, W decided woken and taken out when it is there; then the queue.
+//
+// What must hold: a wait is not begun over a pending event (where nothing
+// can move, W is not asleep: the event ended its wait, or another did and
+// W runs, where the event is given); a decision lands only on an armed
+// wait; W never runs while still in the bucket; no `readied` left behind.
+// Runs: as proposed (R1's fix: no gate, an idle value apart from `none`,
+// the key written before the arm), with E alone and with K too; the code's
+// shape (all three gates, `none` idle, the key at the enqueue); and each of
+// GATE_BRIEF, GATE_KEY, NONE_IDLE, KEY_LATE alone.
+// Bound: one wait, one event, one wake; every interleaving; sequentially
+// consistent. An end (`disown`'s owner_gone, `endThread`) and `tell` have
+// E's shape.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 16
+const ACTORS: usize = 3
+
+const WPC: usize = 0
+const EPC: usize = 1
+const KPC: usize = 2
+const BK: usize = 3       // the bucket's lock: 0 free, else its actor + 1
+const OUT: usize = 4
+const KEY: usize = 5
+const LINKED: usize = 6
+const ST: usize = 7
+const RD: usize = 8
+const EVT: usize = 9      // the event: 1 posted, 2 given to W
+const WORD: usize = 10
+const ARMED: usize = 11   // whether W is in an armed wait (the truth)
+
+// outcome
+const IDLE: usize = 0
+const NONE: usize = 1
+const WOKEN: usize = 2
+const INTR: usize = 3
+
+// ST
+const ON_WAY: usize = 0
+const ASLEEP: usize = 1
+const QUEUED: usize = 2
+const RUNS: usize = 3
+
+const DONE: usize = 100
+
+const SLEPT_OVER: usize = 2
+const DECIDED_IDLE: usize = 3
+const LEFT_LINKED: usize = 4
+const MARK_LEFT: usize = 5
+const DEADLOCK: usize = 6
+
+var keyEarly = true
+var noneIdle = false
+var gateBrief = false
+var gateKey = false
+var withWake = false
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == SLEPT_OVER { return "a wait begun over a pending event, asleep for ever" }
+    if code == DECIDED_IDLE { return "a wait decided that was not armed" }
+    if code == LEFT_LINKED { return "the thread runs while still in its bucket" }
+    if code == MARK_LEFT { return "readied left behind" }
+    if code == DEADLOCK { return "a deadlock" }
+    return "the table full"
+}
+
+fn idle() -> usize { return if noneIdle { NONE } else { IDLE } }
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[OUT] = idle()
+    if !withWake { s.*[KPC] = DONE }
+}
+
+// W runs: its call answers (the outcome handed out, or its own answer).
+fn runs(s: *[W]usize) -> usize {
+    if s.*[LINKED] != 0 { return LEFT_LINKED }
+    s.*[ST] = RUNS
+    s.*[ARMED] = 0
+    if s.*[OUT] == INTR || s.*[EVT] == 1 { s.*[EVT] = 2 }
+    s.*[OUT] = idle()
+    s.*[WPC] = DONE
+    return MOVED
+}
+
+// A disarm by compare-exchange none -> idle: whether it won.
+fn disarm(s: *[W]usize) -> bool {
+    if s.*[OUT] != NONE { return false }
+    s.*[OUT] = idle()
+    s.*[ARMED] = 0
+    s.*[KEY] = 0
+    return true
+}
+
+fn waiter(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[WPC]
+    if pc == DONE { return STAY }
+    if pc == 0 {
+        if s.*[BK] != 0 { return STAY }
+        s.*[BK] = 1
+        s.*[WPC] = 1
+    } else if pc == 1 {
+        if keyEarly { s.*[KEY] = 1 }
+        s.*[WPC] = 2
+    } else if pc == 2 {
+        s.*[OUT] = NONE
+        s.*[ARMED] = 1
+        s.*[WPC] = 3
+    } else if pc == 3 {
+        if s.*[EVT] == 1 {
+            s.*[BK] = 0
+            if disarm(s) { return runs(s) }
+            s.*[WPC] = 7
+        } else {
+            s.*[WPC] = 4
+        }
+    } else if pc == 4 {
+        if s.*[WORD] != 0 {
+            s.*[BK] = 0
+            if disarm(s) { return runs(s) }
+            s.*[WPC] = 7
+        } else {
+            s.*[WPC] = 5
+        }
+    } else if pc == 5 {
+        s.*[LINKED] = 1
+        s.*[KEY] = 1
+        s.*[WPC] = 6
+    } else if pc == 6 {
+        s.*[BK] = 0
+        s.*[WPC] = 7
+    } else if pc == 7 {
+        // (The last step, under the queue's lock.)
+        if s.*[RD] != 0 {
+            s.*[RD] = 0
+            return runs(s)
+        }
+        s.*[ST] = ASLEEP
+        s.*[WPC] = 8
+    } else if pc == 8 {
+        if s.*[ST] != QUEUED { return STAY }
+        return runs(s)
+    }
+    return MOVED
+}
+
+fn ready(s: *[W]usize) -> void {
+    if s.*[ST] == ASLEEP {
+        s.*[ST] = QUEUED
+    } else if s.*[ST] == ON_WAY {
+        s.*[RD] = 1
+    }
+}
+
+fn sender(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[EPC]
+    if pc == 0 {
+        s.*[EVT] = 1
+        s.*[EPC] = 1
+    } else if pc == 1 {
+        var go = true
+        if gateBrief && s.*[ST] != ASLEEP { go = false }
+        if gateKey && s.*[KEY] == 0 { go = false }
+        if go && s.*[OUT] == NONE {
+            if s.*[ARMED] == 0 { return DECIDED_IDLE }
+            s.*[OUT] = INTR
+            s.*[EPC] = 2
+        } else {
+            s.*[EPC] = DONE
+        }
+    } else if pc == 2 {
+        // (The bucket read from the record: none, nothing to take out.)
+        s.*[EPC] = if s.*[KEY] != 0 { @intCast(usize, 3) } else { @intCast(usize, 4) }
+    } else if pc == 3 {
+        if s.*[BK] != 0 { return STAY }
+        s.*[LINKED] = 0
+        s.*[EPC] = 4
+    } else if pc == 4 {
+        ready(s)
+        s.*[EPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn wake(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[KPC]
+    if pc == 0 {
+        s.*[WORD] = 1
+        s.*[KPC] = 1
+    } else if pc == 1 {
+        if s.*[BK] != 0 { return STAY }
+        if s.*[LINKED] != 0 && s.*[OUT] == NONE {
+            s.*[OUT] = WOKEN
+            s.*[LINKED] = 0
+            s.*[KPC] = 2
+        } else {
+            s.*[KPC] = DONE
+        }
+    } else if pc == 2 {
+        ready(s)
+        s.*[KPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return waiter(s, alt) }
+    if actor == 1 { return sender(s, alt) }
+    return wake(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[RD] != 0 { return MARK_LEFT }
+    if s.*[ST] == ASLEEP && s.*[EVT] == 1 { return SLEPT_OVER }
+    if s.*[WPC] != DONE || s.*[EPC] != DONE || s.*[KPC] != DONE { return DEADLOCK }
+    return 0
+}
+
+fn configure(early: bool, idleNone: bool, brief: bool, key: bool, k: bool) -> void {
+    keyEarly = early
+    noneIdle = idleNone
+    gateBrief = brief
+    gateKey = key
+    withWake = k
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure(true, false, false, false, false)
+    if !run("as proposed, an event", 0) { good = false }
+    configure(true, false, false, false, true)
+    if !run("as proposed, an event and a wake", 0) { good = false }
+    configure(false, true, true, true, false)
+    if !run("the code's shape: the three gates, none idle, the key at the enqueue", SLEPT_OVER) { good = false }
+    configure(true, false, true, false, false)
+    if !run("GATE_BRIEF: the sender decides only for a brief that says blocked", SLEPT_OVER) { good = false }
+    configure(false, false, false, true, false)
+    if !run("GATE_KEY: decide refuses while wordKey is 0 (written at the enqueue)", SLEPT_OVER) { good = false }
+    configure(true, true, false, false, false)
+    if !run("NONE_IDLE: none is the idle value too", DECIDED_IDLE) { good = false }
+    configure(false, false, false, false, false)
+    if !run("KEY_LATE: no gate, the key written at the enqueue", LEFT_LINKED) { good = false }
+    if good {
+        say("R1: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("R1: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
