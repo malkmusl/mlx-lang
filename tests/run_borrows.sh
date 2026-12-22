@@ -18,7 +18,9 @@
 #     mutable; a borrow beside a move), e6008_two_mutable.mlx (a second
 #     mutable view), e6008_change_by_value.mlx (an owner changed through a
 #     value that holds its mutable address), e6008_given_back.mlx (a
-#     borrow given back over a `defer` or a drop that changes its owner)
+#     borrow given back over a `defer` or a drop that changes its owner),
+#     e6008_owned_elements.mlx (an `@owned` address that is an element, a
+#     tuple's part or a field `@field` names)
 #     and e6008_block_same_call.mlx (a sequential block that changes an
 #     owner another argument of its call borrows);
 #   - MLX-E6007, a borrow is bound where it is declared:
@@ -381,6 +383,11 @@ if [[ $has_classes -eq 1 && $has_walk -eq 1 ]]; then
     count=$("$compiler" --quiet $t/e6008_generic_taken.mlx -o /dev/null 2>&1 | grep -c 'MLX-E6008' || true)
     if [[ $count -eq 3 ]]; then pass "e6008_generic_taken: each once, whatever the number of instances"; else fail "e6008_generic_taken: MLX-E6008 is said $count times, not once at each of 3 places"; fi
 fi
+refused classes,walk e6008_owned_elements E6008 \
+    '    eat(@move(a))' '`a` is moved while `v`, '"$view" \
+    '    eat(@move(b))' '`b` is moved while `v`, '"$view" \
+    '    eat(@move(c))' '`c` is moved while `v`, '"$view" \
+    '    eat(@move(d))' '`d` is moved while `v`, '"$view"
 refused classes,walk e6007_generic_body E6007 \
     '    into.* = list.*.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
     '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound"
