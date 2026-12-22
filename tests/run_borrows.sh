@@ -31,11 +31,13 @@
 #     module's variable, hands it to a function that does, stores it
 #     through another parameter) and e6007_generic_instance.mlx (one
 #     instance of a generic function keeps a borrow, another keeps a
-#     number).
+#     number) and e6007_borrow_as_number.mlx (an address the callee makes
+#     a number and then stores).
 #
-# What it may do: tests/threads/owned_box_runtime.mlx and
-# borrow_binding_runtime.mlx compile without a word and exit 13 at -O0 and
-# -O2.
+# What it may do: tests/threads/owned_box_runtime.mlx,
+# borrow_binding_runtime.mlx and borrow_numbers_runtime.mlx (a callee that
+# keeps numbers it read through a borrow) compile without a word and exit
+# 13 at -O0 and -O2.
 #
 # The call rule by itself, on a program made by hand, instruction by
 # instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
@@ -55,8 +57,8 @@
 # a class (a string literal and a module constant's address as
 # `@immutable`, the address of a `@shared` place as a `@shared` address);
 # the walk over a function's typed body that tells sema/borrows.mlx what
-# it meets (this step's own, not joined yet); the block literal (step 20,
-# L5). A refused fixture that waits for the walk alone is compiled all the
+# it meets (this step's own, sema/borrow_walk.mlx); the block literal
+# (step 20, L5). A refused fixture that waits for the walk alone is compiled all the
 # same and must be a valid program apart from the rule it breaks. The
 # script's last line counts what waits.
 #
@@ -130,10 +132,14 @@ pub fn main() -> u8 {
 }
 EOF_MLX
 has_walk=0
-if [[ $has_classes -eq 1 ]] && "$compiler" --quiet "$work/walk.mlx" -o "$work/walk" 2>&1 | grep -q 'MLX-E6008'; then has_walk=1; fi
+if [[ $has_classes -eq 1 ]]; then
+    # (Refused, so its status says nothing.)
+    walked=$("$compiler" --quiet "$work/walk.mlx" -o "$work/walk" 2>&1) || true
+    if grep -q 'MLX-E6008' <<< "$walked"; then has_walk=1; fi
+fi
 needs_classes='step 16 (L3): the class qualifiers, std.shared; then std.owned'
 needs_coercions="step 16 (L3): the coercions into a class (LANG 3.6: a string literal and a module constant's address as @immutable; the address of a @shared place as a @shared address)"
-needs_walk='step 17 (L4), the join: the walk over a typed body that calls sema/borrows.mlx'
+needs_walk='step 17 (L4): the walk over a typed body that calls sema/borrows.mlx'
 needs_blocks='step 20 (L5): the block literal'
 
 # What of NEEDS (a list with commas: classes, coercions, walk, blocks,
@@ -308,10 +314,14 @@ refused classes,walk e6007_borrow_escapes_call E6007 \
     '    pocket(&kept, list.items())' 'a borrow of `list` cannot be kept by `pocket` (it stores it at '"$t/e6007_borrow_escapes_call.mlx:$(line_of $t/e6007_borrow_escapes_call.mlx 'fn pocket(into: *Pocket, v: []const u64) -> void { into.*.view = v }'))"
 refused classes,walk e6007_generic_instance E6007 \
     '    keep([]const u64, &view, list.items())' 'a borrow of `list` cannot be kept by `keep` (it stores it at '"$t/e6007_generic_instance.mlx:$(line_of $t/e6007_generic_instance.mlx 'fn keep(comptime T: type, into: *T, v: T) -> void { into.* = v }'))"
+refused classes,walk e6007_borrow_as_number E6007 \
+    '    hide(list.items())' 'a borrow of `list` cannot be kept by `hide` (it stores it in `hidden`)' \
+    '    box(one.get())' 'a borrow of `one` cannot be kept by `box` (it stores it in `holder`)'
 
 # ---------------------------------------------------------------------------
 # What a borrow may do; the owners.
 runs classes owned_box_runtime
+runs classes borrow_numbers_runtime
 runs classes,coercions borrow_binding_runtime
 
 if [[ $failures -ne 0 ]]; then

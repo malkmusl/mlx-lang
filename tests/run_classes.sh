@@ -35,7 +35,7 @@
 #     warning, and exits 13;
 #   - runs, at -O0 and -O2, exit 13: shared_atomic_runtime,
 #     global_init_runtime, thread_class_runtime, sealed_home_runtime,
-#     shared_heap_runtime.
+#     shared_heap_runtime, unsafe_undefined_runtime.
 #
 # WAITING lists the fixtures that cannot pass yet, each with what it waits
 # for. They are run all the same: one that does not pass is printed as
@@ -176,7 +176,7 @@ for name in e7009_write_immutable e7009_owned_through_const \
     refused "$name"
 done
 warns w7005_atomic_through_const
-for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime; do
+for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime; do
     runs "$name"
 done
 

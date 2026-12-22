@@ -87,6 +87,9 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E6004` | `UseOfUninitializedValue` | — |
 | `MLX-E6005` | `UseOfPartiallyMovedValue` | — |
 | `MLX-E6006` | `InvalidAutomaticDeinitializer` | `tests/217_autodrop_signature_error.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-E6007` | `BorrowEscapes` | `tests/threads/e6007_assign_borrow.mlx`, `e6007_borrow_escapes_call.mlx` and the other `e6007_*` fixtures — see [the reference](../reference/diagnostics-selfhost.md) |
+| `MLX-E6008` | `BorrowedOwnerChanged` | `tests/threads/e6008_mutate_while_borrowed.mlx`, `e6008_same_call.mlx` and the other `e6008_*` fixtures — see [the reference](../reference/diagnostics-selfhost.md) |
+| `MLX-E6010` | `OverwriteOfInitializedValue` | — (not emitted yet: `mlx4` says it as `MLX-W6002`, "`o` still holds a value", and as `MLX-E6002` for a class-qualified type) |
 | `MLX-W6002` | `OwnershipRuleNotYetAnError` | a warning: the program is built. `tests/threads/warning_channel.mlx`, `tests/threads/e6002_*.mlx`, `tests/threads/e6001_*.mlx` — see [Ownership](06-ownership.md), "The rules the compiler holds a program to", and [the reference](../reference/diagnostics-selfhost.md) |
 
 ## Pointer, memory, safety, atomics (`MLX-E7xxx`)
@@ -128,7 +131,9 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-W3002` | `UnusedImport` | — |
 | `MLX-W4001` | `UnreachableCode` | — |
 | `MLX-W6001` | `RedundantMove` | `tests/21_redundant_move_warning.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-W7004` | `LinuxThreadOnBrix` | with `--raw-boundary=enforce`: `tests/threads/w7004_spawn_brixos.mlx` |
 | `MLX-W7005` | `AtomicWriteThroughConst` | `tests/threads/w7005_atomic_through_const.mlx` |
+| `MLX-W7006` | `RawSystemCall` | with `--raw-boundary=enforce`: `tests/threads/w7006_raw_system_call.mlx` |
 
 `-Werror` promotes every warning to an error without changing its code.
 
