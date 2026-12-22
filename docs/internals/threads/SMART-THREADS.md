@@ -4856,6 +4856,26 @@ report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
 and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
 `tests/run_raw_boundary.sh`.
 
+*Counted for G1* (`tools/check_raw_boundary.sh --tests`, the 743
+compiles of the identity list with the numbered tests, each place
+once): **W7006 811 places in 131 files** (766 in 108 files without the
+tests; 282 of them in the 13 files of `std/bootstrap/os`, the system
+layer itself, and 320 in closure modules; the grep's 1,200 lines in 168
+files also held what no listed program loads). **E7004 139 places in 45
+files**: 127 calls of a T2 function (104 without the tests), 8
+`@spawnThread` (`thread_os.mlx` twice, `compiler/libc/pthread.mlx`,
+`projects/desktop/splash/bands.mlx`, tests 186, 298, 315 and
+`tests/threads/raw_threads.mlx`), 2 `@arenaSwitch`, 1 `Turns` literal
+(`projects/desktop/compositor/main.mlx:513`), 1 call of a declared
+`unsafe fn`. W7004: 2 (`pthread.mlx` and `splash/bands.mlx` built for
+brixOS). `turns.used`'s callers in Nebula's tests are in no program of
+the list and are not in these numbers. (Ic) of this compiler against
+step 14's on step 14's tree: 744 items the same. (Is) of the trees
+before and after, one compiler: the 717 items that load no module of
+the compiler are the same; the 27 that do (mlx4 twice, mlx-cc,
+mlx-cheaders, observatory twice, the 21 `selfhost` tests) differ, as
+the compiler does.
+
 **16. L3: the classes** (LANG 3). `@immutable`, `@shared`, `@owned`,
 `@local`, `@sealed` in `parser/type.mlx`, `sema/types/kind.mlx`,
 `store.mlx`, `resolve.mlx`; the computed class and the depth check
