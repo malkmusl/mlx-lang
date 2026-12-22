@@ -1,0 +1,722 @@
+// `mlx4 --report=raw-wrappers`: the audit of the raw boundary (Smart
+// Threads step L1; docs/internals/threads/SMART-LANG.md 4.7). For a
+// program's closure it lists, a line each on stdout:
+//
+//   function PATH:LINE:NAME parameter N -> CHAIN
+//   function PATH:LINE:NAME field TYPE.FIELD -> CHAIN
+//       (TYPE `*` where the read is not of a struct's field, FIELD `*`
+//       for an element or what a pointer points to)
+//       a function that is no `unsafe fn` (and not in table T2) in which
+//       an input becomes an address: it reaches a `@ptrFromInt` (or a
+//       `@bitCast` to a pointer), in the function or in one it is passed
+//       to, or it is handed back to a caller that makes an address of it.
+//       An input is an integer the caller controls: an integer parameter
+//       (its number, from 1, counting `self`), or an integer read through
+//       a parameter (a field of a type that is not in table T3). CHAIN
+//       names the functions the integer passes through and where the
+//       address is made.
+//   type TYPE.FIELD
+//       a type with a field that is such an input somewhere.
+//   returns PATH:LINE:NAME global | field | view
+//       a `pub fn` that is no `unsafe fn` and returns a writable address
+//       made from an integer read from a global or from a field above, or
+//       a pointer parameter cast to another pointee type (`view`).
+//   raw wrappers: F functions (and N of table T2), T fields, R returned addresses
+//
+// tools/check_raw_wrappers.sh keeps the list for std against a baseline:
+// an entry leaves it when its function becomes an `unsafe fn` or its
+// type's fields are sealed (table T3 in the closure modules).
+//
+// A backward value flow over the LIR as lowered, before any pass changed
+// it: a value becomes an address when it is the integer of a cast to a
+// pointer, when a value computed from it does (a copy, a cast,
+// arithmetic), when it is stored in a local's slot that is read as one,
+// when it is an argument of a call whose parameter does, or when it is
+// returned to a caller in which the call's result does. The program is
+// read again until nothing changes (callers and callees in any order).
+//
+// The base and the offset. `@ptrFromInt(@intFromPtr(p) + n)` is `p[n]`
+// written by hand: the address is p's, and n is an offset into what p
+// points to, not an address a caller made up. So in arithmetic of which
+// one side is an address already (a pointer's value, an address taken
+// here, a local that holds one), only that side goes on becoming one; the
+// other is a number. Where neither side is known to be an address, both
+// may be the base, and both are followed. (An allocator's `(base + align
+// - 1) / align * align` on its own mapping lists no one; `fillWord(base)`
+// lists `base`.)
+//
+// What it does not follow, so what the list may lack: an integer carried
+// through memory that is not a local's own slot (a field written and read
+// back, an array's element), through a call of a function value, and
+// through the parts of a tuple or a slice.
+//
+// A function of table T2 is an `unsafe fn` to the compiler and is listed
+// with `(table T2)` after its line: the list is what the table is checked
+// against.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const io = @import("../../../std/bootstrap/io.mlx")
+const modules = @import("../modules.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const type_names = @import("../sema/type_names.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
+const lir = @import("../ir/lir.mlx")
+const symbol_table = @import("../object/symbol_table.mlx")
+
+// The value becomes an address.
+const BECOMES: u8 = 1
+// (A slot.) A value read from it becomes an address.
+const SLOT_BECOMES: u8 = 2
+// (A load.) An integer read through a parameter that becomes an address.
+const FIELD_INPUT: u8 = 4
+// The value is an address already: a pointer, or computed from one.
+const ADDRESS: u8 = 8
+// (A slot.) An address is stored in it.
+const SLOT_ADDRESS: u8 = 16
+
+const WALK: usize = 32
+const CHAIN: usize = 8
+
+const Analysis = struct {
+    ir: *lir.Lir
+    types: *types_module.Store
+    symbols: *symbols_module.Store
+    loader: *modules.Loader
+    count: usize
+    flags: [*]u8
+    // Why a value becomes an address: the cast that makes one, the call it
+    // is an argument of, or the `ret` that hands it back.
+    why: [*]usize
+    // A symbol's function (its number), and each function's label, the
+    // start of its parameters in `params` and their count.
+    symbolFunctions: [*]usize
+    functionCount: usize
+    functionStarts: [*]usize
+    paramFirst: [*]usize
+    paramCount: [*]usize
+    params: [*]usize
+    // Whether a function's result becomes an address in a caller.
+    returned: [*]u8
+    changed: bool
+    // The fields listed (a type and the field's name in its module).
+    fieldTypes: [*]usize
+    fieldSources: [*]usize
+    fieldCount: usize
+    functionLines: usize
+    tableLines: usize
+    returnLines: usize
+}
+
+pub fn run(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.Store, loader: *modules.Loader, allocator: allocator_module.Allocator) -> void {
+    const count = lir.instCount(ir)
+    const symbol_count = lir.symbolCount(ir)
+    const words = (count + 1) * 8
+    const flag_memory = allocator.alloc(count + 1, 8).?
+    const why_memory = allocator.alloc(words, 8).?
+    const symbol_memory = allocator.alloc((symbol_count + 1) * 8, 8).?
+    const start_memory = allocator.alloc(words, 8).?
+    const first_memory = allocator.alloc(words, 8).?
+    const count_memory = allocator.alloc(words, 8).?
+    const param_memory = allocator.alloc(words, 8).?
+    const returned_memory = allocator.alloc(count + 1, 8).?
+    const field_type_memory = allocator.alloc(words, 8).?
+    const field_source_memory = allocator.alloc(words, 8).?
+    unsafe {
+        var analysis = Analysis.{
+            .ir = ir,
+            .types = types,
+            .symbols = symbols,
+            .loader = loader,
+            .count = count,
+            .flags = flag_memory,
+            .why = @ptrCast([*]usize, why_memory),
+            .symbolFunctions = @ptrCast([*]usize, symbol_memory),
+            .functionCount = 0,
+            .functionStarts = @ptrCast([*]usize, start_memory),
+            .paramFirst = @ptrCast([*]usize, first_memory),
+            .paramCount = @ptrCast([*]usize, count_memory),
+            .params = @ptrCast([*]usize, param_memory),
+            .returned = returned_memory,
+            .changed = false,
+            .fieldTypes = @ptrCast([*]usize, field_type_memory),
+            .fieldSources = @ptrCast([*]usize, field_source_memory),
+            .fieldCount = 0,
+            .functionLines = 0,
+            .tableLines = 0,
+            .returnLines = 0,
+        }
+        prepare(&analysis, symbol_count)
+        analysis.changed = true
+        while analysis.changed {
+            analysis.changed = false
+            addresses(&analysis)
+        }
+        analysis.changed = true
+        while analysis.changed {
+            analysis.changed = false
+            pass(&analysis)
+        }
+        print(&analysis)
+    }
+}
+
+fn prepare(a: *Analysis, symbol_count: usize) -> void {
+    var symbol: usize = 0
+    while symbol < symbol_count {
+        a.*.symbolFunctions[symbol] = lir.NONE
+        symbol += 1
+    }
+    var params: usize = 0
+    var index: usize = 0
+    while index < a.*.count {
+        a.*.flags[index] = 0
+        a.*.why[index] = lir.NONE
+        a.*.returned[index] = 0
+        const inst = lir.instAt(a.*.ir, index)
+        if inst.*.opcode == lir.Opcode.label && inst.*.arg0 != lir.NONE {
+            const function = a.*.functionCount
+            a.*.functionStarts[function] = index
+            a.*.paramFirst[function] = params
+            a.*.paramCount[function] = 0
+            a.*.functionCount += 1
+            if inst.*.arg0 < symbol_count && a.*.symbolFunctions[inst.*.arg0] == lir.NONE { a.*.symbolFunctions[inst.*.arg0] = function }
+        } else if inst.*.opcode == lir.Opcode.param && a.*.functionCount > 0 {
+            a.*.params[params] = index
+            params += 1
+            a.*.paramCount[a.*.functionCount - 1] += 1
+        }
+        index += 1
+    }
+}
+
+fn kindOf(a: *Analysis, type_id: usize) -> types_module.Kind {
+    if type_id == lir.NONE || type_id == 0 { return types_module.Kind.invalid }
+    return types_module.get(a.*.types, type_id).*.kind
+}
+
+fn isAddressType(a: *Analysis, type_id: usize) -> bool {
+    const kind = kindOf(a, type_id)
+    if kind == types_module.Kind.pointer || kind == types_module.Kind.many_pointer || kind == types_module.Kind.function { return true }
+    if kind == types_module.Kind.optional { return isAddressType(a, types_module.get(a.*.types, type_id).*.lhs) }
+    return false
+}
+
+// A cast that makes an address of an integer: `@ptrFromInt`, and a
+// `@bitCast` of an integer to a pointer.
+fn isSink(a: *Analysis, inst: *lir.Inst) -> bool {
+    return inst.*.opcode == lir.Opcode.bitcast && isAddressType(a, inst.*.typeId) && kindOf(a, inst.*.arg1) == types_module.Kind.integer
+}
+
+fn isSlot(a: *Analysis, value: usize) -> bool {
+    if value == lir.NONE || value >= a.*.count { return false }
+    const inst = lir.instAt(a.*.ir, value)
+    return inst.*.opcode == lir.Opcode.alloca && inst.*.arg0 == lir.NONE
+}
+
+fn mark(a: *Analysis, value: usize, why: usize) -> void {
+    if value == lir.NONE || value >= a.*.count { return }
+    if a.*.flags[value] & BECOMES != 0 { return }
+    a.*.flags[value] |= BECOMES
+    a.*.why[value] = why
+    a.*.changed = true
+}
+
+// Which values are addresses already, forwards: a pointer's value (and
+// `@intFromPtr` of one, which is that value), an address taken here, what
+// is computed from one (but the difference of two is a number), and what
+// is read from a local an address was stored in.
+fn addresses(a: *Analysis) -> void {
+    var index: usize = 0
+    while index < a.*.count {
+        const inst = lir.instAt(a.*.ir, index)
+        const op = inst.*.opcode
+        var is = false
+        if a.*.flags[index] & ADDRESS == 0 {
+            if op == lir.Opcode.alloca || op == lir.Opcode.gep || op == lir.Opcode.global_address || op == lir.Opcode.string_literal || op == lir.Opcode.addr || op == lir.Opcode.func_sym || op == lir.Opcode.frame_address || op == lir.Opcode.tls_address {
+                is = true
+            } else if op != lir.Opcode.const_i && isAddressType(a, inst.*.typeId) {
+                is = true
+            } else if isUnary(op) {
+                is = holds(a, inst.*.arg0)
+            } else if isBinary(op) {
+                const left = holds(a, inst.*.arg0)
+                const right = holds(a, inst.*.arg1)
+                is = (left || right) && !(left && right && op == lir.Opcode.sub)
+            } else if op == lir.Opcode.load {
+                is = isSlot(a, inst.*.arg0) && a.*.flags[inst.*.arg0] & SLOT_ADDRESS != 0
+            }
+            if is {
+                a.*.flags[index] |= ADDRESS
+                a.*.changed = true
+            }
+        }
+        if op == lir.Opcode.store && isSlot(a, inst.*.arg0) && holds(a, inst.*.arg1) && a.*.flags[inst.*.arg0] & SLOT_ADDRESS == 0 {
+            a.*.flags[inst.*.arg0] |= SLOT_ADDRESS
+            a.*.changed = true
+        }
+        index += 1
+    }
+}
+
+fn holds(a: *Analysis, value: usize) -> bool {
+    return value != lir.NONE && value < a.*.count && a.*.flags[value] & ADDRESS != 0
+}
+
+fn isUnary(op: lir.Opcode) -> bool {
+    return op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.extend
+}
+
+fn isBinary(op: lir.Opcode) -> bool {
+    return op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul || op == lir.Opcode.div || op == lir.Opcode.rem || op == lir.Opcode.udiv || op == lir.Opcode.urem ||
+        op == lir.Opcode.bit_and || op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor || op == lir.Opcode.shl || op == lir.Opcode.shr
+}
+
+// What a local's slot holds when it is stored once (a parameter is kept
+// in one, and so is a `const`): the value stored; NONE when it is stored
+// more than once or never.
+fn slotValue(a: *Analysis, slot: usize) -> usize {
+    var found = lir.NONE
+    var index = slot + 1
+    while index < a.*.count {
+        const inst = lir.instAt(a.*.ir, index)
+        if inst.*.opcode == lir.Opcode.label && inst.*.arg0 != lir.NONE { return found }
+        if inst.*.opcode == lir.Opcode.store && inst.*.arg0 == slot {
+            if found != lir.NONE { return lir.NONE }
+            found = inst.*.arg1
+        }
+        index += 1
+    }
+    return found
+}
+
+// `value`, or what the local it is read from holds.
+fn resolved(a: *Analysis, value: usize) -> usize {
+    var at = value
+    var steps: usize = 0
+    while at != lir.NONE && at < a.*.count && steps < 4 {
+        const inst = lir.instAt(a.*.ir, at)
+        if inst.*.opcode != lir.Opcode.load || !isSlot(a, inst.*.arg0) { return at }
+        at = slotValue(a, inst.*.arg0)
+        steps += 1
+    }
+    return at
+}
+
+// What the address `value` is an address into: a parameter, a global, or
+// nothing known (NONE). Through field and element addresses, casts, and
+// pointers read on the way.
+fn rootOf(a: *Analysis, value: usize) -> usize {
+    var at = value
+    var steps: usize = 0
+    while at != lir.NONE && at < a.*.count && steps < WALK {
+        const inst = lir.instAt(a.*.ir, at)
+        const op = inst.*.opcode
+        if op == lir.Opcode.param || op == lir.Opcode.global_address { return at }
+        if op == lir.Opcode.load && isSlot(a, inst.*.arg0) {
+            at = slotValue(a, inst.*.arg0)
+        } else if op == lir.Opcode.gep || op == lir.Opcode.load || isUnary(op) || op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr {
+            at = inst.*.arg0
+        } else {
+            return lir.NONE
+        }
+        steps += 1
+    }
+    return lir.NONE
+}
+
+// The struct a field address is taken in: the type the address's base
+// points to (0 when it is not known here).
+fn ownerType(a: *Analysis, address: usize) -> usize {
+    if address == lir.NONE || address >= a.*.count { return 0 }
+    const inst = lir.instAt(a.*.ir, address)
+    if inst.*.opcode != lir.Opcode.gep { return 0 }
+    var base = inst.*.arg0
+    var steps: usize = 0
+    while base != lir.NONE && base < a.*.count && steps < WALK {
+        const base_inst = lir.instAt(a.*.ir, base)
+        var type_id = base_inst.*.typeId
+        if type_id != lir.NONE && type_id != 0 {
+            const kind = kindOf(a, type_id)
+            if kind == types_module.Kind.pointer { type_id = types_module.get(a.*.types, type_id).*.lhs }
+            const pointee = kindOf(a, type_id)
+            if pointee == types_module.Kind.struct_type || pointee == types_module.Kind.union_type { return type_id }
+            return 0
+        }
+        if base_inst.*.opcode != lir.Opcode.gep && !isUnary(base_inst.*.opcode) { return 0 }
+        base = base_inst.*.arg0
+        steps += 1
+    }
+    return 0
+}
+
+fn noteField(a: *Analysis, type_id: usize, source: usize) -> void {
+    if type_id == 0 || source == lir.NONE || nameAt(a, source).length == 0 { return }
+    var index: usize = 0
+    while index < a.*.fieldCount {
+        if a.*.fieldTypes[index] == type_id && sameName(a, a.*.fieldSources[index], source) { return }
+        index += 1
+    }
+    a.*.fieldTypes[a.*.fieldCount] = type_id
+    a.*.fieldSources[a.*.fieldCount] = source
+    a.*.fieldCount += 1
+}
+
+// One pass over the program, backwards (a value's uses come after it).
+fn pass(a: *Analysis) -> void {
+    var function = a.*.functionCount
+    var index = a.*.count
+    while index > 0 {
+        index -= 1
+        while function > 0 && a.*.functionStarts[function - 1] > index { function -= 1 }
+        const inst = lir.instAt(a.*.ir, index)
+        const op = inst.*.opcode
+        const becomes = a.*.flags[index] & BECOMES != 0
+        if isSink(a, inst) {
+            mark(a, inst.*.arg0, index)
+        } else if isUnary(op) {
+            if becomes { mark(a, inst.*.arg0, a.*.why[index]) }
+        } else if isBinary(op) {
+            if becomes {
+                // (The base goes on; an offset is a number.)
+                const left = holds(a, inst.*.arg0)
+                const right = holds(a, inst.*.arg1)
+                if left || !right { mark(a, inst.*.arg0, a.*.why[index]) }
+                if right || !left { mark(a, inst.*.arg1, a.*.why[index]) }
+            }
+        } else if op == lir.Opcode.load {
+            if becomes { loaded(a, index, inst) }
+        } else if op == lir.Opcode.store {
+            if isSlot(a, inst.*.arg0) && a.*.flags[inst.*.arg0] & SLOT_BECOMES != 0 { mark(a, inst.*.arg1, a.*.why[inst.*.arg0]) }
+        } else if op == lir.Opcode.direct_call {
+            if inst.*.arg0 < lir.symbolCount(a.*.ir) && a.*.symbolFunctions[inst.*.arg0] != lir.NONE {
+                const callee = a.*.symbolFunctions[inst.*.arg0]
+                var word: usize = 0
+                while word < inst.*.arg2 && word < a.*.paramCount[callee] {
+                    if a.*.flags[a.*.params[a.*.paramFirst[callee] + word]] & BECOMES != 0 { mark(a, lir.getExtra(a.*.ir, inst.*.arg1 + word), index) }
+                    word += 1
+                }
+                if becomes && a.*.returned[callee] == 0 {
+                    a.*.returned[callee] = 1
+                    a.*.changed = true
+                }
+            }
+        } else if op == lir.Opcode.ret || op == lir.Opcode.ret_error_union {
+            if function > 0 && a.*.returned[function - 1] != 0 && inst.*.flags & lir.FLAG_RETURN_SLOT == 0 { mark(a, inst.*.arg0, index) }
+        }
+    }
+}
+
+// A value read from memory becomes an address: through a local's slot,
+// what is stored there does; an integer read through a parameter is an
+// input, unless its type keeps its fields to itself (table T3).
+fn loaded(a: *Analysis, index: usize, inst: *lir.Inst) -> void {
+    if isSlot(a, inst.*.arg0) {
+        if a.*.flags[inst.*.arg0] & SLOT_BECOMES == 0 {
+            a.*.flags[inst.*.arg0] |= SLOT_BECOMES
+            a.*.why[inst.*.arg0] = a.*.why[index]
+            a.*.changed = true
+        }
+        return
+    }
+    if a.*.flags[index] & FIELD_INPUT != 0 || kindOf(a, inst.*.typeId) != types_module.Kind.integer { return }
+    const root = rootOf(a, inst.*.arg0)
+    if root == lir.NONE || lir.instAt(a.*.ir, root).*.opcode != lir.Opcode.param { return }
+    const owner = ownerType(a, inst.*.arg0)
+    if owner != 0 && unsafe_boundary.tableTypeRow(owner) != thread_table.NONE { return }
+    a.*.flags[index] |= FIELD_INPUT
+    a.*.changed = true
+    noteField(a, owner, lir.sourceOf(a.*.ir, index))
+}
+
+// ---------------------------------------------------------------------------
+// The lines.
+
+fn sourceBytes(a: *Analysis, source: usize) -> ([]const u8, usize) {
+    const module = source >> 32
+    if source == lir.NONE || module >= modules.moduleCount(a.*.loader) { return -> ("", 0) }
+    return -> (modules.moduleSource(a.*.loader, module), source & 4294967295)
+}
+
+fn isNameByte(byte: u8) -> bool {
+    return (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95
+}
+
+// The name at a place of a module (a field's, where a field is read).
+fn nameAt(a: *Analysis, source: usize) -> []const u8 {
+    const place = sourceBytes(a, source)
+    var end = place.1
+    while end < place.0.length && isNameByte(place.0[end]) { end += 1 }
+    if place.1 >= place.0.length { return "" }
+    return place.0[place.1..end]
+}
+
+fn sameName(a: *Analysis, left: usize, right: usize) -> bool {
+    const one = nameAt(a, left)
+    const other = nameAt(a, right)
+    if one.length != other.length { return false }
+    var index: usize = 0
+    while index < one.length {
+        if one[index] != other[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+fn writePlace(a: *Analysis, source: usize) -> void {
+    const output = io.stdout()
+    const module = source >> 32
+    if source == lir.NONE || module >= modules.moduleCount(a.*.loader) {
+        io.writeAll(output, "?")
+        return
+    }
+    const bytes = modules.moduleSource(a.*.loader, module)
+    const offset = source & 4294967295
+    var line: usize = 1
+    var at: usize = 0
+    while at < offset && at < bytes.length {
+        if bytes[at] == 10 { line += 1 }
+        at += 1
+    }
+    io.writeAll(output, modules.modulePath(a.*.loader, module))
+    io.writeAll(output, ":")
+    io.writeUnsigned(output, line)
+}
+
+fn writeFunction(a: *Analysis, function: usize) -> void {
+    const output = io.stdout()
+    var name: [512]u8 = undefined
+    var length: usize = 0
+    const symbol = lir.instAt(a.*.ir, a.*.functionStarts[function]).*.arg0
+    unsafe { length = symbol_table.functionName(a.*.loader, a.*.ir, symbol, @ptrCast([*]u8, &name), 512) }
+    if length == 0 {
+        const plain = lir.getSymbol(a.*.ir, symbol)
+        io.writeAllBytes(output, plain.pointer, plain.length)
+        return
+    }
+    io.writeAll(output, name[0..length])
+}
+
+// Whether the function's declaration says `word` before its `fn` (on the
+// declaration's line), and whether the function is one of table T2.
+fn declared(a: *Analysis, function: usize, word: []const u8) -> bool {
+    const symbol = lir.getSymbol(a.*.ir, lir.instAt(a.*.ir, a.*.functionStarts[function]).*.arg0)
+    if symbol.sourceModule == lir.NONE || symbol.sourceModule >= modules.moduleCount(a.*.loader) { return false }
+    const bytes = modules.moduleSource(a.*.loader, symbol.sourceModule)
+    if symbol.sourceOffset > bytes.length { return false }
+    var start = symbol.sourceOffset
+    while start > 0 && bytes[start - 1] != 10 { start -= 1 }
+    var at = start
+    while at + word.length <= symbol.sourceOffset {
+        var same = true
+        var index: usize = 0
+        while index < word.length {
+            if bytes[at + index] != word[index] { same = false }
+            index += 1
+        }
+        if same && (at == start || !isNameByte(bytes[at - 1])) && !isNameByte(bytes[at + word.length]) { return true }
+        at += 1
+    }
+    return false
+}
+
+// 0: a plain function; 1: an `unsafe fn` (or one with no declaration to
+// read); 2: a function of table T2.
+fn unsafeKind(a: *Analysis, function: usize) -> usize {
+    if declared(a, function, "unsafe") { return 1 }
+    const symbol = lir.getSymbol(a.*.ir, lir.instAt(a.*.ir, a.*.functionStarts[function]).*.arg0)
+    if symbol.sourceModule == lir.NONE || symbol.sourceModule >= modules.moduleCount(a.*.loader) { return 1 }
+    const bytes = modules.moduleSource(a.*.loader, symbol.sourceModule)
+    var end = symbol.sourceOffset
+    while end < bytes.length && isNameByte(bytes[end]) { end += 1 }
+    if symbol.sourceOffset >= bytes.length { return 1 }
+    if symbol.ownerLength == 0 && thread_table.functionRow(modules.modulePath(a.*.loader, symbol.sourceModule), bytes[symbol.sourceOffset..end]) != thread_table.NONE { return 2 }
+    return 0
+}
+
+// From why a value becomes an address to where the address is made: the
+// functions passed through, then the cast.
+fn writeChain(a: *Analysis, first: usize) -> void {
+    const output = io.stdout()
+    var why = first
+    var steps: usize = 0
+    while steps < CHAIN {
+        if why == lir.NONE || why >= a.*.count {
+            io.writeAll(output, " -> ?")
+            return
+        }
+        const inst = lir.instAt(a.*.ir, why)
+        if inst.*.opcode == lir.Opcode.direct_call && a.*.symbolFunctions[inst.*.arg0] != lir.NONE {
+            const callee = a.*.symbolFunctions[inst.*.arg0]
+            io.writeAll(output, " -> ")
+            writeFunction(a, callee)
+            var next = lir.NONE
+            var word: usize = 0
+            while word < inst.*.arg2 && word < a.*.paramCount[callee] && next == lir.NONE {
+                const param = a.*.params[a.*.paramFirst[callee] + word]
+                const argument = lir.getExtra(a.*.ir, inst.*.arg1 + word)
+                if a.*.flags[param] & BECOMES != 0 && argument < a.*.count && a.*.flags[argument] & BECOMES != 0 { next = a.*.why[param] }
+                word += 1
+            }
+            why = next
+        } else if inst.*.opcode == lir.Opcode.ret || inst.*.opcode == lir.Opcode.ret_error_union {
+            io.writeAll(output, " -> returned to a caller that makes an address of it")
+            return
+        } else {
+            io.writeAll(output, " -> address made at ")
+            writePlace(a, lir.sourceOf(a.*.ir, why))
+            return
+        }
+        steps += 1
+    }
+    io.writeAll(output, " -> ...")
+}
+
+fn writeType(a: *Analysis, type_id: usize) -> void {
+    var text: [200]u8 = undefined
+    var length: usize = 0
+    unsafe { type_names.write(a.*.types, a.*.symbols, type_id, @ptrCast([*]u8, &text), &length, 200) }
+    io.writeAll(io.stdout(), text[0..length])
+}
+
+fn printFunction(a: *Analysis, function: usize, table: bool) -> void {
+    const output = io.stdout()
+    const tail: []const u8 = if table { " (table T2)\n" } else { "\n" }
+    const start = a.*.functionStarts[function]
+    const end = if function + 1 < a.*.functionCount { a.*.functionStarts[function + 1] } else { a.*.count }
+    var number: usize = 0
+    var word: usize = 0
+    while word < a.*.paramCount[function] {
+        const param = a.*.params[a.*.paramFirst[function] + word]
+        const inst = lir.instAt(a.*.ir, param)
+        if inst.*.typeId != lir.NONE && inst.*.flags & lir.FLAG_RETURN_SLOT == 0 {
+            number += 1
+            if a.*.flags[param] & BECOMES != 0 && kindOf(a, inst.*.typeId) == types_module.Kind.integer {
+                io.writeAll(output, "function ")
+                writeFunction(a, function)
+                io.writeAll(output, " parameter ")
+                io.writeUnsigned(output, number)
+                writeChain(a, a.*.why[param])
+                io.writeAll(output, tail)
+                if table { a.*.tableLines += 1 } else { a.*.functionLines += 1 }
+            }
+        }
+        word += 1
+    }
+    var index = start
+    while index < end {
+        if a.*.flags[index] & FIELD_INPUT != 0 {
+            // (One line a field of the function: the first read of it.)
+            var earlier = start
+            var said = false
+            while earlier < index && !said {
+                if a.*.flags[earlier] & FIELD_INPUT != 0 && sameName(a, lir.sourceOf(a.*.ir, earlier), lir.sourceOf(a.*.ir, index)) { said = true }
+                earlier += 1
+            }
+            if !said {
+                const owner = ownerType(a, lir.instAt(a.*.ir, index).*.arg0)
+                io.writeAll(output, "function ")
+                writeFunction(a, function)
+                // (No name: an element, or what a pointer parameter
+                // points to, read as the integer.)
+                const field_name = nameAt(a, lir.sourceOf(a.*.ir, index))
+                io.writeAll(output, " field ")
+                if owner != 0 { writeType(a, owner) } else { io.writeAll(output, "*") }
+                io.writeAll(output, ".")
+                io.writeAll(output, if field_name.length == 0 { "*" } else { field_name })
+                writeChain(a, a.*.why[index])
+                io.writeAll(output, tail)
+                if table { a.*.tableLines += 1 } else { a.*.functionLines += 1 }
+            }
+        }
+        index += 1
+    }
+}
+
+// What a returned address was made of: 1 an integer read from a global, 2
+// one read from a listed field, 3 a pointer parameter cast to another
+// pointee type; 0 none of these.
+fn returnedKind(a: *Analysis, value: usize, depth: usize) -> usize {
+    if value == lir.NONE || value >= a.*.count || depth > WALK { return 0 }
+    const inst = lir.instAt(a.*.ir, value)
+    const op = inst.*.opcode
+    if op == lir.Opcode.load {
+        if a.*.flags[value] & FIELD_INPUT != 0 { return 2 }
+        if isSlot(a, inst.*.arg0) { return returnedKind(a, slotValue(a, inst.*.arg0), depth + 1) }
+        const root = rootOf(a, inst.*.arg0)
+        if root != lir.NONE && lir.instAt(a.*.ir, root).*.opcode == lir.Opcode.global_address && kindOf(a, inst.*.typeId) == types_module.Kind.integer { return 1 }
+        return 0
+    }
+    if op == lir.Opcode.bitcast && !isSink(a, inst) && isAddressType(a, inst.*.typeId) {
+        const from = resolved(a, inst.*.arg0)
+        if from != lir.NONE && from < a.*.count && lir.instAt(a.*.ir, from).*.opcode == lir.Opcode.param {
+            const from_type = lir.instAt(a.*.ir, from).*.typeId
+            if kindOf(a, from_type) == types_module.Kind.pointer && kindOf(a, inst.*.typeId) == types_module.Kind.pointer &&
+                types_module.get(a.*.types, from_type).*.lhs != types_module.get(a.*.types, inst.*.typeId).*.lhs {
+                return 3
+            }
+        }
+        return returnedKind(a, from, depth + 1)
+    }
+    if isUnary(op) { return returnedKind(a, inst.*.arg0, depth + 1) }
+    if isBinary(op) {
+        const left = returnedKind(a, inst.*.arg0, depth + 1)
+        if left != 0 { return left }
+        return returnedKind(a, inst.*.arg1, depth + 1)
+    }
+    return 0
+}
+
+fn printReturns(a: *Analysis, function: usize) -> void {
+    const output = io.stdout()
+    const start = a.*.functionStarts[function]
+    const end = if function + 1 < a.*.functionCount { a.*.functionStarts[function + 1] } else { a.*.count }
+    const result = lir.instAt(a.*.ir, start).*.typeId
+    const kind = kindOf(a, result)
+    if kind != types_module.Kind.pointer && kind != types_module.Kind.many_pointer { return }
+    if types_module.get(a.*.types, result).*.flags & types_module.FLAG_CONSTANT != 0 { return }
+    if !declared(a, function, "pub") { return }
+    var found: usize = 0
+    var index = start
+    while index < end && found == 0 {
+        const inst = lir.instAt(a.*.ir, index)
+        if inst.*.opcode == lir.Opcode.ret && inst.*.flags & lir.FLAG_RETURN_SLOT == 0 { found = returnedKind(a, inst.*.arg0, 0) }
+        index += 1
+    }
+    if found == 0 { return }
+    io.writeAll(output, "returns ")
+    writeFunction(a, function)
+    io.writeAll(output, if found == 1 { " global\n" } else if found == 2 { " field\n" } else { " view\n" })
+    a.*.returnLines += 1
+}
+
+fn print(a: *Analysis) -> void {
+    const output = io.stdout()
+    var function: usize = 0
+    while function < a.*.functionCount {
+        const kind = unsafeKind(a, function)
+        if kind != 1 { printFunction(a, function, kind == 2) }
+        if kind == 0 { printReturns(a, function) }
+        function += 1
+    }
+    var listed: usize = 0
+    var index: usize = 0
+    while index < a.*.fieldCount {
+        io.writeAll(output, "type ")
+        writeType(a, a.*.fieldTypes[index])
+        io.writeAll(output, ".")
+        io.writeAll(output, nameAt(a, a.*.fieldSources[index]))
+        io.writeAll(output, "\n")
+        listed += 1
+        index += 1
+    }
+    io.writeAll(output, "raw wrappers: ")
+    io.writeUnsigned(output, a.*.functionLines)
+    io.writeAll(output, " functions (and ")
+    io.writeUnsigned(output, a.*.tableLines)
+    io.writeAll(output, " of table T2), ")
+    io.writeUnsigned(output, listed)
+    io.writeAll(output, " fields, ")
+    io.writeUnsigned(output, a.*.returnLines)
+    io.writeAll(output, " returned addresses\n")
+}

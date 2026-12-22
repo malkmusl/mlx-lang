@@ -19,6 +19,7 @@ const array_lengths = @import("./array_lengths.mlx")
 const type_names = @import("./type_names.mlx")
 const comptime_faults = @import("./comptime_faults.mlx")
 const ownership_table = @import("./ownership_table.mlx")
+const unsafe_boundary = @import("./unsafe_boundary.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const Node = ast.Node
@@ -294,6 +295,7 @@ fn aggregateFunctionFlags(node: Node) -> usize {
     if syntax_flags & 64 != 0 { flags = flags | symbols_module.FLAG_SYSCALL }
     if syntax_flags & 4 != 0 { flags = flags | symbols_module.FLAG_INLINE }
     if syntax_flags & 8 != 0 { flags = flags | symbols_module.FLAG_NOINLINE }
+    if syntax_flags & ast.FUNCTION_UNSAFE != 0 { flags = flags | symbols_module.FLAG_UNSAFE }
     return flags
 }
 
@@ -470,6 +472,9 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     const binding = aggregate_names.bindingOf(nodes, symbols, scope, node_index)
     if binding.0 {
         const named = symbols_module.symbolAt(symbols, binding.1)
+        // (A type of table T3 is known by its module and name:
+        // sema/thread_table.mlx.)
+        unsafe_boundary.noteType(path, named.*.namePointer[0..named.*.nameLength], aggregate_id)
         var self_name: [*]const u8 = undefined
         unsafe { self_name = @ptrCast([*]const u8, "Self") }
         const self_symbol = symbols_module.lookupCurrent(&aggregate_scope, self_name, 4)
@@ -812,6 +817,8 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         if node.tag == ast.Tag.tuple_type { return types_module.tuple(types, extra_start, count) }
         const return_type = resolveType(source, path, tokens, nodes, types, symbols, scope, node.extra)
         if return_type == 0 { return 0 }
+        // (`unsafe fn(...) -> R`: parser/type.mlx parseFunctionType.)
+        if node.endToken != node.mainToken { return types_module.unsafeFunction(types, return_type, extra_start, count) }
         return types_module.function(types, return_type, extra_start, count)
     }
     if node.tag == ast.Tag.nocopy_type {
@@ -1577,6 +1584,51 @@ fn reportArity(source: []const u8, path: []const u8, tokens: Buffer, node: Node,
     reportOwnership(source, path, tokens, node, diagnostic.Code.type_mismatch, bytes[0..length])
 }
 
+// The field of the place at `node_index` (`a.f`, `a.f.g`, `a.f[i]`: as far
+// as it stays in one value, not through a pointer or a slice) whose base
+// is a type of table T3 or a tagged union that holds an address: (found,
+// the field's token, the base's type). Asked only after typing the place
+// touched such a field (unsafe_boundary.guardedFields).
+fn guardedPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> (bool, usize, TypeId) {
+    var at = node_index
+    var steps: usize = 0
+    while at != ast.NONE && steps < 24 {
+        const part = ast_store.Store.get(nodes, at)
+        if part.tag != ast.Tag.field_expression && part.tag != ast.Tag.index_expression { return -> (false, 0, 0) }
+        if part.lhs == ast.NONE || ast_store.Store.get(nodes, part.lhs).tag == ast.Tag.named_type { return -> (false, 0, 0) }
+        const base = expressionTyped(source, path, tokens, nodes, types, symbols, scope, part.lhs, return_type)
+        if base.0 == 0 { return -> (false, 0, 0) }
+        if part.tag == ast.Tag.field_expression {
+            if unsafe_boundary.placeKind(types, path, base.0) != unsafe_boundary.PLACE_FREE { return -> (true, part.mainToken, base.0) }
+        } else if types_module.get(types, base.0).*.kind != types_module.Kind.array {
+            // (An element of a slice, or of what a pointer points to, is
+            // elsewhere.)
+            return -> (false, 0, 0)
+        }
+        at = part.lhs
+        steps += 1
+    }
+    return -> (false, 0, 0)
+}
+
+// A call of a value of type `callee_type`, which `found` says is the
+// symbol `callee_index`: said to sema/unsafe_boundary.mlx when the callee
+// is an `unsafe fn` (a function of table T2 is one) or an
+// extern("syscall") function.
+fn noteCall(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node: Node, callee_type: TypeId, found: bool, callee_index: usize) -> void {
+    const token = ast_store.Store.get(nodes, node.lhs).mainToken
+    if found {
+        const symbol = symbols_module.symbolAt(symbols, callee_index)
+        if symbol.*.flags & symbols_module.FLAG_FUNCTION != 0 {
+            if symbol.*.flags & (symbols_module.FLAG_SYSCALL | symbols_module.FLAG_UNSAFE) == 0 { return }
+            const context = symbols_module.moduleContext(symbols, symbol.*.moduleId)
+            unsafe_boundary.call(source, path, tokens, types, token, callee_type, true, symbol.*.namePointer[0..symbol.*.nameLength], context.pathPointer[0..context.pathLength], symbol.*.flags & symbols_module.FLAG_SYSCALL != 0, symbol.*.ownerTypeId != 0)
+            return
+        }
+    }
+    if types_module.isUnsafeFunction(types, callee_type) { unsafe_boundary.call(source, path, tokens, types, token, callee_type, false, "", "", false, false) }
+}
+
 // The type of an expression (and, of one that names a type, that type).
 // What it finds is also left for the ownership walk, which reads a
 // function's body once after it is typed (ownership_table.mlx).
@@ -1625,6 +1677,10 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         const atomic = atomics.isAtomic(builtin_kind)
         var atomic_order: usize = atomics.NONE
         var atomic_second_order: usize = atomics.NONE
+        // (The operation of an @atomicRmw and where it is written: outside
+        // unsafe only `xchg` works on an address.)
+        var atomic_operation: usize = atomics.NONE
+        var atomic_operation_token: usize = 0
         while argument != ast.NONE && argument_index < node.rhs {
             if atomic && atomics.isNameArgument(builtin_kind, argument_index) {
                 const name_node = ast_store.Store.get(nodes, argument)
@@ -1638,6 +1694,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                 }
                 if !is_operation {
                     if atomic_order == atomics.NONE { atomic_order = code } else { atomic_second_order = code }
+                } else {
+                    atomic_operation = code
+                    atomic_operation_token = name_node.mainToken
                 }
                 argument = ast_store.Store.get(nodes, argument).next
                 argument_index += 1
@@ -1674,7 +1733,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                 reportOwnership(source, path, tokens, node, diagnostic.Code.type_mismatch, problem)
                 return -> (0, 0)
             }
+            if atomic_arguments.computesAddress(types, builtin_kind, first_value_type, atomic_operation) { unsafe_boundary.atomicAddress(source, path, tokens, node.mainToken, atomic_operation_token) }
         }
+        if builtin_kind == builtins.Kind.bitCast { unsafe_boundary.bitCast(source, path, tokens, types, node.mainToken, first_value_type, second_type) }
         if builtin_kind == builtins.Kind.import {
             if !module_model.hasImportType(node.extra) { return -> (0, 0) }
             return -> (module_model.decodeImportType(node.extra), 0)
@@ -1860,6 +1921,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         if base_type_value.*.kind == types_module.Kind.struct_type || base_type_value.*.kind == types_module.Kind.union_type {
             const field_index = fieldIndex(types, base_type, field_pointer, field_token.length)
             if field_index == types_module.NONE { return -> (0, 0) }
+            // (A member of a union that holds an address, a field of a
+            // type of table T3: sema/unsafe_boundary.mlx.)
+            unsafe_boundary.field(source, path, tokens, types, node.mainToken, base_type)
             return -> (types_module.fieldAt(types, field_index).*.typeId, 0)
         }
         if base_type_value.*.kind == types_module.Kind.tuple && field_token.kind == lexer.Kind.integer {
@@ -1931,6 +1995,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         const aggregate = types_module.get(types, prefix.1)
         if aggregate.*.kind != types_module.Kind.struct_type && aggregate.*.kind != types_module.Kind.union_type { return -> (0, 0) }
         if aggregate.*.kind == types_module.Kind.union_type && node.extra != 1 { return -> (0, 0) }
+        unsafe_boundary.literal(source, path, tokens, node.mainToken, prefix.1)
         var field_node = node.rhs
         var field_count: usize = 0
         while field_node != ast.NONE && field_count < node.extra {
@@ -1985,8 +2050,15 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         return -> (child_type, 0)
     }
     if node.tag == ast.Tag.slice_expression {
+        const guarded_before = unsafe_boundary.guardedFields()
         const container = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if container.0 == 0 { return -> (0, 0) }
+        // (A slice of an array is its address: one in a tagged union's
+        // member needs unsafe.)
+        if unsafe_boundary.guardedFields() != guarded_before && types_module.get(types, container.0).*.kind == types_module.Kind.array {
+            const place = guardedPlace(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+            if place.0 { unsafe_boundary.address(source, path, tokens, types, place.1, place.2) }
+        }
         if node.rhs != ast.NONE {
             const lower = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
             if !predicates.isInteger(types, lower.0) { return -> (0, 0) }
@@ -2018,6 +2090,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         return -> (0, 0)
     }
     if node.tag == ast.Tag.unary_expression {
+        const guarded_before = unsafe_boundary.guardedFields()
         const operand = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if operand.0 == 0 { return -> (0, 0) }
         const operator = lexer.tokenAt(tokens, node.mainToken).kind
@@ -2037,6 +2110,10 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         }
         if operator == lexer.Kind.ampersand {
             if !isAddressable(nodes, node.lhs) { return -> (0, 0) }
+            if unsafe_boundary.guardedFields() != guarded_before {
+                const place = guardedPlace(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+                if place.0 { unsafe_boundary.address(source, path, tokens, types, place.1, place.2) }
+            }
             // A field or element is as writable as the place it is in (a
             // variable, or what a mutable pointer points to).
             const is_const = !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
@@ -2066,13 +2143,21 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             if types_module.get(types, dropped.0).*.kind == types_module.Kind.error_union { return -> (dropped.0, 0) }
             return -> (types_module.primitive(types, types_module.Kind.void_type), 0)
         }
+        const guarded_before = unsafe_boundary.guardedFields()
         // (A moved module-level value assigned again holds a value again:
         // its name is not typed as a use.)
         var left = reinitializationTarget(source, path, tokens, nodes, symbols, scope, if operator == lexer.Kind.equal { node.lhs } else { ast.NONE })
         if left.0 == 0 { left = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
+        const guarded_after = unsafe_boundary.guardedFields()
         const right = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
         if left.0 == 0 || right.0 == 0 { return -> (0, 0) }
         if predicates.isAssignment(operator) {
+            // (A store into a field of a type of table T3, or into a
+            // member of a tagged union that holds an address.)
+            if guarded_after != guarded_before {
+                const place = guardedPlace(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+                if place.0 { unsafe_boundary.store(source, path, tokens, types, place.1, place.2) }
+            }
             const stepping = predicates.isPointerStep(types, operator, left.0, right.0)
             if !isAddressable(nodes, node.lhs) || !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) || (!stepping && (!types_module.isCoercible(types, right.0, left.0) || literal_fit.misfit(source, tokens, nodes, types, node.rhs, left.0))) { return -> (0, 0) }
             if operator != lexer.Kind.equal && !stepping && !predicates.isNumeric(types, left.0) && !predicates.isInteger(types, left.0) { return -> (0, 0) }
@@ -2111,6 +2196,9 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         if callee.0 == 0 { return -> (0, 0) }
         const function_type = types_module.get(types, callee.0)
         if function_type.*.kind != types_module.Kind.function { return -> (0, 0) }
+        // (An `unsafe fn`, a function of table T2 and an extern("syscall")
+        // function are called inside unsafe: sema/unsafe_boundary.mlx.)
+        noteCall(source, path, tokens, nodes, types, symbols, node, callee.0, callee_symbol.0, callee_symbol.1)
         var receiver: usize = ast.NONE
         if callee_symbol.0 {
             ownership_table.noteSymbol(@intFromPtr(nodes), node_index, callee_symbol.1)
@@ -2124,6 +2212,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         const implicit_count: usize = if receiver == ast.NONE { 0 } else { 1 }
         if function_type.*.extraLength != node.extra + implicit_count { return -> (0, 0) }
         if receiver != ast.NONE {
+            const guarded_before = unsafe_boundary.guardedFields()
             const actual_receiver = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, receiver, return_type)
             const current_function_type = types_module.get(types, callee.0)
             const expected_receiver = types_module.extraAt(types, current_function_type.*.extraStart)
@@ -2134,6 +2223,10 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                 if !isAddressable(nodes, receiver) { return -> (0, 0) }
                 const address = types_module.pointer(types, actual_receiver.0, !isMutable(source, path, tokens, nodes, types, symbols, scope, receiver, return_type), false, false)
                 if !types_module.isCoercible(types, address, expected_receiver) { return -> (0, 0) }
+                if unsafe_boundary.guardedFields() != guarded_before {
+                    const place = guardedPlace(source, path, tokens, nodes, types, symbols, scope, receiver, return_type)
+                    if place.0 { unsafe_boundary.address(source, path, tokens, types, place.1, place.2) }
+                }
                 ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.RECEIVER_POINTER)
             } else {
                 ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.RECEIVER_VALUE)
@@ -2554,7 +2647,15 @@ fn analyzeFunction(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     }
     if return_type == 0 && node.extra != ast.NONE { reportUnresolvedType(source, path, tokens, nodes, types, symbols, scope, node.extra, "this type could not be resolved") }
     if return_type == 0 || count != expected_count { return 1 }
-    symbol.*.typeId = types_module.function(types, return_type, extra_start, count)
+    // An `unsafe fn`, and a function of table T2 (sema/thread_table.mlx),
+    // is of the type `unsafe fn(...) -> R`: what calls it, by its name or
+    // through a value of it, needs `unsafe`.
+    if symbol.*.flags & symbols_module.FLAG_UNSAFE != 0 || unsafe_boundary.tableFunction(path, symbol.*.namePointer[0..symbol.*.nameLength], symbol.*.ownerTypeId != 0) {
+        symbol.*.flags = symbol.*.flags | symbols_module.FLAG_UNSAFE
+        symbol.*.typeId = types_module.unsafeFunction(types, return_type, extra_start, count)
+    } else {
+        symbol.*.typeId = types_module.function(types, return_type, extra_start, count)
+    }
     if types_module.get(types, return_type).*.kind == types_module.Kind.anytype_type {
         recordGenericReturnMetadata(source, path, tokens, nodes, node, symbol)
     }

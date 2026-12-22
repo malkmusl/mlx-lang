@@ -15,6 +15,7 @@ const type_names = @import("../sema/type_names.mlx")
 const builtins = @import("../builtins.mlx")
 const literal_fit = @import("../sema/literal_fit.mlx")
 const ownership_table = @import("../sema/ownership_table.mlx")
+const raw_wrappers = @import("./raw_wrappers.mlx")
 const lir = @import("../ir/lir.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
@@ -33,6 +34,7 @@ const android_bytes = @import("../object/android/bytes.mlx")
 const apk = @import("../object/android/apk.mlx")
 const options_module = @import("./options.mlx")
 const reporter_module = @import("./reporter.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
 
 // The address space the compiler asks for its arena first (8 GiB).
 const ARENA_REQUEST: usize = 8589934592
@@ -47,7 +49,7 @@ pub const Pipeline = struct {
                 return 2
             }
             if options.invalidOptionLength != 0 && Self.isReportOption(options) {
-                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames or --report=ownership")
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames, --report=ownership, --report=raw-boundary or --report=raw-wrappers")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -128,11 +130,13 @@ pub const Pipeline = struct {
             // and (--quiet) a warning's first line alone.
             diagnostic.warningsInit(allocator, !options.showProgress)
             ownership_table.setAllocator(allocator)
+            unsafe_boundary.init(allocator, options.enforceRawBoundary, options.target == options_module.Target.x86_64_brixos)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
             if options.reportOwnership { Self.reportOwnership() }
-            // (--report=frames without -o: the code is made, and nothing
-            // written.)
-            if status == 0 && (options.hasOutput || options.reportFrames) {
+            if status == 0 && options.reportRawBoundary { Self.reportRawBoundary() }
+            // (--report=frames and --report=raw-wrappers without -o: the
+            // code is made, and nothing written.)
+            if status == 0 && (options.hasOutput || options.reportFrames || options.reportRawWrappers) {
                 crash.contextAt("writing the program of", input, 0)
                 status = Self.emitExecutable(loader, allocator, &type_store, &symbol_store, options, &reporter)
             }
@@ -358,6 +362,13 @@ pub const Pipeline = struct {
         if function_errors != 0 {
             reporter_module.Reporter.failureIn(diagnostic.Code.type_mismatch, diagnostic.Phase.sema, "function body could not be resolved", Self.pathForFirstError(loader))
             reporter_module.Reporter.failActiveStep(reporter, function_errors)
+            return 7
+        }
+        // (--raw-boundary=enforce: what sema found that needs `unsafe`
+        // and has none, each said where it stands.)
+        if unsafe_boundary.refusedCount() != 0 {
+            reporter_module.Reporter.failureIn(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, "unsafe operation outside unsafe block", unsafe_boundary.firstRefusedPath())
+            reporter_module.Reporter.failActiveStep(reporter, unsafe_boundary.refusedCount())
             return 7
         }
         Self.traceTypeInterning(reporter, type_store)
@@ -621,6 +632,18 @@ pub const Pipeline = struct {
             lir.deinit(&ir)
             return 10
         }
+        // (--report=raw-wrappers reads the LIR as lowered: a pass may
+        // fold a cast away or copy a function into its caller.)
+        if options.reportRawWrappers {
+            raw_wrappers.run(&ir, type_store, symbol_store, loader, allocator)
+            // (Alone, the report needs no code: a module that is no
+            // program, with no `main`, is read like one.)
+            if !options.hasOutput && !options.reportFrames {
+                lower.deinit(&builder)
+                lir.deinit(&ir)
+                return 0
+            }
+        }
         reporter_module.Reporter.progress(reporter, 6, "optimize LIR")
         region_loads.typeStoreAddress = @intFromPtr(type_store)
         const optimization = optimize.run(&ir, allocator)
@@ -875,6 +898,45 @@ pub const Pipeline = struct {
         if length < 4 { return false }
         const name = options.inputPointer
         return name[length - 4] == 46 && name[length - 3] == 109 && name[length - 2] == 108 && name[length - 1] == 120
+    }
+
+    // `mlx4 --report=raw-boundary` on stdout: every place that needs
+    // `unsafe` and has none (sema/unsafe_boundary.mlx), in the order sema
+    // found them, a line each: the code (E7004, or W7006 and W7004 for
+    // what is a warning), the rule, path:line:column and the function it
+    // stands in (`-` at module level). Then how many. The format is the
+    // warning channel's report's (Smart Threads step L0), so one tool
+    // counts both.
+    fn reportRawBoundary() -> void {
+        const out = io.stdout()
+        var index: usize = 0
+        const count = unsafe_boundary.siteCount()
+        while index < count {
+            const site = unsafe_boundary.siteAt(index)
+            const rule = site.*.rule
+            const source = site.*.sourcePointer[0..site.*.sourceLength]
+            const code = io.writeAll(out, if rule == unsafe_boundary.RULE_RAW_SYSTEM_CALL { "W7006 " } else if rule == unsafe_boundary.RULE_LINUX_THREAD { "W7004 " } else { "E7004 " })
+            const name = io.writeAll(out, unsafe_boundary.ruleName(rule))
+            const gap = io.writeAll(out, " ")
+            const path = io.writeAllBytes(out, site.*.pathPointer, site.*.pathLength)
+            const where = diagnostic.locate(source, site.*.start)
+            const colon = io.writeAll(out, ":")
+            const line = io.writeUnsigned(out, where.0)
+            const second = io.writeAll(out, ":")
+            const column = io.writeUnsigned(out, where.1)
+            const space = io.writeAll(out, " ")
+            const inside = unsafe_boundary.functionAt(source, site.*.start)
+            if inside.0 {
+                const named = io.writeAll(out, source[inside.1..inside.1 + inside.2])
+            } else {
+                const none = io.writeAll(out, "-")
+            }
+            const ended = io.writeAll(out, "\n")
+            index += 1
+        }
+        const head = io.writeAll(out, "raw boundary: ")
+        const total = io.writeUnsigned(out, count)
+        const tail = io.writeAll(out, if count == 1 { " site\n" } else { " sites\n" })
     }
 
     fn isReportOption(options: options_module.Options) -> bool {

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Counts the places of the raw boundary in the tree's programs (docs/
+# internals/threads/SMART-THREADS.md, step 15 and gate G1; spec/00-language/
+# unsafe.xml, RawBoundary): how many lines step L1 asks an `unsafe` around
+# before its rules refuse a program. Nothing is built: each program is
+# analyzed with `mlx4 --report=raw-boundary`, which prints a line a place,
+#
+#     E7004 RULE PATH:LINE:COLUMN FUNCTION    refused with --raw-boundary=enforce
+#     W7006 raw-system-call ...               a call of an extern("syscall")
+#                                             function outside unsafe
+#     W7004 linux-thread ...                  @spawnThread built for brixOS
+#
+# The rules of E7004: `spawn-thread`, `arena-switch`, `align-cast`,
+# `bit-cast` (from or to a type that holds an address), `union-member`,
+# `union-store`, `union-address` (members of unions that hold an address),
+# `unsafe-fn-call` (a declared `unsafe fn`: std.sync.Lock's operations,
+# std.thread's spawnRaw), `table-function` (table T2), `table-literal`,
+# `table-store` (table T3), `atomic-address` (`@atomicRmw` other than
+# `xchg` on an address).
+#
+# The programs are tools/check_threads_identity.sh's list (`list` prints
+# each with its compiler arguments, which are build.mlx's): the toolchain,
+# the desktop, the compositor, Nebula, Observatory, the libraries, and
+# brixOS with its tools; with --tests the numbered tests too. A std
+# module's place is in every program that imports it: the totals count
+# each place once.
+#
+#   tools/check_raw_boundary.sh [-j JOBS] [--compiler COMPILER] [--tests]
+#       [--top N] [--sites FILE] [GROUP ...]
+#
+#   --top N: the N files with the most places (25). --sites FILE: every
+#   place once, written to FILE. GROUP: a group of the list (toolchain,
+#   desktop, brix, ...); by default every group but tests.
+#
+# It exits 0 when every program was analyzed (whatever it counted), 1 when
+# the compiler refused one (a numbered test it refuses is a fixture of an
+# error, and only counted), 2 when it could not run.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+jobs=2
+compiler=""
+with_tests=0
+top=25
+sites_file=""
+groups=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -j) jobs=$2; shift 2 ;;
+        --compiler) compiler=$2; shift 2 ;;
+        --tests) with_tests=1; shift ;;
+        --top) top=$2; shift 2 ;;
+        --sites) sites_file=$2; shift 2 ;;
+        -*) echo "check_raw_boundary.sh: unknown option $1" >&2; exit 2 ;;
+        *) groups+=("$1"); shift ;;
+    esac
+done
+if [[ -z $compiler ]]; then
+    compiler=$(tools/ensure_compiler.sh) || { echo "check_raw_boundary.sh: no compiler" >&2; exit 2; }
+fi
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+tools/check_threads_identity.sh list > "$work/list.all" || { echo "check_raw_boundary.sh: tools/check_threads_identity.sh list failed" >&2; exit 2; }
+# GROUP <tab> ITEM <tab> COMPILER ARGUMENTS; an item two groups build
+# with the same arguments is analyzed once. An item that is not one
+# compile of mlx4 (libmlxcpp.a: mlx-cc and mlx-ar) has no source in Mlx
+# as its last argument, and nothing to read.
+awk -F'\t' -v tests="$with_tests" -v wanted="${groups[*]:-}" '
+    BEGIN { n = split(wanted, names, " "); for (i = 1; i <= n; i++) want[names[i]] = 1 }
+    /^#/ || NF < 3 || $3 !~ /\.mlx$/ { next }
+    $1 == "tests" && !tests && !("tests" in want) { next }
+    n > 0 && !($1 in want) { next }
+    !seen[$3]++ { print }
+' "$work/list.all" > "$work/list"
+total=$(awk 'END { print NR }' "$work/list")
+[[ $total -gt 0 ]] || { echo "check_raw_boundary.sh: no program to analyze" >&2; exit 2; }
+
+mkdir -p "$work/reports"
+export compiler work
+analyze() {
+    local number=$1 arguments status=0
+    arguments=$(awk -F'\t' -v number="$number" 'NR == number { print $3 }' "$work/list")
+    local -a words
+    read -r -a words <<< "$arguments"
+    # (The arguments name an output: the report writes none without -o.)
+    local -a kept=()
+    local skip=0 word
+    for word in "${words[@]}"; do
+        if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+        if [[ $word == -o ]]; then skip=1; continue; fi
+        kept+=("$word")
+    done
+    "$compiler" --quiet --report=raw-boundary "${kept[@]}" > "$work/reports/$number" 2> "$work/reports/$number.err" || status=$?
+    echo "$status" > "$work/reports/$number.status"
+}
+export -f analyze
+seq 1 "$total" | xargs -P "$jobs" -I{} bash -c 'analyze "$1"' _ {}
+
+# ITEM <tab> CODE <tab> RULE <tab> PLACE <tab> FUNCTION
+: > "$work/lines"
+: > "$work/programs"
+refused=0
+number=0
+while IFS=$'\t' read -r group item arguments; do
+    number=$((number + 1))
+    status=$(cat "$work/reports/$number.status" 2> /dev/null || echo 2)
+    if [[ $status -ne 0 ]]; then
+        if [[ $group == tests ]]; then
+            echo "$item	refused (a fixture of an error)" >> "$work/programs"
+        else
+            refused=$((refused + 1))
+            echo "FAIL $item: the compiler refused it: $(awk 'NR <= 2' "$work/reports/$number.err" | tr '\n' ' ')"
+        fi
+        continue
+    fi
+    awk -v item="$item" '$1 ~ /^[EW][0-9]+$/ { print item "\t" $1 "\t" $2 "\t" $3 "\t" $4 }' "$work/reports/$number" >> "$work/lines"
+    awk -v item="$item" '
+        $1 ~ /^E[0-9]+$/ { errors++ } $1 == "W7006" { calls++ } $1 == "W7004" { threads++ }
+        END { printf "%s\t%d\t%d\t%d\n", item, errors, calls, threads }' "$work/reports/$number" >> "$work/programs"
+done < "$work/list"
+
+awk -F'\t' '!seen[$2 "\t" $3 "\t" $4]++ { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$work/lines" > "$work/places"
+[[ -z $sites_file ]] || cp "$work/places" "$sites_file"
+
+echo "Programs analyzed: $((total - refused)) of $total."
+echo "Places, each counted once: $(awk 'END { print NR }' "$work/places") (the sum over the programs is $(awk 'END { print NR }' "$work/lines"))."
+echo "By code and rule:"
+awk -F'\t' '{ by[$1 " " $2]++ } END { for (key in by) printf "%7d  %s\n", by[key], key }' "$work/places" | sort -k2,2 -k1,1nr
+echo "MLX-W7006 (calls of extern(\"syscall\") functions outside unsafe): $(awk -F'\t' '$1 == "W7006" { n++ } END { print n + 0 }' "$work/places") places in $(awk -F'\t' '$1 == "W7006" { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if (!seen[path]++) n++ } END { print n + 0 }' "$work/places") files."
+echo "MLX-E7004 (with --raw-boundary=enforce): $(awk -F'\t' '$1 == "E7004" { n++ } END { print n + 0 }' "$work/places") places in $(awk -F'\t' '$1 == "E7004" { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if (!seen[path]++) n++ } END { print n + 0 }' "$work/places") files."
+echo "By directory (E7004 / W7006 / W7004):"
+awk -F'\t' '
+    { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); n = split(path, part, "/"); dir = part[1]; if (n > 2) dir = dir "/" part[2]
+      if ($1 == "E7004") e[dir]++; else if ($1 == "W7006") c[dir]++; else t[dir]++; all[dir]++ }
+    END { for (dir in all) printf "%7d %7d %7d  %s\n", e[dir], c[dir], t[dir], dir }' "$work/places" | sort -k4,4
+echo "The $top files with the most places (E7004 / W7006 / W7004):"
+awk -F'\t' '
+    { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if ($1 == "E7004") e[path]++; else if ($1 == "W7006") c[path]++; else t[path]++; all[path]++ }
+    END { for (path in all) printf "%7d %7d %7d %7d  %s\n", all[path], e[path], c[path], t[path], path }' "$work/places" | sort -k1,1nr -k5,5 > "$work/files"
+awk -v top="$top" 'NR <= top { printf "%7d %7d %7d  %s\n", $2, $3, $4, $5 }' "$work/files"
+echo "(of $(awk 'END { print NR }' "$work/files") files)"
+echo "By program (E7004 / W7006 / W7004), the programs with a place:"
+awk -F'\t' 'NF == 4 && ($2 + $3 + $4) > 0 { printf "%7d %7d %7d  %s\n", $2, $3, $4, $1 }' "$work/programs" | sort -k4,4
+echo "Programs with no place: $(awk -F'\t' 'NF == 4 && ($2 + $3 + $4) == 0 { n++ } END { print n + 0 }' "$work/programs")."
+if [[ $refused -ne 0 ]]; then
+    echo "check_raw_boundary.sh: $refused program(s) refused"
+    exit 1
+fi

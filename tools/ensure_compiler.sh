@@ -1550,6 +1550,30 @@ warns_of_ownership() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 keeps the raw boundary (Smart Threads step L1; spec
+# unsafe.xml, RawBoundary): tests/threads/unsafe_fn_runtime.mlx, which
+# declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
+# R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
+# names the calls of an `unsafe fn` outside unsafe in
+# tests/threads/e7004_unsafe_fn_call.mlx. Earlier compilers refused
+# `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew no such report.
+keeps_the_raw_boundary() {
+    local probe status=0 ok=0 report
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/unsafe_fn_runtime.mlx -o "$probe/run" > /dev/null 2>&1; then
+        "$probe/run" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    [[ $status -eq 13 ]] || ok=1
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-boundary tests/threads/e7004_unsafe_fn_call.mlx 2> /dev/null) || ok=1
+        grep -q '^E7004 unsafe-fn-call tests/threads/e7004_unsafe_fn_call.mlx:' <<< "$report" || ok=1
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1644,6 +1668,7 @@ probes=(
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
     "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, and --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
