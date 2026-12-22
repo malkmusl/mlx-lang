@@ -40,6 +40,9 @@ for model in $models; do
         variant steal no_keep_buffer KEEP_BUFFER
         variant steal no_keep_index KEEP_INDEX
         variant steal no_claim_first CLAIM_FIRST
+        # the wider bound: three steals a thief, a table of 2^25 states
+        sed -e "s/^const ATTEMPTS: u8 = 2/const ATTEMPTS: u8 = 3/" -e "s/^const TABLE: usize = 1 << 22/const TABLE: usize = 1 << 25/" steal.mlx > steal_wide.mlx
+        variant steal_wide all_on
         ;;
     esac
 done
