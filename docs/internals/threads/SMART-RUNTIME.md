@@ -237,7 +237,7 @@ decide, and are otherwise K2's tests (7.2).
 | Probe | What it showed |
 |---|---|
 | `rt3/park.mlx`, `run.sh` (round 3) | The park protocol of 2.3 on five host threads (main and four worker slots; a retired slot stands for a thread that does not exist), with a random delay between the steps so that every window is open for microseconds. 30,000 rounds of pushes after pauses in which workers park and retire, every fifth with all target workers in a "kernel wait" before one more task is pushed: exits 13, three runs (about 54,000 wakes, 700 starts, 700 retirements, 500 tasks found at the second look). With **no second look** (neither at the park nor at the retirement): exits 2, every run. With the park's look off and the retiring worker's on: ends, but the task waits for the retire deadline (a stall of a second in the real pool). With **round 2's push rule** (a worker started only below the target, no inline run): exits 2, every run. With the push's test off but the inline run on: ends, 6,000 tasks run inline (correct, serial). With the retiring worker's look off: ends (the parked stack's word decides between a waker and a retirement), with twice the thread starts |
-| `rt3/park.mlx`'s join round, `g3/joinword.mlx`, `g3/steal.mlx`, their `run.sh` (gate G3) | The join's park and a thief between its two compare-exchanges (the critic's H1 and H3). The park model with 6 slots and a join round (parents parked in their joins on children that wait in the kernel, then one more task; a quick round in which a finisher's wake can come after the record was used again): exits 13, three runs; a join's park not counted, bit 31 by a store, the finisher's load and store, no wake: exits 2 every run; a wait not read again: exits 6 every run (a join returned early). Every interleaving of the join's word with the pool's counts (426 and 643 states) and of an owner's deque over two scopes against two thieves (1.8 and 7.5 million states): exits 13; each of five rules left out fails (G3-MODELS.md, which also has round 3's variants run again with the join round) |
+| `rt3/park.mlx`'s join round, `g3/joinword.mlx`, `g3/steal.mlx`, their `run.sh` (gate G3) | The join's park and a thief between its two compare-exchanges (the critic's H1 and H3). The park model with 6 slots and a join round (parents parked in their joins on children that wait in the kernel, then one more task; a quick round in which a finisher's wake can come after the record was used again): exits 13, three runs; a join's park not counted, bit 31 by a store, the finisher's load and store, no wake: exits 2 every run; a wait not read again: exits 6 every run (a join returned early). Every interleaving of the join's word with the pool's counts (426 and 643 states) and of an owner's deque over two scopes against two thieves (1.8 and 7.5 million states): exits 13; each rule left out fails: six of the join's word, nine of the deque and the take, the deque's three orders among them (G3-MODELS.md, which also has round 3's variants run again with the join round) |
 | `rt3/eachreset.mlx` (round 3) | The critic's F7 with today's compiler: a body that leaves 1 KiB in the arena a run, 4 million runs. The fill word put back after every run: exits 13. Put back once a chunk of 1,250,000 runs (round 2's static grain for 10^7 items and no worker): the arena's bounds check traps (the process ends by SIGILL). Once a chunk of 19,231 (64 workers): exits 13. So with the reset a chunk the same program ends or traps by the number of workers |
 | `crit2/park.mlx`, `park_rescan.mlx` (the critic's) | F4 (a) with the interleaving forced by two gates: exits 2 without the second look, 13 with it |
 | `crit2/killjoin.mlx`, `fixedmap.mlx`, `fetchtwice.mlx` (the critic's) | F1, F2 (a) and F3 as programs against IF 8's call numbers; they compile for `x86_64-brixos` and run once K2 exists; each is a case of `threadtest` part 1 (7.2), and section 10 says why each is safe now |
@@ -1157,8 +1157,8 @@ and one that ran a task a minute ago has none left.
 worker is looking for work, or a worker runs a task and will look when
 it ends, or a wake or a start of a worker is on its way, or the task was
 run inline at its spawn.* It is
-never left with every worker parked, retired or waiting in the kernel
-while one more could be had. So a thread that waits outside a join (a
+never left with every worker parked, retired, waiting in the kernel or
+parked in a join while one more could be had. So a thread that waits outside a join (a
 scope's body on the main thread in a channel `receive`, in I/O) does not
 strand the tasks it spawned. The park protocol below is what makes it
 true; the one case it does not cover, a pool at its bound with every
@@ -1233,7 +1233,19 @@ takes its place in the fixed table, the new owner continues from them.
 Set back to 0, a thief that read `top` before and compare-exchanges it
 after takes an index that holds another entry by then: that entry is
 lost and the old one seen twice (probe `g3/steal.mlx`, rule
-KEEP_INDEX).
+KEEP_INDEX). **Every take claims**, a pop of the owner's own entry
+too: the deque gives an entry to one taker, but a joiner claims its job
+outside the deque (step 2 below), so an entry can name a job that already
+ran (rule TAKE_CLAIMS: without the claim the job runs twice). **The
+deque's three orders** (Chase-Lev in its form for weak memory, Lê et
+al. 2013): a push stores the entry before `bottom` (a release store); a
+pop stores `bottom` before it loads `top` (a full fence between them,
+which x86 needs too: it lets a load pass an earlier store); a steal
+loads `top` before `bottom` (a fence between them, which x86 gives
+for free). Each order left out gives one entry to two takers (rules
+PUSH_ORDER, POP_ORDER and STEAL_ORDER, in a model that is sequentially
+consistent: a fence left out is its two accesses taken in the other
+order; the machines' own orders are not modelled).
 
 **Arenas per task, and per run of an each body** (IF 9.6). A worker notes
 its arena's fill before a task and puts it back after: what the task made
@@ -1304,22 +1316,32 @@ is.
 4. **Else park** on the job's state word, with bit 31 set so that the
    finisher wakes it. The job runs on another thread; by induction over
    the join tree it ends. A worker that parks here **counts as blocked**
-   (2.5; the critic's H1, SMART-THREADS 3.6 #10): it raises `blocked` before it parks,
-   makes the blocker's test (WORK set and too few: wake or start one) and
-   lowers it after. Bit 31 is set by a compare-exchange from the value
+   (2.5; the critic's H1, SMART-THREADS 3.6 #10): before K4 it raises
+   `blocked` before it parks, makes the blocker's test (WORK set and too
+   few: wake or start one) and lowers it after; with K4 the kernel counts
+   it, since a join's park passes no flag `idle` (2.5). Bit 31 is set by a compare-exchange from the value
    just read (a plain store can put back `running` over a `done` the
    finisher stored meanwhile, and nobody wakes the joiner); the wait is
    `memory_wait` with that value; **after every return the joiner reads
-   the word again** and parks again while it is not done: a wake can be
+   the word again** and parks again while the job has not ended (done,
+   failed or cancelled): a wake can be
    stale, from the finisher of the job that held this record before (it
    wakes after its exchange, by which time that job's joiner may have
-   returned and the record serve the next job). The finisher stores the
+   returned and the record serve the next job), and a wait can return
+   `interrupted`. The finisher (whoever ends the job: the thread that ran
+   it, or the one that drops it at a cancel) stores the
    end state with **one exchange** and wakes only when the old value it
    returned had bit 31 (a load and then a store lose the bit set in
-   between). Probes `g3/joinword.mlx` (every interleaving) and
-   `rt3/park.mlx`'s join round (host threads) take each of these four
-   rules out in turn: each is a hang or a join that returns early
-   (G3-MODELS.md).
+   between). **The exchange is the last thing the finisher does with the
+   record** but the wake on its word's address: the result, the times,
+   `worker` and `arenaBytes` are stored before it, and a `large` context
+   is read and freed before it; after it the joiner may have returned,
+   freed the record and spawned into it again, and a field read then is
+   the next job's (probe `g3/joinword.mlx`, rule FINISH_LAST: the record
+   already holds the next child). Probes `g3/joinword.mlx` (every interleaving) and
+   `rt3/park.mlx`'s join round (host threads) take these rules out in
+   turn: each is a hang, a join that returns early, or a read of the next
+   job (G3-MODELS.md).
 
 The round-1 rule (the awaited job run only by helping, then a park on a
 job that might be unstarted) deadlocked at depth 32 x threads; probe
@@ -1530,7 +1552,8 @@ grain, and work under about N x 10 µs does not get N workers.
   reported (6.1).
 - **Who acts when workers block.** The pool word (in the pool block) is a
   u64 of four u16: `active` (workers that are neither parked nor
-  retired), `blocked` (workers inside a `kernel` wait), `target`, `flags`
+  retired), `blocked` (workers inside a `kernel` wait or parked in a
+  join), `target`, `flags`
   (WORK: a push sets it; a worker clears it in step 1 of its park, before
   its second look, and sets it again when that look finds a task; so a
   set bit can be stale, which costs a spare that finds nothing, and a

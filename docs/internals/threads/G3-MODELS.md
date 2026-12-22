@@ -10,18 +10,21 @@ a brief for each decision. The gate is the owner's: nothing here passes
 it, and the decisions stay open until the owner takes them.
 
 What changed in the documents with it: RT 2.3 (the join rule's step 4
-and three rules of the deques), RT 2.5 (a join's park counts as blocked,
+and the rules of the deques), RT 2.5 (a join's park counts as blocked,
 which 3.6 #10 decided and RT had not taken), IF 8's call 90 (which waits
 pass flag `idle`), step 26's text (it names the rules), RT 0.2's row of
-the park model. Each is said where it is made below.
+the park model. Each is said where it is made below. Section 5 is the
+independent check of this preparation: what it confirmed, what it
+corrected, and what it added (two more rules, G3.6 and G3.7, with five
+more fault variants and one more check in the models).
 
 ## 1. The models
 
 | Model | Method | Bound | Result as written | Rules taken out, one at a time |
 |---|---|---|---|---|
 | `rt3/park.mlx` with its join round | host threads (main and 6 worker slots), a random delay between steps so that each window is open for microseconds; 30,000 rounds | the windows a random run hits; one queue for all deques; no step 3 (help) in the join | exits 13, three runs | 5 of the join round, each caught in every run; round 3's 6 as before (1.4) |
-| `g3/joinword.mlx` | every interleaving (a depth-first search over the states, each state once) | 5 threads, two scenarios: 426 and 643 states | exits 13 | 5, each caught |
-| `g3/steal.mlx` | every interleaving, as above | an owner over two scopes of two tasks, two thieves of two steals each: 1.8 million states; three steals each: 7.5 million; a deque of 1 then 2 entries | exits 13, both bounds | 5, each caught |
+| `g3/joinword.mlx` | every interleaving (a depth-first search over the states, each state once) | 5 threads, two scenarios: 426 and 643 states | exits 13 | 6, each caught |
+| `g3/steal.mlx` | every interleaving, as above | an owner over two scopes of two tasks, two thieves of two steals each: 1.8 million states; three steals each: 7.5 million; a deque of 1 then 2 entries | exits 13, both bounds | 9, each caught |
 
 `probes/rt3/run.sh` and `probes/g3/run.sh` build every variant from the
 model with `sed` (the variants' sources are kept beside the models, as
@@ -65,9 +68,13 @@ task in a model with one queue for all deques.
 
 New exits: 6 when a join returned while its child had not ended; 4 when
 the main thread ran inline a task that waits for the gate, which the
-main thread opens later (a task that waits for its scope's body: E7018
-refuses it in a program; in the model it ends the run instead of
-hanging it).
+main thread opens later (a task whose wait has the scope's body at its
+other end; in the model it ends the run instead of hanging it). The
+model's gate is a `kernel` wait, which E7018 does not refuse: a program
+can write it (a pipe the body writes after its spawns), and it is the
+case RT 2.5 states as not covered ("a `kernel` wait whose other end is
+this program", LANG O4). With the design's push test it did not happen
+in any run: only `no_push_test` exits 4.
 
 Figures of the runs: 1.4.
 
@@ -112,7 +119,9 @@ while J is parked in its second.
 
 Faults: STUCK (nothing can move and a thread has not ended: a lost wake,
 or X queued with nobody while a worker could be had), EARLY (a join
-returned while its child had not ended), TWICE (a child ran twice).
+returned while its child had not ended), TWICE (a child ran twice),
+AFTER (a finisher read its record after its exchange, when the record
+held the next child: rule FINISH_LAST, added by the check, section 5).
 Exits 13 when every state passes, 2 at the first fault, with the
 interleaving that leads to it (each line a thread and the number of the
 step it is about to take; the numbers are in the source's comments).
@@ -147,9 +156,12 @@ Every interleaving of three threads:
   second push grows into one of two; later indices wrap in it. An entry
   holds the job's record and the generation the record had at the push.
 
-Checked after every step: POSITION (a steal or pop took index t and came
-back with an entry that is not the one at t: that one is lost and the
-returned one seen twice), OTHER (a claim succeeded on a record that holds
+Checked after every step: POSITION (a steal took index t and came back
+with an entry that is not the one at t, or with none: that one is lost
+and the returned one seen twice), DOUBLE (a job's entry taken from the
+deque twice, by a pop and a steal or by two steals; every job is pushed
+once; added by the check, section 5: POSITION alone does not see a pop
+and a steal take the same index), OTHER (a claim succeeded on a record that holds
 another job than the entry's), TWICE (a job ran twice), SCOPE (a job ran
 after its scope ended), DEADREAD (a thief read a scope that had ended),
 FREED (a thief read a buffer a grow gave back), STUCK, LOST (at the end a
@@ -167,10 +179,13 @@ wider run). Not in it: the owner's slot given back and taken by another
 thread (its effect on the indices is the KEEP_INDEX switch), a second
 grow, the free list's own compare-exchange (one writer, the owner, pops
 it; RT 2.3), S4's half-deque steals and inboxes, remote groups; memory
-order sequentially consistent: the fences of the deque (RT 2.4: a push
-ends with one, a pop has one between its store of `bottom` and its load
-of `top`, a steal one between its loads of `top` and `bottom`) are
-assumed, not checked. A state is kept as a 64-bit fingerprint; two
+order sequentially consistent. The deque's three orders (a push stores
+the entry before `bottom`, a pop stores `bottom` before it loads `top`, a
+steal loads `top` before `bottom`) are checked as orders: each has a
+switch that takes its two accesses the other way round, which is what a
+missing fence lets the machine do (section 5). The machines' own
+reorderings beyond these are not modelled. (RT named only the push's
+fence, in 2.4's table; the pop's and the steal's are now in RT 2.3.) A state is kept as a 64-bit fingerprint; two
 states with the same fingerprint would hide the second one's subtree
 (at 1.8 million states the chance of any such pair is about 10^-7).
 
@@ -186,7 +201,7 @@ passing run takes some 20 to 30 s):
 |---|---|---|
 | `all_on` | 13, 13, 13 | the protocol with the join round |
 | `no_rescan` | 13, 13, 13 | as in round 3: the task waits for the retire deadline, then the retiring worker's look finds it |
-| `no_push_test` | 2, 4, 4 | round 3: "ends, tasks run inline". With the join round the main thread, finding no worker to start, runs a parent or a child itself, which waits for the gate the main thread opens later (exit 4; a program cannot write this wait, E7018, but a pool that starts no spare for a join round leaves the scope body to run what should have had a worker) |
+| `no_push_test` | 2, 4, 4 | round 3: "ends, tasks run inline". With the join round the main thread, finding no worker to start, runs a parent or a child itself, which waits for the gate the main thread opens later (exit 4: the body waits for itself, the case RT 2.5 states as not covered; a pool that starts no spare for a join round leaves the scope body to run what should have had a worker) |
 | `no_retire_rescan` | 13, 13, 13 | as in round 3: more starts (22,014 against 16,116) |
 | `no_inline` | 13, 13, 13 | with 6 slots a worker can always be started: nothing was run inline in any variant that passed |
 | `round2_push` | 2, 2, 2 | as in round 3 |
@@ -224,12 +239,17 @@ with one rule off:
 | | `no_finish_xchg` | 2: STUCK in A | 291 | |
 | | `no_finish_wake` | 2: STUCK in A | 213 | |
 | | `no_recheck` | 2: EARLY in B | A passes (422), B 370 | |
+| | `no_finish_last` (section 5) | 2: AFTER in B | A passes (426), B 369 | |
 | `steal` | `all_on` | 13 | 1,836,143 (7,885 final, longest interleaving 71 steps); 67,100 claims by thieves, 187,498 claims tried in the window after the job's scope ended or its record changed hands, all failing | 2.3 s |
 | | `no_entry_gen` | 2: OTHER | 261,413 | |
 | | `no_type_stable` | 2: OTHER | 261,413 | |
 | | `no_keep_buffer` | 2: FREED | 713,494 | |
-| | `no_keep_index` | 2: POSITION | 115,131 | |
+| | `no_keep_index` | 2: DOUBLE (POSITION, at 115,131 states, before the check added DOUBLE; the same interleaving, seen earlier) | 445 | |
 | | `no_claim_first` | 2: DEADREAD | 2,188 | |
+| | `no_take_claims` (section 5) | 2: TWICE | 26 | |
+| | `no_push_order` (section 5) | 2: DOUBLE | 20,641 | |
+| | `no_pop_order` (section 5) | 2: DOUBLE | 5,394 | |
+| | `no_steal_order` (section 5) | 2: DOUBLE | 5,954 | |
 | `steal_wide` (three steals a thief, a table of 2^25) | `all_on` | 13 | 7,529,533 (13,326 final, longest 75); 233,158 thief claims, 531,722 tried in the window | 9.9 s |
 
 The chance that two of 7.5 million states share a 64-bit fingerprint
@@ -257,7 +277,8 @@ are the ones section 2 tells. Two of them in the model's own terms:
 ## 2. What the models found in the design
 
 None of the models found a fault in the design as RT 2.3 and 2.5 now
-read. They found five things the design needs and did not say, each of
+read. They found five things the design needs and did not say (and the
+check, section 5, two more: G3.6 and G3.7), each of
 which an implementer can get wrong while following the text; each
 variant that leaves one out fails. They are written into RT 2.3 and 2.5
 and into step 26's text.
@@ -268,6 +289,8 @@ and into step 26's text.
 | G3.2 | **The join's word: bit 31 by a compare-exchange, the word read again after every return of the wait, done stored by one exchange that returns the bit.** RT said only "park ... with bit 31 set so that the finisher wakes it" | a store of the bit puts `running` back over the finisher's `done` and nobody wakes (STUCK); a finisher's load and store lose a bit set in between (STUCK); a wake that came for the record's previous job ends the next job's join early (EARLY, scenario B: W's wake after J's first join returned and J parked in its second) | RT 2.3 step 4 |
 | G3.3 | **A deque entry holds the record's index and its 32-bit generation**, and a taker compares against that. RT said a stale entry's claim fails "also when the record has been used again since (the generation)", not where the generation comes from | a thief takes job 1's entry and stops; the owner claims and runs job 1, ends scope 1, spawns job 3 on the same record; the thief takes the generation from the record and claims job 3 through job 1's entry (OTHER). Job 3 runs once, but on an entry that is not its own: its priority class, a group's affinity (S4) and the "why" of Observatory are another job's. With a short generation the same: a 16-bit one comes round after 65,536 uses of a record, some 6 ms, within one time slice | RT 2.3 (the join rule's step 2) |
 | G3.4 | **A take is a claim first**: nothing of the record but its word is read before the claim. RT 2.6 says tasks not started "are dropped where they are taken" | a thief between its two compare-exchanges reads the job's scope (its cancel word, to drop it) after the owner joined the job and ended the scope: a read of a frame that is gone (DEADREAD) | RT 2.3 |
+| G3.6 (the check) | **The finisher's exchange is the last thing it does with the record** but the wake on its word's address: result, times, `worker`, `arenaBytes` stored before, a `large` context read and freed before. RT said the context block is "freed by whoever ran or dropped the job", not when | W ends child 1 by its exchange (bit 31 set) and stops; J's wait returns at once, its join returns, J uses the record for child 2, claims and runs it; W reads the record (to free `large`, or to store its times): it holds child 2 (AFTER, `joinword` scenario B, `FINISH_LAST` off). Freeing `large` then frees the next job's context | RT 2.3 step 4 |
+| G3.7 (the check) | **Every take claims, and the deque keeps its three orders.** RT named Chase-Lev and a push's fence (2.4's table) and nothing of the pop's or the steal's; and the claim was said of "whoever pops it later", not of a pop that won its entry from the deque | without the claim the owner's drain pops job 1's entry after its join ran it: TWICE (`TAKE_CLAIMS` off). A pop that loads `top` before its store of `bottom` (x86 without the fence) takes the last entry while a thief that read the old `bottom` takes it too; a steal that loads `bottom` first, or a push that stores `bottom` first, the same: DOUBLE (`POP_ORDER`, `STEAL_ORDER`, `PUSH_ORDER` off). In the three order faults the claim still keeps every job to one run, but `top` passes `bottom`: later entries are not seen by thieves, a push takes the deque for full, and the deque is broken from then on | RT 2.3 |
 | G3.5 | **A deque's indices are never set back**: a slot's next owner, a worker's successor in the fixed table, continues `top` and `bottom` (64 bits). H3's fix puts the headers in a fixed table and says nothing of them | a thief reads `top` = 0 and stops; the deque is drained, set back to 0 at the scope's end, refilled and drained again; the thief's compare-exchange on `top` from 0 succeeds and takes an index whose entry is another (POSITION: one lost, one seen twice) | RT 2.3 |
 
 And what the models confirm of the fixes already taken: **H3** (a record
@@ -297,8 +320,9 @@ Smaller, not changed in the documents:
   addition to `rt3/park.mlx` (a bit set by a push, cleared in step 1 of a
   park, set again by a second look that finds work) and is not done.
 - Memory order: every model takes sequential consistency or x86's. The
-  fences RT 2.3 and 2.4 name are what the models assume; aarch64 is
-  serial until L11 (decision 5.13).
+  deque's three orders are checked as orders (section 5); the park
+  protocol's full barriers (RT 2.3) are assumed; aarch64 is serial until
+  L11 (decision 5.13).
 
 ## 3. The decisions
 
@@ -365,17 +389,110 @@ time of the same loop: at least 3 x, and at most 5% slower with a pool of
 one worker; the whole script's time is recorded beside it, not judged.
 Step 24 records both the loop's time and the whole run's, so that the
 owner sees the share before step 26. If the machine cannot be had alone,
-the median of 9 runs is taken with the other jobs' load recorded, and a
-miss is reported with it rather than holding the step.
+the median of 9 runs is taken with the other jobs' load recorded beside
+it. A miss holds the step until the owner decides, as the plan has it
+(the check of section 5 struck "rather than holding the step", which
+would have changed the criterion's consequence, not only its measure).
 
 ## 4. For the owner at this gate
 
 - The three models run and pass as RT 2.3 and 2.5 now read; each rule
-  they test, taken out, fails. G3.1 to G3.5 are written into RT; the
-  owner sees whether they are wanted as written.
+  they test, taken out, fails. G3.1 to G3.7 are written into RT (G3.6
+  and G3.7 by the check, section 5); the owner sees whether they are
+  wanted as written.
 - 5.8: recommendation (a), and a measure of an allocating body in step
   26, since Nebula's blur will not show the lock.
 - 5.14: recommendation (b): the filter's own time, 3 x and 5%; the whole
   run recorded beside it.
 - Not modelled: the WORK flag, helping (step 3 of the join), S4's
-  groups and half-deque steals, weak memory orders.
+  groups and half-deque steals, the machines' memory orders beyond the
+  deque's three orders, a second grow, a slot taken by another thread.
+
+## 5. The check of this preparation
+
+An independent check read every model's scheduler and checks, ran every
+model and variant again, read each variant's interleaving against the
+reason given, tried to refute each finding from the documents' text, and
+attacked the design from angles the preparation had left out.
+
+**The method holds.** `joinword` and `steal` try every enabled thread in
+every state; a state holds every byte that decides what a thread does
+(the counters beside it are figures only); a fault is raised in the step
+that makes it (EARLY at the join's return, TWICE and OTHER at the run,
+POSITION and DOUBLE at the take, DEADREAD and FREED at the read), STUCK
+and a job that never ran at the final states. Two simplifications were
+checked for soundness: `joinword`'s compare-exchange and wait compare the
+state and bit 31 without the generation (only J changes the generation,
+and J is not in its wait then); `steal`'s spawn is one step (its fields
+and its word together), which is sound because an entry carries the
+generation: no entry with the new generation exists before the push, so
+the order inside the spawn is the push's order, which `PUSH_ORDER` checks.
+
+**What the check changed in the models.** `steal`'s POSITION was said to
+cover "a steal or a pop" and covered steals only: a pop and a steal that
+take the same index were not seen. DOUBLE (a job's entry taken twice)
+now covers it, and an entry won with nothing written in it counts as
+POSITION. New switches: `joinword` FINISH_LAST; `steal` TAKE_CLAIMS,
+PUSH_ORDER, POP_ORDER, STEAL_ORDER. With every switch on the state
+counts are unchanged (426 and 643; 1,836,143 and 7,529,533) and every
+model exits 13; each new switch off fails (1.4). The thief's step names
+in a trace are now right when STEAL_ORDER is off.
+
+**Findings that stand, after the attempt to refute them.** G3.1 (RT 2.5
+said, word for word, that "a join's park ... do[es] not" count, against
+3.6 #10); G3.2 to G3.5 (each rule was absent from RT's text, and each
+variant's interleaving fails for the reason given; the KEEP_INDEX one
+was read step by step: the thief's stale `top` of 0 meets a deque set
+back to 0). G3.3's harm is mild as the table says (the job still runs
+once); it is a gap, not a fault. The arithmetic was checked: 65,536 uses
+at about 100 ns a spawn and join is 6.5 ms; the fingerprint collision
+chance is n^2 / 2^65, 9 x 10^-8 and 1.5 x 10^-6.
+
+**Corrected in this page.** Section 1.3 cited "RT 2.4" for the pop's
+and the steal's fences, which RT did not name (now G3.7, in RT 2.3).
+Section 1.1 and 1.4 said that E7018 refuses the wait behind exit 4: the
+model's gate is a `kernel` wait, which E7018 does not refuse; it is the
+case RT 2.5 states as not covered. Section 3.2 struck "rather than
+holding the step".
+
+**Corrected in RT** (besides G3.6 and G3.7): step 4's count of a join's
+park is std's before K4 and the kernel's with K4 (a park without `idle`
+is counted by the kernel: std raising `blocked` too would count it
+twice); the joiner parks again while the job "has not ended" (done,
+failed or cancelled), not "is not done", and a wait can return
+`interrupted`; the finisher is whoever ends the job, the dropper at a
+cancel included; 2.5's `blocked` is "workers inside a `kernel` wait or
+parked in a join"; 2.3's promise about queued work names the join's park.
+SMART-THREADS step 26 names G3.6 and G3.7; 6.1's row says the models are
+sequentially consistent.
+
+**Cases the preparation left out, and what came of each** (M: now in a
+model; T: the text corrected; R: reasoned, no change):
+
+| # | Case | Result |
+|---|---|---|
+| 1 | the finisher reads or writes its record after its exchange (`large` freed, times stored) | M, T: G3.6 |
+| 2 | a pop that won its entry runs the job without the claim | M, T: G3.7 (TWICE) |
+| 3 | a pop loads `top` before its store of `bottom` (x86 without the fence) | M, T: G3.7 (DOUBLE) |
+| 4 | a steal loads `bottom` before `top` | M, T: G3.7 (DOUBLE) |
+| 5 | a push stores `bottom` before the entry | M, T: G3.7 (DOUBLE) |
+| 6 | the job ends `failed` or `cancelled`: "parks again while it is not done" would park for ever | T |
+| 7 | `memory_wait` returns `interrupted` (an event): the recheck covers it, the text now says so | T |
+| 8 | with K4 the kernel counts a park that passes no `idle`; std raising `blocked` as well counts it twice | T |
+| 9 | 2.5's definition of `blocked` still said kernel waits only | T |
+| 10 | 2.3's promise about queued work left out the join's park | T |
+| 11 | a task dropped at a cancel by its taker: the dropper ends the job and must exchange and wake like a finisher | T (with 6) |
+| 12 | who frees a record: the joiner after it read the result; a range job's upper half is joined by the job that split it (2.7), so in S3 no thief frees one | R: 2.3's "a thief or a joiner frees" is wider than needed and harmless (the free list's tagged head allows several writers) |
+| 13 | a stale wake for a record's previous job reaches the next job's joiner | M (B, RECHECK): already there |
+| 14 | bit 31 left on the word when the record is spawned again | M (B): the spawn stores (generation + 1, queued) without it |
+| 15 | a thief's claim on a record freed and not yet spawned again | M: the word is `free`, the claim fails |
+| 16 | a chunk given back while a thief holds an entry it won but has not claimed (the deque is empty then) | M (TYPE_STABLE): safe only because of H3 |
+| 17 | the join's park with H1 and helping: a joiner parks only when nothing is runnable, so WORK is clear and nobody is started; spares start only when help stopped at its limit with work queued | R: bounded by the pool's bound, a cost |
+| 18 | a joiner that is not a worker (the main thread): not counted, it is no pool worker | R: as written |
+| 19 | the wait with the value read: a finisher's exchange between the read and the wait makes the wait return at once | M: covered in A and B |
+| 20 | an inline run on the main thread whose kernel wait has the scope's body at its other end | R, T: RT 2.5's stated gap; the G3 text's "E7018" corrected |
+| 21 | a 16-bit generation in a pointer tag | R: G3.3's figure checked |
+| 22 | a second thief arriving while the first is between its compare-exchanges, on a grown and wrapped buffer | M: in `steal` already |
+| 23 | 5.8's premise that Nebula's scratch takes no heap lock: blocks of 1 MiB and more (`scratch.mlx` SMALLEST), the large path lockless (`general_purpose_allocator.mlx`, step 6, S1a) | R: confirmed |
+| 24 | 5.14's bound: 1 / (1/3 + 2/3 / 4) = 2 | R: confirmed |
+
