@@ -1484,6 +1484,35 @@ Details:
 
 **As built (step 17), where it differs from the text above.**
 
+- *The walk* is `sema/borrow_walk.mlx`. It reads a function's body once
+  after it is typed and after the ownership walk (`sema/functions.mlx`,
+  `analyzeBody`), in the order of the text, with the types and symbols
+  typing noted for each node (`sema/ownership_table.mlx`); it tells
+  `sema/borrows.mlx` what it meets, says what that refused, and marks the
+  borrow arguments. A place has two answers: what `&place` borrows, and
+  what an address read from the place borrows; the type of what is read
+  decides last. `sema/borrow_types.mlx` keeps, a word a type, what a type
+  is to the rules. A body in which no class-qualified type takes part is
+  not walked, and in a program that forms no such type nothing is asked
+  at all.
+- *Generic bodies.* Sema does not type the body of a generic function;
+  the lowering does, for each instance. For an instance a class-qualified
+  type is met in (`ir/lower.mlx`, `classTypeMet`) sema types the body
+  once more with the instance's bindings and walks it, before the
+  lowering lowers it (`functions.analyzeGenericInstance`; the methods of
+  a type that is made while lowering, `analyzeLateInstance`). The error
+  is said once for a place, whatever number of instances it is true of,
+  and the compile ends with exit status 10. So the class rules of step 16
+  and the move states hold in these bodies too.
+- *What the walk does not follow it refuses*: more than 128 owners and
+  borrow bindings in scope at once, loops nested deeper than 32 (E6007 at
+  the function's name, "split it"). `overflowed()` is never read as "no
+  error".
+- *`SharedAllocator` is never a borrow* (`thread_table.mlx`, T1). By its
+  type it holds a `@shared(*anyopaque)`; followed like any address it
+  would make every owner that keeps its allocator a borrow of the binding
+  the allocator was read from. Only its home makes one, of static
+  addresses. **The owner's to confirm.**
 - *The marks.* `sema/borrows.mlx` keeps the marked arguments by module,
   instance word and argument node. The instance word is the lowering's
   number of a generic function's instance, or else the type whose method
@@ -1517,13 +1546,13 @@ Details:
   pointers, which keep what they are given), `list.append()` among them.
   **Unreviewed: this narrows the rule of the paragraph above and is the
   owner's to confirm.**
-- *What a callee keeps is read without types, as the first solve reads
-  values.* A number read through a parameter and stored counts as an
-  address: `fn size(v: []const u64) -> void { count = v.length }` and
-  `last = v[0]` are refused for a borrow today, which the rule does not
-  ask. To be narrowed with the types of the loads and of a slice's
-  second word (the instructions carry their type ids; the type store has
-  to be handed to the solve) before the rule meets real code.
+- *What a callee keeps is asked of addresses.* The second solve has the
+  type store: a load whose type holds no address, and a slice
+  parameter's length word, are not followed, so `count = v.length` and
+  `last = v[0]` of a `[]const u64` are accepted. A load from the
+  function's own storage is followed whatever its type, so an address
+  laundered through a local integer is still seen
+  (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
 - *T1's trusted parameters are not exempt yet*: the table arrives with
   step 21.
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
