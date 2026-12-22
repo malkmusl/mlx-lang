@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# The raw boundary, Smart Threads step L1 (docs/internals/threads/
+# SMART-THREADS.md, step 15; spec/00-language/unsafe.xml, RawBoundary and
+# UnsafeFunctions; spec/00-language/threads.xml, ThreadTable).
+#
+# The fixtures say what they expect in a mark at a line's end:
+#
+#   // E7004 RULE    this line needs `unsafe` and has none: a site of
+#                    `mlx4 --report=raw-boundary` (E7004 RULE FILE:LINE:...)
+#                    and, with --raw-boundary=enforce, MLX-E7004 there
+#   // W7006 RULE    likewise for the warnings (MLX-W7006, MLX-W7004):
+#   // W7004 RULE    a site of the report
+#   // refused       refused in every mode (MLX-E7004: an `unsafe fn` where
+#                    a `fn` is wanted)
+#
+# For each fixture: the report lists the marked lines of the file with
+# their rule, and no other line of it; with --raw-boundary=enforce the
+# compile fails and says MLX-E7004 with the rule's words at each line
+# marked E7004. The runtime fixtures exit 13 and have no site.
+#
+# Until the tree's own sources are wrapped (gate G1) the new rules are
+# counted, not refused, without --raw-boundary=enforce: std's own sites
+# are in every report here, and only the fixture's lines are compared.
+#
+# Waiting for the join with step L0 (the warning channel), each said as
+# `wait` and not counted as passed:
+#   - w7006_raw_system_call.mlx as a warning line of a plain compile and
+#     in the summary `warnings: N (W7006: n)`;
+#   - w7004_spawn_thread_brixos.mlx likewise for MLX-W7004.
+#
+#   tests/run_raw_boundary.sh [compiler]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+failures=0
+waiting=0
+
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; failures=$((failures + 1)); }
+waits() { echo "wait $1"; waiting=$((waiting + 1)); }
+
+# The words MLX-E7004 says for a rule (the start of its message, or what
+# it holds).
+words() {
+    case $1 in
+        spawn-thread) echo '`@spawnThread` requires unsafe' ;;
+        arena-switch) echo '`@arenaSwitch` requires unsafe' ;;
+        align-cast) echo '`@alignCast` requires unsafe' ;;
+        bit-cast) echo 'a type that holds an address makes or shows an address: it requires unsafe' ;;
+        union-member) echo 'of a union that holds an address is read, stored and addressed only inside unsafe' ;;
+        union-store) echo 'assign the whole union: a store into member' ;;
+        union-address) echo 'of a tagged union would outlive a change of its active member' ;;
+        unsafe-fn-call) echo 'is an `unsafe fn`: a call of it requires unsafe' ;;
+        table-function) echo '(table T2): a call of it requires unsafe' ;;
+        table-literal) echo 'requires unsafe (table T3)' ;;
+        table-store) echo 'requires unsafe (table T3)' ;;
+        atomic-address) echo '`@atomicRmw` on an address takes `xchg` only outside unsafe' ;;
+        *) echo "no words for $1" ;;
+    esac
+}
+
+# sites FILE [OPTIONS]: the report's lines for FILE, as "CODE RULE LINE".
+sites() {
+    local file=$1
+    shift
+    "$compiler" --quiet --report=raw-boundary "$@" "$file" 2> "$work/report.err" \
+        | awk -v file="$file" '$3 ~ "^" file ":" { split($3, at, ":"); print $1, $2, at[length(at) - 1] }' | sort -k3,3n -k2,2
+}
+
+# marks FILE: what the file's marks expect, in the same form.
+marks() {
+    awk '{ n = split($0, part, "// "); if (n > 1 && part[n] ~ /^(E7004|W7006|W7004) [a-z-]+$/) { split(part[n], mark, " "); print mark[1], mark[2], NR } }' "$1" | sort -k3,3n -k2,2
+}
+
+# reports NAME [OPTIONS]: the report of tests/threads/NAME.mlx is its marks.
+reports() {
+    local name=$1 file=tests/threads/$1.mlx found expected
+    shift
+    found=$(sites "$file" "$@") || { fail "$name: --report=raw-boundary failed: $(head -3 "$work/report.err")"; return; }
+    expected=$(marks "$file")
+    if [[ "$found" == "$expected" ]]; then
+        pass "$name: --report=raw-boundary lists its $(grep -c . <<< "$expected" || true) marked lines and no other"
+    else
+        fail "$name: the report and the marks differ (< report, > marks): $(diff <(echo "$found") <(echo "$expected") | grep '^[<>]' | tr '\n' ' ')"
+    fi
+}
+
+# refuses NAME: with --raw-boundary=enforce the compile fails, with
+# MLX-E7004 and the rule's words at each line marked E7004.
+refuses() {
+    local name=$1 file=tests/threads/$1.mlx output code rule line text missing=""
+    if output=$("$compiler" --quiet --raw-boundary=enforce "$file" -o /dev/null 2>&1); then
+        fail "$name: compiled with --raw-boundary=enforce"
+        return
+    fi
+    while read -r code rule line; do
+        [[ $code == E7004 ]] || continue
+        text=$(words "$rule")
+        grep -F "$file:$line:" <<< "$output" | grep -F 'error: MLX-E7004: ' | grep -qF -- "$text" || missing+=" $line($rule)"
+    done < <(marks "$file")
+    if [[ -z $missing ]]; then
+        pass "$name: refused with --raw-boundary=enforce, MLX-E7004 at each marked line"
+    else
+        fail "$name: no MLX-E7004 with the rule's words at line$missing"
+    fi
+}
+
+# runs NAME: tests/threads/NAME.mlx exits 13 at -O0 and -O2 and has no
+# site of its own.
+runs() {
+    local name=$1 file=tests/threads/$1.mlx level status found
+    for level in -O0 -O2; do
+        status=0
+        if ! "$compiler" --quiet "$level" "$file" -o "$work/$name$level" 2> "$work/build.err"; then
+            fail "$name $level did not compile: $(head -3 "$work/build.err")"
+            continue
+        fi
+        "$work/$name$level" || status=$?
+        if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
+    done
+    found=$(sites "$file") || found="the report failed"
+    if [[ -z $found ]]; then pass "$name: no site of its own"; else fail "$name: sites in a file that has all inside unsafe: $found"; fi
+}
+
+for name in e7004_spawn_thread e7004_arena_switch e7004_align_cast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fill_word e7004_table_os e7004_heap_fields e7004_bit_cast e7004_union_members e7004_tagged_union e7004_atomic_pointer_arithmetic; do
+    reports "$name"
+    refuses "$name"
+done
+
+# The warnings: sites of the report; a plain compile is not refused, and
+# neither is one with --raw-boundary=enforce.
+reports w7006_raw_system_call
+status=0
+"$compiler" --quiet --raw-boundary=enforce tests/threads/w7006_raw_system_call.mlx -o "$work/w7006" 2> "$work/w7006.err" || status=1
+if [[ $status -eq 0 ]]; then
+    "$work/w7006" > /dev/null || status=$?
+    if [[ $status -eq 13 ]]; then pass "w7006_raw_system_call: a warning, not refused (also with --raw-boundary=enforce), and it runs"; else fail "w7006_raw_system_call exited $status"; fi
+else
+    fail "w7006_raw_system_call: refused: $(head -3 "$work/w7006.err")"
+fi
+waits "w7006_raw_system_call: the MLX-W7006 line and the summary of a plain compile (the warning channel is step L0's: the join)"
+reports w7004_spawn_thread_brixos --target=x86_64-brixos
+found=$(sites tests/threads/w7004_spawn_thread_brixos.mlx) || found="the report failed"
+if [[ -z $found ]]; then pass "w7004_spawn_thread_brixos: no MLX-W7004 when built for Linux"; else fail "w7004_spawn_thread_brixos: sites when built for Linux: $found"; fi
+waits "w7004_spawn_thread_brixos: the MLX-W7004 line of a plain compile (the warning channel is step L0's: the join)"
+
+# An `unsafe fn` where a `fn` is wanted: refused in every mode, at each
+# line marked `refused`.
+for options in "" "--raw-boundary=enforce"; do
+    file=tests/threads/e7004_unsafe_fn_not_fn.mlx
+    if output=$("$compiler" --quiet $options "$file" -o /dev/null 2>&1); then
+        fail "e7004_unsafe_fn_not_fn $options: compiled"
+        continue
+    fi
+    missing=""
+    while read -r line; do
+        grep -F "$file:$line:" <<< "$output" | grep -qF 'error: MLX-E7004: an `unsafe fn` is not a `fn`' || missing+=" $line"
+    done < <(awk '/\/\/ refused$/ { print NR }' "$file")
+    if [[ -z $missing ]]; then pass "e7004_unsafe_fn_not_fn ${options:-(no option)}: MLX-E7004 at each line"; else fail "e7004_unsafe_fn_not_fn $options: nothing said at line$missing"; fi
+done
+
+# blocking(K): a K that is no kind is a syntax error at it.
+output=$("$compiler" --quiet tests/threads/blocking_modifier_refused.mlx -o /dev/null 2>&1 || true)
+if [[ "$output" == *"tests/threads/blocking_modifier_refused.mlx:3:10: error: MLX-E2001"* ]]; then
+    pass "blocking_modifier_refused: MLX-E2001 at the kind"
+else
+    fail "blocking_modifier_refused: $output"
+fi
+
+runs raw_boundary_runtime
+runs raw_boundary_std_runtime
+
+# The tests the step leaves as they were.
+for name in 298_spawn_thread_runtime 315_tinypage_runtime 390_heap_runtime; do
+    file=tests/$name.mlx
+    status=0
+    if ! "$compiler" --quiet "$file" -o "$work/numbered" 2> "$work/build.err"; then
+        fail "$file did not compile: $(head -3 "$work/build.err")"
+        continue
+    fi
+    "$work/numbered" > /dev/null 2>&1 || status=$?
+    if [[ $status -eq 13 ]]; then pass "$file runs as before"; else fail "$file exited $status"; fi
+done
+
+# The table and the tree. T3 holds outside the closure modules only, and
+# thread_table.mlx lists them by name: the compiler's own program loads
+# exactly its closure, so a T3 site in it is a closure module the list
+# lacks. And the compiler's own sources use no `unsafe fn` (the previous
+# compiler and mlx0 build them).
+report=$("$compiler" --quiet --report=raw-boundary compiler/selfhost/main.mlx 2> /dev/null) || report="failed"
+if [[ "$report" == *"raw boundary: "* ]] && ! grep -qE '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report"; then
+    pass "the compiler's closure: no T3 site and no call of a declared unsafe fn ($(tail -1 <<< "$report"))"
+else
+    fail "the compiler's closure has T3 sites or unsafe fn calls: $(grep -E '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report" | head -5)"
+fi
+
+if [[ $failures -ne 0 ]]; then
+    echo "run_raw_boundary.sh: $failures failure(s), $waiting waiting for the join"
+    exit 1
+fi
+echo "run_raw_boundary.sh: all checks passed, $waiting waiting for the join"
