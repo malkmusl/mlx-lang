@@ -25,20 +25,32 @@
 // Merge Down mixes the active layer into the one below it as the
 // compositor would (its blend mode, opacity and masks, a filter layer's
 // filter where its mask says) into one paint layer with the lower one's
-// name and properties; Flatten Layer and Convert to Paint Layer keep what
-// a node shows (with its masks applied, or the masks moved over to the
-// new layer). Raise and Lower step past one layer at a time and out of a
-// group at its ends; masks step among the masks of their layer.
+// name and flags. As Krita's, it keeps the lower layer's blend mode and
+// opacity only when the two layers share them (the upper one is then
+// mixed in at full opacity); otherwise the lower layer goes in as it is
+// mixed too (its opacity, its blend mode) and the merged layer is a
+// Normal one at full opacity, so that it looks as the two did. A layer
+// that inherits alpha keeps to the lower one only when that one does not
+// inherit alpha itself (the merged layer inherits then). Flatten Layer
+// and Convert to Paint Layer keep what a node shows (with its masks
+// applied, or the masks moved over to the new layer); clones of the node
+// show the new layer then. A clone of a layer that Merge Down, Delete
+// Layer, Ungroup or Flatten Layer take out of the image becomes a paint
+// layer holding what it showed (as Krita's). Raise and Lower step past
+// one layer at a time and out of a group at its ends; masks step among
+// the masks of their layer.
 //
 // Not done: colorize, transform and selection masks are made and kept
 // (the files and the layer list know them) but the compositor draws none
 // of them yet, and the status bar says so; there is no preview of a
 // filter or fill layer while its numbers are asked; Merge Down of a layer
-// that inherits alpha takes only the layer below as what it inherits
-// from, and a pass-through group is merged or flattened as an isolated
-// one; nothing is merged into a filter layer (it has no pixels of its
-// own); Ungroup drops the group's own masks, opacity and blend mode
-// (undo brings them back).
+// that inherits alpha (over one that does not) takes only the layer below
+// as what it inherits from, a lower layer in another blend mode than
+// Normal shows Normal afterwards where nothing lay over it (one layer
+// cannot hold both looks: Krita's choice), and a pass-through group is
+// merged or flattened as an isolated one; nothing is merged into a filter
+// layer (it has no pixels of its own); Ungroup drops the group's own
+// masks, opacity and blend mode (undo brings them back).
 const std = @import("std")
 const ui = @import("std.ui")
 const state = @import("../app/state.mlx")
@@ -63,6 +75,7 @@ const selection_module = @import("../core/selection.mlx")
 const filters = @import("../filters/registry.mlx")
 const filter_types = @import("../filters/types.mlx")
 const generators = @import("../generators/registry.mlx")
+const animation = @import("../core/animation.mlx")
 
 pub const App = state.App
 pub const Image = image_module.Image
@@ -245,18 +258,104 @@ fn paintLike(image: *Image, like: *Node, device: *Device) -> ?*Node {
     return made
 }
 
-// `made` (in no tree) takes the place of `node`: one step `name`. False
-// when it could not be put there (`made` is ended then).
-fn replaceWith(app: *App, image: *Image, node: *Node, made: *Node, name: []const u8) -> bool {
-    const parent = node.*.parent.?
-    const index = node_module.indexIn(parent, node).?
-    const before = image_actions.beginStep(image, name)
-    ops.remove(image, node, name)
-    const added = ops.add(image, made, parent, index, name)
-    if !added { node_module.destroy(made) }
-    if !image_actions.endStep(app, image, before, added) { return false }
-    api.layersChanged(app)
-    return true
+// `layer` replaced by a paint layer holding what it shows, with its
+// properties: its masks move over to the new layer, unapplied, and its
+// clones show the new layer (Convert to Paint Layer, and a clone whose
+// layer goes). Part of the open step `name`. The new layer, or null
+// without memory (what was done is recorded: the step's end takes it
+// back).
+fn toPaint(image: *Image, layer: *Node, name: []const u8) -> ?*Node {
+    // What the layer shows without its masks: they are hidden for the
+    // moment of the drawing (one thread: nothing else draws meanwhile).
+    var hidden = std.ArrayList(u32).init(image.*.allocator)
+    defer hidden.deinit()
+    var listed = true
+    for child in layer.*.children.items() {
+        if listed && node_module.isMask(child.*.kind) && child.*.visible {
+            listed = hidden.append(child.*.id)
+            if listed { child.*.visible = false }
+        }
+    }
+    var device: ?*Device = null
+    if listed { device = rasterize(image, layer, history_module.footprint(image, layer)) }
+    for id in hidden.items() {
+        const mask = node_module.find(layer, id)
+        if mask != null { mask.?.*.visible = true }
+    }
+    if device == null { return null }
+    const made = paintLike(image, layer, device.?)
+    if made == null { return null }
+    const parent = layer.*.parent.?
+    const place = node_module.indexIn(parent, layer).?
+    if !ops.add(image, made.?, parent, place + 1, name) {
+        node_module.destroy(made.?)
+        return null
+    }
+    while hasMasks(layer) {
+        var first: ?*Node = null
+        for child in layer.*.children.items() {
+            if first == null && node_module.isMask(child.*.kind) { first = child }
+        }
+        if !ops.move(image, first.?, made.?, node_module.childCount(made.?), name) { return null }
+    }
+    showInstead(image, layer, made.?, name)
+    ops.remove(image, layer, name)
+    return made
+}
+
+// ---------------------------------------------------------------------------
+// Clones of what goes
+
+fn sameNode(node: *Node, other: ?*Node) -> bool { return other != null && @intFromPtr(node) == @intFromPtr(other.?) }
+
+// The first clone under `node` showing the node numbered `source`, not
+// one in `skip` or `skip2` (null: none).
+fn cloneShowing(node: *Node, source: u32, skip: ?*Node, skip2: ?*Node) -> ?*Node {
+    for child in node.*.children.items() {
+        if sameNode(child, skip) || sameNode(child, skip2) { continue }
+        if child.*.kind == node_module.CLONE && child.*.cloneOf == source { return child }
+        const deeper = cloneShowing(child, source, skip, skip2)
+        if deeper != null { return deeper }
+    }
+    return null
+}
+
+// The clones of `node` show `made` from here on (it shows what `node`
+// showed), part of the open step `name`.
+fn showInstead(image: *Image, node: *Node, made: *Node, name: []const u8) -> void {
+    if node.*.id == made.*.id { return }
+    while true {
+        const clone = cloneShowing(image.*.root, node.*.id, null, null)
+        if clone == null { return }
+        const before = node_module.props(clone.?)
+        clone.?.*.cloneOf = made.*.id
+        ops.changed(image, clone.?, &before, name)
+    }
+}
+
+// `node`, which is about to be taken out of the image (with the layers
+// under it when `deep`), leaves no clone showing nothing: each clone of
+// it (of them) elsewhere, not in `skip` or `skip2` (going too), becomes a
+// paint layer holding what it shows, as Krita's clones do when their
+// layer goes. Part of the open step `name`; the active node stays. False
+// without memory.
+fn keepClonesOf(image: *Image, node: *Node, deep: bool, skip: ?*Node, skip2: ?*Node, name: []const u8) -> bool {
+    if node_module.isMask(node.*.kind) { return true }
+    const active = image.*.active
+    var done = true
+    if deep {
+        for child in node.*.children.items() {
+            if done { done = keepClonesOf(image, child, true, skip, skip2, name) }
+        }
+    }
+    while done {
+        const clone = cloneShowing(image.*.root, node.*.id, skip, skip2)
+        if clone == null { break }
+        done = toPaint(image, clone.?, name) != null
+    }
+    // (ops.add made the new layers active.)
+    if active != null && node_module.isUnder(active.?, image.*.root) { image.*.active = active }
+    return done
 }
 
 // ---------------------------------------------------------------------------
@@ -468,19 +567,27 @@ pub fn duplicateActive(app: *App) -> ?*Node {
         _ = image_actions.noMemory(app)
         return null
     }
+    // (An animated layer's keys go with it, in the same step.)
+    _ = animation.copyLayerKeys(image, node.?, copy.?)
     // (ops.add makes a new layer the active node, not a new mask.)
     image.*.active = copy
     api.layersChanged(app)
     return copy
 }
 
-// The active node taken out (undo puts it back).
+// The active node taken out (undo puts it back); clones of it (and of
+// the layers in it) elsewhere become paint layers holding what they show.
 pub fn deleteActive(app: *App) -> bool {
     const found = ready(app)
     if found == null { return false }
+    const image = found.?
     const node = api.activeNode(app)
     if node == null { return false }
-    ops.remove(found.?, node.?, state.tr(app, "Delete layer", "Ebene löschen"))
+    const name = state.tr(app, "Delete layer", "Ebene löschen")
+    const before = image_actions.beginStep(image, name)
+    const done = keepClonesOf(image, node.?, true, node.?, null, name)
+    if done { ops.remove(image, node.?, name) }
+    if !image_actions.endStep(app, image, before, done) { return false }
     api.layersChanged(app)
     return true
 }
@@ -560,8 +667,10 @@ pub fn selectionToLayer(app: *App, cut: bool) -> ?*Node {
 
 // The active layer and the one below it mixed as the compositor mixes
 // them into one paint layer (blend mode, opacity, masks, a filter
-// layer's filter), with the lower one's name and properties, in its
-// place. The new layer, or null.
+// layer's filter), with the lower one's name and flags, in its place: its
+// blend mode and opacity too when the two share them, else Normal at full
+// opacity (keepsBlending). Clones of the two elsewhere become paint
+// layers holding what they showed. The new layer, or null.
 pub fn mergeDown(app: *App) -> ?*Node {
     const found = ready(app)
     if found == null { return null }
@@ -595,28 +704,53 @@ pub fn mergeDown(app: *App) -> ?*Node {
         _ = image_actions.noMemory(app)
         return null
     }
-    const parent = below.?.*.parent.?
-    const index = node_module.indexIn(parent, below.?).?
+    if !keepsBlending(below.?, top) {
+        made.?.*.opacity = 255
+        made.?.*.blend = blend.NORMAL
+    }
     const name = state.tr(app, "Merge down", "Nach unten vereinen")
     const before = image_actions.beginStep(image, name)
+    // (Animated layers are merged frame by frame: core/animation.mlx.)
+    const keyed = animation.mergeKeys(image, below.?, top, made.?, mixInto, name)
+    // Clones of the two elsewhere keep what they show (before the two go).
+    const kept = keyed && keepClonesOf(image, top, true, top, below.?, name) && keepClonesOf(image, below.?, true, top, below.?, name)
+    // (Where the lower layer is now: a clone before it may have changed.)
+    const parent = below.?.*.parent.?
+    const index = node_module.indexIn(parent, below.?).?
     ops.remove(image, top, name)
     ops.remove(image, below.?, name)
-    const added = ops.add(image, made.?, parent, index, name)
+    const added = kept && ops.add(image, made.?, parent, index, name)
     if !added { node_module.destroy(made.?) }
     if !image_actions.endStep(app, image, before, added) { return null }
     api.layersChanged(app)
     return made
 }
 
+// Whether the layer Merge Down makes of `top` and `below` keeps the
+// lower one's blend mode and opacity: as Krita's, when the two share
+// them. Otherwise it is a Normal layer at full opacity holding the lower
+// one as it was mixed.
+fn keepsBlending(below: *Node, top: *Node) -> bool {
+    return below.*.blend == top.*.blend && below.*.opacity == top.*.opacity
+}
+
 // `top` mixed over what `below` shows, in `area`, into `into` (block by
-// block, with the margin the filters of both read around a pixel).
-// False without memory.
+// block, with the margin the filters of both read around a pixel): the
+// pixels of Merge Down's layer. When the two keep their blending
+// (keepsBlending), `top` goes over what `below` holds at full opacity
+// in its blend mode (the merged layer shows at the opacity they share);
+// otherwise `below` is put in as it is mixed (its opacity and blend mode,
+// over nothing) and `top` over it as it is mixed. `top` keeps to the
+// alpha of what is below it when it inherits alpha and `below` does not
+// (when both do, the merged layer inherits it). False without memory.
 fn mixInto(image: *Image, into: *Device, below: *Node, top: *Node, area: Rect) -> bool {
     if geom.isEmpty(area) { return true }
     var margin = render.margin(below) + render.margin(top)
     if top.*.kind == node_module.FILTER { margin += filters.margin(&top.*.params) }
+    const keep = keepsBlending(below, top)
     const shown = top.*.visible && top.*.opacity > 0
-    const opacity = @intCast(u32, top.*.opacity)
+    const opacity: u32 = if keep { 255 } else { @intCast(u32, top.*.opacity) }
+    const lower = @intCast(u32, below.*.opacity)
     const pool = scratch.common()
     var y = area.y
     while y < geom.bottom(area) {
@@ -635,7 +769,20 @@ fn mixInto(image: *Image, into: *Device, below: *Node, top: *Node, area: Rect) -
             const amounts = scratch.bytes(pool, count)
             var whole = under != null && over != null && amounts != null
             if whole {
-                if !render.content(image, below, wide, under.?, pool, 0) { device_module.fillWords(under.?, count, 0) }
+                if !render.content(image, below, wide, under.?, pool, 0) {
+                    device_module.fillWords(under.?, count, 0)
+                } else if !keep {
+                    // The lower layer as the compositor mixes it, over
+                    // nothing (its own alpha: what it inherits is the
+                    // merged layer's no longer).
+                    device_module.copyWords(over.?, under.?, count)
+                    device_module.fillWords(under.?, count, 0)
+                    var row: usize = 0
+                    while row < rows {
+                        blend.compositeSpan(below.*.blend, under.? + row * stride, over.? + row * stride, stride, lower, null, 0)
+                        row += 1
+                    }
+                }
                 if shown && top.*.kind == node_module.FILTER {
                     // What is below, filtered, where the layer's mask says.
                     device_module.copyWords(over.?, under.?, count)
@@ -657,7 +804,7 @@ fn mixInto(image: *Image, into: *Device, below: *Node, top: *Node, area: Rect) -
                         }
                     }
                 } else if shown && render.content(image, top, wide, over.?, pool, 0) {
-                    const flags: u32 = if top.*.inheritAlpha { blend.FLAG_ALPHA_LOCK } else { 0 }
+                    const flags: u32 = if top.*.inheritAlpha && !below.*.inheritAlpha { blend.FLAG_ALPHA_LOCK } else { 0 }
                     var row: usize = 0
                     while row < rows {
                         blend.compositeSpan(top.*.blend, under.? + row * stride, over.? + row * stride, stride, opacity, null, flags)
@@ -696,13 +843,33 @@ pub fn flattenActive(app: *App) -> ?*Node {
         _ = image_actions.noMemory(app)
         return null
     }
-    if !replaceWith(app, image, layer, made.?, state.tr(app, "Flatten layer", "Ebene verflachen")) { return null }
+    const name = state.tr(app, "Flatten layer", "Ebene verflachen")
+    const before = image_actions.beginStep(image, name)
+    // Clones of the layers in a group keep what they show; clones of the
+    // node show the new layer (it shows the same).
+    var done = true
+    for child in layer.*.children.items() {
+        if done { done = keepClonesOf(image, child, true, layer, null, name) }
+    }
+    const parent = layer.*.parent.?
+    const index = node_module.indexIn(parent, layer).?
+    if done {
+        ops.remove(image, layer, name)
+        done = ops.add(image, made.?, parent, index, name)
+    }
+    if done {
+        showInstead(image, layer, made.?, name)
+    } else {
+        node_module.destroy(made.?)
+    }
+    if !image_actions.endStep(app, image, before, done) { return null }
+    api.layersChanged(app)
     return made
 }
 
 // A fill, clone, vector or file layer becomes a paint layer holding what
-// it shows; its masks move over to the new layer, unapplied. The new
-// layer, or null.
+// it shows (toPaint); its masks move over to the new layer, unapplied,
+// and its clones show the new layer. The new layer, or null.
 pub fn convertToPaint(app: *App) -> ?*Node {
     const found = ready(app)
     if found == null { return null }
@@ -711,48 +878,10 @@ pub fn convertToPaint(app: *App) -> ?*Node {
     if node == null { return null }
     const layer = node_module.layerOf(node.?)
     if !convertible(layer) { return null }
-    // What the layer shows without its masks: they are hidden for the
-    // moment of the drawing (one thread: nothing else draws meanwhile).
-    var hidden: [32]u32 = undefined
-    var count: usize = 0
-    for child in layer.*.children.items() {
-        if node_module.isMask(child.*.kind) && child.*.visible && count < 32 {
-            child.*.visible = false
-            hidden[count] = child.*.id
-            count += 1
-        }
-    }
-    const device = rasterize(image, layer, history_module.footprint(image, layer))
-    var index: usize = 0
-    while index < count {
-        const mask = node_module.find(layer, hidden[index])
-        if mask != null { mask.?.*.visible = true }
-        index += 1
-    }
-    if device == null {
-        _ = image_actions.noMemory(app)
-        return null
-    }
-    const made = paintLike(image, layer, device.?)
-    if made == null {
-        _ = image_actions.noMemory(app)
-        return null
-    }
-    const parent = layer.*.parent.?
-    const place = node_module.indexIn(parent, layer).?
     const name = state.tr(app, "Convert to paint layer", "In Malebene umwandeln")
     const before = image_actions.beginStep(image, name)
-    var done = ops.add(image, made.?, parent, place + 1, name)
-    if !done { node_module.destroy(made.?) }
-    while done && hasMasks(layer) {
-        var first: ?*Node = null
-        for child in layer.*.children.items() {
-            if first == null && node_module.isMask(child.*.kind) { first = child }
-        }
-        done = ops.move(image, first.?, made.?, node_module.childCount(made.?), name)
-    }
-    if done { ops.remove(image, layer, name) }
-    if !image_actions.endStep(app, image, before, done) { return null }
+    const made = toPaint(image, layer, name)
+    if !image_actions.endStep(app, image, before, made != null) { return null }
     api.layersChanged(app)
     return made
 }
@@ -763,7 +892,8 @@ fn convertible(node: *Node) -> bool {
 }
 
 // The active group's layers put where the group was (in their order),
-// the group taken away. The topmost of them, or null.
+// the group taken away (a clone of it becomes a paint layer holding what
+// it showed). The topmost of them, or null.
 pub fn ungroupActive(app: *App) -> ?*Node {
     const found = ready(app)
     if found == null { return null }
@@ -774,7 +904,8 @@ pub fn ungroupActive(app: *App) -> ?*Node {
     const parent = group.*.parent.?
     const name = state.tr(app, "Ungroup", "Gruppierung aufheben")
     const before = image_actions.beginStep(image, name)
-    var done = true
+    // (While its layers are in it: what its clones show.)
+    var done = keepClonesOf(image, group, false, null, null, name)
     var last: ?*Node = null
     while done {
         var first: ?*Node = null
@@ -977,6 +1108,20 @@ pub fn toggleFlag(app: *App, flag: u8) -> bool {
     return true
 }
 
+// What the layer of `node` (itself, or the layer a mask is on) shows,
+// for reading: its own device when that is all it shows (a paint layer
+// without masks), else what render.content makes of it as a device of
+// its own, which is put in `temporary` for the caller to end. Select
+// Opaque and Select from Colour Range read it (actions/select.mlx too).
+// Null without memory.
+pub fn shownPixels(image: *Image, node: *Node, temporary: *?*Device) -> ?*Device {
+    temporary.* = null
+    const layer = node_module.layerOf(node)
+    if layer.*.kind == node_module.PAINT && layer.*.device != null && !hasMasks(layer) && layer.*.overlay == null && layer.*.substitute == null { return layer.*.device }
+    temporary.* = rasterize(image, layer, history_module.footprint(image, layer))
+    return temporary.*
+}
+
 // The selection becomes what the active layer shows opaque (its alpha
 // as the amounts), within the image.
 pub fn selectOpaque(app: *App) -> bool {
@@ -985,14 +1130,9 @@ pub fn selectOpaque(app: *App) -> bool {
     const image = found.?
     const node = api.activeNode(app)
     if node == null { return false }
-    const layer = node_module.layerOf(node.?)
-    var source: ?*Device = layer.*.device
     var temporary: ?*Device = null
-    if layer.*.kind != node_module.PAINT || layer.*.device == null || hasMasks(layer) {
-        temporary = rasterize(image, layer, history_module.footprint(image, layer))
-        if temporary == null { return image_actions.noMemory(app) }
-        source = temporary
-    }
+    const source = shownPixels(image, node.?, &temporary)
+    if source == null { return image_actions.noMemory(app) }
     ops.beginSelection(image)
     var done = selection_module.fromAlpha(image.*.selection, source.?, selection_module.REPLACE)
     if done { done = selection_module.clip(image.*.selection, image_module.bounds(image)) }

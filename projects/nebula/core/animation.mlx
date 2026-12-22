@@ -32,9 +32,30 @@
 // is under way on (a stroke's overlay, a change open on its device, a
 // filter's or a transform's substitute) keeps its frame until it is over:
 // after that, and after a layer came back into the image by an undo,
-// sync() puts the right frames in again (the timeline docker calls it at
-// every frame). Playing is by the clock: play(), playedTime(),
-// untilNext(), advance().
+// sync() puts the right frames in again (the timeline docker's tick calls
+// it at every frame, shown or not). Playing is by the clock: play(),
+// playedTime(), untilNext(), advance().
+//
+// What the layer operations do to every frame (they know of keys only
+// through these):
+//
+//     onFrames(image, node, context, job, name)   // after a job on node.device:
+//                                                 // the same job on every other
+//                                                 // frame, one command each in
+//                                                 // the step open (actions/image.mlx's
+//                                                 // mirror, scale, rotate ...)
+//     mergeKeys(image, below, top, made, mix, name) // made: below and top merged
+//                                                 // at every time either has a key
+//     copyLayerKeys(image, source, copy)          // a duplicate gets the keys
+//                                                 // (and those of the layers in it)
+//
+// onFrames' commands apply the change to their frame, whatever time is
+// shown (undone with the step, the frame shown with the rest of it).
+// mergeKeys makes keys at the union of the two layers' key times, each
+// frame mixed (`mix`, the merge's own) from what the two show then; the
+// key that holds now is made's device. copyLayerKeys shares the frames
+// both may share (core/device.mlx's copy) and joins the step that added
+// the copy.
 //
 // Undo. The history keeps a painted change as a command against the
 // node's id, and undoing it puts the tiles back into node.device: the
@@ -61,13 +82,19 @@
 // "base_0001.png", "base_0002.png" ... (exportSequence()).
 //
 // The records live in a table by image number (core/image.mlx's
-// `number`); release() ends one when its document closes (the timeline
-// docker releases those of images no document shows any more).
+// `number`); release() ends one. The program lets those of images no
+// document shows any more go once a frame (dockers/timeline.mlx's tick,
+// which app/loop.mlx calls whether the timeline is shown or not).
 //
-// Not done: an animated GIF (io/gif.mlx writes one frame), keeping keys in
-// the document's file (the file formats know nothing of them), keys of
-// masks and groups, opacity keys and curves, audio, a cache of whole
-// frames for playing (each frame shown is mixed again where it differs).
+// Files: io/kra.mlx keeps the keys, the frame rate, the clip and the time
+// (Krita's keyframes); OpenRaster and PSD keep the frame shown only and
+// say so (io/ora.mlx's animated()).
+//
+// Not done: an animated GIF (io/gif.mlx writes one frame), keys of masks
+// and groups, opacity keys and curves, audio, a cache of whole frames for
+// playing (each frame shown is mixed again where it differs); Flatten
+// Image, and Flatten Layer of a group holding animated layers or of an
+// animated layer with masks, keep the frames shown only.
 const std = @import("std")
 const device_module = @import("./device.mlx")
 const node_module = @import("./node.mlx")
@@ -1081,6 +1108,310 @@ pub fn removeHold(anim: *Animation, image: *Image, node: u32, time: i32, count: 
         index += 1
     }
     return commitEdit(anim, image, &edit, name)
+}
+
+// ---------------------------------------------------------------------------
+// What the rest of the program does to an animated layer
+
+// What a transform does to one device (`context`: the caller's). False
+// when it could not be done (memory): the device may be changed in part.
+pub const FrameJob = fn(context: usize, device: *Device) -> bool
+
+// Whether a key before key `index` holds `frame` too.
+fn heldEarlier(keys: []const Key, index: usize, frame: *Frame) -> bool {
+    var earlier: usize = 0
+    while earlier < index {
+        if @intFromPtr(keys[earlier].frame) == @intFromPtr(frame) { return true }
+        earlier += 1
+    }
+    return false
+}
+
+// A frame's change made with the whole layer's (a transform's): undone
+// and redone on that frame whatever time is shown, the time staying.
+fn performReframed(context: usize, image: *Image, undo: bool) -> Rect {
+    const painted = paintedAt(context)
+    const anim = find(image)
+    if anim != null { anim.?.*.serial += 1 }
+    const area = device_module.apply(painted.*.frame.*.device, painted.*.change, undo)
+    const node = image_module.find(image, painted.*.node)
+    if node != null && node.?.*.device != null && @intFromPtr(node.?.*.device.?) == @intFromPtr(painted.*.frame.*.device) { return area }
+    return geom.empty()
+}
+
+// `job` done to the frame of every key of node `node` but the one its
+// device is now (that one is the caller's, between ops.beginPixels and
+// endPixels): a transform of the image or of the layer reaches every
+// frame of an animated layer, as Krita's does. Each frame's change is a
+// command of the step that is open, undone with it (the time stays).
+// Nothing is done to a layer that is not animated. False when a frame
+// could not be done (memory): the frames are as they were then, and
+// nothing is recorded.
+pub fn onFrames(image: *Image, node: *Node, context: usize, job: FrameJob, name: []const u8) -> bool {
+    const anim = find(image)
+    if anim == null { return true }
+    const track = trackOf(anim.?, node.*.id)
+    if track == null { return true }
+    const allocator = anim.?.*.allocator
+    const keys = track.?.*.keys.items()
+    // The changes made (Painted records), recorded when all are made.
+    var made = std.ArrayList(usize).init(allocator)
+    defer made.deinit()
+    var whole = true
+    var index: usize = 0
+    while index < keys.length && whole {
+        const frame = keys[index].frame
+        const shown = node.*.device != null && @intFromPtr(frame.*.device) == @intFromPtr(node.*.device.?)
+        if !shown && !heldEarlier(keys, index, frame) {
+            const device = frame.*.device
+            device_module.begin(device)
+            if !job(context, device) {
+                _ = device_module.rollback(device)
+                whole = false
+            } else {
+                const change = device_module.commit(device)
+                if change != null {
+                    const memory = allocator.alloc(@sizeOf(Painted), 16)
+                    if memory == null || !made.ensureTotalCapacity(made.count() + 1) {
+                        if memory != null { allocator.free(memory.?, @sizeOf(Painted), 16) }
+                        _ = device_module.apply(device, change.?, true)
+                        device_module.destroyChange(change.?)
+                        whole = false
+                    } else {
+                        const painted: *Painted = unsafe { @ptrCast(*Painted, memory.?) }
+                        painted.*.allocator = allocator
+                        painted.*.node = node.*.id
+                        painted.*.frame = frame
+                        painted.*.change = change.?
+                        retain(frame)
+                        _ = made.append(@intFromPtr(painted))
+                    }
+                }
+            }
+        }
+        index += 1
+    }
+    if !whole {
+        // Back as they were, the last first.
+        var at = made.count()
+        while at > 0 {
+            at -= 1
+            const painted = paintedAt(made.items()[at])
+            _ = device_module.apply(painted.*.frame.*.device, painted.*.change, true)
+            discardPainted(made.items()[at])
+        }
+        return false
+    }
+    for kept in made.items() { history_module.custom(image.*.history, name, kept, performReframed, discardPainted) }
+    if made.count() > 0 { anim.?.*.serial += 1 }
+    return true
+}
+
+// What Merge Down mixes: `top` over what `below` shows, in `area`, into
+// `into` (actions/layer.mlx's). False without memory.
+pub const Mix = fn(image: *Image, into: *Device, below: *Node, top: *Node, area: Rect) -> bool
+
+// `time` put into the sorted `times` unless it is there; false without
+// memory.
+fn addTime(times: *std.ArrayList(i32), time: i32) -> bool {
+    var at: usize = 0
+    const list = times.*.items()
+    while at < list.length && list[at] < time { at += 1 }
+    if at < list.length && list[at] == time { return true }
+    if !times.*.append(time) { return false }
+    const grown = times.*.items()
+    var index = grown.length - 1
+    while index > at {
+        grown[index] = grown[index - 1]
+        index -= 1
+    }
+    grown[at] = time
+    return true
+}
+
+// `mix` of `top` over `below` as they show at `time` into `into`: every
+// animated layer of the image lends its node the frame of that time for
+// the while (the history and the projection see nothing of it). False
+// without memory.
+fn mixAt(anim: *Animation, image: *Image, time: i32, into: *Device, below: *Node, top: *Node, mix: Mix) -> bool {
+    var lent = std.ArrayList(usize).init(anim.*.allocator)
+    defer lent.deinit()
+    if !lent.ensureTotalCapacity(anim.*.tracks.count()) { return false }
+    for track in anim.*.tracks.items() {
+        const node = image_module.find(image, track.*.node)
+        if node != null && node.?.*.device != null && @intFromPtr(node.?.*.device.?) == @intFromPtr(track.*.current.*.device) {
+            node.?.*.device = deviceAt(track, time)
+            _ = lent.append(@intFromPtr(track))
+        }
+    }
+    const done = mix(image, into, below, top, geom.unite(history_module.footprint(image, top), history_module.footprint(image, below)))
+    for address in lent.items() {
+        const track: *Track = unsafe { @ptrFromInt(*Track, address) }
+        const node = image_module.find(image, track.*.node)
+        if node != null { node.?.*.device = track.*.current.*.device }
+    }
+    return done
+}
+
+// Merge Down of animated layers, frame by frame as Krita's: `made` (the
+// merged layer, not in the image yet, its device what the two show now)
+// takes a key at every time a key of `top`, of `below` or of a layer in
+// them is at, each frame `mix`ed from what they show then; the key that
+// holds at the time shown is `made`'s own device. One command of the
+// step that is open: call it before the two are taken out. Nothing is
+// done when nothing in them is animated. False without memory (nothing
+// is recorded then).
+pub fn mergeKeys(image: *Image, below: *Node, top: *Node, made: *Node, mix: Mix, name: []const u8) -> bool {
+    const anim = find(image)
+    if anim == null || made.*.device == null { return true }
+    const allocator = anim.?.*.allocator
+    var times = std.ArrayList(i32).init(allocator)
+    defer times.deinit()
+    for track in anim.?.*.tracks.items() {
+        if node_module.find(top, track.*.node) != null || node_module.find(below, track.*.node) != null {
+            for key in track.*.keys.items() {
+                if !addTime(&times, key.time) { return false }
+            }
+        }
+    }
+    const list = times.items()
+    if list.length == 0 { return true }
+    // The time whose key holds now (the first before every key).
+    var held: usize = 0
+    for time, index in list {
+        if time <= anim.?.*.time { held = index }
+    }
+    var edit: Edit = undefined
+    edit.node = made
+    edit.track = null
+    edit.base = null
+    if !makeList(allocator, list.length, &edit.keys) { return false }
+    const base = newFrame(allocator, made.*.device.?, true)
+    if base == null {
+        cancelEdit(anim.?, &edit)
+        return false
+    }
+    retain(base.?)
+    edit.base = base
+    const keys = keysOf(edit.keys)
+    for time, index in list {
+        var frame = base.?
+        if index != held {
+            const device = device_module.create(allocator, 0)
+            if device == null {
+                cancelEdit(anim.?, &edit)
+                return false
+            }
+            var mixed: ?*Frame = null
+            if mixAt(anim.?, image, time, device.?, below, top, mix) { mixed = newFrame(allocator, device.?, false) }
+            if mixed == null {
+                device_module.destroy(device.?)
+                cancelEdit(anim.?, &edit)
+                return false
+            }
+            frame = mixed.?
+        }
+        retain(frame)
+        keys[index] = Key.{ .time = time, .frame = frame }
+        edit.keys.count = index + 1
+    }
+    return commitEdit(anim.?, image, &edit, name)
+}
+
+// The step recorded last opened again (history.begin with its number and
+// name; history.end closes it), so that what is recorded next is part of
+// it and the history's limit cannot drop it from under it. False when a
+// step is open already or there is none to open.
+fn reopenLast(history: *history_module.History) -> bool {
+    if history.*.depth > 0 { return false }
+    const list = history.*.commands.items()
+    const count = history.*.done
+    if count == 0 || count != list.length { return false }
+    const name: [*]const u8 = &list[count - 1].name
+    history_module.begin(history, name[0..list[count - 1].nameLength])
+    history.*.open = list[count - 1].step
+    return true
+}
+
+// Node `copy` (a copy of `source`'s, in the image) takes copies of the
+// keys of `track`: each frame copied (its tiles shared with the frame
+// copied until one of the two is painted), the frame `source` shows
+// being `copy`'s own device. False without memory.
+fn copyTrack(anim: *Animation, image: *Image, track: *Track, copy: *Node) -> bool {
+    const allocator = anim.*.allocator
+    const from = track.*.keys.items()
+    var edit: Edit = undefined
+    edit.node = copy
+    edit.track = null
+    edit.base = null
+    if !makeList(allocator, from.length, &edit.keys) { return false }
+    const base = newFrame(allocator, copy.*.device.?, true)
+    if base == null {
+        cancelEdit(anim, &edit)
+        return false
+    }
+    retain(base.?)
+    edit.base = base
+    const keys = keysOf(edit.keys)
+    for key, index in from {
+        var frame = base.?
+        if @intFromPtr(key.frame) != @intFromPtr(track.*.current) {
+            // (A frame two keys hold is one frame in the copy too.)
+            var earlier: usize = 0
+            while earlier < index && @intFromPtr(from[earlier].frame) != @intFromPtr(key.frame) { earlier += 1 }
+            if earlier < index {
+                frame = keys[earlier].frame
+            } else {
+                const device = device_module.copy(key.frame.*.device)
+                if device == null {
+                    cancelEdit(anim, &edit)
+                    return false
+                }
+                const copied = newFrame(allocator, device.?, false)
+                if copied == null {
+                    device_module.destroy(device.?)
+                    cancelEdit(anim, &edit)
+                    return false
+                }
+                frame = copied.?
+            }
+        }
+        retain(frame)
+        keys[index] = Key.{ .time = key.time, .frame = frame }
+        edit.keys.count = index + 1
+    }
+    return commitEdit(anim, image, &edit, "")
+}
+
+fn copyTree(anim: *Animation, image: *Image, source: *Node, copy: *Node) -> bool {
+    var whole = true
+    const track = trackOf(anim, source.*.id)
+    if track != null && copy.*.device != null && copy.*.kind == node_module.PAINT {
+        whole = copyTrack(anim, image, track.?, copy)
+    }
+    const from = source.*.children.items()
+    const into = copy.*.children.items()
+    var index: usize = 0
+    while index < from.length && index < into.length {
+        if !copyTree(anim, image, from[index], into[index]) { whole = false }
+        index += 1
+    }
+    return whole
+}
+
+// Duplicate Layer of an animated layer, as Krita's: `copy` (what
+// core/node.mlx's duplicate made of `source`, put into the image just
+// now) and every layer in it take the keys of the layer they were copied
+// from (addDuplicateKey's copies of the frames). Their commands join the
+// step that put `copy` in (or the step that is open). False without
+// memory: a layer then shows only the frame it was copied with.
+pub fn copyLayerKeys(image: *Image, source: *Node, copy: *Node) -> bool {
+    const anim = find(image)
+    if anim == null { return true }
+    const reopened = reopenLast(image.*.history)
+    const whole = copyTree(anim.?, image, source, copy)
+    if reopened { history_module.end(image.*.history) }
+    return whole
 }
 
 // ---------------------------------------------------------------------------

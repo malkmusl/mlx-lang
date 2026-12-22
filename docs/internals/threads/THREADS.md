@@ -232,7 +232,9 @@ followed by ENOSYS (`:386-389`).
   end the process (`:755-758`), and affinity says one CPU (`:797-803`).
 - Tests: `tests/298_spawn_thread_runtime.mlx`, `315_tinypage_runtime.mlx`
   (4 threads), `180_linux_futex_runtime.mlx`, and `295_atomics_runtime.mlx`
-  (glibc pthreads from a linked program). `tools/mlxlibc_check.c:284-345`
+  (4 threads started by hand, `tests/threads/raw_threads.mlx`, as
+  `296_general_purpose_allocator_runtime.mlx`'s; both were glibc pthreads
+  from a linked program before). `tools/mlxlibc_check.c:284-345`
   covers the pthread section (4 threads, mutex, cond, once, key, barrier),
   run by `tools/check_mlxlibc.sh`.
 

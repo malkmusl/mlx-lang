@@ -122,8 +122,11 @@ checked as Name, NCName, QName or Nmtoken (`validName`, `isName`,
 `isNCName`, `isQName`, `isNmtoken`, `nameEnd`; test 383).
 
 `std.json` (`std/src/json.mlx`), `std.vulkan` (`std/src/vulkan.mlx`,
-materialized from the Vulkan registry, with `std.vulkan.loader` and
-`std.vulkan.icd` in `std/src/vulkan/`) and `std.spirv.core`,
+materialized from the Vulkan registry, with `std.vulkan.loader`,
+`std.vulkan.icd` and `std.vulkan.system` (the system's `dlopen` for
+Mesa's drivers on Linux, the one exception our programs have; with
+`std.android`'s NDK bindings the only std modules that declare C
+functions; none on brixOS) in `std/src/vulkan/`) and `std.spirv.core`,
 `std.spirv.builder`, `std.spirv.module` and `std.spirv.compute`
 (`std/src/spirv/`) and `std.gpu` with `std.gpu.shaders`, `std.gpu.text`,
 `std.gpu.swapchain` and `std.gpu.video` (H.264 on the GPU's video
@@ -1802,6 +1805,84 @@ var output: [4096]u8 = undefined
 var ending = spawn.Ending.lost()
 const length = spawn.capture(&options, true, &output, 4096, &ending)
 if ending.status() != 0 { ... }
+```
+
+## Loading Mlx shared objects (`std.library`)
+
+**Implementation:** `std/src/library.mlx` (with `pages.protect` in
+`std/bootstrap/os/pages.mlx`)
+**Source tests:** `540_native_library_runtime.mlx` with
+`tests/support/native_library.mlx` (run by `tests/run_std_modules.sh`)
+
+A program loads an Mlx shared object (`mlx4 --shared --no-libc`) itself,
+without the system's dynamic linker, so the program stays static:
+`open(path, &library, &why)` maps it into a `Library` the caller keeps,
+`symbol(&library, name)` gives a symbol's address (0 when the object does
+not define it; DT_HASH, a chain walked at most as many steps as there
+are symbols), and `close` unmaps it. Two opens of one path are two
+independent copies, each with its own variables; a `Library` is not for
+two threads at once.
+
+The loader takes what mlx4 writes and nothing more. An object that needs
+a C library is refused first, by name, before its layout is checked, so
+the system's `libc.so.6`, `libm.so.6` or `libz.so.1` is refused for
+needing the C library and not for its segments: an interpreter that is a
+C library's loader ("needs the C library (its interpreter is
+/lib64/ld-linux-x86-64.so.2)"), a DT_NEEDED of a C library or C++
+runtime (`libc.so*`, `libm.so*`, `libpthread.so*`, `libdl.so*`,
+`librt.so*`, `libresolv.so*`, `libstdc++.so*`, `libc++.so*`,
+`libgcc_s.so*`, `libunwind.so*`, mlxlibc's `libmlxc.so*`, `ld-linux*`,
+`ld-musl*` and the like: "needs the C library (DT_NEEDED libc.so.6)"),
+its own DT_SONAME being one, DT_VERNEED naming one, or an import of a C
+function or variable ("needs the C library (imports strdup)"). A symbol
+it only names that is no C function gives "imports NAME from another
+object ...": nothing is looked up in the program or in another object.
+Taken are a 64-bit little-endian x86_64
+ET_DYN with PT_LOAD segments on whole pages that are R, RX or RW (never
+writable and executable), PT_DYNAMIC, PT_PHDR, PT_NULL and a
+non-executable PT_GNU_STACK; the tags HASH, STRTAB, SYMTAB, STRSZ,
+SYMENT, RELA, RELASZ, RELAENT, FLAGS, FLAGS_1, SONAME, VERSYM, VERDEF,
+VERDEFNUM and DEBUG; and the relocations R_X86_64_NONE and
+R_X86_64_GLOB_DAT against a symbol the object defines. PT_INTERP,
+PT_TLS, other DT_NEEDED, initialisers and finalisers (DT_INIT, DT_FINI,
+their arrays, DT_PREINIT_ARRAY), DT_VERNEED, a GNU hash table without
+DT_HASH, lazy binding (DT_JMPREL, DT_PLTGOT, DT_PLTREL), DT_REL, DT_RELR
+and text relocations are refused by name, any other tag as "unknown tag
+N", a file cut short as "truncated: ...", and one whose size or time
+changed between the start and the end of the load as "changed while
+loading" (`reason(&why)` has the text).
+
+The span is reserved without access, each segment's pages are made
+writable and its bytes read in (short reads read on), the relocations
+are written, and only then does each segment get its own access
+(`pages.protect`), so no page is ever writable and executable. Every
+bound is checked without overflow, a span is at most 256 MiB, a
+relocation may write only into a writable segment and not into the
+object's own tables (dynamic section, hash table, symbols, names,
+relocations: "a relocation writes into the object's own tables"),
+`symbol` walks the hash table by the counts taken while loading and
+answers only a symbol defined in a section of the object (not
+`SHN_ABS`) whose value lies within it, whatever fails unmaps all that
+was mapped, and the caller's `Library` is written
+only when the object loaded. On brixOS `open` answers "not supported": a
+program there links what it runs.
+
+The compositor's modules are its first user
+(`projects/desktop/compositor/modules.mlx`): kepler loads
+`libmlx-shell.so` and `libmlx-render.so` with it, says the loader's
+reason when one is refused and keeps what runs, and on brixOS runs its
+built-in shell and renderer.
+
+```mlx
+const library_module = @import("std.library")
+
+var library: library_module.Library = undefined
+var why: library_module.Why = undefined
+if !library_module.open(path, &library, &why) {
+    say(library_module.reason(&why))
+    return
+}
+const entry = library_module.symbol(&library, "mlx_compositor_module")
 ```
 
 ## Events on brixOS (`std.events`)

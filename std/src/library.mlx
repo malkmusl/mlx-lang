@@ -1,0 +1,1028 @@
+// std.library: an Mlx shared object (`mlx4 --shared --no-libc`) loaded by
+// the program itself, without the system's dynamic linker, and its
+// symbols found by name. The loader takes what mlx4 writes and nothing
+// more, and refuses anything else with a reason that names it: above all
+// an object that needs a C library, which our programs never load (the
+// one exception, Mesa's Vulkan drivers on Linux, goes through the
+// system's own loader in std.vulkan.system, never through here). That is
+// looked for first, before the object's layout is checked, so a C
+// library is refused as one ("needs the C library (...)") whatever else
+// about it this loader would not take: an interpreter that is a C
+// library's loader (ld-linux..., ld-musl...), a DT_NEEDED of one
+// (libc.so, libm.so, libpthread.so, libdl.so, libstdc++.so, ...), its own
+// DT_SONAME being one, versions of one's symbols (DT_VERNEED), or an
+// import of a C function or variable (malloc, strdup, errno, ...).
+//
+//     var library: library_module.Library = undefined
+//     var why: library_module.Why = undefined
+//     if !library_module.open(path, &library, &why) {
+//         say(library_module.reason(&why))        // "needs the C library (DT_NEEDED libc.so.6)"
+//         return
+//     }
+//     const entry = library_module.symbol(&library, "mlx_x_entry")   // 0 when not there
+//     ...
+//     library_module.close(&library)
+//
+// What is taken: a 64-bit little-endian x86_64 ET_DYN; its PT_LOAD
+// segments on whole pages, read (R), read and execute (RX) or read and
+// write (RW), never write and execute; PT_DYNAMIC, PT_PHDR, PT_NULL and a
+// PT_GNU_STACK that is not executable; the dynamic tags HASH, STRTAB,
+// SYMTAB, STRSZ, SYMENT, RELA, RELASZ, RELAENT, FLAGS, FLAGS_1, SONAME,
+// VERSYM, VERDEF, VERDEFNUM and DEBUG (passed over); relocations
+// R_X86_64_NONE and R_X86_64_GLOB_DAT against a symbol the object defines
+// itself. Refused by name: PT_INTERP, PT_TLS, DT_NEEDED, initialisers and
+// finalisers (DT_INIT, DT_FINI, their arrays, DT_PREINIT_ARRAY), DT_VERNEED,
+// a GNU hash table without DT_HASH, lazy calls (DT_JMPREL, DT_PLTGOT,
+// DT_PLTREL), DT_REL, DT_RELR and text relocations; any other tag as
+// "unknown tag N". Nothing is looked up in the program or in another
+// object: an import is refused, as needing the C library when it names a
+// C function, else as an import from another object.
+//
+// How it loads: the whole span is reserved without access, each segment's
+// pages made writable, its bytes read from the file (a short read is read
+// on), the relocations written, and only then each segment given its own
+// access, so no page is ever writable and executable. Every bound is
+// checked without overflow (an offset no more than the size, a length no
+// more than what is left), a hash chain is walked at most as many steps
+// as there are symbols, and a span may be at most 256 MiB. A relocation
+// may write only into a writable segment and not into the object's own
+// tables (the dynamic section, hash table, symbols, their names, the
+// relocations). symbol() walks the hash table by the counts taken while
+// loading and answers only a symbol the object defines in one of its
+// sections (not SHN_ABS or another reserved index) whose value lies
+// within the object; anything else is 0. The file's size
+// and time are read before and after: an object that changed while it
+// was read is refused. Whatever fails, the one way out unmaps what was
+// mapped, and the caller's Library is written only when the object
+// loaded. The Library is the caller's to keep, and not for two threads at
+// once; two opens of one path are two independent copies (each with its
+// own variables).
+//
+// On brixOS nothing is loaded (open answers "not supported"): a program
+// there links what it runs.
+const std = @import("std")
+const builtin = @import("builtin")
+const pages = @import("../bootstrap/os/pages.mlx")
+
+const PAGE: usize = 4096
+const MOST_SPAN: usize = 268435456
+const MOST_HEADERS: usize = 32
+const MOST_TAGS: usize = 1024
+const CLOSE_ON_EXEC: usize = 524288
+
+// Program header types and flags.
+const PT_NULL: usize = 0
+const PT_LOAD: usize = 1
+const PT_DYNAMIC: usize = 2
+const PT_INTERP: usize = 3
+const PT_PHDR: usize = 6
+const PT_TLS: usize = 7
+const PT_GNU_STACK: usize = 0x6474e551
+const PF_X: usize = 1
+const PF_W: usize = 2
+const PF_R: usize = 4
+
+// Dynamic tags.
+const DT_NULL: usize = 0
+const DT_NEEDED: usize = 1
+const DT_PLTRELSZ: usize = 2
+const DT_PLTGOT: usize = 3
+const DT_HASH: usize = 4
+const DT_STRTAB: usize = 5
+const DT_SYMTAB: usize = 6
+const DT_RELA: usize = 7
+const DT_RELASZ: usize = 8
+const DT_RELAENT: usize = 9
+const DT_STRSZ: usize = 10
+const DT_SYMENT: usize = 11
+const DT_INIT: usize = 12
+const DT_FINI: usize = 13
+const DT_SONAME: usize = 14
+const DT_REL: usize = 17
+const DT_RELSZ: usize = 18
+const DT_RELENT: usize = 19
+const DT_PLTREL: usize = 20
+const DT_DEBUG: usize = 21
+const DT_TEXTREL: usize = 22
+const DT_JMPREL: usize = 23
+const DT_INIT_ARRAY: usize = 25
+const DT_FINI_ARRAY: usize = 26
+const DT_INIT_ARRAYSZ: usize = 27
+const DT_FINI_ARRAYSZ: usize = 28
+const DT_FLAGS: usize = 30
+const DT_PREINIT_ARRAY: usize = 32
+const DT_PREINIT_ARRAYSZ: usize = 33
+const DT_RELRSZ: usize = 35
+const DT_RELR: usize = 36
+const DT_RELRENT: usize = 37
+const DT_GNU_HASH: usize = 0x6ffffef5
+const DT_VERSYM: usize = 0x6ffffff0
+const DT_FLAGS_1: usize = 0x6ffffffb
+const DT_VERDEF: usize = 0x6ffffffc
+const DT_VERDEFNUM: usize = 0x6ffffffd
+const DT_VERNEED: usize = 0x6ffffffe
+const DT_VERNEEDNUM: usize = 0x6fffffff
+// DT_FLAGS: text relocations, static thread-local storage.
+const DF_TEXTREL: usize = 4
+const DF_STATIC_TLS: usize = 16
+
+const R_X86_64_NONE: usize = 0
+const R_X86_64_GLOB_DAT: usize = 6
+const SHN_UNDEF: usize = 0
+const SHN_LORESERVE: usize = 0xff00
+
+// The libraries that are a C library or a C or C++ runtime (a DT_NEEDED,
+// a DT_VERNEED's file or an interpreter whose name starts with one of
+// these: glibc's parts and loader, musl's, mlxlibc's, the C++ runtimes),
+// and the names C's functions and variables go by (an import of one).
+const C_LIBRARIES = [_][]const u8{ "libc.so", "libm.so", "libpthread.so", "libdl.so", "librt.so", "libresolv.so", "libutil.so", "libcrypt.so", "libanl.so", "libmvec.so", "libnsl.so", "libstdc++.so", "libc++.so", "libc++abi.so", "libgcc_s.so", "libatomic.so", "libunwind.so", "libmlxc.so", "ld-linux", "ld-musl", "ld64.so", "libc.musl" }
+const C_NAMES = [_][]const u8{
+    "abort", "accept", "access", "atexit", "bind", "calloc",
+    "clock_gettime", "close", "connect", "dlclose", "dlerror", "dlopen",
+    "dlsym", "dup2", "environ", "errno", "__errno_location", "execve",
+    "exit", "_exit", "fclose", "fcntl", "fopen", "fork", "fprintf",
+    "fread", "free", "fstat", "fwrite", "getenv", "getpid", "gettimeofday",
+    "ioctl", "kill", "__libc_start_main", "listen", "lseek", "malloc",
+    "memcmp", "memcpy", "memmove", "memset", "mmap", "mprotect", "munmap",
+    "nanosleep", "open", "poll", "printf", "pthread_create",
+    "pthread_join", "pthread_mutex_lock", "pthread_mutex_unlock", "puts",
+    "qsort", "raise", "read", "realloc", "recv", "send", "setenv",
+    "sigaction", "signal", "snprintf", "socket", "sprintf", "stat",
+    "strcmp", "strcpy", "strerror", "strlen", "strncmp", "strncpy", "time",
+    "__stack_chk_fail", "__cxa_finalize", "unlink", "usleep", "write",
+    "strdup", "strndup", "strchr", "strrchr", "strstr", "strtol",
+    "strtoul", "strtoll", "strtoull", "strtod", "strtof", "atoi", "atol",
+    "atof", "sscanf", "fgets", "fputs", "fputc", "fflush", "perror",
+    "getcwd", "chdir", "opendir", "readdir", "closedir", "isatty",
+    "sysconf", "sleep", "select", "pipe", "pipe2", "waitpid", "dup",
+    "getuid", "geteuid", "getppid", "pthread_self", "pthread_mutex_init",
+    "pthread_cond_wait", "pthread_cond_signal", "pthread_key_create",
+    "pthread_getspecific", "pthread_setspecific", "pthread_once",
+    "sem_wait", "sem_post", "sigemptyset", "sigprocmask", "setlocale",
+    "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "strftime",
+    "clock", "rand", "srand", "exp", "log", "pow", "sqrt", "sin", "cos",
+    "floor", "ceil", "fabs", "__cxa_atexit", "__cxa_begin_catch",
+    "__cxa_throw", "__gxx_personality_v0", "_Unwind_Resume",
+    "__assert_fail", "__ctype_b_loc", "__ctype_tolower_loc",
+    "__ctype_toupper_loc", "fileno", "vfprintf", "vsnprintf", "stderr",
+    "stdout", "stdin", "__stack_chk_guard", "posix_memalign",
+    "aligned_alloc", "memalign", "memchr", "bcmp", "strcat", "strncat",
+    "strspn", "strcspn", "strpbrk", "strtok", "strtok_r", "getline",
+    "fseek", "ftell", "remove", "rename", "mkstemp", "realpath", "dlvsym",
+    "dladdr", "dl_iterate_phdr", "__tls_get_addr", "syscall", "prctl",
+    "readlink", "getrandom", "epoll_create1", "epoll_ctl", "epoll_wait",
+    "eventfd", "shm_open", "sched_yield", "getaddrinfo", "freeaddrinfo",
+    "setsockopt", "getsockopt", "shutdown", "recvmsg", "sendmsg", "sendto",
+    "recvfrom", "getpwuid", "getpwnam", "fdopen", "popen", "pclose",
+    "system", "execvp", "execv", "umask", "chmod", "mkdir", "rmdir",
+    "ftruncate", "fsync", "pread", "pwrite", "writev", "readv", "setjmp",
+    "longjmp", "_setjmp", "__sigsetjmp", "siglongjmp", "_ZdlPv", "_Znwm"
+}
+
+// A loaded object: where it is, and its symbol tables (addresses in it).
+pub const Library = struct {
+    // The address its virtual address 0 is at, and the span's length.
+    base: usize
+    span: usize
+    // The dynamic symbols (count of them), their names and the hash table.
+    symbols: usize
+    count: usize
+    strings: usize
+    stringsSize: usize
+    hash: usize
+    // DT_HASH's bucket count as it was checked when the object loaded (its
+    // chain count is `count`): what symbol() goes by, not the table's
+    // words, which the object's own code could change.
+    buckets: usize
+}
+
+// Why an object was not loaded (reason gives it as text).
+pub const Why = struct {
+    text: [256]u8
+    length: usize
+}
+
+const Segment = struct {
+    address: usize
+    offset: usize
+    fileSize: usize
+    memorySize: usize
+    flags: usize
+}
+
+// An object being loaded: the file, the span once reserved, the segments
+// and what the dynamic section says.
+const Loading = struct {
+    file: std.fs.File
+    size: usize
+    base: usize
+    span: usize
+    segments: [32]Segment
+    segmentCount: usize
+    dynamic: usize
+    dynamicSize: usize
+    hasDynamic: bool
+    hash: usize
+    strings: usize
+    stringsSize: usize
+    symbols: usize
+    count: usize
+    buckets: usize
+    relocations: usize
+    relocationsSize: usize
+}
+
+pub fn reason(why: *Why) -> []const u8 { return why.*.text[0..why.*.length] }
+
+fn say(why: *Why, text: []const u8) -> void {
+    for byte in text {
+        if why.*.length == 256 { return }
+        why.*.text[why.*.length] = byte
+        why.*.length += 1
+    }
+}
+
+fn sayNumber(why: *Why, value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while rest > 0 || count == 0 {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        say(why, digits[count..count + 1])
+    }
+}
+
+// False, with `text` as the reason.
+fn refuse(why: *Why, text: []const u8) -> bool {
+    why.*.length = 0
+    say(why, text)
+    return false
+}
+
+fn refuseNumber(why: *Why, text: []const u8, value: usize) -> bool {
+    why.*.length = 0
+    say(why, text)
+    sayNumber(why, value)
+    return false
+}
+
+fn bytes(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+fn word16(address: usize) -> usize {
+    const at = bytes(address)
+    return @intCast(usize, at[0]) | (@intCast(usize, at[1]) << 8)
+}
+
+fn word32(address: usize) -> usize { return word16(address) | (word16(address + 2) << 16) }
+
+fn word64(address: usize) -> usize { return word32(address) | (word32(address + 4) << 32) }
+
+// Whether `length` bytes at `offset` lie within `size`, without overflow.
+fn fits(offset: usize, length: usize, size: usize) -> bool { return offset <= size && length <= size - offset }
+
+fn pageUp(value: usize) -> usize { return (value + PAGE - 1) / PAGE * PAGE }
+
+// The text of a NUL-terminated name at `address`, at most `most` bytes.
+fn nameAt(address: usize, most: usize) -> []const u8 {
+    const at = bytes(address)
+    var length: usize = 0
+    while length < most && at[length] != 0 { length += 1 }
+    return at[0..length]
+}
+
+// Opens the object at `path` (NUL-terminated) into *library; false, with
+// *why saying why, when it is not one this loader takes or cannot be read
+// (*library is then as it was).
+pub fn open(path: [*]const u8, library: *Library, why: *Why) -> bool {
+    why.*.length = 0
+    if comptime builtin.os == builtin.Os.brixos {
+        say(why, "not supported: brixOS loads no shared object into a program")
+        return false
+    }
+    var loading: Loading = undefined
+    loading.base = 0
+    loading.span = 0
+    loading.file = std.fs.open(path, std.fs.READ_ONLY | CLOSE_ON_EXEC, 0)
+    if !std.fs.isValid(loading.file) { return refuse(why, "cannot be opened") }
+    const loaded = load(&loading, why)
+    _ = std.fs.close(loading.file)
+    // The one way out: what failed gives back all that was mapped.
+    if !loaded {
+        if loading.base != 0 { pages.unmap(loading.base, loading.span) }
+        return false
+    }
+    library.*.base = loading.base
+    library.*.span = loading.span
+    library.*.symbols = loading.base + loading.symbols
+    library.*.count = loading.count
+    library.*.strings = loading.base + loading.strings
+    library.*.stringsSize = loading.stringsSize
+    library.*.hash = loading.base + loading.hash
+    library.*.buckets = loading.buckets
+    return true
+}
+
+// Unmaps the object; its symbols' addresses are no longer to be used.
+pub fn close(library: *Library) -> void {
+    if library.*.base != 0 { pages.unmap(library.*.base, library.*.span) }
+    library.*.base = 0
+    library.*.span = 0
+    library.*.hash = 0
+    library.*.count = 0
+    library.*.buckets = 0
+}
+
+// The address of the symbol `name` the object defines; 0 when it has none.
+// It goes by the counts checked when the object loaded: a bucket and a
+// chain index within them, at most as many steps as there are symbols,
+// and an address inside the object (a symbol of a reserved section, an
+// absolute one among them, or one whose value lies past the object's
+// span is not found).
+pub fn symbol(library: *Library, name: []const u8) -> usize {
+    if library.*.base == 0 || library.*.hash == 0 || library.*.buckets == 0 { return 0 }
+    const buckets = library.*.buckets
+    const chains = library.*.count
+    var index = word32(library.*.hash + 8 + (hashOf(name) % buckets) * 4)
+    var steps: usize = 0
+    while index != 0 && index < chains && steps < chains {
+        const entry = library.*.symbols + index * 24
+        const offset = word32(entry)
+        const binding = bytes(entry)[4] >> 4
+        const section = word16(entry + 6)
+        const value = word64(entry + 8)
+        // (A global or weak symbol the object defines, inside it.)
+        if section != SHN_UNDEF && section < SHN_LORESERVE && (binding == 1 || binding == 2) && offset < library.*.stringsSize && value < library.*.span {
+            if std.text.same(nameAt(library.*.strings + offset, library.*.stringsSize - offset), name) {
+                return library.*.base + value
+            }
+        }
+        index = word32(library.*.hash + 8 + buckets * 4 + index * 4)
+        steps += 1
+    }
+    return 0
+}
+
+// The System V ABI's hash of a symbol's name (DT_HASH).
+fn hashOf(name: []const u8) -> usize {
+    var value: usize = 0
+    for byte in name {
+        value = ((value << 4) + @intCast(usize, byte)) & 0xffffffff
+        const high = value & 0xf0000000
+        if high != 0 { value = value ^ (high >> 24) }
+        value = value & ~high
+    }
+    return value
+}
+
+// `length` bytes of the file at `offset` into `address`, read on after a
+// short read; false at the end of the file or on an error.
+fn readAt(loading: *Loading, address: usize, length: usize, offset: usize, why: *Why) -> bool {
+    var done: usize = 0
+    while done < length {
+        const result = std.fs.pread(loading.*.file, bytes(address + done), length - done, offset + done)
+        if result == -4 { continue }
+        if result < 0 { return refuse(why, "cannot be read") }
+        if result == 0 { return refuse(why, "truncated: the file ends before what it says it holds") }
+        done += @intCast(usize, result)
+    }
+    return true
+}
+
+fn load(loading: *Loading, why: *Why) -> bool {
+    var before: std.fs.Stat = undefined
+    if std.fs.fileStatus(loading.*.file, &before) != 0 { return refuse(why, "its status cannot be read") }
+    if before.size < 64 { return refuse(why, "truncated: shorter than an ELF header") }
+    loading.*.size = @intCast(usize, before.size)
+    if !readHeaders(loading, why) { return false }
+    if !map(loading, why) { return false }
+    if !readDynamic(loading, why) { return false }
+    if !relocate(loading, why) { return false }
+    var after: std.fs.Stat = undefined
+    if std.fs.fileStatus(loading.*.file, &after) != 0 { return refuse(why, "its status cannot be read") }
+    if after.size != before.size || after.modifiedSeconds != before.modifiedSeconds || after.modifiedNanoseconds != before.modifiedNanoseconds {
+        return refuse(why, "changed while loading")
+    }
+    // Each segment its own access, now that nothing is written any more.
+    var index: usize = 0
+    while index < loading.*.segmentCount {
+        const segment = &loading.*.segments[index]
+        if !pages.protect(loading.*.base + segment.*.address, pageUp(segment.*.memorySize), protectionOf(segment.*.flags)) {
+            return refuse(why, "its pages cannot be given their access")
+        }
+        index += 1
+    }
+    return true
+}
+
+// mprotect's for a segment's flags (R, RX or RW: checked before).
+fn protectionOf(flags: usize) -> usize {
+    if flags == (PF_R | PF_X) { return 5 }
+    if flags == (PF_R | PF_W) { return 3 }
+    return 1
+}
+
+// The ELF header and the program headers: what the object is, its
+// segments, its dynamic section and its span.
+fn readHeaders(loading: *Loading, why: *Why) -> bool {
+    var header: [64]u8 = undefined
+    const at = @intFromPtr(&header)
+    if !readAt(loading, at, 64, 0, why) { return false }
+    if header[0] != 127 || header[1] != 69 || header[2] != 76 || header[3] != 70 { return refuse(why, "not an ELF file") }
+    if header[4] != 2 || header[5] != 1 || header[6] != 1 { return refuse(why, "not a 64-bit little-endian ELF file") }
+    if word16(at + 16) != 3 { return refuseNumber(why, "not a shared object (ELF type ", word16(at + 16)) }
+    if word16(at + 18) != 62 { return refuseNumber(why, "not for x86_64 (machine ", word16(at + 18)) }
+    const offset = word64(at + 32)
+    const count = word16(at + 56)
+    if word16(at + 54) != 56 { return refuse(why, "program headers of an unknown size") }
+    if count == 0 || count > MOST_HEADERS { return refuseNumber(why, "program headers: ", count) }
+    if !fits(offset, count * 56, loading.*.size) { return refuse(why, "truncated: its program headers lie past the end of the file") }
+    var table: [1792]u8 = undefined
+    const headers = @intFromPtr(&table)
+    if !readAt(loading, headers, count * 56, offset, why) { return false }
+    if !noCLibrary(loading, headers, count, why) { return false }
+    loading.*.segmentCount = 0
+    loading.*.hasDynamic = false
+    var end: usize = 0
+    var index: usize = 0
+    while index < count {
+        const entry = headers + index * 56
+        const kind = word32(entry)
+        const flags = word32(entry + 4)
+        if kind == PT_LOAD {
+            if !takeSegment(loading, entry, end, why) { return false }
+            const segment = &loading.*.segments[loading.*.segmentCount - 1]
+            end = pageUp(segment.*.address + segment.*.memorySize)
+        } else if kind == PT_DYNAMIC {
+            loading.*.dynamic = word64(entry + 16)
+            loading.*.dynamicSize = word64(entry + 32)
+            loading.*.hasDynamic = true
+        } else if kind == PT_GNU_STACK {
+            if (flags & PF_X) != 0 { return refuse(why, "asks for an executable stack (PT_GNU_STACK)") }
+        } else if kind == PT_INTERP {
+            return refuse(why, "names an interpreter (PT_INTERP)")
+        } else if kind == PT_TLS {
+            return refuse(why, "has thread-local storage (PT_TLS)")
+        } else if kind != PT_NULL && kind != PT_PHDR {
+            return refuseNumber(why, "a program header of type ", kind)
+        }
+        index += 1
+    }
+    if loading.*.segmentCount == 0 { return refuse(why, "has no segment to load") }
+    if !loading.*.hasDynamic { return refuse(why, "has no dynamic section") }
+    loading.*.span = end
+    return true
+}
+
+const NOT_IN_FILE: usize = 0xffffffffffffffff
+const MOST_LOOKED_AT: usize = 65536
+
+// `length` bytes of the file at `offset` into `address`, when the file
+// holds them; false otherwise, and nothing said (what looks before the
+// checks leaves the saying to them).
+fn peek(loading: *Loading, address: usize, length: usize, offset: usize) -> bool {
+    if !fits(offset, length, loading.*.size) { return false }
+    var done: usize = 0
+    while done < length {
+        const result = std.fs.pread(loading.*.file, bytes(address + done), length - done, offset + done)
+        if result == -4 { continue }
+        if result <= 0 { return false }
+        done += @intCast(usize, result)
+    }
+    return true
+}
+
+// The NUL-terminated name at `offset` of the file, of at most `most`
+// bytes (and 127), read into `into`.
+fn peekName(loading: *Loading, offset: usize, most: usize, into: *[128]u8) -> []const u8 {
+    var length = if most < 127 { most } else { 127 }
+    if offset >= loading.*.size { return "" }
+    if length > loading.*.size - offset { length = loading.*.size - offset }
+    if !peek(loading, @intFromPtr(into), length, offset) { return "" }
+    var end: usize = 0
+    while end < length && into.*[end] != 0 { end += 1 }
+    const view: [*]const u8 = unsafe { @ptrCast([*]const u8, into) }
+    return view[0..end]
+}
+
+// The file offset of `length` bytes at the virtual address `address` by
+// the PT_LOAD headers as they stand (before they are checked); NOT_IN_FILE
+// when no segment's bytes in the file hold them.
+fn fileOffset(loading: *Loading, headers: usize, count: usize, address: usize, length: usize) -> usize {
+    var index: usize = 0
+    while index < count {
+        const entry = headers + index * 56
+        if word32(entry) == PT_LOAD {
+            const offset = word64(entry + 8)
+            const start = word64(entry + 16)
+            const fileSize = word64(entry + 32)
+            if address >= start && fits(address - start, length, fileSize) && offset <= loading.*.size && address - start <= loading.*.size - offset {
+                const at = offset + (address - start)
+                if fits(at, length, loading.*.size) { return at }
+            }
+        }
+        index += 1
+    }
+    return NOT_IN_FILE
+}
+
+// The last part of a path.
+fn baseName(path: []const u8) -> []const u8 {
+    var start = path.length
+    while start > 0 && path[start - 1] != 47 { start -= 1 }
+    return path[start..path.length]
+}
+
+fn refuseNamed(why: *Why, before: []const u8, name: []const u8, after: []const u8) -> bool {
+    why.*.length = 0
+    say(why, before)
+    say(why, name)
+    say(why, after)
+    return false
+}
+
+// What shows that an object needs a C library, looked for before its
+// layout is checked (a C library's layout is not what this loader takes,
+// and the C library is the reason to give): an interpreter that is a C
+// library's loader, a DT_NEEDED of a C library, versions of a C
+// library's symbols (DT_VERNEED), an import of a C function. Read from
+// the file by the headers as they stand; where they cannot be followed
+// the checks after say what is wrong. False, with the reason, when the
+// object needs a C library.
+fn noCLibrary(loading: *Loading, headers: usize, count: usize, why: *Why) -> bool {
+    var name: [128]u8 = undefined
+    var dynamicOffset: usize = 0
+    var dynamicSize: usize = 0
+    var index: usize = 0
+    while index < count {
+        const entry = headers + index * 56
+        const kind = word32(entry)
+        if kind == PT_DYNAMIC {
+            dynamicOffset = word64(entry + 8)
+            dynamicSize = word64(entry + 32)
+        } else if kind == PT_INTERP {
+            const path = peekName(loading, word64(entry + 8), word64(entry + 32), &name)
+            if isCLibrary(baseName(path)) { return refuseNamed(why, "needs the C library (its interpreter is ", path, ")") }
+        }
+        index += 1
+    }
+    // The dynamic section's first 256 tags.
+    var table: [4096]u8 = undefined
+    const tags = if dynamicSize / 16 < 256 { dynamicSize / 16 } else { 256 }
+    const at = @intFromPtr(&table)
+    if tags == 0 || !peek(loading, at, tags * 16, dynamicOffset) { return true }
+    var strings: usize = 0
+    var stringsSize: usize = 0
+    var symbols: usize = 0
+    var hash: usize = 0
+    var gnuHash: usize = 0
+    var versions: usize = 0
+    var versionCount: usize = 0
+    var hasStrings = false
+    var hasSymbols = false
+    var hasHash = false
+    var hasGnuHash = false
+    var hasVersions = false
+    index = 0
+    while index < tags {
+        const tag = word64(at + index * 16)
+        const value = word64(at + index * 16 + 8)
+        if tag == DT_NULL { break }
+        if tag == DT_STRTAB {
+            strings = value
+            hasStrings = true
+        } else if tag == DT_STRSZ {
+            stringsSize = value
+        } else if tag == DT_SYMTAB {
+            symbols = value
+            hasSymbols = true
+        } else if tag == DT_HASH {
+            hash = value
+            hasHash = true
+        } else if tag == DT_GNU_HASH {
+            gnuHash = value
+            hasGnuHash = true
+        } else if tag == DT_VERNEED {
+            versions = value
+            hasVersions = true
+        } else if tag == DT_VERNEEDNUM {
+            versionCount = value
+        }
+        index += 1
+    }
+    if !hasStrings || stringsSize == 0 { return true }
+    const stringsAt = fileOffset(loading, headers, count, strings, stringsSize)
+    if stringsAt == NOT_IN_FILE { return true }
+    // The libraries it needs, and its own name.
+    index = 0
+    while index < tags {
+        const tag = word64(at + index * 16)
+        const value = word64(at + index * 16 + 8)
+        if tag == DT_NULL { break }
+        if tag == DT_NEEDED && value < stringsSize {
+            const needed = peekName(loading, stringsAt + value, stringsSize - value, &name)
+            if isCLibrary(needed) { return refuseNamed(why, "needs the C library (DT_NEEDED ", needed, ")") }
+        } else if tag == DT_SONAME && value < stringsSize {
+            const own = peekName(loading, stringsAt + value, stringsSize - value, &name)
+            if isCLibrary(own) { return refuseNamed(why, "needs the C library (it is ", own, ", DT_SONAME)") }
+        }
+        index += 1
+    }
+    // The files whose symbols' versions it needs (Elf64_Verneed: version,
+    // count, file, aux, next).
+    if hasVersions {
+        var entryAddress = versions
+        var seen: usize = 0
+        while seen < versionCount && seen < 64 {
+            var record: [16]u8 = undefined
+            const recordAt = fileOffset(loading, headers, count, entryAddress, 16)
+            if recordAt == NOT_IN_FILE || !peek(loading, @intFromPtr(&record), 16, recordAt) { break }
+            const file = word32(@intFromPtr(&record) + 4)
+            const next = word32(@intFromPtr(&record) + 12)
+            if file < stringsSize {
+                const needed = peekName(loading, stringsAt + file, stringsSize - file, &name)
+                if isCLibrary(needed) { return refuseNamed(why, "needs the C library (versions of the symbols of ", needed, ", DT_VERNEED)") }
+            }
+            if next == 0 || next > MOST_SPAN { break }
+            entryAddress += next
+            seen += 1
+        }
+    }
+    // The C functions it imports: its undefined symbols, as many as its
+    // hash table counts.
+    if !hasSymbols { return true }
+    var symbolCount: usize = 0
+    if hasHash {
+        var counts: [8]u8 = undefined
+        const countsAt = fileOffset(loading, headers, count, hash, 8)
+        if countsAt != NOT_IN_FILE && peek(loading, @intFromPtr(&counts), 8, countsAt) { symbolCount = word32(@intFromPtr(&counts) + 4) }
+    } else if hasGnuHash {
+        symbolCount = gnuSymbolCount(loading, headers, count, gnuHash)
+    }
+    if symbolCount > MOST_LOOKED_AT { symbolCount = MOST_LOOKED_AT }
+    var chunk: [1536]u8 = undefined
+    var first: usize = 0
+    while first < symbolCount {
+        const many = if symbolCount - first < 64 { symbolCount - first } else { 64 }
+        const chunkAt = fileOffset(loading, headers, count, symbols + first * 24, many * 24)
+        if chunkAt == NOT_IN_FILE || !peek(loading, @intFromPtr(&chunk), many * 24, chunkAt) { return true }
+        var k: usize = 0
+        while k < many {
+            const entry = @intFromPtr(&chunk) + k * 24
+            const offset = word32(entry)
+            if first + k > 0 && word16(entry + 6) == SHN_UNDEF && offset > 0 && offset < stringsSize {
+                const imported = peekName(loading, stringsAt + offset, stringsSize - offset, &name)
+                if isCName(imported) { return refuseNamed(why, "needs the C library (imports ", imported, ")") }
+            }
+            k += 1
+        }
+        first += many
+    }
+    return true
+}
+
+// How many symbols a GNU hash table (DT_GNU_HASH) covers: the highest
+// index its buckets give, walked to the end of its chain; 0 when it
+// cannot be read.
+fn gnuSymbolCount(loading: *Loading, headers: usize, count: usize, table: usize) -> usize {
+    var head: [16]u8 = undefined
+    const headAt = fileOffset(loading, headers, count, table, 16)
+    if headAt == NOT_IN_FILE || !peek(loading, @intFromPtr(&head), 16, headAt) { return 0 }
+    const buckets = word32(@intFromPtr(&head))
+    const offset = word32(@intFromPtr(&head) + 4)
+    const bloom = word32(@intFromPtr(&head) + 8)
+    if buckets == 0 || buckets > MOST_LOOKED_AT || bloom > MOST_LOOKED_AT { return 0 }
+    const bucketsAddress = table + 16 + bloom * 8
+    var highest: usize = 0
+    var word: [4]u8 = undefined
+    var index: usize = 0
+    while index < buckets {
+        const wordAt = fileOffset(loading, headers, count, bucketsAddress + index * 4, 4)
+        if wordAt == NOT_IN_FILE || !peek(loading, @intFromPtr(&word), 4, wordAt) { return 0 }
+        const value = word32(@intFromPtr(&word))
+        if value > highest { highest = value }
+        index += 1
+    }
+    if highest < offset { return offset }
+    const chains = bucketsAddress + buckets * 4
+    var symbol = highest
+    while symbol < MOST_LOOKED_AT {
+        const wordAt = fileOffset(loading, headers, count, chains + (symbol - offset) * 4, 4)
+        if wordAt == NOT_IN_FILE || !peek(loading, @intFromPtr(&word), 4, wordAt) { return 0 }
+        if (word32(@intFromPtr(&word)) & 1) != 0 { return symbol + 1 }
+        symbol += 1
+    }
+    return MOST_LOOKED_AT
+}
+
+// The PT_LOAD at `entry`, after the segments that end at `end`.
+fn takeSegment(loading: *Loading, entry: usize, end: usize, why: *Why) -> bool {
+    const flags = word32(entry + 4)
+    const offset = word64(entry + 8)
+    const address = word64(entry + 16)
+    const fileSize = word64(entry + 32)
+    const memorySize = word64(entry + 40)
+    if (flags & PF_W) != 0 && (flags & PF_X) != 0 { return refuse(why, "a segment both writable and executable") }
+    if flags != PF_R && flags != (PF_R | PF_X) && flags != (PF_R | PF_W) { return refuseNumber(why, "a segment with the flags ", flags) }
+    if address % PAGE != 0 || offset % PAGE != 0 { return refuse(why, "a segment not on a whole page") }
+    if address < end { return refuse(why, "segments that overlap or are out of order") }
+    if memorySize == 0 || fileSize > memorySize { return refuse(why, "a segment of the wrong size") }
+    if memorySize > MOST_SPAN || address > MOST_SPAN - memorySize { return refuse(why, "larger than 256 MiB") }
+    if !fits(offset, fileSize, loading.*.size) { return refuse(why, "truncated: a segment lies past the end of the file") }
+    if loading.*.segmentCount == MOST_HEADERS { return refuse(why, "too many segments") }
+    const segment = &loading.*.segments[loading.*.segmentCount]
+    segment.*.address = address
+    segment.*.offset = offset
+    segment.*.fileSize = fileSize
+    segment.*.memorySize = memorySize
+    segment.*.flags = flags
+    loading.*.segmentCount += 1
+    return true
+}
+
+// The span reserved without access, each segment's pages made writable
+// and its bytes read in (the rest of a segment stays zero).
+fn map(loading: *Loading, why: *Why) -> bool {
+    const base = pages.map(loading.*.span, true)
+    if base == 0 { return refuse(why, "no memory for it") }
+    loading.*.base = base
+    if !pages.protect(base, loading.*.span, 0) { return refuse(why, "its span cannot be reserved") }
+    var index: usize = 0
+    while index < loading.*.segmentCount {
+        const segment = &loading.*.segments[index]
+        if !pages.protect(base + segment.*.address, pageUp(segment.*.memorySize), 3) { return refuse(why, "its pages cannot be written") }
+        if !readAt(loading, base + segment.*.address, segment.*.fileSize, segment.*.offset, why) { return false }
+        index += 1
+    }
+    return true
+}
+
+// Whether `length` bytes at the virtual address `address` are bytes of a
+// segment read from the file (`writable`: of a writable segment, its
+// zeroed rest included).
+fn inSegment(loading: *Loading, address: usize, length: usize, writable: bool) -> bool {
+    var index: usize = 0
+    while index < loading.*.segmentCount {
+        const segment = &loading.*.segments[index]
+        if address >= segment.*.address {
+            if writable {
+                if (segment.*.flags & PF_W) != 0 && fits(address - segment.*.address, length, segment.*.memorySize) { return true }
+            } else if fits(address - segment.*.address, length, segment.*.fileSize) {
+                return true
+            }
+        }
+        index += 1
+    }
+    return false
+}
+
+// The C library's name for a DT_NEEDED, a C function's for an import.
+fn isCLibrary(name: []const u8) -> bool {
+    for prefix in C_LIBRARIES {
+        if std.text.startsWith(name, prefix) { return true }
+    }
+    return false
+}
+
+fn isCName(name: []const u8) -> bool {
+    for known in C_NAMES {
+        if std.text.same(name, known) { return true }
+    }
+    return false
+}
+
+// What a refused tag is called, "" for one that is taken, "?" for one
+// that is not known.
+fn refusal(tag: usize) -> []const u8 {
+    if tag == DT_HASH || tag == DT_STRTAB || tag == DT_SYMTAB || tag == DT_STRSZ || tag == DT_SYMENT { return "" }
+    if tag == DT_RELA || tag == DT_RELASZ || tag == DT_RELAENT || tag == DT_FLAGS || tag == DT_FLAGS_1 { return "" }
+    if tag == DT_DEBUG || tag == DT_SONAME || tag == DT_VERSYM || tag == DT_VERDEF || tag == DT_VERDEFNUM { return "" }
+    if tag == DT_NEEDED || tag == DT_GNU_HASH { return "" }
+    if tag == DT_INIT { return "runs code when loaded (DT_INIT)" }
+    if tag == DT_FINI { return "runs code when unloaded (DT_FINI)" }
+    if tag == DT_INIT_ARRAY || tag == DT_INIT_ARRAYSZ { return "runs code when loaded (DT_INIT_ARRAY)" }
+    if tag == DT_FINI_ARRAY || tag == DT_FINI_ARRAYSZ { return "runs code when unloaded (DT_FINI_ARRAY)" }
+    if tag == DT_PREINIT_ARRAY || tag == DT_PREINIT_ARRAYSZ { return "runs code when loaded (DT_PREINIT_ARRAY)" }
+    if tag == DT_VERNEED || tag == DT_VERNEEDNUM { return "needs versions of another object's symbols (DT_VERNEED)" }
+    if tag == DT_JMPREL || tag == DT_PLTRELSZ || tag == DT_PLTREL { return "binds calls lazily through a PLT (DT_JMPREL)" }
+    if tag == DT_PLTGOT { return "binds calls lazily through a PLT (DT_PLTGOT)" }
+    if tag == DT_REL || tag == DT_RELSZ || tag == DT_RELENT { return "has relocations without addends (DT_REL)" }
+    if tag == DT_RELR || tag == DT_RELRSZ || tag == DT_RELRENT { return "has packed relative relocations (DT_RELR)" }
+    if tag == DT_TEXTREL { return "has text relocations (DT_TEXTREL)" }
+    return "?"
+}
+
+// The dynamic section: refused tags, the C library first, then the
+// tables the symbols and the relocations are in.
+fn readDynamic(loading: *Loading, why: *Why) -> bool {
+    const dynamic = loading.*.dynamic
+    if loading.*.dynamicSize % 16 != 0 || !inSegment(loading, dynamic, loading.*.dynamicSize, false) { return refuse(why, "its dynamic section lies outside its segments") }
+    const most = if loading.*.dynamicSize / 16 < MOST_TAGS { loading.*.dynamicSize / 16 } else { MOST_TAGS }
+    var hasHash = false
+    var hasStrings = false
+    var hasStringsSize = false
+    var hasSymbols = false
+    var gnuHash = false
+    var flags: usize = 0
+    var symbolSize: usize = 24
+    var relocationSize: usize = 24
+    var refused: usize = 0
+    var unknown: usize = 0
+    var hasRefused = false
+    var hasUnknown = false
+    var ended = false
+    loading.*.relocations = 0
+    loading.*.relocationsSize = 0
+    var index: usize = 0
+    while index < most {
+        const entry = loading.*.base + dynamic + index * 16
+        const tag = word64(entry)
+        const value = word64(entry + 8)
+        if tag == DT_NULL {
+            ended = true
+            break
+        }
+        if tag == DT_HASH {
+            loading.*.hash = value
+            hasHash = true
+        } else if tag == DT_STRTAB {
+            loading.*.strings = value
+            hasStrings = true
+        } else if tag == DT_STRSZ {
+            loading.*.stringsSize = value
+            hasStringsSize = true
+        } else if tag == DT_SYMTAB {
+            loading.*.symbols = value
+            hasSymbols = true
+        } else if tag == DT_SYMENT {
+            symbolSize = value
+        } else if tag == DT_RELA {
+            loading.*.relocations = value
+        } else if tag == DT_RELASZ {
+            loading.*.relocationsSize = value
+        } else if tag == DT_RELAENT {
+            relocationSize = value
+        } else if tag == DT_FLAGS {
+            flags = value
+        } else if tag == DT_GNU_HASH {
+            gnuHash = true
+        }
+        const called = refusal(tag)
+        if called.length > 0 {
+            if called[0] == 63 {
+                if !hasUnknown { unknown = tag }
+                hasUnknown = true
+            } else {
+                if !hasRefused { refused = tag }
+                hasRefused = true
+            }
+        }
+        index += 1
+    }
+    if !ended { return refuse(why, "its dynamic section has no end (DT_NULL)") }
+    if !hasStrings || !hasStringsSize { return refuse(why, "has no string table (DT_STRTAB, DT_STRSZ)") }
+    if !inSegment(loading, loading.*.strings, loading.*.stringsSize, false) { return refuse(why, "its string table lies outside its segments") }
+    // The C library first: it is what an object we do not load most
+    // often needs.
+    index = 0
+    while index < most {
+        const entry = loading.*.base + dynamic + index * 16
+        const tag = word64(entry)
+        if tag == DT_NULL { break }
+        if tag == DT_NEEDED {
+            const name = neededName(loading, word64(entry + 8))
+            if isCLibrary(name) {
+                why.*.length = 0
+                say(why, "needs the C library (DT_NEEDED ")
+                say(why, name)
+                say(why, ")")
+                return false
+            }
+        }
+        index += 1
+    }
+    if hasHash {
+        if !takeSymbols(loading, hasSymbols, symbolSize, why) { return false }
+        if !noImports(loading, why) { return false }
+    }
+    index = 0
+    while index < most {
+        const entry = loading.*.base + dynamic + index * 16
+        const tag = word64(entry)
+        if tag == DT_NULL { break }
+        if tag == DT_NEEDED {
+            why.*.length = 0
+            say(why, "needs another object (DT_NEEDED ")
+            say(why, neededName(loading, word64(entry + 8)))
+            say(why, ")")
+            return false
+        }
+        index += 1
+    }
+    if hasRefused { return refuse(why, refusal(refused)) }
+    if hasUnknown { return refuseNumber(why, "unknown tag ", unknown) }
+    if !hasHash {
+        if gnuHash { return refuse(why, "has only a GNU hash table (DT_GNU_HASH), no DT_HASH") }
+        return refuse(why, "has no symbol hash table (DT_HASH)")
+    }
+    if (flags & DF_TEXTREL) != 0 { return refuse(why, "has text relocations (DF_TEXTREL)") }
+    if (flags & DF_STATIC_TLS) != 0 { return refuse(why, "uses static thread-local storage (DF_STATIC_TLS)") }
+    if relocationSize != 24 { return refuse(why, "relocations of an unknown size (DT_RELAENT)") }
+    if loading.*.relocationsSize % 24 != 0 || !inSegment(loading, loading.*.relocations, loading.*.relocationsSize, false) {
+        return refuse(why, "its relocations lie outside its segments")
+    }
+    return true
+}
+
+// A DT_NEEDED's name (`offset` into the string table).
+fn neededName(loading: *Loading, offset: usize) -> []const u8 {
+    if offset >= loading.*.stringsSize { return "(a name outside the string table)" }
+    return nameAt(loading.*.base + loading.*.strings + offset, loading.*.stringsSize - offset)
+}
+
+// The hash table and the symbol table it counts (DT_HASH's chain count is
+// the number of symbols).
+fn takeSymbols(loading: *Loading, hasSymbols: bool, symbolSize: usize, why: *Why) -> bool {
+    if !hasSymbols { return refuse(why, "has no symbol table (DT_SYMTAB)") }
+    if symbolSize != 24 { return refuse(why, "symbols of an unknown size (DT_SYMENT)") }
+    if !inSegment(loading, loading.*.hash, 8, false) { return refuse(why, "its hash table lies outside its segments") }
+    const buckets = word32(loading.*.base + loading.*.hash)
+    const chains = word32(loading.*.base + loading.*.hash + 4)
+    if buckets == 0 || !inSegment(loading, loading.*.hash, (2 + buckets + chains) * 4, false) { return refuse(why, "its hash table lies outside its segments") }
+    if chains == 0 || !inSegment(loading, loading.*.symbols, chains * 24, false) { return refuse(why, "its symbol table lies outside its segments") }
+    loading.*.count = chains
+    loading.*.buckets = buckets
+    return true
+}
+
+// No symbol the object only names: it would come from elsewhere, and
+// nothing is looked up elsewhere.
+fn noImports(loading: *Loading, why: *Why) -> bool {
+    var index: usize = 1
+    while index < loading.*.count {
+        const entry = loading.*.base + loading.*.symbols + index * 24
+        if word16(entry + 6) == SHN_UNDEF {
+            const offset = word32(entry)
+            const name = if offset < loading.*.stringsSize { nameAt(loading.*.base + loading.*.strings + offset, loading.*.stringsSize - offset) } else { "(a name outside the string table)" }
+            if name.length > 0 {
+                if isCName(name) { return refuseNamed(why, "needs the C library (imports ", name, ")") }
+                return refuseNamed(why, "imports ", name, " from another object (an extern declaration), and nothing is looked up elsewhere")
+            }
+        }
+        index += 1
+    }
+    return true
+}
+
+// Whether the 8 bytes at `offset` overlap the tables the loader and
+// symbol() read: the dynamic section, the hash table, the symbols, their
+// names, the relocations (all checked to lie within the span).
+fn intoTables(loading: *Loading, offset: usize) -> bool {
+    if overlaps(offset, loading.*.dynamic, loading.*.dynamicSize) { return true }
+    if overlaps(offset, loading.*.hash, (2 + loading.*.buckets + loading.*.count) * 4) { return true }
+    if overlaps(offset, loading.*.symbols, loading.*.count * 24) { return true }
+    if overlaps(offset, loading.*.strings, loading.*.stringsSize) { return true }
+    return overlaps(offset, loading.*.relocations, loading.*.relocationsSize)
+}
+
+fn overlaps(offset: usize, start: usize, length: usize) -> bool { return offset < start + length && start < offset + 8 }
+
+// The relocations: R_X86_64_GLOB_DAT words of a writable segment get the
+// address of a symbol the object defines; R_X86_64_NONE is passed over.
+fn relocate(loading: *Loading, why: *Why) -> bool {
+    var at: usize = 0
+    while at < loading.*.relocationsSize {
+        const entry = loading.*.base + loading.*.relocations + at
+        const offset = word64(entry)
+        const info = word64(entry + 8)
+        const kind = info & 0xffffffff
+        const index = info >> 32
+        if kind == R_X86_64_GLOB_DAT {
+            if index == 0 || index >= loading.*.count { return refuse(why, "a relocation names no symbol of the object") }
+            const symbolEntry = loading.*.base + loading.*.symbols + index * 24
+            const section = word16(symbolEntry + 6)
+            if section == SHN_UNDEF || section >= SHN_LORESERVE { return refuse(why, "a relocation names a symbol the object does not define") }
+            const value = word64(symbolEntry + 8)
+            if value >= loading.*.span { return refuse(why, "a symbol lies outside the object") }
+            if !inSegment(loading, offset, 8, true) { return refuse(why, "a relocation writes outside its writable segments") }
+            if intoTables(loading, offset) { return refuse(why, "a relocation writes into the object's own tables") }
+            const place = bytes(loading.*.base + offset)
+            const address = loading.*.base + value
+            var byte: usize = 0
+            while byte < 8 {
+                place[byte] = @intCast(u8, (address >> @intCast(u6, byte * 8)) & 255)
+                byte += 1
+            }
+        } else if kind != R_X86_64_NONE {
+            return refuseNumber(why, "a relocation of type ", kind)
+        }
+        at += 24
+    }
+    return true
+}

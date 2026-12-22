@@ -185,8 +185,8 @@ desktop	host/impulsectl	projects/init/tool.mlx
 desktop	host/nexus	projects/network/main.mlx
 desktop	host/mlx-net	projects/network/tool.mlx
 compositor	host/kepler	projects/desktop/compositor/main.mlx
-compositor	host/libmlx-shell.so	--shared projects/desktop/compositor/shell_module.mlx
-compositor	host/libmlx-render.so	--shared projects/desktop/compositor/render_module.mlx
+compositor	host/libmlx-shell.so	--shared --no-libc projects/desktop/compositor/shell_module.mlx
+compositor	host/libmlx-render.so	--shared --no-libc projects/desktop/compositor/render_module.mlx
 nebula	host/nebula	projects/nebula/main.mlx
 observatory	host/mlx-observatory	projects/observatory/main.mlx
 brixos	brixos/mlx4	--target=x86_64-brixos compiler/selfhost/main.mlx

@@ -151,11 +151,15 @@ every frame whole says nothing: its frame is compared with the one
 before (the other of the panel's two buffers still holds it), and the
 rectangle that differs is what the compositor is told changed
 (`wl_surface.damage`): a clock's digits, an icon under the pointer. An
-app that keeps what it drew calls `host.keepFrames` once; its draw then
-finds the frame before in the canvas whenever `host.kept` says so (not
-for the first frame, after a resize, or when the GPU draws), draws only
-what changed and names it with `host.damage`, or says `host.unchanged`
-(no frame goes out). `std.ui.terminal.update` is such a draw: it keeps
+app that keeps what it drew calls `host.keepFrames(host, true)`; its draw
+then finds the frame before in the canvas whenever `host.kept` says so
+(not for the first frame, after a resize, or when the GPU draws), draws
+only what changed and names it with `host.damage`, or says
+`host.unchanged` (no frame goes out). An app that draws parts only now
+and then (Nebula while a stroke is painted) says before each frame which
+it will be: off again, the frame is drawn whole into the other buffer and
+compared as before, where a whole frame drawn into the kept one would be
+all damage. `std.ui.terminal.update` is such a draw: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
 (`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
@@ -233,6 +237,7 @@ const host = @import("std.ui.host")
 pub fn main(arguments: [][*]const u8) -> !void {
     const state = newState()     // its std.ui.view.Ui, theme, fonts
     state.*.host = host.create(options(), @ptrCast(*anyopaque, state), draw, onEvent).?
+    host.offerGpu(state.*.host)   // draw on the GPU where Vulkan works
     try host.open(state.*.host, arguments)
     try host.run(state.*.host)
 }
@@ -245,6 +250,17 @@ export fn ANativeActivity_onCreate(activity: usize, saved_state: usize, saved_st
 ```
 
 `create` only allocates, so the app has its host before the first event.
+`offerGpu`, before `open`, asks for the GPU canvas: the app then draws on
+the GPU when a Vulkan device works (`MLX_CANVAS=cpu` still keeps it on the
+CPU). An app that does not call it draws on the CPU and links none of the
+GPU's opening (`std.ui.gpu_canvas.offer` makes `open` reachable, and
+without it the compiler leaves `std.vulkan` out): on Linux no Vulkan
+driver path and not the system's dynamic linker that loads Mesa's
+drivers, so the program is static, as every program is on brixOS (where
+`std.vulkan.system` has no C function). Nebula, which composes its canvas
+pixel by pixel, is such an app. A program on `std.ui.wayland.panel`
+itself asks with `panel.offerGpu()` before `connect`; on Android the
+activity always looks for Vulkan.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
 logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
@@ -278,7 +294,7 @@ middle click.
 
 | Platform | Drawn by | Input |
 | --- | --- | --- |
-| Linux (`std.ui.wayland.panel`) | the GPU (linux-dmabuf or shared memory) or the CPU | pointer, wheel, keyboard (`std.xkb`), drag and drop |
+| Linux (`std.ui.wayland.panel`) | the GPU (linux-dmabuf or shared memory) when the app offered it (`offerGpu`), else the CPU | pointer, wheel, keyboard (`std.xkb`), drag and drop |
 | Android | the GPU (`std.ui.gpu_canvas` into a `VK_KHR_android_surface` swapchain, frames by `AChoreographer`), the CPU into the locked window without Vulkan | the finger is the left button; dragged past a slop it scrolls (`EVENT_WHEEL`, no click), held still it is the right button; keys (a hardware or the on-screen keyboard) as Linux codes; `$HOME` is the app's `internalDataPath` |
 
 ```mlx

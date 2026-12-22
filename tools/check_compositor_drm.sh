@@ -58,8 +58,8 @@ trap 'rm -rf -- "$work"' EXIT
 "$compiler" --quiet projects/desktop/terminal/main.mlx -o "$work/vector"
 "$python" tools/fake_drm_session.py "$work/kepler" "$work/vector" --renderer "$renderer" "${screenshot[@]}"
 echo "--- with the shell and the renderer as shared objects (--modules)"
-"$compiler" --quiet --shared projects/desktop/compositor/shell_module.mlx -o "$work/libmlx-shell.so"
-"$compiler" --quiet --shared projects/desktop/compositor/render_module.mlx -o "$work/libmlx-render.so"
+"$compiler" --quiet --shared --no-libc projects/desktop/compositor/shell_module.mlx -o "$work/libmlx-shell.so"
+"$compiler" --quiet --shared --no-libc projects/desktop/compositor/render_module.mlx -o "$work/libmlx-render.so"
 MLX_COMPOSITOR_MODULES="$work" "$python" tools/fake_drm_session.py "$work/kepler" "$work/vector" --renderer "$renderer"
 if [[ $renderer == vulkan ]]; then
     echo "--- with the output copied into the dumb buffers"

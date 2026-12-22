@@ -17,15 +17,26 @@
 // Status.unsupported (the mode in the report's `space`). Each layer
 // record becomes a paint layer of its rectangle (outside the canvas too),
 // its opacity, its blend key's mode (the list below), visibility (flags
-// bit 1), alpha lock ("transparency protected", flags bit 0) and clipping
-// (inherit alpha); its name from its "luni" block (UTF-16) or else its
-// Pascal name (Latin-1). Groups come from "lsct" blocks: the records go
-// from the lowest to the topmost, a group's divider (3) below its layers
-// and the group's own record (1 open, 2 closed: folded) above them, its
-// mode "pass" a pass-through group. Channels: red, green, blue (grey),
-// alpha (-1); user masks (-2) and others are passed over. Raw and
-// PackBits channel data are read, ZIP (2, 3) is not (such a channel stays
-// empty and the report's `skipped` is set). A file without layers is the
+// bit 1), alpha lock ("transparency protected", flags bit 0) and clipping;
+// its name from its "luni" block (UTF-16) or else its Pascal name
+// (Latin-1). Clipping: Photoshop clips a layer to the one layer below it
+// (the base) and its run of clipped layers above; Nebula's inherit alpha
+// clips to all below it in its group. So a base with its clipped layers
+// becomes a group of them (named after the base, with the base's mode,
+// opacity and visibility; the base Normal inside, the clipped ones
+// inheriting alpha), except where the two are the same: a base at the
+// bottom of an isolated group (or of the image) in Normal mode, where the
+// clipped layers simply inherit alpha. Groups come from "lsct" blocks
+// ("lsdk" too, what Photoshop writes for groups nested deeper): the
+// records go from the lowest to the topmost, a group's divider (3) below
+// its layers and the group's own record (1 open, 2 closed: folded) above
+// them, its mode "pass" a pass-through group. Channels: red, green, blue
+// (grey), alpha (-1); user masks (-2) and others are passed over. Raw,
+// PackBits and ZIP (2; 3, with prediction: zlib) channel data are read; a
+// channel of another compression, or ZIP data that is damaged, stays
+// empty and sets the report's `skipped` (an alpha channel so: the layer
+// is transparent; a layer without an alpha channel is opaque in its
+// rectangle). A file without layers is the
 // merged image as one layer "Background" (alpha from its fourth channel,
 // a grey one's second). Not read: 16-bit layers kept in an "Lr16" block
 // (the merged image is read then), layer masks, effects, text, smart
@@ -42,7 +53,12 @@
 // canvas, and sets the report's `lossy`. What a PSD has no word for is written as
 // ora.flatten() makes it (filter layers in Normal mode: the composite
 // stays where what is below them is opaque) and sets the report's `lossy`,
-// as does a mode without a blend key (written as "norm").
+// as does a mode without a blend key (written as "norm"), a layer that
+// inherits alpha where Photoshop's clipping (written for it) means
+// otherwise (see Reading: anything but a run on the bottom layer of an
+// isolated group in Normal), a layer with more than one key of an
+// animation (only the frame shown is written) and painting assistants
+// held for the image (core/assistants.mlx: PSD has no place for them).
 //
 // Blend keys (Photoshop's, and Krita's reading of them): norm Normal, diss
 // Dissolve, dark Darken, "mul " Multiply, idiv Color Burn, lbrn Linear
@@ -53,6 +69,7 @@
 // Exclusion, fsub Subtract, fdiv Divide, "hue " Hue, "sat " Saturation,
 // colr Color, "lum " Luminosity.
 const std = @import("std")
+const flate = @import("std.flate")
 const png = @import("./png.mlx")
 const ora = @import("./ora.mlx")
 const formats = @import("./formats.mlx")
@@ -64,6 +81,7 @@ const image_module = @import("../core/image.mlx")
 const render = @import("../core/render.mlx")
 const blend = @import("../core/blend.mlx")
 const scratch = @import("../core/scratch.mlx")
+const assistants = @import("../core/assistants.mlx")
 
 pub const Allocator = std.allocator.Allocator
 pub const Report = ora.Report
@@ -213,6 +231,8 @@ const Channel = struct {
 
 // How a channel's rows are read, a band at a time.
 const Cursor = struct {
+    // The bytes the rows are in: the file's, or a ZIP channel unpacked.
+    source: []const u8
     // The place of the channel's colour in a pixel (16: red, 8: green, 0:
     // blue, 24: alpha; 32: grey into all three).
     shift: u32
@@ -313,7 +333,8 @@ fn readBlocks(bytes: []const u8, at: usize, end: usize, record: *Record) -> void
                 record.*.unicodeAt = data + 4
                 record.*.unicodeLength = units
             }
-        } else if (key == 0x6C736374 || key == 0x6C736476) && length >= 4 {
+        } else if (key == 0x6C736374 || key == 0x6C73646B) && length >= 4 {
+            // "lsct", or "lsdk" (what Photoshop writes for a group nested deeper).
             record.*.section = get32(bytes, data)
             if length >= 12 && get32(bytes, data + 4) == 0x3842494D { record.*.sectionKey = @intCast(u32, get32(bytes, data + 8)) }
         }
@@ -409,7 +430,7 @@ fn shiftOf(id: i64, grey: bool, shift: *u32) -> bool {
 // One row of a channel (`width` samples) into `row`; false when its data
 // is damaged.
 fn channelRow(r: *Reading, cursor: *Cursor, width: usize, row: [*]u8) -> bool {
-    const bytes = r.*.bytes
+    const bytes = cursor.*.source
     const size = width * (r.*.depth / 8)
     if cursor.*.compression == 0 {
         if size > cursor.*.end - cursor.*.at { return false }
@@ -448,8 +469,9 @@ fn mergeRow(row: [*]const u8, width: usize, depth: usize, shift: u32, into: [*]u
 }
 
 // The pixels the cursors read, `width` x `height`, into `device` at
-// (left, top), a band of 64 rows at a time. damaged for data that is.
-fn readPixels(r: *Reading, cursors: [*]Cursor, count: usize, width: usize, height: usize, left: i32, top: i32, device: *device_module.Device) -> formats.Status {
+// (left, top), a band of 64 rows at a time, each pixel `fill` before the
+// channels are put in. damaged for data that is.
+fn readPixels(r: *Reading, cursors: [*]Cursor, count: usize, width: usize, height: usize, left: i32, top: i32, device: *device_module.Device, fill: u32) -> formats.Status {
     const pool = scratch.common()
     const mark = scratch.mark(pool)
     const band = scratch.words(pool, width * 64)
@@ -459,7 +481,7 @@ fn readPixels(r: *Reading, cursors: [*]Cursor, count: usize, width: usize, heigh
     var y: usize = 0
     while status == formats.Status.ok && y < height {
         const rows = if height - y < 64 { height - y } else { 64 }
-        device_module.fillWords(band.?, width * rows, 0xFF000000)
+        device_module.fillWords(band.?, width * rows, fill)
         var index: usize = 0
         while status == formats.Status.ok && index < count {
             var line: usize = 0
@@ -488,7 +510,56 @@ fn readPixels(r: *Reading, cursors: [*]Cursor, count: usize, width: usize, heigh
     return status
 }
 
-// A layer's channels into its device. A channel in ZIP is passed over.
+// A ZIP channel's data (`stored` bytes at `from`: a zlib stream) unpacked
+// into `into`, exactly `size` bytes: `width` samples of `depth` bits a
+// row; with `predicted` (compression 3) each sample was stored as its
+// difference from the one before it in its row. False for data that is
+// damaged or of another size.
+fn unzipChannel(allocator: Allocator, from: [*]const u8, stored: usize, into: [*]u8, size: usize, width: usize, depth: usize, predicted: bool) -> bool {
+    var inflater: flate.Inflater = undefined
+    if flate.inflaterInit(&inflater, allocator, flate.Format.zlib) != flate.Status.ok { return false }
+    var consumed: usize = 0
+    var produced: usize = 0
+    var done = false
+    while true {
+        var progress: flate.Progress = undefined
+        const status = flate.inflaterRun(&inflater, from + consumed, stored - consumed, into + produced, size - produced, &progress)
+        consumed += progress.consumed
+        produced += progress.produced
+        if status == flate.Status.done {
+            done = true
+            break
+        }
+        if status != flate.Status.ok || (progress.consumed == 0 && progress.produced == 0) { break }
+    }
+    flate.inflaterEnd(&inflater)
+    if !done || produced != size { return false }
+    if predicted && width > 1 {
+        const row_bytes = width * (depth / 8)
+        var row: usize = 0
+        while row * row_bytes < size {
+            const line = into + row * row_bytes
+            var x: usize = 1
+            while x < width {
+                if depth == 16 {
+                    const sum = ((@intCast(u32, line[x * 2 - 2]) << 8) | @intCast(u32, line[x * 2 - 1])) +% ((@intCast(u32, line[x * 2]) << 8) | @intCast(u32, line[x * 2 + 1]))
+                    line[x * 2] = @intCast(u8, (sum >> 8) & 255)
+                    line[x * 2 + 1] = @intCast(u8, sum & 255)
+                } else {
+                    line[x] = line[x] +% line[x - 1]
+                }
+                x += 1
+            }
+            row += 1
+        }
+    }
+    return true
+}
+
+// A layer's channels into its device: raw, PackBits and ZIP (with and
+// without prediction). A channel of another compression, or whose ZIP
+// data cannot be unpacked, stays empty (its byte 0 in every pixel: an
+// alpha channel so leaves the layer transparent) and is reported.
 fn readLayerPixels(r: *Reading, record: *const Record, device: *device_module.Device, report: *Report) -> formats.Status {
     const width = record.*.right - record.*.left
     const height = record.*.bottom - record.*.top
@@ -496,15 +567,40 @@ fn readLayerPixels(r: *Reading, record: *const Record, device: *device_module.De
     if width > LARGEST || height > LARGEST { return formats.Status.tooLarge }
     if record.*.left < 0 - ora.FARTHEST || record.*.left > ora.FARTHEST || record.*.top < 0 - ora.FARTHEST || record.*.top > ora.FARTHEST { return formats.Status.tooLarge }
     var cursors: [5]Cursor = undefined
+    // The ZIP channels unpacked (given back below).
+    var unpacked: [5]usize = undefined
+    var unpackedCount: usize = 0
+    const size = @intCast(usize, width) * @intCast(usize, height) * (r.*.depth / 8)
     var count: usize = 0
     var index: usize = 0
+    var alpha = false
+    var status = formats.Status.ok
     const bytes = r.*.bytes
-    while index < record.*.count && count < 5 {
+    while status == formats.Status.ok && index < record.*.count && count < 5 {
         const channel = r.*.channels.items()[record.*.first + index]
         index += 1
         var shift: u32 = 0
-        if !shiftOf(channel.id, r.*.grey, &shift) || channel.length < 2 { continue }
+        if !shiftOf(channel.id, r.*.grey, &shift) { continue }
+        if shift == 24 { alpha = true }
+        if channel.length < 2 { continue }
         const compression = get16(bytes, channel.at)
+        if compression == 2 || compression == 3 {
+            const memory = r.*.allocator.alloc(if size == 0 { 1 } else { size }, 16)
+            if memory == null {
+                status = formats.Status.noMemory
+                break
+            }
+            if !unzipChannel(r.*.allocator, bytes.pointer + channel.at + 2, channel.length - 2, memory.?, size, @intCast(usize, width), r.*.depth, compression == 3) {
+                r.*.allocator.free(memory.?, if size == 0 { 1 } else { size }, 16)
+                report.*.skipped = true
+                continue
+            }
+            unpacked[unpackedCount] = @intFromPtr(memory.?)
+            unpackedCount += 1
+            cursors[count] = Cursor.{ .source = memory.?[0..size], .shift = shift, .compression = 0, .at = 0, .countAt = 0, .end = size }
+            count += 1
+            continue
+        }
         if compression > 1 {
             report.*.skipped = true
             continue
@@ -513,13 +609,25 @@ fn readLayerPixels(r: *Reading, record: *const Record, device: *device_module.De
         const count_at = at
         if compression == 1 {
             at += @intCast(usize, height) * 2
-            if at > channel.at + channel.length { return formats.Status.damaged }
+            if at > channel.at + channel.length {
+                status = formats.Status.damaged
+                break
+            }
         }
-        cursors[count] = Cursor.{ .shift = shift, .compression = compression, .at = at, .countAt = count_at, .end = channel.at + channel.length }
+        cursors[count] = Cursor.{ .source = bytes, .shift = shift, .compression = compression, .at = at, .countAt = count_at, .end = channel.at + channel.length }
         count += 1
     }
-    // Without an alpha channel the layer is opaque in its rectangle.
-    return readPixels(r, &cursors, count, @intCast(usize, width), @intCast(usize, height), @intCast(i32, record.*.left), @intCast(i32, record.*.top), device)
+    // Without an alpha channel the layer is opaque in its rectangle; with
+    // one it is what that channel says (nothing where it was not read).
+    if status == formats.Status.ok {
+        status = readPixels(r, &cursors, count, @intCast(usize, width), @intCast(usize, height), @intCast(i32, record.*.left), @intCast(i32, record.*.top), device, if alpha { 0 } else { 0xFF000000 })
+    }
+    var freed: usize = 0
+    while freed < unpackedCount {
+        unsafe { r.*.allocator.free(@ptrFromInt([*]u8, unpacked[freed]), if size == 0 { 1 } else { size }, 16) }
+        freed += 1
+    }
+    return status
 }
 
 // A record's name into the node.
@@ -612,6 +720,62 @@ fn buildTree(r: *Reading, image: *image_module.Image, report: *Report) -> format
     return formats.Status.ok
 }
 
+// Photoshop's clipping masks as inheriting alpha. A layer clipped in
+// Photoshop shows only where the base under it (the nearest layer below
+// that is not clipped) has pixels, and the base's mode and opacity are
+// those of the base and its clipped layers together; inheriting alpha
+// clips to all that is below in the group. The two are the same where
+// the base is the lowest layer of a group that is isolated (or of the
+// image) and in Normal mode: such a run stays as it is. Elsewhere the
+// base and the layers clipped to it go into an isolated group of their
+// own, which takes the base's name, mode, opacity and visibility (the
+// base Normal, opaque and shown in it). A clipped layer at the bottom of
+// a group (no base) stays as it is. False without memory (the tree is
+// whole then).
+fn clipGroups(image: *image_module.Image, group: *node_module.Node) -> bool {
+    var index: usize = 0
+    while index < node_module.childCount(group) {
+        const child = node_module.childAt(group, index)
+        if child.*.kind == node_module.GROUP && !clipGroups(image, child) { return false }
+        index += 1
+    }
+    var base: usize = 0
+    while base < node_module.childCount(group) {
+        const first = node_module.childAt(group, base)
+        var end = base + 1
+        while end < node_module.childCount(group) && node_module.childAt(group, end).*.inheritAlpha { end += 1 }
+        const isolated = group.*.parent == null || !group.*.passThrough
+        if first.*.inheritAlpha || end == base + 1 || (base == 0 && isolated && first.*.blend == blend.NORMAL) {
+            base = end
+            continue
+        }
+        const made = ora.newNode(image, node_module.GROUP, node_module.nameOf(first))
+        if made == null { return false }
+        const wrapper = made.?
+        if !wrapper.*.children.ensureUnusedCapacity(end - base) || !node_module.insert(group, wrapper, base) {
+            node_module.destroy(wrapper)
+            return false
+        }
+        // (Room was made: the moves cannot fail.)
+        var moved: usize = 0
+        while moved < end - base {
+            const taken = node_module.childAt(group, base + 1)
+            node_module.detach(taken)
+            _ = node_module.insert(wrapper, taken, moved)
+            moved += 1
+        }
+        wrapper.*.passThrough = false
+        wrapper.*.blend = first.*.blend
+        wrapper.*.opacity = first.*.opacity
+        wrapper.*.visible = first.*.visible
+        first.*.blend = blend.NORMAL
+        first.*.opacity = 255
+        first.*.visible = true
+        base += 1
+    }
+    return true
+}
+
 // The merged image (at `at`: its compression, then the channels) as one
 // layer "Background"; `alpha`: its fourth (grey: second) channel is alpha.
 fn readMerged(r: *Reading, image: *image_module.Image, at: usize, channels: usize, alpha: bool) -> formats.Status {
@@ -635,7 +799,7 @@ fn readMerged(r: *Reading, image: *image_module.Image, at: usize, channels: usiz
     var index: usize = 0
     while index < used {
         var shift: u32 = if index == colours { 24 } else if r.*.grey { 32 } else { 16 - @intCast(u32, index) * 8 }
-        cursors[index] = Cursor.{ .shift = shift, .compression = compression, .at = place, .countAt = count_at, .end = bytes.length }
+        cursors[index] = Cursor.{ .source = bytes, .shift = shift, .compression = compression, .at = place, .countAt = count_at, .end = bytes.length }
         // The next channel begins where this one's rows end.
         if compression == 0 {
             place += row_bytes * height
@@ -656,7 +820,7 @@ fn readMerged(r: *Reading, image: *image_module.Image, at: usize, channels: usiz
         node_module.destroy(made.?)
         return formats.Status.noMemory
     }
-    return readPixels(r, &cursors, used, width, height, 0, 0, made.?.*.device.?)
+    return readPixels(r, &cursors, used, width, height, 0, 0, made.?.*.device.?, 0xFF000000)
 }
 
 // The name of a colour mode not read here.
@@ -763,6 +927,7 @@ pub fn read(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult, 
     if status == formats.Status.ok {
         if layers > 0 {
             status = buildTree(r, made.?, report)
+            if status == formats.Status.ok && !clipGroups(made.?, made.?.*.root) { status = formats.Status.noMemory }
         } else {
             status = readMerged(r, made.?, layers_end, channels, merged_alpha)
         }
@@ -786,10 +951,13 @@ pub fn read(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult, 
     return formats.Status.ok
 }
 
-// read() as io/formats.mlx's list calls it.
+// read() as io/formats.mlx's list calls it (the report kept as the last
+// one: ora.last()).
 pub fn readImage(allocator: Allocator, bytes: []const u8, into: *formats.LoadResult) -> formats.Status {
     var report: Report = undefined
-    return read(allocator, bytes, into, &report)
+    const status = read(allocator, bytes, into, &report)
+    ora.keepLast(&report)
+    return status
 }
 
 // ---------------------------------------------------------------------------
@@ -990,8 +1158,27 @@ fn keptArea(w: *Writing, exact: geom.Rect) -> geom.Rect {
     return geom.intersect(exact, image_module.bounds(w.*.image))
 }
 
+// Whether a layer that inherits alpha, child `index` of `group`, clips
+// in Photoshop as it does here (see clipGroups): the lowest child is in
+// Normal mode and inherits no alpha, those between it and this one all
+// do, and the group is isolated (or the image's root).
+fn clipsAlike(group: *node_module.Node, index: usize) -> bool {
+    if index == 0 || (group.*.parent != null && group.*.passThrough) { return false }
+    const lowest = node_module.childAt(group, 0)
+    if lowest.*.inheritAlpha || node_module.isMask(lowest.*.kind) || lowest.*.blend != blend.NORMAL { return false }
+    var between: usize = 1
+    while between < index {
+        if !node_module.childAt(group, between).*.inheritAlpha { return false }
+        between += 1
+    }
+    return true
+}
+
 fn writeLayers(w: *Writing, group: *node_module.Node) -> void {
-    for child in group.*.children.items() {
+    for child, index in group.*.children.items() {
+        // Inheriting alpha is written as Photoshop's clipping, which
+        // differs where it clips to more than one layer.
+        if child.*.inheritAlpha && !node_module.isMask(child.*.kind) && !clipsAlike(group, index) { w.*.lossy = true }
         if w.*.failed { return }
         if node_module.isMask(child.*.kind) { continue }
         var empty_lengths = [4]usize{ 2, 2, 2, 2 }
@@ -1042,7 +1229,9 @@ pub fn write(image: *image_module.Image, options: *const formats.SaveOptions, in
     w.*.data = std.ArrayList(u8).init(allocator)
     w.*.count = 0
     w.*.failed = false
-    w.*.lossy = false
+    // (A layer's other frames of an animation are not kept, nor the
+    // painting assistants held for the image: PSD has no place for them.)
+    w.*.lossy = ora.animated(image) || assistants.heldText(image.*.number).length > 0
     writeLayers(w, image.*.root)
     const begun = into.*.count()
     const out = into
@@ -1092,8 +1281,11 @@ pub fn write(image: *image_module.Image, options: *const formats.SaveOptions, in
     return formats.Status.ok
 }
 
-// write() as io/formats.mlx's list calls it.
+// write() as io/formats.mlx's list calls it (the report kept as the last
+// one: ora.last()).
 pub fn writeImage(image: *image_module.Image, options: *const formats.SaveOptions, into: *std.ArrayList(u8)) -> formats.Status {
     var report: Report = undefined
-    return write(image, options, into, &report)
+    const status = write(image, options, into, &report)
+    ora.keepLast(&report)
+    return status
 }

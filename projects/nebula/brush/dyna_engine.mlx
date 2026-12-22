@@ -27,17 +27,28 @@
 // 1 + 49 mass^2 is added to the nib's speed, which then loses the drag,
 // and the nib moves by it; its speed in pixels a millisecond (by the
 // times of the pen's points; where no time passed, the width stays what
-// it was) sets the width. The ribbon from the nib's place two steps ago
-// through the last one to this one is filled at once (so that the
-// pieces of a ribbon overlap and no seam shows where they meet). The nib
-// starts at the first dab, at rest: a tap paints nothing. Each copy of a
-// dab (mirrored) has its own nib. Not done: Krita's shapes other than
+// it was) sets the width. On an indirect target (wash) the ribbon from
+// the nib's place two steps ago through the last one to this one is
+// filled at once (so that the pieces of a ribbon overlap and no seam
+// shows where they meet; the overlay's cap keeps the overlap from
+// counting twice). On a direct target (build-up) each piece is filled
+// once, through what the stroke has covered so far: a pixel takes only
+// what its coverage grows by, so the ribbon lands at the stroke's
+// opacity, with no seam and nothing painted twice where pieces overlap
+// (nor where the ribbon crosses itself). The nib starts at the first
+// dab, at rest: a tap paints nothing. Each copy of a dab (mirrored,
+// wrapped around) has its own nib; a wrapped twin back in over the
+// image's edge starts at rest again. Not done: Krita's shapes other than
 // the ribbon (circles, lines, wire, polygons).
 const math = @import("std.math")
 const types = @import("./types.mlx")
 const geom = @import("../core/geom.mlx")
 const raster = @import("../core/raster.mlx")
 const table = @import("../core/table.mlx")
+const pixel = @import("../core/pixel.mlx")
+const device_module = @import("../core/device.mlx")
+const mask_module = @import("../core/mask.mlx")
+const scratch = @import("../core/scratch.mlx")
 // (The ink the procedural engines share lives in the sketch engine's
 // module.)
 const ink_module = @import("./sketch_engine.mlx")
@@ -110,8 +121,12 @@ const Nib = struct {
 
 const Own = struct {
     ink: *ink_module.Ink
-    nibs: [8]Nib
-    started: [8]bool
+    nibs: [36]Nib
+    started: [36]bool
+    // Build-up: how much of every pixel the stroke's pieces have covered
+    // (made at the first piece; null before, or without memory: then the
+    // pieces are filled as on an overlay).
+    covered: ?*device_module.Device
 }
 
 fn ownOf(stroke: *types.Stroke) -> *Own {
@@ -129,6 +144,7 @@ fn begin(stroke: *types.Stroke) -> bool {
     }
     const own: *Own = unsafe { @ptrCast(*Own, memory.?) }
     own.*.ink = ink.?
+    own.*.covered = null
     var slot: usize = 0
     while slot < SLOTS {
         own.*.started[slot] = false
@@ -142,6 +158,7 @@ fn free(stroke: *types.Stroke) -> void {
     if stroke.*.engineState == 0 { return }
     const own = ownOf(stroke)
     const allocator = stroke.*.allocator
+    if own.*.covered != null { device_module.destroy(own.*.covered.?) }
     ink_module.inkDestroy(own.*.ink, allocator)
     unsafe { allocator.free(@ptrCast([*]u8, own), @sizeOf(Own), 16) }
     stroke.*.engineState = 0
@@ -155,7 +172,7 @@ fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
     // (A copy that has no nib of its own paints nothing.)
     if slot >= SLOTS { return geom.empty() }
     const nib = &own.*.nibs[slot]
-    if !own.*.started[slot] {
+    if !own.*.started[slot] || dab.*.fresh {
         nib.*.x = dab.*.x
         nib.*.y = dab.*.y
         nib.*.vx = 0.0
@@ -224,7 +241,16 @@ fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
         const ly = nib.*.y + nib.*.acrossY * half
         const rx = nib.*.x - nib.*.acrossX * half
         const ry = nib.*.y - nib.*.acrossY * half
-        if nib.*.sections >= 1 {
+        if ink.*.direct && own.*.covered == null { own.*.covered = mask_module.create(stroke.*.allocator, false) }
+        if nib.*.sections >= 1 && ink.*.direct && own.*.covered != null {
+            // Build-up: this piece alone, through what is covered.
+            raster.moveTo(path, nib.*.newer[0], nib.*.newer[1])
+            raster.lineTo(path, lx, ly)
+            raster.lineTo(path, rx, ry)
+            raster.lineTo(path, nib.*.newer[2], nib.*.newer[3])
+            raster.close(path)
+            layOnce(own, path)
+        } else if nib.*.sections >= 1 {
             // Left side forward, right side back: one shape over the last
             // two pieces.
             if nib.*.sections >= 2 {
@@ -252,6 +278,54 @@ fn paint(stroke: *types.Stroke, dab: *const types.Dab) -> Rect {
     nib.*.penY = dab.*.y
     nib.*.time = dab.*.point.time
     return ink_module.inkBox(ink)
+}
+
+// Build-up: `path` through the ink where it covers more than the stroke
+// has covered so far (it is empty after).
+fn layOnce(own: *Own, path: *raster.Path) -> void {
+    const ink = own.*.ink
+    if ink.*.usable && !ink.*.idle && ink.*.strength != 0 && !raster.isEmpty(path) {
+        raster.fill(path, raster.NONZERO, ink.*.antialias, ink.*.area, layRow, own)
+    }
+    raster.clear(path)
+}
+
+// raster.fill's sink for layOnce: a row of the piece's coverage. The
+// covered amount a rises to a' = a + coverage (at most all), and the ink
+// lays t = (a' - a) / (1 - opacity a) of it: over what a already laid,
+// that makes opacity a' in all (1 - opacity a') = (1 - opacity a)
+// (1 - opacity t)).
+fn layRow(context: *anyopaque, y: i32, x: i32, coverage: [*]const u8, length: usize) -> void {
+    const own: *Own = unsafe { @ptrCast(*Own, context) }
+    const ink = own.*.ink
+    const pool = scratch.common()
+    const mark = scratch.mark(pool)
+    const room = scratch.bytes(pool, length * 2)
+    if room != null {
+        const had = room.?
+        const now = room.? + length
+        const span = geom.rect(x, y, @intCast(i32, length), 1)
+        mask_module.readBytes(own.*.covered.?, span, had, length)
+        // The opacity a whole coverage lays (0-255).
+        const opacity = @intCast(u64, pixel.mul(ink.*.opacity, ink.*.strength))
+        var index: usize = 0
+        while index < length {
+            const before = @intCast(u64, had[index])
+            var after = before + @intCast(u64, coverage[index])
+            if after > 255 { after = 255 }
+            now[index] = @intCast(u8, after)
+            var laid: u64 = 0
+            if after > before {
+                laid = ((after - before) * 65025 * 2 + (65025 - opacity * before)) / ((65025 - opacity * before) * 2)
+                if laid > 255 { laid = 255 }
+            }
+            had[index] = @intCast(u8, laid)
+            index += 1
+        }
+        _ = mask_module.writeBytes(own.*.covered.?, span, now, length)
+        ink_module.inkRow(ink, y, x, had, length)
+    }
+    scratch.release(pool, mark)
 }
 
 const ENGINES = [1]types.Engine{

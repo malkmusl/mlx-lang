@@ -144,7 +144,8 @@ order within a directory. Manifests for another architecture
 (`library_arch` other than 64) or without `ICD.library_path` are skipped; a
 relative library path is resolved against the manifest's directory.
 
-**`openDriver(&driver, manifest, allocator)`** `dlopen`s the library, calls
+**`openDriver(&driver, manifest, allocator)`** `dlopen`s the library
+(through `std.vulkan.system`), calls
 `vk_icdNegotiateLoaderICDInterfaceVersion` offering interface 5 and
 requiring at least 3 (so the driver owns `VkSurfaceKHR` objects), takes
 `vk_icdGetInstanceProcAddr` (and `vk_icdGetPhysicalDeviceProcAddr` from
@@ -155,6 +156,23 @@ manifest in order.
 itself a loader and takes its `vkGetInstanceProcAddr`:
 `loader.SYSTEM_LOADER_ANDROID` (`libvulkan.so`, the only way in on Android)
 or `loader.SYSTEM_LOADER_LINUX` (`libvulkan.so.1`, when layers are wanted).
+
+`std.vulkan.system` (`std/src/vulkan/system.mlx`) declares C functions
+for the one exception our programs have (the only other std module that
+declares any is `std.android`, the NDK's bindings): the system's drivers (Mesa's
+and other vendors' shared objects, linked against glibc) can be loaded
+only by glibc's own `dlopen`, and Android's `libvulkan.so` only by
+bionic's. A program links it, and so becomes a dynamically linked
+executable naming the system's interpreter, only when it reaches one of
+those calls: one that draws on the GPU (it offers std.ui's GPU canvas)
+or opens Vulkan itself. Every other shared object is loaded by
+`std.library`, which refuses one that needs a C library. On brixOS there
+are no foreign drivers: the driver is linked into the programs that use
+it (`offer`), `system.brixos.mlx` declares no C function,
+`findDrivers` and `openDriver` find and open only the drivers linked into
+the program (no manifest, no system library) and `openSystemLoader` opens
+nothing, so every program there is static. `tools/check_program_linking.sh` holds
+the programs to this, and `tools/check_c_declarations.sh` the sources.
 
 A `Driver` is one implementation: unlike the Khronos loader, the ICD path
 does not merge several drivers' physical devices into one instance and
@@ -378,8 +396,8 @@ current.
   exporter such as `/dev/udmabuf`), so on it the client's dma-buf path is
   exercised with `--test-memfd-dmabuf`: shared memory offered as a dma-buf,
   which Mesa's import accepts.
-- Android: `std.vulkan.loader` uses `dlopen`/`dlsym` from `libdl.so`, which
-  the aarch64-android target links. Enum results such as `VkResult` are
+- Android: `std.vulkan.loader` uses `dlopen`/`dlsym` (`std.vulkan.system`)
+  from `libdl.so`, which the aarch64-android target links. Enum results such as `VkResult` are
   sign-extended after calls through function pointers on both backends
   (`tests/252_negative_enum_runtime.mlx` covers the in-memory part;
   `tools/emulate_vulkan_android.py` checks `VK_ERROR_OUT_OF_DATE_KHR` on

@@ -66,7 +66,7 @@ build() {
     fi
     for kind in "${kinds[@]}"; do
         local target="$directory/libmlx-$kind.so"
-        if "$compiler" --quiet --shared "projects/desktop/compositor/${kind}_module.mlx" -o "$target.next"; then
+        if "$compiler" --quiet --shared --no-libc "projects/desktop/compositor/${kind}_module.mlx" -o "$target.next"; then
             mv "$target.next" "$target"
             echo "built $target"
         else

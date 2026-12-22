@@ -11,7 +11,9 @@
 # (typing into it must still reach its shell, through handlers moved to the
 # new code), place the next windows the new way and show the red
 # background. Then a shell built for a changed record (a field added to
-# state.Surface) must be refused while the compositor carries on.
+# state.Surface) and a renderer built without --no-libc (it needs
+# libc.so.6, which std.library refuses) must be refused while the
+# compositor carries on.
 #
 #   tools/check_compositor_modules.sh [compiler] [cpu|vulkan]
 set -euo pipefail
@@ -38,8 +40,8 @@ xkbcli compile-keymap --layout us > "$work/us.xkb"
 build_modules() {
     local sources=$1 output=$2
     mkdir -p "$output"
-    "$compiler" --quiet --shared "$sources/projects/desktop/compositor/shell_module.mlx" -o "$output/libmlx-shell.so"
-    "$compiler" --quiet --shared "$sources/projects/desktop/compositor/render_module.mlx" -o "$output/libmlx-render.so"
+    "$compiler" --quiet --shared --no-libc "$sources/projects/desktop/compositor/shell_module.mlx" -o "$output/libmlx-shell.so"
+    "$compiler" --quiet --shared --no-libc "$sources/projects/desktop/compositor/render_module.mlx" -o "$output/libmlx-render.so"
 }
 build_modules . "$work/modules"
 # The desktop is copied; what it imports from the rest of projects (the
@@ -56,18 +58,16 @@ done
 # wallpaper or the aurora), a row at a time by copyRow, for the CPU
 # renderer's frames and the Vulkan renderer's static buffer alike: the
 # changed renderer fills the rows red instead.
-python3 - "$work/changed/projects/desktop/compositor/background.mlx" <<'PY'
+python3 - "$work/changed/projects/desktop/compositor" <<'PY'
 import sys
-path = sys.argv[1]
+base = sys.argv[1]
+path = base + "/background.mlx"
 text = open(path).read()
 background = "    state.copyPixels(into, compositor.*.background + (y * compositor.*.backgroundWidth + x) * 4, count)\n"
 assert text.count(background) == 1
 text = text.replace(background, "    state.fillPixels(into, count, 4278190080 | (200 << 16))\n")
 open(path, "w").write(text)
-PY
-python3 - "$work/changed/projects/desktop/compositor/scene.mlx" <<'PY'
-import sys
-path = sys.argv[1]
+path = base + "/scene.mlx"
 text = open(path).read()
 spacing = "    compositor.*.nextWindowX += 40\n"
 assert text.count(spacing) == 1
@@ -85,6 +85,8 @@ open(path, "w").write(text)
 PY
 build_modules "$work/changed" "$work/changed-modules"
 build_modules "$work/layout" "$work/layout-modules"
+mkdir -p "$work/c-modules"
+"$compiler" --quiet --shared projects/desktop/compositor/render_module.mlx -o "$work/c-modules/libmlx-render.so"
 
 # Installs a module the way tools/build_compositor_modules.sh does: a new
 # file renamed over the old one.
@@ -127,7 +129,7 @@ WAYLAND_DISPLAY=host-modules timeout 60 "$work/kepler" --verbose --renderer "$re
     --modules "$work/modules" --terminal "$work/vector" --run "$work/vector" > "$work/compositor.log" 2>&1 &
 compositor_pid=$!
 # While the terminal runs: the changed modules, then (after the screenshot)
-# a shell for another layout. The compositor looks at the files twice a
+# a shell for another layout and a renderer that needs the C library. The compositor looks at the files twice a
 # second and loads one once it stayed the same for half a second, waking
 # at least once a second: the session goes on for 4.5 seconds after the
 # last one, room for that.
@@ -136,6 +138,7 @@ install_module "$work/changed-modules/libmlx-render.so"
 install_module "$work/changed-modules/libmlx-shell.so"
 sleep 7
 install_module "$work/layout-modules/libmlx-shell.so"
+install_module "$work/c-modules/libmlx-render.so"
 status=0
 wait "$compositor_pid" || status=$?
 wait "$host_pid" || { echo "test host failed:" >&2; cat "$work/host.log" >&2; exit 1; }
@@ -172,3 +175,7 @@ echo "ok   the reloaded modules' changes show: new window placement, a red backg
 grep -q "libmlx-shell.so: it was built for records laid out differently" "$work/compositor.log" || fail "a shell built for another layout was not refused"
 grep -q "^modules: loaded .*libmlx-shell.so (version 3" "$work/compositor.log" && fail "a shell built for another layout was loaded"
 echo "ok   a module built for changed records is refused and the compositor carries on"
+
+grep -q "libmlx-render.so: the loader refused it (needs the C library (DT_NEEDED libc.so.6))" "$work/compositor.log" || fail "a renderer that needs the C library was not refused for it"
+grep -q "^modules: loaded .*libmlx-render.so (version 3)" "$work/compositor.log" && fail "a renderer that needs the C library was loaded"
+echo "ok   a module built without --no-libc is refused for needing the C library and the compositor carries on"

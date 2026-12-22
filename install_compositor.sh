@@ -139,13 +139,44 @@ if [[ -x "$bindir/kepler" ]]; then
         ok "kepler runs (it rejects an unknown option)"
     fi
 fi
+# number FILE OFFSET BYTES: the little-endian number at OFFSET of FILE.
+number() {
+    local hex reversed="" at
+    hex=$(od -An -tx1 -j"$2" -N"$3" "$1" | tr -d ' \n')
+    for ((at = ${#hex} - 2; at >= 0; at -= 2)); do reversed+=${hex:at:2}; done
+    echo $((16#${reversed:-0}))
+}
+# needs_c FILE: what in the shared object FILE asks for the C library (an
+# interpreter, a DT_NEEDED: what `mlx4 --shared` writes without
+# --no-libc), which std.library refuses; nothing when there is none.
+needs_c() {
+    local file=$1 offset count index header kind dynamic=0 size=0 tag
+    offset=$(number "$file" 32 8)
+    count=$(number "$file" 56 2)
+    for ((index = 0; index < count && index < 64; index++)); do
+        header=$((offset + index * 56))
+        kind=$(number "$file" "$header" 4)
+        if ((kind == 3)); then echo "it names an interpreter (PT_INTERP)"; return; fi
+        if ((kind == 2)); then
+            dynamic=$(number "$file" $((header + 8)) 8)
+            size=$(number "$file" $((header + 32)) 8)
+        fi
+    done
+    for ((index = 0; index < size / 16 && index < 1024; index++)); do
+        tag=$(number "$file" $((dynamic + index * 16)) 8)
+        if ((tag == 0)); then return; fi
+        if ((tag == 1)); then echo "it names a library (DT_NEEDED)"; return; fi
+    done
+}
 modules=${MLX_COMPOSITOR_MODULES:-$HOME/.local/lib/kepler}
 for module in libmlx-shell.so libmlx-render.so; do
     if [[ -f "$modules/$module" ]]; then
-        if [[ "$(od -An -tx1 -j16 -N2 "$modules/$module" | tr -d ' ')" == "0300" ]]; then
-            ok "$modules/$module (loaded by the session, again when rebuilt; $(date -r "$modules/$module" '+%F %T'))"
-        else
+        if [[ "$(od -An -tx1 -j16 -N2 "$modules/$module" | tr -d ' ')" != "0300" ]]; then
             bad "$modules/$module is not a shared object; rebuild it: tools/build_compositor_modules.sh"
+        elif reason=$(needs_c "$modules/$module") && [[ -n "$reason" ]]; then
+            bad "$modules/$module needs the C library: $reason, built without --no-libc; kepler refuses it and keeps what runs (at start-up its built-in copy); rebuild it: tools/build_compositor_modules.sh"
+        else
+            ok "$modules/$module (loaded by the session, again when rebuilt; $(date -r "$modules/$module" '+%F %T'))"
         fi
     else
         note "no $modules/$module: the compositor runs its built-in copy (tools/build_compositor_modules.sh builds it)"

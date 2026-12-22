@@ -3,13 +3,18 @@
 #   - its tests (projects/nebula/test.sh: the engine, the brushes, the
 #     filters, the file formats, the widgets and the program as a whole,
 #     each built for Linux and for brixOS and run here);
-#   - the program builds for both systems;
+#   - the program builds for both systems, and both builds are static:
+#     no interpreter, no dynamic section, no shared library, and nothing
+#     of std.vulkan in them (Nebula draws on the CPU and never offers
+#     std.ui's GPU canvas, so no Vulkan driver path is linked);
 #   - played by a script without a window (nebula --script): a new image,
 #     a stroke that becomes one step of the history, undo and redo by
 #     their keys, the eraser, the frame saved as a picture;
 #   - in a window under tools/wayland-test-host: it says it draws on the
 #     CPU, its window shows the canvas with the image on it, a stroke
-#     dragged over the canvas paints, Ctrl+Z takes it back;
+#     dragged over the canvas paints, Ctrl+Z takes it back; the header
+#     at its top has the prism line along its bottom, and the window's
+#     title names the document, with "*" while it has changes;
 #   - on a screen smaller than its 1280 x 800 (the host gives the window
 #     bounds of 1000 x 700, as brixOS's desktop gives the screen without
 #     its bars) the window opens at the bounds, not past them; under
@@ -39,6 +44,30 @@ echo "ok   nebula's tests: $(grep -c '^ok' "$work/tests.log") passed, for Linux 
 "$compiler" --quiet projects/nebula/main.mlx -o "$work/nebula" || fail "nebula does not build"
 "$compiler" --quiet --target=x86_64-brixos projects/nebula/main.mlx -o "$work/nebula-brixos" || fail "nebula does not build for brixOS"
 echo "ok   nebula builds for Linux and for brixOS"
+# What in FILE makes it more than a static program of our own: its
+# interpreter, dynamic section and libraries, and the std.vulkan
+# functions it holds; nothing when there is none.
+not_static() {
+    local file=$1 found="" needed vulkan
+    readelf -lW "$file" > "$work/headers"
+    grep -q 'Requesting program interpreter' "$work/headers" && found+="an interpreter, "
+    grep -Eq '^ +DYNAMIC ' "$work/headers" && found+="a dynamic section, "
+    needed=$(readelf -dW "$file" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+    [[ -z "$needed" ]] || found+="shared libraries (${needed% }), "
+    vulkan=$(readelf -sW "$file" | awk '$8 ~ /^std\/src\/vulkan\// { count++ } END { print count + 0 }')
+    (( vulkan == 0 )) || found+="$vulkan functions of std.vulkan, "
+    echo "${found%, }"
+}
+# (The negative control: a program that offers the GPU canvas is found.)
+printf '%s\n' 'const gpu_canvas = @import("std.ui.gpu_canvas")' 'pub fn main() -> u8 {' '    gpu_canvas.offer()' '    return 13' '}' > "$work/offers.mlx"
+"$compiler" --quiet "$work/offers.mlx" -o "$work/offers" || fail "the negative control does not build"
+control=$(not_static "$work/offers")
+[[ "$control" == *interpreter*std.vulkan* ]] || fail "the negative control: a program offering the GPU canvas was not found (${control:-static})"
+for build in nebula nebula-brixos; do
+    found=$(not_static "$work/$build")
+    [[ -z "$found" ]] || fail "$build is not a static program of its own: it has $found"
+done
+echo "ok   both builds are static, with nothing of std.vulkan (a program offering the GPU canvas has $control)"
 
 # Played by a script.
 cat > "$work/first.script" <<EOF
@@ -127,6 +156,35 @@ assert at(stroke, 640, 340) == (255, 255, 255), at(stroke, 640, 340)
 assert at(undone, 640, 400) == (255, 255, 255), at(undone, 640, 400)
 PY
 echo "ok   in a window: the canvas shown, a stroke painted, Ctrl+Z takes it back"
+# The header along the window's top (ui/header.mlx, 44 pixels tall at
+# scale 1): the prism line lies in its last row, from 12 pixels in to
+# the right edge; the header's glass is above it and left of it. The
+# line runs from prism(0) at the left to prism(2) at the right, so its
+# two ends differ and each of its pixels has a colour, not a grey.
+python3 - "$work/start.ppm" <<'PY' || fail "the header's prism line" "$work/app.log"
+import sys
+data = open(sys.argv[1], 'rb').read()
+header, size, depth, pixels = data.split(b'\n', 3)
+width, height = map(int, size.split())
+def at(x, y): return tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+def apart(a, b): return sum(abs(p - q) for p, q in zip(a, b))
+glass = at(0, 42)
+assert all(at(x, 42) == glass for x in range(width)), "the row above the line is not plain glass"
+assert all(at(x, 43) == glass for x in range(12)), [at(x, 43) for x in range(12)]
+for x in range(12, width):
+    line = at(x, 43)
+    assert max(line) - min(line) >= 40, (x, line)
+    assert apart(line, glass) >= 60, (x, line, glass)
+    assert apart(line, at(x, 44)) >= 60, (x, line, at(x, 44))
+left, right = at(12, 43), at(width - 1, 43)
+assert apart(left, right) >= 100, (left, right)
+PY
+# The window's title names the document, with "*" while it has changes:
+# after the stroke and again without it after Ctrl+Z.
+titles=$(sed -n 's/^host: title //p' "$work/app.log.host" | grep -v '^Nebula$' | tr '\n' '|')
+[[ "$titles" == "Untitled-1 - Nebula|Untitled-1 * - Nebula|Untitled-1 - Nebula|" ]] \
+    || fail "the window's titles: \"$titles\"" "$work/app.log.host"
+echo "ok   in a window: the header's prism line, the document's name in the title, \"*\" while it has changes"
 
 # On a smaller screen: the window fits the bounds it is given.
 cat > "$work/bounds.script" <<EOF
