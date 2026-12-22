@@ -448,3 +448,36 @@ unsigned also trap on a negative value, and from unsigned to a signed T
 of the same or smaller width on a value above T's maximum. Run the
 tree's tests first: callers may rely on the truncation and need a mask
 before the cast.
+
+## CF-2: arms after `else` and duplicate arms are accepted and ignored
+
+Rule (control-flow.xml, Match, `NoUnreachableArm`, written down with
+this finding; the spec was silent): `else` is the last arm and there is
+one; an arm wholly covered by the arms before it is MLX-E4005, as are an
+arm after `else` and a second `else`.
+
+    fn id(x: u8) -> u8 { return x }
+    fn main() -> u8 {
+        return match id(3) {
+            1 => 1
+            else => 13
+            3 => 7
+        }
+    }
+
+mlx4: compiles and exits 13: the `3 => 7` arm after `else` is dropped
+without a word. `match id(3) { 3 => 13  3 => 7  else => 1 }` compiles
+too, its second `3` arm never reachable. Under the rule both are
+refused. (Exits 13 either way: the program shows the dropped arm, not a
+wrong result.)
+
+Where: compiler/selfhost/ir/lower.mlx `lowerMatch` stops at the `else`
+arm (`has_else = true`, then `break`), so later arms are never lowered;
+sema (sema/control_flow.mlx, the `ast.Tag.match_statement` branch, and
+the match expression in sema/declarations.mlx) checks each arm's pattern
+on its own and never against the arms before it. mlx0 refuses a second
+`else` (compiler/bootstrap/semantic/control_flow/match.zig).
+
+Change: in the same sema pass as the CF-1 exhaustiveness check, refuse
+an arm after `else`, a second `else`, and an arm whose value, member or
+range the earlier arms already cover, with MLX-E4005.
