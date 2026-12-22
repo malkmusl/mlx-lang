@@ -159,7 +159,8 @@ bars, and `blurs in part N`: the kept blurs of which a frame blurred a
 part again, because something changed below the surface there; while a
 window wobbles, opens or is previewed `flat pictures N drawn M kept`: the
 windows drawn flat to be bent or scaled, and those taken as the frame
-before left them; and, last
+before left them; `frames in parts N of M parts`: the frames composed in
+more than one part of the output, and the parts they had together; and, last
 in the brackets with any renderer, `stall N`: the loop's longest time
 between two waits in the period, microseconds, in which no input and no
 client was served. With the card's frames handed in and shown at their
@@ -249,6 +250,7 @@ picture is the same; the file is read again while the compositor runs
 | `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons) in each frame that draws it; on, those come from what the card keeps, and the title's text is drawn over them | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
 | `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
 | `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-damage-list = off` | composes the one rectangle around everything that changed; on, each part of the output that changed is composed and written into the display's picture for itself, up to eight of them, two made one where the rectangle around both is not much more than the two or a blur or a title bar to be drawn whole reaches into both | no `frames in parts` |
 | `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
 | `card-hidden-surfaces = off` | draws a surface that lies wholly under an opaque one all the same (uploads it, makes its blur, draws its bar), unless the opaque one covers all the frame draws | - |
 | `card-kept-flat = off` | draws a wobbling window flat into its buffer anew in every frame before it is bent; on, the flat picture stays there and is drawn again only when the window is another (a commit in it, its title or the numbers in it, the focus, a lit button, its size, the look) or something else drew into the buffer (a second window that wobbles, one that opens, a preview); a window moved sideways has the prism line on its bar drawn again, which goes by where on the output it lies | `flat pictures N drawn 0 kept` (while a window wobbles) |
@@ -265,7 +267,7 @@ card: off by the settings: kept blurs, part frames
 
 To find which part a wrong picture or a slow frame comes from, turn them
 off one at a time, blurs in part, kept blurs, kept title bars and kept
-flat pictures first (they are the ones that can show something stale), then part frames; `renderer = cpu`
+flat pictures first (they are the ones that can show something stale), then the damage as a list and part frames; `renderer = cpu`
 takes the card out of the compositor altogether (programs have their own
 switch, `canvas = cpu` in the same file).
 
@@ -1320,7 +1322,14 @@ that part before it is recorded, and one with nothing in it is not
 recorded at all. A blur made out of the frame has all it reads in that
 part (the damage takes a touched blur in whole while this renderer
 composes, which keeps none). Where an XRGB surface covers the part,
-nothing under it is drawn. A frame with nothing to compose, write or copy
+nothing under it is drawn. What changed is a short list of rectangles that
+do not touch (`scene.mlx`, "Damage as a list, for the card's renderer"):
+each is composed as a frame of its own, one after the other in the one
+command buffer, and written into the display's picture for itself, so two
+windows that draw at the two ends of a wide output do not have the card
+draw what lies between them. What is copied out of the card's memory, a
+capture, the further displays and the CPU renderer take the one rectangle
+around them. A frame with nothing to compose, write or copy
 out asks the card nothing. Frames that draw a window scaled (growing open,
 the previews) and the first frame into a buffer are composed whole.
 

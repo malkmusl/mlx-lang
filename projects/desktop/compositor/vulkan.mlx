@@ -73,9 +73,10 @@ const Surface = state.Surface
 const Pool = state.Pool
 const Buffer = state.Buffer
 
-// The glyphs of the titles one frame draws at the most (a title is 64 of
-// them at the most: compositor.run): 64 windows' titles.
+// The glyphs of the titles one frame draws at the most (a title is
+// TITLE_LONGEST of them at the most: compositor.run): 64 windows' titles.
 const TITLE_GLYPHS: u32 = 4096
+const TITLE_LONGEST: usize = 64
 
 pub const Renderer = struct {
     context: *gpu.Context
@@ -190,6 +191,9 @@ pub const Renderer = struct {
     flatColumn: i32
     warpGrid: *gpu.Buffer
     warpSlot: usize
+    // The window each slot of the frame is of: a window that lies in more
+    // than one part of a frame has one slot.
+    warpOf: [16]usize
     // What blits draw into: the frame, or the scratch buffer (its size,
     // and where its top-left lies on the output).
     targetWidth: u32
@@ -970,7 +974,7 @@ fn presentPart(renderer: *Renderer, part: ui.Rect) -> void {
     unsafe {
         if !gpu.dispatch(renderer.*.context, renderer.*.present, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
     }
-    renderer.*.wrote = @intCast(usize, part.width) * @intCast(usize, part.height) * 4
+    renderer.*.wrote += @intCast(usize, part.width) * @intCast(usize, part.height) * 4
 }
 
 // The last frame composed (slot 0, in device memory), all of it, copied
@@ -2082,7 +2086,10 @@ fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
 // warp kernel. False when it cannot be (no kernel, too big, too many):
 // it is then drawn flat.
 fn drawBent(compositor: *Compositor, renderer: *Renderer, address: usize, focused: bool) -> bool {
-    if !renderer.*.hasWarp || renderer.*.failed || renderer.*.warpSlot >= WARP_SLOTS { return false }
+    if !renderer.*.hasWarp || renderer.*.failed { return false }
+    var slot: usize = 0
+    while slot < renderer.*.warpSlot && renderer.*.warpOf[slot] != address { slot += 1 }
+    if slot >= WARP_SLOTS { return false }
     const surface = state.surfaceAt(address)
     const rest = scene.restBounds(surface)
     if rest.width <= 0 || rest.height <= 0 { return false }
@@ -2096,8 +2103,10 @@ fn drawBent(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     drawFlat(compositor, renderer, address, focused, rest)
     if renderer.*.failed { return true }
     // Its control points, then the bend.
-    const slot = renderer.*.warpSlot
-    renderer.*.warpSlot += 1
+    if slot == renderer.*.warpSlot {
+        renderer.*.warpSlot += 1
+        renderer.*.warpOf[slot] = address
+    }
     const words: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.warpGrid.*.address + slot * WARP_WORDS_PER_WINDOW * 4) }
     var point: usize = 0
     while point < WARP_WORDS_PER_WINDOW {
@@ -2475,69 +2484,27 @@ fn finishFrame(compositor: *Compositor) -> bool {
     return true
 }
 
-fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
-    const renderer = rendererOf(compositor)
-    const context = renderer.*.context
-    renderer.*.target = renderer.*.targets[slot].*.buffer
-    renderer.*.offset = renderer.*.targetOffsets[slot]
-    renderer.*.failed = false
-    whyKept = false
-    renderer.*.maskFlags = 0
-    renderer.*.blurSlot = 0
-    renderer.*.warpSlot = 0
-    renderer.*.targetWidth = @intCast(u32, compositor.*.width)
-    renderer.*.targetHeight = @intCast(u32, compositor.*.height)
-    renderer.*.originX = 0
-    renderer.*.originY = 0
-    renderer.*.offscreen = false
-    renderer.*.composed += 1
-    if renderer.*.testFailure == 2 && renderer.*.composed == 3 { return false }
-    // What is composed: what the slot lacks, or all of the output.
-    const output = scene.outputRect(compositor)
-    var clip = ui.rect(output.x, output.y, output.width, output.height)
-    // (All of it as well with the settings' card-part-frames off.)
-    if renderer.*.whole[slot] && !drawsScaled(compositor) && !compositor.*.noPartFrames { clip = ui.intersect(compositor.*.composeRegion, output) }
+// Whether the titles of the windows shown fit into a frame's glyphs when
+// each is drawn in every one of `parts` parts.
+fn titlesFit(compositor: *const Compositor, parts: usize) -> bool {
+    var titles: usize = 0
+    var index: usize = 0
+    while index < compositor.*.stack.length {
+        const address = state.listAt(compositor.*.stack, index)
+        index += 1
+        if state.surfaceAt(address).*.role == state.ROLE_TOPLEVEL && scene.shown(address) { titles += 1 }
+    }
+    return titles * parts * TITLE_LONGEST <= @intCast(usize, TITLE_GLYPHS)
+}
+
+// All of the scene in the part `clip` of the output, from the background
+// (or the topmost surface that hides everything under it there) up to the
+// pointer.
+fn composePart(compositor: *Compositor, renderer: *Renderer, clip: ui.Rect) -> void {
     renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
-    // (Until this frame is on the card whole, the slot holds none: a
-    // frame that fails leaves it half drawn.)
-    const held = renderer.*.whole[slot]
-    renderer.*.whole[slot] = false
-    // Nothing to compose, nothing to write into the picture or to copy
-    // out, nobody capturing: the slot's frame is the scene, and the card
-    // is asked nothing.
-    compositor.*.framePixels += compositor.*.width * compositor.*.height
-    if held && ui.isEmpty(clip) && !renderer.*.checking && compositor.*.captureOutputs == 0 && ui.isEmpty(ui.intersect(compositor.*.copyRegion, output)) {
-        renderer.*.whole[slot] = true
-        renderer.*.wrote = 0
-        renderer.*.copied = 0
-        renderer.*.captureSynced[0] = false
-        renderer.*.captureSynced[1] = false
-        compositor.*.captureFrame = 0
-        renderer.*.idleFrames += 1
-        return true
-    }
-    if !gpu.begin(context) { return false }
-    // (The frame's dispatches, for the perf line: counted from here to
-    // where the frame is handed in.)
-    const dispatched = context.*.dispatches
-    // The settings' card-static-copies: off, the frames read what the
-    // processor filled; on again, the copies are taken anew.
-    const on_card = renderer.*.staticMade && !compositor.*.noStaticCopies
-    if on_card && !renderer.*.staticOnCard { renderer.*.staticStale = true }
-    renderer.*.staticOnCard = on_card
-    // What the processor filled anew (the first frame, a new look) is
-    // taken into the card's memory before anything reads it.
-    const taking = renderer.*.staticOnCard && renderer.*.staticStale
-    if taking {
-        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
-        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
-        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
-    }
-    if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
     if !ui.isEmpty(clip) {
         renderer.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
         compositor.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
-        if clip.width != output.width || clip.height != output.height { renderer.*.partFrames += 1 }
     }
     const width = @intCast(i32, compositor.*.width)
     const height = @intCast(i32, compositor.*.height)
@@ -2598,6 +2565,89 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
             blit(compositor, renderer, arrowOf(renderer), cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
         }
     }
+}
+
+fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
+    const renderer = rendererOf(compositor)
+    const context = renderer.*.context
+    renderer.*.target = renderer.*.targets[slot].*.buffer
+    renderer.*.offset = renderer.*.targetOffsets[slot]
+    renderer.*.failed = false
+    whyKept = false
+    renderer.*.maskFlags = 0
+    renderer.*.blurSlot = 0
+    renderer.*.warpSlot = 0
+    renderer.*.targetWidth = @intCast(u32, compositor.*.width)
+    renderer.*.targetHeight = @intCast(u32, compositor.*.height)
+    renderer.*.originX = 0
+    renderer.*.originY = 0
+    renderer.*.offscreen = false
+    renderer.*.composed += 1
+    if renderer.*.testFailure == 2 && renderer.*.composed == 3 { return false }
+    // What is composed: what the slot lacks, or all of the output.
+    const output = scene.outputRect(compositor)
+    var clip = ui.rect(output.x, output.y, output.width, output.height)
+    // (All of it as well with the settings' card-part-frames off.)
+    const part = renderer.*.whole[slot] && !drawsScaled(compositor) && !compositor.*.noPartFrames
+    if part { clip = ui.intersect(compositor.*.composeRegion, output) }
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
+    // (Until this frame is on the card whole, the slot holds none: a
+    // frame that fails leaves it half drawn.)
+    const held = renderer.*.whole[slot]
+    renderer.*.whole[slot] = false
+    // Nothing to compose, nothing to write into the picture or to copy
+    // out, nobody capturing: the slot's frame is the scene, and the card
+    // is asked nothing.
+    compositor.*.framePixels += compositor.*.width * compositor.*.height
+    if held && ui.isEmpty(clip) && !renderer.*.checking && compositor.*.captureOutputs == 0 && ui.isEmpty(ui.intersect(compositor.*.copyRegion, output)) {
+        renderer.*.whole[slot] = true
+        renderer.*.wrote = 0
+        renderer.*.copied = 0
+        renderer.*.captureSynced[0] = false
+        renderer.*.captureSynced[1] = false
+        compositor.*.captureFrame = 0
+        renderer.*.idleFrames += 1
+        return true
+    }
+    if !gpu.begin(context) { return false }
+    // (The frame's dispatches, for the perf line: counted from here to
+    // where the frame is handed in.)
+    const dispatched = context.*.dispatches
+    // The settings' card-static-copies: off, the frames read what the
+    // processor filled; on again, the copies are taken anew.
+    const on_card = renderer.*.staticMade && !compositor.*.noStaticCopies
+    if on_card && !renderer.*.staticOnCard { renderer.*.staticStale = true }
+    renderer.*.staticOnCard = on_card
+    // What the processor filled anew (the first frame, a new look) is
+    // taken into the card's memory before anything reads it.
+    const taking = renderer.*.staticOnCard && renderer.*.staticStale
+    if taking {
+        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
+        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
+        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
+    }
+    if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
+    if !ui.isEmpty(clip) && (clip.width != output.width || clip.height != output.height) { renderer.*.partFrames += 1 }
+    // Each part of the frame that changed is composed as a frame of its
+    // own, one after the other in the one command buffer: the parts do
+    // not touch and each holds all it reads of the frame (scene.mlx's
+    // list), so none sees another. One part, the clip, where the list is
+    // not to be gone by: the frame is composed whole, the windows slide,
+    // the settings' card-damage-list is off, or the titles might need
+    // more glyphs than a frame has.
+    const listed = part && !compositor.*.noDamageList && !compositor.*.shifting && compositor.*.composeParts.count > 1 && titlesFit(compositor, compositor.*.composeParts.count)
+    if listed {
+        compositor.*.partedFrames += 1
+        compositor.*.partsComposed += compositor.*.composeParts.count
+        var each: usize = 0
+        while each < compositor.*.composeParts.count {
+            composePart(compositor, renderer, ui.intersect(compositor.*.composeParts.rects[each], output))
+            each += 1
+        }
+    } else {
+        composePart(compositor, renderer, clip)
+    }
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
     if renderer.*.failed { return false }
     // Copied out: only the part the output buffer lacks (the rest is there
     // from before), first by the GPU into host memory.
@@ -2613,7 +2663,17 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
         presentPart(renderer, area)
         gpu.copyRows(context, renderer.*.picture.*.buffer, renderer.*.readback.*.buffer, 0, @intCast(u64, renderer.*.picturePitch), @intCast(u64, renderer.*.targetOffsets[1]), @intCast(u64, renderer.*.stride), @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
     } else if renderer.*.direct {
-        presentPart(renderer, area)
+        // (The parts composed, where what the picture lacks is what the
+        // slot lacked; the rest of the rectangle is there from before.)
+        if listed && scene.sameRect(compositor.*.copyRegion, compositor.*.composeRegion) {
+            var each: usize = 0
+            while each < compositor.*.composeParts.count {
+                presentPart(renderer, ui.intersect(compositor.*.composeParts.rects[each], output))
+                each += 1
+            }
+        } else {
+            presentPart(renderer, area)
+        }
     }
     if renderer.*.failed { return false }
     const copies = renderer.*.copyOutput && (!renderer.*.direct || renderer.*.keepCopy)
