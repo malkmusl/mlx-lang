@@ -4860,9 +4860,17 @@ bucket (two by address), the deadline heap, the ready queue. Every new
 spin loop answers flush requests, as `take`'s does. **Between its walk
 of the tables and its last access of the program's word through it, a
 call spins for no lock and answers no flush**: an answer lets a change
-complete its item and free the frame. These go the old way, under the
-big lock: a call that finds the page not present or with an incomplete
-flush item; a call that writes the word (a hand-over, or the 0 of a
+complete its item and free the frame. **The access goes through the
+frame the walk found** (the kernel's view of it), not through the
+program's address as `User.read32` and K3's `User.write32` do under the
+lock: a change clears the entry without waiting for anyone, and the
+access through the address would be the kernel's own page fault with a
+bucket's lock held (G4's part 3 model, `BY_FRAME`; G4-MODELS-3-5.md F1).
+So a hand-over decides its waiter and writes the word under the
+bucket's lock and only then takes the queue's lock to make the thread
+ready (K3, under the big lock, makes it ready first; F2). These go
+the old way, under the big lock: a call that finds the page not
+present or with an incomplete flush item; a call that writes the word (a hand-over, or the 0 of a
 hand-over that finds no waiter) and finds the page's entry without the
 write bit, copy-on-write or a mapping the program may only read (there
 `prepare(.., true)` makes the page the process's own, or the call is
@@ -4886,8 +4894,18 @@ writes plainly, under the lock). These stay under the big lock:
 `thread_create`, `thread_exit` (it frees a slot and changes the space;
 no step takes it off, 3.6 #26), every change of a space, faults,
 events, the passes and an idle processor's work (the disk, the polled
-list). From here `counters`' kind `WORD` (step 26) counts the word calls
-that went the old way.
+list). **A thread's slot and its process's memory go once no processor
+is on them, not once the thread is not `running`**: off the lock a
+thread is blocked in its bucket while its processor still runs on its
+record and its space's tables on the way to the switch, and
+`terminate`'s `endThreads` (`scheduler.mlx:488`) frees a thread that is
+not running (`left`) and the space when none runs. It asks the
+processors' `current` (`on` and the slot) instead, a process whose
+loaded set holds another processor lingers, and the switch that leaves
+an ended thread or the last processor of a lingering process's set goes
+the old way and frees them, as `leaveEnded` does today (G4's part 4
+model, `END_BY_SET`; F3). From here `counters`' kind `WORD` (step 26)
+counts the word calls that went the old way.
 
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
@@ -4930,8 +4948,19 @@ brings out of its halt first answers the flush. Then it takes from the
 ready queue, under the queue's lock, the first thread whose affinity
 set holds it, as `scan` does (step 11), and otherwise goes back to its
 halt without the big lock, unless step 12's change count moved or a
-deadline came. So (2)'s wakes reach an idle processor without the big
-lock.
+deadline came. **The order** (G4's part 5 model; F4, F5): the processor
+enters the idle set before its last look at the queue and at the change
+count, and keeps interrupts off from there to `sti; hlt`; a wake queues
+the thread, then reads the idle set and claims one processor of the
+thread's affinity (out of the idle set, into the woken set, one locked
+instruction: `smp`'s `idle`, `woken` and `waking` are written plainly
+today, under the lock); a polled wait made ready wakes one the same way,
+not only by the count; and a processor that took a thread wakes another
+for a thread still queued, as `kickIdle` does today on the way out, from
+the queue alone (its `runnableBeyond` polls the waits, under the big
+lock): without that, `wakeIn`'s rule (none woken while one of the set is
+coming) leaves a second thread behind. So (2)'s wakes reach an idle
+processor without the big lock.
 
 *Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
 200 threads in reads of 200 pipes, and a writer to each in turn: each
@@ -5222,7 +5251,8 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 11. **Races in the split kernel lock** (step 27): a lost wake, an
     outcome decided twice, a translation kept under a stale tag, a
     processor that spins for a bucket while its holder waits for that
-    processor's flush answer. Mitigation: G4's models before code; one
+    processor's flush answer, a space freed under a processor on its
+    way to the switch. Mitigation: G4's models before code; one
     lock order; no spin and no flush answer between a word call's walk
     of the tables and its last access of the word; the old way, under
     the big lock, for a page that is not plainly mapped (or not
