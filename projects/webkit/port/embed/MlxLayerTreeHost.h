@@ -22,7 +22,8 @@
 // (Threaded: asynchronously, the frame ready when its read is done).
 // On the CPU (no Vulkan device, setGPUCompositingAllowed(false),
 // MLX_COMPOSITING=cpu): SkiaCompositingLayer composes the layers straight
-// into the raster frame.
+// into a raster frame of the compositor's own, exchanged for the last one
+// when it is done (m_frameLock: the rule).
 //
 // Threaded (Voyager): a compositor thread composes when something asks for
 // a frame (a rendering update, a scroll of the scrolling thread, a running
@@ -60,6 +61,9 @@
 #include <wtf/WeakPtr.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/text/WTFString.h>
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+#include <skia/core/SkRegion.h>
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 class SkCanvas;
 
@@ -251,7 +255,7 @@ private:
     void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord&);
     void takeReads(bool wait);
     void scheduleReadPoll();
-    bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
+    bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
     // The GPU's compositor (its GL context, TextureMapper and framebuffer,
     // on the compositor thread): the frame of SIZE composed (only its
     // damage when TARGETVALID), the damage in FRAMEDAMAGE; false when its
@@ -272,8 +276,7 @@ private:
     GraphicsLayer* m_overlayCompositingLayer { nullptr };
     std::unique_ptr<SkiaPaintingEngine> m_paintingEngine;
     HashMap<uint64_t, Ref<CoordinatedImageBackingStore>> m_imageBackingStores;
-    // (Written on the main thread under m_frameLock, which the compositor
-    // reads it under.)
+    // (Written on the main thread, under m_frameLock.)
     IntSize m_size;
     std::atomic<bool> m_forcedDark { false };
     std::atomic<bool> m_visible { true };
@@ -337,17 +340,61 @@ private:
     // view's coordinates, shared by all, as LayerTreeHost's.)
     std::shared_ptr<Damage> m_globalDamage;
 
-    // The frame (the compositor's target): its pixels, whether they hold
-    // the last frame, the damage not yet taken.
+    // The frames between the compositor, which paints them, and the
+    // embedder, which takes them (takeFrame, main thread).
+    //
+    // The rule: m_frameLock is held to hand a frame over or to copy it,
+    // never while one is painted (nor while layers are flushed or a lock
+    // of a layer is waited for). So the main thread waits for the
+    // exchange of two buffers at most, however long a frame paints, and
+    // the compositor for the copy of a frame.
+    //
+    // Under m_frameLock, by either thread: m_size (written by the main
+    // thread only, which reads it without), m_frameDamage,
+    // m_frameDamageFull, m_frameValid, m_frameReadable. m_frame is
+    // written by the compositor thread only, under the lock; so the
+    // compositor thread reads it without, the main thread under it.
+    // The compositor thread's own, with no lock: m_target, m_targetStale,
+    // the layers' targets, m_gpu. Atomic: m_newFrame, m_hasFrame,
+    // m_forcedDark, m_visible, the counts. m_asynchronousReads and
+    // m_presentsDirectly change only while the main thread waits for the
+    // compositor thread (the constructor, presentFrame). m_frameReady is
+    // set before the first rendering update.
+    //
+    // What the main thread does while a frame paints is for the next one:
+    // a new size (setSize) finds m_frame of another size then; a wish for
+    // a whole frame (wantWholeFrame) is m_frameValid cleared, which the
+    // frame that paints took when it began and does not set again. A page
+    // that goes away (invalidate) waits on the compositor's queue for the
+    // frame that paints, and none follows.
+    struct Frame {
+        Vector<uint32_t> pixels;
+        IntSize size;
+
+        // A frame of SIZE, transparent.
+        static Frame ofSize(const IntSize&);
+    };
+    void wantWholeFrame();
+    bool beginFrame(IntSize&);
+    bool paintTarget(const IntSize&, bool valid, std::optional<Damage>&, bool& running);
+    void completeTarget(const SkRegion* painted);
+    Seconds handOver(const std::optional<Damage>&, NOESCAPE const Function<void()>& finish);
+    template<typename Rects> void addDamageLocked(const Rects&) WTF_REQUIRES_LOCK(m_frameLock);
     Lock m_frameLock;
-    Vector<uint32_t> m_framePixels WTF_GUARDED_BY_LOCK(m_frameLock);
-    IntSize m_frameSize WTF_GUARDED_BY_LOCK(m_frameLock);
-    bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
-    // (Asynchronous reads: whether a frame of its size has been read.)
-    bool m_frameReadable WTF_GUARDED_BY_LOCK(m_frameLock) { false };
+    // The last frame finished, and its damage since the embedder took one.
+    Frame m_frame;
     Vector<IntRect> m_frameDamage WTF_GUARDED_BY_LOCK(m_frameLock);
     bool m_frameDamageFull WTF_GUARDED_BY_LOCK(m_frameLock) { true };
+    // Whether the next frame may paint only what changed since the last.
+    bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
+    // Whether m_frame is to be taken.
+    bool m_frameReadable WTF_GUARDED_BY_LOCK(m_frameLock) { false };
     std::atomic<bool> m_newFrame { false };
+    // On the CPU, the frame that is painted: handed over, it is the last
+    // frame and that one's pixels the next target; they hold the last
+    // frame too, except in m_targetStale.
+    Frame m_target;
+    SkRegion m_targetStale;
     std::atomic<bool> m_hasFrame { false };
 
     std::atomic<unsigned> m_paints { 0 };

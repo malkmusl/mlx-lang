@@ -893,7 +893,15 @@ port takes:
   the main thread; the compositor (a `WorkQueue`, "MlxCompositor") paints
   the committed scene into the frame's pixels (`SkSurfaces::WrapPixels`)
   with `SkiaCompositingLayer::paint` and the frame's damage, and tells
-  the embedder a frame is ready. Two modes: **Threaded** (Voyager) and
+  the embedder a frame is ready. A frame is painted with no lock held,
+  into a buffer of the compositor's own, and handed over by exchanging
+  that and the last frame's under `m_frameLock` (the rule, and what each
+  thread may touch, stand beside it in the header); what the buffer it
+  gets back lacks, the damage it has just painted, is copied when the
+  next frame starts to draw, less what that paints itself. So taking a
+  frame waits for a copy at most, not for the frame that paints: with a
+  page of a large animated backdrop blur and a busy script, 0.3 ms
+  instead of 728 (medians). Two modes: **Threaded** (Voyager) and
   **Synchronous** (webcore-dump: `composite()` flushes and paints on the
   calling thread, for tests; on the GPU on the compositor's thread,
   waited for, since the GL context is that thread's).
