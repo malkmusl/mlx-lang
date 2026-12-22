@@ -1500,7 +1500,9 @@ check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
 
 docs/internals/threads/SMART-THREADS.md 4.3, step 18 (its "As built"
 says the calls as they are; where it and the designs differ, it wins).
-On 988ffb08b, branch wt-threads-kernel, 2026-12-22. QEMU only.
+Built on 988ffb08b, merged with steps 14 to 17, K6 and the audited
+kernel files and checked there; branch wt-threads-kernel, 2026-12-22.
+QEMU only.
 
 - The calls: `memory_wait` (90) has the flags owner 2, wide 4 and
   alertable 16; `memory_wake` (91) wakes by priority and has the flag
@@ -1531,50 +1533,93 @@ On 988ffb08b, branch wt-threads-kernel, 2026-12-22. QEMU only.
   and compared again where it next begins such a wait. No upcall runs.
 - mlxlibc on brixOS: a `PTHREAD_PRIO_INHERIT` mutex is on these calls
   (compiler/libc/pthread.mlx); `PTHREAD_PRIO_PROTECT` is `ENOTSUP`.
-- Checks run on this tree: tests/threads/thread_table.mlx (exit 13),
-  `tools/check_brix_threads.sh 1 2 4` (85 lines a count, part 2's 19
-  among them; the qemu64 run), tools/check_brix_libc.sh
-  (LIBC_LINE), tools/check_brix.sh (37 lines),
-  tools/check_brix_costs.sh, tools/check_brix_fetch.sh,
-  tools/check_bootstrap.sh and `./mlx build bootstrap`.
+- What is lent is found in one look: a holder's lenders are in the
+  order of their ranks. The host test holds the lending against a model
+  of the ranks alone (60,000 steps, most of its waits lend).
+- `read` and `write` of a stream take the position `STREAM_NOW` (all
+  ones less one): `would_block` where they would wait. mlxlibc's
+  non-blocking reads and writes are that one call: asked in two, a
+  write of up to 4,096 bytes into a pipe with less room waited for ever
+  on the merged tree (tools/check_brix_libc.sh's non-blocking case).
+- Checks run on the merged tree: tests/threads/thread_table.mlx (exit
+  13), `tools/check_brix_threads.sh 1 2 4` (85 lines a count, part 2's
+  19 among them; the qemu64 run), tools/check_brix_libc.sh at one
+  processor, tools/check_brix.sh (37 lines), tools/check_brix_costs.sh,
+  tools/check_brix_fetch.sh, tools/check_bootstrap.sh and `./mlx build
+  bootstrap` pass. 14 mutants of the host test and 16 of the kernel on
+  part 2 are all found. The owner then ended the QEMU runs: nothing else
+  ran on this tree (not 16 and 64 processors, not the other checks of
+  tools/check_brix_all.sh), and nothing of it ran on a real machine.
 
 **What is not there, and what the owner has to see.**
 
+- **`BRIX_LIBC_SMP=4 tools/check_brix_libc.sh` fails**: the pthread test
+  does not end in the check's 30 seconds. On this step's tree before the
+  merge it was slow: traced on a loaded host, five of six runs were seen
+  to end (the sixth ran when the machine was stopped), the part that is
+  this step's was through in all six, and the four workers, whose 800
+  `madvise` calls wait for every processor, had taken 8 to 17 s of
+  processor time each. The failing run on the merged tree was not traced
+  before the QEMU runs ended: that it is the same there is likely, not
+  shown.
 - **No thread has a priority before step 31** (every rank is 8): on
   brixOS a wake's order is the waits' order as before, and what is
   lent changes nothing a program can time. The order by rank and the
   lending are proven on the host only (thread_table.mlx sets ranks).
-- **`tools/check_brix_passes.sh` fails, and failed at 988ffb08b before
-  this step, on the same figures**: its record is 80af14b30's, older
-  than the kernel's XSAVE state (855b6a0b7) and `thread_event`
-  (814a56977). `-smp 1`: a call 5,361 cycles at 988ffb08b against the
-  bound 3,631, an interrupt 11,485 against 10,277, an idle take 4,531
-  against 4,516; `-smp 4`: a call 9,065 against 7,387.
-  tools/brix_checks.expected still says the check passes. Nothing was
-  recorded: a record would raise bounds, which is the owner's word.
-  This step against 988ffb08b, one compiler: the `-smp 1` call 5,361
-  to 5,366 cycles (a call that blocks looks for a kept alert, 8
-  instructions; a new thread's record has ten more fields), a fault,
-  an idle take and the user cycles the same; by
-  tools/check_brix_costs.sh every call that makes no thread costs the
-  same to the guest instruction, a branch and a spawn 20 more, a
-  spawn with its run 55 more.
-- **tools/check_brix_fetch.sh failed at 988ffb08b too**: six places of
-  those two commits were not in tools/brix_fetch.audit and one line
-  was there twice. They are judged in a commit of their own (the
-  XSAVE area's two sizes in `signalReturn`, the upcall context's two
-  sizes in `dispatch` and in trap.mlx's two deliveries); this step's
-  four places are in its own commit.
+- **`tools/check_brix_passes.sh` fails, and fails without this step, on
+  the same five figures**: its record is 80af14b30's, older than the
+  kernel's XSAVE state (855b6a0b7), `thread_event` (814a56977), K6's
+  handle table and the audit's kernel files. The merged tree without
+  this step (ebc6634bf) and with it (a3397ff0b), one compiler, medians
+  of five: `-smp 1` a call 4,625 and 4,634 cycles (bound 3,631), a fault
+  8,972 and 8,973 (8,811), an interrupt 11,539 and 11,548 (10,277), an
+  idle take 4,417 both; `-smp 4` a call 8,058 and 8,066 (7,387), a fault
+  9,549 and 9,563 (9,386). tools/brix_checks.expected still says the
+  check passes. Nothing was recorded: a record would raise bounds, which
+  is the owner's word.
 - A mutex that inherits is handed from waiter to waiter, each woken
   for its turn: under contention every lock is a switch. A mutex whose
   holder ended stays held (robust mutexes: step 34). The Linux layer's
   `FUTEX_*_PI` stay `ENOSYS` (step 34).
 - A waiter a requeue moves onto a word does not lend to that word's
   holder; a cycle of holders is not looked for (the chain stops at 8).
-- `tools/check_brix_libc.sh`'s pthread test takes most of the check's
-  30 seconds at four processors on a loaded host, before this step's
-  part of it and after: its four workers' 800 `madvise` calls each
-  wait for every processor (LOAD_LINE).
+
+## Smart Threads, phase B: step 19, S2 (std.sync's typed layer)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 19 ("Step 19 as
+built"); spec/04-stdlib/sync.xml is the text. Branch wt-threads-s2,
+2026-12-22, on steps 15 to 18.
+
+- `std.sync`: `Mutex(T, level)` with `LEAF`, `Guard`, `TryGuard`,
+  `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,
+  `AtomicOwner`, `Once`, `Lazy`, `Channel`, `Shared`, `Frozen`,
+  `FrozenSlice`, `Region`, `FrozenRegion`, `Ref`; outside the safe API
+  `PiMutex`, `PiCondition`, `wait`, `wake` and `move`. The types are
+  sealed owners over `@shared` places, the guards `@local`.
+- The run-time checks: levels rise, and no wait for another thread
+  under a typed lock; each mistake is one crash report and status 1
+  (std/src/sync/held.mlx, decision 5.12 (a)).
+- A region of memory objects goes to another process
+  (`Region.initShared`, `sendTo`, `receiveFrom`): memory objects over a
+  native channel, on Linux memfds over a SOCK_SEQPACKET socket.
+- std's own globals: 150 variables in 39 files are `@shared(T)`; 47
+  functions that call a waiting call of the kernel are
+  `blocking(kernel)` (`tools/count_std_sync.py`).
+- mlx4: a cast between an address's classes makes no instruction; a
+  value made by reading stands for itself; a borrow does not leave the
+  scope whose end drops what it was made through (E6007).
+- Two races of std found on the way: std.unicode's table of the Han
+  characters' places was read before it was filled (wrong collation
+  primaries for the threads that came second), std.fontconfig's destroy
+  cleared the current configuration with no lock. Eight locks of
+  std.unicode wait instead of spinning.
+
+**What is not there.** The wrapping of the calls of `unsafe fn`s waits
+for gate G1. The two traps' compile-time forms are step 25's, blocks for
+`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
+24's. 25 of std's once flags and caches in 18 files stay plain: nothing
+synchronizes them, and step 23's strict R5 will refuse them to a task.
+`Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
