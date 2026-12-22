@@ -720,22 +720,43 @@ longest wait meanwhile), before the chunks and with them:
 | free memory that start cost | 287 MiB | 14 MiB |
 | the program started again | 4,750 ms | 34 ms |
 
-(Every byte of the file took a seventh longer on two processors: the
-chunks' checksums, and a call made twice a chunk. On one processor the
+(These are of the first version of the chunks; the calls that were
+brought to unpack without the kernel after it were not measured at this
+size again. Every byte of the file took a seventh longer on two
+processors: the chunks' checksums, and a call made twice a chunk.
+Unpacking alone, on the host in the thread's own processor time, takes
+18 to 22 percent longer in chunks than from one stream: 139 ms against
+117 for 48 MiB, 48 against 40 for 16 MiB. On one processor the
 read shares it with the second program from the first chunk on, where
 before that program stood still for the whole unpacking. QEMU's times
 are the host's: with the host busy enough to make QEMU seven times
 slower, the two images one after the other, two processors, gave
 129,202 ms against 79 ms to the first byte, 129,268 ms against 130 ms
 for the second program's longest wait and 151,401 ms against 1,762 ms
-for the program's start, at the same memory.)
+for the program's start, at the same memory. A snapshot of a file of 25
+MiB onto a disk held the kernel for 18,387 ms in one piece before
+`Vfs.wantsTree`, for 90 ms at most with it, four processors; the disk's
+commit after it, which writes the file, holds the kernel as it did.)
 tools/check_brix_unpack.sh holds this in QEMU with a file of 48 MiB
-and a program of 16 MiB (the bytes as on the host, the first byte and
-the second program's wait under a second, the memory, a damaged chunk
-in a file and in a program), and that brix-image makes the same image
-of the same files twice, on the host and run in brixOS, whose files
-unpack on the host to what they were (`chunkprobe extract`);
-tests/559_brix_chunks_runtime.mlx holds the format on the host.
+and a program of 16 MiB: the bytes as on the host, the first byte and
+the second program's wait under a second, the memory; threads and
+branches at the same chunks on four processors, readers and programs
+killed while they unpack; a cut, a clone, a snapshot onto a disk;
+memory out in the middle of a read and of a program; a damaged chunk in
+a file and in a program, and an archive whose records and tables lie.
+And that brix-image makes the same image of the same files twice, on
+the host and run in brixOS, whose files unpack on the host to what they
+were (`chunkprobe extract`), and that `--add` refuses such an archive.
+On the host, in tests/run_std_modules.sh: the format
+(tests/559_brix_chunks_runtime.mlx), the records and what may be given
+back (tests/720_brix_archive_chunks_runtime.mlx), which of a program's
+bytes stay in the file (tests/721_kernel_elf_whole_pages_runtime.mlx);
+and with the kernel's sources over memory a test maps (its view of
+physical memory moved, `kernel_memory` there) `Store` and `Frames`
+themselves, four threads as the processors, damaged and lying files,
+memory out, every frame accounted for
+(tests/722_kernel_archive_store_runtime.mlx), and the file tree's calls
+at a damaged chunk (tests/723_kernel_vfs_packed_files_runtime.mlx).
 
 ## Snapshots
 
