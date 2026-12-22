@@ -768,10 +768,12 @@ of address can be found behind one, and each is settled:
 
 - an `@immutable(P)` field is read-only already;
 - a `@shared(P)` field stays what it is: synchronized (R7);
-- **an `@owned(P)` field or binding read through a path that is `const`
-  at any step (a `const` binding, a `*const`, an `@immutable` address)
-  yields P's `const` form; through an `@immutable` step, P's
-  `@immutable` form.** A write through the result is **E7009**, and it
+- **an `@owned(P)` in a place (a field, a tuple's part, an element, what
+  an address points at) read through a path that is `const` at any step
+  (a `const` binding, a `*const`, an `@immutable` address) yields P's
+  `const` form; through an `@immutable` step, P's `@immutable` form.**
+  (A binding whose own type is `@owned(P)` is the owner itself: `const
+  p = @move(q)` does not make its pointee `const`.) A write through the result is **E7009**, and it
   does not coerce back to P (E7010). Sema decides it where root r1
   (§4.3) is made, from the constness of the path it already tracks for
   assignments.
