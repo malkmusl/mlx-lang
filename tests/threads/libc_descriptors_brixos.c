@@ -2,7 +2,10 @@
    (tools/check_brix_libc.sh; docs/internals/threads/SMART-THREADS.md,
    step K6): a process's table has 4,095 slots, and the C library's
    descriptors are their numbers.
-     - 500 opens: each the next number; a read through one past 255;
+     - 500 opens: each a higher number than the one before (the lowest
+       free one: a program begins with a free descriptor or two among
+       those it was given), all of them below 520; a read through one
+       past 255;
      - pipe2 with O_NONBLOCK there: F_GETFL says so and a read of the
        empty pipe says EAGAIN (the library's own flag, a bit a
        descriptor);
@@ -11,8 +14,9 @@
        and not with what takes a descriptor's place;
      - fcntl's F_DUPFD from 700: the lowest free descriptor from there
        on, and the copies below it (nearly 200) given back;
-     - getrlimit: 64 now, 4,095 at the most;
-     - close_range from 3 on closes them all: the next open is 3.
+     - getrlimit's RLIMIT_NOFILE and sysconf's _SC_OPEN_MAX: 4,095;
+     - close_range from the seventeenth of them on closes all above:
+       the next open is that descriptor again.
    Prints "descriptors ok" and exits 0; on a failure, what failed. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -30,29 +34,35 @@ int getrlimit(int resource, struct limit* limit);
 static int failures;
 #define CHECK(condition, ...) do { if (!(condition)) { printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
 
+static int opened[500];
+
 int main(void)
 {
     const char* path = "/system/programs/libmlxc.so.1";
     unsigned char bytes[8];
-    int first = open(path, O_RDONLY);
-    CHECK(first >= 3, "open gave %d", first);
-    int count = 1;
+    int count = 0;
+    int previous = 2;
     while (count < 500) {
         int next = open(path, O_RDONLY);
-        if (next != first + count) {
-            printf("open %d gave %d, not %d\n", count, next, first + count);
+        if (next <= previous) {
+            printf("open %d gave %d after %d\n", count, next, previous);
             failures++;
             break;
         }
+        opened[count] = next;
+        previous = next;
         count++;
     }
-    int high = first + 400;
-    CHECK(read(high, bytes, 4) == 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F', "read of descriptor %d", high);
-    if (failures == 0) printf("500 opens, each the next descriptor; a read through one past 255 ok\n");
+    int first = opened[0];
+    int last = opened[499];
+    CHECK(count == 500 && last < 520, "500 opens end at descriptor %d", last);
+    int high = opened[400];
+    CHECK(high > 255 && read(high, bytes, 4) == 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F', "read of descriptor %d", high);
+    if (failures == 0) printf("500 opens, each a higher descriptor; a read through one past 255 ok\n");
 
     int before = failures;
     int ends[2] = { -1, -1 };
-    CHECK(pipe2(ends, O_NONBLOCK) == 0 && ends[0] == first + 500 && ends[1] == first + 501, "pipe2 gave %d and %d", ends[0], ends[1]);
+    CHECK(pipe2(ends, O_NONBLOCK) == 0 && ends[0] == last + 1 && ends[1] == last + 2, "pipe2 gave %d and %d after %d", ends[0], ends[1], last);
     CHECK((fcntl(ends[0], F_GETFL) & O_NONBLOCK) != 0, "F_GETFL of descriptor %d has no O_NONBLOCK", ends[0]);
     errno = 0;
     CHECK(read(ends[0], bytes, 1) == -1 && errno == EAGAIN, "read of the empty pipe: errno %d (not EAGAIN)", errno);
@@ -74,15 +84,19 @@ int main(void)
     int from = fcntl(first, F_DUPFD, 700);
     CHECK(from == 700, "F_DUPFD from 700 gave %d", from);
     int next = open(path, O_RDONLY);
-    CHECK(next == first + 502, "the copies below were not given back: open gave %d, not %d", next, first + 502);
+    CHECK(next == last + 3, "the copies below were not given back: open gave %d, not %d", next, last + 3);
     if (failures == before) printf("F_DUPFD from 700, the copies below given back ok\n");
 
     before = failures;
     struct limit limit = { 0, 0 };
-    CHECK(getrlimit(7, &limit) == 0 && limit.now == 64 && limit.most == 4095, "RLIMIT_NOFILE says %lu and %lu", limit.now, limit.most);
-    CHECK(close_range(3, ~0u, 0) == 0, "close_range");
+    CHECK(getrlimit(7, &limit) == 0 && limit.now == 4095 && limit.most == 4095, "RLIMIT_NOFILE says %lu and %lu", limit.now, limit.most);
+    CHECK(sysconf(4) == 4095, "_SC_OPEN_MAX says %ld", sysconf(4));
+    /* (From the seventeenth open on: what the program was given, its
+       directory among it, is in the descriptors below 16 and stays.) */
+    CHECK(close_range((unsigned)opened[16], ~0u, 0) == 0, "close_range");
     int again = open(path, O_RDONLY);
-    CHECK(again == 3, "after close_range an open gave %d, not 3", again);
+    CHECK(again == opened[16], "after close_range an open gave %d, not %d", again, opened[16]);
+    CHECK(read(opened[15], bytes, 1) == 1, "close_range closed descriptor %d, below its first", opened[15]);
     errno = 0;
     CHECK(read(3000, bytes, 1) == -1 && errno == EBADF, "descriptor 3000 is still open after close_range");
     CHECK(read(700, bytes, 1) == -1, "descriptor 700 is still open after close_range");

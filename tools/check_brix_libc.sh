@@ -418,7 +418,7 @@ diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.d
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
 run descriptors "cdescriptors"
-printf '500 opens, each the next descriptor; a read through one past 255 ok\npipe2 O_NONBLOCK past descriptor 500: EAGAIN, a byte ok\ndup2 to descriptor 3000, to itself, past the table ok\nF_DUPFD from 700, the copies below given back ok\nRLIMIT_NOFILE, close_range over all of them ok\ndescriptors ok\nexit 0\n' > "$work/descriptors.expected"
+printf '500 opens, each a higher descriptor; a read through one past 255 ok\npipe2 O_NONBLOCK past descriptor 500: EAGAIN, a byte ok\ndup2 to descriptor 3000, to itself, past the table ok\nF_DUPFD from 700, the copies below given back ok\nRLIMIT_NOFILE, close_range over all of them ok\ndescriptors ok\nexit 0\n' > "$work/descriptors.expected"
 diff "$work/descriptors.expected" "$work/descriptors.out" > "$work/descriptors.diff" || fail "descriptors beyond the first 64: $(cat "$work/descriptors.diff")" "$work/descriptors.out"
 echo "ok   descriptors beyond the first 64: 500 opens, pipe2's O_NONBLOCK there, dup2 to descriptor 3000 and past the table, F_DUPFD from 700, RLIMIT_NOFILE, close_range"
 
