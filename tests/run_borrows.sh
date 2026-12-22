@@ -49,10 +49,16 @@
 # function of the fixtures above with the words expected for it, and the
 # table of marked arguments the lowering reads.
 #
-# A fixture that needs what an earlier or a later step brings is not run
-# until the compiler has it, and is listed as waiting, with the step it
-# waits for: the class qualifiers and std.shared (step 16, L3), the block
-# literal (step 20, L5). The script's last line counts them.
+# A fixture that needs what the compiler does not have yet is not run
+# until it does, and is listed as waiting, with what it waits for: the
+# class qualifiers and std.shared (step 16, L3); step 16's coercions into
+# a class (a string literal and a module constant's address as
+# `@immutable`, the address of a `@shared` place as a `@shared` address);
+# the walk over a function's typed body that tells sema/borrows.mlx what
+# it meets (this step's own, not joined yet); the block literal (step 20,
+# L5). A refused fixture that waits for the walk alone is compiled all the
+# same and must be a valid program apart from the rule it breaks. The
+# script's last line counts what waits.
 #
 #   tests/run_borrows.sh [compiler]
 set -euo pipefail
@@ -95,8 +101,59 @@ pub fn main() -> u8 {
 EOF_MLX
 has_blocks=0
 if "$compiler" --quiet "$work/blocks.mlx" -o "$work/blocks" > /dev/null 2>&1; then has_blocks=1; fi
+cat > "$work/coercions.mlx" <<'EOF_MLX'
+const LIMIT: u64 = 40
+fn text(view: @immutable([]const u8)) -> usize { return view.length }
+fn word(limit: @immutable(*const u64)) -> u64 { return limit.* }
+fn bump(counter: @shared(*u64)) -> void {}
+pub fn main() -> u8 {
+    var hits: @shared(u64) = 0
+    bump(&hits)
+    return @intCast(u8, text("abc") + word(&LIMIT) - 43)
+}
+EOF_MLX
+has_coercions=0
+if "$compiler" --quiet "$work/coercions.mlx" -o "$work/coercions" > /dev/null 2>&1; then has_coercions=1; fi
+cat > "$work/walk.mlx" <<'EOF_MLX'
+const shared = @import("std.shared")
+const owned = @import("std.owned")
+fn run() -> !void {
+    var list = owned.List(u64).init(shared.heap)
+    try list.append(1)
+    const v = list.items()
+    try list.append(2)
+    if v.length == 0 { return }
+}
+pub fn main() -> u8 {
+    @discardError(run())
+    return 0
+}
+EOF_MLX
+has_walk=0
+if [[ $has_classes -eq 1 ]] && "$compiler" --quiet "$work/walk.mlx" -o "$work/walk" 2>&1 | grep -q 'MLX-E6008'; then has_walk=1; fi
 needs_classes='step 16 (L3): the class qualifiers, std.shared; then std.owned'
+needs_coercions="step 16 (L3): the coercions into a class (LANG 3.6: a string literal and a module constant's address as @immutable; the address of a @shared place as a @shared address)"
+needs_walk='step 17 (L4), the join: the walk over a typed body that calls sema/borrows.mlx'
 needs_blocks='step 20 (L5): the block literal'
+
+# What of NEEDS (a list with commas: classes, coercions, walk, blocks,
+# nothing) the compiler lacks, as the reasons to wait; empty when nothing.
+missing() {
+    local need joined="" reason
+    local -a reasons=()
+    for need in ${1//,/ }; do
+        case $need in
+            nothing) ;;
+            classes) [[ $has_classes -eq 1 ]] || reasons+=("$needs_classes") ;;
+            coercions) [[ $has_coercions -eq 1 ]] || reasons+=("$needs_coercions") ;;
+            walk) [[ $has_walk -eq 1 ]] || reasons+=("$needs_walk") ;;
+            blocks) [[ $has_blocks -eq 1 ]] || reasons+=("$needs_blocks") ;;
+            *) echo "run_borrows.sh: unknown need '$need'" >&2; exit 2 ;;
+        esac
+    done
+    for reason in "${reasons[@]+"${reasons[@]}"}"; do joined+="${joined:+; and }$reason"; done
+    echo "$joined"
+}
 
 # The number of the one line of FILE that is TEXT.
 line_of() {
@@ -112,9 +169,10 @@ line_of() {
 # refused NEEDS NAME CODE TEXT MESSAGE [TEXT MESSAGE ...]:
 # tests/threads/NAME.mlx is refused, with `PATH:LINE:COLUMN: error:
 # MLX-CODE: MESSAGE` at the line that is TEXT for each pair, and with no
-# other error of MLX-E6007 or MLX-E6008. NEEDS is `classes` or `blocks`:
-# without it the fixture waits (its lines are looked up all the same, so
-# that the table stays true to the files).
+# other error of MLX-E6007 or MLX-E6008. NEEDS is what the fixture needs of
+# the compiler (missing): without it the fixture waits (its lines are
+# looked up all the same, so that the table stays true to the files), and
+# when the walk is all it waits for, it must compile without a word.
 refused() {
     local needs=$1 name=$2 code=$3 file=$t/$2.mlx output status=0 count good=1 line found
     shift 3
@@ -125,16 +183,19 @@ refused() {
         messages+=("$2")
         shift 2
     done
-    if [[ $needs == blocks && $has_blocks -eq 0 && $has_classes -eq 0 ]]; then
-        waits "$name ($count places, MLX-$code): $needs_classes; and $needs_blocks"
+    local lacking
+    lacking=$(missing "$needs")
+    if [[ "$lacking" == "$needs_walk" ]]; then
+        output=$("$compiler" --quiet "$file" -o "$work/$name" 2>&1) || status=$?
+        if [[ $status -ne 0 || -n "$output" ]]; then
+            fail "$name is no valid program apart from the rule it breaks: the compiler exited $status and said: $output"
+        else
+            waits "$name ($count places, MLX-$code): $lacking (it compiles apart from that)"
+        fi
         return
     fi
-    if [[ $has_classes -eq 0 ]]; then
-        waits "$name ($count places, MLX-$code): $needs_classes"
-        return
-    fi
-    if [[ $needs == blocks && $has_blocks -eq 0 ]]; then
-        waits "$name ($count places, MLX-$code): $needs_blocks"
+    if [[ -n "$lacking" ]]; then
+        waits "$name ($count places, MLX-$code): $lacking"
         return
     fi
     output=$("$compiler" --quiet "$file" -o /dev/null 2>&1) || status=$?
@@ -160,11 +221,12 @@ refused() {
 }
 
 # runs NEEDS NAME: tests/threads/NAME.mlx compiles without a word and exits
-# 13, at -O0 and at -O2. NEEDS is `classes`, or `nothing`.
+# 13, at -O0 and at -O2. NEEDS as for `refused`.
 runs() {
-    local needs=$1 name=$2 file=$t/$2.mlx level output status
-    if [[ $needs == classes && $has_classes -eq 0 ]]; then
-        waits "$name (exits 13): $needs_classes"
+    local needs=$1 name=$2 file=$t/$2.mlx level output status lacking
+    lacking=$(missing "$needs")
+    if [[ -n "$lacking" ]]; then
+        waits "$name (exits 13): $lacking"
         return
     fi
     for level in -O0 -O2; do
@@ -189,47 +251,47 @@ runs nothing borrow_rules_model
 # ---------------------------------------------------------------------------
 # What a borrow came from stands still, and is used only as `const`.
 view='a view into it, is in use'
-refused classes e6008_move_while_borrowed E6008 \
+refused classes,walk e6008_move_while_borrowed E6008 \
     '    const got = take(@move(box))' '`box` is moved while `p`, '"$view" \
     '    const taken = take(@move(box))' '`box` is moved while `q`, '"$view" \
     '    box.deinit()' '`box` is dropped while `view`, '"$view"
-refused classes e6008_mutate_while_borrowed E6008 \
+refused classes,walk e6008_mutate_while_borrowed E6008 \
     '    try list.append(20)' '`list` is changed while `v`, '"$view" \
     '    list.clear()' '`list` is changed while `m`, '"$view" \
     '    q.*.names.clear()' '`q` is changed while `n`, '"$view"
-refused classes e6008_through_other_borrow E6008 \
+refused classes,walk e6008_through_other_borrow E6008 \
     '    try p.*.append(7)' '`list` is changed through `p` while `v`, '"$view" \
     '    r.*.clear()' '`list` is changed through `r` while `w`, '"$view"
 twice='`list` is borrowed twice in one argument list, once to be changed'
-refused classes e6008_same_call E6008 \
+refused classes,walk e6008_same_call E6008 \
     '    try fill(&list, list.items())' "$twice" \
     '    return last(list.items(), @move(list))' '`list` is moved in the argument list that borrows it' \
     '    const pair = Pair.{ .list = &list, .view = list.items() }' '`list` is borrowed twice in one literal, once to be changed'
-refused classes e6008_two_mutable E6008 \
+refused classes,walk e6008_two_mutable E6008 \
     '    const b = list.itemsMut()' '`list` is changed while `a`, '"$view" \
     '    const m = list.itemsMut()' '`list` is changed while `view`, '"$view" \
     '    swapFirst(&list, &list)' "$twice"
 # (The critic's K4: a block's use of what it captures is a borrow in the
 # argument list of the call that receives the block.)
-refused blocks e6008_block_same_call E6008 \
+refused classes,walk,blocks e6008_block_same_call E6008 \
     '    each(&list, |x| { @discardError(list.append(x.* + 1)) })' "$twice"
 
 # A borrow is bound where it is declared.
 bound='a borrow is bound where it is declared'
-refused classes e6007_assign_borrow E6007 \
+refused classes,walk e6007_assign_borrow E6007 \
     '    keep = list.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
     '    a[0] = box.get()' 'a borrow of `box` cannot be assigned: '"$bound" \
     '    holder.view = list.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
     '    saved = list.*.items()' 'a borrow of `list` cannot be stored in `saved`: '"$bound"
 never='an owner is never built from a borrow'
-refused classes e6007_owner_from_borrow E6007 \
+refused classes,coercions,walk e6007_owner_from_borrow E6007 \
     '    const c = Counter.{ .word = &hits }' 'a borrow of `hits` cannot be a member of an owner'"'"'s literal: '"$never" \
     '    const label = Label.{ .name = text.get() }' 'a borrow of `text` cannot be a member of an owner'"'"'s literal: '"$never"
-refused classes e6007_launder_array E6007 \
+refused classes,coercions,walk e6007_launder_array E6007 \
     '    two[0] = Named.{ .name = text.*.get() }' 'a borrow of `text` cannot be assigned: '"$bound" \
     '    kept = h.name' 'a borrow of `text` cannot be stored in `kept`: '"$bound"
 stays='an owner built around a borrow stays in the function that built it'
-refused classes e6007_owner_wraps_borrow E6007 \
+refused classes,coercions,walk e6007_owner_wraps_borrow E6007 \
     '    return TestMutex(@shared(*u64)).init(&hits)' 'this owner holds a borrow of `hits`: '"$stays" \
     '    return consume(@move(m))' '`m` holds a borrow of `data`: '"$stays" \
     '    return @move(m)' '`m` holds a borrow of `data`: '"$stays" \
@@ -240,17 +302,17 @@ refused classes e6007_owner_wraps_borrow E6007 \
 
 # A borrow passed to a parameter that keeps it (decided on the lowered
 # program, so only where sema refused nothing).
-refused classes e6007_borrow_escapes_call E6007 \
+refused classes,walk e6007_borrow_escapes_call E6007 \
     '    stash(list.items())' 'a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)' \
     '    relay(list.items())' 'a borrow of `list` cannot be kept by `relay` (it stores it in `saved`)' \
     '    pocket(&kept, list.items())' 'a borrow of `list` cannot be kept by `pocket` (it stores it at '"$t/e6007_borrow_escapes_call.mlx:$(line_of $t/e6007_borrow_escapes_call.mlx 'fn pocket(into: *Pocket, v: []const u64) -> void { into.*.view = v }'))"
-refused classes e6007_generic_instance E6007 \
+refused classes,walk e6007_generic_instance E6007 \
     '    keep([]const u64, &view, list.items())' 'a borrow of `list` cannot be kept by `keep` (it stores it at '"$t/e6007_generic_instance.mlx:$(line_of $t/e6007_generic_instance.mlx 'fn keep(comptime T: type, into: *T, v: T) -> void { into.* = v }'))"
 
 # ---------------------------------------------------------------------------
 # What a borrow may do; the owners.
 runs classes owned_box_runtime
-runs classes borrow_binding_runtime
+runs classes,coercions borrow_binding_runtime
 
 if [[ $failures -ne 0 ]]; then
     echo "run_borrows.sh: $failures failure(s), $waiting waiting for another step"
