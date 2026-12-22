@@ -4884,16 +4884,27 @@ bucket (two by address), the deadline heap, the ready queue. Every new
 spin loop answers flush requests, as `take`'s does. **Between its walk
 of the tables and its last access of the program's word through it, a
 call spins for no lock and answers no flush**: an answer lets a change
-complete its item and free the frame. These go the old way, under the
-big lock: a call that finds the page not present or with an incomplete
-flush item; a call that writes the word (a hand-over, or the 0 of a
-hand-over that finds no waiter) and finds the page's entry without the
-write bit, copy-on-write or a mapping the program may only read (there
-`prepare(.., true)` makes the page the process's own, or the call is
-refused); a wait with the flag `owner`, and every call on a bucket that
-holds one (priority inheritance follows chains through other threads);
-a wait with the flag `alertable`; and a call with the flag `shared`
-(from step 34: its key is read from the region record). **`thread_alert`
+complete its item and free the frame. **The access goes through the
+frame the walk found** (the kernel's view of it), not through the
+program's address as `User.read32` and K3's `User.write32` do under the
+lock: a change clears the entry without waiting for anyone, and the
+access through the address would be the kernel's own page fault with a
+bucket's lock held (G4's part 3 model, `BY_FRAME`; G4-MODELS.md F1).
+So a hand-over decides its waiter and writes the word under the
+bucket's lock and only then takes the queue's lock to make the thread
+ready (K3, under the big lock, makes it ready first; F2); made ready
+first, the new owner could also run on another processor and find the
+word without its id. These go the
+old way, under the big lock: a call that finds the page not present or
+with an incomplete flush item; a call that writes the word (a hand-over,
+or the 0 of a hand-over that finds no waiter) and finds the page's entry
+without the write bit, copy-on-write or a mapping the program may only
+read (there `prepare(.., true)` makes the page the process's own, or the
+call is refused); a wait with the flag `owner`, and every call on a
+bucket that holds one (priority inheritance follows chains through other
+threads); a wait with the flag `alertable`; and a call with the flag
+`shared` (from step 34: its key is read from the region record).
+**`thread_alert`
 stays under the big lock**: the waits it ends are alertable calls, and
 every one of them runs under that lock (part (1) keeps the object waits
 under it, and an `alertable` word wait goes the old way), while a kept
@@ -4910,8 +4921,168 @@ writes plainly, under the lock). These stay under the big lock:
 `thread_create`, `thread_exit` (it frees a slot and changes the space;
 no step takes it off, 3.6 #26), every change of a space, faults,
 events, the passes and an idle processor's work (the disk, the polled
-list). From here `counters`' kind `WORD` (step 26) counts the word calls
-that went the old way.
+list). **A thread's slot and its process's memory go once no processor
+is on them, not once the thread is not `running`**: off the lock a
+thread is blocked in its bucket while its processor still runs on its
+record and its space's tables on the way to the switch, and
+`terminate`'s `endThreads` (`scheduler.mlx:488`) frees a thread that is
+not running (`left`) and the space when none runs. It asks the
+processors' `current` (`on` and the slot) instead, a process whose
+loaded set holds another processor lingers, and the switch that leaves
+an ended thread or the last processor of a lingering process's set goes
+the old way and frees them, as `leaveEnded` does today (G4's part 4
+model, `END_BY_SET`; F3). Off the lock that meeting has an order on
+each side: the kill marks the thread ended and then reads `on`, the
+switch saves the registers, clears `on` and then reads the mark, each
+with a locked instruction between its store and its load (without it
+both miss, and the slot is never freed: the process lingers for good);
+and the switch writes CR3 and only then leaves the old space's loaded
+set, where `Space.activate` today leaves it first
+(`processors.Mask.move`) and the space could end under the processor
+(`probes/g4/part4_end.mlx`, `part4_pcid.mlx`'s `LEAVE_LAST`;
+G4-MODELS.md F8). **A thread made ready is not taken from the
+ready queue while its old processor is still on it** (`on`): a wake
+can come between the wait's enqueue into its bucket and the switch's
+save of the registers, and another processor would run it from
+registers not saved yet (F7; part (1)'s model has the case). From here
+`counters`' kind `WORD` (step 26) counts the word calls that went the
+old way.
+
+*What G4's models of parts (1) and (2) add to part (2)* (G4-MODELS.md,
+`probes/g4`; each rule below is one whose removal a model catches). The
+text above says who decides and in which lock order; without the common
+lock these are also needed, and none of them is in the code of step 12
+or of step 18 as it is being built, which is right under the big lock:
+- **The waiter arms before it looks.** Under the bucket's lock, taken
+  before the walk, it writes `none` into its `outcome` with a locked
+  instruction, then looks for an event or an end, then compares the word,
+  enqueues itself, enters the heap and lets the bucket go; an event's
+  sender writes the event, and an end its mark, before its
+  compare-exchange. So either the waiter sees the event or the sender's
+  compare-exchange finds `none`. Today's `waitWord` (`native/threads.mlx`)
+  looks first (`eventFor`) and arms later (`wordWait`): without the lock
+  a sender between the two finds the thread not waiting, and the thread
+  sleeps over the event. An answer the waiter gives without sleeping
+  (`would_block`, its own `interrupted`) disarms by a compare-exchange
+  `none` -> idle.
+- **A wake counts only the waits it decided.** A thread in a bucket may
+  be decided by a winner that has not taken its lock yet (the deadline
+  pass, an event, an end); a wake, a move's wake and a hand-over pass it
+  over and leave it to that winner. Step 18's `Scheduler.wake` takes such
+  a thread out and counts it as woken: without the lock a wake is then
+  spent on a thread that timed out, and a `Lock`'s waiters sleep while it
+  is free.
+- **The deadline pass decides under the heap's lock; a winner without
+  the bucket's lock looks again.** The deadline pass takes the thread's
+  entry out of the heap and decides by its compare-exchange while it
+  holds the heap's lock (an entry is in the heap exactly while its wait
+  is armed: decided after the lock is let go, the compare-exchange can
+  land on the thread's next wait, which another winner's wake let it
+  begin, and end it `timed_out` before its deadline), then lets the
+  heap's lock go before it spins for the bucket's (held, it would spin
+  for a bucket that a waiter holds while it spins for the heap). Then
+  it, an event or an end reads the bucket from the record, takes that
+  lock and looks for the thread there again: a move may have taken it to
+  another bucket meanwhile, and the record says which.
+- **A hand-over writes the word before it makes the thread ready** (and
+  before it spins for the heap's or the queue's lock, part (3)'s rule):
+  else the thread runs, holding what the word guards, while the word
+  still names the old holder. Step 18's `wakeWord` writes after
+  `wordHand` returns, which only the big lock makes safe.
+- **Ready while still on its processor.** A winner makes a thread ready
+  under the queue's lock: one that sleeps is queued; one still on its way
+  to sleep (it armed, and its compare or its enqueue is not done) is only
+  marked readied, and its last step, under the same lock, finds the mark
+  and does not sleep. A waiter whose wait another decided before it slept
+  goes through that last step too and does not leave the call before the
+  mark: else the mark is left for its next wait, or the thread is queued
+  while it runs. **That last step comes after its processor's last write
+  to the thread's record** (the registers, the restart's `rip` and `rax`,
+  `waitingFor`, `inCall`, the charge of its turn), and after it the
+  processor reads the record no more: once it is marked asleep a winner
+  queues it and another processor runs it. Today's `Scheduler.suspend`
+  marks the thread blocked first, then writes `inCall`, and `switchTo`
+  charges its turn after; the big lock makes that safe, which a late
+  `inCall` on a running thread would not be (`deliverNative` completes a
+  call it finds `inCall`).
+- **A move** (`memory_move`, call 95, `memory_requeue` as built) takes
+  both buckets' locks by address, one when both words hash to one bucket,
+  and puts each thread into the destination's bucket under that bucket's
+  lock. A thread decided between the move's look and its act is moved all
+  the same (counted as moved); its winner follows it by the record.
+- **A plain wait writes its flags before it arms**, and `thread_alert`
+  reads `outcome` before the flags: an alert must never end a wait that
+  did not ask for one (a `Lock`'s, on the way to the wait it was sent
+  for). Step 18's `wordWait` writes `outcome`, then the flags, and its
+  `Scheduler.alert` reads the flags before `decide` reads `outcome`;
+  both orders are right only under the big lock. The alert's looks and
+  its compare-exchange stay under the big lock, and an alertable wait's
+  outcome is handed out by its restarted call, which carries the flag
+  and goes the old way: so no alertable wait ends and no plain wait arms
+  between the alert's look and its compare-exchange.
+- **Priority inheritance re-places a holder in its bucket under that
+  bucket's lock.** When what is lent to a thread changes, step 18's
+  `relend` moves it to its new place in the bucket it waits in; that
+  bucket need not hold an owner wait (the holder may wait on a plain
+  word), so calls on it go without the big lock. `relend` (under the big
+  lock) takes that bucket's lock for the re-place with no other bucket's
+  lock held, one bucket at a time along the chain (a lender's wait lets
+  its own bucket go before it lends), looks for the thread again under
+  it, and writes the thread's new `lent` under it too (`place` of
+  another thread there reads the ranks of those in the list). (Found by
+  reading; modelled by the independent check with one re-place.)
+
+*What G4's review of the lock order adds to part (2)* (G4-MODELS.md,
+the last section; reasoned from the code as merged and step 18's, not
+modelled). The order holds on every path but those named here:
+- **No re-place with a bucket held.** Step 18's `dequeue` calls
+  `unlend`, which calls `relend`, and `inherit` calls `unlend`: every
+  winner that takes a lender out of its bucket (a wake, a hand-over,
+  the deadline, an event, an end, `disown`, `leave`) would re-place the
+  holder in the holder's bucket while it holds the lender's, against a
+  `memory_move` that holds the holder's bucket and waits for the
+  lender's (L1). Under a bucket's lock a winner only unlinks the lender
+  and notes the holder; the holder's `relend` comes after that bucket
+  is let go, under the big lock, one bucket at a time.
+- **The armed `outcome` is the only test of a word wait.** `sendThread`,
+  `tell` and step 18's `alert` decide only for a brief that says
+  `blocked` and `memory`, and `decide` refuses while `wordKey` is 0;
+  the waiter writes both after it arms, so an event sent in between is
+  slept over (R1). Every winner tries its compare-exchange whatever the
+  brief says; a thread in no word wait has an `outcome` of its own
+  that is not `none` (today `NONE` is both idle and armed); the waiter
+  writes its word's key and address into its record under the bucket's
+  lock before it arms, and clears them when it disarms.
+- **A pass decides by compare-exchange too.** `canGo`'s `settle` is a
+  plain store after it read `NONE`, and `expire` readies every thread at
+  the heap's top: off the lock a wake between the two is overwritten,
+  and the thread is queued twice (R2). A pass readies a thread only
+  when its own compare-exchange decided it.
+- **One lock for a brief's flags.** The marks (`reflag`, under the
+  queue's lock) and `GONE`, `REMOTE`, `FIRST` (`|=` under the big lock)
+  share a byte: every write of it is made under the queue's lock, or
+  the two kinds get a byte each (R3).
+- **The audit takes the locks it checks.** `Threads.check` takes every
+  bucket's lock in the order of their addresses, then the heap's, then
+  the queue's (R4).
+- **The waiting processor's `on` goes with its last writes.** It is
+  cleared before the step under the queue's lock that marks the thread
+  asleep (and set again when that step finds `readied`): else the kill
+  finds two processors on one slot, and the first one's `leaveEnded`
+  frees the slot under the second (R5). The kill marks the thread
+  ended and reads `on` under the queue's lock; the switch reads the mark
+  after it took that lock.
+- **The passes read the queue under its lock** (`scan`,
+  `runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`): a walk
+  that meets a thread taken meanwhile ends early, and `alone`,
+  `running` and the queue's count read between two writes can all be 0
+  on processor 0, which then starts the first process over (R6). A pass
+  that readies lets the queue's lock go first: the heap comes before
+  the queue (L2).
+- **`worded` and step 18's `waits` are a locked add** (or `worded` a
+  count per bucket): written under 256 locks, lost updates make the
+  count drift and a later wait take a lower `waited` than an earlier
+  one in its bucket, and be woken first (L3).
 
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
@@ -4954,8 +5125,23 @@ brings out of its halt first answers the flush. Then it takes from the
 ready queue, under the queue's lock, the first thread whose affinity
 set holds it, as `scan` does (step 11), and otherwise goes back to its
 halt without the big lock, unless step 12's change count moved or a
-deadline came. So (2)'s wakes reach an idle processor without the big
-lock.
+deadline came. **The order** (G4's part 5 model; F4, F5): the processor
+enters the idle set (a locked instruction: written plainly, it writes
+back a set that another processor changed meanwhile) before its last
+look at the queue and at the change count, and keeps interrupts off
+from there to `sti; hlt`; a wake queues
+the thread, then reads the idle set and claims one processor of the
+thread's affinity (out of the idle set, into the woken set, one locked
+instruction: `smp`'s `idle`, `woken` and `waking` are written plainly
+today, under the lock); a polled wait made ready wakes one the same way,
+not only by the count; and a processor that took a thread wakes another
+for a thread still queued, as `kickIdle` does today on the way out, from
+the queue alone (its `runnableBeyond` polls the waits, under the big
+lock): without that, `wakeIn`'s rule (none woken while one of the set is
+coming) leaves a second thread behind, and so does `kickIdle`'s count
+on the waker's side (one woken while the queue holds more than are
+coming), which can claim the processor already in its loop. So (2)'s
+wakes reach an idle processor without the big lock.
 
 *Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
 200 threads in reads of 200 pipes, and a writer to each in turn: each
@@ -4965,10 +5151,13 @@ and 200 `child` waits; a signal sent to a thread in a read ends it. 64
 threads lock and unlock 16 `Lock`s 10^6 times each, the counts exact.
 K3's part 2 runs again. A wake, a deadline, an alert and a kill that
 meet one wait give one outcome, and the lock is held exactly when the
-outcome says so. An alert sent while its target enters a pipe read ends
-that read. A thread suspended by `thread_set` while another wakes its
-word does not run until it is resumed, and a process stopped while a
-sibling wakes one of its threads runs none of them until it goes on. A
+outcome says so; a thread woken just as its deadline comes, which waits
+again at once with a later deadline, is never timed out before that
+later deadline (G4's `deadline_late`). An alert sent while its target
+enters a pipe read ends that read. A thread suspended by `thread_set`
+while another wakes its word does not run until it is resumed, and a
+process stopped while a sibling wakes one of its threads runs none of
+them until it goes on. A
 hand-over on a word in a page shared copy-on-write with a branched
 child leaves the child's word as it was, and one on a mapping of a
 memory object made without `Map.WRITE` is refused (`bad_address`). The
@@ -5275,7 +5464,8 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 11. **Races in the split kernel lock** (step 27): a lost wake, an
     outcome decided twice, a translation kept under a stale tag, a
     processor that spins for a bucket while its holder waits for that
-    processor's flush answer. Mitigation: G4's models before code; one
+    processor's flush answer, a space or a thread's slot freed under a
+    processor on its way to the switch, or never freed. Mitigation: G4's models before code; one
     lock order; no spin and no flush answer between a word call's walk
     of the tables and its last access of the word; the old way, under
     the big lock, for a page that is not plainly mapped (or not

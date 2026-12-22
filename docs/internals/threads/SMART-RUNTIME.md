@@ -520,7 +520,17 @@ thread's `outcome` goes from `none` to exactly one of `woken`, `handed` (a
 hand-over wrote its id into the word), `timed_out`, `interrupted` (an
 event the process can take, or an alert that matched, while nothing else
 had decided it). The first wins, and whoever decides it takes the thread
-out of its bucket and makes it ready.
+out of its bucket and makes it ready. From K5b on (SMART-THREADS.md step
+27) no lock is common to the waiter and every waker: `outcome` is then
+decided by one compare-exchange, and what keeps this promise without the
+lock (the waiter arms before it looks, a wake counts only what it
+decided, the deadline decides while it holds the heap's lock, a winner
+without the bucket's lock looks again, a hand-over writes the word
+before the thread is ready, a thread made ready on its way to sleep does
+not sleep, and one is asleep only once its processor has left it; the
+armed `outcome` is the only test of a word wait, and every winner,
+a pass's too, decides by compare-exchange) is said there, from gate
+G4's models and its review of the lock order.
 
 **An event reaches a thread in a word wait where it is sent.** Today an
 event is only queued (`Scheduler.send`, `scheduler.mlx:283-300`), a

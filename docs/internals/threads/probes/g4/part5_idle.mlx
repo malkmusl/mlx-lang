@@ -1,0 +1,593 @@
+// Gate G4, part (5) (SMART-THREADS.md, before step 27, and step 27's part
+// (4); SMART-RUNTIME.md 1.6): the idle loop goes back to its halt without
+// the big lock, against a thread made ready meanwhile.
+//
+//   actors 0 and 1, two idle processors, interrupts off in the loop. A
+//     round: the processor puts itself into the idle set (a locked
+//     instruction), takes the ready queue's lock, takes the first queued
+//     thread whose affinity set holds it, lets the lock go; with a thread
+//     it leaves the loop, and on its way out (kickIdle, as brix_trap's end
+//     does) wakes an idle processor for a thread still queued or a polled
+//     wait made ready. Without one it reads the change count: moved since
+//     its last pass, it makes a pass under the big lock (a polled wait
+//     made ready is taken there). Then `sti; hlt` (one step: an interrupt
+//     that came while interrupts were off ends the halt at once), and,
+//     woken, it leaves the idle and woken sets and goes round again.
+//   actors 2 and 3, a wake on the fast path that makes thread 1 or 2
+//     ready: the queue's lock, the thread queued, the lock let go, then
+//     the idle set read and one idle processor of the thread's affinity
+//     woken: taken out of the idle set and put into the woken set by one
+//     locked instruction (a claim), then the interrupt. As smp.wakeIn
+//     does, none is woken while a processor of the set was woken and has
+//     not looked yet. Thread 1 may run anywhere; thread 2 anywhere, or
+//     (the second configuration) only on processor 1.
+//   actor 4, a polled wait made ready under the big lock (a device's
+//     interrupt): the wait's state, the change count counted on, then an
+//     idle processor woken as kickIdle does.
+//
+// What must hold, where nothing can move any more: no thread is queued,
+// and no polled wait is ready and not taken, while a processor that may
+// run it halts (a lost wake). The rules, each taken away by a variant
+// that the model must then fail:
+//   IDLE_FIRST   the processor enters the idle set before its last look at
+//                the queue and at the change count (variant: it looks,
+//                then enters)
+//   ATOMIC_HALT  from that look to the halt interrupts stay off, and
+//                `sti; hlt` is one step (variant: an interrupt can come
+//                between `sti` and `hlt` and only end its handler)
+//   AFTER_QUEUE  a wake queues the thread, then reads the idle set
+//                (variant: the idle set first)
+//   PASS_ON      a processor that took a thread wakes another for what is
+//                left (variant: it does not; with wakeIn's "one of the set
+//                is coming" a second thread is then left behind)
+//   WAKE_POLLED  a polled wait made ready wakes an idle processor, as a
+//                word wake does (variant: it only counts the change on and
+//                relies on the idle loop's look at the count; run with
+//                the polled wait alone: with the two wakes beside it a
+//                later wake brings a processor round to the count, and
+//                the model finds nothing)
+// Bound: two idle processors, two threads made ready by two wakes, one
+// polled wait; the idle loop goes round as often as it is woken (the
+// states repeat: every reachable state is visited). Not covered: a
+// deadline (the timer that ends a halt), the flush answer at the wake
+// (part 3's model), more processors than threads, stealing (K5c), the
+// count of processors woken (`waking`) that kickIdle reads.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 28
+const ACTORS: usize = 5
+
+const IDLE: usize = 0
+const WOKEN: usize = 1
+const QLOCK: usize = 2
+const QUEUE: usize = 3
+const COUNT: usize = 4
+const POLLED: usize = 5
+const TAKEN3: usize = 6
+// An idle processor's words, from 8 + id * 5.
+const PC: usize = 0
+const HALTED: usize = 1
+const IRQ: usize = 2
+const SEEN: usize = 3
+const RUNS: usize = 4
+// A wake's, from 18 + j * 2; the polled wait's actor at 22.
+const WPC: usize = 18
+const WTARGET: usize = 19
+const EPC: usize = 22
+// (Added by the check: what an idler read of the idle set, for the plain
+// write of PLAIN_SETS, at 24 + id.)
+const ITMP: usize = 24
+
+const LOST: usize = 2
+const DEADLOCK: usize = 3
+
+var idleFirst = true
+var atomicHalt = true
+var afterQueue = true
+var passOn = true
+var wakePolled = true
+var affinity2: usize = 3
+var withWakes = true
+// (Added by the check of this model.)
+//   LOCKED_SETS  the idle set is entered by one locked instruction
+//                (variant: read, then written, as processors.Mask.set
+//                does today under the big lock)
+//   countRule    a wake claims a processor when the queue holds more
+//                threads than processors are woken and have not looked
+//                (kickIdle's runnableBeyond(waking) today) instead of
+//                wakeIn's "none while one of the set is coming"; run with
+//                with PASS_ON and without it (without it, a lost wake
+//                as well: the count rule does not replace PASS_ON)
+var lockedSets = true
+var countRule = false
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == LOST { return "a lost wake (a thread left behind while a processor halts)" }
+    if code == DEADLOCK { return "a deadlock" }
+    return "the table full"
+}
+
+fn at(id: usize, word: usize) -> usize { return 8 + id * 5 + word }
+
+fn bit(id: usize) -> usize { return @intCast(usize, 1) << @intCast(u6, id) }
+
+fn ones(x: usize) -> usize { return (x & 1) + ((x >> 1) & 1) }
+
+fn affinityOf(thread: usize) -> usize {
+    if thread == 2 { return affinity2 }
+    return 3
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    if !withWakes {
+        s.*[WPC] = 9
+        s.*[WPC + 2] = 9
+    }
+}
+
+// An idle processor of `set` woken: claimed (out of the idle set, into
+// the woken set, one locked instruction), then its interrupt. With
+// `holdBack`, none when one of the set was woken and has not looked yet
+// (smp.wakeIn). Whether one was.
+fn wakeIn(s: *[W]usize, set: usize, holdBack: bool) -> bool {
+    if holdBack && s.*[WOKEN] & set != 0 { return false }
+    var id: usize = 0
+    while id < 2 {
+        if s.*[IDLE] & set & bit(id) != 0 {
+            s.*[IDLE] &= ~bit(id)
+            s.*[WOKEN] |= bit(id)
+            s.*[at(id, IRQ)] = 1
+            return true
+        }
+        id += 1
+    }
+    return false
+}
+
+// The first queued thread processor `id` may run: 1, 2, or 0.
+fn firstFor(s: *[W]usize, id: usize) -> usize {
+    var t: usize = 1
+    while t <= 2 {
+        if s.*[QUEUE] & bit(t - 1) != 0 && affinityOf(t) & bit(id) != 0 { return t }
+        t += 1
+    }
+    return 0
+}
+
+fn idler(s: *[W]usize, id: usize, alt: usize) -> usize {
+    const pc = s.*[at(id, PC)]
+    if alt != 0 {
+        if s.*[at(id, IRQ)] == 0 { return STAY }
+        // (An interrupt with interrupts on: in the halt, between sti and
+        // hlt, or running a thread. In the loop it waits.)
+        if s.*[at(id, HALTED)] != 0 {
+            s.*[at(id, IRQ)] = 0
+            s.*[at(id, HALTED)] = 0
+            return MOVED
+        }
+        if pc == 61 || s.*[at(id, RUNS)] != 0 {
+            s.*[at(id, IRQ)] = 0
+            return MOVED
+        }
+        return STAY
+    }
+    if s.*[at(id, RUNS)] != 0 && pc == 40 { return STAY }
+    if pc == 0 {
+        s.*[at(id, PC)] = if idleFirst { @intCast(usize, 1) } else { @intCast(usize, 2) }
+    } else if pc == 1 {
+        if lockedSets {
+            s.*[IDLE] |= bit(id)
+            s.*[at(id, PC)] = if idleFirst { @intCast(usize, 2) } else { @intCast(usize, 5) }
+        } else {
+            s.*[ITMP + id] = s.*[IDLE]
+            s.*[at(id, PC)] = 12
+        }
+    } else if pc == 12 {
+        s.*[IDLE] = s.*[ITMP + id] | bit(id)
+        s.*[ITMP + id] = 0
+        s.*[at(id, PC)] = if idleFirst { @intCast(usize, 2) } else { @intCast(usize, 5) }
+    } else if pc == 2 {
+        if s.*[QLOCK] != 0 { return STAY }
+        s.*[QLOCK] = id + 1
+        s.*[at(id, PC)] = 3
+    } else if pc == 3 {
+        const t = firstFor(s, id)
+        if t != 0 {
+            s.*[QUEUE] &= ~bit(t - 1)
+            s.*[at(id, RUNS)] = t
+            s.*[IDLE] &= ~bit(id)
+            s.*[WOKEN] &= ~bit(id)
+        }
+        s.*[at(id, PC)] = 4
+    } else if pc == 4 {
+        s.*[QLOCK] = 0
+        if s.*[at(id, RUNS)] != 0 {
+            s.*[at(id, PC)] = if passOn { @intCast(usize, 31) } else { @intCast(usize, 40) }
+        } else {
+            s.*[at(id, PC)] = if idleFirst { @intCast(usize, 5) } else { @intCast(usize, 1) }
+        }
+    } else if pc == 31 {
+        // (kickIdle on the way out: what is left, under the queue's lock.)
+        if s.*[QLOCK] != 0 { return STAY }
+        var t: usize = 1
+        var woke = false
+        while t <= 2 && !woke {
+            if s.*[QUEUE] & bit(t - 1) != 0 { woke = wakeIn(s, affinityOf(t), false) }
+            t += 1
+        }
+        if !woke && s.*[POLLED] != 0 && s.*[TAKEN3] == 0 { _ = wakeIn(s, 3, false) }
+        s.*[at(id, PC)] = 40
+    } else if pc == 5 {
+        s.*[at(id, PC)] = if s.*[COUNT] != s.*[at(id, SEEN)] { @intCast(usize, 50) } else { @intCast(usize, 6) }
+    } else if pc == 50 {
+        // (A pass under the big lock.)
+        s.*[at(id, SEEN)] = s.*[COUNT]
+        if s.*[POLLED] != 0 && s.*[TAKEN3] == 0 {
+            s.*[TAKEN3] = 1
+            s.*[at(id, RUNS)] = 3
+            s.*[IDLE] &= ~bit(id)
+            s.*[WOKEN] &= ~bit(id)
+            s.*[at(id, PC)] = if passOn { @intCast(usize, 31) } else { @intCast(usize, 40) }
+        } else {
+            s.*[at(id, PC)] = 6
+        }
+    } else if pc == 6 {
+        if atomicHalt {
+            if s.*[at(id, IRQ)] != 0 {
+                s.*[at(id, IRQ)] = 0
+            } else {
+                s.*[at(id, HALTED)] = 1
+            }
+            s.*[at(id, PC)] = 7
+        } else {
+            s.*[at(id, PC)] = 61
+        }
+    } else if pc == 61 {
+        s.*[at(id, HALTED)] = 1
+        s.*[at(id, PC)] = 7
+    } else if pc == 7 {
+        if s.*[at(id, HALTED)] != 0 { return STAY }
+        s.*[IDLE] &= ~bit(id)
+        s.*[WOKEN] &= ~bit(id)
+        s.*[at(id, PC)] = 0
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn waker(s: *[W]usize, j: usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[WPC + j * 2]
+    const t = j + 1
+    if pc == 0 {
+        s.*[WPC + j * 2] = if afterQueue { @intCast(usize, 1) } else { @intCast(usize, 10) }
+    } else if pc == 1 || pc == 11 {
+        if s.*[QLOCK] != 0 { return STAY }
+        s.*[QLOCK] = 10 + j
+        s.*[WPC + j * 2] = pc + 1
+    } else if pc == 2 || pc == 12 {
+        s.*[QUEUE] |= bit(t - 1)
+        s.*[WPC + j * 2] = pc + 1
+    } else if pc == 3 || pc == 13 {
+        s.*[QLOCK] = 0
+        s.*[WPC + j * 2] = if pc == 3 { @intCast(usize, 4) } else { @intCast(usize, 9) }
+    } else if (pc == 4 || pc == 10) && countRule {
+        // (Two reads: the queue's count, then the woken set.)
+        s.*[WTARGET + j * 2] = ones(s.*[QUEUE])
+        s.*[WPC + j * 2] = if pc == 4 { @intCast(usize, 5) } else { @intCast(usize, 15) }
+    } else if pc == 5 || pc == 15 {
+        if s.*[WTARGET + j * 2] > ones(s.*[WOKEN]) { _ = wakeIn(s, affinityOf(t), false) }
+        s.*[WTARGET + j * 2] = 0
+        s.*[WPC + j * 2] = if pc == 5 { @intCast(usize, 9) } else { @intCast(usize, 11) }
+    } else if pc == 4 || pc == 10 {
+        _ = wakeIn(s, affinityOf(t), true)
+        s.*[WPC + j * 2] = if pc == 4 { @intCast(usize, 9) } else { @intCast(usize, 11) }
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn polled(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[EPC]
+    if pc == 0 {
+        s.*[POLLED] = 1
+        s.*[EPC] = 1
+    } else if pc == 1 {
+        s.*[COUNT] += 1
+        s.*[EPC] = 2
+    } else if pc == 2 {
+        if wakePolled { _ = wakeIn(s, 3, true) }
+        s.*[EPC] = 3
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor < 2 { return idler(s, actor, alt) }
+    if actor < 4 { return waker(s, actor - 2, alt) }
+    return polled(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    var id: usize = 0
+    while id < 2 {
+        if s.*[at(id, RUNS)] == 0 {
+            var t: usize = 1
+            while t <= 2 {
+                if s.*[QUEUE] & bit(t - 1) != 0 && affinityOf(t) & bit(id) != 0 { return LOST }
+                t += 1
+            }
+            if s.*[POLLED] != 0 && s.*[TAKEN3] == 0 { return LOST }
+        }
+        id += 1
+    }
+    if s.*[WPC] == 9 && s.*[WPC + 2] == 9 && s.*[EPC] == 3 { return 0 }
+    return DEADLOCK
+}
+
+fn configure(a: usize) -> void {
+    idleFirst = true
+    atomicHalt = true
+    afterQueue = true
+    passOn = true
+    wakePolled = true
+    affinity2 = a
+    withWakes = true
+    lockedSets = true
+    countRule = false
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure(3)
+    if !run("thread 2 anywhere, every rule", 0) { good = false }
+    configure(2)
+    if !run("thread 2 on processor 1 only, every rule", 0) { good = false }
+    configure(3)
+    idleFirst = false
+    if !run("IDLE_FIRST off", LOST) { good = false }
+    configure(3)
+    atomicHalt = false
+    if !run("ATOMIC_HALT off", LOST) { good = false }
+    configure(3)
+    afterQueue = false
+    if !run("AFTER_QUEUE off", LOST) { good = false }
+    configure(3)
+    passOn = false
+    if !run("PASS_ON off", LOST) { good = false }
+    configure(3)
+    withWakes = false
+    if !run("the polled wait alone, every rule", 0) { good = false }
+    configure(3)
+    withWakes = false
+    wakePolled = false
+    if !run("the polled wait alone, WAKE_POLLED off", LOST) { good = false }
+    configure(3)
+    lockedSets = false
+    if !run("LOCKED_SETS off", LOST) { good = false }
+    configure(2)
+    lockedSets = false
+    if !run("thread 2 on processor 1 only, LOCKED_SETS off", LOST) { good = false }
+    // (The count rule wakes one processor a wake, as kickIdle does on
+    // the waker's way out today; it can claim the one processor that is
+    // already in its loop and about to take the first thread, and then
+    // the second is left behind as well: PASS_ON is needed with either
+    // rule.)
+    configure(3)
+    countRule = true
+    if !run("the count rule, every rule", 0) { good = false }
+    configure(2)
+    countRule = true
+    if !run("thread 2 on processor 1 only, the count rule, every rule", 0) { good = false }
+    configure(3)
+    countRule = true
+    passOn = false
+    if !run("the count rule, PASS_ON off", LOST) { good = false }
+    if good {
+        say("part 5: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("part 5: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
