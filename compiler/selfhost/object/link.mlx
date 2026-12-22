@@ -14,7 +14,9 @@
 // (an initialized pointer, a table of functions) and those words are
 // written when the program starts, by `__mlxcc_init`, which `_start`
 // calls before main(argc, argv, envp) and which runs the functions of
-// the objects' .init_array sections (a C unit's own initialization).
+// the objects' .preinit_array and .init_array sections (a C unit's own
+// initialization; by priority, .init_array.NNNNN first) and registers
+// __mlxcc_fini, which runs their .fini_array functions at exit.
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const mem = @import("../../../std/bootstrap/mem.mlx")
 const vector = @import("../../../std/bootstrap/vector.mlx")
@@ -75,8 +77,14 @@ pub const Linker = struct {
     tableCapacity: usize
     absolutes: *vector.Vector
     stubs: *vector.Vector
-    // The init functions (code offsets) to call, in order.
+    // The functions of .preinit_array and .init_array, and those of
+    // .fini_array: two words each, the order key (orderKey) and the code
+    // offset. The init ones are called in the keys' order at start, the
+    // fini ones in reverse at exit.
     inits: *vector.Vector
+    finis: *vector.Vector
+    // How many of those entries were seen (the input order).
+    entriesSeen: usize
     // The first error: a message and the name it is about.
     errorPointer: [*]const u8
     errorLength: usize
@@ -113,7 +121,9 @@ pub fn initAt(linker: *Linker, allocator: Allocator, enc: *encoder_module.Encode
     linker.*.tableCapacity = 0
     linker.*.absolutes = newVector(allocator, @sizeOf(Absolute), @alignOf(Absolute), 64)
     linker.*.stubs = newVector(allocator, @sizeOf(Stub), @alignOf(Stub), 16)
-    linker.*.inits = newVector(allocator, 8, 8, 8)
+    linker.*.inits = newVector(allocator, 16, 8, 8)
+    linker.*.finis = newVector(allocator, 16, 8, 8)
+    linker.*.entriesSeen = 0
     linker.*.errorLength = 0
     linker.*.errorNameLength = 0
     linker.*.stripped = false
@@ -214,7 +224,8 @@ fn tableFind(linker: *Linker, name: [*]const u8, length: usize, hash: usize) -> 
 }
 
 // Builds the table of the included objects' defined global symbols: a
-// strong definition over a weak one, two strong ones an error.
+// strong definition over a weak or common one, two common ones merged
+// (the larger size and alignment), two strong ones an error.
 fn buildTable(linker: *Linker) -> bool {
     var total: usize = 0
     var index: usize = 0
@@ -257,13 +268,24 @@ fn buildTable(linker: *Linker) -> bool {
                         tableInsert(linker, index, symbol_index)
                     } else {
                         const previous = relocatable.symbolAt(objectAt(linker, known.0), known.1)
-                        if previous.*.binding == relocatable.WEAK && symbol.*.binding == relocatable.GLOBAL {
-                            // The strong definition replaces the weak one.
+                        if previous.*.common && symbol.*.common {
+                            // Two common symbols (tentative definitions):
+                            // one, of the larger size and alignment.
+                            const kept = relocatable.sectionAt(objectAt(linker, known.0), previous.*.section)
+                            const other = relocatable.sectionAt(object, symbol.*.section)
+                            if other.*.length > kept.*.length {
+                                kept.*.length = other.*.length
+                                previous.*.size = symbol.*.size
+                            }
+                            if other.*.alignment > kept.*.alignment { kept.*.alignment = other.*.alignment }
+                        } else if symbol.*.binding == relocatable.GLOBAL && (previous.*.binding == relocatable.WEAK || (previous.*.common && !symbol.*.common)) {
+                            // The strong definition replaces the weak or
+                            // common one.
                             var probe = symbol.*.nameHash % capacity
                             while !(linker.*.tableObjects[probe] == known.0 && linker.*.tableSymbols[probe] == known.1) { probe = (probe + 1) % capacity }
                             linker.*.tableObjects[probe] = index
                             linker.*.tableSymbols[probe] = symbol_index
-                        } else if previous.*.binding == relocatable.GLOBAL && symbol.*.binding == relocatable.GLOBAL {
+                        } else if previous.*.binding == relocatable.GLOBAL && symbol.*.binding == relocatable.GLOBAL && !previous.*.common && !symbol.*.common {
                             return fail(linker, "multiple definition of", symbol.*.namePointer, symbol.*.nameLength)
                         }
                     }
@@ -540,6 +562,25 @@ fn relocateCode(linker: *Linker, object: *Object, relocation: *relocatable.Reloc
         const block = relocatable.alignUp(encoder_module.tlsSize(), encoder_module.tlsAlignment())
         return patch(linker, place, @intCast(i64, target.value) + addend - @intCast(i64, block), target)
     }
+    if kind == relocatable.R_GOTTPOFF {
+        // Initial exec (gcc -fPIE's `extern __thread`), relaxed to local
+        // exec as GNU ld does in a program: `mov x@gottpoff(%rip), %reg`
+        // (REX 8B) becomes `mov $tpoff, %reg` (REX C7 /0), `add
+        // x@gottpoff(%rip), %reg` (REX 03) `add $tpoff, %reg` (REX 81 /0).
+        if target.kind != IN_TLS { return fail(linker, "an initial-exec reference to a thread-local variable that is not the program's", target.namePointer, target.nameLength) }
+        if relocation.*.offset < 3 { return fail(linker, "an initial-exec thread-local reference the linker cannot relax to", target.namePointer, target.nameLength) }
+        const rex = encoder_module.byteAt(enc, place - 3)
+        const opcode = encoder_module.byteAt(enc, place - 2)
+        const modrm = encoder_module.byteAt(enc, place - 1)
+        if (rex & 0xFB) != 0x48 || (modrm & 0xC7) != 0x05 || (opcode != 0x8B && opcode != 0x03) {
+            return fail(linker, "an initial-exec thread-local reference the linker cannot relax to", target.namePointer, target.nameLength)
+        }
+        encoder_module.setByte(enc, place - 3, 0x48 | ((rex >> 2) & 1))
+        encoder_module.setByte(enc, place - 2, if opcode == 0x8B { 0xC7 } else { 0x81 })
+        encoder_module.setByte(enc, place - 1, 0xC0 | ((modrm >> 3) & 7))
+        const block = relocatable.alignUp(encoder_module.tlsSize(), encoder_module.tlsAlignment())
+        return patch(linker, place, @intCast(i64, target.value) - @intCast(i64, block), target)
+    }
     if target.kind == IN_TLS { return fail(linker, "a thread-local variable referred to other than from the thread pointer", target.namePointer, target.nameLength) }
     if isRelative(kind) {
         if target.kind == IN_CODE {
@@ -567,21 +608,24 @@ fn relocateCode(linker: *Linker, object: *Object, relocation: *relocatable.Reloc
         } else if encoder_module.byteAt(enc, place - 2) == 0x8D {
             encoder_module.setByte(enc, place - 2, 0x8B)
         } else {
-            return fail(linker, "an import referred to by an instruction other than a call or lea", target.namePointer, target.nameLength)
+            // (A library's variable read in place, which needs a copy
+            // relocation, and so its size, which only the library has.)
+            return fail(linker, "an import referred to by an instruction other than a call or lea (a library's variable: compile with -fPIC)", target.namePointer, target.nameLength)
         }
         const recorded = encoder_module.importIndex(enc, target.namePointer, target.nameLength)
         encoder_module.addFixupAt(enc, encoder_module.FixupKind.got_rel32, place, target.namePointer, target.nameLength)
         return true
     }
     if isGotRelative(kind) {
-        if addend != -4 { return fail(linker, "a GOT reference with an addend", target.namePointer, target.nameLength) }
+        // (The slot's distance; an addend other than -4 is an immediate
+        // after the displacement, `cmpq $0, x@GOTPCREL(%rip)`.)
         if target.kind == IMPORTED {
             const recorded = encoder_module.importIndex(enc, target.namePointer, target.nameLength)
-            encoder_module.addFixupAt(enc, encoder_module.FixupKind.got_rel32, place, target.namePointer, target.nameLength)
+            encoder_module.addFixupAddendAt(enc, encoder_module.FixupKind.got_rel32, place, target.namePointer, target.nameLength, addend + 4)
             return true
         }
         const word = localGotWord(linker, target)
-        encoder_module.addDataFixupAt(enc, place, word)
+        encoder_module.addDataFixupAddendAt(enc, place, word, addend + 4)
         return true
     }
     if kind == relocatable.R_32 || kind == relocatable.R_32S {
@@ -603,12 +647,25 @@ fn relocateData(linker: *Linker, object: *Object, relocation: *relocatable.Reloc
     return true
 }
 
-fn relocateInit(linker: *Linker, object: *Object, relocation: *relocatable.Relocation) -> bool {
-    if relocation.*.kind != relocatable.R_64 { return fail(linker, "an init_array entry that is not an address in", object.*.pathPointer, object.*.pathLength) }
+// The order of an entry of .preinit_array (all first), .init_array or
+// .fini_array: by the section's priority (.init_array.00101 before
+// .init_array.00300 before .init_array), then in the order the entries
+// were met (the objects', each one's relocations). Unique, so a sort by
+// it alone keeps that order.
+fn orderKey(linker: *Linker, section: *relocatable.Section) -> usize {
+    const group: usize = if section.*.kind == relocatable.PREINIT { 0 } else { 1 }
+    const key = (group << 62) | (section.*.priority << 44) | linker.*.entriesSeen
+    linker.*.entriesSeen += 1
+    return key
+}
+
+fn relocateInit(linker: *Linker, object: *Object, relocation: *relocatable.Relocation, section: *relocatable.Section) -> bool {
+    if relocation.*.kind != relocatable.R_64 { return fail(linker, "an init_array or fini_array entry that is not an address in", object.*.pathPointer, object.*.pathLength) }
     const target = resolveSymbol(linker, object, relocation.*.symbol)
-    if target.kind != IN_CODE { return fail(linker, "an init_array entry that is not a function of the program in", object.*.pathPointer, object.*.pathLength) }
-    const offset = codeOffsetOf(target.value, relocation.*.addend)
-    unsafe { const appended = vector.Vector.appendAt(linker.*.inits, @ptrCast([*]const u8, &offset)) }
+    if target.kind != IN_CODE { return fail(linker, "an init_array or fini_array entry that is not a function of the program in", object.*.pathPointer, object.*.pathLength) }
+    var entry: [2]usize = [2]usize{ orderKey(linker, section), codeOffsetOf(target.value, relocation.*.addend) }
+    const list = if section.*.kind == relocatable.FINI { linker.*.finis } else { linker.*.inits }
+    unsafe { const appended = vector.Vector.appendAt(list, @ptrCast([*]const u8, &entry)) }
     return true
 }
 
@@ -625,8 +682,8 @@ fn relocate(linker: *Linker) -> bool {
                     if !relocateCode(linker, object, relocation, section.*.placed) { return false }
                 } else if section.*.kind == relocatable.DATA {
                     if !relocateData(linker, object, relocation, section.*.placed) { return false }
-                } else if section.*.kind == relocatable.INIT {
-                    if !relocateInit(linker, object, relocation) { return false }
+                } else if section.*.kind == relocatable.INIT || section.*.kind == relocatable.FINI || section.*.kind == relocatable.PREINIT {
+                    if !relocateInit(linker, object, relocation, section) { return false }
                 } else if section.*.kind == relocatable.TDATA {
                     // (The TLS image is copied for each thread as it is:
                     // nothing writes an address into it.)
@@ -690,11 +747,48 @@ fn loadAddress(linker: *Linker, target: Resolved, addend: i64) -> bool {
     return true
 }
 
+// The entries of `list` (orderKey, code offset) sorted by their keys.
+fn sortedEntries(list: *vector.Vector) -> [*]usize {
+    unsafe {
+        if list.*.length == 0 { return @ptrFromInt([*]usize, 0) }
+        const entries = @ptrCast([*]usize, vector.Vector.at(list.*, 0))
+        sortElements(entries, list.*.length, 2)
+        return entries
+    }
+}
+
+// __mlxcc_fini, when the objects have .fini_array entries: their
+// functions called in the reverse of the keys' order (the plain
+// .fini_array's first, the lowest priority's last), as the C library
+// runs a program's .fini_array at exit. Its code offset, NONE for none.
+fn genFini(linker: *Linker) -> usize {
+    const count = linker.*.finis.*.length
+    if count == 0 { return NONE }
+    const enc = linker.*.enc
+    const entries = sortedEntries(linker.*.finis)
+    padCode(linker, 16)
+    const start = encoder_module.pos(enc)
+    encoder_module.defineSymbol(enc, name("__mlxcc_fini"), 12)
+    encoder_module.emitPushRbp(enc)
+    encoder_module.emitMovRbpRsp(enc)
+    var index = count
+    while index > 0 {
+        index -= 1
+        if !callTo(linker, entries[index * 2 + 1]) { return NONE }
+    }
+    encoder_module.emitLeave(enc)
+    encoder_module.emitRet(enc)
+    return start
+}
+
 // __mlxcc_init: the addresses held by data (and the GOT words of the
-// program's own names) written, then the objects' init functions
-// called, in order.
+// program's own names) written, __mlxcc_fini registered to run at exit
+// (__cxa_atexit, before any init function registers its own), then the
+// objects' .preinit_array and .init_array functions called in order.
 fn genInit(linker: *Linker) -> bool {
     const enc = linker.*.enc
+    const fini = genFini(linker)
+    if fini == NONE && linker.*.finis.*.length > 0 { return false }
     padCode(linker, 16)
     encoder_module.defineSymbol(enc, name("__mlxcc_init"), 12)
     encoder_module.emitPushRbp(enc)
@@ -708,12 +802,28 @@ fn genInit(linker: *Linker) -> bool {
         }
         index += 1
     }
+    if fini != NONE {
+        // lea rdi, [rip + __mlxcc_fini]; xor esi, esi; xor edx, edx;
+        // __cxa_atexit(__mlxcc_fini, 0, 0)
+        encoder_module.emit3(enc, 0x48, 0x8D, 0x3D)
+        const distance = @intCast(i64, fini) - @intCast(i64, encoder_module.pos(enc) + 4)
+        if !encoder_module.fitsRel32(distance) { return fail(linker, "a 32-bit displacement out of reach (over 2 GiB) to", name("__mlxcc_fini"), 12) }
+        encoder_module.emitImm32(enc, @intCast(i32, distance))
+        encoder_module.emit2(enc, 0x31, 0xF6)
+        encoder_module.emit2(enc, 0x31, 0xD2)
+        encoder_module.emitImportCall(enc, name("__cxa_atexit"), 12, 0)
+    }
+    const entries = sortedEntries(linker.*.inits)
     index = 0
     while index < linker.*.inits.*.length {
-        unsafe {
-            const offset = @ptrCast(*usize, vector.Vector.at(linker.*.inits.*, index)).*
-            if !callTo(linker, offset) { return false }
-        }
+        // f(argc, argv, envp), as the C library calls them, from the
+        // initial stack _start keeps in rbx (which the calls preserve):
+        // mov rdi, [rbx]; lea rsi, [rbx + 8]; lea rdx, [rsi + rdi * 8 + 8]
+        encoder_module.emit3(enc, 0x48, 0x8B, 0x3B)
+        encoder_module.emit4(enc, 0x48, 0x8D, 0x73, 0x08)
+        encoder_module.emit3(enc, 0x48, 0x8D, 0x54)
+        encoder_module.emit2(enc, 0xFE, 0x08)
+        if !callTo(linker, entries[index * 2 + 1]) { return false }
         index += 1
     }
     encoder_module.emitLeave(enc)
@@ -1141,8 +1251,9 @@ fn buildTables(linker: *Linker, t: *Tables, text_base: usize, data_base: usize) 
         }
     }
     const stubs = linker.*.stubs.*.length
-    // The null symbol, two section symbols, _start and __mlxcc_init.
-    t.*.room = defined + stubs + 5
+    // The null symbol, two section symbols, _start, __mlxcc_init and
+    // __mlxcc_fini.
+    t.*.room = defined + stubs + 6
     t.*.localCount = 0
     t.*.globalCount = 0
     // (Room for every name once: .strtab does not grow but for the
@@ -1197,6 +1308,12 @@ fn buildTables(linker: *Linker, t: *Tables, text_base: usize, data_base: usize) 
         const init_name = nameOffset(linker, t, name("__mlxcc_init"), 12, relocatable.hashName(name("__mlxcc_init"), 12))
         if init_name == NONE { return outOfMemory(linker) }
         putSymbol(t, true, init_name, STT_FUNC, TEXT_SECTION, text_base + init.1, code_length - init.1)
+        const fini = encoder_module.findSymbol(linker.*.enc, name("__mlxcc_fini"), 12)
+        if fini.0 {
+            const fini_name = nameOffset(linker, t, name("__mlxcc_fini"), 12, relocatable.hashName(name("__mlxcc_fini"), 12))
+            if fini_name == NONE { return outOfMemory(linker) }
+            putSymbol(t, true, fini_name, STT_FUNC, TEXT_SECTION, text_base + fini.1, init.1 - fini.1)
+        }
     }
     index = 0
     while index < stubs {

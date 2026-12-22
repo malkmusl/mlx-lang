@@ -249,6 +249,106 @@ EOF_S
     refused badlink "not a relocatable object: badlink.o" badlink.o
     refused badnames "not a relocatable object: badnames.o" badnames.o
     echo "ok   an object whose section links lie outside it is refused"
+
+    # .preinit_array, .init_array by priority (.init_array.00101 before
+    # .init_array.00300 before .init_array) across objects, .fini_array
+    # at exit in reverse: in the order gcc's own link runs them.
+    cat > "$work/order_a.c" <<'EOF_C'
+#include <stdio.h>
+__attribute__((constructor)) static void a_plain(void) { printf("a plain\n"); }
+__attribute__((constructor(300))) static void a_300(void) { printf("a 300\n"); }
+__attribute__((destructor)) static void a_fini(void) { printf("a fini\n"); }
+__attribute__((destructor(200))) static void a_fini200(void) { printf("a fini 200\n"); }
+static void pre(void) { printf("a preinit\n"); }
+__attribute__((section(".preinit_array"), used)) static void (*pre_entry)(void) = pre;
+EOF_C
+    cat > "$work/order_b.c" <<'EOF_C'
+#include <stdio.h>
+__attribute__((constructor(101))) static void b_101(void) { printf("b 101\n"); }
+__attribute__((destructor(300))) static void b_fini300(void) { printf("b fini 300\n"); }
+int main(void) { printf("main\n"); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 order_a.c order_b.c && gcc -o order_reference order_a.o order_b.o) || fail "gcc does not compile the init order test"
+    linked order "$(cd "$work" && ./order_reference) 0" order_a.o order_b.o
+    echo "ok   preinit, init by priority and fini at exit run in gcc's order"
+
+    # An init function is called with argc, argv and envp.
+    cat > "$work/initargs.c" <<'EOF_C'
+#include <stdio.h>
+#include <string.h>
+static int seen_argc = -1, seen_env = 0;
+static const char *seen_argv = "";
+__attribute__((constructor)) static void init(int argc, char **argv, char **envp) {
+    seen_argc = argc;
+    seen_argv = argv[argc - 1];
+    for (; *envp; envp++) if (strcmp(*envp, "MLX_INIT_ARGS=yes") == 0) seen_env = 1;
+}
+int main(int argc, char **argv) { printf("%d %d %s %d\n", seen_argc, argc, seen_argv, seen_env); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 initargs.c && ./link_check initargs initargs.o) || fail "initargs: link_check does not link"
+    [[ "$(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1)" == "3 3 last 1" ]] || fail "initargs: an init function is not called with argc, argv and envp: $(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1 | to_end head -2)"
+    echo "ok   init functions get argc, argv and envp"
+
+    # Common symbols (gcc -fcommon): two tentative definitions are one,
+    # of the larger size; an initialized definition replaces them.
+    printf 'int shared_counter;\nvoid bump(void) { shared_counter++; }\n' > "$work/common_a.c"
+    printf '#include <stdio.h>\nint shared_counter;\nlong big_common;\nvoid bump(void);\nint main(void) { bump(); bump(); printf("%%d\\n", shared_counter); return 0; }\n' > "$work/common_b.c"
+    printf 'int shared_counter = 5;\nchar big_common[64];\n' > "$work/common_d.c"
+    (cd "$work" && gcc -c -fPIE -O1 -fcommon common_a.c common_b.c common_d.c) || fail "gcc does not compile the common test"
+    linked common "2 0" common_a.o common_b.o
+    linked common_defined "7 0" common_a.o common_b.o common_d.o
+    if command -v readelf > /dev/null; then
+        readelf -sW "$work/common_defined" | to_end grep -qE ' 64 OBJECT +GLOBAL .* big_common$' || fail "two common symbols are not one of the larger size: $(readelf -sW "$work/common_defined" | grep big_common)"
+    fi
+    echo "ok   common symbols are merged, and an initialized definition replaces them"
+
+    # gcc -fPIE's initial-exec TLS (`extern __thread`, R_X86_64_GOTTPOFF)
+    # relaxed to local exec: mov and add forms, REX.R registers too.
+    printf '__thread int tv = 5;\n__thread long other = 3;\n' > "$work/ie_a.c"
+    printf '#include <stdio.h>\nextern __thread int tv;\nextern __thread long other;\nint main(void) { tv += 2; other += tv; printf("%%d %%ld\\n", tv, other); return 0; }\n' > "$work/ie_b.c"
+    cat > "$work/ie_asm.s" <<'EOF_S'
+.globl main
+main:
+    movq tv2@gottpoff(%rip), %r9
+    movl %fs:(%r9), %eax
+    movq $0, %r10
+    addq tv2@gottpoff(%rip), %r10
+    addl %fs:(%r10), %eax
+    ret
+.section .tdata,"awT",@progbits
+.globl tv2
+tv2: .long 21
+EOF_S
+    (cd "$work" && gcc -c -fPIE -O1 ie_a.c ie_b.c && gcc -c ie_asm.s) || fail "gcc does not compile the initial-exec test"
+    linked initial_exec "7 10 0" ie_a.o ie_b.o
+    linked initial_exec_asm " 42" ie_asm.o
+    echo "ok   initial-exec thread-local references are relaxed to local exec"
+
+    # A GOT reference with an immediate after it (addend -5), to an import
+    # and to the program's own data.
+    cat > "$work/gotaddend.s" <<'EOF_S'
+.globl main
+main:
+    cmpq $0, puts@GOTPCREL(%rip)
+    je 1f
+    cmpq $0, gotlocal@GOTPCREL(%rip)
+    je 1f
+    movq gotlocal@GOTPCREL(%rip), %rax
+    movl (%rax), %eax
+    ret
+1:  movl $1, %eax
+    ret
+.data
+gotlocal: .long 9
+EOF_S
+    (cd "$work" && gcc -c gotaddend.s) || fail "gcc does not assemble gotaddend.s"
+    linked gotaddend " 9" gotaddend.o
+    # A library's variable read in place (gcc -fPIE's `stdout`) needs a
+    # copy relocation: refused, naming the remedy.
+    printf '#include <stdio.h>\nint main(void) { fprintf(stdout, "x=%%d\\n", 3); return 0; }\n' > "$work/libvar.c"
+    (cd "$work" && gcc -c -fPIE -O1 libvar.c) || fail "gcc does not compile libvar.c"
+    refused libvar "compile with -fPIC" libvar.o
+    echo "ok   GOT references with an addend link; a library's variable read in place is refused with the remedy"
 else
     echo "skip gcc objects: no gcc"
 fi
