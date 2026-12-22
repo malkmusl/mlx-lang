@@ -271,6 +271,23 @@ EOF_C
     (cd "$work" && gcc -c -fPIE -O1 order_a.c order_b.c && gcc -o order_reference order_a.o order_b.o) || fail "gcc does not compile the init order test"
     linked order "$(cd "$work" && ./order_reference) 0" order_a.o order_b.o
     echo "ok   preinit, init by priority and fini at exit run in gcc's order"
+
+    # An init function is called with argc, argv and envp.
+    cat > "$work/initargs.c" <<'EOF_C'
+#include <stdio.h>
+#include <string.h>
+static int seen_argc = -1, seen_env = 0;
+static const char *seen_argv = "";
+__attribute__((constructor)) static void init(int argc, char **argv, char **envp) {
+    seen_argc = argc;
+    seen_argv = argv[argc - 1];
+    for (; *envp; envp++) if (strcmp(*envp, "MLX_INIT_ARGS=yes") == 0) seen_env = 1;
+}
+int main(int argc, char **argv) { printf("%d %d %s %d\n", seen_argc, argc, seen_argv, seen_env); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 initargs.c && ./link_check initargs initargs.o) || fail "initargs: link_check does not link"
+    [[ "$(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1)" == "3 3 last 1" ]] || fail "initargs: an init function is not called with argc, argv and envp: $(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1 | to_end head -2)"
+    echo "ok   init functions get argc, argv and envp"
 else
     echo "skip gcc objects: no gcc"
 fi
