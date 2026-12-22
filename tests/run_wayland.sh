@@ -49,8 +49,9 @@ done
 # the surface must hold what a whole copy gives), and a frame's rows on
 # their way into a framebuffer (copied, red and blue swapped, blended over
 # the picture before: the same pixels as a pixel at a time) with the frame
-# clock that paces them.
-for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx; do
+# clock that paces them. And what a misbehaving client's requests do to
+# the compositor's request handling (refused, never fatal to it).
+for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx tests/690_compositor_client_requests_runtime.mlx; do
     if ! "$compiler" --quiet "$test" -o "$work/test" 2> "$work/errors"; then
         echo "FAIL (compile) $test"
         cat "$work/errors"
