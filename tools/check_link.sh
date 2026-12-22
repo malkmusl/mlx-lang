@@ -301,6 +301,54 @@ EOF_C
         readelf -sW "$work/common_defined" | to_end grep -qE ' 64 OBJECT +GLOBAL .* big_common$' || fail "two common symbols are not one of the larger size: $(readelf -sW "$work/common_defined" | grep big_common)"
     fi
     echo "ok   common symbols are merged, and an initialized definition replaces them"
+
+    # gcc -fPIE's initial-exec TLS (`extern __thread`, R_X86_64_GOTTPOFF)
+    # relaxed to local exec: mov and add forms, REX.R registers too.
+    printf '__thread int tv = 5;\n__thread long other = 3;\n' > "$work/ie_a.c"
+    printf '#include <stdio.h>\nextern __thread int tv;\nextern __thread long other;\nint main(void) { tv += 2; other += tv; printf("%%d %%ld\\n", tv, other); return 0; }\n' > "$work/ie_b.c"
+    cat > "$work/ie_asm.s" <<'EOF_S'
+.globl main
+main:
+    movq tv2@gottpoff(%rip), %r9
+    movl %fs:(%r9), %eax
+    movq $0, %r10
+    addq tv2@gottpoff(%rip), %r10
+    addl %fs:(%r10), %eax
+    ret
+.section .tdata,"awT",@progbits
+.globl tv2
+tv2: .long 21
+EOF_S
+    (cd "$work" && gcc -c -fPIE -O1 ie_a.c ie_b.c && gcc -c ie_asm.s) || fail "gcc does not compile the initial-exec test"
+    linked initial_exec "7 10 0" ie_a.o ie_b.o
+    linked initial_exec_asm " 42" ie_asm.o
+    echo "ok   initial-exec thread-local references are relaxed to local exec"
+
+    # A GOT reference with an immediate after it (addend -5), to an import
+    # and to the program's own data.
+    cat > "$work/gotaddend.s" <<'EOF_S'
+.globl main
+main:
+    cmpq $0, puts@GOTPCREL(%rip)
+    je 1f
+    cmpq $0, gotlocal@GOTPCREL(%rip)
+    je 1f
+    movq gotlocal@GOTPCREL(%rip), %rax
+    movl (%rax), %eax
+    ret
+1:  movl $1, %eax
+    ret
+.data
+gotlocal: .long 9
+EOF_S
+    (cd "$work" && gcc -c gotaddend.s) || fail "gcc does not assemble gotaddend.s"
+    linked gotaddend " 9" gotaddend.o
+    # A library's variable read in place (gcc -fPIE's `stdout`) needs a
+    # copy relocation: refused, naming the remedy.
+    printf '#include <stdio.h>\nint main(void) { fprintf(stdout, "x=%%d\\n", 3); return 0; }\n' > "$work/libvar.c"
+    (cd "$work" && gcc -c -fPIE -O1 libvar.c) || fail "gcc does not compile libvar.c"
+    refused libvar "compile with -fPIC" libvar.o
+    echo "ok   GOT references with an addend link; a library's variable read in place is refused with the remedy"
 else
     echo "skip gcc objects: no gcc"
 fi
