@@ -81,3 +81,8 @@ l3/undefined_depth.mlx            builds    (with threads-l3's own mlx4, dd59aa7
                                             `undefinedFault` stops at 12 levels and answers
                                             "no fault": a pointer to a sealed type 14 arrays
                                             deep may be `undefined` (3 levels: MLX-E7010).
+comptime_value_double_move.mlx    exits 2   G4 reaches further than generic types: `isGeneric`
+                                            is true for any `comptime` parameter, so a function
+                                            whose types are concrete (`x: Owner`) and whose one
+                                            generic part is `comptime n: usize` is not checked
+                                            either: one value dropped twice.

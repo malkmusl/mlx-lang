@@ -1031,7 +1031,12 @@ nor the move states reach it: `probes/g2/today/generic_copy_owner.mlx`
 drops one value three times, `generic_double_move.mlx` twice,
 `generic_use_after_move.mlx` reads a dropped value. Proposed by G2's
 review, not decided, "way (b)" first: "In a function sema does not
-analyze before it is instantiated (a generic function), outside
+analyze before it is instantiated (a function with a `comptime`
+parameter, a type or a value, or an `anytype` one: `isGeneric` in
+`sema/functions.mlx`; the check of the follow-up,
+`probes/g2/today/comptime_value_double_move.mlx`, drops a concrete
+`Owner` twice in a function whose only generic part is `comptime n:
+usize`), outside
 `unsafe`, and outside the functions of table T1 and the homes of sealed
 types (audited with T1), no expression has a non-copyable or
 class-qualified type or an address of one, and no block literal is
@@ -1211,8 +1216,14 @@ again and is not stored a second time outside `unsafe`.
 - an aggregate, tuple or optional built from a borrow; *(Proposed by G2's review, G6; not decided.)* "Any value
   built from a borrow is a borrow of the same anchors: an aggregate, a
   tuple, an optional, an error union or a union, whether by a literal or
-  by a coercion." (probe `114`; fixtures `e6008_union_from_borrow`,
-  `union_from_borrow_scoped_runtime`);
+  by a coercion; and a part taken from such a value (a field or an
+  element read by value, a union or optional payload, what `.?`,
+  `orelse`, `catch` or `try` gives) is a borrow of the same anchors."
+  *(The last clause is the check of the follow-up's: `keep = pair.x` of
+  this section's own borrow binding `pair` is refused only if a field
+  read counts as a load through the address of a borrow binding, which
+  the text does not say, probe `128`.)* (probes `114`, `128`; fixtures
+  `e6008_union_from_borrow`, `union_from_borrow_scoped_runtime`);
 - **the result of a call that received a borrow argument**, decided by
   the result's type alone. An *owner* is a non-copyable class-qualified
   type of class `immutable`, `shared` or `transferable`. The result is
