@@ -1175,7 +1175,8 @@ specialized over.
 **Source tests:** `387_hash_map_runtime.mlx`, `388_array_list_runtime.mlx`,
 `389_hash_set_runtime.mlx`, `770_array_list_capacity_runtime.mlx`,
 `771_hash_map_capacity_runtime.mlx`,
-`777_zero_sized_elements_runtime.mlx` (run by `tests/run_std_modules.sh`)
+`777_zero_sized_elements_runtime.mlx`,
+`779_array_list_owned_slice_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The containers of the standard library, generic over their key, value and
 element types, in an allocator's memory, and freed by the language's drop
@@ -1235,7 +1236,7 @@ an `AutoHashMap(K, Nothing)` with `insert`, `contains`, `remove`,
 | `append(value)`, `appendSlice(values)`, `appendNTimes(value, n)`, `insert(index, value)` | false without memory |
 | `orderedRemove(index) -> T`, `swapRemove(index) -> T`, `pop() -> ?T` | |
 | `ensureTotalCapacity(n)`, `ensureUnusedCapacity(n)`, `resize(n)` | grown by half and a little more; `resize` leaves new elements undefined |
-| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> []T` | `toOwnedSlice`: the block at its size, the list's no more |
+| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> ?[]T` | `toOwnedSlice`: the block at its size, the list's no more (null, and the list as it was, without memory to cut it) |
 
 Out of memory is answered (false, null), not trapped, and at once for a
 count no memory holds (`appendNTimes(value, n)` with an `n` near 2^64,
