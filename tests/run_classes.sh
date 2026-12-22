@@ -58,10 +58,6 @@ t=tests/threads
 # head start orders them.)
 own="this step's own compiler change, which follows on this branch"
 declare -A WAITING=(
-    [e7009_write_immutable]="$own"
-    [e7009_owned_through_const]="$own"
-    [e7010_immutable_to_mut]="$own"
-    [e7010_local_to_immutable]="$own"
     [e7007_shared_direct]="$own"
     [e7007_shared_copy]="$own"
     [e7007_owned_atomic_load]="$own"
@@ -118,6 +114,9 @@ expectations() {
             number=${number%%:*}
             # (The line that ends a refused compile, at the file's start.)
             if [[ $number == 1 ]] && grep -qE ':1:1: error: MLX-E4001: (declaration type|function body) could not be resolved$' <<< "$line"; then continue; fi
+            # (And the line sema ends a function with that has an error
+            # in it, at the function's name.)
+            if grep -qE ': error: MLX-E4001: semantic analysis failed in function$' <<< "$line"; then continue; fi
             if ! sed -n "${number}p" "$file" | grep -q '// expect MLX-E'; then
                 echo "     not expected: $line"
                 wrong=1
