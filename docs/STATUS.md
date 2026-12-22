@@ -1746,6 +1746,17 @@ What was built:
   that draws any of a dropped bar draws all of its piece and keeps it.
   The thin pieces are kept by the pieces and corners they were made of,
   not by the window's box alone.
+- A title is not in what the card keeps of its bar: it is drawn over the
+  bar in every frame that shows it. A title that changes, and the
+  counter's numbers once a second, damage the box of the text alone, when
+  its glyphs are other ones, and the bar stays kept; frames the counter
+  alone asked for are not counted in the numbers it shows. Before, the
+  counter dropped and drew every title bar once a second and counted its
+  own frame: a program that drew once a second read "2 fps". Now, by the
+  model, one title's frame is 3 dispatches over the box of the text
+  (tests/523, `counted`) and one frame a second (tests/703). On the
+  machine: Pulsar alone reads "1 fps | desktop 1 fps on the card", and
+  the `perf:` line's frames of the counter have `bars 0 drawn`.
 - A surface wholly under the opaque pixels of one above it is not
   uploaded, blurred or drawn, where nothing between reads those pixels
   with a blur (stacks of up to 96 entries are looked at; a longer one is
@@ -1768,8 +1779,8 @@ What was built:
   desktop with a blurred top-layer surface, windows and a popup, moved,
   raised, minimized, maximized, retitled, committed and pointed at by a
   seeded dice, each frame compared with the processor's, some with a
-  frame in flight. The test's run has one seed of 48 steps; `PROGRAM a
-  b` runs eight seeds of 150 steps alone.
+  frame in flight. The test's run has one seed of 48 steps; `PROGRAM x
+  shaken` runs eight seeds of 150 steps alone.
 
 The switches. A line in /system/settings/desktop.conf (every session,
 the greeter's too) or in the user's ~/.config/mlx/compositor.conf, which
