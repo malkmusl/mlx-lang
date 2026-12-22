@@ -434,7 +434,8 @@ done < <(output | grep 'perf: ')
 (( all_lines > 0 )) || fail "no perf line in the compositor's log"
 (( all_nothing * 20 <= all_turns )) || fail "$all_nothing of the loop's $all_turns turns were for nothing"
 (( all_commits > 0 && all_pointer > 0 )) || fail "the perf lines name no frame asked for by a commit ($all_commits) or by the pointer ($all_pointer)"
-if output | grep -q 'loop: [0-9]* turns in \|loop: the wait on '; then fail "the loop said a spin or a failed wait: $(output | grep 'loop: [0-9]* turns in \|loop: the wait on ' | head -n 1)"; fi
+said=$(output | sed -n '/loop: [0-9]* turns in \|loop: the wait on /p')
+[[ -z $said ]] || fail "the loop said a spin or a failed wait: ${said%%$'\n'*}"
 echo "ok   the whole run by the loop's count: $all_turns turns in $all_lines perf lines, $all_nothing for nothing, no wait failed, no spin said; frames asked for by commits ($all_commits) and by the pointer ($all_pointer)"
 printf 'impulsectl poweroff\r' >&3
 wait_for '^impulse: poweroff$'
