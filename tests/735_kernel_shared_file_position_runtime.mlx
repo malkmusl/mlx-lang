@@ -1,0 +1,124 @@
+// The descriptors copied from one open read and write on from one place
+// (projects/brix/kernel/files.mlx, Descriptors, built for the host over
+// the kernel's own tree): dup, dup2, fcntl's F_DUPFD, a fork, the native
+// handle_duplicate and process_launch copied the descriptor's position
+// into the copy, so that `{ /bin/echo hello; echo X; } > log` left
+// "X\nllo\n" (the child wrote at 0 of its own, then the shell at 0 of
+// its own) and `cmd > log 2>&1` wrote each stream over the other.
+// - a fork's child writes, then the parent: one after the other, and a
+//   second fork's too;
+// - two descriptors of one process (2>&1), a slot given to a launched
+//   program, and one sent in a message go on from the same place, also
+//   when the descriptor copied from is closed first;
+// - a seek through one is seen by the other; a read at a place of its
+//   own (pread) leaves the shared one;
+// - two opens of one file have a place each;
+// - a directory's listing goes on where the other descriptor left it;
+// - closing every copy gives the shared place back: a thousand forks and
+//   closes take no more memory than one.
+// Exits 13.
+const std = @import("std")
+const files = @import("../projects/brix/kernel/files.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const machine = @import("./support/kernel_memory.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var shell: files.Descriptors = undefined
+var child: files.Descriptors = undefined
+var waiting: wait.Wait = undefined
+
+fn put(table: *files.Descriptors, fd: isize, text: []const u8) -> bool {
+    return table.write(fd, text.pointer, text.length, &waiting) == @intCast(isize, text.length)
+}
+
+// Whether the file `node` holds `text` and nothing else.
+fn holds(node: usize, text: []const u8) -> bool {
+    var bytes: [64]u8 = undefined
+    const count = tree.read(node, 0, &bytes, 64)
+    if count != text.length { return false }
+    var k: usize = 0
+    while k < count {
+        if bytes[k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+var tree: *vfs.Vfs = undefined
+
+pub fn main() -> u8 {
+    machine.begin(machine.PAGES)
+    tree = machine.beginTree()
+    const root = vfs.Vfs.ROOT
+    const log = machine.file(root, "log", 0x1A4, 0)
+
+    // `{ /bin/echo hello; echo X; /bin/echo Y; } > log`
+    const out = shell.openNode(log, files.Open.WRITE_ONLY)
+    if out < 0 { return 1 }
+    if !child.copyFrom(&shell) || !put(&child, out, "hello\n") { return 2 }
+    child.closeAll()
+    if !put(&shell, out, "X\n") { return 3 }
+    if !child.copyFrom(&shell) || !put(&child, out, "Y\n") { return 4 }
+    child.closeAll()
+    if !holds(log, "hello\nX\nY\n") {
+        say("a fork's child and its parent wrote over each other\n")
+        return 5
+    }
+
+    // `cmd > log 2>&1`, the first descriptor closed before the last write.
+    const both = machine.file(root, "both", 0x1A4, 0)
+    const first = shell.openNode(both, files.Open.READ_WRITE)
+    const second = shell.duplicate(first, 0, false)
+    if second < 0 || !put(&shell, first, "out ") || !put(&shell, second, "err ") { return 6 }
+    // A launched program's copy, and one sent in a message.
+    if !child.adoptAt(0, shell.get(first).?) || !put(&child, 0, "launched ") { return 7 }
+    if shell.seek(second, 0, 1) != 17 { return 8 }
+    var message: files.Descriptor = undefined
+    if !child.takeOut(0, &message) { return 9 }
+    const received = child.insert(&message)
+    if received < 0 || !put(&child, received, "sent ") { return 10 }
+    if shell.close(first) != 0 || !put(&shell, second, "end") { return 11 }
+    if !holds(both, "out err launched sent end") { return 12 }
+
+    // A seek is the other's too; a read at its own place is not.
+    if shell.seek(second, 4, 0) != 4 { return 14 }
+    var bytes: [4]u8 = undefined
+    if child.transferAt(received, &bytes, 3, 0, false, &waiting) != 3 || bytes[0] != 111 { return 15 }
+    if child.read(received, &bytes, 3, &waiting) != 3 || bytes[0] != 101 { return 16 }
+    if shell.seek(second, 0, 1) != 7 { return 17 }
+
+    // Another open of the file has a place of its own.
+    const other = shell.openNode(both, files.Open.READ_ONLY)
+    if shell.seek(other, 0, 1) != 0 { return 18 }
+    if shell.read(other, &bytes, 4, &waiting) != 4 || shell.seek(second, 0, 1) != 7 { return 19 }
+    // And so has what is opened in a slot whose copy went.
+    _ = shell.duplicateTo(second, other)
+    _ = shell.close(other)
+    if shell.openNode(both, files.Open.READ_ONLY) != other || shell.seek(other, 0, 1) != 0 { return 20 }
+    if shell.seek(second, 0, 1) != 7 { return 21 }
+
+    // A directory: the listing goes on.
+    const list = shell.openNode(root, files.Open.READ_ONLY)
+    const again = shell.duplicate(list, 0, false)
+    var entries: [256]u8 = undefined
+    if shell.entries(list, &entries, 256) <= 0 || shell.entries(again, &entries, 256) != 0 { return 22 }
+
+    // The places come back.
+    child.closeAll()
+    _ = child.copyFrom(&shell)
+    child.closeAll()
+    const before = machine.used()
+    var k: usize = 0
+    while k < 1000 {
+        const fd = shell.openNode(both, files.Open.READ_ONLY)
+        if fd < 0 || !child.copyFrom(&shell) { return 23 }
+        child.closeAll()
+        _ = shell.close(fd)
+        k += 1
+    }
+    if machine.used() != before { return 24 }
+    say("dup, fork, launch and a sent handle: one place in the file\n")
+    return 13
+}

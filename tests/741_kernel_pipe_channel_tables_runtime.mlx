@@ -1,0 +1,227 @@
+// The system's pipes and channels (projects/brix/kernel/pipe.mlx,
+// channel.mlx and files.mlx, built for the host over frames of its own).
+// Each was one table of 32 for all processes: a process that opened 32
+// pipes (64 of its 4,095 handles) left every other without one, shells
+// and services alike, and 32 channels left the system without native
+// IPC. The records are in frames now, made as they are needed.
+// - 1,000 pipes of one process and another process's pipe still made;
+//   with the other users' share used up too_many for them and one for the
+//   system's user all the same; closed, every buffer comes back, and the
+//   next 1,000 take no more memory than the first;
+// - a pipe's bytes are its own, round its buffer's end too; a FIFO has
+//   one pipe while it is open and a new one after;
+// - channels alike; a message's bytes and handles whole through a queue
+//   filled three times over; no memory for a message: said, nothing sent;
+// - a chain of 1,500 channels, each in a message of the one before, let
+//   go with its first end: all free, and the pipe in the last one's
+//   message closed.
+// Exits 13.
+const std = @import("std")
+const files = @import("../projects/brix/kernel/files.mlx")
+const pipes = @import("../projects/brix/kernel/pipe.mlx")
+const channel = @import("../projects/brix/kernel/channel.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+const machine = @import("./support/kernel_memory.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var tables: [3]files.Descriptors = undefined
+var waiting: wait.Wait = undefined
+var bytes: [4096]u8 = undefined
+var into: [4096]u8 = undefined
+
+// Pipes into `table` until there are `count`, or the first answer that is
+// none.
+fn fill(table: *files.Descriptors, count: usize) -> isize {
+    var k: usize = 0
+    while k < count {
+        var fds: [2]isize = undefined
+        const made = table.pipe(&fds, files.O_NONBLOCK)
+        if made < 0 { return made }
+        k += 1
+    }
+    return 0
+}
+
+// The end `end` moved into a message from `from`'s side.
+fn sendEnd(from: usize, end: usize, kind: files.Kind) -> bool {
+    const c = channel.table().at(from)
+    const m = c.slotFor(from % 2)
+    if m == null { return false }
+    m.?.*.length = 0
+    m.?.*.count = 1
+    m.?.*.handles[0] = files.Descriptor.{ .kind = kind, .closeOnExec = false, .generation = 0, .index = end, .offset = 0, .flags = files.Open.READ_WRITE, .directory = vfs.Vfs.NONE, .shared = null, .seen = files.UNSEEN }
+    c.sent(from % 2)
+    return true
+}
+
+pub fn main() -> u8 {
+    machine.begin(machine.PAGES)
+    pipes.table().init()
+    channel.table().init()
+    const tree = machine.beginTree()
+
+    // One process's pipes, and another's.
+    tree.setActor(1000, 1000)
+    if fill(&tables[0], 1000) != 0 || fill(&tables[1], 1) != 0 {
+        say("one process's pipes left another without one\n")
+        return 1
+    }
+    const made = machine.used()
+    tables[0].closeAll()
+    if machine.used() + 1000 > made { return 2 }
+    if fill(&tables[0], 1000) != 0 || machine.used() != made { return 3 }
+    // The users' share, and the system's.
+    if fill(&tables[0], 1000) != 0 { return 4 }
+    if fill(&tables[1], 2040) != Status.too_many { return 5 }
+    tree.setActor(0, 0)
+    var fds: [2]isize = undefined
+    if tables[2].pipe(&fds, files.O_NONBLOCK) != 0 { return 6 }
+    tables[0].closeAll()
+    tables[1].closeAll()
+
+    // Its bytes, round the buffer's end.
+    var k: usize = 0
+    while k < 4096 {
+        bytes[k] = @intCast(u8, k * 7 & 255)
+        k += 1
+    }
+    var round: usize = 0
+    while round < 5 {
+        if tables[2].write(fds[1], &bytes, 3000, &waiting) != 3000 || tables[2].read(fds[0], &into, 4096, &waiting) != 3000 { return 7 }
+        k = 0
+        while k < 3000 {
+            if into[k] != bytes[k] { return 8 }
+            k += 1
+        }
+        round += 1
+    }
+
+    // A FIFO.
+    const fifo = tree.create(vfs.NodeKind.fifo, 0x1B6)
+    tree.node(fifo).*.links = 1
+    const reader = tables[2].openFifo(fifo, files.Open.READ_ONLY | files.O_NONBLOCK)
+    const writer = tables[2].openFifo(fifo, files.Open.WRITE_ONLY | files.O_NONBLOCK)
+    if reader < 0 || writer < 0 || tables[2].get(reader).?.*.index != tables[2].get(writer).?.*.index { return 9 }
+    if tables[2].write(writer, &bytes, 5, &waiting) != 5 || tables[2].read(reader, &into, 9, &waiting) != 5 { return 10 }
+    _ = tables[2].close(reader)
+    _ = tables[2].close(writer)
+    const again = tables[2].openFifo(fifo, files.Open.READ_WRITE | files.O_NONBLOCK)
+    if again < 0 || tables[2].read(again, &into, 9, &waiting) != Status.would_block { return 11 }
+    tables[2].closeAll()
+
+    // Channels: their messages.
+    const first = channel.table().create(false)
+    if first < 0 { return 12 }
+    const near = @bitCast(usize, first) * 2
+    const c = channel.table().at(near)
+    var sent: usize = 0
+    var received: usize = 0
+    while received < 48 {
+        while c.hasRoom(0) && sent < 48 {
+            const m = c.slotFor(0).?
+            m.*.length = channel.Message.BYTES
+            m.*.count = channel.Message.HANDLES
+            k = 0
+            while k < channel.Message.BYTES {
+                m.*.bytes[k] = @intCast(u8, sent + k & 255)
+                k += 1
+            }
+            k = 0
+            while k < channel.Message.HANDLES {
+                m.*.handles[k].kind = files.Kind.none
+                m.*.handles[k].shared = null
+                m.*.handles[k].index = sent * 10 + k
+                k += 1
+            }
+            c.sent(0)
+            sent += 1
+        }
+        const m = c.first(1)
+        if @intCast(usize, m.*.bytes[0]) != received || @intCast(usize, m.*.bytes[channel.Message.BYTES - 1]) != (received + channel.Message.BYTES - 1 & 255) || m.*.handles[3].index != received * 10 + 3 { return 14 }
+        c.received(1)
+        received += 1
+    }
+    if channel.table().at(near + 1) != c || c.hasMessage(1) { return 15 }
+
+    // The users' share of them, and the system's.
+    const base = channel.table().*.used
+    var last: isize = 0
+    while last >= 0 { last = channel.table().create(false) }
+    if last != Status.too_many || channel.table().*.used != channel.Channels.MAX - channel.Channels.RESERVED || base != 1 { return 16 }
+    const system = channel.table().create(true)
+    if system < 0 { return 17 }
+    k = 0
+    while k < channel.Channels.MAX - channel.Channels.RESERVED + 1 {
+        channel.table().release(k * 2)
+        channel.table().release(k * 2 + 1)
+        k += 1
+    }
+    if channel.table().*.used != 0 { return 18 }
+
+    // No memory for a message.
+    const poor = @bitCast(usize, channel.table().create(false))
+    const frames = memory.allFrames()
+    var taken: usize = 0
+    while true {
+        const frame = frames.allocateUnzeroed()
+        if frame == 0 { break }
+        Next.keep(frame)
+        taken += 1
+    }
+    if channel.table().at(poor * 2).slotFor(0) != null || channel.table().at(poor * 2).hasMessage(1) { return 19 }
+    Next.giveBack()
+    channel.table().release(poor * 2)
+    channel.table().release(poor * 2 + 1)
+
+    // A chain of channels.
+    const before = machine.used()
+    if tables[2].pipe(&fds, files.O_NONBLOCK) != 0 { return 20 }
+    const pipe = tables[2].get(fds[1]).?.*.index
+    var link = @bitCast(usize, channel.table().create(false))
+    const head = link
+    k = 0
+    while k < 1500 {
+        const next = @bitCast(usize, channel.table().create(false))
+        if !sendEnd(link * 2, next * 2 + 1, files.Kind.channel) { return 21 }
+        // (The end it was sent through goes; the message stays.)
+        channel.table().release(link * 2)
+        link = next
+        k += 1
+    }
+    // The pipe's write end, copied into the last one.
+    var moved: files.Descriptor = undefined
+    const copy = tables[2].duplicate(fds[1], 0, false)
+    if !tables[2].takeOut(copy, &moved) || !sendEnd(link * 2, moved.index, moved.kind) { return 22 }
+    channel.table().release(link * 2)
+    if channel.table().*.used != 1501 || pipes.table().at(pipe).*.writers != 2 { return 23 }
+    channel.table().release(head * 2 + 1)
+    if channel.table().*.used != 0 || pipes.table().at(pipe).*.writers != 1 { return 24 }
+    tables[2].closeAll()
+    if machine.used() != before || pipes.table().*.used != 0 { return 25 }
+    say("one process's pipes and channels leave the others theirs\n")
+    return 13
+}
+
+// Frames taken in the test, kept in a list through their first word.
+const Next = struct {
+    fn keep(frame: usize) -> void {
+        const at = unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) }
+        at[0] = kept
+        kept = frame
+    }
+
+    fn giveBack() -> void {
+        while kept != 0 {
+            const frame = kept
+            kept = unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) }[0]
+            memory.allFrames().free(frame)
+        }
+    }
+}
+
+const layout = @import("../projects/brix/layout.mlx")
+var kept: usize = 0
