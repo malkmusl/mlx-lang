@@ -49,9 +49,11 @@
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <skia/core/SkBlender.h>
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkImage.h>
 #include <skia/core/SkColorSpace.h>
+#include <skia/core/SkPixmap.h>
 #include <skia/core/SkSurface.h>
 #include <skia/gpu/ganesh/GrDirectContext.h>
 #include <skia/utils/SkNWayCanvas.h>
@@ -1437,32 +1439,90 @@ bool MlxLayerTreeHost::paintFrameOnGPU(const IntSize& size, std::optional<Damage
 // damage is complete by then; nothing is drawn when there is none):
 // WILLPAINT is told of it before, the region in the target's pixels, null
 // for the whole.
-class MlxCompositingCanvas final : public SkNWayCanvas {
+//
+// On the CPU that fill waits: the page's tiles, opaque sprites, mostly
+// follow and cover all of it, so what they cover is not filled first. The
+// rest of it (M_REST) is filled before anything else is drawn, whatever it
+// is (each onDraw… here, and a layer's begin), and at the end: what is
+// drawn over the fill finds it.
+class MlxCompositingCanvas final : public SkCanvasVirtualEnforcer<SkNWayCanvas> {
+    using Base = SkCanvasVirtualEnforcer<SkNWayCanvas>;
 public:
     MlxCompositingCanvas(SkCanvas& target, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
-        : SkNWayCanvas(target.imageInfo().width(), target.imageInfo().height())
+        : Base(target.imageInfo().width(), target.imageInfo().height())
         , m_willPaint(willPaint)
     {
         addCanvas(&target);
         setMatrix(target.getLocalToDevice());
     }
 
+    ~MlxCompositingCanvas() override { fillRest(); }
+
 private:
-    void begin(const SkRegion* region)
+    // The frame's first drawing, REGION (null: all of it) filled with
+    // PAINT; whether the fill waits.
+    bool begin(const SkRegion* region, const SkPaint& paint)
     {
-        if (!std::exchange(m_begun, true) && m_willPaint)
+        if (std::exchange(m_begun, true))
+            return false;
+        if (m_willPaint)
             m_willPaint(region);
+        // (Pixels set to one colour, by a canvas of their own later, when
+        // this one's clip and matrix are others.)
+        auto& target = *fList[0];
+        auto frame = SkIRect::MakeSize(target.getBaseLayerSize());
+        SkPixmap pixels;
+        if (paint.asBlendMode() != SkBlendMode::kSrc || paint.getStyle() != SkPaint::kFill_Style || paint.getShader() || paint.getMaskFilter() || paint.getPathEffect() || paint.getImageFilter())
+            return false;
+        if ((region && !getTotalMatrix().isIdentity()) || !target.isClipRect() || target.getDeviceClipBounds() != frame || !target.peekPixels(&pixels))
+            return false;
+        m_ground = SkCanvas::MakeRasterDirect(pixels.info(), pixels.writable_addr(), pixels.rowBytes());
+        if (!m_ground)
+            return false;
+        m_fill = paint;
+        m_rest.setRect(frame);
+        if (region)
+            m_rest.op(*region, SkRegion::kIntersect_Op);
+        return true;
+    }
+
+    void fillRest()
+    {
+        if (m_rest.isEmpty())
+            return;
+        m_ground->drawRegion(m_rest, m_fill);
+        m_rest.setEmpty();
+    }
+
+    // Before IMAGE's part SOURCE is drawn on TARGET with PAINT, a sprite
+    // that its clip leaves whole pixels of: they need no fill when each is
+    // set whatever was there.
+    void willDrawSprite(SkCanvas& target, const SkImage& image, const SkRect& source, const SkPaint& paint)
+    {
+        if (m_rest.isEmpty() || target.isClipEmpty())
+            return;
+        auto mode = paint.asBlendMode();
+        bool sets = image.isOpaque() && image.peekPixels(nullptr) && SkRect::Make(image.bounds()).contains(source)
+            && paint.getAlphaf() == 1 && !paint.getColorFilter() && !paint.getImageFilter() && (mode == SkBlendMode::kSrcOver || mode == SkBlendMode::kSrc);
+        if (sets && target.isClipRect())
+            m_rest.op(target.getDeviceClipBounds(), SkRegion::kDifference_Op);
+        else
+            fillRest();
     }
 
     void onDrawPaint(const SkPaint& paint) override
     {
-        begin(nullptr);
+        if (begin(nullptr, paint))
+            return;
+        fillRest();
         SkNWayCanvas::onDrawPaint(paint);
     }
 
     void onDrawRegion(const SkRegion& region, const SkPaint& paint) override
     {
-        begin(&region);
+        if (begin(&region, paint))
+            return;
+        fillRest();
         SkNWayCanvas::onDrawRegion(region, paint);
     }
 
@@ -1471,10 +1531,37 @@ private:
     {
         if (!m_begun) {
             SkRegion region(rect.roundOut());
-            begin(&region);
+            if (begin(&region, paint))
+                return;
         }
+        fillRest();
         SkNWayCanvas::onDrawRect(rect, paint);
     }
+
+    SaveLayerStrategy getSaveLayerStrategy(const SaveLayerRec& layer) override { fillRest(); return SkNWayCanvas::getSaveLayerStrategy(layer); }
+    bool onDoSaveBehind(const SkRect* bounds) override { fillRest(); return SkNWayCanvas::onDoSaveBehind(bounds); }
+    void onDrawBehind(const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawBehind(paint); }
+    void onDrawPoints(PointMode mode, size_t count, const SkPoint points[], const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPoints(mode, count, points, paint); }
+    void onDrawOval(const SkRect& rect, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawOval(rect, paint); }
+    void onDrawArc(const SkRect& rect, SkScalar start, SkScalar sweep, bool center, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawArc(rect, start, sweep, center, paint); }
+    void onDrawRRect(const SkRRect& rect, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawRRect(rect, paint); }
+    void onDrawDRRect(const SkRRect& outer, const SkRRect& inner, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawDRRect(outer, inner, paint); }
+    void onDrawPath(const SkPath& path, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPath(path, paint); }
+    void onDrawGlyphRunList(const sktext::GlyphRunList& list, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawGlyphRunList(list, paint); }
+    void onDrawTextBlob(const SkTextBlob* blob, SkScalar x, SkScalar y, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawTextBlob(blob, x, y, paint); }
+    void onDrawSlug(const sktext::gpu::Slug* slug, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawSlug(slug, paint); }
+    void onDrawPatch(const SkPoint cubics[12], const SkColor colors[4], const SkPoint texCoords[4], SkBlendMode mode, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPatch(cubics, colors, texCoords, mode, paint); }
+    void onDrawVerticesObject(const SkVertices* vertices, SkBlendMode mode, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawVerticesObject(vertices, mode, paint); }
+    void onDrawMesh(const SkMesh& mesh, sk_sp<SkBlender> blender, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawMesh(mesh, WTF::move(blender), paint); }
+    void onDrawShadowRec(const SkPath& path, const SkDrawShadowRec& shadow) override { fillRest(); SkNWayCanvas::onDrawShadowRec(path, shadow); }
+    void onDrawEdgeAAQuad(const SkRect& rect, const SkPoint clip[4], QuadAAFlags edges, const SkColor4f& color, SkBlendMode mode) override { fillRest(); SkNWayCanvas::onDrawEdgeAAQuad(rect, clip, edges, color, mode); }
+    void onDrawImage2(const SkImage* image, SkScalar x, SkScalar y, const SkSamplingOptions& sampling, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawImage2(image, x, y, sampling, paint); }
+    void onDrawImageLattice2(const SkImage* image, const Lattice& lattice, const SkRect& destination, SkFilterMode filter, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawImageLattice2(image, lattice, destination, filter, paint); }
+    void onDrawAtlas2(const SkImage* image, const SkRSXform transforms[], const SkRect sources[], const SkColor colors[], int count, SkBlendMode mode, const SkSamplingOptions& sampling, const SkRect* cull, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawAtlas2(image, transforms, sources, colors, count, mode, sampling, cull, paint); }
+    void onDrawPicture(const SkPicture* picture, const SkMatrix* matrix, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawPicture(picture, matrix, paint); }
+    void onDrawDrawable(SkDrawable* drawable, const SkMatrix* matrix) override { fillRest(); SkNWayCanvas::onDrawDrawable(drawable, matrix); }
+    // (Nothing painted.)
+    void onDrawAnnotation(const SkRect& rect, const char key[], SkData* value) override { SkNWayCanvas::onDrawAnnotation(rect, key, value); }
 
     static bool whole(const SkRect& rect)
     {
@@ -1498,6 +1585,7 @@ private:
             if (preView)
                 target->concat(*preView);
             target->clipRect(destination);
+            willDrawSprite(*target, *image, source, paint);
             target->drawImage(image, destination.fLeft - source.fLeft, destination.fTop - source.fTop, SkSamplingOptions(), &paint);
         }
     }
@@ -1505,6 +1593,7 @@ private:
     void onDrawImageRect2(const SkImage* image, const SkRect& source, const SkRect& destination, const SkSamplingOptions& sampling, const SkPaint* paint, SrcRectConstraint constraint) override
     {
         if (!image || !asSprite(getTotalMatrix(), source, destination) || (paint && (paint->getMaskFilter() || paint->getShader()))) {
+            fillRest();
             SkNWayCanvas::onDrawImageRect2(image, source, destination, sampling, paint, constraint);
             return;
         }
@@ -1519,6 +1608,7 @@ private:
         for (int i = 0; i < count; ++i)
             clipped |= set[i].fHasClip;
         if (clipped || (paint && (paint->getMaskFilter() || paint->getShader()))) {
+            fillRest();
             SkNWayCanvas::onDrawEdgeAAImageSet2(set, count, clips, preViewMatrices, sampling, paint, constraint);
             return;
         }
@@ -1529,6 +1619,7 @@ private:
             if (preView)
                 matrix.preConcat(*preView);
             if (!entry.fImage || !asSprite(matrix, entry.fSrcRect, entry.fDstRect)) {
+                fillRest();
                 SkNWayCanvas::onDrawEdgeAAImageSet2(&entry, 1, nullptr, preViewMatrices, sampling, paint, constraint);
                 continue;
             }
@@ -1541,6 +1632,10 @@ private:
 
     const Function<void(const SkRegion*)>& m_willPaint;
     bool m_begun { false };
+    // The frame's fill that waits: where, how, and the canvas for it.
+    SkRegion m_rest;
+    SkPaint m_fill;
+    std::unique_ptr<SkCanvas> m_ground;
 };
 
 bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint)

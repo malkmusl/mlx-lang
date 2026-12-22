@@ -866,10 +866,11 @@ port takes:
   plays the recording back into each dirty tile's raster buffer on a
   `WorkerPool` (the processors but two, the main thread's and the
   compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
-  it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
-  `SkSurface`s on the compositor's side, copying in a buffer's dirty
-  rectangle when its painting is complete, and draws them (with the
-  damage's culling) for `SkiaCompositingLayer`. On the GPU's compositor
+  it); `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
+  side: a buffer that is a whole tile as it is, when its painting is
+  complete, a smaller one's dirty rectangle copied into a raster
+  `SkSurface` of the tile; and draws them (with the damage's culling) for
+  `SkiaCompositingLayer`. On the GPU's compositor
   the recordings are played back by Ganesh over ANGLE's GLES instead:
   the host gives its painting engine the proxy of the main thread's Skia
   context, and each recording (forced dark applied when it was recorded,
@@ -1044,7 +1045,10 @@ Skia's floats, whose least and greatest of two are the port's inline ones
 them with Skia's (`--times`: their CPU time a pixel). The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
-copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+copied or blended) rather than as an image shader, and which leaves out
+of the frame's first fill, the page's white, what the opaque tiles that
+follow it cover: the rest is filled before anything else is drawn.
+`MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
 the paint, the wait for the update's tiles) and its damage's bounds,
 `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
