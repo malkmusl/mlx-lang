@@ -400,6 +400,8 @@
 #                                       double to the largest
 #   tests/779_array_list_owned_slice_runtime.mlx  std.ArrayList.toOwnedSlice
 #                                       without memory to cut the block
+#   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
+#                                       2^64 refused
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -502,6 +504,7 @@ run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size
 run 779_array_list_owned_slice_runtime "a block taken out of a list is of the size of its slice: without memory to cut it null, the list as it was; every free with the length the block was given with"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
 run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
+run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"

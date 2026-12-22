@@ -661,7 +661,8 @@ length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
 `296_general_purpose_allocator_runtime.mlx`,
 `314_debug_allocator_runtime.mlx`, `315_tinypage_runtime.mlx`
 (`tests/run_debug_allocator.sh`),
-`775_page_allocator_alignment_runtime.mlx` (`tests/run_std_modules.sh`)
+`775_page_allocator_alignment_runtime.mlx`,
+`780_allocator_lengths_runtime.mlx` (`tests/run_std_modules.sh`)
 
 `spec/04-stdlib/mem.xml` specifies an `Allocator` with `alloc`/`resize`/`free`
 operations, four allocator kinds (`PageAllocator`, `ArenaAllocator`,
@@ -702,7 +703,9 @@ as Zig's, its last block grows and shrinks in place, so a list growing at
 the arena's end is not copied and what it gives back is used again),
 `fixed_buffer_allocator.mlx` (bump-allocates over a caller-owned buffer,
 with `reset`), and `general_purpose_allocator.mlx`, the heap for blocks of
-any size freed in any order, for every thread of a process at once:
+any size freed in any order, for every thread of a process at once. Each
+refuses (null) a length that no address space holds, however it would
+wrap with the alignment:
 
 ```mlx
 var heap = std.general_purpose_allocator.init(std.page_allocator.init())
