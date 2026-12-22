@@ -1,7 +1,9 @@
 // pthread_rwlock_t: a reader that finds the lock taken by a writer and
 // waits is woken by the writer's unlock, however the unlock falls
 // between its look at the lock and its sleep (a lost wake left it asleep
-// on a free lock).
+// on a free lock); the timed locks give up at their deadline with
+// ETIMEDOUT (and EINVAL for a deadline with a bad tv_nsec) instead of
+// waiting for the lock.
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -56,8 +58,65 @@ static int lostWake(void) {
     return lost;
 }
 
+static volatile int held, release;
+
+static void *holder(void *unused) {
+    (void)unused;
+    pthread_rwlock_wrlock(&lock);
+    __atomic_store_n(&held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&release, __ATOMIC_ACQUIRE)) {
+        struct timespec pause = {0, 1000000};
+        nanosleep(&pause, 0);
+    }
+    pthread_rwlock_unlock(&lock);
+    return 0;
+}
+
+static struct timespec in(long milliseconds) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += milliseconds * 1000000;
+    while (t.tv_nsec >= 1000000000) { t.tv_sec++; t.tv_nsec -= 1000000000; }
+    while (t.tv_nsec < 0) { t.tv_sec--; t.tv_nsec += 1000000000; }
+    return t;
+}
+
+static const char *name(int status) {
+    return status == 0 ? "0" : status == ETIMEDOUT ? "ETIMEDOUT" : status == EINVAL ? "EINVAL" : "other";
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     printf("lost wake: %s\n", lostWake() ? "a reader slept on a free lock" : "none");
+
+    pthread_t thread;
+    pthread_create(&thread, 0, holder, 0);
+    while (!__atomic_load_n(&held, __ATOMIC_ACQUIRE)) {}
+    struct timespec deadline = in(200);
+    double before = now();
+    int status = pthread_rwlock_timedrdlock(&lock, &deadline);
+    double took = now() - before;
+    printf("timedrdlock on a held lock: %s, %s\n", name(status), took >= 0.15 && took < 1.5 ? "at the deadline" : "not at the deadline");
+    deadline = in(100);
+    before = now();
+    status = pthread_rwlock_timedwrlock(&lock, &deadline);
+    took = now() - before;
+    printf("timedwrlock on a held lock: %s, %s\n", name(status), took >= 0.05 && took < 1.5 ? "at the deadline" : "not at the deadline");
+    deadline = in(-1000);
+    printf("timedrdlock, deadline gone: %s\n", name(pthread_rwlock_timedrdlock(&lock, &deadline)));
+    printf("timedwrlock, deadline gone: %s\n", name(pthread_rwlock_timedwrlock(&lock, &deadline)));
+    deadline.tv_nsec = 1000000000;
+    printf("timedrdlock, tv_nsec 1e9: %s\n", name(pthread_rwlock_timedrdlock(&lock, &deadline)));
+    __atomic_store_n(&release, 1, __ATOMIC_RELEASE);
+    pthread_join(thread, 0);
+
+    deadline = in(-1000);
+    status = pthread_rwlock_timedrdlock(&lock, &deadline);
+    printf("timedrdlock on a free lock, deadline gone: %s\n", name(status));
+    if (status == 0) pthread_rwlock_unlock(&lock);
+    deadline = in(1000);
+    status = pthread_rwlock_timedwrlock(&lock, &deadline);
+    printf("timedwrlock on a free lock: %s\n", name(status));
+    if (status == 0) pthread_rwlock_unlock(&lock);
     return 0;
 }
