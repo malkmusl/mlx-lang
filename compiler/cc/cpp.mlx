@@ -1955,23 +1955,17 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         const value = if count == 0 { number(0, types.intOf(), token) } else { typed(base.getWord(args)) }
         return typed(ast.binary(ast.ASSIGN, field, typing.cast(value, ast.typeOf(field)), token))
     }
-    if count == 1 && address != 0 {
-        // `m(f())`, f returning a T in memory: the call writes its result
-        // at the object itself (C++17: no move; RelayoutScopeForScrollbar
-        // Change's `std::optional<ScrollbarUpdateScope>` member, whose move
-        // would copy a CheckedRef of a class not defined there). Its own
-        // temporary is then not made (nor destroyed).
-        const call = base.getWord(args)
-        typing.addType(call)
-        if ast.kindOf(call) == ast.FUNCALL && ast.node(call).*.returnBuffer != 0 && ast.node(call).*.rhs == 0 && types.inMemory(ast.typeOf(call)) && isClassType(ty) && sameClass(types.unqualified(ast.typeOf(call)), types.unqualified(ty)) && types.size(ast.typeOf(call)) == types.size(ty) {
-            ast.obj(ast.node(call).*.returnBuffer).*.noDestroy = true
-            ast.node(call).*.rhs = address
-            return call
-        }
+    if count == 1 && address != 0 && vtt == 0 && placeable(base.getWord(args), ty) {
+        // `T x = T(args)`, `m(f())`, `new T(c ? T(1) : f())`: what makes the
+        // prvalue makes the object itself (C++17: no copy, no move; Relayout
+        // ScopeForScrollbarChange's `std::optional<ScrollbarUpdateScope>`
+        // member, whose move would copy a CheckedRef of a class not defined
+        // there).
+        return madeAt(address, base.getWord(args), token)
     }
     if count == 1 {
-        // `T x = T(args)`, `Req r { Id(7) }`: the temporary's
-        // construction made at the object itself (C++17: no copy).
+        // (A base with virtual bases, `D() : B(args...)` written `B(B(...))`:
+        // made again from the temporary's arguments, with its VTT.)
         const given = base.getWord(args)
         var holder = given
         if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
@@ -2135,7 +2129,12 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // this one (`string_view v = str;`): converted, then copied.
             if !memberwise {
                 const converted = classConversion(value, ty)
-                if converted != 0 { return copyConstruct(address, ty, converted, token, vtt) }
+                if converted != 0 {
+                    // (What the operator returns is the object, or an object
+                    // it refers to, copied.)
+                    pendingVtt = vtt
+                    return construct(address, ty, argumentList(converted, 0), 1, token)
+                }
             }
         }
         if !memberwise && inheritsFor(c, ty, args, count) { return inheritedConstruct(address, ty, args, count, token, vtt) }
@@ -2169,7 +2168,12 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // copied, not the first member made of it.)
             if isClassType(vt) && info(vt) != info(ty) {
                 const converted = classConversion(value, ty)
-                if converted != 0 { return copyConstruct(address, ty, converted, token, vtt) }
+                if converted != 0 {
+                    // (What the operator returns is the object, or an object
+                    // it refers to, copied.)
+                    pendingVtt = vtt
+                    return construct(address, ty, argumentList(converted, 0), 1, token)
+                }
             }
             if convertible(ast.typeOf(value), ty) { return copyConstruct(address, ty, convertValue(value, ty), token, vtt) }
         }
@@ -2550,8 +2554,6 @@ pub fn destroy(address: usize, ty: usize, direct: bool, token: usize) -> usize {
     return n
 }
 
-// A temporary object of type `ty` made from `args`: destroyed at the end
-// of the expression unless moved on.
 // Whether `new (arg) T` takes the class's operator new: the one
 // argument is no pointer (`new (parserArena) Node`), not the address to
 // make the object at.
@@ -2566,18 +2568,138 @@ fn classNewAhead(args: usize) -> bool {
     return types.kind(at_) != types.PTR && types.kind(at_) != types.ARRAY && !types.isNullptr(at_)
 }
 
-pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> usize {
+// ---------------------------------------------------------------------------
+// Prvalues. An expression that makes an object of a class (`T(args)`,
+// `T{...}`, a call's result, `c ? T(1) : f()`, a lambda) makes it in a
+// temporary of its own; the object initialized from it is that one (C++17,
+// [dcl.init.general]/16.6.1), so its place is chosen again then: madeAt.
+
+// A temporary a prvalue of the class `ty` is made in: the nodes naming it
+// are kept until its place is settled.
+pub fn prvalueTemporary(ty: usize, token: usize) -> usize {
     const tmp = newTemp(ty, token)
     ast.obj(tmp).*.isMadeTemporary = true
+    ast.noteName(tmp, 0)
+    return tmp
+}
+
+// Whether `n` is a prvalue of a class: neither an object (what a reference
+// refers to included) nor an xvalue.
+pub fn isPrvalue(n: usize) -> bool {
+    typing.addType(n)
+    return isClassType(ast.typeOf(n)) && !ast.node(n).*.xvalue && expr.isRvalueArgument(n)
+}
+
+// The operand that makes the prvalue `n`: past the commas and the casts
+// to its own class around it.
+fn prvalueOf(n: usize) -> usize {
+    var x = n
+    while !ast.node(x).*.xvalue {
+        if ast.kindOf(x) == ast.COMMA {
+            x = ast.node(x).*.rhs
+        } else if ast.kindOf(x) == ast.CAST && isClassType(ast.typeOf(x)) {
+            x = ast.node(x).*.lhs
+        } else {
+            return x
+        }
+    }
+    return x
+}
+
+// Whether `value` is a prvalue of the class `ty` that can be made at any
+// place: a temporary of this expression's whose place is still open, a
+// call returning in memory, or one of the two by a condition.
+fn placeable(value: usize, ty: usize) -> bool {
+    if !isClassType(ty) { return false }
+    typing.addType(value)
+    const x = prvalueOf(value)
+    typing.addType(x)
+    const node = ast.node(x)
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), types.unqualified(ty)) || types.size(ast.typeOf(x)) != types.size(ty) { return false }
+    if node.*.kind == ast.VAR { return ast.obj(node.*.variable).*.namedBy != 0 }
+    if node.*.kind == ast.FUNCALL { return node.*.returnBuffer != 0 && node.*.rhs == 0 && types.inMemory(ast.typeOf(x)) }
+    if node.*.kind == ast.COND { return placeable(node.*.then, ty) && placeable(node.*.els, ty) }
+    return false
+}
+
+// The prvalue `value` (placeable) made at `address`: the expression that
+// does it. Its own temporary is then not made, nor destroyed.
+fn madeAt(address: usize, value: usize, token: usize) -> usize {
+    const node = ast.node(value)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        const made = madeAt(address, node.*.rhs, token)
+        if isNothing(made) { return node.*.lhs }
+        return sequence(node.*.lhs, made, token)
+    }
+    if k == ast.CAST { return madeAt(address, node.*.lhs, token) }
+    if k == ast.FUNCALL {
+        ast.obj(node.*.returnBuffer).*.noDestroy = true
+        node.*.rhs = address
+        return value
+    }
+    if k == ast.COND {
+        const n = ast.make(ast.COND, token)
+        ast.node(n).*.cond = node.*.cond
+        ast.node(n).*.then = typing.cast(madeAt(address, node.*.then, token), types.voidOf())
+        ast.node(n).*.els = typing.cast(madeAt(address, node.*.els, token), types.voidOf())
+        return typed(n)
+    }
+    const tmp = node.*.variable
+    state.removeTemporary(tmp)
+    ast.obj(tmp).*.noDestroy = true
+    placedAt(tmp, address)
+    return nothing(token)
+}
+
+// The nodes naming the temporary `tmp` changed to name the object at
+// `address`.
+fn placedAt(tmp: usize, address: usize) -> void {
+    var c = ast.obj(tmp).*.namedBy
+    ast.obj(tmp).*.namedBy = 0
+    var object: usize = 0
+    if ast.kindOf(address) == ast.ADDR {
+        const k = ast.kindOf(ast.node(address).*.lhs)
+        if k == ast.VAR || k == ast.DEREF || k == ast.MEMBER { object = ast.node(address).*.lhs }
+    }
+    while base.getWord(c) != 0 {
+        const node = ast.node(base.getWord(c))
+        node.*.variable = 0
+        if object == 0 {
+            node.*.kind = ast.DEREF
+            node.*.lhs = address
+        } else {
+            node.*.kind = ast.kindOf(object)
+            node.*.lhs = ast.node(object).*.lhs
+            node.*.member = ast.node(object).*.member
+            node.*.variable = ast.node(object).*.variable
+            if node.*.kind == ast.VAR && ast.obj(node.*.variable).*.namedBy != 0 { ast.noteName(node.*.variable, base.getWord(c)) }
+        }
+        c = base.getWord(c + 8)
+    }
+}
+
+// A temporary object of type `ty` made from `args`: destroyed at the end
+// of the expression unless moved on.
+pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> usize {
+    const tmp = prvalueTemporary(ty, token)
     const before = state.currentTemporaries()
     const outer = state.aggregate()
     state.setAggregate(0)
+    // (`T(T(args))`: the inner one's arguments.)
+    const again = count == 1 && placeable(base.getWord(args), ty)
+    const inner = if again { prvalueOf(base.getWord(args)) } else { 0 }
     const init = construct(addressOf(variable(tmp, token), token), ty, args, count, token)
     state.setAggregate(outer)
-    const made = base.alloc(24)
-    base.putWord(made, args)
-    base.putWord(made + 8, count)
-    base.putWord(made + 16, state.temporariesSince(before))
+    var made: usize = 0
+    if again {
+        if ast.kindOf(inner) == ast.VAR { made = ast.obj(ast.node(inner).*.variable).*.madeFrom }
+    } else {
+        made = base.alloc(24)
+        base.putWord(made, args)
+        base.putWord(made + 8, count)
+        base.putWord(made + 16, state.temporariesSince(before))
+    }
     if hasDestructor(ty) { state.addTemporary(tmp) }
     ast.obj(tmp).*.madeFrom = made
     const result = variable(tmp, token)
@@ -2592,8 +2714,7 @@ pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> us
 pub fn bracedTemporary(ty: usize, token: usize) -> usize {
     // (A class template's instance named only so far: made now.)
     const completed = completeIfNeeded(ty)
-    const tmp = newTemp(ty, token)
-    ast.obj(tmp).*.isMadeTemporary = true
+    const tmp = prvalueTemporary(ty, token)
     const address = addressOf(variable(tmp, token), token)
     const before = state.currentTemporaries()
     const outer = state.aggregate()
@@ -3076,8 +3197,7 @@ pub fn functionalCast(ty: usize, args: usize, count: usize, token: usize) -> usi
         // `T()` of a class whose default constructor is not its own
         // (defaulted, implicit): zeroed, then made.
         const completed = completeIfNeeded(ty)
-        const tmp = newTemp(ty, token)
-        ast.obj(tmp).*.isMadeTemporary = true
+        const tmp = prvalueTemporary(ty, token)
         const address = addressOf(variable(tmp, token), token)
         const init = sequence(zeroAt(address, types.size(ty), token), construct(addressOf(variable(tmp, token), token), ty, 0, 0, token), token)
         if hasDestructor(ty) { state.addTemporary(tmp) }
@@ -3114,7 +3234,7 @@ fn markMoved(value: usize) -> bool {
     // (`(a, b)`: b's value; `(check(), visit_value(...))` of a call's
     // result too, WTF::visit's.)
     if k == ast.COMMA { return markMoved(ast.node(value).*.rhs) }
-    if k == ast.VAR && state.isPendingTemporary(ast.node(value).*.variable) {
+    if k == ast.VAR && (ast.obj(ast.node(value).*.variable).*.isMadeTemporary || state.isPendingTemporary(ast.node(value).*.variable)) {
         ast.obj(ast.node(value).*.variable).*.noDestroy = true
         return true
     }
@@ -3137,6 +3257,20 @@ pub fn passesIndirectly(ty: usize) -> bool {
     return indirect
 }
 
+// Whether `value` is a temporary object, or a call's result in one.
+fn isTemporaryValue(value: usize) -> bool {
+    var x = value
+    while ast.kindOf(x) == ast.COMMA && !ast.node(x).*.xvalue { x = ast.node(x).*.rhs }
+    const node = ast.node(x)
+    if node.*.xvalue { return false }
+    if node.*.kind == ast.FUNCALL { return node.*.returnBuffer != 0 }
+    return node.*.kind == ast.VAR && isTemporaryObject(node.*.variable)
+}
+
+fn isTemporaryObject(o: usize) -> bool {
+    return ast.obj(o).*.isLocal && (ast.obj(o).*.name == 0 || ast.obj(o).*.isMadeTemporary)
+}
+
 // The argument (already consumed) for a parameter of class `ty` passed
 // by its address: the address of the object made for the call, which
 // the callee destroys (a temporary, a call's result, else a copy).
@@ -3149,9 +3283,9 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
         const buffer = ast.node(value).*.returnBuffer
         ast.obj(buffer).*.noDestroy = true
         n = ast.binary(ast.COMMA, value, addressOf(variable(buffer, token), token), token)
-    } else if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.VAR && ast.obj(ast.node(ast.node(value).*.rhs).*.variable).*.name == 0 {
-        n = ast.binary(ast.COMMA, ast.node(value).*.lhs, addressOf(ast.node(value).*.rhs, token), token)
-    } else if k == ast.VAR && ast.obj(ast.node(value).*.variable).*.name == 0 && ast.obj(ast.node(value).*.variable).*.isLocal {
+    } else if k == ast.COMMA && !ast.node(value).*.xvalue && isTemporaryValue(ast.node(value).*.rhs) {
+        n = ast.binary(ast.COMMA, ast.node(value).*.lhs, indirectArgument(ast.node(value).*.rhs, ty, token), token)
+    } else if k == ast.VAR && !ast.node(value).*.xvalue && isTemporaryObject(ast.node(value).*.variable) {
         n = addressOf(value, token)
     } else if k == ast.COND && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.then)), ty) && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.els)), ty) {
         // `c ? a : b`: the address of the branch's object.
@@ -3255,139 +3389,23 @@ fn destroyTemporaries(token: usize) -> usize {
     return n
 }
 
-// A class value kept past a flush (a branch's result): the temporary
-// holding it, to be destroyed by the expression around; 0 for none.
-var keptTemporary: usize = 0
-
-pub fn takeKeptTemporary() -> usize {
-    const o = keptTemporary
-    keptTemporary = 0
-    return o
+// The object `value` makes, or a copy of the object it is, made in the
+// temporary `result` of a class (`c ? value : other`'s).
+pub fn makeResult(result: usize, value: usize, token: usize) -> usize {
+    const outer = state.aggregate()
+    state.setAggregate(result)
+    const made = construct(addressOf(variable(result, token), token), ast.obj(result).*.ty, argumentList(value, 0), 1, token)
+    state.setAggregate(outer)
+    return typing.cast(made, types.voidOf())
 }
 
-// The expression `e`, a full one, followed by the destruction of its
-// temporaries; its value kept when `keepValue` (a class value is moved
-// into a temporary of the expression around: takeKeptTemporary).
-// Whether `n` is a temporary of a class with a destructor (a branch of
-// `c ? T(a) : T()` moved into the result).
-pub fn movableTemporary(n: usize) -> bool {
-    if !standard.cpp { return false }
-    typing.addType(n)
-    const ty = ast.typeOf(n)
-    // (An xvalue, `std::move(a)`, is no temporary: the object is moved
-    // from by its constructor, not taken over.)
-    return isClassType(ty) && hasDestructor(ty) && !ast.node(n).*.xvalue && expr.isRvalueArgument(n)
-}
-
-// A branch of `c ? T(a) : T()` (both temporaries): its value, its own
-// temporaries destroyed within it, moved into the expression's result
-// (not destroyed itself); and the object holding it (0 for the
-// branch's temporary itself), for `undoMovedBranch`.
-pub fn movedBranch(n: usize, outer: usize) -> (usize, usize) {
-    const kept = flushTemporaries(n, true, ast.tokenOf(n))
-    state.setTemporaries(outer)
-    const held = takeKeptTemporary()
-    if held != 0 { ast.obj(held).*.noDestroy = true }
-    return -> (kept, held)
-}
-
-// The other branch is no temporary: the first one's holder destroyed by
-// the expression after all.
-pub fn undoMovedBranch(held: usize) -> void {
-    if held == 0 { return }
-    ast.obj(held).*.noDestroy = false
-    state.addTemporary(held)
-}
-
-// `tmp = e`, the class value `e` (a temporary) moving into the
-// temporary `tmp`: a call's result written at tmp itself (its own
-// buffer then not made), not moved there by its bytes, which an object
-// pointing into itself does not survive (a Vector's inline buffer:
-// WebCore's `c ? layoutComplexText(...) : layoutSimpleText(...)`, a
-// GlyphBuffer whose vectors pointed into the call's buffer).
-pub fn moveInto(tmp: usize, e: usize, token: usize) -> usize {
-    typing.addType(e)
-    var call = e
-    if ast.kindOf(call) == ast.COMMA { call = ast.node(call).*.rhs }
-    typing.addType(call)
-    const ty = ast.obj(tmp).*.ty
-    if ast.kindOf(call) == ast.FUNCALL && ast.node(call).*.returnBuffer != 0 && ast.node(call).*.rhs == 0 && types.inMemory(ast.typeOf(call)) && isClassType(ty) && sameClass(types.unqualified(ast.typeOf(call)), types.unqualified(ty)) && types.size(ast.typeOf(call)) == types.size(ty) {
-        ast.obj(ast.node(call).*.returnBuffer).*.noDestroy = true
-        ast.node(call).*.rhs = addressOf(variable(tmp, token), token)
-        return e
-    }
-    // (Likewise a temporary made by a constructor, `c ? CallLinkStatus(
-    // CallVariant(f)) : CallLinkStatus(...)` of the DFG's handleArraySort:
-    // moved into tmp by its move constructor, then destroyed, not moved
-    // there by its bytes, which left the result's Vector pointing into
-    // the branch's inline buffer. Not made at tmp from its arguments
-    // again: the branch's own temporaries were made and ended already.)
-    if madeByConstructor(e) {
-        var holder = e
-        if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
-        const branchObject = ast.node(holder).*.variable
-        ast.obj(branchObject).*.madeFrom = 0
-        const moved = variable(branchObject, token)
-        ast.node(moved).*.xvalue = true
-        const made = construct(addressOf(variable(tmp, token), token), ty, argumentList(moved, 0), 1, token)
-        const ended = destroy(addressOf(variable(branchObject, token), token), ty, true, token)
-        return sequence(typing.cast(e, types.voidOf()), sequence(made, ended, token), token)
-    }
-    return typed(ast.binary(ast.ASSIGN, variable(tmp, token), e, token))
-}
-
-// `c ? then : els` of two temporaries of the class `ty`: each moved into
-// one result, a temporary the expression destroys.
-pub fn movedConditional(n: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = moveInto(result, ast.node(n).*.then, token)
-    ast.node(n).*.els = moveInto(result, ast.node(n).*.els, token)
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
+// The prvalue the expression `made` makes in the temporary `result`.
+pub fn resultMade(result: usize, made: usize, token: usize) -> usize {
+    const ty = ast.obj(result).*.ty
+    if hasDestructor(ty) { state.addTemporary(result) }
+    const whole = ast.binary(ast.COMMA, made, variable(result, token), token)
     ast.node(whole).*.ty = ty
     return whole
-}
-
-// `c ? v : T(...)` (`c ? "yes" : std::string("no")`), v of no class and
-// T one with a destructor: one result of T the expression destroys, made
-// from v by T's constructor or moved from the other branch's temporary
-// (copied from it when that is no temporary). `n` holds the condition
-// and the then value read already; the other branch is `els`, its
-// temporaries not ended yet (`outer` the expression's).
-pub fn convertedConditional(n: usize, els: usize, outer: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = construct(addressOf(variable(result, token), token), ty, argumentList(ast.node(n).*.then, 0), 1, token)
-    // (A temporary made by a constructor, `c ? shape : Shape(rect)` of
-    // WebCore's Region::unite: made at the result itself, not moved there
-    // by its bytes, which an object pointing into itself (a Vector's
-    // inline buffer) would not survive.)
-    if movableTemporary(els) && !madeByConstructor(els) {
-        const moved = movedBranch(els, outer)
-        ast.node(n).*.els = moveInto(result, moved.0, token)
-    } else {
-        const made = construct(addressOf(variable(result, token), token), ty, argumentList(els, 0), 1, token)
-        ast.node(n).*.els = flushTemporaries(made, false, token)
-        state.setTemporaries(outer)
-    }
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
-    ast.node(whole).*.ty = ty
-    return whole
-}
-
-// Whether `value` is a temporary made by a constructor of its arguments
-// (temporaryObject, bracedTemporary): construct makes it at an object
-// initialized from it instead.
-fn madeByConstructor(value: usize) -> bool {
-    var holder = value
-    if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
-    if ast.kindOf(holder) != ast.VAR { return false }
-    const tmp = ast.node(holder).*.variable
-    return ast.obj(tmp).*.isMadeTemporary && ast.obj(tmp).*.madeFrom != 0
 }
 
 // The temporaries a reference bound to `n` keeps alive, noted for the
@@ -3567,32 +3585,9 @@ fn assignWithin() -> usize {
     return e
 }
 
-// `c ? T(...) : object` of the class `ty` with a destructor: one result
-// the expression destroys, moved from the then branch's temporary (read
-// already, in `n`), made from the object by its copy or move constructor.
-pub fn movedThenConditional(n: usize, els: usize, outer: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = moveInto(result, ast.node(n).*.then, token)
-    const made = construct(addressOf(variable(result, token), token), ty, argumentList(els, 0), 1, token)
-    ast.node(n).*.els = flushTemporaries(made, false, token)
-    state.setTemporaries(outer)
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
-    ast.node(whole).*.ty = ty
-    return whole
-}
-
+// The expression `e`, a full one, followed by the destruction of its
+// temporaries; its value (of no class) kept when `keepValue`.
 pub fn flushTemporaries(e: usize, keepValue: bool, token: usize) -> usize {
-    keptTemporary = 0
-    if keepValue && e != 0 {
-        typing.addType(e)
-        if isClassType(ast.typeOf(e)) {
-            // Moved out before its own temporaries go.
-            const moved = markMoved(e)
-        }
-    }
     const destroys = destroyTemporaries(token)
     if isNothing(destroys) { return e }
     if e == 0 { return destroys }
@@ -3600,8 +3595,7 @@ pub fn flushTemporaries(e: usize, keepValue: bool, token: usize) -> usize {
     const ty = ast.typeOf(e)
     if !keepValue || types.kind(ty) == types.VOID { return sequence(e, destroys, token) }
     const tmp = newTemp(ty, token)
-    if isClassType(ty) && hasDestructor(ty) { keptTemporary = tmp }
-    const saved = moveInto(tmp, e, token)
+    const saved = typed(ast.binary(ast.ASSIGN, variable(tmp, token), e, token))
     const n = ast.binary(ast.COMMA, sequence(saved, destroys, token), variable(tmp, token), token)
     ast.node(n).*.ty = ty
     return n
@@ -3737,21 +3731,24 @@ fn elideIntoResult(value: usize) -> void {
     if !isClassType(rt) || !types.inMemory(rt) { return }
     const hidden = base.getWord(ast.obj(f).*.params)
     if ast.obj(hidden).*.name != 0 || types.kind(ast.obj(hidden).*.ty) != types.PTR || !sameClass(types.baseOf(ast.obj(hidden).*.ty), rt) { return }
-    if !sameClass(types.unqualified(ast.typeOf(value)), rt) { return }
-    const k = ast.kindOf(value)
-    if k == ast.FUNCALL && ast.node(value).*.returnBuffer != 0 {
-        ast.obj(ast.node(value).*.returnBuffer).*.storedAt = hidden
-        return
-    }
-    // (`return (check(), f());`: f's result.)
-    if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.FUNCALL && ast.node(ast.node(value).*.rhs).*.returnBuffer != 0 {
-        ast.obj(ast.node(ast.node(value).*.rhs).*.returnBuffer).*.storedAt = hidden
-        return
-    }
-    if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.VAR {
-        const tmp = ast.node(ast.node(value).*.rhs).*.variable
+    makeInResult(value, rt, hidden)
+}
+
+// The prvalue `value` of the class `rt` made where the hidden parameter
+// `hidden` points (`return (check(), f());`: f's result).
+fn makeInResult(value: usize, rt: usize, hidden: usize) -> void {
+    const x = prvalueOf(value)
+    const node = ast.node(x)
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return }
+    if node.*.kind == ast.FUNCALL && node.*.returnBuffer != 0 {
+        ast.obj(node.*.returnBuffer).*.storedAt = hidden
+    } else if node.*.kind == ast.VAR && x != value {
         // (An unnamed temporary of the function's: the object made.)
+        const tmp = node.*.variable
         if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic { ast.obj(tmp).*.storedAt = hidden }
+    } else if node.*.kind == ast.COND {
+        makeInResult(node.*.then, rt, hidden)
+        makeInResult(node.*.els, rt, hidden)
     }
 }
 
@@ -12086,7 +12083,6 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&initOffset), @sizeOf(@typeOf(initOffset)))
     base.keepState(@intFromPtr(&bracedType), @sizeOf(@typeOf(bracedType)))
     base.keepState(@intFromPtr(&bracedManyType), @sizeOf(@typeOf(bracedManyType)))
-    base.keepState(@intFromPtr(&keptTemporary), @sizeOf(@typeOf(keptTemporary)))
     base.keepState(@intFromPtr(&movedOut), @sizeOf(@typeOf(movedOut)))
     base.keepState(@intFromPtr(&memberAccessHidden), @sizeOf(@typeOf(memberAccessHidden)))
     base.keepState(@intFromPtr(&memberAccessClass), @sizeOf(@typeOf(memberAccessClass)))
