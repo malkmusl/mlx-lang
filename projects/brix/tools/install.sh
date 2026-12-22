@@ -16,6 +16,16 @@ if [ -e "$volume/system" ]; then
     echo "install: $volume holds a system already (remove its system directory first)" >&2
     exit 1
 fi
+# (Anyone may make directories on a volume without a system: these two
+# must be the system's own, made here.)
+for name in users temporary; do
+    if [ -e "$volume/$name" ]; then
+        echo "install: $volume/$name is there already (move it away first)" >&2
+        exit 1
+    fi
+done
+# A system's disk is not everyone's to put things in.
+chmod 755 "$volume" || exit 1
 cp -r "$source" "$volume/system" || exit 1
 cp -r /users "$volume/users" || exit 1
 mkdir -p "$volume/temporary" || exit 1

@@ -802,6 +802,24 @@ CRC32s checked) is /devices/diskN with its partitions /devices/diskNpM
 is then no volume); `brixfs partition /devices/disk3 2 1` writes a GPT
 with partitions of those sizes (MiB) on a device or an image (a boot
 later sees them).
+
+Everyone may put files on a volume that has no system on it: its own
+directory is mounted as /temporary is (mode 1777, `Store.settleRoot`),
+since the desktop runs as the person who logged in and not as root.
+In such a directory the kernel lets an entry be removed, renamed or
+replaced by its owner, the directory's owner or root alone
+(`Vfs.mayTake`), and follows a symbolic link only for who made it, or
+for everyone when the directory's owner did (`Vfs.mayFollow`): klogsave
+writes boot.log there as root. A volume whose directory has other bits
+or another owner than `brixfs format` gives it (0755, root) keeps them:
+`chmod 700 /volumes/disk1` closes one. A volume with a system on it is
+root's alone to write on (`install` sees to it), and the machine starts
+only from a system whose /system, /system/programs, flux and /users are
+root's and nobody else's to write; the boot says so when one is not. The
+desktop starts a program found on a volume by its name when it and its
+directory are root's or the user's own. tools/check_brix_volume_rights.sh
+holds all this.
+
 tools/check_brix_disks.sh boots with three disks (a brixfs system, an
 empty one formatted and written in brixOS, an ext2 image). The driver (`VirtioBlock`, virtio.mlx)
 uses the legacy PCI transport (registers in an I/O BAR), one virtqueue in
