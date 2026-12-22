@@ -392,6 +392,8 @@
 #                                       against a matcher that tries all
 #   tests/776_glob_quoted_sets_runtime.mlx  std.glob: quoted "!", "^" and "-"
 #                                       of a set are its members
+#   tests/775_page_allocator_alignment_runtime.mlx  std.page_allocator:
+#                                       alignments above a page
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -490,6 +492,7 @@ run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterato
 run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
 run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
+run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"

@@ -660,7 +660,8 @@ length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
 `137_bootstrap_arena_allocators_runtime.mlx`,
 `296_general_purpose_allocator_runtime.mlx`,
 `314_debug_allocator_runtime.mlx`, `315_tinypage_runtime.mlx`
-(`tests/run_debug_allocator.sh`)
+(`tests/run_debug_allocator.sh`),
+`775_page_allocator_alignment_runtime.mlx` (`tests/run_std_modules.sh`)
 
 `spec/04-stdlib/mem.xml` specifies an `Allocator` with `alloc`/`resize`/`free`
 operations, four allocator kinds (`PageAllocator`, `ArenaAllocator`,
@@ -694,7 +695,8 @@ pub const Allocator = struct {
 
 All four spec'd allocators are implemented: `page_allocator.mlx` (backed
 directly by `mmap`/`munmap` via `std.os.linux`, small blocks on tiny
-pages, below), `arena_allocator.mlx`
+pages, below; an alignment above a page is met by mapping more and giving
+the rest back), `arena_allocator.mlx`
 (bump-allocates out of one page-allocated block, with `reset`/`deinit`;
 as Zig's, its last block grows and shrinks in place, so a list growing at
 the arena's end is not copied and what it gives back is used again),
