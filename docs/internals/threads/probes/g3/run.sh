@@ -1,0 +1,53 @@
+#!/bin/bash
+# usage: run.sh [joinword|steal]... : builds the gate G3 models as written and
+# with one rule off each, runs each once (they are exhaustive: one run takes
+# every interleaving of the model), each bounded to 300 s, and prints the
+# exit codes (13: every state passes; 2: a fault, with its interleaving in
+# the .txt; 3: the table of states was full). rt3/run.sh runs the park model
+# with its join round. The variants' sources are written next to the models
+# (their imports are relative); the programs and their output go to $OUT
+# (default: here).
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here"
+out="${OUT:-$here}"
+mkdir -p "$out"
+models="${*:-joinword steal}"
+variant() {
+    model="$1"; name="$2"; rule="$3"
+    if [ -z "$rule" ]; then cp "$model.mlx" "${model}_$name.mlx"
+    else sed "s/^const $rule: bool = true/const $rule: bool = false/" "$model.mlx" > "${model}_$name.mlx"; fi
+    ./build.sh "${model}_$name.mlx" > /dev/null
+    start=$(date +%s.%N)
+    nice -n 15 timeout 300 "$out/${model}_$name" > "$out/${model}_$name.txt" 2>&1
+    code=$?
+    end=$(date +%s.%N)
+    printf "%s: exits %s (%.1f s)\n" "${model}_$name" "$code" "$(echo "$end - $start" | bc)"
+}
+for model in $models; do
+    case "$model" in
+    joinword)
+        variant joinword all_on
+        variant joinword no_join_counts JOIN_COUNTS
+        variant joinword no_bit_cas BIT_CAS
+        variant joinword no_finish_xchg FINISH_XCHG
+        variant joinword no_finish_wake FINISH_WAKE
+        variant joinword no_recheck RECHECK
+        variant joinword no_finish_last FINISH_LAST
+        ;;
+    steal)
+        variant steal all_on
+        variant steal no_entry_gen ENTRY_GEN
+        variant steal no_type_stable TYPE_STABLE
+        variant steal no_keep_buffer KEEP_BUFFER
+        variant steal no_keep_index KEEP_INDEX
+        variant steal no_claim_first CLAIM_FIRST
+        variant steal no_take_claims TAKE_CLAIMS
+        variant steal no_push_order PUSH_ORDER
+        variant steal no_pop_order POP_ORDER
+        variant steal no_steal_order STEAL_ORDER
+        # the wider bound: three steals a thief, a table of 2^25 states
+        sed -e "s/^const ATTEMPTS: u8 = 2/const ATTEMPTS: u8 = 3/" -e "s/^const TABLE: usize = 1 << 22/const TABLE: usize = 1 << 25/" steal.mlx > steal_wide.mlx
+        variant steal_wide all_on
+        ;;
+    esac
+done

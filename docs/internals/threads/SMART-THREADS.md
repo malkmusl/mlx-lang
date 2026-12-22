@@ -4785,7 +4785,14 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). std.crash's report of a full arena on a task
+chunk cache of its own), and the rules G3's models added (G3-MODELS.md,
+RT 2.3): a join's park sets bit 31 by a compare-exchange and reads the
+word again after every wake, the finisher stores done by one exchange
+and touches nothing of the record after it but the wake's address; a
+deque entry holds the record's index and its 32-bit generation; every
+take claims, and reads nothing of a job but its word before its claim; a
+deque's indices are never set back; the deque keeps Chase-Lev's three
+orders (push, pop, steal). std.crash's report of a full arena on a task
 names the arena's size and, when the task's scope belongs to a thread
 whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
 *Tests*, host and QEMU set: step 21's and 25's fixtures run
@@ -5206,7 +5213,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |
