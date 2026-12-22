@@ -2793,7 +2793,10 @@ node to the session's person (node_own). The login does that: sentinel
 gives every display's node to the person whose session (or to the
 greeter's account, whose greeter) it starts, before that program takes
 its identity (projects/desktop/login/native.mlx, `giveDisplays`), so the
-person before keeps nothing of it. Nobody else.
+person before keeps nothing of it. Nobody else. The keyboard and the
+mouse go the same way (`giveInput`), and those two nobody but their
+node's user and root can open at all (mode 0600): what is typed there is
+a password now and then.
 
 From a shell, as root, that is the image's tool `display`:
 
