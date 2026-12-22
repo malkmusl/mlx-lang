@@ -396,6 +396,8 @@
 #                                       alignments above a page
 #   tests/777_zero_sized_elements_runtime.mlx  std.ArrayList, std.HashMap and
 #                                       std.AutoHashSet of struct {}
+#   tests/778_math_cbrt_range_runtime.mlx  std.math.cbrt from the smallest
+#                                       double to the largest
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -432,6 +434,7 @@ run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
+run 778_math_cbrt_range_runtime "cbrt within an ulp of the correctly rounded root from the smallest double to the largest, whole numbers from their cubes exactly, over every exponent"
 run 351_random_runtime "getrandom, xoshiro256**, splitmix64 and xorshift64*"
 run 352_terminal_tty_runtime "a pty's size, raw mode and process groups"
 run 353_fs_whole_files_runtime "files read and written whole, mkdir -p and the program's path"

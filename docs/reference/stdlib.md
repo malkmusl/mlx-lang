@@ -1495,7 +1495,8 @@ can use it too.
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
-  about 2^50), `cbrt(x)` for any sign.
+  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range
+  (test 778).
 - `powr(x, y)` is `pow` with the whole exponents taken by squaring in
   pairs of doubles: the nearest double as a rule (`powr(2.0, 3.0)` is 8,
   `powr(10.0, -2.0)` is 0.01, which `exp(y ln x)` need not give; within
