@@ -1009,8 +1009,9 @@ port takes:
 
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
-pipeline: the port sets SkOpts's row blends and fills to plain integer
-versions (SkiaRoutinesMlx.cpp, the same results), and the compositor
+pipeline: the port sets SkOpts's glyph masks, row blends and fills to
+plain integer versions (SkiaRoutinesMlx.cpp, the same results:
+tests/skia/check.sh compares them with Skia's), and the compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
