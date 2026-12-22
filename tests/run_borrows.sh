@@ -13,12 +13,16 @@
 #     e6008_mutate_while_borrowed.mlx (a list grown or cleared under a
 #     view; a change of a borrow under a borrow made from it),
 #     e6008_through_other_borrow.mlx (a change through one borrow under
-#     another borrow of the same owner), e6008_same_call.mlx (two borrows
+#     another borrow of the same owner), e6008_reading_call.mlx (a change
+#     of what a call made: of a guard under its data's view, and of a value
+#     the call made from an owner given to be changed), e6008_same_call.mlx (two borrows
 #     of one owner in one argument list or one literal, one of them
 #     mutable; a borrow beside a move), e6008_two_mutable.mlx (a second
 #     mutable view), e6008_change_by_value.mlx (an owner changed through a
 #     value that holds its mutable address), e6008_given_back.mlx (a
-#     borrow given back over a `defer` or a drop that changes its owner)
+#     borrow given back over a `defer` or a drop that changes its owner),
+#     e6008_owned_elements.mlx (an `@owned` address that is an element, a
+#     tuple's part or a field `@field` names)
 #     and e6008_block_same_call.mlx (a sequential block that changes an
 #     owner another argument of its call borrows);
 #   - MLX-E6007, a borrow is bound where it is declared:
@@ -27,7 +31,9 @@
 #     owner's literal), e6007_launder_array.mlx (through a local array and
 #     a slice of it into a module's variable),
 #     e6007_owner_wraps_borrow.mlx (an owner made by a call that was given
-#     a borrow, then moved or returned);
+#     a borrow, then moved or returned), e6007_dropped_at_end.mlx (a view
+#     returned, or given out of a loop, past the drop of the guard or the
+#     parameter it was made through);
 #   - MLX-E6007 at a call, decided on the lowered program
 #     (ir/thread_check.mlx on ir/escape.mlx's facts):
 #     e6007_borrow_escapes_call.mlx (the callee stores its parameter in a
@@ -50,8 +56,9 @@
 # (the instances of generic functions), borrow_pruned_runtime.mlx (what
 # an instance does not take of its function), borrow_members_runtime.mlx
 # (the ways a generic function's body names a field, which the lowering
-# alone read before), borrow_guard_runtime.mlx (a
-# borrow that is not copied, passed and returned with `@move`) and
+# alone read before), borrow_reading_call_runtime.mlx (the guards of one
+# struct's mutexes, changed beside each other), borrow_guard_runtime.mlx
+# (a borrow that is not copied, passed and returned with `@move`) and
 # optional_payload_address_runtime.mlx (a view of an owner in an
 # optional: `next.?.get()`) compile without a word and exit 13 at -O0 and
 # -O2.
@@ -297,6 +304,12 @@ refused classes,walk e6008_mutate_while_borrowed E6008 \
 refused classes,walk e6008_through_other_borrow E6008 \
     '    try p.*.append(7)' '`list` is changed through `p` while `v`, '"$view" \
     '    r.*.clear()' '`list` is changed through `r` while `w`, '"$view"
+# (A call given what it borrows as `const` alone makes a value that is
+# changed without a change of that: borrow_reading_call_runtime.)
+refused classes,walk e6008_reading_call E6008 \
+    '    const again = guard.data()' '`guard` is changed while `data`, '"$view" \
+    '    const value = @move(counter).into()' '`counter` is moved while `guard`, '"$view" \
+    '    editor.back()' '`list` is changed through `editor` while `view`, '"$view"
 twice='`list` is borrowed twice in one argument list, once to be changed'
 refused classes,walk e6008_same_call E6008 \
     '    try fill(&list, list.items())' "$twice" \
@@ -350,6 +363,14 @@ refused classes,coercions,walk e6007_owner_wraps_borrow E6007 \
     '    return wrapFirst(data.get())' 'this owner holds a borrow of `data`: '"$stays" \
     '    return TestMutex(@immutable([]const u8)).init(text.*.get())' 'this owner holds a borrow of `text`: '"$stays" \
     '    return TestMutex(@immutable([]const u8)).init(context.text.*.get())' 'this owner holds a borrow of `context`: '"$stays"
+ends='is dropped when this function ends'
+refused classes,walk e6007_dropped_at_end E6007 \
+    '    return guard.data()' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    '    return Pair.{ .first = view, .second = view.* }' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    '    if wanted { return guard.read() }' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    'fn ofAGivenGuard(given: sync.Guard(u64, 1)) -> *const u64 { return given.read() }' 'a borrow of `given` cannot be returned: `given` '"$ends" \
+    'fn ofAGivenList(list: owned.List(u64)) -> []const u64 { return list.items() }' 'a borrow of `list` cannot be returned: `list` '"$ends" \
+    '        break inner.read()' 'a borrow of `inner` cannot leave the loop: `inner` is dropped when its block ends'
 
 # A borrow passed to a parameter that keeps it (decided on the lowered
 # program, so only where sema refused nothing).
@@ -381,9 +402,15 @@ if [[ $has_classes -eq 1 && $has_walk -eq 1 ]]; then
     count=$("$compiler" --quiet $t/e6008_generic_taken.mlx -o /dev/null 2>&1 | grep -c 'MLX-E6008' || true)
     if [[ $count -eq 3 ]]; then pass "e6008_generic_taken: each once, whatever the number of instances"; else fail "e6008_generic_taken: MLX-E6008 is said $count times, not once at each of 3 places"; fi
 fi
+refused classes,walk e6008_owned_elements E6008 \
+    '    eat(@move(a))' '`a` is moved while `v`, '"$view" \
+    '    eat(@move(b))' '`b` is moved while `v`, '"$view" \
+    '    eat(@move(c))' '`c` is moved while `v`, '"$view" \
+    '    eat(@move(d))' '`d` is moved while `v`, '"$view"
 refused classes,walk e6007_generic_body E6007 \
     '    into.* = list.*.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
-    '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound"
+    '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound" \
+    '    return &list.items()[0]' 'a borrow of `list` cannot be returned: `list` is dropped when this function ends'
 refused classes,walk e6007_generic_body_call E6007 \
     '    stash(list.*.items())' 'a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)' \
     '    stash(mine.items())' 'a borrow of `mine` cannot be kept by `stash` (it stores it in `saved`)'
@@ -433,6 +460,7 @@ fi
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
 runs classes borrow_generic_runtime
+runs classes borrow_reading_call_runtime
 runs classes borrow_pruned_runtime
 runs classes borrow_members_runtime
 runs classes borrow_guard_runtime

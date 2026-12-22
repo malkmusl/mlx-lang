@@ -72,6 +72,9 @@ pub const OWNER: u8 = 8
 // The function that reads it does not know whose it is. Its name is what
 // it was read through.
 pub const LOADED: u8 = 16
+// The borrow binding was made by a call that was given what it was made
+// from for reading alone (Value.reading).
+const READING: u8 = 32
 // The binding's type is non-copyable: it is dropped when its block ends.
 pub const DROPS: u8 = 64
 // Its type may change what a value of it was made from (borrow_types.mlx,
@@ -89,11 +92,19 @@ pub const LITERAL: u8 = 1
 
 // What a value borrows: the bindings it was made from (none: no borrow).
 // `wide`: it was made from more bindings than are kept, and is treated as
-// a borrow that can be bound nowhere.
+// a borrow that can be bound nowhere. `reading`: a call made it, and every
+// borrow the call was given is the `*const` address of an owner. Nothing
+// reached through such an address is written (an `@owned` address read
+// through it is a const view, an owner holds no plain address, and a
+// `@shared` place is written by atomics whoever reads it), so a mutable
+// use of the value is no use of what it was made from: `guard.data()`
+// changes the guard, not the mutex `guard` was made from by `lock(self:
+// *const Self)`, nor the struct the mutex is a field of.
 pub const Value = struct {
     count: usize
     parents: [MAX_PARENTS]usize
     wide: bool
+    reading: bool
 }
 
 pub const Refusal = struct {
@@ -217,10 +228,10 @@ pub fn deferEnd() -> void { defer_depth -= 1 }
 pub fn deferredCount() -> usize { return deferred_count }
 
 // `binding` is changed in the body being read: where that is a `defer`'s,
-// it and all it was made from are noted.
+// it and all it stands for are noted.
 fn noteDeferred(binding: usize) -> void {
     if defer_depth == 0 { return }
-    reach(binding, 0)
+    follow(binding, 0, READING)
     var at: usize = 0
     while at <= binding {
         if reached[at] {
@@ -307,7 +318,7 @@ fn nameOf(binding: usize) -> []const u8 {
 
 // A binding something can be borrowed from comes into scope.
 pub fn anchor(symbol: usize, name: []const u8, flags: u8) -> usize {
-    return declare(symbol, name, ANCHOR | (flags & (PARAMETER | OWNER | LOADED)))
+    return declare(symbol, name, ANCHOR | (flags & (PARAMETER | OWNER | LOADED | DROPS)))
 }
 
 // The binding of `symbol` that is in scope (the innermost), NONE when the
@@ -325,6 +336,7 @@ pub fn none() -> Value {
     var value: Value = undefined
     value.count = 0
     value.wide = false
+    value.reading = false
     var index: usize = 0
     while index < MAX_PARENTS {
         value.parents[index] = NONE
@@ -351,6 +363,7 @@ pub fn isBorrow(value: Value) -> bool { return value.count != 0 || value.wide }
 pub fn join(first: Value, second: Value) -> Value {
     var value = first
     if second.wide { value.wide = true }
+    if isBorrow(second) { value.reading = second.reading && (!isBorrow(first) || first.reading) }
     var index: usize = 0
     while index < second.count {
         var known = false
@@ -410,7 +423,10 @@ var reached: [MAX_BINDINGS]bool = undefined
 // Notes in `reached` what `binding` was made from, down to the binding
 // `least`. (A parent is declared before its child: one pass from the
 // child down meets each binding once, whatever ways lead to it.)
-fn reach(binding: usize, least: usize) -> void {
+fn reach(binding: usize, least: usize) -> void { follow(binding, least, 0) }
+
+// The same, but not on from a binding with one of `ends`' flags.
+fn follow(binding: usize, least: usize, ends: u8) -> void {
     var index: usize = 0
     while index <= binding {
         reached[index] = false
@@ -420,7 +436,7 @@ fn reach(binding: usize, least: usize) -> void {
     var at = binding + 1
     while at > least {
         at -= 1
-        if reached[at] {
+        if reached[at] && binding_flags[at] & ends == 0 {
             index = 0
             while index < binding_parent_count[at] {
                 reached[binding_parents[at * MAX_PARENTS + index]] = true
@@ -428,6 +444,15 @@ fn reach(binding: usize, least: usize) -> void {
             }
         }
     }
+}
+
+// Whether a mutable use of `binding` is one of `ancestor`: it is
+// `binding`, or what it was made from without a call that only read it.
+fn standsFor(binding: usize, ancestor: usize) -> bool {
+    if binding == ancestor { return true }
+    if ancestor > binding { return false }
+    follow(binding, ancestor, READING)
+    return reached[ancestor]
 }
 
 // Whether `ancestor` is `binding` or something it was made from.
@@ -438,8 +463,8 @@ fn comesFrom(binding: usize, ancestor: usize) -> bool {
     return reached[ancestor]
 }
 
-// What `value` and `binding` were both made from (the binding itself, or
-// the first of what they share; NONE: nothing).
+// What a change of `binding` changes that `value` was made from (the
+// binding itself, or the first of what it stands for; NONE: nothing).
 fn sharedWith(value: Value, binding: usize) -> usize {
     var index: usize = 0
     while index < value.count {
@@ -447,7 +472,7 @@ fn sharedWith(value: Value, binding: usize) -> usize {
         if comesFrom(parent, binding) { return binding }
         var at: usize = 0
         while at < binding_count {
-            if comesFrom(binding, at) && comesFrom(parent, at) { return at }
+            if standsFor(binding, at) && comesFrom(parent, at) { return at }
             at += 1
         }
         index += 1
@@ -484,6 +509,21 @@ fn fromParameters(binding: usize) -> bool {
         at += 1
     }
     return true
+}
+
+// The last binding declared since there were `base`, `binding` or one it
+// was made from, that is dropped where it ends (NONE: none): the guard a
+// view of guarded data was made through, a parameter that owns what the
+// view shows. After its drop the view is not used, by name (`moved`) or
+// not. One that was moved on is not dropped here.
+fn droppedAtEnd(binding: usize, base: usize) -> usize {
+    reach(binding, base)
+    var at = binding + 1
+    while at > base {
+        at -= 1
+        if reached[at] && binding_flags[at] & DROPS != 0 && binding_gone[at] == NONE { return at }
+    }
+    return NONE
 }
 
 fn put(refusal: *Refusal, text: []const u8) -> void {
@@ -537,7 +577,7 @@ pub fn bind(symbol: usize, name: []const u8, value: Value, flags: u8, node: usiz
             put(refusal.?, " would borrow more owners than the compiler follows for one binding: bind them in separate declarations")
         }
     }
-    const index = declare(symbol, name, BORROW | (flags & (OWNER | DROPS | CHANGES)))
+    const index = declare(symbol, name, BORROW | (flags & (OWNER | DROPS | CHANGES)) | if value.reading { READING } else { 0 })
     if index == NONE { return NONE }
     binding_node[index] = node
     binding_parent_count[index] = value.count
@@ -552,9 +592,10 @@ pub fn bind(symbol: usize, name: []const u8, value: Value, flags: u8, node: usiz
 // A mutable use of `binding` at `node`: a method that takes `*Self`, a
 // store to a field or an element of it or through it, its address given
 // as a mutable pointer. It stands for a mutable use of everything the
-// binding was made from; refused while another borrow of any of that is
-// in scope, unless that borrow is the binding itself or the binding was
-// made from it.
+// binding was made from, but for what a call that made it only read
+// (standsFor); refused while another borrow of any of that is in scope,
+// unless that borrow is the binding itself or the binding was made from
+// it.
 pub fn mutableUse(binding: usize, node: usize) -> void {
     if binding == NONE { return }
     changedBy(binding, node, binding_count, false)
@@ -585,7 +626,7 @@ fn changedBy(binding: usize, node: usize, until: usize, dropping: bool) -> void 
             } else {
                 var at: usize = 0
                 while at < binding_count && shared == NONE {
-                    if at != other && comesFrom(binding, at) && comesFrom(other, at) { shared = at }
+                    if at != other && standsFor(binding, at) && comesFrom(other, at) { shared = at }
                     at += 1
                 }
             }
@@ -714,6 +755,17 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
             }
             return
         }
+        const ending = droppedAtEnd(value.parents[index], 0)
+        if ending != NONE {
+            const refusal = refuse(E6007, node)
+            if refusal == null { return }
+            put(refusal.?, "a borrow of ")
+            putName(refusal.?, nameOf(ending))
+            put(refusal.?, " cannot be returned: ")
+            putName(refusal.?, nameOf(ending))
+            put(refusal.?, " is dropped when this function ends")
+            return
+        }
         index += 1
     }
     if value.wide {
@@ -756,14 +808,14 @@ fn staying(binding: usize, base: usize, node: usize) -> Value {
             value = join(value, of(at))
         } else if binding_flags[at] & LOADED != 0 {
             loaded_left = at
-        } else if binding_flags[at] & BORROW == 0 {
+        } else if binding_flags[at] & BORROW == 0 || (binding_flags[at] & DROPS != 0 && binding_gone[at] == NONE) {
             const refusal = refuse(E6007, node)
             if refusal != null {
                 put(refusal.?, "a borrow of ")
                 putName(refusal.?, nameOf(at))
                 put(refusal.?, " cannot leave the loop: ")
                 putName(refusal.?, nameOf(at))
-                put(refusal.?, " ends with its block")
+                put(refusal.?, if binding_flags[at] & BORROW == 0 { " ends with its block" } else { " is dropped when its block ends" })
             }
         }
     }
@@ -800,7 +852,8 @@ fn listAdd(binding: usize, use: u8) -> void {
 pub fn listBorrow(value: Value, mutable: bool) -> void {
     var index: usize = 0
     while index < value.count {
-        if !ownValue(value.parents[index], mutable) { listAdd(value.parents[index], if mutable { 1 } else { 0 }) }
+        const changing = mutable && !value.reading
+        if !ownValue(value.parents[index], changing) { listAdd(value.parents[index], if changing { 1 } else { 0 }) }
         index += 1
     }
 }
@@ -856,10 +909,11 @@ pub fn listEnd(node: usize) -> void {
                 shared = b
             }
             if moving || changing {
-                // What both are made from.
+                // What both are made from, and one of the two changes.
                 var at: usize = 0
                 while at < binding_count && shared == NONE {
-                    if comesFrom(a, at) && comesFrom(b, at) { shared = at }
+                    if entry_use[first] & 1 != 0 && standsFor(a, at) && comesFrom(b, at) { shared = at }
+                    if entry_use[second] & 1 != 0 && standsFor(b, at) && comesFrom(a, at) { shared = at }
                     at += 1
                 }
                 // (Two moves, one of what the other was made from: `moved`

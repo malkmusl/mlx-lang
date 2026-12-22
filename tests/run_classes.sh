@@ -15,8 +15,8 @@
 #
 #   - refused: every expected error is reported, nothing else is, and the
 #     compiler's exit status is not 0. The classes: e7009_write_immutable,
-#     e7009_owned_through_const (rule R6: an `@owned` field read through a
-#     `const` path is `const`), e7009_generic_member (R6 where a generic
+#     e7009_owned_through_const (rule R6: an `@owned` field, element, part
+#     of a tuple or pointee read through a `const` path is `const`), e7009_generic_member (R6 where a generic
 #     function's body names the field), e7010_immutable_to_mut,
 #     e7010_local_to_immutable (with the address of a local array
 #     literal), e7010_owned_undefined, e7010_undefined_pointer_to_sealed
@@ -45,7 +45,8 @@
 #     global_init_runtime, thread_class_runtime, sealed_home_runtime,
 #     shared_heap_runtime, unsafe_undefined_runtime,
 #     immutable_static_runtime (what is lifted into `@immutable` is static
-#     memory);
+#     memory), class_cast_runtime (a cast that gives or takes a class
+#     leaves the address as it was, whatever its shape);
 #   - linked, programs written here: the depth check of types that name
 #     themselves holds however many there are and however deep the LOCAL
 #     address lies.
@@ -194,7 +195,7 @@ for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member
     refused "$name"
 done
 warns w7005_atomic_through_const
-for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime; do
+for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime class_cast_runtime; do
     runs "$name"
 done
 

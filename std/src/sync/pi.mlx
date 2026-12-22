@@ -1,0 +1,110 @@
+// std.sync.PiMutex and PiCondition (Smart Threads step 19, S2;
+// docs/internals/threads/SMART-RUNTIME.md 3.4): a lock for raw and
+// real-time threads, whose word names the thread that holds it. While
+// others wait, the kernel serves the holder by the highest priority among
+// them (and by that whoever the holder waits for in turn), and an unlock
+// hands the lock to the waiter with the highest priority: a thread that
+// comes by in between does not take it. On both systems (pi_os.mlx).
+//
+// Outside the safe API, as `Lock` is: every operation is an `unsafe fn`,
+// nothing ties an unlock to its lock or the lock to what it guards; no
+// level is asked, and no wait here is a cancellation point. Mutex(T,
+// level) is the lock for everything else; its holders cannot wait for the
+// program, so it needs no inheritance.
+//
+// Three mistakes end the program with std.crash's report: the holder
+// takes the lock again; a thread that does not hold it unlocks it; the
+// thread that holds it ends (what it guarded is half done, and nobody can
+// say how far).
+const words = @import("./word.mlx")
+const holding = @import("./held.mlx")
+const blocks = @import("../../bootstrap/thread_block.mlx")
+const os = @import("./pi_os.mlx")
+
+// The calling thread's native id: from its block (a std thread's), or
+// asked of the system.
+fn self_id() -> u32 {
+    const block = blocks.current()
+    if block != 0 { return unsafe { @ptrFromInt(*const blocks.Block, block).*.id } }
+    return os.self()
+}
+
+pub const PiMutex = @sealed(@noncopy(struct {
+    word: @shared(u32)
+
+    pub fn init() -> Self { return Self.{ .word = 0 } }
+
+    // Takes the lock when it is free: whether it did.
+    pub unsafe fn tryLock(self: *const Self) -> bool { return @cmpxchgStrong(u32, &self.*.word, 0, self_id(), acquire, monotonic).0 }
+
+    pub unsafe blocking(raw) fn lock(self: *const Self) -> void {
+        const me = self_id()
+        const first = @cmpxchgStrong(u32, &self.*.word, 0, me, acquire, monotonic)
+        if !first.0 { unsafe { slow(&self.*.word, first.1, me) } }
+    }
+
+    pub unsafe fn unlock(self: *const Self) -> void {
+        const me = self_id()
+        const last = @cmpxchgStrong(u32, &self.*.word, me, 0, release, monotonic)
+        if last.0 { return }
+        if last.1 & os.HOLDER != me { holding.fail("std.sync: PiMutex.unlock() by a thread that does not hold it") }
+        // (Threads wait, or one is about to: the kernel names the next
+        // holder.)
+        os.give(unsafe { @ptrCast(*u32, &self.*.word) })
+    }
+
+    // Whether the calling thread holds the lock.
+    pub fn holds(self: *const Self) -> bool { return @atomicLoad(u32, &self.*.word, monotonic) & os.HOLDER == self_id() }
+}))
+
+unsafe blocking(raw) fn slow(word: @shared(*u32), first: u32, me: u32) -> void {
+    var seen = first
+    while true {
+        if seen == 0 {
+            const now = @cmpxchgStrong(u32, word, 0, me, acquire, monotonic)
+            if now.0 { return }
+            seen = now.1
+            continue
+        }
+        if seen & os.HOLDER == me { holding.fail("std.sync: PiMutex.lock() by the thread that holds it") }
+        const ended = os.take(unsafe { @ptrCast(*u32, word) }, seen, me)
+        if ended == os.HELD { return }
+        if ended == os.ENDED { holding.fail("std.sync: the thread that held a PiMutex has ended") }
+        if ended == os.UNKNOWN { holding.fail("std.sync: a PiMutex this system does not know how to wait for") }
+        seen = @atomicLoad(u32, word, monotonic)
+    }
+}
+
+// A condition for what a PiMutex guards: `wait` lets the mutex go, sleeps
+// until a signal and takes it again; it may come back for no reason, so
+// its caller looks at what it waits for in a loop. A broadcast wakes
+// every waiter, and they queue on the mutex: moved there by the kernel
+// (memory_requeue) their waits would not name the holder, and lend it
+// nothing.
+pub const PiCondition = @sealed(@noncopy(struct {
+    turns: @shared(u32)
+
+    pub fn init() -> Self { return Self.{ .turns = 0 } }
+
+    // The calling thread holds `mutex`, before and after.
+    pub unsafe blocking(raw) fn wait(self: *const Self, mutex: *const PiMutex) -> void {
+        const turn = @atomicLoad(u32, &self.*.turns, monotonic)
+        unsafe {
+            mutex.*.unlock()
+            words.wait(&self.*.turns, turn)
+            mutex.*.lock()
+        }
+    }
+
+    // The waiter with the highest priority goes on (none: nothing is
+    // kept). Held or not, the mutex of the waits.
+    pub unsafe fn signal(self: *const Self) -> void {
+        _ = @atomicRmw(u32, &self.*.turns, add, 1, release)
+        words.wake(&self.*.turns, 1)
+    }
+
+    pub unsafe fn broadcast(self: *const Self) -> void {
+        _ = @atomicRmw(u32, &self.*.turns, add, 1, release)
+        words.wake(&self.*.turns, words.ALL)
+    }
+}))

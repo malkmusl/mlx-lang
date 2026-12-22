@@ -768,10 +768,12 @@ of address can be found behind one, and each is settled:
 
 - an `@immutable(P)` field is read-only already;
 - a `@shared(P)` field stays what it is: synchronized (R7);
-- **an `@owned(P)` field or binding read through a path that is `const`
-  at any step (a `const` binding, a `*const`, an `@immutable` address)
-  yields P's `const` form; through an `@immutable` step, P's
-  `@immutable` form.** A write through the result is **E7009**, and it
+- **an `@owned(P)` in a place (a field, a tuple's part, an element, what
+  an address points at) read through a path that is `const` at any step
+  (a `const` binding, a `*const`, an `@immutable` address) yields P's
+  `const` form; through an `@immutable` step, P's `@immutable` form.**
+  (A binding whose own type is `@owned(P)` is the owner itself: `const
+  p = @move(q)` does not make its pointee `const`.) A write through the result is **E7009**, and it
   does not coerce back to P (E7010). Sema decides it where root r1
   (§4.3) is made, from the constness of the path it already tracks for
   assignments.
@@ -1401,6 +1403,22 @@ const n = q.*.names.items() // parent: q
 q.*.names.clear()           // E6008: `q` is changed while `n` is in use
 ```
 
+*(As built, step 19.)* **A value made by reading stands for itself
+alone.** When a binding's initializer is a call that was given its
+borrows only as `*const` addresses of owners, a mutable use of the
+binding, or of what is made from it, is no use of those owners. Nothing
+is written through such an address: an `@owned` address read through it
+is a const view, an owner holds no plain address (E7011), and a `@shared`
+place is written by atomics whoever reads it. Without it (d′) refused
+what the typed layer is for: with a mutex and a condition in one struct,
+`board.*.changed.wait(&guard)` gives `board` and a mutable borrow made
+from `board` in one argument list, and the guards of two mutexes of one
+struct could not both be written through. What stays refused: a move of
+`board` while the guard is in scope, a change of the guard under a view
+of its data, and a change of a value that a call made from a `*List`
+(fixtures `borrow_reading_call_runtime`, `e6008_reading_call`).
+**Unreviewed; the owner's to confirm.**
+
 Borrows of one parent that are all used as `const` coexist. std types
 whose methods must work while borrows of them are live (`Scope.spawn`,
 `Mutex.lock`, `Channel.send`) take `*const Self` and keep their mutable
@@ -1553,7 +1571,9 @@ Details:
 - *What a callee keeps is asked of addresses.* The second solve has the
   type store: a load whose type holds no address, and a slice
   parameter's length word, are not followed, so `count = v.length` and
-  `last = v[0]` of a `[]const u64` are accepted. A load from the
+  `last = v[0]` of a `[]const u64` are accepted; nor is a value of an
+  aggregate type that holds none, the `ChannelError!u64` of
+  `into.* = try channel.receive()` (step 19). A load from the
   function's own storage is followed whatever its type, so an address
   laundered through a local integer is still seen
   (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
@@ -1591,6 +1611,17 @@ Details:
   the one way (b) leaves to pass a borrow that is not copied, was refused
   always: the moved binding counted as a second borrow of its owner
   (`e6008_change_by_value`, `e6008_given_back`, `borrow_guard_runtime`).
+- *A borrow does not outlive a drop it was made through* (found at step
+  19; `borrows.droppedAtEnd`). `returned` asked only whether the last
+  anchors are parameters, so r7's first half ("the binding that holds
+  it") was not held: `var g = m.*.lock()` and `return g.data()` was
+  accepted when `m` is a parameter, and its caller wrote the guarded data
+  without the lock (I5); a `break g.read()` out of a loop likewise; and
+  `fn f(l: owned.List(u64)) -> []const u64 { return l.items() }` gave a
+  view of the list the function had freed. By name (`g.deinit()` under a
+  view) it was E6008 always. All are E6007 now, for every non-copyable
+  binding the borrow was made through that is not moved on
+  (`e6007_dropped_at_end`, `e6007_generic_body`).
 
 **What R4 is the price of:** zero-copy transfer of heap data, freezing
 without a copy, and locks that hand out direct access. Everything a task

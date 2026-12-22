@@ -1,0 +1,226 @@
+// std.sync.Region between processes (Smart Threads step 19, S2;
+// SMART-RUNTIME.md 3.3; spec/04-stdlib/sync.xml): a region made of memory
+// objects (Region.initShared) moved with sendTo and receiveFrom.
+//
+//   - 200 rounds: one process builds a list of 500 to 150,000 nodes
+//     linked by Refs (up to five chunks of values, two messages), sends the region,
+//     the other checks every node, adds one to each, puts ten more in
+//     front and sends the region back, and the first checks it all. No
+//     chunk is copied and no handle is left open (a process that kept
+//     them would run out of room for more);
+//   - after sendTo the sender has no view: the addresses it had are not
+//     mapped, also when the other end is gone (PeerGone);
+//   - an empty region, a frozen region that was received;
+//   - six messages that are none of a region's (another text, a chunk
+//     out of turn, more used than there is, a size past the object's
+//     end, no object at all, an object that is no memory) answer
+//     NotARegion, and what came with them is closed.
+//
+// With the argument `private`, a region of the process's own memory
+// (Region.init) given to sendTo: std.crash's report and status 1. On
+// Linux (memfds over a socket) and on brixOS (memory objects over a
+// channel): tools/check_std_sync.sh, check_brix_sync.sh. Exits 13.
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const os = @import("./region_process_os.mlx")
+
+const ROUNDS: u64 = 200
+
+const Node = struct {
+    value: u64
+    next: sync.Ref(Node)
+}
+
+const Error = error { OutOfMemory, PeerGone, NotARegion }
+
+fn countOf(round: u64) -> u64 { return if round % 40 == 39 { 150000 } else { 500 + round % 40 * 200 } }
+
+// `count` nodes more in front of the list, with the values from `from`.
+fn extend(region: *sync.Region, first: sync.Ref(Node), from: u64, count: u64) -> Error!sync.Ref(Node) {
+    var head = first
+    var index = from
+    while index < from + count {
+        const node = try sync.Ref(Node).alloc(region)
+        node.getMut(region).* = Node.{ .value = index, .next = head }
+        head = node
+        index += 1
+    }
+    return head
+}
+
+// Whether the list from `note` has `count` nodes, each `more` above its
+// place in it; adds `add` to each.
+fn walk(region: *sync.Region, note: u64, count: u64, more: u64, add: u64) -> bool {
+    var node = sync.Ref(Node).{ .offset = note }
+    var index = count
+    while index > 0 {
+        index -= 1
+        const place = node.getMut(region)
+        if place.*.value != index + more { return false }
+        place.*.value += add
+        node = place.*.next
+    }
+    return node.isNone()
+}
+
+// The second process: 0, or what went wrong.
+fn answers(channel: isize) -> Error!u8 {
+    var round: u64 = 0
+    while round < ROUNDS {
+        var region = unsafe { try sync.Region.receiveFrom(shared.heap, channel) }
+        const count = countOf(round)
+        if !walk(&region, region.note(), count, 0, 1) { return 1 }
+        const first = try extend(&region, sync.Ref(Node).{ .offset = region.note() }, count + 1, 10)
+        try @move(region).sendTo(channel, first.offset)
+        round += 1
+    }
+    return 0
+}
+
+fn rounds(channel: isize) -> Error!u8 {
+    var round: u64 = 0
+    while round < ROUNDS {
+        const count = countOf(round)
+        var region = try sync.Region.initShared(shared.heap)
+        const first = try extend(&region, sync.Ref(Node).none(), 0, count)
+        if count == 150000 && region.chunks() < 6 { return 20 }
+        const address = @intFromPtr(first.get(&region))
+        if !os.mapped(address) { return 21 }
+        try @move(region).sendTo(channel, first.offset)
+        // (One thread: nothing else has mapped the place since.)
+        if os.mapped(address) { return 22 }
+        var back = unsafe { try sync.Region.receiveFrom(shared.heap, channel) }
+        if !walk(&back, back.note(), count + 10, 1, 0) { return 23 }
+        if back.bytes() != @intCast(usize, count + 10) * @sizeOf(Node) { return 24 }
+        round += 1
+    }
+    return 0
+}
+
+// Both ends here: an empty region, a frozen one, and an end that goes.
+fn alone() -> Error!u8 {
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !os.pair(&ends) { return 30 }
+    const empty = try sync.Region.initShared(shared.heap)
+    try @move(empty).sendTo(ends[0], 77)
+    var got = unsafe { try sync.Region.receiveFrom(shared.heap, ends[1]) }
+    if got.note() != 77 || got.bytes() != 0 { return 31 }
+    const node = try extend(&got, sync.Ref(Node).none(), 5, 1)
+    try @move(got).sendTo(ends[1], node.offset)
+    const again = unsafe { try sync.Region.receiveFrom(shared.heap, ends[0]) }
+    const frozen = @move(again).freeze()
+    const other = frozen.clone()
+    if node.getFrozen(&other).*.value != 5 { return 32 }
+
+    os.close(ends[1])
+    var lost = try sync.Region.initShared(shared.heap)
+    const last = try extend(&lost, sync.Ref(Node).none(), 0, 9)
+    const address = @intFromPtr(last.get(&lost))
+    if sent(@move(lost), ends[0]) != sync.RegionError.PeerGone { return 33 }
+    if os.mapped(address) { return 34 }
+    if received(ends[0]) != sync.RegionError.PeerGone { return 35 }
+    os.close(ends[0])
+    return 0
+}
+
+fn sent(region: sync.Region, channel: isize) -> sync.RegionError!void { return @move(region).sendTo(channel, 0) }
+
+// What receiveFrom answers, its region ended.
+fn received(channel: isize) -> sync.RegionError!void {
+    const region = unsafe { try sync.Region.receiveFrom(shared.heap, channel) }
+}
+
+const KIND: u64 = 0x314E474552584C4D        // region.mlx's
+
+// `words` words and `objects` as a message; whether it was refused.
+fn refused(ends: *const [2]isize, words: []const u64, objects: []const isize) -> bool {
+    const bytes = unsafe { @ptrCast([*]const u8, words.pointer) }
+    if !os.send(ends.*[0], bytes[0..words.length * 8], objects) { return false }
+    return received(ends.*[1]) == sync.RegionError.NotARegion
+}
+
+fn strange() -> Error!u8 {
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !os.pair(&ends) { return 40 }
+    // (Often enough that an object left open each time would be seen: a
+    // process has no room for so many.)
+    var round: usize = 0
+    while round < 1000 {
+        var words: [6]u64 = [6]u64{ KIND + 1, 1 << 32, 0, 0, 65536, 64 }
+        var one: [1]isize = [1]isize{ os.object(65536) }
+        if one[0] < 0 || !refused(&ends, words[0..6], one[0..1]) { return 41 }
+        words[0] = KIND
+        words[1] = (2 << 32) | 1
+        one[0] = os.object(65536)
+        if one[0] < 0 || !refused(&ends, words[0..6], one[0..1]) { return 42 }
+        words[1] = 1 << 32
+        words[5] = 65537
+        one[0] = os.object(65536)
+        if one[0] < 0 || !refused(&ends, words[0..6], one[0..1]) { return 43 }
+        words[4] = 131072
+        one[0] = os.object(65536)
+        if one[0] < 0 || !refused(&ends, words[0..6], one[0..1]) { return 44 }
+        words[4] = 65536
+        words[5] = 64
+        if !refused(&ends, words[0..6], one[0..0]) { return 45 }
+        var other: [2]isize = [2]isize{ -1, -1 }
+        if !os.pair(&other) { return 46 }
+        one[0] = other[0]
+        if !refused(&ends, words[0..6], one[0..1]) { return 47 }
+        os.close(other[1])
+        round += 1
+    }
+    // The channel still carries one that is a region.
+    const good = try sync.Region.initShared(shared.heap)
+    try @move(good).sendTo(ends[0], 3)
+    const back = unsafe { try sync.Region.receiveFrom(shared.heap, ends[1]) }
+    os.close(ends[0])
+    os.close(ends[1])
+    return if back.note() == 3 { 0 } else { 48 }
+}
+
+fn mistaken() -> Error!u8 {
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !os.pair(&ends) { return 2 }
+    const region = try sync.Region.init(shared.heap)
+    try @move(region).sendTo(ends[0], 0)
+    return 3
+}
+
+// A step's number, 0 when it held, 99 for an error it did not expect.
+fn step(which: usize, channel: isize) -> u8 {
+    var answer: u8 = 99
+    @discardError(ran(which, channel, &answer))
+    return answer
+}
+
+fn ran(which: usize, channel: isize, answer: *u8) -> Error!void {
+    if which == 0 { answer.* = try answers(channel) }
+    if which == 1 { answer.* = try rounds(channel) }
+    if which == 2 { answer.* = try alone() }
+    if which == 3 { answer.* = try strange() }
+    if which == 4 { answer.* = try mistaken() }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 1 { return step(4, -1) }
+    var ends: [2]isize = [2]isize{ -1, -1 }
+    if !os.pair(&ends) { return 10 }
+    const child = os.branch()
+    if child < 0 { return 11 }
+    if child == 0 {
+        os.close(ends[0])
+        os.exit(step(0, ends[1]))
+    }
+    os.close(ends[1])
+    const went = step(1, ends[0])
+    os.close(ends[0])
+    if went != 0 { return went }
+    const code = os.ended(child)
+    if code != 0 { return @intCast(u8, code) + 100 }
+    const own = step(2, -1)
+    if own != 0 { return own }
+    const strangers = step(3, -1)
+    if strangers != 0 { return strangers }
+    return 13
+}
