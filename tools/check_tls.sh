@@ -38,7 +38,8 @@
 #     chain is whole; missing, too large, slow, another certificate, a
 #     certificate that names its own address again, a redirect in a
 #     circle, an https:// address and one with a user and password
-#     (neither asked), each refused with its reason; the fetched
+#     (neither asked), an address nearer than the server's (the client's
+#     --far: not asked), each refused with its reason; the fetched
 #     intermediate trusted for nothing when its root is not;
 #   - wget (projects/wget, std.http.client) saying why the handshake
 #     failed: the authority not trusted, named; the server's alert; and
@@ -399,6 +400,12 @@ flags: 1
 reason: unknown authority (WA1); the issuer's address has a user or password in it
 failed: bad certificate" -- $(on_aia user) -- "${google[@]}" --aia 0
 asked "neither asked" ""
+# shellcheck disable=SC2046
+check "an issuer on this machine, named by a server that is not (as if)" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the issuer is not fetched from $from (an address nearer to this machine than the server's)
+failed: bad certificate" -- $(on_aia found) -- "${google[@]}" --aia 0 --far
+asked "nothing asked there" ""
 
 # wget (std.http.client) says why: check_wget NAME "TEXT" -- SERVER
 # ARGUMENTS; TEXT must be in what it says. Its trust store is the
