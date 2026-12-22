@@ -213,6 +213,18 @@ fn bindSubcompositor(context: *anyopaque, client: wl.server.Client, object: wl.s
 // ---------------------------------------------------------------------------
 // wl_surface, wl_region, wl_compositor
 
+// How far a client may place things (a drag icon from the pointer, a
+// popup's anchor and offset, its size): beyond the largest output, well
+// inside i32 when added up.
+const CLIENT_PLACE_LIMIT: i64 = 1 << 20
+
+// `value` held to -limit .. limit.
+fn bounded(value: i64, limit: i64) -> i32 {
+    if value > limit { return @intCast(i32, limit) }
+    if value < -limit { return @intCast(i32, -limit) }
+    return @intCast(i32, value)
+}
+
 fn onSurface(context: *anyopaque, request: wl.server.Request) -> void {
     const surface = state.surfaceOf(context)
     const compositor = surface.*.compositor
@@ -220,13 +232,13 @@ fn onSurface(context: *anyopaque, request: wl.server.Request) -> void {
     const is_icon = compositor.*.dragging && compositor.*.dragIcon == state.addressOfSurface(surface)
     if is_icon && request.opcode == wl.wl_surface.REQUEST_OFFSET {
         // The drag icon moves against the pointer (its hot spot).
-        compositor.*.dragIconX += decoded.offset.x
-        compositor.*.dragIconY += decoded.offset.y
+        compositor.*.dragIconX = bounded(@intCast(i64, compositor.*.dragIconX) + @intCast(i64, decoded.offset.x), CLIENT_PLACE_LIMIT)
+        compositor.*.dragIconY = bounded(@intCast(i64, compositor.*.dragIconY) + @intCast(i64, decoded.offset.y), CLIENT_PLACE_LIMIT)
     }
     if request.opcode == wl.wl_surface.REQUEST_ATTACH {
         if is_icon {
-            compositor.*.dragIconX += decoded.attach.x
-            compositor.*.dragIconY += decoded.attach.y
+            compositor.*.dragIconX = bounded(@intCast(i64, compositor.*.dragIconX) + @intCast(i64, decoded.attach.x), CLIENT_PLACE_LIMIT)
+            compositor.*.dragIconY = bounded(@intCast(i64, compositor.*.dragIconY) + @intCast(i64, decoded.attach.y), CLIENT_PLACE_LIMIT)
         }
         surface.*.hasPendingAttach = true
         surface.*.pendingBuffer = if decoded.attach.buffer.isNull() { 0 } else { findBuffer(compositor, decoded.attach.buffer.object) }
@@ -278,8 +290,9 @@ fn addDamage(surface: *Surface, x: i32, y: i32, width: i32, height: i32) -> void
     const limit: i32 = 1 << 20
     const left = if x < 0 { 0 } else if x > limit { limit } else { x }
     const top = if y < 0 { 0 } else if y > limit { limit } else { y }
-    const right = if width > limit || x + width > limit { limit } else { x + width }
-    const bottom = if height > limit || y + height > limit { limit } else { y + height }
+    // Compared without adding: x + width may pass 2^31.
+    const right = if width > limit || x > limit - width { limit } else { x + width }
+    const bottom = if height > limit || y > limit - height { limit } else { y + height }
     if right <= left || bottom <= top { return }
     surface.*.pendingDamage = scene.unionRect(surface.*.pendingDamage, ui.rect(left, top, right - left, bottom - top))
 }
@@ -600,6 +613,9 @@ pub fn newPool(compositor: *Compositor, memory: wl.SharedMemory, dmabuf: bool) -
 
 pub fn releasePool(pool: *Pool) -> void { dropPool(pool) }
 
+// The widest and tallest shared memory buffer a client may make.
+const MAX_SHM_SIDE: i32 = 16384
+
 fn onPool(context: *anyopaque, request: wl.server.Request) -> void {
     const pool = poolAt(context)
     const compositor = pool.*.compositor
@@ -608,7 +624,12 @@ fn onPool(context: *anyopaque, request: wl.server.Request) -> void {
         const created = decoded.create_buffer
         const size = @intCast(i32, pool.*.memory.size)
         const format_ok = created.format == @intFromEnum(wl.wl_shm.Format.argb8888) || created.format == @intFromEnum(wl.wl_shm.Format.xrgb8888)
-        const geometry_ok = created.width > 0 && created.height > 0 && created.offset >= 0 && created.stride >= created.width * 4 && created.offset + created.stride * created.height <= size
+        // The client's numbers are not multiplied in 32 bits: a stride
+        // times a height past 2^31 would overflow. A side is at most
+        // MAX_SHM_SIDE pixels, so that what is computed of a buffer's
+        // size later (a viewport's source in 1/256 of a pixel) stays in
+        // range.
+        const geometry_ok = created.width > 0 && created.height > 0 && created.width <= MAX_SHM_SIDE && created.height <= MAX_SHM_SIDE && created.offset >= 0 && created.width <= created.stride / 4 && @intCast(i64, created.offset) + @intCast(i64, created.stride) * @intCast(i64, created.height) <= @intCast(i64, size)
         const shm_pool = wl.wl_shm_pool.Resource.fromObject(request.object)
         if !format_ok {
             shm_pool.postError(@intFromEnum(wl.wl_shm.Error.invalid_format), "unsupported buffer format")
@@ -713,6 +734,11 @@ fn onPointer(context: *anyopaque, request: wl.server.Request) -> void {
     } else {
         const address = state.findSurface(compositor, cursor.surface.object)
         if address != 0 {
+            const role = state.surfaceAt(address).*.role
+            if role != state.ROLE_NONE && role != state.ROLE_CURSOR {
+                wl.wl_pointer.Resource.fromObject(request.object).postError(@intFromEnum(wl.wl_pointer.Error.role), "the surface has another role")
+                return
+            }
             state.surfaceAt(address).*.role = state.ROLE_CURSOR
             compositor.*.cursorSurface = address
             compositor.*.cursorHotspotX = cursor.hotspot_x
@@ -776,21 +802,32 @@ fn onPositioner(context: *anyopaque, request: wl.server.Request) -> void {
     const positioner: *Positioner = unsafe { @ptrCast(*Positioner, context) }
     const decoded = wl.xdg_positioner.decodeRequest(request)
     const opcode = request.opcode
+    // The protocol refuses a size of zero or less and an anchor rectangle
+    // of a negative size; places and sizes are held to
+    // CLIENT_PLACE_LIMIT, so that popupX and popupY add them up in range.
     if opcode == wl.xdg_positioner.REQUEST_SET_SIZE {
-        positioner.*.width = decoded.set_size.width
-        positioner.*.height = decoded.set_size.height
+        if decoded.set_size.width <= 0 || decoded.set_size.height <= 0 {
+            wl.xdg_positioner.Resource.fromObject(request.object).postError(@intFromEnum(wl.xdg_positioner.Error.invalid_input), "a popup needs a size")
+            return
+        }
+        positioner.*.width = bounded(@intCast(i64, decoded.set_size.width), CLIENT_PLACE_LIMIT)
+        positioner.*.height = bounded(@intCast(i64, decoded.set_size.height), CLIENT_PLACE_LIMIT)
     } else if opcode == wl.xdg_positioner.REQUEST_SET_ANCHOR_RECT {
-        positioner.*.anchorX = decoded.set_anchor_rect.x
-        positioner.*.anchorY = decoded.set_anchor_rect.y
-        positioner.*.anchorWidth = decoded.set_anchor_rect.width
-        positioner.*.anchorHeight = decoded.set_anchor_rect.height
+        if decoded.set_anchor_rect.width < 0 || decoded.set_anchor_rect.height < 0 {
+            wl.xdg_positioner.Resource.fromObject(request.object).postError(@intFromEnum(wl.xdg_positioner.Error.invalid_input), "an anchor rectangle of a negative size")
+            return
+        }
+        positioner.*.anchorX = bounded(@intCast(i64, decoded.set_anchor_rect.x), CLIENT_PLACE_LIMIT)
+        positioner.*.anchorY = bounded(@intCast(i64, decoded.set_anchor_rect.y), CLIENT_PLACE_LIMIT)
+        positioner.*.anchorWidth = bounded(@intCast(i64, decoded.set_anchor_rect.width), CLIENT_PLACE_LIMIT)
+        positioner.*.anchorHeight = bounded(@intCast(i64, decoded.set_anchor_rect.height), CLIENT_PLACE_LIMIT)
     } else if opcode == wl.xdg_positioner.REQUEST_SET_ANCHOR {
         positioner.*.anchor = decoded.set_anchor.anchor
     } else if opcode == wl.xdg_positioner.REQUEST_SET_GRAVITY {
         positioner.*.gravity = decoded.set_gravity.gravity
     } else if opcode == wl.xdg_positioner.REQUEST_SET_OFFSET {
-        positioner.*.offsetX = decoded.set_offset.x
-        positioner.*.offsetY = decoded.set_offset.y
+        positioner.*.offsetX = bounded(@intCast(i64, decoded.set_offset.x), CLIENT_PLACE_LIMIT)
+        positioner.*.offsetY = bounded(@intCast(i64, decoded.set_offset.y), CLIENT_PLACE_LIMIT)
     }
 }
 
@@ -934,6 +971,10 @@ fn onXdgSurface(context: *anyopaque, request: wl.server.Request) -> void {
     const decoded = wl.xdg_surface.decodeRequest(request)
     const opcode = request.opcode
     if opcode == wl.xdg_surface.REQUEST_GET_TOPLEVEL {
+        if surface.*.role != state.ROLE_NONE && surface.*.role != state.ROLE_TOPLEVEL {
+            wl.xdg_surface.Resource.fromObject(request.object).postError(@intFromEnum(wl.xdg_surface.Error.already_constructed), "the surface has another role")
+            return
+        }
         const toplevel = decoded.get_toplevel.id
         surface.*.role = state.ROLE_TOPLEVEL
         surface.*.hasToplevel = true
@@ -948,6 +989,10 @@ fn onXdgSurface(context: *anyopaque, request: wl.server.Request) -> void {
         }
         windows_module.configureToplevel(surface)
     } else if opcode == wl.xdg_surface.REQUEST_GET_POPUP {
+        if surface.*.role != state.ROLE_NONE && surface.*.role != state.ROLE_POPUP {
+            wl.xdg_surface.Resource.fromObject(request.object).postError(@intFromEnum(wl.xdg_surface.Error.already_constructed), "the surface has another role")
+            return
+        }
         const popup = decoded.get_popup.id
         surface.*.role = state.ROLE_POPUP
         surface.*.hasPopup = true
@@ -1009,6 +1054,12 @@ fn onWmBase(context: *anyopaque, request: wl.server.Request) -> void {
             return
         }
         const surface = state.surfaceAt(address)
+        // A surface has one role: an xdg_surface for a subsurface, a
+        // cursor, a drag icon, a layer or a lock surface is refused.
+        if surface.*.role != state.ROLE_NONE && surface.*.role != state.ROLE_TOPLEVEL && surface.*.role != state.ROLE_POPUP {
+            wl.xdg_wm_base.Resource.fromObject(request.object).postError(@intFromEnum(wl.xdg_wm_base.Error.role), "the surface has another role")
+            return
+        }
         surface.*.hasXdgSurface = true
         surface.*.xdgSurface = created.id.object
         const memory: [*]u8 = unsafe { @ptrCast([*]u8, surface) }
