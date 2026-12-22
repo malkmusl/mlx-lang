@@ -13,7 +13,9 @@
 #     e6008_mutate_while_borrowed.mlx (a list grown or cleared under a
 #     view; a change of a borrow under a borrow made from it),
 #     e6008_through_other_borrow.mlx (a change through one borrow under
-#     another borrow of the same owner), e6008_same_call.mlx (two borrows
+#     another borrow of the same owner), e6008_reading_call.mlx (a change
+#     of what a call made: of a guard under its data's view, and of a value
+#     the call made from an owner given to be changed), e6008_same_call.mlx (two borrows
 #     of one owner in one argument list or one literal, one of them
 #     mutable; a borrow beside a move), e6008_two_mutable.mlx (a second
 #     mutable view), and e6008_block_same_call.mlx (a sequential block
@@ -43,7 +45,9 @@
 #
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
-# keeps numbers it read through a borrow) and borrow_generic_runtime.mlx
+# keeps numbers it read through a borrow), borrow_reading_call_runtime.mlx
+# (the guards of one struct's mutexes, changed beside each other) and
+# borrow_generic_runtime.mlx
 # (the instances of generic functions) compile without a word and exit
 # 13 at -O0 and -O2.
 #
@@ -288,6 +292,12 @@ refused classes,walk e6008_mutate_while_borrowed E6008 \
 refused classes,walk e6008_through_other_borrow E6008 \
     '    try p.*.append(7)' '`list` is changed through `p` while `v`, '"$view" \
     '    r.*.clear()' '`list` is changed through `r` while `w`, '"$view"
+# (A call given what it borrows as `const` alone makes a value that is
+# changed without a change of that: borrow_reading_call_runtime.)
+refused classes,walk e6008_reading_call E6008 \
+    '    const again = guard.data()' '`guard` is changed while `data`, '"$view" \
+    '    const value = @move(counter).into()' '`counter` is moved while `guard`, '"$view" \
+    '    editor.back()' '`list` is changed through `editor` while `view`, '"$view"
 twice='`list` is borrowed twice in one argument list, once to be changed'
 refused classes,walk e6008_same_call E6008 \
     '    try fill(&list, list.items())' "$twice" \
@@ -400,6 +410,7 @@ fi
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
 runs classes borrow_generic_runtime
+runs classes borrow_reading_call_runtime
 runs classes,coercions borrow_binding_runtime
 
 if [[ $failures -ne 0 ]]; then
