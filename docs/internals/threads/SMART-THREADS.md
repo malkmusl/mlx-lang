@@ -5164,8 +5164,9 @@ and without 15 to 17 (from the merge d05fb7687); and the final one with
 - **The 169 Mlx steps of build.mlx that list does not have**, the same
   two compilers and tree: 168 the same bytes; `mlx-build-number` is step
   14's.
-- **(Ic) on the tree as merged, against the compiler with step 14 alone**:
-  804 items, 786 the same, 18 differ. 14 of them that compiler cannot
+- **(Ic) on the tree as merged, against the compiler with step 14 alone**
+  (run with the compiler of 848b0a763, one commit earlier: 67e4faf70
+  changes the words of one MLX-E7004 only): 804 items, 786 the same, 18 differ. 14 of them that compiler cannot
   read (`unsafe fn` in std); they are the same bytes as with the merged
   compiler ebc6634bf. tests/574 is the fault of the lowering fixed on the
   way. `nebula` (twice) and tests/559_loads_by_class are 95e9b716a.
