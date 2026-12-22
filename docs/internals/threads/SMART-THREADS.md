@@ -5197,10 +5197,13 @@ default level and -O0). Wrong, and put right with a fixture each:
   counted again.
 - **Steps 15 and 16, `@field(x, "f")` was not `x.f`.** Only a sealed
   type's home was asked of it, so `@field(raw, "address")` read a union's
-  address outside `unsafe`, and `@field(self.*, "p")` handed out an
-  `@owned` field of a `*const Self` as an address that may write (rule
-  R6). Both spellings are one function now (`declarations.memberOf`;
-  `e7004_union_member`, `e7009_owned_through_const`).
+  address outside `unsafe`, `@field(self.*, "p")` handed out an `@owned`
+  field of a `*const Self` as an address that may write (rule R6), and
+  `const q = @field(h, "p")` made a second owner of one (the copy rule of
+  step 14). The two spellings are one now (`declarations.memberOf`,
+  `ownership.isField`; `e7004_union_member`,
+  `e7009_owned_through_const`, `e6002_field_builtin`,
+  `e6002_field_builtin_class`).
 - **Step 16, rule R6 was kept for fields only.** An `@owned` address
   that is an element of an array or slice, a part of a tuple, an
   optional's payload in one, or what a `*const @owned(P)` points at kept
@@ -5273,6 +5276,25 @@ default level and -O0). Wrong, and put right with a fixture each:
 - **Older than the steps: `&o.?` had no address.** `next.?.get()`, the
   way a list of `Box`es is walked, and `&o.?` handed the callee what the
   register held (`optional_payload_address_runtime`).
+
+(Ic) of the compiler before the review against the one after it: 804
+items, 804 the same. Open after the review:
+
+- `tools/check_raw_wrappers.sh` fails on the joined tree. Its baseline is
+  from before steps 19 and K6 were merged, and std has functions since
+  then that make an address of an integer (std/src/sync, fs.mlx and
+  os/host.brixos.mlx, std.sql's pager). Whoever closes step 19 says of
+  each new entry whether it becomes an `unsafe fn` or a sealed type, and
+  then writes the baseline (`--update`); the compiler before the review
+  lists the same entries.
+- An array, an optional and an error union of a non-copyable type are
+  copyable to the type store (step 14's limit, ownership.xml), of an
+  `@owned` address too: `const q = h.*.list` with `list: [2]@owned(*T)`
+  makes second owners in safe code. R3 does not hold for them until the
+  propagation covers them; G2's G5 names the same limit for R4 and is
+  the owner's.
+- `[2]S{ undefined, undefined }` of a struct S compiles and the program
+  crashes; the compiler of step 14 does it too.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
 `memory_requeue` as built),
