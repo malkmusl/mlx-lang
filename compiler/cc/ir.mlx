@@ -27,6 +27,7 @@ const genstmt = @import("./genstmt.mlx")
 const builtins = @import("./builtins.mlx")
 const atomics = @import("./atomics.mlx")
 const irgen = @import("./irgen.mlx")
+const standard = @import("./standard.mlx")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
 const operands = @import("../../compiler/selfhost/ir/operands.mlx")
 const type_store = @import("../../compiler/selfhost/sema/types/store.mlx")
@@ -1527,8 +1528,10 @@ fn pointerAdd(n: usize) -> (bool, usize) {
     if ast.kindOf(factor) != ast.NUM { return -> (false, 0) }
     const scale = ast.node(factor).*.value
     if scale <= 0 || scale > 2147483647 { return -> (false, 0) }
+    // (C++17: the array of a subscript before the index.)
+    var pointer: usize = if standard.cpp { expression(node.*.lhs) } else { 0 }
     const index = expression(ast.node(scaled).*.lhs)
-    const pointer = expression(node.*.lhs)
+    if !standard.cpp { pointer = expression(node.*.lhs) }
     return -> (true, emit(lir.Opcode.gep, tU64, pointer, index, @intCast(usize, scale)))
 }
 
@@ -1540,8 +1543,11 @@ fn binary(n: usize) -> usize {
     if isWideType(lty) { return wideBinary(n) }
     const scaled = pointerAdd(n)
     if scaled.0 { return scaled.1 }
+    // (C++17: the left operand of a shift first.)
+    const leftFirst = standard.cpp && (k == ast.SHL || k == ast.SHR)
+    var lhs: usize = if leftFirst { expression(node.*.lhs) } else { 0 }
     const rhs = expression(node.*.rhs)
-    const lhs = expression(node.*.lhs)
+    if !leftFirst { lhs = expression(node.*.lhs) }
     const signed = !types.isUnsigned(lty)
     const ty = node.*.ty
     if k == ast.ADD { return canonical(emit(lir.Opcode.add, tyOf(ty), lhs, rhs, lir.NONE), ty) }
@@ -1619,8 +1625,10 @@ fn assign(n: usize) -> usize {
             return value
         }
     }
-    const place = address(lhs)
+    // (C++17: the right operand first.)
+    var place: usize = if standard.cpp { 0 } else { address(lhs) }
     const value = expression(node.*.rhs)
+    if standard.cpp { place = address(lhs) }
     if ast.kindOf(lhs) == ast.MEMBER && types.member(ast.node(lhs).*.member).*.bitWidth > 0 {
         // A bit-field: merge the value into its unit.
         const m = ast.node(lhs).*.member
@@ -2017,6 +2025,21 @@ fn fixedArguments(callee: usize) -> bool {
     return !types.at(ty).*.variadic && !types.at(ty).*.oldStyle
 }
 
+// The value of a call's argument evaluated before others (`before`): a
+// class passed by its bytes, which those may change, copied into a place
+// of this frame.
+fn keptArgument(argument: usize, before: bool) -> usize {
+    const value = expression(argument)
+    const ty = ast.typeOf(argument)
+    if !before || !isStructLike(ty) || ast.kindOf(argument) == ast.FUNCALL { return value }
+    const size = types.size(ty)
+    if size == 0 { return value }
+    const bottom = framePlace(size, types.alignOf(ty))
+    const at = frameLocal(0 - bottom, @intCast(usize, size))
+    copyBytes(at, value, @intCast(usize, size))
+    return at
+}
+
 fn call(n: usize) -> usize {
     const node = ast.node(n)
     const callee = node.*.lhs
@@ -2105,13 +2128,28 @@ fn call(n: usize) -> usize {
     // in memory first, then those in registers, each list from the last.
     // The stack words are pushed from the last argument's, so the list
     // holds them from the first.
+    // (A call whose order C++ fixes: evaluated in that order here, the
+    // values kept until the lists below take them.)
+    const order = node.*.order
+    const kept = if order != 0 { base.scratchWords(argumentCount + 1) } else { 0 }
+    var function: usize = lir.NONE
+    if order != 0 {
+        if order & ast.ORDER_CALLEE != 0 { function = expression(callee) }
+        var step: usize = 0
+        while step < arguments {
+            const index = ast.argumentAt(order, arguments, step)
+            const argumentNode = base.getWord(nodes + index * 8)
+            base.putWord(kept + index * 8, keptArgument(argumentNode, step + 1 < arguments))
+            step += 1
+        }
+    }
     var at = arguments
     while at > 0 {
         at -= 1
         if base.getWord(classes + at * 8) != 1 { continue }
         const argumentNode = base.getWord(nodes + at * 8)
         const ty = ast.typeOf(argumentNode)
-        const value = expression(argumentNode)
+        const value = if order != 0 { base.getWord(kept + at * 8) } else { expression(argumentNode) }
         if isStructLike(ty) {
             base.putWord(places + at * 8, value)
         } else if isFloat(ty) {
@@ -2145,7 +2183,7 @@ fn call(n: usize) -> usize {
         const argumentNode = base.getWord(nodes + at * 8)
         const ty = ast.typeOf(argumentNode)
         const place = base.getWord(places + at * 8)
-        const value = expression(argumentNode)
+        const value = if order != 0 { base.getWord(kept + at * 8) } else { expression(argumentNode) }
         if isStructLike(ty) {
             const size = types.size(ty)
             const first = if size < 8 { size } else { 8 }
@@ -2164,7 +2202,6 @@ fn call(n: usize) -> usize {
         // (Or the object the result is made at, cpp.construct's `m(f())`.)
         buffer = if node.*.rhs != 0 { expression(node.*.rhs) } else { localAddress(node.*.returnBuffer) }
     }
-    var function: usize = lir.NONE
     var symbol: usize = lir.NONE
     if direct {
         // By its symbol: the definition's, else the name's (bound by the
@@ -2174,7 +2211,7 @@ fn call(n: usize) -> usize {
         gen.noteFunctionUsed(o)
         const name = if d != 0 && ast.obj(d).*.isDefinition { ast.obj(d).*.symbol } else { gen.linkNameOf(o) }
         symbol = symbolOf(name)
-    } else {
+    } else if order & ast.ORDER_CALLEE == 0 {
         function = expression(callee)
     }
     // The list: the hidden buffer first, the register values, the
@@ -3081,6 +3118,14 @@ fn classifyInlined(d: usize) -> void {
     }
 }
 
+// A new place of the function's frame, below everything placed so far:
+// how far below the frame's base it starts.
+fn framePlace(size: i64, alignment: i64) -> i64 {
+    const bottom = types.alignTo(ast.obj(fnObj).*.stackSize + if size < 8 { 8 } else { size }, if alignment < 8 { 8 } else { alignment })
+    ast.obj(fnObj).*.stackSize = bottom
+    return bottom
+}
+
 fn settleInlined(o: usize) -> void {
     if localKind(o) == LOCAL_ALIAS { return }
     if localFlag(o) & INLINED_PLACE != 0 { return }
@@ -3094,10 +3139,7 @@ fn settleInlined(o: usize) -> void {
     var alignment = ast.obj(o).*.alignment
     if alignment < 8 { alignment = 8 }
     if types.kind(ty) == types.ARRAY && types.size(ty) >= 16 && alignment < 16 { alignment = 16 }
-    var size = types.size(ty)
-    if size < 8 { size = 8 }
-    const bottom = types.alignTo(ast.obj(fnObj).*.stackSize + size, alignment)
-    ast.obj(fnObj).*.stackSize = bottom
+    const bottom = framePlace(types.size(ty), alignment)
     base.putWord(localValues + localIndex(o) * 8, @intCast(usize, @bitCast(u64, 0 - bottom)))
     setLocalFlag(o, INLINED_PLACE)
 }
@@ -3150,10 +3192,12 @@ fn inlineCall(n: usize) -> (bool, usize) {
     // arguments too.)
     const entries = f.*.inlineEntries
     f.*.beingInlined = false
-    at = count
-    while at > 0 {
-        at -= 1
-        base.putWord(values + at * 8, expression(base.getWord(argumentNodes + at * 8)))
+    at = 0
+    while at < count {
+        const index = ast.argumentAt(node.*.order, count, at)
+        const argumentNode = base.getWord(argumentNodes + index * 8)
+        base.putWord(values + index * 8, if node.*.order != 0 { keptArgument(argumentNode, at + 1 < count) } else { expression(argumentNode) })
+        at += 1
     }
     f.*.beingInlined = true
     if f.*.inlineEntries != entries {

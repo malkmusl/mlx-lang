@@ -19,6 +19,7 @@ const extended = @import("./extended.mlx")
 const wide = @import("./wide.mlx")
 const atomics = @import("./atomics.mlx")
 const builtins = @import("./builtins.mlx")
+const standard = @import("./standard.mlx")
 
 // Words pushed on the stack by the expression being generated (a call
 // needs rsp 16-byte aligned).
@@ -231,10 +232,18 @@ fn genWideBinary(n: usize) -> void {
     const node = ast.node(n)
     const k = node.*.kind
     const ty = ast.typeOf(node.*.lhs)
-    genExpression(node.*.rhs)
-    pushRax()
-    genExpression(node.*.lhs)
-    popTo(x86.RDX)
+    if standard.cpp && (k == ast.SHL || k == ast.SHR) {
+        genExpression(node.*.lhs)
+        pushRax()
+        genExpression(node.*.rhs)
+        x86.move(x86.RDX, x86.RAX)
+        popTo(x86.RAX)
+    } else {
+        genExpression(node.*.rhs)
+        pushRax()
+        genExpression(node.*.lhs)
+        popTo(x86.RDX)
+    }
     if k == ast.EQ || k == ast.NE || k == ast.LT || k == ast.LE {
         x86.move(x86.RDI, x86.RAX)
         x86.move(x86.RSI, x86.RDX)
@@ -844,6 +853,71 @@ fn pushArgumentsFrom(argument: usize, stackPass: bool) -> void {
     }
 }
 
+// pushArguments of a call whose order C++ fixes (ast.Node.order): the
+// room of all of them taken first (as pushArguments leaves it: the words
+// the registers are popped from, then those passed in memory, whose size
+// is `memory`), each stored in its place when its turn comes.
+fn storeArguments(n: usize, memory: i64, stack: i64) -> i64 {
+    const node = ast.node(n)
+    const buffer = node.*.returnBuffer != 0 && types.inMemory(node.*.ty)
+    var count: usize = 0
+    var argument = node.*.args
+    while argument != 0 {
+        count += 1
+        argument = ast.node(argument).*.next
+    }
+    const mark = base.scratchMark()
+    const nodes = base.scratchWords(count + 1)
+    const places = base.scratchWords(count + 1)
+    var registers: i64 = if buffer { 8 } else { 0 }
+    var i: usize = 0
+    argument = node.*.args
+    while argument != 0 {
+        base.putWord(nodes + i * 8, argument)
+        if !ast.node(argument).*.passByStack {
+            base.putWord(places + i * 8, @intCast(usize, registers))
+            registers += if isStructLike(ast.typeOf(argument)) { types.alignTo(types.size(ast.typeOf(argument)), 8) } else { 8 }
+        }
+        i += 1
+        argument = ast.node(argument).*.next
+    }
+    const calleeFirst = node.*.order & ast.ORDER_CALLEE != 0
+    const room = memory + registers
+    if room > 0 { x86.subtractStack(room) }
+    depth += room / 8
+    if calleeFirst {
+        // (Under them, where genCall pops it from.)
+        genExpression(node.*.lhs)
+        pushRax()
+    }
+    const below: i64 = if calleeFirst { 8 } else { 0 }
+    i = 0
+    while i < count {
+        const index = ast.argumentAt(node.*.order, count, i)
+        argument = base.getWord(nodes + index * 8)
+        const ty = ast.typeOf(argument)
+        const at = below + if ast.node(argument).*.passByStack { registers + ast.node(argument).*.stackOffset } else { @intCast(i64, base.getWord(places + index * 8)) }
+        genExpression(argument)
+        if isStructLike(ty) {
+            x86.leaOffset(x86.RDI, x86.RSP, at)
+            copyBytes(types.size(ty))
+        } else if isLongDouble(ty) {
+            x86.fstpExtended(x86.RSP, at)
+        } else if isFloat(ty) {
+            x86.storeFloat(x86.RSP, at, 0, true)
+        } else {
+            x86.store(x86.RSP, at, x86.RAX, 8)
+        }
+        i += 1
+    }
+    base.releaseScratch(mark)
+    if buffer {
+        if node.*.rhs != 0 { genExpression(node.*.rhs) } else { localAddress(x86.RAX, node.*.returnBuffer) }
+        x86.store(x86.RSP, below, x86.RAX, 8)
+    }
+    return stack
+}
+
 // Evaluates the arguments onto the stack: those passed in memory first
 // (they stay), then those passed in registers (popped into them); the
 // number of words left on the stack.
@@ -901,6 +975,7 @@ fn pushArguments(n: usize) -> i64 {
         depth += 1
         stack += 1
     }
+    if node.*.order != 0 { return storeArguments(n, memory, stack) }
     stackCursor = memory
     pushArgumentsFrom(node.*.args, true)
     pushArgumentsFrom(node.*.args, false)
@@ -958,7 +1033,9 @@ fn genCall(n: usize) -> void {
     const callee = node.*.lhs
     const direct = ast.kindOf(callee) == ast.VAR && types.kind(ast.typeOf(callee)) == types.FUNC
     const stack = pushArguments(n)
-    if !direct {
+    if node.*.order & ast.ORDER_CALLEE != 0 {
+        popTo(x86.R10)
+    } else if !direct {
         genExpression(callee)
         x86.move(x86.R10, x86.RAX)
     }
@@ -1521,6 +1598,14 @@ fn returnsTwice(n: usize) -> bool {
     return base.same(name, "setjmp") || base.same(name, "_setjmp") || base.same(name, "sigsetjmp") || base.same(name, "__sigsetjmp") || base.same(name, "vfork") || base.same(name, "getcontext") || base.same(name, "savectx")
 }
 
+// Whether the lvalue `n` is a named object or a part of one, its address
+// the same before and after any expression.
+fn namedPlace(n: usize) -> bool {
+    var e = n
+    while ast.kindOf(e) == ast.MEMBER { e = ast.node(e).*.lhs }
+    return ast.kindOf(e) == ast.VAR
+}
+
 fn genAssign(n: usize) -> void {
     const node = ast.node(n)
     const lhs = node.*.lhs
@@ -1535,9 +1620,26 @@ fn genAssign(n: usize) -> void {
         store(node.*.ty)
         return
     }
-    genAddress(lhs)
-    pushRax()
-    genExpression(node.*.rhs)
+    if standard.cpp && !namedPlace(lhs) {
+        // (C++17: the right operand first.)
+        genExpression(node.*.rhs)
+        const ty = ast.typeOf(node.*.rhs)
+        const float = isFloat(ty) && !isLongDouble(ty)
+        if isLongDouble(ty) { pushExtended() } else if float { pushFloat() } else { pushRax() }
+        genAddress(lhs)
+        if isLongDouble(ty) || float {
+            if float { popFloat(0) } else { popExtended() }
+        } else {
+            x86.move(x86.RDI, x86.RAX)
+            popTo(x86.RAX)
+        }
+        x86.push(if isLongDouble(ty) || float { x86.RAX } else { x86.RDI })
+        depth += 1
+    } else {
+        genAddress(lhs)
+        pushRax()
+        genExpression(node.*.rhs)
+    }
     if ast.kindOf(lhs) == ast.MEMBER && types.member(ast.node(lhs).*.member).*.bitWidth > 0 {
         // A bit-field: merged into the bytes it occupies, and no others
         // (ir.storeBitField; types.bitFieldPiece).
@@ -1855,10 +1957,20 @@ fn genExpressionAt(n: usize) -> void {
         genFloatBinary(n)
         return
     }
-    genExpression(node.*.rhs)
-    pushRax()
-    genExpression(node.*.lhs)
-    popTo(x86.RDI)
+    if standard.cpp && (k == ast.SHL || k == ast.SHR || k == ast.ADD && types.kind(ast.typeOf(node.*.lhs)) == types.PTR) {
+        // (C++17: the left operand of a shift, the array of a subscript,
+        // first.)
+        genExpression(node.*.lhs)
+        pushRax()
+        genExpression(node.*.rhs)
+        x86.move(x86.RDI, x86.RAX)
+        popTo(x86.RAX)
+    } else {
+        genExpression(node.*.rhs)
+        pushRax()
+        genExpression(node.*.lhs)
+        popTo(x86.RDI)
+    }
     const signed = !types.isUnsigned(ast.typeOf(node.*.lhs))
     if k == ast.ADD {
         x86.add(x86.RAX, x86.RDI)

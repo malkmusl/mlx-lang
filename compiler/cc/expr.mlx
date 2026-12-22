@@ -1079,9 +1079,43 @@ fn compound(kind: u8, op: []const u8, lhs: usize, token: usize) -> usize {
             }
         }
     }
+    // (C++17: the right operand before the left one. Kept in a temporary
+    // unless the back ends' order, the left operand's address, the right
+    // operand, the left one's value, gives the same.)
+    if standard.cpp && !withoutEffect(rhs) && !(unchangingPlace(lhs) && kind != ast.SHL && kind != ast.SHR) {
+        const kept = keptValue(rhs, token)
+        return ast.binary(ast.COMMA, kept.0, compoundOf(kind, lhs, kept.1, token), token)
+    }
+    return compoundOf(kind, lhs, rhs, token)
+}
+
+fn compoundOf(kind: u8, lhs: usize, rhs: usize, token: usize) -> usize {
     if kind == ast.ADD { return toAssign(newAdd(lhs, rhs, token)) }
     if kind == ast.SUB { return toAssign(newSub(lhs, rhs, token)) }
     return toAssign(ast.binary(kind, lhs, rhs, token))
+}
+
+// Whether no expression changes which object the lvalue `n` names: a
+// named object, or a part of one or of `*this`.
+fn unchangingPlace(n: usize) -> bool {
+    var e = n
+    while ast.kindOf(e) == ast.MEMBER { e = ast.node(e).*.lhs }
+    if ast.kindOf(e) == ast.VAR { return true }
+    return ast.kindOf(e) == ast.DEREF && unchanging(ast.node(e).*.lhs)
+}
+
+// The value of `n` in a temporary: the assignment, and the temporary.
+fn keptValue(n: usize, token: usize) -> (usize, usize) {
+    typing.addType(n)
+    var ty = types.unqualified(types.referenced(ast.typeOf(n)))
+    if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+    if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+    const tmp = temporary(ty, token)
+    const kept = ast.binary(ast.ASSIGN, ast.variableNode(tmp, token), n, token)
+    typing.addType(kept)
+    const value = ast.variableNode(tmp, token)
+    typing.addType(value)
+    return -> (kept, value)
 }
 
 // An expression read ahead (`auto x = value`'s value, read for its type):
@@ -3154,10 +3188,84 @@ fn incompatibleArgument(number: usize, callee: usize, expected: usize, given: us
     return typing.incompatible(base.join(head, " (expected "), expected, " but argument is of type ", given, ")")
 }
 
+// The next call made is an operator in operator notation (`a + b`, not
+// `a.operator+(b)`): its operands are evaluated as the built-in
+// operator's are, the left one first for OPERATOR_LEFT_FIRST.
+pub const OPERATOR: u8 = 1
+pub const OPERATOR_LEFT_FIRST: u8 = 2
+var operatorNotation: u8 = 0
+
+pub fn operatorCall(notation: u8, callee: usize, args: usize, count: usize, token: usize) -> usize {
+    operatorNotation = notation
+    return buildCall(callee, args, count, token)
+}
+
+// Whether evaluating `n` changes nothing another expression reads (the
+// temporaries it makes are its own).
+fn withoutEffect(n: usize) -> bool {
+    if n == 0 { return true }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.NUM || k == ast.VAR { return true }
+    if k == ast.MEMBER || k == ast.ADDR || k == ast.DEREF || k == ast.CAST || k == ast.NEG || k == ast.NOT || k == ast.BITNOT || k == ast.BITCAST { return withoutEffect(node.*.lhs) }
+    if k == ast.COND { return withoutEffect(node.*.cond) && withoutEffect(node.*.then) && withoutEffect(node.*.els) }
+    if k == ast.ASSIGN {
+        const to = node.*.lhs
+        return ast.kindOf(to) == ast.VAR && ast.obj(ast.node(to).*.variable).*.isLocal && ast.obj(ast.node(to).*.variable).*.name == 0 && withoutEffect(node.*.rhs)
+    }
+    if k >= ast.ADD && k <= ast.LE || k == ast.COMMA || k == ast.LOGAND || k == ast.LOGOR { return withoutEffect(node.*.lhs) && withoutEffect(node.*.rhs) }
+    return false
+}
+
+// Whether no expression changes the value of `n`: a constant, the
+// address of a named object or of a part of it, `this`.
+fn unchanging(n: usize) -> bool {
+    var e = n
+    while true {
+        const k = ast.kindOf(e)
+        if k == ast.NUM { return true }
+        if k == ast.CAST {
+            e = ast.node(e).*.lhs
+        } else if k == ast.ADDR {
+            e = ast.node(e).*.lhs
+            while ast.kindOf(e) == ast.MEMBER { e = ast.node(e).*.lhs }
+            if ast.kindOf(e) == ast.VAR { return true }
+            if ast.kindOf(e) != ast.DEREF { return false }
+            e = ast.node(e).*.lhs
+        } else {
+            return k == ast.VAR && ast.obj(ast.node(e).*.variable).*.name == names.K_THIS
+        }
+    }
+    return false
+}
+
+// The order (ast.Node.order) of the call `n` of `order`, 0 when its
+// operands give the same in any: each changes nothing, or all but one
+// cannot be changed.
+fn neededOrder(n: usize, order: u8) -> u8 {
+    if order == 0 { return 0 }
+    var effects: usize = 0
+    var changing: usize = 0
+    var a = ast.node(n).*.args
+    if order & ast.ORDER_CALLEE != 0 {
+        if !withoutEffect(ast.node(n).*.lhs) { effects += 1 }
+        if !unchanging(ast.node(n).*.lhs) { changing += 1 }
+    }
+    while a != 0 {
+        if !withoutEffect(a) { effects += 1 }
+        if !unchanging(a) { changing += 1 }
+        a = ast.node(a).*.next
+    }
+    if effects == 0 || changing <= 1 { return 0 }
+    return order
+}
+
 pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usize) -> usize {
     // (The VTT cpp.destroy gives a destructor's call, taken before what
     // this call makes, which may unmake objects too.)
     const destructorVtt = if standard.cpp { cpp.takeDestructorArgument() } else { 0 }
+    const notation = operatorNotation
+    operatorNotation = 0
     typing.addType(callee)
     var typedCount: usize = 0
     while typedCount < givenCount {
@@ -3420,6 +3528,23 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
     ast.node(n).*.funcType = fnType
     ast.node(n).*.ty = types.baseOf(fnType)
     ast.node(n).*.args = head
+    if standard.cpp && head != 0 {
+        var order: u8 = 0
+        if givenCount >= 2 && cpp.givenInOrder(givenArgs) {
+            order = ast.ORDER_ALL
+        } else if notation == OPERATOR_LEFT_FIRST {
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && count != givenCount {
+            // (The object, put before the arguments given.)
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && ast.kindOf(callee) == ast.CAST && ast.node(callee).*.name == cpp.boundMemberName() {
+            // (`(object.*pointer)(...)`: both are in the first argument.)
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && call == callee && !(ast.kindOf(callee) == ast.VAR && types.kind(ast.typeOf(callee)) == types.FUNC) {
+            order = ast.ORDER_CALLEE
+        }
+        ast.node(n).*.order = neededOrder(n, order)
+    }
     // A struct, union or wide integer result comes back through a
     // buffer of the caller's.
     const rt = types.baseOf(fnType)
@@ -4254,5 +4379,6 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&unevaluated), @sizeOf(@typeOf(unevaluated)))
     base.keepState(@intFromPtr(&unqualifiedCallee), @sizeOf(@typeOf(unqualifiedCallee)))
     base.keepState(@intFromPtr(&foldStops), @sizeOf(@typeOf(foldStops)))
+    base.keepState(@intFromPtr(&operatorNotation), @sizeOf(@typeOf(operatorNotation)))
 }
 // --- end of prefix snapshot state ---

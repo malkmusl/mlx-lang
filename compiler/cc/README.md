@@ -569,9 +569,14 @@ template parameters may have defaults. Also: conversion operators
 (`operator bool()`, used in conditions, `!`, `&&`, casts and
 arguments), the range-based `for` over arrays and anything with
 `begin()` and `end()` (the range bound as `auto &&range = expression;`:
-its other temporaries end before the loop, in C++23 after it), `auto` (with `&` and `*`) from the initializer,
-and the left operand of `<<`, `>>` and assignments evaluated before the
-right one, as C++17 says; the temporaries of a branch of `&&`, `||` or
+its other temporaries end before the loop, in C++23 after it), `auto`
+(with `&` and `*`) from the initializer, and the orders of evaluation
+C++17 fixes (a call's object and callee before its arguments, the right
+side of an assignment before the left one, the left operand of `<<` and
+`>>` and the array of a subscript first, an overloaded operator as the
+built-in one, a braced list from the first to the last also as a
+constructor's arguments; `ast.Node.order`, other arguments from the last
+to the first as g++'s); the temporaries of a branch of `&&`, `||` or
 `?:` live and die within it. A function and a function template of one
 name are overloads of each other (`<string>`'s `operator==` next to
 `<vector>`'s template), a function winning a tie. Explicit
