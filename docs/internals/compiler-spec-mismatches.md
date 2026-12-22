@@ -55,3 +55,52 @@ sub when `((lhs ^ rhs) & (lhs ^ raw)) < 0`, shl with `shiftedOut` using an
 arithmetic shift back, mul as in OPS-5 below. The bound: unsigned the
 maximum (0 for sub); signed `max ^ (side >> 63)`, as `checkSignedResult`
 already computes it. `selectInteger` is unchanged.
+
+## CF-1: `match` is never checked for exhaustiveness
+
+Rule (control-flow.xml, Match: `exhaustiveEnums="true"
+exhaustiveTaggedUnions="true" integerRequiresElseUnlessProvenComplete="true"`;
+aggregates.xml: "Match on a non-exhaustive enum requires else";
+control-flow.xml ValueRequired: every reachable path of a function with a
+result returns).
+
+    const C = enum(u8) { a b c }
+    fn pick(e: C) -> u8 {
+        return match e {
+            .a => 1
+            .b => 13
+        }
+    }
+    fn main() -> u8 { return pick(C.c) }
+
+mlx4: compiles, and `pick(C.c)` returns 0: no arm matched and the
+result slot was never written. Also accepted: a `u8` match over `0..5`
+and `5..8` with no `else`; a statement match on a tagged union that
+misses a variant (the match is skipped); a `-> u8` function that ends
+in a statement match whose arms all return but that misses `.c` (it
+returns 0, so the missing-return rule is not enforced through such a
+match); and tests/84_match_non_exhaustive.mlx and
+tests/98_nonexhaustive_enum_requires_else.mlx, which must be refused
+with MLX-E4005 (docs/guide/11-diagnostics.md) and which mlx0 does refuse.
+
+Where: there is no exhaustiveness check in compiler/selfhost.
+sema/control_flow.mlx, the `ast.Tag.match_statement` branch, checks each
+arm's pattern (`declarations.matchPattern`) and sets `all_return` from
+the arms alone; sema/declarations.mlx types the match expression the
+same way. diagnostic.mlx's `Code` has no 4005. ir/lower.mlx `lowerMatch`
+then ends with `if !has_else { lir.addInst(builder.*.lir,
+lir.branch(end_block)) }` and loads the result slot that no arm wrote.
+mlx0 has the check to follow:
+compiler/bootstrap/semantic/control_flow/match.zig (`match is not
+exhaustive; add an else arm`, MLX-E4005, with the members named or
+matched by value).
+
+Change: add `non_exhaustive_match = 4005` to `diagnostic.Code`; in both
+sema places refuse a match without `else` whose subject is an
+exhaustive enum or tagged union and whose arms miss a member, any
+match on a nonexhaustive enum without `else`, and an integer or bool
+match without `else` unless its ranges cover the type. Count a
+statement match as returning only when it is also exhaustive. Then
+make `lowerMatch`'s fall-through a trap instead of the load, so a
+value forged with `@enumFromInt` (UNS-1) traps instead of reading the
+unwritten slot.
