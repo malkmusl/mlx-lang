@@ -203,6 +203,13 @@ wait_for '^/temporary$'
 wait_for '^gone$'
 echo "ok   files and directories in the tmpfs: write, append, move, copy, link, remove"
 
+# One place in the file for a program and what it starts, and for both
+# descriptors of 2>&1.
+type_line '{ /system/programs/printf "hello\n"; echo X; /system/programs/printf "Y\n"; } > log; cat log | tr "\n" .; echo; { ls /none; echo Z; } > log 2>&1; wc -l < log; rm log'
+wait_for '^hello.X.Y.$'
+wait_for '^2$'
+echo "ok   one log written by the shell and the programs it starts, in order"
+
 type_line 'umask 077; echo z > f; stat -c %a f; mkdir g; stat -c %a g; echo x > /devices/null; head -c 5 /devices/zero | wc -c'
 wait_for '^600$'
 wait_for '^700$'
