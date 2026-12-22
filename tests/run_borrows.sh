@@ -38,7 +38,7 @@
 #     a number and then stores) and e6007_inlined_call.mlx (a callee that
 #     would be expanded in place of its call);
 #   - both, in the bodies only the lowering types: e6008_generic_body.mlx,
-#     e6007_generic_body.mlx and e6007_generic_body_call.mlx (the
+#     e6008_generic_taken.mlx, e6007_generic_body.mlx and e6007_generic_body_call.mlx (the
 #     instances of generic functions, the methods of generic types only
 #     they name);
 #   - MLX-E6007 for a function with more borrows and owners than the walk
@@ -47,7 +47,10 @@
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
 # keeps numbers it read through a borrow), borrow_generic_runtime.mlx
-# (the instances of generic functions), borrow_guard_runtime.mlx (a
+# (the instances of generic functions), borrow_pruned_runtime.mlx (what
+# an instance does not take of its function), borrow_members_runtime.mlx
+# (the ways a generic function's body names a field, which the lowering
+# alone read before), borrow_guard_runtime.mlx (a
 # borrow that is not copied, passed and returned with `@move`) and
 # optional_payload_address_runtime.mlx (a view of an owner in an
 # optional: `next.?.get()`) compile without a word and exit 13 at -O0 and
@@ -370,6 +373,14 @@ refused classes,walk e6008_generic_body E6008 \
     '    try list.*.append(value + 1)' '`list` is changed while `old`, '"$view" \
     '            list.clear()' '`list` is changed while `first`, '"$view" \
     '    list.clear()' '`list` is changed while `v`, '"$view"
+refused classes,walk e6008_generic_taken E6008 \
+    '        1 => { try list.*.append(1) }' '`list` is changed while `v`, '"$view" \
+    '    try list.*.append(2)' '`list` is changed while `v`, '"$view" \
+    '    for index in 0..N { try list.*.append(3) }' '`list` is changed while `v`, '"$view"
+if [[ $has_classes -eq 1 && $has_walk -eq 1 ]]; then
+    count=$("$compiler" --quiet $t/e6008_generic_taken.mlx -o /dev/null 2>&1 | grep -c 'MLX-E6008' || true)
+    if [[ $count -eq 3 ]]; then pass "e6008_generic_taken: each once, whatever the number of instances"; else fail "e6008_generic_taken: MLX-E6008 is said $count times, not once at each of 3 places"; fi
+fi
 refused classes,walk e6007_generic_body E6007 \
     '    into.* = list.*.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
     '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound"
@@ -422,6 +433,8 @@ fi
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
 runs classes borrow_generic_runtime
+runs classes borrow_pruned_runtime
+runs classes borrow_members_runtime
 runs classes borrow_guard_runtime
 runs classes optional_payload_address_runtime
 runs classes,coercions borrow_binding_runtime
