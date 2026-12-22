@@ -2126,12 +2126,13 @@ The arena-native forms:
   chunks back. Many tasks or threads read one large structure with no
   per-object counting.
 - **Between processes**: a region made of memory objects
-  (`Region.initShared`, chunks of at most 1 MiB, `brix.xml` n=18; the
-  object table grows in K2, 1.8) moves to another process with
-  `sendTo(channel)`: std unmaps its own views first, and the unmap of an
-  object's mapping returns only once every processor has answered (1.7);
-  then `channel_send` moves the handles with their rights. The sender can
-  no longer write what the receiver now owns.
+  (`Region.initShared`, `brix.xml` n=18: an object has up to 64 MiB; the
+  region's directory stays the process's own memory) moves to another
+  process with `sendTo(channel, note)`, four objects a message, and is
+  taken in with `Region.receiveFrom`: std unmaps its own views first, and
+  the unmap of an object's mapping returns only once every processor has
+  answered (1.7); then `channel_send` moves the handles with their
+  rights. The sender can no longer write what the receiver now owns.
 
 Two honest limits. Values in a region link by offsets, not addresses (an
 address into it would be LOCAL); data with ordinary pointers crosses as a
@@ -2173,7 +2174,7 @@ The types are IF 5.3. How they are built:
   `tools/check_bootstrap.sh` would fail), so `std.sync.Lock` is not for
   these modules.
 - **The word layer for everything else** (S1): `std.sync.wait`, `wake`,
-  `move` (`unsafe fn`, `blocking(raw)` from L1) over the seam.
+  `move` (`unsafe fn`; `wait` is `blocking(raw)` from L1) over the seam.
 - **Untyped** (S1), outside the closure only: `Lock` (0 free, 1 held, 2
   held with waiters; spins about 100 `@pause()` turns, then waits),
   `Once` (`callFn` until L5), the parking lot of 2.6.
@@ -2183,9 +2184,12 @@ The types are IF 5.3. How they are built:
   `Channel(T)`; and `Condition`, whose `wait` is a `sibling` wait on the
   parking lot (so it is cancellable and has one code path on both
   systems; `signal` grants the first waiter, `broadcast` each of them).
-- **`PiMutex`** and a word-based condition for raw and real-time threads
-  (the `owner` flag, hand-over on release, `memory_move` for a broadcast
-  without a herd, K3); not cancellation points, outside the safe API.
+- **`PiMutex`** and `PiCondition`, a word-based condition, for raw and
+  real-time threads (the `owner` flag, hand-over on release, K3;
+  `FUTEX_LOCK_PI` on Linux); not cancellation points, outside the safe
+  API. A broadcast wakes every waiter: moved by the kernel
+  (`memory_requeue`) they would not lend to the mutex's holder. `move`
+  itself is the word layer's (`std.sync.move`).
 - **The tiny pages** (`tinypage_allocator.mlx:328-333`) release an emptied
   page under their lock once 64 are kept, and a release on brixOS is a
   drop in place (`pages.release`: one exact-address map, 1.7), which
@@ -2511,7 +2515,7 @@ globals a task can reach (a check in `tools/`).
 | Global | Where | Under threads |
 |---|---|---|
 | sql: `lock`/`threadId` that spin and say 1 | `std/src/sql/os.brixos.mlx:27-38` | `std.sync.Lock`; `threadId` is `std.thread.id()`, a load from the thread block (3.2), not a kernel entry (on Linux it is a `gettid` call an `enter` today, `sql/os.mlx:35`, and becomes the same load) |
-| fontconfig, shaping, unicode, sql: private heaps and locks (`fontconfig/mem.mlx` futex direct; `shaping/memory.mlx` spin; `unicode/collation.mlx:516-523` spin) | | one `std.sync.Lock` for all of them in S1; from L3 the heaps and tables they guard are `@shared(T)` (5.1) |
+| fontconfig, shaping, unicode, sql: private heaps and locks (`fontconfig/mem.mlx` futex direct; `shaping/memory.mlx` spin; `unicode/collation.mlx:516-523` spin) | | one `std.sync.Lock` for all of them in S1; from L3 the heaps and tables they guard are `@shared(T)` (5.1). As built the word layer's `lockWord` on each one's own word; eight more in unicode (`calendar`, `calendar/systems`, `format/date`, `format/number/decimalformat`, `collation/elements`) followed in step 19 |
 | per-call scratch kept in globals (`unicode/breaks.mlx`, `unicode/format/number/skeleton.mlx` `scratch`, `sql/query.mlx` `decimalBuffer`) | | locals, or the thread block's slots: a data race today the moment two threads format numbers |
 | ui: `scheme.current/known/fallback` | `std/src/ui/scheme.mlx:34-55` | the UI thread's (documented); a `Frozen` snapshot for tasks |
 | wayland backend: `loops`, `knownEnvironment` | `std/src/wayland/transport/backend.brixos.mlx` | the event loop's thread |
