@@ -4022,6 +4022,36 @@ unpacks the program into where it first starts among them, and the
 loader copies its segments (tools/brix_voyager_shots.sh gives QEMU 6
 GiB).
 
+**Only apps that can be started are offered.** The lean image has
+Voyager.app with its name and icon and no program; the launcher used to
+list it, and choosing it did nothing. Where a command's program is
+started from is asked in one place, apps.mlx's `programPlace` (a path;
+a name in PATH; else on a volume), which the start itself uses (`direct`)
+and the question before a start as well (`runnable`, and `startable` for
+an app: the same function, `startFor`, gives `launch` its command). Each
+entry carries the answer (`App.startable`, set by `look`): the launcher
+lists the apps that have it, the dock's first pins and "Open With" take
+only those, and a file's chosen app that cannot be started counts as
+none (the user is asked). The entry itself stays, so a window is still
+named by it and a pin is kept (drawn faint while its program is away).
+The answer is asked again when the launcher is shown, when "Open With"
+opens, and when an application directory or the set of volumes changes
+(`signature` counts /volumes's names on brixOS; the launcher looks every
+fifteen seconds while it is not shown, the dock every second, and the
+dock asks every five seconds whether its apps' programs are there). A start
+that finds no program all the same (it went after the last look) starts
+nothing and says so: the launcher keeps open with "Late cannot be
+started: its program late was not found" under its search field, the
+dock writes "Late cannot be started" above the icon for four seconds,
+Polaris puts it in its status bar, and the launcher and the dock write
+a line to the log ("launch: cannot start Late (late): no program
+late"). tools/check_brix_apps.sh has Voyager.app without its program
+(left out) and an app whose program comes on a disk formatted while the
+desktop runs, goes and comes back; tests/run_desktop_apps.sh asks the
+same of apps.mlx on the host. Which places are searched is as before; a
+program on a volume is still started because its name matches a listed
+app, whoever put it there.
+
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds
 knows every extension that lands on the system, so each one is decided

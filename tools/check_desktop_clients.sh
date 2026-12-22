@@ -6,7 +6,8 @@
 #
 # The nested compositor runs under tools/wayland-test-host with the dock
 # and two Mlx terminals, on its own set of apps (desktop entries whose
-# command appends a word to a file). The script:
+# command appends a word to a file, and one whose program is nowhere:
+# the launcher leaves that one out). The script:
 #   - waits for the dock (a layer surface in the top layer, along the
 #     bottom) with its apps button, the pinned terminal and the pinned
 #     test app;
@@ -160,6 +161,14 @@ Type=Application
 Name=Other App
 Exec=$work/mark.sh other
 ENTRY
+# An app whose program is nowhere: not in the launcher (it would be the
+# first there, by its name).
+cat > "$work/data/applications/org.mlx.Absent.desktop" <<ENTRY
+[Desktop Entry]
+Type=Application
+Name=Absent App
+Exec=$work/absent-program --flag
+ENTRY
 cp tests/support/png/rgba8.png "$work/data/icons/hicolor/64x64/apps/org.mlx.Marker.png"
 mkdir -p "$work/home/Downloads"
 echo old > "$work/home/Downloads/report.pdf"
@@ -305,6 +314,8 @@ run() {
     grep -q "^layer: orbit 433x150 at 295,618 in layer 2" "$log" || fail "$renderer: the dock is not along the bottom in the top layer" "$log"
     grep -q "^layer: launch 720x540 at 152,114 in layer 3" "$log" || fail "$renderer: Super did not open the launcher centred in the overlay layer" "$log"
     grep -q "^focus: launch" "$log" || fail "$renderer: the launcher did not get the keyboard" "$log"
+    grep -q "^launch: leaves out Absent App (org.mlx.Absent): no program absent-program$" "$log" && ! grep -q "^launch: shows Absent App" "$log" \
+        || fail "$renderer: the launcher does not leave out the app whose program is nowhere" "$log"
     grep -q "^key 50 -> launch" "$log" || fail "$renderer: typing did not reach the launcher" "$log"
     [[ "$(cat "$work/marks" 2> /dev/null)" == "$(printf 'started\nstarted\naction')" ]] || fail "$renderer: the launcher and the dock did not start the app, or the dock's menu its action (marks: $(cat "$work/marks" 2> /dev/null | tr '\n' ' '))" "$log"
     [[ $(grep -c "^layer: launch" "$log") -eq 3 ]] || fail "$renderer: the dock's apps button did not open the launcher" "$log"

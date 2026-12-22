@@ -31,7 +31,22 @@
 #   pinned (the drop's data through a native stream);
 # - an app installed while the desktop runs (the user's own bundle for
 #   Polaris's id, with another name) is taken in by all three: the top
-#   bar, the dock and the launcher call the window by the new name.
+#   bar, the dock and the launcher call the window by the new name;
+# - the launcher lists only apps that can be started (apps.mlx's
+#   startable, the search a start makes: the bundle, PATH, then
+#   /volumes/VOLUME/PROGRAM/PROGRAM). Voyager.app is in the image as the
+#   lean image has it, its name and icon without the program, and
+#   Late.app with a program that is nowhere at first: both are left out.
+#   A disk formatted while the desktop runs gets Late's program: the
+#   launcher shown again has Late, and Enter starts it from the volume.
+#   A volume that comes and one that goes (a snapshot, made and taken
+#   out) are noticed with the launcher not shown. A program that goes
+#   while the launcher is shown: Enter starts nothing and says so, a line
+#   under the search field and "launch: cannot start Late (late): no
+#   program late" in the log, the launcher stays, and Late is out of its
+#   list. The dock, with Late pinned, says the same of a click ("orbit:
+#   cannot start Late: no program late") and starts it once the program
+#   is back.
 # The helpers say what they show because the compositor runs --verbose
 # (MLX_DESKTOP_VERBOSE in their environment). Every check that fails is
 # listed; the first does not end the run.
@@ -89,9 +104,12 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
-for program in cat echo mkdir mv; do
+for program in cat echo mkdir mv cp chmod sync; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
+# A disk's volume while the desktop runs, and a snapshot of it.
+"$compiler" --quiet $brix projects/brix/tools/brixfs/main.mlx -o "$work/brixfs"
+"$compiler" --quiet $brix projects/brix/tools/snapshot/main.mlx -o "$work/snapshot"
 cp projects/brix/settings/init/services/serial-shell.service "$work/services/"
 # The desktop service as shipped, its log on the serial console
 # (--verbose: windows and focus, and the helpers say what they show).
@@ -104,8 +122,18 @@ for service in "$work"/services/*.service; do entries+=("settings/init/services/
 for app in Vector Polaris Control; do
     entries+=("share/apps/$app.app/app.ini=projects/desktop/apps/$app.app/app.ini" "share/apps/$app.app/icon.png=projects/desktop/apps/$app.app/icon.png")
 done
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "polaris=$work/polaris" "control=$work/control" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "$work/bin/"
-echo "ok   the kernel, the desktop with polaris and control, and a boot image with the bundles Vector.app, Polaris.app and Control.app build"
+# Two bundles without their program: Voyager.app as the lean image ships
+# it (build.mlx's brix-lean.img: the browser itself is on its own disk),
+# and Late.app, whose program (the echo of projects/coreutils under
+# another name, saying one word) is in the image where no start looks
+# (/system/held/late): it is copied to a volume later.
+entries+=("share/apps/Voyager.app/app.ini=projects/desktop/apps/Voyager.app/app.ini" "share/apps/Voyager.app/icon.png=projects/desktop/apps/Voyager.app/icon.png")
+printf '[Desktop Entry]\nType=Application\nName=Late\nExec=late late-was-started\nId=late\n' > "$work/late.ini"
+entries+=("share/apps/Late.app/app.ini=$work/late.ini" "held/late=$work/bin/echo")
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "polaris=$work/polaris" "control=$work/control" "brixfs=$work/brixfs" "snapshot=$work/snapshot" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "$work/bin/"
+# An empty disk: formatted while the desktop runs.
+head -c 8388608 /dev/zero > "$work/disk0.img"
+echo "ok   the kernel, the desktop with polaris and control, and a boot image with the bundles Vector.app, Polaris.app and Control.app (and Voyager.app and Late.app without their programs) build"
 
 # The QEMU monitor on a socket: screen dumps, keys, the mouse.
 monitor() {
@@ -164,6 +192,29 @@ for y in range(4, 26):
 print(blue, green, grey, launcher_green, right - left + 1 if right >= left else 0)
 PY
 }
+# Of two PPM dumps, how many pixels differ under the launcher's search
+# field (the strip between the field and the apps: the launcher is 720
+# wide and 540 high in the screen's middle, the field ends 68 below its
+# top and the apps begin at 92): what a failed start says is drawn there.
+note_pixels() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+def read(path):
+    data = open(path, "rb").read()
+    parts = data.split(b"\n", 3)
+    width, height = map(int, parts[1].split())
+    return width, parts[3]
+width, before = read(sys.argv[1])
+_, after = read(sys.argv[2])
+changed = 0
+for y in range(114 + 70, 114 + 91):
+    row = y * width * 3
+    for x in range(152 + 24, 152 + 720 - 24):
+        i = row + x * 3
+        if max(abs(before[i] - after[i]), abs(before[i + 1] - after[i + 1]), abs(before[i + 2] - after[i + 2])) > 60: changed += 1
+print(changed)
+PY
+}
 # Looks at the screen: the measures into blue, green, grey (the dock's),
 # launcher_green and name.
 look() {
@@ -178,7 +229,7 @@ rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
 qemu-system-x86_64 -m 384M -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot -cpu max -serial stdio \
-    -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+    -kernel "$work/brix.img" -drive "file=$work/disk0.img,format=raw,if=virtio" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/input"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
@@ -279,6 +330,16 @@ if comes 'launch: shows Vector (org.mlx.terminal) with /system/share/apps/Vector
     echo "ok   the launcher shows each app by its entry (the id its program gives its windows) with its bundle's icon.png"
 else
     problem "the launcher does not say which entry and icon it shows for Vector, Polaris and Control"
+fi
+
+# An app whose program is nowhere is not in the launcher: Voyager.app has
+# its name and its icon and no program in the bundle, in PATH or on a
+# volume; Late.app's is not where a start looks yet.
+if comes 'launch: leaves out Voyager (org.mlx.voyager): no program voyager$' && comes 'launch: leaves out Late (late): no program late$' \
+    && (( $(count_of 'launch: shows Voyager ') == 0 && $(count_of 'launch: shows Late ') == 0 )); then
+    echo "ok   the launcher leaves out the apps whose program is nowhere (Voyager.app as the lean image has it, and Late.app)"
+else
+    problem "the launcher does not leave out the apps without a program (Voyager.app and Late.app: it says so $(count_of 'launch: leaves out ') times, and shows them $(count_of 'launch: shows \(Voyager\|Late\) ') times)"
 fi
 
 # Polaris: its window's app id is org.mlx.files. (The name's width: "Mlx",
@@ -491,6 +552,131 @@ if comes 'horizon: shows Polaris for org.mlx.files$' $((said + 1)); then
     fi
 else
     problem "Polaris started again does not get the top bar's name (an app installed while the desktop runs was not tried)"
+fi
+
+# An app's program comes and goes while the desktop runs. What the
+# launcher says of Late, counted: it shows it, it leaves it out.
+late_shown() { count_of 'launch: shows Late (late) with a letter$'; }
+late_left() { count_of 'launch: leaves out Late (late): no program late$'; }
+late_started() { count_of 'late-was-started$'; }
+# (The launcher looks for new volumes every fifteen seconds while it is
+# not shown.)
+comes_late() { comes "$1" "$2" || comes "$1" "$2"; }
+
+# The disk is formatted (its volume comes: /volumes/disk0) and gets the
+# program as a self-contained program's disk has it, late/late. The
+# launcher, shown again, has Late; Enter starts it from the volume: it
+# says its word on the log.
+printf 'brixfs format /devices/disk0 && mkdir /volumes/disk0/late && cp /system/held/late /volumes/disk0/late/late && chmod 755 /volumes/disk0/late/late && sync; echo late-is-there\r' >&3
+wait_for 'brixfs: mounted at /volumes/disk0$'
+wait_for '^late-is-there$'
+started=$(late_started)
+show_launcher
+if comes 'launch: shows Late (late) with a letter$'; then
+    monitor "sendkey l" "sendkey a" "sendkey t" "sendkey ret"
+    if comes 'late-was-started$' $((started + 1)); then
+        echo "ok   a program that came on a volume while the desktop runs (a disk formatted, /volumes/disk0/late/late): the launcher shown again has its app, and Enter starts it from there"
+    else
+        problem "Late, its program on /volumes/disk0, is in the launcher and Enter does not start it (it would say late-was-started)"
+        monitor "sendkey esc"
+    fi
+else
+    problem "the launcher shown again does not have Late, whose program came on /volumes/disk0 (it says \"launch: shows Late\" $(late_shown) times)"
+    monitor "sendkey esc"
+fi
+sleep 1
+
+# Volumes come and go with the launcher not shown. A snapshot of the
+# disk's volume is a volume too (/volumes/kept); the program is moved
+# aside on the disk, so the snapshot alone has it. The launcher takes the
+# new volume in (it says what it shows again: Late). Then the snapshot is
+# taken out: the volume with the program went, and the launcher leaves
+# Late out, by itself.
+shown=$(late_shown)
+left=$(late_left)
+printf 'snapshot -r /volumes/disk0 /volumes/kept && mv /volumes/disk0/late/late /volumes/disk0/late/aside; sync; echo late-kept\r' >&3
+wait_for '^late-kept$'
+if comes_late 'launch: shows Late (late) with a letter$' $((shown + 1)); then
+    printf 'snapshot -d /volumes/kept; echo late-gone\r' >&3
+    wait_for '^late-gone$'
+    if comes_late 'launch: leaves out Late (late): no program late$' $((left + 1)); then
+        echo "ok   volumes that come and go are noticed with the launcher not shown: a snapshot with Late's program comes (Late stays), it is taken out (Late is left out)"
+    else
+        problem "the launcher does not leave Late out after the volume with its program went (the snapshot /volumes/kept taken out)"
+    fi
+else
+    problem "the launcher does not look at its apps again when a volume comes (the snapshot /volumes/kept)"
+fi
+
+# A start that finds no program says so. The program is back, the
+# launcher is shown (it has Late) and narrowed to it; then the program
+# goes. Enter: nothing can start. The launcher says so in the log and
+# under its search field, stays (the keyboard's focus does not move), and
+# has Late no more.
+printf 'mv /volumes/disk0/late/aside /volumes/disk0/late/late; echo late-back\r' >&3
+wait_for '^late-back$'
+shown=$(late_shown)
+show_launcher
+if comes 'launch: shows Late (late) with a letter$' $((shown + 1)); then
+    monitor "sendkey l" "sendkey a" "sendkey t"
+    sleep 1
+    monitor "screendump $work/before.ppm"
+    printf 'mv /volumes/disk0/late/late /volumes/disk0/late/aside; echo late-away\r' >&3
+    wait_for '^late-away$'
+    focus=$(count_of '^focus: ')
+    started=$(late_started)
+    left=$(late_left)
+    monitor "sendkey ret"
+    said=no
+    comes 'launch: cannot start Late (late): no program late$' && said=yes
+    sleep 1
+    monitor "screendump $work/after.ppm"
+    sleep 0.4
+    note=$(note_pixels "$work/before.ppm" "$work/after.ppm" || echo 0)
+    if [[ $said == yes ]] && (( note > 150 && $(count_of '^focus: ') == focus && $(late_started) == started )); then
+        echo "ok   a start that finds no program says so: \"launch: cannot start Late (late): no program late\" in the log, a line under the launcher's search field ($note pixels of it), and the launcher stays"
+    else
+        problem "a start that finds no program is not said (the launcher's log line: $said; $note pixels changed under its search field, over 150 with the line; the focus moved $(( $(count_of '^focus: ') - focus )) times)"
+    fi
+    if comes 'launch: leaves out Late (late): no program late$' $((left + 1)); then
+        echo "ok   after the start that found no program the launcher has Late no more"
+    else
+        problem "after the start that found no program the launcher still has Late"
+    fi
+else
+    problem "the launcher shown again does not have Late after its program came back (a failed start was not tried)"
+fi
+monitor "sendkey esc"
+sleep 1
+
+# The dock: Late pinned (the pins file names it) keeps its place with no
+# program; a click starts nothing and says so. With the program back the
+# same click starts it. The dock is the apps button, Vector, Polaris,
+# Control and Late, a separator and the trash (371 wide): Late's icon
+# around 590,728.
+printf 'echo late >> /users/root/.config/mlx/dock; echo late-pinned\r' >&3
+wait_for '^late-pinned$'
+if comes 'orbit: shows Late (late) with a letter, 0 windows, pinned$'; then
+    pointer 590 728
+    monitor "mouse_button 1" "mouse_button 0"
+    if comes 'orbit: cannot start Late: no program late$'; then
+        echo "ok   the dock keeps a pinned app whose program is nowhere, and a click on it says \"orbit: cannot start Late: no program late\""
+    else
+        problem "a click on Late in the dock, its program nowhere, is not said (\"orbit: cannot start Late: no program late\")"
+    fi
+    sleep 1
+    monitor "screendump $work/dock.ppm"
+    printf 'mv /volumes/disk0/late/aside /volumes/disk0/late/late; echo late-back-again\r' >&3
+    wait_for '^late-back-again$'
+    started=$(late_started)
+    monitor "mouse_button 1" "mouse_button 0"
+    if comes 'late-was-started$' $((started + 1)); then
+        echo "ok   with its program back on the volume the dock starts Late"
+    else
+        problem "the dock does not start Late with its program back on /volumes/disk0"
+    fi
+else
+    problem "the dock does not show Late pinned (the pins file names it; a click on it was not tried)"
 fi
 
 printf 'impulsectl poweroff\r' >&3
