@@ -646,7 +646,25 @@ pub fn Guard(comptime T: type, comptime level: u16) -> type {
   `Type.flags` (`sema/types/kind.mlx:37-44` ends at
   `FLAG_LAYOUT_COMPLETE = 128`): `FLAG_IMMUTABLE = 256`,
   `FLAG_SHARED = 512`, `FLAG_OWNED = 1024`, `FLAG_LOCAL = 2048`,
-  `FLAG_SEALED = 4096`.
+  `FLAG_SEALED = 4096`. *As built (step 16):* a sixth,
+  `FLAG_SHARED_PLACE = 8192`, tells the two readings of `@shared`
+  apart. `@shared(P)` of an unqualified pointer, slice or many-pointer
+  is the *address* of a shared place (`FLAG_SHARED`, copyable, what
+  `&place` gives); `@shared(T)` of anything else is a *place*
+  (`FLAG_SHARED_PLACE` on T, non-copyable), and T may be a qualified
+  address with a class flag of its own (`@shared(?@owned(*T))`,
+  `@shared(@shared(*T))`). A place cannot hold an unqualified address
+  (E7011), so no program means the other reading. The parser makes one
+  node of a constructor (`nocopy_type`, the marks in its `rhs`;
+  `@noncopy(T)` alone keeps `NONE` there, so no existing program's
+  tree changes), and markers written on one declaration are one node.
+  `@sealed` and `@local` on a declaration are set in place on the
+  aggregate, as `@noncopy(struct) { ... }` always was, so `Self` and
+  the methods' owner are the marked type; a class constructor is
+  written on a type that is named, not on a declaration
+  (`@shared(struct { ... })` is MLX-E4001). A place of a struct, union,
+  enum or tuple is a variant record of the aggregate, kept beside it
+  (`Store.variants`) and given its layout when that is complete.
 - **Sealing** is what makes "only `task.scope` makes a `Scope`" and
   "only `lock()` makes a `Guard`" true, since neither fields nor
   methods are private (§1.2, §1.4). Outside the type's home it refuses
@@ -777,7 +795,12 @@ A **`@shared` place** is a global, local or field whose type is
 2. **Access.** `&place` gives `@shared(*T)` (for a field of an aggregate
    place, the same, whatever the constness of the path). The atomics
    take it. A guard gives a borrow of the data. Nothing else reads or
-   writes it outside `unsafe`.
+   writes it outside `unsafe`. As built (step 16): what a `@shared(*T)`
+   points at is a place again (`p.*` is used as a place is, so
+   `&p.*.field` is a `@shared(*F)`), and so is an element of an array
+   place and one reached through a `@shared([]T)`; the place stays a
+   place only right after the `&` of an address, everywhere else it is
+   read (E7007) and goes on as its content.
 3. **Atomic writes need a writable or shared address (R1.7).** An
    atomic store, read-modify-write or compare-exchange takes `*T` or
    `@shared(*T)`. Through a `*const T` that is not shared it is
@@ -818,7 +841,16 @@ A **`@shared` place** is a global, local or field whose type is
    lowering expands the call and materializes the literal as the
    global's bytes (`globalIndexFor`, `ir/lower.mlx:594`). The `init`
    of `Mutex`, `Atomic`, `Once`, `Lazy` and the like has that shape (IF
-   5.3). Anything else stays E9001. A value whose `init` allocates and
+   5.3). Anything else stays E9001. As built (step 16): the arguments
+   are integers and bools known at compile time; a field or an element
+   of the literal may itself be made by such a call; a literal that
+   holds an address (a string, a function, another global's address) is
+   E9001 too, because an address word of a variable is written at
+   program start from the expression as the variable's module reads it,
+   and this one is the function's; and it is a `var`'s rule: a
+   module-level `const` made by a call is left as it was (no storage),
+   since giving it an image would change programs that compile ((Ic)).
+   A value whose `init` allocates and
    can fail (`Channel`, `Shared`) lives at module level in a `Lazy`:
    `var lines = Lazy(Channel(Line)).init()`, and
    `try lines.tryGet(|| { return Channel(Line).init(std.mem.shared, 64) })`
