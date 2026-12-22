@@ -1,0 +1,414 @@
+// The i8042 controller's second port (the auxiliary device: the PS/2
+// mouse) brought up at the boot: what mouse.mlx does to find out whether a
+// mouse is there, what kind of packets it sends, and to make it report.
+// The controller is reached through hands (Wire: its status, its data,
+// a command, a byte, the clock), so that the whole conversation runs on
+// the host against a controller written out as a table (tests/support/
+// i8042_card.mlx, tests/573_kernel_ps2_port_runtime.mlx): the kernel's
+// hands are the ports 0x60 and 0x64 (mouse.mlx).
+//
+// What a real controller does that the conversation has to stand:
+//
+// - The data port is one byte wide and the keyboard's bytes come out of it
+//   too. A keyboard that was typed on while the kernel started has its
+//   bytes waiting (it holds sixteen), and they come one after another, a
+//   millisecond apart, once the first is read: in the middle of whatever
+//   is asked. So the controller's configuration is asked for until two
+//   answers agree (a key's code read in its place would be written back
+//   as the configuration: the keyboard's interrupt or its clock off, for
+//   good), a byte the controller says is the mouse's is never taken for
+//   it, and the mouse's answers are waited for among the keyboard's
+//   bytes. Those are kept (strays, which keyboard.mlx takes into its ring
+//   afterwards, so that a key let go meanwhile is not held for good).
+// - A mouse the firmware left reporting goes on sending its packets until
+//   it has taken the first command. Whatever it sends before it
+//   acknowledges is passed over, whatever the byte (a movement of one
+//   count to the left is 0xFF): only 0xFA (taken), 0xFE (again) and 0xFC
+//   (failed) are answers. A packet can hold those too, so a first
+//   command that is answered and not acknowledged is sent once more
+//   after the port was read quiet, and after the first acknowledgement
+//   the port is read until it is quiet again, so that a second
+//   acknowledgement (of a command sent again because a packet's byte was
+//   0xFE) is not taken for the next command's.
+// - Every wait is a deadline on the clock, also where the port always
+//   has a byte and never the one waited for. A machine without the
+//   controller costs none, one with nothing on the port one answer's
+//   wait (or, where the controller says so itself, its four answers):
+//   the first command that is not acknowledged ends it.
+// - The mouse is asked with its interrupt off in the controller's
+//   configuration (its answers are read here). At the end the interrupt
+//   is on, whether a mouse answered or not: a byte that comes from the
+//   port later (a mouse plugged in) is then taken out of the controller
+//   by IRQ 12. Left in it, it would hold back every byte of the keyboard.
+//
+// The knock is the one the IntelliMouse protocols are asked for with: the
+// sample rates 200, 100, 80, after which a mouse with a wheel says id 3
+// and sends four bytes a packet, the fourth the wheel; then 200, 200, 80,
+// after which one with five buttons says id 4 (the wheel in four bits, the
+// fourth and fifth button beside it), and for that one 200, 80, 40, which
+// lets an Explorer 4.0's wheel say that it is tilted. A step that is not
+// acknowledged ends it; the mouse is then taken for the last kind it
+// said (ps2mouse.mlx reads a mouse that sends four bytes where three are
+// expected all the same).
+const ps2mouse = @import("./ps2mouse.mlx")
+
+// The controller, as the conversation reaches it.
+pub const Wire = struct {
+    // Its status (port 0x64 read) and the byte it has (port 0x60 read).
+    status: fn() -> usize
+    data: fn() -> usize
+    // A command to it (port 0x64 written); a byte to it, or through it
+    // to a device (port 0x60 written).
+    command: fn(usize) -> void
+    send: fn(usize) -> void
+    // The clock in nanoseconds; it only goes on.
+    now: fn() -> usize
+}
+
+// What the bring-up found.
+pub const Found = enum(u8) {
+    // No controller (its status reads as all ones).
+    no_controller,
+    // The controller takes no command (its input buffer stays full).
+    deaf,
+    // It does not say its configuration.
+    mute,
+    // Nothing on the auxiliary port acknowledges (`said`: what came in
+    // its place, NONE for nothing).
+    no_mouse,
+    // A mouse (`kind`: its packets; `reporting`: whether it took the
+    // command to report).
+    mouse,
+}
+
+const OUTPUT_FULL: usize = 1
+const INPUT_FULL: usize = 2
+const AUX_DATA: usize = 0x20
+const READ_CONFIGURATION: usize = 0x20
+const WRITE_CONFIGURATION: usize = 0x60
+const ENABLE_AUX: usize = 0xA8
+const TO_AUX: usize = 0xD4
+const GET_ID: usize = 0xF2
+const SET_RATE: usize = 0xF3
+const ENABLE_REPORTING: usize = 0xF4
+const SET_DEFAULTS: usize = 0xF6
+pub const ACK: usize = 0xFA
+pub const ERROR: usize = 0xFC
+pub const RESEND: usize = 0xFE
+// What a wait gives when nothing came.
+pub const NONE: usize = 0x100
+
+const MS: usize = 1000000
+// How long the controller may take to accept a byte and the mouse to
+// answer one (it answers within 20 ms; a controller with nothing on the
+// port says so, or nothing, after its own 25), in milliseconds.
+pub const WRITE_MS: usize = 50
+pub const ANSWER_MS: usize = 100
+// The port is quiet when nothing came for QUIET_MS; it is not waited for
+// longer than QUIET_MOST_MS.
+pub const QUIET_MS: usize = 20
+pub const QUIET_MOST_MS: usize = 200
+// The bytes passed over while an answer is waited for, at most (the rest
+// of a packet a reporting mouse was sending).
+const BESIDE: usize = 16
+// How often the configuration is asked for until two answers agree.
+const CONFIGURATION_READS: usize = 6
+// The keyboard's bytes kept while the port was read here (a keyboard
+// holds sixteen).
+pub const STRAYS: usize = 32
+// The bytes taken out of the controller in one go, at most.
+const DRAINED: usize = 32
+
+pub const Port = struct {
+    wire: Wire
+    found: Found
+    // The mouse's packets (ps2mouse.STANDARD, WHEEL, FIVE_BUTTONS).
+    kind: u8
+    reporting: bool
+    // What the auxiliary port said to the first command when that was no
+    // acknowledgement.
+    said: usize
+    strays: [STRAYS]u8
+    strayCount: usize
+}
+
+fn deadline(port: *const Port, milliseconds: usize) -> usize {
+    const now = port.*.wire.now
+    return now() + milliseconds * MS
+}
+
+fn passed(port: *const Port, until: usize) -> bool {
+    const now = port.*.wire.now
+    return now() >= until
+}
+
+// A byte of the keyboard read here: kept for it (a key's code; an answer
+// to something the firmware asked is none).
+fn stray(port: *Port, byte: usize) -> void {
+    if byte < ACK && port.*.strayCount < STRAYS {
+        port.*.strays[port.*.strayCount] = @intCast(u8, byte & 0xFF)
+        port.*.strayCount += 1
+    }
+}
+
+// The controller takes a byte (its input buffer is empty): whether it
+// does in time.
+fn settle(port: *const Port) -> bool {
+    const status = port.*.wire.status
+    const until = deadline(port, WRITE_MS)
+    while status() & INPUT_FULL != 0 {
+        if passed(port, until) { return false }
+    }
+    return true
+}
+
+// A command to the controller: whether it took it.
+fn command(port: *const Port, byte: usize) -> bool {
+    if !settle(port) { return false }
+    const give = port.*.wire.command
+    give(byte)
+    return true
+}
+
+// What the controller holds is taken out: the keyboard's bytes kept, the
+// mouse's dropped.
+fn drain(port: *Port) -> void {
+    const status = port.*.wire.status
+    const data = port.*.wire.data
+    var drained: usize = 0
+    while drained < DRAINED {
+        const state = status()
+        if state & OUTPUT_FULL == 0 { break }
+        const byte = data()
+        if state & AUX_DATA == 0 { stray(port, byte) }
+        drained += 1
+    }
+}
+
+// The same until nothing came for QUIET_MS (QUIET_MOST_MS at most): the
+// rest of a packet the mouse was in the middle of when it took the
+// command that ends its reporting, an acknowledgement nobody waits for
+// any more.
+fn quiet(port: *Port) -> void {
+    const status = port.*.wire.status
+    const data = port.*.wire.data
+    const most = deadline(port, QUIET_MOST_MS)
+    var until = deadline(port, QUIET_MS)
+    while !passed(port, until) && !passed(port, most) {
+        const state = status()
+        if state & OUTPUT_FULL == 0 { continue }
+        const byte = data()
+        if state & AUX_DATA == 0 { stray(port, byte) }
+        until = deadline(port, QUIET_MS)
+    }
+}
+
+// The controller's own next byte before `until` (its answer to a command
+// of its own). A byte it says is the mouse's is none of its own: passed
+// over (a reporting mouse's). NONE when none came (also from a port that
+// always has a byte and never the one waited for: the clock ends it).
+fn own(port: *const Port, until: usize) -> usize {
+    const status = port.*.wire.status
+    const data = port.*.wire.data
+    while true {
+        const state = status()
+        if state & OUTPUT_FULL != 0 {
+            const byte = data()
+            if state & AUX_DATA == 0 { return byte }
+        }
+        if passed(port, until) { return NONE }
+    }
+    return NONE
+}
+
+// The next byte from the auxiliary port before `until`. A byte of the
+// keyboard that comes meanwhile is kept (strays); one from 0xFA on is an
+// answer whichever port the controller says it is from (no key's code
+// is: a controller with nothing on the auxiliary port says so with one).
+// NONE when none came.
+fn next(port: *Port, until: usize) -> usize {
+    const status = port.*.wire.status
+    const data = port.*.wire.data
+    while true {
+        const state = status()
+        if state & OUTPUT_FULL != 0 {
+            const byte = data()
+            if state & AUX_DATA != 0 || byte >= ACK { return byte }
+            stray(port, byte)
+        }
+        if passed(port, until) { return NONE }
+    }
+    return NONE
+}
+
+// The controller's configuration byte: asked for until two answers agree
+// (NONE, and `found` deaf or mute, when it takes no command, says
+// nothing, or says something else every time). An answer that was not
+// the configuration was a key's code that came in its place: kept for
+// the keyboard.
+fn configuration(port: *Port) -> usize {
+    const status = port.*.wire.status
+    const data = port.*.wire.data
+    // Every byte read here that the controller did not call the mouse's,
+    // in the order it came: the answers and what was dropped between
+    // them.
+    var seen: [CONFIGURATION_READS + DRAINED]usize = undefined
+    var count: usize = 0
+    var last: usize = NONE
+    var asked: usize = 0
+    while asked < CONFIGURATION_READS {
+        if asked > 1 {
+            // (The last two answers differ: the answer to one of the
+            // questions may still be on its way. Wait for it and take it
+            // out, so that the next answer is the next question's.)
+            const pause = deadline(port, 2)
+            while !passed(port, pause) {}
+            var dropped: usize = 0
+            while dropped < DRAINED {
+                const state = status()
+                if state & OUTPUT_FULL == 0 { break }
+                const byte = data()
+                if state & AUX_DATA == 0 && count < seen.length {
+                    seen[count] = byte
+                    count += 1
+                }
+                dropped += 1
+            }
+        }
+        if !command(port, READ_CONFIGURATION) {
+            port.*.found = Found.deaf
+            return NONE
+        }
+        const answer = own(port, deadline(port, ANSWER_MS))
+        if answer == NONE {
+            port.*.found = Found.mute
+            return NONE
+        }
+        asked += 1
+        if answer == last {
+            var index: usize = 0
+            while index < count {
+                if seen[index] != answer { stray(port, seen[index]) }
+                index += 1
+            }
+            return answer
+        }
+        if count < seen.length {
+            seen[count] = answer
+            count += 1
+        }
+        last = answer
+    }
+    port.*.found = Found.mute
+    return NONE
+}
+
+// The configuration byte written: whether the controller took it.
+fn configure(port: *const Port, value: usize) -> bool {
+    if !command(port, WRITE_CONFIGURATION) || !settle(port) { return false }
+    const send = port.*.wire.send
+    send(value)
+    return true
+}
+
+// A byte to the mouse (through the controller): its answer (ACK when it
+// took it, ERROR when it says it cannot), NONE when none came. What the
+// port has that is no answer is passed over (a packet's bytes, whatever
+// their value); a mouse that asks for the byte again gets it once more
+// (RESEND when it asks a second time).
+fn tell(port: *Port, byte: usize) -> usize {
+    const send = port.*.wire.send
+    var sent: usize = 0
+    while sent < 2 {
+        if !command(port, TO_AUX) || !settle(port) { return NONE }
+        send(byte)
+        const until = deadline(port, ANSWER_MS)
+        var answer: usize = NONE
+        var beside: usize = 0
+        while beside < BESIDE {
+            answer = next(port, until)
+            if answer == NONE || answer == ACK || answer == RESEND || answer == ERROR { break }
+            answer = NONE
+            beside += 1
+        }
+        if answer != RESEND { return answer }
+        sent += 1
+    }
+    return RESEND
+}
+
+// A sample rate set: whether the mouse took it.
+fn rate(port: *Port, value: usize) -> bool { return tell(port, SET_RATE) == ACK && tell(port, value) == ACK }
+
+// The mouse's id (0 a standard one, 3 with a wheel, 4 with five
+// buttons); NONE when it does not say.
+fn identity(port: *Port) -> usize {
+    if tell(port, GET_ID) != ACK { return NONE }
+    return next(port, deadline(port, ANSWER_MS))
+}
+
+// The IntelliMouse knock: which kind of packets the mouse sends from here
+// on.
+fn knock(port: *Port) -> u8 {
+    if !(rate(port, 200) && rate(port, 100) && rate(port, 80)) { return ps2mouse.STANDARD }
+    const first = identity(port)
+    if first != 3 && first != 4 { return ps2mouse.STANDARD }
+    if !(rate(port, 200) && rate(port, 200) && rate(port, 80)) { return ps2mouse.WHEEL }
+    var second = identity(port)
+    if second == NONE { second = identity(port) }
+    if second != 4 { return ps2mouse.WHEEL }
+    // (An Explorer 4.0's wheel tilts once it is asked so; a mouse that
+    // knows nothing of it takes three sample rates.)
+    _ = rate(port, 200) && rate(port, 80) && rate(port, 40)
+    return ps2mouse.FIVE_BUTTONS
+}
+
+// The auxiliary port on, the mouse at its defaults (which ends its
+// reporting) and asked for its wheel, the port's interrupt on in the
+// controller's configuration, and the mouse reporting. What was found is
+// in `port` (found, kind, reporting, said), and the keyboard's bytes
+// read meanwhile (strays).
+pub fn bringUp(port: *Port, wire: Wire) -> void {
+    port.*.wire = wire
+    port.*.found = Found.no_controller
+    port.*.kind = ps2mouse.STANDARD
+    port.*.reporting = false
+    port.*.said = NONE
+    port.*.strayCount = 0
+    const status = wire.status
+    if status() == 0xFF { return }
+    drain(port)
+    port.*.found = Found.deaf
+    if !command(port, ENABLE_AUX) { return }
+    const read = configuration(port)
+    if read == NONE { return }
+    // (The auxiliary port's clock on, bit 5 clear; its interrupt, bit 1,
+    // not yet.)
+    const asking = read & 0xDD
+    if !configure(port, asking) { return }
+    var defaults = tell(port, SET_DEFAULTS)
+    if defaults == RESEND || defaults == ERROR {
+        // (A reporting mouse's packet can say just that: two counts to
+        // the left and two up are 0xFE twice. It has taken the command
+        // all the same and is quiet after it; asked once more, a mouse
+        // acknowledges and a port with nothing on it says the same
+        // again.)
+        quiet(port)
+        defaults = tell(port, SET_DEFAULTS)
+    }
+    if defaults != ACK {
+        port.*.found = Found.no_mouse
+        port.*.said = defaults
+        _ = configure(port, asking | 0x02)
+        drain(port)
+        return
+    }
+    port.*.found = Found.mouse
+    quiet(port)
+    port.*.kind = knock(port)
+    // (The knock left the sample rate at its last number.)
+    _ = rate(port, 100)
+    const interrupting = configure(port, asking | 0x02)
+    port.*.reporting = interrupting && tell(port, ENABLE_REPORTING) == ACK
+    drain(port)
+}
