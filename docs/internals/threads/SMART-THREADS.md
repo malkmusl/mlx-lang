@@ -5165,7 +5165,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with five rules the design had not written down, now in RT 2.3 and 2.5 |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |

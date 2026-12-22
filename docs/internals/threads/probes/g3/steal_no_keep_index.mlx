@@ -1,0 +1,611 @@
+// Gate G3 (SMART-THREADS 4.4; the critic's H3, RT 2.3 and 2.4): a thief
+// between its two compare-exchanges. Every interleaving of three threads,
+// explored exhaustively (a depth-first search over the states, each state
+// seen once; a state is the bytes below, kept as a 64-bit fingerprint):
+//
+//   the owner   an outside thread (or a worker) with one Chase-Lev deque
+//               (RT 2.3, 2.4): two scopes one after the other, each spawns
+//               two tasks on two job records (the second scope uses the
+//               first one's records again), pops once (scope 1), joins both
+//               (the join rule: one compare-exchange claims an unstarted
+//               job, else it waits for done), pops what is left of its
+//               deque (RT 2.3: before a slot is given back) and ends the
+//               scope
+//   2 thieves   ATTEMPTS steals each: top read, bottom read, the buffer's
+//               pointer read, the entry read, compare-exchange on top, then
+//               (the window) compare-exchange on the job's word from
+//               (generation, queued) to (generation, running), the run, done
+//
+// The deque starts with a buffer of one entry and grows to one of two (so
+// a push grows it and a later index wraps); indices are never reset.
+// A deque entry holds the job record and the generation the record had
+// when the entry was pushed (a record index and a 32-bit generation in
+// one 8-byte word, as the free list's head).
+//
+// What is checked, after every step:
+//   1 POSITION  a steal or a pop took index t of the deque and came back
+//               with an entry that is not the one at t (that one is lost,
+//               the returned one is seen twice)
+//   2 OTHER     a claim succeeded on a record that holds another job than
+//               the entry's
+//   3 TWICE     a job ran twice
+//   4 SCOPE     a job ran after its scope ended
+//   5 DEADREAD  a thief read a scope that had ended (READ_BEFORE_CLAIM)
+//   6 FREED     a thief read a buffer that a grow had given back
+//   7 STUCK     no thread can move and the owner has not ended
+//   8 LOST      every thread ended and a job never ran
+// Exits 13 when every state passes; 2 at the first fault, with the
+// interleaving that leads to it; 3 when the table of states is full.
+//
+// The switches (one off at a time in run.sh) are the design's rules:
+//   ENTRY_GEN = false       an entry holds only the record; the thief takes
+//                           the generation from the record when it claims
+//   TYPE_STABLE = false     a scope's records go back to a cache that
+//                           carves them again: the generation starts over
+//                           (H3 as the critic found it)
+//   KEEP_BUFFER = false     a grow gives the old buffer back at once and it
+//                           is used for something else
+//   KEEP_INDEX = false      the deque's indices start again at 0 when it is
+//                           empty at a scope's end (a slot given back and
+//                           taken again, its header set up anew)
+//   CLAIM_FIRST = false     the thief reads the job's scope (its cancel
+//                           word) between its two compare-exchanges
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const ENTRY_GEN: bool = true
+const TYPE_STABLE: bool = true
+const KEEP_BUFFER: bool = true
+const KEEP_INDEX: bool = false
+const CLAIM_FIRST: bool = true
+
+const ATTEMPTS: u8 = 2
+const THIEVES: usize = 2
+const THREADS: usize = 3          // 0: the owner, 1 and 2: thieves
+
+// The state, as bytes.
+const N: usize = 64
+const TOP: usize = 0
+const BOTTOM: usize = 1
+const CUR: usize = 2              // the buffer in use: 0 (one entry) or 1 (two)
+const BUF0: usize = 3             // 1 entry
+const BUF1: usize = 4             // 2 entries
+const GEN: usize = 6              // 2 records: generation
+const STATE: usize = 8            // 2 records: FREE, QUEUED, RUNNING, DONE
+const HOLDS: usize = 10           // 2 records: which job (model's own)
+const RAN: usize = 12             // 5 jobs (1 to 4): how often run
+const ENDED: usize = 17           // 2 scopes: ended
+const EGEN: usize = 19            // 5 jobs: the generation its entry holds
+const OP: usize = 24              // the owner: its operation, its sub-step
+const SUB: usize = 25
+const OT: usize = 26              // the owner's top, bottom, entry
+const OB: usize = 27
+const OE: usize = 28
+const THIEF: usize = 32           // 8 bytes a thief: PC, T, B, BID, E, LEFT
+const PC: usize = 0
+const TT: usize = 1
+const TB: usize = 2
+const TBID: usize = 3
+const TE: usize = 4
+const LEFT: usize = 5
+
+const FREE: u8 = 0
+const QUEUED: u8 = 1
+const RUNNING: u8 = 2
+const DONE: u8 = 3
+const GARBAGE: u8 = 0xFF
+
+// The owner's program.
+const SPAWN: u8 = 1
+const PUSH: u8 = 2
+const POP: u8 = 3
+const JOIN: u8 = 4
+const DRAIN: u8 = 5
+const ENDSCOPE: u8 = 6
+const FINISHED: u8 = 7
+const OPS: usize = 18
+const opKind: [OPS]u8 = [OPS]u8{ SPAWN, PUSH, SPAWN, PUSH, POP, JOIN, JOIN, DRAIN, ENDSCOPE, SPAWN, PUSH, SPAWN, PUSH, JOIN, JOIN, DRAIN, ENDSCOPE, FINISHED }
+const opJob: [OPS]u8 = [OPS]u8{ 1, 1, 2, 2, 0, 2, 1, 0, 0, 3, 3, 4, 4, 4, 3, 0, 1, 0 }
+const jobRecord: [5]u8 = [5]u8{ 0, 0, 1, 0, 1 }
+const jobScope: [5]u8 = [5]u8{ 0, 0, 0, 1, 1 }
+
+var fault: usize = 0
+var states: usize = 0
+var steps: usize = 0
+var ends: usize = 0
+var deepest: usize = 0
+var thiefClaims: usize = 0
+var windowsSeen: usize = 0        // a claim made after the job's own scope ended or its record changed hands
+
+const TABLE: usize = 1 << 22
+var table: [TABLE]u64 = undefined
+
+// The path to the state being explored.
+var pathWho: [512]u8 = undefined
+var pathOp: [512]u8 = undefined
+var pathSub: [512]u8 = undefined
+
+fn size(bid: u8) -> u8 { return if bid == 0 { 1 } else { 2 } }
+
+fn slot(s: *[N]u8, bid: u8, index: u8) -> usize {
+    if bid == 0 { return BUF0 }
+    return BUF1 + @intCast(usize, index % 2)
+}
+
+fn entryAt(s: *[N]u8, bid: u8, index: u8) -> u8 { return s.*[slot(s, bid, index)] }
+
+// The claim: one compare-exchange of the record's word from
+// (generation, queued) to (generation, running).
+fn claim(s: *[N]u8, record: usize, generation: u8) -> bool {
+    if s.*[STATE + record] != QUEUED || s.*[GEN + record] != generation { return false }
+    s.*[STATE + record] = RUNNING
+    return true
+}
+
+// What runs is what the record holds now.
+fn run(s: *[N]u8, record: usize, job: u8) -> void {
+    const holds = s.*[HOLDS + record]
+    if holds != job && fault == 0 { fault = 2 }
+    s.*[RAN + @intCast(usize, holds)] += 1
+    if s.*[RAN + @intCast(usize, holds)] > 1 && fault == 0 { fault = 3 }
+    if s.*[ENDED + @intCast(usize, jobScope[holds])] != 0 && fault == 0 { fault = 4 }
+}
+
+fn generationFor(s: *[N]u8, job: u8) -> u8 {
+    if ENTRY_GEN { return s.*[EGEN + @intCast(usize, job)] }
+    return s.*[GEN + @intCast(usize, jobRecord[job])]
+}
+
+fn ownerEnabled(s: *[N]u8) -> bool {
+    const kind = opKind[s.*[OP]]
+    if kind == FINISHED { return false }
+    if kind == JOIN && s.*[SUB] == 3 {
+        // Waiting for a job that runs elsewhere.
+        const job = opJob[s.*[OP]]
+        return s.*[STATE + @intCast(usize, jobRecord[job])] == DONE
+    }
+    return true
+}
+
+fn next(s: *[N]u8) -> void {
+    s.*[OP] += 1
+    s.*[SUB] = 0
+}
+
+// One pop of the owner's own deque (RT 2.4, Chase-Lev): sub-steps 0 to 6;
+// returns true when the pop is over.
+fn popStep(s: *[N]u8) -> bool {
+    const sub = s.*[SUB]
+    if sub == 0 {
+        s.*[OB] = s.*[BOTTOM] -% 1
+        s.*[BOTTOM] = s.*[OB]
+        s.*[SUB] = 1
+        return false
+    }
+    if sub == 1 {
+        s.*[OT] = s.*[TOP]
+        s.*[SUB] = 2
+        return false
+    }
+    const t = s.*[OT]
+    const b = s.*[OB]
+    if sub == 2 {
+        // (Indices are small and never wrap in the model; b = t - 1 is
+        // "below top".)
+        if b == 255 || t > b {
+            s.*[BOTTOM] = b +% 1
+            return true
+        }
+        s.*[OE] = entryAt(s, s.*[CUR], b)
+        if t < b {
+            s.*[SUB] = 4
+            return false
+        }
+        // The last entry: a compare-exchange on top against the thieves.
+        if s.*[TOP] == t {
+            s.*[TOP] = t + 1
+            s.*[SUB] = 3
+        } else {
+            s.*[OE] = 0
+            s.*[SUB] = 3
+        }
+        return false
+    }
+    if sub == 3 {
+        s.*[BOTTOM] = b + 1
+        if s.*[OE] == 0 { return true }
+        s.*[SUB] = 4
+        return false
+    }
+    const job = s.*[OE]
+    const record = @intCast(usize, jobRecord[job])
+    if sub == 4 {
+        if claim(s, record, generationFor(s, job)) {
+            s.*[SUB] = 5
+            return false
+        }
+        return true
+    }
+    if sub == 5 {
+        run(s, record, job)
+        s.*[SUB] = 6
+        return false
+    }
+    s.*[STATE + record] = DONE
+    return true
+}
+
+fn ownerStep(s: *[N]u8) -> void {
+    const op = s.*[OP]
+    const kind = opKind[op]
+    const job = opJob[op]
+    const sub = s.*[SUB]
+    if kind == SPAWN {
+        // The record used again: its fields, then (generation + 1, queued)
+        // stored last.
+        const record = @intCast(usize, jobRecord[job])
+        s.*[GEN + record] += 1
+        s.*[STATE + record] = QUEUED
+        s.*[HOLDS + record] = job
+        s.*[EGEN + @intCast(usize, job)] = s.*[GEN + record]
+        next(s)
+        return
+    }
+    if kind == PUSH {
+        if sub == 0 {
+            s.*[OT] = s.*[TOP]
+            s.*[OB] = s.*[BOTTOM]
+            s.*[SUB] = 1
+            return
+        }
+        if sub == 1 {
+            // Full: grow (the entries t to b - 1 copied into the larger
+            // buffer, which is then the one in use).
+            const t = s.*[OT]
+            const b = s.*[OB]
+            if b - t > size(s.*[CUR]) - 1 {
+                if s.*[CUR] == 1 {
+                    fault = 9
+                    return
+                }
+                var k = t
+                while k < b {
+                    s.*[slot(s, 1, k)] = entryAt(s, 0, k)
+                    k += 1
+                }
+                s.*[CUR] = 1
+                if !KEEP_BUFFER { s.*[BUF0] = GARBAGE }
+            }
+            s.*[SUB] = 2
+            return
+        }
+        if sub == 2 {
+            s.*[slot(s, s.*[CUR], s.*[OB])] = job
+            s.*[SUB] = 3
+            return
+        }
+        s.*[BOTTOM] = s.*[OB] + 1
+        next(s)
+        return
+    }
+    if kind == POP {
+        if popStep(s) { next(s) }
+        return
+    }
+    if kind == DRAIN {
+        if sub == 0 && s.*[TOP] >= s.*[BOTTOM] {
+            next(s)
+            return
+        }
+        if popStep(s) { s.*[SUB] = 0 }
+        return
+    }
+    if kind == JOIN {
+        const record = @intCast(usize, jobRecord[job])
+        if sub == 0 {
+            if s.*[STATE + record] == DONE {
+                next(s)
+                return
+            }
+            if claim(s, record, s.*[EGEN + @intCast(usize, job)]) {
+                s.*[SUB] = 1
+                return
+            }
+            s.*[SUB] = 3
+            return
+        }
+        if sub == 1 {
+            run(s, record, job)
+            s.*[SUB] = 2
+            return
+        }
+        if sub == 2 {
+            s.*[STATE + record] = DONE
+            next(s)
+            return
+        }
+        // sub 3: the wait has seen done.
+        next(s)
+        return
+    }
+    if kind == ENDSCOPE {
+        const scope = @intCast(usize, job)
+        s.*[ENDED + scope] = 1
+        if !TYPE_STABLE {
+            // The records' chunk back to a cache, carved again: the
+            // generation starts over.
+            var r: usize = 0
+            while r < 2 {
+                if jobScope[s.*[HOLDS + r]] == job {
+                    s.*[GEN + r] = 0
+                    s.*[STATE + r] = FREE
+                }
+                r += 1
+            }
+        }
+        if !KEEP_INDEX && s.*[TOP] == s.*[BOTTOM] {
+            s.*[TOP] = 0
+            s.*[BOTTOM] = 0
+        }
+        next(s)
+        return
+    }
+}
+
+fn thiefEnabled(s: *[N]u8, k: usize) -> bool {
+    const at = THIEF + 8 * k
+    return s.*[at + PC] != 0 || s.*[at + LEFT] != 0
+}
+
+fn attemptOver(s: *[N]u8, at: usize) -> void {
+    s.*[at + PC] = 0
+}
+
+// A thief: PC 0 top read, 1 bottom read, 2 the buffer's pointer read,
+// 3 the entry read, 4 compare-exchange on top, 5 (CLAIM_FIRST = false)
+// the scope read, 6 the claim, 7 the run, 8 done.
+fn thiefStep(s: *[N]u8, k: usize) -> void {
+    const at = THIEF + 8 * k
+    const pc = s.*[at + PC]
+    if pc == 0 {
+        s.*[at + LEFT] -= 1
+        s.*[at + TT] = s.*[TOP]
+        s.*[at + PC] = 1
+        return
+    }
+    if pc == 1 {
+        s.*[at + TB] = s.*[BOTTOM]
+        if s.*[at + TT] >= s.*[at + TB] {
+            attemptOver(s, at)
+            return
+        }
+        s.*[at + PC] = 2
+        return
+    }
+    if pc == 2 {
+        s.*[at + TBID] = s.*[CUR]
+        s.*[at + PC] = 3
+        return
+    }
+    if pc == 3 {
+        const e = entryAt(s, s.*[at + TBID], s.*[at + TT])
+        if e == GARBAGE {
+            fault = 6
+            return
+        }
+        s.*[at + TE] = e
+        s.*[at + PC] = 4
+        return
+    }
+    if pc == 4 {
+        const t = s.*[at + TT]
+        if s.*[TOP] != t {
+            attemptOver(s, at)
+            return
+        }
+        s.*[TOP] = t + 1
+        // Index t is taken: its entry is the one in the buffer in use.
+        if entryAt(s, s.*[CUR], t) != s.*[at + TE] && fault == 0 { fault = 1 }
+        s.*[at + PC] = if CLAIM_FIRST { 6 } else { 5 }
+        return
+    }
+    const job = s.*[at + TE]
+    const record = @intCast(usize, jobRecord[job])
+    if pc == 5 {
+        if s.*[ENDED + @intCast(usize, jobScope[job])] != 0 && fault == 0 { fault = 5 }
+        s.*[at + PC] = 6
+        return
+    }
+    if pc == 6 {
+        if s.*[ENDED + @intCast(usize, jobScope[job])] != 0 || s.*[HOLDS + record] != job { windowsSeen += 1 }
+        if claim(s, record, generationFor(s, job)) {
+            thiefClaims += 1
+            s.*[at + PC] = 7
+            return
+        }
+        attemptOver(s, at)
+        return
+    }
+    if pc == 7 {
+        run(s, record, job)
+        s.*[at + PC] = 8
+        return
+    }
+    s.*[STATE + record] = DONE
+    attemptOver(s, at)
+}
+
+fn enabled(s: *[N]u8, who: usize) -> bool {
+    if who == 0 { return ownerEnabled(s) }
+    return thiefEnabled(s, who - 1)
+}
+
+fn step(s: *[N]u8, who: usize) -> void {
+    if who == 0 {
+        ownerStep(s)
+        return
+    }
+    thiefStep(s, who - 1)
+}
+
+fn fingerprint(s: *[N]u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    var k: usize = 0
+    while k < N {
+        h ^= @intCast(u64, s.*[k])
+        h *%= 1099511628211
+        k += 1
+    }
+    h ^= h >> 29
+    h *%= 0xbf58476d1ce4e5b9
+    h ^= h >> 32
+    if h == 0 { h = 1 }
+    return h
+}
+
+// True when the state is new (and now kept).
+fn insert(s: *[N]u8) -> bool {
+    const h = fingerprint(s)
+    var at = @intCast(usize, h % @intCast(u64, TABLE))
+    var probes: usize = 0
+    while table[at] != 0 {
+        if table[at] == h { return false }
+        at = (at + 1) % TABLE
+        probes += 1
+        if probes > 4096 {
+            report()
+            _ = linux.syscall1(231, 3)
+        }
+    }
+    table[at] = h
+    states += 1
+    if states > TABLE / 10 * 7 {
+        report()
+        _ = linux.syscall1(231, 3)
+    }
+    return true
+}
+
+fn explore(s: *[N]u8, depth: usize) -> void {
+    if depth > deepest { deepest = depth }
+    var any = false
+    var who: usize = 0
+    while who < THREADS {
+        if enabled(s, who) {
+            any = true
+            var copy: [N]u8 = s.*
+            pathWho[depth] = @intCast(u8, who)
+            if who == 0 {
+                pathOp[depth] = copy[OP]
+                pathSub[depth] = copy[SUB]
+            } else {
+                pathOp[depth] = copy[THIEF + 8 * (who - 1) + PC]
+                pathSub[depth] = copy[THIEF + 8 * (who - 1) + TT]
+            }
+            step(&copy, who)
+            steps += 1
+            if fault != 0 { found(depth + 1) }
+            if insert(&copy) { explore(&copy, depth + 1) }
+        }
+        who += 1
+    }
+    if !any {
+        ends += 1
+        if opKind[s.*[OP]] != FINISHED {
+            fault = 7
+            found(depth)
+        }
+        var job: usize = 1
+        while job < 5 {
+            if s.*[RAN + job] != 1 {
+                fault = 8
+                found(depth)
+            }
+            job += 1
+        }
+    }
+}
+
+const opName: [8][]const u8 = [8][]const u8{ "", "spawn job ", "push job ", "pop", "join job ", "drain", "end scope ", "end" }
+const pcName: [9][]const u8 = [9][]const u8{ "reads top", "reads bottom", "reads the buffer's pointer", "reads the entry", "compare-exchange on top", "reads the job's scope", "claims (compare-exchange on the job)", "runs the job", "stores done" }
+const faultName: [10][]const u8 = [10][]const u8{ "", "POSITION: a steal or pop came back with an entry that is not the one at the index it took", "OTHER: a claim succeeded on a record that holds another job than the entry's", "TWICE: a job ran twice", "SCOPE: a job ran after its scope ended", "DEADREAD: a thief read a scope that had ended", "FREED: a thief read a buffer that a grow gave back", "STUCK: nothing can move and the owner has not ended", "LOST: a job never ran", "model: a second grow" }
+
+fn found(depth: usize) -> void {
+    write("fault ")
+    write(faultName[fault])
+    write("\ninterleaving:\n")
+    var k: usize = 0
+    while k < depth {
+        const who = pathWho[k]
+        if who == 0 {
+            const kind = opKind[pathOp[k]]
+            write("  owner: ")
+            write(opName[kind])
+            if kind == SPAWN || kind == PUSH || kind == JOIN { number(@intCast(usize, opJob[pathOp[k]])) }
+            if kind == ENDSCOPE { number(@intCast(usize, opJob[pathOp[k]]) + 1) }
+            write(" (step ")
+            number(@intCast(usize, pathSub[k]))
+            write(")\n")
+        } else {
+            write("  thief ")
+            number(@intCast(usize, who))
+            write(": ")
+            write(pcName[pathOp[k]])
+            write(" (its top ")
+            number(@intCast(usize, pathSub[k]))
+            write(")\n")
+        }
+        k += 1
+    }
+    report()
+    _ = linux.syscall1(231, 2)
+}
+
+fn write(text: []const u8) -> void { _ = linux.syscall3(1, 2, @intFromPtr(text.pointer), text.length) }
+
+fn number(value: usize) -> void {
+    var text: [24]u8 = undefined
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        text[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    _ = linux.syscall3(1, 2, @intFromPtr(&text) + k, 24 - k)
+}
+
+fn say(label: []const u8, value: usize) -> void {
+    write(label)
+    number(value)
+    write("\n")
+}
+
+fn report() -> void {
+    say("states ", states)
+    say("steps ", steps)
+    say("final states ", ends)
+    say("longest interleaving ", deepest)
+    say("thieves' claims ", thiefClaims)
+    say("claims tried after the job's scope ended or its record changed hands ", windowsSeen)
+}
+
+pub fn main() -> u8 {
+    var s: [N]u8 = undefined
+    var k: usize = 0
+    while k < N {
+        s[k] = 0
+        k += 1
+    }
+    var t: usize = 0
+    while t < THIEVES {
+        s[THIEF + 8 * t + LEFT] = ATTEMPTS
+        t += 1
+    }
+    _ = insert(&s)
+    explore(&s, 0)
+    report()
+    _ = linux.syscall1(231, 13)
+    return 13
+}

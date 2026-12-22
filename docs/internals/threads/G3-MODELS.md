@@ -19,9 +19,9 @@ the park model. Each is said where it is made below.
 
 | Model | Method | Bound | Result as written | Rules taken out, one at a time |
 |---|---|---|---|---|
-| `rt3/park.mlx` with its join round | host threads (main and 6 worker slots), a random delay between steps so that each window is open for microseconds; 30,000 rounds | the windows a random run hits; one queue for all deques; no step 3 (help) in the join | exits 13, three runs | 5 of the join round, 6 of round 3: below |
-| `g3/joinword.mlx` | every interleaving (a depth-first search over the states, each state once) | 5 threads, two scenarios, about 640 states each | exits 13 | 5, each caught |
-| `g3/steal.mlx` | every interleaving, as above | an owner over two scopes of two tasks, two thieves of two steals each (three in the wider run); a deque of 1 then 2 entries | exits 13 | 5, each caught |
+| `rt3/park.mlx` with its join round | host threads (main and 6 worker slots), a random delay between steps so that each window is open for microseconds; 30,000 rounds | the windows a random run hits; one queue for all deques; no step 3 (help) in the join | exits 13, three runs | 5 of the join round, each caught in every run; round 3's 6 as before (1.4) |
+| `g3/joinword.mlx` | every interleaving (a depth-first search over the states, each state once) | 5 threads, two scenarios: 426 and 643 states | exits 13 | 5, each caught |
+| `g3/steal.mlx` | every interleaving, as above | an owner over two scopes of two tasks, two thieves of two steals each: 1.8 million states; three steals each: 7.5 million; a deque of 1 then 2 entries | exits 13, both bounds | 5, each caught |
 
 `probes/rt3/run.sh` and `probes/g3/run.sh` build every variant from the
 model with `sed` (the variants' sources are kept beside the models, as
@@ -33,7 +33,8 @@ under `nice -n 15`, on the shared 4-processor build machine.
 
 The park model of round 3 (RT 2.3, the park protocol: searchers, the
 parked stack, the second look, a push's step b, retirement after 150 µs
-parked) with a third kind of round, the join round, every fifth round:
+parked) with a third kind of round, the join round, in two of every
+five rounds (a full one and a quick one):
 
 1. The main thread pushes TARGET (2) parents. A worker that takes a
    parent uses a child record again (its generation one more, state
@@ -54,8 +55,13 @@ Right after it comes a quick join round: the gate open from the start, so
 that children end while their parents are between the bit and the wait.
 A finisher sometimes waits about a millisecond between its exchange and
 its wake, so that its wake comes after its parent's join returned and the
-next round used the record again. The bound of 6 slots is two more than
-the round needs at once.
+next round used the record again; with `FINISH_XCHG` off it sometimes
+waits between its load and its store. A joiner's wait has no deadline, so
+a lost wake is a joiner asleep for ever, which the main thread's wait of
+two seconds sees (exit 2). The bound of 6 slots is two more than the
+round needs at once. An inline run at a spawn takes back the pusher's own
+entry (2.3, step b), not the queue's top, which would be another thread's
+task in a model with one queue for all deques.
 
 New exits: 6 when a join returned while its child had not ended; 4 when
 the main thread ran inline a task that waits for the gate, which the
@@ -63,18 +69,17 @@ main thread opens later (a task that waits for its scope's body: E7018
 refuses it in a program; in the model it ends the run instead of
 hanging it).
 
-Figures of the run as written (one run of the three; the others are the
-same within a few percent): see 1.4.
+Figures of the runs: 1.4.
 
 The switches of the join round, each off in a variant:
 
 | Switch | Off means | Exits |
 |---|---|---|
-| `JOIN_COUNTS` | a join's park is not counted (2.5 as round 3 wrote it) | see 1.4 |
-| `BIT_CAS` | bit 31 set by a store of the value read | see 1.4 |
-| `FINISH_XCHG` | the finisher loads, then stores done | see 1.4 |
-| `FINISH_WAKE` | the finisher never wakes | see 1.4 |
-| `RECHECK` | a joiner whose wait returned takes its child for ended | see 1.4 |
+| `JOIN_COUNTS` | a join's park is not counted (2.5 as round 3 wrote it) | 2, every run: the plain task stays queued, nobody started |
+| `BIT_CAS` | bit 31 set by a store of the value read | 2, every run: a joiner asleep for ever |
+| `FINISH_XCHG` | the finisher loads, then stores done | 2, every run: the same |
+| `FINISH_WAKE` | the finisher never wakes | 2, every run: the same |
+| `RECHECK` | a joiner whose wait returned takes its child for ended | 6, every run: a stale wake ended a join early |
 
 What the bound does not cover: one queue stands for every deque and the
 inbox, and "more is queued" is a global count, where the design has
@@ -171,7 +176,83 @@ states with the same fingerprint would hide the second one's subtree
 
 ### 1.4 The runs
 
-(Filled in from the runs below.)
+All on the shared 4-processor build machine, one program at a time,
+under `nice -n 15`, with `OUT` in a scratch directory.
+
+**`rt3/run.sh`**: every variant three times, each bounded to 300 s (a
+passing run takes some 20 to 30 s):
+
+| Variant | Exits (three runs) | What it shows |
+|---|---|---|
+| `all_on` | 13, 13, 13 | the protocol with the join round |
+| `no_rescan` | 13, 13, 13 | as in round 3: the task waits for the retire deadline, then the retiring worker's look finds it |
+| `no_push_test` | 2, 4, 4 | round 3: "ends, tasks run inline". With the join round the main thread, finding no worker to start, runs a parent or a child itself, which waits for the gate the main thread opens later (exit 4; a program cannot write this wait, E7018, but a pool that starts no spare for a join round leaves the scope body to run what should have had a worker) |
+| `no_retire_rescan` | 13, 13, 13 | as in round 3: more starts (22,014 against 16,116) |
+| `no_inline` | 13, 13, 13 | with 6 slots a worker can always be started: nothing was run inline in any variant that passed |
+| `round2_push` | 2, 2, 2 | as in round 3 |
+| `no_second_look` | 2, 2, 2 | as in round 3 |
+| `no_join_counts` | 2, 2, 2 | G3.1 |
+| `no_bit_cas` | 2, 2, 2 | G3.2 |
+| `no_finish_xchg` | 2, 2, 2 | G3.2 |
+| `no_finish_wake` | 2, 2, 2 | G3.2 |
+| `no_recheck` | 6, 6, 6 | G3.2 |
+
+Figures of `all_on` (three runs): 82,200 to 82,800 wakes, 16,100 to
+17,000 starts and as many retirements, 14 to 19 tasks found at the second
+look, 6,400 to 6,500 by a retiring worker, none run inline; of 6,000 join
+rounds 865 to 885 had both parents parked when the plain task was pushed
+(the others had a parent that claimed its own child: no thief came within
+its moment); 24,000 parents, of which 5,800 to 6,000 parked, 11,300 to
+11,500 claimed their child and 6,600 to 6,700 found it done; 5,760 to
+6,000 finisher wakes, of which 10 to 14 came after the record was used
+again, and 1 to 4 park returns with the child not done (each followed by
+a park again). So the rare window of G3.2 was hit about ten times a run,
+and `no_recheck` failed on it every time.
+
+(Round 3's figures in RT 0.2, 500 tasks found at the second look, are of
+4 slots without the join round; with 6 slots most searchers find work
+before they park.)
+
+**`g3/run.sh`**: each model once (they are exhaustive), each variant
+with one rule off:
+
+| Model | Variant | Exits | States | Time |
+|---|---|---|---|---|
+| `joinword` | `all_on` | 13 | A: 426 (5 final), B: 643 (6 final); B saw 4 waits return with the child not done | 0.1 s |
+| | `no_join_counts` | 2: STUCK in A | 201 | |
+| | `no_bit_cas` | 2: STUCK in A | 288 | |
+| | `no_finish_xchg` | 2: STUCK in A | 291 | |
+| | `no_finish_wake` | 2: STUCK in A | 213 | |
+| | `no_recheck` | 2: EARLY in B | A passes (422), B 370 | |
+| `steal` | `all_on` | 13 | 1,836,143 (7,885 final, longest interleaving 71 steps); 67,100 claims by thieves, 187,498 claims tried in the window after the job's scope ended or its record changed hands, all failing | 2.3 s |
+| | `no_entry_gen` | 2: OTHER | 261,413 | |
+| | `no_type_stable` | 2: OTHER | 261,413 | |
+| | `no_keep_buffer` | 2: FREED | 713,494 | |
+| | `no_keep_index` | 2: POSITION | 115,131 | |
+| | `no_claim_first` | 2: DEADREAD | 2,188 | |
+| `steal_wide` (three steals a thief, a table of 2^25) | `all_on` | 13 | 7,529,533 (13,326 final, longest 75); 233,158 thief claims, 531,722 tried in the window | 9.9 s |
+
+The chance that two of 7.5 million states share a 64-bit fingerprint
+(and one subtree went unexplored) is about 1.5 x 10^-6.
+
+The interleavings the variants print (in the `.txt` beside each program)
+are the ones section 2 tells. Two of them in the model's own terms:
+
+- `joinword`, `RECHECK` off, scenario B: J claims nothing (W took child
+  1), parks with the bit; W ends child 1 (exchange, old value with the
+  bit) but has not woken yet; J's wait returns at once (the word changed),
+  its join returns, it uses the record for child 2; W2 claims child 2;
+  J parks on it with the bit; **now W wakes**, for child 1: J's wait
+  returns, J takes child 2 for ended while W2 still runs it.
+- `steal`, `KEEP_INDEX` off: the owner drains scope 1's deque; thief 1
+  reads `top` = 0 while the drain's pop is under way and `bottom` once
+  it is done, and stops; the deque, empty, is set back to 0 at the
+  scope's end; the thief reads the buffer and the entry at index 0 while
+  scope 2 pushes job 3; scope 2 pushes jobs 3 and
+  4, joins and drains them; the deque, empty, is set back to 0 again;
+  thief 1's compare-exchange on `top` from 0 succeeds: it takes index 0
+  of an empty deque, with an entry it read in between, and `top` is past
+  `bottom`.
 
 ## 2. What the models found in the design
 

@@ -20,18 +20,44 @@
 //   blocked  TARGET tasks that wait "in the kernel" for a gate, then one
 //            plain task pushed while every worker is blocked (the critic's
 //            F4 (b)); the gate opens when that task ran
+//   join     (gate G3, H1) TARGET parents, each of which spawns a child
+//            and joins it (2.3, the join rule without step 3's help);
+//            the children are taken by other workers and wait "in the
+//            kernel" for the gate, so the parents park in their joins on
+//            the children's state words (bit 31 set, the finisher wakes);
+//            then one plain task is pushed while every worker is in one
+//            wait or the other; the gate opens when it ran. The child
+//            records are used again every join round (a generation more),
+//            so a finisher's wake that comes late meets the next round's
+//            joiner on the same word.
+// (Right after each join round comes a quick one: the gate open from the
+// start, so that children end while their parents park, and a finisher's
+// wake can come after its parent's join returned and the next round used
+// the record again.)
 // Exits 13 when every round completes; 2 when a task stayed queued with
-// nobody to run it (the main thread's wait timed out).
+// nobody to run it (the main thread's wait timed out); 6 when a join
+// returned while its child had not ended; 4 when the main thread ran a
+// waiting task inline and so waited for itself (see waitGate).
 // The three switches turn one rule off each (build with sed, see run.sh):
 //   RESCAN = false        step (2) left out: the critic's F4 (a)
 //   PUSH_TEST = false     a push starts a worker only below the target (the
 //                         round-2 text): F4 (b)
 //   RETIRE_RESCAN = false a retiring worker does not look again: F4 (c)
 //   INLINE = false        a spawn never runs its task itself
+// and the join round's rules (gate G3):
+//   JOIN_COUNTS = false   a join's park is not counted as blocked (2.5 as
+//                         round 3 wrote it; the critic's H1)
+//   BIT_CAS = false       the joiner sets bit 31 with a plain store of the
+//                         value it read, not a compare-exchange
+//   FINISH_XCHG = false   the finisher reads the state, then stores done (two
+//                         steps), not one exchange that returns bit 31
+//   FINISH_WAKE = false   the finisher never wakes a parked joiner
+//   RECHECK = false       a joiner whose wait returned takes the child for
+//                         ended without reading its state again
 // Between the steps every thread waits a random short while (jitter), so
 // that the windows a real pool has for a few nanoseconds are open for
 // microseconds here: the protocol must hold for any timing.
-const bootstrap = @import("../../../../../../../../home/user/mlx-lang/std/bootstrap/root.mlx")
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
 const linux = bootstrap.linux
 const thread = linux.thread
 
@@ -39,13 +65,42 @@ const RESCAN: bool = false
 const PUSH_TEST: bool = true
 const RETIRE_RESCAN: bool = true
 const INLINE: bool = true
+const JOIN_COUNTS: bool = true
+const BIT_CAS: bool = true
+const FINISH_XCHG: bool = true
+const FINISH_WAKE: bool = true
+const RECHECK: bool = true
+const JOIN_ROUND: bool = true
 
-const SLOTS: usize = 4          // the pool's bound
+const SLOTS: usize = 6          // the pool's bound (the join round has 2 x TARGET in waits and one more task)
 const TARGET: u32 = 2
 const ROUNDS: usize = 30000
 const QUEUE: usize = 64
 const PLAIN: usize = 1
 const BLOCKING: usize = 2
+const PARENT: usize = 3         // (+ 8 x its number) spawns its child and joins it
+const CHILD: usize = 4          // (+ 8 x its number) a kernel wait for the gate, then the end
+const KINDS: usize = 8
+
+// The children's records: the state word (2.3's Job.state) and, as the
+// model's own bookkeeping, the generation (one more each time the record
+// is used again).
+const QUEUED: u32 = 1
+const RUNNING: u32 = 2
+const DONE: u32 = 3
+const PARKED: u32 = 0x80000000  // bit 31: a joiner is parked on this word
+var childState: [2]u32 = undefined
+var childGeneration: [2]u32 = undefined
+var joinParked: u32 = 0         // joiners in their park (the main thread waits for them)
+var kernelWaits: u32 = 0        // tasks in their kernel wait
+var joinParks: usize = 0        // figures
+var joinClaims: usize = 0
+var joinDone: usize = 0
+var childSkips: usize = 0
+var staleWakes: usize = 0
+var lateWakes: usize = 0        // a finisher's wake made after the record was used again
+var finisherWakes: usize = 0
+var parentsStolen: usize = 0
 
 // The queue under a spin word.
 var queue: [QUEUE]usize = undefined
@@ -109,7 +164,175 @@ fn take() -> usize {
     return kind
 }
 
-fn runTask(kind: usize, worker: bool) -> void {
+// The pusher's own entry taken back for the inline run (2.3, step b: "the
+// pusher claims the task it just pushed"): the newest entry equal to it,
+// if one is still queued. (The one queue stands for every deque; taking
+// its top would hand the pusher another thread's task.)
+fn takeBack(entry: usize) -> usize {
+    if @atomicLoad(u32, &queued, seq_cst) == 0 { return 0 }
+    lock(&queueWord)
+    var found: usize = 0
+    var k = @intCast(usize, queued)
+    while k > 0 {
+        k -= 1
+        if queue[k] == entry {
+            while k + 1 < @intCast(usize, queued) {
+                queue[k] = queue[k + 1]
+                k += 1
+            }
+            found = entry
+            @atomicStore(u32, &queued, queued - 1, seq_cst)
+            break
+        }
+    }
+    unlock(&queueWord)
+    return found
+}
+
+// A child's entry is claimed by a compare-exchange from queued to running
+// (2.3: whoever pops an entry its joiner claimed skips it).
+fn claimChild(entry: usize) -> bool {
+    if entry % KINDS != CHILD { return true }
+    const c = entry / KINDS
+    if @cmpxchgStrong(u32, &childState[c], QUEUED, RUNNING, seq_cst, seq_cst).0 { return true }
+    _ = @atomicRmw(usize, &childSkips, add, 1, monotonic)
+    return false
+}
+
+// The child's end (2.3, step 4's other side): done stored, and the joiner
+// woken when bit 31 was set.
+fn finishChild(c: usize, who: usize) -> void {
+    const generation = @atomicLoad(u32, &childGeneration[c], seq_cst)
+    var old: u32 = 0
+    if FINISH_XCHG {
+        old = @atomicRmw(u32, &childState[c], xchg, DONE, seq_cst)
+    } else {
+        old = @atomicLoad(u32, &childState[c], seq_cst)
+        // (The window between the load and the store held open now and
+        // then: a joiner sets bit 31 and goes to sleep in it.)
+        jitter(who)
+        if seeds[who] % 2 == 0 {
+            var spin: usize = 0
+            while spin < 200000 { spin += 1 }
+        }
+        @atomicStore(u32, &childState[c], DONE, seq_cst)
+    }
+    // (Now and then a long while: the next round's parent may use the
+    // record again before this wake.)
+    jitter(who)
+    if seeds[who] % 4 == 0 {
+        var spin: usize = 0
+        while spin < 1000000 { spin += 1 }
+    }
+    if FINISH_WAKE && (old & PARKED) != 0 {
+        if @atomicLoad(u32, &childGeneration[c], seq_cst) != generation { _ = @atomicRmw(usize, &lateWakes, add, 1, monotonic) }
+        _ = thread.futexWake(&childState[c], 64, true)
+        _ = @atomicRmw(usize, &finisherWakes, add, 1, monotonic)
+    }
+}
+
+// A parent: its child spawned (the record used again, then pushed with the
+// push protocol), a moment for a thief to come, then the join rule.
+fn runParent(c: usize, worker: bool, who: usize) -> void {
+    _ = @atomicRmw(u32, &childGeneration[c], add, 1, seq_cst)
+    @atomicStore(u32, &childState[c], QUEUED, seq_cst)
+    push(CHILD + KINDS * c, worker, who)
+    var turns: usize = 0
+    while @atomicLoad(u32, &childState[c], seq_cst) == QUEUED && turns < 200000 { turns += 1 }
+    // 1. Done: return.
+    if @atomicLoad(u32, &childState[c], seq_cst) == DONE {
+        _ = @atomicRmw(usize, &joinDone, add, 1, monotonic)
+        return
+    }
+    // 2. Not started: the joiner claims it and runs it itself.
+    if @cmpxchgStrong(u32, &childState[c], QUEUED, RUNNING, seq_cst, seq_cst).0 {
+        _ = @atomicRmw(usize, &joinClaims, add, 1, monotonic)
+        runChild(c, worker, who)
+        return
+    }
+    // (3. Help: not modelled; it only makes the park rarer.)
+    // 4. Park on the child's state word, bit 31 set; counted as blocked
+    // (H1), with the blocker's test.
+    _ = @atomicRmw(usize, &joinParks, add, 1, monotonic)
+    if worker && JOIN_COUNTS {
+        _ = @atomicRmw(u32, &blocked, add, 1, seq_cst)
+        if @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
+    }
+    _ = @atomicRmw(u32, &joinParked, add, 1, seq_cst)
+    while true {
+        const seen = @atomicLoad(u32, &childState[c], seq_cst)
+        if seen == DONE { break }
+        var parkedValue = seen
+        if (seen & PARKED) == 0 {
+            parkedValue = seen | PARKED
+            if BIT_CAS {
+                if !@cmpxchgStrong(u32, &childState[c], seen, parkedValue, seq_cst, seq_cst).0 { continue }
+            } else {
+                jitter(who)
+                @atomicStore(u32, &childState[c], parkedValue, seq_cst)
+            }
+        }
+        // (Now and then a long while between the bit and the wait: the
+        // finisher's exchange comes in between, the wait returns at once,
+        // and the finisher's wake comes after this join returned.)
+        jitter(who)
+        if seeds[who] % 4 == 0 {
+            var spin: usize = 0
+            while spin < 20000 { spin += 1 }
+        }
+        // (No deadline: a lost wake is a joiner that sleeps for ever, and
+        // the main thread's wait of two seconds sees it.)
+        _ = thread.futexWait(&childState[c], parkedValue, 0, true)
+        if @atomicLoad(u32, &childState[c], seq_cst) != DONE { _ = @atomicRmw(usize, &staleWakes, add, 1, monotonic) }
+        if !RECHECK { break }
+    }
+    _ = @atomicRmw(u32, &joinParked, sub, 1, seq_cst)
+    if worker && JOIN_COUNTS { _ = @atomicRmw(u32, &blocked, sub, 1, seq_cst) }
+    // The join returns: its child must have ended.
+    if @atomicLoad(u32, &childState[c], seq_cst) != DONE { _ = linux.syscall1(231, 6) }
+}
+
+// The kernel wait of a task: until the gate opens. On the main thread (a
+// task run inline at its spawn) the gate would be opened by the main
+// thread itself, later: a task that waits for its scope's body, which
+// E7018 refuses in a program; the run ends with 4 when that happens.
+fn waitGate(worker: bool) -> void {
+    while @atomicLoad(u32, &gate, acquire) == 0 {
+        if worker {
+            _ = thread.futexWait(&gate, 0, 0, true)
+        } else {
+            const slept = thread.futexWait(&gate, 0, @intFromPtr(&deadline), true)
+            if slept == -110 && @atomicLoad(u32, &gate, acquire) == 0 { _ = linux.syscall1(231, 4) }
+        }
+    }
+}
+
+// A child: a kernel wait for the gate (counted as blocked on a worker,
+// with the blocker's test), its result counted, then its end.
+fn runChild(c: usize, worker: bool, who: usize) -> void {
+    if worker {
+        _ = @atomicRmw(u32, &blocked, add, 1, seq_cst)
+        if @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
+    }
+    _ = @atomicRmw(u32, &kernelWaits, add, 1, seq_cst)
+    waitGate(worker)
+    _ = @atomicRmw(u32, &kernelWaits, sub, 1, seq_cst)
+    if worker { _ = @atomicRmw(u32, &blocked, sub, 1, seq_cst) }
+    _ = @atomicRmw(u32, &ran, add, 1, seq_cst)
+    _ = thread.futexWake(&ran, 1, true)
+    finishChild(c, who)
+}
+
+fn runTask(entry: usize, worker: bool, who: usize) -> void {
+    const kind = entry % KINDS
+    if kind == CHILD {
+        runChild(entry / KINDS, worker, who)
+        return
+    }
+    if kind == PARENT {
+        if worker { _ = @atomicRmw(usize, &parentsStolen, add, 1, monotonic) }
+        runParent(entry / KINDS, worker, who)
+    }
     if kind == BLOCKING {
         // A kernel wait in a task: the worker counts as blocked, and the
         // thread that is about to block acts when that leaves too few.
@@ -117,7 +340,7 @@ fn runTask(kind: usize, worker: bool) -> void {
             _ = @atomicRmw(u32, &blocked, add, 1, seq_cst)
             if @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
         }
-        while @atomicLoad(u32, &gate, acquire) == 0 { _ = thread.futexWait(&gate, 0, 0, true) }
+        waitGate(worker)
         if worker { _ = @atomicRmw(u32, &blocked, sub, 1, seq_cst) }
     }
     _ = @atomicRmw(u32, &ran, add, 1, seq_cst)
@@ -162,20 +385,21 @@ fn wakeOrStart() -> bool {
     return false
 }
 
-// A spawn: the task, then (b).
-fn push(kind: usize) -> void {
+// A spawn: the task, then (b). (`worker`: the pusher is a worker; `who`:
+// its jitter seed.)
+fn push(kind: usize, worker: bool, who: usize) -> void {
     put(kind)
-    jitter(SLOTS)
+    jitter(who)
     if @atomicLoad(u32, &searching, seq_cst) != 0 { return }
     if wakeOrStart() { return }
     if !INLINE { return }
     // No worker to be had. While one runs a task it comes by when the task
     // ends; with none runnable the task runs here, at the spawn.
     if @atomicLoad(u32, &active, seq_cst) - @atomicLoad(u32, &blocked, seq_cst) == 0 {
-        const mine = take()
-        if mine != 0 {
-            inlineRuns += 1
-            runTask(mine, false)
+        const mine = takeBack(kind)
+        if mine != 0 && claimChild(mine) {
+            _ = @atomicRmw(usize, &inlineRuns, add, 1, monotonic)
+            runTask(mine, worker, who)
         }
     }
 }
@@ -188,12 +412,13 @@ fn worker(index: usize) -> usize {
         var live = true
         while live {
             const kind = take()
+            if kind != 0 && !claimChild(kind) { continue }
             if kind != 0 {
                 // The last searcher that finds work while more is queued
                 // brings one more.
                 const left = @atomicRmw(u32, &searching, sub, 1, seq_cst) - 1
                 if left == 0 && @atomicLoad(u32, &queued, seq_cst) != 0 { _ = wakeOrStart() }
-                runTask(kind, true)
+                runTask(kind, true, index)
                 _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
                 continue
             }
@@ -351,18 +576,49 @@ pub fn main() -> u8 {
         if round % 7 == 0 { pause = 0 }
         var spin: usize = 0
         while spin < pause { spin += 1 }
-        if round % 5 == 4 {
+        if JOIN_ROUND && round % 5 == 3 {
+            // The quick join round: the gate open from the start, so the
+            // children end while their parents set bit 31 and park.
+            @atomicStore(u32, &gate, 1, seq_cst)
+            var k: usize = 0
+            while k < @intCast(usize, TARGET) {
+                push(PARENT + KINDS * k, false, SLOTS)
+                k += 1
+            }
+            done += 2 * TARGET
+            await(done)
+        } else if JOIN_ROUND && round % 5 == 2 {
+            // TARGET parents; each child taken by another worker and in its
+            // kernel wait, each parent parked in its join; then one task.
+            @atomicStore(u32, &gate, 0, seq_cst)
+            claimsBefore = @atomicLoad(usize, &joinClaims, seq_cst)
+            var k: usize = 0
+            while k < @intCast(usize, TARGET) {
+                push(PARENT + KINDS * k, false, SLOTS)
+                k += 1
+            }
+            var turns: usize = 0
+            while (@atomicLoad(u32, &kernelWaits, seq_cst) < TARGET || @atomicLoad(u32, &joinParked, seq_cst) + joinedClaimsNow() < TARGET) && turns < 2000000 { turns += 1 }
+            if @atomicLoad(u32, &joinParked, seq_cst) == TARGET { joinRoundsFull += 1 }
+            push(PLAIN, false, SLOTS)
+            done += 1
+            awaitAtLeast(done)
+            @atomicStore(u32, &gate, 1, seq_cst)
+            _ = thread.futexWake(&gate, 64, true)
+            done += 2 * TARGET
+            await(done)
+        } else if round % 5 == 4 {
             // Every target worker into a "kernel wait", then one more task.
             @atomicStore(u32, &gate, 0, seq_cst)
             var k: u32 = 0
             while k < TARGET {
-                push(BLOCKING)
+                push(BLOCKING, false, SLOTS)
                 k += 1
             }
             // (Until both wait: blocked == TARGET, or they ran inline.)
             var turns: usize = 0
             while @atomicLoad(u32, &blocked, seq_cst) < TARGET && turns < 2000000 { turns += 1 }
-            push(PLAIN)
+            push(PLAIN, false, SLOTS)
             done += 1
             // The plain task must run while the others are blocked: the
             // gate opens only after it did.
@@ -375,7 +631,7 @@ pub fn main() -> u8 {
             const count = 1 + random() % 3
             var k: usize = 0
             while k < count {
-                push(PLAIN)
+                push(PLAIN, false, SLOTS)
                 k += 1
             }
             done += @intCast(u32, count)
@@ -388,6 +644,11 @@ pub fn main() -> u8 {
     _ = linux.syscall1(231, 13)
     return 13
 }
+
+// The parents that claimed their own child (no park to wait for).
+var claimsBefore: usize = 0
+fn joinedClaimsNow() -> u32 { return @intCast(u32, @atomicLoad(usize, &joinClaims, seq_cst) - claimsBefore) }
+var joinRoundsFull: usize = 0
 
 // Until `ran` is at least `wanted` (the blocked tasks have not counted yet).
 fn awaitAtLeast(wanted: u32) -> void {
@@ -426,4 +687,13 @@ fn report() -> void {
     say("found at the second look ", rescued)
     say("found by a retiring worker ", retireRescued)
     say("run inline ", inlineRuns)
+    say("join rounds with every parent parked ", joinRoundsFull)
+    say("parents run by workers ", parentsStolen)
+    say("joins parked ", joinParks)
+    say("joins that claimed their child ", joinClaims)
+    say("joins that found it done ", joinDone)
+    say("child entries skipped (claimed) ", childSkips)
+    say("finisher wakes ", finisherWakes)
+    say("finisher wakes after the record was used again ", lateWakes)
+    say("park returns with the child not done ", staleWakes)
 }
