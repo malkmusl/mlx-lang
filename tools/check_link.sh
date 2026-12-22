@@ -156,6 +156,99 @@ EOF_S
     refused farcode "out of reach (over 2 GiB) to main" farcode.o
     refused fardata "out of reach (over 2 GiB)" fardata.o
     echo "ok   a 32-bit displacement over 2 GiB is refused, not wrapped"
+
+    # STB_GNU_UNIQUE (g++'s static local of an inline function, a
+    # template's static member): one copy in the program, not one per
+    # object.
+    if command -v g++ > /dev/null; then
+        cat > "$work/unique.h" <<'EOF_C'
+inline int &counter() { static int c = 0; return c; }
+template <class T> struct Box { static int v; };
+template <class T> int Box<T>::v = 0;
+EOF_C
+        cat > "$work/unique_a.cpp" <<'EOF_C'
+#include "unique.h"
+extern "C" void bump() { counter()++; Box<int>::v += 10; }
+EOF_C
+        cat > "$work/unique_main.cpp" <<'EOF_C'
+#include <cstdio>
+#include "unique.h"
+extern "C" void bump();
+int main() { bump(); bump(); counter()++; std::printf("%d %d\n", counter(), Box<int>::v); return 0; }
+EOF_C
+        (cd "$work" && g++ -c -fPIE -O1 -fno-exceptions -fno-rtti unique_a.cpp unique_main.cpp) || fail "g++ does not compile the unique test"
+        linked unique "3 20 0" unique_main.o unique_a.o
+        echo "ok   STB_GNU_UNIQUE symbols of two g++ objects are one"
+    fi
+
+    # An address in thread-local data (.rela.tdata) is refused, not
+    # dropped (the variables read as 0).
+    cat > "$work/tlsaddress.c" <<'EOF_C'
+#include <stdio.h>
+int g = 42;
+static const char text[] = "hello";
+__thread int *tp = &g;
+__thread const char *ts = text;
+int main(void) { printf("%d %s\n", tp ? *tp : -1, ts ? ts : "(null)"); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 tlsaddress.c) || fail "gcc does not compile the TLS address test"
+    refused tlsaddress "an address in thread-local data of tlsaddress.o" tlsaddress.o
+    echo "ok   an address in thread-local data is refused"
+
+    # A reference below the data area's start (symbol - 64) from code
+    # (PC32) and from data (R_64): the addend kept apart from the
+    # symbol's place, not wrapped into the zero data's range.
+    cat > "$work/below.s" <<'EOF_S'
+        .data
+        .globl d
+        .type d, @object
+d:      .quad 42
+        .globl pd
+        .type pd, @object
+pd:     .quad d-64
+        .text
+        .globl main
+        .type main, @function
+main:   leaq d-64(%rip), %rax
+        movq 64(%rax), %rdx
+        movq pd(%rip), %rcx
+        movq 64(%rcx), %rax
+        addq %rdx, %rax
+        ret
+EOF_S
+    (cd "$work" && gcc -c below.s) || fail "gcc does not assemble the below test"
+    linked below " 84" below.o
+    echo "ok   symbol - k below the data area's start, from code and from data"
+
+    # Extended section numbering (65280 sections or more: e_shnum 0,
+    # e_shstrndx SHN_XINDEX, a symbol's section in .symtab_shndx), as
+    # -ffunction-sections makes of a large C++ unit.
+    {
+        for ((section = 0; section < 65300; section++)); do echo ".section .t$section,\"ax\""; done
+        printf '        .section .tlast,"ax"\n        .globl helper\n        .type helper, @function\nhelper: movl $7, %%eax\n        ret\n'
+    } > "$work/many.s"
+    printf 'int helper(void);\nint main(void) { return helper(); }\n' > "$work/many_main.c"
+    (cd "$work" && gcc -c many.s && gcc -c -fPIE many_main.c) || fail "gcc does not compile the many sections test"
+    linked many " 7" many_main.o many.o
+    rm -f -- "$work/many.s" "$work/many.o"
+    echo "ok   an object of over 65280 sections (extended section numbering)"
+
+    # A malformed object is refused, not read out of bounds: the symbol
+    # table's sh_link, then e_shstrndx, beyond the section headers.
+    word() { od -An -t u"$2" -j "$1" -N "$2" "$3" | tr -d ' '; }
+    cp "$work/many_main.o" "$work/badlink.o"
+    headers=$(word 40 8 "$work/badlink.o")
+    count=$(word 60 2 "$work/badlink.o")
+    for ((section = 0; section < count; section++)); do
+        if [[ $(word $((headers + section * 64 + 4)) 4 "$work/badlink.o") == 2 ]]; then
+            printf '\377\377\377\177' | dd of="$work/badlink.o" bs=1 seek=$((headers + section * 64 + 40)) conv=notrunc status=none
+        fi
+    done
+    cp "$work/many_main.o" "$work/badnames.o"
+    printf '\376\377' | dd of="$work/badnames.o" bs=1 seek=62 conv=notrunc status=none
+    refused badlink "not a relocatable object: badlink.o" badlink.o
+    refused badnames "not a relocatable object: badnames.o" badnames.o
+    echo "ok   an object whose section links lie outside it is refused"
 else
     echo "skip gcc objects: no gcc"
 fi
