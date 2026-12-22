@@ -999,6 +999,7 @@ pub fn declspec(attr: usize) -> usize {
     var ty = types.intOf()
     var counter: u32 = 0
     var isConst = false
+    var isVolatile = false
     while isTypename(cursor.peek()) {
         const token = cursor.peek()
         const id = tokens.name(token)
@@ -1007,6 +1008,7 @@ pub fn declspec(attr: usize) -> usize {
         // `auto` a name is the declarator's.)
         if standard.cpp && sawAuto && !keyword && tokens.kind(token) == tokens.IDENT { break }
         if keyword && (id == names.K_CONST || id == names.K_GNU_CONST) { isConst = true }
+        if keyword && (id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE) { isVolatile = true }
         if keyword && isStorageClass(id) {
             if attr == 0 { cursor.fail("storage class specifier is not allowed in this context") }
             const a = attrAt(attr)
@@ -1143,11 +1145,19 @@ pub fn declspec(attr: usize) -> usize {
     // initializer (localDeclaration), the trailing return type
     // (`auto f() -> T`) or the first return (`auto f() { ... }`).
     if sawAuto && counter == 0 && standard.cpp { ty = if sawDecltypeAuto { types.decltypeAutoResult() } else { types.autoResult() } }
+    if isVolatile { ty = types.volatileOf(ty) }
     if isConst && standard.cpp { ty = types.constOf(ty) }
     return ty
 }
 
 pub fn vaList() -> usize { return vaListType }
+
+// The type without its own volatile (a value read from a volatile object
+// has none), its const kept.
+fn withoutVolatile(ty: usize) -> usize {
+    if !types.isVolatile(ty) { return ty }
+    return if types.isConst(ty) { types.constOf(types.unqualified(ty)) } else { types.unqualified(ty) }
+}
 
 // C23's `auto x = value`: the type of the initializer after the `=`
 // here (arrays and functions decayed); the cursor stays at the `=`.
@@ -1163,7 +1173,7 @@ fn inferredType() -> usize {
     typing.addType(e)
     if braced {
         cursor.restore(start)
-        var ty = ast.typeOf(e)
+        var ty = withoutVolatile(ast.typeOf(e))
         if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
         if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
         return ty
@@ -1172,7 +1182,7 @@ fn inferredType() -> usize {
     // lambda in it is one closure).
     expr.keepParsed(valueStart, e, cursor.save())
     cursor.restore(start)
-    var ty = ast.typeOf(e)
+    var ty = withoutVolatile(ast.typeOf(e))
     if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
     if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
     return ty
@@ -1528,6 +1538,7 @@ pub fn pointersOnly(start: usize) -> usize {
             if tokens.kind(cursor.peek()) != tokens.KEYWORD { break }
             if id == names.K_CONST || id == names.K_GNU_CONST || id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE || id == names.K_RESTRICT || id == names.K_GNU_RESTRICT || id == names.K_GNU2_RESTRICT || id == names.K_ATOMIC {
                 if standard.cpp && (id == names.K_CONST || id == names.K_GNU_CONST) { ty = types.constOf(ty) }
+                if id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE { ty = types.volatileOf(ty) }
                 cursor.advance()
             } else if id == names.K_GNU2_ATTRIBUTE {
                 const ignored = attributes()
@@ -2018,6 +2029,7 @@ fn mentionsTemplateParameter(ty: usize) -> bool {
 // a requires clause (kept for the template, template.mlx).
 fn finishParameters(fnType: usize) -> void {
     if cpp.trailingQualifiers() { types.at(fnType).*.constMethod = true }
+    types.at(fnType).*.volatileMethod = cpp.trailingVolatile
     types.at(fnType).*.refQualifier = cpp.trailingRef
     if cursor.is(names.P_ARROW) && template.inPattern() {
         cursor.advance()
@@ -2056,6 +2068,7 @@ fn finishParameters(fnType: usize) -> void {
         }
         scope.leave()
         if cpp.trailingQualifiers() { types.at(fnType).*.constMethod = true }
+        if cpp.trailingVolatile { types.at(fnType).*.volatileMethod = true }
         if cpp.trailingRef != 0 { types.at(fnType).*.refQualifier = cpp.trailingRef }
     }
     if cursor.is(names.K_REQUIRES) { template.trailingRequires() }
@@ -2339,7 +2352,7 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
     if standard.cpp {
         // An empty class has a size (1), as C++ says.
         if types.size(ty) == 0 { types.at(ty).*.size = 1 }
-        types.syncConst(ty)
+        types.syncQualified(ty)
         cpp.completeClass(ty)
         return ty
     }
@@ -2352,10 +2365,10 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
             const earlier = scope.at(here).*.ty
             if types.kind(earlier) != kind { tokens.errorAt(cursor.peek(), "tag used with the wrong kind of type") }
             if !types.at(earlier).*.incomplete { tokens.errorAt(cursor.peek(), "redefinition of a struct or union") }
-            const twin = types.at(earlier).*.constVersion
+            const versions = types.at(earlier).*.qualifiedVersions
             base.copy(earlier, ty, @sizeOf(types.Type))
-            types.at(earlier).*.constVersion = twin
-            types.syncConst(earlier)
+            types.at(earlier).*.qualifiedVersions = versions
+            types.syncQualified(earlier)
             return earlier
         }
         const bound = scope.bindTag(tagName, ty)
@@ -3213,10 +3226,11 @@ fn globalVariable(ty: usize, token: usize, attr: usize) -> void {
         // C++: a const namespace-scope variable has internal linkage
         // (one per file), unless declared extern or inline; an array of
         // const elements is a const object too (glslang's Versions.h:
-        // `const char* const post_depth_coverageEXTs[] = {...}`).
+        // `const char* const post_depth_coverageEXTs[] = {...}`); a const
+        // volatile one has external linkage.
         var element = ty
         while types.kind(element) == types.ARRAY { element = types.baseOf(element) }
-        ast.obj(o).*.isStatic = a.*.isStatic || (standard.cpp && (types.isConst(ty) || types.isConst(element) || a.*.isConstexpr) && !a.*.isExtern && !a.*.isInline)
+        ast.obj(o).*.isStatic = a.*.isStatic || (standard.cpp && (((types.isConst(ty) || types.isConst(element)) && !types.isVolatile(element)) || a.*.isConstexpr) && !a.*.isExtern && !a.*.isInline)
         if standard.cpp && externC == 0 && scope.currentNamespace() != 0 {
             ast.obj(o).*.linkName = mangle.variableSymbol(scope.currentNamespace(), name)
             ast.obj(o).*.symbol = ast.obj(o).*.linkName
@@ -3327,7 +3341,8 @@ fn declarations(baseType: usize, attr: usize) -> void {
             // (`const auto timeEpsilon = Seconds::fromMilliseconds(0.001);`
             // keeps its const, and with it, at namespace scope, its
             // internal linkage: WebKit's WebAnimationUtilities.h.)
-            const inferred = inferredType()
+            var inferred = inferredType()
+            if types.isVolatile(ty) { inferred = types.volatileOf(inferred) }
             ty = if types.isConst(ty) && !types.isConst(inferred) { types.constOf(inferred) } else { inferred }
         }
         if attrAt(attr).*.isConstexpr && constexprConstant(ty, found.1) {
@@ -3552,7 +3567,9 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                 // (`auto dist = r + small / 2`, small constexpr); `auto
                 // const x` is const.
                 const declaredConst = types.isConst(ty)
+                const declaredVolatile = types.isVolatile(ty)
                 ty = if types.kind(inferred) == types.STRUCT || types.kind(inferred) == types.UNION || types.isScalar(inferred) { types.unqualified(inferred) } else { inferred }
+                if declaredVolatile { ty = types.volatileOf(ty) }
                 if declaredConst { ty = types.constOf(ty) }
             }
         } else if a.*.isAuto && !a.*.hasType && standard.atLeast(standard.C23) {
@@ -3753,7 +3770,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                 tail = made
             } else if cursor.consume(names.P_ASSIGN) {
                 // C++: a const integer local with a constant value is one.
-                if standard.cpp && types.isConst(ty) && types.isInteger(ty) && !types.isWide(ty) {
+                if standard.cpp && types.isConst(ty) && !types.isVolatile(ty) && types.isInteger(ty) && !types.isWide(ty) {
                     const start = cursor.save()
                     // (The temporaries this reading makes are not the
                     // initializer's, read again below: FTLOSRExitCompiler's

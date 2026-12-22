@@ -64,12 +64,20 @@ pub const Type = struct {
     // A C++ member function declared const (`int get() const`): an
     // overload of its own.
     constMethod: bool
+    // One declared volatile (`int get() volatile`): its `this` points to
+    // a volatile object (cpp.withThis).
+    volatileMethod: bool
     // Its ref-qualifier: 0 none, 1 `&`, 2 `&&` (`E &&error() &&`).
     refQualifier: u8
     // C++: a const-qualified type (a copy of the type with `origin` the
     // unqualified one, so the two are compatible); `const char *` and
     // `char *` are overloads of their own and `K` in mangled names.
     isConst: bool
+    // A volatile-qualified type (C's too), a copy as a const one is: each
+    // access through an lvalue of it is made as written (ir.mlx's load and
+    // storeValue). It is compatible with, and the same type (sameType) as,
+    // the type without it, and mangled names do not hold it.
+    isVolatile: bool
     // A template parameter that is a pack (`typename... Args`).
     isPack: bool
     // A reference: an rvalue one (`T &&`).
@@ -105,9 +113,10 @@ pub const Type = struct {
     bits: i64
     // A C++ class's description (cpp.mlx's Class; 0 for a plain struct).
     info: usize
-    // A class: its const version (one copy, kept up to date when the
-    // class is completed), 0 until it is asked for.
-    constVersion: usize
+    // A class: its qualified versions (const, volatile, both: one copy
+    // each, kept up to date when the class is completed), a list through
+    // their own fields of this name; 0 until one is asked for.
+    qualifiedVersions: usize
     // An enum's enumerators: cells of (name, value, next), for `using enum`.
     enumerators: usize
     // A function: the names of its parameter packs expanded to nothing
@@ -475,20 +484,28 @@ pub fn isRvalueReference(ty: usize) -> bool { return kind(ty) == REF && at(ty).*
 
 pub fn isReference(ty: usize) -> bool { return at(ty).*.kind == REF }
 
+// The version of the class `ty` with these qualifiers: the class has one
+// of each, brought up to date when it is completed (syncQualified), as a
+// copy would miss that.
+fn qualifiedClass(ty: usize, withConst: bool, withVolatile: bool) -> usize {
+    const plain = unqualified(ty)
+    var twin = at(plain).*.qualifiedVersions
+    while twin != 0 {
+        if at(twin).*.isConst == withConst && at(twin).*.isVolatile == withVolatile { return twin }
+        twin = at(twin).*.qualifiedVersions
+    }
+    twin = copy(plain)
+    at(twin).*.isConst = withConst
+    at(twin).*.isVolatile = withVolatile
+    at(plain).*.qualifiedVersions = twin
+    return twin
+}
+
 // The type with const (itself when it has it).
 pub fn constOf(ty: usize) -> usize {
     if at(ty).*.isConst { return ty }
     const k = kind(ty)
-    if k == STRUCT || k == UNION {
-        // A class has one const version, brought up to date when the
-        // class is completed (syncConst), as its copy would miss that.
-        if at(ty).*.constVersion == 0 {
-            const twin = copy(ty)
-            at(twin).*.isConst = true
-            at(ty).*.constVersion = twin
-        }
-        return at(ty).*.constVersion
-    }
+    if k == STRUCT || k == UNION { return qualifiedClass(ty, true, at(ty).*.isVolatile) }
     // A const array is an array of const elements (`const A &` of `A =
     // S[2]` is `const S (&)[2]`, whose elements deduce `const T (&)[N]`).
     if k == ARRAY && at(ty).*.arrayLength >= 0 { return arrayOf(constOf(baseOf(ty)), at(ty).*.arrayLength) }
@@ -497,23 +514,44 @@ pub fn constOf(ty: usize) -> usize {
     return result
 }
 
-// The class `ty` was completed (or changed): its const version, if
-// any, follows it.
-pub fn syncConst(ty: usize) -> void {
-    const twin = at(ty).*.constVersion
-    if twin == 0 { return }
-    base.copy(twin, ty, @sizeOf(Type))
-    at(twin).*.origin = ty
-    at(twin).*.isConst = true
-    at(twin).*.constVersion = 0
+// The type with volatile (itself when it has it); an array's elements
+// take it, and a reference or a function has none.
+pub fn volatileOf(ty: usize) -> usize {
+    if at(ty).*.isVolatile { return ty }
+    const k = kind(ty)
+    if k == REF || k == FUNC { return ty }
+    if k == STRUCT || k == UNION { return qualifiedClass(ty, at(ty).*.isConst, true) }
+    if k == ARRAY { return arrayOf(volatileOf(baseOf(ty)), at(ty).*.arrayLength) }
+    const result = copy(ty)
+    at(result).*.isVolatile = true
+    return result
+}
+
+// The class `ty` was completed (or changed): its qualified versions, if
+// any, follow it.
+pub fn syncQualified(ty: usize) -> void {
+    var twin = at(ty).*.qualifiedVersions
+    while twin != 0 {
+        const next = at(twin).*.qualifiedVersions
+        const withConst = at(twin).*.isConst
+        const withVolatile = at(twin).*.isVolatile
+        base.copy(twin, ty, @sizeOf(Type))
+        at(twin).*.origin = ty
+        at(twin).*.isConst = withConst
+        at(twin).*.isVolatile = withVolatile
+        at(twin).*.qualifiedVersions = next
+        twin = next
+    }
 }
 
 pub fn isConst(ty: usize) -> bool { return at(ty).*.isConst }
+pub fn isVolatile(ty: usize) -> bool { return at(ty).*.isVolatile }
 
-// The type without its top-level const.
+// The type without its top-level const and volatile.
 pub fn unqualified(ty: usize) -> usize {
-    if at(ty).*.isConst && at(ty).*.origin != 0 { return at(ty).*.origin }
-    return ty
+    var plain = ty
+    while (at(plain).*.isConst || at(plain).*.isVolatile) && at(plain).*.origin != 0 { plain = at(plain).*.origin }
+    return plain
 }
 
 // Whether two types are the same, const included at every level (the
@@ -839,6 +877,8 @@ pub fn alignTo(value: i64, alignment: i64) -> i64 {
 // The integer promotions (C11 6.3.1.1): types narrower than int become
 // int.
 pub fn promoted(ty: usize) -> usize {
+    // (A value has no qualifiers: `x << 1` of a volatile x is an int.)
+    if at(ty).*.isVolatile { return promoted(unqualified(ty)) }
     // A bit-precise integer is not promoted (C23 6.3.1.1).
     if at(ty).*.bits != 0 { return ty }
     if isInteger(ty) && size(ty) < 4 { return intType }
@@ -973,7 +1013,7 @@ pub fn layoutStruct(ty: usize, isPacked: bool) -> void {
     at(ty).*.size = alignTo(bits, alignment * 8) / 8
     at(ty).*.alignment = alignment
     at(ty).*.incomplete = false
-    syncConst(ty)
+    syncQualified(ty)
 }
 
 pub fn layoutUnion(ty: usize) -> void {
@@ -990,7 +1030,7 @@ pub fn layoutUnion(ty: usize) -> void {
     at(ty).*.size = alignTo(largest, alignment)
     at(ty).*.alignment = alignment
     at(ty).*.incomplete = false
-    syncConst(ty)
+    syncQualified(ty)
 }
 
 // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
