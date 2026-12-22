@@ -29,14 +29,22 @@
 #     (ir/thread_check.mlx on ir/escape.mlx's facts):
 #     e6007_borrow_escapes_call.mlx (the callee stores its parameter in a
 #     module's variable, hands it to a function that does, stores it
-#     through another parameter) and e6007_generic_instance.mlx (one
+#     through another parameter), e6007_generic_instance.mlx (one
 #     instance of a generic function keeps a borrow, another keeps a
-#     number) and e6007_borrow_as_number.mlx (an address the callee makes
-#     a number and then stores).
+#     number), e6007_borrow_as_number.mlx (an address the callee makes
+#     a number and then stores) and e6007_inlined_call.mlx (a callee that
+#     would be expanded in place of its call);
+#   - both, in the bodies only the lowering types: e6008_generic_body.mlx,
+#     e6007_generic_body.mlx and e6007_generic_body_call.mlx (the
+#     instances of generic functions, the methods of generic types only
+#     they name);
+#   - MLX-E6007 for a function with more borrows and owners than the walk
+#     follows, written here.
 #
 # What it may do: tests/threads/owned_box_runtime.mlx,
-# borrow_binding_runtime.mlx and borrow_numbers_runtime.mlx (a callee that
-# keeps numbers it read through a borrow) compile without a word and exit
+# borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
+# keeps numbers it read through a borrow) and borrow_generic_runtime.mlx
+# (the instances of generic functions) compile without a word and exit
 # 13 at -O0 and -O2.
 #
 # The call rule by itself, on a program made by hand, instruction by
@@ -175,7 +183,8 @@ line_of() {
 # refused NEEDS NAME CODE TEXT MESSAGE [TEXT MESSAGE ...]:
 # tests/threads/NAME.mlx is refused, with `PATH:LINE:COLUMN: error:
 # MLX-CODE: MESSAGE` at the line that is TEXT for each pair, and with no
-# other error of MLX-E6007 or MLX-E6008. NEEDS is what the fixture needs of
+# other error of MLX-E6007 or MLX-E6008; and the compiler says the same at
+# -O0 and at -O3. NEEDS is what the fixture needs of
 # the compiler (missing): without it the fixture waits (its lines are
 # looked up all the same, so that the table stays true to the files), and
 # when the walk is all it waits for, it must compile without a word.
@@ -223,6 +232,13 @@ refused() {
         fail "$name: $found errors of MLX-E6007 and MLX-E6008, not $count: $output"
         good=0
     fi
+    local level
+    for level in -O0 -O3; do
+        if [[ "$("$compiler" --quiet "$level" "$file" -o /dev/null 2>&1 || true)" != "$output" ]]; then
+            fail "$name: the compiler says something else at $level"
+            good=0
+        fi
+    done
     if [[ $good -eq 1 ]]; then pass "$name: refused with MLX-$code at each of its $count places, and nowhere else"; fi
 }
 
@@ -317,11 +333,69 @@ refused classes,walk e6007_generic_instance E6007 \
 refused classes,walk e6007_borrow_as_number E6007 \
     '    hide(list.items())' 'a borrow of `list` cannot be kept by `hide` (it stores it in `hidden`)' \
     '    box(one.get())' 'a borrow of `one` cannot be kept by `box` (it stores it in `holder`)'
+refused classes,walk e6007_inlined_call E6007 \
+    '    return measured(list.*.items())' 'a borrow of `list` cannot be kept by `measured` (it stores it in `saved`)' \
+    '    const second = measured(list.items())' 'a borrow of `list` cannot be kept by `measured` (it stores it in `saved`)'
+
+# The bodies only the lowering types: read by semantic analysis for the
+# instances that meet a class-qualified type.
+refused classes,walk e6008_generic_body E6008 \
+    '    try list.append(value + value)' '`list` is changed while `v`, '"$view" \
+    '    try list.*.append(value + 1)' '`list` is changed while `old`, '"$view" \
+    '            list.clear()' '`list` is changed while `first`, '"$view" \
+    '    list.clear()' '`list` is changed while `v`, '"$view"
+refused classes,walk e6007_generic_body E6007 \
+    '    into.* = list.*.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
+    '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound"
+refused classes,walk e6007_generic_body_call E6007 \
+    '    stash(list.*.items())' 'a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)' \
+    '    stash(mine.items())' 'a borrow of `mine` cannot be kept by `stash` (it stores it in `saved`)'
+
+# ---------------------------------------------------------------------------
+# More than the walk follows is refused as a whole, never read in part: 129
+# owners in scope, and loops nested 33 deep. (128 owners, and any number of
+# locals no borrow can come from, are followed.)
+crowded() { # OWNERS NUMBERS LOOPS
+    local index
+    echo 'const shared = @import("std.shared")'
+    echo 'const owned = @import("std.owned")'
+    echo 'fn run() -> void {'
+    for ((index = 0; index < $1; index++)); do echo "    const box$index = shared.heap"; done
+    for ((index = 0; index < $2; index++)); do echo "    var n$index: usize = $index"; echo "    n$index += 1"; done
+    echo '    var list = owned.List(u64).init(shared.heap)'
+    for ((index = 0; index < $3; index++)); do echo '    while list.items().length != 0 {'; done
+    for ((index = 0; index < $3; index++)); do echo '    }'; done
+    echo '}'
+    echo 'pub fn main() -> u8 {'
+    echo '    run()'
+    echo '    return 0'
+    echo '}'
+}
+if [[ $has_walk -eq 1 ]]; then
+    too_many='this function has more borrows and owners in scope at once than the compiler follows: split it'
+    for shape in '127 0 0 accepted' '128 0 0 refused' '0 300 0 accepted' '0 0 32 accepted' '0 0 33 refused'; do
+        read -r owners numbers loops expected <<< "$shape"
+        crowded "$owners" "$numbers" "$loops" > "$work/crowded.mlx"
+        status=0
+        output=$("$compiler" --quiet "$work/crowded.mlx" -o "$work/crowded" 2>&1) || status=$?
+        what="$((owners + 1)) owners, $numbers numbers and loops $loops deep"
+        if [[ $expected == accepted ]]; then
+            if [[ $status -eq 0 && -z "$output" ]]; then pass "$what: followed"; else fail "$what: the compiler exited $status and said: $output"; fi
+        elif [[ $status -ne 0 ]] && grep -qF "crowded.mlx:3:4: error: MLX-E6007: $too_many" <<< "$output"; then
+            pass "$what: refused as a whole"
+        else
+            fail "$what: expected MLX-E6007 at the function; the compiler exited $status and said: $output"
+        fi
+    done
+else
+    waits "a function with more borrows than the walk follows: $needs_walk"
+fi
 
 # ---------------------------------------------------------------------------
 # What a borrow may do; the owners.
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
+runs classes borrow_generic_runtime
 runs classes,coercions borrow_binding_runtime
 
 if [[ $failures -ne 0 ]]; then
