@@ -69,5 +69,14 @@ for model in $models; do
         variant work no_blocker_test BLOCKER_TEST
         variant work no_retire_other RETIRE_OTHER
         ;;
+    help)
+        # section 6: the join's step 3. As written it exits 2 in scenario B
+        # (the finding G3.10); scenario A alone, and both without step 3, 13
+        variant help all_on
+        variant help scenario_a SCENARIO_B
+        variant help no_help HELP
+        variant help no_help_claims HELP_CLAIMS
+        variant help no_help_recheck HELP_RECHECK
+        ;;
     esac
 done
