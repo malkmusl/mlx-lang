@@ -923,8 +923,11 @@ at its last release, and a mouse pulled out holds nothing.
   `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
   packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
   `mouse: no PS/2 controller`. The decoder keeps in step with the
-  packets: a first byte without its bit 3 is dropped, a packet begun
-  half a second ago is given up.
+  packets: a first byte without its bit 3 is dropped, a fourth byte that
+  looks like the next packet's first is taken for it (a byte was lost), a
+  packet begun half a second ago is given up. A packet of a mouse flicked
+  faster than nine bits count (its overflow bits set) says as far as a
+  packet goes and the buttons of the one before.
 - **USB** (kernel/usb.mlx; kernel/hidmouse.mlx reads the report
   descriptor). A mouse is read by what its report descriptor says, not
   by the boot protocol's three bytes: X and Y, the wheel (Generic
@@ -948,7 +951,7 @@ counts up)`, and one for the first turn sideways), so a boot.log from a
 machine says whether the wheel reached the kernel and with which sign.
 A wheel's finer steps are not asked for: the kernel sets no HID
 Resolution Multiplier, so a mouse reports whole notches (120 each).
-tests/570 to 573 hold the ring, the PS/2 decoder, the descriptor
+tests/570 to 573 and 725 hold the ring, the PS/2 decoder, the descriptor
 reader (against the descriptors of several mice, written out there, and
 thousands made up) and the PS/2 port's bring-up (against an i8042 with a
 keyboard and a mouse written out as a table, tests/support/
