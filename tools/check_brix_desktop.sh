@@ -11,7 +11,10 @@
 # the top bar take their layers, the dock's apps button shows the
 # launcher; Alt+Enter opens vector, whose window the compositor
 # maps; what is typed goes through the compositor (wl_keyboard) to the
-# terminal and its flux on a session pair; the mouse moves the cursor.
+# terminal and its flux on a session pair; the mouse's wheel scrolls the
+# terminal's history (the kernel's records of /devices/mouse, the
+# compositor's wl_pointer axis to the window under the pointer) and the
+# mouse moves the cursor.
 # The settings app (control) on its Network page shows what the kernel
 # says of the link (QEMU's user network on a virtio network device:
 # /devices/net0's record, read natively), and follows the cable.
@@ -68,6 +71,9 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
+# A text for the terminal to scroll through with the wheel: thirty lines
+# full of marks, then forty with a dot.
+python3 -c 'print("\n".join(["#" * 48] * 30 + ["."] * 40))' > "$work/wheel"
 for program in cat echo uname; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
@@ -80,7 +86,7 @@ sed -e 's/^exec = kepler$/exec = kepler --verbose/' -e '/^disabled = yes$/d' -e 
 grep -q '^exec = kepler --verbose$' "$work/services/desktop.service" || fail "desktop.service is not the shipped one"
 entries=()
 for service in "$work"/services/*.service; do entries+=("settings/init/services/$(basename "$service")=$service"); done
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "control=$work/control" "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" "share/apps/Vector.app/icon.png=projects/desktop/apps/Vector.app/icon.png" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "${classic_entries[@]}" "$work/bin/"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "control=$work/control" "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" "share/apps/Vector.app/icon.png=projects/desktop/apps/Vector.app/icon.png" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "${classic_entries[@]}" "share/wheel=$work/wheel" "$work/bin/"
 echo "ok   the kernel, impulse, ignition, kepler, vector, the launcher, the dock, the top bar, control$([[ ${#keymap[@]} -gt 0 ]] && echo ", the us keymap") and a boot image with the desktop service build"
 
 # The QEMU monitor on a socket: screen dumps, keys, the mouse.
@@ -146,6 +152,26 @@ for y in range(height):
         if x > 700 and y < 60 and abs(r - 0x5a) < 24 and abs(g - 0xa0) < 24 and b > 220: bar += 1
         if 480 < x < 700 and 190 < y < 400 and r > 200 and g > 200 and b > 200: text += 1
 print(bar, text)
+PY
+}
+
+# Of a PPM dump: how many pixels are light (the terminal's text) inside
+# the terminal's window as it is first placed (left of column 670,
+# between rows 60 and 440).
+text() {
+    python3 - "$1" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\n", 3)
+width, height = map(int, parts[1].split())
+pixels = parts[3]
+light = 0
+for y in range(60, min(height, 440)):
+    row = y * width * 3
+    for x in range(30, min(width, 670)):
+        i = row + x * 3
+        if pixels[i] > 200 and pixels[i + 1] > 200 and pixels[i + 2] > 200: light += 1
+print(light)
 PY
 }
 
@@ -226,8 +252,50 @@ sleep 1
 printf 'cat /temporary/keys\r' >&3
 wait_for '^typed$'
 echo "ok   what is typed goes through the compositor (wl_keyboard) to vector and its flux on a session pair"
+# The wheel. The kernel asked QEMU's PS/2 mouse for its wheel at the boot.
+# The terminal shows the end of a text of seventy lines (the dots); the
+# pointer is over its window (the screen's middle; moved a pixel and back,
+# so that the window has the pointer). Ten notches up: the kernel's
+# records (-120 each) are wl_pointer axis events of a wheel to the window
+# under the pointer (15 pixels a notch, 3840 in the axis's 1/256), and the
+# terminal goes back through its history to the lines full of marks. Ten
+# notches down: it shows the end again.
+wait_for '^mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)$'
+monitor "sendkey c" "sendkey a" "sendkey t" "sendkey spc" "sendkey slash" "sendkey s" "sendkey y" "sendkey s" "sendkey t" "sendkey e" "sendkey m" \
+    "sendkey slash" "sendkey s" "sendkey h" "sendkey a" "sendkey r" "sendkey e" "sendkey slash" "sendkey w" "sendkey h" "sendkey e" "sendkey e" "sendkey l" "sendkey ret"
+# How much text the window shows: settled when two dumps agree.
+shown() {
+    local now=-1 before=-2 i
+    for (( i = 0; i < 20 && now != before; i++ )); do
+        before=$now
+        sleep 0.5
+        monitor "screendump $work/wheel.ppm"
+        sleep 0.3
+        now=$(text "$work/wheel.ppm")
+    done
+    echo "$now"
+}
+sleep 1
+bottom=$(shown)
+monitor "mouse_move 1 1" "mouse_move -1 -1"
+notches=()
+for (( i = 0; i < 10; i++ )); do notches+=("mouse_move 0 0 1"); done
+monitor "${notches[@]}"
+wait_for '^axis: wheel -3840 to Mlx Terminal$' 10
+back=$(shown)
+(( back > bottom + 2000 )) || fail "the wheel did not scroll the terminal back to the lines of marks ($bottom light pixels before, $back after ten notches up)"
+notches=()
+for (( i = 0; i < 10; i++ )); do notches+=("mouse_move 0 0 -1"); done
+monitor "${notches[@]}"
+wait_for '^axis: wheel 3840 to Mlx Terminal$' 10
+again=$(shown)
+(( again < bottom + 500 && again + 500 > bottom )) || fail "the wheel did not scroll the terminal down again ($bottom light pixels at first, $again after ten notches up and ten down)"
+(( $(output | grep -c '^axis: wheel ') == 20 )) || fail "the wheel's twenty notches are not twenty axis events ($(output | grep -c '^axis: wheel '))"
+echo "ok   the wheel (the PS/2 mouse's, id 4; records of /devices/mouse) scrolls the terminal under the pointer: ten notches up show the history ($bottom, then $back light pixels of text), ten down the end again ($again)"
 # The mouse: QEMU's PS/2 mouse moves the cursor from the screen's middle
 # to its right, outside the window.
+monitor "screendump $work/window.ppm"
+sleep 0.3
 read -r blue white < <(measure "$work/window.ppm")
 (( white < 5 )) || fail "something white is right of the window before the mouse moves ($white pixels)"
 monitor "mouse_move 200 100" "mouse_move 100 60"
@@ -240,7 +308,7 @@ for (( i = 0; i < 20; i++ )); do
     sleep 0.3
 done
 (( moved > 20 )) || fail "the cursor did not move right ($moved white pixels right of the window)"
-echo "ok   the mouse (/devices/mouse, PS/2 packets by IRQ 12) moves the cursor ($moved pixels of it right of the window)"
+echo "ok   the mouse (/devices/mouse's records; the PS/2 mouse's packets by IRQ 12) moves the cursor ($moved pixels of it right of the window)"
 # A click on the dock's apps button (the dock's middle bottom, 353+45
 # from the left and 618+95 from the top; the cursor is at 812,544 now):
 # the dock tells the compositor on its channel, which shows the launcher.
