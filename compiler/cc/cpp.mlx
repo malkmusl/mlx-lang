@@ -8824,12 +8824,15 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
     const hiddenName = base.intern(base.join("__mlxcc_binding_", base.decimal(bindingCount)))
     const plain = types.unqualified(valueTy)
     completeIfNeeded(plain)
-    if (isRef || types.kind(plain) == types.ARRAY) && typing.isLvalue(value) {
+    const refers = (isRef || types.kind(plain) == types.ARRAY) && typing.isLvalue(value)
+    const isRvalue = refers && isRef && !types.isConst(baseType) && expr.isRvalueArgument(value)
+    if refers {
         // (An array by value: a copy made element by element from the
         // one referred to.)
         const copied = !isRef && types.kind(plain) == types.ARRAY
         const referName = if copied { base.intern(base.join(base.nameOf(hiddenName), "_source")) } else { hiddenName }
-        const refTy = types.referenceTo(valueTy)
+        // (`auto &&[a, b] = f();`, an rvalue: `&` takes one with const.)
+        const refTy = if isRvalue { types.rvalueReferenceTo(valueTy) } else { types.referenceTo(valueTy) }
         const hidden = decl.newLocal(referName, refTy, token)
         appendStatement(block, referenceMade(hidden, value, token))
         if copied {
@@ -8860,11 +8863,11 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
     // (WebCore's ColorComponents, SpaceSeparatedPoint): its parts read
     // through its member `get<i>()`, else `get<i>(object)` found by
     // argument-dependent lookup (named by the class's namespace where no
-    // `get` is in sight). (Looked for only when its data members do not
-    // fit the names.)
+    // `get` is in sight), also where its data members would fit the names
+    // ([dcl.struct.bind]/4). (std::pair's parts are its members.)
     var getter: u8 = 0
     var getterSpace: u32 = 0
-    if !tuple && isClassType(plain) && namedDataMembers(member) != count && template.hasTupleSize(plain) {
+    if !tuple && isClassType(plain) && !(isPair(plain) && namedDataMembers(member) == count) && template.hasTupleSize(plain) {
         getter = if memberTemplateOf(plain, base.intern("get")) != 0 { 1 } else { 2 }
         const c = info(plain)
         if getter == 2 && c != 0 && scope.find(base.intern("get")) == 0 {
@@ -8897,25 +8900,8 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
             tail = madePunct(tail, "(", names.P_LPAREN)
             tail = madeIdent(tail, hiddenName)
             tail = madePunct(tail, ")", names.P_RPAREN)
-        } else if getter == 1 {
-            tail = madeIdent(tail, hiddenName)
-            tail = madePunct(tail, ".", names.P_DOT)
-            tail = madeIdent(tail, base.intern("get"))
-            tail = madePunct(tail, "<", names.P_LT)
-            tail = madeInteger(tail, i)
-            tail = madePunct(tail, ">", names.P_GT)
-            tail = madePunct(tail, "(", names.P_LPAREN)
-            tail = madePunct(tail, ")", names.P_RPAREN)
         } else if getter != 0 {
-            // (Unqualified; qualifiedGet reads the part of a class whose
-            // get is not in sight.)
-            tail = madeIdent(tail, base.intern("get"))
-            tail = madePunct(tail, "<", names.P_LT)
-            tail = madeInteger(tail, i)
-            tail = madePunct(tail, ">", names.P_GT)
-            tail = madePunct(tail, "(", names.P_LPAREN)
-            tail = madeIdent(tail, hiddenName)
-            tail = madePunct(tail, ")", names.P_RPAREN)
+            // (Read below, tuplePart.)
         } else {
             // The next named, non-static data member (bases' are not
             // counted: WTF's bindings name a class's own members).
@@ -8934,8 +8920,9 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
             i += 1
             continue
         }
-        const part = if getter == 3 { qualifiedGet(getterSpace, i, hiddenName) } else { partExpression(start, tail) }
-        if getter != 0 && !types.isReference(ast.typeOf(part)) {
+        const part = if getter != 0 { tuplePart(if getter == 3 { getterSpace } else { 0 }, getter == 1, i, hiddenName, refers && !isRvalue) } else { partExpression(start, tail) }
+        const partTy = if getter != 0 { typing.decltypeOf(part, false) } else { 0 }
+        if getter != 0 && !types.isReference(partTy) {
             // (A part get returns by value: the name is the object
             // holding it, as a reference would keep it alive.)
             const held = decl.newLocal(tokens.name(nameToken), ast.typeOf(part), nameToken)
@@ -8943,23 +8930,39 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
             i += 1
             continue
         }
-        const refTy = types.referenceTo(types.referenced(ast.typeOf(part)))
+        const refTy = if getter != 0 { partTy } else { types.referenceTo(types.referenced(ast.typeOf(part))) }
         const local = decl.newLocal(tokens.name(nameToken), refTy, nameToken)
         appendStatement(block, referenceMade(local, part, nameToken))
         i += 1
     }
 }
 
-// `ns::get<index>(hidden)`: a tuple-like class's part, its get found in
-// the class's namespace `ns`.
-fn qualifiedGet(ns: u32, index: usize, hidden: u32) -> usize {
-    const call = base.join(base.join(base.nameOf(ns), "::get<"), base.join(base.decimal(@intCast(u64, index)), base.join(">(", base.join(base.nameOf(hidden), ");"))))
+// `hidden.get<index>()` (with `asMember`), else `get<index>(hidden)`,
+// named in the namespace `ns` (0: as it is): a tuple-like class's part.
+// The hidden variable is an lvalue where it refers to one, else an
+// xvalue ([dcl.struct.bind]/4).
+fn tuplePart(ns: u32, asMember: bool, index: usize, hidden: u32, isLvalue: bool) -> usize {
+    const name = base.nameOf(hidden)
+    const object = if isLvalue { name } else { base.join(base.join("static_cast<decltype(", name), base.join(")&&>(", base.join(name, ")"))) }
+    const get = base.join("get<", base.join(base.decimal(@intCast(u64, index)), ">("))
+    var call: []const u8 = ""
+    if asMember {
+        call = base.join(object, base.join(".", base.join(get, ");")))
+    } else {
+        call = base.join(get, base.join(object, ");"))
+        if ns != 0 { call = base.join(base.nameOf(ns), base.join("::", call)) }
+    }
     const saved = cursor.save()
     cursor.restore(generatedTokens(call))
     const e = expr.assign()
     cursor.restore(saved)
     typing.addType(e)
     return e
+}
+
+fn isPair(ty: usize) -> bool {
+    const c = info(ty)
+    return c != 0 && at(c).*.templateRecord != 0 && template.recordName(at(c).*.templateRecord) == base.intern("pair")
 }
 
 // The named, non-static data members from `member` on (the members of
