@@ -170,7 +170,8 @@ bool SourceBufferPrivateMlx::processSamples()
         }
         if (!track)
             continue;
-        if (sample.offset + sample.size > m_pending.size())
+        // Not offset + size: that uint64 sum wraps for an offset near 2^64.
+        if (sample.offset > m_pending.size() || sample.size > m_pending.size() - sample.offset)
             return false;
         auto bytes = Vector<uint8_t>(m_pending.subspan(sample.offset, sample.size));
         MediaTime presentationTime(sample.pts - static_cast<int64_t>(track->editMediaTime), track->timescale);

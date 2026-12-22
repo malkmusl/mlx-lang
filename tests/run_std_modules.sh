@@ -39,6 +39,8 @@
 #                                       std.dbus's client (signals kept
 #                                       across a call, bus addresses) and
 #                                       std.spawn.find
+#   tests/680_dbus_bare_array_runtime.mlx  std.dbus: a signature ending in
+#                                       "a" refused, not read past
 #   tests/362_crypto_symmetric_runtime.mlx
 #                                       std.crypto's HMAC, HKDF, AES-GCM,
 #                                       ChaCha20-Poly1305 and std.aes's
@@ -61,17 +63,36 @@
 #                                       their tracks, samples and codec data
 #   tests/417_aac_decode_runtime.mlx    std.aac: AAC-LC from MP4 and ADTS against
 #                                       the WAV it was encoded from
+#   tests/670_aac_fill_element_runtime.mlx  std.aac: a fill element whose
+#                                       esc_count is 0
+#   tests/676_aac_mid_side_groups_runtime.mlx  std.aac: ms_used of every
+#                                       window group
 #   tests/418_h264_stream_runtime.mlx   std.h264: parameter sets, pictures, the
 #                                       DPB's output order (WebKit's test.mp4)
 #   tests/422_h264_cpu_decode_runtime.mlx
 #                                       std.h264.decode: WebKit's test.mp4
 #                                       decoded on the CPU, bit-exact
+#   tests/671_h264_sps_sizes_runtime.mlx  std.h264: SPS sizes and crops
+#                                       from values near 2^32
+#   tests/672_h264_poc_range_runtime.mlx  std.h264: picture order counts
+#                                       and MMCO differences near 2^31
+#   tests/673_h264_slice_header_range_runtime.mlx  std.h264.decode: the
+#                                       slice header's QP, deblocking and
+#                                       list modification values
+#   tests/674_h264_weight_range_runtime.mlx  std.h264.decode: explicit
+#                                       weights and offsets out of range
 #   tests/423_h265_stream_runtime.mlx   std.h265: parameter sets, pictures, the
 #                                       reference picture sets, output order
 #   tests/424_h265_cpu_decode_runtime.mlx
 #                                       std.h265.decode: a Main 10 stream
 #                                       decoded on the CPU, bit-exact, and
 #                                       on a pool of threads
+#   tests/675_h265_sps_range_runtime.mlx  std.h265: SPS values near 2^31
+#                                       (window, latency, scaling lists,
+#                                       reference picture sets)
+#   tests/677_h265_slice_header_range_runtime.mlx  std.h265.decode: the
+#                                       slice header's QP, offsets and
+#                                       weights out of range
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
@@ -85,6 +106,12 @@
 #                                       headers, masks, UTF-8), chunk
 #                                       sizes, the Public Suffix List,
 #                                       MIME sniffing
+#   tests/681_http_client_limits_runtime.mlx  std.http.client against a
+#                                       server past its limits
+#   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
+#                                       limit on an inflated message
+#   tests/683_tls_key_change_runtime.mlx  std.tls's client against
+#                                       handcrafted ServerHellos
 #   tests/372_sql_runtime.mlx           std.sql: SQLite's number texts,
 #                                       WebKit's SQL parsed, statements
 #                                       run, a file written and read back
@@ -272,6 +299,7 @@ run 541_unicode_native_runtime "std.unicode without the C library: a static prog
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
+run 680_dbus_bare_array_runtime "a header field of signature \"a\", a variant holding \"a\" and \"(a\" refused without a trap; \"ay\" still skipped"
 run 362_crypto_symmetric_runtime "HMAC, HKDF, AES-128/192/256, AES-GCM, ChaCha20, Poly1305 and their AEAD"
 run 363_crypto_public_key_runtime "X25519, Ed25519, ECDSA and ECDH on P-256, P-384 and P-521, RSA PKCS #1 v1.5 and PSS"
 run 364_x509_runtime "DER, certificates' fields and names, hostnames, chains to an anchor, the CA bundle"
@@ -288,12 +316,15 @@ run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tok
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
 run 379_http_multipart_websocket_runtime "multipart bodies cut and written as libsoup does; WebSocket keys, accepts, protocols, extensions and permessage-deflate messages"
+run 682_websocket_deflate_limit_runtime "permessage-deflate: a frame inflating past maxMessage too large, one of maxMessage exactly and 8 MiB under the default inflated whole"
+run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused"
 run 380_uri_message_runtime "URIs split, resolved (RFC 3986's examples), normalized and coded; HTTP heads read as libsoup reads them, written, framed, redirected"
 run 381_net_runtime "IPv4 and IPv6 addresses, socket addresses, a TCP connection on the loopback, DNS queries and answers, names answered without a server, a name with the dot of the root at its end, what is no name"
 run 461_logserve_runtime "logserve without the network: a request's head read (waited for, GET and HEAD, other methods, no HTTP/1, over the limit), the fixed pages a path names, the kernel log's gpu: lines, a saved log that is the log's beginning, a link's record in words, the text that grows; the limit's 2048, a query, a NUL and encoded dots in a path, a head a byte at a time"
 run 488_kernel_random_runtime "the kernel's random number generator built for the host: its block function against RFC 8439's vector and std.crypto.chacha's at chance; what counts as a processor's random words (not zeros, ones or all the same); fit for secrets only when keyed from them; the same seed the same numbers, another seed, moment or request others; answers of every length, nothing written past them; the key anew at every request and in no answer; a thousand words all different, every byte value among sixteen thousand"
 run 487_logpush_runtime "logpush built for the host against servers of the test's own, one without TLS and one with: the settings in every form (no file, empty, one line, CR LF, blanks and tabs, a line break after the token or none, GitHub's lengths of names, further lines) and what is wrong with them by a line's number alone; the names by the boot's date and the seconds since, the ROM by its bytes; the requests byte for byte (the path, each header line, the JSON with the base64 of a text and of every byte value, a branch), a whole kernel log of 256 KiB, the ROM and the log of the boot before asked for first and left alone when they are there; 201, 200, 401, 403, 404, 408, 409, 410 (an API version GitHub no longer serves), 422, 429, 500, a redirect not followed, a body that is no JSON, an answer cut off, a connection that says nothing, nobody listening; over TLS when the chain leads to the root given and the name is the certificate's, nothing sent when the root is not trusted, the name another's, the clock not set or no random numbers for a key; a test endpoint without TLS takes a test's token only; the token in no line it can say, also from a server that sends it back"
 run 382_http_client_runtime "an HTTP/1.1 session against a server in a child process: kept connections, cookies, redirects, POST, chunked, gzip, HEAD, Digest auth, errors"
+run 681_http_client_limits_runtime "a server in a child process breaking the client's limits: a 300 KiB head, a Content-Length of 2^64, two that differ, one past 64 bytes and a Transfer-Encoding past 256 bytes refused; a gzip body decoding past maxBody too large, whole or to a sink, one decoding to maxBody exactly read"
 run 547_http_proxy_runtime "std.http.proxy: proxy URLs (credentials percent-decoded, the default port, other schemes refused), no_proxy's hosts (names and subdomains, ports, IPv4 and IPv6 addresses and CIDR ranges, *), the environment and brixOS's settings file; std.http.client's https:// through a CONNECT relay in a child process (request line and Host checked, the tunnel kept, Basic credentials, 407, 405 and an answer that is no HTTP as Error.proxy, the list going direct, a proxy not there) and proxy.open's tunnel"
 run 558_x509_paths_runtime "std.x509's paths on chains as servers send them: a root and an intermediate signed by two roots, one expired (the search goes back and takes the path with the fewest flags), a root's distrust-after date, a P-521 root, authorities that all sign one another (the search stops after SIGNATURES_MAX signatures), a root's own constraints, names with control characters, explain's words"
 run 559_x509_aia_runtime "an issuer the server left out, fetched: the authorityInfoAccess read, certificates from DER, PKCS #7 and PEM; verifyFetching with a fetcher of the test's (only when no path was found without, http:// only, no credentials, four fetches, 64 KiB, redirects, circles, a certificate that names itself, a fetched root trusted for nothing, the signatures counted across, the issuers kept); std.http.issuers against a server in a child process (lengths, chunks, 404, too large, slow, cut short); std.http.client to a TLS server that sends only its own certificate"
@@ -337,6 +368,10 @@ run 441_types_across_import_ring_runtime "records of three modules that import o
 run 413_git_runtime "git object names, deltas applied, commits parsed, this checkout's HEAD read and its commits counted, a directory without a repository"
 run 418_h264_stream_runtime "H.264 parameter sets into the Vulkan video structures, every access unit of WebKit's test.mp4 as a picture with its references and slices, the DPB's output order against the file's presentation times, Annex B framing, a cut SPS refused"
 run 422_h264_cpu_decode_runtime "WebKit's test.mp4 (Main profile, B frames) decoded on the CPU through std.mp4 and std.h264: every picture, in presentation order, the planes' CRC-32 the reference decoding's"
+run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height overflow 32 bits refused as corrupt; small cropped and field SPSs sized right"
+run 672_h264_poc_range_runtime "H.264 picture order counts from values near 2^31 (a bottom field delta, POC type 1's offsets, a memory management difference) refused as corrupt; small ones counted"
+run 673_h264_slice_header_range_runtime "std.h264.decode's slice header: QP deltas, deblocking offsets and list modification differences near 2^31 refused as corrupt; a QP of 51, offsets of -6 and 6 and a modified list decoded"
+run 674_h264_weight_range_runtime "std.h264.decode's explicit weights and offsets outside -128..127 refused as corrupt; those at the ends of the range decoded"
 run 452_gpu_display_readout_runtime "the kernel's read-out of a Radeon's display controller built for the host, on register tables: a picture the card scales (and what would be set for one of the monitor's size), one in borders, one sent as it is, controllers off, states that do not fit, the frames in a second, the raw dump, flags beside the fields that are read, every controller at its own numbers"
 run 459_edid_timing_runtime "the kernel's reading of a monitor's EDID built for the host, on blocks written from the standard's layout: the preferred timing, the least demanding of several of the monitor's size, the own mode only in a CTA-861 or DisplayID extension, the 1080p timing of the standards, wrong checksums, no EDID, interlaced, stereo and slow timings, a CTA block filled to its end"
 run 460_gpu_mode_set_runtime "the kernel's plan for a monitor's own mode on a Radeon's display controller and its carrying out, built for the host, against a card that is a table and writes down every write: the sequences for a picture the card scales and for a timing set on DisplayPort, word for word as worked out from Linux's code; where the waits stand among the writes; no write when the boot keeps the firmware's picture, a link without room, HDMI, a picture of the kernel's on another adapter; the firmware's state back after a write that does not hold or a state that does not come at every step, frames that stand or run at another rate, the memory interface running dry"
@@ -404,8 +439,12 @@ run 513_gpu_dp_fallback_runtime "a DisplayPort training that fails falling back 
 run 514_gpu_dp_adapter_runtime "the clock source after the clock's table, a passive adapter on a DisplayPort connector, the short pulse's bytes and a move between DisplayPort outputs, built for the host, against the user's whole card as a table: a table that leaves the controller on the PLL or on the DTO switched as dce_crtc_switch_to_clk_src does, there and on the way back, said, nothing written when the table switched it; a passive adapter to HDMI on a DisplayPort connector the firmware did not start, at boot and while brixOS runs (found over its DDC line as drm_dp_dual_mode_detect finds it, its EDID there, TMDS through the DIG with the connector's kind in the transmitter's blocks, within the adapter's clock), a type 1 adapter of 165 MHz, one to DVI without registers, a type 2 one to DVI (no HDMI through it), an active converter (said, not driven); a short pulse read at 2002h for a DisplayPort 1.4 monitor and at 200h below; a move from DisplayPort to DisplayPort while brixOS runs (the controller reset, the early blanking after the training and before the stream); an adapter that answers at its second read, one whose HDMI ID has no end mark, a clock register of FFh, the firmware's own picture through an adapter (its mode within the adapter's clock), a mode taken back on an adapter's output, the adapter there pulled and put back, a DisplayPort monitor that answers late, a 1.4 monitor's lanes 2 and 3 lost and its channel silent, a move from DisplayPort to a type 1 adapter"
 run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structures, every picture of a 64x64 stream with B frames and a CRA picture, the reference picture sets' current lists as slots, the output order, a random access from the CRA picture, a cut SPS refused"
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
+run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
+run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
+run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
+run 676_aac_mid_side_groups_runtime "AAC M/S flags of a short-window channel pair kept per group where the stereo decoding reads them"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
 # The conformance suite is fetched and built outside this runner (its
