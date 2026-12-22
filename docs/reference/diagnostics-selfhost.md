@@ -465,7 +465,7 @@ move states, `@bitCast` of a non-copyable type outside `unsafe`;
 types that exist, until the tree's sources are free of them: then each
 becomes `MLX-E6002`, or `MLX-E6001` for the move states. The rules of
 `--report=ownership` are `copy`, `drop`, `deinit`, `assign`, `moved`,
-`loop`, `try`, `defer`, `bitcast` and `limit` (a function with more than
+`loop`, `try`, `defer`, `bitcast`, `atomic` (`MLX-W7005`, below) and `limit` (a function with more than
 96 non-copyable bindings at once, or loops nested deeper than 32: the
 rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`);
 a line `deinit-move PLACE
@@ -644,11 +644,12 @@ them.
 | `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
 | `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx` |
 | `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
-| `MLX-W7005` | an atomic write through a `*const T` that is not shared | `w7005_atomic_through_const.mlx` |
+| `MLX-W7005` | an atomic write through a `*const T` that is not shared (the rule `atomic` of `--report=ownership`, counted by `tools/check_copies.sh`) | `w7005_atomic_through_const.mlx` |
 
 `e6002_class_qualified.mlx` holds the copy rule, the drop rule and the move
 states (`MLX-E6002`, `MLX-E6001`) for class-qualified types, where they are
-errors from the first day. `global_init_refused.mlx` holds what a
+errors from the first day (the ownership walk asks the type of what it
+found: `MLX-W6002` for the types that exist). `global_init_refused.mlx` holds what a
 module-level initializer through `init` does not take (`MLX-E9001`), and
 `global_init_runtime.mlx` what it does. The accepted programs run and exit
 13: `shared_atomic_runtime.mlx` (atomics on `&place`, a `const` struct
