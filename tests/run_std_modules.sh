@@ -381,6 +381,8 @@
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
 #   tests/770_array_list_capacity_runtime.mlx  std.ArrayList: counts no
 #                                       memory holds refused
+#   tests/771_hash_map_capacity_runtime.mlx  std.HashMap: counts no memory
+#                                       holds refused
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -473,6 +475,7 @@ run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, 
 run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, a block taken out and given back; 100000 appends and pops with every block given back"
 run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"
 run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
+run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"

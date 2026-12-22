@@ -1171,7 +1171,8 @@ specialized over.
 **Implementation:** `std/src/containers/hash_map.mlx`,
 `std/src/containers/array_list.mlx`
 **Source tests:** `387_hash_map_runtime.mlx`, `388_array_list_runtime.mlx`,
-`389_hash_set_runtime.mlx`, `770_array_list_capacity_runtime.mlx`
+`389_hash_set_runtime.mlx`, `770_array_list_capacity_runtime.mlx`,
+`771_hash_map_capacity_runtime.mlx`
 (run by `tests/run_std_modules.sh`)
 
 The containers of the standard library, generic over their key, value and
@@ -1236,7 +1237,7 @@ an `AutoHashMap(K, Nothing)` with `insert`, `contains`, `remove`,
 
 Out of memory is answered (false, null), not trapped, and at once for a
 count no memory holds (`appendNTimes(value, n)` with an `n` near 2^64,
-read from a file: false, the list as it was; test 770). Tests 387 to 389
+read from a file: false, the list as it was; tests 770 and 771). Tests 387 to 389
 put and take 100 000 entries each under `MLX_LEAK_CHECK` and show every
 block given back (`tests/run_std_modules.sh`).
 
