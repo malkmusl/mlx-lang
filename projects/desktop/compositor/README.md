@@ -775,7 +775,8 @@ to clients: they type by their own US fallback); the mouse
 (/devices/mouse) gives the kernel's records of every pointing device,
 PS/2 and USB, as one stream (std.os.brix's `PointerRecord`: the buttons
 held, the movement, the wheel and the wheel sideways in 120ths of a
-notch), raised through the entries the Linux backend's evdev events
+notch), all that wait read in a turn of the loop, those from before the
+compositor opened it (a click during the boot) dropped, raised through the entries the Linux backend's evdev events
 take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
 (back) and BTN_EXTRA (forward), the movement as relative motion, the
 wheel as `wl_pointer.axis` of a wheel to the window under the pointer,
