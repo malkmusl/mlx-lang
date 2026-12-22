@@ -194,6 +194,31 @@ EOF_C
     (cd "$work" && gcc -c -fPIE -O1 tlsaddress.c) || fail "gcc does not compile the TLS address test"
     refused tlsaddress "an address in thread-local data of tlsaddress.o" tlsaddress.o
     echo "ok   an address in thread-local data is refused"
+
+    # A reference below the data area's start (symbol - 64) from code
+    # (PC32) and from data (R_64): the addend kept apart from the
+    # symbol's place, not wrapped into the zero data's range.
+    cat > "$work/below.s" <<'EOF_S'
+        .data
+        .globl d
+        .type d, @object
+d:      .quad 42
+        .globl pd
+        .type pd, @object
+pd:     .quad d-64
+        .text
+        .globl main
+        .type main, @function
+main:   leaq d-64(%rip), %rax
+        movq 64(%rax), %rdx
+        movq pd(%rip), %rcx
+        movq 64(%rcx), %rax
+        addq %rdx, %rax
+        ret
+EOF_S
+    (cd "$work" && gcc -c below.s) || fail "gcc does not assemble the below test"
+    linked below " 84" below.o
+    echo "ok   symbol - k below the data area's start, from code and from data"
 else
     echo "skip gcc objects: no gcc"
 fi
