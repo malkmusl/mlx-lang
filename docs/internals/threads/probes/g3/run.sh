@@ -45,8 +45,9 @@ for model in $models; do
         variant steal no_push_order PUSH_ORDER
         variant steal no_pop_order POP_ORDER
         variant steal no_steal_order STEAL_ORDER
-        # the wider bound: three steals a thief, a table of 2^25 states
-        sed -e "s/^const ATTEMPTS: u8 = 2/const ATTEMPTS: u8 = 3/" -e "s/^const TABLE: usize = 1 << 22/const TABLE: usize = 1 << 25/" steal.mlx > steal_wide.mlx
+        # the wider bound: three steals a thief, room for 2^23 states kept
+        # whole (some 400 MB) behind an index of 2^24
+        sed -e "s/^const ATTEMPTS: u8 = 2/const ATTEMPTS: u8 = 3/" -e "s/^const TABLE: usize = 1 << 22/const TABLE: usize = 1 << 24/" -e "s/^const CAP: usize = 1 << 21/const CAP: usize = 1 << 23/" steal.mlx > steal_wide.mlx
         variant steal_wide all_on
         ;;
     esac
