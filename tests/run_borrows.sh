@@ -45,11 +45,12 @@
 #
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
-# keeps numbers it read through a borrow), borrow_reading_call_runtime.mlx
+# keeps numbers it read through a borrow), borrow_generic_runtime.mlx
+# (the instances of generic functions), borrow_reading_call_runtime.mlx
 # (the guards of one struct's mutexes, changed beside each other) and
-# borrow_generic_runtime.mlx
-# (the instances of generic functions) compile without a word and exit
-# 13 at -O0 and -O2.
+# optional_payload_address_runtime.mlx (a view of an owner in an
+# optional: `next.?.get()`) compile without a word and exit 13 at -O0 and
+# -O2.
 #
 # The call rule by itself, on a program made by hand, instruction by
 # instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
@@ -411,6 +412,7 @@ runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
 runs classes borrow_generic_runtime
 runs classes borrow_reading_call_runtime
+runs classes optional_payload_address_runtime
 runs classes,coercions borrow_binding_runtime
 
 if [[ $failures -ne 0 ]]; then
