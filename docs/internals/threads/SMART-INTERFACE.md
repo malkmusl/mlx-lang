@@ -894,7 +894,7 @@ needs no ownership rule at all.
 | | L1 | compiler | C0 | the raw boundary: `unsafe fn` and its type, raw builtins in `unsafe`, `@alignCast`, `@bitCast` and union members of address-bearing types in `unsafe`, tables T2 and T3, the raw-wrapper report, `unsafe` marks in the LIR, the `blocking(K)` modifier parsed; `spawnRaw` becomes an `unsafe fn`; W7004 |
 | | L3 | compiler | L0, L1 | the classes, `@local`, `@sealed` (fields and non-`pub` methods, homes), R6's rule for `@owned` through `const`, atomics on classes, module-level initializers through `init` |
 | | L4 | compiler | L3 | borrows (R4); `std.owned.Box`, `List` |
-| | K3 | kernel | K2 | `memory_move` (93), priority wake and hand-over, `owner`, `thread_alert` (99) |
+| | K3 | kernel | K2 | `memory_move` (95; `memory_requeue` as built), priority wake and hand-over, `owner`, `thread_alert` (101). Built: SMART-THREADS.md, step 18, whose "As built" says where the code differs from the rows of IF 8 |
 | | S2 | std | S1, K3, L4 | typed `std.sync` (IF 5.3), `Region`, `std.mem.shared`, the `blocking(K)` marks, std's self-synchronized globals declared `@shared`, the run-time checks of IF 7 |
 | **C. Structured concurrency** | L5 | compiler | L4 | sequential blocks (`@Block`), the trailing-block syntax, omitted type parameters |
 | | L6 | compiler | L5, S1; W6002 and W7005 at zero in std's thread-reachable code | task, each, thread and scope blocks; table T1; the capture table; E7015; the regime gate (W6002 and W7005 as errors, the tag check); `std/src/task.mlx` with the API of IF 5.1 and a **serial** implementation of tasks, **each run at its spawn** (IF 5.1; `Scope.thread` on S1's raw layer); R5 as W7002 for task entries and **as E7008 for thread entries**, which are concurrent from this step |

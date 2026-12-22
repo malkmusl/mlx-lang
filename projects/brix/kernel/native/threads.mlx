@@ -1,14 +1,16 @@
-// The thread calls (spec/04-stdlib/os/brix.xml, <Calls> 88 to 99;
-// docs/internals/threads/SMART-THREADS.md, steps 7, 10 and 11): a new
-// thread in the caller's process, a thread's end, the wait on a word of
-// memory, its wake and its requeue, the caller's id, a yield, a thread's
-// record; and a thread's control: the processors it may run on, its
-// name, the thread its process's events go to, suspend and resume, its
-// times, and the list of threads. The scheduler keeps the threads
-// (scheduler.mlx: createThread, endThread, wordWait, wordWake,
-// setAffinity, suspendThread, describeThread); what a call reads of the
-// program's memory it reads once (bytes.mlx's User, SMART-RUNTIME.md
-// 1.7).
+// The thread calls (spec/04-stdlib/os/brix.xml, <Calls> 88 to 101;
+// docs/internals/threads/SMART-THREADS.md, steps 7, 10, 11 and 18): a
+// new thread in the caller's process, a thread's end, the wait on a word
+// of memory (for the word's holder with the flag owner, open to an
+// alert with the flag alertable), its wake (by priority, and the word
+// handed to the first woken), its requeue, the caller's id, a yield, a
+// thread's record; a thread's control: the processors it may run on,
+// its name, the thread its process's events go to, suspend and resume,
+// its times, and the list of threads; an event and an alert to one
+// thread. The scheduler keeps the threads (scheduler.mlx: createThread,
+// endThread, wordWait, wordWake, wordHand, alert, setAffinity,
+// suspendThread, describeThread); what a call reads of the program's
+// memory it reads once (bytes.mlx's User, SMART-RUNTIME.md 1.7).
 const call = @import("../call.mlx")
 const wait = @import("../wait.mlx")
 const clock = @import("../clock.mlx")
@@ -51,6 +53,20 @@ const INHERIT: usize = 0xFFFFFFFFFFFFFFFF
 // map, keyed by its memory object (the Linux layer's process-shared
 // futexes are its first user: not yet).
 const SHARED: usize = 1
+// memory_wait's other flags (step 18 of the plan): the word names the
+// thread that holds what it guards, in its low 30 bits (bit 31: others
+// wait), and the waiter lends that thread its priority; the word is a
+// u64; a thread_alert may end the wait. (8, a park that a pool counts as
+// idle, comes with the scheduler's classes: invalid until then.)
+const OWNER: usize = 2
+const WIDE: usize = 4
+const ALERTABLE: usize = 16
+// The holder's id in a word a thread waits for with OWNER, and the bit
+// a hand-over sets with it while others still wait.
+const HOLDER: usize = 0x3FFFFFFF
+const OTHERS_WAIT: usize = 0x80000000
+// memory_wake's flag: the word is handed to the first thread woken.
+const HAND_OVER: usize = 2
 // A wait without a deadline; a wake of every waiter.
 const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
 // thread_info's record.
@@ -187,38 +203,138 @@ pub fn exit(outcome: *Outcome, p: *Process, t: *Thread, value: usize, base: usiz
 // answers what was decided without reading the word again (a waiter that
 // looked again could find it equal once more and sleep with its wake
 // used up).
+// With `flags` (the plain wait has none, and takes the one branch):
+// - owner (2): the word names the thread that holds what it guards (its
+//   id in the low 30 bits), a thread of the caller's process, and the
+//   caller lends it its priority while it waits (Threads.lend): invalid
+//   when the word names no thread or the caller itself, not_found for
+//   another process's thread, owner_gone when the thread it names has
+//   ended, at once or while the caller waits (Scheduler.endThread);
+// - wide (4): the word is a u64, compared whole (not with owner);
+// - alertable (16): a thread_alert ends the wait interrupted, and an
+//   alert kept for the thread is looked at before the wait begins
+//   (`alerted`): without the flag no alert ends a wait on a word, and a
+//   kept one stays kept.
 pub fn waitWord(outcome: *Outcome, p: *Process, t: *Thread, address: usize, expected: usize, deadline: usize, flags: usize) -> isize {
-    if flags & SHARED != 0 { return Status.unsupported }
-    if flags != 0 || address & 3 != 0 { return Status.invalid }
+    if flags != 0 {
+        if flags & SHARED != 0 { return Status.unsupported }
+        if flags & ~(OWNER | WIDE | ALERTABLE) != 0 || flags & (OWNER | WIDE) == (OWNER | WIDE) { return Status.invalid }
+        if flags & WIDE != 0 && address & 7 != 0 { return Status.invalid }
+    }
+    if address & 3 != 0 { return Status.invalid }
     if t.*.outcome != thread.Outcome.NONE {
         const decided = t.callResult()
         t.*.outcome = thread.Outcome.NONE
         return decided
     }
-    if !p.prepare(address, 4, false) { return Status.bad_address }
+    const wide = flags & WIDE != 0
+    if !p.prepare(address, if wide { 8 } else { 4 }, false) { return Status.bad_address }
     const table = scheduler.processes()
     // (An event queued while the thread was on its way into the call is
     // not waited over: it is given at the end of this entry.)
     if table.eventFor(p, t) { return Status.interrupted }
-    if User.read32(address) != expected & 0xFFFFFFFF { return Status.would_block }
+    // (The word read once: what is compared is what names the holder.)
+    const word = if wide { User.read64(address) } else { User.read32(address) }
+    if word != (if wide { expected } else { expected & 0xFFFFFFFF }) { return Status.would_block }
+    var holder: usize = 0
+    if flags & OWNER != 0 {
+        const id = word & HOLDER
+        if id == 0 || id == @intCast(usize, t.*.id) { return Status.invalid }
+        const named = table.threadOf(@intCast(u32, id))
+        // (An id no thread in use has: its thread ended, and the slot
+        // may be another's by now, whose id has another generation.)
+        if named == null { return Status.owner_gone }
+        if table.processOfThread(named.?.slot()) != table.indexOf(p) { return Status.not_found }
+        if table.stateOfThread(named.?.slot()) == ThreadState.ended { return Status.owner_gone }
+        holder = named.?.slot() + 1
+    }
     if deadline == 0 { return Status.timed_out }
     if deadline != FOREVER && clock.system().monotonic() >= deadline { return Status.timed_out }
-    table.wordWait(p, t, address)
+    // (Where the call would wait: an alert kept for the thread.)
+    if flags & ALERTABLE != 0 && t.*.alertWord != 0 && alerted(p, t) { return Status.interrupted }
+    table.wordWait(p, t, address, @intCast(u8, flags & (OWNER | ALERTABLE)), holder)
     outcome.*.kind = OutcomeKind.blocked
     outcome.*.waiting = wait.Wait.on(wait.WaitKind.memory, 0, if deadline == FOREVER { 0 } else { deadline })
     return wait.BLOCKED
 }
 
 // memory_wake: up to `count` threads that wait on the word at `address`
-// go on, the longest waiting first: how many.
+// go on, the one with the highest priority first, the longest waiting
+// among equals: how many. With the flag hand over (2) the word, a u32
+// the caller may write, is handed to the first of them: it is set to
+// that thread's id, with bit 31 while others still wait on it, before
+// any of them runs, and that thread's wait answers 0 whatever comes
+// after (it holds what the word guards); the threads that still wait
+// for the word with memory_wait's flag owner lend their priority to it
+// from now on. With no waiter the word is set to 0 and the call answers
+// 0: what it guards is free. (invalid for a count of 0 with it.)
 pub fn wakeWord(p: *Process, address: usize, count: usize, flags: usize) -> isize {
-    if flags & SHARED != 0 { return Status.unsupported }
-    if flags != 0 || address & 3 != 0 { return Status.invalid }
+    if flags != 0 {
+        if flags & SHARED != 0 { return Status.unsupported }
+        if flags != HAND_OVER || address & 3 != 0 || count == 0 { return Status.invalid }
+        // (The kernel's write: the page is the process's own first, a
+        // copy on write made, a mapping it may only read refused.)
+        if !p.prepare(address, 4, true) { return Status.bad_address }
+        const handed = scheduler.processes().wordHand(p, address, count)
+        User.write32(address, if handed.0 == 0 { 0 } else if handed.2 { handed.0 | OTHERS_WAIT } else { handed.0 })
+        return @intCast(isize, handed.1)
+    }
+    if address & 3 != 0 { return Status.invalid }
     return @intCast(isize, scheduler.processes().wordWake(p, address, count))
 }
 
-// memory_requeue: compare, wake and move waiters as one operation against
-// every memory_wait and memory_wake.
+// thread_alert: an alert to the thread `id` of the caller's own process
+// (not_found for any other id, and for a thread that ended), for the
+// wait it announced by storing `ticket` in the u32 at `word`. When the
+// word holds another value now, nothing happens: the wait the alert was
+// meant for is over. Else a wait of that thread an alert ends, which is
+// undecided, ends interrupted: memory_wait with the flag alertable, and
+// the calls that wait for something outside the program (`polled` says
+// whether the registers of a thread that waits in a call name one: the
+// call's number, native/calls.mlx's wait, read and write). A thread in
+// no such wait keeps the alert, one a thread, and the word is compared
+// again where it next begins such a wait (`alerted`). An alert is no
+// event: it runs no upcall and ends no other wait.
+pub fn alert(p: *Process, id: usize, word: usize, ticket: usize, polled: *const Alertable) -> isize {
+    if id >> 32 != 0 { return Status.not_found }
+    const table = scheduler.processes()
+    const named = table.threadOf(@intCast(u32, id))
+    if named == null || table.processOfThread(named.?.slot()) != table.indexOf(p) || table.stateOfThread(named.?.slot()) == ThreadState.ended { return Status.not_found }
+    if word & 3 != 0 || ticket >> 32 != 0 { return Status.invalid }
+    if !p.prepare(word, 4, false) { return Status.bad_address }
+    if User.read32(word) != ticket { return 0 }
+    table.alert(named.?.slot(), word, @intCast(u32, ticket), named.?.*.inCall && polled.has(named.?.*.context.rax), @bitCast(usize, -Status.code(Status.interrupted)))
+    return 0
+}
+
+// The native calls that wait for something outside the program, as the
+// registers of a thread that waits in one say them (native/calls.mlx
+// gives its numbers: wait, read, write): an alert ends them.
+pub const Alertable = struct {
+    wait: usize
+    read: usize
+    write: usize
+
+    pub fn has(self: *const Self, number: usize) -> bool { return number == self.*.wait || number == self.*.read || number == self.*.write }
+}
+
+// Whether the alert kept for `t` (it has one) ends the wait it is about
+// to begin: the word the alert was sent with holds its ticket still.
+// Either way the thread keeps it no longer: an alert whose word moved on
+// is dropped.
+pub fn alerted(p: *Process, t: *Thread) -> bool {
+    const word = t.*.alertWord
+    t.*.alertWord = 0
+    if !p.prepare(word, 4, false) { return false }
+    return User.read32(word) == @intCast(usize, t.*.alertTicket)
+}
+
+// memory_requeue (the plan's memory_move): compare, wake and move waiters
+// as one operation against every memory_wait and memory_wake. The
+// waiters are woken in a wake's order, and the next ones go on waiting
+// on the destination word, each in its place among the threads of its
+// priority there (the time its wait began counts on) and lending to the
+// thread it lent to (a wait with the flag owner).
 pub fn requeueWord(p: *Process, source: usize, destination: usize, wakeCount: usize, requeueCount: usize, expected: usize, flags: usize) -> isize {
     const compare: usize = 2
     if flags & SHARED != 0 { return Status.unsupported }

@@ -300,7 +300,7 @@ pub const Scheduler = struct {
             k -= 1
             const b = &self.*.threads.briefs[k]
             if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index {
-                self.*.threads.dequeue(k)
+                self.*.threads.leave(k)
                 self.*.threads.release(k)
             }
         }
@@ -500,7 +500,9 @@ pub const Scheduler = struct {
                 if b.*.flags & Brief.GONE == 0 && k != mine { elsewhere = true }
                 continue
             }
-            self.*.threads.dequeue(k)
+            // (Out of its bucket; what lends to it lends to nobody: those
+            // threads end here too.)
+            self.*.threads.leave(k)
             if b.*.state == ThreadState.running {
                 self.*.threads.become(k, ThreadState.ended)
                 if k != mine {
@@ -649,6 +651,9 @@ pub const Scheduler = struct {
         t.*.value = value
         t.*.outcome = thread.Outcome.NONE
         self.*.threads.become(slot, ThreadState.ended)
+        // (The threads that wait for a word it holds, memory_wait's flag
+        // owner: decided here, owner_gone.)
+        self.disown(slot)
         // (A wait on a handle that names it.)
         wait.changed()
         p.*.threadCount -= 1
@@ -688,7 +693,7 @@ pub const Scheduler = struct {
             // (One ended before is its processor's to leave, counted
             // already, or kept for its handles.)
             if k == mine || b.*.state == ThreadState.free || b.*.state == ThreadState.ended || @intCast(usize, b.*.process) != index { continue }
-            self.*.threads.dequeue(k)
+            self.*.threads.leave(k)
             p.*.threadCount -= 1
             if b.*.state == ThreadState.running {
                 self.*.threads.become(k, ThreadState.ended)
@@ -752,49 +757,128 @@ pub const Scheduler = struct {
         return true
     }
 
+    // The thread in `slot` ends: every thread that waits for a word it
+    // holds (memory_wait's flag owner: they lend to it) is decided
+    // owner_gone, here, and is ready (SMART-THREADS.md 3.6 #14).
+    fn disown(self: *Self, slot: usize) -> void {
+        while true {
+            const lender = self.*.threads.lender(slot)
+            if lender == 0 { break }
+            // (One that lends waits on a word, undecided; were it ever
+            // not so, it must still lend to an ended thread no longer.)
+            if !self.decide(@intCast(usize, lender) - 1, thread.Outcome.OWNER_GONE) { self.*.threads.leave(slot) }
+        }
+    }
+
     // The running thread `t` of `p` waits on the word at `address` from
     // now on (memory_wait found it equal: the compare and this are one
-    // step, under the kernel's lock, against every waker).
-    pub fn wordWait(self: *Self, p: *const Process, t: *Thread, address: usize) -> void {
+    // step, under the kernel's lock, against every waker), with `flags`
+    // (thread.WaitFlags); with the flag owner it lends what it is served
+    // by to the thread in the slot `holder` - 1, which the word names.
+    pub fn wordWait(self: *Self, p: *const Process, t: *Thread, address: usize, flags: u8, holder: usize) -> void {
         t.*.outcome = thread.Outcome.NONE
+        t.*.waitFlags = flags
         self.*.threads.enqueue(t.slot(), p.*.space.root, address)
+        if holder != 0 { self.*.threads.lend(t.slot(), holder - 1) }
     }
 
     // Up to `count` threads that wait on the word at `address` of `p`'s
-    // space woken, the longest waiting first: how many.
+    // space woken, the one served by the highest rank first, the longest
+    // waiting among equals (the order of their bucket): how many.
+    // (From the bucket's start after each: a thread that goes may leave
+    // the one it lent to another place in the same bucket.)
     pub fn wordWake(self: *Self, p: *const Process, address: usize, count: usize) -> usize {
         const key = p.*.space.root
         var woken: usize = 0
-        var at = self.*.threads.waiter(key, address, 0, true)
-        while at != 0 && woken < count {
-            const slot = @intCast(usize, at) - 1
-            const following = self.*.threads.records[slot].wordNext
-            if self.decide(slot, thread.Outcome.WOKEN) { woken += 1 }
-            at = self.*.threads.waiter(key, address, following, false)
+        while woken < count {
+            const at = self.*.threads.waiter(key, address, 0, true)
+            if at == 0 { break }
+            self.wake(@intCast(usize, at) - 1, thread.Outcome.WOKEN)
+            woken += 1
         }
         return woken
     }
 
-    // In one kernel entry, wake source waiters first and move the next
-    // oldest ones to the destination word.
+    // The thread in `slot`, which is in a bucket, leaves it with
+    // `outcome` and is ready (one in a bucket is undecided: `decide`
+    // answers true; were it ever not so, it still leaves the bucket, so
+    // that a wake's walk ends).
+    fn wake(self: *Self, slot: usize, outcome: u8) -> void {
+        if !self.decide(slot, outcome) { self.*.threads.dequeue(slot) }
+    }
+
+    // memory_wake's hand-over: the first of the threads that wait on the
+    // word at `address` of `p`'s space (the first a wake would wake) is
+    // decided handed, which its call answers with 0 whatever comes
+    // after; up to `count` - 1 more are woken; the threads that still
+    // wait on the word and lend, lend to that first one from now on.
+    // (That thread's id, 0 when none waits; how many were woken; whether
+    // others wait on the word still.) The caller writes the word before
+    // it lets the kernel go: before any of them runs.
+    pub fn wordHand(self: *Self, p: *const Process, address: usize, count: usize) -> (usize, usize, bool) {
+        const key = p.*.space.root
+        const at = self.*.threads.waiter(key, address, 0, true)
+        if at == 0 { return -> (0, 0, false) }
+        const slot = @intCast(usize, at) - 1
+        const id = @intCast(usize, self.*.threads.records[slot].id)
+        self.wake(slot, thread.Outcome.HANDED)
+        var woken: usize = 1
+        if count > 1 { woken += self.wordWake(p, address, count - 1) }
+        const others = self.*.threads.waiter(key, address, 0, true) != 0
+        if others { self.*.threads.inherit(key, address, slot) }
+        return -> (id, woken, others)
+    }
+
+    // In one kernel entry, wake source waiters first (in the order a
+    // wake takes them) and move the next ones to the destination word:
+    // a moved thread's wait goes on there, in its place among the
+    // threads served by its rank, lending to whom it lent.
     pub fn wordRequeue(self: *Self, p: *const Process, source: usize, destination: usize, wakeCount: usize, requeueCount: usize) usize {
         const key = p.*.space.root
         var woken: usize = 0
         var moved: usize = 0
-        var at = self.*.threads.waiter(key, source, 0, true)
-        while at != 0 && (woken < wakeCount || moved < requeueCount) {
+        while woken < wakeCount || moved < requeueCount {
+            const at = self.*.threads.waiter(key, source, 0, true)
+            if at == 0 { break }
             const slot = @intCast(usize, at) - 1
-            const following = self.*.threads.records[slot].wordNext
             if woken < wakeCount {
-                if self.decide(slot, thread.Outcome.WOKEN) { woken += 1 }
+                self.wake(slot, thread.Outcome.WOKEN)
+                woken += 1
             } else {
-                self.*.threads.dequeue(slot)
-                self.*.threads.enqueue(slot, key, destination)
+                self.*.threads.move(slot, key, destination)
                 moved += 1
             }
-            at = self.*.threads.waiter(key, source, following, false)
         }
         return woken + moved
+    }
+
+    // thread_alert for the thread in `slot`, the word at `address`
+    // holding `ticket` as the call looked: a wait on a word that asked
+    // for alerts (memory_wait's flag alertable) and is undecided is
+    // decided interrupted; a call that waits for something outside the
+    // program (`polled`: the caller looked at the call its registers
+    // say, native/calls.mlx) ends interrupted, in the registers it
+    // waits with, and the thread goes on behind its SYSCALL; a thread in
+    // neither keeps the alert, one a thread (a later one takes an
+    // earlier one's place), for the next such wait it begins
+    // (native/threads.mlx's alerted).
+    pub fn alert(self: *Self, slot: usize, address: usize, ticket: u32, polled: bool, interrupted: usize) -> void {
+        const t = &self.*.threads.records[slot]
+        const b = &self.*.threads.briefs[slot]
+        if b.*.state == ThreadState.blocked {
+            if b.*.waiting == WaitKind.memory {
+                if t.*.waitFlags & thread.WaitFlags.ALERTABLE != 0 && self.decide(slot, thread.Outcome.INTERRUPTED) { return }
+            } else if polled && t.*.inCall {
+                t.*.context.rax = interrupted
+                t.*.context.rip += 2
+                t.*.inCall = false
+                t.*.timedOut = false
+                self.readied(slot, t)
+                return
+            }
+        }
+        t.*.alertWord = address
+        t.*.alertTicket = ticket
     }
 
     // Whether `t`, a thread of `p`, has an event to take now (the test a
@@ -974,7 +1058,8 @@ pub const Scheduler = struct {
     // preemptions u32, migrations u32, why u8, domain u8, energy u8,
     // flags u8 (1 held until a change of its space is complete, 2
     // suspended, 4 its process's events go to it, 8 its process's first
-    // thread), memory waits u32, other waits u32, their nanoseconds u64
+    // thread, 16 threads wait for a word it holds and lend it their
+    // priority: memory_wait's flag owner), memory waits u32, other waits u32, their nanoseconds u64
     // each, nanoseconds waiting for the kernel u64, when it was made u64
     // (monotonic nanoseconds), name [16]u8, what it waits for u8 (the
     // wait's kind; 0: nothing) and 7 reserved, the word's address or the
@@ -1004,6 +1089,7 @@ pub const Scheduler = struct {
         if b.*.flags & Brief.SUSPENDED != 0 { flags |= 2 }
         if state != 5 && p.*.eventThread == @intCast(u32, slot) { flags |= 4 }
         if b.*.flags & Brief.FIRST != 0 { flags |= 8 }
+        if t.*.lenders != 0 { flags |= 16 }
         into[39] = flags
         Bytes.write64(into, 72, t.*.started)
         Bytes.copy(into + 80, &t.*.name, Thread.NAME_SIZE)
