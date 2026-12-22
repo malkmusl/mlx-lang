@@ -181,6 +181,13 @@ pub const Renderer = struct {
     hasShrink: bool
     shrink: *gpu.Kernel
     warpScratch: *gpu.Buffer
+    // The flat picture the scratch buffer holds (drawFlat): whose it is
+    // (the toplevel's address; 0: nobody's, nothing in there is used
+    // again), a number made of all it was drawn from (flatMark), and the
+    // column of the output its prism line was drawn at.
+    flatWindow: usize
+    flatMark: u64
+    flatColumn: i32
     warpGrid: *gpu.Buffer
     warpSlot: usize
     // What blits draw into: the frame, or the scratch buffer (its size,
@@ -295,6 +302,8 @@ fn fillStatic(compositor: *Compositor, renderer: *Renderer) -> void {
     land(compositor, renderer)
     renderer.*.flightTaking = false
     renderer.*.staticStale = true
+    // (And another look is another flat picture.)
+    renderer.*.flatWindow = 0
     const width = compositor.*.width
     const height = compositor.*.height
     var pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.background.*.address) }
@@ -531,6 +540,7 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     // Wobbly windows: without the kernel or memory they are drawn flat.
     renderer.*.hasWarp = false
     renderer.*.warpSlot = 0
+    renderer.*.flatWindow = 0
     var warp_code: [*]u32 = undefined
     const warp_words = shaders.buildWarpWords(allocator, &warp_code)
     if warp_words != 0 && gpu.createKernel(context, renderer.*.warp, warp_code, warp_words, 3, shaders.WARP_WORDS) {
@@ -1911,10 +1921,134 @@ fn drawWindow(compositor: *Compositor, renderer: *Renderer, address: usize, focu
     renderer.*.maskFlags = 0
 }
 
+// One more number into a mark.
+fn marked(sum: u64, value: i64) -> u64 { return (sum ^ @bitCast(u64, value)) *% 1099511628211 }
+
+fn markShape(sum: u64, shape: *const scene.Shape, rest: ui.Rect) -> u64 {
+    var mark = marked(sum, @intCast(i64, shape.*.x - rest.x))
+    mark = marked(mark, @intCast(i64, shape.*.y - rest.y))
+    mark = marked(mark, @intCast(i64, shape.*.width))
+    mark = marked(mark, @intCast(i64, shape.*.height))
+    mark = marked(mark, @intCast(i64, shape.*.top))
+    return marked(mark, @intCast(i64, shape.*.bottom))
+}
+
+// What drawTree draws of a surface and its subsurfaces, into the mark:
+// where each lies in the window, the buffer it shows with the commit that
+// brought it, and its viewport. False when one shows a buffer in the
+// GPU's own layout, whose pixels are taken anew for every frame.
+fn markTree(sum: *u64, address: usize, rest: ui.Rect, depth: usize) -> bool {
+    const surface = state.surfaceAt(address)
+    var mark = marked(sum.*, @bitCast(i64, address))
+    mark = marked(mark, @intCast(i64, surface.*.belowCount))
+    mark = marked(mark, @intCast(i64, surface.*.children.length))
+    if surface.*.hasContent && surface.*.current != 0 {
+        const buffer: *const Buffer = unsafe { @ptrFromInt(*const Buffer, surface.*.current) }
+        if buffer.*.pool.*.tiled { return false }
+        const crop = state.viewCrop(surface)
+        mark = marked(mark, @bitCast(i64, surface.*.current))
+        mark = marked(mark, @bitCast(i64, surface.*.contentSerial))
+        mark = marked(mark, @intCast(i64, scene.originX(surface) - rest.x))
+        mark = marked(mark, @intCast(i64, scene.originY(surface) - rest.y))
+        mark = marked(mark, @intCast(i64, surface.*.bufferWidth))
+        mark = marked(mark, @intCast(i64, surface.*.bufferHeight))
+        mark = marked(mark, @intCast(i64, surface.*.viewWidth))
+        mark = marked(mark, @intCast(i64, surface.*.viewHeight))
+        mark = marked(mark, @intCast(i64, crop.x))
+        mark = marked(mark, @intCast(i64, crop.y))
+        mark = marked(mark, @intCast(i64, crop.width))
+        mark = marked(mark, @intCast(i64, crop.height))
+    }
+    sum.* = mark
+    var index: usize = 0
+    while index < surface.*.children.length && depth < 16 {
+        if !markTree(sum, state.listAt(surface.*.children, index), rest, depth + 1) { return false }
+        index += 1
+    }
+    return true
+}
+
+// A number that is another when what drawWindow draws of the toplevel is,
+// but for where on the output it lies: the window's size and shape, the
+// frame's state (the focus, the button under the pointer, maximized), the
+// title and its numbers, the look the palette does not hold (fillStatic
+// forgets the picture for the rest), and every surface of its tree. 0:
+// the picture is not to be used again.
+fn flatMark(compositor: *Compositor, address: usize, focused: bool, rest: ui.Rect) -> u64 {
+    const surface = state.surfaceAt(address)
+    var mark: u64 = 1469598103934665603
+    mark = marked(mark, @intCast(i64, rest.width))
+    mark = marked(mark, @intCast(i64, rest.height))
+    const outer = scene.outerShape(surface)
+    const inner = scene.contentShape(surface)
+    mark = markShape(mark, &outer, rest)
+    mark = markShape(mark, &inner, rest)
+    mark = marked(mark, @intCast(i64, scene.titleHeight(surface)))
+    mark = marked(mark, @intCast(i64, scene.titleInk(compositor, focused)))
+    mark = marked(mark, @intCast(i64, compositor.*.titleAlpha))
+    mark = marked(mark, if focused { 1 } else { 0 })
+    mark = marked(mark, if surface.*.maximized { 1 } else { 0 })
+    mark = marked(mark, @intCast(i64, scene.titleButtonHovered(surface)))
+    var left = true
+    while true {
+        const count = scene.titleButtonCount(surface, left)
+        mark = marked(mark, @intCast(i64, count))
+        var button: usize = 0
+        while button < count {
+            mark = marked(mark, @intCast(i64, scene.titleButtonKind(surface, left, button)))
+            button += 1
+        }
+        if !left { break }
+        left = false
+    }
+    // (What scene.layoutTitle makes the text of.)
+    mark = marked(mark, if compositor.*.showFps { 1 } else { 0 })
+    if compositor.*.showFps {
+        mark = marked(mark, @intCast(i64, surface.*.fps))
+        mark = marked(mark, @intCast(i64, compositor.*.desktopFps))
+    }
+    mark = marked(mark, @intCast(i64, surface.*.titleLength))
+    var index: usize = 0
+    while index < surface.*.titleLength {
+        mark = marked(mark, @intCast(i64, surface.*.title[index]))
+        index += 1
+    }
+    if !markTree(&mark, address, rest, 0) { return 0 }
+    return if mark == 0 { 1 } else { mark }
+}
+
 // Draws a toplevel flat into the scratch buffer: its rest bounds `rest`
 // at the buffer's top-left, rows rest.width pixels apart.
+//
+// The picture stays there after the frame, and a frame that needs the
+// same one again (a window that wobbles while it is dragged and nothing
+// in it changes: flatMark) draws none of it. Only the prism line on the
+// focused window's bar goes by where on the output the window lies (the
+// gradient runs across the whole screen): a window moved sideways has the
+// rows it lies in drawn again, a few dispatches. Whatever else draws into
+// the buffer (another window that wobbles, one that opens, a preview)
+// leaves its own picture and mark there, and a frame that failed leaves
+// none (begin, finish). The settings' card-kept-flat off: drawn whole
+// every time.
 fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focused: bool, rest: ui.Rect) -> void {
-    gpu.fillZero(renderer.*.context, renderer.*.warpScratch.*.buffer, @intCast(u64, rest.width) * @intCast(u64, rest.height) * 4)
+    const surface = state.surfaceAt(address)
+    const mark = if compositor.*.noKeptFlat { 0 } else { flatMark(compositor, address, focused, rest) }
+    const column = scene.outerShape(surface).x
+    const prism = focused && scene.titleHeight(surface) > 0
+    // The rows drawn: all, or those down to the prism line's last.
+    var rows = rest.height
+    if mark != 0 && renderer.*.flatWindow == address && renderer.*.flatMark == mark {
+        compositor.*.flatsKept += 1
+        if !prism || renderer.*.flatColumn == column { return }
+        rows = scene.outerShape(surface).y + scene.PRISM_LINE - rest.y
+        if rows > rest.height { rows = rest.height }
+    } else {
+        compositor.*.flatsDrawn += 1
+    }
+    renderer.*.flatWindow = if mark == 0 { 0 } else { address }
+    renderer.*.flatMark = mark
+    renderer.*.flatColumn = column
+    gpu.fillZero(renderer.*.context, renderer.*.warpScratch.*.buffer, @intCast(u64, rest.width) * @intCast(u64, rows) * 4)
     const frame_target = renderer.*.target
     const frame_offset = renderer.*.offset
     const frame_stride = renderer.*.stride
@@ -1926,10 +2060,11 @@ fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     renderer.*.originX = rest.x
     renderer.*.originY = rest.y
     renderer.*.offscreen = true
-    // (All of the window, whatever part of the output the frame composes:
-    // the kernel that brings it onto the frame reads any of it.)
+    // (All of the window, or of those rows, whatever part of the output
+    // the frame composes: the kernel that brings it onto the frame reads
+    // any of it.)
     const frame_clip = renderer.*.clip
-    renderer.*.clip = ui.rect(rest.x, rest.y, rest.width, rest.height)
+    renderer.*.clip = ui.rect(rest.x, rest.y, rest.width, rows)
     drawWindow(compositor, renderer, address, focused)
     renderer.*.clip = ui.rect(frame_clip.x, frame_clip.y, frame_clip.width, frame_clip.height)
     renderer.*.target = frame_target
@@ -2224,8 +2359,10 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool { return begin(comp
 pub fn begin(compositor: *Compositor, slot: usize) -> bool {
     if compositor.*.renderer == 0 || !finish(compositor) { return false }
     if beginFrame(compositor, slot) { return true }
-    // (A blur this frame made and said it keeps may not be on the card.)
+    // (A blur this frame made and said it keeps may not be on the card,
+    // nor a flat picture.)
     scene.renewBlurs(compositor)
+    rendererOf(compositor).*.flatWindow = 0
     return false
 }
 
@@ -2237,6 +2374,7 @@ pub fn finish(compositor: *Compositor) -> bool {
     if compositor.*.renderer == 0 { return false }
     if finishFrame(compositor) { return true }
     scene.renewBlurs(compositor)
+    rendererOf(compositor).*.flatWindow = 0
     return false
 }
 
