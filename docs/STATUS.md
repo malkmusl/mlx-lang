@@ -1766,6 +1766,14 @@ What was built:
   while only the springs move, each frame pixel for pixel the one of
   `card-kept-flat = off`. On the machine: `GPU` in the `perf:` line
   during a drag, with `flat pictures N drawn M kept` beside it.
+- What changed is a list of up to eight rectangles that do not touch, and
+  the card composes and writes into the display's picture each of them,
+  not the one rectangle around all. By the model (tests/523, `apart`) two
+  windows of 400x300 that draw 3000 pixels apart are 240000 pixels a
+  frame, 1020000 before. The processor's renderer, copies out of the
+  card's memory, captures and further displays keep the one rectangle.
+  On the machine: `composed N of 1000 pixels` in the `perf:` line falls
+  while two programs draw, with `frames in parts N of M parts` beside it.
 - A surface wholly under the opaque pixels of one above it is not
   uploaded, blurred or drawn, where nothing between reads those pixels
   with a blur (stacks of up to 96 entries are looked at; a longer one is
@@ -1789,7 +1797,8 @@ What was built:
   raised, minimized, maximized, retitled, committed and pointed at by a
   seeded dice, each frame compared with the processor's, some with a
   frame in flight. The test's run has one seed of 48 steps; `PROGRAM x
-  shaken` runs eight seeds of 150 steps alone.
+  shaken` runs eight seeds of 150 steps alone, `PROGRAM x rectangle` the
+  same with card-damage-list off.
 
 The switches. A line in /system/settings/desktop.conf (every session,
 the greeter's too) or in the user's ~/.config/mlx/compositor.conf, which
@@ -1805,6 +1814,8 @@ as before it was built:
     card-kept-bars = off        every title bar and the frame's thin
                                 pieces are drawn piece by piece
     card-part-frames = off      every frame composes all of the output
+    card-damage-list = off      a frame composes the one rectangle around
+                                everything that changed
     card-hidden-surfaces = off  surfaces under an opaque one are drawn
     card-kept-flat = off        a window that wobbles is drawn flat anew
                                 in every frame before it is bent
@@ -1822,7 +1833,7 @@ as before it was built:
 For a wrong picture the order is: card-part-blurs, card-kept-blurs,
 card-kept-bars and, while a window is dragged, card-kept-flat first (they
 are the ones that can show something stale),
-then card-part-frames and card-hidden-surfaces; frames = wait where a
+then card-damage-list, card-part-frames and card-hidden-surfaces; frames = wait where a
 picture is wrong only while things move or a client's buffer shows
 another frame's pixels; renderer = cpu takes the card out.
 
