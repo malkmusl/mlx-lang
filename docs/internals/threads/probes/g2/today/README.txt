@@ -61,3 +61,23 @@ generic_copy_owner.mlx            exits 3   a generic function called with an ow
                                             copies its parameter twice (`const a = x`): three
                                             drops of one value.
 generic_copy_owner_plain.mlx      refused   the same, not generic: MLX-E6002 (rc 7).
+
+Added by the adversarial check of the follow-up (the same script with
+G2_SCRATCH set to its own scratch directory; -O0 and -O2 alike; the
+G4 programs above rerun with the same results):
+
+assign_target_then_mutable.mlx    exits 7   G2's sentence ("one full expression": an
+                                            argument list, a literal, an index, the operands
+                                            of an operator) does not name an assignment: the
+                                            target's address into a view is taken first, the
+                                            right side reallocates, the store lands in the
+                                            old block.
+for_pointer_capture_local_array   exits 99  G1's sentence makes a statement's captures borrow
+                                            bindings only when the operand is a borrow;
+                                            `for *x in boxes` over a local array of owners
+                                            takes `&boxes[i]`, the body moves the array, and
+                                            the capture reads a dropped element's block.
+l3/undefined_depth.mlx            builds    (with threads-l3's own mlx4, dd59aa7fd) step 16's
+                                            `undefinedFault` stops at 12 levels and answers
+                                            "no fault": a pointer to a sealed type 14 arrays
+                                            deep may be `undefined` (3 levels: MLX-E7010).
