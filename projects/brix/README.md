@@ -839,7 +839,9 @@ PS/2 there). Each wait is a deadline on the clock (clock.Deadline), never
 a count of register reads, which is a blink on one machine and minutes
 on another, and each step that fails says so with what it saw ("ahci:
 port 4: the device stays busy (SSTS ... TFD ...)", "usb: port 3.2: the
-device takes no address (completion code 4)"). A controller is taken
+device takes no address (completion code 4)"). What a controller that
+gave no answer may still write to stays its own: a USB slot's pages go
+back when the controller let go of the slot. A controller is taken
 from the firmware first where it says it holds it (AHCI's BOHC, xHCI's
 USB Legacy Support). A device's registers are mapped by
 `memory.Device.map`: below 511 GiB at the kernel's direct offset, beyond
