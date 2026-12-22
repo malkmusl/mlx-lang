@@ -420,7 +420,7 @@ pub const Vfs = struct {
         const n = self.node(index)
         if n.*.volume == view { return 0 }
         if n.*.volume != 0 { return Status.cross_volume }
-        if n.*.kind == NodeKind.archive && !self.copyUp(index) { return Status.no_space }
+        if n.*.kind == NodeKind.archive && !self.copyUp(index) { return self.cannotChange(index) }
         if !n.hasPages() && n.*.kind != NodeKind.fifo { return Status.cross_volume }
         const number = volume.storeOf(view).newInode()
         if number == 0 { return Status.no_space }
@@ -709,6 +709,29 @@ pub const Vfs = struct {
     // shares every chunk's pages).
     pub fn wantsWhole(self: *Self, index: usize) -> usize { return self.wants(index, 0, self.node(index).*.size) }
 
+    // wantsWhole for every file of the tree at `index`: before the tree
+    // becomes a disk's (adopt: every file of it is copied up). (A node
+    // that is a disk's already is no file of the archive's.)
+    pub fn wantsTree(self: *Self, index: usize) -> usize {
+        const n = self.node(index)
+        if n.*.volume != 0 { return READY }
+        if !n.isDirectory() { return self.wantsWhole(index) }
+        var worst = READY
+        var slot: usize = 0
+        while slot < self.slotCount(index) {
+            var name: [*]const u8 = undefined
+            var length: usize = 0
+            const child = self.entry(index, slot, &name, &length)
+            if child != NONE {
+                const wanted = self.wantsTree(child)
+                if wanted == AGAIN { return AGAIN }
+                if wanted != READY { worst = wanted }
+            }
+            slot += 1
+        }
+        return worst
+    }
+
     // The frame of page `which` of a regular node's data to map (shared,
     // copy on write): a packed file's from its chunks (wants said READY:
     // they are there), any other's its own page; 0 for a hole.
@@ -726,15 +749,20 @@ pub const Vfs = struct {
 
     // An archive's file becomes a file of pages of its own, with the same
     // bytes (before its first change; a packed one's unpacked); false when
-    // memory is out or the packed bytes are damaged. Then nothing half
-    // made stays: the pages go back and the node is the archive's file
-    // again (a program is never started from a part of its bytes, and a
-    // later use tries again).
-    fn copyUp(self: *Self, index: usize) -> bool {
+    // memory is out or the packed bytes are damaged (cannotChange says
+    // which). Then nothing half made stays: the pages go back and the
+    // node is the archive's file again (a program is never started from a
+    // part of its bytes, and a later use tries again).
+    fn copyUp(self: *Self, index: usize) -> bool { return self.copyUpTo(index, self.node(index).*.size) }
+
+    // copyUp, but of the pages of the first `length` bytes only (the
+    // file is cut there next: truncate); the others are holes.
+    fn copyUpTo(self: *Self, index: usize, length: usize) -> bool {
         const n = self.node(index)
         const source = archive.Archive.boot().file(n.*.archiveIndex)
+        const most = if length < source.size { length } else { source.size }
         n.*.kind = NodeKind.file
-        const whole = if source.deflated != 0 { self.unpackUp(index, source) } else { self.copyStored(index, source) }
+        const whole = if source.deflated != 0 { self.unpackUp(index, most) } else { self.copyStored(index, source, most) }
         if !whole {
             self.freeData(index)
             n.*.kind = NodeKind.archive
@@ -744,10 +772,17 @@ pub const Vfs = struct {
         return whole
     }
 
-    // copyUp of a file stored as it is.
-    fn copyStored(self: *Self, index: usize, source: archive.File) -> bool {
+    // What a change of the archive's file answers when copyUp could not:
+    // io_error for one that is damaged, no_space where memory was out.
+    fn cannotChange(self: *Self, index: usize) -> isize {
+        const file = self.packedOf(index)
+        return if file != NONE && archive.files().damaged(file) { Status.io_error } else { Status.no_space }
+    }
+
+    // copyUpTo of a file stored as it is.
+    fn copyStored(self: *Self, index: usize, source: archive.File, length: usize) -> bool {
         var done: usize = 0
-        while done < source.size {
+        while done < length {
             const page = self.block(index, done / Page.SIZE, true)
             if page == 0 { return false }
             const chunk = if source.size - done > Page.SIZE { Page.SIZE } else { source.size - done }
@@ -757,14 +792,15 @@ pub const Vfs = struct {
         return true
     }
 
-    // copyUp of a packed file: its pages are its chunks' (shared: the
+    // copyUpTo of a packed file: its pages are its chunks' (shared: the
     // first write to one copies it), every chunk that was not unpacked
-    // yet unpacked now. False when a chunk cannot be (the log says) or
+    // yet unpacked now (the calls ask wants first, so that none is, with
+    // the kernel held). False when a chunk cannot be (the log says) or
     // memory is out.
-    fn unpackUp(self: *Self, index: usize, source: archive.File) -> bool {
+    fn unpackUp(self: *Self, index: usize, length: usize) -> bool {
         const file = self.node(index).*.archiveIndex
         var k: usize = 0
-        while k * Page.SIZE < source.size {
+        while k * Page.SIZE < length {
             const frame = self.packedPage(file, k)
             if frame == 0 { return false }
             if !self.shareBlock(index, k, frame) {
@@ -784,7 +820,7 @@ pub const Vfs = struct {
         self.ready(index)
         self.touch(index, true)
         const n = self.node(index)
-        if n.*.kind == NodeKind.archive && !self.copyUp(index) { return Status.no_space }
+        if n.*.kind == NodeKind.archive && !self.copyUp(index) { return self.cannotChange(index) }
         if offset + length > (Node.DIRECT + ADDRESSES_PER_PAGE + ADDRESSES_PER_PAGE * ADDRESSES_PER_PAGE) * Page.SIZE { return Status.too_large }
         var done: usize = 0
         while done < length {
@@ -817,8 +853,8 @@ pub const Vfs = struct {
             if size == 0 {
                 n.*.kind = NodeKind.file
                 n.*.unpacked = true
-            } else if !self.copyUp(index) {
-                return Status.no_space
+            } else if !self.copyUpTo(index, size) {
+                return self.cannotChange(index)
             }
         }
         if size < n.*.size {
@@ -846,7 +882,7 @@ pub const Vfs = struct {
         self.touch(to, true)
         const source = self.node(from)
         const target = self.node(to)
-        if target.*.kind == NodeKind.archive && !self.copyUp(to) { return Status.no_space }
+        if target.*.kind == NodeKind.archive && !self.copyUp(to) { return self.cannotChange(to) }
         // (A packed file of the boot archive: its chunks' pages are
         // shared as a file's own are.)
         const chunked = self.packedOf(from)
@@ -870,6 +906,15 @@ pub const Vfs = struct {
             }
             const chunk = if left > 512 { 512 } else { left }
             const read = self.read(from, at, &buffer, chunk)
+            // (Bytes that are there and cannot be read, a packed file's
+            // chunk that does not unpack: the copy ends before them, and
+            // one that begins at them is an error. As the 0 of a copy at
+            // the file's end it was a copy cut short that said it was
+            // whole.)
+            if read == 0 {
+                if done == 0 { return Status.io_error }
+                break
+            }
             const written = self.write(to, into, &buffer, read)
             if written < 0 { return if done > 0 { @intCast(isize, done) } else { written } }
             done += @bitCast(usize, written)
@@ -1295,6 +1340,10 @@ pub const Vfs = struct {
                 break
             }
             links += 1
+            if !self.mayFollow(at, next) {
+                found = Status.denied
+                break
+            }
             const joined = self.follow(next, text, k, length)
             if joined < 0 {
                 found = joined
@@ -1566,6 +1615,34 @@ pub const Vfs = struct {
             bits = n.*.mode >> 3
         }
         return bits & wanted == wanted
+    }
+
+    // A directory's mode bit: an entry is taken out or renamed by its
+    // owner, the directory's or the system's user alone (`mayTake`).
+    pub const STICKY: usize = 0x200
+    const OTHERS_WRITE: usize = 2
+
+    // Whether the actor may take the entry that names `target` out of
+    // `directory` (to remove it, to rename it, to put another in its
+    // place): it may write there, and where everyone may (/temporary, a
+    // disk's volume) only its owner or the directory's takes one out.
+    pub fn mayTake(self: *Self, directory: usize, target: usize) -> bool {
+        if !self.permits(directory, WRITE) { return false }
+        const d = self.node(directory)
+        if self.*.actorUser == 0 || d.*.mode & STICKY == 0 { return true }
+        return d.*.user == self.*.actorUser || self.node(target).*.user == self.*.actorUser
+    }
+
+    // Whether a path may go on through `link`, an entry of `directory`.
+    // Where everyone may make entries, a link leads its maker there, and
+    // everyone when the directory's owner made it: nobody else's, and so
+    // not the system's own programs that write or read a file by its name
+    // there (klogsave's boot.log on a disk).
+    fn mayFollow(self: *Self, directory: usize, link: usize) -> bool {
+        const d = self.node(directory)
+        if d.*.mode & STICKY == 0 || d.*.mode & OTHERS_WRITE == 0 { return true }
+        const maker = self.node(link).*.user
+        return maker == self.*.actorUser || maker == d.*.user
     }
 
     // The node's owner and group.

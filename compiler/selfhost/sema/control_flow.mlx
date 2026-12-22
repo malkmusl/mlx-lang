@@ -371,7 +371,7 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             reportCodeAt(source, path, tokens, ast_store.Store.get(nodes, node.lhs), diagnostic.Code.comptime_runtime_dependency, "the condition marked `comptime` is not known at compile time")
             return -> (1, false)
         }
-        if errors == 0 && known.kind == comptime_module.Kind.boolean && isPredicateCondition(source, tokens, nodes, symbols, scope, node.lhs) {
+        if errors == 0 && known.kind == comptime_module.Kind.boolean && (ownership_table.readsInstance() || isPredicateCondition(source, tokens, nodes, symbols, scope, node.lhs)) {
             const chosen = if known.integer != 0 { node.rhs } else { node.extra }
             // (The ownership walk reads the branch taken alone, too.)
             ownership_table.noteFlag(@intFromPtr(nodes), node_index, if known.integer != 0 { ownership_table.TAKEN_THEN } else { ownership_table.TAKEN_ELSE })
@@ -380,6 +380,7 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             const chosen_node = ast_store.Store.get(nodes, chosen)
             const chosen_flow = if chosen_node.tag == ast.Tag.block { block(source, path, tokens, nodes, types, symbols, &chosen_scope, chosen, return_type, loop_depth) } else { analyzeStatement(source, path, tokens, nodes, types, symbols, &chosen_scope, chosen, return_type, loop_depth) }
             symbols_module.deinitScope(&chosen_scope)
+            if ownership_table.readsInstance() && leavesBlock(nodes, chosen) { ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.ENDS_BLOCK) }
             return chosen_flow
         }
         // (Any other condition known at compile time, an integer
@@ -414,6 +415,13 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             reportPart(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type, conditionMessage(condition.0))
             errors += 1
         }
+        if errors == 0 && ownership_table.readsInstance() {
+            const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000)
+            if known.kind == comptime_module.Kind.boolean && known.integer == 0 {
+                ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.TAKEN_ELSE)
+                return -> (0, false)
+            }
+        }
         var loop_scope = symbols_module.initChildScopeFromParent(scope, 8)
         enterLoop(loop_depth, node.endToken)
         const breaks_before = breaks_analyzed
@@ -439,6 +447,17 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         var item_type: usize = 0
         const iterable_node = ast_store.Store.get(nodes, node.lhs)
         if iterable_node.tag == ast.Tag.range_expression { item_type = iterable.0 }
+        if ownership_table.readsInstance() && iterable_node.tag == ast.Tag.range_expression {
+            const start = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, iterable_node.lhs, 1000000)
+            const end = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, iterable_node.rhs, 1000000)
+            if start.kind == comptime_module.Kind.integer && end.kind == comptime_module.Kind.integer {
+                const enters = comptime_module.binary(types, lexer.Kind.less, start, end)
+                if enters.kind == comptime_module.Kind.boolean && enters.integer == 0 {
+                    ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.TAKEN_ELSE)
+                    return -> (0, false)
+                }
+            }
+        }
         if iterable_type.*.kind == types_module.Kind.array || iterable_type.*.kind == types_module.Kind.slice { item_type = iterable_type.*.lhs }
         if item_type == 0 {
             reportPart(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type, "a for loop goes over an array, a slice or a range")
@@ -478,6 +497,19 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             reportPart(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type, "the matched value's type could not be resolved")
             return -> (1, false)
         }
+        if ownership_table.readsInstance() {
+            const taken = declarations.knownArm(source, tokens, nodes, types, symbols, scope, node, subject.0)
+            if taken != ast.NONE {
+                const chosen = ast_store.Store.get(nodes, taken).rhs
+                ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.TAKEN_THEN)
+                ownership_table.noteFlag(@intFromPtr(nodes), taken, ownership_table.TAKEN_THEN)
+                var taken_scope = symbols_module.initChildScopeFromParent(scope, 8)
+                const taken_flow = if ast_store.Store.get(nodes, chosen).tag == ast.Tag.block { block(source, path, tokens, nodes, types, symbols, &taken_scope, chosen, return_type, loop_depth) } else { analyzeStatement(source, path, tokens, nodes, types, symbols, &taken_scope, chosen, return_type, loop_depth) }
+                symbols_module.deinitScope(&taken_scope)
+                if leavesBlock(nodes, chosen) { ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.ENDS_BLOCK) }
+                return taken_flow
+            }
+        }
         var errors: usize = 0
         var all_return = node.extra > 0
         var arm_index = node.rhs
@@ -505,9 +537,6 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     // the lowering has it (a later block may declare the name again).
     if node.tag == ast.Tag.block || node.tag == ast.Tag.unsafe_block || node.tag == ast.Tag.comptime_block {
         var block_scope = symbols_module.initChildScopeFromParent(scope, 8)
-        // (Sema's "inside `unsafe`" bit: what the block's statements type
-        // asks its scope.)
-        if node.tag == ast.Tag.unsafe_block { block_scope.insideUnsafe = true }
         const flow = block(source, path, tokens, nodes, types, symbols, &block_scope, if node.tag == ast.Tag.block { node_index } else { node.lhs }, return_type, loop_depth)
         symbols_module.deinitScope(&block_scope)
         return flow
@@ -582,6 +611,36 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     return -> (0, false)
 }
 
+// Whether the statement leaves the block it stands in whatever happens, as
+// the lowering sees it by the last instruction of it (ir/lower.mlx,
+// lowerBlock): a `return`, a `break`, a `continue`, a block that ends in
+// one, an `if` or a `match` known at compile time that does (ENDS_BLOCK).
+fn leavesBlock(nodes: *NodeStore, statement_index: usize) -> bool {
+    var index = statement_index
+    while index != ast.NONE {
+        const node = ast_store.Store.get(nodes, index)
+        if node.tag == ast.Tag.return_statement || node.tag == ast.Tag.break_statement || node.tag == ast.Tag.continue_statement { return true }
+        if node.tag == ast.Tag.if_statement || node.tag == ast.Tag.match_statement { return ownership_table.flagsOf(index) & ownership_table.ENDS_BLOCK != 0 }
+        if node.tag == ast.Tag.unsafe_block || node.tag == ast.Tag.comptime_block {
+            index = node.lhs
+            continue
+        }
+        if node.tag != ast.Tag.block { return false }
+        // The block's last statement (or the one that ends it early).
+        var last = ast.NONE
+        var statement = node.lhs
+        var count: usize = 0
+        while statement != ast.NONE && count < node.rhs {
+            last = statement
+            if ownership_table.flagsOf(statement) & ownership_table.ENDS_BLOCK != 0 { return true }
+            statement = ast_store.Store.get(nodes, statement).next
+            count += 1
+        }
+        index = last
+    }
+    return false
+}
+
 pub fn block(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, block_index: usize, return_type: usize, loop_depth: usize) -> (usize, bool) {
     const block_node = ast_store.Store.get(nodes, block_index)
     if block_node.tag != ast.Tag.block { return -> (1, false) }
@@ -593,6 +652,7 @@ pub fn block(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
         const flow = analyzeStatement(source, path, tokens, nodes, types, symbols, scope, statement, return_type, loop_depth)
         errors += flow.0
         if flow.1 { definitely_returns = true }
+        if ownership_table.readsInstance() && ownership_table.flagsOf(statement) & ownership_table.ENDS_BLOCK != 0 { break }
         statement = ast_store.Store.get(nodes, statement).next
         count += 1
     }

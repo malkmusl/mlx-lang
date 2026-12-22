@@ -428,21 +428,24 @@ sees neither code.
 names what is borrowed and where the borrow would go:
 
 ```text
-tests/threads/e6007_assign_borrow.mlx:22:5: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
-tests/threads/e6007_assign_borrow.mlx:42:5: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
-tests/threads/e6007_owner_from_borrow.mlx:34:15: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
-tests/threads/e6007_owner_wraps_borrow.mlx:76:12: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
+tests/threads/e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
+tests/threads/e6007_assign_borrow.mlx:42:11: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
+tests/threads/e6007_owner_from_borrow.mlx:31:33: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
+tests/threads/e6007_owner_wraps_borrow.mlx:78:13: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
 ```
 
 A call that passes a borrow to a function that keeps it is found on the
 lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
 escape analysis found for the callee's parameter), for every instance of
-a generic function by itself. The message names the callee and where it
+a generic function by itself. (The body of a generic function is typed
+for these rules once an instance has a type that takes part;
+`tests/574_generic_body_late_types_runtime.mlx` runs the bodies only the
+lowering finds.) The message names the callee and where it
 keeps the value: a module's variable by name, any other place by its
 line:
 
 ```text
-tests/threads/e6007_borrow_escapes_call.mlx:40:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
+tests/threads/e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
 tests/threads/e6007_generic_instance.mlx:20:30: error: MLX-E6007: a borrow of `list` cannot be kept by `keep` (it stores it at tests/threads/e6007_generic_instance.mlx:12)
 ```
 
@@ -451,13 +454,31 @@ the borrow is in scope, or is borrowed twice in one argument list, once
 to be changed:
 
 ```text
-tests/threads/e6008_mutate_while_borrowed.mlx:30:9: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
-tests/threads/e6008_move_while_borrowed.mlx:22:22: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
-tests/threads/e6008_through_other_borrow.mlx:15:9: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
-tests/threads/e6008_same_call.mlx:27:14: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
+tests/threads/e6008_move_while_borrowed.mlx:23:23: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
+tests/threads/e6008_through_other_borrow.mlx:16:13: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
+tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6008_change_by_value.mlx:35:13: error: MLX-E6008: `list` is changed through `writer` while `view`, a view into it, is in use
+tests/threads/e6008_given_back.mlx:23:12: error: MLX-E6008: `list` is changed by a `defer` that runs after this borrow of it is returned
+tests/threads/e6008_given_back.mlx:69:14: error: MLX-E6008: `list` is changed by the drop of `clearing` while `view`, a view into it, is in use
 ```
 
-The way out is to end the borrow first: declare the view in a block of
+It is also what a module-level value of a class-qualified type gets when
+it is moved, assigned anew or deinitialized: it stays where it is as long
+as the program runs, so that an address into it is no borrow
+(`spec/00-language/threads.xml`, Placement):
+
+```text
+tests/threads/e6008_module_value.mlx:16:11: error: MLX-E6008: `cell` is moved: it is a module-level value of a class-qualified type, which stays where it is as long as the program runs
+```
+
+A function with more than the compiler follows (128 owners and borrows in
+scope at once, loops nested deeper than 32) is refused at its name, with
+MLX-E6007: split it. A number is never a borrow: `v.length` and `v[0]` of
+a `[]const u64` are stored where they are wanted
+(`tests/threads/borrow_numbers_runtime.mlx`).
+
+The way out of a refusal is to end the borrow first: declare the view in a block of
 its own, or after the change. `tests/run_borrows.sh` holds every place
 and message of the fixtures.
 
@@ -474,6 +495,23 @@ once, whatever typing does with the expression afterwards.
 ```text
 tests/14_unsafe_ptr_builtin.mlx:3:17: error: MLX-E7004: `@ptrFromInt` outside unsafe: an address made from an integer has no provenance, so it needs an unsafe block or `unsafe { expression }`
 ```
+
+`@bitCast` and `@alignCast` from or to a class-qualified type
+(`spec/00-language/threads.xml`: an address with a memory class, a
+`@sealed` or `@local` type, or a type that holds one) need `unsafe` too:
+they would make an owner, an immutable address or a sealed value nobody
+made. This one needs types, so it is said when the body is typed
+(`tests/threads/e7004_class_cast.mlx`):
+
+```text
+tests/threads/e7004_class_cast.mlx:14:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
+```
+
+`--raw-boundary=enforce` says MLX-E7004 of the other operations of the raw
+boundary as well (`spec/00-language/unsafe.xml`, `<RawBoundary>`); without
+it `--report=raw-boundary` lists them. A generic function's body is read
+for the instances the program makes, and a place in it is said once
+(`tests/threads/e7004_generic_body.mlx`).
 
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
 are not needed in the first place.
@@ -494,6 +532,9 @@ tests/threads/warning_channel.mlx:21:35: warning: MLX-W6002: a non-copyable valu
 tests/threads/warning_channel.mlx:21:35: help: pass the pointer, or take the value out with a method of its owner
 warnings: 2 (W6002: 2)
 ```
+
+A `@bitCast` that the raw boundary refuses as MLX-E7004 is not said again
+as MLX-W6002 (`tests/threads/w6002_bitcast_once.mlx`).
 
 Every warning is recorded with the rule it is of and the function it
 lies in. `mlx4 --report=ownership FILE` prints them on stdout, a line
@@ -685,9 +726,9 @@ them.
 
 | Code | Refused | Fixtures |
 | --- | --- | --- |
-| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_generic.mlx` (in a generic function's body) |
+| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body) |
 | `MLX-E7009` | a write through an `@immutable` address; an `@owned` field read through a `const` path and then written | `e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx`, `e7010_generic.mlx` |
-| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
+| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
 | `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx` |
 | `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
 | `MLX-W7005` | an atomic write through a `*const T` that is not shared (the rule `atomic` of `--report=ownership`, counted by `tools/check_copies.sh`) | `w7005_atomic_through_const.mlx` |

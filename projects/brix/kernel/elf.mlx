@@ -27,6 +27,20 @@ pub const Segment = struct {
         if self.*.address >= limit || self.*.memorySize > limit - self.*.address { return false }
         return self.*.fileSize <= self.*.memorySize
     }
+
+    // The addresses of the whole pages of its bytes in the file (from,
+    // to), where it lies in memory as in the file (its address and its
+    // offset the same within a page): those a packed file's segment
+    // leaves in the file until they are touched (Process.loadSegments);
+    // what is before `from` and from `to` on is copied at the start.
+    // None (both the end of its bytes) otherwise, or when it has none.
+    pub fn wholePages(self: *const Self) -> (usize, usize) {
+        const end = self.*.address + self.*.fileSize
+        const from = memory.Page.up(self.*.address)
+        const to = memory.Page.down(end)
+        if self.*.address % memory.Page.SIZE != self.*.offset % memory.Page.SIZE || from >= to { return -> (end, end) }
+        return -> (from, to)
+    }
 }
 
 pub const Elf = struct {
@@ -37,6 +51,10 @@ pub const Elf = struct {
     const ET_EXEC: usize = 2
     const ET_DYN: usize = 3
     const CHUNK: usize = 512
+    // The user's half (process.Process.USER_LIMIT).
+    const LIMIT: usize = 0x800000000000
+    // A loader's path is shorter (Process.loaderOf).
+    pub const PATH: usize = 256
 
     node: usize
     size: usize
@@ -53,14 +71,33 @@ pub const Elf = struct {
     }
 
     // An executable or a shared object for x86-64 (ELF64, little endian,
-    // ET_EXEC or ET_DYN).
-    pub fn isProgram(self: *const Self) -> bool {
+    // ET_EXEC or ET_DYN), whose program headers are there.
+    pub fn isProgram(self: *const Self) -> bool { return self.isElf() && self.headersThere() }
+
+    // What its first bytes say; its program headers lie in the file.
+    fn isElf(self: *const Self) -> bool {
         if self.*.size < FILE_HEADER_SIZE { return false }
         const d: [*]const u8 = &self.*.header
         if d[0] != 0x7F || d[1] != 69 || d[2] != 76 || d[3] != 70 || d[4] != 2 || d[5] != 1 { return false }
         const kind = Bytes.read16(d, 16)
         if (kind != ET_EXEC && kind != ET_DYN) || Bytes.read16(d, 18) != 62 { return false }
         return self.headerOffset() <= self.*.size && self.headerCount() * HEADER_SIZE <= self.*.size - self.headerOffset()
+    }
+
+    // Whether every program header can be read: a packed file's may lie
+    // in a chunk that does not unpack, and a program is not started
+    // without one of its segments. (In the file's first page, where they
+    // are in every program we know, they were read with its header's
+    // chunk.)
+    fn headersThere(self: *const Self) -> bool {
+        if self.headerOffset() + self.headerCount() * HEADER_SIZE <= memory.Page.SIZE { return true }
+        var bytes: [HEADER_SIZE]u8 = undefined
+        var k: usize = 0
+        while k < self.headerCount() {
+            if !self.headerInto(k, &bytes) { return false }
+            k += 1
+        }
+        return true
     }
 
     // Position-independent (ET_DYN): loaded wherever the kernel puts it,
@@ -73,12 +110,12 @@ pub const Elf = struct {
         var k: usize = 0
         while k < self.headerCount() {
             var bytes: [HEADER_SIZE]u8 = undefined
-            _ = vfs.fileSystem().read(self.*.node, self.headerOffset() + k * HEADER_SIZE, &bytes, HEADER_SIZE)
+            if !self.headerInto(k, &bytes) { return 0 }
             if Bytes.read32(&bytes, 0) == PT_INTERP {
                 const offset = Bytes.read64(&bytes, 8)
                 var length = Bytes.read64(&bytes, 32)
                 if length == 0 || length >= capacity || length > self.*.size || offset > self.*.size - length { return 0 }
-                _ = vfs.fileSystem().read(self.*.node, offset, into, length)
+                if vfs.fileSystem().read(self.*.node, offset, into, length) != length { return 0 }
                 // (The size counts its NUL.)
                 while length > 0 && into[length - 1] == 0 { length -= 1 }
                 into[length] = 0
@@ -93,11 +130,47 @@ pub const Elf = struct {
     pub fn headerOffset(self: *const Self) -> usize { return Bytes.read64(&self.*.header, 32) }
     pub fn headerCount(self: *const Self) -> usize { return Bytes.read16(&self.*.header, 56) }
 
+    // Program header `index`'s bytes; false when they cannot be read (in
+    // a packed file's chunk that does not unpack: what the buffer held
+    // is no header).
+    fn headerInto(self: *const Self, index: usize, bytes: *[HEADER_SIZE]u8) -> bool {
+        return vfs.fileSystem().read(self.*.node, self.headerOffset() + index * HEADER_SIZE, bytes, HEADER_SIZE) == HEADER_SIZE
+    }
+
+    // Vfs.wants for what a start reads of the file (Process.load):
+    // AGAIN when a chunk of a packed one with its headers, the name of
+    // its loader or a part of a page that is copied (Segment.wholePages)
+    // is not unpacked yet.
+    pub fn wants(node: usize) -> usize {
+        const tree = vfs.fileSystem()
+        if tree.wants(node, 0, FILE_HEADER_SIZE) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+        const elf = Elf.open(node)
+        if !elf.isElf() { return vfs.Vfs.READY }
+        if tree.wants(node, elf.headerOffset(), elf.headerCount() * HEADER_SIZE) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+        var k: usize = 0
+        while k < elf.headerCount() {
+            var bytes: [HEADER_SIZE]u8 = undefined
+            var s: Segment = undefined
+            if elf.segment(k, &s) {
+                if s.fits(elf.size, LIMIT) {
+                    const whole = s.wholePages()
+                    if tree.wants(node, s.offset, whole.0 - s.address) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+                    if tree.wants(node, s.offset + whole.1 - s.address, s.address + s.fileSize - whole.1) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+                }
+            } else if elf.headerInto(k, &bytes) && Bytes.read32(&bytes, 0) == PT_INTERP {
+                const length = Bytes.read64(&bytes, 32)
+                if length < PATH && tree.wants(node, Bytes.read64(&bytes, 8), length) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+            }
+            k += 1
+        }
+        return vfs.Vfs.READY
+    }
+
     // Program header `index` into `into`; whether it is a loadable
     // segment.
     pub fn segment(self: *const Self, index: usize, into: *Segment) -> bool {
         var bytes: [HEADER_SIZE]u8 = undefined
-        _ = vfs.fileSystem().read(self.*.node, self.headerOffset() + index * HEADER_SIZE, &bytes, HEADER_SIZE)
+        if !self.headerInto(index, &bytes) { return false }
         into.*.offset = Bytes.read64(&bytes, 8)
         into.*.address = Bytes.read64(&bytes, 16)
         into.*.fileSize = Bytes.read64(&bytes, 32)

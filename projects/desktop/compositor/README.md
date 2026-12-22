@@ -156,7 +156,11 @@ was all of it, and after it `blurs N made M kept`: the blurs behind
 surfaces the frames made anew and those they took from what the card
 keeps of them, and `bars N drawn M kept`: the same of the windows' title
 bars, and `blurs in part N`: the kept blurs of which a frame blurred a
-part again, because something changed below the surface there; and, last
+part again, because something changed below the surface there; while a
+window wobbles, opens or is previewed `flat pictures N drawn M kept`: the
+windows drawn flat to be bent or scaled, and those taken as the frame
+before left them; `frames in parts N of M parts`: the frames composed in
+more than one part of the output, and the parts they had together; and, last
 in the brackets with any renderer, `stall N`: the loop's longest time
 between two waits in the period, microseconds, in which no input and no
 client was served. With the card's frames handed in and shown at their
@@ -200,8 +204,8 @@ turns are not counted and the line's end begins at `dispatches`:
 - `asked by:` who raised the damage the period's frames took: `commits`
   (a client's commit), `animation` (the compositor's own: wobbling and
   opening windows, the dock's steps, the opening fade) and `counter` (the
-  frames-per-second counter in the title bars) count every frame they
-  took part in; `pointer` the frames the pointer alone asked for (a
+  frames-per-second counter in the title bars showing another number)
+  count every frame they took part in; `pointer` the frames the pointer alone asked for (a
   moved cursor, a dragged window); `other` the rest (keys, the helpers'
   messages, the settings).
 
@@ -243,11 +247,13 @@ picture is the same; the file is read again while the compositor runs
 | Setting | Off, the renderer ... | In the `perf:` line |
 | --- | --- | --- |
 | `card-kept-blurs = off` | makes every blur behind a surface anew out of each frame that draws it, and every damage near a blurred surface takes in all the blur reads | `blurs N made 0 kept` |
-| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
+| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons) in each frame that draws it; on, those come from what the card keeps, and the title's text is drawn over them | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
 | `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
 | `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-damage-list = off` | composes the one rectangle around everything that changed; on, each part of the output that changed is composed and written into the display's picture for itself, up to eight of them, two made one where the rectangle around both is not much more than the two or a blur or a title bar to be drawn whole reaches into both | no `frames in parts` |
 | `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
 | `card-hidden-surfaces = off` | draws a surface that lies wholly under an opaque one all the same (uploads it, makes its blur, draws its bar), unless the opaque one covers all the frame draws | - |
+| `card-kept-flat = off` | draws a wobbling window flat into its buffer anew in every frame before it is bent; on, the flat picture stays there and is drawn again only when the window is another (a commit in it, its title or the numbers in it, the focus, a lit button, its size, the look) or something else drew into the buffer (a second window that wobbles, one that opens, a preview); a window moved sideways has the prism line on its bar drawn again, which goes by where on the output it lies | `flat pictures N drawn 0 kept` (while a window wobbles) |
 | `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
 | `frames = wait` | waits for every frame where it hands it to the card, as before frames were shown at their end: input and the clients' requests wait the card's time of every frame. Without the line (or `frames = ahead`) a frame is handed in, the loop goes on, and the frame is shown and its frame callbacks go out when the card is done with it; at most one frame is with the card, and what is damaged meanwhile gathers for the next | `stall N` (the loop's longest time between two waits in the period, microseconds), last in the bracket group; `card: every frame is waited for ...` or `card: frames are handed in ...` in the log at the card's first frame |
 | `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
@@ -260,14 +266,20 @@ card: off by the settings: kept blurs, part frames
 ```
 
 To find which part a wrong picture or a slow frame comes from, turn them
-off one at a time, blurs in part, kept blurs and kept title bars first
-(they are the ones that can show something stale), then part frames; `renderer = cpu`
+off one at a time, blurs in part, kept blurs, kept title bars and kept
+flat pictures first (they are the ones that can show something stale), then the damage as a list and part frames; `renderer = cpu`
 takes the card out of the compositor altogether (programs have their own
 switch, `canvas = cpu` in the same file).
 
 Each title bar shows the window's frames per second (the buffers it
 committed) and the desktop's (frames shown). Shown frames follow the
-monitor: at 60 Hz the desktop shows at most 60.
+monitor: at 60 Hz the desktop shows at most 60. The numbers are worked
+out once a second, and only a title that shows another number is drawn
+again: its text, not its bar, and no frame at all where nothing changed.
+Such a frame of the counter's own is not counted in the numbers (it is in
+the `perf:` line's count of frames, and under `counter`), so a desktop on
+which one program draws once a second says `1 fps` and makes one frame a
+second.
 
 ## Greeter mode
 
@@ -775,10 +787,13 @@ to clients: they type by their own US fallback); the mouse
 (/devices/mouse) gives the kernel's records of every pointing device,
 PS/2 and USB, as one stream (std.os.brix's `PointerRecord`: the buttons
 held, the movement, the wheel and the wheel sideways in 120ths of a
-notch), raised through the entries the Linux backend's evdev events
+notch), all that wait read in a turn of the loop, those from before the
+compositor opened it (a click during the boot) dropped, raised through the entries the Linux backend's evdev events
 take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
 (back) and BTN_EXTRA (forward), the movement as relative motion, the
-wheel as `wl_pointer.axis` of a wheel to the window under the pointer,
+wheel as `wl_pointer.axis` of a wheel to the window under the pointer
+(as one sees it: a window that opened under a pointer that rests gets
+the enter then, before the wheel or the press),
 15 pixels a notch as a mouse's wheel has on Linux (`--verbose` says each:
 `axis: wheel -3840 to Mlx Terminal`, a notch away from the hand in the
 axis's 256ths of a pixel; `axis: wheel sideways ...` for the other
@@ -1310,7 +1325,14 @@ that part before it is recorded, and one with nothing in it is not
 recorded at all. A blur made out of the frame has all it reads in that
 part (the damage takes a touched blur in whole while this renderer
 composes, which keeps none). Where an XRGB surface covers the part,
-nothing under it is drawn. A frame with nothing to compose, write or copy
+nothing under it is drawn. What changed is a short list of rectangles that
+do not touch (`scene.mlx`, "Damage as a list, for the card's renderer"):
+each is composed as a frame of its own, one after the other in the one
+command buffer, and written into the display's picture for itself, so two
+windows that draw at the two ends of a wide output do not have the card
+draw what lies between them. What is copied out of the card's memory, a
+capture, the further displays and the CPU renderer take the one rectangle
+around them. A frame with nothing to compose, write or copy
 out asks the card nothing. Frames that draw a window scaled (growing open,
 the previews) and the first frame into a buffer are composed whole.
 
@@ -1770,7 +1792,8 @@ The Vulkan renderer draws a wobbling window flat into a scratch buffer
 and bends it onto the frame with the warp kernel
 (`std/src/gpu/shaders.mlx`): each pixel finds the point of the
 window the surface carries onto it (three fixed-point iterations) and
-samples it bilinearly. The CPU renderer draws windows flat. The setting
+samples it bilinearly. The flat picture stays in the buffer for the next
+frame while nothing in the window changes (`card-kept-flat`). The CPU renderer draws windows flat. The setting
 is `wobbly-windows` (on by default).
 
 ### Pointer lock

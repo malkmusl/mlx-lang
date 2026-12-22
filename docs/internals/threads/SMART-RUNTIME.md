@@ -1042,8 +1042,8 @@ processor that runs it, and round 2's "rare" was not true of them.
   decoders (the shell's `projects/shell/host.brixos.mlx` was a third)
   go through `brix.slotOf`; std's 64-entry arrays stay, with a mapping
   beside them for the descriptors beyond; mlxlibc's bit sets cover
-  4,096 descriptors, and its poll (`:394` then) still takes 64 items,
-  as a `wait` does.
+  4,096 descriptors, and its poll (`:394` then) makes several waits of
+  more than the 64 items one takes.
 - **Thread ids** (1.2): from the thread table's slot and generation, not
   the pid counter.
 

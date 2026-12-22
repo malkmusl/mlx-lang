@@ -170,6 +170,7 @@ fn descriptorOf(handle: u32) -> isize {
 // copies below `lowest` are held until one is not (a bit each, however
 // many: a process has brix.SLOTS descriptors) and given back then.
 fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
+    if lowest >= brix.SLOTS { return EINVAL }
     var low: [DESCRIPTOR_BITS / 64]u64 = undefined
     var highest: usize = 0
     var some = false
@@ -210,8 +211,8 @@ fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
 // dup2: `descriptor` copied to `target` (what was there closed first),
 // by handle_duplicate_at: one call whatever lies between them.
 fn duplicateTo(descriptor: usize, target: usize) -> isize {
-    if descriptor == target { return signed(target) }
     if handleOf(descriptor) == 0 { return EBADF }
+    if descriptor == target { return signed(target) }
     const copy = host.duplicateTo(signed(descriptor), signed(target))
     if copy < 0 { return copy }
     markRandomSource(target, false)
@@ -303,7 +304,7 @@ fn randomRead(destination: usize, count: usize) -> isize {
 
 // The descriptors made non-blocking (O_NONBLOCK by open, pipe2 and
 // fcntl's F_SETFL, SOCK_NONBLOCK by socketpair, FIONBIO by ioctl), a bit
-// each: a read or write of one that would wait says EAGAIN (wouldWait).
+// each: a read or write of one that would wait says EAGAIN (stream).
 // brixOS's native read and write wait until they can go on, as its own
 // programs want them (they wait on a handle's state themselves:
 // brix.wait); the flag is the C library's, for the software written for
@@ -329,17 +330,14 @@ fn markNonBlocking(descriptor: usize, on: bool) -> void {
     }
 }
 
-// Whether a read (a write: `writing`) of the descriptor would wait now:
-// its handle is a stream (a pipe's end), a session, a socket or a
-// channel whose state is neither readable (writable) nor the other end
-// gone. A node never waits; a descriptor that names nothing reads as it
-// does (EBADF).
-fn wouldWait(descriptor: usize, writing: bool) -> bool {
-    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
-    if brix.info(handleOf(descriptor), &info) < 0 { return false }
-    if info.kind != brix.Kind.STREAM && info.kind != brix.Kind.SESSION && info.kind != brix.Kind.SOCKET && info.kind != brix.Kind.CHANNEL { return false }
-    const want = (if writing { brix.State.WRITABLE } else { brix.State.READABLE }) | brix.State.PEER_GONE
-    return info.state & want == 0
+// A streaming read or write of the descriptor, one that does not wait
+// (EAGAIN) when it is non-blocking or `now` asks for that. The kernel
+// decides it in the one call (STREAM_NOW): the state asked for before
+// says room for a byte, where a write of at most PIPE_BUF bytes waits
+// for room for all of it, and another thread may take what it saw.
+fn stream(descriptor: usize, address: usize, length: usize, writing: bool, now: bool) -> isize {
+    if now || isNonBlocking(descriptor) { return if writing { host.writeNow(signed(descriptor), address, length) } else { host.readNow(signed(descriptor), address, length) } }
+    return if writing { host.write(signed(descriptor), address, length) } else { host.read(signed(descriptor), address, length) }
 }
 
 // open and openat by brixOS's names (named).
@@ -380,11 +378,10 @@ fn vector(descriptor: usize, iov: usize, count: usize, writing: bool, offset: is
         k += 1
         if size == 0 { continue }
         var got: isize = 0
-        if at < 0 && isNonBlocking(descriptor) && wouldWait(descriptor, writing) { return if done > 0 { signed(done) } else { EAGAIN } }
         if at >= 0 {
             got = if writing { host.writeAt(signed(descriptor), base, size, @bitCast(usize, at)) } else { host.readAt(signed(descriptor), base, size, @bitCast(usize, at)) }
         } else {
-            got = if writing { host.write(signed(descriptor), base, size) } else { host.read(signed(descriptor), base, size) }
+            got = stream(descriptor, base, size, writing, false)
         }
         if got < 0 { return if done > 0 { signed(done) } else { got } }
         done += @bitCast(usize, got)
@@ -395,73 +392,161 @@ fn vector(descriptor: usize, iov: usize, count: usize, writing: bool, offset: is
 }
 
 // poll: each item (fd i32, events i16, revents i16) waited on as its
-// handle's state.
+// handle's state; an item whose descriptor is negative is passed over.
 const POLLIN: usize = 1
 const POLLOUT: usize = 4
 const POLLERR: usize = 8
 const POLLHUP: usize = 16
 const POLLNVAL: usize = 32
 
-fn poll(items: usize, count: usize, timeout_ns: isize) -> isize {
+// How many items one native wait takes (the kernel's HandleWait.MAX),
+// and how long a poll of more stays with POLL_LOT of them before it
+// looks at all of them again.
+const POLL_LOT: usize = 64
+const POLL_SLICE: usize = 10000000
+
+fn pollDescriptor(item: usize) -> usize { return words(item)[0] & 0xFFFFFFFF }
+
+fn pollNegative(item: usize) -> bool { return words(item)[0] & 0x80000000 != 0 }
+
+fn tell(item: usize, revents: usize) -> void { words(item)[0] = (words(item)[0] & 0x0000FFFFFFFFFFFF) | (revents << 48) }
+
+// The `count` items (POLL_LOT at the most) at `items`: waits until one is
+// ready or `deadline`, writes what each is ready for (that was asked for;
+// the other end gone and a closed descriptor always) and answers how many
+// are ready for something. A closed descriptor among them ends the wait
+// at once.
+fn pollLot(items: usize, count: usize, deadline: usize) -> isize {
     var waits: [64]brix.WaitItem = undefined
-    const n = if count > 64 { 64 } else { count }
-    var k: usize = 0
-    while k < n {
-        const item = items + k * 8
-        const descriptor = @intCast(usize, @bitCast(u32, @intCast(u32, words(item)[0] & 0xFFFFFFFF)))
-        const wanted = (words(item)[0] >> 32) & 0xFFFF
-        var want: u32 = brix.State.PEER_GONE
-        if wanted & POLLIN != 0 { want |= brix.State.READABLE }
-        if wanted & POLLOUT != 0 { want |= brix.State.WRITABLE }
-        const negative = descriptor & 0x80000000 != 0
-        waits[k] = brix.WaitItem.{ .handle = if negative { 0 } else { handleOf(descriptor) }, .want = want, .seen = 0, .reserved = 0 }
-        k += 1
+    while true {
+        var closed: isize = 0
+        var n: usize = 0
+        var k: usize = 0
+        while k < count {
+            const item = items + k * 8
+            tell(item, 0)
+            if !pollNegative(item) {
+                const events = (words(item)[0] >> 32) & 0xFFFF
+                var want: u32 = brix.State.PEER_GONE
+                if events & POLLIN != 0 { want |= brix.State.READABLE }
+                if events & POLLOUT != 0 { want |= brix.State.WRITABLE }
+                const handle = handleOf(pollDescriptor(item))
+                if handle == 0 {
+                    tell(item, POLLNVAL)
+                    closed += 1
+                } else {
+                    waits[n] = brix.WaitItem.{ .handle = handle, .want = want, .seen = 0, .reserved = 0 }
+                    n += 1
+                }
+            }
+            k += 1
+        }
+        const result = brix.wait(waits[0..n], if closed > 0 { 0 } else { deadline })
+        // (Closed by another thread since it was looked up: once more.)
+        if result == -brix.Status.invalid_handle { continue }
+        if result == -brix.Status.interrupted { return EINTR }
+        var ready = closed
+        n = 0
+        k = 0
+        while k < count {
+            const item = items + k * 8
+            if !pollNegative(item) && words(item)[0] >> 48 == 0 {
+                const events = (words(item)[0] >> 32) & 0xFFFF
+                const seen = waits[n].seen
+                var revents: usize = 0
+                if seen & brix.State.READABLE != 0 { revents |= events & POLLIN }
+                if seen & brix.State.WRITABLE != 0 { revents |= events & POLLOUT }
+                if seen & brix.State.PEER_GONE != 0 { revents |= POLLHUP }
+                tell(item, revents)
+                if revents != 0 { ready += 1 }
+                n += 1
+            }
+            k += 1
+        }
+        return ready
     }
-    const deadline = if timeout_ns < 0 { brix.FOREVER } else if timeout_ns == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, timeout_ns) }
-    var ready = brix.wait(waits[0..n], deadline)
-    if ready == -brix.Status.interrupted { return EINTR }
-    if ready < 0 && ready != -brix.Status.timed_out { ready = 0 }
-    var count_ready: isize = 0
-    k = 0
-    while k < n {
-        const item = items + k * 8
-        const seen = waits[k].seen
-        var revents: usize = 0
-        if waits[k].handle == 0 && (words(item)[0] & 0x80000000) == 0 { revents |= POLLNVAL }
-        if seen & brix.State.READABLE != 0 { revents |= POLLIN }
-        if seen & brix.State.WRITABLE != 0 { revents |= POLLOUT }
-        if seen & brix.State.PEER_GONE != 0 { revents |= POLLHUP }
-        const kept = words(item)[0] & 0x0000FFFFFFFFFFFF
-        words(item)[0] = kept | (revents << 48)
-        if revents != 0 { count_ready += 1 }
-        k += 1
-    }
-    return count_ready
 }
 
-// select: the descriptor sets as poll items, the sets written back.
+fn poll(items: usize, count: usize, timeout_ns: isize) -> isize {
+    if count > brix.SLOTS { return EINVAL }
+    const deadline = if timeout_ns < 0 { brix.FOREVER } else if timeout_ns == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, timeout_ns) }
+    if count <= POLL_LOT { return pollLot(items, count, deadline) }
+    // More items than one wait takes: all of them looked at, POLL_LOT at a
+    // time; while none is ready, a wait of POLL_SLICE on one lot, then on
+    // the next, and all of them looked at after each.
+    var waited: usize = 0
+    while true {
+        var ready: isize = 0
+        var from: usize = 0
+        while from < count {
+            const got = pollLot(items + from * 8, if count - from < POLL_LOT { count - from } else { POLL_LOT }, 0)
+            if got < 0 { return got }
+            ready += got
+            from += POLL_LOT
+        }
+        if ready > 0 || deadline == 0 { return ready }
+        const now = brix.clock(brix.Clock.MONOTONIC)
+        if now >= deadline { return 0 }
+        const slice = if deadline - now < POLL_SLICE { deadline } else { now + POLL_SLICE }
+        if waited >= count { waited = 0 }
+        const got = pollLot(items + waited * 8, if count - waited < POLL_LOT { count - waited } else { POLL_LOT }, slice)
+        if got < 0 { return got }
+        waited += POLL_LOT
+    }
+}
+
+// select: the descriptor sets as poll items (in `items`, room for each
+// member of a set), the sets written back; a member that is closed is
+// EBADF, the sets as they were.
 fn selectSets(count: usize, reads: usize, writes: usize, excepts: usize, timeout_ns: isize) -> isize {
-    var items: [64]usize = undefined
-    var which: [64]usize = undefined
+    if signed(count) < 0 { return EINVAL }
+    const end = if count < brix.SLOTS { count } else { brix.SLOTS }
+    var members: usize = 0
+    var descriptor: usize = 0
+    while descriptor < end {
+        if eventsOf(descriptor, reads, writes) != 0 { members += 1 }
+        descriptor += 1
+    }
+    if members <= POLL_LOT {
+        var few: [64]usize = undefined
+        return selectIn(@intFromPtr(&few), end, reads, writes, excepts, timeout_ns)
+    }
+    const mapped = brix.map(members * 8)
+    if mapped <= 0 { return ENOMEM }
+    const ready = selectIn(@bitCast(usize, mapped), end, reads, writes, excepts, timeout_ns)
+    _ = brix.unmap(@bitCast(usize, mapped), members * 8)
+    return ready
+}
+
+// What the sets ask of the descriptor (poll's events; 0: it is in none).
+fn eventsOf(descriptor: usize, reads: usize, writes: usize) -> usize {
+    const bit = descriptorBit(descriptor)
+    var events: usize = 0
+    if reads != 0 && words(reads)[descriptor / 64] & bit != 0 { events |= POLLIN }
+    if writes != 0 && words(writes)[descriptor / 64] & bit != 0 { events |= POLLOUT }
+    return events
+}
+
+fn selectIn(items: usize, count: usize, reads: usize, writes: usize, excepts: usize, timeout_ns: isize) -> isize {
     var n: usize = 0
     var descriptor: usize = 0
-    while descriptor < count && descriptor < 1024 && n < 64 {
-        const word = descriptor / 64
-        const bit = @intCast(usize, 1) << @intCast(u6, descriptor % 64)
-        var events: usize = 0
-        if reads != 0 && words(reads)[word] & bit != 0 { events |= POLLIN }
-        if writes != 0 && words(writes)[word] & bit != 0 { events |= POLLOUT }
+    while descriptor < count {
+        const events = eventsOf(descriptor, reads, writes)
         if events != 0 {
-            items[n] = descriptor | (events << 32)
-            which[n] = descriptor
+            words(items)[n] = descriptor | (events << 32)
             n += 1
         }
         descriptor += 1
     }
-    const ready = poll(@intFromPtr(&items), n, timeout_ns)
+    const ready = poll(items, n, timeout_ns)
     if ready < 0 { return ready }
-    const set_words = (count + 63) / 64
     var k: usize = 0
+    while k < n {
+        if words(items)[k] >> 48 == POLLNVAL { return EBADF }
+        k += 1
+    }
+    const set_words = (count + 63) / 64
+    k = 0
     while k < set_words {
         if reads != 0 { words(reads)[k] = 0 }
         if writes != 0 { words(writes)[k] = 0 }
@@ -471,15 +556,16 @@ fn selectSets(count: usize, reads: usize, writes: usize, excepts: usize, timeout
     var total: isize = 0
     k = 0
     while k < n {
-        const revents = items[k] >> 48
-        const word = which[k] / 64
-        const bit = @intCast(usize, 1) << @intCast(u6, which[k] % 64)
-        if reads != 0 && revents & (POLLIN | POLLHUP) != 0 {
-            words(reads)[word] |= bit
+        const revents = words(items)[k] >> 48
+        const events = (words(items)[k] >> 32) & 0xFFFF
+        const at = pollDescriptor(items + k * 8)
+        if events & POLLIN != 0 && revents & (POLLIN | POLLHUP) != 0 {
+            words(reads)[at / 64] |= descriptorBit(at)
             total += 1
         }
-        if writes != 0 && revents & POLLOUT != 0 {
-            words(writes)[word] |= bit
+        // (A stream nobody reads any more: a write says so at once.)
+        if events & POLLOUT != 0 && revents & (POLLOUT | POLLHUP) != 0 {
+            words(writes)[at / 64] |= descriptorBit(at)
             total += 1
         }
         k += 1
@@ -1695,12 +1781,10 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     // Files and descriptors.
     if number == 0 {
         if isRandomSource(a1) { return randomRead(a2, a3) }
-        if isNonBlocking(a1) && wouldWait(a1, false) { return EAGAIN }
-        return host.read(signed(a1), a2, a3)
+        return stream(a1, a2, a3, false, false)
     }
     if number == 1 {
-        if isNonBlocking(a1) && wouldWait(a1, true) { return EAGAIN }
-        return host.write(signed(a1), a2, a3)
+        return stream(a1, a2, a3, true, false)
     }
     if number == 2 { return openPath(host.AT_FDCWD, a1, a2, a3) }
     if number == 257 { return openPath(signed(a1), a2, a3, a4) }
@@ -1735,18 +1819,16 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return 0
     }
     if number == 32 { return duplicateFrom(a1, 0) }
-    if number == 33 || number == 292 { return duplicateTo(a1, a2) }
+    if number == 33 || number == 292 { return if number == 292 && a1 == a2 { EINVAL } else { duplicateTo(a1, a2) } }
     if number == 72 {
         // fcntl: F_DUPFD 0, F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
         // F_DUPFD_CLOEXEC 1030 (every handle is close-on-exec here). Of
         // the status flags O_NONBLOCK is kept (nonBlocking).
+        if handleOf(a1) == 0 { return EBADF }
         if a2 == 0 || a2 == 1030 { return duplicateFrom(a1, a3) }
         if a2 == 1 { return 1 }
         if a2 == 3 { return if isNonBlocking(a1) { 2 | @bitCast(isize, O_NONBLOCK) } else { 2 } }
-        if a2 == 4 {
-            if handleOf(a1) == 0 { return EBADF }
-            markNonBlocking(a1, a3 & O_NONBLOCK != 0)
-        }
+        if a2 == 4 { markNonBlocking(a1, a3 & O_NONBLOCK != 0) }
         return 0
     }
     if number == 16 { return control(signed(a1), a2, a3) }
@@ -1795,8 +1877,9 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 137 { return host.fileSystemStatus(text(a1), a2) }
     if number == 138 { return host.fileSystemStatus("/".pointer, a2) }
     if number == 436 {
-        // close_range (as far as the program was given descriptors:
-        // the first 64, and those beyond that host or descriptorOf saw).
+        // close_range (as far as the program has descriptors: the first
+        // 64, those beyond that host or descriptorOf saw, and those it
+        // began with).
         var descriptor = a1
         const end = host.descriptorsEnd()
         while descriptor <= a2 && descriptor < end {
@@ -1961,12 +2044,10 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 53 { return socketPair(a1, a2, a4) }
     if number == 41 { return EAFNOSUPPORT }
     if number == 44 {
-        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, true) { return EAGAIN }
-        return host.write(signed(a1), a2, a3)
+        return stream(a1, a2, a3, true, a4 & MSG_DONTWAIT != 0)
     }
     if number == 45 {
-        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, false) { return EAGAIN }
-        return host.read(signed(a1), a2, a3)
+        return stream(a1, a2, a3, false, a4 & MSG_DONTWAIT != 0)
     }
     if number == 48 { return 0 }
     return ENOSYS

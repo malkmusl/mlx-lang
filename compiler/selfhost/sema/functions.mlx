@@ -10,6 +10,8 @@ const diagnostic = @import("../diagnostic.mlx")
 const classes = @import("./classes.mlx")
 const ownership = @import("./ownership.mlx")
 const ownership_table = @import("./ownership_table.mlx")
+const borrows = @import("./borrows.mlx")
+const borrow_walk = @import("./borrow_walk.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const NodeStore = ast_store.Store
@@ -71,15 +73,28 @@ fn analyzeFunction(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     const found = symbols_module.lookup(root_scope, declarations.tokenPointer(source, tokens, node.mainToken), name_token.length)
     if !found.0 { return 1 }
     const function_symbol = symbols_module.symbolAt(symbols, found.1)
-    const function_type = types_module.get(types, function_symbol.*.typeId)
-    if function_type.*.kind != types_module.Kind.function { return 1 }
-    var function_scope = symbols_module.initChildScopeFromParent(root_scope, function_type.*.extraLength + 8)
+    if types_module.get(types, function_symbol.*.typeId).*.kind != types_module.Kind.function { return 1 }
+    const owner_type = function_symbol.*.ownerTypeId
+    return analyzeBody(source, path, tokens, nodes, types, symbols, root_scope, declaration, found.1, function_symbol.*.typeId, owner_type, if owner_type != 0 { borrows.instanceOfMethod(owner_type) } else { borrows.NONE }, 0, 0)
+}
+
+// A function's body in a scope under `parent_scope` with its parameters,
+// of the types `function_type_id` has for them: typed, then read by the
+// ownership walk and the borrow walk, which keys its marks by `instance`.
+// `given_count` arguments of an instance's comptime parameters start at
+// `given` (types.InstanceArgument, one for each parameter): 0 for a
+// function that is not generic.
+fn analyzeBody(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, parent_scope: *Scope, declaration: usize, symbol_index: usize, function_type_id: usize, owner_type: usize, instance: usize, given: usize, given_count: usize) -> usize {
+    const node = ast_store.Store.get(nodes, declaration)
+    const name_token = lexer.tokenAt(tokens, node.mainToken)
+    const function_type = types_module.get(types, function_type_id)
+    var function_scope = symbols_module.initChildScopeFromParent(parent_scope, function_type.*.extraLength + 8)
     var errors: usize = 0
     // What typing finds in the body is noted for the ownership walk, which
     // reads the body once more when it is typed (ownership.mlx); a warning
     // found in it is kept with this function's name.
-    const noting = ownership_table.begin(root_scope.*.allocator, @intFromPtr(nodes), nodes.*.length)
-    diagnostic.warningFunction(found.1, declarations.tokenPointer(source, tokens, node.mainToken), name_token.length)
+    const noting = ownership_table.begin(parent_scope.*.allocator, @intFromPtr(nodes), nodes.*.length)
+    diagnostic.warningFunction(symbol_index, declarations.tokenPointer(source, tokens, node.mainToken), name_token.length)
     var parameter = node.lhs
     var index: usize = 0
     while parameter != ast.NONE && index < function_type.*.extraLength {
@@ -88,6 +103,7 @@ fn analyzeFunction(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         const pointer = declarations.tokenPointer(source, tokens, parameter_node.mainToken)
         const parameter_type = types_module.extraAt(types, function_type.*.extraStart + index)
         var value = symbols_module.create(pointer, token.length, parameter, parameter_type, 0, symbols_module.FLAG_CONSTANT | symbols_module.FLAG_PARAMETER, symbols_module.State.initialized)
+        if index < given_count && parameter_node.extra & 1 != 0 { bindComptimeParameter(types, &value, given + index * @sizeOf(types_module.InstanceArgument)) }
         const symbol_id = symbols_module.append(symbols, &value)
         if !symbols_module.define(&function_scope, pointer, token.length, symbol_id) { errors += 1 }
         ownership_table.noteSymbol(@intFromPtr(nodes), parameter, symbol_id)
@@ -98,14 +114,19 @@ fn analyzeFunction(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     // (The rules of the memory classes count their errors apart,
     // classes.mlx: a body they refused is not walked either.)
     const class_errors = classes.pendingErrors()
-    const body_flow = flow.block(source, path, tokens, nodes, types, symbols, &function_scope, node.rhs, function_type.*.lhs, 0)
+    const return_type = function_type.*.lhs
+    const body_flow = flow.block(source, path, tokens, nodes, types, symbols, &function_scope, node.rhs, return_type, 0)
     comptime_module.resetQuota()
     errors += body_flow.0
-    if !body_flow.1 && !flow.allowsFallthrough(types, function_type.*.lhs) { errors += 1 }
-    if noting && errors == 0 && classes.pendingErrors() == class_errors { errors += ownership.function(source, path, tokens, nodes, types, symbols, declaration, function_symbol.*.ownerTypeId) }
+    if !body_flow.1 && !flow.allowsFallthrough(types, return_type) { errors += 1 }
+    if noting && errors == 0 && classes.pendingErrors() == class_errors {
+        errors += ownership.function(source, path, tokens, nodes, types, symbols, declaration, owner_type)
+        // (The borrows: borrow_walk.mlx.)
+        if errors == 0 { errors += borrow_walk.function(source, path, tokens, nodes, types, symbols, declaration, return_type, instance) }
+    }
     ownership_table.end()
     unsafe { diagnostic.warningFunction(diagnostic.NO_FUNCTION, @ptrCast([*]const u8, ""), 0) }
-    if errors > 0 {
+    if errors > 0 && (instance == borrows.NONE || classes.firstTime(path, name_token.start, diagnostic.Code.type_mismatch, "semantic analysis failed in function")) {
         const rendered = diagnostic.render(diagnostic.create(
             diagnostic.Code.type_mismatch,
             diagnostic.Phase.sema,
@@ -118,6 +139,90 @@ fn analyzeFunction(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     }
     symbols_module.deinitScope(&function_scope)
     return errors
+}
+
+// The symbol of a comptime parameter bound to its argument at `argument`:
+// a constant, a type or a value known at compile time (as instantiateType
+// binds a generic type's).
+fn bindComptimeParameter(types: *TypeStore, symbol: *symbols_module.Symbol, argument: usize) -> void {
+    unsafe {
+        const given = @ptrFromInt(*types_module.InstanceArgument, argument)
+        symbol.*.flags = symbols_module.FLAG_CONSTANT
+        symbol.*.comptimeTag = given.*.kind
+        symbol.*.comptimeInteger = given.*.integer
+        if given.*.kind == @intCast(u8, @intFromEnum(comptime_module.Kind.type_value)) {
+            symbol.*.typeId = types_module.primitive(types, types_module.Kind.type_type)
+            symbol.*.valueTypeId = given.*.typeId
+        }
+    }
+}
+
+// The body of an instance of the generic function `declaration` of module
+// `module_id` (symbol `symbol_index`), of the type `function_type_id`
+// with its comptime parameters bound to the `given_count` arguments at
+// `given`: read as any function's is, for the lowering, which alone
+// types a generic function's body otherwise (spec/00-language/
+// ownership.xml, Borrows, Calls: per generic instance). `scope_address`,
+// `owner_type` and `salt` are the instance's (ir/lower.mlx,
+// GenericInstance). How many errors were said.
+pub fn analyzeGenericInstance(types: *TypeStore, symbols: *SymbolStore, module_id: usize, declaration: usize, symbol_index: usize, function_type_id: usize, given: usize, given_count: usize, scope_address: usize, owner_type: usize, salt: usize, instance: usize) -> usize {
+    const context = symbols_module.moduleContext(symbols, module_id)
+    if context.nodesAddress == 0 || context.tokensAddress == 0 || context.scopeAddress == 0 { return 0 }
+    const saved_salt = types_module.setInstanceSalt(types, salt)
+    const symbols_before = symbols.*.length
+    const class_errors = classes.pendingErrors()
+    const reading = ownership_table.readInstance(true)
+    var errors: usize = 0
+    unsafe {
+        const nodes = @ptrFromInt(*NodeStore, context.nodesAddress)
+        const tokens = @ptrFromInt(*Buffer, context.tokensAddress).*
+        const outer = @ptrFromInt(*Scope, if scope_address != 0 { scope_address } else { context.scopeAddress })
+        const source = context.sourcePointer[0..context.sourceLength]
+        const path = context.pathPointer[0..context.pathLength]
+        if owner_type != 0 {
+            var members = membersScope(types, symbols, outer, owner_type)
+            errors = analyzeBody(source, path, tokens, nodes, types, symbols, &members, declaration, symbol_index, function_type_id, owner_type, instance, given, given_count)
+            symbols_module.deinitScope(&members)
+        } else {
+            errors = analyzeBody(source, path, tokens, nodes, types, symbols, outer, declaration, symbol_index, function_type_id, owner_type, instance, given, given_count)
+        }
+    }
+    const read = ownership_table.readInstance(reading)
+    assignModule(symbols, symbols_before, module_id)
+    const restored = types_module.setInstanceSalt(types, saved_salt)
+    return errors + (classes.pendingErrors() - class_errors)
+}
+
+// The symbols made since `from` belong to the module `module_id`, whose
+// declarations they are.
+fn assignModule(symbols: *SymbolStore, from: usize, module_id: usize) -> void {
+    var index = from
+    while index < symbols.*.length {
+        const made = symbols_module.symbolAt(symbols, index)
+        if made.*.flags & symbols_module.FLAG_MODULE_ASSIGNED == 0 {
+            made.*.moduleId = module_id
+            made.*.flags = made.*.flags | symbols_module.FLAG_MODULE_ASSIGNED
+        }
+        index += 1
+    }
+}
+
+// A scope under `parent` with `Self` and the members of the aggregate
+// `owner_type` by name.
+fn membersScope(types: *TypeStore, symbols: *SymbolStore, parent: *Scope, owner_type: usize) -> Scope {
+    var scope = symbols_module.initChildScopeFromParent(parent, 16)
+    unsafe {
+        var self_symbol = symbols_module.create(@ptrCast([*]const u8, "Self"), 4, ast.NONE, types_module.primitive(types, types_module.Kind.type_type), owner_type, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
+        const self_index = symbols_module.append(symbols, &self_symbol)
+        const named = symbols_module.define(&scope, @ptrCast([*]const u8, "Self"), 4, self_index)
+    }
+    var index: usize = 0
+    while index < symbols.*.length {
+        const member = symbols_module.symbolAt(symbols, index)
+        if member.*.ownerTypeId == owner_type { const defined = symbols_module.define(&scope, member.*.namePointer, member.*.nameLength, index) }
+        index += 1
+    }
+    return scope
 }
 
 fn analyzeAggregateFunctions(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, root_scope: *Scope, declaration: usize) -> usize {
@@ -227,40 +332,57 @@ pub fn analyzeInstanceBodies(types: *TypeStore, symbols: *SymbolStore) -> usize 
     var errors: usize = 0
     var index: usize = 0
     while index < types_module.instanceCount(types) {
-        const instance = types_module.instanceAt(types, index)
-        if instance.*.state != types_module.INSTANCE_MADE || instance.*.resultType == 0 {
-            index += 1
-            continue
-        }
-        instance.*.state = types_module.INSTANCE_BODIES_ANALYZED
-        const context = symbols_module.moduleContext(symbols, instance.*.moduleId)
-        if context.nodesAddress == 0 || context.tokensAddress == 0 {
-            index += 1
-            continue
-        }
-        var nodes: *NodeStore = undefined
-        var tokens: Buffer = undefined
-        var scope: *Scope = undefined
-        unsafe {
-            nodes = @ptrFromInt(*NodeStore, context.nodesAddress)
-            tokens = @ptrFromInt(*Buffer, context.tokensAddress).*
-            scope = @ptrFromInt(*Scope, instance.*.scopeAddress)
-        }
-        const source = context.sourcePointer[0..context.sourceLength]
-        const path = context.pathPointer[0..context.pathLength]
-        const salt = types_module.setInstanceSalt(types, index + 1)
-        var record_index: usize = 0
-        while record_index < types_module.instanceAggregateCount(types) {
-            const record = types_module.instanceAggregateAt(types, record_index)
-            if record.*.instance == index {
-                errors += analyzeAggregateMethods(source, path, tokens, nodes, types, symbols, scope, record.*.node, record.*.typeId)
-            }
-            record_index += 1
-        }
-        const restored = types_module.setInstanceSalt(types, salt)
+        errors += analyzeInstance(types, symbols, index)
         index += 1
     }
     return errors
+}
+
+// The same for one instance, once. (The lowering makes instances too, in
+// bodies only it types, whose methods it lowers without this: it asks for
+// those of a class-qualified type, ir/lower.mlx.)
+fn analyzeInstance(types: *TypeStore, symbols: *SymbolStore, index: usize) -> usize {
+    const instance = types_module.instanceAt(types, index)
+    if instance.*.state != types_module.INSTANCE_MADE || instance.*.resultType == 0 { return 0 }
+    instance.*.state = types_module.INSTANCE_BODIES_ANALYZED
+    const module_id = instance.*.moduleId
+    const context = symbols_module.moduleContext(symbols, module_id)
+    if context.nodesAddress == 0 || context.tokensAddress == 0 { return 0 }
+    var nodes: *NodeStore = undefined
+    var tokens: Buffer = undefined
+    var scope: *Scope = undefined
+    unsafe {
+        nodes = @ptrFromInt(*NodeStore, context.nodesAddress)
+        tokens = @ptrFromInt(*Buffer, context.tokensAddress).*
+        scope = @ptrFromInt(*Scope, instance.*.scopeAddress)
+    }
+    const source = context.sourcePointer[0..context.sourceLength]
+    const path = context.pathPointer[0..context.pathLength]
+    const salt = types_module.setInstanceSalt(types, index + 1)
+    var errors: usize = 0
+    var record_index: usize = 0
+    while record_index < types_module.instanceAggregateCount(types) {
+        const record = types_module.instanceAggregateAt(types, record_index)
+        if record.*.instance == index {
+            errors += analyzeAggregateMethods(source, path, tokens, nodes, types, symbols, scope, record.*.node, record.*.typeId)
+        }
+        record_index += 1
+    }
+    const restored = types_module.setInstanceSalt(types, salt)
+    return errors
+}
+
+// analyzeInstance for the lowering: every error is counted, the memory
+// classes' too, and the symbols it makes are given their module, which
+// the module analysis does for the others.
+pub fn analyzeLateInstance(types: *TypeStore, symbols: *SymbolStore, index: usize) -> usize {
+    const symbols_before = symbols.*.length
+    const class_errors = classes.pendingErrors()
+    const reading = ownership_table.readInstance(true)
+    const errors = analyzeInstance(types, symbols, index)
+    const read = ownership_table.readInstance(reading)
+    assignModule(symbols, symbols_before, types_module.instanceAt(types, index).*.moduleId)
+    return errors + (classes.pendingErrors() - class_errors)
 }
 
 pub fn root(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, root_index: usize, types: *TypeStore, symbols: *SymbolStore, root_scope: *Scope) -> usize {

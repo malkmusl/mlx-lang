@@ -25,6 +25,10 @@
 #     and mlx-name-frames names them from its twin with the symbols, also
 #     when its handler failed naming them (left out without
 #     mlx-out/bin/mlx-cc);
+#   - a C program's thread that runs its stack out (the stack pointer is
+#     in the reserved guard below it then) has a whole report, the
+#     recursion said once, also behind a signal handler of the program's
+#     own (left out the same way);
 #   - each ends with the status it has on the host, and none made a
 #     system call brixOS lacks.
 #
@@ -67,7 +71,8 @@ if [[ -x $cc ]]; then
     "$cc" "$work/crash_cpp.o" -o "$work/twins/crash_cpp_stripped" --dynamic-linker=/system/programs/libmlxc.so.1 2> "$work/cc.err" || fail "the C++ probe does not link" "$work/cc.err"
     "$cc" "$work/crash_cpp.o" -s -o "$work/crash_cpp_stripped" --dynamic-linker=/system/programs/libmlxc.so.1 2> "$work/cc.err" || fail "the C++ probe does not link with -s" "$work/cc.err"
     "$compiler" --quiet tools/name-frames/main.mlx -o "$work/mlx-name-frames"
-    stripped=("libmlxc.so.1=$work/libmlxc.so.1" "crash_cpp_stripped=$work/crash_cpp_stripped")
+    "$cc" -fno-inline tests/support/crash_report_worker.c -o "$work/crash_worker" --dynamic-linker=/system/programs/libmlxc.so.1 2> "$work/cc.err" || fail "the thread's probe does not build" "$work/cc.err"
+    stripped=("libmlxc.so.1=$work/libmlxc.so.1" "crash_cpp_stripped=$work/crash_cpp_stripped" "crash_worker=$work/crash_worker")
 fi
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "crashy=$work/crashy" ${stripped[@]+"${stripped[@]}"}
 echo "ok   the kernel, flux and the crashing program for brixOS, and a boot image build"
@@ -244,6 +249,18 @@ if [[ -x $cc ]]; then
     grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*: _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/unnamed.named" || fail "mlx-name-frames does not name brixOS's report that failed naming its frames in Holder<int>::poke" "$work/unnamed.named"
     grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/unnamed.named" || fail "mlx-name-frames does not name outer(int) in brixOS's report that failed naming its frames" "$work/unnamed.named"
     echo "ok   a report that failed naming its frames says the build id all the same, and mlx-name-frames names it from the twin"
+    # A thread's stack that ran out: the kernel's memory_region says yes
+    # to the guard rsp is in, and a read there faults (std.crash asks
+    # whether it may read). Behind the program's own handler a second
+    # fault would end the program without a report.
+    for how in worker chained; do
+        if [[ $how == worker ]]; then run_line worker 139 crash_worker; else run_line chained 139 "crash_worker chain"; fi
+        grep -q '^crash_worker: crashed: segmentation fault touching 0x[0-9a-f]* .*the stack ran out' "$work/$how.out" || fail "a thread's stack overflow is not reported ($how)" "$work/$how.out"
+        grep -q 'the report failed' "$work/$how.out" && fail "the report of a thread's stack overflow failed ($how)" "$work/$how.out"
+        grep -q '^  from deeper+0x[0-9a-f]* .*([0-9]* more times)$' "$work/$how.out" || fail "the report of a thread's stack overflow does not say the recursion once ($how)" "$work/$how.out"
+        grep -qE '^  crash_worker build-id [0-9a-f]{32}$' "$work/$how.out" || fail "the report of a thread's stack overflow does not say the build id ($how)" "$work/$how.out"
+    done
+    echo "ok   a thread's stack overflow has a whole report, also behind the program's own signal handler"
 else
     echo "skip a stripped program's build id: no mlx-cc ($cc; ./mlx build cc)"
 fi

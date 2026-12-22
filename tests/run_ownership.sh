@@ -47,7 +47,7 @@
 #     follows it in the text);
 #   - the walk's limit: e6002_binding_limit.mlx (97 non-copyable bindings
 #     at once) warned where the first binding is not followed;
-#   - sema's "inside unsafe" bit: e6002_bitcast_outside_unsafe.mlx warned
+#   - what stands inside unsafe: e6002_bitcast_outside_unsafe.mlx warned
 #     at each `@bitCast` of a non-copyable type outside `unsafe`, and not
 #     inside it;
 #   - move_branches_runtime.mlx, drop_once_runtime.mlx and

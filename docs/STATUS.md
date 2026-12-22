@@ -867,7 +867,8 @@ address and the byte immediately below the guard, and the pthread test
 checks that another mapping cannot take the reserved guard. The
 `pthread_mutexattr_setprotocol` declaration and `PTHREAD_PRIO_INHERIT`
 constant come from the generated `compiler/libc/api/pthread.mlx` header;
-the protocol still selects a plain mutex, pending priority inheritance.
+the protocol selected a plain mutex until step 18 (below: it is a mutex
+the kernel knows the holder of and hands over now).
 K2d must preserve reserved regions when it later reuses addresses.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
@@ -1495,6 +1496,86 @@ module's variable keeps the order of the text; (S), (P) and
 tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
 check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
 
+## Smart Threads, phase B: step 18, K3 (a word's holder, the hand-over, alerts)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 18 (its "As built"
+says the calls as they are; where it and the designs differ, it wins).
+On 988ffb08b, branch wt-threads-kernel, 2026-12-22. QEMU only.
+
+- The calls: `memory_wait` (90) has the flags owner 2, wide 4 and
+  alertable 16; `memory_wake` (91) wakes by priority and has the flag
+  hand over 2; `memory_requeue` (95; the plan's `memory_move`, the name
+  and the result as step 10 built them) wakes in the same order;
+  `thread_alert` is call 101; status 28 is `owner_gone`. Files:
+  projects/brix/kernel/thread.mlx (the order in a bucket, what is
+  lent, the audit), scheduler.mlx (`wordWait`, `wordWake`, `wordHand`,
+  `wordRequeue`, `alert`, `disown`), native/threads.mlx and
+  native/calls.mlx, status.mlx; spec/04-stdlib/os/brix.xml;
+  std/bootstrap/os/brix.mlx and host.brixos.mlx.
+- Owner: the word's low 30 bits name the thread that holds what the
+  word guards, bit 31 says that threads wait, bit 30 is the program's.
+  A waiter lends the holder what it is served by, along a chain of
+  holders 8 threads on at most. `invalid` for no id or the caller's
+  own, `not_found` for another process's thread, `owner_gone` when the
+  thread ended, at once or at its end for every thread that lends to
+  it. A thread that is lent to has flag 16 in its record (`sysinfo
+  threads`: "threads wait for a word it holds").
+- Hand over: the word gets the first woken thread's id (with bit 31
+  while others wait) before any of them runs, and 0 with no waiter;
+  the woken thread's wait answers 0 whatever comes after; the others
+  that wait with owner lend to the new holder.
+- `thread_alert(id, word*, ticket)`: nothing when the word holds
+  another value than the ticket; else it ends a `memory_wait` with the
+  flag alertable and the waits of the native `wait`, `read` and
+  `write` as `interrupted`, or is kept for the thread (one a thread)
+  and compared again where it next begins such a wait. No upcall runs.
+- mlxlibc on brixOS: a `PTHREAD_PRIO_INHERIT` mutex is on these calls
+  (compiler/libc/pthread.mlx); `PTHREAD_PRIO_PROTECT` is `ENOTSUP`.
+- Checks run on this tree: tests/threads/thread_table.mlx (exit 13),
+  `tools/check_brix_threads.sh 1 2 4` (85 lines a count, part 2's 19
+  among them; the qemu64 run), tools/check_brix_libc.sh
+  (LIBC_LINE), tools/check_brix.sh (37 lines),
+  tools/check_brix_costs.sh, tools/check_brix_fetch.sh,
+  tools/check_bootstrap.sh and `./mlx build bootstrap`.
+
+**What is not there, and what the owner has to see.**
+
+- **No thread has a priority before step 31** (every rank is 8): on
+  brixOS a wake's order is the waits' order as before, and what is
+  lent changes nothing a program can time. The order by rank and the
+  lending are proven on the host only (thread_table.mlx sets ranks).
+- **`tools/check_brix_passes.sh` fails, and failed at 988ffb08b before
+  this step, on the same figures**: its record is 80af14b30's, older
+  than the kernel's XSAVE state (855b6a0b7) and `thread_event`
+  (814a56977). `-smp 1`: a call 5,361 cycles at 988ffb08b against the
+  bound 3,631, an interrupt 11,485 against 10,277, an idle take 4,531
+  against 4,516; `-smp 4`: a call 9,065 against 7,387.
+  tools/brix_checks.expected still says the check passes. Nothing was
+  recorded: a record would raise bounds, which is the owner's word.
+  This step against 988ffb08b, one compiler: the `-smp 1` call 5,361
+  to 5,366 cycles (a call that blocks looks for a kept alert, 8
+  instructions; a new thread's record has ten more fields), a fault,
+  an idle take and the user cycles the same; by
+  tools/check_brix_costs.sh every call that makes no thread costs the
+  same to the guest instruction, a branch and a spawn 20 more, a
+  spawn with its run 55 more.
+- **tools/check_brix_fetch.sh failed at 988ffb08b too**: six places of
+  those two commits were not in tools/brix_fetch.audit and one line
+  was there twice. They are judged in a commit of their own (the
+  XSAVE area's two sizes in `signalReturn`, the upcall context's two
+  sizes in `dispatch` and in trap.mlx's two deliveries); this step's
+  four places are in its own commit.
+- A mutex that inherits is handed from waiter to waiter, each woken
+  for its turn: under contention every lock is a switch. A mutex whose
+  holder ended stays held (robust mutexes: step 34). The Linux layer's
+  `FUTEX_*_PI` stay `ENOSYS` (step 34).
+- A waiter a requeue moves onto a word does not lend to that word's
+  holder; a cycle of holders is not looked for (the chain stops at 8).
+- `tools/check_brix_libc.sh`'s pthread test takes most of the check's
+  30 seconds at four processors on a loaded host, before this step's
+  part of it and after: its four workers' 800 `madvise` calls each
+  wait for every processor (LOAD_LINE).
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and
@@ -1590,6 +1671,15 @@ log:
                              says the order (tests/517's order cases,
                              tests/543 for the request)
 
+Read afterwards, without a word typed: while the card works the kernel's
+log has a line every ten seconds ("gpu: work, 10 s to 734 s: ... submits
+seen done (the display's ...), ..."), the display's and the others' waits
+and runs, the order in force, the clocks and the temperature
+(kernel/gpu_work.mlx, THE LOG'S PERIODS; tests/517's period cases; one a
+minute after half an hour of work, one in ten minutes after an hour more;
+none while the card is idle), and Pulsar's GPU tab has the last minute in
+two lines under its cards (tests/541). Both have run on the models only.
+
 Every way back gives the fan back first and takes the memory side back
 before the stage's own tables; the guard takes the memory side back
 before it lowers the clock.
@@ -1656,6 +1746,34 @@ What was built:
   that draws any of a dropped bar draws all of its piece and keeps it.
   The thin pieces are kept by the pieces and corners they were made of,
   not by the window's box alone.
+- A title is not in what the card keeps of its bar: it is drawn over the
+  bar in every frame that shows it. A title that changes, and the
+  counter's numbers once a second, damage the box of the text alone, when
+  its glyphs are other ones, and the bar stays kept; frames the counter
+  alone asked for are not counted in the numbers it shows. Before, the
+  counter dropped and drew every title bar once a second and counted its
+  own frame: a program that drew once a second read "2 fps". Now, by the
+  model, one title's frame is 3 dispatches over the box of the text
+  (tests/523, `counted`) and one frame a second (tests/703). On the
+  machine: Pulsar alone reads "1 fps | desktop 1 fps on the card", and
+  the `perf:` line's frames of the counter have `bars 0 drawn`.
+- A window that wobbles (dragged) is drawn flat once and then bent out of
+  that picture frame after frame, while nothing in it changes; moved
+  sideways, the rows down to the prism line on its bar are drawn again.
+  Before, every frame of a drag cleared the buffer and drew all of the
+  window into it. By the model (tests/523, `swinging`) a drag's frame
+  with one other window goes from 37 dispatches to 11 sideways and 8
+  while only the springs move, each frame pixel for pixel the one of
+  `card-kept-flat = off`. On the machine: `GPU` in the `perf:` line
+  during a drag, with `flat pictures N drawn M kept` beside it.
+- What changed is a list of up to eight rectangles that do not touch, and
+  the card composes and writes into the display's picture each of them,
+  not the one rectangle around all. By the model (tests/523, `apart`) two
+  windows of 400x300 that draw 3000 pixels apart are 240000 pixels a
+  frame, 1020000 before. The processor's renderer, copies out of the
+  card's memory, captures and further displays keep the one rectangle.
+  On the machine: `composed N of 1000 pixels` in the `perf:` line falls
+  while two programs draw, with `frames in parts N of M parts` beside it.
 - A surface wholly under the opaque pixels of one above it is not
   uploaded, blurred or drawn, where nothing between reads those pixels
   with a blur (stacks of up to 96 entries are looked at; a longer one is
@@ -1678,8 +1796,9 @@ What was built:
   desktop with a blurred top-layer surface, windows and a popup, moved,
   raised, minimized, maximized, retitled, committed and pointed at by a
   seeded dice, each frame compared with the processor's, some with a
-  frame in flight. The test's run has one seed of 48 steps; `PROGRAM a
-  b` runs eight seeds of 150 steps alone.
+  frame in flight. The test's run has one seed of 48 steps; `PROGRAM x
+  shaken` runs eight seeds of 150 steps alone, `PROGRAM x rectangle` the
+  same with card-damage-list off.
 
 The switches. A line in /system/settings/desktop.conf (every session,
 the greeter's too) or in the user's ~/.config/mlx/compositor.conf, which
@@ -1695,7 +1814,11 @@ as before it was built:
     card-kept-bars = off        every title bar and the frame's thin
                                 pieces are drawn piece by piece
     card-part-frames = off      every frame composes all of the output
+    card-damage-list = off      a frame composes the one rectangle around
+                                everything that changed
     card-hidden-surfaces = off  surfaces under an opaque one are drawn
+    card-kept-flat = off        a window that wobbles is drawn flat anew
+                                in every frame before it is bent
     card-opaque-rows = off      an opaque window is one dispatch
     card-static-copies = off    background, palette and cursors are read
                                 from the processor's memory (off at the
@@ -1707,9 +1830,10 @@ as before it was built:
     renderer = cpu              the card is not looked for, the
                                 processor composes (read at the start)
 
-For a wrong picture the order is: card-part-blurs, card-kept-blurs and
-card-kept-bars first (they are the ones that can show something stale),
-then card-part-frames and card-hidden-surfaces; frames = wait where a
+For a wrong picture the order is: card-part-blurs, card-kept-blurs,
+card-kept-bars and, while a window is dragged, card-kept-flat first (they
+are the ones that can show something stale),
+then card-damage-list, card-part-frames and card-hidden-surfaces; frames = wait where a
 picture is wrong only while things move or a client's buffer shows
 another frame's pixels; renderer = cpu takes the card out.
 
@@ -1795,10 +1919,16 @@ decoded in the kernel from the PS/2 mouse (asked for its wheel by the
 IntelliMouse knock) and from every USB mouse's report descriptor
 (`570_kernel_pointer_records_runtime.mlx`,
 `571_kernel_ps2_mouse_runtime.mlx`, `572_kernel_hid_mouse_runtime.mlx`,
-`573_kernel_ps2_port_runtime.mlx` on the host; tools/check_brix_usb.sh
+`573_kernel_ps2_port_runtime.mlx`,
+`725_kernel_ps2_mouse_flick_runtime.mlx` on the host; tools/check_brix_usb.sh
 in QEMU), and a notch of the wheel
 scrolls the window under the pointer (wl_pointer.axis; the desktop
-check turns it over the terminal). The login runs on it too, all native: the
+check turns it over the terminal), several notches in one event as many
+steps in a std.ui program (`726_ui_wheel_steps_runtime.mlx`), and a
+window that opened under a resting pointer has the wheel and the clicks
+(`727_compositor_still_pointer_runtime.mlx`); the Settings' rows go under
+their header (`728_ui_glass_over_runtime.mlx`). The login runs on it too,
+all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
 person's session in their home) and the greeter (aurora), with the

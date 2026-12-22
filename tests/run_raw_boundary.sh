@@ -127,7 +127,7 @@ runs() {
     if [[ -z $found ]]; then pass "$name: no site of its own"; else fail "$name: sites in a file that has all inside unsafe: $found"; fi
 }
 
-for name in e7004_spawn_outside_unsafe e7004_arena_switch e7004_aligncast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fillword e7004_heap_pointer e7004_table_os e7004_heap_fields e7004_turns_literal e7004_bitcast_address e7004_union_member e7004_tagged_union_store e7004_atomic_pointer_arithmetic; do
+for name in e7004_spawn_outside_unsafe e7004_arena_switch e7004_aligncast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fillword e7004_heap_pointer e7004_table_os e7004_heap_fields e7004_turns_literal e7004_bitcast_address e7004_union_member e7004_tagged_union_store e7004_atomic_pointer_arithmetic e7004_generic_body; do
     reports "$name"
     refuses "$name"
 done
@@ -190,6 +190,19 @@ if [[ "$output" == *"tests/threads/blocking_modifier_refused.mlx:3:10: error: ML
 else
     fail "blocking_modifier_refused: $output"
 fi
+
+# A `@bitCast` outside unsafe is said once, whichever rule it breaks: one
+# of a non-copyable type that holds an address is the ownership rules'
+# (MLX-W6002) while the raw boundary only counts, and the raw boundary's
+# (MLX-E7004) once it refuses.
+file=tests/threads/w6002_bitcast_once.mlx
+reports w6002_bitcast_once
+refuses w6002_bitcast_once
+said() { grep -oE "^$file:(15|20|25|27):[0-9]+: (warning|error): MLX-[EW][0-9]+" | sed "s|^$file:||; s|:[0-9]*: | |; s|: MLX-| |"; }
+found=$("$compiler" --quiet "$file" -o "$work/once" 2>&1 | said) || true
+if [[ "$found" == $'15 warning W6002\n20 warning W6002' ]]; then pass "w6002_bitcast_once: MLX-W6002 once at each"; else fail "w6002_bitcast_once: $found"; fi
+found=$("$compiler" --quiet --raw-boundary=enforce "$file" -o /dev/null 2>&1 | said) || true
+if [[ "$found" == $'15 warning W6002\n20 error E7004' ]]; then pass "w6002_bitcast_once: with --raw-boundary=enforce, MLX-E7004 instead where it refuses"; else fail "w6002_bitcast_once, enforced: $found"; fi
 
 runs unsafe_fn_runtime
 runs blocking_modifier_runtime

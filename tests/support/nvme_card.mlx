@@ -1,0 +1,322 @@
+// An NVMe controller played by a thread, for projects/brix/kernel/nvme.mlx
+// built for the host (tests/755_kernel_nvme_runtime.mlx): its registers in
+// a page range of the test's, its two queue pairs read and written in the
+// driver's own memory as the NVMe base specification has them (the
+// doorbells, the phase bit, the command's identifier in its completion),
+// one namespace of 256 blocks whose bytes say their block. What a test
+// asks of it besides: a command held back (the clock then passes the
+// driver's deadline), the held one finished later, a completion with an
+// identifier nobody gave, a controller that does not stop, a namespace of
+// another format, another doorbell stride.
+const device_memory = @import("./device_memory.mlx")
+const thread = @import("std.thread")
+const thread_os = @import("std.thread_os")
+const sync = @import("std.sync")
+
+pub const BLOCKS: usize = 256
+// (The registers: what the driver maps, and pages after it that nobody
+// may write.)
+pub const MAPPED: usize = 0x4000
+const PAGES: usize = 16
+
+pub var registers: usize = 0 // (per run)
+var store: usize = 0 // (per run)
+
+// What the test asks (written by it, read by the card's thread).
+pub var lbads: u32 = 9 // (per run)
+pub var metadata: u32 = 0 // (per run)
+pub var flbas: u32 = 0 // (per run)
+// How many I/O commands to come are held back.
+pub var hold: u32 = 0 // (per run)
+// The held commands are to be finished now (cleared when they are).
+pub var release_held: u32 = 0 // (per run)
+// A completion nobody asked for goes before the next command's own.
+pub var stray: u32 = 0 // (per run)
+// CC.EN cleared: the controller stays ready.
+pub var stuck: u32 = 0 // (per run)
+// The shutdown is never finished.
+pub var sleepless: u32 = 0 // (per run)
+var stopping: u32 = 0 // (per run)
+
+// What it saw: a letter for each thing the driver did, in order: E
+// enabled, R reset, I an identify of the namespace, i of the controller, Q
+// and q the I/O queues made (submission, completion), D and d deleted, S the shutdown asked for, f a flush, r a read, w
+// a write; and h for each command held.
+pub var story: [256]u8 = undefined // (per run)
+pub var told: u32 = 0 // (per run)
+
+fn tell(letter: u8) -> void {
+    const at = told
+    if at >= 256 { return }
+    story[at] = letter
+    @atomicStore(u32, &told, at + 1, release)
+}
+
+// Whether the story from letter `from` on is `text`.
+pub fn did(from: usize, text: []const u8) -> bool {
+    const end = @intCast(usize, @atomicLoad(u32, &told, acquire))
+    if end - from != text.length { return false }
+    var k: usize = 0
+    while k < text.length {
+        if story[from + k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn get(offset: usize) -> u32 { return @atomicLoad(u32, device_memory.wordAt(registers + offset), acquire) }
+fn set(offset: usize, value: u32) -> void { @atomicStore(u32, device_memory.wordAt(registers + offset), value, release) }
+fn wide(offset: usize) -> usize { return @intCast(usize, get(offset)) | (@intCast(usize, get(offset + 4)) << 32) }
+
+fn field(at: [*]const u8, offset: usize) -> usize {
+    return @intCast(usize, at[offset]) | (@intCast(usize, at[offset + 1]) << 8) | (@intCast(usize, at[offset + 2]) << 16) | (@intCast(usize, at[offset + 3]) << 24)
+}
+fn longField(at: [*]const u8, offset: usize) -> usize { return field(at, offset) | (field(at, offset + 4) << 32) }
+
+const Command = struct {
+    queue: usize
+    opcode: usize
+    id: usize
+    prp1: usize
+    prp2: usize
+    cdw10: usize
+    cdw11: usize
+    cdw12: usize
+}
+
+var submission: [2]usize = undefined // (per run)
+var completion: [2]usize = undefined // (per run)
+var entries: usize = 0 // (per run)
+var head: [2]usize = undefined // (per run)
+var tail: [2]usize = undefined // (per run)
+var phase: [2]u32 = undefined // (per run)
+var ready = false // (per run)
+var waited = false // (per run)
+var held: [8]Command = undefined // (per run)
+var heldCount: usize = 0 // (per run)
+
+// A completion on `queue`: its last word with a single store (the phase
+// is what the driver looks at).
+fn complete(queue: usize, id: usize, status: usize) -> void {
+    const at = completion[queue] + tail[queue] * 16
+    const entry = device_memory.bytesAt(at)
+    var k: usize = 0
+    while k < 12 {
+        entry[k] = 0
+        k += 1
+    }
+    entry[8] = @intCast(u8, head[queue])
+    entry[10] = @intCast(u8, queue)
+    @atomicStore(u32, device_memory.wordAt(@intFromPtr(entry) + 12), @intCast(u32, id | (status << 17)) | (phase[queue] << 16), release)
+    tail[queue] += 1
+    if tail[queue] == entries {
+        tail[queue] = 0
+        phase[queue] = phase[queue] ^ 1
+    }
+}
+
+// The byte `at` of a command's data, by its two pointers (the second one a
+// list when the data goes over more than two pages).
+fn dataByte(command: *const Command, length: usize, at: usize) -> *u8 {
+    const page = at / 4096
+    var frame = command.*.prp1
+    if page > 0 {
+        frame = if length <= 8192 { command.*.prp2 } else { longField(device_memory.bytesAt(command.*.prp2), (page - 1) * 8) }
+    }
+    return unsafe { @ptrFromInt(*u8, @intFromPtr(device_memory.bytesAt(frame)) + at % 4096) }
+}
+
+fn put32(at: [*]u8, offset: usize, value: usize) -> void {
+    at[offset] = @intCast(u8, value & 255)
+    at[offset + 1] = @intCast(u8, (value >> 8) & 255)
+    at[offset + 2] = @intCast(u8, (value >> 16) & 255)
+    at[offset + 3] = @intCast(u8, (value >> 24) & 255)
+}
+
+fn execute(command: *const Command) -> void {
+    var status: usize = 0
+    if command.*.queue == 0 {
+        const data = device_memory.bytesAt(command.*.prp1)
+        if command.*.opcode == 0x05 {
+            tell(113)
+            completion[1] = command.*.prp1
+            tail[1] = 0
+            phase[1] = 1
+        } else if command.*.opcode == 0x01 {
+            tell(81)
+            submission[1] = command.*.prp1
+            head[1] = 0
+        } else if command.*.opcode == 0x00 {
+            tell(68)
+        } else if command.*.opcode == 0x04 {
+            tell(100)
+        } else if command.*.opcode == 0x06 && command.*.cdw10 == 1 {
+            tell(105)
+            // (RTD3E: a quarter of a second.)
+            put32(data, 88, 250000)
+        } else if command.*.opcode == 0x06 {
+            tell(73)
+            const format = (flbas & 0xF) | ((flbas >> 1) & 0x30)
+            put32(data, 0, BLOCKS)
+            put32(data, 4, 0)
+            data[25] = 63
+            data[26] = @intCast(u8, flbas)
+            // (Every other format is one of 512 bytes a block.)
+            var k: usize = 0
+            while k < 64 {
+                put32(data, 128 + k * 4, 9 << 16)
+                k += 1
+            }
+            put32(data, 128 + @intCast(usize, format) * 4, @intCast(usize, (lbads << 16) | metadata))
+        } else {
+            status = 1
+        }
+    } else if command.*.opcode == 0 {
+        tell(102)
+    } else {
+        const writing = command.*.opcode == 1
+        tell(if writing { 119 } else { 114 })
+        const first = command.*.cdw10 | (command.*.cdw11 << 32)
+        const count = (command.*.cdw12 & 0xFFFF) + 1
+        const disk = unsafe { @ptrFromInt([*]u8, store) }
+        if first + count > BLOCKS {
+            status = 0x80
+        } else {
+            var k: usize = 0
+            while k < count * 512 {
+                const byte = dataByte(command, count * 512, k)
+                if writing { disk[first * 512 + k] = byte.* } else { byte.* = disk[first * 512 + k] }
+                k += 1
+            }
+        }
+    }
+    complete(command.*.queue, command.*.id, status)
+}
+
+fn take(queue: usize) -> void {
+    const entry = device_memory.bytesAt(submission[queue] + head[queue] * 64)
+    const command = Command.{
+        .queue = queue,
+        .opcode = field(entry, 0) & 0xFF,
+        .id = field(entry, 0) >> 16,
+        .prp1 = longField(entry, 24),
+        .prp2 = longField(entry, 32),
+        .cdw10 = field(entry, 40),
+        .cdw11 = field(entry, 44),
+        .cdw12 = field(entry, 48)
+    }
+    head[queue] = (head[queue] + 1) % entries
+    if queue == 1 && @atomicLoad(u32, &hold, acquire) != 0 {
+        hold -= 1
+        tell(104)
+        held[heldCount] = command
+        heldCount += 1
+        // The driver's deadline passes (nvme.mlx's COMMAND_MS).
+        device_memory.pass(31000)
+        return
+    }
+    if queue == 1 && @atomicLoad(u32, &stray, acquire) != 0 {
+        stray = 0
+        complete(queue, (command.id + 1000) & 0xFFFF, 0)
+        // (Long enough for the driver to take it for its own.)
+        var k: usize = 0
+        while k < 200000 {
+            @pause()
+            k += 1
+        }
+    }
+    execute(&command)
+}
+
+fn step() -> void {
+    const control = get(0x14)
+    if control & 1 == 0 {
+        if ready && @atomicLoad(u32, &stuck, acquire) == 0 {
+            tell(82)
+            ready = false
+            heldCount = 0
+            // (A reset clears the doorbells.)
+            var k: usize = 0
+            while k < 4 {
+                set(0x1000 + k * 4, 0)
+                k += 1
+            }
+            set(0x1C, 0)
+        } else if ready && !waited {
+            // (Past the driver's deadline for it, CAP.TO.)
+            waited = true
+            device_memory.pass(31000)
+        }
+        return
+    }
+    waited = false
+    if !ready {
+        entries = @intCast(usize, get(0x24) & 0xFFF) + 1
+        submission[0] = wide(0x28)
+        completion[0] = wide(0x30)
+        head[0] = 0
+        tail[0] = 0
+        phase[0] = 1
+        submission[1] = 0
+        head[1] = 0
+        ready = true
+        tell(69)
+        set(0x1C, 1)
+        return
+    }
+    if (control >> 14) & 3 == 1 && (get(0x1C) >> 2) & 3 == 0 {
+        tell(83)
+        set(0x1C, if @atomicLoad(u32, &sleepless, acquire) != 0 { 5 } else { 9 })
+        if sleepless != 0 { device_memory.pass(61000) }
+    }
+    if @atomicLoad(u32, &release_held, acquire) != 0 {
+        var k: usize = 0
+        while k < heldCount {
+            execute(&held[k])
+            k += 1
+        }
+        heldCount = 0
+        @atomicStore(u32, &release_held, 0, release)
+    }
+    if head[0] != @intCast(usize, get(0x1000)) { take(0) }
+    if submission[1] != 0 && head[1] != @intCast(usize, get(0x1008)) { take(1) }
+}
+
+fn run(unused: usize) -> void {
+    var idle: usize = 0
+    while @atomicLoad(u32, &stopping, acquire) == 0 {
+        step()
+        idle += 1
+        if idle % 64 == 0 { sync.yield() } else { @pause() }
+    }
+}
+
+var worker: thread.RawThread = undefined // (per run)
+
+// The card, on, as a firmware leaves it (ready, nothing of ours in it).
+pub fn start() -> bool {
+    registers = device_memory.pages(PAGES)
+    store = device_memory.pages(BLOCKS * 512 / 4096)
+    if registers == 0 || store == 0 { return false }
+    const disk = unsafe { @ptrFromInt([*]u8, store) }
+    var k: usize = 0
+    while k < BLOCKS * 512 {
+        disk[k] = blockByte(k / 512)
+        k += 1
+    }
+    // CAP: 64 entries a queue, ready within 60 half seconds.
+    set(0x00, 63 | (60 << 24))
+    set(0x04, 0)
+    return thread.spawnRawInto(thread.Start.default(run, 0), &worker) == thread.Spawned.started
+}
+
+pub fn stop() -> void {
+    @atomicStore(u32, &stopping, 1, release)
+    worker.join()
+}
+
+// The doorbells' stride (CAP.DSTRD).
+pub fn setStride(dstrd: usize) -> void { set(0x04, @intCast(u32, dstrd)) }
+
+// What every byte of a block is before anybody writes it.
+pub fn blockByte(block: usize) -> u8 { return @intCast(u8, (block * 7 + 3) & 0xFF) }
