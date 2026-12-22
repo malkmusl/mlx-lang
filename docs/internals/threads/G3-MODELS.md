@@ -289,9 +289,9 @@ and into step 26's text.
 | G3.2 | **The join's word: bit 31 by a compare-exchange, the word read again after every return of the wait, done stored by one exchange that returns the bit.** RT said only "park ... with bit 31 set so that the finisher wakes it" | a store of the bit puts `running` back over the finisher's `done` and nobody wakes (STUCK); a finisher's load and store lose a bit set in between (STUCK); a wake that came for the record's previous job ends the next job's join early (EARLY, scenario B: W's wake after J's first join returned and J parked in its second) | RT 2.3 step 4 |
 | G3.3 | **A deque entry holds the record's index and its 32-bit generation**, and a taker compares against that. RT said a stale entry's claim fails "also when the record has been used again since (the generation)", not where the generation comes from | a thief takes job 1's entry and stops; the owner claims and runs job 1, ends scope 1, spawns job 3 on the same record; the thief takes the generation from the record and claims job 3 through job 1's entry (OTHER). Job 3 runs once, but on an entry that is not its own: its priority class, a group's affinity (S4) and the "why" of Observatory are another job's. With a short generation the same: a 16-bit one comes round after 65,536 uses of a record, some 6 ms, within one time slice | RT 2.3 (the join rule's step 2) |
 | G3.4 | **A take is a claim first**: nothing of the record but its word is read before the claim. RT 2.6 says tasks not started "are dropped where they are taken" | a thief between its two compare-exchanges reads the job's scope (its cancel word, to drop it) after the owner joined the job and ended the scope: a read of a frame that is gone (DEADREAD) | RT 2.3 |
+| G3.5 | **A deque's indices are never set back**: a slot's next owner, a worker's successor in the fixed table, continues `top` and `bottom` (64 bits). H3's fix puts the headers in a fixed table and says nothing of them | a thief reads `top` = 0 and stops; the deque is drained, set back to 0 at the scope's end, refilled and drained again; the thief's compare-exchange on `top` from 0 succeeds and takes an index whose entry is another (POSITION: one lost, one seen twice) | RT 2.3 |
 | G3.6 (the check) | **The finisher's exchange is the last thing it does with the record** but the wake on its word's address: result, times, `worker`, `arenaBytes` stored before, a `large` context read and freed before. RT said the context block is "freed by whoever ran or dropped the job", not when | W ends child 1 by its exchange (bit 31 set) and stops; J's wait returns at once, its join returns, J uses the record for child 2, claims and runs it; W reads the record (to free `large`, or to store its times): it holds child 2 (AFTER, `joinword` scenario B, `FINISH_LAST` off). Freeing `large` then frees the next job's context | RT 2.3 step 4 |
 | G3.7 (the check) | **Every take claims, and the deque keeps its three orders.** RT named Chase-Lev and a push's fence (2.4's table) and nothing of the pop's or the steal's; and the claim was said of "whoever pops it later", not of a pop that won its entry from the deque | without the claim the owner's drain pops job 1's entry after its join ran it: TWICE (`TAKE_CLAIMS` off). A pop that loads `top` before its store of `bottom` (x86 without the fence) takes the last entry while a thief that read the old `bottom` takes it too; a steal that loads `bottom` first, or a push that stores `bottom` first, the same: DOUBLE (`POP_ORDER`, `STEAL_ORDER`, `PUSH_ORDER` off). In the three order faults the claim still keeps every job to one run, but `top` passes `bottom`: later entries are not seen by thieves, a push takes the deque for full, and the deque is broken from then on | RT 2.3 |
-| G3.5 | **A deque's indices are never set back**: a slot's next owner, a worker's successor in the fixed table, continues `top` and `bottom` (64 bits). H3's fix puts the headers in a fixed table and says nothing of them | a thief reads `top` = 0 and stops; the deque is drained, set back to 0 at the scope's end, refilled and drained again; the thief's compare-exchange on `top` from 0 succeeds and takes an index whose entry is another (POSITION: one lost, one seen twice) | RT 2.3 |
 
 And what the models confirm of the fixes already taken: **H3** (a record
 stays a record of its class for the life of the process, its generation
@@ -437,6 +437,21 @@ PUSH_ORDER, POP_ORDER, STEAL_ORDER. With every switch on the state
 counts are unchanged (426 and 643; 1,836,143 and 7,529,533) and every
 model exits 13; each new switch off fails (1.4). The thief's step names
 in a trace are now right when STEAL_ORDER is off.
+
+**The runs again**, on the same machine under a load of about 30, one at
+a time under `nice -n 15`: `g3/run.sh` gave the exits of 1.4 for every
+variant (states equal; `steal` 2.5 s, `steal_wide` 10.1 s). `rt3/run.sh`
+gave, three runs each: `all_on`, `no_rescan`, `no_retire_rescan`,
+`no_inline` 13; `round2_push`, `no_second_look`, `no_join_counts`,
+`no_bit_cas`, `no_finish_xchg`, `no_finish_wake` 2; `no_recheck` 6;
+`no_push_test` 4, 4, 4 (the preparation had 2, 4, 4: both are the
+inline run of a waiting task, seen at different moments). `all_on`'s
+join figures: 780 to 813 rounds with both parents parked, 5,050 to
+5,290 parked joins, 5 to 9 finisher wakes after the record was used
+again, 1 or 2 park returns with the child not done: fewer of the rare
+windows than in the preparation's runs (10 to 14), and `no_recheck`
+still failed on them every run. Each run took one to three minutes
+under this load.
 
 **Findings that stand, after the attempt to refute them.** G3.1 (RT 2.5
 said, word for word, that "a join's park ... do[es] not" count, against
