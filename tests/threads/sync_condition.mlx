@@ -1,0 +1,202 @@
+// std.sync.Condition, Latch, Event and Semaphore under threads (Smart
+// Threads step 19, S2; spec/04-stdlib/sync.xml):
+//
+//   - a queue of 8 places under a Mutex with two Conditions: 4 threads
+//     put 20,000 numbers each, 4 take them until the queue is closed and
+//     empty; every number arrives once (the count and the sum);
+//   - the 8 threads start together at an Event's set and are counted
+//     out by a Latch the main thread waits on;
+//   - a Semaphore of 3 permits around a part of each producer's round:
+//     never more than 3 threads inside;
+//   - a thread that waits on an Event nobody sets is cancelled through
+//     its park record: its wait answers WaitError.Cancelled, and a
+//     second cancel finds nothing to cancel.
+//
+// On Linux and on brixOS (tools/check_std_sync.sh, check_brix_sync.sh).
+// Exits 13.
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+
+const PRODUCERS: usize = 4
+const CONSUMERS: usize = 4
+const ROUNDS: u64 = 20000
+const PLACES: usize = 8
+
+const Queue = struct {
+    items: [8]u64
+    head: usize
+    count: usize
+    closed: bool
+}
+
+const QueueLock = sync.Mutex(Queue, 2)
+
+const Context = @noncopy(struct) {
+    queue: QueueLock
+    notEmpty: sync.Condition
+    notFull: sync.Condition
+    start: sync.Event
+    done: sync.Latch
+    permits: sync.Semaphore
+    never: sync.Event
+    inside: sync.Atomic(u32)
+    most: sync.Atomic(u32)
+    taken: sync.Atomic(u64)
+    sum: sync.Atomic(u64)
+    failed: sync.Atomic(u32)
+    waiter: sync.Atomic(usize)
+    cancelled: sync.Atomic(u32)
+}
+
+fn contextOf(argument: usize) -> *const Context { return unsafe { @ptrFromInt(*const Context, argument) } }
+
+fn put(context: *const Context, value: u64) -> void {
+    var guard = context.*.queue.lock()
+    while guard.read().*.count == PLACES { context.*.notFull.wait(&guard) }
+    const queue = guard.data()
+    queue.*.items[(queue.*.head + queue.*.count) % PLACES] = value
+    queue.*.count += 1
+    context.*.notEmpty.signal()
+}
+
+// A number, or 0 once the queue is closed and empty.
+fn take(context: *const Context) -> u64 {
+    var guard = context.*.queue.lock()
+    while guard.read().*.count == 0 {
+        if guard.read().*.closed { return 0 }
+        context.*.notEmpty.wait(&guard)
+    }
+    const queue = guard.data()
+    const value = queue.*.items[queue.*.head]
+    queue.*.head = (queue.*.head + 1) % PLACES
+    queue.*.count -= 1
+    context.*.notFull.signal()
+    return value
+}
+
+fn section(context: *const Context) -> sync.WaitError!void {
+    try context.*.permits.acquire()
+    const now = context.*.inside.add(1) + 1
+    while true {
+        const seen = context.*.most.load()
+        if now <= seen || context.*.most.compareExchange(seen, now) { break }
+    }
+    sync.yield()
+    _ = context.*.inside.sub(1)
+    context.*.permits.release()
+}
+
+fn started(context: *const Context) -> sync.WaitError!void { try context.*.start.wait() }
+
+fn producer(argument: usize) -> void {
+    const context = contextOf(argument)
+    if started(context) == sync.WaitError.Cancelled { context.*.failed.store(1) }
+    var round: u64 = 1
+    while round <= ROUNDS {
+        if round % 64 == 0 {
+            if section(context) == sync.WaitError.Cancelled { context.*.failed.store(2) }
+        }
+        put(context, round)
+        round += 1
+    }
+    context.*.done.countDown()
+}
+
+fn consumer(argument: usize) -> void {
+    const context = contextOf(argument)
+    if started(context) == sync.WaitError.Cancelled { context.*.failed.store(3) }
+    while true {
+        const value = take(context)
+        if value == 0 { break }
+        _ = context.*.taken.add(1)
+        _ = context.*.sum.add(value)
+    }
+    context.*.done.countDown()
+}
+
+fn waitsForNever(context: *const Context) -> sync.WaitError!void { try context.*.never.wait() }
+
+fn cancelledOne(argument: usize) -> void {
+    const context = contextOf(argument)
+    const record = thread.parkRecord()
+    if record == null {
+        context.*.failed.store(4)
+        return
+    }
+    context.*.waiter.store(@intFromPtr(record.?))
+    const outcome = waitsForNever(context)
+    context.*.cancelled.store(if outcome == sync.WaitError.Cancelled { 1 } else { 2 })
+}
+
+fn finished(context: *const Context) -> sync.WaitError!void { try context.*.done.wait() }
+
+pub fn main() -> u8 {
+    const context = Context.{
+        .queue = QueueLock.init(Queue.{ .items = [8]u64{ 0, 0, 0, 0, 0, 0, 0, 0 }, .head = 0, .count = 0, .closed = false }),
+        .notEmpty = sync.Condition.init(),
+        .notFull = sync.Condition.init(),
+        .start = sync.Event.init(),
+        .done = sync.Latch.init(@intCast(u32, PRODUCERS)),
+        .permits = sync.Semaphore.init(3),
+        .never = sync.Event.init(),
+        .inside = sync.Atomic(u32).init(0),
+        .most = sync.Atomic(u32).init(0),
+        .taken = sync.Atomic(u64).init(0),
+        .sum = sync.Atomic(u64).init(0),
+        .failed = sync.Atomic(u32).init(0),
+        .waiter = sync.Atomic(usize).init(0),
+        .cancelled = sync.Atomic(u32).init(0),
+    }
+    const address = @intFromPtr(&context)
+    var producers: [4]thread.RawThread = undefined
+    var consumers: [4]thread.RawThread = undefined
+    var index: usize = 0
+    while index < PRODUCERS {
+        if thread.spawnRawInto(thread.Start.default(producer, address), &producers[index]) != thread.Spawned.started { return 1 }
+        index += 1
+    }
+    index = 0
+    while index < CONSUMERS {
+        if thread.spawnRawInto(thread.Start.default(consumer, address), &consumers[index]) != thread.Spawned.started { return 2 }
+        index += 1
+    }
+    if context.start.isSet() { return 3 }
+    context.start.set()
+    // The producers are counted out; then the queue is closed and the
+    // consumers leave when it is empty.
+    if finished(&context) == sync.WaitError.Cancelled { return 4 }
+    if context.done.remaining() != 0 { return 5 }
+    {
+        var guard = context.queue.lock()
+        guard.data().*.closed = true
+    }
+    context.notEmpty.broadcast()
+    index = 0
+    while index < PRODUCERS {
+        producers[index].join()
+        index += 1
+    }
+    index = 0
+    while index < CONSUMERS {
+        consumers[index].join()
+        index += 1
+    }
+    if context.failed.load() != 0 { return 6 }
+    if context.taken.load() != PRODUCERS * ROUNDS { return 7 }
+    if context.sum.load() != PRODUCERS * (ROUNDS * (ROUNDS + 1) / 2) { return 8 }
+    const most = context.most.load()
+    if most == 0 || most > 3 { return 9 }
+    if context.permits.available() != 3 { return 10 }
+
+    // A wait nobody ends, cancelled.
+    var waiter: thread.RawThread = undefined
+    if thread.spawnRawInto(thread.Start.default(cancelledOne, address), &waiter) != thread.Spawned.started { return 11 }
+    while context.waiter.load() == 0 { sync.yield() }
+    const record = unsafe { @ptrFromInt(*sync.Parked, context.waiter.load()) }
+    while !sync.cancel(record) { sync.yield() }
+    waiter.join()
+    if context.cancelled.load() != 1 { return 12 }
+    if sync.cancel(record) { return 14 }
+    if sync.heldCount() != 0 { return 15 }
+    return 13
+}

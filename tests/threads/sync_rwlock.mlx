@@ -1,0 +1,190 @@
+// std.sync.RwLock, Atomic, AtomicOwner and Lazy under threads (Smart
+// Threads step 19, S2; spec/04-stdlib/sync.xml):
+//
+//   - RwLock: 2 threads write a pair of numbers 20,000 times each, always
+//     both, while 6 read it 50,000 times each: no reader sees a pair
+//     that is half written, and the pair ends at 40,000 twice;
+//   - Atomic: the 8 threads add 1 to one count 100,000 times each;
+//   - Lazy: each asks the same Lazy for its value; its maker runs once.
+//     A second Lazy's maker fails twice before it makes the value: the
+//     askers that got the error ask again, and every thread ends with
+//     the value;
+//   - AtomicOwner: each thread puts 5,000 boxes into one place and takes
+//     one out every third round; every box is dropped exactly once (the
+//     value's `deinit` counts), the last one with the place.
+//
+// On Linux and on brixOS (tools/check_std_sync.sh, check_brix_sync.sh).
+// Exits 13.
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+// JOIN(16, 17): std.shared and std.owned (std/src/sync/seam.mlx says).
+const shared = @import("../../std/src/sync/seam.mlx")
+
+const WRITERS: usize = 2
+const READERS: usize = 6
+const THREADS: usize = 8
+const WRITES: u64 = 20000
+const READS: u64 = 50000
+const ADDS: u64 = 100000
+const BOXES: u64 = 5000
+
+const Pair = struct {
+    left: u64
+    right: u64
+}
+
+const Failure = error { NotYet }
+
+var made: u32 = 0
+var attempts: u32 = 0
+var drops: u64 = 0
+var boxes: u64 = 0
+
+const Meter = @noncopy(struct) {
+    value: u64
+
+    fn deinit(self: *Self) -> void { _ = @atomicRmw(u64, &drops, add, 1, acq_rel) }
+}
+
+fn make() -> u64 {
+    _ = @atomicRmw(u32, &made, add, 1, acq_rel)
+    var spin: usize = 0
+    while spin < 20000 {
+        @pause()
+        spin += 1
+    }
+    return 77
+}
+
+fn makeThird() -> Failure!u64 {
+    if @atomicRmw(u32, &attempts, add, 1, acq_rel) < 2 { return Failure.NotYet }
+    return 99
+}
+
+const Context = @noncopy(struct) {
+    pair: sync.RwLock(Pair, 4)
+    count: sync.Atomic(u64)
+    value: sync.Lazy(u64)
+    third: sync.Lazy(u64)
+    place: sync.AtomicOwner(Meter)
+    gate: sync.Atomic(u32)
+    failed: sync.Atomic(u32)
+}
+
+fn contextOf(argument: usize) -> *const Context { return unsafe { @ptrFromInt(*const Context, argument) } }
+
+fn asks(context: *const Context, seen: *u64) -> Failure!void {
+    const value = try sync.lazyTryGetFn(u64, Failure, &context.*.third, makeThird)
+    seen.* = value.*
+}
+
+fn puts(context: *const Context, value: u64) -> shared.AllocError!void {
+    var box = try shared.Box(Meter).init(shared.heap, Meter.{ .value = value })
+    _ = @atomicRmw(u64, &boxes, add, 1, acq_rel)
+    context.*.place.put(@move(box))
+}
+
+fn takes(context: *const Context, seen: *u64) -> sync.TakeError!void {
+    var box = try context.*.place.take()
+    seen.* = box.get().*.value
+}
+
+fn common(context: *const Context) -> void {
+    _ = context.*.gate.add(1)
+    while context.*.gate.load() < @intCast(u32, THREADS) { sync.yield() }
+    if context.*.value.getFn(make).* != 77 { context.*.failed.store(1) }
+    var seen: u64 = 0
+    while asks(context, &seen) == Failure.NotYet { sync.yield() }
+    if seen != 99 { context.*.failed.store(2) }
+    var round: u64 = 0
+    while round < ADDS {
+        _ = context.*.count.add(1)
+        round += 1
+    }
+    round = 1
+    while round <= BOXES {
+        if puts(context, round) == shared.AllocError.OutOfMemory { context.*.failed.store(3) }
+        if round % 3 == 0 {
+            var value: u64 = 0
+            // (Empty when another thread took it first.)
+            if takes(context, &value) != sync.TakeError.Empty && (value == 0 || value > BOXES) { context.*.failed.store(4) }
+        }
+        round += 1
+    }
+}
+
+fn writer(argument: usize) -> void {
+    const context = contextOf(argument)
+    common(context)
+    var round: u64 = 0
+    while round < WRITES {
+        {
+            var guard = context.*.pair.write()
+            const pair = guard.data()
+            pair.*.left += 1
+            @pause()
+            pair.*.right += 1
+        }
+        round += 1
+    }
+}
+
+fn reader(argument: usize) -> void {
+    const context = contextOf(argument)
+    common(context)
+    var round: u64 = 0
+    while round < READS {
+        {
+            var guard = context.*.pair.read()
+            const pair = guard.read()
+            if pair.*.left != pair.*.right { context.*.failed.store(5) }
+            if sync.heldCount() != 1 { context.*.failed.store(6) }
+        }
+        round += 1
+    }
+}
+
+fn run() -> u8 {
+    var context = Context.{
+        .pair = sync.RwLock(Pair, 4).init(Pair.{ .left = 0, .right = 0 }),
+        .count = sync.Atomic(u64).init(0),
+        .value = sync.Lazy(u64).init(),
+        .third = sync.Lazy(u64).init(),
+        .place = sync.AtomicOwner(Meter).init(),
+        .gate = sync.Atomic(u32).init(0),
+        .failed = sync.Atomic(u32).init(0),
+    }
+    const address = @intFromPtr(&context)
+    var threads: [8]thread.RawThread = undefined
+    var index: usize = 0
+    while index < THREADS {
+        const entry = if index < WRITERS { writer } else { reader }
+        if thread.spawnRawInto(thread.Start.default(entry, address), &threads[index]) != thread.Spawned.started { return 1 }
+        index += 1
+    }
+    index = 0
+    while index < THREADS {
+        threads[index].join()
+        index += 1
+    }
+    if context.failed.load() != 0 { return 20 + @intCast(u8, context.failed.load()) }
+    if context.count.load() != THREADS * ADDS { return 3 }
+    if @atomicLoad(u32, &made, acquire) != 1 || !context.value.made() { return 4 }
+    if @atomicLoad(u32, &attempts, acquire) != 3 || !context.third.made() { return 5 }
+    {
+        var guard = context.pair.read()
+        if guard.read().*.left != WRITERS * WRITES || guard.read().*.right != WRITERS * WRITES { return 6 }
+    }
+    if @atomicLoad(u64, &boxes, acquire) != THREADS * BOXES { return 7 }
+    // Every box but the one the place still holds is dropped.
+    const held: u64 = if context.place.holds() { 1 } else { 0 }
+    if @atomicLoad(u64, &drops, acquire) + held != THREADS * BOXES { return 8 }
+    // (The place's own end drops that one: AtomicOwner is a field here,
+    // and a field's `deinit` is its holder's to call.)
+    context.place.deinit()
+    if @atomicLoad(u64, &drops, acquire) != THREADS * BOXES { return 9 }
+    if context.place.holds() { return 10 }
+    return 13
+}
+
+pub fn main() -> u8 { return run() }

@@ -1,0 +1,191 @@
+// std.sync.Shared(T), Frozen(T), FrozenSlice(T), freeze and freezeCopy
+// (Smart Threads step 19, S2; docs/internals/threads/
+// SMART-INTERFACE.md 5.3, SMART-RUNTIME.md 3.3): a value in the shared
+// heap that many threads hold at once, each through a handle of its
+// own, one word. Before the value lie its count and its allocator
+// (seam.mlx's Header): `clone` makes a handle more, a handle's end one
+// less, and the last one ends the value (its `deinit`, when it has one)
+// and gives the memory back.
+//
+//   - Shared(T): the value's own `@shared` places (a Mutex, an Atomic)
+//     are what its holders write; `get` gives it for reading.
+//   - Frozen(T): nothing of the value is ever written again; `get`
+//     gives an immutable view. Made by `freeze` (the value moves into
+//     the heap), or from a Box with no copy (`fromBox`: the box's block
+//     is the frozen value's). `forever` gives the value up to the
+//     program's whole life.
+//   - FrozenSlice(T): the same over a copy of some items (`freezeCopy`,
+//     T plain).
+//
+// `forever` consumes its handle: called by the type's name today,
+// `Frozen(T).forever(@move(frozen))`, until `@move(frozen).forever()` is
+// (JOIN(14, L0)).
+//
+// JOIN(16, L3): each is `@sealed(@noncopy(struct))` over an `@owned`
+// address; `Frozen.get`, `forever` and `FrozenSlice.get` answer
+// `@immutable(...)`; T holds no LOCAL address (the compiler's check,
+// R3/R6). `fromBox` is a `pub unsafe fn` of std.owned's home
+// (SMART-INTERFACE 2.1). JOIN(16, 17): SharedAllocator, AllocError and
+// Box are std.shared's and std.owned's (seam.mlx).
+const seam = @import("./seam.mlx")
+
+fn headerOf(pointer: usize) -> *seam.Header { unsafe { return @ptrFromInt(*seam.Header, pointer - seam.HEADER) } }
+
+// A handle more. (No order with anything: who clones holds a handle, so
+// the count is not 0.)
+fn retain(pointer: usize) -> void { _ = @atomicRmw(usize, &headerOf(pointer).*.count, add, 1, monotonic) }
+
+// A handle less: whether it was the last.
+fn release(pointer: usize) -> bool { return @atomicRmw(usize, &headerOf(pointer).*.count, sub, 1, acq_rel) == 1 }
+
+fn handlesOf(pointer: usize) -> usize { return @atomicLoad(usize, &headerOf(pointer).*.count, acquire) }
+
+// A counted block with room for `size` bytes after its header: their
+// address.
+fn block(allocator: seam.SharedAllocator, size: usize) -> seam.AllocError!usize {
+    if comptime @sizeOf(seam.Header) > seam.HEADER { @compileError("std.sync: seam.HEADER is smaller than its Header") }
+    const memory = try allocator.take(seam.HEADER + size, 16)
+    unsafe { @ptrFromInt(*seam.Header, @intFromPtr(memory)).* = seam.Header.{ .count = 1, .allocator = allocator } }
+    return @intFromPtr(memory) + seam.HEADER
+}
+
+fn free(pointer: usize, size: usize) -> void {
+    const allocator = headerOf(pointer).*.allocator
+    unsafe { allocator.free(@ptrFromInt([*]u8, pointer - seam.HEADER), seam.HEADER + size, 16) }
+}
+
+// `value` in a counted block of its own: its address.
+fn make(comptime T: type, allocator: seam.SharedAllocator, value: T) -> seam.AllocError!usize {
+    if comptime @alignOf(T) > 16 { @compileError("std.sync: a counted value's alignment is at most 16") }
+    const pointer = try block(allocator, @sizeOf(T))
+    unsafe { @ptrFromInt(*T, pointer).* = @move(value) }
+    return pointer
+}
+
+// The end of one handle of the value at `pointer`.
+fn drop(comptime T: type, pointer: usize) -> void {
+    if !release(pointer) { return }
+    if comptime @hasDecl(T, "deinit") {
+        unsafe { @ptrFromInt(*T, pointer).*.deinit() }
+    }
+    free(pointer, @sizeOf(T))
+}
+
+pub fn Shared(comptime T: type) -> type {
+    return @noncopy(struct) {
+        pointer: usize          // the value's address; 0: given up
+
+        pub fn init(allocator: seam.SharedAllocator, value: T) -> seam.AllocError!Self {
+            const pointer = try make(T, allocator, @move(value))
+            return Self.{ .pointer = pointer }
+        }
+
+        pub fn get(self: *const Self) -> *const T { unsafe { return @ptrFromInt(*const T, self.*.pointer) } }
+
+        // A handle more of the same value.
+        pub fn clone(self: *const Self) -> Self {
+            retain(self.*.pointer)
+            return Self.{ .pointer = self.*.pointer }
+        }
+
+        // How many handles there are now (a moment's number).
+        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+
+        pub fn deinit(self: *Self) -> void {
+            if self.*.pointer == 0 { return }
+            const pointer = self.*.pointer
+            self.*.pointer = 0
+            drop(T, pointer)
+        }
+    }
+}
+
+pub fn Frozen(comptime T: type) -> type {
+    return @noncopy(struct) {
+        pointer: usize          // the value's address; 0: given up
+
+        // The box's value, frozen where it is: no copy, and nothing that
+        // can fail.
+        pub fn fromBox(box: seam.Box(T)) -> Self {
+            // (A box's block begins with the Header, its count 1:
+            // seam.mlx.)
+            const pointer = seam.Box(T).intoRaw(@move(box))
+            return Self.{ .pointer = pointer }
+        }
+
+        pub fn get(self: *const Self) -> *const T { unsafe { return @ptrFromInt(*const T, self.*.pointer) } }
+
+        // A handle more of the same value.
+        pub fn clone(self: *const Self) -> Self {
+            retain(self.*.pointer)
+            return Self.{ .pointer = self.*.pointer }
+        }
+
+        // The value for the program's whole life: this handle is given
+        // up and its count never falls, so the value is never freed.
+        pub fn forever(self: Self) -> *const T {
+            var mine = @move(self)
+            const pointer = mine.pointer
+            mine.pointer = 0
+            unsafe { return @ptrFromInt(*const T, pointer) }
+        }
+
+        // How many handles there are now (a moment's number).
+        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+
+        pub fn deinit(self: *Self) -> void {
+            if self.*.pointer == 0 { return }
+            const pointer = self.*.pointer
+            self.*.pointer = 0
+            drop(T, pointer)
+        }
+    }
+}
+
+// `value` moved into the shared heap and frozen.
+pub fn freeze(comptime T: type, allocator: seam.SharedAllocator, value: T) -> seam.AllocError!Frozen(T) {
+    const pointer = try make(T, allocator, @move(value))
+    return Frozen(T).{ .pointer = pointer }
+}
+
+pub fn FrozenSlice(comptime T: type) -> type {
+    return @noncopy(struct) {
+        pointer: usize          // the first item's address; 0: given up
+        length: usize
+
+        pub fn get(self: *const Self) -> []const T { unsafe { return @ptrFromInt([*]const T, self.*.pointer)[0..self.*.length] } }
+
+        // A handle more of the same items.
+        pub fn clone(self: *const Self) -> Self {
+            retain(self.*.pointer)
+            return Self.{ .pointer = self.*.pointer, .length = self.*.length }
+        }
+
+        // How many handles there are now (a moment's number).
+        pub fn handles(self: *const Self) -> usize { return handlesOf(self.*.pointer) }
+
+        pub fn deinit(self: *Self) -> void {
+            if self.*.pointer == 0 { return }
+            const pointer = self.*.pointer
+            self.*.pointer = 0
+            if release(pointer) { free(pointer, self.*.length * @sizeOf(T)) }
+        }
+    }
+}
+
+// A frozen copy of `items` (T plain: copied byte for byte, nothing to
+// end).
+pub fn freezeCopy(comptime T: type, allocator: seam.SharedAllocator, items: []const T) -> seam.AllocError!FrozenSlice(T) {
+    if comptime !@isCopyable(T) { @compileError("std.sync.freezeCopy: T is not plain (SMART-INTERFACE 5.3)") }
+    if comptime @alignOf(T) > 16 { @compileError("std.sync: a counted value's alignment is at most 16") }
+    const first = try block(allocator, items.length * @sizeOf(T))
+    unsafe {
+        const into = @ptrFromInt([*]T, first)
+        var index: usize = 0
+        while index < items.length {
+            into[index] = items[index]
+            index += 1
+        }
+    }
+    return FrozenSlice(T).{ .pointer = first, .length = items.length }
+}

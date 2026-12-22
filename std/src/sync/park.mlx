@@ -1,0 +1,134 @@
+// std.sync's parking lot (Smart Threads step 8, S1b; split out in step
+// 19, S2: docs/internals/threads/SMART-RUNTIME.md 2.6). Its names are
+// std.sync's (std/src/sync.mlx); the typed layer's files import this one,
+// never std.sync itself.
+const seam = @import("../../bootstrap/os/wait.mlx")
+const words = @import("./word.mlx")
+const blocks = @import("../../bootstrap/thread_block.mlx")
+
+// The parking lot (docs/internals/threads/SMART-RUNTIME.md 2.6): the
+// waits of one thread on another (a send, a signal, a join). A waiter
+// links its park record into the object's wait list, under the list's
+// lock word, and sleeps on the record's state, its park word. A grant
+// moves the state WAITING -> GRANTED, a cancel WAITING -> CANCELLED, each
+// by compare-exchange, and wakes the word: exactly one of the two wins.
+// A std thread's record is in its block (std.thread.parkRecord()); any
+// other thread keeps one of its own. One code path on both systems.
+pub const WAITING: u32 = 1
+pub const GRANTED: u32 = 2
+pub const CANCELLED: u32 = 3
+
+pub const Parked = struct {
+    state: u32                  // the park word: 0, WAITING, GRANTED, CANCELLED
+    reserved: u32
+    list: usize                 // the WaitList it is linked into (0: none)
+    next: usize
+    previous: usize
+    object: usize               // what it waits for (the caller's word)
+
+    pub fn init() -> Parked { return Parked.{ .state = 0, .reserved = 0, .list = 0, .next = 0, .previous = 0, .object = 0 } }
+}
+
+pub const WaitList = struct {
+    word: u32                   // the list's lock (Lock's protocol)
+    reserved: u32
+    first: usize
+    last: usize
+
+    pub fn init() -> WaitList { return WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } }
+
+    pub fn lock(self: *WaitList) -> void { words.lockWord(&self.*.word) }
+
+    pub fn unlock(self: *WaitList) -> void { words.unlockWord(&self.*.word) }
+
+    // With the lock held: links `record` last, WAITING for `object`.
+    pub fn link(self: *WaitList, record: *Parked, object: usize) -> void {
+        record.*.list = @intFromPtr(self)
+        record.*.object = object
+        record.*.next = 0
+        record.*.previous = self.*.last
+        if self.*.last == 0 {
+            self.*.first = @intFromPtr(record)
+        } else {
+            unsafe { @ptrFromInt(*Parked, self.*.last).*.next = @intFromPtr(record) }
+        }
+        self.*.last = @intFromPtr(record)
+        @atomicStore(u32, &record.*.state, WAITING, release)
+    }
+
+    // With the lock held: grants the first record still waiting and
+    // unlinks it (one a cancel won is unlinked on the way): its address,
+    // 0 when none waits. The caller wakes it with unpark() once it has
+    // let the lock go.
+    pub fn grantFirst(self: *WaitList) -> usize {
+        while self.*.first != 0 {
+            const record = unsafe { @ptrFromInt(*Parked, self.*.first) }
+            unlinkFrom(self, record)
+            if @cmpxchgStrong(u32, &record.*.state, WAITING, GRANTED, acq_rel, acquire).0 { return @intFromPtr(record) }
+        }
+        return 0
+    }
+
+    // With the lock held: whether no record is linked.
+    pub fn empty(self: *const WaitList) -> bool { return self.*.first == 0 }
+}
+
+fn unlinkFrom(list: *WaitList, record: *Parked) -> void {
+    if record.*.previous == 0 {
+        list.*.first = record.*.next
+    } else {
+        unsafe { @ptrFromInt(*Parked, record.*.previous).*.next = record.*.next }
+    }
+    if record.*.next == 0 {
+        list.*.last = record.*.previous
+    } else {
+        unsafe { @ptrFromInt(*Parked, record.*.next).*.previous = record.*.previous }
+    }
+    record.*.list = 0
+    record.*.next = 0
+    record.*.previous = 0
+}
+
+// Sleeps, after the list's lock was let go, until `record` is granted or
+// cancelled: GRANTED or CANCELLED. A cancelled record is unlinked here,
+// under the list's lock, unless a grant passed it first.
+pub fn park(list: *WaitList, record: *Parked) -> u32 {
+    while true {
+        const state = @atomicLoad(u32, &record.*.state, acquire)
+        if state != WAITING {
+            if state == CANCELLED {
+                list.lock()
+                if record.*.list != 0 { unlinkFrom(list, record) }
+                list.unlock()
+            }
+            return state
+        }
+        _ = seam.wait(&record.*.state, WAITING)
+    }
+    return 0
+}
+
+// The waker's half of a grant (grantFirst's answer), after the list's
+// lock was let go. The waiter may have seen the grant and gone on: the
+// wake is then one without a cause, which every park takes.
+pub fn unpark(record: usize) -> void {
+    if record == 0 { return }
+    unsafe { _ = seam.wake(&@ptrFromInt(*Parked, record).*.state, 1) }
+}
+
+// WAITING -> CANCELLED and the wake: whether this cancel won (a record
+// granted first, or not waiting, is left as it is).
+pub fn cancel(record: *Parked) -> bool {
+    if !@cmpxchgStrong(u32, &record.*.state, WAITING, CANCELLED, acq_rel, acquire).0 { return false }
+    _ = seam.wake(&record.*.state, 1)
+    return true
+}
+
+// The calling thread's park record: the one in its block when std
+// started the thread (std.thread.parkRecord(): a canceller finds it
+// there), else `local`, the caller's own.
+pub fn own(local: *Parked) -> *Parked {
+    const block = blocks.current()
+    if block == 0 { return local }
+    return unsafe { @ptrFromInt(*Parked, block - blocks.BLOCK_AT + blocks.PARK_AT) }
+}

@@ -1,0 +1,249 @@
+// std.sync.Channel(T) (Smart Threads step 19, S2;
+// docs/internals/threads/SMART-INTERFACE.md 5.1, SMART-RUNTIME.md 2.6):
+// a queue of `capacity` places between threads, many senders and many
+// receivers. `send` sleeps while it is full, `receive` while it is
+// empty: sibling waits (IF 6), so not while a typed lock is held
+// (held.mlx ends the program).
+//
+// One lock word guards the ring and both wait lists. A sender that
+// places an item grants the first receiver that waits, a receiver that
+// takes one the first sender; a granted waiter looks again (another may
+// have been faster, then it waits again). A wait ends by a grant or by
+// a cancel of its park record, exactly one of the two (one
+// compare-exchange, park.mlx): a cancelled `receive` answers
+// ChannelError.Cancelled and has taken nothing, a cancelled `send`
+// drops its item. An item is in the channel or with exactly one
+// receiver, never both and never neither.
+//
+// `close`: the senders from then on, and those that wait, answer
+// Closed and drop their items; receivers take what is left, then
+// answer Closed.
+//
+// JOIN(16, L3): `@sealed(@noncopy(struct))` with `@shared` places (the
+// cast from `*const Self` goes); T sendable (MLX-E7006). JOIN(15, L1):
+// `send`, `receive`, `next` are `blocking(sibling)`. JOIN(16):
+// SharedAllocator and AllocError are std.shared's (seam.mlx). JOIN(22,
+// S2b): a wait links its thread into the current scope's waiter list.
+const parking = @import("./park.mlx")
+const words = @import("./word.mlx")
+const holding = @import("./held.mlx")
+const seam = @import("./seam.mlx")
+
+pub const ChannelError = error { Closed, Cancelled }
+
+// (The forms for copyable items alone, IF 5.1: a type of its own around
+// the other, since a generic type's methods are all analyzed for every
+// T it is made with.)
+pub fn Channel(comptime T: type) -> type {
+    if comptime @isCopyable(T) { return Copies(T) }
+    return Moves(T)
+}
+
+fn Moves(comptime T: type) -> type {
+    return @noncopy(struct) {
+        word: u32               // the lock of everything below
+        closed: u32
+        items: usize            // the ring: `capacity` places of T
+        capacity: usize
+        head: usize
+        count: usize
+        receivers: parking.WaitList
+        senders: parking.WaitList
+        allocator: seam.SharedAllocator
+
+        // A channel of `capacity` places (of one, when 0 is asked).
+        pub fn init(allocator: seam.SharedAllocator, capacity: usize) -> seam.AllocError!Self {
+            const places = if capacity == 0 { 1 } else { capacity }
+            const block = try allocator.take(places * @sizeOf(T), 16)
+            return Self.{
+                .word = 0,
+                .closed = 0,
+                .items = @intFromPtr(block),
+                .capacity = places,
+                .head = 0,
+                .count = 0,
+                .receivers = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 },
+                .senders = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 },
+                .allocator = allocator,
+            }
+        }
+
+        pub fn place(self: *Self, index: usize) -> *T { unsafe { return @ptrFromInt(*T, self.*.items + (index % self.*.capacity) * @sizeOf(T)) } }
+
+        // Puts `item` in, sleeping while the channel is full. On an
+        // error the item is dropped.
+        pub fn send(self: *const Self, item: T) -> ChannelError!void {
+            holding.free()
+            var mine: *Self = undefined
+            unsafe { mine = @ptrFromInt(*Self, @intFromPtr(self)) }
+            var local = parking.Parked.init()
+            const record = parking.own(&local)
+            while true {
+                words.lockWord(&mine.*.word)
+                if mine.*.closed != 0 {
+                    words.unlockWord(&mine.*.word)
+                    return ChannelError.Closed
+                }
+                if mine.*.count < mine.*.capacity {
+                    mine.place(mine.*.head + mine.*.count).* = @move(item)
+                    mine.*.count += 1
+                    const waiter = mine.*.receivers.grantFirst()
+                    words.unlockWord(&mine.*.word)
+                    parking.unpark(waiter)
+                    return
+                }
+                mine.*.senders.link(record, @intFromPtr(self))
+                words.unlockWord(&mine.*.word)
+                if parking.park(&mine.*.senders, record) == parking.CANCELLED { return ChannelError.Cancelled }
+            }
+        }
+
+        // Takes the oldest item, sleeping while the channel is empty;
+        // Closed once it is closed and empty.
+        pub fn receive(self: *const Self) -> ChannelError!T {
+            holding.free()
+            var mine: *Self = undefined
+            unsafe { mine = @ptrFromInt(*Self, @intFromPtr(self)) }
+            var local = parking.Parked.init()
+            const record = parking.own(&local)
+            while true {
+                words.lockWord(&mine.*.word)
+                if mine.*.count > 0 {
+                    // (JOIN(14, L0): a move out of the place.)
+                    var item = mine.place(mine.*.head).*
+                    mine.*.head = (mine.*.head + 1) % mine.*.capacity
+                    mine.*.count -= 1
+                    const waiter = mine.*.senders.grantFirst()
+                    words.unlockWord(&mine.*.word)
+                    parking.unpark(waiter)
+                    return @move(item)
+                }
+                if mine.*.closed != 0 {
+                    words.unlockWord(&mine.*.word)
+                    return ChannelError.Closed
+                }
+                mine.*.receivers.link(record, @intFromPtr(self))
+                words.unlockWord(&mine.*.word)
+                if parking.park(&mine.*.receivers, record) == parking.CANCELLED { return ChannelError.Cancelled }
+            }
+        }
+
+        // No item goes in from now on; every waiter looks again.
+        pub fn close(self: *const Self) -> void {
+            var mine: *Self = undefined
+            unsafe { mine = @ptrFromInt(*Self, @intFromPtr(self)) }
+            words.lockWord(&mine.*.word)
+            mine.*.closed = 1
+            words.unlockWord(&mine.*.word)
+            wake(mine, &mine.*.receivers)
+            wake(mine, &mine.*.senders)
+        }
+
+        fn wake(mine: *Self, list: *parking.WaitList) -> void {
+            while true {
+                words.lockWord(&mine.*.word)
+                const waiter = list.grantFirst()
+                words.unlockWord(&mine.*.word)
+                if waiter == 0 { return }
+                parking.unpark(waiter)
+            }
+        }
+
+        pub fn isClosed(self: *const Self) -> bool { return @atomicLoad(u32, &self.*.closed, acquire) != 0 }
+
+        // How many items wait in it now.
+        pub fn length(self: *const Self) -> usize {
+            var mine: *Self = undefined
+            unsafe { mine = @ptrFromInt(*Self, @intFromPtr(self)) }
+            words.lockWord(&mine.*.word)
+            const count = mine.*.count
+            words.unlockWord(&mine.*.word)
+            return count
+        }
+
+        // Drops what is left in it and gives the ring back. Its owner's,
+        // when no thread uses the channel any more.
+        pub fn deinit(self: *Self) -> void {
+            if self.*.items == 0 { return }
+            if comptime @hasDecl(T, "deinit") {
+                while self.*.count > 0 {
+                    self.place(self.*.head).*.deinit()
+                    self.*.head = (self.*.head + 1) % self.*.capacity
+                    self.*.count -= 1
+                }
+            }
+            unsafe { self.*.allocator.free(@ptrFromInt([*]u8, self.*.items), self.*.capacity * @sizeOf(T), 16) }
+            self.*.items = 0
+            self.*.count = 0
+        }
+    }
+}
+
+fn Copies(comptime T: type) -> type {
+    return @noncopy(struct) {
+        core: Moves(T)
+
+        pub fn init(allocator: seam.SharedAllocator, capacity: usize) -> seam.AllocError!Self {
+            var core = try Moves(T).init(allocator, capacity)
+            return Self.{ .core = @move(core) }
+        }
+
+        pub fn send(self: *const Self, item: T) -> ChannelError!void { return self.*.core.send(item) }
+
+        pub fn receive(self: *const Self) -> ChannelError!T { return self.*.core.receive() }
+
+        // As receive, with null once the channel is closed and empty, so
+        // that a loop ends without an error. For copyable items.
+        pub fn next(self: *const Self) -> ChannelError!?T {
+            const outcome = self.*.core.receive()
+            if outcome == ChannelError.Closed { return null }
+            const item = try outcome
+            return item
+        }
+
+        // Puts `item` in when there is a place and the channel is open:
+        // whether it did. No wait. For copyable items.
+        pub fn trySend(self: *const Self, item: T) -> bool {
+            var mine: *Moves(T) = undefined
+            unsafe { mine = @ptrFromInt(*Moves(T), @intFromPtr(&self.*.core)) }
+            words.lockWord(&mine.*.word)
+            if mine.*.closed != 0 || mine.*.count == mine.*.capacity {
+                words.unlockWord(&mine.*.word)
+                return false
+            }
+            mine.place(mine.*.head + mine.*.count).* = item
+            mine.*.count += 1
+            const waiter = mine.*.receivers.grantFirst()
+            words.unlockWord(&mine.*.word)
+            parking.unpark(waiter)
+            return true
+        }
+
+        // The oldest item when there is one. No wait. For copyable
+        // items.
+        pub fn tryReceive(self: *const Self) -> ?T {
+            var mine: *Moves(T) = undefined
+            unsafe { mine = @ptrFromInt(*Moves(T), @intFromPtr(&self.*.core)) }
+            words.lockWord(&mine.*.word)
+            if mine.*.count == 0 {
+                words.unlockWord(&mine.*.word)
+                return null
+            }
+            const item = mine.place(mine.*.head).*
+            mine.*.head = (mine.*.head + 1) % mine.*.capacity
+            mine.*.count -= 1
+            const waiter = mine.*.senders.grantFirst()
+            words.unlockWord(&mine.*.word)
+            parking.unpark(waiter)
+            return item
+        }
+
+        pub fn close(self: *const Self) -> void { self.*.core.close() }
+
+        pub fn isClosed(self: *const Self) -> bool { return self.*.core.isClosed() }
+
+        pub fn length(self: *const Self) -> usize { return self.*.core.length() }
+
+        pub fn deinit(self: *Self) -> void { self.*.core.deinit() }
+    }
+}
