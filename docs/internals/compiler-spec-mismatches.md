@@ -247,3 +247,32 @@ no member with MLX-E4002 (as `@intCast` does), and for a run-time one
 emit a membership check under `runtimeSafety` (a range compare when the
 member values are contiguous, else a compare with each) that traps.
 Leave nonexhaustive enums unchecked.
+
+## SPEC-1: `catch`, `orelse` and the if and match captures
+
+The spec described them as part of the language (errors.xml ErrorUnion
+and Catch, types.xml Optionals `fallback="orelse"`, control-flow.xml If
+`optionalCapture`/`errorCapture`, grammar.ebnf `capture`,
+`error_capture` and the `.IDENT(capture_item...)` pattern); mlx4 has
+none of them: `h() catch 9` and `get() orelse 13` are "MLX-E3001:
+unknown name" (lexer/keywords.mlx `classify` knows neither word),
+`if get(true) |v| {` is MLX-E2001 (the condition's expression parser
+takes `|` as bitwise or), `else |e|` is not parsed, and `.data(x) =>`
+is "unknown name `x`". docs/guide/07-errors.md teaches only `try` and
+return propagation.
+
+Spec: the spec was the side ahead of the language. errors.xml, types.xml,
+control-flow.xml (If, Captures) and grammar.ebnf now mark these as
+planned and not part of the language yet.
+
+Left in the compiler: compiler/selfhost/parser/syntax.mlx `parseIf`
+still has a capture skip that can never run and would throw the name
+away if it did:
+
+    if state_module.Parser.accept(parser, Kind.pipe) {
+        while !state_module.Parser.check(parser, Kind.pipe) && !state_module.Parser.isAtEnd(parser) { state_module.Parser.advance(parser) }
+        state_module.Parser.expect(parser, Kind.pipe)
+
+Change: delete it, or make it an MLX-E2001 "captures are not supported
+yet", so that a binding is never silently dropped if the expression
+parser ever stops at `|`.
