@@ -340,3 +340,37 @@ not a constant other than -1, compare the divisor with -1 and use 1 in
 its place (x % 1 == 0 == x % -1), or give 0 without the `idiv`. Signed
 `/` of MIN by -1 at 64 bits faults the same way: a trap, but not the
 uniform one; it belongs with OPS-2's check.
+
+## ERR-1: an unhandled error union is MLX-E4001, not MLX-E4008 or MLX-E4009
+
+Rule (errors.xml): "A complete expression statement whose value has
+error-union type is compile error MLX-E4008", and "`_ =
+error_union_expression` is compile error MLX-E4009"
+(spec/02-compiler/diagnostics/codes.xml: UnhandledErrorUnion,
+InvalidDiscardedError).
+
+    fn f() -> !u8 { return 1 }
+    fn main() -> u8 {
+        f()
+        return 13
+    }
+
+mlx4: refused, but as "MLX-E4001: error union value must be handled";
+`_ = f()` gets the same. `@discardError(f())` is accepted, as it must
+be. Only the code differs.
+
+Where: compiler/selfhost/diagnostic.mlx `Code` has no 4008 or 4009;
+sema/control_flow.mlx reports both forms with `reportAt(source, path,
+tokens, node, "error union value must be handled")`, which uses
+`type_mismatch`.
+
+Change: add `unhandled_error_union = 4008` and
+`discarded_error_union = 4009` to `diagnostic.Code`, and report the
+statement form and the `_ =` form with `reportCodeAt` under each. mlx0
+uses MLX-E4008 for these and also for `try` outside an error-capable
+function (compiler/bootstrap/semantic/expressions/prefix.zig), which
+docs/guide/07-errors.md and the guide/11 table follow
+(tests/36_try_requires_error_function.mlx); mlx4 reports that case as
+MLX-E4001 "return value does not match function type". Which code the
+`try` case gets is the compiler owner's choice; the guide follows mlx0
+until then.
