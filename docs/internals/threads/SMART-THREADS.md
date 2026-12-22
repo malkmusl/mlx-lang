@@ -132,7 +132,7 @@ that a copy-on-write tile is written by one job only.
    A change that removes or narrows a mapping reaches every processor
    that runs the process before the frame or the address is used again,
    with no timeout (RT 1.7).
-4. **Threads wait on words of memory** (native calls 88, 89): locks and
+4. **Threads wait on words of memory** (native calls 90, 91): locks and
    joins cost no kernel entry when nobody waits; a wait's outcome is
    decided once; kill and Ctrl-C reach a thread that waits.
 5. **Safety by restriction, not by analysis.** No general closures:
@@ -5300,7 +5300,9 @@ event before the waiter runs: it returns 0 and holds the lock; a
 hand-over with no waiter leaves 0; an alert whose word moved on does
 nothing). *Single-threaded*: nothing (P). Medium.
 
-- **As built** (on 988ffb08b, 2026-12-22; branch `wt-threads-kernel`).
+- **As built** (on 988ffb08b, 2026-12-22, then merged with steps 14 to
+  17, K6 and the audited kernel files of `wt-integ` and checked there;
+  branch `wt-threads-kernel`).
   **The numbers**: the flags are new on `memory_wait` (90) and
   `memory_wake` (91); this plan's `memory_move` is call 95,
   **`memory_requeue` as step 10 built it** (the result woken + moved,
@@ -5324,9 +5326,13 @@ nothing). *Single-threaded*: nothing (P). Medium.
   **`owner_gone` when the thread has ended**: at once when the id
   names no thread or an ended one, and for every thread that lends to
   it at its end (`Scheduler.endThread` decides them there, 3.6 #14).
-  A thread threads lend to says so in its record (flag 16 of
-  `thread_get`'s and `thread_list`'s record; `sysinfo threads` writes
-  it). *Wide* (4): the word is a u64 at an address of 8 bytes'
+  A holder's lenders are kept in the order of what they are served by,
+  so what is lent to it is its first lender's: a wake of every waiter, a
+  hand-over and a holder's end take a step or two a waiter under the
+  kernel's lock while one rank serves them, not a look at every other
+  lender for each. A thread threads lend to says so in its record (flag
+  16 of `thread_get`'s and `thread_list`'s record; `sysinfo threads`
+  writes it). *Wide* (4): the word is a u64 at an address of 8 bytes'
   alignment, compared whole; not with owner. *Alertable* (16): below.
   8 (idle) and every other bit answer `invalid`, 1 (shared)
   `unsupported`, as before.
@@ -5359,7 +5365,7 @@ nothing). *Single-threaded*: nothing (P). Medium.
   undecided, ends `interrupted`: `memory_wait` with the flag alertable,
   and **the native calls that wait for something outside the program,
   `wait`, `read` and `write`** (every wait of theirs: they take no
-  flag). A thread in no such wait keeps the alert, one a thread (a new
+  flag; a read or a write at `STREAM_NOW`, below, does not wait). A thread in no such wait keeps the alert, one a thread (a new
   one takes the old one's place), and the word is compared again where
   the thread next begins such a wait; an alert whose word moved on by
   then is dropped. An alert is no event: no upcall runs, and a wait on
@@ -5378,44 +5384,83 @@ nothing). *Single-threaded*: nothing (P). Medium.
   95 since step 10; the Linux layer's `FUTEX_*_PI` stay `ENOSYS` (X1).
 - **Tests.** `tests/threads/thread_table.mlx` on the host (exit 13):
   the order by rank, lending along a chain and back, a hand-over's new
-  lenders, a moved waiter's place, an owner's end, and two random
-  runs of 120,000 steps against a model (the table's audit,
-  `Threads.check`, holds the order in every bucket and both ends of
-  every lender list now; `system_info` gives its answer, at most a
-  second old, and `threadtest` and `sysinfo` read it). `threadtest`
+  lenders, a moved waiter's place, an owner's end; the two random runs
+  of 120,000 steps against a model, and a third of 60,000 steps for the
+  waits on words alone (most of them lend, many to a thread with other
+  lenders or to one that lends itself; the words are woken, one waiter,
+  several and all, handed over, their waiters moved, and holders end;
+  each thread a wake takes is the one the model names from the ranks
+  alone). The first two make 250 waits that lend and never two for one
+  holder: mutants of the lender lists passed them, and the third finds
+  them. The table's audit, `Threads.check`, holds the order in every
+  bucket and in every lender list now; `system_info` gives its answer,
+  at most a second old, and `threadtest` and `sysinfo` read it. `threadtest`
   part 2, 19 lines (hand-over 6, owner 3, alert 8, requeue 1, wide 1),
   among them the three this step names (a hand-over, then an alert and
   an event before the waiter runs: 0, and it holds the word; a
   hand-over with no waiter: 0 in the word; an alert whose word moved
   on: nothing); `tools/check_brix_threads.sh 1 2 4`: 85 lines at each
-  count, and the qemu64 run. Mutants: 11 of `thread.mlx` on the host
-  test and 14 of the kernel on part 2 at 2 processors (KMUT_LINE).
+  count, and the qemu64 run. Mutants: 14 of the order, the lending and
+  the lender lists on the host test, all found; 16 of the kernel on
+  part 2 at 2 processors, all found too (one, a wide word compared by
+  its low half, by a wait that does not end).
   `tests/threads/libc_pthreads_brixos.c` (`inheriting`: the kinds, a
   try and a timed lock on a held mutex, the word before, while a
   thread waits and after the hand-over, four threads that count under
-  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, at 1
-  and at 4 processors (LIBC_LINE).
-- **(P), single-threaded.** `tools/check_brix_costs.sh` (guest
-  instructions a call at `-smp 1`), this tree against 988ffb08b with
-  one compiler: **a call that makes no thread costs the same to the
-  instruction** (umask 1,984, region 2,272, map 2,038, fault 6,273,
-  unmap 2,852, the four reads 3,437, 3,405, 7,416 and 17,446, the two
-  other faults 75,962 and 10,279); a branch and a spawn take 20 more
-  (316,077 to 316,097 and 99,013 to 99,033: a thread's record has ten
-  more fields to set), a spawn with its run 55 more (394,535 to
-  394,590). `tools/check_brix_passes.sh`, the two trees the same way:
-  the `-smp 1` call 5,361 to 5,366 cycles (0.09%: a call that blocks
-  looks for a kept alert, 8 instructions, and the records above), a
-  fault 8,687 and an idle take 4,531 the same, the user cycles of one
-  `floats` the same (430,312,448), `-smp 4`'s call 9,065 to 9,069.
-  **The check itself fails at 988ffb08b, before this step, on the same
-  figures** (the `-smp 1` call 5,361 against the bound 3,631, the
-  interrupt and the idle take, `-smp 4`'s call): its record is
-  80af14b30's, older than the kernel's XSAVE state and `thread_event`.
+  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, which
+  passes at 1 processor. **At 4 (`BRIX_LIBC_SMP=4`) it does not**: the
+  pthread test does not end in the check's 30 seconds. Traced on this
+  step's tree before the merge, on a loaded host, five of six runs were
+  seen to end and the sixth was running when the machine was stopped;
+  `inheriting` was through in all six, and the test's four workers, each
+  with 200 `madvise` calls that wait for every processor, had taken 8
+  to 17 s of processor time each when they were looked at. The failing
+  run on the merged tree was not traced: whether it is that and no more
+  is open.
+- **(P), single-threaded.** `tools/check_brix_passes.sh` on the tree
+  this step was merged with (`ebc6634bf`, with the kernel's reading of
+  the image's archive put right, without which it does not boot) and on
+  this step's (`a3397ff0b`), one compiler, five phases at each
+  processor count, the medians:
+
+  | figure | before | with this step |
+  |---|---|---|
+  | `-smp 1` call | 4,625 | 4,634 |
+  | `-smp 1` fault | 8,972 | 8,973 |
+  | `-smp 1` interrupt | 11,539 | 11,548 |
+  | `-smp 1` idle take | 4,417 | 4,417 |
+  | `-smp 1` user cycles | 430,313,397 | 430,313,559 |
+  | `-smp 1` briefs a scan | 7.11 | 7.12 |
+  | `-smp 4` call | 8,058 | 8,066 |
+  | `-smp 4` fault | 9,549 | 9,563 |
+  | `-smp 4` briefs a `runnableBeyond` | 18.82 | 18.82 |
+
+  The call is 0.2% more at `-smp 1` and 0.1% at `-smp 4`: a call that
+  blocks looks for a kept alert, a new thread's record has ten more
+  fields, and a read or a write looks for `STREAM_NOW`. The rest is
+  within the phases' own spread, and the passes over the threads read
+  the same. **The check itself fails, before this step and with it, on
+  the same five figures** (the `-smp 1` call, fault and interrupt,
+  against 3,631, 8,811 and 10,277; the `-smp 4` call and fault, against
+  7,387 and 9,386): its record is 80af14b30's, older than the kernel's
+  XSAVE state, `thread_event`, K6's table and the audit's kernel files.
   Nothing was recorded here: a record of (P) is the owner's (it would
-  raise bounds). `tools/check_brix_fetch.sh` failed at 988ffb08b too
-  (six places of those two commits unjudged, a line twice); the audit
-  has them now, in a commit of its own, and this step's four places.
+  raise bounds). `tools/check_brix_costs.sh` passes, every
+  call at or below its bound; before the merge, on 988ffb08b with one
+  compiler, a call that makes no thread cost the same to the
+  instruction with this step, a branch and a spawn 20 more (a thread's
+  ten new fields), a spawn with its run 55 more.
+- **Found with it.** A pipe's write of at most 4,096 bytes waits for
+  room for all of it since the audit's kernel files, and mlxlibc's
+  non-blocking write, which asked the handle's state first (writable:
+  room for one byte), then waited for ever:
+  `tools/check_brix_libc.sh` hung in its non-blocking case on the merged
+  tree. The native `read` and `write` take the position **`STREAM_NOW`**
+  (all ones less one: as `STREAM`, but `would_block` where they would
+  wait), and mlxlibc's non-blocking reads and writes are one call with
+  it, decided by the kernel, where they were two with a race between
+  them. The Linux layer's `recvfrom` read the program's length word
+  twice (`tools/check_brix_fetch.sh` found it); once now.
 - **Limits.** No thread has a priority before step 31, so nothing
   observable is inherited yet but the order of the host test. A waiter
   that a requeue moves onto a word does not become one that lends
@@ -5690,7 +5735,7 @@ pool of one worker**. Missed: the step stays open, and the owner
 decides whether to lower the number with the measurements in hand
 (decision 5.14). On brixOS the same run at `-smp 1/4/16` is checked
 for results, not time. **The lock's figures, for G4**: `counters` gets
-the `Hold` kind `WORD`, a hold taken by calls 88, 89, 91, 93 and 99
+the `Hold` kind `WORD`, a hold taken by calls 90, 91, 93, 95 and 101
 (`brix_trap` picks the kind by the call's number at the take), and the
 QEMU set records the pool's fixtures above with `counters.holds` by kind
 at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.
