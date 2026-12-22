@@ -14,8 +14,19 @@
 // each into, while 2 threads cancel the receivers' park records over
 // and over. A cancelled receive is made again; every number still
 // arrives exactly once, and the receivers end when the channel is
-// closed. On Linux and on brixOS (tools/check_std_sync.sh,
-// check_brix_sync.sh). Exits 13 and says how the rounds went.
+// closed.
+//
+// Then the close under cancels (`bursts`): 1,000 times, 6 threads sleep
+// in `receive` on a fresh channel, 2 threads cancel them over and over,
+// and after some cancels have won the cancels stop and the channel is
+// closed at once. Nothing cancels a receiver from then on, so each one
+// must be reached by the close itself: a waiter that a cancelled
+// neighbour's unlinking left out of the list would sleep for ever (the
+// round fails after a minute), and a list two threads changed at once
+// can keep the close itself from ending (the runner's time limit).
+//
+// On Linux and on brixOS (tools/check_std_sync.sh, check_brix_sync.sh).
+// Exits 13 and says how the rounds went.
 const std = @import("std")
 const sync = @import("std.sync")
 const thread = @import("std.thread")
@@ -261,6 +272,139 @@ fn runStorm() -> shared.AllocError!void {
     if made.length() != 0 { stormFailed = 6 }
 }
 
+// The bursts: a close in the middle of cancels.
+const BURSTS: u32 = 1000
+
+var burstChannel: usize = 0
+var burstRecords: [6]usize = [6]usize{ 0, 0, 0, 0, 0, 0 }
+var burstRound: u32 = 0         // the round that has begun (a wait word)
+var burstStop: u32 = 0          // the last round whose cancels are over
+var burstDone: u32 = 0          // receivers that have ended a round
+var burstWins: u64 = 0
+var burstCancelled: u64 = 0
+var burstFailed: u32 = 0
+
+// Sleeps until round `round` has begun.
+fn burstBegins(round: u32) -> void {
+    while true {
+        const seen = @atomicLoad(u32, &burstRound, acquire)
+        if seen >= round { return }
+        sync.wait(&burstRound, seen)
+    }
+}
+
+fn burstTakes(channel: *const Numbers, into: *u64) -> sync.ChannelError!void { into.* = try channel.receive() }
+
+fn burstReceiver(argument: usize) -> void {
+    const record = thread.parkRecord()
+    if record == null {
+        @atomicStore(u32, &burstFailed, 1, release)
+        return
+    }
+    @atomicStore(usize, &burstRecords[argument], @intFromPtr(record.?), release)
+    var round: u32 = 1
+    while round <= BURSTS {
+        burstBegins(round)
+        const channel = unsafe { @ptrFromInt(*const Numbers, @atomicLoad(usize, &burstChannel, acquire)) }
+        while true {
+            var number: u64 = 0
+            const outcome = burstTakes(channel, &number)
+            if outcome == sync.ChannelError.Closed { break }
+            if outcome == sync.ChannelError.Cancelled {
+                _ = @atomicRmw(u64, &burstCancelled, add, 1, acq_rel)
+                continue
+            }
+            // Nothing is sent here.
+            @atomicStore(u32, &burstFailed, 2, release)
+        }
+        _ = @atomicRmw(u32, &burstDone, add, 1, acq_rel)
+        round += 1
+    }
+}
+
+fn burstCanceller(argument: usize) -> void {
+    var at: usize = argument * 3
+    var round: u32 = 1
+    while round <= BURSTS {
+        burstBegins(round)
+        while @atomicLoad(u32, &burstStop, acquire) < round {
+            const record = @atomicLoad(usize, &burstRecords[at % RECEIVERS], acquire)
+            if record != 0 {
+                if sync.cancel(unsafe { @ptrFromInt(*sync.Parked, record) }) { _ = @atomicRmw(u64, &burstWins, add, 1, acq_rel) }
+            }
+            at += 1
+        }
+        round += 1
+    }
+}
+
+const BURST_PATIENCE: usize = 30000000000
+
+fn burst(round: u32) -> shared.AllocError!void {
+    var made = try Numbers.init(shared.heap, 4)
+    @atomicStore(usize, &burstChannel, @intFromPtr(&made), release)
+    const before = @atomicLoad(u64, &burstWins, acquire)
+    const start = std.time.monotonicNanoseconds()
+    @atomicStore(u32, &burstRound, round, release)
+    sync.wake(&burstRound, 64)
+    // Some cancels win in this round; then they stop and the channel is
+    // closed, with the last of them still on their way out of the list.
+    while @atomicLoad(u64, &burstWins, acquire) < before + 8 {
+        if std.time.monotonicNanoseconds() - start > BURST_PATIENCE {
+            @atomicStore(u32, &burstFailed, 3, release)
+            break
+        }
+        sync.yield()
+    }
+    @atomicStore(u32, &burstStop, round, release)
+    made.close()
+    while @atomicLoad(u32, &burstDone, acquire) != @intCast(u32, RECEIVERS) * round {
+        if std.time.monotonicNanoseconds() - start > 2 * BURST_PATIENCE {
+            // A receiver the close did not reach.
+            @atomicStore(u32, &burstFailed, 4, release)
+            return
+        }
+        sync.yield()
+    }
+}
+
+// 0, or what failed (the threads are left as they are then: the program
+// ends).
+fn runBursts() -> u8 {
+    var receivers: [6]thread.RawThread = undefined
+    var cancellers: [2]thread.RawThread = undefined
+    var index: usize = 0
+    while index < RECEIVERS {
+        if thread.spawnRawInto(thread.Start.default(burstReceiver, index), &receivers[index]) != thread.Spawned.started { return 20 }
+        index += 1
+    }
+    index = 0
+    while index < CANCELLERS {
+        if thread.spawnRawInto(thread.Start.default(burstCanceller, index), &cancellers[index]) != thread.Spawned.started { return 20 }
+        index += 1
+    }
+    var round: u32 = 1
+    while round <= BURSTS {
+        if burst(round) == shared.AllocError.OutOfMemory { return 21 }
+        const failed = @atomicLoad(u32, &burstFailed, acquire)
+        if failed != 0 { return 21 + @intCast(u8, failed) }
+        round += 1
+    }
+    index = 0
+    while index < RECEIVERS {
+        receivers[index].join()
+        index += 1
+    }
+    index = 0
+    while index < CANCELLERS {
+        cancellers[index].join()
+        index += 1
+    }
+    // A cancel that won ended one receive with Cancelled.
+    if @atomicLoad(u64, &burstWins, acquire) != @atomicLoad(u64, &burstCancelled, acquire) { return 26 }
+    return 0
+}
+
 pub fn main() -> u8 {
     if makeGroups() == shared.AllocError.OutOfMemory { return 1 }
     var threads: [15]thread.RawThread = undefined
@@ -315,6 +459,13 @@ pub fn main() -> u8 {
     at = std.text.append(&line, 0, 128, "channel_cancel: storm: 60000 numbers to 6 receivers under ")
     at = std.text.appendUnsigned(&line, at, 128, @intCast(usize, @atomicLoad(u64, &stormWins, acquire)))
     at = std.text.append(&line, at, 128, " cancels, each number once\n")
+    _ = std.io.writeAll(std.io.stdout(), line[0..at])
+
+    const bursts = runBursts()
+    if bursts != 0 { return bursts }
+    at = std.text.append(&line, 0, 128, "channel_cancel: bursts: 1000 closes with 6 receivers waiting under ")
+    at = std.text.appendUnsigned(&line, at, 128, @intCast(usize, @atomicLoad(u64, &burstWins, acquire)))
+    at = std.text.append(&line, at, 128, " cancels, every receiver reached\n")
     _ = std.io.writeAll(std.io.stdout(), line[0..at])
     return 13
 }

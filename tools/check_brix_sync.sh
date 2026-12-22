@@ -111,6 +111,7 @@ for n in "${counts[@]}"; do
     for name in syncmutex syncrwlock synccondition frozenshare channelmpmc channelcancel regionsend allowed; do said "$name" 13; done
     grep -aqE '^channel_cancel: 100000 rounds on 16 threads: [0-9]+ received, [0-9]+ cancelled, none both, none neither$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its rounds went"
     grep -aqE '^channel_cancel: storm: 60000 numbers to 6 receivers under [0-9]+ cancels, each number once$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its storm went"
+    grep -aqE '^channel_cancel: bursts: 1000 closes with 6 receivers waiting under [0-9]+ cancels, every receiver reached$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its closes went"
     for name in regionforeign order same leaf thread join once try; do said "$name" 1; done
     report "regionsend: failed: std.sync: a Ref outside the region it is used with (another region's, or none)"
     report 'synclockorder: failed: std.sync: a typed lock at level 3 taken while one at level 5 is held (a lock'"'"'s level is above every held one)' 2
