@@ -1339,6 +1339,56 @@ Details:
 `escape.mlx` gains `RETURNED` and an accessor for the facts before
 `move` runs (about 50 lines).
 
+**As built (step 17), where it differs from the text above.**
+
+- *The marks.* `sema/borrows.mlx` keeps the marked arguments by module,
+  instance word and argument node. The instance word is the lowering's
+  number of a generic function's instance, or else the type whose method
+  the body is (each instance of a generic type is a type of its own), or
+  none: the lowering lowers a generic type's methods once a type
+  instance without a function instance, so the function instance alone
+  does not tell two `List(T).append` bodies apart. `noteBorrowArguments`
+  (`ir/lower.mlx`) sets `lir.BorrowMark` on the call instruction it made,
+  at the argument's place among the call's arguments (after the storage
+  for the result, where the call passes one).
+- *`RETURNED` is built as its inverse.* A second solve (`hold`,
+  `ir/escape.mlx`) over the same roots marks what each function **keeps**
+  of a value (`HELD`) and of what is read through it (`HELD_CONTENTS`),
+  with every rule of the first solve but two: a return keeps nothing, and
+  neither does a store or a copy into the storage a function is given for
+  its result. Each mark remembers the instruction it began at (a store,
+  or a call into code the compiler does not see), which is what MLX-E6007
+  names. It runs only in a program that has a marked argument, before
+  anything is moved, and leaves the first solve's flags as they were: a
+  program without a class-qualified type is compiled as before, byte for
+  byte ((Ic) holds by construction and by the check).
+- *"Through which addresses are read and kept" is asked only where the
+  callee cannot see the borrow* (`lir.MARK_CONTENTS`): for an argument
+  whose type is no address of a class-qualified type (a `[]const u64`
+  from `list.items()`, a plain struct that holds one). Where the argument
+  is the address of a class-qualified value (`&list`, a `*Self`
+  receiver), its parameter is a borrow in the callee by root r2 and the
+  callee's own rules hold for what it reads through it; asked there too,
+  the rule would refuse every method of an owner that hands its storage
+  to its allocator (`std.shared.SharedAllocator` calls through function
+  pointers, which keep what they are given), `list.append()` among them.
+  **Unreviewed: this narrows the rule of the paragraph above and is the
+  owner's to confirm.**
+- *What a callee keeps is read without types, as the first solve reads
+  values.* A number read through a parameter and stored counts as an
+  address: `fn size(v: []const u64) -> void { count = v.length }` and
+  `last = v[0]` are refused for a borrow today, which the rule does not
+  ask. To be narrowed with the types of the loads and of a slice's
+  second word (the instructions carry their type ids; the type store has
+  to be handed to the solve) before the rule meets real code.
+- *T1's trusted parameters are not exempt yet*: the table arrives with
+  step 21.
+- *Inlining.* `ir/inline.mlx` notes whether a candidate's return
+  expression calls anything (`Candidate.holdsCall`; a builtin that only
+  gives its operand another type, as `@ptrCast`, is no call). An
+  assignment is no expression the inliner takes, so "no store" holds of
+  every candidate.
+
 **What R4 is the price of:** zero-copy transfer of heap data, freezing
 without a copy, and locks that hand out direct access. Everything a task
 makes in its arena is LOCAL anyway and cannot leave (R2).
