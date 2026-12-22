@@ -166,7 +166,10 @@ memory; phase E (step 34) the Linux adapter.
   found holes, the last one twenty; each has a fix and none of the
   fixes has been reviewed.
 - **The guarantee is relative.** In safe code there is no data race and
-  no access to another thread's frame or arena, *relative to the
+  no access to another thread's frame or arena other than a read
+  through a capture into an extent that joins the reader, or the one
+  item a `parallel_*` run is given (G2's F11: the earlier sentence
+  left these out, which 2.3's table allows), *relative to the
   trusted base and provided no thread uses one of six memory-safety
   holes that single-threaded Mlx already has* (2.5; decision 5.5):
   manual `free` and today's containers, forged integers in unsealed std
@@ -455,7 +458,10 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
   `return &local`; (f) a value used after the turn that released it.
-  Sealed owners have none of (a) to (c); `mlx-codemap threads PROGRAM`
+  Sealed owners have none of (a) to (c) once G2's F1 and F4 are fixed
+  (as written, a borrow of a by-value owner may be returned, and an
+  aggregate or container of pointers to a sealed type may be
+  `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
 - **Traps, the deadlocks named in section 1, leaks through fields.**
 - **Restrictions of the first version**: the table in section 1 has
@@ -620,9 +626,15 @@ elements, each run getting its first index and its own piece;
 `parallel_map` gives every run the whole `source`, read-only, and its
 own piece of `target`. `S` and `T` are plain (no address inside); std
 traps at entry when `source` and `target` overlap. Both are T1 rows
-with the call as their extent and need no rule that `parallel_for`
+with the call as their extent and need no analysis that `parallel_for`
 does not need: a run's piece is a block parameter, which cannot be
-kept, stored or sent.
+kept, stored or sent. Their rows need five sentences that
+`parallel_for`'s does not have (G2's preparation, F6; an earlier text
+said "no rule", which its probes `65` to `79` do not bear out): a
+`size` of 0 traps at entry; the last piece holds the rest and zero
+items give no run; overlap is of the two **byte** ranges (`S` and `T`
+may differ in size); "plain" is checked per instance with MLX-E7006;
+`items`, `source` and `target` are the trusted parameters.
 
 ### 3.5 Diagnostics and gates
 
@@ -4657,7 +4669,9 @@ else { 2 }` and `return match f(x) { ... }`), `error_return_open_runtime`,
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new
 primitives, with the twelve fixes K1 to K12 as its starting list; and
-the owner's decisions 5.4 to 5.7 and 5.11.
+the owner's decisions 5.4 to 5.7 and 5.11. Its review of the design is
+prepared in `G2-REVIEW.md` (probes `probes/g2/`; findings in 4.8); the
+pass on `sema/borrows.mlx` as code waits for step 17.
 
 **21. L6a: tasks and scopes, serial.** *Compiler*: the kinds `@Scope`,
 `@Task`, `@TaskEach` and table T1, extents, the capture table of 2.3,
@@ -5122,6 +5136,26 @@ change).
 | O10 | `return Failure.X` in `!T` and `match` on an open union do not compile | step 20; 3.6 #20 |
 | O11 | the bounds not judgeable; the reserve dropped | decision 5.2; step 4; 3.6 #22 |
 
+### 4.8 What gate G2's preparation found (proposals; the gate is not passed)
+
+`G2-REVIEW.md` has each finding with its probes (`probes/g2/`), the K1
+to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. The fixes
+below are proposed there; none is decided or built.
+
+| | Finding (one line) | Proposed fix | Step |
+|---|---|---|---|
+| F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a by-value parameter is a local for the result rule: anchors must be parameters of address type | L4 (17) |
+| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is | L6a (21); L12a (28) inherits it |
+| F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for class-qualified or borrow bindings, and for every ancestor | L4 (17) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types | E7010 for `undefined` of any type that holds one by value; the container rule for such elements | L3 (16) |
+| F5 | `parallel_reduce`'s `combine` runs on workers and is no thread entry | a function value given to a T1 primitive is a thread entry | L6a (21) |
+| F6 | the two primitives' rows lack five sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
+| F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
+| F8 | the class of a struct with a `@shared` place and an owner is given twice (LANG 3.2) | shared wins | L3 (16) |
+| F9 | a local `const` `@shared` place (K5's advice) is not said to be a place | one sentence in LANG 3.4 and a fixture | L3 (16) |
+| F10 | decision 5.4 (b) has no meaning for `parallel_*` (no join) | for the owner, at 5.4 | — |
+| F11 | "no access to another thread's frame or arena" is too strong | corrected in section 1 and LANG 2.4 | — |
+
 ---
 
 ## 5. The decisions that are the owner's
@@ -5160,7 +5194,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K3 in part (F7), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |
