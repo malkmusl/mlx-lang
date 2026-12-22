@@ -1,0 +1,2721 @@
+From a6a313912bb47382941b6b2641b1548422bbdb57 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:18:07 +0000
+Subject: [PATCH 1/7] nvme: a command without an answer is no longer the next
+ one's; formats and doorbells checked
+
+- A command that got no answer in 30 s stayed at the controller and the
+  queue's head stayed where it was: its late completion was taken for the
+  next command's, which was said done before it had run (a read gave the
+  bytes of the one before, a write was said written), and every later one
+  took its predecessor's. The controller is reset now before it is given
+  anything more (CC.EN cleared, CSTS.RDY waited for: it has no command of
+  ours and touches no memory of ours then), the disk goes on; when the
+  reset fails, or the next command has no answer either, the disk is
+  taken offline and every access fails at once. A completion is taken
+  only for the command it names.
+- A namespace with metadata beside its blocks is refused: the command
+  named no place for it (MPTR 0), so every read had the controller write
+  it to physical address 0, and with it behind each block a transfer
+  passed the end of the bounce buffer. So are block sizes other than 512
+  to 32768; the format's number is read from FLBAS's seven bits.
+- Doorbells further apart than the mapped registers reach are refused
+  (and a stride of 64 bytes or more no longer stops the kernel: the
+  shift was done in six bits).
+- beginShutdown and finishShutdown: the specification's normal shutdown,
+  for system_power (next commit).
+
+Test: tests/755_kernel_nvme_runtime.mlx, the driver built for the host
+against a controller played by a thread (tests/support/nvme_card.mlx).
+Before the change the read after a held command gave the held one's
+bytes (exit 11).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/kernel/nvme.mlx     | 241 ++++++++++++++++++----
+ tests/755_kernel_nvme_runtime.mlx | 171 ++++++++++++++++
+ tests/run_std_modules.sh          |   5 +
+ tests/support/device_memory.mlx   |  77 +++++++
+ tests/support/nvme_card.mlx       | 322 ++++++++++++++++++++++++++++++
+ 5 files changed, 775 insertions(+), 41 deletions(-)
+ create mode 100644 tests/755_kernel_nvme_runtime.mlx
+ create mode 100644 tests/support/device_memory.mlx
+ create mode 100644 tests/support/nvme_card.mlx
+
+diff --git a/projects/brix/kernel/nvme.mlx b/projects/brix/kernel/nvme.mlx
+index f7bd971fe..ce10cfb11 100644
+--- a/projects/brix/kernel/nvme.mlx
++++ b/projects/brix/kernel/nvme.mlx
+@@ -8,6 +8,14 @@
+ // watched for the matching phase. Data passes through a bounce buffer, as
+ // AHCI and virtio do; PRP1/PRP2 (and a PRP list for a transfer over two
+ // pages) point the controller at it.
++//
++// A command that gets no answer stays the controller's: it may finish it,
++// and write its data into the bounce buffer, at any time. So nothing more
++// is given to that controller until it was reset (CC.EN cleared and
++// CSTS.RDY gone: it has no command of ours then and touches no memory of
++// ours); the command failed, the disk goes on. When the reset fails, or
++// the next command has no answer either, the disk is taken offline: every
++// call fails at once, and its queues and buffer are never anyone else's.
+ const Pci = @import("./pci.mlx").Pci
+ const memory = @import("./memory.mlx")
+ const layout = @import("../layout.mlx")
+@@ -34,11 +42,18 @@ const DOORBELLS: usize = 0x1000
+ const REGISTERS: usize = 0x4000
+ // CC: EN (bit 0), IOSQES = 6 (64 bytes) at 16, IOCQES = 4 (16 bytes) at 20.
+ const CC_ENABLE: u32 = 0x00460001
+-// CSTS bits.
++// CC.SHN (bits 15:14): 01, a normal shutdown.
++const CC_SHUTDOWN: u32 = 0x4000
++const CC_SHUTDOWN_BITS: u32 = 0xC000
++// CSTS bits; SHST (bits 3:2): 10, the shutdown is finished.
+ const CSTS_RDY: u32 = 0x1
+ const CSTS_CFS: u32 = 0x2
++const CSTS_SHUT: u32 = 0x8
++const CSTS_SHUTDOWN_BITS: u32 = 0xC
+ // Admin opcodes.
++const ADMIN_DELETE_SQ: usize = 0x00
+ const ADMIN_CREATE_SQ: usize = 0x01
++const ADMIN_DELETE_CQ: usize = 0x04
+ const ADMIN_CREATE_CQ: usize = 0x05
+ const ADMIN_IDENTIFY: usize = 0x06
+ // NVM (I/O) opcodes.
+@@ -52,6 +67,10 @@ const QUEUE_SIZE: usize = 8
+ // become ready or not (CAP.TO, in half seconds); a command is given what a
+ // disk at its slowest needs.
+ const COMMAND_MS: usize = 30000
++// A shutdown is given what the controller says it takes (RTD3E), between
++// these two.
++const SHUTDOWN_LEAST_MS: usize = 5000
++const SHUTDOWN_MOST_MS: usize = 60000
+ 
+ // A submission/completion queue pair: the two rings (physical), the
+ // queue's id, and where we are in each ring (the completion phase flips
+@@ -82,6 +101,13 @@ pub const NvmeDisk = struct {
+     buffer: usize
+     prpList: usize
+     cid: usize
++    // The controller has a command it gave no answer to (or was shut
++    // down): it is given none. And how many I/O commands in a row had no
++    // answer.
++    lost: bool
++    unanswered: usize
++    // The shutdown's deadline (0: none asked for).
++    shutdownMs: usize
+ 
+     fn reg(self: *const Self, offset: usize) -> *u32 {
+         return unsafe { @ptrFromInt(*u32, self.*.regs + offset) }
+@@ -98,14 +124,25 @@ pub const NvmeDisk = struct {
+         return unsafe { @ptrFromInt(*u32, self.*.regs + DOORBELLS + index * self.*.stride) }
+     }
+ 
++    // "nvme: disk N: TEXT" (N: among the NVMe disks).
++    fn sayDisk(self: *const Self, text: []const u8) -> void {
++        console.out.write("nvme: disk ")
++        console.out.decimal(self.*.index)
++        console.out.write(": ")
++        console.out.write(text)
++        console.out.write("\n")
++    }
++
+     // Puts a 64-byte command on `q`'s submission ring, rings its doorbell,
+-    // and waits for the completion with the matching phase. Whether the
+-    // controller finished it without error.
++    // and waits for its completion: the one at the head whose phase is
++    // ours and which names the command. Whether the controller finished it
++    // without error. One that gets no answer leaves the controller `lost`.
+     fn submit(self: *Self, q: *Queue, opcode: usize, nsid: usize, prp1: usize, prp2: usize, cdw10: usize, cdw11: usize, cdw12: usize) -> bool {
+-        self.*.cid += 1
++        if self.*.lost { return false }
++        self.*.cid = (self.*.cid + 1) & 0xFFFF
+         const entry = Bytes.pointer(layout.Memory.virtual(q.*.sq) + q.*.tail * 64)
+         Bytes.fill(entry, 64, 0)
+-        Bytes.write32(entry, 0, opcode | ((self.*.cid & 0xFFFF) << 16))
++        Bytes.write32(entry, 0, opcode | (self.*.cid << 16))
+         Bytes.write32(entry, 4, nsid)
+         Bytes.write64(entry, 24, prp1)
+         Bytes.write64(entry, 32, prp2)
+@@ -114,40 +151,70 @@ pub const NvmeDisk = struct {
+         Bytes.write32(entry, 48, cdw12)
+         q.*.tail = (q.*.tail + 1) % q.*.size
+         self.doorbell(q.*.id, false).* = @intCast(u32, q.*.tail)
+-        // Watch the completion at the head until its phase flips to ours.
+-        const cqe = Bytes.pointer(layout.Memory.virtual(q.*.cq) + q.*.head * 16)
+         const deadline = Deadline.after(COMMAND_MS)
+-        while (Bytes.read32(cqe, 12) >> 16) & 1 != q.*.phase {
+-            if deadline.passed() {
+-                console.out.write("nvme: a command got no answer\n")
+-                return false
++        while true {
++            // Watch the completion at the head until its phase flips to
++            // ours (and only then read the rest of it).
++            const cqe = Bytes.pointer(layout.Memory.virtual(q.*.cq) + q.*.head * 16)
++            while (Bytes.read32(cqe, 12) >> 16) & 1 != q.*.phase {
++                if deadline.passed() {
++                    console.out.write("nvme: a command got no answer\n")
++                    self.*.lost = true
++                    return false
++                }
+             }
++            const answer = Bytes.read32(cqe, 12)
++            q.*.head = (q.*.head + 1) % q.*.size
++            if q.*.head == 0 { q.*.phase = q.*.phase ^ 1 }
++            self.doorbell(q.*.id, true).* = @intCast(u32, q.*.head)
++            if answer & 0xFFFF == self.*.cid { return (answer >> 17) & 0x7FFF == 0 }
++            self.sayDisk("a completion of no command of ours is passed over")
++        }
++        return false
++    }
++
++    // A command on the I/O queue (nothing else is on it). After one
++    // without an answer the controller is reset (see the top): this one
++    // failed either way.
++    fn command(self: *Self, opcode: usize, prp1: usize, prp2: usize, cdw10: usize, cdw11: usize, cdw12: usize) -> bool {
++        if self.*.lost { return false }
++        const done = self.submit(&self.*.io, opcode, 1, prp1, prp2, cdw10, cdw11, cdw12)
++        if self.*.lost { self.recover() } else { self.*.unanswered = 0 }
++        return done
++    }
++
++    fn recover(self: *Self) -> void {
++        const blockSize = self.*.blockSize
++        const capacity = self.*.capacity
++        self.*.unanswered += 1
++        if self.*.unanswered < 2 && self.stop() && self.enable() && self.*.blockSize == blockSize && self.*.capacity == capacity {
++            self.sayDisk("its controller was reset, the disk goes on")
++            return
+         }
+-        const status = (Bytes.read32(cqe, 12) >> 17) & 0x7FFF
+-        q.*.head = (q.*.head + 1) % q.*.size
+-        if q.*.head == 0 { q.*.phase = q.*.phase ^ 1 }
+-        self.doorbell(q.*.id, true).* = @intCast(u32, q.*.head)
+-        return status == 0
++        self.*.lost = true
++        self.sayDisk("taken offline (its controller does not answer; every access fails from here on)")
+     }
+ 
++    // How long the controller takes at most to become ready or not
++    // (CAP.TO, in half seconds; at least one), in milliseconds.
++    fn readyMs(self: *const Self) -> usize { return (((@intCast(usize, self.reg(CAP).*) >> 24) & 0xFF) + 1) * 500 }
++
+     // Brings the controller up: resets it, sets the admin queue, enables
+     // it, and creates the one I/O queue. False when it does not come ready.
+-    fn start(self: *Self) -> bool {
+-        self.*.stride = 4 << @intCast(u6, self.reg(CAP_HIGH).* & 0xF)
+-        var size = @intCast(usize, self.reg(CAP).* & 0xFFFF) + 1
+-        if size > QUEUE_SIZE { size = QUEUE_SIZE }
+-        // Disable, and wait for it to go not-ready.
+-        self.reg(CC).* = self.reg(CC).* & @intCast(u32, 0xFFFFFFFF ^ 1)
+-        // (CAP.TO: the longest the controller takes to change its ready
+-        // bit, in half seconds; at least one.)
+-        const readyMs = (((@intCast(usize, self.reg(CAP).*) >> 24) & 0xFF) + 1) * 500
+-        var deadline = Deadline.after(readyMs)
+-        while self.reg(CSTS).* & CSTS_RDY != 0 {
+-            if deadline.passed() {
+-                console.out.write("nvme: the controller does not stop\n")
+-                return false
+-            }
++    pub fn start(self: *Self) -> bool {
++        self.*.lost = false
++        self.*.unanswered = 0
++        self.*.shutdownMs = 0
++        // (The last doorbell used is the I/O completion queue's, the
++        // fourth: the registers mapped must reach over it.)
++        self.*.stride = @intCast(usize, 4) << @intCast(u6, self.reg(CAP_HIGH).* & 0xF)
++        if DOORBELLS + 4 * self.*.stride > REGISTERS {
++            console.out.write("nvme: a controller whose doorbells are ")
++            console.out.decimal(self.*.stride)
++            console.out.write(" bytes apart is not driven\n")
++            return false
+         }
++        if !self.stop() { return false }
+         const frames = memory.allFrames()
+         self.*.admin.sq = frames.allocate()
+         self.*.admin.cq = frames.allocate()
+@@ -156,6 +223,29 @@ pub const NvmeDisk = struct {
+         self.*.buffer = frames.allocateContiguous(BUFFER_PAGES)
+         self.*.prpList = frames.allocate()
+         if self.*.admin.sq == 0 || self.*.admin.cq == 0 || self.*.io.sq == 0 || self.*.io.cq == 0 || self.*.buffer == 0 || self.*.prpList == 0 { return false }
++        return self.enable()
++    }
++
++    // The controller disabled (a reset: what it had of commands is gone),
++    // waited for until it says it is not ready.
++    fn stop(self: *Self) -> bool {
++        self.reg(CC).* = self.reg(CC).* & @intCast(u32, 0xFFFFFFFF ^ 1)
++        const deadline = Deadline.after(self.readyMs())
++        while self.reg(CSTS).* & CSTS_RDY != 0 {
++            if deadline.passed() {
++                console.out.write("nvme: the controller does not stop\n")
++                return false
++            }
++        }
++        return true
++    }
++
++    // The controller, stopped, enabled with empty queues, its I/O queues
++    // made and its namespace asked about.
++    fn enable(self: *Self) -> bool {
++        self.*.lost = false
++        var size = @intCast(usize, self.reg(CAP).* & 0xFFFF) + 1
++        if size > QUEUE_SIZE { size = QUEUE_SIZE }
+         self.*.admin.id = 0
+         self.*.admin.size = size
+         self.*.admin.tail = 0
+@@ -175,7 +265,7 @@ pub const NvmeDisk = struct {
+         self.write64Reg(ASQ, self.*.admin.sq)
+         self.write64Reg(ACQ, self.*.admin.cq)
+         self.reg(CC).* = CC_ENABLE
+-        deadline = Deadline.after(readyMs)
++        const deadline = Deadline.after(self.readyMs())
+         while self.reg(CSTS).* & CSTS_RDY == 0 {
+             if self.reg(CSTS).* & CSTS_CFS != 0 {
+                 console.out.write("nvme: the controller says it failed\n")
+@@ -195,6 +285,44 @@ pub const NvmeDisk = struct {
+         return self.identify()
+     }
+ 
++    // The controller told that the power goes, as the specification has a
++    // normal shutdown: no command is given to it from here on, its I/O
++    // queues are deleted (submission, then completion), then CC.SHN says
++    // it. It writes back what it keeps in memory and marks its own tables
++    // clean; without this every power off counts as an unsafe one. (All
++    // the disks are told before one is waited for: finishShutdown.)
++    pub fn beginShutdown(self: *Self) -> void {
++        if !self.*.present || self.*.lost { return }
++        // What the controller says it takes (Identify Controller's RTD3E,
++        // microseconds; 0: it does not say).
++        var takes: usize = 0
++        if self.submit(&self.*.admin, ADMIN_IDENTIFY, 0, self.*.buffer, 0, 1, 0, 0) {
++            takes = Bytes.read32(Bytes.pointer(layout.Memory.virtual(self.*.buffer)), 88) / 1000
++        }
++        if takes < SHUTDOWN_LEAST_MS { takes = SHUTDOWN_LEAST_MS }
++        if takes > SHUTDOWN_MOST_MS { takes = SHUTDOWN_MOST_MS }
++        const qid: usize = 1
++        if self.submit(&self.*.admin, ADMIN_DELETE_SQ, 0, 0, 0, qid, 0, 0) { _ = self.submit(&self.*.admin, ADMIN_DELETE_CQ, 0, 0, 0, qid, 0, 0) }
++        self.*.lost = true
++        self.reg(CC).* = (self.reg(CC).* & ~CC_SHUTDOWN_BITS) | CC_SHUTDOWN
++        self.*.shutdownMs = takes
++    }
++
++    // The shutdown asked for waited for: whether the controller finished
++    // it.
++    pub fn finishShutdown(self: *Self) -> bool {
++        if self.*.shutdownMs == 0 { return false }
++        const deadline = Deadline.after(self.*.shutdownMs)
++        self.*.shutdownMs = 0
++        while self.reg(CSTS).* & CSTS_SHUTDOWN_BITS != CSTS_SHUT {
++            if deadline.passed() {
++                self.sayDisk("its controller does not finish the shutdown")
++                return false
++            }
++        }
++        return true
++    }
++
+     // IDENTIFY the first namespace: its size in logical blocks and the
+     // size of a block.
+     fn identify(self: *Self) -> bool {
+@@ -202,13 +330,27 @@ pub const NvmeDisk = struct {
+         const data = Bytes.pointer(layout.Memory.virtual(self.*.buffer))
+         const blocks = Bytes.read64(data, 0)
+         if blocks == 0 { return false }
+-        // LBA format: the index in FLBAS (byte 26) picks a format at byte
+-        // 128 + i*4; its LBADS (byte 2 of that) is log2 the block size.
+-        const format = @intCast(usize, data[26]) & 0xF
+-        const lbads = (Bytes.read32(data, 128 + format * 4) >> 16) & 0xFF
+-        var blockSize: usize = @intCast(usize, 1) << @intCast(u6, lbads)
+-        if blockSize < 512 { blockSize = 512 }
+-        self.*.blockSize = blockSize
++        // LBA format: the number in FLBAS (byte 26: bits 3:0, and above
++        // them bits 6:5 where there are more than 16) picks a format at
++        // byte 128 + i*4; its LBADS (byte 2 of that) is log2 the block
++        // size, its MS (bytes 0 and 1) the bytes of metadata that go with
++        // each block. Those would need room of their own beside the data
++        // (the command names none: they would go to address 0) or behind
++        // each block (and the data would not fit the buffer), so such a
++        // namespace is not driven, nor is one whose blocks are not of 512
++        // bytes to the buffer's size.
++        const flbas = @intCast(usize, data[26])
++        const format = Bytes.read32(data, 128 + ((flbas & 0xF) | ((flbas & 0x60) >> 1)) * 4)
++        const lbads = (format >> 16) & 0xFF
++        if format & 0xFFFF != 0 || lbads < 9 || lbads > 15 {
++            console.out.write("nvme: a namespace formatted with blocks of 2^")
++            console.out.decimal(lbads)
++            console.out.write(" bytes and ")
++            console.out.decimal(format & 0xFFFF)
++            console.out.write(" bytes of metadata each is not driven\n")
++            return false
++        }
++        self.*.blockSize = @intCast(usize, 1) << @intCast(u6, lbads)
+         self.*.capacity = blocks
+         self.*.readOnly = false
+         self.*.present = true
+@@ -234,12 +376,12 @@ pub const NvmeDisk = struct {
+             prp2 = self.*.prpList
+         }
+         const opcode = if writing { NVM_WRITE } else { NVM_READ }
+-        return self.submit(&self.*.io, opcode, 1, self.*.buffer, prp2, lba & 0xFFFFFFFF, lba >> 32, (blocks - 1) & 0xFFFF)
++        return self.command(opcode, self.*.buffer, prp2, lba & 0xFFFFFFFF, lba >> 32, (blocks - 1) & 0xFFFF)
+     }
+ 
+     pub fn sizeInBytes(self: *const Self) -> usize { return self.*.capacity * self.*.blockSize }
+ 
+-    pub fn flush(self: *Self) -> bool { return self.submit(&self.*.io, NVM_FLUSH, 1, 0, 0, 0, 0, 0) }
++    pub fn flush(self: *Self) -> bool { return self.command(NVM_FLUSH, 0, 0, 0, 0, 0) }
+ 
+     fn maxBlocks(self: *const Self) -> usize { return BUFFER_PAGES * Page.SIZE / self.*.blockSize }
+ 
+@@ -298,6 +440,23 @@ var diskCount: usize = 0 // (per run)
+ pub fn count() -> usize { return diskCount }
+ pub fn diskAt(index: usize) -> *NvmeDisk { return &disks[index] }
+ 
++// Every disk's controller told that the power goes, then each waited for:
++// how many finished it.
++pub fn shutdownAll() -> usize {
++    var k: usize = 0
++    while k < diskCount {
++        disks[k].beginShutdown()
++        k += 1
++    }
++    var finished: usize = 0
++    k = 0
++    while k < diskCount {
++        if disks[k].finishShutdown() { finished += 1 }
++        k += 1
++    }
++    return finished
++}
++
+ // Every NVMe controller's first namespace, made ready: how many disks.
+ pub fn probeAll() -> usize {
+     diskCount = 0
+diff --git a/tests/755_kernel_nvme_runtime.mlx b/tests/755_kernel_nvme_runtime.mlx
+new file mode 100644
+index 000000000..f186dc922
+--- /dev/null
++++ b/tests/755_kernel_nvme_runtime.mlx
+@@ -0,0 +1,171 @@
++// The NVMe driver (projects/brix/kernel/nvme.mlx, built for the host)
++// against a controller played by a thread (tests/support/nvme_card.mlx),
++// what it does when the controller does not do as it should:
++// - a disk started, a block and a transfer of 64 read, one written and
++//   read back;
++// - a command that gets no answer within its deadline: the call fails, and
++//   nothing the controller does with that command afterwards is taken for
++//   another's. (submit left the command at the controller and the queue's
++//   head where it was: the late completion was taken for the next
++//   command's, which was said done before it had run: the read after it
++//   gave the first one's bytes.) The controller is reset before it is
++//   given anything more, and the disk goes on;
++// - two such commands in a row: the disk is taken offline and its
++//   controller asked nothing more; the same when the controller does not
++//   stop for its reset;
++// - a completion with the identifier of no command of ours: passed over;
++// - a namespace with metadata beside its blocks, one of blocks of 64 KiB
++//   or of no size: refused. (The metadata went to physical address 0.)
++//   The format's number read from its seven bits;
++// - doorbells beyond the registers that are mapped: refused, none rung;
++// - the shutdown: the queues deleted, submission before completion, then
++//   the notification (CC.SHN), waited for, and nothing after it; one the
++//   controller does not finish ends with its deadline.
++// Exits 13.
++const std = @import("std")
++const nvme = @import("../projects/brix/kernel/nvme.mlx")
++const console = @import("../projects/brix/kernel/console.mlx")
++const device_memory = @import("./support/device_memory.mlx")
++const card = @import("./support/nvme_card.mlx")
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++var disk: nvme.NvmeDisk = undefined // (per run)
++var bytes: [32768]u8 = undefined // (per run)
++
++// The disk made ready anew, as at a boot.
++fn boot() -> bool {
++    disk.present = false
++    disk.index = 0
++    disk.regs = card.registers
++    disk.cid = 0
++    return disk.start()
++}
++
++// `count` blocks from `block` on read: whether they say what they should.
++fn reads(block: usize, count: usize) -> bool {
++    var k: usize = 0
++    while k < count * 512 {
++        bytes[k] = 0
++        k += 1
++    }
++    if disk.read(block * 512, &bytes, count * 512) != @intCast(isize, count * 512) { return false }
++    k = 0
++    while k < count * 512 {
++        if bytes[k] != card.blockByte(block + k / 512) { return false }
++        k += 1
++    }
++    return true
++}
++
++fn refuses(block: usize) -> bool { return disk.read(block * 512, &bytes, 512) < 0 }
++
++fn check() -> u8 {
++    if !boot() || disk.blockSize != 512 || disk.sizeInBytes() != card.BLOCKS * 512 { return 1 }
++    if !reads(3, 1) || !reads(64, 64) { return 2 }
++    var k: usize = 0
++    while k < 1024 {
++        bytes[k] = 0xA5
++        k += 1
++    }
++    // (Half a block, two whole ones less that half: the rest is kept.)
++    if disk.write(200 * 512 + 256, &bytes, 768) != 768 || !disk.flush() { return 3 }
++    if disk.read(200 * 512, &bytes, 1024) != 1024 { return 4 }
++    if bytes[0] != card.blockByte(200) || bytes[255] != card.blockByte(200) || bytes[256] != 0xA5 || bytes[1023] != 0xA5 { return 5 }
++
++    // One command held past its deadline, finished after the call gave up.
++    var from = @intCast(usize, card.told)
++    var log = console.logLength()
++    @atomicStore(u32, &card.hold, 1, release)
++    if !refuses(5) { return 10 }
++    @atomicStore(u32, &card.release_held, 1, release)
++    while @atomicLoad(u32, &card.release_held, acquire) != 0 { @pause() }
++    if !reads(6, 1) || !reads(7, 1) { return 11 }
++    if !card.did(from, "hREqQIrr") { return 12 }
++    if !device_memory.logged(log, "nvme: a command got no answer") || !device_memory.logged(log, "was reset") { return 13 + 100 }
++
++    // Again, with a command done between the two: still a disk.
++    @atomicStore(u32, &card.hold, 1, release)
++    if !refuses(5) || !reads(8, 1) { return 14 }
++
++    // Two in a row: offline, and the controller is asked nothing more.
++    log = console.logLength()
++    @atomicStore(u32, &card.hold, 2, release)
++    if !refuses(5) || !refuses(6) { return 15 }
++    from = @intCast(usize, card.told)
++    if !refuses(7) || disk.flush() || disk.write(0, &bytes, 512) >= 0 { return 16 }
++    if !card.did(from, "") || !device_memory.logged(log, "taken offline") { return 17 }
++
++    // A controller that does not stop for its reset.
++    if !boot() { return 20 }
++    @atomicStore(u32, &card.hold, 1, release)
++    @atomicStore(u32, &card.stuck, 1, release)
++    from = @intCast(usize, card.told)
++    if !refuses(5) || !refuses(6) || !card.did(from, "h") { return 21 }
++    @atomicStore(u32, &card.stuck, 0, release)
++
++    // A completion of no command of ours.
++    if !boot() || !reads(9, 1) { return 25 }
++    log = console.logLength()
++    @atomicStore(u32, &card.stray, 1, release)
++    if !reads(10, 1) || !reads(11, 1) { return 26 }
++    if !device_memory.logged(log, "completion") { return 27 }
++
++    // Formats that are not driven, and the seven bits of the number.
++    log = console.logLength()
++    card.metadata = 8
++    if boot() { return 30 }
++    if !device_memory.logged(log, "8 bytes of metadata") { return 31 }
++    card.metadata = 0
++    card.lbads = 0
++    if boot() { return 32 }
++    card.lbads = 16
++    if boot() { return 33 }
++    card.lbads = 12
++    // (Format 0x12: bit 4 of it is bit 5 of FLBAS.)
++    card.flbas = 0x22
++    if !boot() || disk.blockSize != 4096 { return 34 }
++    card.lbads = 9
++    card.flbas = 0
++
++    // Doorbells 8 KiB apart end beyond what is mapped.
++    log = console.logLength()
++    card.setStride(11)
++    from = @intCast(usize, card.told)
++    if boot() { return 40 }
++    if !card.did(from, "") || !device_memory.logged(log, "doorbells") { return 41 }
++    k = card.MAPPED
++    while k < card.MAPPED + 0x4000 {
++        if device_memory.wordAt(card.registers + k).* != 0 { return 42 }
++        k += 4
++    }
++    card.setStride(0)
++
++    return ending()
++}
++
++// The end of a disk.
++fn ending() -> u8 {
++    if !boot() || !reads(12, 1) { return 50 }
++    var from = @intCast(usize, card.told)
++    disk.beginShutdown()
++    if !disk.finishShutdown() { return 51 }
++    if !card.did(from, "iDdS") { return 52 }
++    if !refuses(13) || disk.flush() || !card.did(from, "iDdS") { return 53 }
++    // One that never finishes: its deadline ends it.
++    if !boot() { return 54 }
++    @atomicStore(u32, &card.sleepless, 1, release)
++    const log = console.logLength()
++    disk.beginShutdown()
++    if disk.finishShutdown() { return 55 }
++    if !device_memory.logged(log, "shutdown") { return 56 }
++    return 13
++}
++
++pub fn main() -> u8 {
++    if !device_memory.init() || !card.start() { return 90 }
++    const result = check()
++    card.stop()
++    if result == 13 { say("nvme: no command's completion is taken for another's, no format driven that is not known, the shutdown in its order\n") }
++    return result
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 0ad8b8dd8..3cd71b832 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -376,6 +376,10 @@
+ #   tests/726_ui_wheel_steps_runtime.mlx
+ #                                       std.ui: a wheel's event is its
+ #                                       notches
++#   tests/755_kernel_nvme_runtime.mlx   brixOS's NVMe driver against a
++#                                       controller played by a thread:
++#                                       commands without an answer, formats,
++#                                       the shutdown
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -591,6 +595,7 @@ run 701_kernel_channel_receive_directory_runtime "brixOS's channel_receive (file
+ run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, handle_duplicate_at and channel_send (native/objects.mlx, mayDuplicate and mayMove), built for the host: a full handle copied with its rights, a subset or 0, not with a right it lacks, and moved; a copy narrowed to read and wait neither copied nor moved; one narrowed to read, duplicate and transfer copied with read or 0, not with write, and moved"
+ run 725_kernel_ps2_mouse_flick_runtime "a PS/2 mouse with a wheel moved faster than a packet counts (ps2mouse.mlx, built for the host): packets with either or both overflow bits and movement bytes of every value click nothing and stay in step (ids 3 and 4), say as far as a packet goes on the count that overflowed, the wheel, and the buttons of the packet before; each byte of a slow movement's packet lost once: in step again within a packet, no button, no jump; a mouse without a wheel as before"
+ run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui program (panel_input.mlx, wheelSteps): 15 pixels a notch, 1 to 20 notches in one event both ways, a shorter notch one step; fingers one step in their direction"
++run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host against a controller played by a thread: a command without an answer within its 30 s (the clock moved on) fails, its late completion is not the next one's, the controller reset before it is given more; two in a row, or one that does not stop for its reset, take the disk offline, nothing more asked; a completion of no command of ours passed over; metadata beside the blocks, blocks of 1 byte or 64 KiB and doorbells past the mapped registers refused; the shutdown: both I/O queues deleted, CC.SHN, waited for, no command after it"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+diff --git a/tests/support/device_memory.mlx b/tests/support/device_memory.mlx
+new file mode 100644
+index 000000000..2588e5c6c
+--- /dev/null
++++ b/tests/support/device_memory.mlx
+@@ -0,0 +1,77 @@
++// The kernel's memory and clock for a driver of brixOS built for the host
++// (tests 755 and 756: nvme.mlx and usb.mlx against a device played by
++// another thread): frames that Frames.allocate hands out, from pages of
++// the test's own seen at the addresses the kernel's view gives them, and
++// a clock the test can move ahead, so that a wait of 30 seconds is over
++// without anybody waiting.
++const memory = @import("../../projects/brix/kernel/memory.mlx")
++const clock = @import("../../projects/brix/kernel/clock.mlx")
++const cpu = @import("../../projects/brix/kernel/cpu.mlx")
++const console = @import("../../projects/brix/kernel/console.mlx")
++const layout = @import("../../projects/brix/layout.mlx")
++const thread_os = @import("std.thread_os")
++
++const PAGES: usize = 1024
++const PAGE: usize = 4096
++
++var pool: usize = 0 // (per run)
++
++// Where a page of the program's is in the "physical" memory, and back.
++pub fn physical(address: usize) -> usize { return address - layout.Memory.KERNEL_VIRTUAL }
++pub fn bytesAt(frame: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, layout.Memory.virtual(frame)) } }
++pub fn wordAt(address: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, address) } }
++
++// Pages of the program's own, zeroed (a device's registers).
++pub fn pages(count: usize) -> usize { return thread_os.map(count * PAGE) }
++
++// The frames (every one free) and the clock (a nanosecond a tick of the
++// processor's counter); the kernel's lines go to its log alone.
++pub fn init() -> bool {
++    if pool == 0 { pool = thread_os.map((PAGES + 1) * PAGE) }
++    if pool == 0 { return false }
++    const frames = memory.allFrames()
++    const first = physical(pool + PAGE)
++    frames.*.spans[0] = memory.Span.{ .start = first, .end = first + PAGES * PAGE }
++    frames.*.spanCount = 1
++    frames.*.span = 0
++    frames.*.next = first
++    frames.*.end = first + PAGES * PAGE
++    frames.*.total = PAGES * PAGE
++    frames.*.freeList = 0
++    frames.*.freeCount = 0
++    // (A count a frame, found by the frame's number: the table begins so
++    // far before the pool's first page that the first frame's is there.)
++    frames.*.holders = unsafe { @ptrFromInt([*]u16, pool - first / PAGE * 2) }
++    clock.system().*.scale = 1
++    clock.system().*.shift = 0
++    clock.system().*.bootCounter = cpu.Cpu.timestamp()
++    _ = console.logOnly(true)
++    return true
++}
++
++// The clock moved ahead by `milliseconds` (by the device's thread too: the
++// driver, which waits, finds its deadline passed).
++pub fn pass(milliseconds: usize) -> void {
++    _ = @atomicRmw(usize, &clock.system().*.bootCounter, sub, milliseconds * 1000000, acq_rel)
++}
++
++pub fn now() -> usize { return clock.system().monotonic() }
++
++// Whether the kernel's log says `text`, from `from` on (console.logLength
++// before what is to say it).
++pub fn logged(from: usize, text: []const u8) -> bool {
++    var at = from
++    var window: [256]u8 = undefined
++    while true {
++        const got = console.logRead(at, &window, 256)
++        if got < text.length { return false }
++        var k: usize = 0
++        while k + text.length <= got {
++            var j: usize = 0
++            while j < text.length && window[k + j] == text[j] { j += 1 }
++            if j == text.length { return true }
++            k += 1
++        }
++        at += k
++    }
++}
+diff --git a/tests/support/nvme_card.mlx b/tests/support/nvme_card.mlx
+new file mode 100644
+index 000000000..5d95d2de5
+--- /dev/null
++++ b/tests/support/nvme_card.mlx
+@@ -0,0 +1,322 @@
++// An NVMe controller played by a thread, for projects/brix/kernel/nvme.mlx
++// built for the host (tests/755_kernel_nvme_runtime.mlx): its registers in
++// a page range of the test's, its two queue pairs read and written in the
++// driver's own memory as the NVMe base specification has them (the
++// doorbells, the phase bit, the command's identifier in its completion),
++// one namespace of 256 blocks whose bytes say their block. What a test
++// asks of it besides: a command held back (the clock then passes the
++// driver's deadline), the held one finished later, a completion with an
++// identifier nobody gave, a controller that does not stop, a namespace of
++// another format, another doorbell stride.
++const device_memory = @import("./device_memory.mlx")
++const thread = @import("std.thread")
++const thread_os = @import("std.thread_os")
++const sync = @import("std.sync")
++
++pub const BLOCKS: usize = 256
++// (The registers: what the driver maps, and pages after it that nobody
++// may write.)
++pub const MAPPED: usize = 0x4000
++const PAGES: usize = 16
++
++pub var registers: usize = 0 // (per run)
++var store: usize = 0 // (per run)
++
++// What the test asks (written by it, read by the card's thread).
++pub var lbads: u32 = 9 // (per run)
++pub var metadata: u32 = 0 // (per run)
++pub var flbas: u32 = 0 // (per run)
++// How many I/O commands to come are held back.
++pub var hold: u32 = 0 // (per run)
++// The held commands are to be finished now (cleared when they are).
++pub var release_held: u32 = 0 // (per run)
++// A completion nobody asked for goes before the next command's own.
++pub var stray: u32 = 0 // (per run)
++// CC.EN cleared: the controller stays ready.
++pub var stuck: u32 = 0 // (per run)
++// The shutdown is never finished.
++pub var sleepless: u32 = 0 // (per run)
++var stopping: u32 = 0 // (per run)
++
++// What it saw: a letter for each thing the driver did, in order: E
++// enabled, R reset, I an identify of the namespace, i of the controller, Q
++// and q the I/O queues made (submission, completion), D and d deleted, S the shutdown asked for, f a flush, r a read, w
++// a write; and h for each command held.
++pub var story: [256]u8 = undefined // (per run)
++pub var told: u32 = 0 // (per run)
++
++fn tell(letter: u8) -> void {
++    const at = told
++    if at >= 256 { return }
++    story[at] = letter
++    @atomicStore(u32, &told, at + 1, release)
++}
++
++// Whether the story from letter `from` on is `text`.
++pub fn did(from: usize, text: []const u8) -> bool {
++    const end = @intCast(usize, @atomicLoad(u32, &told, acquire))
++    if end - from != text.length { return false }
++    var k: usize = 0
++    while k < text.length {
++        if story[from + k] != text[k] { return false }
++        k += 1
++    }
++    return true
++}
++
++fn get(offset: usize) -> u32 { return @atomicLoad(u32, device_memory.wordAt(registers + offset), acquire) }
++fn set(offset: usize, value: u32) -> void { @atomicStore(u32, device_memory.wordAt(registers + offset), value, release) }
++fn wide(offset: usize) -> usize { return @intCast(usize, get(offset)) | (@intCast(usize, get(offset + 4)) << 32) }
++
++fn field(at: [*]const u8, offset: usize) -> usize {
++    return @intCast(usize, at[offset]) | (@intCast(usize, at[offset + 1]) << 8) | (@intCast(usize, at[offset + 2]) << 16) | (@intCast(usize, at[offset + 3]) << 24)
++}
++fn longField(at: [*]const u8, offset: usize) -> usize { return field(at, offset) | (field(at, offset + 4) << 32) }
++
++const Command = struct {
++    queue: usize
++    opcode: usize
++    id: usize
++    prp1: usize
++    prp2: usize
++    cdw10: usize
++    cdw11: usize
++    cdw12: usize
++}
++
++var submission: [2]usize = undefined // (per run)
++var completion: [2]usize = undefined // (per run)
++var entries: usize = 0 // (per run)
++var head: [2]usize = undefined // (per run)
++var tail: [2]usize = undefined // (per run)
++var phase: [2]u32 = undefined // (per run)
++var ready = false // (per run)
++var waited = false // (per run)
++var held: [8]Command = undefined // (per run)
++var heldCount: usize = 0 // (per run)
++
++// A completion on `queue`: its last word with a single store (the phase
++// is what the driver looks at).
++fn complete(queue: usize, id: usize, status: usize) -> void {
++    const at = completion[queue] + tail[queue] * 16
++    const entry = device_memory.bytesAt(at)
++    var k: usize = 0
++    while k < 12 {
++        entry[k] = 0
++        k += 1
++    }
++    entry[8] = @intCast(u8, head[queue])
++    entry[10] = @intCast(u8, queue)
++    @atomicStore(u32, device_memory.wordAt(@intFromPtr(entry) + 12), @intCast(u32, id | (status << 17)) | (phase[queue] << 16), release)
++    tail[queue] += 1
++    if tail[queue] == entries {
++        tail[queue] = 0
++        phase[queue] = phase[queue] ^ 1
++    }
++}
++
++// The byte `at` of a command's data, by its two pointers (the second one a
++// list when the data goes over more than two pages).
++fn dataByte(command: *const Command, length: usize, at: usize) -> *u8 {
++    const page = at / 4096
++    var frame = command.*.prp1
++    if page > 0 {
++        frame = if length <= 8192 { command.*.prp2 } else { longField(device_memory.bytesAt(command.*.prp2), (page - 1) * 8) }
++    }
++    return unsafe { @ptrFromInt(*u8, @intFromPtr(device_memory.bytesAt(frame)) + at % 4096) }
++}
++
++fn put32(at: [*]u8, offset: usize, value: usize) -> void {
++    at[offset] = @intCast(u8, value & 255)
++    at[offset + 1] = @intCast(u8, (value >> 8) & 255)
++    at[offset + 2] = @intCast(u8, (value >> 16) & 255)
++    at[offset + 3] = @intCast(u8, (value >> 24) & 255)
++}
++
++fn execute(command: *const Command) -> void {
++    var status: usize = 0
++    if command.*.queue == 0 {
++        const data = device_memory.bytesAt(command.*.prp1)
++        if command.*.opcode == 0x05 {
++            tell(113)
++            completion[1] = command.*.prp1
++            tail[1] = 0
++            phase[1] = 1
++        } else if command.*.opcode == 0x01 {
++            tell(81)
++            submission[1] = command.*.prp1
++            head[1] = 0
++        } else if command.*.opcode == 0x00 {
++            tell(68)
++        } else if command.*.opcode == 0x04 {
++            tell(100)
++        } else if command.*.opcode == 0x06 && command.*.cdw10 == 1 {
++            tell(105)
++            // (RTD3E: a quarter of a second.)
++            put32(data, 88, 250000)
++        } else if command.*.opcode == 0x06 {
++            tell(73)
++            const format = (flbas & 0xF) | ((flbas >> 1) & 0x30)
++            put32(data, 0, BLOCKS)
++            put32(data, 4, 0)
++            data[25] = 63
++            data[26] = @intCast(u8, flbas)
++            // (Every other format is one of 512 bytes a block.)
++            var k: usize = 0
++            while k < 64 {
++                put32(data, 128 + k * 4, 9 << 16)
++                k += 1
++            }
++            put32(data, 128 + @intCast(usize, format) * 4, @intCast(usize, (lbads << 16) | metadata))
++        } else {
++            status = 1
++        }
++    } else if command.*.opcode == 0 {
++        tell(102)
++    } else {
++        const writing = command.*.opcode == 1
++        tell(if writing { 119 } else { 114 })
++        const first = command.*.cdw10 | (command.*.cdw11 << 32)
++        const count = (command.*.cdw12 & 0xFFFF) + 1
++        const disk = unsafe { @ptrFromInt([*]u8, store) }
++        if first + count > BLOCKS {
++            status = 0x80
++        } else {
++            var k: usize = 0
++            while k < count * 512 {
++                const byte = dataByte(command, count * 512, k)
++                if writing { disk[first * 512 + k] = byte.* } else { byte.* = disk[first * 512 + k] }
++                k += 1
++            }
++        }
++    }
++    complete(command.*.queue, command.*.id, status)
++}
++
++fn take(queue: usize) -> void {
++    const entry = device_memory.bytesAt(submission[queue] + head[queue] * 64)
++    const command = Command.{
++        .queue = queue,
++        .opcode = field(entry, 0) & 0xFF,
++        .id = field(entry, 0) >> 16,
++        .prp1 = longField(entry, 24),
++        .prp2 = longField(entry, 32),
++        .cdw10 = field(entry, 40),
++        .cdw11 = field(entry, 44),
++        .cdw12 = field(entry, 48)
++    }
++    head[queue] = (head[queue] + 1) % entries
++    if queue == 1 && @atomicLoad(u32, &hold, acquire) != 0 {
++        hold -= 1
++        tell(104)
++        held[heldCount] = command
++        heldCount += 1
++        // The driver's deadline passes (nvme.mlx's COMMAND_MS).
++        device_memory.pass(31000)
++        return
++    }
++    if queue == 1 && @atomicLoad(u32, &stray, acquire) != 0 {
++        stray = 0
++        complete(queue, (command.id + 1000) & 0xFFFF, 0)
++        // (Long enough for the driver to take it for its own.)
++        var k: usize = 0
++        while k < 200000 {
++            @pause()
++            k += 1
++        }
++    }
++    execute(&command)
++}
++
++fn step() -> void {
++    const control = get(0x14)
++    if control & 1 == 0 {
++        if ready && @atomicLoad(u32, &stuck, acquire) == 0 {
++            tell(82)
++            ready = false
++            heldCount = 0
++            // (A reset clears the doorbells.)
++            var k: usize = 0
++            while k < 4 {
++                set(0x1000 + k * 4, 0)
++                k += 1
++            }
++            set(0x1C, 0)
++        } else if ready && !waited {
++            // (Past the driver's deadline for it, CAP.TO.)
++            waited = true
++            device_memory.pass(31000)
++        }
++        return
++    }
++    waited = false
++    if !ready {
++        entries = @intCast(usize, get(0x24) & 0xFFF) + 1
++        submission[0] = wide(0x28)
++        completion[0] = wide(0x30)
++        head[0] = 0
++        tail[0] = 0
++        phase[0] = 1
++        submission[1] = 0
++        head[1] = 0
++        ready = true
++        tell(69)
++        set(0x1C, 1)
++        return
++    }
++    if (control >> 14) & 3 == 1 && (get(0x1C) >> 2) & 3 == 0 {
++        tell(83)
++        set(0x1C, if @atomicLoad(u32, &sleepless, acquire) != 0 { 5 } else { 9 })
++        if sleepless != 0 { device_memory.pass(61000) }
++    }
++    if @atomicLoad(u32, &release_held, acquire) != 0 {
++        var k: usize = 0
++        while k < heldCount {
++            execute(&held[k])
++            k += 1
++        }
++        heldCount = 0
++        @atomicStore(u32, &release_held, 0, release)
++    }
++    if head[0] != @intCast(usize, get(0x1000)) { take(0) }
++    if submission[1] != 0 && head[1] != @intCast(usize, get(0x1008)) { take(1) }
++}
++
++fn run(unused: usize) -> void {
++    var idle: usize = 0
++    while @atomicLoad(u32, &stopping, acquire) == 0 {
++        step()
++        idle += 1
++        if idle % 64 == 0 { sync.yield() } else { @pause() }
++    }
++}
++
++var worker: thread.RawThread = undefined // (per run)
++
++// The card, on, as a firmware leaves it (ready, nothing of ours in it).
++pub fn start() -> bool {
++    registers = device_memory.pages(PAGES)
++    store = device_memory.pages(BLOCKS * 512 / 4096)
++    if registers == 0 || store == 0 { return false }
++    const disk = unsafe { @ptrFromInt([*]u8, store) }
++    var k: usize = 0
++    while k < BLOCKS * 512 {
++        disk[k] = blockByte(k / 512)
++        k += 1
++    }
++    // CAP: 64 entries a queue, ready within 60 half seconds.
++    set(0x00, 63 | (60 << 24))
++    set(0x04, 0)
++    return thread.spawnRawInto(thread.Start.default(run, 0), &worker) == thread.Spawned.started
++}
++
++pub fn stop() -> void {
++    @atomicStore(u32, &stopping, 1, release)
++    worker.join()
++}
++
++// The doorbells' stride (CAP.DSTRD).
++pub fn setStride(dstrd: usize) -> void { set(0x04, @intCast(u32, dstrd)) }
++
++// What every byte of a block is before anybody writes it.
++pub fn blockByte(block: usize) -> u8 { return @intCast(u8, (block * 7 + 3) & 0xFF) }
+-- 
+2.43.0
+
+
+From 85a064f786d791e5075b2233c195cc68a0416dc2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:18:08 +0000
+Subject: [PATCH 2/7] power: the NVMe disks are told before the power goes
+
+system_power committed the volumes and switched the machine off without
+the shutdown the NVMe specification asks for, so every power off counted
+as an unsafe one at the disk, and some controllers go through a longer
+recovery at the next start. Once the other processors and the card's
+engines are stopped, every NVMe controller has its I/O queues deleted
+(submission, then completion) and is told by CC.SHN; all are told before
+the first is waited for (as long as Identify Controller's RTD3E says, 5
+to 60 seconds). The log says how many finished.
+
+tools/check_brix_init.sh has an NVMe disk now: the kernel's line, and
+QEMU's own trace of the two deletions and the notification, in order.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/README.md        | 12 +++++++++++-
+ projects/brix/kernel/disk.mlx  | 10 ++++++++++
+ projects/brix/kernel/power.mlx | 14 +++++++++++++-
+ tools/check_brix_init.sh       | 18 +++++++++++++++---
+ 4 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/projects/brix/README.md b/projects/brix/README.md
+index ec853c94b..c536f10f9 100644
+--- a/projects/brix/README.md
++++ b/projects/brix/README.md
+@@ -846,6 +846,16 @@ USB Legacy Support). A device's registers are mapped by
+ (a 64-bit BAR the firmware put high, as OVMF does with the xHCI's) in a
+ window of the kernel's own.
+ 
++An NVMe command that has no answer within 30 seconds ("nvme: a command
++got no answer") may still be finished, and still write its data, later:
++the driver gives the controller nothing more until it was reset ("its
++controller was reset, the disk goes on": that one access failed, as on a
++SATA disk). When the reset does not come about, or the next command has
++no answer either, the disk is taken offline: every access fails at once.
++A namespace whose format has metadata beside its blocks is not driven,
++and the log says so. Before the power goes every NVMe disk's controller
++is told and waited for (system_power, kernel/disk.mlx's shutdown).
++
+ The network controller and the USB controllers raise their interrupts as
+ messages (MSI, or MSI-X where a controller has only that: `Pci.enableMsi`,
+ `Pci.enableMsix`) to vectors of their own on the first processor's local
+@@ -3732,7 +3742,7 @@ The pieces:
+     the first process (impulse, or flux without it), started again
+     (every other process ending) when it exits or faults; power.mlx:
+     system_power (the volumes committed, the other processors stopped,
+-    then halt, power off or restart); acpi.mlx: the firmware's tables
++    the NVMe disks told, then halt, power off or restart); acpi.mlx: the firmware's tables
+     read (never run), for smp.mlx's processors and for the system's end.
+ 
+ The machine is powered off by ACPI's soft off (S5): the sleep type the
+diff --git a/projects/brix/kernel/disk.mlx b/projects/brix/kernel/disk.mlx
+index e38cfdba9..3879f8341 100644
+--- a/projects/brix/kernel/disk.mlx
++++ b/projects/brix/kernel/disk.mlx
+@@ -68,6 +68,16 @@ fn register(kind: u8, index: usize) -> void {
+     diskCount += 1
+ }
+ 
++// The disks told that the power goes, the last thing before it does (the
++// volumes are committed, nobody reads or writes any more): the NVMe
++// controllers, which want to be told and are waited for (nvme.mlx). A
++// SATA or virtio disk is flushed by the commit and asks for no more. How
++// many were told, and how many finished.
++pub fn shutdown() -> (usize, usize) {
++    const told = nvme.count()
++    return -> (told, nvme.shutdownAll())
++}
++
+ // Every driver's disks, in order: the ground block.mlx stands on.
+ pub fn probeAll() -> void {
+     diskCount = 0
+diff --git a/projects/brix/kernel/power.mlx b/projects/brix/kernel/power.mlx
+index 4b682ffbd..56057d8e1 100644
+--- a/projects/brix/kernel/power.mlx
++++ b/projects/brix/kernel/power.mlx
+@@ -1,5 +1,6 @@
+ // The system's end, asked for by the first process (system_power, call
+-// 50): every volume committed, every other processor stopped, then the
++// 50): every volume committed, every other processor stopped, the disks
++// that ask for it told (NVMe's shutdown notification), then the
+ // machine halted (0), powered off (1) or restarted (2). Only the first
+ // process may ask (the init).
+ //
+@@ -28,6 +29,7 @@ const clock = @import("./clock.mlx")
+ const console = @import("./console.mlx")
+ const keyboard = @import("./keyboard.mlx")
+ const volume = @import("./volume.mlx")
++const disk = @import("./disk.mlx")
+ const scheduler = @import("./scheduler.mlx")
+ const gpu = @import("./gpu.mlx")
+ const Process = @import("./process.mlx").Process
+@@ -353,6 +355,16 @@ pub fn act(p: *Process, kind: usize) -> isize {
+     // The GPU's engines that read the system's memory stopped (the way
+     // down: gpu.mlx's stopEngines; nothing when none was started).
+     gpu.stopEngines()
++    // (No other processor asks a disk for anything any more, and what this
++    // one had to write is committed.)
++    const disks = disk.shutdown()
++    if disks.0 != 0 {
++        out.write("brixOS: the NVMe disks shut down (")
++        out.decimal(disks.1)
++        out.write(" of ")
++        out.decimal(disks.0)
++        out.write(")\n")
++    }
+     if kind == POWEROFF {
+         out.write("brixOS: powering off\n")
+         powerOff()
+diff --git a/tools/check_brix_init.sh b/tools/check_brix_init.sh
+index 60e7f26b4..84ffe25b6 100755
+--- a/tools/check_brix_init.sh
++++ b/tools/check_brix_init.sh
+@@ -7,9 +7,11 @@
+ # file, the serial console's shell, a sleeper), holds the screen for the
+ # splash's minimum before mlx-console takes it, answers impulsectl over
+ # its FIFO (status, stop, start, a message for the screen), shows the
+-# shutdown on the screen and powers the machine off through system_power. The screen is dumped through QEMU's monitor: the splash's
+-# picture while the services start, then mlx-console's prompt, pixel for
+-# pixel what the host draws for it.
++# shutdown on the screen and powers the machine off through system_power,
++# its NVMe disk told first (QEMU's own trace says that the notification
++# came: kernel/nvme.mlx, beginShutdown). The screen is dumped through
++# QEMU's monitor: the splash's picture while the services start, then
++# mlx-console's prompt, pixel for pixel what the host draws for it.
+ #
+ #   tools/check_brix_init.sh [compiler]
+ set -euo pipefail
+@@ -124,7 +126,10 @@ PY
+ rm -f "$work/input"
+ mkfifo "$work/input"
+ : > "$work/serial.txt"
++truncate -s 4M "$work/nvme.img"
+ qemu-system-x86_64 -m 256M -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot -cpu max -serial stdio \
++    -drive id=nvm,file="$work/nvme.img",format=raw,if=none -device nvme,serial=brixnvme,drive=nvm \
++    -trace pci_nvme_del_sq -trace pci_nvme_del_cq -trace pci_nvme_mmio_shutdown_set -D "$work/trace.txt" \
+     -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
+ qemu_pid=$!
+ exec 3> "$work/input"
+@@ -234,4 +239,11 @@ for (( i = 0; i < 100; i++ )); do kill -0 "$qemu_pid" 2> /dev/null || break; sle
+ kill -0 "$qemu_pid" 2> /dev/null && fail "QEMU did not power off"
+ qemu_pid=
+ echo "ok   impulsectl poweroff stops the services and the kernel powers the machine off (system_power)"
++output | to_end grep -q '^brixOS: the NVMe disks shut down (1 of 1)$' || fail "the kernel does not say that the NVMe disk was shut down"
++# (Some builds of QEMU have no traces to a file: the kernel's line alone.)
++if [[ -s $work/trace.txt ]]; then
++    seen=$(grep -o 'pci_nvme_del_sq\|pci_nvme_del_cq\|pci_nvme_mmio_shutdown_set' "$work/trace.txt" | tr '\n' ' ')
++    [[ $seen == 'pci_nvme_del_sq pci_nvme_del_cq pci_nvme_mmio_shutdown_set ' ]] || fail "the NVMe controller saw \"$seen\", not its queues deleted and then the shutdown"
++fi
++echo "ok   the NVMe disk's queues deleted, its controller told of the shutdown and waited for, before the power goes"
+ echo PASS
+-- 
+2.43.0
+
+
+From 4dbec2245ac48b2389b40b559adc143e4296b2f1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:26:41 +0000
+Subject: [PATCH 3/7] usb: a wait has one end whatever else moves; a slot's
+ pages go back when the controller let go of it
+
+- The wait for a command or a control transfer took its second (three at
+  the boot) anew at every event, and a mouse that moves has one every few
+  milliseconds: with a command the controller never finished, the kernel
+  was held for as long as somebody moved the mouse. The deadline is taken
+  once, at the wait's beginning.
+- A device that went, or could not be brought up, had its pages given
+  back whether or not the controller had answered Disable Slot, and its
+  entry in the device context array made 0: a command it still had
+  (Address Device, Configure Endpoint) then read and wrote pages that
+  were somebody else's, or address 0. Pages and entry stay the
+  controller's now unless it says that it let go of the slot, and the log
+  says so. The same for the ring of an endpoint whose Configure Endpoint
+  got no answer, and for a hub's status ring.
+- A controller that wants more than 512 scratchpad buffers is refused:
+  the array of their addresses is one page, the rest went into the page
+  behind it.
+
+Test: tests/756_kernel_xhci_runtime.mlx, the driver built for the host
+against a controller played by a thread (tests/support/xhci_card.mlx),
+which looks up the holder of every page it is sent to. Before the change:
+exit 12 and 15 (the wait), 25 and 32 (the pages), 50 (1023 buffers).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/README.md           |   4 +-
+ projects/brix/kernel/usb.mlx      | 106 ++++++---
+ tests/756_kernel_xhci_runtime.mlx | 208 +++++++++++++++++
+ tests/run_std_modules.sh          |   5 +
+ tests/support/device_memory.mlx   |  18 +-
+ tests/support/xhci_card.mlx       | 366 ++++++++++++++++++++++++++++++
+ 6 files changed, 672 insertions(+), 35 deletions(-)
+ create mode 100644 tests/756_kernel_xhci_runtime.mlx
+ create mode 100644 tests/support/xhci_card.mlx
+
+diff --git a/projects/brix/README.md b/projects/brix/README.md
+index c536f10f9..80a2a6620 100644
+--- a/projects/brix/README.md
++++ b/projects/brix/README.md
+@@ -839,7 +839,9 @@ PS/2 there). Each wait is a deadline on the clock (clock.Deadline), never
+ a count of register reads, which is a blink on one machine and minutes
+ on another, and each step that fails says so with what it saw ("ahci:
+ port 4: the device stays busy (SSTS ... TFD ...)", "usb: port 3.2: the
+-device takes no address (completion code 4)"). A controller is taken
++device takes no address (completion code 4)"). What a controller that
++gave no answer may still write to stays its own: a USB slot's pages go
++back when the controller let go of the slot. A controller is taken
+ from the firmware first where it says it holds it (AHCI's BOHC, xHCI's
+ USB Legacy Support). A device's registers are mapped by
+ `memory.Device.map`: below 511 GiB at the kernel's direct offset, beyond
+diff --git a/projects/brix/kernel/usb.mlx b/projects/brix/kernel/usb.mlx
+index 7dd493690..f218b2769 100644
+--- a/projects/brix/kernel/usb.mlx
++++ b/projects/brix/kernel/usb.mlx
+@@ -154,6 +154,19 @@ const Ring = struct {
+     }
+ }
+ 
++// The wait for a command's or a control transfer's end: one deadline from
++// its beginning, whatever events of other devices come meanwhile (they
++// are taken on the way). With the time begun anew at each event, a
++// command the controller never finished held the kernel for as long as
++// somebody moved a mouse. What stands in the event ring already when the
++// deadline passes is still looked at, a ring's worth of events at most.
++const Wait = struct {
++    deadline: Deadline
++    late: usize
++
++    fn begin() -> Wait { return Wait.{ .deadline = Deadline.after(if booting { BOOT_EVENT_MS } else { EVENT_MS }), .late = 0 } }
++}
++
+ // The keyboards and mice of a controller and how many controllers
+ // (usblimits.mlx: keysources.mlx has a source for each keyboard there can
+ // be), its devices with a slot (hubs among them), the ports of its own
+@@ -330,7 +343,7 @@ pub const Xhci = struct {
+     }
+ 
+     // Brings the controller up: reset, the command and event rings, run.
+-    fn start(self: *Self) -> bool {
++    pub fn start(self: *Self) -> bool {
+         const caplength = @intCast(usize, self.cap8(0x00) & 0xFF)
+         self.*.opBase = self.*.regs + caplength
+         self.*.rtBase = self.*.regs + @intCast(usize, self.cap32(0x18) & 0xFFFFFFE0)
+@@ -362,6 +375,16 @@ pub const Xhci = struct {
+                 return false
+             }
+         }
++        // The scratchpad buffers the controller wants, if any: their array
++        // is one page here (512 of them; the field can say 1023).
++        const hcs2 = self.cap32(0x08)
++        const scratchpads = @intCast(usize, ((hcs2 >> 21) & 0x1F) << 5 | ((hcs2 >> 27) & 0x1F))
++        if scratchpads > Page.SIZE / 8 {
++            console.out.write("usb: a controller that wants ")
++            console.out.decimal(scratchpads)
++            console.out.write(" scratchpad buffers is not driven\n")
++            return false
++        }
+         const frames = memory.allFrames()
+         self.*.dcbaa = frames.allocate()
+         const commandBase = frames.allocate()
+@@ -371,9 +394,6 @@ pub const Xhci = struct {
+         Bytes.zeroWords(layout.Memory.virtual(self.*.dcbaa), Page.SIZE)
+         Bytes.zeroWords(layout.Memory.virtual(self.*.event), Page.SIZE)
+         Bytes.zeroWords(layout.Memory.virtual(self.*.erst), Page.SIZE)
+-        // Scratchpad buffers, if the controller wants any.
+-        const hcs2 = self.cap32(0x08)
+-        const scratchpads = @intCast(usize, ((hcs2 >> 21) & 0x1F) << 5 | ((hcs2 >> 27) & 0x1F))
+         if scratchpads > 0 {
+             const array = frames.allocate()
+             if array == 0 { return false }
+@@ -486,13 +506,17 @@ pub const Xhci = struct {
+         }
+     }
+ 
+-    // Waits for the next event with our cycle; returns whether one came and
+-    // leaves its four dwords in `out` (a 4-word buffer).
+-    fn nextEvent(self: *Self, out: *[4]usize) -> bool {
++    // Waits for the next event with our cycle, no longer than `wait` has
++    // left; returns whether one came and leaves its four dwords in `out`
++    // (a 4-word buffer).
++    fn nextEvent(self: *Self, out: *[4]usize, wait: *Wait) -> bool {
+         const trb = Bytes.pointer(layout.Memory.virtual(self.*.event) + self.*.eventDequeue * 16)
+-        const deadline = Deadline.after(if booting { BOOT_EVENT_MS } else { EVENT_MS })
+         while Bytes.read32(trb, 12) & 1 != self.*.eventCycle {
+-            if deadline.passed() { return false }
++            if wait.*.deadline.passed() { return false }
++        }
++        if wait.*.deadline.passed() {
++            wait.*.late += 1
++            if wait.*.late > RING_SIZE { return false }
+         }
+         self.take(trb, out)
+         return true
+@@ -531,7 +555,8 @@ pub const Xhci = struct {
+         const addr = self.*.command.push(d0, 0, control)
+         self.doorbell(0).* = 0
+         var event: [4]usize = undefined
+-        while self.nextEvent(&event) {
++        var wait = Wait.begin()
++        while self.nextEvent(&event, &wait) {
+             if (event[3] >> 10) & 0x3F == EV_COMMAND_COMPLETE && (event[0] | (event[1] << 32)) == addr {
+                 // Completion code in status bits 24-31, slot id in control
+                 // bits 24-31.
+@@ -692,7 +717,8 @@ fn controlTransfer(self: *Xhci, ring: *Ring, slot: usize, requestType: usize, re
+     const last = ring.push(0, 0, (statusDir << 16) | (TRB_STATUS << 10) | TRB_IOC)
+     self.doorbell(slot).* = 1
+     var event: [4]usize = undefined
+-    while self.nextEvent(&event) {
++    var wait = Wait.begin()
++    while self.nextEvent(&event, &wait) {
+         if (event[3] >> 10) & 0x3F == EV_TRANSFER && (event[3] >> 24) & 0xFF == slot && (event[3] >> 16) & 0x1F == 1 {
+             const code = (event[2] >> 24) & 0xFF
+             if code != 1 && code != 13 { return REFUSED }
+@@ -847,25 +873,38 @@ fn discard(self: *Xhci, index: usize) -> void {
+         }
+         k += 1
+     }
+-    // (The controller lets go of the slot's contexts and rings with the
+-    // command; only then are their pages anyone else's.)
+-    _ = self.runCommand(0, (TRB_DISABLE_SLOT << 10) | (device.*.slot << 24))
+-    Bytes.write64(Bytes.pointer(layout.Memory.virtual(self.*.dcbaa)), device.*.slot * 8, 0)
++    // The controller lets go of the slot's contexts and rings with the
++    // command (11: the slot is not enabled, there is nothing to let go);
++    // only then are their pages anyone else's. Without its word, or once
++    // it is left alone, they stay its own, the place it finds the slot's
++    // context by too: a command or a transfer about the slot may still be
++    // done, and it would write to them.
++    const answer = self.runCommand(0, (TRB_DISABLE_SLOT << 10) | (device.*.slot << 24)) & 0xFF
++    const released = answer == 1 || answer == 11
++    if released {
++        Bytes.write64(Bytes.pointer(layout.Memory.virtual(self.*.dcbaa)), device.*.slot * 8, 0)
++    } else {
++        gaveUp(device.*.place, "the controller does not let go of the slot, its memory stays the controller's", answer)
++    }
+     k = 0
+     while k < MAX_HID {
+         const hid = &self.*.hids[k]
+         if !hid.*.present && hid.*.device == index && hid.*.report != 0 {
+-            give(hid.*.ring.base)
+-            give(hid.*.report)
++            if released {
++                give(hid.*.ring.base)
++                give(hid.*.report)
++            }
+             hid.*.report = 0
+         }
+         k += 1
+     }
+-    if device.*.statusEndpoint != 0 { give(device.*.status.base) }
+-    give(device.*.context)
+-    give(device.*.input)
+-    give(device.*.ep0.base)
+-    give(device.*.buffer)
++    if released {
++        give(device.*.status.base)
++        give(device.*.context)
++        give(device.*.input)
++        give(device.*.ep0.base)
++        give(device.*.buffer)
++    }
+     device.*.used = false
+ }
+ 
+@@ -1041,7 +1080,7 @@ fn hubStep(self: *Xhci, index: usize, timed: bool) -> void {
+ // endpoint that ended a transfer with an error asked again (after a
+ // reset when the error halted it; three times in a row at most: a device
+ // that is gone fails every time, until its port says so).
+-fn serve(self: *Xhci, timed: bool) -> void {
++pub fn serve(self: *Xhci, timed: bool) -> void {
+     if !self.*.present { return }
+     var event: [4]usize = undefined
+     while self.pollEvent(&event) { self.dispatch(&event) }
+@@ -1062,10 +1101,10 @@ fn serve(self: *Xhci, timed: bool) -> void {
+                     _ = restart(self, device.*.slot, device.*.statusEndpoint, &device.*.status)
+                     postStatus(self, device)
+                 } else {
+-                    // (Asked about its ports now and then from here on.)
++                    // (Asked about its ports now and then from here on.
++                    // The ring stays the slot's: discard.)
+                     device.*.statusEndpoint = 0
+                     device.*.lookAt = 0
+-                    give(device.*.status.base)
+                 }
+             }
+         }
+@@ -1142,6 +1181,7 @@ fn bringUp(self: *Xhci, place: Place, parent: usize, port: usize) -> usize {
+     device.*.poweredAt = 0
+     device.*.changed = 0
+     device.*.statusEndpoint = 0
++    device.*.status.base = 0
+     device.*.statusErrors = 0
+     device.*.statusStopped = false
+     device.*.lookAt = 0
+@@ -1340,7 +1380,19 @@ fn bringUp(self: *Xhci, place: Place, parent: usize, port: usize) -> usize {
+         Bytes.write32(contextAt(inctx, 0, cs), 4, 0x1 | (@intCast(usize, 1) << @intCast(u6, dci)))
+         slotContext(inctx, cs, place, entries, 0, 0)
+         interruptContext(inctx, cs, dci, intervalOf(speed, ifInt[k]), ifPacket[k], ringBase)
++        const hid = &self.*.hids[which]
+         const configured = self.runCommand(inctx, (TRB_CONFIGURE_ENDPOINT << 10) | (slot << 24))
++        if configured & 0xFF == 0 {
++            // No answer: the controller may still take the endpoint and
++            // its ring, and still reads the input context. They go back
++            // with the slot.
++            gaveUp(place, "the controller does not say whether it takes the endpoint", 0)
++            hid.*.device = index
++            hid.*.ring = intring
++            hid.*.report = report
++            discard(self, index)
++            return NONE
++        }
+         if configured & 0xFF != 1 {
+             console.out.write("usb: configure-endpoint failed, dci ")
+             console.out.decimal(dci)
+@@ -1354,7 +1406,6 @@ fn bringUp(self: *Xhci, place: Place, parent: usize, port: usize) -> usize {
+         }
+         // (A device may refuse either and is read all the same: many
+         // know only the boot protocol, or no idle rate.)
+-        const hid = &self.*.hids[which]
+         // A mouse says where its reports have what (its report
+         // descriptor): many send no boot protocol's three bytes whatever
+         // they are told (reports with a number in front, 16-bit
+@@ -1470,10 +1521,11 @@ fn startHub(self: *Xhci, index: usize, configValue: usize, endpoint: usize, inte
+         Bytes.write32(contextAt(inctx, 0, cs), 4, 0x1)
+         slotContext(inctx, cs, place, 1, ports, thinkTime)
+     }
++    // (The ring goes back with the slot, whatever becomes of the command:
++    // discard.)
+     const told = self.runCommand(inctx, (TRB_CONFIGURE_ENDPOINT << 10) | (hub.*.slot << 24))
+     if told & 0xFF != 1 {
+         gaveUp(place, "the controller does not take the slot as a hub's", told & 0xFF)
+-        give(ring)
+         return false
+     }
+     sayPlace(place)
+diff --git a/tests/756_kernel_xhci_runtime.mlx b/tests/756_kernel_xhci_runtime.mlx
+new file mode 100644
+index 000000000..dab9c3a2e
+--- /dev/null
++++ b/tests/756_kernel_xhci_runtime.mlx
+@@ -0,0 +1,208 @@
++// The USB driver (projects/brix/kernel/usb.mlx, built for the host)
++// against an xHCI controller played by a thread
++// (tests/support/xhci_card.mlx), what it does when the controller does not
++// answer:
++// - a mouse plugged in is brought up and its reports are taken; pulled
++//   out, its slot goes back and its pages with it (every one: as many are
++//   free as before);
++// - a second mouse plugged in while the first one moves, and the
++//   controller never finishes the command about it: the kernel waits its
++//   second, not as long as the mouse moves (80 seconds here; the wait
++//   began anew at every event). The same for a control transfer the device does
++//   not answer;
++// - Address Device not answered, nor the Disable Slot after it: the slot's
++//   pages stay the controller's, and its entry in the device context
++//   array: the controller does both commands later, and reaches no page
++//   that is somebody else's. (They were given back at once, the entry
++//   made 0.) Then the same with Configure Endpoint. Address Device
++//   refused by a controller that lets go of the slot: the pages go back;
++// - a controller that wants 1023 scratchpad buffers is refused (its array
++//   is one page, 512 of them; the others went into the page behind it),
++//   one that wants 512 is not.
++// Exits 13.
++const std = @import("std")
++const usb = @import("../projects/brix/kernel/usb.mlx")
++const memory = @import("../projects/brix/kernel/memory.mlx")
++const console = @import("../projects/brix/kernel/console.mlx")
++const device_memory = @import("./support/device_memory.mlx")
++const card = @import("./support/xhci_card.mlx")
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++const ENABLE_SLOT: u32 = 9
++const ADDRESS_DEVICE: u32 = 11
++const CONFIGURE_ENDPOINT: u32 = 12
++const SECOND: usize = 1000000000
++
++var controller: usb.Xhci = undefined // (per run)
++
++// The controller brought up anew, nothing plugged in.
++fn boot() -> bool {
++    var k: usize = 0
++    while k < card.plugged.length {
++        @atomicStore(u32, &card.plugged[k], 0, release)
++        k += 1
++    }
++    @atomicStore(u32, &card.moves, 0, release)
++    @atomicStore(u32, &card.stand, 0, release)
++    @atomicStore(u32, &card.mute, 0, release)
++    @atomicStore(u32, &card.addressCode, 1, release)
++    controller.present = false
++    controller.index = 0
++    controller.regs = card.registers
++    if !controller.start() { return false }
++    controller.present = true
++    card.settle()
++    return true
++}
++
++fn plug(port: usize, there: bool) -> void {
++    @atomicStore(u32, &card.plugged[port], if there { 1 } else { 0 }, release)
++    card.settle()
++}
++
++fn mice() -> usize {
++    var count: usize = 0
++    var k: usize = 0
++    while k < usb.MAX_HID {
++        if controller.hids[k].present { count += 1 }
++        k += 1
++    }
++    return count
++}
++
++// Rounds of the driver's work, a tick of the timer (10 ms) apart, until it
++// reads `count` mice; whether it does within a few seconds.
++fn until(count: usize) -> bool {
++    var round: usize = 0
++    while round < 300 {
++        if mice() == count { return true }
++        device_memory.pass(10)
++        usb.serve(&controller, true)
++        card.settle()
++        round += 1
++    }
++    return false
++}
++
++// The longest a round of the driver's work takes, of `rounds`.
++fn longest(rounds: usize) -> usize {
++    var most: usize = 0
++    var round: usize = 0
++    while round < rounds {
++        const from = device_memory.now()
++        usb.serve(&controller, true)
++        const took = device_memory.now() - from
++        if took > most { most = took }
++        device_memory.pass(10)
++        card.settle()
++        round += 1
++    }
++    return most
++}
++
++fn free() -> usize { return memory.allFrames().freeBytes() }
++
++// The second mouse's bring-up while the first one moves: a round of the
++// driver is over in a few of its seconds (a command, or a transfer and
++// the Disable Slot after it), and the first one's reports were taken.
++fn heldWhileMoving() -> bool {
++    const before = @atomicLoad(u32, &card.said, acquire)
++    @atomicStore(u32, &card.moves, 10000, release)
++    plug(2, true)
++    const took = longest(40)
++    const left = @atomicLoad(u32, &card.moves, acquire)
++    @atomicStore(u32, &card.moves, 0, release)
++    return took < 30 * SECOND && left > 0 && @atomicLoad(u32, &card.said, acquire) - before > 50
++}
++
++// `kind` never done while the driver waits, then done after all.
++fn doneLate(kind: u32) -> u8 {
++    if !boot() { return 1 }
++    const strays = @atomicLoad(u32, &card.strays, acquire)
++    @atomicStore(u32, &card.stand, kind, release)
++    plug(1, true)
++    _ = longest(60)
++    if controller.present || @atomicLoad(u32, &card.standing, acquire) == 0 { return 2 }
++    // (What the kernel has to give goes to others meanwhile.)
++    var taken: [32]usize = undefined
++    var k: usize = 0
++    while k < 32 {
++        taken[k] = memory.allFrames().allocate()
++        k += 1
++    }
++    const done = @atomicLoad(u32, &card.commands, acquire)
++    @atomicStore(u32, &card.stand, 0, release)
++    card.settle()
++    if @atomicLoad(u32, &card.commands, acquire) - done < 2 { return 3 }
++    var result: u8 = 0
++    k = 0
++    while k < 32 {
++        // (Whoever has a page now finds it as it was given: zeros.)
++        if device_memory.bytesAt(taken[k])[0] != 0 { result = 4 }
++        memory.allFrames().free(taken[k])
++        k += 1
++    }
++    if @atomicLoad(u32, &card.strays, acquire) != strays { return 5 }
++    return result
++}
++
++fn check() -> u8 {
++    // A mouse, its reports, and gone again.
++    if !boot() { return 1 }
++    const before = free()
++    plug(1, true)
++    if !until(1) { return 2 }
++    @atomicStore(u32, &card.moves, 600, release)
++    _ = longest(700)
++    if @atomicLoad(u32, &card.moves, acquire) != 0 { return 3 }
++    plug(1, false)
++    if !until(0) { return 4 }
++    if free() != before || @atomicLoad(u32, &card.strays, acquire) != 0 { return 5 }
++
++    // The controller stands at the next slot's command, and the mouse
++    // moves; then a device that does not answer.
++    if !boot() { return 10 }
++    plug(1, true)
++    if !until(1) { return 11 }
++    @atomicStore(u32, &card.stand, ENABLE_SLOT, release)
++    if !heldWhileMoving() { return 12 }
++    if !boot() { return 13 }
++    plug(1, true)
++    if !until(1) { return 14 }
++    @atomicStore(u32, &card.mute, 2, release)
++    if !heldWhileMoving() { return 15 }
++
++    // Commands done after the driver gave up on them.
++    var late = doneLate(ADDRESS_DEVICE)
++    if late != 0 { return 20 + late }
++    late = doneLate(CONFIGURE_ENDPOINT)
++    if late != 0 { return 30 + late }
++
++    // Refused, and the slot let go: everything goes back.
++    if !boot() { return 40 }
++    const had = free()
++    const disabled = @atomicLoad(u32, &card.disabled, acquire)
++    @atomicStore(u32, &card.addressCode, 4, release)
++    plug(1, true)
++    _ = longest(60)
++    if mice() != 0 || !controller.present || @atomicLoad(u32, &card.disabled, acquire) - disabled != 3 { return 41 }
++    if free() != had { return 42 }
++
++    // Scratchpad buffers.
++    card.wantScratchpads(1023)
++    const log = console.logLength()
++    if boot() { return 50 }
++    if !device_memory.logged(log, "1023 scratchpad buffers is not driven") { return 51 }
++    card.wantScratchpads(512)
++    if !boot() { return 52 }
++    return 13
++}
++
++pub fn main() -> u8 {
++    if !device_memory.init() || !card.start() { return 90 }
++    const result = check()
++    card.stop()
++    if result == 13 { say("xhci: a wait has one end whatever else moves, a slot's pages go back when the controller let go of it\n") }
++    return result
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 3cd71b832..a5a061ce9 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -380,6 +380,10 @@
+ #                                       controller played by a thread:
+ #                                       commands without an answer, formats,
+ #                                       the shutdown
++#   tests/756_kernel_xhci_runtime.mlx   brixOS's USB driver against an xHCI
++#                                       controller played by a thread:
++#                                       commands and transfers without an
++#                                       answer, a slot's pages
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -596,6 +600,7 @@ run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, han
+ run 725_kernel_ps2_mouse_flick_runtime "a PS/2 mouse with a wheel moved faster than a packet counts (ps2mouse.mlx, built for the host): packets with either or both overflow bits and movement bytes of every value click nothing and stay in step (ids 3 and 4), say as far as a packet goes on the count that overflowed, the wheel, and the buttons of the packet before; each byte of a slow movement's packet lost once: in step again within a packet, no button, no jump; a mouse without a wheel as before"
+ run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui program (panel_input.mlx, wheelSteps): 15 pixels a notch, 1 to 20 notches in one event both ways, a shorter notch one step; fingers one step in their direction"
+ run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host against a controller played by a thread: a command without an answer within its 30 s (the clock moved on) fails, its late completion is not the next one's, the controller reset before it is given more; two in a row, or one that does not stop for its reset, take the disk offline, nothing more asked; a completion of no command of ours passed over; metadata beside the blocks, blocks of 1 byte or 64 KiB and doorbells past the mapped registers refused; the shutdown: both I/O queues deleted, CC.SHN, waited for, no command after it"
++run 756_kernel_xhci_runtime "brixOS's USB driver (usb.mlx), built for the host against an xHCI controller played by a thread: a mouse brought up, read, pulled out, every page back; a command and a control transfer without an answer waited for one second, not as long as another mouse moves; Address Device and Configure Endpoint done after the driver gave up reach no page that was given back, one refused with the slot let go leaves none behind; 1023 scratchpad buffers refused, 512 not"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+diff --git a/tests/support/device_memory.mlx b/tests/support/device_memory.mlx
+index 2588e5c6c..440c36baf 100644
+--- a/tests/support/device_memory.mlx
++++ b/tests/support/device_memory.mlx
+@@ -2,8 +2,9 @@
+ // (tests 755 and 756: nvme.mlx and usb.mlx against a device played by
+ // another thread): frames that Frames.allocate hands out, from pages of
+ // the test's own seen at the addresses the kernel's view gives them, and
+-// a clock the test can move ahead, so that a wait of 30 seconds is over
+-// without anybody waiting.
++// a clock that goes slowly by itself (a thread that is not run for a
++// moment on a busy machine is not late) and that the test moves ahead, so
++// that a wait of 30 seconds is over without anybody waiting.
+ const memory = @import("../../projects/brix/kernel/memory.mlx")
+ const clock = @import("../../projects/brix/kernel/clock.mlx")
+ const cpu = @import("../../projects/brix/kernel/cpu.mlx")
+@@ -11,9 +12,12 @@ const console = @import("../../projects/brix/kernel/console.mlx")
+ const layout = @import("../../projects/brix/layout.mlx")
+ const thread_os = @import("std.thread_os")
+ 
+-const PAGES: usize = 1024
++const PAGES: usize = 2048
+ const PAGE: usize = 4096
+ 
++// A tick of the processor's counter is 2^-SLOW nanoseconds.
++const SLOW: usize = 4
++
+ var pool: usize = 0 // (per run)
+ 
+ // Where a page of the program's is in the "physical" memory, and back.
+@@ -24,8 +28,8 @@ pub fn wordAt(address: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, addres
+ // Pages of the program's own, zeroed (a device's registers).
+ pub fn pages(count: usize) -> usize { return thread_os.map(count * PAGE) }
+ 
+-// The frames (every one free) and the clock (a nanosecond a tick of the
+-// processor's counter); the kernel's lines go to its log alone.
++// The frames (every one free) and the clock; the kernel's lines go to its
++// log alone.
+ pub fn init() -> bool {
+     if pool == 0 { pool = thread_os.map((PAGES + 1) * PAGE) }
+     if pool == 0 { return false }
+@@ -43,7 +47,7 @@ pub fn init() -> bool {
+     // far before the pool's first page that the first frame's is there.)
+     frames.*.holders = unsafe { @ptrFromInt([*]u16, pool - first / PAGE * 2) }
+     clock.system().*.scale = 1
+-    clock.system().*.shift = 0
++    clock.system().*.shift = SLOW
+     clock.system().*.bootCounter = cpu.Cpu.timestamp()
+     _ = console.logOnly(true)
+     return true
+@@ -52,7 +56,7 @@ pub fn init() -> bool {
+ // The clock moved ahead by `milliseconds` (by the device's thread too: the
+ // driver, which waits, finds its deadline passed).
+ pub fn pass(milliseconds: usize) -> void {
+-    _ = @atomicRmw(usize, &clock.system().*.bootCounter, sub, milliseconds * 1000000, acq_rel)
++    _ = @atomicRmw(usize, &clock.system().*.bootCounter, sub, (milliseconds * 1000000) << @intCast(u6, SLOW), acq_rel)
+ }
+ 
+ pub fn now() -> usize { return clock.system().monotonic() }
+diff --git a/tests/support/xhci_card.mlx b/tests/support/xhci_card.mlx
+new file mode 100644
+index 000000000..9444b5811
+--- /dev/null
++++ b/tests/support/xhci_card.mlx
+@@ -0,0 +1,366 @@
++// An xHCI controller played by a thread, for projects/brix/kernel/usb.mlx
++// built for the host (tests/756_kernel_xhci_runtime.mlx): its registers in
++// pages of the test's, the command ring, the event ring and the transfer
++// rings read and written in the driver's own memory as the xHCI
++// specification has them (TRBs, their cycle bit, link TRBs, doorbells, the
++// input and device contexts). On its ports high-speed mice (three buttons,
++// x and y, by their descriptors). What a test asks of it besides: a mouse
++// that moves (a report as often as the driver asks, eight milliseconds of
++// the clock each), a command at which it stands still until it is let go
++// on, a device that does not answer its control transfers. Every page it
++// reads or writes for the driver is looked up first: one that belongs to
++// nobody any more, or none at all, is counted (`strays`).
++const device_memory = @import("./device_memory.mlx")
++const memory = @import("../../projects/brix/kernel/memory.mlx")
++const thread = @import("std.thread")
++const sync = @import("std.sync")
++
++const PAGES: usize = 32
++const PORTS: usize = 4
++const SLOTS: usize = 8
++const OPERATIONAL: usize = 0x40
++const RUNTIME: usize = 0x2000
++const DOORBELLS: usize = 0x3000
++// (What a doorbell holds until the driver rings it: the command ring's is
++// rung with 0.)
++const QUIET: u32 = 0xFFFFFFFF
++
++pub var registers: usize = 0 // (per run)
++
++// What the test asks (written by it, read by the controller's thread): a
++// device on a port; the TRB type of the command to stand still at (0:
++// none), and whether it still stands; the slot whose control transfers get
++// no answer; how many reports the mice still have to say; the completion
++// code Address Device ends with; the scratchpad buffers wanted.
++pub var plugged: [PORTS + 1]u32 = undefined // (per run)
++pub var stand: u32 = 0 // (per run)
++pub var mute: u32 = 0 // (per run)
++pub var moves: u32 = 0 // (per run)
++pub var addressCode: u32 = 1 // (per run)
++
++// What it saw: pages it was sent to that nobody has, commands done,
++// reports said, the slots it gave.
++pub var strays: u32 = 0 // (per run)
++pub var commands: u32 = 0 // (per run)
++pub var said: u32 = 0 // (per run)
++pub var slots: u32 = 0 // (per run)
++pub var disabled: u32 = 0 // (per run)
++// Whether it stands at a command.
++pub var standing: u32 = 0 // (per run)
++var turns: u32 = 0 // (per run)
++var stopping: u32 = 0 // (per run)
++
++const configuration = [_]u8{
++    9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
++    9, 4, 0, 0, 1, 3, 1, 2, 0,
++    9, 0x21, 0x11, 1, 0, 1, 0x22, 50, 0,
++    7, 5, 0x81, 3, 4, 0, 7
++}
++const description = [_]u8{ 0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0 }
++
++// A ring the controller reads: where it is in it, and the cycle bit of
++// what is there for it (at 0: none).
++const Reader = struct {
++    at: usize
++    cycle: u32
++}
++
++const Trb = struct {
++    low: usize // the first two words
++    status: usize
++    control: usize
++    address: usize
++}
++
++const Slot = struct {
++    enabled: bool
++    context: usize
++    control: Reader
++    reports: Reader
++}
++
++var commandRing: Reader = undefined // (per run)
++var nowhere: usize = 0 // (per run)
++var slot: [SLOTS + 1]Slot = undefined // (per run)
++var eventAt: usize = 0 // (per run)
++var eventCycle: u32 = 1 // (per run)
++var running = false // (per run)
++var shown: [PORTS + 1]u32 = undefined // (per run)
++
++fn get(offset: usize) -> u32 { return @atomicLoad(u32, device_memory.wordAt(registers + offset), acquire) }
++fn set(offset: usize, value: u32) -> void { @atomicStore(u32, device_memory.wordAt(registers + offset), value, release) }
++fn wide(offset: usize) -> usize { return @intCast(usize, get(offset)) | (@intCast(usize, get(offset + 4)) << 32) }
++
++// The bytes at a physical address the driver named; a page of no use, and
++// one more stray, when its page is nobody's.
++fn reach(address: usize) -> [*]u8 {
++    if address < 4096 || memory.allFrames().holderCount(address) == 0 {
++        _ = @atomicRmw(u32, &strays, add, 1, acq_rel)
++        return device_memory.bytesAt(device_memory.physical(nowhere))
++    }
++    return device_memory.bytesAt(address)
++}
++
++fn field(address: usize) -> usize {
++    const at = reach(address)
++    return @intCast(usize, @atomicLoad(u32, device_memory.wordAt(@intFromPtr(at)), acquire))
++}
++fn longField(address: usize) -> usize { return field(address) | (field(address + 4) << 32) }
++
++// The next TRB of a ring, past its link; whether there is one.
++fn next(ring: *Reader, out: *Trb) -> bool {
++    var links: usize = 0
++    while ring.*.at != 0 && links < 2 {
++        const control = field(ring.*.at + 12)
++        if @intCast(u32, control & 1) != ring.*.cycle { return false }
++        if (control >> 10) & 0x3F == 6 {
++            const base = longField(ring.*.at)
++            if control & 2 != 0 { ring.*.cycle = ring.*.cycle ^ 1 }
++            ring.*.at = base & ~@intCast(usize, 0xF)
++            links += 1
++            continue
++        }
++        out.*.low = longField(ring.*.at)
++        out.*.status = field(ring.*.at + 8)
++        out.*.control = control
++        out.*.address = ring.*.at
++        ring.*.at += 16
++        return true
++    }
++    return false
++}
++
++// An event for the driver, its last word (the cycle bit in it) last.
++fn post(low: usize, status: usize, control: usize) -> void {
++    const table = wide(RUNTIME + 0x30)
++    const at = longField(table) + eventAt * 16
++    const words = reach(at)
++    const base = @intFromPtr(words)
++    @atomicStore(u32, device_memory.wordAt(base), @intCast(u32, low & 0xFFFFFFFF), release)
++    @atomicStore(u32, device_memory.wordAt(base + 4), @intCast(u32, low >> 32), release)
++    @atomicStore(u32, device_memory.wordAt(base + 8), @intCast(u32, status), release)
++    @atomicStore(u32, device_memory.wordAt(base + 12), @intCast(u32, control) | eventCycle, release)
++    eventAt += 1
++    if eventAt == 256 {
++        eventAt = 0
++        eventCycle = eventCycle ^ 1
++    }
++}
++
++fn ringOf(context: usize) -> Reader {
++    const dequeue = longField(context + 8)
++    return Reader.{ .at = dequeue & ~@intCast(usize, 0xF), .cycle = @intCast(u32, dequeue & 1) }
++}
++
++// A slot's context written where the driver said it goes.
++fn answerContext(number: usize) -> void {
++    const context = longField(wide(OPERATIONAL + 0x30) + number * 8)
++    slot[number].context = context
++    const at = reach(context)
++    at[0] = 0x5A
++}
++
++fn command(trb: *const Trb) -> void {
++    const kind = (trb.*.control >> 10) & 0x3F
++    var number = (trb.*.control >> 24) & 0xFF
++    var code: usize = 1
++    if kind == 9 {
++        number = @intCast(usize, slots) + 1
++        slots += 1
++        slot[number].enabled = true
++        slot[number].control = Reader.{ .at = 0, .cycle = 0 }
++        slot[number].reports = Reader.{ .at = 0, .cycle = 0 }
++    } else if number == 0 || number > SLOTS || !slot[number].enabled {
++        code = 11
++    } else if kind == 10 {
++        slot[number].enabled = false
++        slot[number].control.at = 0
++        slot[number].reports.at = 0
++        _ = @atomicRmw(u32, &disabled, add, 1, acq_rel)
++    } else if kind == 11 {
++        code = @intCast(usize, @atomicLoad(u32, &addressCode, acquire))
++        // (The input context's third entry: the control endpoint's.)
++        slot[number].control = ringOf(trb.*.low + 2 * 32)
++        answerContext(number)
++    } else if kind == 12 {
++        if field(trb.*.low + 4) & 8 != 0 { slot[number].reports = ringOf(trb.*.low + 4 * 32) }
++        answerContext(number)
++    }
++    _ = @atomicRmw(u32, &commands, add, 1, acq_rel)
++    post(trb.*.address, code << 24, (33 << 10) | (number << 24))
++}
++
++// The control transfers of a slot: a setup stage, a data stage where there
++// is one, and the status stage's event.
++fn serveControl(number: usize) -> void {
++    if !slot[number].enabled || @intCast(usize, @atomicLoad(u32, &mute, acquire)) == number { return }
++    var trb: Trb = undefined
++    var setup: usize = 0
++    while next(&slot[number].control, &trb) {
++        const kind = (trb.control >> 10) & 0x3F
++        if kind == 2 { setup = trb.low }
++        if kind == 3 {
++            const length = trb.status & 0x1FFFF
++            const into = reach(trb.low)
++            const reported = (setup >> 16) & 0xFFFF == 0x2200
++            const text = if reported { description[0..description.length] } else { configuration[0..configuration.length] }
++            var k: usize = 0
++            while k < length && k < text.length {
++                into[k] = text[k]
++                k += 1
++            }
++        }
++        if kind == 4 { post(trb.address, 1 << 24, (32 << 10) | (number << 24) | (1 << 16)) }
++    }
++}
++
++// A report of a mouse that moves, where one is asked for: the clock goes
++// on by eight milliseconds with each (as often as many a mouse reports).
++fn report(number: usize) -> void {
++    if !slot[number].enabled || @atomicLoad(u32, &moves, acquire) == 0 { return }
++    var trb: Trb = undefined
++    if !next(&slot[number].reports, &trb) { return }
++    const into = reach(trb.low)
++    into[0] = 0
++    into[1] = 1
++    into[2] = 1
++    _ = @atomicRmw(u32, &moves, sub, 1, acq_rel)
++    _ = @atomicRmw(u32, &said, add, 1, acq_rel)
++    device_memory.pass(8)
++    post(trb.address, (13 << 24) | ((trb.status & 0x1FFFF) - 3), (32 << 10) | (number << 24) | (3 << 16))
++}
++
++// The port registers: what the driver wrote taken (a reset, changes
++// cleared), what is plugged in shown.
++fn port(number: usize) -> void {
++    const offset = OPERATIONAL + 0x400 + (number - 1) * 0x10
++    const now = get(offset)
++    var value = shown[number]
++    if now != value {
++        value = value & ~(now & 0x00FE0000)
++        if now & 0x10 != 0 && value & 1 != 0 { value = value | 2 | 0x00200000 }
++    }
++    const there = @atomicLoad(u32, &plugged[number], acquire) != 0
++    if there && value & 1 == 0 { value = value | 1 | 0x00020000 | (3 << 10) }
++    if !there && value & 1 != 0 { value = (value & ~@intCast(u32, 3)) | 0x00020000 }
++    // (Unless the driver wrote meanwhile: that is taken the next time.)
++    if value == now || @cmpxchgStrong(u32, device_memory.wordAt(registers + offset), now, value, acq_rel, acquire).0 { shown[number] = value }
++}
++
++fn reset() -> void {
++    running = false
++    eventAt = 0
++    eventCycle = 1
++    commandRing = Reader.{ .at = 0, .cycle = 0 }
++    slots = 0
++    @atomicStore(u32, &standing, 0, release)
++    var k: usize = 0
++    while k <= SLOTS {
++        slot[k] = Slot.{ .enabled = false, .context = 0, .control = Reader.{ .at = 0, .cycle = 0 }, .reports = Reader.{ .at = 0, .cycle = 0 } }
++        set(DOORBELLS + k * 4, QUIET)
++        k += 1
++    }
++    k = 1
++    while k <= PORTS {
++        shown[k] = 0x200
++        set(OPERATIONAL + 0x400 + (k - 1) * 0x10, 0x200)
++        k += 1
++    }
++    set(OPERATIONAL + 4, 1)
++    set(OPERATIONAL, 0)
++}
++
++fn rung(number: usize) -> u32 { return @atomicRmw(u32, device_memory.wordAt(registers + DOORBELLS + number * 4), xchg, QUIET, acq_rel) }
++
++fn step() -> void {
++    const order = get(OPERATIONAL)
++    if order & 2 != 0 {
++        reset()
++        return
++    }
++    if order & 1 == 0 {
++        running = false
++        if get(OPERATIONAL + 4) & 1 == 0 { set(OPERATIONAL + 4, 1) }
++        return
++    }
++    if !running {
++        const control = wide(OPERATIONAL + 0x18)
++        commandRing = Reader.{ .at = control & ~@intCast(usize, 0x3F), .cycle = @intCast(u32, control & 1) }
++        running = true
++        set(OPERATIONAL + 4, 0)
++    }
++    var k: usize = 1
++    while k <= PORTS {
++        port(k)
++        k += 1
++    }
++    // The commands, one after the other: standing at one, it does none of
++    // those after it either.
++    if rung(0) != QUIET || (@atomicLoad(u32, &standing, acquire) != 0 && @atomicLoad(u32, &stand, acquire) == 0) {
++        @atomicStore(u32, &standing, 0, release)
++        while true {
++            const before = commandRing
++            var trb: Trb = undefined
++            if !next(&commandRing, &trb) { break }
++            const at = @atomicLoad(u32, &stand, acquire)
++            if at != 0 && (trb.control >> 10) & 0x3F == @intCast(usize, at) || @atomicLoad(u32, &standing, acquire) != 0 {
++                commandRing = before
++                @atomicStore(u32, &standing, 1, release)
++                break
++            }
++            command(&trb)
++        }
++    }
++    k = 1
++    while k <= SLOTS {
++        if rung(k) == 1 { serveControl(k) }
++        report(k)
++        k += 1
++    }
++    // (Nothing moves and somebody waits: the clock goes on all the same.)
++    if @atomicLoad(u32, &moves, acquire) == 0 && (@atomicLoad(u32, &standing, acquire) != 0 || @atomicLoad(u32, &mute, acquire) != 0) { device_memory.pass(1) }
++}
++
++fn run(unused: usize) -> void {
++    while @atomicLoad(u32, &stopping, acquire) == 0 {
++        step()
++        const turn = @atomicRmw(u32, &turns, add, 1, acq_rel)
++        if turn % 64 == 0 { sync.yield() } else { @pause() }
++    }
++}
++
++// Until the controller has seen all that was asked of it and written to
++// its registers so far.
++pub fn settle() -> void {
++    const from = @atomicLoad(u32, &turns, acquire)
++    while @atomicLoad(u32, &turns, acquire) - from < 3 { sync.yield() }
++}
++
++// The scratchpad buffers it wants (HCSPARAMS2, two fields of five bits).
++pub fn wantScratchpads(count: usize) -> void { set(0x08, @intCast(u32, ((count >> 5) << 21) | ((count & 0x1F) << 27))) }
++
++var worker: thread.RawThread = undefined // (per run)
++
++pub fn start() -> bool {
++    registers = device_memory.pages(PAGES)
++    nowhere = device_memory.pages(2)
++    if registers == 0 || nowhere == 0 { return false }
++    set(0x00, @intCast(u32, OPERATIONAL))
++    set(0x04, @intCast(u32, SLOTS | (PORTS << 24)))
++    set(0x08, 0)
++    set(0x10, 0)
++    set(0x14, @intCast(u32, DOORBELLS))
++    set(0x18, @intCast(u32, RUNTIME))
++    var k: usize = 0
++    while k <= PORTS {
++        plugged[k] = 0
++        k += 1
++    }
++    reset()
++    return thread.spawnRawInto(thread.Start.default(run, 0), &worker) == thread.Spawned.started
++}
++
++pub fn stop() -> void {
++    @atomicStore(u32, &stopping, 1, release)
++    worker.join()
++}
+-- 
+2.43.0
+
+
+From 538bfeae39f3359c8ef6f283e978e2c3f9e5c553 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:29:01 +0000
+Subject: [PATCH 4/7] scheduler: a stopped or replaced process with a thread on
+ another processor outlives the first process's restart
+
+When the first process ends every other process is let go, but for those
+with a thread on another processor. Which those are was asked of the
+threads' states: a process that was stopped was not looked at at all
+(Scheduler.stop marks and pokes a thread that runs elsewhere, which runs
+on until its processor enters the kernel), and a thread that
+process_replace ended is not "running" any more. Both were let go: their
+page tables freed under the other processor, and the thread's slot was
+free for the new first process, which then ran on both. It is asked of
+the processors now: who is on a thread of the process.
+
+Test: tests/757_kernel_restart_survivors_runtime.mlx, the scheduler built
+for the host with two processors. Before the change: exit 44 (stopped) and
+64 (replaced).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/kernel/scheduler.mlx            |  26 +++--
+ .../757_kernel_restart_survivors_runtime.mlx  | 106 ++++++++++++++++++
+ tests/run_std_modules.sh                      |   4 +
+ 3 files changed, 125 insertions(+), 11 deletions(-)
+ create mode 100644 tests/757_kernel_restart_survivors_runtime.mlx
+
+diff --git a/projects/brix/kernel/scheduler.mlx b/projects/brix/kernel/scheduler.mlx
+index 24a0b3dd8..805cbbb42 100644
+--- a/projects/brix/kernel/scheduler.mlx
++++ b/projects/brix/kernel/scheduler.mlx
+@@ -249,8 +249,9 @@ pub const Scheduler = struct {
+     pub fn mainStateOf(self: *Self, p: *const Process) -> ThreadState { return self.*.threads.briefs[@intCast(usize, p.*.mainThread)].state }
+ 
+     // Every process let go (its descriptors, memory, nodes, threads) but
+-    // those with a thread running on another processor, which go on
+-    // (orphans; they end as usual): how many of those there are.
++    // those with a thread on another processor, which go on (orphans;
++    // they end as usual, a stopped one stays stopped until it is
++    // signalled): how many of those there are.
+     pub fn freeAllButRunning(self: *Self) -> usize {
+         // (No table yet: the first start.)
+         if !tableMade { return 0 }
+@@ -258,7 +259,7 @@ pub const Scheduler = struct {
+         var k: usize = 0
+         while k < self.*.capacity {
+             const p = &self.*.processes[k]
+-            if (p.*.state == ProcessState.alive && self.runsElsewhere(p)) || (p.*.state != ProcessState.free && p.*.lingers) {
++            if p.*.state != ProcessState.free && (p.*.lingers || self.runsElsewhere(p)) {
+                 survivors += 1
+             } else if p.*.state != ProcessState.free {
+                 p.*.files.closeAll()
+@@ -313,16 +314,19 @@ pub const Scheduler = struct {
+     // The index of `p` in the table.
+     pub fn indexOf(self: *const Self, p: *const Process) -> usize { return (@intFromPtr(p) - @intFromPtr(self.*.processes)) / @sizeOf(Process) }
+ 
+-    // Whether a thread of `p` runs on a processor other than this one.
++    // Whether a processor other than this one is on a thread of `p`, and
++    // has its page tables loaded: by where the processors are, not by the
++    // threads' states. One of a process that was stopped, or one that
++    // process_replace ended, runs on there until its processor enters
++    // the kernel.
+     fn runsElsewhere(self: *Self, p: *const Process) -> bool {
+         const index = self.indexOf(p)
+-        const mine = self.*.current.at(smp.currentCpu()).*.thread
+-        const top = self.*.threads.top
+-        var k: usize = 0
+-        while k < top {
+-            const b = &self.*.threads.briefs[k]
+-            if b.*.state == ThreadState.running && @intCast(usize, b.*.process) == index && k != mine { return true }
+-            k += 1
++        const running = smp.processors().*.running
++        const me = smp.currentCpu()
++        var id: usize = 0
++        while id < running {
++            if id != me && self.*.current.at(id).*.on && self.*.current.at(id).*.process == index { return true }
++            id += 1
+         }
+         return false
+     }
+diff --git a/tests/757_kernel_restart_survivors_runtime.mlx b/tests/757_kernel_restart_survivors_runtime.mlx
+new file mode 100644
+index 000000000..fe4a4a62f
+--- /dev/null
++++ b/tests/757_kernel_restart_survivors_runtime.mlx
+@@ -0,0 +1,106 @@
++// The first process starts again (projects/brix/kernel/scheduler.mlx,
++// Scheduler.freeAllButRunning, built for the host with two processors):
++// every process goes, but one with a thread that is on another processor
++// still, whatever the tables say of that thread: that processor has the
++// process's page tables loaded until it leaves it. On the second one is
++// here
++// - a thread of a process that runs: it is kept (as it always was);
++// - a thread of a process that was stopped meanwhile (SIGTSTP): marked
++//   and poked, it runs on until its processor enters the kernel;
++// - a thread that process_replace ended (endOthers): it is counted
++//   (Process.leaving) until its processor has left it.
++// The last two were let go: their page tables freed under the other
++// processor, and the thread's slot was the new first process's, on both
++// processors at once. When the processor has left the thread, the process
++// goes with the others, and so does one of which only the asking
++// processor has a thread. Exits 13.
++const std = @import("std")
++const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
++const process = @import("../projects/brix/kernel/process.mlx")
++const thread = @import("../projects/brix/kernel/thread.mlx")
++const smp = @import("../projects/brix/kernel/smp.mlx")
++const vfs = @import("../projects/brix/kernel/vfs.mlx")
++const memory = @import("../projects/brix/kernel/memory.mlx")
++const device_memory = @import("./support/device_memory.mlx")
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++// Processor 1 on the thread in `slot`, or no longer (a thread that runs is
++// ready again then; an ended one's slot is let go with its process here).
++fn other(slot: usize, on: bool) -> void {
++    const table = scheduler.processes()
++    const at = table.*.current.at(1)
++    at.*.thread = slot
++    at.*.process = table.processOfThread(slot)
++    at.*.t = table.recordOf(slot)
++    at.*.p = &table.*.processes[at.*.process]
++    at.*.on = on
++    if on {
++        table.*.threads.become(slot, thread.ThreadState.running)
++    } else if table.stateOfThread(slot) == thread.ThreadState.running {
++        table.*.threads.become(slot, thread.ThreadState.ready)
++    }
++}
++
++const Case = enum(u8) { runs, stopped, replaced }
++
++fn check(case: Case) -> u8 {
++    const table = scheduler.processes()
++    table.init()
++    const first = table.createShell()
++    const second = table.create(1)
++    const third = table.create(1)
++    if first == null || second == null || third == null { return 1 }
++    // The asking processor on the first process, which has a second
++    // thread, ready; the other on the second one's second thread.
++    table.makeCurrent(first.?)
++    if table.createThread(first.?) == thread.Threads.NONE { return 2 }
++    const p = second.?
++    const slot = table.createThread(p)
++    if slot == thread.Threads.NONE { return 2 }
++    const there = @intCast(usize, slot)
++    other(there, true)
++    if case == Case.stopped {
++        // (What Scheduler.stop leaves of it.)
++        p.*.state = process.ProcessState.stopped
++        table.*.threads.mark(there, thread.Brief.PAUSED)
++    }
++    if case == Case.replaced {
++        if table.endOthers(p, table.mainThreadOf(p)) || p.*.leaving != 1 { return 3 }
++    }
++    const was = p.*.state
++    if table.freeAllButRunning() != 1 { return 4 }
++    if p.*.state != was || table.stateOfThread(there) == thread.ThreadState.free { return 5 }
++    if first.?.*.state != process.ProcessState.free || third.?.*.state != process.ProcessState.free { return 6 }
++    // The new first process: a thread that no other processor is on.
++    const again = table.createShell()
++    if again == null { return 7 }
++    if @intCast(usize, again.?.*.mainThread) == there || again.? == p { return 8 }
++    table.makeCurrent(again.?)
++    // The other processor has left the thread: nothing keeps the process.
++    other(there, false)
++    if table.freeAllButRunning() != 0 { return 9 }
++    if p.*.state != process.ProcessState.free || table.stateOfThread(there) != thread.ThreadState.free { return 10 }
++    return 0
++}
++
++pub fn main() -> u8 {
++    if !device_memory.init() { return 90 }
++    // (A page of nodes: the console, which every process has open.)
++    const tree = vfs.fileSystem()
++    tree.*.chunks[0] = memory.allFrames().allocate()
++    tree.*.count = vfs.Vfs.NODES_PER_CHUNK
++    tree.*.console = 2
++    tree.node(2).*.kind = vfs.NodeKind.terminal
++    tree.node(2).*.links = 1
++    smp.processors().*.running = 2
++    smp.processors().*.usable = false
++    var wrong = check(Case.runs)
++    if wrong != 0 { return 20 + wrong }
++    wrong = check(Case.stopped)
++    if wrong != 0 { return 40 + wrong }
++    wrong = check(Case.replaced)
++    if wrong != 0 { return 60 + wrong }
++    say("restart: a process with a thread on another processor stays until that processor has left it, stopped or replaced too\n")
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index a5a061ce9..ae9271529 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -384,6 +384,9 @@
+ #                                       controller played by a thread:
+ #                                       commands and transfers without an
+ #                                       answer, a slot's pages
++#   tests/757_kernel_restart_survivors_runtime.mlx  brixOS's first process
++#                                       started again while another
++#                                       processor is on a thread
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -601,6 +604,7 @@ run 725_kernel_ps2_mouse_flick_runtime "a PS/2 mouse with a wheel moved faster t
+ run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui program (panel_input.mlx, wheelSteps): 15 pixels a notch, 1 to 20 notches in one event both ways, a shorter notch one step; fingers one step in their direction"
+ run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host against a controller played by a thread: a command without an answer within its 30 s (the clock moved on) fails, its late completion is not the next one's, the controller reset before it is given more; two in a row, or one that does not stop for its reset, take the disk offline, nothing more asked; a completion of no command of ours passed over; metadata beside the blocks, blocks of 1 byte or 64 KiB and doorbells past the mapped registers refused; the shutdown: both I/O queues deleted, CC.SHN, waited for, no command after it"
+ run 756_kernel_xhci_runtime "brixOS's USB driver (usb.mlx), built for the host against an xHCI controller played by a thread: a mouse brought up, read, pulled out, every page back; a command and a control transfer without an answer waited for one second, not as long as another mouse moves; Address Device and Configure Endpoint done after the driver gave up reach no page that was given back, one refused with the slot let go leaves none behind; 1023 scratchpad buffers refused, 512 not"
++run 757_kernel_restart_survivors_runtime "brixOS's first process started again (scheduler.mlx, Scheduler.freeAllButRunning), built for the host with two processors: a process with a thread on the other one is kept, one that was stopped and one whose thread process_replace ended too, and the new first process gets another thread; once that processor has left the thread the process goes"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+-- 
+2.43.0
+
+
+From fba2942ca55fc2510edaf82273b2156d8ad83fe0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:30:44 +0000
+Subject: [PATCH 5/7] igb: the transmit ring keeps one place unused
+
+With 16 frames given and none sent yet the tail (TDT) stood at the head
+(TDH) again, which is an empty ring to the device (Intel's rule; software
+keeps one descriptor unused): it may leave the frames where they are, and
+then every later one is refused until the link goes and comes back.
+transmit asks for the place after the next one to be free too: 15 frames
+at the most.
+
+Test: tests/758_kernel_igb_ring_runtime.mlx, built for the host with the
+registers and the ring in memory. Before the change: exit 1.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/kernel/igb.mlx          | 10 ++--
+ tests/758_kernel_igb_ring_runtime.mlx | 67 +++++++++++++++++++++++++++
+ tests/run_std_modules.sh              |  4 ++
+ 3 files changed, 78 insertions(+), 3 deletions(-)
+ create mode 100644 tests/758_kernel_igb_ring_runtime.mlx
+
+diff --git a/projects/brix/kernel/igb.mlx b/projects/brix/kernel/igb.mlx
+index 97c9a4d73..5c24d099a 100644
+--- a/projects/brix/kernel/igb.mlx
++++ b/projects/brix/kernel/igb.mlx
+@@ -283,9 +283,9 @@ pub const Igb = struct {
+         self.*.signalled = true
+     }
+ 
+-    // `frame` (`length` bytes) to the wire; false when the ring's next
+-    // place is still in flight (the ring is full), the ring is being
+-    // taken back, or the frame is too big.
++    // `frame` (`length` bytes) to the wire; false when the ring is full
++    // (its next place, or the one after, is still in flight), the ring
++    // is being taken back, or the frame is too big.
+     pub fn transmit(self: *Self, frame: [*]const u8, length: usize) -> bool {
+         if !self.*.present || length > MAX_FRAME || self.*.restarting != 0 { return false }
+         const slot = self.*.txNext
+@@ -297,6 +297,10 @@ pub const Igb = struct {
+         // every processor's time for each frame a program tried to send:
+         // eight a second from one ping.)
+         if desc[12] & DD == 0 { return false }
++        // One place stays unused: with a frame in every one the tail
++        // would be the head again, and that is an empty ring to the
++        // device.
++        if self.txDesc((slot + 1) % TX_COUNT)[12] & DD == 0 { return false }
+         const into = self.txBuffer(slot)
+         Bytes.copy(into, frame, length)
+         var total = length
+diff --git a/tests/758_kernel_igb_ring_runtime.mlx b/tests/758_kernel_igb_ring_runtime.mlx
+new file mode 100644
+index 000000000..0c72c496e
+--- /dev/null
++++ b/tests/758_kernel_igb_ring_runtime.mlx
+@@ -0,0 +1,67 @@
++// The transmit ring of the Intel network driver
++// (projects/brix/kernel/igb.mlx, built for the host, the registers and
++// the ring in memory) is never full to the last place: the device takes
++// a tail (TDT) equal to the head (TDH) for an empty ring, so the driver
++// keeps one descriptor unused. With a device that sends nothing, 15
++// frames are taken and the 16th is refused; it was taken, and the tail
++// stood at the head with 16 frames in the ring. A frame sent makes room
++// for one more, wherever in the ring head and tail are. Exits 13.
++const std = @import("std")
++const igb = @import("../projects/brix/kernel/igb.mlx")
++const device_memory = @import("./support/device_memory.mlx")
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++const TDT: usize = 0xE018
++const COUNT: usize = igb.TX_COUNT
++const DD: u8 = 0x01
++
++var card: igb.Igb = undefined // (per run)
++var ring: usize = 0 // (per run)
++
++fn descriptor(k: usize) -> [*]u8 { return device_memory.bytesAt(ring + k * 16) }
++fn tail() -> usize { return @intCast(usize, device_memory.wordAt(card.regs + TDT).*) }
++
++pub fn main() -> u8 {
++    card.regs = device_memory.pages(32)
++    ring = device_memory.pages(1)
++    const buffers = device_memory.pages(COUNT * igb.BUFFER / 4096)
++    if card.regs == 0 || ring == 0 || buffers == 0 { return 90 }
++    ring = device_memory.physical(ring)
++    card.present = true
++    card.restarting = 0
++    card.sent = 0
++    card.txRing = ring
++    card.txBuffers = device_memory.physical(buffers)
++    var frame: [64]u8 = undefined
++    var k: usize = 0
++    while k < 64 {
++        frame[k] = 0x42
++        k += 1
++    }
++    // From every place the head can be at.
++    var head: usize = 0
++    while head < COUNT {
++        k = 0
++        while k < COUNT {
++            descriptor(k)[12] = DD
++            k += 1
++        }
++        card.txNext = head
++        var taken: usize = 0
++        while taken < COUNT && card.transmit(&frame, 64) {
++            taken += 1
++            if tail() == head { return 1 }
++        }
++        if taken != COUNT - 1 { return 2 }
++        if card.transmit(&frame, 64) { return 3 }
++        // One sent (the device wrote its descriptor back): room for one.
++        descriptor(head)[12] = DD
++        if !card.transmit(&frame, 64) || tail() == (head + 1) % COUNT { return 4 }
++        if card.transmit(&frame, 64) { return 5 }
++        head += 1
++    }
++    if card.sent != COUNT * COUNT { return 6 }
++    say("igb: the transmit ring keeps one place unused, its tail never at the head with frames in it\n")
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index ae9271529..eac33ab09 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -387,6 +387,9 @@
+ #   tests/757_kernel_restart_survivors_runtime.mlx  brixOS's first process
+ #                                       started again while another
+ #                                       processor is on a thread
++#   tests/758_kernel_igb_ring_runtime.mlx  brixOS's Intel network driver:
++#                                       the transmit ring never full to
++#                                       the last place
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -605,6 +608,7 @@ run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui progr
+ run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host against a controller played by a thread: a command without an answer within its 30 s (the clock moved on) fails, its late completion is not the next one's, the controller reset before it is given more; two in a row, or one that does not stop for its reset, take the disk offline, nothing more asked; a completion of no command of ours passed over; metadata beside the blocks, blocks of 1 byte or 64 KiB and doorbells past the mapped registers refused; the shutdown: both I/O queues deleted, CC.SHN, waited for, no command after it"
+ run 756_kernel_xhci_runtime "brixOS's USB driver (usb.mlx), built for the host against an xHCI controller played by a thread: a mouse brought up, read, pulled out, every page back; a command and a control transfer without an answer waited for one second, not as long as another mouse moves; Address Device and Configure Endpoint done after the driver gave up reach no page that was given back, one refused with the slot let go leaves none behind; 1023 scratchpad buffers refused, 512 not"
+ run 757_kernel_restart_survivors_runtime "brixOS's first process started again (scheduler.mlx, Scheduler.freeAllButRunning), built for the host with two processors: a process with a thread on the other one is kept, one that was stopped and one whose thread process_replace ended too, and the new first process gets another thread; once that processor has left the thread the process goes"
++run 758_kernel_igb_ring_runtime "brixOS's Intel network driver (igb.mlx, Igb.transmit), built for the host with its registers and ring in memory: 15 frames taken, the 16th refused, from every place the head can be at (the tail at the head is an empty ring to the device); a frame sent makes room for one"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+-- 
+2.43.0
+
+
+From 6490e538c1dca2790e030add1a08d693d0e2da1d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:30:44 +0000
+Subject: [PATCH 6/7] pci: MSI switched on with one message, whatever the
+ device was left with
+
+enableMsi masked the Multiple Message Enable bits out and put them back
+with the whole control word: a device that firmware or an earlier owner
+left with four messages kept them, and may change the low bits of the
+vector it sends, to vectors the kernel does not know for it.
+
+Test: tests/759_kernel_msi_control_runtime.mlx, the word that is written
+(Pci.messageOn). Before the change: exit 1 (0x00A67005 gave 0x00A70000).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/kernel/pci.mlx             |  9 ++++--
+ tests/759_kernel_msi_control_runtime.mlx | 38 ++++++++++++++++++++++++
+ tests/run_std_modules.sh                 |  3 ++
+ 3 files changed, 48 insertions(+), 2 deletions(-)
+ create mode 100644 tests/759_kernel_msi_control_runtime.mlx
+
+diff --git a/projects/brix/kernel/pci.mlx b/projects/brix/kernel/pci.mlx
+index 4b793eb2e..3ffca8e18 100644
+--- a/projects/brix/kernel/pci.mlx
++++ b/projects/brix/kernel/pci.mlx
+@@ -179,6 +179,12 @@ pub const Pci = struct {
+         return 0
+     }
+ 
++    // An MSI capability's first register (its control word is the upper
++    // half) as it is written to switch the messages on: the enable bit,
++    // and one message, whatever number was allowed before (bits 22:20):
++    // with more the device changes the low bits of the vector.
++    pub fn messageOn(register: usize) -> usize { return (register & 0xFF8E0000) | 0x10000 }
++
+     // Routes the device's MSI (if it has one) to `vector` on the local APIC
+     // with the id `apic` (smp.localApic gives this processor's, made ready
+     // to take it), and enables it; true when done. MSI needs no IOAPIC or
+@@ -201,8 +207,7 @@ pub const Pci = struct {
+         } else {
+             write(address, cap + 0x8, vector)
+         }
+-        // Enable bit, one vector (bits 6:4 and 22:20 left 0).
+-        write(address, cap, (read(address, cap) & 0xFF8E0000) | (control << 16) | 0x10000)
++        write(address, cap, messageOn(read(address, cap)))
+         return true
+     }
+ 
+diff --git a/tests/759_kernel_msi_control_runtime.mlx b/tests/759_kernel_msi_control_runtime.mlx
+new file mode 100644
+index 000000000..3720ae735
+--- /dev/null
++++ b/tests/759_kernel_msi_control_runtime.mlx
+@@ -0,0 +1,38 @@
++// The control word that switches a device's message-signalled interrupt
++// on (projects/brix/kernel/pci.mlx, Pci.messageOn, built for the host):
++// the enable bit set and one message (Multiple Message Enable, bits 22:20,
++// 0) whatever was there: a device that firmware or an earlier owner left
++// with four or 32 messages changes the low bits of the vector it sends.
++// What it was left with stayed. The read-only bits (how many messages it
++// can send, 64-bit addresses, a mask for each vector) are written as they
++// were read. Exits 13.
++const std = @import("std")
++const Pci = @import("../projects/brix/kernel/pci.mlx").Pci
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++pub fn main() -> u8 {
++    // (Four of eight messages, 64-bit, off; the capability's id and the
++    // next one's place in the low half.)
++    if Pci.messageOn(0x00A67005) != 0x00870000 { return 1 }
++    // Every number of messages asked for and able, on or off before.
++    var able: usize = 0
++    while able < 8 {
++        var asked: usize = 0
++        while asked < 8 {
++            var on: usize = 0
++            while on < 2 {
++                const before = (able << 17) | (asked << 20) | (on << 16) | 0x01800000 | 0x5005
++                const after = Pci.messageOn(before)
++                if (after >> 20) & 7 != 0 { return 2 }
++                if (after >> 16) & 1 != 1 { return 3 }
++                if (after >> 17) & 7 != able || after & 0x01800000 != 0x01800000 { return 4 }
++                on += 1
++            }
++            asked += 1
++        }
++        able += 1
++    }
++    say("msi: switched on with one message, whatever number it was left with\n")
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index eac33ab09..9a3159a8f 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -390,6 +390,8 @@
+ #   tests/758_kernel_igb_ring_runtime.mlx  brixOS's Intel network driver:
+ #                                       the transmit ring never full to
+ #                                       the last place
++#   tests/759_kernel_msi_control_runtime.mlx  brixOS switching a device's
++#                                       MSI on: one message
+ #
+ #   tests/run_std_modules.sh [compiler]
+ set -euo pipefail
+@@ -609,6 +611,7 @@ run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host
+ run 756_kernel_xhci_runtime "brixOS's USB driver (usb.mlx), built for the host against an xHCI controller played by a thread: a mouse brought up, read, pulled out, every page back; a command and a control transfer without an answer waited for one second, not as long as another mouse moves; Address Device and Configure Endpoint done after the driver gave up reach no page that was given back, one refused with the slot let go leaves none behind; 1023 scratchpad buffers refused, 512 not"
+ run 757_kernel_restart_survivors_runtime "brixOS's first process started again (scheduler.mlx, Scheduler.freeAllButRunning), built for the host with two processors: a process with a thread on the other one is kept, one that was stopped and one whose thread process_replace ended too, and the new first process gets another thread; once that processor has left the thread the process goes"
+ run 758_kernel_igb_ring_runtime "brixOS's Intel network driver (igb.mlx, Igb.transmit), built for the host with its registers and ring in memory: 15 frames taken, the 16th refused, from every place the head can be at (the tail at the head is an empty ring to the device); a frame sent makes room for one"
++run 759_kernel_msi_control_runtime "the control word that switches a device's MSI on (brixOS's pci.mlx, Pci.messageOn, built for the host): enabled with one message whatever number it was left with (1 to 128), the read-only bits as they were read"
+ run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
+ run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
+ run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
+-- 
+2.43.0
+
+
+From fd43a3cc8a9ef4f66428815162a2909a80c12643 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:30:45 +0000
+Subject: [PATCH 7/7] processors: whether another processor is in a set, at bit
+ 63 of the words too
+
+Mask.anyBut added one bit of each of the four words, and at bit 63 the
+sum wraps: with processors 127 and 191 in it, asked but for 63, it said
+none (with 63 in it as well, too). A process's change of its space then
+flushed no other processor. It takes at least 192 processors.
+The question is asked without a sum now; as many instructions as before.
+
+Test: tests/528_smp_processors_runtime.mlx, each of the 256 with the four
+at its place in every combination. Before the change: FAIL at 63.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/brix/kernel/processors.mlx  |  8 ++++---
+ tests/528_smp_processors_runtime.mlx | 33 +++++++++++++++++++++++++++-
+ tests/run_std_modules.sh             |  2 +-
+ 3 files changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/projects/brix/kernel/processors.mlx b/projects/brix/kernel/processors.mlx
+index 7fb8da5ac..3dc237295 100644
+--- a/projects/brix/kernel/processors.mlx
++++ b/projects/brix/kernel/processors.mlx
+@@ -242,10 +242,12 @@ pub const Mask = struct {
+         const b = self.*.words[1]
+         const c = self.*.words[2]
+         const d = self.*.words[3]
+-        if (a | b | c | d) & ~one != 0 { return true }
++        const any = a | b | c | d
++        if any & ~one != 0 { return true }
+         // (Only bits at k's place in a word are left: another processor
+-        // when a word other than k's own has one.)
+-        return (a & one) + (b & one) + (c & one) + (d & one) != self.*.words[k / 64] & one
++        // when two words have one, or one that is not k's own. No sum of
++        // them: at bit 63 it wraps.)
++        return (a & b) | (c & d) | ((a | b) & (c | d)) | (any ^ self.*.words[k / 64]) != 0
+     }
+ 
+     // Whether none is in it.
+diff --git a/tests/528_smp_processors_runtime.mlx b/tests/528_smp_processors_runtime.mlx
+index 357b4f48a..f77be6a45 100644
+--- a/tests/528_smp_processors_runtime.mlx
++++ b/tests/528_smp_processors_runtime.mlx
+@@ -18,7 +18,10 @@
+ //   every one under a hypervisor, none on a machine itself;
+ // - an entry that is too short or reaches beyond the table ends it;
+ // - the sets of processors (Mask: 256 bits, four words): set, unset,
+-//   has, count, the lowest but one, across the words' edges;
++//   has, count, the lowest but one, across the words' edges; whether one
++//   other than a given one is in it (anyBut), for each of the 256 with
++//   those at its place in the four words in every combination (at bit 63
++//   the answer was a sum that wrapped);
+ // - the arena divided among the processors found (layout.Memory): four
+ //   MiB each up to eight, the region divided while each share is 512 KiB
+ //   or more, 512 KiB each past that with the shares beyond the region
+@@ -376,6 +379,34 @@ pub fn main() -> u8 {
+         low += 1
+     }
+ 
++    // Another than `mine`: every set of the four at its place, alone and with
++    // a neighbour.
++    var mine: usize = 0
++    while mine < processors.MAX {
++        if mask.count() != 256 || !mask.anyBut(mine) { return fail("a full set has none but one", mine, 0) }
++        var chosen: usize = 0
++        while chosen < 32 {
++            var some: processors.Mask = undefined
++            some.clear()
++            var others = false
++            var at: usize = 0
++            while at < 4 {
++                if chosen & (@intCast(usize, 1) << @intCast(u6, at)) != 0 {
++                    some.set(at * 64 + mine % 64)
++                    if at != mine / 64 { others = true }
++                }
++                at += 1
++            }
++            if chosen & 16 != 0 {
++                some.set((mine + 1) % processors.MAX)
++                others = true
++            }
++            if some.anyBut(mine) != others { return fail("whether a set has another processor than this one", mine, chosen) }
++            chosen += 1
++        }
++        mine += 1
++    }
++
+     // ---- the arena divided ----
+     const M = layout.Memory
+     const plans = [_]usize{ 1, 2, 7, 8, 15, 28, 55, 56, 57, 63, 127, 254, 255 }
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 9a3159a8f..3e31e6f9c 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -571,7 +571,7 @@ run 455_dhcp_lease_runtime "the kernel's DHCP client built for the host, on a cl
+ run 464_net_reach_runtime "what the kernel's network stack works out from its configuration, built for the host: which four bytes are a netmask (ones, then zeros: no holes, not 0.0.0.0), which addresses are everyone's (255.255.255.255, a subnet's last; none on a subnet of one or two) or a group's (224.0.0.0 and above), and the way a packet takes or what stands in it: no device, the link down, no address, no gateway; the machine itself reached without any of them"
+ run 465_tcp_half_open_runtime "the kernel's table of TCP connections asked of a listener and not made yet, built for the host, on a clock of the test's: a SYN's record found again, the SYN+ACK after one and three seconds and the end after seven, the same SYN once more and another from the same port, the one that waited longest giving way to a newcomer when every record is taken, a hundred peers that never answer and one that does, a listener's records gone with it"
+ run 476_boot_displays_runtime "the kernel's reading of the displays in the boot information, built for the host, on blobs written as the EFI loader writes them: none, one from a loader that knows of one, two, eight, a count beyond the room, records that are no picture's or a picture again, two cards behind a console's output without pixels; each display's words and shape; the main display by its monitor's word, by its picture, the firmware's first of those alike, and named in settings/display by number or adapter"
+-run 528_smp_processors_runtime "brixOS's processors as the firmware lists them, built for the host, on MADTs written here: 1, 8, 9, 64, 255 local APICs and 256 (the 256th an x2APIC entry: left in xAPIC mode, listed in x2APIC mode), more than 256 (the rest counted), x2APIC ids beyond 255, a processor named twice, ids that name nobody, processors that are off, each once, and those of them the system may bring on later (by the FADT's version: online capable from ACPI 6.3 on, older tables every one under a hypervisor and none on a machine itself), entries too short or beyond the table; sets of 256 processors across their words; the arena divided among the processors found (4 MiB each up to eight, 512 KiB at least, at 256 processors 56 shares in the region and 199 of the frames); how many processors memory holds (they take half of what is free at most); room in the layout for 256 (the trampoline's tables, the GDT, a block and TSS a page)"
++run 528_smp_processors_runtime "brixOS's processors as the firmware lists them, built for the host, on MADTs written here: 1, 8, 9, 64, 255 local APICs and 256 (the 256th an x2APIC entry: left in xAPIC mode, listed in x2APIC mode), more than 256 (the rest counted), x2APIC ids beyond 255, a processor named twice, ids that name nobody, processors that are off, each once, and those of them the system may bring on later (by the FADT's version: online capable from ACPI 6.3 on, older tables every one under a hypervisor and none on a machine itself), entries too short or beyond the table; sets of 256 processors across their words, whether another than a given one is in it for each of the 256; the arena divided among the processors found (4 MiB each up to eight, 512 KiB at least, at 256 processors 56 shares in the region and 199 of the frames); how many processors memory holds (they take half of what is free at most); room in the layout for 256 (the trampoline's tables, the GDT, a block and TSS a page)"
+ run 620_kernel_channel_send_twice_runtime "brixOS's channel_send (native/streams.mlx), built for the host: a list that names one handle twice is refused (streams.listedBefore: none before the first, another handle or another generation passes, the last of the most a message carries equal to the first refused); the kernel's descriptor table moves a descriptor out once (a second takeOut writes nothing)"
+ run 621_kernel_duplicate_rights_runtime "brixOS's handle_duplicate (native/objects.mlx, files.mlx), built for the host: a read-write handle narrowed to read and wait has no write right and the descriptor table's write refuses it, the original keeps its rights; narrowed to write, to wait alone; a copy of a narrowed copy stays narrowed; rights 0 keep the original's; open's 32 bits of flags leave no right out"
+ run 622_kernel_user_addresses_runtime "the addresses brixOS's kernel writes to FS base and returns to with iretq, built for the host: the user's half (process.Process.USER_LIMIT, canonical) and not above it; thread_create's start record: a thread pointer at the user's end, in the hole or the kernel's half refused, 0 and all ones taken, an entry outside the user's half refused, what it refused before still refused; the rip upcall_return, rt_sigreturn and a signal's handler return to kept in the user's half (0 outside it, a fault in user mode); upcall_set's entry and stack outside the user's half refused, as entry 0 and a stack too small are; a program's start at an ELF entry outside the user's half kept at 0"
+-- 
+2.43.0
+
