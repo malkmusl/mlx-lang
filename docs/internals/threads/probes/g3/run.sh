@@ -1,17 +1,19 @@
 #!/bin/bash
-# usage: run.sh [joinword|steal]... : builds the gate G3 models as written and
-# with one rule off each, runs each once (they are exhaustive: one run takes
-# every interleaving of the model), each bounded to 300 s, and prints the
-# exit codes (13: every state passes; 2: a fault, with its interleaving in
-# the .txt; 3: the table of states was full). rt3/run.sh runs the park model
-# with its join round. The variants' sources are written next to the models
+# usage: run.sh [joinword|steal|deque|work|help|rt3]... : builds the gate G3
+# models as written and with one rule off each, runs each once (they are
+# exhaustive: one run takes every interleaving of the model), each bounded to
+# 300 s, and prints the exit codes (13: every state passes; 2: a fault, with
+# its interleaving in the .txt; 3: the room for states was full). With no
+# argument it runs all of them, rt3 last: rt3 is ../rt3/run.sh, the park model
+# with its join round on host threads, every variant three times (up to an
+# hour on a loaded machine). The variants' sources are written next to the models
 # (their imports are relative); the programs and their output go to $OUT
 # (default: here).
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 out="${OUT:-$here}"
 mkdir -p "$out"
-models="${*:-joinword steal}"
+models="${*:-joinword steal deque work help rt3}"
 variant() {
     model="$1"; name="$2"; rule="$3"
     if [ -z "$rule" ]; then cp "$model.mlx" "${model}_$name.mlx"
@@ -25,6 +27,9 @@ variant() {
 }
 for model in $models; do
     case "$model" in
+    rt3)
+        OUT="$out" ../rt3/run.sh
+        ;;
     joinword)
         variant joinword all_on
         variant joinword no_join_counts JOIN_COUNTS
