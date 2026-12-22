@@ -3219,7 +3219,11 @@ tools/update_ca_certificates.sh from Mozilla's certdata.txt;
 projects/brix/settings/certificates names the NSS release and lists
 each root with its fingerprint) and the certificate must be
 api.github.com's; nothing in
-the program switches that off, and a redirect is never followed. The
+the program switches that off, and a redirect is never followed. An
+intermediate certificate a server leaves out is not fetched either
+(std.http.client's sessions fetch one from the http:// address the
+certificate names, docs/reference/stdlib.md, "Issuers a server left
+out"; logpush sets `fetchIssuers` off, and speaks to GitHub alone). The
 key of the TLS connection is made of the kernel's random numbers
 (kernel/random.mlx: ChaCha20 under a key from the processor's own
 source, RDSEED or RDRAND; system_info says whether the processor had

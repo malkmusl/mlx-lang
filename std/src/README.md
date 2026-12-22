@@ -107,7 +107,9 @@ decryption by the CRT, key generation; test 384), `crypto/ecc.mlx`
 (P-256 and P-384: ECDSA, ECDH) and `crypto/curve25519.mlx` (X25519,
 Ed25519). `asn1.mlx` (`std.asn1`) reads DER; `x509.mlx` (`std.x509`)
 parses certificates, verifies chains against a trust store (the system's
-CA bundle) and hostnames (RFC 6125). `tls.mlx` (`std.tls`, with
+CA bundle) and hostnames (RFC 6125), and asks a fetcher its caller
+gives for an issuer the server left out (`verifyFetching`; tests 558
+and 559). `tls.mlx` (`std.tls`, with
 `tls/record.mlx`, `tls/schedule.mlx`, `tls/wire.mlx`) is a TLS 1.3 and
 1.2 client that does no I/O of its own; `tools/check_tls.sh` runs it
 against `openssl s_server`, and tests 362 to 364 check the rest against
@@ -139,7 +141,10 @@ kept connections, redirects, Basic and Digest auth, cookies, HSTS, gzip,
 https on std.tls; test 382 against a server in a child process) and
 `http/proxy.mlx` (`std.http.proxy`: https through an HTTP proxy by
 CONNECT, curl's https_proxy and no_proxy, brixOS's
-/system/settings/proxy; test 547 through a relay of its own) on
+/system/settings/proxy; test 547 through a relay of its own) and
+`http/issuers.mlx` (`std.http.issuers`: the fetcher of an intermediate
+certificate a server left out, one GET to the http:// address the
+certificate names, bounded in bytes and time; test 559) on
 `net.mlx` (`std.net`: TCP over IPv4 and IPv6, addresses, `std.net.dns`'s
 resolver over /etc/hosts and /etc/resolv.conf; test 381),
 `http/auth.mlx` (RFC 7235's challenges told apart, Basic tokens, Digest

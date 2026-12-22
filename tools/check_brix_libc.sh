@@ -305,7 +305,8 @@ echo "ok   a plugin of Mlx registers in mlxlibc's one table of upcall handlers: 
 
 # A crash report read whole: the reason ($3) once, then only its own
 # lines (the registers, "while ...", the thread, the frames "  at ..."
-# and "  from ...") up to flux's line of the signal and the exit status:
+# and "  from ...", and the C program's build id after them, once) up to
+# flux's line of the signal and the exit status:
 # nothing failed while it was made ("the report failed naming the
 # frames ...": a fault in the handler), no line of another's in it.
 whole_report() {
@@ -313,9 +314,10 @@ whole_report() {
     ! grep -q 'failed' "$out" || fail "$what: the report failed: $(grep 'failed' "$out")" "$out"
     awk -v reason="$3" '
         found && /^(flux: ended by signal [0-9]+|exit [0-9]+)$/ { done = 1; next }
+        found && !done && /^  [^ ]+ build-id [0-9a-f]+( \(its frames named from the twin with symbols: mlx-name-frames REPORT\))?$/ { ids++; next }
         found && !done && !/^  (at|from|registers|while|on thread) [^ ]/ { bad = bad $0 "\n" }
         $0 ~ reason { found++ }
-        END { if (found != 1 || !done || bad != "") { printf "%s", bad; exit 1 } }
+        END { if (found != 1 || !done || bad != "" || ids != 1) { printf "%s", bad; if (ids != 1) print "(" (ids + 0) " build id lines, not the C program\047s one)"; exit 1 } }
     ' "$out" > "$work/report.bad" || fail "$what: the report is not its reason and its lines: $(cat "$work/report.bad")" "$out"
     grep -q '^  at ' "$out" || fail "$what: the report has no frame" "$out"
 }

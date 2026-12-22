@@ -196,7 +196,11 @@ mlx-cc compiles both as released now:
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
-  http.mlx and websocket.mlx; https and wss through the system's proxy
+  http.mlx and websocket.mlx; an intermediate certificate a server
+  leaves out fetched from the http:// address its certificate names, as
+  browsers do, std.http.issuers: the loader's sessions by
+  std.http.client's `fetchIssuers`, websocket.mlx by
+  tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and
@@ -1877,8 +1881,9 @@ They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
 crash report from brixOS are names there. Nothing of WebKit is compiled
 a second time. mlx-ld gives both the same build id (a hash of the bytes
-before the symbol table), which the crash report of a stripped program
-says after its frames (`voyager build-id 8ecc...`); `mlx-name-frames
+before the symbol table), which every crash report of the program says
+after its frames (`voyager build-id 8ecc...`, also when the report
+failed naming them); `mlx-name-frames
 REPORT` (`./mlx build mlx-name-frames`) names the report's
 voyager+0xOFFSET frames from the twin in mlx-out/webkit/brix/symbols
 that says the same id, demangled, with where each function was defined.

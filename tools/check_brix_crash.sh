@@ -16,12 +16,15 @@
 #   - what the program said it was doing is said after the reason, and
 #     left out when its memory is gone (mincore says so);
 #   - a fault in the handler itself still reports the original crash, its
-#     frames as the file and the offset;
+#     frames as the file and the offset; one before the reason is said
+#     still says the signal and the address, and a second one the frames
+#     as their addresses;
 #   - a program mlx-cc linked with -s (as Voyager is in brixOS's image), on
 #     mlxlibc, says its build id after its frames (read from its first
 #     page, which the report's own lines of its segments say where it is),
-#     and mlx-name-frames names them from its twin with the symbols (left
-#     out without mlx-out/bin/mlx-cc);
+#     and mlx-name-frames names them from its twin with the symbols, also
+#     when its handler failed naming them (left out without
+#     mlx-out/bin/mlx-cc);
 #   - each ends with the status it has on the host, and none made a
 #     system call brixOS lacks.
 #
@@ -102,6 +105,19 @@ run() {
     [[ $(tail -n 1 "$work/$1.out") == "@@ $1 ended $2" ]] || fail "crashy $1 did not end with status $2" "$work/$1.out"
 }
 
+# Runs the command line $3 at the next prompt (a program with what its
+# environment has, MLX_CRASH_TEST_FAULT: where std.crash's handler is made
+# to fail); what it wrote goes to $work/$1.out, and it must end with the
+# status $2.
+run_line() {
+    prompts=$((prompts + 1))
+    wait_for '^root@brix:[^#]*# $' "$prompts"
+    printf '%s\r' "echo @@ $1; $3; echo @@ $1 ended \$?" >&3
+    wait_for "^@@ $1 ended [0-9]*\$"
+    output | sed -n "/^@@ $1\$/,/^@@ $1 ended /p" | sed '1d' | grep -v '^$' > "$work/$1.out"
+    [[ $(tail -n 1 "$work/$1.out") == "@@ $1 ended $2" ]] || fail "\"$3\" did not end with status $2" "$work/$1.out"
+}
+
 wait_for '^brixOS: kernel at 0x200000'
 
 # The program, the fault's address (a page fault, whatever si_code the
@@ -177,6 +193,25 @@ grep -q '^  from crashy+0x[0-9a-f]*$' "$work/broken.out" || fail "a fault in the
 grep -q '^  (the report failed naming the frames: signal 11 at [^ ]* in the crash handler; the frames from there are unnamed)$' "$work/broken.out" || fail "a fault in the handler is not said" "$work/broken.out"
 echo "ok   a fault in the crash handler itself still reports the original crash, its frames unnamed"
 
+# The other places the handler may fail at (MLX_CRASH_TEST_FAULT, as on
+# the host): naming the second frame, the first stays named; before the
+# reason is said, the signal and the address stand in for it; twice, the
+# frames are their addresses.
+run_line partway 139 "MLX_CRASH_TEST_FAULT=2 crashy zero"
+grep -q '^crashy: crashed: segmentation fault touching 0x0$' "$work/partway.out" || fail "a report that failed part-way loses the original crash" "$work/partway.out"
+grep -q '^  at tests/support/crash_report.mlx:21:store+0x[0-9a-f]* at tests/support/crash_report.mlx:22$' "$work/partway.out" || fail "a report that failed part-way loses the frame it had named" "$work/partway.out"
+grep -q '^  from crashy+0x[0-9a-f]*$' "$work/partway.out" || fail "a report that failed part-way does not give the rest of the frames as file and offset" "$work/partway.out"
+grep -q '^  (the report failed naming the frames: signal 11 at [^ ]* in the crash handler; the frames from there are unnamed)$' "$work/partway.out" || fail "a report that failed part-way does not say so" "$work/partway.out"
+run_line early 139 "MLX_CRASH_TEST_FAULT=3 crashy zero"
+[[ $(sed -n 1p "$work/early.out") == "crashy: crashed: signal 11 touching 0x0" ]] || fail "a report that failed before its reason does not say the signal and the address" "$work/early.out"
+[[ $(sed -n 2p "$work/early.out") =~ ^"  at crashy+0x"[0-9a-f]+$ ]] || fail "a report that failed before its reason does not say where the program stopped" "$work/early.out"
+grep -q '^  (the report failed before it had the callers: signal 11 at [^ ]* in the crash handler)$' "$work/early.out" || fail "a report that failed before its reason does not say so" "$work/early.out"
+run_line twice 139 "MLX_CRASH_TEST_FAULT=5 crashy zero"
+grep -q '^crashy: crashed: segmentation fault touching 0x0$' "$work/twice.out" || fail "a report that failed twice loses the original crash" "$work/twice.out"
+grep -q '^  at 0x[0-9a-f]*$' "$work/twice.out" && grep -q '^  from 0x[0-9a-f]*$' "$work/twice.out" || fail "a report that failed twice does not give the frames as addresses" "$work/twice.out"
+grep -q '^  (the report failed twice, the second time of signal 11 in the crash handler; the frames from there are their addresses)$' "$work/twice.out" || fail "a report that failed twice does not say so" "$work/twice.out"
+echo "ok   a report that fails part-way, before its reason or twice still says the signal, the address and the frames it has"
+
 # A stripped program's frames are the file and the offset, and its build
 # id after them (no /proc here: the report's lines of the program's
 # segments, from its file, say where its first page is) names the twin
@@ -198,6 +233,17 @@ if [[ -x $cc ]]; then
     grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*: _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/stripped.named" || fail "mlx-name-frames does not name brixOS's report in Holder<int>::poke" "$work/stripped.named"
     grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/stripped.named" || fail "mlx-name-frames does not name outer(int) among the callers" "$work/stripped.named"
     echo "ok   a program linked with -s says its build id after its frames, and mlx-name-frames names them from its twin"
+    # Its handler made to fail naming the frames (mlxlibc's copy of
+    # std.crash reads MLX_CRASH_TEST_FAULT at the program's start): the id
+    # is said all the same, after the line that says so, and the report is
+    # named as the whole one.
+    run_line unnamed 139 "MLX_CRASH_TEST_FAULT=1 crash_cpp_stripped"
+    grep -q '^  (the report failed naming the frames: signal 11 at [^ ]* in the crash handler; the frames from there are unnamed)$' "$work/unnamed.out" || fail "the stripped program's handler did not fail naming the frames" "$work/unnamed.out"
+    [[ $(sed -n '/^  (the report failed naming the frames: /{n;p;}' "$work/unnamed.out") == "$id_line" ]] || fail "a report that failed naming the frames does not say the build id line of the whole one after it ($id_line)" "$work/unnamed.out"
+    "$work/mlx-name-frames" "$work/unnamed.out" --symbols="$work/twins" > "$work/unnamed.named" 2> "$work/unnamed.err" || fail "mlx-name-frames left frames of brixOS's report that failed naming them unnamed" "$work/unnamed.err"
+    grep -q '^  at crash_cpp_stripped+0x[0-9a-f]*: _ZN8geometry9Holder<i>4pokeEPN8geometry5ShapeEi+0x[0-9a-f]* (geometry::Holder<int>::poke(geometry::Shape\*, int)) defined at tests/support/crash_report_cc.cpp:12$' "$work/unnamed.named" || fail "mlx-name-frames does not name brixOS's report that failed naming its frames in Holder<int>::poke" "$work/unnamed.named"
+    grep -q '^  from crash_cpp_stripped+0x[0-9a-f]*: _Z5outeri+0x[0-9a-f]* (outer(int)) defined at tests/support/crash_report_cc.cpp:21$' "$work/unnamed.named" || fail "mlx-name-frames does not name outer(int) in brixOS's report that failed naming its frames" "$work/unnamed.named"
+    echo "ok   a report that failed naming its frames says the build id all the same, and mlx-name-frames names it from the twin"
 else
     echo "skip a stripped program's build id: no mlx-cc ($cc; ./mlx build cc)"
 fi
