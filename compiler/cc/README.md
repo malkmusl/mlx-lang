@@ -540,7 +540,8 @@ member), destructors called when a scope ends (also on `return`,
 expression (one a reference is bound to, or whose member or element it
 is bound to, a reference member set by braces too, lives as long as the
 reference: `extendBound`, in a static object of its own for a static
-one), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
+one; the array behind an `initializer_list` as long as the list it
+initializes), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
 classes, enums and typedefs of a class, friends (declared in the class,
 defined there too), operator functions as members or free functions
 (argument-dependent lookup for the latter: `operator<<` of a stream's
