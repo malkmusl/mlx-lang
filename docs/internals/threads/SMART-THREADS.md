@@ -855,7 +855,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
-| 19 (built, 2026-12-22; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
+| 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
@@ -5423,8 +5423,10 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 *Single-threaded*: (S), (Is). Large.
 
 *Step 19 as built* (2026-12-22; `spec/04-stdlib/sync.xml` is the text;
-`tools/check_std_sync.sh` runs the eleven fixtures on the host,
-`tools/check_brix_sync.sh` ten of them on brixOS):
+`tools/check_std_sync.sh` runs the eleven fixtures on the host.
+**Nothing of it has run on brixOS yet**: `tools/check_brix_sync.sh`, which
+boots ten of them, was waiting for its turn when runs in QEMU were stopped
+(2026-12-22); what it boots builds):
 
 - The typed layer is the files of `std/src/sync/`, named through
   `std.sync`: `mutex`, `rwlock`, `atomic`, `lazy`, `signal` (Condition,
@@ -5502,6 +5504,25 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
   `unlockWord` stay plain functions so that their callers need none);
   the compile-time forms of the two traps for step 25 (E7016, E7017); the
   scope's waiter list for sibling waits for S2b (step 24).
+- **Checked** (one tree, one compiler, `check_threads_identity.sh Is`,
+  810 items): the join and the redeclarations against the merged state
+  before them, 792 the same, 18 not: programs that read certificates
+  (std.x509 took the word layer alone: 322 bytes of literals less, the
+  tests at `-O0` some 76 KB of code), two tests of std.thread
+  (literals), libmlxglib (no typed layer any more) and Observatory (its
+  parser reads `blocking(K)`). The two races and the eight locks of
+  std.unicode and std.fontconfig on top: 804 the same, the six that hold
+  those modules not. (S) on the host: every operation of single_speed
+  takes the instructions it took before the step, to the instruction,
+  but `turn` and `large-65536`, which no longer count alike from run to
+  run, before the step or after it: std.live's check points (fcd2e1d6f,
+  after the record) read the clock there and make their segment once a
+  program is a second old, which a stepped one soon is. So
+  `check_single_thread_speed.sh --host` fails at `large-65536` on both.
+  Not run: (S)'s brixOS half and `tools/check_brix_sync.sh` (no QEMU).
+  The brixOS files (`pi_os`, `region_os`, `move`, `main_stack`) were read
+  against the kernel's `waitWord`, `wakeWord`, `requeueWord`, `send`,
+  `receive` and `memoryRegion`; that is reading, not a run.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
