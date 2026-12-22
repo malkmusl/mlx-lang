@@ -664,6 +664,36 @@ constant (`const TABLE = [1]*usize{ &counter }`, made where it is used)
 tests/threads/threadlocal_global_address.mlx:12:21: error: MLX-E5001: a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)
 ```
 
+## `MLX-E7007` to `MLX-E7013`, `MLX-W7005`: the memory classes
+
+The class constructors `@immutable`, `@shared`, `@owned` and the markers
+`@local`, `@sealed` (`spec/00-language/threads.xml`; Smart Threads step
+16) bring five errors and one warning. Their fixtures are in
+`tests/threads/` and say themselves what they expect: a line that ends in
+`// expect MLX-E7011: words` must be reported at that line with that code
+and those words, and no other line of the file may be refused, so the
+allowed forms beside it are checked as well. `tests/run_classes.sh` holds
+them.
+
+| Code | Refused | Fixtures |
+| --- | --- | --- |
+| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx` |
+| `MLX-E7009` | a write through an `@immutable` address; an `@owned` field read through a `const` path and then written | `e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx` |
+| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx` |
+| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx` |
+| `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
+| `MLX-W7005` | an atomic write through a `*const T` that is not shared | `w7005_atomic_through_const.mlx` |
+
+`e6002_class_qualified.mlx` holds the copy rule, the drop rule and the move
+states (`MLX-E6002`, `MLX-E6001`) for class-qualified types, where they are
+errors from the first day. `global_init_refused.mlx` holds what a
+module-level initializer through `init` does not take (`MLX-E9001`), and
+`global_init_runtime.mlx` what it does. The accepted programs run and exit
+13: `shared_atomic_runtime.mlx` (atomics on `&place`, a `const` struct
+changed through `*const`), `thread_class_runtime.mlx` (`@threadClass`,
+`@isSendable`), `sealed_home_runtime.mlx` (a sealed type used through its
+`pub` functions) and `shared_heap_runtime.mlx` (`std.shared.heap`).
+
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 
 The guide's table cites `tests/09_type_errors.mlx` for `MLX-E4001`, but a
