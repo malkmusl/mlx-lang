@@ -198,31 +198,103 @@ pub export fn gmtime_r(source: usize, tm: usize) -> usize {
 
 pub export fn gmtime(source: usize) -> usize { return gmtime_r(source, @intFromPtr(&staticTm)) }
 
-// The local zone, read once from the environment.
-var zone: tz.Zone = undefined
-var zoneReady: u32 = 0
+// The local zone, read from $TZ (else /etc/localtime) at the first use
+// and again by tzset, localtime and mktime when $TZ has changed. A
+// changed zone is loaded into a zone of its own and then published
+// (zoneAddress), so that localtime_r and mktime in other threads never
+// read one half loaded; the zones replaced are not freed (one for each
+// change of $TZ) for the same reason.
+var firstZone: tz.Zone = undefined
+var zoneAddress: usize = 0
 var zoneLock: u32 = 0
 var zoneNames: [8][8]u8 = undefined
 var zoneNameCount: usize = 0
+// $TZ as the zone in force was read from it (present: it was set).
+var zoneSetting: [256]u8 = undefined
+var zoneSettingLength: usize = 0
+var zoneSettingPresent: bool = false
+// tzname's strings.
+var tznameText: [2][16]u8 = undefined
 
-fn ensureZone() -> void {
-    if @atomicLoad(u32, &zoneReady, acquire) == 1 { return }
+fn currentZone() -> *const tz.Zone { return unsafe { @ptrFromInt(*const tz.Zone, @atomicLoad(usize, &zoneAddress, acquire)) } }
+
+fn sameSetting(value: usize) -> bool {
+    if value == 0 { return !zoneSettingPresent }
+    if !zoneSettingPresent { return false }
+    const text = sys.slice(value)
+    if text.length != zoneSettingLength || text.length > 256 { return false }
+    var index: usize = 0
+    while index < text.length {
+        if text[index] != zoneSetting[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The zone in force: read at the first call; with `again`, read again
+// when $TZ is not what it was read from.
+fn ensureZone(again: bool) -> *const tz.Zone {
+    if @atomicLoad(usize, &zoneAddress, acquire) != 0 && !again { return currentZone() }
     sys.lock(&zoneLock)
-    if zoneReady == 0 {
-        const environment: [*][*]const u8 = unsafe { @ptrFromInt([*][*]const u8, stdlib.environmentArray()) }
-        tz.load(&zone, environment, heap.allocator())
-        @atomicStore(u32, &zoneReady, 1, release)
+    const value = stdlib.getenv(sys.literal("TZ"))
+    if zoneAddress == 0 || !sameSetting(value) {
+        var target: usize = @intFromPtr(&firstZone)
+        if zoneAddress != 0 { target = heap.allocate(@sizeOf(tz.Zone), 16) }
+        if target != 0 {
+            const loading: *tz.Zone = unsafe { @ptrFromInt(*tz.Zone, target) }
+            const setting = if value == 0 { "TZ"[0..0] } else { sys.slice(value) }
+            tz.loadSetting(loading, setting, heap.allocator())
+            zoneSettingPresent = value != 0
+            zoneSettingLength = setting.length
+            var index: usize = 0
+            while index < setting.length && index < 256 {
+                zoneSetting[index] = setting[index]
+                index += 1
+            }
+            @atomicStore(usize, &zoneAddress, target, release)
+            setGlobals(loading)
+        }
     }
     sys.unlock(&zoneLock)
+    return currentZone()
 }
 
-pub export fn tzset() -> void {
-    ensureZone()
-    if tzname[0] == 0 {
-        tzname[0] = sys.literal("UTC")
-        tzname[1] = sys.literal("UTC")
+fn copyName(slot: usize, name: []const u8) -> void {
+    var index: usize = 0
+    while index < name.length && index < 15 {
+        tznameText[slot][index] = name[index]
+        index += 1
     }
+    tznameText[slot][index] = 0
+    tzname[slot] = @intFromPtr(&tznameText) + slot * 16
 }
+
+// timezone (seconds west of UTC in standard time), daylight (whether the
+// zone has daylight saving time) and tzname (the two abbreviations), from
+// the zone's rule; a zone without one, by the offset in force now.
+fn setGlobals(zone: *const tz.Zone) -> void {
+    if zone.*.hasRule {
+        const standard: [*]const u8 = &zone.*.standardName
+        copyName(0, standard[0..zone.*.standardNameLength])
+        if zone.*.hasDaylight {
+            const daylight_name: [*]const u8 = &zone.*.daylightName
+            copyName(1, daylight_name[0..zone.*.daylightNameLength])
+        } else {
+            copyName(1, standard[0..zone.*.standardNameLength])
+        }
+        timezone = 0 - zone.*.standard
+        daylight = if zone.*.hasDaylight { 1 } else { 0 }
+        return
+    }
+    const now = realtimeNow().0
+    const name = tz.abbreviationAt(zone, now)
+    copyName(0, name)
+    copyName(1, name)
+    timezone = 0 - tz.offsetAt(zone, now)
+    daylight = 0
+}
+
+pub export fn tzset() -> void { _ = ensureZone(true) }
 
 // The name of an offset: "UTC" for none, "+hhmm" or "-hhmm" otherwise (the
 // zone files' abbreviations are not kept).
@@ -252,19 +324,21 @@ fn zoneName(offset: i64) -> usize {
     return slot
 }
 
-fn isDaylight(offset: i64) -> bool {
-    return zone.hasRule && zone.hasDaylight && offset == zone.daylight && zone.daylight != zone.standard
+fn isDaylight(zone: *const tz.Zone, offset: i64) -> bool {
+    return zone.*.hasRule && zone.*.hasDaylight && offset == zone.*.daylight && zone.*.daylight != zone.*.standard
 }
 
-pub export fn localtime_r(source: usize, tm: usize) -> usize {
-    ensureZone()
+fn localTime(zone: *const tz.Zone, source: usize, tm: usize) -> usize {
     const seconds = @bitCast(i64, sys.get64(source))
-    const offset = tz.offsetAt(&zone, seconds)
-    fillTm(seconds, offset, isDaylight(offset), zoneName(offset), tm)
+    const offset = tz.offsetAt(zone, seconds)
+    fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm)
     return tm
 }
 
-pub export fn localtime(source: usize) -> usize { return localtime_r(source, @intFromPtr(&staticTm)) }
+pub export fn localtime_r(source: usize, tm: usize) -> usize { return localTime(ensureZone(false), source, tm) }
+
+// (As if tzset ran first, as POSIX has it; localtime_r need not.)
+pub export fn localtime(source: usize) -> usize { return localTime(ensureZone(true), source, @intFromPtr(&staticTm)) }
 
 // Seconds since 1970 of a broken-down UTC time, the fields normalized.
 fn fromFields(tm: usize) -> i64 {
@@ -284,17 +358,29 @@ pub export fn timegm(tm: usize) -> i64 {
 }
 
 pub export fn mktime(tm: usize) -> i64 {
-    ensureZone()
+    // (As if tzset ran first.)
+    const zone = ensureZone(true)
     const local = fromFields(tm)
     // The offset at the guessed instant, then at the corrected one.
-    var offset = tz.offsetAt(&zone, local)
+    var offset = tz.offsetAt(zone, local)
     var seconds = local - offset
-    const again = tz.offsetAt(&zone, seconds)
+    const again = tz.offsetAt(zone, seconds)
     if again != offset {
         offset = again
         seconds = local - offset
     }
-    fillTm(seconds, offset, isDaylight(offset), zoneName(offset), tm)
+    // tm_isdst >= 0 says whether the time given is daylight saving time
+    // (C17 7.27.2.3): when that is not the kind in force there, the time
+    // is taken with the other offset, and the fields say the instant as
+    // it is (12:00 standard time in summer is 13:00 daylight time).
+    const wanted = sys.getI32(tm + TM_ISDST)
+    if wanted >= 0 && zone.*.hasRule && zone.*.hasDaylight && zone.*.daylight != zone.*.standard {
+        if (wanted > 0) != isDaylight(zone, offset) {
+            seconds = local - (if wanted > 0 { zone.*.daylight } else { zone.*.standard })
+            offset = tz.offsetAt(zone, seconds)
+        }
+    }
+    fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm)
     return seconds
 }
 
