@@ -232,6 +232,23 @@ EOF_S
     linked many " 7" many_main.o many.o
     rm -f -- "$work/many.s" "$work/many.o"
     echo "ok   an object of over 65280 sections (extended section numbering)"
+
+    # A malformed object is refused, not read out of bounds: the symbol
+    # table's sh_link, then e_shstrndx, beyond the section headers.
+    word() { od -An -t u"$2" -j "$1" -N "$2" "$3" | tr -d ' '; }
+    cp "$work/many_main.o" "$work/badlink.o"
+    headers=$(word 40 8 "$work/badlink.o")
+    count=$(word 60 2 "$work/badlink.o")
+    for ((section = 0; section < count; section++)); do
+        if [[ $(word $((headers + section * 64 + 4)) 4 "$work/badlink.o") == 2 ]]; then
+            printf '\377\377\377\177' | dd of="$work/badlink.o" bs=1 seek=$((headers + section * 64 + 40)) conv=notrunc status=none
+        fi
+    done
+    cp "$work/many_main.o" "$work/badnames.o"
+    printf '\376\377' | dd of="$work/badnames.o" bs=1 seek=62 conv=notrunc status=none
+    refused badlink "not a relocatable object: badlink.o" badlink.o
+    refused badnames "not a relocatable object: badnames.o" badnames.o
+    echo "ok   an object whose section links lie outside it is refused"
 else
     echo "skip gcc objects: no gcc"
 fi
