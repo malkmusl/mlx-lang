@@ -368,6 +368,22 @@ EOF_S
         readelf -d "$work/sodir" | to_end grep -q 'NEEDED.*\[libfoo\.so\.1\.2\]' || fail "libfoo.so.1.2 is not a needed library"
     fi
     echo "ok   mlx-ld tells a library from an object by the file's own name"
+
+    # Zero data (.bss, an all-zero .data table the start fills) is in
+    # memory only: a 16 MiB static array does not make a 16 MiB file.
+    cat > "$work/bss.c" <<'EOF_C'
+#include <stdio.h>
+static char big[16 << 20];
+int zeroed[4];
+int *table[2] = { 0, 0 };
+int set = 7;
+int main(void) { big[(16 << 20) - 1] = 3; zeroed[3] = 4; table[1] = &set; printf("%d %d %d %d\n", big[(16 << 20) - 1], zeroed[3], *table[1], big[5]); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 bss.c) || fail "gcc does not compile bss.c"
+    linked bss "3 4 7 0 0" bss.o
+    bss_size=$(stat -c %s "$work/bss")
+    (( bss_size < 1048576 )) || fail "a program with 16 MiB of zero data is $bss_size bytes"
+    echo "ok   zero data is in memory only, not in the file"
 else
     echo "skip gcc objects: no gcc"
 fi
