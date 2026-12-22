@@ -140,3 +140,40 @@ operand is the minimum and when an unsigned one is not 0. Before it
 lands, run the whole tree's tests: hash and checksum code written for
 mlx4 may rely on u64 `+` and `*` wrapping and needs `+%` and `*%`. Then
 remove the spec's exception and turn tests/684 into a test of the traps.
+
+## OPS-3: a run-time left shift that loses bits is not checked
+
+Rule (operators.xml, Shifts, ResultPolicy, Checked): "Left shift is
+checked for value loss in comptime and safe modes", and ComptimeAndSafety:
+identical at comptime and run time.
+
+    fn id(x: u8) -> u8 { return x }
+    fn main() -> u8 {
+        const a = id(0x81) << id(1)
+        if a == 2 { return 7 }
+        return 13
+    }
+
+mlx4: exits 7: 0x102 is cut to 2, no trap. The same for i8 `64 << 1`
+(-128) and u64 `0x8000000000000001 << 1` (2). With a constant operand
+(`const K: u8 = 0x81`, `K << 1`) the shift is refused with "MLX-E4013:
+this left shift loses bits of its type at compile time". The tree itself
+counts a lost bit as a failed check (object/elf64_dynamic.mlx: "a shift
+that loses bits is a failed check"; object/android/hash.mlx: mlx0 "traps
+when a left shift drops set bits"), so the compiler is the side that is
+wrong.
+
+Where: compiler/selfhost/ir/lower.mlx, `lowerShiftOperator`. Its only
+safety check is on the count (`const invalid = emitComparison(builder,
+lir.CmpPredicate.uge, count, width_value)`); then
+`if !shifts_right && width < 64 { shifted = wrapInteger(builder, shifted, type_id) }`
+cuts the result, and at 64 bits nothing is done.
+
+Change: for the plain `<<` only (not `<<%`, `<<|`, `<<%|` or the
+combined forms) and under `runtimeSafety`: below 64 bits,
+`emitTrapIf(shifted != extendedAs(shifted, type_id))` before
+`wrapInteger`; at 64 bits, `emitTrapIf(shiftedOut(builder, lhs, count,
+shifted, type_id))`, shifting back arithmetically for a signed type (which
+also catches a change of sign). Make sure `<<=` reaches the same path. Run
+the tree's tests first: code written for mlx4 may rely on `<<` dropping
+bits and needs `<<%` or a mask.
