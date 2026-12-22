@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did); for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -1261,13 +1261,24 @@ again and is not stored a second time outside `unsafe`.
 
 **(b) Where a borrow may live.**
 
-- *(Proposed by G2's review, G1; not decided.)* "A borrow that is the operand of a `for`, or the
+- *(Proposed by G2's review, G1; not decided; worded again by the check
+  of its follow-up.)* "A borrow that is the operand of a `for`, or the
   subject of an `if`, `while` or `match` that binds a capture, is held
-  by a borrow binding the statement declares, in scope for the
-  statement's body and `else`; the item, index and payload captures are
-  borrow bindings with it as their parent. A borrow in a condition that
-  binds nothing ends with the condition." (probes `89` to `91`, `94`;
-  fixtures `e6008_for_operand_changed`, `statement_head_view_runtime`);
+  by a borrow binding the statement declares, in scope for the body,
+  branch or prong that binds the captures (not for an `else` that binds
+  none of them); the item, index and payload captures are borrow
+  bindings with it as their parent. A pointer capture (`for *x in o`,
+  `if o |*p|`, `|*p|` in a prong) of a place that is no borrow is `&` of
+  that place's element or payload (r2 or r3 by the place's type, r6 of a
+  borrow binding), held the same way. A borrow in a condition that binds
+  nothing ends with the condition." *(The follow-up's first wording held
+  the binding for the `else` too, which refuses `if find(&list, k) |p|
+  { ... } else { try list.append(k) }`, probe `125`; and it covered a
+  pointer capture only over a borrow, so `for *b in boxes {
+  consume(@move(boxes)); ... b ... }` over a local array of owners
+  passed, probe `124`, `today/for_pointer_capture_local_array.mlx`
+  exits 99.)* (probes `89` to `91`, `94`, `124`, `125`; fixtures
+  `e6008_for_operand_changed`, `statement_head_view_runtime`);
 - in the local **declared with it** as its initializer (`const v =
   list.items()`, `var g = m.lock()`, `const pair = Pair.{ .x = v, .n =
   1 }`): a *borrow binding*, of any type, whose declaring block is
@@ -1339,11 +1350,25 @@ state in `@shared` places, so `const a = s.spawn { ... }; const b =
 s.spawn { ... }` is fine. Two borrows of one owner, one of them
 mutable, in one argument list or one literal are E6008 (`f(&o,
 o.items())`), and so are a borrow of `o` and a move of `o`
-(`f(o.view(), @move(o))`). *(Proposed by G2's review, G2; not decided.)* "Two borrows of one owner, one of them mutable,
-or a borrow of an owner and a move of it, in one full expression are
-MLX-E6008: an argument list with its receiver, a literal, an index or a
-slice bound with what it indexes, the operands of an operator." (probes
-`92`, `93`; fixtures `e6008_index_mutable`, `index_view_const_runtime`)
+(`f(o.view(), @move(o))`). *(Proposed by G2's review, G2; not decided;
+worded again by the check of its follow-up.)* "In one expression, an
+operand whose value is a borrow of an owner `o`, and another operand of
+the same expression that contains, at any depth, a mutable use or a move
+of `o` (or whose value is a mutable borrow of `o`), are MLX-E6008. The
+operands are the receiver and the arguments of a call, the fields of a
+literal, the indexed or sliced value and its index or bounds, the
+operands of an operator, and the target and the value of an assignment
+(`=` and the compound ones; a target reached through a borrow of `o` is
+an operand whose value is that borrow). An operand whose value is no
+borrow (`list.items().len`, a `u64` loaded from a view) holds nothing
+for the rest of the expression." *(The follow-up's first wording, "in
+one full expression", either missed `92`, where `&list` is nested in
+`grow`'s own argument list, or, read at any depth, refused
+`list.append(list.items().len)`, probe `122`; and an assignment is no
+expression of its list: `box.getMut().*.n = rebuild(&box)` stores into
+the block `rebuild` gave back, probe `123`,
+`today/assign_target_then_mutable.mlx` exits 7.)* (probes `92`, `93`,
+`122`, `123`; fixtures `e6008_index_mutable`, `index_view_const_runtime`)
 
 This is sound for local and parameter anchors: a class-qualified owner
 is reachable only through borrows (r2), borrows are never kept (c), so
@@ -1596,9 +1621,13 @@ K11, their `__drop` and `__result_drop`. *(Proposed by G2's review, F5; not deci
 given to a parameter of function type of a T1 primitive (today
 `combine` of `parallel_reduce`) is a thread entry, as a literal body
 is: R5 (W7002 from step 21, E7008 from step 23), E7012 and D3 start
-from it. std may call `combine` on any worker, in the tree order of the
-splits." (probe `38`; fixtures `e7008_reduce_combine`,
-`reduce_combine_pure_runtime`.) The other choice, that std combines on
+from it; when the argument is not a function's name, every
+address-taken function of its type is a thread entry (the type-based
+approximation R5's write sets use for indirect calls). std may call
+`combine` on any worker, in the tree order of the splits." *(The last
+clause but one is the check of the follow-up's: a `combine` chosen at
+run time, probe `126`, names no function to start from.)* (probes `38`,
+`126`; fixtures `e7008_reduce_combine`, `reduce_combine_pure_runtime`.) The other choice, that std combines on
 the calling thread only after the last run, needs no rule and costs a
 serial merge; the owner picks one.
 
@@ -1863,13 +1892,20 @@ extent (§5.4).
   before it.
 - A name captured by an enclosing task literal keeps the row of its
   original binding when a nested literal captures it again.
-- **By-value parameters (K1).** *(Proposed by G2's review, G3; not decided.)* "A by-value parameter (a
-  struct, an array, a tuple, an optional, a union, the receiver `self:
-  Self`) is captured by copy, never by reference: it may be the
-  caller's storage." K1 named structs and arrays; a tuple is passed the
-  same way (`today/k1_other_aggregates.mlx` exits 2). Probes `22`, `23`,
-  `102`; fixtures `w7001_byvalue_tuple_param_copied`,
-  `param_alias_capture_runtime`.
+- **By-value parameters (K1).** *(Proposed by G2's review, G3; not
+  decided; worded again by the check of its follow-up.)* "A by-value
+  parameter that row 7 takes (a `const`, copyable, of class plain,
+  immutable or shared), whatever its type (a struct, an array, a tuple,
+  an optional, a union, the receiver `self: Self`), is captured by copy,
+  never by reference: it may be the caller's storage. Rows 2 to 6 decide
+  the other by-value parameters as they decide any binding." K1 named
+  structs and arrays; a tuple is passed the same way
+  (`today/k1_other_aggregates.mlx` exits 2). *(The follow-up's first
+  wording, "a by-value parameter ... is captured by copy", read as
+  written over the table, copied a by-value `owned.Box` (row 6) and a
+  `Guard` (row 2) into a task, probe `127`.)* Probes `22`, `23`, `102`,
+  `127`; fixtures `w7001_byvalue_tuple_param_copied`,
+  `e6009_byvalue_owner_param_captured`, `param_alias_capture_runtime`.
 - **Generic code.** The rows are decided for each generic instance, as
   §5.3 decides block kinds (`T = []const u8` is row 2, `T = u64` row 7,
   probe `104`); until sema analyzes generic functions per instance, a
@@ -1896,14 +1932,20 @@ enforces for the extent. *(G2's preparation, F2:
 as written R4 (d) holds the anchors only while the borrow binding is in
 scope lexically, and r5 covers captures by reference only; a view
 declared in an inner block of the scope body leaves its anchor free
-before the extent ends.)* *(Proposed by G2's review, F2; not decided.)* "A capture of a borrow by
+before the extent ends.)* *(Proposed by G2's review, F2; not decided;
+worded again by the check of its follow-up.)* "A capture of a borrow by
 value (row 5) is a borrow of every anchor it carries until the extent X
 ends, as a by-reference capture is (r5): R4 (d) and (d′) hold those
-anchors still in the whole body of S (or P) after the literal, whatever
-block the captured binding was declared in. A `parallel_*` call needs
-nothing more: its extent lies inside the block of the view." (probes
-`27` to `29`, `80`, `98`, `99`; fixtures `e6008_capture_inner_block`,
-`capture_view_inner_block_runtime`.)
+anchors still everywhere in S (or P) that can run after the literal
+(after it in the text, in the whole of any loop around it, and in the
+`defer` and `errdefer` bodies of S, which run before the extent joins),
+whatever block the captured binding was declared in. A `parallel_*`
+call needs nothing more: its extent lies inside the block of the view."
+*(The follow-up's first wording, "in the whole body of S after the
+literal", read in the text, let a loop deinitialize the anchor before
+the literal in the text and after it in time, probe `121`.)* (probes
+`27` to `29`, `80`, `98`, `99`, `121`; fixtures
+`e6008_capture_inner_block`, `capture_view_inner_block_runtime`.)
 
 ### 5.6 Lowering: a function plus a context record
 
