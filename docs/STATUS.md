@@ -1757,6 +1757,15 @@ What was built:
   (tests/523, `counted`) and one frame a second (tests/703). On the
   machine: Pulsar alone reads "1 fps | desktop 1 fps on the card", and
   the `perf:` line's frames of the counter have `bars 0 drawn`.
+- A window that wobbles (dragged) is drawn flat once and then bent out of
+  that picture frame after frame, while nothing in it changes; moved
+  sideways, the rows down to the prism line on its bar are drawn again.
+  Before, every frame of a drag cleared the buffer and drew all of the
+  window into it. By the model (tests/523, `swinging`) a drag's frame
+  with one other window goes from 37 dispatches to 11 sideways and 8
+  while only the springs move, each frame pixel for pixel the one of
+  `card-kept-flat = off`. On the machine: `GPU` in the `perf:` line
+  during a drag, with `flat pictures N drawn M kept` beside it.
 - A surface wholly under the opaque pixels of one above it is not
   uploaded, blurred or drawn, where nothing between reads those pixels
   with a blur (stacks of up to 96 entries are looked at; a longer one is
@@ -1797,6 +1806,8 @@ as before it was built:
                                 pieces are drawn piece by piece
     card-part-frames = off      every frame composes all of the output
     card-hidden-surfaces = off  surfaces under an opaque one are drawn
+    card-kept-flat = off        a window that wobbles is drawn flat anew
+                                in every frame before it is bent
     card-opaque-rows = off      an opaque window is one dispatch
     card-static-copies = off    background, palette and cursors are read
                                 from the processor's memory (off at the
@@ -1808,8 +1819,9 @@ as before it was built:
     renderer = cpu              the card is not looked for, the
                                 processor composes (read at the start)
 
-For a wrong picture the order is: card-part-blurs, card-kept-blurs and
-card-kept-bars first (they are the ones that can show something stale),
+For a wrong picture the order is: card-part-blurs, card-kept-blurs,
+card-kept-bars and, while a window is dragged, card-kept-flat first (they
+are the ones that can show something stale),
 then card-part-frames and card-hidden-surfaces; frames = wait where a
 picture is wrong only while things move or a client's buffer shows
 another frame's pixels; renderer = cpu takes the card out.
