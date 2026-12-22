@@ -22,13 +22,16 @@
 //   0 take the bucket's lock          6 into the deadline heap, its lock
 //   1 outcome := none (armed)            let go
 //   2 an event or an end there: it     7 the bucket's lock let go
-//     decides its own wait, by the     8 the ready queue's lock: made
-//     compare-exchange                   ready meanwhile (`readied`)? it
-//   3 the word compared: another          goes on; else it sleeps
-//     value, the wait disarmed by a   10 asleep, until a winner made it
-//     compare-exchange (none -> idle)    ready and a processor took it
-//   4 into the bucket                 11 the outcome handed out (idle again)
-//   5 the deadline heap's lock
+//     decides its own wait, by the     8 its processor's last writes to
+//     compare-exchange                   its record (registers, inCall,
+//   3 the word compared: another          the charge of its turn)
+//     value, the wait disarmed by a    9 the ready queue's lock: made
+//     compare-exchange (none -> idle)    ready meanwhile (`readied`)? it
+//   4 into the bucket                    goes on; else asleep, the
+//   5 the deadline heap's lock            processor gone from it
+//                                     10 asleep, until a winner queued it
+//                                        and a processor R took it
+//                                     11 the outcome handed out (idle again)
 // A path in which another decided the wait before it slept (2 and 3 when
 // the compare-exchange fails) goes to 8 too: the call does not leave before
 // the winner has made it ready. A winner (K, H, X, E, T) decides by one
@@ -36,8 +39,10 @@
 // under the bucket's lock and out of the heap under the heap's, and makes
 // it ready under the queue's lock: a thread that sleeps is queued, one
 // still on its processor gets `readied`. Lock order: bucket, heap, queue;
-// the deadline pass takes the thread out of the heap and lets the heap's
-// lock go before its compare-exchange and the bucket.
+// the deadline pass takes the entry out of the heap and decides by its
+// compare-exchange while it holds the heap's lock, then lets the heap go,
+// then takes the bucket's. With C_AGAIN, W begins a second wait once its
+// first is over (each decider still acts once, on either wait).
 //
 // Model MARKS: a thread blocked on a word, woken by K without the big lock,
 // against a suspend and a resume (C1) and a stop of its process and its
@@ -53,7 +58,11 @@
 // no alert ends), makes the alertable call it announced, ends that wait
 // (the word 2), and makes another alertable call; an alert A for ticket 1
 // comes at any moment; U lets the Lock go. thread_alert and every
-// alertable call hold the big lock (3.6 #26).
+// alertable call hold the big lock (3.6 #26). The alert reads the ticket
+// and `outcome`, then the flags, then decides by compare-exchange: three
+// accesses, between which the plain wait (off the big lock) can come; an
+// alertable call's outcome is handed out by its restarted call, which goes
+// the old way, under the big lock.
 //
 // Each model is run as proposed, which must show no fault, and with each
 // of its ordering rules removed in turn, which must each be caught. Exits
@@ -73,6 +82,13 @@
 //                              call without waiting for its winner
 //            ready_running     a winner queues a thread that is still on its
 //                              processor (no `readied`)
+//            deadline_late     the deadline pass lets the heap's lock go
+//                              before its compare-exchange (the first
+//                              proposal): it can decide the thread's next wait
+//            switch_late       the thread marked asleep before its processor's
+//                              last writes to its record (Scheduler.suspend's
+//                              order today): another processor runs it while
+//                              the first still writes
 //   MARKS    marks_early       the wake reads the marks before the queue's
 //                              lock
 //            suspend_unlocked  a suspend marks without the queue's lock
@@ -88,7 +104,9 @@
 //                              without its word compared again
 //            flags_late        a plain wait writes its flags after it armed
 //            flags_ignored     the alert ends any armed wait
-// Bounds: one waiter and one wait in OUTCOME (each decider acts once); one
+//            alert_flags_first the alert reads the flags before `outcome`
+// Bounds: one waiter and one or two waits in OUTCOME (each decider acts
+// once); one
 // wake, one suspend and resume, one stop and going on in MARKS; one alert,
 // one Lock, three calls in ALERT. Not covered here: several waiters in a
 // bucket and memory_move (part 2), the flush rules of a word call (part 3),
@@ -132,6 +150,8 @@ const V_LOST_THREAD: usize = 11   // ready, unmarked, and never queued
 const V_ALERT_LOST: usize = 12    // an alert sent for the wait, and the wait sleeps on
 const V_STALE_ALERT: usize = 13   // an alert ended a wait announced after its own was over
 const V_LOCK_ALERTED: usize = 14  // an alert ended a wait that did not ask for one
+const V_WRONG_WAIT: usize = 15    // the deadline of one wait decided a later wait
+const V_TWO_CPUS: usize = 16      // taken by a processor while its last one still writes its record
 
 fn violationName(v: usize) -> []const u8 {
     if v == V_TWICE { return "decided twice" }
@@ -148,6 +168,8 @@ fn violationName(v: usize) -> []const u8 {
     if v == V_ALERT_LOST { return "an alert for the announced wait is lost: the wait sleeps on" }
     if v == V_STALE_ALERT { return "an old alert ended a wait announced after its own" }
     if v == V_LOCK_ALERTED { return "an alert ended a wait that did not ask for one (a Lock's)" }
+    if v == V_WRONG_WAIT { return "the deadline of one wait decided a later wait of the thread" }
+    if v == V_TWO_CPUS { return "taken by a processor while the one it slept on still writes its record" }
     return "?"
 }
 
@@ -178,6 +200,12 @@ const O_SAW: usize = 20       // W's own: the word as read early (compare_outsid
 const O_LOOKED: usize = 21    // six bytes: a decider's look (look_then_store)
 const O_V: usize = 27
 const O_YPC: usize = 28    // Y: another thread's wait into the same bucket
+const O_WAITNO: usize = 29    // which wait of W's this is (1, 2: C_AGAIN)
+const O_XWAIT: usize = 30     // the wait whose entry X took from the heap
+const O_EXP: usize = 31       // the second wait's expected value
+const O_RESULT2: usize = 32   // what the second wait answered
+const O_KWAIT: usize = 33     // the wait K counted as woken
+const O_ONCPU: usize = 34     // W's last processor still writes its record
 
 const RUNNING: usize = 0
 const ASLEEP: usize = 1
@@ -200,6 +228,8 @@ const F_HEAP_THEN_BUCKET: usize = 5
 const F_HAND_WRITE_LATE: usize = 6
 const F_LEAVE_EARLY: usize = 7
 const F_READY_RUNNING: usize = 8
+const F_DEADLINE_LATE: usize = 9
+const F_SWITCH_LATE: usize = 10
 
 // The deciders a configuration has (bits by actor: K 1, H 2, X 4, E 8, T 16).
 const C_K: usize = 1
@@ -208,6 +238,7 @@ const C_X: usize = 4
 const C_E: usize = 8
 const C_T: usize = 16
 const C_Y: usize = 32
+const C_AGAIN: usize = 64     // W begins a second wait once the first is over
 
 fn outcomeInit(s: *State) -> void {
     put(s, O_WPC, if on(F_COMPARE_OUTSIDE) { 20 } else { 0 })
@@ -217,6 +248,8 @@ fn outcomeInit(s: *State) -> void {
     put(s, O_EPC, if config & C_E != 0 { 0 } else { DONE })
     put(s, O_TPC, if config & C_T != 0 { 0 } else { DONE })
     put(s, O_YPC, if config & C_Y != 0 { 0 } else { DONE })
+    put(s, O_WAITNO, 1)
+    put(s, O_ONCPU, 1)
 }
 
 // One compare-exchange none -> `value` by actor `a`: 1 won, 0 lost; 2: only
@@ -253,14 +286,28 @@ fn lockA(s: *State, a: usize) -> bool {
     return true
 }
 
+// W leaves the call answering `result`; with C_AGAIN its first wait is
+// followed by a second (expected: the word as it is then, as a program
+// reads it before it waits again).
+fn leave(s: *State, result: usize) -> void {
+    put(s, if g(s, O_WAITNO) == 1 { O_RESULT } else { O_RESULT2 }, result)
+    if config & C_AGAIN != 0 && g(s, O_WAITNO) == 1 {
+        put(s, O_WAITNO, 2)
+        put(s, O_DECISIONS, 0)
+        put(s, O_EXP, g(s, O_WORD))
+        put(s, O_WPC, 0)
+        return
+    }
+    put(s, O_WPC, DONE)
+}
+
 // W leaves the call with what was decided (handed out: idle again).
 fn handOut(s: *State) -> void {
     const outcome = g(s, O_OUTCOME)
     if outcome == NONE || outcome == IDLE { put(s, O_V, V_UNDECIDED) }
     if outcome == HANDED && g(s, O_WORD) != 5 { put(s, O_V, V_HANDED_WORD) }
-    put(s, O_RESULT, outcome)
     put(s, O_OUTCOME, IDLE)
-    put(s, O_WPC, DONE)
+    leave(s, outcome)
 }
 
 fn stepWaiter(s: *State) -> bool {
@@ -279,9 +326,8 @@ fn stepWaiter(s: *State) -> bool {
         if on(F_ARM_LATE) {
             // (The event looked at before the wait is armed.)
             if g(s, O_EVENT) != 0 || g(s, O_END) != 0 {
-                put(s, O_RESULT, if g(s, O_END) != 0 { ENDED } else { INTERRUPTED })
                 put(s, O_LOCK_A, 0)
-                put(s, O_WPC, DONE)
+                leave(s, if g(s, O_END) != 0 { ENDED } else { INTERRUPTED })
                 return true
             }
             put(s, O_WPC, 2)
@@ -303,9 +349,9 @@ fn stepWaiter(s: *State) -> bool {
             put(s, O_LOCK_A, 0)
             if r == 1 {
                 // (Decided by itself: no winner to wait for.)
-                put(s, O_RESULT, g(s, O_OUTCOME))
+                const own = g(s, O_OUTCOME)
                 put(s, O_OUTCOME, IDLE)
-                put(s, O_WPC, DONE)
+                leave(s, own)
                 return true
             }
             if on(F_LEAVE_EARLY) { handOut(s) } else { put(s, O_WPC, 8) }
@@ -315,13 +361,13 @@ fn stepWaiter(s: *State) -> bool {
         return true
     }
     if pc == 3 {
-        const word = if on(F_COMPARE_OUTSIDE) { g(s, O_SAW) } else { g(s, O_WORD) }
-        if word != 0 {
+        const first = g(s, O_WAITNO) == 1
+        const word = if on(F_COMPARE_OUTSIDE) && first { g(s, O_SAW) } else { g(s, O_WORD) }
+        if word != (if first { 0 } else { g(s, O_EXP) }) {
             put(s, O_LOCK_A, 0)
             if g(s, O_OUTCOME) == NONE {
                 put(s, O_OUTCOME, IDLE)
-                put(s, O_RESULT, WOULD_BLOCK)
-                put(s, O_WPC, DONE)
+                leave(s, WOULD_BLOCK)
                 return true
             }
             if on(F_LEAVE_EARLY) { handOut(s) } else { put(s, O_WPC, 8) }
@@ -352,22 +398,45 @@ fn stepWaiter(s: *State) -> bool {
         put(s, O_WPC, 8)
         return true
     }
+    // The way to sleep: the processor's last writes to the thread's record
+    // (its registers, the call's number, `inCall`, the charge of its turn:
+    // Scheduler.suspend and switchFrom), then one hold of the ready queue's
+    // lock that finds `readied` (it goes on) or marks it asleep, its
+    // processor gone. switch_late: asleep first, the writes after
+    // (today's order, which the big lock makes safe).
     if pc == 8 {
-        // (One hold of the ready queue's lock.)
+        if on(F_SWITCH_LATE) {
+            if g(s, O_READIED) != 0 {
+                put(s, O_READIED, 0)
+                put(s, O_WPC, 11)
+                return true
+            }
+            put(s, O_STATE, ASLEEP)
+            put(s, O_WPC, 9)
+            return true
+        }
+        put(s, O_WPC, 9)
+        return true
+    }
+    if pc == 9 {
+        if on(F_SWITCH_LATE) {
+            put(s, O_ONCPU, 0)
+            put(s, O_WPC, 10)
+            return true
+        }
         if g(s, O_READIED) != 0 {
             put(s, O_READIED, 0)
             put(s, O_WPC, 11)
             return true
         }
         put(s, O_STATE, ASLEEP)
+        put(s, O_ONCPU, 0)
         put(s, O_WPC, 10)
         return true
     }
     if pc == 10 {
-        // (A processor takes it from the queue.)
-        if g(s, O_STATE) != READY { return false }
-        put(s, O_QUEUED, 0)
-        put(s, O_STATE, RUNNING)
+        // (Asleep, until R took it from the queue.)
+        if g(s, O_STATE) != RUNNING { return false }
         put(s, O_WPC, 11)
         return true
     }
@@ -401,12 +470,14 @@ fn stepWake(s: *State) -> bool {
         if r == 1 {
             put(s, O_BUCKET, 0)
             put(s, O_COUNTED, 1)
+            put(s, O_KWAIT, g(s, O_WAITNO))
             put(s, O_KPC, 3)
             return true
         }
         if on(F_COUNT_LOST) {
             put(s, O_BUCKET, 0)
             put(s, O_COUNTED, 1)
+            put(s, O_KWAIT, g(s, O_WAITNO))
         }
         put(s, O_KPC, 6)
         return true
@@ -484,20 +555,28 @@ fn stepHand(s: *State) -> bool {
 }
 
 // The deadline: a pass that finds W's deadline come at the heap's top.
+// It takes the entry out and decides by compare-exchange while it holds
+// the heap's lock (so it decides the wait whose entry that is, not a
+// later wait of the thread), lets the heap go, then takes the bucket's
+// lock. deadline_late: the heap let go before the compare-exchange (G4's
+// first proposal); heap_then_bucket: the heap kept while it spins for the
+// bucket.
 fn stepDeadline(s: *State) -> bool {
     const pc = g(s, O_XPC)
     if pc == 0 {
         if g(s, O_HEAP) == 0 || g(s, O_LOCK_H) != 0 { return false }
         put(s, O_HEAP, 0)
-        if on(F_HEAP_THEN_BUCKET) { put(s, O_LOCK_H, 4) }
+        put(s, O_XWAIT, g(s, O_WAITNO))
+        if !on(F_DEADLINE_LATE) { put(s, O_LOCK_H, 4) }
         put(s, O_XPC, 1)
         return true
     }
     if pc == 1 {
         const r = decide(s, 3, TIMED_OUT)
         if r == 2 { return true }
+        if r == 1 && g(s, O_XWAIT) != g(s, O_WAITNO) { put(s, O_V, V_WRONG_WAIT) }
+        if (r == 0 || !on(F_HEAP_THEN_BUCKET)) && g(s, O_LOCK_H) == 4 { put(s, O_LOCK_H, 0) }
         if r == 0 {
-            if on(F_HEAP_THEN_BUCKET) { put(s, O_LOCK_H, 0) }
             put(s, O_XPC, DONE)
             return true
         }
@@ -594,7 +673,18 @@ fn stepOther(s: *State) -> bool {
     return false
 }
 
+// R: a processor that takes W from the ready queue (one hold of its lock).
+fn stepTake(s: *State) -> bool {
+    if g(s, O_QUEUED) == 0 { return false }
+    if g(s, O_ONCPU) != 0 { put(s, O_V, V_TWO_CPUS) }
+    put(s, O_QUEUED, 0)
+    put(s, O_STATE, RUNNING)
+    put(s, O_ONCPU, 1)
+    return true
+}
+
 fn stepOutcome(s: *State, a: usize) -> bool {
+    if a == 7 { return stepTake(s) }
     if a == 6 { return stepOther(s) }
     if a == 0 { return stepWaiter(s) }
     if a == 1 { return stepWake(s) }
@@ -606,7 +696,7 @@ fn stepOutcome(s: *State, a: usize) -> bool {
 fn invariantOutcome(s: *const State) -> usize {
     if g(s, O_V) != 0 { return g(s, O_V) }
     if g(s, O_DECISIONS) > 1 { return V_TWICE }
-    if g(s, O_QUEUED) != 0 && g(s, O_WPC) <= 8 { return V_RUN_TWICE }
+    if g(s, O_QUEUED) != 0 && g(s, O_WPC) <= (if on(F_SWITCH_LATE) { 7 } else { 8 }) { return V_RUN_TWICE }
     if g(s, O_QUEUED) != 0 && g(s, O_STATE) != READY { return V_QUEUE_RULE }
     return 0
 }
@@ -620,10 +710,16 @@ fn terminalOutcome(s: *const State) -> usize {
         a += 1
     }
     if g(s, O_YPC) != DONE { return V_DEADLOCK }
-    if g(s, O_WPC) == 10 { return V_HANG }
-    if g(s, O_WPC) != DONE { return V_DEADLOCK }
-    if g(s, O_BUCKET) != 0 || g(s, O_HEAP) != 0 || g(s, O_READIED) != 0 || g(s, O_QUEUED) != 0 || g(s, O_OUTCOME) != IDLE { return V_RESIDUE }
-    if g(s, O_COUNTED) != 0 && g(s, O_RESULT) != WOKEN { return V_LOST_WAKE }
+    // (W asleep in its second wait, undecided, in the bucket and the heap:
+    // its deadline, later, ends it; every actor here is spent.)
+    const later = g(s, O_WAITNO) == 2 && g(s, O_WPC) == 10 && g(s, O_STATE) == ASLEEP && g(s, O_OUTCOME) == NONE && g(s, O_BUCKET) != 0 && g(s, O_HEAP) != 0 && g(s, O_READIED) == 0 && g(s, O_QUEUED) == 0
+    if g(s, O_WPC) == 10 && !later { return V_HANG }
+    if g(s, O_WPC) != DONE && !later { return V_DEADLOCK }
+    if !later && (g(s, O_BUCKET) != 0 || g(s, O_HEAP) != 0 || g(s, O_READIED) != 0 || g(s, O_QUEUED) != 0 || g(s, O_OUTCOME) != IDLE) { return V_RESIDUE }
+    if g(s, O_COUNTED) != 0 {
+        const counted = if g(s, O_KWAIT) == 1 { g(s, O_RESULT) } else { g(s, O_RESULT2) }
+        if counted != WOKEN { return V_LOST_WAKE }
+    }
     return 0
 }
 
@@ -864,7 +960,8 @@ const A_ASLEEP_IN: usize = 14  // 1 the announced call, 2 the Lock, 3 the later 
 const A_RES_ANN: usize = 15
 const A_RES_LOCK: usize = 16
 const A_RES_LATER: usize = 17
-const A_LOOK: usize = 18       // A's look (alert_unlocked)
+const A_LOOK: usize = 18       // A's first look: the ticket and outcome (flags_first: flags)
+const A_LOOK2: usize = 20      // A's second look: the flags (flags_first: the outcome)
 const A_V: usize = 19
 
 const ALERTABLE: usize = 1
@@ -874,6 +971,7 @@ const F_CALL_UNLOCKED: usize = 2
 const F_KEPT_UNCOMPARED: usize = 3
 const F_FLAGS_LATE: usize = 4
 const F_FLAGS_IGNORED: usize = 5
+const F_ALERT_FLAGS_FIRST: usize = 6
 
 // Configurations: 0: announce, Lock, the announced call, word 2, a later
 // call; 1: announce, word 2 (the wait ended without a call), a later call;
@@ -988,7 +1086,9 @@ fn stepTask(s: *State) -> bool {
         return true
     }
     if pc == 7 || pc == 10 {
-        if g(s, A_STATE) != READY { return false }
+        // (An alertable call's outcome is handed out by its restarted call,
+        // which goes the old way: under the big lock.)
+        if g(s, A_STATE) != READY || g(s, A_LOCK_BIG) != 0 { return false }
         put(s, A_STATE, RUNNING)
         put(s, A_ASLEEP_IN, 0)
         put(s, if pc == 7 { A_RES_ANN } else { A_RES_LATER }, g(s, A_OUTCOME))
@@ -1004,12 +1104,6 @@ fn stepTask(s: *State) -> bool {
     return false
 }
 
-// Whether T is in a wait the alert ends: armed, undecided, alertable.
-fn inAlertable(s: *const State) -> bool {
-    if g(s, A_OUTCOME) != NONE { return false }
-    return on(F_FLAGS_IGNORED) || g(s, A_FLAGS) == ALERTABLE
-}
-
 // The alert acts on what it looked at (`looked`: 0 the word moved on, 1
 // keep it, 2 end the wait).
 fn alertActs(s: *State, looked: usize) -> void {
@@ -1019,7 +1113,10 @@ fn alertActs(s: *State, looked: usize) -> void {
         put(s, A_KEPT, 1)
         return
     }
-    if g(s, A_OUTCOME) != NONE { return }
+    if g(s, A_OUTCOME) != NONE {
+        put(s, A_KEPT, 1)
+        return
+    }
     put(s, A_OUTCOME, INTERRUPTED)
     const pc = g(s, A_TPC)
     if (pc >= 1 && pc <= 5) || pc == 24 { put(s, A_V, V_LOCK_ALERTED) }
@@ -1027,30 +1124,45 @@ fn alertActs(s: *State, looked: usize) -> void {
     if g(s, A_STATE) == ASLEEP { put(s, A_STATE, READY) } else { put(s, A_READIED, 1) }
 }
 
-fn alertLooks(s: *const State) -> usize {
+// The alert's two looks: the ticket and `outcome`, then the flags (three
+// loads, as Scheduler.alert reads them: the plain wait off the big lock
+// can come between them); flags_first reads the flags first.
+fn outcomeLook(s: *const State) -> usize {
     if g(s, A_TICKET) != 1 { return 0 }
-    return if inAlertable(s) { 2 } else { 1 }
+    return if g(s, A_OUTCOME) == NONE { 2 } else { 1 }
 }
+
+fn flagsLook(s: *const State) -> usize { return if on(F_FLAGS_IGNORED) || g(s, A_FLAGS) == ALERTABLE { 1 } else { 0 } }
 
 fn stepAlert(s: *State) -> bool {
     const pc = g(s, A_APC)
-    if on(F_ALERT_UNLOCKED) {
-        if pc == 0 {
-            put(s, A_LOOK, alertLooks(s))
-            put(s, A_APC, 1)
-            return true
+    if pc == 0 {
+        // (thread_alert holds the big lock from here to its end;
+        // alert_unlocked: it does not.)
+        if !on(F_ALERT_UNLOCKED) {
+            if g(s, A_LOCK_BIG) != 0 { return false }
+            put(s, A_LOCK_BIG, 2)
         }
-        if pc == 1 {
-            alertActs(s, g(s, A_LOOK))
-            put(s, A_APC, DONE)
-            return true
-        }
-        return false
+        put(s, A_LOOK, if on(F_ALERT_FLAGS_FIRST) { flagsLook(s) } else { outcomeLook(s) })
+        put(s, A_APC, 1)
+        return true
     }
-    if pc != 0 || g(s, A_LOCK_BIG) != 0 { return false }
-    alertActs(s, alertLooks(s))
-    put(s, A_APC, DONE)
-    return true
+    if pc == 1 {
+        put(s, A_LOOK2, if on(F_ALERT_FLAGS_FIRST) { outcomeLook(s) } else { flagsLook(s) })
+        put(s, A_APC, 2)
+        return true
+    }
+    if pc == 2 {
+        const o = if on(F_ALERT_FLAGS_FIRST) { g(s, A_LOOK2) } else { g(s, A_LOOK) }
+        const f = if on(F_ALERT_FLAGS_FIRST) { g(s, A_LOOK) } else { g(s, A_LOOK2) }
+        // (0: the word moved on; an undecided alertable wait: end it by
+        // compare-exchange; else keep the alert.)
+        alertActs(s, if o == 0 { 0 } else if o == 2 && f == 1 { 2 } else { 1 })
+        if g(s, A_LOCK_BIG) == 2 { put(s, A_LOCK_BIG, 0) }
+        put(s, A_APC, DONE)
+        return true
+    }
+    return false
 }
 
 // U lets the Lock go: 0 stored, then memory_wake.
@@ -1098,7 +1210,7 @@ fn terminalAlert(s: *const State) -> usize {
 // ================= the search =================
 
 fn actors() -> usize {
-    if model == OUTCOME { return 7 }
+    if model == OUTCOME { return 8 }
     if model == MARKS { return 4 }
     return 3
 }
@@ -1111,6 +1223,7 @@ fn actorName(a: usize) -> []const u8 {
         if a == 3 { return "X" }
         if a == 4 { return "E" }
         if a == 5 { return "T" }
+        if a == 7 { return "R" }
         return "Y"
     }
     if model == MARKS {
@@ -1125,7 +1238,7 @@ fn actorName(a: usize) -> []const u8 {
 }
 
 fn pcOf(s: *const State, a: usize) -> usize {
-    if model == OUTCOME { return if a == 6 { g(s, O_YPC) } else { g(s, O_WPC + a) } }
+    if model == OUTCOME { return if a == 7 { 0 } else if a == 6 { g(s, O_YPC) } else { g(s, O_WPC + a) } }
     if model == MARKS { return g(s, M_KPC + a) }
     return g(s, A_TPC + a)
 }
@@ -1306,7 +1419,9 @@ fn faultName() -> []const u8 {
         if fault == F_HEAP_THEN_BUCKET { return "heap_then_bucket" }
         if fault == F_HAND_WRITE_LATE { return "hand_write_late" }
         if fault == F_LEAVE_EARLY { return "leave_early" }
-        return "ready_running"
+        if fault == F_READY_RUNNING { return "ready_running" }
+        if fault == F_DEADLINE_LATE { return "deadline_late" }
+        return "switch_late"
     }
     if model == MARKS {
         if fault == F_MARKS_EARLY { return "marks_early" }
@@ -1318,7 +1433,8 @@ fn faultName() -> []const u8 {
     if fault == F_CALL_UNLOCKED { return "call_unlocked" }
     if fault == F_KEPT_UNCOMPARED { return "kept_uncompared" }
     if fault == F_FLAGS_LATE { return "flags_late" }
-    return "flags_ignored"
+    if fault == F_FLAGS_IGNORED { return "flags_ignored" }
+    return "alert_flags_first"
 }
 
 fn configName() -> void {
@@ -1330,6 +1446,7 @@ fn configName() -> void {
         if config & C_E != 0 { text(" event") }
         if config & C_T != 0 { text(" end") }
         if config & C_Y != 0 { text(" + another waiter in the bucket") }
+        if config & C_AGAIN != 0 { text(" + W waits again") }
         return
     }
     if model == MARKS {
@@ -1343,17 +1460,17 @@ fn configName() -> void {
     if config == 2 { text("announce, call, word 2, later call") }
 }
 
-const OUTCOME_CONFIGS = [_]usize{ C_K, C_H, C_X, C_E, C_T, C_K | C_X, C_K | C_E, C_H | C_X, C_H | C_E, C_E | C_T, C_X | C_E | C_T, C_K | C_X | C_E | C_T, C_H | C_X | C_E | C_T, C_X | C_Y, C_K | C_X | C_Y, C_H | C_X | C_E | C_Y }
+const OUTCOME_CONFIGS = [_]usize{ C_K, C_H, C_X, C_E, C_T, C_K | C_X, C_K | C_E, C_H | C_X, C_H | C_E, C_E | C_T, C_X | C_E | C_T, C_K | C_X | C_E | C_T, C_H | C_X | C_E | C_T, C_X | C_Y, C_K | C_X | C_Y, C_H | C_X | C_E | C_Y, C_X | C_AGAIN, C_K | C_X | C_AGAIN, C_H | C_X | C_AGAIN, C_X | C_E | C_AGAIN, C_K | C_X | C_E | C_AGAIN, C_K | C_X | C_Y | C_AGAIN }
 
 fn configs() -> usize {
-    if model == OUTCOME { return 16 }
+    if model == OUTCOME { return 22 }
     return 3
 }
 
 fn faults() -> usize {
-    if model == OUTCOME { return 8 }
+    if model == OUTCOME { return 10 }
     if model == MARKS { return 4 }
-    return 5
+    return 6
 }
 
 var wrong: usize = 0
