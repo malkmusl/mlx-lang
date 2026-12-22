@@ -373,14 +373,14 @@ the note is in the kernel's log, by its process's name
 no refused note is in the kernel's log
 more than 200 handles at once
 the highest slot a handle names 255
-a handle past a process's most (too many) 21
+a handle past a slot byte's most names slot 256
 a handle again once they are closed
 END
 output | sed -n '/^@@ native$/,/^@@ end 7$/p' | sed '1d;$d' | grep -v '^$' > "$work/native.brix"
 diff "$work/native.expected" "$work/native.brix" > "$work/native.diff" || fail "the native calls answer otherwise (< expected, > brixOS): $(cat "$work/native.diff")"
 output > "$work/now"
 grep -q 'notes: native: a line a program left here' "$work/now" && fail "a program's note for the kernel's log is on the serial line too"
-echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, 255 handles a process, process_exit"
+echo "ok   brixOS's own calls: handles, the one wait with deadlines, positioned and streaming reads and writes, the clock, no network link without a device, a note in the kernel's log, 256 handles at once (the table's 4,095: tools/check_brix_handles.sh), process_exit"
 
 # brixOS's events: the queue, the upcall, a wait it interrupts, a default
 # action, a fault through the upcall.
@@ -439,13 +439,11 @@ of kind (terminate) 5
 the spawned echo exited 1
 with 0
 spawned
-memory objects until no descriptor is free (too many) 21
-a branch then (too many) 21
-a spawn then (too many) 21
+memory objects up to slot 255
 END
 output | sed -n '/^@@ objects$/,/^@@ objects end 0$/p' | sed '1d;$d' | grep -v '^$' > "$work/objects.brix"
 diff "$work/objects.expected" "$work/objects.brix" > "$work/objects.diff" || fail "the objects behave otherwise (< expected, > brixOS): $(cat "$work/objects.diff")"
-echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken; with no descriptor free a branch and a spawn answer too_many and make no process"
+echo "ok   brixOS's own nodes, streams, channels (bytes and a handle), branch, spawn with the handles given, events sent, changes taken; memory objects in the table's slots up to 255"
 
 # brixOS's other objects: a rename, a snapshot by handle, timers, a
 # memory object shared with a branch, groups and the session.
