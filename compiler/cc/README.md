@@ -183,7 +183,10 @@ x86_64 ABI lays them out, computed through a C runtime,
 such a type: every operator, the conversions to and from the other
 integers and the floating types, `wb` and `uwb` constants of any width,
 wide parameters and results, in registers up to 128 bits and in memory
-beyond, globals with constant or computed initializers; no promotion),
+beyond, globals with constant or computed initializers, constant
+expressions computed in all their bits, C++'s constexpr functions too:
+`tests/int128constants.c`, `tests/cpp/int128constants.cpp`; no
+promotion),
 `#embed` with `limit`, `prefix`, `suffix` and `if_empty` and
 `__has_embed`. Not there: `switch` on a `_BitInt` wider than 64 bits
 (its low 64 bits decide), `constexpr` objects of other types than
