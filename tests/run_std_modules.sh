@@ -72,6 +72,9 @@
 #                                       from values near 2^32
 #   tests/672_h264_poc_range_runtime.mlx  std.h264: picture order counts
 #                                       and MMCO differences near 2^31
+#   tests/673_h264_slice_header_range_runtime.mlx  std.h264.decode: the
+#                                       slice header's QP, deblocking and
+#                                       list modification values
 #   tests/423_h265_stream_runtime.mlx   std.h265: parameter sets, pictures, the
 #                                       reference picture sets, output order
 #   tests/424_h265_cpu_decode_runtime.mlx
@@ -340,6 +343,7 @@ run 418_h264_stream_runtime "H.264 parameter sets into the Vulkan video structur
 run 422_h264_cpu_decode_runtime "WebKit's test.mp4 (Main profile, B frames) decoded on the CPU through std.mp4 and std.h264: every picture, in presentation order, the planes' CRC-32 the reference decoding's"
 run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height overflow 32 bits refused as corrupt; small cropped and field SPSs sized right"
 run 672_h264_poc_range_runtime "H.264 picture order counts from values near 2^31 (a bottom field delta, POC type 1's offsets, a memory management difference) refused as corrupt; small ones counted"
+run 673_h264_slice_header_range_runtime "std.h264.decode's slice header: QP deltas, deblocking offsets and list modification differences near 2^31 refused as corrupt; a QP of 51, offsets of -6 and 6 and a modified list decoded"
 run 452_gpu_display_readout_runtime "the kernel's read-out of a Radeon's display controller built for the host, on register tables: a picture the card scales (and what would be set for one of the monitor's size), one in borders, one sent as it is, controllers off, states that do not fit, the frames in a second, the raw dump, flags beside the fields that are read, every controller at its own numbers"
 run 459_edid_timing_runtime "the kernel's reading of a monitor's EDID built for the host, on blocks written from the standard's layout: the preferred timing, the least demanding of several of the monitor's size, the own mode only in a CTA-861 or DisplayID extension, the 1080p timing of the standards, wrong checksums, no EDID, interlaced, stereo and slow timings, a CTA block filled to its end"
 run 460_gpu_mode_set_runtime "the kernel's plan for a monitor's own mode on a Radeon's display controller and its carrying out, built for the host, against a card that is a table and writes down every write: the sequences for a picture the card scales and for a timing set on DisplayPort, word for word as worked out from Linux's code; where the waits stand among the writes; no write when the boot keeps the firmware's picture, a link without room, HDMI, a picture of the kernel's on another adapter; the firmware's state back after a write that does not hold or a state that does not come at every step, frames that stand or run at another rate, the memory interface running dry"
