@@ -526,8 +526,10 @@ lock (the waiter arms before it looks, a wake counts only what it
 decided, the deadline decides while it holds the heap's lock, a winner
 without the bucket's lock looks again, a hand-over writes the word
 before the thread is ready, a thread made ready on its way to sleep does
-not sleep, and one is asleep only once its processor has left it) is
-said there, from gate G4's models.
+not sleep, and one is asleep only once its processor has left it; the
+armed `outcome` is the only test of a word wait, and every winner,
+a pass's too, decides by compare-exchange) is said there, from gate
+G4's models and its review of the lock order.
 
 **An event reaches a thread in a word wait where it is sent.** Today an
 event is only queued (`Scheduler.send`, `scheduler.mlx:283-300`), a

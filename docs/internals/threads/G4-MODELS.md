@@ -986,3 +986,345 @@ it stands in the threads-kernel worktree, uncommitted: `scheduler.mlx`'s
 `wordWait`, `wordWake`, `wake`, `wordHand`, `wordRequeue`, `alert`, and
 `native/threads.mlx`'s `wakeWord`. `probes/rt2/epoch.mlx` and its
 `build.sh`, `probes/rt3/park.mlx` and its `run.sh`.
+
+## The review of the lock order
+
+What the gate asks: "an adversarial review of the lock order (the big
+lock, a bucket, two buckets by address, the deadline heap, the ready
+queue) against every path that takes two, and of every reader of a
+brief, a count, a mark or a loaded set that the word path now writes."
+Read for it: step 27 as corrected above, RT 1.3, 1.6, 1.7, and the code
+as merged (`thread.mlx`'s `Threads`, `scheduler.mlx`, `native/threads.mlx`,
+`trap.mlx`'s `brix_trap`, `smp.mlx`) and step 18 as it stands,
+uncommitted, in the threads-kernel worktree (`thread.mlx`'s `place`,
+`lend`, `unlend`, `relend`, `inherit`, `leave`; `scheduler.mlx`'s
+`disown`, `wordWait`, `wordWake`, `wake`, `wordHand`, `wordRequeue`,
+`alert`). Reasoned from the code and the models; no new model. Each
+finding names the path, the interleaving, and the fix in RT's terms;
+those that change the plan are in step 27 now ("What G4's review of the
+lock order adds to part (2)").
+
+The names: **G** the big lock (`smp.take`), **B** a bucket's lock (B1,
+B2: two, by address), **H** the deadline heap's, **Q** the ready
+queue's. The order: G, then B (two by address), then H, then Q. A lock
+is never taken while one later in the order is held. Every holder of
+B, H or Q has interrupts off and spins for no other lock but one later
+in the order, so a cycle can only be an edge against the order, or a
+wait for a flush answer (part (3)).
+
+### What each lock keeps
+
+Today every field below is under G. Step 27 gives them these owners;
+a writer holds the owner's lock, a reader that decides on the value
+holds it too.
+
+| What | Its lock | Where it is today |
+|---|---|---|
+| a bucket's list, `wordKey`, `wordAddress`, `wordNext`, `wordPrev` of the threads in it; step 18's place by rank (`served`, `waited`) | B | `thread.mlx`: `enqueue`, `dequeue`; step 18: `place`, `unplace`, `move` |
+| `outcome` | none: decided by compare-exchange, armed by a locked write | `Thread.outcome`; `Scheduler.decide`, `settle` |
+| `lent`, `owner`, `lendNext`, `lendPrev`, `lenders` (step 18) | G, and the bucket of a thread that is re-placed (part (2), finding 2) | step 18's `lend`, `unlend`, `relend`, `inherit`, `leave` |
+| the heap, `timed`, `heapAt`, the brief's `deadline` while the thread is in the heap | H | `inHeap`, `unheap`, `soonest`, `due` |
+| the ready queue's line, a brief's `line` while it is `READY`, `next` and `prev` of a queued thread, `marked`, `running`, `alone`, `pinned`; a brief's `state` and its marks (`HELD`, `PAUSED`, `PINNED`, `SUSPENDED`) | Q | `append`, `unlink`, `takeOut`, `putIn`, `become`, `block`, `reflag` |
+| the polled lines (`POLLED`, `RESTLESS`), a brief's `GONE`, `REMOTE`, `FIRST`, `top`, `used`, `others`, the processes | G | `block`, `release`, `take`, `endThreads`, `left` |
+| `worded`, step 18's `waits` | none of these: see L3 | `enqueue`, `dequeue`; step 18's `enqueue` |
+| a processor's `current` entry (`on`, `thread`), `startedAt`, `userMark` | its own processor; read by others | `switchFrom`, `charge`, `leaveEnded` |
+| a space's loaded set | locked instructions (step 27 (2)); part (4) | `Space.activate`, `processors.Mask.move` |
+| `smp`'s idle and woken sets, `waking` | locked instructions; part (5) | `smp.rest`, `smp.wake` |
+
+### Every path that holds two
+
+Design: step 27 and RT 1.3, 1.6, 1.7 as corrected by parts (1) to (5).
+Code: what the path is today (step 12, and step 18 where it changes it).
+
+| # | Path (file, function) | Takes, in order | In order? |
+|---|---|---|---|
+| 1 | `memory_wait` on the fast path (`native/threads.mlx` `waitWord`, `scheduler.mlx` `wordWait`, `suspend`) | B (before the walk); H inside B, let go; B let go; Q for the last step | yes |
+| 2 | `memory_wait` the old way (flag `owner` or `alertable`, a bucket with an owner wait, a page not present) | G; B; H inside B; B let go; then step 18's `lend` and `relend`: one bucket at a time, none held; Q | yes (part (2), finding 2) |
+| 3 | `memory_wake` on the fast path (`wakeWord`, `wordWake`, step 18's `wake`) | B; for each waiter it decided: H (out of the heap), Q (ready), each let go before the next | yes |
+| 4 | a hand-over (step 18's `wakeWord`, `wordHand`) on the fast path | B; the word written (F2); H; Q | yes |
+| 5 | `memory_wake` or a hand-over on a bucket with an owner wait (the old way) | G; B; per waiter: `decide` -> `dequeue` -> `unlend` -> `relend` of the holder, whose bucket is B' | **no: B, then B' not by address (L1)** |
+| 6 | `memory_move` (`requeueWord`, `wordRequeue`, step 18's `move`) | B1, B2 by address (one when one); H, Q per waiter woken | yes (part (2)) |
+| 7 | `memory_move` that finds an owner wait in either bucket | both let go, then G; B1, B2 by address | yes |
+| 8 | the deadline pass (`rouse`, `expire`, `canGo`, `settle`; a pass is under G) | G; H, the decision under it (part (1), finding 3); H let go; B (look again); Q | yes as step 27 says; **today's `expire` holds the heap's top across `canGo` -> `settle` -> `dequeue`** (part (1), `heap_then_bucket`; see L2) |
+| 9 | an event, an end (`sendThread`, `tell`, `endThread` -> `disown`, `endThreads`, `endOthers` -> step 18's `leave`) | G; the decision; B (look again); H; Q | yes, but `leave` and `disown` -> `dequeue` -> `unlend` -> `relend` take B' with B held (L1) |
+| 10 | `thread_alert` (step 18's `Scheduler.alert`) | G; the decision; B; H; Q | yes |
+| 11 | a stop, a suspend, a resume, `thread_set`'s affinity (`stop`, `goOn`, `suspendThread`, `resumeThread`, `setAffinity` -> `reflag`, `setPinned`) | G; Q | yes |
+| 12 | a pass walking the ready queue (`scan`, `runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`; `goesOn` -> `unmark(HELD)`) | G; Q | yes, if Q is held for the walk (R6) |
+| 13 | a pass that readies a polled wait (`poll` -> `readied` -> `become` -> `takeOut`) | G; H (a polled wait with a deadline is in the heap); Q | yes, **unless the walk holds Q while it readies: Q, then H (L2)** |
+| 14 | the switch off the big lock (step 27 (2): a wait's, a yield's; `switchFrom` today) | Q (take the next thread, `become(running)`); then the loaded set and CR3 by locked instructions | yes; it may not call `scan` (`rouse` reads the polled lines and `canGo` reads processes: G's) |
+| 15 | the idle loop's return to its halt (step 27 (4)) | Q; the idle set by a locked instruction | yes (part (5)) |
+| 16 | a change completed in place during an old-way word call (`prepare` meeting a held page) | G; B (or Q); spins for flush answers | yes; the answers come from every spin (part (3), `SPIN_ANSWERS`) |
+| 17 | the old way asked for from the fast path (a page not present, an owner wait found) | B let go, then G | yes (part (3), `OLD_WAY_LETS_GO`) |
+| 18 | a fault taken between the walk and the access | would be B, then G | removed: the access goes through the frame (part (3), `BY_FRAME`) |
+| 19 | `terminate` (`endThreads`, `left`, `release`) | G; B; H; Q per thread | yes, but see L1 (`leave`) and R5 (`on`) |
+| 20 | `fork`, `createThread`, `take` -> `use` -> `putIn` | G; Q | yes |
+| 21 | the audit (`tableWords` -> `Threads.check`) | G alone today; it reads every bucket, the heap and the queue | no lock of theirs (R4) |
+| 22 | `wordHand` calls `wordWake` for the rest (step 18) | B, then B again (the same bucket) | **a spin lock taken twice by its holder (L4)** |
+
+No interrupt handler can take a lock on a processor that holds one: the
+kernel runs with interrupts off from SYSCALL's entry and the gates
+(part (3), case 20), and an NMI only notes itself (case 21).
+
+**Cycles.** Without the rows marked "no" the order is a total order
+over G, the buckets by address, H and Q, and every hold above is taken
+in it: there is no cycle. Three rows are against the order:
+
+**L1 (breaks the guarantee: a deadlock; the plan's rule, not its
+callers).** Rows 5, 9 and 19: step 18's `dequeue` calls `unlend`, and
+`unlend` calls `relend`, which re-places the holder in the bucket it
+waits in (`unplace`, `place`). So every winner that takes a lender out
+of its bucket (a wake, a hand-over's `inherit`, which calls `unlend` too,
+the deadline pass, an event, an end, `disown`, `leave`) re-places the
+holder while it holds the lender's bucket. Part (2)'s finding 2 says
+`relend` takes the holder's bucket "with no other bucket's lock held",
+and gives the lender's own wait as the case; these callers break it.
+The interleaving: X waits with the flag `owner` on a word in bucket A
+and lends to K, which waits on a plain word in bucket B (B has no owner
+wait: its calls go without the big lock). Under G, a wake of X's word
+holds A and, through `dequeue`, `unlend`, `relend`, spins for B. On
+another processor `memory_move` between a word of B and a word of A,
+with B's address below A's, holds B and spins for A (it learns that A
+has an owner wait only under A's lock). Each spins for the other's
+lock, interrupts off: two processors are lost, and with them every
+processor that then spins for G, A or B. Fix in RT's terms: under a
+bucket's lock a winner only unlinks the lender from its holder's list
+and notes the holder; the holder's `lent` is found anew and the holder
+re-placed after that bucket is let go, under G, one bucket at a time
+along the chain (what `relend` does, with the lock of each holder's
+bucket taken for its re-place alone). Meanwhile the holder is served by
+a rank that is too high, which delays nobody that it should not. The
+same for `inherit`: the waiters' lending is moved under the word's
+bucket, and the new holder's `relend` comes after.
+
+**L2 (gap; the plan's text holds it, the code's shape does not).** Rows
+8 and 13. Today's `expire` reads the heap's top (`due`), then `canGo`
+-> `settle` -> `dequeue`, then `readied` -> `become` -> `takeOut` ->
+`unheap`: written as it is with H held across, that is H, then B
+(part (1)'s `heap_then_bucket`, already caught). And `poll` reads the
+queue's count in its loop condition and readies as it goes: with Q
+held for the walk that would be Q, then H. Fix: as step 27 and part
+(1)'s finding 3 say for the deadline, and for `poll`: the count read
+under Q and Q let go before `readied`, which takes H, then Q.
+
+**L3 is in the readers below (the counts).**
+
+**L4 (note for step 27's build).** Row 22: step 18's `wordHand` calls
+`wordWake` for the waiters after the first, on the same word. A spin
+lock that `wordWake` takes for itself would be taken twice by its
+holder, and spin for ever. The bucket's lock belongs to the call
+(`wakeWord`), not to `wordWake` and `wordHand`, which then run under it.
+Nothing to change in step 18.
+
+### Every reader of what the word path writes
+
+What the word path writes without G: a thread's `outcome`, its bucket
+links and word key, its brief's `state` and marks and the queue (under
+Q), the heap (under H), `worded` and `waits`, the waiting processor's
+writes to the thread's record (part (1), finding 7), its `current`
+entry, the loaded set (part (4)), and the idle and woken sets (part
+(5)). Each reader that is not already a part of a model:
+
+| Reader (file, function; lock) | Reads | May see mid-change | Safe? |
+|---|---|---|---|
+| `scheduler.mlx` `sendThread`, `tell` (G) | `state == blocked && waiting == memory`, then `decide` | a waiter that armed and looked for events, and has not reached its last step under Q (`state` still `running`) | **no (R1)** |
+| `scheduler.mlx` `decide` (any winner) | `wordKey == 0` -> false | a waiter that armed, before its `enqueue` writes `wordKey` | **no (R1)** |
+| step 18's `Scheduler.alert` (G) | `state == blocked`, `waiting == memory`, then the flags, then `decide` | as `sendThread` | **no (R1)**; part (1)'s finding 6 has the order of its reads |
+| `native/threads.mlx` `waitWord`'s restart (`outcome != NONE`) and `deliverNative` | `outcome` | its own thread's: nothing mid-change once the winner made it ready | yes, with an idle value apart from `none` (R1) |
+| `scheduler.mlx` `canGo` (G, a pass) | `outcome == NONE` -> `settle` (a plain store) | a winner's compare-exchange between the read and the store | **no (R2)** |
+| `scheduler.mlx` `expire` (G) | `canGo`, then `readied` whatever it answered | a thread another winner decided and made ready | **no (R2)**: readied twice, appended to the queue twice |
+| `thread.mlx` `Threads.check` via `tableWords` (G) | every bucket, the heap, the queue, the counts | lists and counts mid-change | **no (R4)** |
+| `scheduler.mlx` `scan`, `runnableBeyond`, `noteQuiet` (G) | the queue's line and count, `marked`, `alone`, `running` | a thread unlinked by a processor that took it (`next` cleared: the walk ends early), counts between two writes | **no (R6)** |
+| `scheduler.mlx` `switchFrom` (processor 0, G) | `alone == 0 && running == 0 &&` the queue empty -> "every process waits for another", and the first process started over | the same counts written by a fast-path waiter or taker in two steps | **no (R6)**: read under Q they are one state |
+| `scheduler.mlx` `pinnedWaits`, `kickPinned` (G) | the queue's links, `PINNED`, `affinity` | as `scan` | **no (R6)** |
+| `scheduler.mlx` `endThreads`, `endOthers`, `left`, `leaveEnded` (G) | a brief's flags (`REMOTE`, `GONE`, `FIRST` written with `|=`) | the marks written by `reflag` under Q in the same byte | **no (R3)** |
+| `thread.mlx` `Brief.wakesAlone` (inside `takeOut`, `block`) | `deadline`, `waiting` | written by the waiter before its last step; zeroed by `become` | yes under Q, as `alone` is |
+| `scheduler.mlx` `processorOf` (G; `suspendThread`, `setAffinity`), `anyTold`, `endThreads` with F3's fix, `leaveEnded` | `current.at(id).on` and `.thread` | the waiting processor's entry, still `on` its thread after the thread was marked asleep and taken by another processor | **no (R5)** |
+| `scheduler.mlx` `threadTime`, `cpuTimeOf` (G) | `startedAt` and `current.thread` of each processor, the record's `cpuTime` | a turn charged and not yet added | yes: a report; `charge` comes before the last step (part (1), finding 7) |
+| `scheduler.mlx` `nearestDeadline` -> `Threads.soonest` (`switchFrom`'s `smp.cover`, the idle loop's `smp.arm`, `noteQuiet`) | `timed`, `heap[0]`, its deadline | the top mid-sift: a later deadline than the soonest | a timer set late, to the tick at worst (10 ms): **a note (R7)** |
+| `scheduler.mlx` `tableWords` (`system_info`) | `worded`, the counts | lost updates of `worded` | **no (L3)** |
+| step 18's `place` (B) | the `waited` of the threads in the bucket | `waits` lost-updated: two waits with one number, or a later wait with a lower one | **no (L3)** |
+| `scheduler.mlx` `describeThread`, `thread_get`, `thread_list` (G) | state, flags, `outcome`, `waitingFor`, `lenders`, the registers | a half-written record | yes: reports, nothing decided on them |
+| `native/threads.mlx` `waitWord` (fast path) via `eventFor`, `toTell` | `sentCount`, the process's events and signals (G's) | an event queued meanwhile | yes, with R1: the sender's compare-exchange catches what the look misses |
+| `trap.mlx` `brix_trap`, `handle` (`systemCalls += 1`), `switchFrom` (`switches += 1`), step 26's `holds` | counts | plain adds from the fast path and from G at once | **a note (R8)** |
+
+**R1 (breaks the guarantee: a lost event, a lost end; the plan's text
+corrected).** The model's winners decide by compare-exchange alone
+(part (1)); the code gates the decision on what the waiter writes
+*after* it arms. `sendThread` and `tell` decide only when the thread's
+brief says `blocked` and `memory`, `decide` returns false while
+`wordKey` is 0, and step 18's `alert` looks at the state first. Off G
+the waiter arms (`none`), looks for an event (none yet), and only then
+enqueues itself (`wordKey`) and marks itself asleep under Q (`state`).
+An event queued in between: the sender reads `state == running`, or
+`decide` reads `wordKey == 0`, and decides nothing; the waiter, which
+looked before the event came, sleeps over it (RT 1.3's promise, the
+critic's `killjoin.mlx`). The same for `disown`'s owner_gone. And the
+"look again" winner of part (2) reads the bucket from the record: a
+record whose key is written at the enqueue names none while the waiter
+still holds the bucket between its arm and its enqueue. Fix in RT's
+terms: **the armed `outcome` is the only test of "waits on a word"**:
+every winner tries its compare-exchange whatever the brief says, and a
+thread that waits on no word has an `outcome` that is not `none` (an
+idle value of its own; today `NONE` means both idle and armed, and
+`endThread` and the restarted call write `NONE` for idle). The waiter
+writes its word's key and address into its record under the bucket's
+lock *before* it arms; a winner that took the bucket's lock and finds
+the thread neither there nor named elsewhere by the record (it found
+the word different and answered) has nothing to take out. A waiter
+that disarms clears the key under the bucket.
+
+**R2 (breaks the guarantee; the plan's text holds it for the deadline,
+not for `canGo`).** `canGo` settles a word wait by a plain store
+(`settle`: `outcome = ...`) after it read `NONE`, for an event queued
+without `send` and for a deadline; and `expire` readies every thread at
+the heap's top whatever `canGo` found. Off G a fast-path wake decides
+between the read and the store: the outcome is overwritten (a wake
+answered `timed_out`: the wake is lost to the `Lock`'s other waiters),
+and the thread, made ready by the wake, is made ready again by
+`expire` (appended to the queue twice: the line's links broken). Fix:
+`settle` is the compare-exchange, and a pass readies a thread only when
+its own compare-exchange decided it (part (1)'s finding 3 is that for
+the deadline; this extends it to `canGo`'s event branch and to
+`expire`'s `readied`).
+
+**R3 (breaks the guarantee: a lost mark; the plan's text corrected).**
+A brief's `flags` byte holds the marks Q keeps (`HELD`, `PAUSED`,
+`PINNED`, `SUSPENDED`, through `reflag`) and those G keeps (`GONE`,
+`REMOTE`, `FIRST`, written with `|=` in `endThreads`, `endOthers`,
+`left`). A read-modify-write of the byte under G alone races with
+`reflag` under Q on the fast path (a taker's `goesOn` -> `unmark(HELD)`):
+one of the two writes is lost. A lost `REMOTE` leaves `p.leaving`
+counted for good (the process lingers; `process_replace`'s caller
+waits for good); a lost `HELD` clear keeps a thread passed over until
+another look; a `SUSPENDED` lost runs a suspended thread. Fix: every
+write of a brief's flags is made under Q (G, then Q: in order), or the
+two kinds of marks are given a byte each.
+
+**R4 (gap; the plan's text corrected).** `Threads.check`, the audit
+`system_info` reports (and `tools/check_brix_passes.sh`'s tests read),
+walks every bucket, the heap and the queue under G alone, and checks
+counts against them (`worded` against the threads linked, `running`,
+`alone`, `marked`, the heap's order). Off G it reads lists that a fast
+path changes, and reports a table broken that is not, or follows a link
+of a thread unlinked meanwhile. Fix: the audit takes, under G, every
+bucket's lock in the order of their addresses, then H, then Q (the
+order allows holding all of them; it is made once a second at most,
+`AUDIT_EVERY`), and so sees one state.
+
+**R5 (breaks the guarantee: a slot freed under a running thread; the
+plan's text corrected).** Part (1)'s finding 7 puts the waiting
+processor's last writes to the record before its last step under Q.
+Its `current` entry is not among them: today `switchFrom` clears `on`
+in `leaveEnded`, after `charge`, in the next round of its loop, so
+off G it is cleared after the thread was marked asleep. Between, a
+winner queues the thread and processor B takes and runs it
+(`current.at(B).on`); processor A is still `on` the same slot. With
+F3's fix the kill asks `on`: it finds A or B, marks the thread
+`REMOTE` and counts it in `leaving` once; then A's `leaveEnded` finds
+its entry `on`, the thread ended and `REMOTE`, and frees the slot
+(`left`, `release`) while B runs the thread, whose registers B then
+saves into a slot that `thread_create` can give out; and `processorOf`
+(`suspendThread`, `setAffinity`) can return A and send the notice and
+the interrupt to a processor that is not on the thread. Fix in RT's
+terms: the waiting processor's `on` is cleared, with `charge` and the
+other writes of finding 7, before the step under Q that marks the
+thread asleep (when that step finds `readied` it sets it again and runs
+the thread on); `leaveEnded` then never looks at that thread. This is
+also what step 27's sentence "a thread made ready is not taken from the
+ready queue while its old processor is still on it" comes to: with `on`
+cleared before the thread can be queued, no taker can meet it. F8 (b)'s
+two orders stand; the kill's mark and its read of `on` are made under
+Q, and the switch's read of the mark comes after its Q step (a lock's
+take is the locked instruction F8 asks for).
+
+**R6 (gap; the plan's text corrected).** The passes (`scan`,
+`runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`, `preempt`'s
+look) stay under G, and read the queue and its counts that the fast
+path now writes under Q. A walk that follows `next` of a thread a
+processor took meanwhile ends early (a pinned thread not kicked, a
+marked one not found); a read of `alone`, `running` and the queue's
+count between two writes of a fast-path waiter (`running` down, `alone`
+up) can find all three 0 on processor 0, which then says "every process
+waits for another" and starts the first process over. Fix: every
+pass's look at the queue and these counts is made under Q (G, then Q),
+and a pass that readies lets Q go first (L2).
+
+**R7 (note).** `Threads.soonest`, read without H by `smp.cover`, the
+idle loop's `smp.arm` and `noteQuiet`, can meet the heap mid-sift and
+give a later deadline than the soonest: an idle processor's timer set
+late, and the wait ended at the next tick (10 ms) instead of at its
+deadline. Not a hang; read under H it is exact (one load of the top's
+slot and its deadline).
+
+**R8 (note).** If the fast path counts its calls into
+`counters.systemCalls` (`brix_trap`'s `handle` does today, under G) or
+its switches into `switches`, the plain adds race with G's. The count
+is a part of the polled list's change stamp (`rouse`: `systemCalls +%
+wait.moved()`): a lost add can put the stamp back to the value of the
+last walk and leave a pollable change unwalked until the stale walk
+(`STALE`, two ticks). Step 26's `holds` and `heldCycles` by kind are
+taken under G and are not affected; the kind `WORD` counts only the
+word calls that went the old way. Fix: the fast path counts per
+processor, or not into these.
+
+**L3 (breaks the audit and the wake order; the plan's text
+corrected).** `Threads.worded` (`enqueue`, `dequeue`) and step 18's
+`Threads.waits` (`enqueue`: a wait's `waited`, its place among those of
+its rank) are single words written under whichever bucket's lock the
+call holds: 256 locks, one word. Lost updates make `worded` drift
+(`system_info`'s count, and the audit's check against the threads
+linked: R4 then reports a broken table), and can make `waits` go back:
+a wait that begins later gets a lower `waited` than one that began
+earlier in the same bucket, and is woken before it (RT 1.3's "the
+longest waiting first"). Fix: both are a locked add (one locked
+instruction a wait, on a line of its own), or `worded` is a count per
+bucket summed by its reader.
+
+### What the review found sound
+
+- The order holds for every path of step 27's design as corrected by
+  parts (1) to (5), but L1, L2 and L4, which are fixed as said.
+- The big lock is never asked for with a bucket, the heap or the queue
+  held: the old way lets its bucket go first (part (3)), a fault in the
+  window cannot come (part (3), `BY_FRAME`), and the passes, the
+  events and the ends take G first.
+- Two buckets are only ever held by `memory_move`, by address; every
+  other path holds one at a time, with L1's fix.
+- The heap is let go before a bucket (part (1), finding 3), and the
+  queue is the last lock of every path.
+- `thread_alert`, the alertable calls, owner waits and `shared` stay
+  under G; with them `lend`, `relend`, `inherit`, `disown` and `leave`,
+  whose lists (`owner`, `lenders`) only G writes. A lender's record is
+  written by `leave` without the lender's bucket: right, because a
+  lender waits in a bucket with an owner wait, whose calls all hold G.
+- No flush answer is waited for by a holder of a bucket or the queue
+  without the waited-for processor answering in its spin (part (3)).
+
+## What the owner sees at G4
+
+The gate asks for no decision. The owner sees:
+
+- **The models**: six, under `probes/g4/`, run by one script
+  (`run.sh`), all passing on 2026-12-22 in under eight seconds
+  together: parts (1) to (5) as asked, each run as proposed (no fault)
+  and with each of its rules taken away (each caught). Their findings:
+  part (1)'s eight and part (2)'s two, F1 to F8 of parts (3) to (5),
+  and this review's L1 to L4 and R1 to R8. Every one that changes
+  the design is in step 27's text now; none is a fault of the code as
+  merged or of step 18 under the big lock, except where a finding says
+  so (F3 and R5 concern `endThreads` as it will be read off the lock).
+- **Step 26's figures of the lock**: still owed. Step 26 is not built
+  (phase B is being built; step 26 is phase C), and the counters it
+  needs are not there yet: `counters.mlx`'s `Hold` has the kinds
+  `CALL`, `FAULT`, `INTERRUPT`, `IDLE`, `START`, not `WORD`. Owed at the
+  gate: `counters.holds` by kind at `-smp 16` and `-smp 64`, the word
+  calls' kind `WORD` apart, and `heldCycles` by kind at `-smp 16`, from
+  the QEMU set that records the pool's fixtures (step 26's text).
+- **What the models do not cover**, each part's "Bounds" above, and
+  of this review: it is reasoned, not modelled. R1, R5 and L1 are the
+  ones a model would add most to (an event against a waiter between its
+  arm and its enqueue, with the code's gates; two processors `on` one
+  slot against the kill; a relend from a winner against a move); they
+  are owed if the owner wants them modelled before step 27.
+- **For later**: F6 (an answer's marking of the other tags, kept as
+  written: a choice for when the tags are switched on).

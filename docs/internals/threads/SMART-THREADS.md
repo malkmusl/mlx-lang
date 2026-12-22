@@ -5008,6 +5008,58 @@ or of step 18 as it is being built, which is right under the big lock:
   another thread there reads the ranks of those in the list). (Found by
   reading; modelled by the independent check with one re-place.)
 
+*What G4's review of the lock order adds to part (2)* (G4-MODELS.md,
+the last section; reasoned from the code as merged and step 18's, not
+modelled). The order holds on every path but those named here:
+- **No re-place with a bucket held.** Step 18's `dequeue` calls
+  `unlend`, which calls `relend`, and `inherit` calls `unlend`: every
+  winner that takes a lender out of its bucket (a wake, a hand-over,
+  the deadline, an event, an end, `disown`, `leave`) would re-place the
+  holder in the holder's bucket while it holds the lender's, against a
+  `memory_move` that holds the holder's bucket and waits for the
+  lender's (L1). Under a bucket's lock a winner only unlinks the lender
+  and notes the holder; the holder's `relend` comes after that bucket
+  is let go, under the big lock, one bucket at a time.
+- **The armed `outcome` is the only test of a word wait.** `sendThread`,
+  `tell` and step 18's `alert` decide only for a brief that says
+  `blocked` and `memory`, and `decide` refuses while `wordKey` is 0;
+  the waiter writes both after it arms, so an event sent in between is
+  slept over (R1). Every winner tries its compare-exchange whatever the
+  brief says; a thread in no word wait has an `outcome` of its own
+  that is not `none` (today `NONE` is both idle and armed); the waiter
+  writes its word's key and address into its record under the bucket's
+  lock before it arms, and clears them when it disarms.
+- **A pass decides by compare-exchange too.** `canGo`'s `settle` is a
+  plain store after it read `NONE`, and `expire` readies every thread at
+  the heap's top: off the lock a wake between the two is overwritten,
+  and the thread is queued twice (R2). A pass readies a thread only
+  when its own compare-exchange decided it.
+- **One lock for a brief's flags.** The marks (`reflag`, under the
+  queue's lock) and `GONE`, `REMOTE`, `FIRST` (`|=` under the big lock)
+  share a byte: every write of it is made under the queue's lock, or
+  the two kinds get a byte each (R3).
+- **The audit takes the locks it checks.** `Threads.check` takes every
+  bucket's lock in the order of their addresses, then the heap's, then
+  the queue's (R4).
+- **The waiting processor's `on` goes with its last writes.** It is
+  cleared before the step under the queue's lock that marks the thread
+  asleep (and set again when that step finds `readied`): else the kill
+  finds two processors on one slot, and the first one's `leaveEnded`
+  frees the slot under the second (R5). The kill marks the thread
+  ended and reads `on` under the queue's lock; the switch reads the mark
+  after it took that lock.
+- **The passes read the queue under its lock** (`scan`,
+  `runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`): a walk
+  that meets a thread taken meanwhile ends early, and `alone`,
+  `running` and the queue's count read between two writes can all be 0
+  on processor 0, which then starts the first process over (R6). A pass
+  that readies lets the queue's lock go first: the heap comes before
+  the queue (L2).
+- **`worded` and step 18's `waits` are a locked add** (or `worded` a
+  count per bucket): written under 256 locks, lost updates make the
+  count drift and a later wait take a lower `waited` than an earlier
+  one in its bucket, and be woken first (L3).
+
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
 given to another space is loaded with a flush), and `Space.activate`
