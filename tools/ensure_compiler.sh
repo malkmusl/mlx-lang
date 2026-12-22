@@ -1471,6 +1471,30 @@ types_memory_classes() {
     [[ $works == 1 ]]
 }
 
+# Whether $1 follows the borrows (Smart Threads step L4;
+# spec/00-language/ownership.xml, Borrows): the walk over a typed body,
+# over a generic function's instance, and the rule of a call that keeps
+# what it is given, each by one place it refuses; std.owned, a program
+# whose borrows are all in order, and one whose generic instances take
+# part exit 13. tests/run_borrows.sh holds every fixture.
+follows_borrows() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/owned_box_runtime threads/borrow_binding_runtime threads/borrow_generic_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
+        "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
+        "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1480,8 +1504,8 @@ passes_tests() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for name in "$@"; do
         status=0
-        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
-            "$probe/$name" > /dev/null 2>&1 || status=$?
+        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/${name##*/}" > /dev/null 2>&1; then
+            "$probe/${name##*/}" > /dev/null 2>&1 || status=$?
         else
             status=1
         fi
@@ -1713,6 +1737,7 @@ probes=(
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"

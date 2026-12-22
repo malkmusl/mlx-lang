@@ -428,10 +428,10 @@ sees neither code.
 names what is borrowed and where the borrow would go:
 
 ```text
-tests/threads/e6007_assign_borrow.mlx:22:5: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
-tests/threads/e6007_assign_borrow.mlx:42:5: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
-tests/threads/e6007_owner_from_borrow.mlx:34:15: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
-tests/threads/e6007_owner_wraps_borrow.mlx:76:12: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
+tests/threads/e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
+tests/threads/e6007_assign_borrow.mlx:42:11: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
+tests/threads/e6007_owner_from_borrow.mlx:31:33: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
+tests/threads/e6007_owner_wraps_borrow.mlx:78:13: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
 ```
 
 A call that passes a borrow to a function that keeps it is found on the
@@ -445,7 +445,7 @@ keeps the value: a module's variable by name, any other place by its
 line:
 
 ```text
-tests/threads/e6007_borrow_escapes_call.mlx:40:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
+tests/threads/e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
 tests/threads/e6007_generic_instance.mlx:20:30: error: MLX-E6007: a borrow of `list` cannot be kept by `keep` (it stores it at tests/threads/e6007_generic_instance.mlx:12)
 ```
 
@@ -454,10 +454,10 @@ the borrow is in scope, or is borrowed twice in one argument list, once
 to be changed:
 
 ```text
-tests/threads/e6008_mutate_while_borrowed.mlx:30:9: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
-tests/threads/e6008_move_while_borrowed.mlx:22:22: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
-tests/threads/e6008_through_other_borrow.mlx:15:9: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
-tests/threads/e6008_same_call.mlx:27:14: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
+tests/threads/e6008_move_while_borrowed.mlx:23:23: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
+tests/threads/e6008_through_other_borrow.mlx:16:13: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
+tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
 ```
 
 It is also what a module-level value of a class-qualified type gets when
