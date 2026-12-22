@@ -213,3 +213,37 @@ type's range, as a signed value for a signed backing type (not the
 implicit successor of the maximum. Compare it with the members already
 stored (the fields from `fields_start`, their `.offset`) and refuse a
 repeat as `duplicate_symbol`.
+
+## UNS-1: `@enumFromInt` is not checked
+
+Rule (types.xml, Conversions, `EnumFromIntChecked`, written down with
+this finding; before it the spec only said that unchecked enum
+construction needs unsafe, unsafe.xml RequiredFor, and that ordinary
+enums "remain closed and exhaustively validated", aggregates.xml).
+
+    const C = enum(u8) { a b }
+    fn id(x: u8) -> u8 { return x }
+    fn main() -> u8 {
+        const c = @enumFromInt(C, id(7))
+        return match c {
+            .a => 1
+            .b => 13
+        }
+    }
+
+mlx4: compiles and exits 0: no arm matches (with CF-1, the result slot
+is never written). `@enumFromInt(C, 7)` with a constant 7 compiles too,
+outside unsafe.
+
+Where: the builtin's typing among the casts in
+compiler/selfhost/sema/builtins/analyze.mlx (`Kind.enumFromInt`) and
+its lowering in ir/lower.mlx, neither of which looks at the members.
+sema/unsafe_boundary.mlx `report` refuses only `ptrCast` and
+`ptrFromInt` outside unsafe, and should stay so: the tree has some 32
+uses of `@enumFromInt` outside tests/, nearly all outside unsafe.
+
+Change: for an exhaustive enum, refuse a compile-time operand that names
+no member with MLX-E4002 (as `@intCast` does), and for a run-time one
+emit a membership check under `runtimeSafety` (a range compare when the
+member values are contiguous, else a compare with each) that traps.
+Leave nonexhaustive enums unchecked.
