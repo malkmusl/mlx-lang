@@ -1588,7 +1588,11 @@ QEMU only.
 
 docs/internals/threads/SMART-THREADS.md 4.3, step 19 ("Step 19 as
 built"); spec/04-stdlib/sync.xml is the text. Branch wt-threads-s2,
-2026-12-22, on steps 15 to 18.
+2026-12-22, on steps 15 to 18. **Run on the host only**: the check for
+brixOS (`tools/check_brix_sync.sh`, ten fixtures) builds and has never
+run, since runs in QEMU were stopped before its turn; the real machine is the
+first place the native side (memory_wait's owner and hand over,
+memory_requeue, regions over a channel, the main thread's record) runs.
 
 - `std.sync`: `Mutex(T, level)` with `LEAF`, `Guard`, `TryGuard`,
   `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,

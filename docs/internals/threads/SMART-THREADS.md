@@ -855,7 +855,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
-| 19 (built, 2026-12-22; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
+| 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
@@ -5212,10 +5212,13 @@ default level and -O0). Wrong, and put right with a fixture each:
   counted again.
 - **Steps 15 and 16, `@field(x, "f")` was not `x.f`.** Only a sealed
   type's home was asked of it, so `@field(raw, "address")` read a union's
-  address outside `unsafe`, and `@field(self.*, "p")` handed out an
-  `@owned` field of a `*const Self` as an address that may write (rule
-  R6). Both spellings are one function now (`declarations.memberOf`;
-  `e7004_union_member`, `e7009_owned_through_const`).
+  address outside `unsafe`, `@field(self.*, "p")` handed out an `@owned`
+  field of a `*const Self` as an address that may write (rule R6), and
+  `const q = @field(h, "p")` made a second owner of one (the copy rule of
+  step 14). The two spellings are one now (`declarations.memberOf`,
+  `ownership.isField`; `e7004_union_member`,
+  `e7009_owned_through_const`, `e6002_field_builtin`,
+  `e6002_field_builtin_class`).
 - **Step 16, rule R6 was kept for fields only.** An `@owned` address
   that is an element of an array or slice, a part of a tuple, an
   optional's payload in one, or what a `*const @owned(P)` points at kept
@@ -5288,6 +5291,25 @@ default level and -O0). Wrong, and put right with a fixture each:
 - **Older than the steps: `&o.?` had no address.** `next.?.get()`, the
   way a list of `Box`es is walked, and `&o.?` handed the callee what the
   register held (`optional_payload_address_runtime`).
+
+(Ic) of the compiler before the review against the one after it: 804
+items, 804 the same. Open after the review:
+
+- `tools/check_raw_wrappers.sh` fails on the joined tree. Its baseline is
+  from before steps 19 and K6 were merged, and std has functions since
+  then that make an address of an integer (std/src/sync, fs.mlx and
+  os/host.brixos.mlx, std.sql's pager). Whoever closes step 19 says of
+  each new entry whether it becomes an `unsafe fn` or a sealed type, and
+  then writes the baseline (`--update`); the compiler before the review
+  lists the same entries.
+- An array, an optional and an error union of a non-copyable type are
+  copyable to the type store (step 14's limit, ownership.xml), of an
+  `@owned` address too: `const q = h.*.list` with `list: [2]@owned(*T)`
+  makes second owners in safe code. R3 does not hold for them until the
+  propagation covers them; G2's G5 names the same limit for R4 and is
+  the owner's.
+- `[2]S{ undefined, undefined }` of a struct S compiles and the program
+  crashes; the compiler of step 14 does it too.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
 `memory_requeue` as built),
@@ -5483,8 +5505,10 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 *Single-threaded*: (S), (Is). Large.
 
 *Step 19 as built* (2026-12-22; `spec/04-stdlib/sync.xml` is the text;
-`tools/check_std_sync.sh` runs the eleven fixtures on the host,
-`tools/check_brix_sync.sh` ten of them on brixOS):
+`tools/check_std_sync.sh` runs the eleven fixtures on the host.
+**Nothing of it has run on brixOS yet**: `tools/check_brix_sync.sh`, which
+boots ten of them, was waiting for its turn when runs in QEMU were stopped
+(2026-12-22); what it boots builds):
 
 - The typed layer is the files of `std/src/sync/`, named through
   `std.sync`: `mutex`, `rwlock`, `atomic`, `lazy`, `signal` (Condition,
@@ -5562,6 +5586,25 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
   `unlockWord` stay plain functions so that their callers need none);
   the compile-time forms of the two traps for step 25 (E7016, E7017); the
   scope's waiter list for sibling waits for S2b (step 24).
+- **Checked** (one tree, one compiler, `check_threads_identity.sh Is`,
+  810 items): the join and the redeclarations against the merged state
+  before them, 792 the same, 18 not: programs that read certificates
+  (std.x509 took the word layer alone: 322 bytes of literals less, the
+  tests at `-O0` some 76 KB of code), two tests of std.thread
+  (literals), libmlxglib (no typed layer any more) and Observatory (its
+  parser reads `blocking(K)`). The two races and the eight locks of
+  std.unicode and std.fontconfig on top: 804 the same, the six that hold
+  those modules not. (S) on the host: every operation of single_speed
+  takes the instructions it took before the step, to the instruction,
+  but `turn` and `large-65536`, which no longer count alike from run to
+  run, before the step or after it: std.live's check points (fcd2e1d6f,
+  after the record) read the clock there and make their segment once a
+  program is a second old, which a stepped one soon is. So
+  `check_single_thread_speed.sh --host` fails at `large-65536` on both.
+  Not run: (S)'s brixOS half and `tools/check_brix_sync.sh` (no QEMU).
+  The brixOS files (`pi_os`, `region_os`, `move`, `main_stack`) were read
+  against the kernel's `waitWord`, `wakeWord`, `requeueWord`, `send`,
+  `receive` and `memoryRegion`; that is reading, not a run.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
