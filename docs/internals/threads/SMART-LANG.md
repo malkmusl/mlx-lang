@@ -1609,6 +1609,17 @@ Details:
   the one way (b) leaves to pass a borrow that is not copied, was refused
   always: the moved binding counted as a second borrow of its owner
   (`e6008_change_by_value`, `e6008_given_back`, `borrow_guard_runtime`).
+- *A borrow does not outlive a drop it was made through* (found at step
+  19; `borrows.droppedAtEnd`). `returned` asked only whether the last
+  anchors are parameters, so r7's first half ("the binding that holds
+  it") was not held: `var g = m.*.lock()` and `return g.data()` was
+  accepted when `m` is a parameter, and its caller wrote the guarded data
+  without the lock (I5); a `break g.read()` out of a loop likewise; and
+  `fn f(l: owned.List(u64)) -> []const u64 { return l.items() }` gave a
+  view of the list the function had freed. By name (`g.deinit()` under a
+  view) it was E6008 always. All are E6007 now, for every non-copyable
+  binding the borrow was made through that is not moved on
+  (`e6007_dropped_at_end`, `e6007_generic_body`).
 
 **What R4 is the price of:** zero-copy transfer of heap data, freezing
 without a copy, and locks that hand out direct access. Everything a task

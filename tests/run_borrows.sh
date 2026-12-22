@@ -29,7 +29,9 @@
 #     owner's literal), e6007_launder_array.mlx (through a local array and
 #     a slice of it into a module's variable),
 #     e6007_owner_wraps_borrow.mlx (an owner made by a call that was given
-#     a borrow, then moved or returned);
+#     a borrow, then moved or returned), e6007_dropped_at_end.mlx (a view
+#     returned, or given out of a loop, past the drop of the guard or the
+#     parameter it was made through);
 #   - MLX-E6007 at a call, decided on the lowered program
 #     (ir/thread_check.mlx on ir/escape.mlx's facts):
 #     e6007_borrow_escapes_call.mlx (the callee stores its parameter in a
@@ -357,6 +359,14 @@ refused classes,coercions,walk e6007_owner_wraps_borrow E6007 \
     '    return wrapFirst(data.get())' 'this owner holds a borrow of `data`: '"$stays" \
     '    return TestMutex(@immutable([]const u8)).init(text.*.get())' 'this owner holds a borrow of `text`: '"$stays" \
     '    return TestMutex(@immutable([]const u8)).init(context.text.*.get())' 'this owner holds a borrow of `context`: '"$stays"
+ends='is dropped when this function ends'
+refused classes,walk e6007_dropped_at_end E6007 \
+    '    return guard.data()' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    '    return Pair.{ .first = view, .second = view.* }' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    '    if wanted { return guard.read() }' 'a borrow of `guard` cannot be returned: `guard` '"$ends" \
+    'fn ofAGivenGuard(given: sync.Guard(u64, 1)) -> *const u64 { return given.read() }' 'a borrow of `given` cannot be returned: `given` '"$ends" \
+    'fn ofAGivenList(list: owned.List(u64)) -> []const u64 { return list.items() }' 'a borrow of `list` cannot be returned: `list` '"$ends" \
+    '        break inner.read()' 'a borrow of `inner` cannot leave the loop: `inner` is dropped when its block ends'
 
 # A borrow passed to a parameter that keeps it (decided on the lowered
 # program, so only where sema refused nothing).
@@ -382,7 +392,8 @@ refused classes,walk e6008_generic_body E6008 \
     '    list.clear()' '`list` is changed while `v`, '"$view"
 refused classes,walk e6007_generic_body E6007 \
     '    into.* = list.*.items()' 'a borrow of `list` cannot be assigned: '"$bound" \
-    '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound"
+    '            saved = self.*.list.items()' 'a borrow of `self` cannot be stored in `saved`: '"$bound" \
+    '    return &list.items()[0]' 'a borrow of `list` cannot be returned: `list` is dropped when this function ends'
 refused classes,walk e6007_generic_body_call E6007 \
     '    stash(list.*.items())' 'a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)' \
     '    stash(mine.items())' 'a borrow of `mine` cannot be kept by `stash` (it stores it in `saved`)'
