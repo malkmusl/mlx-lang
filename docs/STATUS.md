@@ -1681,7 +1681,16 @@ channels and listener nodes, its backend on the framebuffer, the keyboard
 and the mouse, its clients' keymap from the image, the launcher, the dock
 and the top bar started with process_spawn on channels, vector as a
 client (tools/check_brix_desktop.sh; mlx-console instead with
-tools/check_brix_init.sh). The login runs on it too, all native: the
+tools/check_brix_init.sh). The mouse is the kernel's own records
+(/devices/mouse: std.os.brix's `PointerRecord`, the buttons held, the
+movement, the wheel and the wheel sideways in 120ths of a notch),
+decoded in the kernel from the PS/2 mouse (asked for its wheel by the
+IntelliMouse knock) and from every USB mouse's report descriptor
+(`570_kernel_pointer_records_runtime.mlx`,
+`571_kernel_ps2_mouse_runtime.mlx`, `572_kernel_hid_mouse_runtime.mlx`
+on the host; tools/check_brix_usb.sh in QEMU), and a notch of the wheel
+scrolls the window under the pointer (wl_pointer.axis; the desktop
+check turns it over the terminal). The login runs on it too, all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
 person's session in their home) and the greeter (aurora), with the
