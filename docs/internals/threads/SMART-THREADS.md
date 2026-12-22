@@ -5205,6 +5205,18 @@ default level and -O0). Wrong, and put right with a fixture each:
   `@shared` address of an element by a plain read of the two words of
   `view`; so did a field, `.*` and `.?` after `&`: E7007
   (`e7007_shared_view`, `e7007_shared_generic`).
+- **Step 17, a mutable address inside a value was no mutable address.**
+  With `const v = list.items()` in scope, `grow(Ctx.{ .list = &list })`,
+  a `*const Self` method of `Ctx`, `f(&p)` of a `const p = &list` and the
+  drop of a value that holds `&list` were accepted, and each can free
+  what `v` shows (E6008, `e6008_change_by_value`).
+- **Step 17, what runs after the value of a `return`.** `defer {
+  l.*.clear() }` and then `return l.*.items()`, the same with a `break`
+  that gives a loop its value, and the same with a drop: accepted, a view
+  of a cleared list (E6008, `e6008_given_back`; an `errdefer` stays free).
+- **Step 17, `f(@move(guard))` was refused**, always, as moved "in the
+  argument list that borrows it", though it is how LANG 4.3 (b) passes a
+  borrow that is not copied (`borrow_guard_runtime`).
 - **Older than the steps: `&o.?` had no address.** `next.?.get()`, the
   way a list of `Box`es is walked, and `&o.?` handed the callee what the
   register held (`optional_payload_address_runtime`).

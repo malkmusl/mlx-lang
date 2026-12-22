@@ -1595,6 +1595,21 @@ Details:
   assignment is no expression the inliner takes, so "no store" holds of
   every candidate.
 
+- *What a mutable use is, and when it happens* (the review of steps 15 to
+  17; `borrow_types.changesOrigin`, `borrows.givenBack`, `dropAll`). (d′)
+  as written had four ways round it, each a use of freed memory in
+  checked code: a value that holds the address
+  (`grow(Ctx.{ .list = &list })`, a `*const Self` method of `Ctx`, a
+  `*const *List`) was no mutable use; the drop of such a value was none;
+  a `defer` was read where it stands, so `defer { l.*.clear() }` before
+  `return l.*.items()` was accepted; and so was a `break` out of a loop
+  whose block changes the list on its way out. All are E6008. A type that
+  is both `@local` and `@sealed` is taken at its word (a `Guard`'s drop
+  unlocks; it changes no view). The other way round, `f(@move(guard))`,
+  the one way (b) leaves to pass a borrow that is not copied, was refused
+  always: the moved binding counted as a second borrow of its owner
+  (`e6008_change_by_value`, `e6008_given_back`, `borrow_guard_runtime`).
+
 **What R4 is the price of:** zero-copy transfer of heap data, freezing
 without a copy, and locks that hand out direct access. Everything a task
 makes in its arena is LOCAL anyway and cannot leave (R2).

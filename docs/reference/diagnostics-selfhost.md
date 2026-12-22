@@ -458,6 +458,9 @@ tests/threads/e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: `list` is
 tests/threads/e6008_move_while_borrowed.mlx:23:23: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
 tests/threads/e6008_through_other_borrow.mlx:16:13: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
 tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6008_change_by_value.mlx:35:13: error: MLX-E6008: `list` is changed through `writer` while `view`, a view into it, is in use
+tests/threads/e6008_given_back.mlx:23:12: error: MLX-E6008: `list` is changed by a `defer` that runs after this borrow of it is returned
+tests/threads/e6008_given_back.mlx:69:14: error: MLX-E6008: `list` is changed by the drop of `clearing` while `view`, a view into it, is in use
 ```
 
 It is also what a module-level value of a class-qualified type gets when
