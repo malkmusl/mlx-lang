@@ -786,7 +786,9 @@ at its last release, and a mouse pulled out holds nothing.
   by the boot protocol's three bytes: X and Y, the wheel (Generic
   Desktop, Wheel) and the wheel sideways (Consumer, AC Pan) as fields
   of 1 to 32 bits with a sign wherever they lie, in numbered reports
-  too, and the first five buttons. The log says what was found:
+  too, and the first five buttons (where reports are numbered, the
+  wheels and the buttons of the report that has X and Y, and another
+  report's for what that one lacks). The log says what was found:
   `usb: the mouse's reports: number 1, x 16 bits at 32, y 16 bits at 48,
   wheel 8 bits at 64, no pan, 32 buttons at 0 (5 read)`, and the first
   four reports follow as bytes (`usb: mouse report, 10 bytes: ...`). A
@@ -803,8 +805,8 @@ machine says whether the wheel reached the kernel and with which sign.
 A wheel's finer steps are not asked for: the kernel sets no HID
 Resolution Multiplier, so a mouse reports whole notches (120 each).
 tests/570 to 573 hold the ring, the PS/2 decoder, the descriptor
-reader (against the descriptors of several mice, written out there)
-and the PS/2 port's bring-up (against an i8042 with a
+reader (against the descriptors of several mice, written out there, and
+thousands made up) and the PS/2 port's bring-up (against an i8042 with a
 keyboard and a mouse written out as a table, tests/support/
 i8042_card.mlx: what a board does that QEMU's does not);
 tools/check_brix_usb.sh reads the records of QEMU's USB mouse and of its
