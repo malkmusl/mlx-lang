@@ -129,7 +129,12 @@ build "$work/renewed.log" || fail "the build after a build.mlx change failed" "$
 grep -q 'compiling build.mlx again' "$work/renewed.log" && grep -q 'all 6 steps current' "$work/renewed.log" || fail "a changed build.mlx was not compiled again (or rebuilt steps)" "$work/renewed.log"
 build "$work/list.log" --list || fail "--list failed" "$work/list.log"
 grep -q '^probe 1.2.3: a probe$' "$work/list.log" && grep -q '^  all  *everything (the default)$' "$work/list.log" && grep -q '^  hello  *program  *mlx-out/bin/hello$' "$work/list.log" || fail "--list is wrong" "$work/list.log"
-echo "ok   a changed build.mlx is compiled again; --list names the package, groups and steps"
+build "$work/lines.log" --dry-run --verbose --force hello text || fail "--dry-run --verbose failed" "$work/lines.log"
+# (Under a step what it would run: an Mlx step's compiler line up to its
+# source, which tools/check_copies.sh reads, and a command's line.)
+grep -A 1 '^\[[12]/2\] hello$' "$work/lines.log" | to_end grep -qx "    $compiler --quiet src/hello.mlx" || fail "--dry-run --verbose did not print the Mlx step's compiler line" "$work/lines.log"
+grep -A 1 '^\[[12]/2\] text$' "$work/lines.log" | to_end grep -qx '    sh -c "cat data/\*.txt > mlx-out/text.txt"' || fail "--dry-run --verbose did not print the command's line" "$work/lines.log"
+echo "ok   a changed build.mlx is compiled again; --list names the package, groups and steps; --dry-run --verbose prints what each step would run"
 
 cp "$compiler" "$work/other-compiler"
 printf '\n' >> "$work/other-compiler"

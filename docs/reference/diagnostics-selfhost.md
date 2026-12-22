@@ -478,6 +478,59 @@ tests/14_unsafe_ptr_builtin.mlx:3:17: error: MLX-E7004: `@ptrFromInt` outside un
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
 are not needed in the first place.
 
+## `MLX-W6002` (`OwnershipRuleNotYetAnError`): warnings, and the ownership rules
+
+A warning does not refuse a program (`spec/02-compiler/diagnostics.xml`,
+`<WarningChannel>`): the compiler makes its output and exits with status
+0. A warning is rendered as an error is, with its `help:` line; with
+`--quiet` it is its first line only, and it is never dropped. One line
+after the last warning counts them by code, and scripts read that line.
+`tests/threads/warning_channel.mlx`:
+
+```text
+tests/threads/warning_channel.mlx:21:18: warning: MLX-W6002: a non-copyable value is copied through a pointer: `p.*` is not moved out of what `p` points to
+tests/threads/warning_channel.mlx:21:18: help: pass the pointer, or take the value out with a method of its owner
+tests/threads/warning_channel.mlx:21:35: warning: MLX-W6002: a non-copyable value is copied through a pointer: `p.*` is not moved out of what `p` points to
+tests/threads/warning_channel.mlx:21:35: help: pass the pointer, or take the value out with a method of its owner
+warnings: 2 (W6002: 2)
+```
+
+Every warning is recorded with the rule it is of and the function it
+lies in. `mlx4 --report=ownership FILE` prints them on stdout, a line
+each, and needs no `-o`:
+
+```text
+W6002 copy tests/threads/warning_channel.mlx:21:18 twice
+W6002 copy tests/threads/warning_channel.mlx:21:35 twice
+```
+
+`MLX-W6002` is what the ownership rules newly refuse
+(`spec/00-language/ownership.xml`: the copy rule, the drop rule, the
+move states, `@bitCast` of a non-copyable type outside `unsafe`;
+[Ownership](../guide/06-ownership.md) has them with examples) for the
+types that exist, until the tree's sources are free of them: then each
+becomes `MLX-E6002`, or `MLX-E6001` for the move states. The rules of
+`--report=ownership` are `copy`, `drop`, `deinit`, `assign`, `moved`,
+`loop`, `try`, `defer` and `bitcast`; a line `deinit-move PLACE
+FUNCTION` is no warning but an explicit `x.deinit()` on a whole local,
+which is a move of `x` from now on (the automatic drop no longer follows
+it, so the program's code changes there). `tools/check_copies.sh` counts
+both over every program of `build.mlx`. The fixtures are
+`tests/threads/e6002_*.mlx` and `e6001_*.mlx`, each with its places and
+messages in `tests/run_ownership.sh`.
+
+What the compiler refused before stays an error. A use of a binding
+after its `@move` that the path states refuse too is `MLX-E6001` with
+the path's message (`tests/threads/e6001_move_in_and.mlx`):
+
+```text
+tests/threads/e6001_move_in_and.mlx:22:18: error: MLX-E6001: `o` is moved on one path only
+tests/threads/e6001_move_in_and.mlx:21:19: note: value moved here
+```
+
+and a reinitialization of a moved binding no longer prints a stray
+`MLX-E6001` (`tests/219_autodrop_reinitialize_runtime.mlx`).
+
 ## `MLX-E9001` (`UnsupportedInstructionLowering`): `@arenaSwitch` on aarch64
 
 `@arenaSwitch(base, end)` moves the calling thread to another arena
