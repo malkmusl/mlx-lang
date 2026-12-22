@@ -1022,7 +1022,10 @@ SCRIPT
     # panel is centred on the icon (which grows under the pointer) and
     # clears it.
     seen=$(grep "^previews\|^focus: " "$log" | sed 's/^previews: 2 windows, panel 516x206 at 21[0-9],458$/shown/; s/^previews closed$/closed/; s/^focus: .*/focus/' | tr '\n' ',' | sed 's/^\(focus,\)*//')
-    [[ "$seen" == "shown,closed,shown,closed,shown,closed,focus,shown,closed," ]] || fail "dock hover: the previews did not come and go with the pointer, or the click brought no window forward ($seen)" "$log"
+    # (The click asks for both at once, the previews' end on the dock's
+    # channel and the window's focus on its Wayland connection: which of
+    # the two the compositor reads first is not said.)
+    [[ "$seen" == "shown,closed,shown,closed,shown,closed,focus,shown,closed," || "$seen" == "shown,closed,shown,closed,shown,focus,closed,shown,closed," ]] || fail "dock hover: the previews did not come and go with the pointer, or the click brought no window forward ($seen)" "$log"
     echo "ok   resting on a dock icon shows its windows' previews over it; they follow the pointer and go when it leaves"
     echo "ok   a click on the icon under them brings the next window forward; Escape closes them"
 }
