@@ -1,0 +1,414 @@
+// Gate G4, part (4), the space's and the thread's end (SMART-THREADS.md,
+// step 27 (2), the correction G4-MODELS-3-5.md F3 made): a kill, under the
+// big lock, against a processor that leaves the killed thread on the fast
+// path's switch, without the lock. Added by the check of parts 3 to 5.
+//
+// With the waits off the lock a thread is blocked in its bucket while its
+// processor still runs on its record (it saves the registers there) on its
+// way to the switch. F3's fix: `endThreads` asks whether a processor is on
+// the thread (`current.at(id).on`), not the thread's state; when one is,
+// the thread's slot (and its process's memory) is left to that processor,
+// which frees it where it leaves the thread, the old way, as `leaveEnded`
+// does today. Off the lock the two meet in a store and a load on each side:
+//
+//   actor 0, the kill (`terminate`, under the big lock): the thread marked
+//     ended, then `on` read; on: the slot left to the processor (REMOTE,
+//     the process lingers); off: the slot freed at once.
+//   actor 1, the processor on the thread, the fast path's switch: the
+//     registers saved into the thread's record, then `on` cleared, then
+//     the thread's ended mark read; marked: the old way, under the big
+//     lock, where `leaveEnded` frees the slot left to it.
+//
+// What must hold: the record is not written after its slot was freed, the
+// slot is freed once, and, where nothing can move any more, it is freed
+// (a slot never freed is a process that lingers for good, and
+// `process_replace`'s caller waits for it for good: WaitKind.alone). The
+// rules, each taken away by a variant that the model must then fail:
+//   BY_ON          the kill asks `on`, not the thread's state (variant: the
+//                  thread is not `running`, so its slot is freed at once:
+//                  what endThreads decides today)
+//   KILL_ORDER     the kill marks the thread, then reads `on`, with a
+//                  locked instruction between (variant: the read first,
+//                  what a store held in the buffer allows)
+//   SWITCH_ORDER   the switch clears `on`, then reads the mark, with a
+//                  locked instruction between (variant: the read first)
+//   SAVE_FIRST     the switch saves the registers before it clears `on`
+//                  (variant: after)
+// Bound: one kill, one switch, every interleaving; sequentially
+// consistent (a missing fence is the reversed order it allows). Not
+// covered: the space (part4_pcid.mlx: END_BY_SET, LEAVE_LAST), several
+// threads of the process, the thread's wake by another processor (part
+// (1)).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 12
+const ACTORS: usize = 2
+
+const BIG: usize = 0
+const ENDED: usize = 1
+const ON: usize = 2
+const FREED: usize = 3
+const REMOTE: usize = 4
+const KPC: usize = 5
+const SPC: usize = 6
+const KON: usize = 7     // what the kill read of `on`
+const SEEN: usize = 8    // what the switch read of the mark
+const SAVED: usize = 9
+
+const USE_AFTER_FREE: usize = 2
+const DOUBLE: usize = 3
+const LEAK: usize = 4
+
+var byOn = true
+var killOrder = true
+var switchOrder = true
+var saveFirst = true
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == USE_AFTER_FREE { return "the record written after its slot was freed" }
+    if code == DOUBLE { return "the slot freed twice" }
+    if code == LEAK { return "the slot never freed" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[ON] = 1
+}
+
+fn free(s: *[W]usize) -> usize {
+    if s.*[FREED] != 0 { return DOUBLE }
+    s.*[FREED] = 1
+    return MOVED
+}
+
+fn kill(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[KPC]
+    if pc == 0 {
+        if s.*[BIG] != 0 { return STAY }
+        s.*[BIG] = 1
+        s.*[KPC] = if killOrder { @intCast(usize, 1) } else { @intCast(usize, 2) }
+    } else if pc == 1 || pc == 2 {
+        // (1: the mark, then the read; 2: the read, then the mark.)
+        if pc == 1 {
+            s.*[ENDED] = 1
+            s.*[KPC] = 3
+        } else {
+            s.*[KON] = if byOn { s.*[ON] } else { @intCast(usize, 0) }
+            s.*[KPC] = 4
+        }
+    } else if pc == 3 {
+        s.*[KON] = if byOn { s.*[ON] } else { @intCast(usize, 0) }
+        s.*[KPC] = 5
+    } else if pc == 4 {
+        s.*[ENDED] = 1
+        s.*[KPC] = 5
+    } else if pc == 5 {
+        if s.*[KON] != 0 {
+            s.*[REMOTE] = 1
+        } else {
+            const r = free(s)
+            if r != MOVED { return r }
+        }
+        s.*[KPC] = 6
+    } else if pc == 6 {
+        s.*[BIG] = 0
+        s.*[KPC] = 7
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn save(s: *[W]usize) -> usize {
+    if s.*[FREED] != 0 { return USE_AFTER_FREE }
+    s.*[SAVED] = 1
+    return MOVED
+}
+
+fn switcher(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[SPC]
+    if pc == 0 {
+        if saveFirst {
+            const r = save(s)
+            if r != MOVED { return r }
+        }
+        s.*[SPC] = if switchOrder { @intCast(usize, 1) } else { @intCast(usize, 2) }
+    } else if pc == 1 {
+        s.*[ON] = 0
+        s.*[SPC] = 3
+    } else if pc == 3 {
+        s.*[SEEN] = s.*[ENDED]
+        s.*[SPC] = 5
+    } else if pc == 2 {
+        s.*[SEEN] = s.*[ENDED]
+        s.*[SPC] = 4
+    } else if pc == 4 {
+        s.*[ON] = 0
+        s.*[SPC] = 5
+    } else if pc == 5 {
+        if !saveFirst {
+            const r = save(s)
+            if r != MOVED { return r }
+        }
+        s.*[SPC] = if s.*[SEEN] != 0 { @intCast(usize, 6) } else { @intCast(usize, 9) }
+    } else if pc == 6 {
+        // (The old way: leaveEnded under the big lock.)
+        if s.*[BIG] != 0 { return STAY }
+        s.*[BIG] = 2
+        s.*[SPC] = 7
+    } else if pc == 7 {
+        if s.*[REMOTE] != 0 {
+            s.*[REMOTE] = 0
+            const r = free(s)
+            if r != MOVED { return r }
+        }
+        s.*[SPC] = 8
+    } else if pc == 8 {
+        s.*[BIG] = 0
+        s.*[SPC] = 9
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return kill(s, alt) }
+    return switcher(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[KPC] != 7 || s.*[SPC] != 9 { return 5 }
+    if s.*[FREED] == 0 { return LEAK }
+    return 0
+}
+
+fn configure() -> void {
+    byOn = true
+    killOrder = true
+    switchOrder = true
+    saveFirst = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    if !run("every rule", 0) { good = false }
+    configure()
+    byOn = false
+    if !run("BY_ON off", USE_AFTER_FREE) { good = false }
+    configure()
+    killOrder = false
+    if !run("KILL_ORDER off", LEAK) { good = false }
+    configure()
+    switchOrder = false
+    if !run("SWITCH_ORDER off", LEAK) { good = false }
+    configure()
+    saveFirst = false
+    if !run("SAVE_FIRST off", USE_AFTER_FREE) { good = false }
+    if good {
+        say("part 4, the end: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("part 4, the end: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}

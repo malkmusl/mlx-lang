@@ -1,6 +1,7 @@
 #!/bin/bash
 # usage: build.sh FILE.mlx [extra mlx4 args]: compiles next to the source with
-# the compiler of the worktree this file is in, prints diagnostics
+# the compiler of the worktree this file is in (mlx-out/bin/compiler/mlx4),
+# prints the diagnostics; the full log stays in NAME.log when it fails
 f="$1"; shift
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../../../.." && pwd)"

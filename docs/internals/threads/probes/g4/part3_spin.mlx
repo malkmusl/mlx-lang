@@ -1,0 +1,564 @@
+// Gate G4, part (3) (SMART-THREADS.md, before step 27; SMART-RUNTIME.md
+// 1.7): the split lock and the flush answers.
+//
+// Three processors run one process's threads, so each has its space
+// loaded and each is asked when the space changes.
+//
+//   actor 0, the change. Under the big lock it clears the word's page
+//     (the entry held, the frame kept), counts the epoch on, and asks
+//     processors 1 and 2 for their answers (`wanted`). Then one of three
+//     ways, the model's `hold`:
+//       0  it lets the big lock go, sends the interrupts and waits for
+//          the answers without a lock (a change by a call or a fault);
+//       1  it keeps the big lock, takes the word's bucket and completes
+//          the change in place, holding both (the old way of a word
+//          call, `prepare` under the bucket's lock);
+//       2  the same, holding the ready queue's lock.
+//     Once every answer has come the frame is freed (and may be another
+//     process's from then on).
+//   actor 1, a word call on the fast path (memory_wake with a hand-over:
+//     it writes the word). SYSCALL enters with interrupts off; it answers
+//     its own request at the entry, spins for the bucket, walks the
+//     tables (the page not present: the old way, which the model ends
+//     there), writes the word through the frame the walk found, spins for
+//     the ready queue's lock (the thread it hands the lock to is made
+//     ready), lets both go and returns to user mode (interrupts on).
+//   actor 2, another thread's wake on another bucket: from user mode
+//     (interrupts on: a flush interrupt is answered there) into the
+//     kernel, the ready queue's lock taken and let go, back.
+//
+// What must hold: no deadlock (every actor ends), and the word is never
+// written through a frame that was freed. The rules, each of which a
+// variant takes away and the model must then fail:
+//   SPIN_ANSWERS     every spin for a bucket's or the queue's lock answers
+//                    the flush asked of its processor (as smp.take does)
+//   WORD_FIRST       the word's last access comes before any spin
+//   NO_WINDOW_ANSWER nothing between the walk and that access answers
+//   BY_FRAME         the access goes through the frame the walk found,
+//                    not through the program's address (whose entry the
+//                    change may clear meanwhile: a page fault in the
+//                    kernel, with a bucket's lock held)
+//   ORDER            the locks are taken in one order (a bucket, then the
+//                    queue); actor 2's variant takes the queue, then the
+//                    bucket.
+// Bound: one change, one word call, one other wake; three processors;
+// every interleaving of their steps (each step is one access of shared
+// state, a lock taken being one compare-exchange). Not covered: more than
+// one change at a time (the items' list), two buckets (part 2's model),
+// the deadline heap's lock, a hold (HOLDING), the system's end.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 24
+const ACTORS: usize = 3
+
+// The state's words.
+const BIG: usize = 0
+const BUCKET: usize = 1
+const QUEUE: usize = 2
+const PRESENT: usize = 3
+const EPOCH: usize = 4
+const WANT: usize = 5     // 5, 6, 7
+const AT: usize = 8       // 8, 9, 10
+const IRQ: usize = 11     // 11, 12, 13: a flush interrupt pending
+const FRAME: usize = 14   // 0 mapped, 1 held, 2 freed
+const PC: usize = 15      // 15, 16, 17
+const NUMBER: usize = 18
+
+// What a run found.
+const DEADLOCK: usize = 2
+const FREED: usize = 3
+const KERNEL_FAULT: usize = 4
+
+// The configuration of a run.
+var hold: usize = 0
+var spinAnswers = true
+var wordFirst = true
+var windowAnswer = false
+var byFrame = true
+var ordered = true
+// (Added by the check of this model: the old way's order, and an answer
+// right after the bucket is taken, before the walk, as take does after it
+// has the big lock.)
+var oldWayLetsGo = true
+var answerAfterTake = false
+// (How often a step of the runs wrote the word while the change was
+// under way, its entry cleared and its answers not all in: that the good
+// runs meet the window.)
+var duringChange: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == DEADLOCK { return "a deadlock" }
+    if code == FREED { return "the word written through a freed frame" }
+    if code == KERNEL_FAULT { return "a kernel page fault with a lock held" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[PRESENT] = 1
+}
+
+// Processor `id` answers the flush asked of it, if one is (smp.answer):
+// takes `wanted`, reads the epoch, drops its translations (not modelled
+// here: part 4's model has them), stores what it read.
+fn answer(s: *[W]usize, id: usize) -> usize {
+    if s.*[WANT + id] == 0 { return STAY }
+    s.*[WANT + id] = 0
+    s.*[AT + id] = s.*[EPOCH]
+    return MOVED
+}
+
+// The same from user mode: the interrupt taken (it answers whatever is
+// asked by then; an interrupt that finds nothing asked only ends).
+fn interrupt(s: *[W]usize, id: usize) -> usize {
+    if s.*[IRQ + id] == 0 { return STAY }
+    s.*[IRQ + id] = 0
+    _ = answer(s, id)
+    return MOVED
+}
+
+fn spinAnswer(s: *[W]usize, id: usize) -> usize {
+    if !spinAnswers { return STAY }
+    return answer(s, id)
+}
+
+fn take(s: *[W]usize, lock: usize, id: usize) -> bool {
+    if s.*[lock] != 0 { return false }
+    s.*[lock] = id + 1
+    return true
+}
+
+fn complete(s: *[W]usize) -> bool { return s.*[AT + 1] >= s.*[NUMBER] && s.*[AT + 2] >= s.*[NUMBER] }
+
+// The word written (actor 1's last access of it).
+fn access(s: *[W]usize) -> usize {
+    if !byFrame && s.*[PRESENT] == 0 { return KERNEL_FAULT }
+    if s.*[FRAME] == 2 { return FREED }
+    if s.*[FRAME] == 1 { duringChange += 1 }
+    return MOVED
+}
+
+fn change(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[PC]
+    if pc == 0 {
+        if !take(s, BIG, 0) { return STAY }
+        s.*[PC] = 1
+    } else if pc == 1 {
+        s.*[PRESENT] = 0
+        s.*[FRAME] = 1
+        s.*[PC] = 2
+    } else if pc == 2 {
+        s.*[EPOCH] += 1
+        s.*[NUMBER] = s.*[EPOCH]
+        s.*[PC] = 3
+    } else if pc == 3 {
+        s.*[WANT + 1] = 1
+        s.*[PC] = 4
+    } else if pc == 4 {
+        s.*[WANT + 2] = 1
+        s.*[PC] = if hold == 0 { @intCast(usize, 10) } else { @intCast(usize, 20) }
+    } else if pc == 10 {
+        s.*[BIG] = 0
+        s.*[PC] = 11
+    } else if pc == 11 {
+        s.*[IRQ + 1] = 1
+        s.*[IRQ + 2] = 1
+        s.*[PC] = 12
+    } else if pc == 12 {
+        if !complete(s) { return STAY }
+        s.*[FRAME] = 2
+        s.*[PC] = 13
+    } else if pc == 20 {
+        if !take(s, if hold == 1 { BUCKET } else { QUEUE }, 0) { return STAY }
+        s.*[PC] = 21
+    } else if pc == 21 {
+        s.*[IRQ + 1] = 1
+        s.*[IRQ + 2] = 1
+        s.*[PC] = 22
+    } else if pc == 22 {
+        if !complete(s) { return STAY }
+        s.*[FRAME] = 2
+        s.*[PC] = 23
+    } else if pc == 23 {
+        s.*[if hold == 1 { BUCKET } else { QUEUE }] = 0
+        s.*[BIG] = 0
+        s.*[PC] = 24
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn wordCall(s: *[W]usize, alt: usize) -> usize {
+    const pc = s.*[PC + 1]
+    if alt != 0 {
+        if pc == 1 || pc == 4 || pc == 5 || pc == 30 { return spinAnswer(s, 1) }
+        if pc == 3 && windowAnswer { return answer(s, 1) }
+        if pc == 9 { return interrupt(s, 1) }
+        return STAY
+    }
+    if pc == 0 {
+        _ = answer(s, 1)
+        s.*[PC + 1] = 1
+    } else if pc == 1 {
+        if !take(s, BUCKET, 1) { return STAY }
+        if answerAfterTake { _ = answer(s, 1) }
+        s.*[PC + 1] = 2
+    } else if pc == 2 {
+        if s.*[PRESENT] == 0 {
+            // (The old way: the bucket let go, then the big lock asked
+            // for, whose spin answers as take's does. The order broken:
+            // the big lock asked for with the bucket kept.)
+            if oldWayLetsGo { s.*[BUCKET] = 0 }
+            s.*[PC + 1] = 30
+        } else {
+            s.*[PC + 1] = 3
+        }
+    } else if pc == 3 {
+        if wordFirst {
+            const r = access(s)
+            if r != MOVED { return r }
+            s.*[PC + 1] = 4
+        } else {
+            s.*[PC + 1] = 5
+        }
+    } else if pc == 4 {
+        if !take(s, QUEUE, 1) { return STAY }
+        s.*[PC + 1] = 6
+    } else if pc == 5 {
+        if !take(s, QUEUE, 1) { return STAY }
+        s.*[PC + 1] = 7
+    } else if pc == 7 {
+        const r = access(s)
+        if r != MOVED { return r }
+        s.*[PC + 1] = 6
+    } else if pc == 6 {
+        s.*[QUEUE] = 0
+        s.*[PC + 1] = 8
+    } else if pc == 8 {
+        s.*[BUCKET] = 0
+        s.*[PC + 1] = 9
+    } else if pc == 30 {
+        if !take(s, BIG, 1) { return STAY }
+        s.*[PC + 1] = 31
+    } else if pc == 31 {
+        if s.*[BUCKET] == 2 { s.*[BUCKET] = 0 }
+        s.*[BIG] = 0
+        s.*[PC + 1] = 9
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn otherWake(s: *[W]usize, alt: usize) -> usize {
+    const pc = s.*[PC + 2]
+    if alt != 0 {
+        if pc == 0 || pc == 4 { return interrupt(s, 2) }
+        if pc == 1 || pc == 2 { return spinAnswer(s, 2) }
+        return STAY
+    }
+    if pc == 0 {
+        _ = answer(s, 2)
+        s.*[PC + 2] = 1
+    } else if pc == 1 {
+        if ordered {
+            if !take(s, QUEUE, 2) { return STAY }
+            s.*[PC + 2] = 3
+        } else {
+            // (The order broken: the queue's lock, then a bucket's.)
+            if !take(s, QUEUE, 2) { return STAY }
+            s.*[PC + 2] = 2
+        }
+    } else if pc == 2 {
+        if !take(s, BUCKET, 2) { return STAY }
+        s.*[PC + 2] = 3
+    } else if pc == 3 {
+        if s.*[BUCKET] == 3 { s.*[BUCKET] = 0 }
+        s.*[QUEUE] = 0
+        s.*[PC + 2] = 4
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return change(s, alt) }
+    if actor == 1 { return wordCall(s, alt) }
+    return otherWake(s, alt)
+}
+
+// A state where nothing can move: good when every actor is done.
+fn ended(s: *[W]usize) -> usize {
+    const done0 = s.*[PC] == 13 || s.*[PC] == 24
+    if done0 && s.*[PC + 1] == 9 && s.*[PC + 2] == 4 { return 0 }
+    return DEADLOCK
+}
+
+fn configure(h: usize) -> void {
+    hold = h
+    spinAnswers = true
+    wordFirst = true
+    windowAnswer = false
+    byFrame = true
+    ordered = true
+    oldWayLetsGo = true
+    answerAfterTake = false
+}
+
+pub fn main() -> u8 {
+    var good = true
+    var h: usize = 0
+    while h < 3 {
+        configure(h)
+        say("hold ")
+        sayNumber(h)
+        say(", ")
+        if !run("every rule", 0) { good = false }
+        say("  (steps that wrote the word during the change: ")
+        sayNumber(duringChange)
+        say(")\n")
+        duringChange = 0
+        h += 1
+    }
+    configure(1)
+    spinAnswers = false
+    if !run("hold 1, SPIN_ANSWERS off", DEADLOCK) { good = false }
+    configure(2)
+    spinAnswers = false
+    if !run("hold 2, SPIN_ANSWERS off", DEADLOCK) { good = false }
+    configure(0)
+    wordFirst = false
+    if !run("hold 0, WORD_FIRST off", FREED) { good = false }
+    configure(2)
+    wordFirst = false
+    if !run("hold 2, WORD_FIRST off", FREED) { good = false }
+    configure(0)
+    windowAnswer = true
+    if !run("hold 0, NO_WINDOW_ANSWER off", FREED) { good = false }
+    configure(0)
+    byFrame = false
+    if !run("hold 0, BY_FRAME off", KERNEL_FAULT) { good = false }
+    configure(0)
+    ordered = false
+    if !run("hold 0, ORDER off", DEADLOCK) { good = false }
+    // (Added by the check: an answer right after the bucket is taken,
+    // before the walk, is harmless; the old way's big lock asked for with
+    // the bucket kept deadlocks against a change that completes in place.)
+    var h2: usize = 0
+    while h2 < 3 {
+        configure(h2)
+        answerAfterTake = true
+        say("hold ")
+        sayNumber(h2)
+        say(", ")
+        if !run("an answer after the bucket's take", 0) { good = false }
+        h2 += 1
+    }
+    configure(1)
+    oldWayLetsGo = false
+    if !run("hold 1, OLD_WAY_LETS_GO off", DEADLOCK) { good = false }
+    if good {
+        say("part 3: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("part 3: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
