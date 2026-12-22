@@ -23,7 +23,14 @@ driver for linking C++ objects. The headers are the compiler's, under
   over malloc and free, one object each (a program defining some of
   them wins: the archive's others are taken only when needed, and
   `new[]` and `delete[]` call the program's `new` and `delete`), and
-  placement new (built into mlx-cc).
+  placement new (built into mlx-cc). The other forms the same way, a
+  file each: `std::nothrow` (`new_nothrow.cpp`, `new_array_nothrow.cpp`:
+  the plain forms, which end the program rather than return null),
+  `std::align_val_t` (`new_aligned.cpp` over posix_memalign, and its
+  array and nothrow forms), and the sized, aligned and nothrow
+  `delete` and `delete[]` (`delete_*.cpp`). `std::allocator` takes the
+  aligned forms for a type aligned beyond 16 bytes; a new-expression
+  of such a type does not yet (mlx-cc calls `operator new(size_t)`).
 - `<string>` and `string.cpp`: `std::string` (a NUL-ended buffer grown by
   doubling): construction from C strings, counts and copies, `=`, `+=`,
   `+`, the comparisons, `[]`, `at`, `front`, `back`, `begin`/`end` as
