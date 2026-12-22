@@ -8,6 +8,14 @@
 #   - sync_mutex: 8 threads add to one counter under a Mutex(u64, 3),
 #     800,000 in all; the held count around a guard, a try on a held and
 #     on a free mutex, nested levels with a leaf last, `into`;
+#   - sync_rwlock: RwLock (2 writers, 6 readers: no pair half written),
+#     Atomic (800,000 additions), Lazy (one maker of eight askers; a
+#     maker that fails twice), AtomicOwner (40,000 boxes, each dropped
+#     once);
+#   - sync_condition: a queue of 8 places under a Mutex and two
+#     Conditions (4 producers, 4 consumers, 80,000 numbers), an Event as
+#     the start, a Latch as the end, a Semaphore of 3 permits, and a
+#     wait cancelled through its park record (WaitError.Cancelled);
 #   - sync_lock_order: the lock-order trap and the wait-under-a-lock
 #     trap. With no argument what is allowed (13); with one, a mistake:
 #     std.crash's report names it ("failed: std.sync: ..."), has the
@@ -37,7 +45,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-fixtures="sync_mutex sync_lock_order"
+fixtures="sync_mutex sync_rwlock sync_condition sync_lock_order"
 for fixture in $fixtures; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
@@ -70,6 +78,8 @@ run_index=0
 while [[ $run_index -lt $runs ]]; do
     run_index=$((run_index + 1))
     run mutex 13 "$work/sync_mutex"
+    run rwlock 13 "$work/sync_rwlock"
+    run condition 13 "$work/sync_condition"
 
     run order-allowed 13 "$work/sync_lock_order"
     trap_of order order "a typed lock at level 3 taken while one at level 5 is held (a lock's level is above every held one)" '^  from tests/threads/sync_lock_order.mlx:[0-9]*:inverted+0x'
@@ -83,4 +93,6 @@ while [[ $run_index -lt $runs ]]; do
     trap_of try try "TryGuard.data() of a lock that is not held" ':TryGuard(u32, 3).data+0x'
 done
 echo "ok   Mutex, Guard and TryGuard: 8 threads, 800,000 additions under one mutex; held counts ($runs runs)"
+echo "ok   RwLock, Atomic, Lazy and AtomicOwner under 8 threads: exact counts, every box dropped once ($runs runs)"
+echo "ok   Condition, Latch, Event and Semaphore: 80,000 numbers through a queue of 8; a cancelled wait answers Cancelled ($runs runs)"
 echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"
